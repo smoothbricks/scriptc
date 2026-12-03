@@ -346,7 +346,7 @@
         pnpm = pnpm;
         fetcherVersion = 4;
         pnpmWorkspaces = ["./packages/*"];
-        hash = "sha256-6AsSQk8eSCyHpsU+2VnsfV5snEUMZaI7hwEGFsdsg2M=";
+        hash = "sha256-clw0LsdmHJIWYUMhZvvGBHjuuP/N7YgC5PBSjvMYpog=";
       };
 
       scriptc = pkgs.stdenvNoCC.mkDerivation {
@@ -357,14 +357,30 @@
         inherit pnpmDeps;
         pnpmWorkspaces = ["./packages/*"];
 
-        nativeBuildInputs = [
-          node
-          pnpm
-          pkgs.pnpmConfigHook
+        nativeBuildInputs =
+          [
+            node
+            pnpm
+            pkgs.pnpmConfigHook
+          ]
+          ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+            pkgs.autoPatchelfHook
+          ];
+
+        buildInputs = lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+          pkgs.stdenv.cc.cc.lib
+        ];
+
+        autoPatchelfIgnoreMissingDeps = [
+          "libc.musl-*.so.1"
         ];
 
         buildPhase = ''
           runHook preBuild
+
+          ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+            autoPatchelf --ignore-missing="libc.musl-*.so.1" node_modules
+          ''}
 
           pnpm -r --filter "./packages/*" run build
 
