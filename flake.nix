@@ -379,7 +379,7 @@
           runHook preBuild
 
           ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-            autoPatchelf --ignore-missing="libc.musl-*.so.1" node_modules
+            autoPatchelf node_modules
           ''}
 
           pnpm -r --filter "./packages/*" run build
