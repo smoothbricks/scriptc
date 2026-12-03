@@ -90,9 +90,38 @@ export interface RecordFieldNote {
   optional: boolean;
 }
 
+/** An Int32 result contract on an interface method (`interface I { m(...): Int32 }`). */
+export interface InterfaceMethodNote {
+  note: ContractNote;
+  /** The method name on the interface. */
+  method: string;
+  /** Location keys of compiled classes that explicitly (or through
+   * interface `extends`) implement the declaring interface. */
+  classKeys: string[];
+  /** `%dyn.class.protocol.<n>` helpers lowered for calls whose resolved
+   * signature is this interface method. */
+  dispatches: string[];
+  /** True when the interface lowered to a non-protocol representation
+   * (such as a record) or a call bypassed typed protocol dispatch. */
+  hasOpenUse: boolean;
+}
+
+/** Lowering metadata for an Int32-annotated interface method. */
+export interface InterfaceMethodLoweringInfo {
+  dispatches: readonly string[];
+  hasOpenUse: boolean;
+}
+
 /** Maps a TypeScript type to the IR unit the program lowered it to, or
  * null when the program has no such unit. */
 export type ContractUnitResolver = (type: ts.Type) => string | null;
+
+/** Maps an interface method's location key and declaring interface type to
+ * the protocol dispatch helpers and open-use status observed during lowering. */
+export type ContractInterfaceMethodResolver = (
+  methodKey: string,
+  interfaceType: ts.Type | null,
+) => InterfaceMethodLoweringInfo;
 
 /** Contracts keyed by the declaration they annotate. Keys are SrcLoc keys
  * (contractLocKey) of the nodes the lowering stamps on the IR: function
@@ -107,6 +136,8 @@ export interface ContractAnnotations {
   fields: Map<string, ContractNote>;
   /** UInt64 members of object types. */
   recordFields: RecordFieldNote[];
+  /** Int32 result contracts on interface methods. */
+  interfaceMethods: InterfaceMethodNote[];
   /** Acyclic classes and object types. */
   acyclic: AcyclicNote[];
   /** ProgramLifetime classes (`implements ProgramLifetime`) by class key. */
@@ -170,6 +201,36 @@ export function markerTypeOf(
 ): ContractMarker | null {
   const resolution = markerOf(checker, ref);
   return resolution?.kind === "marker" ? resolution.marker : null;
+}
+
+/** When `decl` is an interface method signature whose return type carries an
+ * Int32 contract (`interface I { m(...): Int32 }`), returns the contract
+ * location key of `decl`; otherwise returns null. */
+export function interfaceMethodInt32ContractKey(
+  checker: ts.TypeChecker,
+  decl: ts.Node | undefined,
+): string | null {
+  if (
+    decl === undefined ||
+    !ts.isMethodSignatureDeclaration(decl) ||
+    decl.questionToken !== undefined ||
+    decl.type === undefined ||
+    !(ts.isIdentifier(decl.name) || ts.isStringLiteral(decl.name)) ||
+    decl.parent === undefined ||
+    !ts.isInterfaceDeclaration(decl.parent)
+  )
+    return null;
+  let current: ts.TypeNode = decl.type;
+  for (let step = 0; step < 8 && ts.isTypeReferenceNode(current); step++) {
+    const marker = markerTypeOf(checker, current);
+    if (marker === "Int32") return contractLocKey(locOf(decl));
+    if (current.typeArguments?.nodes.length === 1 && isTransparentWrapperAlias(checker, current)) {
+      current = current.typeArguments.nodes[0]!;
+      continue;
+    }
+    break;
+  }
+  return null;
 }
 
 /** Prefix of contract marker aliases emitted into `__scriptc_decl_boundary__.d.ts`
@@ -496,6 +557,14 @@ function contractDiag(
   return { code, loc, message, hint };
 }
 
+interface PendingInterfaceMethod {
+  note: ContractNote;
+  methodKey: string;
+  method: string;
+  ifaceSymbol: ts.Symbol | undefined;
+  ifaceType: ts.Type | null;
+}
+
 /** Collect every contract annotation in the program's own TypeScript
  * modules. A file is walked when it can name a marker, directly or through
  * a re-export. */
@@ -503,12 +572,17 @@ export function collectContractAnnotations(
   checker: ts.TypeChecker,
   files: readonly ts.SourceFile[],
   resolveUnit: ContractUnitResolver = () => null,
+  resolveInterfaceMethod: ContractInterfaceMethodResolver = () => ({
+    dispatches: [],
+    hasOpenUse: false,
+  }),
 ): ContractAnnotations {
   const out: ContractAnnotations = {
     functions: new Map(),
     bindings: new Map(),
     fields: new Map(),
     recordFields: [],
+    interfaceMethods: [],
     acyclic: [],
     classes: new Map(),
     inlineArrays: new Map(),
@@ -516,6 +590,7 @@ export function collectContractAnnotations(
     diagnostics: [],
     count: 0,
   };
+  const pendingInterfaceMethods: PendingInterfaceMethod[] = [];
   const kinds = new Set<ts.SyntaxKind>([
     ts.SyntaxKind.TypeReference,
     ts.SyntaxKind.ExpressionWithTypeArguments,
@@ -594,10 +669,76 @@ export function collectContractAnnotations(
         else if (marker === "ProgramLifetime" || marker === SINGLE_OWNER_MARKER)
           unsupported(out, node, marker);
         else if (marker === INLINE_ARRAY_MARKER) placeInlineArray(out, node);
-        else place(out, checker, node, marker, resolveUnit);
+        else place(out, checker, node, marker, resolveUnit, pendingInterfaceMethods);
       },
       kinds,
     );
+  }
+  if (pendingInterfaceMethods.length > 0) {
+    const classKeysByIface = new Map<ts.Symbol, string[]>();
+    const wantedIfaces = new Set<ts.Symbol>();
+    for (const pending of pendingInterfaceMethods)
+      if (pending.ifaceSymbol !== undefined) wantedIfaces.add(pending.ifaceSymbol);
+    const classKinds = new Set<ts.SyntaxKind>([
+      ts.SyntaxKind.ClassDeclaration,
+      ts.SyntaxKind.ClassExpression,
+    ]);
+    const collectImplemented = (
+      type: ts.Type,
+      seen: Set<ts.Symbol>,
+      outSyms: Set<ts.Symbol>,
+    ): void => {
+      const symbol = type.getSymbol();
+      if (symbol === undefined || seen.has(symbol)) return;
+      seen.add(symbol);
+      if (wantedIfaces.has(symbol)) outSyms.add(symbol);
+      const target = type.isTypeReference() ? type.getTarget() : type;
+      if (target?.isClassOrInterface()) {
+        for (const base of checker.getBaseTypes(target)) collectImplemented(base, seen, outSyms);
+      }
+    };
+    if (wantedIfaces.size > 0) {
+      for (const sf of files) {
+        if (sf.isDeclarationFile) continue;
+        ts.walkPreorder(
+          sf,
+          (node) => {
+            if (!ts.isClassDeclaration(node) && !ts.isClassExpression(node)) return;
+            const clauses = node.heritageClauses?.nodes;
+            if (clauses === undefined || clauses.length === 0) return;
+            const matched = new Set<ts.Symbol>();
+            const seen = new Set<ts.Symbol>();
+            for (const clause of clauses) {
+              if (clause.token !== ts.SyntaxKind.ImplementsKeyword) continue;
+              for (const impl of clause.types.nodes) {
+                const implType = checker.getTypeAtLocation(impl);
+                if (implType !== undefined) collectImplemented(implType, seen, matched);
+              }
+            }
+            if (matched.size === 0) return;
+            const clsKey = contractLocKey(locOf(node));
+            for (const sym of matched) {
+              const list = classKeysByIface.get(sym);
+              if (list) list.push(clsKey);
+              else classKeysByIface.set(sym, [clsKey]);
+            }
+          },
+          classKinds,
+        );
+      }
+    }
+    for (const pending of pendingInterfaceMethods) {
+      const info = resolveInterfaceMethod(pending.methodKey, pending.ifaceType);
+      const existing =
+        pending.ifaceSymbol !== undefined ? classKeysByIface.get(pending.ifaceSymbol) : undefined;
+      out.interfaceMethods.push({
+        note: pending.note,
+        method: pending.method,
+        classKeys: existing !== undefined ? existing.slice() : [],
+        dispatches: info.dispatches.slice(),
+        hasOpenUse: info.hasOpenUse,
+      });
+    }
   }
   return out;
 }
@@ -783,6 +924,7 @@ function place(
   ref: ts.TypeReferenceNode,
   marker: ContractMarker,
   resolveUnit: ContractUnitResolver,
+  pendingInterfaceMethods: PendingInterfaceMethod[],
 ): void {
   let node: ts.Node = ref;
   let parent = ref.parent;
@@ -842,12 +984,36 @@ function place(
   if (parent === undefined) return unsupported(out, ref, marker);
   if (ts.isTypePredicateNode(parent)) return;
   if (ts.isFunctionLike(parent) && parent.type === node) {
-    if (!ts.isFunctionLikeDeclaration(parent)) return unsupported(out, ref, marker);
-    const key = contractLocKey(locOf(parent));
-    const list = out.functions.get(key) ?? [];
-    list.push(note(ts.isConstructorDeclaration(parent) ? "constructor" : nameText(parent.name)));
-    out.functions.set(key, list);
-    return;
+    if (ts.isFunctionLikeDeclaration(parent)) {
+      const key = contractLocKey(locOf(parent));
+      const list = out.functions.get(key) ?? [];
+      list.push(note(ts.isConstructorDeclaration(parent) ? "constructor" : nameText(parent.name)));
+      out.functions.set(key, list);
+      return;
+    }
+    if (
+      marker === "Int32" &&
+      !elements &&
+      ts.isMethodSignatureDeclaration(parent) &&
+      parent.questionToken === undefined &&
+      (ts.isIdentifier(parent.name) || ts.isStringLiteral(parent.name)) &&
+      parent.parent !== undefined &&
+      ts.isInterfaceDeclaration(parent.parent)
+    ) {
+      const iface = parent.parent;
+      const ifaceSymbol = checker.getSymbolAtLocation(iface.name);
+      const ifaceType = ifaceSymbol ? checker.getDeclaredTypeOfSymbol(ifaceSymbol) : null;
+      const method = nameText(parent.name);
+      pendingInterfaceMethods.push({
+        note: note(`${iface.name.text}.${method}`),
+        methodKey: contractLocKey(locOf(parent)),
+        method,
+        ifaceSymbol,
+        ifaceType,
+      });
+      return;
+    }
+    return unsupported(out, ref, marker);
   }
   if (marker === "NoThrow" || marker === "CheckFree") return unsupported(out, ref, marker);
   if (

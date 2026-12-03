@@ -2537,23 +2537,39 @@ function lowerToIrWithIslands(
   // type the module never uses has no unit (mapping it now only touches the
   // lowerer's tables, never the finished module).
   const lowered = result.module;
-  const contracts = collectContractAnnotations(program.getTypeChecker(), moduleOrder, (type) => {
-    if (lowered === null) return null;
-    const mapped = panicSafe(() => resultLowerer.mapTypeOf(type), null);
-    if (mapped?.kind === "object")
-      return lowered.classes?.some((c) => c.name === mapped.className)
-        ? `object:${mapped.className}`
-        : null;
-    if (mapped?.kind === "record")
-      return lowered.records?.some((r) => r.id === mapped.shapeId)
-        ? `record:${mapped.shapeId}`
-        : null;
-    if (mapped?.kind === "union")
-      return lowered.unions?.some((u) => u.id === mapped.unionId)
-        ? `union:${mapped.unionId}`
-        : null;
-    return null;
-  });
+  const contracts = collectContractAnnotations(
+    program.getTypeChecker(),
+    moduleOrder,
+    (type) => {
+      if (lowered === null) return null;
+      const mapped = panicSafe(() => resultLowerer.mapTypeOf(type), null);
+      if (mapped?.kind === "object")
+        return lowered.classes?.some((c) => c.name === mapped.className)
+          ? `object:${mapped.className}`
+          : null;
+      if (mapped?.kind === "record")
+        return lowered.records?.some((r) => r.id === mapped.shapeId)
+          ? `record:${mapped.shapeId}`
+          : null;
+      if (mapped?.kind === "union")
+        return lowered.unions?.some((u) => u.id === mapped.unionId)
+          ? `union:${mapped.unionId}`
+          : null;
+      return null;
+    },
+    (methodKey, ifaceType) => {
+      const dispatchSet = resultLowerer.interfaceMethodDispatches.get(methodKey);
+      const dispatches: string[] = [];
+      if (dispatchSet !== undefined) for (const name of dispatchSet) dispatches.push(name);
+      let hasOpenUse = resultLowerer.openInterfaceMethodContracts.has(methodKey);
+      if (!hasOpenUse && lowered !== null && ifaceType !== null) {
+        const mapped = panicSafe(() => resultLowerer.mapTypeOf(ifaceType), null);
+        if (mapped?.kind === "record" && lowered.records?.some((r) => r.id === mapped.shapeId))
+          hasOpenUse = true;
+      }
+      return { dispatches, hasOpenUse };
+    },
+  );
   timing("contract-annotations", { found: contracts.count });
   if (contracts.diagnostics.length > 0)
     result = {
@@ -5487,6 +5503,14 @@ export class Lowerer {
   /** Typed calls through class-backed protocols, by signature; class
    * dynamic dispatch adds their native arms (class-protocol-dispatch.ts). */
   readonly protocolDispatches = new Map<string, ProtocolDispatch>();
+  /** Protocol dispatch helpers (`%dyn.class.protocol.<n>`) created for calls
+   * to Int32-annotated interface methods, keyed by the method signature's
+   * contractLocKey. */
+  readonly interfaceMethodDispatches = new Map<string, Set<string>>();
+  /** Int32-annotated interface method keys whose calls could not lower
+   * through typed protocol dispatch (e.g. spread arguments or optional/rest
+   * parameters). */
+  readonly openInterfaceMethodContracts = new Set<string>();
   /** Bindings no other function assigns (class-protocol-dispatch.ts). */
   readonly protocolOwnedBindings = new Map<ts.Symbol, boolean>();
   /** Field names whose complete source census stores only lexical arrows. */
@@ -6562,6 +6586,8 @@ export class Lowerer {
       checkedTable("prototypeMethodAccesses", () => this.prototypeMethodAccesses.size),
       checkedTable("replacedSymbolMethods", () => this.replacedSymbolMethods.size),
       checkedTable("protocolDispatches", () => this.protocolDispatches.size),
+      checkedTable("interfaceMethodDispatches", () => this.interfaceMethodDispatches.size),
+      checkedTable("openInterfaceMethodContracts", () => this.openInterfaceMethodContracts.size),
       checkedTable("protocolOwnedBindings", () => this.protocolOwnedBindings.size),
       checkedTable("receiverFreeCallbackFields", () => this.receiverFreeCallbackFields.size),
       checkedTable("reprototypedClasses", () => this.reprototypedClasses.decls.size),

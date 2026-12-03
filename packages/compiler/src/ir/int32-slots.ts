@@ -1867,6 +1867,8 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
             settle(`ret:${fn.name}`, s.value);
             return;
           }
+          if (fn.name.startsWith("%dyn.class.protocol.") && slots.isPinned(`ret:${fn.name}`))
+            return;
           reason(`ret:${fn.name}`, "return is not int32");
           slots.dropReturn(fn.name);
           invalidate(`ret:${fn.name}`);
