@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { expect, test, vi } from "vitest";
-import { linkNativeSupport } from "../src/backend/native-codegen.js";
+import { emitNativeArtifact, linkNativeSupport } from "../src/backend/native-codegen.js";
 import { resolveCc } from "../src/backend/native/driver.js";
 import { compile } from "../src/index.js";
 
@@ -619,3 +619,185 @@ int main(void) {
     ]);
   });
 }, 30000);
+
+// A runtime unit's constructors and the runtime bodies they initialize must
+// share the same unit-local globals when linked into a support closure: a
+// multi-pass LinkOnlyNeeded link would clone internal globals like
+// @scr_dyn_small_ints separately for the body and for its constructor, leaving
+// the body reading an uninitialized zero table.
+test("support-closure constructors initialize the same internal globals that runtime bodies read", async () => {
+  const repro = `const BUF = new ArrayBuffer(8);
+export function ab_len(): number {
+  return BUF.byteLength;
+}
+`;
+  const plainHost = `#include <stdint.h>
+#include <stdio.h>
+int32_t ${INIT}(void);
+double ab_len(void);
+int main(void) {
+  if (${INIT}() != 0) return 2;
+  printf("%.17g\\n", ab_len());
+  return 0;
+}
+`;
+  const threadedHost = `#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#define STR2(x) #x
+#define STR(x) STR2(x)
+#define SYM(name) STR(__USER_LABEL_PREFIX__) "${INIT}." name
+int32_t init_per_thread(void) __asm__(SYM("per_thread"));
+double ab_len(void);
+static int inits[2];
+static double lens[2];
+static void *worker(void *arg) {
+  int k = (int)(intptr_t)arg;
+  inits[k] = init_per_thread();
+  lens[k] = ab_len();
+  return NULL;
+}
+int main(void) {
+  pthread_t threads[2];
+  for (intptr_t k = 0; k < 2; k++) pthread_create(&threads[k], NULL, worker, (void *)k);
+  for (int k = 0; k < 2; k++) pthread_join(threads[k], NULL);
+  printf("%d,%.17g %d,%.17g\\n", inits[0], lens[0], inits[1], lens[1]);
+  return 0;
+}
+`;
+  await inDir("scriptc-support-small-ints-", async (dir) => {
+    for (const options of [{}, { threadInstances: true as const }]) {
+      const llRes = await buildClosure(dir, repro, "llvm", options);
+      if (!llRes.ok) throw new Error(llRes.messages.join("\n"));
+      const ir = await readFile(llRes.path, "utf8");
+      const smallIntDefs = [...ir.matchAll(/^@(scr_dyn_small_ints(?:\.\d+)?)\s*=/gm)].map(
+        (m) => m[1]!,
+      );
+      expect(smallIntDefs).toHaveLength(1);
+      const sym = smallIntDefs[0]!;
+      const ctorMatch = ir.match(
+        /^define internal void @scr_dyn_small_ints_init\.scrsupport\.\d+\(\)[\s\S]*?^\}/m,
+      );
+      expect(ctorMatch).not.toBeNull();
+      expect(ctorMatch![0]).toContain(`@${sym}`);
+      const numMatch = ir.match(/^define internal [^\n]*@scr_dyn_new_num\([\s\S]*?^\}/m);
+      expect(numMatch).not.toBeNull();
+      expect(numMatch![0]).toContain(`@${sym}`);
+
+      const objRes = await buildClosure(dir, repro, "obj", options);
+      if (!objRes.ok) throw new Error(objRes.messages.join("\n"));
+      const hostSrc = join(dir, options.threadInstances ? "host-thread.c" : "host-plain.c");
+      const exe = join(dir, options.threadInstances ? "host-thread" : "host-plain");
+      await writeFile(hostSrc, options.threadInstances ? threadedHost : plainHost);
+      const linkArgs = options.threadInstances
+        ? [hostSrc, objRes.path, "-pthread", "-o", exe]
+        : [hostSrc, objRes.path, "-o", exe];
+      await execFileAsync("cc", linkArgs);
+      const { stdout } = await execFileAsync(exe);
+      if (options.threadInstances) {
+        expect(stdout.trim()).toBe("0,8 0,8");
+      } else {
+        expect(stdout.trim()).toBe("8");
+      }
+    }
+  });
+}, 30000);
+
+// Transitive constructor reachability across multiple runtime units must link
+// the merged runtime in one pass so internal globals referenced by both direct
+// runtime bodies and constructor-reached bodies never split into duplicates.
+test("link-support preserves single instances of unit-local globals across transitive constructors", async () => {
+  await inDir("scriptc-support-transitive-ctors-", async (dir) => {
+    const unitASrc = join(dir, "unit_a.c");
+    const unitBSrc = join(dir, "unit_b.c");
+    const unitABc = join(dir, "unit_a.bc");
+    const unitBBc = join(dir, "unit_b.bc");
+    await writeFile(
+      unitASrc,
+      `extern int unit_b_read(void);
+static int shared_table[4];
+static int shared_counter = 0;
+__attribute__((constructor)) static void unit_a_init(void) {
+  shared_table[0] = 42;
+  (void)unit_b_read();
+}
+void unit_a_bump(void) {
+  shared_counter += 7;
+}
+int unit_a_read(int i) {
+  return shared_table[i] + shared_counter + unit_b_read();
+}
+`,
+    );
+    await writeFile(
+      unitBSrc,
+      `extern void unit_a_bump(void);
+static int b_flag = 0;
+__attribute__((constructor)) static void unit_b_init(void) {
+  b_flag = 100;
+  unit_a_bump();
+}
+int unit_b_read(void) {
+  return b_flag;
+}
+`,
+    );
+    const cc = resolveCc();
+    for (const [src, bc] of [
+      [unitASrc, unitABc],
+      [unitBSrc, unitBBc],
+    ] as const) {
+      await execFileAsync(cc.argv[0]!, [
+        ...cc.argv.slice(1),
+        "-O2",
+        "-g0",
+        "-c",
+        "-emit-llvm",
+        src,
+        "-o",
+        bc,
+      ]);
+    }
+    const ir = await linkNativeSupport(
+      `declare i32 @unit_a_read(i32)
+
+define i32 @probe() {
+  %v = call i32 @unit_a_read(i32 0)
+  ret i32 %v
+}
+`,
+      [unitABc, unitBBc],
+      dir,
+    );
+    expect([...ir.matchAll(/^@shared_table(?:\.\d+)?\s*=/gm)]).toHaveLength(1);
+    expect([...ir.matchAll(/^@shared_counter(?:\.\d+)?\s*=/gm)]).toHaveLength(1);
+    expect([...ir.matchAll(/^@b_flag(?:\.\d+)?\s*=/gm)]).toHaveLength(1);
+
+    // Compile the linked IR into a native binary and verify every constructor
+    // wrote to the exact same globals that @probe reads (42 + 7 + 100 = 149).
+    const linkedLl = join(dir, "linked.ll");
+    const linkedObj = join(dir, "linked.o");
+    const hostSrc = join(dir, "host.c");
+    const exe = join(dir, "host");
+    await writeFile(
+      hostSrc,
+      `#include <stdio.h>
+int probe(void);
+int main(void) {
+  printf("%d\\n", probe());
+  return 0;
+}
+`,
+    );
+    await emitNativeArtifact({
+      outputPath: linkedObj,
+      llvm: ir,
+      outputKind: "obj",
+      sourcePath: linkedLl,
+      optimization: "2",
+    });
+    await execFileAsync("cc", [hostSrc, linkedObj, "-o", exe]);
+    const { stdout } = await execFileAsync(exe);
+    expect(stdout.trim()).toBe("149");
+  });
+});

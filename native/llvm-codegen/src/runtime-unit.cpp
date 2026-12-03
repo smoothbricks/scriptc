@@ -18,13 +18,16 @@
 #include "runtime-import.h"
 #include "target.h"
 
-#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/DenseSet.h"
-#include "llvm/ADT/StringSet.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/GlobalIFunc.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
@@ -535,9 +538,18 @@ DenseSet<const GlobalValue *> reached(const Module &M, const std::vector<std::st
 // Links into Program every runtime definition it reaches, with the
 // constructors of each unit that contributes one, to a fixed point: a
 // constructor can reach a unit that was not part of the link yet.
+//
+// Reachability is resolved across (Program, Runtime) first so that all
+// contributing units' constructors are declared on Program before a single
+// Linker::linkModules(LinkOnlyNeeded) pass links the merged Runtime module.
+// Linking a cloned Runtime across multiple LinkOnlyNeeded passes would cause
+// LLVM's IRLinker to materialize separate copies of internal globals (such as
+// scr_dyn_small_ints) for definitions pulled in on different passes.
 std::optional<std::string> linkReached(Module &Program, const std::vector<std::string> &Paths,
                                        const std::vector<std::string> &Interface,
                                        StringSet<> &Supplied) {
+  if (Paths.empty())
+    return std::nullopt;
   std::vector<SupportUnit> Units(Paths.size());
   for (unsigned I = 0; I < Paths.size(); ++I)
     if (std::optional<std::string> Failure = readSupportUnit(Paths[I], I, Program, Units[I]))
@@ -552,34 +564,108 @@ std::optional<std::string> linkReached(Module &Program, const std::vector<std::s
       if (Merger.linkInModule(std::move(Units[I].Code)))
         return (Twine("could not merge runtime bitcode ") + Paths[I]).str();
   }
-  std::vector<bool> Joined(Paths.size(), false);
-  for (;;) {
-    // The link consumes the module it links from: each pass takes a copy.
-    if (Linker::linkModules(Program, CloneModule(*Runtime), Linker::Flags::LinkOnlyNeeded))
-      return std::string("could not link the runtime bodies into the program");
-    const DenseSet<const GlobalValue *> Live = reached(Program, Interface);
-    bool Grew = false;
-    for (unsigned I = 0; I < Units.size(); ++I) {
-      if (Joined[I])
+  StringMap<SmallVector<unsigned, 1>> Owners;
+  for (unsigned I = 0; I < Units.size(); ++I)
+    for (const std::string &Name : Units[I].Definitions)
+      Owners[Name].push_back(I);
+
+  std::vector<bool> Joined(Units.size(), false);
+  DenseSet<const GlobalValue *> Seen;
+  DenseSet<const Constant *> SeenConstants;
+  std::vector<const GlobalValue *> Work;
+  std::vector<const Constant *> Pending;
+  auto Visit = [&](const GlobalValue *GV) {
+    if (GV != nullptr && Seen.insert(GV).second)
+      Work.push_back(GV);
+  };
+  auto Scan = [&](const Constant *Root) {
+    if (Root == nullptr)
+      return;
+    Pending.push_back(Root);
+    while (!Pending.empty()) {
+      const Constant *C = Pending.back();
+      Pending.pop_back();
+      if (!SeenConstants.insert(C).second)
         continue;
-      bool Contributes = false;
-      for (const std::string &Name : Units[I].Definitions)
-        if (const GlobalValue *GV = Program.getNamedValue(Name); GV && Live.contains(GV)) {
-          Contributes = true;
-          break;
+      if (const auto *GV = dyn_cast<GlobalValue>(C)) {
+        Visit(GV);
+        continue;
+      }
+      for (const Use &Op : C->operands())
+        if (const auto *Operand = dyn_cast<Constant>(Op.get()))
+          Pending.push_back(Operand);
+    }
+  };
+  for (const std::string &Name : Interface)
+    Visit(Program.getNamedValue(Name));
+  for (const char *Root : {"llvm.global_ctors", "llvm.used", "llvm.compiler.used"})
+    Visit(Program.getNamedGlobal(Root));
+
+  while (!Work.empty()) {
+    const GlobalValue *GV = Work.back();
+    Work.pop_back();
+    const bool FromProgram = (GV->getParent() == &Program);
+    if (GV->isDeclaration()) {
+      if (!GV->hasLocalLinkage() && GV->hasName()) {
+        const Module &Other = FromProgram ? *Runtime : Program;
+        if (const GlobalValue *Target = Other.getNamedValue(GV->getName());
+            Target && !Target->isDeclaration() && !Target->hasLocalLinkage())
+          Visit(Target);
+      }
+      continue;
+    }
+    if (!FromProgram && !GV->hasLocalLinkage() && GV->hasName()) {
+      if (const GlobalValue *Override = Program.getNamedValue(GV->getName());
+          Override && !Override->isDeclaration() && !Override->hasLocalLinkage()) {
+        Visit(Override);
+        continue;
+      }
+      if (auto It = Owners.find(GV->getName()); It != Owners.end()) {
+        for (unsigned I : It->second) {
+          if (Joined[I])
+            continue;
+          Joined[I] = true;
+          for (const auto &[Priority, CtorName] : Units[I].Constructors) {
+            (void)Priority;
+            Visit(Runtime->getNamedValue(CtorName));
+          }
         }
-      if (!Contributes)
-        continue;
-      Joined[I] = Grew = true;
-      for (const auto &[Priority, Name] : Units[I].Constructors) {
-        FunctionCallee Ctor = Program.getOrInsertFunction(
-            Name, FunctionType::get(Type::getVoidTy(Program.getContext()), false));
-        appendToGlobalCtors(Program, cast<Function>(Ctor.getCallee()), Priority);
       }
     }
-    if (!Grew)
-      return std::nullopt;
+    if (const auto *F = dyn_cast<Function>(GV)) {
+      if (F->hasPersonalityFn())
+        Scan(F->getPersonalityFn());
+      if (F->hasPrefixData())
+        Scan(F->getPrefixData());
+      if (F->hasPrologueData())
+        Scan(F->getPrologueData());
+      for (const BasicBlock &Block : *F)
+        for (const Instruction &I : Block)
+          for (const Use &Op : I.operands())
+            if (const auto *Operand = dyn_cast<Constant>(Op.get()))
+              Scan(Operand);
+    } else if (const auto *Var = dyn_cast<GlobalVariable>(GV)) {
+      if (Var->hasInitializer())
+        Scan(Var->getInitializer());
+    } else if (const auto *Alias = dyn_cast<GlobalAlias>(GV)) {
+      Scan(Alias->getAliasee());
+    } else if (const auto *IFunc = dyn_cast<GlobalIFunc>(GV)) {
+      Scan(IFunc->getResolver());
+    }
   }
+
+  for (unsigned I = 0; I < Units.size(); ++I) {
+    if (!Joined[I])
+      continue;
+    for (const auto &[Priority, Name] : Units[I].Constructors) {
+      FunctionCallee Ctor = Program.getOrInsertFunction(
+          Name, FunctionType::get(Type::getVoidTy(Program.getContext()), false));
+      appendToGlobalCtors(Program, cast<Function>(Ctor.getCallee()), Priority);
+    }
+  }
+  if (Linker::linkModules(Program, std::move(Runtime), Linker::Flags::LinkOnlyNeeded))
+    return std::string("could not link the runtime bodies into the program");
+  return std::nullopt;
 }
 
 } // namespace
