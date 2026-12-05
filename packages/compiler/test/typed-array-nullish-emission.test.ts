@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -8,8 +8,11 @@ import { compile, deserializeModule, validateModule } from "../src/index.js";
 import { emitLlvmModule } from "../src/backend/llvm/emitter.js";
 
 const execFileAsync = promisify(execFile);
+const repoRoot = join(import.meta.dirname, "../../..");
 
 const SOURCE = `
+import type { Int32, UInt64 } from "@scriptc/types";
+
 let fallbackRuns = 0;
 function lazyFallback(v: number): number {
   fallbackRuns++;
@@ -23,6 +26,9 @@ function readU32(a: Uint32Array, i: number): number {
   return a[i] ?? 0;
 }
 function readU8(a: Uint8Array, i: number): number {
+  return a[i] ?? 255;
+}
+function readU8Clamped(a: Uint8ClampedArray, i: number): number {
   return a[i] ?? 255;
 }
 function readI8(a: Int8Array, i: number): number {
@@ -47,10 +53,23 @@ function readLocal(a: Int32Array, i: number): number {
   const v = a[i];
   return v ?? -1;
 }
+function readI32Contract(a: Int32Array, i: Int32): Int32 {
+  return a[i] ?? -1;
+}
+function readU8Contract(a: Uint8Array, i: Int32): Int32 {
+  return a[i] ?? -1;
+}
+function readChainedContract(a: Int32Array, b: Int32Array, i: Int32, j: Int32): Int32 {
+  return a[i] ?? b[j] ?? -1;
+}
+function readU64Contract(a: Uint32Array, i: number): UInt64 {
+  return BigInt.asUintN(64, BigInt(a[i] ?? 0));
+}
 
 const i32 = new Int32Array([0, -42, 2147483647]);
 const u32 = new Uint32Array([0, 4294967295]);
 const u8 = new Uint8Array([0, 42, 255]);
+const u8c = new Uint8ClampedArray([0, 128, 255]);
 const i8 = new Int8Array([0, -1, 127]);
 const i16 = new Int16Array([0, -32768, 32767]);
 const u16 = new Uint16Array([0, 65535]);
@@ -81,6 +100,10 @@ console.log(
   readU8(u8, 1),
   readU8(u8, -1),
   readU8(u8, 3),
+  readU8Clamped(u8c, 0),
+  readU8Clamped(u8c, 1),
+  readU8Clamped(u8c, -1),
+  readU8Clamped(u8c, 3),
 );
 console.log("i8:", readI8(i8, 0), readI8(i8, 1), readI8(i8, 5));
 console.log("i16:", readI16(i16, 0), readI16(i16, 1), readI16(i16, -2));
@@ -112,6 +135,25 @@ console.log(
   readLocal(i32, 0),
   readLocal(i32, 9),
 );
+const idx0: Int32 = 0;
+const idx1: Int32 = 1;
+const idxOob: Int32 = 9;
+const idxNeg: Int32 = -1;
+console.log(
+  "contracts:",
+  readI32Contract(i32, idx0),
+  readI32Contract(i32, idx1),
+  readI32Contract(i32, idxOob),
+  readI32Contract(i32, idxNeg),
+  readU8Contract(u8, idx0),
+  readU8Contract(u8, idxOob),
+  readChainedContract(i32, i32, idxOob, idx1),
+  readChainedContract(i32, i32, idxOob, idxNeg),
+  readU64Contract(u32, 0),
+  readU64Contract(u32, 1),
+  readU64Contract(u32, -1),
+  readU64Contract(u32, 2),
+);
 `;
 
 function functionBody(llvm: string, name: string): string {
@@ -123,6 +165,9 @@ function functionBody(llvm: string, name: string): string {
 test("TypedArray[idx] ?? fallback lowers without scr_union_new under noUncheckedIndexedAccess and matches Node", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-ta-nullish-"));
   try {
+    const scopeDir = join(dir, "node_modules", "@scriptc");
+    await mkdir(scopeDir, { recursive: true });
+    await symlink(join(repoRoot, "packages", "types"), join(scopeDir, "types"), "dir");
     await writeFile(
       join(dir, "tsconfig.json"),
       JSON.stringify({
@@ -131,6 +176,7 @@ test("TypedArray[idx] ?? fallback lowers without scr_union_new under noUnchecked
           noUncheckedIndexedAccess: true,
           target: "ES2022",
           module: "ESNext",
+          moduleResolution: "Bundler",
         },
       }),
     );
@@ -149,6 +195,7 @@ test("TypedArray[idx] ?? fallback lowers without scr_union_new under noUnchecked
       "readI32",
       "readU32",
       "readU8",
+      "readU8Clamped",
       "readI8",
       "readI16",
       "readU16",
@@ -156,6 +203,10 @@ test("TypedArray[idx] ?? fallback lowers without scr_union_new under noUnchecked
       "readF64",
       "readLazy",
       "readLocal",
+      "readI32Contract",
+      "readU8Contract",
+      "readChainedContract",
+      "readU64Contract",
     ];
     for (const debug of [false, true]) {
       const llvm = emitLlvmModule(mod, { debug });
@@ -168,6 +219,18 @@ test("TypedArray[idx] ?? fallback lowers without scr_union_new under noUnchecked
           "bytes_idxOr",
         );
       }
+      const i32Body = functionBody(llvm, "readI32Contract");
+      expect(i32Body, `readI32Contract (debug=${debug}) returns unboxed i32`).toMatch(
+        /define internal i32 @sc_bf_readI32Contract\.i32/,
+      );
+      expect(i32Body, `readI32Contract (debug=${debug}) avoids fptosi`).not.toContain("fptosi");
+      const u64Body = functionBody(llvm, "readU64Contract");
+      expect(u64Body, `readU64Contract (debug=${debug}) returns unboxed i64`).toMatch(
+        /define internal i64 @sc_bf_readU64Contract(?:\.i32)?/,
+      );
+      expect(u64Body, `readU64Contract (debug=${debug}) avoids heap BigInt boxing`).not.toContain(
+        "scr_bigint_from_f64",
+      );
     }
 
     const exeRes = await compile(entry, {

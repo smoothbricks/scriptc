@@ -1534,3 +1534,83 @@ test("ordered u32 guard proves only the immediately dominated f64 conversion inp
     analyzeIntegerRangeFacts(fn([guard("x"), convert], true)).finiteU32Inputs?.has(x) ?? false,
   ).toBe(false);
 });
+
+test("nullish coalescing over safe integer typed-array reads carries the union integer range", () => {
+  const numOrUndef = { kind: "union" as const, unionId: "u_f64_undef" };
+  const idxRead = (id: string, elem: "i32" | "u32" | "u8" | "f64"): IrExpr => ({
+    loc,
+    kind: "call",
+    callee: `%bytes.idxOr.${elem}`,
+    args: [{ loc, kind: "varRef", localId: id, type: { kind: "bytes", elem } }, ref("x")],
+    type: numOrUndef,
+  });
+  const i32Or = {
+    loc,
+    kind: "nullish" as const,
+    left: idxRead("bi32", "i32"),
+    right: num(-1),
+    type: F64,
+  };
+  const u32Or = {
+    loc,
+    kind: "nullish" as const,
+    left: idxRead("bu32", "u32"),
+    right: num(0),
+    type: F64,
+  };
+  const u8Or = {
+    loc,
+    kind: "nullish" as const,
+    left: idxRead("bu8", "u8"),
+    right: num(-1),
+    type: F64,
+  };
+  const chained = {
+    loc,
+    kind: "nullish" as const,
+    left: {
+      loc,
+      kind: "nullish" as const,
+      left: idxRead("bi32", "i32"),
+      right: idxRead("bu8", "u8"),
+      type: numOrUndef,
+    },
+    right: num(-1),
+    type: F64,
+  };
+  const f64Or = {
+    loc,
+    kind: "nullish" as const,
+    left: idxRead("bf64", "f64"),
+    right: num(0),
+    type: F64,
+  };
+  const nonIntFallback = {
+    loc,
+    kind: "nullish" as const,
+    left: idxRead("bu8", "u8"),
+    right: num(1.5),
+    type: F64,
+  };
+  const f = fn([
+    { loc, kind: "exprStmt", expr: i32Or },
+    { loc, kind: "exprStmt", expr: u32Or },
+    { loc, kind: "exprStmt", expr: u8Or },
+    { loc, kind: "exprStmt", expr: chained },
+    { loc, kind: "exprStmt", expr: f64Or },
+    { loc, kind: "exprStmt", expr: nonIntFallback },
+  ]);
+  f.locals.push(
+    { id: "bi32", name: "bi32", type: { kind: "bytes", elem: "i32" }, mutable: false },
+    { id: "bu32", name: "bu32", type: { kind: "bytes", elem: "u32" }, mutable: false },
+    { id: "bu8", name: "bu8", type: { kind: "bytes", elem: "u8" }, mutable: false },
+    { id: "bf64", name: "bf64", type: { kind: "bytes", elem: "f64" }, mutable: false },
+  );
+  const ranges = analyzeIntegerRanges(f);
+  expect(ranges.get(i32Or)).toEqual({ min: -2147483648, max: 2147483647 });
+  expect(ranges.get(u32Or)).toEqual({ min: 0, max: 4294967295 });
+  expect(ranges.get(u8Or)).toEqual({ min: -1, max: 255 });
+  expect(ranges.get(chained)).toEqual({ min: -2147483648, max: 2147483647 });
+  expect(ranges.get(f64Or)).toBeNull();
+  expect(ranges.get(nonIntFallback)).toBeNull();
+});

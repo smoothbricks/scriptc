@@ -425,13 +425,23 @@ export function emitBytesGetOr(
     host.bytesAccessScope = outer;
   }
   B.line(`store double ${loaded.name}, ptr ${slot}`);
+  const integerSlot = loaded.uint32 !== undefined ? B.slot() : undefined;
+  if (integerSlot !== undefined) {
+    B.entryAllocas.push(`${integerSlot} = alloca i32`);
+    B.line(`store i32 ${loaded.uint32}, ptr ${integerSlot}`);
+  }
   B.br(join);
   B.startBlock(invalid);
-  host.emitBranchInto(slot, fallback);
+  const rightInteger = host.emitBranchInto(slot, fallback, integerSlot);
   B.br(join);
   B.startBlock(join);
   const out = B.tmp();
   B.line(`${out} = load double, ptr ${slot}`);
+  if (integerSlot !== undefined && rightInteger) {
+    const uint32 = B.tmp();
+    B.line(`${uint32} = load i32, ptr ${integerSlot}`);
+    return { name: out, type: F64, uint32 };
+  }
   return { name: out, type: F64 };
 }
 

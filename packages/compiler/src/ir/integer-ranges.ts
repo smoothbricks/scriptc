@@ -1,4 +1,4 @@
-import type { IrExpr, IrFunction, IrStmt } from "./ir.js";
+import type { IrBytesElem, IrExpr, IrFunction, IrStmt } from "./ir.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "./traverse.js";
 import { byteNumberAccess, byteNumberRange } from "./byte-numbers.js";
 import {
@@ -41,6 +41,32 @@ type Facts = Map<string, IntegerRange>;
 
 function union(left: IntegerRange, right: IntegerRange): IntegerRange {
   return { min: Math.min(left.min, right.min), max: Math.max(left.max, right.max) };
+}
+function bytesElemRange(elem: IrBytesElem): IntegerRange | null {
+  if (elem === "u8" || elem === "u8c") return { min: 0, max: 255 };
+  if (elem === "i8") return { min: -128, max: 127 };
+  if (elem === "u16") return { min: 0, max: 65535 };
+  if (elem === "i16") return { min: -32768, max: 32767 };
+  if (elem === "u32") return UNSIGNED;
+  if (elem === "i32") return SIGNED;
+  return null;
+}
+/** Range of the non-nullish number arm of a safe integer typed-array read
+ * (`%bytes.idxOr.<elem>` or a nullish chain of such reads). */
+function safeBytesElemRange(e: IrExpr): IntegerRange | null {
+  if (
+    e.kind === "call" &&
+    e.callee.startsWith("%bytes.idxOr.") &&
+    e.args.length === 2 &&
+    e.args[0]!.type.kind === "bytes"
+  )
+    return bytesElemRange(e.args[0]!.type.elem);
+  if (e.kind === "nullish") {
+    const left = safeBytesElemRange(e.left);
+    const right = safeBytesElemRange(e.right);
+    return left && right ? union(left, right) : null;
+  }
+  return null;
 }
 function merge(into: Facts, left: Facts, right: Facts): void {
   into.clear();
@@ -600,6 +626,12 @@ export function analyzeIntegerRangeFacts(
               right = value(e.right);
             return left && right ? union(left, right) : null;
           }
+          case "nullish": {
+            if (e.type.kind !== "f64") return null;
+            const left = safeBytesElemRange(e.left);
+            const right = value(e.right);
+            return left && right ? union(left, right) : null;
+          }
           case "assignExpr":
             return value(e.value);
           case "seqExpr":
@@ -618,15 +650,8 @@ export function analyzeIntegerRangeFacts(
               e.method === "get" &&
               (allowInvalidNaN || e.invalidNaN !== true) &&
               e.receiver.type.kind === "bytes"
-            ) {
-              const elem = e.receiver.type.elem;
-              if (elem === "u8" || elem === "u8c") return { min: 0, max: 255 };
-              if (elem === "i8") return { min: -128, max: 127 };
-              if (elem === "u16") return { min: 0, max: 65535 };
-              if (elem === "i16") return { min: -32768, max: 32767 };
-              if (elem === "u32") return UNSIGNED;
-              if (elem === "i32") return SIGNED;
-            }
+            )
+              return bytesElemRange(e.receiver.type.elem);
             return null;
           }
           case "fieldGet":
@@ -975,6 +1000,19 @@ export function analyzeIntegerRangeFacts(
         if (left && right) range = union(left, right);
         break;
       }
+      case "nullish": {
+        expr(e.left, facts);
+        const skipped = new Map(facts),
+          evaluated = new Map(facts);
+        const right = expr(e.right, evaluated);
+        merge(facts, skipped, evaluated);
+        if (e.type.kind === "f64") {
+          const leftElem = safeBytesElemRange(e.left);
+          if (leftElem && right) range = union(leftElem, right);
+          else if (leftElem && slots.narrowedReads && throws(e.right)) range = leftElem;
+        }
+        break;
+      }
       case "seqExpr":
         body(e.stmts, facts);
         range = expr(e.result, facts);
@@ -1022,15 +1060,8 @@ export function analyzeIntegerRangeFacts(
         if (numeric && !numeric.write) range = byteNumberRange(numeric);
         else if (e.method === "length" || e.method === "byteLength" || e.method === "byteOffset")
           range = BYTES_LENGTH_RANGE;
-        else if (e.method === "get" && e.invalidNaN !== true && e.receiver.type.kind === "bytes") {
-          const elem = e.receiver.type.elem;
-          if (elem === "u8" || elem === "u8c") range = { min: 0, max: 255 };
-          else if (elem === "i8") range = { min: -128, max: 127 };
-          else if (elem === "u16") range = { min: 0, max: 65535 };
-          else if (elem === "i16") range = { min: -32768, max: 32767 };
-          else if (elem === "u32") range = UNSIGNED;
-          else if (elem === "i32") range = SIGNED;
-        }
+        else if (e.method === "get" && e.invalidNaN !== true && e.receiver.type.kind === "bytes")
+          range = bytesElemRange(e.receiver.type.elem);
         break;
       }
       case "arrIntrinsic":
