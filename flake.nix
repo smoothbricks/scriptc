@@ -248,70 +248,172 @@
         '';
       };
 
-      # 2. Precompiled runtime pack for the host platform (built offline from
-      #    vendored C sources using pinned Nix clang 23.1.3 + llvm-helper).
-      runtimePackSrc = lib.fileset.toSource {
-        root = ./.;
-        fileset = lib.fileset.unions [
-          ./packages/runtime
-          ./packages/runtime-pack-common
-          (./packages + "/${meta.runtimePkg}")
-        ];
-      };
+      # 2. Precompiled runtime packs (host + cross targets), built offline from
+      #    vendored C sources using pinned Nix clang 23.1.3 / Zig 0.16.0 + llvm-helper.
+      mkRuntimePack = {
+        pkgName,
+        buildScript ? null,
+        runtimeConfig ? null,
+        useZig ? false,
+      }:
+        clangStdenv.mkDerivation {
+          pname = "scriptc-${pkgName}";
+          version = scriptcVersion;
+          src = lib.fileset.toSource {
+            root = ./.;
+            fileset = lib.fileset.unions [
+              ./packages/runtime
+              ./packages/runtime-pack-common
+              (./packages + "/${pkgName}")
+            ];
+          };
 
-      runtimePack = clangStdenv.mkDerivation {
-        pname = "scriptc-${meta.runtimePkg}";
-        version = scriptcVersion;
-        src = runtimePackSrc;
+          hardeningDisable = [ "stackprotector" "zerocallusedregs" ];
 
-        hardeningDisable = [ "stackprotector" "zerocallusedregs" ];
+          nativeBuildInputs =
+            [
+              node
+              llvmPackages.llvm
+              llvmPackages.bintools
+            ]
+            ++ lib.optionals useZig [
+              pkgs.zig
+            ];
 
-        nativeBuildInputs = [
-          node
-          llvmPackages.llvm
-          llvmPackages.bintools
-        ];
+          buildInputs = lib.optionals (!useZig) darwinBuildInputs;
 
-        buildInputs = darwinBuildInputs;
+          dontConfigure = true;
 
-        dontConfigure = true;
+          buildPhase = ''
+            runHook preBuild
 
-        buildPhase = ''
-          runHook preBuild
+            export SCRIPTC_LLVM_CODEGEN="${llvmHelper}/bin/scriptc-llvm-codegen"
+            export SCRIPTC_BUILD_CROSS=1
+            ${
+              if useZig
+              then ''
+                unset CC AR CXX LD
+                export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global-cache"
+                export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local-cache"
+                mkdir -p "$ZIG_GLOBAL_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR"
+              ''
+              else ''
+                export CC="${llvmPackages.clang}/bin/clang"
+                export AR="${llvmPackages.bintools}/bin/ar"
+              ''
+            }
 
-          export SCRIPTC_LLVM_CODEGEN="${llvmHelper}/bin/scriptc-llvm-codegen"
-          export CC="${llvmPackages.clang}/bin/clang"
-          export AR="${llvmPackages.bintools}/bin/ar"
+            ${
+              if buildScript != null
+              then ''
+                node ${buildScript}
+              ''
+              else ''
+                export SCRIPTC_RUNTIME_PACK_ROOT="$PWD/packages/${pkgName}"
+                export SCRIPTC_RUNTIME_PACK_CONFIG=${lib.escapeShellArg (builtins.toJSON runtimeConfig)}
+                node packages/runtime-pack-common/scripts/build.mjs
+              ''
+            }
 
-          ${
-            if meta.runtimeBuildScript != null
-            then ''
-              node ${meta.runtimeBuildScript}
-            ''
-            else ''
-              export SCRIPTC_RUNTIME_PACK_ROOT="$PWD/packages/${meta.runtimePkg}"
-              export SCRIPTC_RUNTIME_PACK_CONFIG=${lib.escapeShellArg (builtins.toJSON meta.runtimeConfig)}
-              node packages/runtime-pack-common/scripts/build.mjs
-            ''
+            if [ -f "packages/${pkgName}/scripts/verify.mjs" ]; then
+              node "packages/${pkgName}/scripts/verify.mjs"
+            fi
+
+            runHook postBuild
+          '';
+
+          installPhase = ''
+            runHook preInstall
+
+            mkdir -p "$out"
+            cp -r "packages/${pkgName}/artifacts" "$out/artifacts"
+            cp "packages/${pkgName}/runtime-pack.json" "$out/runtime-pack.json"
+
+            runHook postInstall
+          '';
+        };
+
+      mkLinuxGnuCrossConfig = arch: let
+        tripleArch = if arch == "x64" then "x86_64" else "aarch64";
+      in {
+        platform = "linux";
+        runtimeDefines = ["_GNU_SOURCE"];
+        threadArgs = ["-pthread"];
+        target = {
+          name = "linux-${arch}-gnu";
+          llvm_triple = "${tripleArch}-unknown-linux-gnu";
+          architecture = arch;
+          object_format = "elf";
+          minimum_os = "glibc 2.34";
+        };
+        compiler = "zig";
+        compilerArgs = ["cc"];
+        archiver = "zig";
+        archiverArgs = ["ar"];
+        targetArgs = ["-target" "${tripleArch}-linux-gnu.2.34"];
+        compileFlags = ["-ffunction-sections" "-fdata-sections"];
+        forbiddenArtifactStrings = ["__isoc23_"];
+        icu = false;
+        systemLibraries = [
+          {
+            name = "m";
+            predicate = true;
           }
-
-          if [ -f "packages/${meta.runtimePkg}/scripts/verify.mjs" ]; then
-            node "packages/${meta.runtimePkg}/scripts/verify.mjs"
-          fi
-
-          runHook postBuild
-        '';
-
-        installPhase = ''
-          runHook preInstall
-
-          mkdir -p "$out"
-          cp -r "packages/${meta.runtimePkg}/artifacts" "$out/artifacts"
-          cp "packages/${meta.runtimePkg}/runtime-pack.json" "$out/runtime-pack.json"
-
-          runHook postInstall
-        '';
+          {
+            name = "gcc_eh";
+            predicate = true;
+          }
+        ];
       };
+
+      runtimePacks =
+        {
+          runtime-linux-x64-musl = mkRuntimePack {
+            pkgName = "runtime-linux-x64-musl";
+            buildScript = "packages/runtime-linux-x64-musl/scripts/build.mjs";
+            useZig = true;
+          };
+          runtime-linux-arm64-musl = mkRuntimePack {
+            pkgName = "runtime-linux-arm64-musl";
+            buildScript = "packages/runtime-linux-arm64-musl/scripts/build.mjs";
+            useZig = true;
+          };
+        }
+        // lib.optionalAttrs clangStdenv.hostPlatform.isDarwin {
+          runtime-darwin-arm64 = mkRuntimePack {
+            pkgName = "runtime-darwin-arm64";
+            buildScript = "packages/runtime-darwin-arm64/scripts/build.mjs";
+          };
+          runtime-darwin-x64 = mkRuntimePack {
+            pkgName = "runtime-darwin-x64";
+            buildScript = "packages/runtime-darwin-x64/scripts/build.mjs";
+          };
+        }
+        // lib.optionalAttrs clangStdenv.hostPlatform.isLinux {
+          ${meta.runtimePkg} = mkRuntimePack {
+            pkgName = meta.runtimePkg;
+            runtimeConfig = meta.runtimeConfig;
+          };
+          ${
+            if meta.runtimePkg == "runtime-linux-x64-gnu"
+            then "runtime-linux-arm64-gnu"
+            else "runtime-linux-x64-gnu"
+          } = mkRuntimePack {
+            pkgName =
+              if meta.runtimePkg == "runtime-linux-x64-gnu"
+              then "runtime-linux-arm64-gnu"
+              else "runtime-linux-x64-gnu";
+            runtimeConfig = mkLinuxGnuCrossConfig (
+              if meta.runtimePkg == "runtime-linux-x64-gnu"
+              then "arm64"
+              else "x64"
+            );
+            useZig = true;
+          };
+        };
+
+      runtimePack = runtimePacks.${meta.runtimePkg};
+      runtimePackNames = builtins.attrNames runtimePacks;
 
       # 3. Full scriptc compiler + CLI package, built offline from workspace sources.
       pnpmManifestFileset = lib.fileset.unions [
@@ -405,29 +507,40 @@
             threads \
             types \
             ${meta.llvmPkg} \
-            ${meta.runtimePkg}; do
+            ${lib.concatStringsSep " " runtimePackNames}; do
             cp -R "packages/$pkg" "$dest/packages/$pkg"
           done
 
-          # Wire the Nix-built LLVM helper and runtime pack into their workspace packages.
+          # Wire the Nix-built LLVM helper and runtime packs into their workspace packages.
           rm -rf "$dest/packages/${meta.llvmPkg}/bin"
           ln -s "${llvmHelper}/bin" "$dest/packages/${meta.llvmPkg}/bin"
 
-          rm -rf "$dest/packages/${meta.runtimePkg}/artifacts" "$dest/packages/${meta.runtimePkg}/runtime-pack.json"
-          ln -s "${runtimePack}/artifacts" "$dest/packages/${meta.runtimePkg}/artifacts"
-          ln -s "${runtimePack}/runtime-pack.json" "$dest/packages/${meta.runtimePkg}/runtime-pack.json"
+          ${lib.concatMapStringsSep "\n" (pkgName: ''
+            rm -rf "$dest/packages/${pkgName}/artifacts" "$dest/packages/${pkgName}/runtime-pack.json"
+            ln -s "${runtimePacks.${pkgName}}/artifacts" "$dest/packages/${pkgName}/artifacts"
+            ln -s "${runtimePacks.${pkgName}}/runtime-pack.json" "$dest/packages/${pkgName}/runtime-pack.json"
+          '') runtimePackNames}
 
-          # Remove pnpm workspace symlinks pointing to non-host optional platform packages.
+          # Remove pnpm workspace symlinks pointing to non-bundled optional platform packages.
           find "$dest" -type l ! -exec test -e {} \; -delete
 
-          # Wrap scriptc with pinned Node 24 and Nix LLVM 23.1.3 toolchain on PATH,
-          # while honoring explicit user overrides for SCRIPTC_CC and SCRIPTC_LINKER.
+          # Wrap scriptc with pinned Node 24 and Nix LLVM 23.1.3 toolchain on PATH.
+          # Only default SCRIPTC_LINKER to host clang when no cross target is requested,
+          # so cross targets (e.g. linux-musl via zig cc) keep their target defaultLinker.
           cat > "$out/bin/scriptc" <<EOF
           #!${pkgs.runtimeShell}
           set -euo pipefail
           export PATH="${llvmPackages.clang}/bin:${llvmPackages.llvm}/bin:${llvmPackages.lld}/bin:${llvmPackages.bintools}/bin:\$PATH"
           export SCRIPTC_CC="\''${SCRIPTC_CC:-clang}"
-          export SCRIPTC_LINKER="\''${SCRIPTC_LINKER:-${llvmPackages.clang}/bin/clang}"
+          has_target_arg=0
+          for arg in "\$@"; do
+            case "\$arg" in
+              --target|--target=*) has_target_arg=1; break ;;
+            esac
+          done
+          if [ -z "\''${SCRIPTC_TARGET:-}" ] && [ "\$has_target_arg" -eq 0 ]; then
+            export SCRIPTC_LINKER="\''${SCRIPTC_LINKER:-${llvmPackages.clang}/bin/clang}"
+          fi
           exec "${node}/bin/node" "$dest/packages/cli/dist/bootstrap.js" "\$@"
           EOF
           chmod 755 "$out/bin/scriptc"
@@ -443,12 +556,12 @@
           platforms = systems;
         };
       };
-    in {
+    in ({
       inherit scriptc;
       default = scriptc;
       llvm-helper = llvmHelper;
       runtime-pack = runtimePack;
-    });
+    } // runtimePacks));
 
     devShells = forAllSystems (system: let
       pkgs = nixpkgs.legacyPackages.${system};
@@ -459,6 +572,7 @@
           [
             pkgs.nodejs_24
             pkgs.pnpm_11
+            pkgs.zig
             llvmPackages.clang
             llvmPackages.llvm
             llvmPackages.lld
