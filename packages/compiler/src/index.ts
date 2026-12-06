@@ -137,6 +137,7 @@ import {
   writeLlvmSource,
 } from "./backend/native-codegen.js";
 import { compileLibrarySupportBitcode } from "./backend/native/library.js";
+import { canMergePartitionObjects, mergePartitionObjects } from "./backend/native/object-merge.js";
 import { moduleLibAsyncSurface } from "./library/ir-policy.js";
 import { nativeBuildPartitions, nativePartitionPaths } from "./backend/native-codegen-core.js";
 import { privateSiblingPath } from "./backend/build-cache.js";
@@ -1676,14 +1677,63 @@ async function prepareExecutableInput(
       throw new InternalCompilerError(`unexpected native outputKind '${outputKind}'`);
     }
     try {
-      await emitNativeArtifact({
-        outputPath: opts.outPath,
-        llvm,
-        outputKind,
-        sourcePath: entryPath,
-        optimization: opts.optimization === "dev" ? "0" : opts.optimization === "speed" ? "3" : "2",
-        ...(opts.sanitize === undefined ? {} : { sanitize: opts.sanitize }),
-      });
+      const target = outputKind === "obj" ? (objectTarget ?? nativeCodegenTarget()) : null;
+      // Apple ld -r strips DWARF debug info, so keep single-object emission on
+      // Mach-O when debug symbols are requested (matching llvm-codegen's
+      // single-output codegen merge policy).
+      const canMergePartitions =
+        outputKind === "obj" &&
+        target !== null &&
+        opts.sanitize !== true &&
+        !(target.objectFormat === "macho" && "debugSources" in debugOptions);
+      const requestedPartitions = canMergePartitions
+        ? nativeBuildPartitions(llvmInputBytes(llvm), {
+            cpuDispatch: opts.cpuDispatch === true,
+            unoptimized: opts.optimization === "dev",
+          })
+        : 1;
+      const objPartitions =
+        requestedPartitions > 1 && target !== null && canMergePartitionObjects(target)
+          ? requestedPartitions
+          : 1;
+      if (objPartitions > 1 && target !== null) {
+        await mkdir(dirname(opts.outPath), { recursive: true });
+        const partDir = await mkdtemp(join(dirname(opts.outPath), ".scriptc-obj-parts-"));
+        const partBase = join(partDir, "part.o");
+        try {
+          await emitNativeArtifact({
+            outputPath: partBase,
+            llvm,
+            outputKind: "obj",
+            sourcePath: entryPath,
+            optimization:
+              opts.optimization === "dev" ? "0" : opts.optimization === "speed" ? "3" : "2",
+            partitions: objPartitions,
+            target,
+          });
+          timing("native-object");
+          await mergePartitionObjects(
+            target,
+            nativePartitionPaths(partBase, objPartitions),
+            opts.outPath,
+          );
+          timing("object-merge");
+        } finally {
+          await rm(partDir, { recursive: true, force: true }).catch(() => {});
+        }
+      } else {
+        await emitNativeArtifact({
+          outputPath: opts.outPath,
+          llvm,
+          outputKind,
+          sourcePath: entryPath,
+          optimization:
+            opts.optimization === "dev" ? "0" : opts.optimization === "speed" ? "3" : "2",
+          ...(opts.sanitize === undefined ? {} : { sanitize: opts.sanitize }),
+          ...(objectTarget === undefined ? {} : { target: objectTarget }),
+        });
+        if (outputKind === "obj") timing("native-object");
+      }
     } catch (err) {
       if (!(err instanceof NativeCodegenError)) throw err;
       // The helper reports the emitted IR it rejected. When its message
