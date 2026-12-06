@@ -570,9 +570,7 @@ export function emitBorrowedRecordKeyGet(
   const shape = host.recordShape(e.shapeId);
   for (const f of e.overflowOnly === true ? [] : keyedRecordFields(shape)) {
     const hit = B.tmp();
-    B.line(
-      `${hit} = call zeroext i1 ${host.literalEquals(f.name)}(ptr ${key.name}) ; ${llvmCommentText(f.name)}`,
-    );
+    B.line(`${hit} = ${host.literalEqualsCall(f.name, key.name)} ; ${llvmCommentText(f.name)}`);
     const lh = B.newLabel("rkb.h");
     const ln = B.newLabel("rkb.n");
     B.condBr(hit, lh, ln);
@@ -725,9 +723,7 @@ export function emitStackRecordKeyGet(
   const shape = host.recordShape(e.shapeId);
   for (const f of e.overflowOnly === true ? [] : keyedRecordFields(shape)) {
     const hit = B.tmp();
-    B.line(
-      `${hit} = call zeroext i1 ${host.literalEquals(f.name)}(ptr ${key.name}) ; ${llvmCommentText(f.name)}`,
-    );
+    B.line(`${hit} = ${host.literalEqualsCall(f.name, key.name)} ; ${llvmCommentText(f.name)}`);
     const lh = B.newLabel("rks.h");
     const ln = B.newLabel("rks.n");
     B.condBr(hit, lh, ln);
@@ -820,9 +816,7 @@ export function keyedRecordReadInto(
     // JS's undefined — the dyn singleton.
     for (const f of overflowOnly ? [] : keyedRecordFields(shape)) {
       const hit = B.tmp();
-      B.line(
-        `${hit} = call zeroext i1 ${host.literalEquals(f.name)}(ptr ${keyName}) ; ${llvmCommentText(f.name)}`,
-      );
+      B.line(`${hit} = ${host.literalEqualsCall(f.name, keyName)} ; ${llvmCommentText(f.name)}`);
       const lh = B.newLabel("rkg.h");
       const ln = B.newLabel("rkg.n");
       B.condBr(hit, lh, ln);
@@ -965,9 +959,7 @@ export function keyedRecordReadInto(
   };
   for (const f of overflowOnly ? [] : keyedRecordFields(shape)) {
     const hit = B.tmp();
-    B.line(
-      `${hit} = call zeroext i1 ${host.literalEquals(f.name)}(ptr ${keyName}) ; ${llvmCommentText(f.name)}`,
-    );
+    B.line(`${hit} = ${host.literalEqualsCall(f.name, keyName)} ; ${llvmCommentText(f.name)}`);
     const lh = B.newLabel("rkg.h");
     const ln = B.newLabel("rkg.n");
     B.condBr(hit, lh, ln);

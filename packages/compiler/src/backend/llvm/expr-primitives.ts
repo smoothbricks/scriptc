@@ -1120,9 +1120,7 @@ export function emitStringExpr(
             ? { text: e.left.value, other: r! }
             : null;
       if (literal !== null) {
-        B.line(
-          `${eq} = call zeroext i1 ${host.literalEquals(literal.text)}(ptr ${literal.other.name})`,
-        );
+        B.line(`${eq} = ${host.literalEqualsCall(literal.text, literal.other.name)}`);
       } else {
         host.declare(`declare zeroext i1 @scr_str_eq(ptr, ptr)`);
         B.line(`${eq} = call zeroext i1 @sc_str_eq(ptr ${l!.name}, ptr ${r!.name})`);

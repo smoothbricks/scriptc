@@ -522,7 +522,7 @@ import {
   traceAdapter,
 } from "./shapes.js";
 import type { ExprOf, LibCallExpr, LlStreamTypedRefAdapter, LlValue } from "./expr-context.js";
-import { INLINE_LITERAL_BYTES } from "./string-literal-equality.js";
+import { INLINE_LITERAL_BYTES, literalWords } from "./string-literal-equality.js";
 import {
   inlinableNumberFunction,
   withSpeculativeValue,
@@ -4885,19 +4885,28 @@ export class LlEmitter {
     return name;
   }
 
-  /** The inline equality test against one string literal (an
-   * `i1 (ptr)` helper LLVM inlines at each site), by literal symbol. */
-  literalEquals(text: string): string {
-    const literal = this.internLiteral(text);
-    const name = `@sc_streq_${literal.slice("@sc_lit_".length)}`;
-    this.journal?.entry("literalEquality", text, name);
-    if (!this.literalEqualities.has(text)) {
-      this.literalEqualities.set(text, name);
-      if (Buffer.byteLength(text, "utf8") > INLINE_LITERAL_BYTES) {
+  /** Inline equality call against one string literal through the shared
+   * length-bucketed `@sc_streq_<N>` / `@sc_streq_long` helper. */
+  literalEqualsCall(text: string, subject: string): string {
+    const bytes = wtf8Bytes(text);
+    if (bytes.length > INLINE_LITERAL_BYTES) {
+      const literal = this.internLiteral(text);
+      this.journal?.entry("literalEquality", "long", "@sc_streq_long");
+      if (!this.literalEqualities.has("long")) {
+        this.literalEqualities.set("long", "@sc_streq_long");
         this.declare(`declare zeroext i1 @scr_str_eq(ptr, ptr)`);
       }
+      return `call zeroext i1 @sc_streq_long(ptr ${subject}, ${this.sizeType} ${bytes.length}, ptr ${literal})`;
     }
-    return name;
+    const bucket = String(bytes.length);
+    const name = `@sc_streq_${bucket}`;
+    this.journal?.entry("literalEquality", bucket, name);
+    if (!this.literalEqualities.has(bucket)) {
+      this.literalEqualities.set(bucket, name);
+    }
+    if (bytes.length === 0) return `call zeroext i1 @sc_streq_0(ptr ${subject})`;
+    const args = literalWords(bytes).map((w) => `i${w.bits} ${w.value}`);
+    return `call zeroext i1 ${name}(ptr ${subject}, ${args.join(", ")})`;
   }
 
   /** `@`-ref of an immortal ScrBigInt holding `value`, or null when the
@@ -8264,6 +8273,7 @@ export class LlEmitter {
         return;
       case "literalEquality":
         addEntry(this.literalEqualities, key, value as string);
+        if (key === "long") this.declare(`declare zeroext i1 @scr_str_eq(ptr, ptr)`);
         return;
       case "bigint":
         {

@@ -977,7 +977,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         for (const f of keyed) {
           const hit = B.tmp();
           B.line(
-            `${hit} = call zeroext i1 ${emitter.literalEquals(f.name)}(ptr ${key.name}) ; ${llvmCommentText(f.name)}`,
+            `${hit} = ${emitter.literalEqualsCall(f.name, key.name)} ; ${llvmCommentText(f.name)}`,
           );
           const lh = B.newLabel("rks.h");
           const ln = B.newLabel("rks.n");
@@ -1046,7 +1046,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         // typeEquals(f.type, iv) — the frontend fences everything else.
         const hit = B.tmp();
         B.line(
-          `${hit} = call zeroext i1 ${emitter.literalEquals(f.name)}(ptr ${key.name}) ; ${llvmCommentText(f.name)}`,
+          `${hit} = ${emitter.literalEqualsCall(f.name, key.name)} ; ${llvmCommentText(f.name)}`,
         );
         const lh = B.newLabel("rks.h");
         const ln = B.newLabel("rks.n");
@@ -2501,9 +2501,7 @@ export function emitSwitch(emitter: LlEmitter, s: IrStmt & { kind: "switch" }): 
       nullableString.cases.forEach((c, i) => {
         if (c.test?.kind !== "strLit") return;
         const hit = B.tmp();
-        B.line(
-          `${hit} = call zeroext i1 ${emitter.literalEquals(c.test.value)}(ptr ${value.name})`,
-        );
+        B.line(`${hit} = ${emitter.literalEqualsCall(c.test.value, value.name)}`);
         const next = B.newLabel("sw.t");
         B.condBr(hit, caseLabels[i]!, next);
         B.startBlock(next);
@@ -2519,7 +2517,7 @@ export function emitSwitch(emitter: LlEmitter, s: IrStmt & { kind: "switch" }): 
       const t = emitter.emitExpr(c.test);
       const hit = B.tmp();
       if (c.test.kind === "strLit") {
-        B.line(`${hit} = call zeroext i1 ${emitter.literalEquals(c.test.value)}(ptr ${disc.name})`);
+        B.line(`${hit} = ${emitter.literalEqualsCall(c.test.value, disc.name)}`);
       } else if (c.test.type.kind === "string") {
         emitter.declare(`declare zeroext i1 @scr_str_eq(ptr, ptr)`);
         B.line(`${hit} = call zeroext i1 @sc_str_eq(ptr ${disc.name}, ptr ${t.name})`);

@@ -1116,7 +1116,7 @@ export function emitDynamicExpr(
         if (literal !== null) {
           // Both hold strings here; the literal's length and bytes compare inline.
           const other = wrappedStringLiteral(e.right) !== null ? l : r;
-          B.line(`${eqBytes} = call zeroext i1 ${host.literalEquals(literal)}(ptr ${other.name})`);
+          B.line(`${eqBytes} = ${host.literalEqualsCall(literal, other.name)}`);
         } else {
           host.declare(`declare zeroext i1 @scr_str_eq(ptr, ptr)`);
           B.line(`${eqBytes} = call zeroext i1 @sc_str_eq(ptr ${l.name}, ptr ${r.name})`);
@@ -1178,9 +1178,9 @@ export function emitDynamicExpr(
             const right = wrappedStringLiteral(e.right);
             const left = wrappedStringLiteral(e.left);
             if (right !== null) {
-              B.line(`${t} = call zeroext i1 ${host.literalEquals(right)}(ptr ${a})`);
+              B.line(`${t} = ${host.literalEqualsCall(right, a)}`);
             } else if (left !== null) {
-              B.line(`${t} = call zeroext i1 ${host.literalEquals(left)}(ptr ${b})`);
+              B.line(`${t} = ${host.literalEqualsCall(left, b)}`);
             } else {
               host.declare(`declare zeroext i1 @scr_str_eq(ptr, ptr)`);
               B.line(`${t} = call zeroext i1 @sc_str_eq(ptr ${a}, ptr ${b})`);

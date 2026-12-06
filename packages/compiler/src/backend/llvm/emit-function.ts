@@ -15,6 +15,8 @@ import {
   type IrStmt,
   type IrType,
   isRefCounted,
+  isUnitType,
+  typeEquals,
   typeKey,
 } from "../../ir/ir.js";
 import { byteNumberAccess } from "../../ir/byte-numbers.js";
@@ -84,7 +86,7 @@ import { INT32_ABI_SUFFIX, SCALAR_UNION_RESULT } from "./int32-abi.js";
 import { findUnboxedRecordUnionLocals, type RecordUnionLayout } from "./record-union-abi.js";
 import { f64Lit } from "./common.js";
 import { EXPORT_INTO_SUFFIX, RESULT_ENTRY_PREFIX, resultEntryName } from "./record-results.js";
-import { SHAPE_WORD_INDEX } from "./nullable-unions.js";
+import { SHAPE_WORD_INDEX, type PointerUnion } from "./nullable-unions.js";
 import { emitIntegerClone, emitIntegerDispatcher } from "./integer-clones.js";
 import { beginFunctionLoops, LOOPS } from "./loop-state.js";
 import { beginFunctionLanes } from "./lanes.js";
@@ -210,6 +212,235 @@ function findReadOnlyBytesParams(
     if (!disqualified.has(id)) result.add(index);
   }
   return result;
+}
+
+/** Collect the positive `unionIsTag(unionId, tag, varRef(localId))` tags tested
+ * by `cond` (either a single test or a `||`-chain of them), or null if `cond`
+ * tests anything else. */
+function unionTagConditionTags(
+  cond: IrExpr,
+  unionId: string,
+  localId: string,
+  out: number[],
+): boolean {
+  if (cond.kind === "unionIsTag") {
+    if (
+      cond.negated ||
+      cond.unionId !== unionId ||
+      cond.value.kind !== "varRef" ||
+      cond.value.localId !== localId
+    )
+      return false;
+    out.push(cond.tag);
+    return true;
+  }
+  if (cond.kind === "logical" && cond.op === "||") {
+    return (
+      unionTagConditionTags(cond.left, unionId, localId, out) &&
+      unionTagConditionTags(cond.right, unionId, localId, out)
+    );
+  }
+  return false;
+}
+
+/** Unit-arm pointer encoding of a shape/class union (`null` or `NULLABLE_NULL`). */
+function pointerUnionUnitEncoding(
+  union: Extract<PointerUnion, { repr: "shapes" | "classes" }>,
+  tag: number,
+): "null" | "sentinel" | null {
+  if (tag === union.unitTag) return "null";
+  if (union.nullTag >= 0 && tag === union.nullTag) return "sentinel";
+  return null;
+}
+
+/** Whether `stmts` (the `then` branch of an arm covering `tags` of `fromId`)
+ * is a pure pointer pass-through between two pointer-tagged unions of the same
+ * family (`shapes -> shapes` or `classes -> classes`). */
+function isPointerUnionPassThrough(
+  emitter: LlEmitter,
+  fromPtr: Extract<PointerUnion, { repr: "shapes" | "classes" }>,
+  toPtr: Extract<PointerUnion, { repr: "shapes" | "classes" }>,
+  fromId: string,
+  toId: string,
+  localId: string,
+  tags: readonly number[],
+  stmts: readonly IrStmt[],
+): boolean {
+  if (stmts.length !== 1) return false;
+  const only = stmts[0]!;
+  if (only.kind !== "return" || only.value === null) return false;
+  const fromDef = emitter.unionsById.get(fromId);
+  const toDef = emitter.unionsById.get(toId);
+  if (!fromDef || !toDef) return false;
+  const val = only.value;
+  if (val.kind === "unionRetype") {
+    if (
+      val.fromId !== fromId ||
+      val.unionId !== toId ||
+      val.value.kind !== "varRef" ||
+      val.value.localId !== localId
+    )
+      return false;
+    return tags.every((tag) => {
+      const arm = fromDef.arms[tag];
+      const dst = toDef.arms[tag];
+      if (!arm || !dst || !typeEquals(arm, dst)) return false;
+      if (!isUnitType(arm)) return true;
+      const fe = pointerUnionUnitEncoding(fromPtr, tag);
+      const te = pointerUnionUnitEncoding(toPtr, tag);
+      return fe !== null && fe === te;
+    });
+  }
+  if (val.kind === "unionWrap" && val.unionId === toId && tags.length === 1) {
+    const srcTag = tags[0]!;
+    const dstTag = val.tag;
+    const srcArm = fromDef.arms[srcTag];
+    const dstArm = toDef.arms[dstTag];
+    if (!srcArm || !dstArm || !typeEquals(srcArm, dstArm)) return false;
+    if (isUnitType(srcArm)) {
+      if (val.value.kind !== "unitLit") return false;
+      const fe = pointerUnionUnitEncoding(fromPtr, srcTag);
+      const te = pointerUnionUnitEncoding(toPtr, dstTag);
+      return fe !== null && fe === te;
+    }
+    return (
+      val.value.kind === "unionNarrow" &&
+      val.value.unionId === fromId &&
+      val.value.tag === srcTag &&
+      val.value.value.kind === "varRef" &&
+      val.value.value.localId === localId
+    );
+  }
+  return false;
+}
+
+/** Compact emission for single-parameter union tag-dispatch helpers
+ * (`%union.retag.*`, `%union.narrow.*`): evaluates `unionTag` once and
+ * dispatches via a single `switch` instead of an `O(arms)` chain of `if`
+ * blocks (each inlining `@sc_stag`), and collapses unchanged record/class
+ * pass-through arms between same-family pointer unions into one shared return
+ * block (or a 3-line unconditional return when every arm passes through). */
+function tryEmitCompactUnionDispatch(emitter: LlEmitter, fn: IrFunction): boolean {
+  if (
+    fn.params.length !== 1 ||
+    fn.captures !== undefined ||
+    fn.classCaptures !== undefined ||
+    fn.async === true ||
+    fn.generator !== undefined ||
+    emitter.int32Abis.has(fn.name) ||
+    fn.body.length < 2
+  )
+    return false;
+  const param = fn.params[0]!;
+  if (param.byRef !== undefined || param.type.kind !== "union") return false;
+  const local = emitter.currentLocals.get(param.localId);
+  if (!local || local.boxed || local.tdz || local.stackCell) return false;
+  const fromId = param.type.unionId;
+  const fromDef = emitter.unionsById.get(fromId);
+  if (!fromDef) return false;
+  const lastStmt = fn.body[fn.body.length - 1]!;
+  const arms: { tags: number[]; stmts: IrStmt[] }[] = [];
+  const seen = new Set<number>();
+  for (let i = 0; i < fn.body.length - 1; i++) {
+    const stmt = fn.body[i]!;
+    if (stmt.kind !== "if" || stmt.else_ !== null || stmt.then.length === 0) return false;
+    const tail = stmt.then[stmt.then.length - 1]!;
+    if (tail.kind !== "return" && tail.kind !== "throw") return false;
+    const tags: number[] = [];
+    if (!unionTagConditionTags(stmt.cond, fromId, param.localId, tags) || tags.length === 0)
+      return false;
+    for (const tag of tags) {
+      if (seen.has(tag)) return false;
+      seen.add(tag);
+    }
+    arms.push({ tags, stmts: stmt.then });
+  }
+
+  const fromPtr = emitter.nullableUnions.of(param.type);
+  const toId = fn.returnType.kind === "union" ? fn.returnType.unionId : null;
+  const toPtr = toId !== null ? emitter.nullableUnions.of(fn.returnType) : null;
+  const samePointerRepr =
+    fromPtr !== null &&
+    toPtr !== null &&
+    ((fromPtr.repr === "shapes" && toPtr.repr === "shapes") ||
+      (fromPtr.repr === "classes" && toPtr.repr === "classes"));
+
+  const passTags: number[] = [];
+  const otherArms: { tags: number[]; stmts: IrStmt[] }[] = [];
+  for (const arm of arms) {
+    if (
+      samePointerRepr &&
+      toId !== null &&
+      isPointerUnionPassThrough(
+        emitter,
+        fromPtr as Extract<PointerUnion, { repr: "shapes" | "classes" }>,
+        toPtr as Extract<PointerUnion, { repr: "shapes" | "classes" }>,
+        fromId,
+        toId,
+        param.localId,
+        arm.tags,
+        arm.stmts,
+      )
+    ) {
+      for (const tag of arm.tags) passTags.push(tag);
+    } else {
+      otherArms.push(arm);
+    }
+  }
+  // Only rewrite when we actually save branches/tag loads (either collapsing
+  // pass-through arms or replacing >= 2 sequential unionIsTag checks with a switch).
+  if (passTags.length === 0 && arms.length < 2) return false;
+
+  const B = emitter.B;
+  const slot = `%${mangleLocal(param.localId)}`;
+  const paramBorrowed = emitter.callLifetimes.borrowed.get(fn.name)?.has(0) === true;
+  const borrowedResult = paramBorrowed && emitter.borrowedReturns.has(fn.name);
+  const emitPassReturn = (val: string): void => {
+    let result = val;
+    if (borrowedResult) {
+      result = val;
+    } else if (paramBorrowed) {
+      result = B.tmp();
+      B.line(`${result} = call ptr ${retainSym(emitter.shapeHost, fn.returnType)}(ptr ${val})`);
+    } else {
+      B.line(`store ptr null, ptr ${slot}`);
+    }
+    emitter.releaseScope(emitter.scopes[0]!);
+    B.terminate(`ret ptr ${result}`);
+  };
+
+  const u = B.tmp();
+  B.line(`${u} = load ptr, ptr ${slot}`);
+  if (samePointerRepr && otherArms.length === 0 && passTags.length === fromDef.arms.length) {
+    emitPassReturn(u);
+    return true;
+  }
+
+  const tag = emitter.unionTag(u, fromId);
+  const defaultLabel = B.newLabel("udisp.def");
+  const passLabel = passTags.length > 0 ? B.newLabel("udisp.pass") : null;
+  const armLabels = otherArms.map((_, i) => B.newLabel(`udisp.a${i}_`));
+  const cases: string[] = [];
+  if (passLabel !== null) {
+    for (const t of passTags) cases.push(`i32 ${t}, label %${passLabel}`);
+  }
+  otherArms.forEach((arm, i) => {
+    for (const t of arm.tags) cases.push(`i32 ${t}, label %${armLabels[i]!}`);
+  });
+  B.terminate(`switch i32 ${tag}, label %${defaultLabel} [ ${cases.join(" ")} ]`);
+
+  if (passLabel !== null) {
+    B.startBlock(passLabel);
+    emitPassReturn(u);
+  }
+  otherArms.forEach((arm, i) => {
+    B.startBlock(armLabels[i]!);
+    emitter.emitStmts(arm.stmts, true);
+    if (!B.isTerminated()) B.br(defaultLabel);
+  });
+  B.startBlock(defaultLabel);
+  emitter.emitStmts([lastStmt], true);
+  return true;
 }
 
 export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
@@ -1185,7 +1416,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       }
     }
   }
-  emitter.emitStmts(fn.body, true);
+  if (!tryEmitCompactUnionDispatch(emitter, fn)) {
+    emitter.emitStmts(fn.body, true);
+  }
   emitter.bytesAliasScopes = prevBytesAliasScopes;
   emitter.bytesHeaders = prevBytesHeaders;
   emitter.frameActive = false;

@@ -80,7 +80,7 @@ import {
   unitKeyBytes,
   unitKeyHelperDefinitions,
 } from "./string-union-keys.js";
-import { literalEqualityDefinition } from "./string-literal-equality.js";
+import { literalEqualityHelperDefinition } from "./string-literal-equality.js";
 import { STRING_READ_HELPERS, stringScanDecl, stringScanInline } from "./string-reads.js";
 import { emitLibraryIdentityLines } from "../library-identity-markers.js";
 import { InternalCompilerError } from "../../errors.js";
@@ -2533,17 +2533,8 @@ export function helperDefs(emitter: LlEmitter): string[] {
       ``,
     );
   }
-  for (const [text, name] of emitter.literalEqualities) {
-    defs.push(
-      ...literalEqualityDefinition(
-        name,
-        wtf8Bytes(text),
-        emitter.internLiteral(text),
-        emitter.sizeType,
-        FN_ATTRS,
-      ),
-      ``,
-    );
+  for (const bucket of emitter.literalEqualities.keys()) {
+    defs.push(...literalEqualityHelperDefinition(bucket, emitter.sizeType, FN_ATTRS), ``);
   }
   // String length and charCodeAt read proven-ASCII strings inline: bit 31
   // of the capacity word (SCR_STR_ASCII_BIT, the low half's sign bit on
