@@ -749,8 +749,8 @@ export interface LlvmTargetOptions {
   /** Mark every emitted function `sanitize_address`, which the sanitized
    * lane's `-fsanitize=address` link needs to instrument it. Without a
    * sanitizer pass the attribute still turns off shrink-wrapping and
-   * speculative loads, so plain builds pass false. Defaults to true for
-   * direct emission. */
+   * speculative loads, so it is emitted only when requested (defaults to
+   * false). */
   sanitizeAttributes?: boolean;
   /** Define `scr_detached_exit` so the Linux runtime hands the address-space
    * teardown after `process.exit` to a helper process (`--detached-exit`).
@@ -2781,8 +2781,8 @@ export class LlEmitter {
     // build: AddressSanitizer instruments every store into a frame, and
     // the sanitized builds of large programs took past the test lanes'
     // limits with a store per statement.
-    this.positionedFrames =
-      options.debugSources !== undefined && options.sanitizeAttributes === false;
+    this.sanitizeAttributes = options.sanitizeAttributes === true;
+    this.positionedFrames = options.debugSources !== undefined && !this.sanitizeAttributes;
     this.stackTraces = this.positionedFrames || observesStacks(mod, this.nodeIndex);
     // A release build whose program observes stacks records the position of
     // each call and throw site in the frame, instead of the per-statement
@@ -2914,7 +2914,6 @@ export class LlEmitter {
     this.nodeIslandModuleData = options.nodeIslandModuleData ?? null;
     this.targetCpu = options.targetCpu;
     this.targetTriple = options.targetTriple ?? "";
-    this.sanitizeAttributes = options.sanitizeAttributes !== false;
     const copyable =
       !this.wasi &&
       mod.lib === undefined &&

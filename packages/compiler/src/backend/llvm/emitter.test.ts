@@ -274,27 +274,32 @@ test("a target CPU level reaches every function attribute group and nothing else
   // x86-64-v3 also gives the program's functions baseline copies
   // (cpu-dispatch-emission.test.ts); x86-64-v4 changes only the groups.
   const v4 = emitLlvmModule(module, { targetCpu: "x86-64-v4" });
-  expect(v4).toMatch(/^attributes #0 = \{ sanitize_address uwtable "target-cpu"="x86-64-v4" \}$/m);
+  expect(v4).toMatch(/^attributes #0 = \{ uwtable "target-cpu"="x86-64-v4" \}$/m);
   expect(v4.replaceAll(' "target-cpu"="x86-64-v4"', "")).toBe(plain);
   expect(emitLlvmModule(module, { targetCpu: "baseline" })).toBe(plain);
 });
 
 test("only sanitized builds mark the emitted functions sanitize_address", () => {
   const module = moduleFor([call()]);
-  const sanitized = emitLlvmModule(module);
-  expect(emitLlvmModule(module, { sanitizeAttributes: true })).toBe(sanitized);
-  expect(sanitized).toMatch(/^attributes #0 = \{ sanitize_address uwtable \}$/m);
-  const plain = emitLlvmModule(module, { sanitizeAttributes: false });
+  const plain = emitLlvmModule(module);
+  expect(emitLlvmModule(module, { sanitizeAttributes: false })).toBe(plain);
   expect(plain).not.toContain("sanitize_address");
   expect(plain).toMatch(/^attributes #0 = \{ uwtable \}$/m);
-  const v3 = emitLlvmModule(module, { sanitizeAttributes: false, targetCpu: "x86-64-v3" });
+  const v3 = emitLlvmModule(module, { targetCpu: "x86-64-v3" });
+  expect(v3).not.toContain("sanitize_address");
   expect(v3).toMatch(/^attributes #0 = \{ uwtable "target-cpu"="x86-64-v3" \}$/m);
+  const sanitized = emitLlvmModule(module, { sanitizeAttributes: true });
+  expect(sanitized).toMatch(/^attributes #0 = \{ sanitize_address uwtable \}$/m);
+  const sanitizedV3 = emitLlvmModule(module, { sanitizeAttributes: true, targetCpu: "x86-64-v3" });
+  expect(sanitizedV3).toMatch(
+    /^attributes #0 = \{ sanitize_address uwtable "target-cpu"="x86-64-v3" \}$/m,
+  );
 });
 
 test("native functions get unwind tables and wasm32-wasi functions do not", () => {
   const module = moduleFor([call()]);
-  expect(emitLlvmModule(module)).toMatch(/^attributes #0 = \{ sanitize_address uwtable \}$/m);
-  const wasi = emitLlvmModule(module, { wasi: true, pointerBits: 32, sanitizeAttributes: false });
+  expect(emitLlvmModule(module)).toMatch(/^attributes #0 = \{ uwtable \}$/m);
+  const wasi = emitLlvmModule(module, { wasi: true, pointerBits: 32 });
   expect(wasi).not.toContain("uwtable");
   // A group needs an attribute: an ignored string attribute stands in.
   expect(wasi).toMatch(/^attributes #0 = \{ "scriptc-function" \}$/m);
