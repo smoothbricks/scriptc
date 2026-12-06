@@ -2090,7 +2090,12 @@ function emitVersionChecks(
       const boundInteger = exactInteger(host, bound, wrap.bound);
       if (boundInteger && boundInteger.range.max <= wrap.limit) continue;
       const ok = B.tmp();
-      B.line(`${ok} = fcmp ole double ${bound.name}, ${f64Lit(wrap.limit)}`);
+      if (boundInteger) {
+        const wide = widenInteger(host, boundInteger);
+        B.line(`${ok} = icmp sle i64 ${wide}, ${wrap.limit}`);
+      } else {
+        B.line(`${ok} = fcmp ole double ${bound.name}, ${f64Lit(wrap.limit)}`);
+      }
       conditions.push(ok);
     }
   }
@@ -2213,7 +2218,9 @@ function emitVersionChecks(
       }
       continue;
     }
-    const bound = host.emitExpr(check.bound).name;
+    const boundVal = host.emitExpr(check.bound);
+    const bound = boundVal.name;
+    const boundInt = exactInteger(host, boundVal, check.bound);
     if (check.descending !== undefined) {
       // `base - counter + offset`: the index is largest at counter 0 and
       // smallest at the counter's last value below the bound. The base is a
@@ -2229,18 +2236,42 @@ function emitVersionChecks(
         GUARDED_TERM.max,
       );
       if (tested.ok !== "true") conditions.push(tested.ok);
-      const asDouble = B.tmp(),
-        last = B.tmp(),
-        above = B.tmp();
-      B.line(`${asDouble} = sitofp i64 ${tested.integer} to double`);
-      B.line(`${last} = fadd double ${asDouble}, ${f64Lit(lower)}`);
-      B.line(`${above} = fcmp ole double ${bound}, ${last}`);
-      conditions.push(above);
+      if (boundInt) {
+        const boundWide = widenInteger(host, boundInt);
+        const last = B.tmp(),
+          above = B.tmp();
+        B.line(`${last} = add nsw i64 ${tested.integer}, ${lower}`);
+        B.line(`${above} = icmp sle i64 ${boundWide}, ${last}`);
+        conditions.push(above);
+      } else {
+        const asDouble = B.tmp(),
+          last = B.tmp(),
+          above = B.tmp();
+        B.line(`${asDouble} = sitofp i64 ${tested.integer} to double`);
+        B.line(`${last} = fadd double ${asDouble}, ${f64Lit(lower)}`);
+        B.line(`${above} = fcmp ole double ${bound}, ${last}`);
+        conditions.push(above);
+      }
       const room = B.tmp(),
         below = B.tmp();
       B.line(`${room} = sub i64 ${lengths[check.receiver]}, ${check.slack}`);
       B.line(`${below} = icmp sle i64 ${tested.integer}, ${room}`);
       conditions.push(below);
+      continue;
+    }
+    if (boundInt) {
+      // `bound <= length - slack` in i64: `length` is in [0, 2^53) and
+      // `slack` is below 2^32, so `length - slack` never overflows i64.
+      const boundWide = widenInteger(host, boundInt);
+      const ok = B.tmp();
+      if (check.slack === 0) {
+        B.line(`${ok} = icmp sle i64 ${boundWide}, ${lengths[check.receiver]}`);
+      } else {
+        const room = B.tmp();
+        B.line(`${room} = sub nsw i64 ${lengths[check.receiver]}, ${check.slack}`);
+        B.line(`${ok} = icmp sle i64 ${boundWide}, ${room}`);
+      }
+      conditions.push(ok);
       continue;
     }
     // `bound <= length - slack` in doubles: both sides are exact (a length

@@ -141,6 +141,7 @@ export function findBytesHeaderMutators(mod: IrModule): ReadonlySet<string> {
             if (e.name === "experimental.updateExternalBytesView") seed();
             break;
           case "call":
+            if (e.callee.startsWith("%bytes.idxOr.")) break;
             if (fnNames.has(e.callee)) addEdge(fn.name, e.callee);
             else seed();
             break;

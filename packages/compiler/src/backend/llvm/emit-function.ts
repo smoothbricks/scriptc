@@ -122,6 +122,96 @@ function versionedFunctions(emitter: LlEmitter): Set<string> {
   return names;
 }
 
+/** Parameter indices of `fn` that are borrowed, unboxed, unreassigned
+ * `bytes` parameters whose every use in `fn.body` is a pure non-retaining
+ * read (element load, length/offset read, non-writing numeric read, or
+ * pointer identity comparison). Marking them `readonly` lets LLVM alias
+ * analysis and LICM know calls to `fn` cannot write through that pointer. */
+function findReadOnlyBytesParams(
+  fn: IrFunction,
+  borrowed: ReadonlySet<number> | undefined,
+  emitter: LlEmitter,
+): ReadonlySet<number> {
+  if (
+    emitter.debug !== null ||
+    borrowed === undefined ||
+    fn.async === true ||
+    fn.generator !== undefined
+  ) {
+    return new Set();
+  }
+  const indexByLocal = new Map<string, number>();
+  for (let i = 0; i < fn.params.length; i++) {
+    const p = fn.params[i]!;
+    if (p.type.kind !== "bytes" || p.byRef !== undefined || !borrowed.has(i)) continue;
+    const local = emitter.currentLocals.get(p.localId);
+    if (
+      local === undefined ||
+      local.boxed === true ||
+      local.tdz === true ||
+      emitter.captureIds.has(p.localId)
+    ) {
+      continue;
+    }
+    indexByLocal.set(p.localId, i);
+  }
+  if (indexByLocal.size === 0) return new Set();
+  const readOnlyRefs = new Set<IrExpr>();
+  const disqualified = new Set<string>();
+  const allowRef = (e: IrExpr | undefined): void => {
+    if (e?.kind === "varRef" && indexByLocal.has(e.localId)) readOnlyRefs.add(e);
+  };
+  everyStmtList(fn.body, {
+    expr: (e) => {
+      if (e.kind === "assignExpr" || e.kind === "incDec") {
+        disqualified.add(e.localId);
+      } else if (e.kind === "bytesIntrinsic") {
+        const numeric = byteNumberAccess(e);
+        if (
+          e.method === "get" ||
+          e.method === "length" ||
+          e.method === "byteLength" ||
+          e.method === "byteOffset" ||
+          (numeric !== null && !numeric.write)
+        ) {
+          allowRef(e.receiver);
+        }
+      } else if (
+        e.kind === "call" &&
+        e.callee.startsWith("%bytes.idxOr.") &&
+        e.args.length === 2 &&
+        e.args[0]!.type.kind === "bytes"
+      ) {
+        allowRef(e.args[0]);
+      } else if (
+        e.kind === "libCall" &&
+        (e.fn === "bigint.dataViewGet" || e.fn === "bigint.bufferRead")
+      ) {
+        allowRef(e.args[0]);
+      } else if (e.kind === "bin" && (e.op === "===" || e.op === "!==")) {
+        allowRef(e.left);
+        allowRef(e.right);
+      } else if (e.kind === "varRef" && indexByLocal.has(e.localId) && !readOnlyRefs.has(e)) {
+        disqualified.add(e.localId);
+      }
+      return true;
+    },
+    stmt: (s) => {
+      if (s.kind === "assign" || s.kind === "forOf" || s.kind === "varDecl") {
+        disqualified.add(s.localId);
+      } else if (s.kind === "tryCatch" && s.catchLocalId !== null) {
+        disqualified.add(s.catchLocalId);
+      }
+      return true;
+    },
+  });
+  const result = new Set<number>();
+  for (const [id, index] of indexByLocal) {
+    if (!disqualified.has(id)) result.add(index);
+  }
+  return result;
+}
+
 export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const B = new BlockBuilder();
   emitter.B = B;
@@ -1242,6 +1332,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   if (emitter.logArgSlots > 0) {
     B.entryAllocas.push(`%logargs = alloca [${emitter.logArgSlots} x %ScrLogArg]`);
   }
+  const readOnlyBytes = findReadOnlyBytesParams(fn, borrowed, emitter);
   const params = fn.params.map((p, index) =>
     p.byRef !== undefined
       ? `ptr %p_${mangleLocal(p.localId)}`
@@ -1249,7 +1340,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         ? `i32 %p_${mangleLocal(p.localId)}${INT32_ABI_SUFFIX}`
         : int32Abi?.uint64Params?.[index]
           ? `i64 %p_${mangleLocal(p.localId)}.u64`
-          : `${emitter.llType(p.type)} %p_${mangleLocal(p.localId)}`,
+          : `${emitter.llType(p.type)}${readOnlyBytes.has(index) ? " readonly" : ""} %p_${mangleLocal(p.localId)}`,
   );
   // The i32 entry widens its i32 parameters once; the proof makes the
   // double exact, so readers of the incoming number see the same value.

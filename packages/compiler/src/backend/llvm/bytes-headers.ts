@@ -108,6 +108,13 @@ export function emitLoopBytesHeaders(
     expr: (e) => {
       if (e.kind === "bytesIntrinsic") receiver(e.receiver);
       else if (
+        e.kind === "call" &&
+        e.callee.startsWith("%bytes.idxOr.") &&
+        e.args.length === 2 &&
+        e.args[0]!.type.kind === "bytes"
+      ) {
+        receiver(e.args[0]!);
+      } else if (
         e.kind === "libCall" &&
         (e.fn === "bigint.dataViewGet" ||
           e.fn === "bigint.dataViewSet" ||
@@ -211,6 +218,13 @@ export function emitFunctionBytesHeaders(
       if (e.kind === "bytesIntrinsic") {
         recordReceiver(e.receiver);
         if (e.method === "setFrom" && e.args[0] !== undefined) recordReceiver(e.args[0]);
+      } else if (
+        e.kind === "call" &&
+        e.callee.startsWith("%bytes.idxOr.") &&
+        e.args.length === 2 &&
+        e.args[0]!.type.kind === "bytes"
+      ) {
+        recordReceiver(e.args[0]!);
       } else if (
         e.kind === "libCall" &&
         (e.fn === "bigint.dataViewGet" ||

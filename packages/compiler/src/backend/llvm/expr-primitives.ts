@@ -589,6 +589,24 @@ export function emitOperatorExpr(
         const li = exactInteger(host, l, e.left),
           ri = exactInteger(host, r, e.right);
         if (li && ri) {
+          if (cmp[e.op] !== undefined) {
+            if (withinInt32(li.range) && withinInt32(ri.range)) {
+              B.line(
+                `${t} = icmp ${INTEGER_COMPARES[e.op]} i32 ${narrowInteger(host, li)}, ${narrowInteger(host, ri)}`,
+              );
+              return { name: t, type: e.type };
+            }
+            if (withinUint32(li.range) && withinUint32(ri.range)) {
+              B.line(
+                `${t} = icmp ${UNSIGNED_COMPARES[e.op]} i32 ${narrowInteger(host, li)}, ${narrowInteger(host, ri)}`,
+              );
+              return { name: t, type: e.type };
+            }
+            const left = widenInteger(host, li),
+              right = widenInteger(host, ri);
+            B.line(`${t} = icmp ${INTEGER_COMPARES[e.op]} i64 ${left}, ${right}`);
+            return { name: t, type: e.type };
+          }
           const arithRange = e.op === "%" ? null : integerArithmeticRange(e.op, li.range, ri.range);
           const knownRange = host.integerRanges.get(e);
           const range =
@@ -598,7 +616,11 @@ export function emitOperatorExpr(
                   max: Math.min(arithRange.max, knownRange.max),
                 }
               : arithRange;
+          const hasWideRegister =
+            (li.type === "i64" && li.name.startsWith("%")) ||
+            (ri.type === "i64" && ri.name.startsWith("%"));
           if (
+            !hasWideRegister &&
             range &&
             range.min <= range.max &&
             withinInt32(range) &&
@@ -666,10 +688,6 @@ export function emitOperatorExpr(
           if (e.op === "%") {
             const integer = emitSignedIntegerRemainder(host, l, li, ri);
             if (integer) return integer;
-          }
-          if (cmp[e.op] !== undefined) {
-            B.line(`${t} = icmp ${INTEGER_COMPARES[e.op]} i64 ${left}, ${right}`);
-            return { name: t, type: e.type };
           }
         }
         if (e.op === "%") {
@@ -836,10 +854,13 @@ export function emitOperatorExpr(
         if (!host.int32LocalWrites.has(e))
           throw new InternalCompilerError(`llvm emitter bug: unproven ++/-- of ${e.localId}`);
         // The written value is proven in the local's range: no wrap.
+        const info = host.int32Locals.get(e.localId)!;
         const old = B.tmp();
         const next = B.tmp();
         B.line(`${old} = load i32, ptr ${b.slot}`);
-        B.line(`${next} = ${e.op === "+" ? "add" : "sub"} i32 ${old}, 1`);
+        B.line(
+          `${next} = ${e.op === "+" ? "add" : "sub"} ${info.signed ? "nsw" : "nuw"} i32 ${old}, 1`,
+        );
         B.line(`store i32 ${next}, ptr ${b.slot}`);
         return host.int32LocalValue(e.localId, e.prefix ? next : old, e.type);
       }
