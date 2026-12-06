@@ -2510,6 +2510,77 @@ export function cycleDeadLines(host: ShapeHost, next: string): string[] {
   ];
 }
 
+/** Record shapes with more than this many refcounted fields release them
+ * through a static `{ offset, release_fn }` descriptor table and a shared
+ * loop helper instead of unrolling per-field teardown blocks. Small hot
+ * records keep their inline (and direct-chained / segmented) teardowns. */
+export const TABLE_DESTROY_THRESHOLD = 16;
+
+/** Non-inline `void (ptr)` release symbol suitable for a constant teardown
+ * descriptor table (avoids inline RC helpers that cannot be inlined through
+ * an indirect call). */
+function releaseTableSym(host: ShapeHost, t: IrType): string {
+  if (t.kind === "jsval") {
+    if (host.sizeType === "i32") return releaseTableSym(host, DYN);
+    host.declare(`declare void @scr_js_release(ptr)`);
+    return "@scr_js_release";
+  }
+  const nullable = host.nullableUnions.of(t);
+  if (nullable?.repr === "shapes") return shapeUnionRc(host, nullable).release;
+  if (nullable?.repr === "classes") return classUnionRc(host, nullable).release;
+  if (nullable) return releaseTableSym(host, nullable.arm);
+  const stem = runtimeRcStem(t);
+  if (stem !== null) {
+    const suffix = t.kind === "classval" ? "_release_v" : "_release";
+    const release = `@${stem}${suffix}`;
+    host.declare(`declare void ${release}(ptr)`);
+    return release;
+  }
+  switch (t.kind) {
+    case "record":
+      return `@${mangleRecordRelease(t.shapeId)}`;
+    case "object":
+      return `@${mangleClassRelease(t.className)}`;
+    default:
+      throw new LlvmUnsupportedError(
+        `rc:${t.kind}`,
+        undefined,
+        `a counted reference of type ${typeKey(t)}`,
+      );
+  }
+}
+
+/** Shared helper that walks a static `[N x { size_t, ptr }]` descriptor table
+ * of `(byteOffset, releaseFn)` entries and releases each non-null field. */
+function recordFieldReleaseHelper(sizeType: "i32" | "i64"): string[] {
+  return [
+    `define internal void @sc_rrelease_fields(ptr %o, ptr %fields, i32 %n) noinline ${FN_ATTRS} {`,
+    `entry:`,
+    `  br label %loop`,
+    `loop:`,
+    `  %i = phi i32 [ 0, %entry ], [ %next, %step ]`,
+    `  %ep = getelementptr inbounds { ${sizeType}, ptr }, ptr %fields, i32 %i`,
+    `  %off = load ${sizeType}, ptr %ep`,
+    `  %rfn.p = getelementptr inbounds { ${sizeType}, ptr }, ptr %ep, i32 0, i32 1`,
+    `  %rfn = load ptr, ptr %rfn.p`,
+    `  %fp = getelementptr inbounds i8, ptr %o, ${sizeType} %off`,
+    `  %v = load ptr, ptr %fp`,
+    `  %nn = icmp ne ptr %v, null`,
+    `  br i1 %nn, label %rel, label %step`,
+    `rel:`,
+    `  call void %rfn(ptr %v)`,
+    `  br label %step`,
+    `step:`,
+    `  %next = add nuw i32 %i, 1`,
+    `  %more = icmp ult i32 %next, %n`,
+    `  br i1 %more, label %loop, label %done`,
+    `done:`,
+    `  ret void`,
+    `}`,
+    ``,
+  ];
+}
+
 /** Per-record-shape LLVM emission: the named struct types (returned as
  * `typeDefs`) and the new/retain/release (+trace/gcFree for cycle-capable
  * shapes) function definitions (`defs`). Layout follows the runtime ABI:
@@ -2546,12 +2617,15 @@ export function emitRecordShapes(
 
   // Record shapes whose teardown is out of line (a bounded release) can be
   // torn down directly by a parent record's teardown; only shapes that some
-  // record holds are.
+  // small inline-teardown record holds need direct child entries.
   const candidates: [string, DirectDestroy][] = [];
   const memberTypes: IrType[] = [];
   for (const shape of records) {
     const members = rcMembers(shape, host.inlineUnions, host.nullableUnions.fieldBase(shape.id));
-    for (const m of members) memberTypes.push(m.type);
+    const refCount = members.filter((m) => isRefCounted(m.type)).length;
+    if (refCount <= TABLE_DESTROY_THRESHOLD) {
+      for (const m of members) memberTypes.push(m.type);
+    }
     if (!members.some((m) => isRefCounted(m.type) && needsBoundedRelease(m.type))) continue;
     const release = mangleRecordRelease(shape.id);
     candidates.push([
@@ -2564,6 +2638,7 @@ export function emitRecordShapes(
     ]);
   }
   const directTargets = usedDirectTargets(host, candidates, memberTypes);
+  let usesFieldReleaseTable = false;
 
   for (const shape of records) {
     const struct = mangleRecordStruct(shape.id);
@@ -2581,15 +2656,18 @@ export function emitRecordShapes(
     // traced shapes route through the collector (on_dead/on_release,
     // scr_cyc_free) exactly like shapes.ts.
     const freeBody: string[] = [];
+    const tableDriven = refMembers.length > TABLE_DESTROY_THRESHOLD;
     let t = 0;
-    // A teardown takes the chain length when it is a direct target or has
-    // direct children.
+    // A teardown takes the chain length when it is a direct target or (for
+    // inline teardowns) has direct children.
     const chained =
       directTargets.has(`record:${shape.id}`) ||
-      refMembers.some((m) => directDestroyTarget(host, m.type, directTargets) !== null);
+      (!tableDriven &&
+        refMembers.some((m) => directDestroyTarget(host, m.type, directTargets) !== null));
     const destroy = `${mangleRecordRelease(shape.id)}_destroy`;
     const bounded = refMembers.some((member) => needsBoundedRelease(member.type));
     const segmented =
+      !tableDriven &&
       bounded &&
       segmentedTeardown(
         host,
@@ -2609,42 +2687,62 @@ export function emitRecordShapes(
     // then releases the fields (segmentTeardownLines).
     const loads: string[] = [];
     const ownType: string[] = [];
-    const release = (prefix: string, m: (typeof refMembers)[number], i: number): string[] => {
-      const direct = directDestroyTarget(host, m.type, directTargets);
-      if (direct === null)
-        return [`  call void ${releaseSym(host, m.type)}(ptr %v${i}) ; ${llvmCommentText(m.name)}`];
-      const own = segmented && direct.destroy === destroy;
-      return directChildReleaseLines(
-        host,
-        `${prefix}${i}`,
-        `%v${i}`,
-        direct,
-        llvmCommentText(m.name),
-        own,
+    if (tableDriven) {
+      usesFieldReleaseTable = true;
+      const S = host.sizeType;
+      const fieldTable = `@${mangleRecordRelease(shape.id)}.fields`;
+      const entries = refMembers.map(
+        (m) =>
+          `{ ${S}, ptr } { ${S} ptrtoint (ptr getelementptr (%${struct}, ptr null, i64 0, i32 ${m.index}) to ${S}), ptr ${releaseTableSym(host, m.type)} }`,
       );
-    };
-    for (const m of refMembers) {
-      const fieldLines = [
-        `  %f${t} = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${m.index}`,
-        `  %v${t} = load ptr, ptr %f${t}`,
-      ];
-      if (segmented) {
-        loads.push(...fieldLines);
-        if (directDestroyTarget(host, m.type, directTargets)?.destroy === destroy)
-          ownType.push(`%v${t}`);
-      } else freeBody.push(...fieldLines, ...release("td", m, t));
-      t++;
-    }
-    if (segmented)
+      defs.push(
+        `${fieldTable} = internal constant [${refMembers.length} x { ${S}, ptr }] [ ${entries.join(", ")} ]`,
+        ``,
+      );
       freeBody.push(
-        ...segmentPrologueLines(),
-        ...loads,
-        ...emitObjectFree(host, traced, observers, "%sg.own", sizeOf),
-        ...segmentTeardownLines(ownType, (prefix) =>
-          refMembers.flatMap((m, i) => release(prefix, m, i)),
-        ),
+        `  call void @sc_rrelease_fields(ptr %o, ptr ${fieldTable}, i32 ${refMembers.length})`,
+        ...emitObjectFree(host, traced, observers, null, sizeOf),
       );
-    else freeBody.push(...emitObjectFree(host, traced, observers, null, sizeOf));
+    } else {
+      const release = (prefix: string, m: (typeof refMembers)[number], i: number): string[] => {
+        const direct = directDestroyTarget(host, m.type, directTargets);
+        if (direct === null)
+          return [
+            `  call void ${releaseSym(host, m.type)}(ptr %v${i}) ; ${llvmCommentText(m.name)}`,
+          ];
+        const own = segmented && direct.destroy === destroy;
+        return directChildReleaseLines(
+          host,
+          `${prefix}${i}`,
+          `%v${i}`,
+          direct,
+          llvmCommentText(m.name),
+          own,
+        );
+      };
+      for (const m of refMembers) {
+        const fieldLines = [
+          `  %f${t} = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${m.index}`,
+          `  %v${t} = load ptr, ptr %f${t}`,
+        ];
+        if (segmented) {
+          loads.push(...fieldLines);
+          if (directDestroyTarget(host, m.type, directTargets)?.destroy === destroy)
+            ownType.push(`%v${t}`);
+        } else freeBody.push(...fieldLines, ...release("td", m, t));
+        t++;
+      }
+      if (segmented)
+        freeBody.push(
+          ...segmentPrologueLines(),
+          ...loads,
+          ...emitObjectFree(host, traced, observers, "%sg.own", sizeOf),
+          ...segmentTeardownLines(ownType, (prefix) =>
+            refMembers.flatMap((m, i) => release(prefix, m, i)),
+          ),
+        );
+      else freeBody.push(...emitObjectFree(host, traced, observers, null, sizeOf));
+    }
     // A segmented shape whose every reference field holds its own type, with
     // no collector header and no frozen bit in its count, tears down in one
     // loop (iterativeTeardownDefinitions).
@@ -2916,16 +3014,36 @@ export function emitRecordShapes(
         `define internal void @${mangleRecordGcFree(shape.id)}(ptr %o) ${FN_ATTRS} {`,
         `entry:`,
       ];
-      untracedRefMembers.forEach((m, i) => {
-        gf.push(
-          `  %f${i} = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${m.index}`,
-          `  %v${i} = load ptr, ptr %f${i}`,
-          `  call void ${releaseSym(host, m.type)}(ptr %v${i}) ; ${llvmCommentText(m.name)} (acyclic)`,
+      if (untracedRefMembers.length > TABLE_DESTROY_THRESHOLD) {
+        usesFieldReleaseTable = true;
+        const S = host.sizeType;
+        const gcFieldTable = `@${mangleRecordGcFree(shape.id)}.fields`;
+        const entries = untracedRefMembers.map(
+          (m) =>
+            `{ ${S}, ptr } { ${S} ptrtoint (ptr getelementptr (%${struct}, ptr null, i64 0, i32 ${m.index}) to ${S}), ptr ${releaseTableSym(host, m.type)} }`,
         );
-      });
+        defs.push(
+          `${gcFieldTable} = internal constant [${untracedRefMembers.length} x { ${S}, ptr }] [ ${entries.join(", ")} ]`,
+          ``,
+        );
+        gf.push(
+          `  call void @sc_rrelease_fields(ptr %o, ptr ${gcFieldTable}, i32 ${untracedRefMembers.length})`,
+        );
+      } else {
+        untracedRefMembers.forEach((m, i) => {
+          gf.push(
+            `  %f${i} = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${m.index}`,
+            `  %v${i} = load ptr, ptr %f${i}`,
+            `  call void ${releaseSym(host, m.type)}(ptr %v${i}) ; ${llvmCommentText(m.name)} (acyclic)`,
+          );
+        });
+      }
       gf.push(...emitObjectFree(host, true, observers, null, sizeOf), `  ret void`, `}`, ``);
       defs.push(...gf);
     }
+  }
+  if (usesFieldReleaseTable) {
+    defs.unshift(...recordFieldReleaseHelper(host.sizeType));
   }
   return { typeDefs, defs };
 }
