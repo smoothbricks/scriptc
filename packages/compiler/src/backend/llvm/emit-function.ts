@@ -1687,11 +1687,12 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   }
   if (!borrowed) return body;
   const slot = emitter.implSlotBorrowed(fn.name);
-  const virtual =
-    slot.size > 0 && slot.size !== borrowed.size
-      ? "\n" + emitter.emitOwnedCallAdapter(fn, borrowed, slot)
-      : "";
-  return body + "\n" + emitter.emitOwnedCallAdapter(fn, borrowed) + virtual;
+  // The owned-entry adapter (@sc_f_<name>) is emitted lazily in emitModuleParts
+  // only when the module actually references that symbol (closures, vtables,
+  // indirect/owned callers, library exports). Direct calls target @sc_bf_<name>.
+  return slot.size > 0 && slot.size !== borrowed.size
+    ? body + "\n" + emitter.emitOwnedCallAdapter(fn, borrowed, slot)
+    : body;
 }
 
 /** Per-generator-function machinery — the async scaffolding's lazy

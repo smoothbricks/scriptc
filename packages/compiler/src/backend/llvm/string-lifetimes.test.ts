@@ -96,28 +96,43 @@ function facts(...functions: IrFunction[]) {
 
 test("string comparisons borrow parameters while owned entry adapters release them", () => {
   const compare = fn("compare", ["left", "right"], equal(ref("left"), ref("right")));
+  const escape = fn("escape", [], {
+    kind: "closure",
+    fnName: "compare",
+    captures: [],
+    type: funcOf([STRING, STRING], BOOL),
+    loc,
+  });
   expect(facts(compare).parameters.get("compare")).toEqual(new Set([0, 1]));
   for (const bits of [32, 64] as const) {
-    const borrowed = body(mod(compare), "sc_bf_compare", bits);
+    const borrowed = body(mod(compare, escape), "sc_bf_compare", bits);
     expect(borrowed).toContain("@sc_str_eq");
     expect(borrowed).not.toContain("@scr_str_retain");
     expect(borrowed).not.toContain("@scr_str_release");
-    const owned = body(mod(compare), "sc_f_compare", bits);
+    const owned = body(mod(compare, escape), "sc_f_compare", bits);
     expect(owned).toContain("@sc_bf_compare");
     expect(owned.match(/call void @scr_str_release/g)).toHaveLength(2);
   }
+  expect(emitLlvmModule(mod(compare))).not.toContain("@sc_f_compare(");
 });
 
 test("returning a borrowed input acquires a result owner", () => {
   const identity = fn("identity", ["text"], ref("text"));
+  const escape = fn("escape", [], {
+    kind: "closure",
+    fnName: "identity",
+    captures: [],
+    type: funcOf([STRING], STRING),
+    loc,
+  });
   expect(facts(identity).parameters.size).toBe(0);
   // The borrowing body returns its input without a reference; direct
   // callers own it themselves and the owned adapter retains the result
   // before releasing the parameter.
-  const ir = body(mod(identity), "sc_bf_identity");
+  const ir = body(mod(identity, escape), "sc_bf_identity");
   expect(ir).not.toContain("@scr_str_retain_v");
   expect(ir).not.toContain("@scr_str_release");
-  const adapter = body(mod(identity), "sc_f_identity");
+  const adapter = body(mod(identity, escape), "sc_f_identity");
   expect(adapter.indexOf("@scr_str_retain_v")).toBeGreaterThan(0);
   expect(adapter.indexOf("@scr_str_release")).toBeGreaterThan(adapter.indexOf("@scr_str_retain_v"));
 });
@@ -247,7 +262,14 @@ test("throwing string operations leave owned adapters responsible for parameters
     ["text", "form"],
     intrinsic(ref("text"), "normalize", [ref("form")], STRING),
   );
-  const module = mod(f);
+  const escape = fn("escape", [], {
+    kind: "closure",
+    fnName: "normalize",
+    captures: [],
+    type: funcOf([STRING, STRING], STRING),
+    loc,
+  });
+  const module = mod(f, escape);
   const borrowed = body(module, "sc_bf_normalize");
   expect(borrowed).toContain("@scr_str_normalize");
   expect(borrowed).toMatch(PENDING_CHECK);
@@ -281,6 +303,7 @@ test("indirect calls keep the ordinary ABI even for a borrowing body", () => {
     type: funcOf([STRING], F64),
     loc,
   };
+  const escape = fn("escape", [], value);
   const caller = fn("caller", [], {
     kind: "callValue",
     callee: value,
@@ -288,10 +311,10 @@ test("indirect calls keep the ordinary ABI even for a borrowing body", () => {
     type: F64,
     loc,
   });
-  const llvm = emitLlvmModule(mod(inspect, caller));
+  const llvm = emitLlvmModule(mod(inspect, escape, caller));
   expect(llvm).toContain("@sc_f_inspect");
-  expect(body(mod(inspect, caller), "sc_f_inspect")).toContain("@scr_str_release");
-  expect(body(mod(inspect, caller), "sc_f_caller")).not.toContain("@scr_str_retain_v");
+  expect(body(mod(inspect, escape, caller), "sc_f_inspect")).toContain("@scr_str_release");
+  expect(body(mod(inspect, escape, caller), "sc_f_caller")).not.toContain("@scr_str_retain_v");
 });
 
 test("string method admission is explicit and unknown methods stay conservative", () => {

@@ -958,15 +958,57 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
   }
   // Helpers assemble BEFORE the declaration table flushes (they add
   // write/abort declarations).
+  const publishWalkers = emitter.publishWalkersCache?.defs() ?? [];
+  const regionDefs = emitter.regions?.moduleDefs() ?? [];
+  // Emit owned-entry adapters (@sc_f_<name>) for borrowed functions only when
+  // the module actually references them (closures, vtables, indirect callers,
+  // library exports). Direct calls already target @sc_bf_<name>.
+  if (emitter.callLifetimes.borrowed.size > 0) {
+    const referencedOwned = new Set<string>([
+      mangleFunction(emitter.mod.entry),
+      ...(emitter.mod.lib?.exports ?? []).map((entry) => mangleFunction(entry.fnName)),
+    ]);
+    const OWNED_REF = /@(sc_f_[A-Za-z0-9_.-]+)/g;
+    const scanRefs = (list: readonly string[]): void => {
+      for (const text of list) {
+        if (!text.includes("@sc_f_")) continue;
+        OWNED_REF.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = OWNED_REF.exec(text)) !== null) referencedOwned.add(match[1]!);
+      }
+    };
+    scanRefs(fnDefs);
+    scanRefs(errorViews);
+    scanRefs(shapes.defs);
+    scanRefs(classShapes.defs);
+    scanRefs(classObjDefs);
+    scanRefs(emitter.walkers.defs);
+    scanRefs(emitter.dyn.defs);
+    scanRefs(wrappers);
+    scanRefs(asyncDefs);
+    scanRefs(ffiCallbacks.defs);
+    scanRefs(ffiCallbacks.globals);
+    scanRefs(emitter.resolveThunkDefs);
+    scanRefs(publishWalkers);
+    scanRefs(regionDefs);
+    emitter.mod.functions.forEach((fn, index) => {
+      const borrowed = emitter.callLifetimes.borrowed.get(fn.name);
+      if (!borrowed) return;
+      if (!referencedOwned.has(mangleFunction(fn.name))) return;
+      const adapted = `${fnDefs[index]}\n${emitter.emitOwnedCallAdapter(fn, borrowed)}`;
+      fnDefs[index] = adapted;
+      emitter.fnDefText.set(fn.name, adapted);
+    });
+  }
   const helpers = [
     ...emitter.helperDefs(),
     ...emitArraySearchHelpers(emitter.arraySearchKinds, emitter.sizeType, (line) =>
       emitter.declare(line),
     ),
     ...emitClassMembershipHelper(emitter.classMeta, emitter.sizeType),
-    ...(emitter.publishWalkersCache?.defs() ?? []),
+    ...publishWalkers,
     ...emitter.publishedClassNamesDefs(),
-    ...(emitter.regions?.moduleDefs() ?? []),
+    ...regionDefs,
     ...(emitter.cpuDispatch
       ? cpuLevelDefs((line) => emitter.declare(line))
       : emitter.cpuCopies === "target"
