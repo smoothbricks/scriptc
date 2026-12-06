@@ -146,7 +146,12 @@ async function build() {
   const endUnwindTable = async (object) => {
     if (unwindTailFlags.length === 0) return;
     const bytes = await readFile(object);
-    if (moveUnwindTailLast(bytes)) await writeFile(object, bytes);
+    try {
+      if (moveUnwindTailLast(bytes)) await writeFile(object, bytes);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`${relative(stagedOutputRoot, object)}: ${detail}`, { cause: error });
+    }
   };
   const compile = async (source, output, flags) => {
     await mkdir(dirname(output), { recursive: true });

@@ -155,6 +155,43 @@
       node = pkgs.nodejs_24;
       pnpm = pkgs.pnpm_11;
 
+      # On Linux, nixpkgs builds llvmPackages_21 (which pkgs.zig links statically)
+      # with gcc 16.2.0, whose miscompiled ELFObjectWriter zeroes st_shndx on 1 in
+      # every 64 STT_SECTION symbols in large objects (e.g. scr_json.o). Use the
+      # official statically-linked Zig 0.16.0 release binary (built with Zig's own
+      # Clang toolchain) on Linux so cross/musl packs emit valid ELF symbol tables.
+      zigLinuxRelease = {
+        x86_64-linux = {
+          url = "https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz";
+          sha256 = "70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00";
+        };
+        aarch64-linux = {
+          url = "https://ziglang.org/download/0.16.0/zig-aarch64-linux-0.16.0.tar.xz";
+          sha256 = "ea4b09bfb22ec6f6c6ceac57ab63efb6b46e17ab08d21f69f3a48b38e1534f17";
+        };
+      };
+
+      zigPkg =
+        if builtins.hasAttr system zigLinuxRelease
+        then
+          pkgs.stdenvNoCC.mkDerivation {
+            pname = "zig-bin";
+            version = "0.16.0";
+            src = pkgs.fetchurl zigLinuxRelease.${system};
+            dontConfigure = true;
+            dontBuild = true;
+            # Static executable and its library tree: nothing to patch, strip or move.
+            dontFixup = true;
+            installPhase = ''
+              runHook preInstall
+              install -Dm755 zig "$out/bin/zig"
+              mkdir -p "$out/lib"
+              cp -r lib "$out/lib/zig"
+              runHook postInstall
+            '';
+          }
+        else pkgs.zig;
+
       darwinBuildInputs = lib.optionals clangStdenv.hostPlatform.isDarwin [
         pkgs.apple-sdk_15
       ];
@@ -277,7 +314,7 @@
               llvmPackages.bintools
             ]
             ++ lib.optionals useZig [
-              pkgs.zig
+              zigPkg
             ];
 
           buildInputs = lib.optionals (!useZig) darwinBuildInputs;
@@ -292,7 +329,7 @@
             ${
               if useZig
               then ''
-                unset CC AR CXX LD
+                unset CC AR CXX LD NIX_CFLAGS_COMPILE NIX_LDFLAGS NIX_CXXSTDLIB_COMPILE NIX_CXXSTDLIB_LINK
                 export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global-cache"
                 export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local-cache"
                 mkdir -p "$ZIG_GLOBAL_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR"
@@ -530,7 +567,7 @@
           cat > "$out/bin/scriptc" <<EOF
           #!${pkgs.runtimeShell}
           set -euo pipefail
-          export PATH="${llvmPackages.clang}/bin:${llvmPackages.llvm}/bin:${llvmPackages.lld}/bin:${llvmPackages.bintools}/bin:\$PATH"
+          export PATH="${llvmPackages.clang}/bin:${llvmPackages.llvm}/bin:${llvmPackages.lld}/bin:${llvmPackages.bintools}/bin:${zigPkg}/bin:\$PATH"
           export SCRIPTC_CC="\''${SCRIPTC_CC:-clang}"
           has_target_arg=0
           for arg in "\$@"; do
