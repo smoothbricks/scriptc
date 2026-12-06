@@ -1186,6 +1186,15 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
           ? `    at ${fn.loc.file}`
           : frameText(fn.sourceName, fn.loc.file)),
     );
+    const frameShape = "{ ptr, ptr, ptr, ptr, i32, i32 }";
+    const defaultFn =
+      emitter.stackPositions && emitter.currentFrameName !== undefined
+        ? emitter.cstr(emitter.currentFrameName)
+        : "null";
+    const defaultScriptPath = emitter.stackPositions
+      ? (emitter.positionOf?.(fn.loc)?.file ?? null)
+      : null;
+    const defaultScript = defaultScriptPath === null ? "null" : emitter.cstr(defaultScriptPath);
     if (
       B.excCellInvariant &&
       emitter.mod.lib === undefined &&
@@ -1207,23 +1216,41 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       B.line(`store ptr %source_frame.previous, ptr %source_frame`);
       B.line(`%source_frame.text = getelementptr inbounds i8, ptr %source_frame, i64 8`);
       B.line(`store ptr ${frame}, ptr %source_frame.text`);
-      // No call/throw site runs yet: the frame holds its constant line.
+      // No call/throw site runs yet: line == 0 keeps the frame on its constant
+      // line while pre-populating fn and script once for all sites in the body.
       B.line(`%source_frame.fn = getelementptr inbounds i8, ptr %source_frame, i64 16`);
-      B.line(`store ptr null, ptr %source_frame.fn`);
+      B.line(`store ptr ${defaultFn}, ptr %source_frame.fn`);
       B.line(`%source_frame.script = getelementptr inbounds i8, ptr %source_frame, i64 24`);
-      B.line(`store ptr null, ptr %source_frame.script`);
-      B.line(`%source_frame.line = getelementptr inbounds i8, ptr %source_frame, i64 32`);
-      B.line(`store i32 0, ptr %source_frame.line`);
-      B.line(`%source_frame.column = getelementptr inbounds i8, ptr %source_frame, i64 36`);
-      B.line(`store i32 0, ptr %source_frame.column`);
+      B.line(`store ptr ${defaultScript}, ptr %source_frame.script`);
+      B.line(`%source_frame.pos = getelementptr inbounds i8, ptr %source_frame, i64 32`);
+      B.line(`store i64 0, ptr %source_frame.pos, align 4`);
       B.line(`store ptr %source_frame, ptr %source_frame.chain`);
       B.returnEpilogue = `store ptr %source_frame.previous, ptr %source_frame.chain`;
     } else {
       emitter.declare(`declare void @scr_stack_enter(ptr, ptr)`);
       emitter.declare(`declare void @scr_stack_leave(ptr)`);
       B.line(`call void @scr_stack_enter(ptr %source_frame, ptr ${frame})`);
+      if (emitter.stackPositions) {
+        if (defaultFn !== "null") {
+          B.line(
+            `%source_frame.fn = getelementptr inbounds ${frameShape}, ptr %source_frame, i32 0, i32 2`,
+          );
+          B.line(`store ptr ${defaultFn}, ptr %source_frame.fn`);
+        }
+        B.line(
+          `%source_frame.script = getelementptr inbounds ${frameShape}, ptr %source_frame, i32 0, i32 3`,
+        );
+        if (defaultScript !== "null") {
+          B.line(`store ptr ${defaultScript}, ptr %source_frame.script`);
+        }
+        B.line(
+          `%source_frame.pos = getelementptr inbounds ${frameShape}, ptr %source_frame, i32 0, i32 4`,
+        );
+      }
       B.returnEpilogue = `call void @scr_stack_leave(ptr %source_frame)`;
     }
+    emitter.currentFrameScript = defaultScriptPath;
+    emitter.frameScriptChanged = false;
     emitter.framePositions = positions;
     emitter.frameActive = true;
   }

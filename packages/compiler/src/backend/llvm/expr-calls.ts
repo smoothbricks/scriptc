@@ -79,6 +79,7 @@ import type { Writes } from "./reference-writes.js";
 import { capsuleCallSite, emitCapsuleCall, emitJsIcCall, jsIcSiteOf } from "./js-ic.js";
 import { emitDynCheckedSafeArrayCall } from "./live-array-access.js";
 import { emitClassMembership, emitDowncastGuard } from "./narrow-guards.js";
+import { emitCheckedNarrowReceiver } from "./checked-narrows.js";
 import { registerContentReplay } from "./emit-journal.js";
 
 export function emitCallExpr(
@@ -129,6 +130,16 @@ export function emitCallExpr(
         // receiver can call directly.
         const capsuleCalls = capsuleCallSite(host, e, callee);
         if (capsuleCalls) return emitCapsuleCall(host, e, callee, capsuleCalls);
+        // Inline the tag-match fast path of checked single-arm extractions so
+        // wide unions avoid calling out-of-line on the happy path while keeping
+        // the per-arm TypeError path cold and out of line.
+        const checkedNarrow = !unboxedU64 ? host.checkedNarrows.get(e) : null;
+        if (checkedNarrow !== null) {
+          const peeked = emitCheckedNarrowReceiver(host, checkedNarrow);
+          if (peeked !== null) {
+            return host.own({ name: host.retainFrame(peeked.name, e.type), type: e.type });
+          }
+        }
       }
       if (callee.fastRead === "index" && !plainCall && !awaitEntry && !resultSlot) {
         const indexed = emitNumericIndexRead(host, e, callee);

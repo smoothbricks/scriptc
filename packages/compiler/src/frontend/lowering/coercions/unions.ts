@@ -659,7 +659,7 @@ export function checkedNarrowCall(
   if (
     !arm ||
     !from ||
-    from.arms.length < 2 ||
+    from.arms.length !== 2 ||
     value.type.kind !== "union" ||
     value.type.unionId !== arm.unionId ||
     !typeEquals(type, arm.target) ||

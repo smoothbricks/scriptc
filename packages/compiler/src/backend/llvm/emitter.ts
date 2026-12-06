@@ -2713,7 +2713,7 @@ export class LlEmitter {
    * position of its latest call or throw site (structured fields, no
    * per-statement text). */
   readonly stackPositions: boolean;
-  private readonly positionOf: ((loc: SrcLoc) => SourcePosition | null) | null;
+  readonly positionOf: ((loc: SrcLoc) => SourcePosition | null) | null;
   private readonly sourceTextOf: ((file: string) => string | undefined) | undefined;
   private readonly originModules = new Map<string, string>();
   /** The position sources read as the files are written
@@ -2732,6 +2732,10 @@ export class LlEmitter {
   currentFrameName: string | undefined = undefined;
   /** The positions of the frame of the function being emitted, when it has
    * a positioned frame. */
+  /** The script path pre-stored in `%source_frame.script` at function entry,
+   * and whether any site inside the body stored a different script path. */
+  currentFrameScript: string | null = null;
+  frameScriptChanged = false;
   framePositions: FramePositions | null = null;
   private frameCapturesValue: {
     anchors: ReadonlySet<string>;
@@ -4374,23 +4378,18 @@ export class LlEmitter {
   }
 
   /** Stores `loc`'s position in the current frame: the caller's frame names
-   * the call or throw site still running, as V8's does. */
+   * the call or throw site still running, as V8's does. `fn` and the
+   * function's default `script` are initialized once at frame entry, so each
+   * site updates `line` and `column` with a single packed 64-bit store. */
   private emitStackPosition(loc: SrcLoc): void {
     const position = this.positionOf?.(loc) ?? null;
     if (position === null) return;
-    const shape = "{ ptr, ptr, ptr, ptr, i32, i32 }";
-    const slot = (index: number): string => {
-      const name = this.B.tmp();
-      this.B.line(
-        `${name} = getelementptr inbounds ${shape}, ptr %source_frame, i32 0, i32 ${index}`,
-      );
-      return name;
-    };
-    const fn = this.currentFrameName === undefined ? "null" : this.cstr(this.currentFrameName);
-    this.B.line(`store ptr ${fn}, ptr ${slot(2)}`);
-    this.B.line(`store ptr ${this.cstr(position.file)}, ptr ${slot(3)}`);
-    this.B.line(`store i32 ${position.line}, ptr ${slot(4)}`);
-    this.B.line(`store i32 ${position.column}, ptr ${slot(5)}`);
+    if (this.frameScriptChanged || position.file !== this.currentFrameScript) {
+      this.frameScriptChanged = true;
+      this.B.line(`store ptr ${this.cstr(position.file)}, ptr %source_frame.script`);
+    }
+    const packed = (BigInt(position.column >>> 0) << 32n) | BigInt(position.line >>> 0);
+    this.B.line(`store i64 ${packed}, ptr %source_frame.pos, align 4`);
   }
 
   conversionTraceAt(loc: SrcLoc): (() => void) | undefined {
@@ -6571,7 +6570,9 @@ export class LlEmitter {
   ): void {
     const B = this.B;
     const tag = this.unionTag(uName, def.id);
-    const bad = B.newLabel("u.bad");
+    this.needsBadTag = true;
+    const sharedBad = B.sharedTrapBlock("u.bad", "u.bad", [`call void @sc_bad_tag()`]);
+    const bad = sharedBad ?? B.newLabel("u.bad");
     const labels: string[] = [];
     if (fieldGroups) {
       for (const group of fieldGroups) {
@@ -6606,10 +6607,11 @@ export class LlEmitter {
         arm(a, i);
       });
     }
-    B.startBlock(bad);
-    this.needsBadTag = true;
-    B.line(`call void @sc_bad_tag()`);
-    B.terminate(`unreachable`);
+    if (sharedBad === null) {
+      B.startBlock(bad);
+      B.line(`call void @sc_bad_tag()`);
+      B.terminate(`unreachable`);
+    }
   }
 
   /** The +1 extraction of a union's single narrowed arm (unionNarrow /

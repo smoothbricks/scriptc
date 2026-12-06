@@ -817,7 +817,9 @@ test("different union field offsets retain per-variant dispatch", () => {
     const llvm = emitLlvmModule(sharedFieldModule(prefixes, STRING));
     const body = /^define internal [^\n]*@sc_bf_read(?:\.i32)?\([^]*?^}/m.exec(llvm)![0];
     expect(body).toContain("switch i32");
-    expect(body.match(/call ptr @scr_str_retain_v/g)).toHaveLength(2);
+    const destinations = [...body.matchAll(/i32 \d+, label %(u\.a\d+)/g)].map((match) => match[1]);
+    expect(new Set(destinations).size).toBe(2);
+    expect(body.match(/call ptr @scr_str_retain_v/g)).toHaveLength(1);
   }
 });
 
@@ -830,7 +832,7 @@ test("partially shared union layouts emit one read per storage prefix", () => {
   );
   const body = /^define internal [^\n]*@sc_bf_read(?:\.i32)?\([^]*?^}/m.exec(llvm)![0];
   expect(body).toContain("switch i32");
-  expect(body.match(/call ptr @scr_str_retain_v/g)).toHaveLength(2);
+  expect(body.match(/call ptr @scr_str_retain_v/g)).toHaveLength(1);
   const destinations = [...body.matchAll(/i32 \d+, label %(u\.a\d+)/g)].map((match) => match[1]);
   expect(destinations).toHaveLength(128);
   expect(new Set(destinations).size).toBe(2);

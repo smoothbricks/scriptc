@@ -486,6 +486,26 @@ export function emitDynamicExpr(
       const slot = B.slot();
       B.entryAllocas.push(`${slot} = alloca ${ty}`);
       const join = B.newLabel("ud.j");
+      // Hoist the single refcount retain out of every switch arm into the join
+      // block when every arm yields a raw refcounted pointer of e.type.
+      const groups = host.unionFieldGroups(def, e.field);
+      const hoistRetain =
+        isRefCounted(e.type) &&
+        groups.every((group) => {
+          const arm = def.arms[group[0]!]!;
+          if (arm.kind === "record") {
+            const shape = host.recordShape(arm.shapeId);
+            const field = shape.fields.find((f) => f.name === e.field);
+            return field !== undefined && !host.inlineUnions.record(field.type);
+          }
+          if (arm.kind === "object") {
+            return (
+              !host.inlineUnions.classField(arm.className, e.field) &&
+              host.nullableFields.get(arm.className, e.field) === null
+            );
+          }
+          return false;
+        });
       host.unionTagSwitch(
         u.name,
         def,
@@ -511,19 +531,22 @@ export function emitDynamicExpr(
                 ? host.loadInt32Field(ptr, e.type).name
                 : host.loadField(ptr, type, false)
               : host.loadRecordField(ptr, type, false);
-          const value = nullable
-            ? host.nullableToOwnedUnion(v, nullable)
-            : isRefCounted(e.type)
-              ? host.retainFrame(v, e.type)
-              : v;
+          const value = hoistRetain
+            ? v
+            : nullable
+              ? host.nullableToOwnedUnion(v, nullable)
+              : isRefCounted(e.type)
+                ? host.retainFrame(v, e.type)
+                : v;
           B.line(`store ${ty} ${value}, ptr ${slot}`);
           B.br(join);
         },
-        host.unionFieldGroups(def, e.field),
+        groups,
       );
       B.startBlock(join);
-      const t = B.tmp();
-      B.line(`${t} = load ${ty}, ptr ${slot}`);
+      const loaded = B.tmp();
+      B.line(`${loaded} = load ${ty}, ptr ${slot}`);
+      const t = hoistRetain ? host.retainFrame(loaded, e.type) : loaded;
       return host.own({ name: t, type: e.type });
     }
     case "unionKeyGet": {

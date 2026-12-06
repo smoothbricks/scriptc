@@ -207,7 +207,8 @@ export function emitReadReceiver(emitter: LlEmitter, e: IrExpr): LlValue {
     // releases them after the use, and the other arm's path leaves them
     // empty so that release skips them.
     const armSlots: LlValue[][] = [];
-    const ends: string[] = [];
+    const ends: (string | null)[] = [];
+    const terminated: boolean[] = [];
     for (const [label, value] of [
       [yes, e.then],
       [no, e.else_],
@@ -215,23 +216,44 @@ export function emitReadReceiver(emitter: LlEmitter, e: IrExpr): LlValue {
       B.startBlock(label);
       emitter.frames.push([]);
       const result = emitter.emitReadReceiver(value);
-      B.line(`store ptr ${result.name}, ptr ${slot}`);
       const frame = emitter.frames.pop()!;
-      armSlots.push(frame.filter((entry) => entry.slot === true && entry.boxed !== true));
-      emitter.releaseTemps(frame.filter((entry) => entry.slot !== true || entry.boxed === true));
-      const end = B.newLabel("read.end");
-      ends.push(end);
-      B.br(end);
+      if (B.isTerminated()) {
+        armSlots.push([]);
+        ends.push(null);
+        terminated.push(true);
+      } else {
+        B.line(`store ptr ${result.name}, ptr ${slot}`);
+        const slots = frame.filter((entry) => entry.slot === true && entry.boxed !== true);
+        armSlots.push(slots);
+        emitter.releaseTemps(frame.filter((entry) => entry.slot !== true || entry.boxed === true));
+        ends.push(B.newLabel("read.end"));
+        terminated.push(false);
+        B.br(ends[ends.length - 1]!);
+      }
     }
-    for (const [i, end] of ends.entries()) {
-      B.startBlock(end);
-      for (const entry of armSlots[1 - i]!) B.line(`store ptr null, ptr ${entry.name}`);
-      B.br(join);
+    const needsClear = armSlots[0]!.length > 0 || armSlots[1]!.length > 0;
+    if (needsClear) {
+      for (const [i, end] of ends.entries()) {
+        if (end === null) continue;
+        B.startBlock(end);
+        for (const entry of armSlots[1 - i]!) B.line(`store ptr null, ptr ${entry.name}`);
+        B.br(join);
+      }
+    } else {
+      for (const end of ends) {
+        if (end === null) continue;
+        // Rewrite the direct branch to jump straight to join without an empty trampoline block.
+        B.redirectBranch(end, join);
+      }
     }
     for (const entries of armSlots)
       for (const entry of entries)
         emitter.ownSlot(entry.name, entry.type, entry.rarelyFilled === true);
     B.startBlock(join);
+    if (terminated[0] && terminated[1]) {
+      B.terminate("unreachable");
+      return { name: "null", type: e.type };
+    }
     const value = B.tmp();
     B.line(`${value} = load ptr, ptr ${slot}`);
     return { name: value, type: e.type };
@@ -288,6 +310,9 @@ export function canBorrowCallArgument(emitter: LlEmitter, value: IrExpr): boolea
   // failing arm always throws; the successful arm projects the same
   // stable owner. The throwing arm's typed dummy owns nothing.
   if (value.kind === "unionNarrow") return emitter.canBorrowCallArgument(value.value);
+  const checkedNarrow = emitter.checkedNarrows.get(value);
+  if (checkedNarrow !== null && borrowsCheckedNarrow(emitter, value))
+    return emitter.canBorrowCallArgument(checkedNarrow.value);
   if (value.kind === "libCall") return value.fn === "error.nodeThrow";
   // A final field never changes outside constructors: while its object is
   // borrowable, so is the field's value. Nullable-pointer fields have no

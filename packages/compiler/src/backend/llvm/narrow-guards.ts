@@ -40,10 +40,19 @@ export function emitNarrowGuard(
   const expected = B.tmp();
   B.line(`${expected} = call i1 @llvm.expect.i1(i1 ${ok}, i1 true)`);
   const pass = B.newLabel("narrow.ok");
+  const msg = host.cstr(NARROW_GUARD_MESSAGES[kind]);
+  const shared = B.sharedTrapBlock(`narrow.bad:${kind}`, "narrow.bad", [
+    `call void @scr_trap(ptr ${msg})`,
+  ]);
+  if (shared !== null) {
+    B.condBr(expected, pass, shared);
+    B.startBlock(pass);
+    return;
+  }
   const fail = B.newLabel("narrow.bad");
   B.condBr(expected, pass, fail);
   B.startBlock(fail);
-  B.line(`call void @scr_trap(ptr ${host.cstr(NARROW_GUARD_MESSAGES[kind])})`);
+  B.line(`call void @scr_trap(ptr ${msg})`);
   B.terminate("unreachable");
   B.startBlock(pass);
 }
