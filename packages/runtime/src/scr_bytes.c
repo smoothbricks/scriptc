@@ -1780,52 +1780,20 @@ double scr_js_bytes_byte_offset(const ScrBytes *b) {
 }
 #endif
 
-ScrBytes *scr_dataview_new(ScrBytes *src, double byte_off, bool has_len, double byte_len) {
-  /* `x.buffer` names the ONE buffer behind x — for a view src that is its
-   * owner's storage, so indices stay buffer-relative exactly like JS. */
-  ScrBytes *owner = src->backing ? src->backing : src;
-#ifdef SCR_JS_OBJECT_MODEL
-  if (!scr_js_bytes_live(owner)) {
-    scr_js_bytes_throw_detached("DataView constructor");
-    return NULL;
-  }
-#endif
-  double buf_bytes = (double)(owner->len * scr_bytes_elem_size(owner->elem));
-  /* ToIndex on the offset; every bad value takes Node's ONE message
-   * (negative, > 2^53-1, Infinity, and past-the-end alike). */
-  double off = (byte_off != byte_off) ? 0 : trunc(byte_off);
-  if (!(off >= 0) || off > 9007199254740991.0 || off > buf_bytes) {
-    char num[32];
-    size_t numlen = scr_f64_to_str(off, num);
-    char msg[96];
-    int mlen = snprintf(msg, sizeof msg, "Start offset %.*s is outside the bounds of the buffer",
-                        (int)numlen, num);
-    scr_throw_error_msg(SCR_ERR_RANGE, msg, (size_t)mlen);
-    return NULL;
-  }
-  double len;
-  if (has_len) {
-    len = (byte_len != byte_len) ? 0 : trunc(byte_len);
-    if (!(len >= 0) || len > 9007199254740991.0 || off + len > buf_bytes) {
-      char num[32];
-      size_t numlen = scr_f64_to_str(len, num);
-      char msg[64];
-      int mlen = snprintf(msg, sizeof msg, "Invalid DataView length %.*s", (int)numlen, num);
-      scr_throw_error_msg(SCR_ERR_RANGE, msg, (size_t)mlen);
-      return NULL;
-    }
-  } else {
-    len = buf_bytes - off;
-  }
+/* Allocates a view over an already-resolved, live `owner` with validated
+ * byte offset `byte_off` and element count `len`. */
+static ScrBytes *scr_bytes_view_alloc(ScrBytes *owner, ScrBytesElem elem,
+                                      size_t byte_off, size_t len,
+                                      bool is_data_view, bool tracking) {
   ScrBytes *v = malloc(sizeof(ScrBytes));
   if (!v) SCR_OOM_RET(NULL);
   v->rc = 1;
-  v->len = (size_t)len; /* elem u8 — len IS the byte length */
-  v->elem = SCR_BYTES_U8;
-  v->data = (uint8_t *)((uintptr_t)owner->data + (size_t)off);
+  v->len = len;
+  v->elem = elem;
+  v->data = (uint8_t *)((uintptr_t)owner->data + byte_off);
   v->backing = scr_bytes_retain(owner);
   v->is_buffer = false;
-  v->is_data_view = true;
+  v->is_data_view = is_data_view;
   v->external = false;
   v->untransferable = false;
   v->shared = owner->shared;
@@ -1838,9 +1806,53 @@ ScrBytes *scr_dataview_new(ScrBytes *src, double byte_off, bool has_len, double 
   scr_live_bytes++;
 #endif
 #ifdef SCR_JS_OBJECT_MODEL
-  scr_js_buffer_register(v, !has_len);
+  scr_js_buffer_register(v, tracking);
+#else
+  (void)tracking;
 #endif
   return v;
+}
+
+ScrBytes *scr_dataview_new(ScrBytes *src, double byte_off, bool has_len, double byte_len) {
+  /* `x.buffer` names the ONE buffer behind x — for a view src that is its
+   * owner's storage, so indices stay buffer-relative exactly like JS. */
+  ScrBytes *owner = src->backing ? src->backing : src;
+#ifdef SCR_JS_OBJECT_MODEL
+  if (!scr_js_bytes_live(owner)) {
+    scr_js_bytes_throw_detached("DataView constructor");
+    return NULL;
+  }
+#endif
+  size_t buf_bytes = owner->len * scr_bytes_elem_size(owner->elem);
+  /* ToIndex on the offset; every bad value takes Node's ONE message
+   * (negative, > 2^53-1, Infinity, and past-the-end alike). */
+  double off = (byte_off != byte_off) ? 0 : trunc(byte_off);
+  if (!(off >= 0) || off > 9007199254740991.0 || (uint64_t)off > (uint64_t)buf_bytes) {
+    char num[32];
+    size_t numlen = scr_f64_to_str(off, num);
+    char msg[96];
+    int mlen = snprintf(msg, sizeof msg, "Start offset %.*s is outside the bounds of the buffer",
+                        (int)numlen, num);
+    scr_throw_error_msg(SCR_ERR_RANGE, msg, (size_t)mlen);
+    return NULL;
+  }
+  size_t off_bytes = (size_t)(uint64_t)off;
+  size_t len_bytes;
+  if (has_len) {
+    double len = (byte_len != byte_len) ? 0 : trunc(byte_len);
+    if (!(len >= 0) || len > 9007199254740991.0 || (uint64_t)len > (uint64_t)(buf_bytes - off_bytes)) {
+      char num[32];
+      size_t numlen = scr_f64_to_str(len, num);
+      char msg[64];
+      int mlen = snprintf(msg, sizeof msg, "Invalid DataView length %.*s", (int)numlen, num);
+      scr_throw_error_msg(SCR_ERR_RANGE, msg, (size_t)mlen);
+      return NULL;
+    }
+    len_bytes = (size_t)(uint64_t)len;
+  } else {
+    len_bytes = buf_bytes - off_bytes;
+  }
+  return scr_bytes_view_alloc(owner, SCR_BYTES_U8, off_bytes, len_bytes, true, !has_len);
 }
 
 /* A view's RangeError naming a number as JavaScript prints it. */
@@ -1852,32 +1864,43 @@ static void scr_bytes_view_range_error(const char *prefix, double value, const c
   scr_throw_error_msg(SCR_ERR_RANGE, msg, (size_t)mlen);
 }
 
-bool scr_bytes_view_offset_check(ScrBytesElem elem, double offset) {
+static bool scr_bytes_view_offset_to_index(ScrBytesElem elem, double offset, uint64_t *off_out) {
   double off = isnan(offset) ? 0 : trunc(offset);
   if (!(off >= 0) || off > 9007199254740991.0) {
     scr_bytes_view_range_error("Start offset ", offset, " is outside the bounds of the buffer");
     return false;
   }
+  uint64_t off_u64 = (uint64_t)off;
   size_t width = scr_bytes_elem_size(elem);
-  if (fmod(off, (double)width) != 0) {
+  if ((off_u64 & (uint64_t)(width - 1)) != 0) {
     char msg[96];
     int mlen = snprintf(msg, sizeof msg, "start offset of %s should be a multiple of %zu",
                         scr_bytes_elem_name(elem), width);
     scr_throw_error_msg(SCR_ERR_RANGE, msg, (size_t)mlen);
     return false;
   }
+  *off_out = off_u64;
   return true;
 }
 
+bool scr_bytes_view_offset_check(ScrBytesElem elem, double offset) {
+  uint64_t ignored;
+  return scr_bytes_view_offset_to_index(elem, offset, &ignored);
+}
+
 ScrBytes *scr_bytes_buffer_view(ScrBytes *src, ScrBytesElem elem,
-                               double offset, bool has_len, double length) {
+                                double offset, bool has_len, double length) {
   ScrBytes *owner = src->backing ? src->backing : src;
-  if (!scr_bytes_view_offset_check(elem, offset)) return NULL;
-  double off = isnan(offset) ? 0 : trunc(offset);
-  double count = has_len ? (isnan(length) ? 0 : trunc(length)) : 0;
-  if (has_len && (!(count >= 0) || count > 9007199254740991.0)) {
-    scr_bytes_view_range_error("Invalid typed array length: ", length, "");
-    return NULL;
+  uint64_t off_u64;
+  if (!scr_bytes_view_offset_to_index(elem, offset, &off_u64)) return NULL;
+  uint64_t count_u64 = 0;
+  if (has_len) {
+    double count = isnan(length) ? 0 : trunc(length);
+    if (!(count >= 0) || count > 9007199254740991.0) {
+      scr_bytes_view_range_error("Invalid typed array length: ", length, "");
+      return NULL;
+    }
+    count_u64 = (uint64_t)count;
   }
 #ifdef SCR_JS_OBJECT_MODEL
   if (!scr_js_bytes_live(owner)) {
@@ -1889,34 +1912,30 @@ ScrBytes *scr_bytes_buffer_view(ScrBytes *src, ScrBytesElem elem,
   bool tracking = false;
 #endif
   size_t width = scr_bytes_elem_size(elem);
-  double available = scr_bytes_byte_len(owner);
-  if (!has_len && !tracking && fmod(available, (double)width) != 0) {
+  size_t avail_bytes = owner->len * scr_bytes_elem_size(owner->elem);
+  if (!has_len && !tracking && (avail_bytes & (width - 1)) != 0) {
     char msg[96];
     int mlen = snprintf(msg, sizeof msg, "byte length of %s should be a multiple of %zu",
                         scr_bytes_elem_name(elem), width);
     scr_throw_error_msg(SCR_ERR_RANGE, msg, (size_t)mlen);
     return NULL;
   }
-  if (!has_len && off > available) {
+  if (!has_len && off_u64 > (uint64_t)avail_bytes) {
     scr_bytes_view_range_error("Start offset ", offset, " is outside the bounds of the buffer");
     return NULL;
   }
-  if (has_len && off + count * (double)width > available) {
-    scr_bytes_view_range_error("Invalid typed array length: ", length, "");
-    return NULL;
+  size_t elem_len;
+  if (has_len) {
+    if (off_u64 > (uint64_t)avail_bytes ||
+        count_u64 > (uint64_t)((avail_bytes - (size_t)off_u64) / width)) {
+      scr_bytes_view_range_error("Invalid typed array length: ", length, "");
+      return NULL;
+    }
+    elem_len = (size_t)count_u64;
+  } else {
+    elem_len = (avail_bytes - (size_t)off_u64) / width;
   }
-  ScrBytes *view = scr_dataview_new(owner, off, true,
-      has_len ? count * (double)width : available - off);
-  if (!view) return NULL;
-  view->elem = elem;
-  view->len /= width;
-  view->is_data_view = false;
-  /* The initial registration (inside scr_dataview_new) recorded a byte
-   * view; this one states the element kind and the tracking flag. */
-#ifdef SCR_JS_OBJECT_MODEL
-  scr_js_buffer_register(view, !has_len);
-#endif
-  return view;
+  return scr_bytes_view_alloc(owner, elem, (size_t)off_u64, elem_len, false, !has_len);
 }
 
 #ifdef SCR_JS_OBJECT_MODEL
