@@ -2839,3 +2839,1054 @@ export function readUnattestedBufNum(buf: Buffer, off: number): CheckFree<NoThro
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("CheckFree does not grant !invariant.load on local temporary views", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-checkfree-local-len-"));
+  try {
+    await linkScriptcTypes(dir);
+
+    // Local temporary view length must not receive !invariant.load purely from CheckFree,
+    // while a borrowed parameter keeps !invariant.load when headers are immutable.
+    const localLenEntry = join(dir, "local-len.ts");
+    const localLenSource = `import type { CheckFree } from "@scriptc/types";
+export function localViewLength(n: number): CheckFree<number> {
+  let sum = 0;
+  for (let i = 0; i < 2; i++) {
+    const tmp = new Uint8Array(i === 0 ? n : n + 4);
+    sum += tmp.length;
+  }
+  return sum;
+}
+export function paramViewLength(buf: Uint8Array): CheckFree<number> {
+  return buf.length;
+}
+`;
+    await writeFile(localLenEntry, localLenSource);
+    const localLenFacts = literalFacts([
+      {
+        path: localLenEntry,
+        text: localLenSource,
+        functions: [
+          {
+            name: "localViewLength",
+            span: spanOf(localLenSource, "export function localViewLength"),
+            checkFree: true,
+            requirements: null,
+            accesses: [],
+          },
+          {
+            name: "paramViewLength",
+            span: spanOf(localLenSource, "export function paramViewLength"),
+            checkFree: true,
+            requirements: null,
+            accesses: [],
+          },
+        ],
+      },
+    ]);
+    const localLenLlPath = join(dir, "local-len.ll");
+    const localLenRes = await compile(localLenEntry, {
+      outDir: dir,
+      outPath: localLenLlPath,
+      outputKind: "llvm",
+      keepExports: true,
+      facts: localLenFacts,
+      requireProofs: true,
+    });
+    if (!localLenRes.ok) {
+      throw new Error(localLenRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const localLenLl = await readFile(localLenLlPath, "utf8");
+    expect(extractFn(localLenLl, "localViewLength")).not.toContain("!invariant.load");
+    expect(extractFn(localLenLl, "paramViewLength")).toContain("!invariant.load");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("CheckFree does not assume Record or unattested TypedArray reads are present under --require-proofs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-checkfree-strict-presence-"));
+  try {
+    await linkScriptcTypes(dir);
+
+    // CheckFree must not treat Record<string, number> lookups or unattested TypedArray reads
+    // as guaranteed present or non-throwing under --facts --require-proofs, while legitimately
+    // attested TypedArray reads still elide bounds checks and keep integer ranges.
+    const presenceEntry = join(dir, "presence.ts");
+    const presenceSource = `import type { CheckFree } from "@scriptc/types";
+export function readRecord(rec: Record<string, number>, key: string): CheckFree<number> {
+  const v = rec[key];
+  return v === undefined ? -1 : v;
+}
+export function unattestedRead(buf: Uint8Array, i: number): CheckFree<number> {
+  const v = buf[i];
+  return v === undefined ? -1 : v;
+}
+export function unattestedBigInt(buf: Uint8Array, j: number): CheckFree<bigint> {
+  const x = buf[j]!;
+  return BigInt(x);
+}
+export function attestedSum(arr: Uint8Array, k: number): CheckFree<number> {
+  return arr[k]! + 1;
+}
+const b = new Uint8Array([10, 20, 30, 40]);
+let bigThrew = "ok";
+try { unattestedBigInt(b, 10); } catch { bigThrew = "threw"; }
+console.log(
+  readRecord({ a: 7 }, "a"),
+  readRecord({ a: 7 }, "missing"),
+  unattestedRead(b, 2),
+  unattestedRead(b, 10),
+  bigThrew,
+  attestedSum(b, 1),
+);
+`;
+    await writeFile(presenceEntry, presenceSource);
+    const presenceFacts = literalFacts([
+      {
+        path: presenceEntry,
+        text: presenceSource,
+        functions: [
+          {
+            name: "readRecord",
+            span: spanOf(presenceSource, "export function readRecord"),
+            checkFree: true,
+            requirements: null,
+            accesses: [],
+          },
+          {
+            name: "unattestedRead",
+            span: spanOf(presenceSource, "export function unattestedRead"),
+            checkFree: true,
+            requirements: null,
+            accesses: [],
+          },
+          {
+            name: "unattestedBigInt",
+            span: spanOf(presenceSource, "export function unattestedBigInt"),
+            checkFree: true,
+            requirements: null,
+            accesses: [],
+          },
+          {
+            name: "attestedSum",
+            span: spanOf(presenceSource, "export function attestedSum"),
+            checkFree: true,
+            requirements: null,
+            accesses: [
+              {
+                span: spanOf(presenceSource, "arr[k]"),
+                kind: "typedArrayGet",
+                width: 1,
+                receiver: "arr",
+              },
+            ],
+          },
+        ],
+      },
+    ]);
+    const presenceLlPath = join(dir, "presence.ll");
+    const presenceLlRes = await compile(presenceEntry, {
+      outDir: dir,
+      outPath: presenceLlPath,
+      outputKind: "llvm",
+      keepExports: true,
+      facts: presenceFacts,
+      requireProofs: true,
+    });
+    if (!presenceLlRes.ok) {
+      throw new Error(presenceLlRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const presenceLl = await readFile(presenceLlPath, "utf8");
+    const attestedLl = extractFn(presenceLl, "attestedSum");
+    expect(attestedLl).not.toContain("bytes.read.invalid");
+    expect(attestedLl).not.toContain("@scr_bytes_get");
+
+    const presenceBin = join(dir, "presence-bin");
+    const presenceBinRes = await compile(presenceEntry, {
+      outDir: dir,
+      outPath: presenceBin,
+      outputKind: "exe",
+      optimization: "release",
+      facts: presenceFacts,
+      requireProofs: true,
+    });
+    if (!presenceBinRes.ok) {
+      throw new Error(presenceBinRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const presenceRun = spawnSync(presenceBin, { encoding: "utf8" });
+    expect(presenceRun.status, presenceRun.stderr).toBe(0);
+    expect(presenceRun.stdout.trim()).toBe("7 -1 30 -1 threw 21");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("CheckFree<NoThrow> refuses unattested BigInt(buf[i]!) via a local while accepting attested reads", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-checkfree-nt-bigint-"));
+  try {
+    await linkScriptcTypes(dir);
+
+    const ntEntry = join(dir, "nt-bigint-read.ts");
+    const ntSource = `import type { CheckFree, NoThrow } from "@scriptc/types";
+export function unattestedBigInt(buf: Uint8Array, i: number): CheckFree<NoThrow<bigint>> {
+  const x = buf[i]!;
+  return BigInt(x);
+}
+export function attestedBigInt(arr: Uint8Array, k: number): CheckFree<NoThrow<bigint>> {
+  const x = arr[k]!;
+  return BigInt(x);
+}
+`;
+    await writeFile(ntEntry, ntSource);
+    const ntFacts = literalFacts([
+      {
+        path: ntEntry,
+        text: ntSource,
+        functions: [
+          {
+            name: "unattestedBigInt",
+            span: spanOf(ntSource, "export function unattestedBigInt"),
+            checkFree: true,
+            requirements: null,
+            accesses: [],
+          },
+          {
+            name: "attestedBigInt",
+            span: spanOf(ntSource, "export function attestedBigInt"),
+            checkFree: true,
+            requirements: null,
+            accesses: [
+              {
+                span: spanOf(ntSource, "arr[k]"),
+                kind: "typedArrayGet",
+                width: 1,
+                receiver: "arr",
+              },
+            ],
+          },
+        ],
+      },
+    ]);
+    const ntRes = await compile(ntEntry, {
+      outDir: dir,
+      outPath: join(dir, "nt.ll"),
+      outputKind: "llvm",
+      keepExports: true,
+      facts: ntFacts,
+      requireProofs: true,
+    });
+    expect(ntRes.ok).toBe(false);
+    if (!ntRes.ok) {
+      const msgs = ntRes.diagnostics.filter((d) => d.code === "SC7001").map((d) => d.message);
+      expect(
+        msgs.some((m) => m.includes("'unattestedBigInt'")),
+        msgs.join("\n"),
+      ).toBe(true);
+      expect(
+        msgs.some((m) => m.includes("'attestedBigInt'")),
+        msgs.join("\n"),
+      ).toBe(false);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("CheckFree reloads headers across ArrayBuffer.transfer detach and range-checks signed/unsigned BigInt overflow", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-checkfree-detach-overflow-"));
+  try {
+    await linkScriptcTypes(dir);
+
+    const detachEntry = join(dir, "detach-and-overflow.ts");
+    const detachSource = `import type { CheckFree } from "@scriptc/types";
+const ab: ArrayBuffer = new ArrayBuffer(8, { maxByteLength: 8 });
+const view = new Uint8Array(ab);
+view[0] = 42;
+function detach(): void {
+  ab.transfer(0);
+}
+export function readAcrossDetach(buf: Uint8Array): CheckFree<number> {
+  const before = buf.length;
+  detach();
+  const after = buf.length;
+  return before * 100 + after;
+}
+export function writeBigOverflowU64(buf: Buffer, val: bigint): CheckFree<number> {
+  return buf.writeBigUInt64LE(val, 0);
+}
+export function writeBigOverflowI64(buf: Buffer, val: bigint): CheckFree<number> {
+  return buf.writeBigInt64LE(val, 0);
+}
+const b = Buffer.alloc(8);
+let uHi = "ok";
+try { writeBigOverflowU64(b, 1n << 64n); } catch { uHi = "threw"; }
+let iHi = "ok";
+try { writeBigOverflowI64(b, 1n << 63n); } catch { iHi = "threw"; }
+console.log(readAcrossDetach(view), uHi, iHi);
+`;
+    await writeFile(detachEntry, detachSource);
+    const detachFacts = literalFacts([
+      {
+        path: detachEntry,
+        text: detachSource,
+        functions: [
+          {
+            name: "readAcrossDetach",
+            span: spanOf(detachSource, "export function readAcrossDetach"),
+            checkFree: true,
+            requirements: null,
+            accesses: [],
+          },
+          {
+            name: "writeBigOverflowU64",
+            span: spanOf(detachSource, "export function writeBigOverflowU64"),
+            checkFree: true,
+            requirements: null,
+            accesses: [
+              {
+                span: spanOf(detachSource, "buf.writeBigUInt64LE(val, 0)"),
+                kind: "bufferWrite",
+                width: 8,
+                receiver: "buf",
+              },
+            ],
+          },
+          {
+            name: "writeBigOverflowI64",
+            span: spanOf(detachSource, "export function writeBigOverflowI64"),
+            checkFree: true,
+            requirements: null,
+            accesses: [
+              {
+                span: spanOf(detachSource, "buf.writeBigInt64LE(val, 0)"),
+                kind: "bufferWrite",
+                width: 8,
+                receiver: "buf",
+              },
+            ],
+          },
+        ],
+      },
+    ]);
+    const detachBin = join(dir, "detach-bin");
+    const detachBinRes = await compile(detachEntry, {
+      outDir: dir,
+      outPath: detachBin,
+      outputKind: "exe",
+      optimization: "release",
+      facts: detachFacts,
+      requireProofs: true,
+    });
+    if (!detachBinRes.ok) {
+      throw new Error(detachBinRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const detachRun = spawnSync(detachBin, { encoding: "utf8" });
+    expect(detachRun.status, detachRun.stderr).toBe(0);
+    expect(detachRun.stdout.trim()).toBe("800 threw threw");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("attested TypedArray read outside CheckFree does not grant integer range for non-integer index", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-attested-non-checkfree-"));
+  try {
+    await linkScriptcTypes(dir);
+
+    // 1. NoThrow must still refuse BigInt(two[j]!) when the function is NOT CheckFree and j is
+    //    not a proven integer, while accepting the same attested read when j is Int32.
+    const ntEntry = join(dir, "nt.ts");
+    const ntSource = `import type { Int32, NoThrow } from "@scriptc/types";
+export function big(two: Uint8Array, j: number): NoThrow<bigint> {
+  const x = two[j]!;
+  return BigInt(x);
+}
+export function bigLoop(four: Uint8Array, q: number): NoThrow<bigint> {
+  let acc = 0;
+  for (let i = 0; i < 3; i++) {
+    acc = four[q]!;
+  }
+  return BigInt(acc);
+}
+export function bigInt(three: Uint8Array, m: Int32): NoThrow<bigint> {
+  const x = three[m]!;
+  return BigInt(x);
+}
+`;
+    await writeFile(ntEntry, ntSource);
+    const ntFacts = literalFacts([
+      {
+        path: ntEntry,
+        text: ntSource,
+        functions: [
+          {
+            name: "big",
+            span: spanOf(ntSource, "export function big"),
+            checkFree: false,
+            requirements: null,
+            accesses: [
+              {
+                span: spanOf(ntSource, "two[j]"),
+                kind: "typedArrayGet",
+                width: 1,
+                receiver: "two",
+              },
+            ],
+          },
+          {
+            name: "bigLoop",
+            span: spanOf(ntSource, "export function bigLoop"),
+            checkFree: false,
+            requirements: null,
+            accesses: [
+              {
+                span: spanOf(ntSource, "four[q]"),
+                kind: "typedArrayGet",
+                width: 1,
+                receiver: "four",
+              },
+            ],
+          },
+          {
+            name: "bigInt",
+            span: spanOf(ntSource, "export function bigInt"),
+            checkFree: false,
+            requirements: null,
+            accesses: [
+              {
+                span: spanOf(ntSource, "three[m]"),
+                kind: "typedArrayGet",
+                width: 1,
+                receiver: "three",
+              },
+            ],
+          },
+        ],
+      },
+    ]);
+    const ntRes = await compile(ntEntry, {
+      outDir: dir,
+      outPath: join(dir, "nt.ll"),
+      outputKind: "llvm",
+      keepExports: true,
+      facts: ntFacts,
+      requireProofs: true,
+    });
+    expect(ntRes.ok).toBe(false);
+    if (!ntRes.ok) {
+      const msgs = ntRes.diagnostics.filter((d) => d.code === "SC7001").map((d) => d.message);
+      expect(
+        msgs.some((m) => m.includes("'big'")),
+        msgs.join("\n"),
+      ).toBe(true);
+      expect(
+        msgs.some((m) => m.includes("'bigLoop'")),
+        msgs.join("\n"),
+      ).toBe(true);
+      expect(
+        msgs.some((m) => m.includes("'bigInt'")),
+        msgs.join("\n"),
+      ).toBe(false);
+    }
+
+    // 2. Runtime behavior: fractional index 0.5 in non-CheckFree attested read still yields NaN
+    //    and throws RangeError in BigInt(two[0.5]!), matching Node.
+    const runEntry = join(dir, "run.ts");
+    const runSource = `export function direct(src: Uint8Array, k: number): number {
+  const table = new Uint8Array(256);
+  table[0] = 9;
+  return table[src[k]!]!;
+}
+export function toBig(two: Uint8Array, j: number): bigint {
+  const x = two[j]!;
+  return BigInt(x);
+}
+const b = new Uint8Array([0, 1, 2]);
+let bigThrew = "ok";
+try { toBig(b, 0.5); } catch { bigThrew = "threw"; }
+console.log(String(direct(b, 0.5)), bigThrew);
+`;
+    await writeFile(runEntry, runSource);
+    const runFacts = literalFacts([
+      {
+        path: runEntry,
+        text: runSource,
+        functions: [
+          {
+            name: "direct",
+            span: spanOf(runSource, "export function direct"),
+            checkFree: false,
+            requirements: null,
+            accesses: [
+              {
+                span: spanOf(runSource, "src[k]"),
+                kind: "typedArrayGet",
+                width: 1,
+                receiver: "src",
+              },
+            ],
+          },
+          {
+            name: "toBig",
+            span: spanOf(runSource, "export function toBig"),
+            checkFree: false,
+            requirements: null,
+            accesses: [
+              {
+                span: spanOf(runSource, "two[j]"),
+                kind: "typedArrayGet",
+                width: 1,
+                receiver: "two",
+              },
+            ],
+          },
+        ],
+      },
+    ]);
+    const runBin = join(dir, "run-bin");
+    const runRes = await compile(runEntry, {
+      outDir: dir,
+      outPath: runBin,
+      outputKind: "exe",
+      optimization: "release",
+      facts: runFacts,
+      requireProofs: true,
+    });
+    if (!runRes.ok) {
+      throw new Error(runRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const exec = spawnSync(runBin, { encoding: "utf8" });
+    expect(exec.status, exec.stderr).toBe(0);
+    expect(exec.stdout.trim()).toBe("NaN threw");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("nodeUnitStore isolates proof mode and facts identity under SCRIPTC_INCR_LOWERING=1", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-unit-store-facts-"));
+  const cacheDir = join(dir, "cache");
+  const prevCache = process.env["SCRIPTC_CACHE_DIR"];
+  const prevIncr = process.env["SCRIPTC_INCR_LOWERING"];
+  const prevVerify = process.env["SCRIPTC_INCR_VERIFY"];
+  try {
+    await linkScriptcTypes(dir);
+    process.env["SCRIPTC_CACHE_DIR"] = cacheDir;
+    process.env["SCRIPTC_INCR_LOWERING"] = "1";
+    process.env["SCRIPTC_INCR_VERIFY"] = "1";
+
+    const entry = join(dir, "main.ts");
+    const source = `import type { CheckFree, Int32 } from "@scriptc/types";
+export function unattestedRead(buf: Uint8Array, i: number): CheckFree<number> {
+  const v = buf[i];
+  return v === undefined ? -1 : v;
+}
+console.log(unattestedRead(new Uint8Array([10, 20]), 5));
+`;
+    await writeFile(entry, source);
+
+    const factsEmpty = literalFacts([
+      {
+        path: entry,
+        text: source,
+        functions: [
+          {
+            name: "unattestedRead",
+            span: spanOf(source, "export function unattestedRead"),
+            checkFree: true,
+            requirements: null,
+            accesses: [],
+          },
+        ],
+      },
+    ]);
+    const factsAttested = literalFacts([
+      {
+        path: entry,
+        text: source,
+        functions: [
+          {
+            name: "unattestedRead",
+            span: spanOf(source, "export function unattestedRead"),
+            checkFree: true,
+            requirements: null,
+            accesses: [
+              {
+                span: spanOf(source, "buf[i]"),
+                kind: "typedArrayGet",
+                width: 1,
+                receiver: "buf",
+              },
+            ],
+          },
+        ],
+      },
+    ]);
+
+    // 1. Fresh-cache control with { facts: factsEmpty } (note: requireProofs NOT explicitly set).
+    const controlPath = join(dir, "control.ll");
+    const controlRes = await compile(entry, {
+      outDir: dir,
+      outPath: controlPath,
+      outputKind: "llvm",
+      keepExports: true,
+      facts: factsEmpty,
+    });
+    if (!controlRes.ok) {
+      throw new Error(controlRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const controlFn = extractFn(await readFile(controlPath, "utf8"), "unattestedRead");
+
+    // 2. Three no-facts builds populate the unit store with the lax CheckFree unit.
+    for (let n = 0; n < 3; n++) {
+      const laxRes = await compile(entry, {
+        outDir: dir,
+        outPath: join(dir, `lax-${n}.ll`),
+        outputKind: "llvm",
+        keepExports: true,
+      });
+      if (!laxRes.ok) {
+        throw new Error(laxRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+      }
+    }
+
+    // 3. Building with { facts: factsEmpty } must NOT replay the lax unit (and must not trip SC9001).
+    const strictPath = join(dir, "strict.ll");
+    const strictRes = await compile(entry, {
+      outDir: dir,
+      outPath: strictPath,
+      outputKind: "llvm",
+      keepExports: true,
+      facts: factsEmpty,
+    });
+    if (!strictRes.ok) {
+      throw new Error(strictRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const strictFn = extractFn(await readFile(strictPath, "utf8"), "unattestedRead");
+    expect(strictFn).toBe(controlFn);
+    expect(strictFn).not.toContain("@llvm.trap");
+
+    // 4. Switching to factsAttested in the same unit cache must NOT replay factsEmpty's unit.
+    const attestedPath = join(dir, "attested.ll");
+    const attestedRes = await compile(entry, {
+      outDir: dir,
+      outPath: attestedPath,
+      outputKind: "llvm",
+      keepExports: true,
+      facts: factsAttested,
+    });
+    if (!attestedRes.ok) {
+      throw new Error(attestedRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const attestedLl = await readFile(attestedPath, "utf8");
+    expect(attestedLl).toMatch(/^define [^@\n]*@unattestedRead\b/m);
+    expect(attestedLl).toMatch(/^define [^\n]*i32 @unattestedRead\(/m);
+
+    // 5. Switching back from factsAttested to factsEmpty in the same unit cache must NOT replay
+    //    factsAttested's unit (and must not trip SC9001).
+    const strictAgainPath = join(dir, "strict-again.ll");
+    const strictAgainRes = await compile(entry, {
+      outDir: dir,
+      outPath: strictAgainPath,
+      outputKind: "llvm",
+      keepExports: true,
+      facts: factsEmpty,
+    });
+    if (!strictAgainRes.ok) {
+      throw new Error(strictAgainRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const strictAgainFn = extractFn(await readFile(strictAgainPath, "utf8"), "unattestedRead");
+    expect(strictAgainFn).toBe(controlFn);
+  } finally {
+    if (prevCache === undefined) delete process.env["SCRIPTC_CACHE_DIR"];
+    else process.env["SCRIPTC_CACHE_DIR"] = prevCache;
+    if (prevIncr === undefined) delete process.env["SCRIPTC_INCR_LOWERING"];
+    else process.env["SCRIPTC_INCR_LOWERING"] = prevIncr;
+    if (prevVerify === undefined) delete process.env["SCRIPTC_INCR_VERIFY"];
+    else process.env["SCRIPTC_INCR_VERIFY"] = prevVerify;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("fully attested CheckFree kernels preserve i32 export ABI and zero-union codegen under --facts --require-proofs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-checkfree-attested-abi-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "kernels.ts");
+    const source = `import type { CheckFree, Int32 } from "@scriptc/types";
+export function lookup(table: Uint8Array, src: Uint8Array, k: number): CheckFree<number> {
+  return table[src[k]!]!;
+}
+export function first(one: Uint8Array, j: number): CheckFree<number> {
+  return one[j]!;
+}
+export function callFirst(two: Uint8Array): CheckFree<number> {
+  return (first(two, 0) + 1) | 0;
+}
+export function label(four: Uint8Array, m: number): CheckFree<string> {
+  return "v" + four[m];
+}
+export function pick(three: Uint8Array, p: number): CheckFree<number> {
+  const v = three[p];
+  return v === undefined ? -1 : v;
+}
+export function attestedNonCheckFree(five: Uint8Array, idx: Int32): number {
+  return five[idx]!;
+}
+export function attestedInt32Contract(six: Uint8Array, idx: Int32): Int32 {
+  return six[idx]!;
+}
+const tbl = new Uint8Array(256);
+tbl[7] = 42;
+const src = new Uint8Array([7, 3]);
+console.log(
+  lookup(tbl, src, 0),
+  first(src, 1),
+  callFirst(src),
+  label(src, 0),
+  pick(src, 1),
+  attestedNonCheckFree(src, 0 | 0),
+  attestedInt32Contract(src, 1 | 0),
+);
+`;
+    await writeFile(entry, source);
+    const facts = literalFacts([
+      {
+        path: entry,
+        text: source,
+        functions: [
+          {
+            name: "lookup",
+            span: spanOf(source, "export function lookup"),
+            checkFree: true,
+            requirements: null,
+            accesses: [
+              {
+                span: spanOf(source, "src[k]"),
+                kind: "typedArrayGet",
+                width: 1,
+                receiver: "src",
+              },
+              {
+                span: spanOf(source, "table[src[k]!]"),
+                kind: "typedArrayGet",
+                width: 1,
+                receiver: "table",
+              },
+            ],
+          },
+          {
+            name: "first",
+            span: spanOf(source, "export function first"),
+            checkFree: true,
+            requirements: null,
+            accesses: [
+              {
+                span: spanOf(source, "one[j]"),
+                kind: "typedArrayGet",
+                width: 1,
+                receiver: "one",
+              },
+            ],
+          },
+          {
+            name: "callFirst",
+            span: spanOf(source, "export function callFirst"),
+            checkFree: true,
+            requirements: null,
+            accesses: [],
+          },
+          {
+            name: "label",
+            span: spanOf(source, "export function label"),
+            checkFree: true,
+            requirements: null,
+            accesses: [
+              {
+                span: spanOf(source, "four[m]"),
+                kind: "typedArrayGet",
+                width: 1,
+                receiver: "four",
+              },
+            ],
+          },
+          {
+            name: "pick",
+            span: spanOf(source, "export function pick"),
+            checkFree: true,
+            requirements: null,
+            accesses: [
+              {
+                span: spanOf(source, "three[p]"),
+                kind: "typedArrayGet",
+                width: 1,
+                receiver: "three",
+              },
+            ],
+          },
+          {
+            name: "attestedNonCheckFree",
+            span: spanOf(source, "export function attestedNonCheckFree"),
+            checkFree: false,
+            requirements: null,
+            accesses: [
+              {
+                span: spanOf(source, "five[idx]"),
+                kind: "typedArrayGet",
+                width: 1,
+                receiver: "five",
+              },
+            ],
+          },
+          {
+            name: "attestedInt32Contract",
+            span: spanOf(source, "export function attestedInt32Contract"),
+            checkFree: false,
+            requirements: null,
+            accesses: [
+              {
+                span: spanOf(source, "six[idx]"),
+                kind: "typedArrayGet",
+                width: 1,
+                receiver: "six",
+              },
+            ],
+          },
+        ],
+      },
+    ]);
+
+    const llPath = join(dir, "kernels.ll");
+    const llRes = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+      keepExports: true,
+      facts,
+      requireProofs: true,
+    });
+    if (!llRes.ok) {
+      throw new Error(llRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const ll = await readFile(llPath, "utf8");
+    // Exported ABI stays i32 (not regressed to double).
+    expect(ll).toMatch(/^define [^\n]*i32 @lookup\(/m);
+    expect(ll).toMatch(/^define [^\n]*i32 @first\(/m);
+    expect(ll).toMatch(/^define [^\n]*i32 @callFirst\(/m);
+    expect(ll).toMatch(/^define [^\n]*i32 @pick\(/m);
+    expect(ll).toMatch(/^define [^\n]*i32 @attestedNonCheckFree\(/m);
+    // callFirst calls the i32 specialization of first directly.
+    expect(extractFn(ll, "callFirst")).toMatch(/call i32 @sc_b?f_first\.i32\(/);
+    // label avoids optional-union boxing on the attested read.
+    const labelLl = extractFn(ll, "label");
+    expect(labelLl).not.toContain("%ScrUnion");
+    expect(labelLl).not.toContain("@scr_union_new");
+
+    const binPath = join(dir, "kernels-bin");
+    const binRes = await compile(entry, {
+      outDir: dir,
+      outPath: binPath,
+      outputKind: "exe",
+      optimization: "release",
+      facts,
+      requireProofs: true,
+    });
+    if (!binRes.ok) {
+      throw new Error(binRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const run = spawnSync(binPath, { encoding: "utf8" });
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.stdout.trim()).toBe("42 3 8 v7 3 7 3");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("CheckFree does not assume Record presence without --require-proofs, and static libraries enforce per-read facts", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-checkfree-record-and-lib-"));
+  try {
+    await linkScriptcTypes(dir);
+
+    // 1. Without --facts or --require-proofs, Record<string, number> inside a CheckFree function
+    //    must still observe undefined (not NaN).
+    const recEntry = join(dir, "rec.ts");
+    const recSource = `import type { CheckFree } from "@scriptc/types";
+export function readRecord(rec: Record<string, number>, key: string): CheckFree<number> {
+  const v = rec[key];
+  return v === undefined ? -1 : v;
+}
+console.log(readRecord({ a: 7 }, "a"), readRecord({ a: 7 }, "missing"));
+`;
+    await writeFile(recEntry, recSource);
+    const recBin = join(dir, "rec-bin");
+    const recRes = await compile(recEntry, {
+      outDir: dir,
+      outPath: recBin,
+      outputKind: "exe",
+      optimization: "release",
+    });
+    if (!recRes.ok) {
+      throw new Error(recRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const recRun = spawnSync(recBin, { encoding: "utf8" });
+    expect(recRun.status, recRun.stderr).toBe(0);
+    expect(recRun.stdout.trim()).toBe("7 -1");
+
+    // 2. Library path (compileLibrary) under --facts --require-proofs refuses unattested
+    //    BigInt(buf[i]!) under NoThrow and accepts attested reads.
+    const libEntry = join(dir, "lib.ts");
+    const libProfile = join(dir, "profile.json");
+    const libSource = `import type { CheckFree, NoThrow } from "@scriptc/types";
+function unattestedBig(buf: Uint8Array, i: number): CheckFree<NoThrow<bigint>> {
+  const x = buf[i]!;
+  return BigInt(x);
+}
+export function run(i: number): number {
+  return Number(unattestedBig(new Uint8Array(4), i));
+}
+`;
+    await writeFile(libEntry, libSource);
+    await writeFile(
+      libProfile,
+      JSON.stringify({
+        profile_format: 1,
+        name: "strict-lib",
+        entry: "lib.ts",
+        emission: "llvm",
+        abi: {
+          prefix: "slib_",
+          init_symbol: "slib_init",
+          sink_register_symbol: "slib_set_panic_sink",
+          collect_symbol: null,
+          result_reset_symbol: null,
+        },
+        exports: [{ export: "run", symbol: "slib_run", params: ["f64"], returns: "f64" }],
+      }),
+    );
+    const libFactsUnattested = literalFacts([
+      {
+        path: libEntry,
+        text: libSource,
+        functions: [
+          {
+            name: "unattestedBig",
+            span: spanOf(libSource, "function unattestedBig"),
+            checkFree: true,
+            requirements: null,
+            accesses: [],
+          },
+        ],
+      },
+    ]);
+    const libRefused = await compileLibrary({
+      profilePath: libProfile,
+      outDir: dir,
+      facts: libFactsUnattested,
+      requireProofs: true,
+    });
+    expect(libRefused.ok).toBe(false);
+    if (!libRefused.ok) {
+      expect(
+        libRefused.diagnostics.some(
+          (d) => d.code === "SC7001" && d.message.includes("'unattestedBig'"),
+        ),
+        JSON.stringify(libRefused.diagnostics),
+      ).toBe(true);
+    }
+
+    const libFactsAttested = literalFacts([
+      {
+        path: libEntry,
+        text: libSource,
+        functions: [
+          {
+            name: "unattestedBig",
+            span: spanOf(libSource, "function unattestedBig"),
+            checkFree: true,
+            requirements: null,
+            accesses: [
+              {
+                span: spanOf(libSource, "buf[i]"),
+                kind: "typedArrayGet",
+                width: 1,
+                receiver: "buf",
+              },
+            ],
+          },
+        ],
+      },
+    ]);
+    const libAccepted = await compileLibrary({
+      profilePath: libProfile,
+      outDir: dir,
+      facts: libFactsAttested,
+      requireProofs: true,
+    });
+    expect(libAccepted.ok).toBe(true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("mutable byte fields in CheckFree and reassigned byte parameters do not carry !invariant.load on .length", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-invariant-len-guards-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "views.ts");
+    const source = `import type { CheckFree } from "@scriptc/types";
+class Holder {
+  scratch: Uint8Array;
+  readonly fixed: Uint8Array;
+  constructor(a: Uint8Array) {
+    this.scratch = a;
+    this.fixed = a;
+  }
+  swap(next: Uint8Array): void {
+    this.scratch = next;
+  }
+}
+export function mutableFieldLen(h: Holder): CheckFree<number> {
+  return h.scratch.length;
+}
+export function fixedFieldLen(h: Holder): CheckFree<number> {
+  return h.fixed.length;
+}
+export function reassignedHolderLen(h: Holder, o: Holder): number {
+  h = o;
+  return h.fixed.length;
+}
+export function reassignedParamLen(buf: Uint8Array, n: number): number {
+  buf = new Uint8Array(n);
+  const len = buf.length;
+  buf = new Uint8Array(1);
+  return len + buf.length;
+}
+export function stableParamLen(buf: Uint8Array): number {
+  return buf.length;
+}
+export function keepSwap(h: Holder, b: Uint8Array): void {
+  h.swap(b);
+}
+`;
+    await writeFile(entry, source);
+    const llPath = join(dir, "views.ll");
+    const res = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+      keepExports: true,
+    });
+    if (!res.ok) {
+      throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const ll = await readFile(llPath, "utf8");
+    expect(extractFn(ll, "mutableFieldLen")).not.toContain("!invariant.load");
+    expect(extractFn(ll, "reassignedHolderLen")).not.toContain("!invariant.load");
+    expect(extractFn(ll, "reassignedParamLen")).not.toContain("!invariant.load");
+    expect(extractFn(ll, "fixedFieldLen")).toContain("!invariant.load");
+    expect(extractFn(ll, "stableParamLen")).toContain("!invariant.load");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -339,6 +339,10 @@ export function computeMayThrow(
     const fnCheckFree = !mod.workers && isCheckFree(fn.name);
     const fnHeadersMutable = mod.bytesHeadersMutable === true || bytesHeaderMutators.has(fn.name);
     const fnFacts = options.facts?.functionFor(fn) ?? null;
+    const attestedAccesses =
+      fnFacts !== null && options.facts !== undefined
+        ? options.facts.attestedAccesses(fn, fnFacts)
+        : undefined;
     const attestedDivs =
       fnFacts !== null && options.facts !== undefined
         ? options.facts.attestedNonZeroDivisors(fn, fnFacts)
@@ -349,9 +353,7 @@ export function computeMayThrow(
         fn,
         getFnRanges(),
         fnHeadersMutable,
-        fnFacts !== null && options.facts !== undefined
-          ? options.facts.attestedAccesses(fn, fnFacts)
-          : undefined,
+        attestedAccesses,
         options.pointerBits ?? 64,
       ));
     const localBoundsProven = (node: IrExpr | IrStmt): boolean =>
@@ -419,8 +421,13 @@ export function computeMayThrow(
       const slotLocals = slotFacts?.locals;
       const slotCall = slotFacts?.call;
       const slotField = slotFacts?.field;
+      const provenGets =
+        options.facts !== undefined
+          ? options.facts.provenBytesGetsFor(fn, fnCheckFree, attestedAccesses, fnFacts)
+          : {};
       fnRanges = analyzeIntegerRanges(fn, {
         ...slotFacts,
+        ...provenGets,
         ...(params.size > 0 ? { params } : {}),
         ...(slotLocals !== undefined || int32LocalsSet.size > 0 || constants().size > 0
           ? {

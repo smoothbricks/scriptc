@@ -671,12 +671,17 @@ function prepareRound(
       return fail(fe.preflight);
     }
 
+    const proofsRequired =
+      opts.facts !== undefined ||
+      (opts.allowUnverifiedCheckFree !== true && opts.requireProofs === true);
     try {
       lowered = fe.lower(
         {
           ...(islandDecision !== null ? { nodeIslands: islandDecision } : {}),
           ...(opts.keepExports ? { keepExports: true } : {}),
           ...(opts.threadInstances === true ? { threadInstances: true } : {}),
+          ...(proofsRequired ? { requireProofs: true } : {}),
+          ...(opts.facts !== undefined ? { provenFacts: opts.facts } : {}),
           // The lowering stops as soon as one pass's failure implies a retry
           // (decideRetry above). A round that would not retry runs the full
           // pipeline, so a failing build still reports from the pass that
@@ -806,9 +811,6 @@ function prepareRound(
       }
     }
     sourceTexts = fe.sourceTexts();
-    const proofsRequired =
-      opts.facts !== undefined ||
-      (opts.allowUnverifiedCheckFree !== true && opts.requireProofs === true);
     if (
       lowered.contracts ||
       opts.facts !== undefined ||

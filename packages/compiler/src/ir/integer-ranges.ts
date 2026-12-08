@@ -299,6 +299,14 @@ export interface IntegerSlotFacts {
   /** Integer ranges of expression nodes another analysis proved
    * (contracts/check.ts), keyed by expression node. */
   exprRanges?: ReadonlyMap<IrExpr, IntegerRange>;
+  /** TypedArray element reads (`bytesIntrinsic` `"get"`) proven in-bounds by
+   * external facts even when the IR carries `invalidNaN: true`.
+   * `provenBytesGetsCheckFree` is true only for spendable CheckFree functions
+   * (where the emitter omits the invalid-index NaN branch for any index); when
+   * false, an attested read gets an element range only if its index is itself a
+   * proven exact integer, matching `expr-bytes.ts:emitScopedBytesGet`. */
+  provenBytesGets?: ReadonlySet<IrExpr | IrStmt>;
+  provenBytesGetsCheckFree?: boolean;
 }
 
 /** A local read, or a numeric local plus or minus an integer literal
@@ -648,7 +656,11 @@ export function analyzeIntegerRangeFacts(
             if (numeric && !numeric.write) return byteNumberRange(numeric);
             if (
               e.method === "get" &&
-              (allowInvalidNaN || e.invalidNaN !== true) &&
+              (allowInvalidNaN ||
+                e.invalidNaN !== true ||
+                (slots.provenBytesGets?.has(e) === true &&
+                  (slots.provenBytesGetsCheckFree === true ||
+                    (e.args[0] !== undefined && value(e.args[0]) !== null)))) &&
               e.receiver.type.kind === "bytes"
             )
               return bytesElemRange(e.receiver.type.elem);
@@ -1060,7 +1072,14 @@ export function analyzeIntegerRangeFacts(
         if (numeric && !numeric.write) range = byteNumberRange(numeric);
         else if (e.method === "length" || e.method === "byteLength" || e.method === "byteOffset")
           range = BYTES_LENGTH_RANGE;
-        else if (e.method === "get" && e.invalidNaN !== true && e.receiver.type.kind === "bytes")
+        else if (
+          e.method === "get" &&
+          (e.invalidNaN !== true ||
+            (slots.provenBytesGets?.has(e) === true &&
+              (slots.provenBytesGetsCheckFree === true ||
+                (e.args[0] !== undefined && ranges.get(e.args[0]) != null)))) &&
+          e.receiver.type.kind === "bytes"
+        )
           range = bytesElemRange(e.receiver.type.elem);
         break;
       }

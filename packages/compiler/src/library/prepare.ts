@@ -692,12 +692,15 @@ export function prepareLibrary(
       const name = /^helpers\.([^.]+)\.(?:params\[\d+\]|return)$/.exec(slot.slot)?.[1];
       if (name !== undefined) integerSlotRoots.push(name);
     }
+    const proofsRequired = proofs?.facts !== undefined || proofs?.requireProofs === true;
     try {
       lowered = fe.lower({
         targetPlatform: buildPlatform,
         ...(buildArch !== undefined ? { targetArch: buildArch } : {}),
         // Library artifacts are static-tier only (two-tier design I2).
         tierMode: "static-only",
+        ...(proofsRequired ? { requireProofs: true } : {}),
+        ...(proofs?.facts !== undefined ? { provenFacts: proofs.facts } : {}),
         ...(ffiImports.length > 0 ? { ffiImports } : {}),
         ...(cbImports.length > 0 ? { libraryCallbacks: true } : {}),
         // The profile-mapped exports are called from OUTSIDE the graph:

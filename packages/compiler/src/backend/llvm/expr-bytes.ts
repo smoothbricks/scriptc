@@ -1649,11 +1649,13 @@ export function emitBytesIntrinsic(
   const args = e.args.map((a) => emitBorrowedInput(host, a));
   const NAN = f64Lit(NaN);
   const invariantLength =
-    host.currentCheckFree ||
-    (e.receiver.kind === "varRef" && host.currentParameters.has(e.receiver.localId)) ||
+    (e.receiver.kind === "varRef" &&
+      host.currentParameters.has(e.receiver.localId) &&
+      !host.currentReassignedParameters.has(e.receiver.localId)) ||
     (e.receiver.kind === "fieldGet" &&
       e.receiver.obj.kind === "varRef" &&
       host.currentParameters.has(e.receiver.obj.localId) &&
+      !host.currentReassignedParameters.has(e.receiver.obj.localId) &&
       host.constructionOnlyField(e.receiver));
   switch (method) {
     case "length":

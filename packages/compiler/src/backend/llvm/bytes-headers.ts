@@ -50,7 +50,7 @@ function hoistFieldHeaders(
     if (ref.obj.kind !== "varRef") continue;
     const id = ref.obj.localId;
     if (rebound.has(id)) continue;
-    if (!loopScope && !emitter.currentCheckFree && !emitter.constructionOnlyField(ref)) continue;
+    if (!loopScope && !emitter.constructionOnlyField(ref)) continue;
     if (rw.conflicts([rw.fieldKey(ref.className, ref.field)], writes)) continue;
     const objLocal = emitter.currentLocals.get(id);
     if (objLocal === undefined || objLocal.boxed === true || objLocal.type.kind !== "object") {

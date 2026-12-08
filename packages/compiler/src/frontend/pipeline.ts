@@ -1361,6 +1361,7 @@ function loadFrontend(
           parameterPropertiesFirst: l.parameterPropertiesFirst,
           externalTypes: l.externalTypes,
           externalTypeSpecifiersByFile: l.externalTypeSpecifiersByFile,
+          ...(l.writtenSources !== undefined ? { writtenSources: l.writtenSources } : {}),
         });
         // Its locations in a projected file are offsets of the projected
         // text: the module says how they read in the file as written.

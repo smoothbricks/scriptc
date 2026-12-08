@@ -429,8 +429,10 @@ import type {
   IrStmt,
   IrType,
   IrUnionDef,
+  IrWrittenSource,
   SrcLoc,
 } from "../../ir/ir.js";
+import type { ProvenFacts } from "../../contracts/facts.js";
 import {
   arrayOf,
   BOOL,
@@ -1403,6 +1405,16 @@ export interface LowerOptions {
   externalTypeSpecifiersByFile?: ReadonlyMap<string, readonly string[]>;
   /** `--tier` (tier-analysis.ts); "auto" when absent. */
   tierMode?: TierMode;
+  /** `--require-proofs` / `--facts`: whole-body CheckFree annotations in source
+   * do not grant element presence or omit `invalidNaN` during lowering; only
+   * accesses attested by `provenFacts` in a spendable CheckFree function drop
+   * NaN/undefined. */
+  requireProofs?: boolean;
+  /** The caller's proven facts (`--facts`), consulted per-read by
+   * `NanCodedReads` under `requireProofs`. */
+  provenFacts?: ProvenFacts;
+  /** Written-source offset tables for rewritten files (pipeline.ts). */
+  writtenSources?: readonly IrWrittenSource[];
   /** Coverage only: compute the tier-assignment report (`--explain-dynamic`).
    * `preflight` holds the import and package refusals coverage reports
    * beside the lowering's own blockers; they request module demotions. */
@@ -1578,6 +1590,12 @@ export interface LowererMode {
   define?: Defines | undefined;
   /** LowerOptions.tierMode, shared by every pass. */
   tierMode?: TierMode;
+  /** LowerOptions.requireProofs, shared by every pass. */
+  requireProofs?: boolean;
+  /** LowerOptions.provenFacts, shared by every pass. */
+  provenFacts?: ProvenFacts;
+  /** LowerOptions.writtenSources, shared by every pass. */
+  writtenSources?: readonly IrWrittenSource[];
   workerTargets?: readonly ts.SourceFile[];
   /** The modules only worker entries reach (see Lowerer.workerOnlyModules). */
   workerOnlyModules?: ReadonlySet<ts.SourceFile>;
@@ -1965,6 +1983,9 @@ function lowerToIrWithIslands(
   const externalTypeSpecifiersByFile =
     options.externalTypeSpecifiersByFile ?? directExternalTypeSpecifiersByFile(externalTypes);
   const tierMode = options.tierMode ?? "auto";
+  const requireProofs = options.requireProofs === true;
+  const provenFacts = options.provenFacts;
+  const writtenSources = options.writtenSources;
   const runtimeOptionalReport = options.tierReport !== undefined;
   // `--coverage=reached` has no remainder pass, so the reached pass reports
   // the body diagnostics of the functions it reaches whose signature
@@ -2023,6 +2044,9 @@ function lowerToIrWithIslands(
       externalTypeSpecifiersByFile,
       abortOnStreamFlags: abortReplacedPasses,
       tierMode,
+      requireProofs,
+      ...(provenFacts !== undefined ? { provenFacts } : {}),
+      ...(writtenSources !== undefined ? { writtenSources } : {}),
       runtimeOptionalReport,
       coverageReached,
       typeClaims,
@@ -2061,6 +2085,9 @@ function lowerToIrWithIslands(
             externalTypes,
             externalTypeSpecifiersByFile,
             tierMode,
+            requireProofs,
+            ...(provenFacts !== undefined ? { provenFacts } : {}),
+            ...(writtenSources !== undefined ? { writtenSources } : {}),
             runtimeOptionalReport,
             coverageReached,
             typeClaims,
@@ -2199,6 +2226,9 @@ function lowerToIrWithIslands(
         externalTypes,
         externalTypeSpecifiersByFile,
         tierMode,
+        requireProofs,
+        ...(provenFacts !== undefined ? { provenFacts } : {}),
+        ...(writtenSources !== undefined ? { writtenSources } : {}),
         runtimeOptionalReport,
         coverageReached,
         typeClaims,
@@ -2284,6 +2314,9 @@ function lowerToIrWithIslands(
       externalTypes,
       externalTypeSpecifiersByFile,
       tierMode,
+      requireProofs,
+      ...(provenFacts !== undefined ? { provenFacts } : {}),
+      ...(writtenSources !== undefined ? { writtenSources } : {}),
       runtimeOptionalReport,
       coverageReached,
       typeClaims,
@@ -2377,6 +2410,9 @@ function lowerToIrWithIslands(
       externalTypes,
       externalTypeSpecifiersByFile,
       tierMode,
+      requireProofs,
+      ...(provenFacts !== undefined ? { provenFacts } : {}),
+      ...(writtenSources !== undefined ? { writtenSources } : {}),
       runtimeOptionalReport,
       coverageReached,
       typeClaims,
@@ -2661,6 +2697,9 @@ function lowerToIrWithIslands(
       externalTypes,
       externalTypeSpecifiersByFile,
       tierMode,
+      requireProofs,
+      ...(provenFacts !== undefined ? { provenFacts } : {}),
+      ...(writtenSources !== undefined ? { writtenSources } : {}),
       runtimeOptionalReport,
     });
   // `--coverage=reached` skips this pass: lowering every unreached body is
@@ -6773,6 +6812,9 @@ export class Lowerer {
     // the pass (`--coverage=reached`), fixed before any unit lowers.
     "coverageReached",
     "tierMode",
+    "requireProofs",
+    "provenFacts",
+    "writtenSources",
     "runtimeOptionalReport",
     "typeClaims",
     "generalNodeStreams",
@@ -7257,6 +7299,12 @@ export class Lowerer {
    * refuse and fence exactly as before. Stage S6 demotes the units of
    * committed refusals in "auto" and keeps them refusals in "static-only". */
   readonly tierMode: TierMode;
+  /** LowererMode.requireProofs. */
+  readonly requireProofs: boolean;
+  /** LowererMode.provenFacts. */
+  readonly provenFacts: ProvenFacts | null;
+  /** LowererMode.writtenSources. */
+  readonly writtenSources: readonly IrWrittenSource[] | undefined;
   /** LowererMode.runtimeOptionalReport. */
   readonly runtimeOptionalReport: boolean;
   /** LowererMode.typeClaims. */
@@ -7998,6 +8046,9 @@ export class Lowerer {
         : process.arch);
     this.define = mode.define;
     this.tierMode = mode.tierMode ?? "auto";
+    this.requireProofs = mode.requireProofs === true;
+    this.provenFacts = mode.provenFacts ?? null;
+    this.writtenSources = mode.writtenSources;
     this.runtimeOptionalReport = mode.runtimeOptionalReport === true;
     this.typeClaims = mode.typeClaims === true;
     this.runtimeOptionalProvenance = this.runtimeOptionalReport
@@ -11811,6 +11862,9 @@ export class Lowerer {
         methodOverridden: (fn) => (familyBySymbol.get(fn)?.length ?? 1) > 1,
       },
       sourceFiles,
+      this.requireProofs,
+      this.provenFacts,
+      this.writtenSources,
     );
     nanCoded.analyze();
     this.nanCodedReads = nanCoded;

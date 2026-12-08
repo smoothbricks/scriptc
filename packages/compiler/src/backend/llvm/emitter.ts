@@ -141,7 +141,9 @@ import {
   withinInt32,
   type IntegerRange,
   type IntegerRanges,
+  type IntegerSlotFacts,
 } from "../../ir/integer-ranges.js";
+import { stripCloneSuffix } from "../../ir/clone-contracts.js";
 import { unshareNodes } from "../../ir/unshare.js";
 import { shareDataViewWindows } from "../../ir/data-view-windows.js";
 import { rollLiteralTables } from "../../ir/literal-tables.js";
@@ -833,10 +835,30 @@ export interface Int32SlotAnalysis {
  * (Int32SlotInputs.revise), and `mod` is the module it started from. The
  * node index of `mod` takes the nodes `previous` recorded for the functions
  * both hold. */
+function provenBytesGetsResolver(
+  mod: IrModule,
+  facts: FactsIndex | null,
+):
+  | ((fn: IrFunction) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree">)
+  | undefined {
+  if (facts === null) return undefined;
+  const checkFreeSet = new Set(mod.contracts?.checkFree ?? []);
+  const isCheckFree = (name: string): boolean => {
+    if (mod.workers === true) return false;
+    if (checkFreeSet.has(name)) return true;
+    const stripped = stripCloneSuffix(name);
+    return stripped !== name && checkFreeSet.has(stripped);
+  };
+  return (fn) => facts.provenBytesGetsFor(fn, isCheckFree(fn.name));
+}
+
 function analyzeModuleInt32Slots(
   mod: IrModule,
   previous: IrNodeIndex | undefined,
   revise?: (fnName: string, dropped: ReadonlySet<string>) => IrFunction,
+  provenBytesGets?: (
+    fn: IrFunction,
+  ) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree">,
 ): Int32SlotAnalysis {
   const nodeIndex = new IrNodeIndex(mod, previous);
   const initializerBindings = findInitializerBindings(mod, nodeIndex);
@@ -845,6 +867,7 @@ function analyzeModuleInt32Slots(
     dynamicStores,
     initializerBindings,
     nodes: nodeIndex,
+    ...(provenBytesGets === undefined ? {} : { provenBytesGets }),
     ...(revise === undefined ? {} : { revise }),
   });
   return { mod, nodeIndex, initializerBindings, dynamicStores, slots };
@@ -935,20 +958,27 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
     revising: boolean;
     nodes: IrNodeIndex | undefined;
   } = { last: null, functions: null, revising: true, nodes: undefined };
+  const facts = moduleFacts(rolled, options, writtenPositionsOf(rolled, options));
+  const provenBytesGets = provenBytesGetsResolver(rolled, facts);
   const proven = (marked: IrModule, revise: Int32ArrayRevision | null): Int32ArrayProof | null => {
     rounds.functions = null;
     if (revise === null || !rounds.revising) {
-      rounds.last = analyzeModuleInt32Slots(marked, rounds.nodes);
+      rounds.last = analyzeModuleInt32Slots(marked, rounds.nodes, undefined, provenBytesGets);
       rounds.nodes = rounds.last.nodeIndex;
       return { kept: keptInt32Arrays(rounds.last), functions: null };
     }
     const latest = new Map<string, IrFunction>();
     try {
-      rounds.last = analyzeModuleInt32Slots(marked, rounds.nodes, (fnName, dropped) => {
-        const fn = revise(fnName, dropped);
-        latest.set(fnName, fn);
-        return fn;
-      });
+      rounds.last = analyzeModuleInt32Slots(
+        marked,
+        rounds.nodes,
+        (fnName, dropped) => {
+          const fn = revise(fnName, dropped);
+          latest.set(fnName, fn);
+          return fn;
+        },
+        provenBytesGets,
+      );
     } catch (error) {
       if (!(error instanceof Int32RevisionConflict)) throw error;
       rounds.last = null;
@@ -1006,14 +1036,11 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                                                   runPairedWhileLoopsAsFor(
                                                     shareDataViewWindows(mod, nodes),
                                                     nodes,
+                                                    provenBytesGets,
                                                   ),
                                                   nodes,
                                                 ),
-                                                moduleFacts(
-                                                  mod,
-                                                  options,
-                                                  writtenPositionsOf(mod, options),
-                                                ),
+                                                facts,
                                                 nodes,
                                               ),
                                               nodes,
@@ -1084,7 +1111,12 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
     }
   }
   if (process.env["SCRIPTC_INT32_VERIFY"] === "1")
-    verifyInt32Selection(passed, emitted, prepared?.mod === emitted ? prepared : null);
+    verifyInt32Selection(
+      passed,
+      emitted,
+      prepared?.mod === emitted ? prepared : null,
+      provenBytesGets,
+    );
   timing("llvm-emit-int32");
   return {
     mod: emitted,
@@ -1136,12 +1168,15 @@ function verifyInt32Selection(
   passed: IrModule,
   emitted: IrModule,
   analysis: Int32SlotAnalysis | null,
+  provenBytesGets?: (
+    fn: IrFunction,
+  ) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree">,
 ): void {
   let last: Int32SlotAnalysis | null = null;
   const reference = selectInt32Arrays(
     passed,
     (marked) => {
-      last = analyzeModuleInt32Slots(marked, undefined);
+      last = analyzeModuleInt32Slots(marked, undefined, undefined, provenBytesGets);
       return { kept: keptInt32Arrays(last), functions: null };
     },
     resultEntryTargets,
@@ -1150,7 +1185,10 @@ function verifyInt32Selection(
   if (text(reference) !== text(emitted))
     throw new InternalCompilerError("int32 selection: the revised module differs from the rounds'");
   const facts = (mod: IrModule, prepared: Int32SlotAnalysis | null): string =>
-    (prepared?.mod === mod ? prepared : analyzeModuleInt32Slots(mod, undefined)).slots.summary(mod);
+    (prepared?.mod === mod
+      ? prepared
+      : analyzeModuleInt32Slots(mod, undefined, undefined, provenBytesGets)
+    ).slots.summary(mod);
   const expected = facts(reference, last);
   const actual = facts(emitted, analysis);
   if (expected !== actual) {
@@ -2613,6 +2651,7 @@ export class LlEmitter {
   bytesHeaders: BytesHeaderScope | null = null;
   /** The parameters of the function being emitted. */
   currentParameters: ReadonlySet<string> = new Set();
+  currentReassignedParameters: ReadonlySet<string> = new Set();
   /** Loop versions with alias scopes in the current function; it names
    * their scopes. */
   aliasScopedVersions = 0;
@@ -2774,6 +2813,8 @@ export class LlEmitter {
     // One walk finds the dynamic field stores every analysis below consults.
     const dynamicStores =
       int32Analysis?.dynamicStores ?? dynamicFieldStores(mod, undefined, undefined, this.nodeIndex);
+    this.writtenPositions = writtenPositionsOf(mod, options);
+    this.factsIndex = moduleFacts(mod, options, this.writtenPositions);
     // Started before the other analyses, which may run while a forked
     // process computes it (startInt32Slots).
     if (int32Analysis !== null) this.int32SlotsValue = int32Analysis.slots;
@@ -2796,7 +2837,6 @@ export class LlEmitter {
     // well, and a sanitized build accepts the instrumented stores so that
     // calls such as util.getCallSites answer real positions there too.
     this.stackPositions = this.stackTraces && options.positionSources !== undefined;
-    this.writtenPositions = writtenPositionsOf(mod, options);
     const positionSources = options.positionSources;
     this.sourceTextOf =
       positionSources === undefined
@@ -2910,7 +2950,6 @@ export class LlEmitter {
     this.exportedFunctions = new Set(mod.exportedFunctions ?? []);
     this.columnLoans = this.keepExports ? columnLoanExports(mod) : new Set();
     this.checkFreeFunctions = new Set(mod.contracts?.checkFree ?? []);
-    this.factsIndex = moduleFacts(mod, options, this.writtenPositions);
     this.requireProofs = options.requireProofs === true || this.factsIndex !== null;
     if (this.omitMain) this.stackTraces = false;
     this.detachedExit = options.detachedExit === true;
@@ -3659,11 +3698,16 @@ export class LlEmitter {
   private startInt32Slots(dynamicStores: DynamicFieldStores): void {
     const mod = this.mod;
     const nodes = this.nodeIndex;
+    const provenBytesGets =
+      this.targetOptions.debugSources === undefined
+        ? provenBytesGetsResolver(mod, this.factsIndex)
+        : undefined;
     const analyze = (): Int32Slots =>
       analyzeInt32Slots(mod, {
         dynamicStores,
         initializerBindings: this.initializerBindings,
         nodes,
+        ...(provenBytesGets === undefined ? {} : { provenBytesGets }),
       });
     const fork = this.targetOptions.forkPrimitives;
     if (

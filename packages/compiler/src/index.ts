@@ -1272,12 +1272,17 @@ async function nodeUnitStore(
   const directory = join(root, "units-v1");
   const implementation = await coverageCompilerIdentity(directory);
   if (implementation === null) return null;
+  const proofsRequired =
+    opts.facts !== undefined ||
+    (opts.allowUnverifiedCheckFree !== true && opts.requireProofs === true);
   const key = createHash("sha256")
     .update(
       JSON.stringify({
         schema: 1,
         entry: resolve(entryPath),
         options: loweringOptions(opts),
+        proofsRequired,
+        facts: opts.facts === undefined ? null : contentDigest(opts.facts.identity),
         ffi,
         platform: buildPlatform,
         compiler: implementation.digest,

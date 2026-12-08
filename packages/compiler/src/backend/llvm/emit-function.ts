@@ -476,6 +476,37 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   emitter.jumpTargets = [];
   emitter.currentLocals = new Map(fn.locals.map((l) => [l.id, l]));
   emitter.currentParameters = new Set(fn.params.map((p) => p.localId));
+  const reassignedParams = new Set<string>();
+  if (emitter.currentParameters.size > 0) {
+    for (const p of fn.params) {
+      if (emitter.currentLocals.get(p.localId)?.boxed === true) reassignedParams.add(p.localId);
+    }
+    everyStmtList(fn.body, {
+      expr: (e) => {
+        if (
+          (e.kind === "assignExpr" || e.kind === "incDec") &&
+          emitter.currentParameters.has(e.localId)
+        )
+          reassignedParams.add(e.localId);
+        return true;
+      },
+      stmt: (s) => {
+        if (
+          (s.kind === "assign" || s.kind === "forOf" || s.kind === "varDecl") &&
+          emitter.currentParameters.has(s.localId)
+        )
+          reassignedParams.add(s.localId);
+        else if (
+          s.kind === "tryCatch" &&
+          s.catchLocalId !== null &&
+          emitter.currentParameters.has(s.catchLocalId)
+        )
+          reassignedParams.add(s.catchLocalId);
+        return true;
+      },
+    });
+  }
+  emitter.currentReassignedParameters = reassignedParams;
   emitter.byRefSlotParams.clear();
   emitter.byRefBoxParams.clear();
   for (const p of fn.params) {
@@ -688,12 +719,34 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
           parameters: new Set(fn.params.map((param) => param.localId)),
         })
       : new Map();
-  const slotFacts = emitter.int32Slots.facts(fn.name);
+  const rawSlotFacts = emitter.int32Slots.facts(fn.name);
   const fnFacts = emitter.factsIndex?.functionFor(fn) ?? null;
   const attested =
     fnFacts !== null && emitter.factsIndex !== null
       ? emitter.factsIndex.attestedAccesses(numericFn, fnFacts)
       : null;
+  const checkFreeBase = (name: string): boolean => {
+    if (emitter.checkFreeFunctions.has(name)) return true;
+    const stripped = stripCloneSuffix(name);
+    return stripped !== name && emitter.checkFreeFunctions.has(stripped);
+  };
+  emitter.currentCheckFree =
+    emitter.debug === null &&
+    !fn.async &&
+    !fn.generator &&
+    (fnFacts === null || spendable(fnFacts)) &&
+    checkFreeBase(fn.name);
+  const provenGets =
+    emitter.factsIndex !== null
+      ? emitter.factsIndex.provenBytesGetsFor(
+          numericFn,
+          emitter.currentCheckFree,
+          attested ?? undefined,
+          fnFacts,
+        )
+      : {};
+  const slotFacts =
+    provenGets.provenBytesGets !== undefined ? { ...rawSlotFacts, ...provenGets } : rawSlotFacts;
   emitter.lentSites = emitter.lentSitesOf(numericFn);
   emitter.attestedNonZeroDivisors =
     fnFacts !== null && emitter.factsIndex !== null
@@ -706,17 +759,6 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   beginLoopEntryVersions(emitter, numericFn, slotFacts, rangeFacts);
   emitter.int32Elements = slotFacts.elements ?? null;
   emitter.integerOrNaNLocals = findIntegerOrNaNLocals(emitter, numericFn);
-  const checkFreeBase = (name: string): boolean => {
-    if (emitter.checkFreeFunctions.has(name)) return true;
-    const stripped = stripCloneSuffix(name);
-    return stripped !== name && emitter.checkFreeFunctions.has(stripped);
-  };
-  emitter.currentCheckFree =
-    emitter.debug === null &&
-    !fn.async &&
-    !fn.generator &&
-    (fnFacts === null || spendable(fnFacts)) &&
-    checkFreeBase(fn.name);
   const pointerBits = emitter.sizeType === "i32" ? 32 : 64;
   if (emitter.requireProofs) {
     emitter.bytesBounds = verifiedBytesBounds(

@@ -6,6 +6,7 @@ import { stripCloneSuffix } from "../ir/clone-contracts.js";
 import { byteNumberAccess } from "../ir/byte-numbers.js";
 import { BYTES_ELEMENT_SIZE } from "../ir/ir.js";
 import type { IrClassDef, IrExpr, IrFunction, IrLocal, IrStmt, SrcLoc } from "../ir/ir.js";
+import type { IntegerSlotFacts } from "../ir/integer-ranges.js";
 import type { ByteSearchLoop } from "../ir/byte-search-loops.js";
 import { everyStmtList } from "../ir/traverse.js";
 import type {
@@ -327,5 +328,27 @@ export class FactsIndex {
     )
       return [];
     return facts.requirements.facts.filter(wellFormed);
+  }
+
+  /** Proven in-bounds TypedArray reads for `analyzeIntegerRanges` /
+   * `analyzeIntegerRangeFacts`, matching `expr-bytes.ts:emitScopedBytesGet`:
+   * an attested `bytesIntrinsic` `"get"` with `invalidNaN: true` is non-NaN
+   * only in a spendable CheckFree function (any index), or otherwise when its
+   * index is a proven exact integer. */
+  provenBytesGetsFor(
+    fn: IrFunction,
+    isCheckFree: boolean,
+    attested?: ReadonlySet<IrExpr | IrStmt>,
+    facts?: FunctionFacts | null,
+  ): Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree"> {
+    if (fn.async || fn.generator) return {};
+    const fnFacts = facts !== undefined ? facts : this.functionFor(fn);
+    if (fnFacts === null || !spendable(fnFacts)) return {};
+    const gets = attested ?? this.attestedAccesses(fn, fnFacts);
+    if (gets.size === 0) return {};
+    return {
+      provenBytesGets: gets,
+      ...(isCheckFree && fnFacts.checkFree ? { provenBytesGetsCheckFree: true } : {}),
+    };
   }
 }

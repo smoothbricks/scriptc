@@ -255,7 +255,7 @@ class ContractChecker {
   private readonly contracts: IrContracts = {};
   /** Whether any verified fact was recorded. */
   private recorded = false;
-  private readonly factsIndex: FactsIndex | null;
+  readonly factsIndex: FactsIndex | null;
   private readonly requireProofs: boolean;
 
   constructor(
@@ -1856,10 +1856,21 @@ class Int32Contracts {
       // A `charCodeAt` whose index is proven inside the string reads a code unit, not NaN (string-index-bounds.ts).
       const reads = provenCharCodeReads(fn);
       const facts = this.int32Facts(fn.name);
-      const ranges = analyzeIntegerRanges(
-        numeric,
-        reads.size > 0 ? { ...facts, exprRanges: reads } : facts,
-      );
+      const fnFacts = c.factsIndex?.functionFor(fn) ?? null;
+      const provenGets =
+        c.factsIndex !== null
+          ? c.factsIndex.provenBytesGetsFor(
+              numeric,
+              !c.mod.workers && fnFacts?.checkFree === true,
+              undefined,
+              fnFacts,
+            )
+          : {};
+      const ranges = analyzeIntegerRanges(numeric, {
+        ...facts,
+        ...provenGets,
+        ...(reads.size > 0 ? { exprRanges: reads } : {}),
+      });
       if (elementFunctions.has(fn.name)) elementRanges.set(fn.name, ranges);
       // Scalar Int32 slots accept exactly what the backend's int32 storage
       // proves (int32-slots.ts stores pinned slots from proven writes).
@@ -2464,7 +2475,19 @@ class ImmutableContracts {
       samePlace(arr, index.receiver);
     const arrayIndex = (arr: IrExpr, index: IrExpr): boolean => {
       if (appendsTo(arr, index)) return true;
-      ranges ??= analyzeIntegerRanges(fn);
+      if (ranges === undefined) {
+        const fnFacts = this.c.factsIndex?.functionFor(fn) ?? null;
+        const provenGets =
+          this.c.factsIndex !== null
+            ? this.c.factsIndex.provenBytesGetsFor(
+                fn,
+                !this.c.mod.workers && fnFacts?.checkFree === true,
+                undefined,
+                fnFacts,
+              )
+            : {};
+        ranges = analyzeIntegerRanges(fn, provenGets);
+      }
       const range = ranges.get(index);
       return (
         range !== null && range !== undefined && range.min >= 0 && range.max <= MAX_ARRAY_INDEX
