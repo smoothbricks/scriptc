@@ -35,6 +35,7 @@ function moduleFor(threadInstances: boolean): IrModule {
         loc,
       },
     ],
+    ...(threadInstances ? { threadInstances: true as const } : {}),
     lib: {
       profileName: "host-call",
       prefix: "hc_",
@@ -42,7 +43,6 @@ function moduleFor(threadInstances: boolean): IrModule {
       sinkRegisterSymbol: "hc_sink",
       collectSymbol: null,
       resultResetSymbol: null,
-      threadInstances,
       callbackRegisterSymbol: "hc_set_callback",
       callbacks: [
         {

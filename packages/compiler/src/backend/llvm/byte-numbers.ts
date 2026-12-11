@@ -4,10 +4,31 @@ import type { LlValue, LlvmEmitterContext } from "./expr-context.js";
 import { f64Lit } from "./common.js";
 import { exactInteger, widenInteger } from "./integer-values.js";
 import { emitTruncF64 } from "./trunc.js";
-import { bytesElementAlias, bytesHeaderAlias } from "./bytes-alias.js";
+import { bytesElementAlias } from "./bytes-alias.js";
+import { emitBytesHeaderLength } from "./expr-bytes.js";
 
 /** Supported LLVM targets are little-endian. All memory accesses use align
  * 1: Buffer fields and DataView windows can start at arbitrary byte offsets. */
+/** The index a number offset proven in bounds reads at, as ToIndex reads it:
+ * NaN reads at 0 and a fraction truncates toward zero (an offset proven in
+ * bounds is never negative or infinite). A bare fptosi would make NaN
+ * poison. */
+export function provenOffsetIndex(host: LlvmEmitterContext, offset: LlValue): string {
+  const B = host.B;
+  if (offset.nanInteger !== undefined) {
+    if (offset.ordered === undefined || offset.ordered === "true") return offset.nanInteger;
+    const t = B.tmp();
+    B.line(`${t} = select i1 ${offset.ordered}, i64 ${offset.nanInteger}, i64 0`);
+    return t;
+  }
+  const nan = B.tmp(),
+    zeroed = B.tmp(),
+    t = B.tmp();
+  B.line(`${nan} = fcmp uno double ${offset.name}, ${offset.name}`);
+  B.line(`${zeroed} = select i1 ${nan}, double ${f64Lit(0)}, double ${offset.name}`);
+  B.line(`${t} = fptosi double ${zeroed} to i64`);
+  return t;
+}
 function endianBits(host: LlvmEmitterContext, raw: string, width: number, little: string): string {
   if (width === 1 || little === "true") return raw;
   const B = host.B,
@@ -49,6 +70,26 @@ export function emitByteNumber(
   fallback: () => LlValue,
 ): LlValue {
   if (host.mod.workers) return fallback();
+  const outerScope = host.bytesAccessScope;
+  const scope = host.bytesAliasScopes.get(e);
+  if (scope !== undefined) host.bytesAccessScope = scope;
+  try {
+    return emitByteNumberScoped(host, e, spec, receiver, offset, value, little, fallback);
+  } finally {
+    host.bytesAccessScope = outerScope;
+  }
+}
+
+function emitByteNumberScoped(
+  host: LlvmEmitterContext,
+  e: IrExpr & { kind: "bytesIntrinsic" },
+  spec: ByteNumberAccess,
+  receiver: LlValue,
+  offset: LlValue,
+  value: LlValue | null,
+  little: string,
+  fallback: () => LlValue,
+): LlValue {
   const B = host.B,
     size = host.sizeType;
   const slow = B.newLabel("bytes.number.slow"),
@@ -60,44 +101,56 @@ export function emitByteNumber(
   const integer = exactInteger(host, offset, e.args[spec.offsetArg]);
   const valueRange = spec.write && !spec.dataView && !spec.floating ? byteNumberRange(spec) : null;
   const knownValue = valueRange ? host.integerRanges.get(e.args[spec.valueArg]!) : null;
+  const provenOffset = (integer !== null || host.currentCheckFree) && host.bytesBounds.has(e);
   const checked = !(
-    integer &&
-    host.bytesBounds.has(e) &&
-    (!valueRange ||
-      (knownValue && knownValue.min >= valueRange.min && knownValue.max <= valueRange.max))
+    provenOffset &&
+    (valueRange === null ||
+      (knownValue !== undefined &&
+        knownValue !== null &&
+        knownValue.min >= valueRange.min &&
+        knownValue.max <= valueRange.max))
   );
   let index: string,
     fits: string,
     room = "true";
-  if (integer && host.bytesBounds.has(e)) {
-    const wide = widenInteger(host, integer);
-    index = size === "i64" ? wide : B.tmp();
-    if (size !== "i64") B.line(`${index} = trunc i64 ${wide} to ${size}`);
+  if (provenOffset) {
+    if (size === "i32" && integer?.type === "i32") {
+      index = integer.name;
+    } else {
+      const wide = integer ? widenInteger(host, integer) : provenOffsetIndex(host, offset);
+      index = size === "i64" ? wide : B.tmp();
+      if (size !== "i64") B.line(`${index} = trunc i64 ${wide} to ${size}`);
+    }
     fits = "true";
   } else {
-    const lengthPtr = B.tmp(),
-      length = B.tmp(),
+    const length = emitBytesHeaderLength(host, receiver.name),
       capacity = B.tmp();
     room = B.tmp();
-    B.line(`${lengthPtr} = getelementptr inbounds %ScrBytes, ptr ${receiver.name}, i64 0, i32 1`);
-    B.line(`${length} = load ${size}, ptr ${lengthPtr}${bytesHeaderAlias(host)}`);
     B.line(`${room} = icmp uge ${size} ${length}, ${spec.width}`);
     B.line(`${capacity} = sub ${size} ${length}, ${spec.width}`);
     if (integer) {
-      const wide = widenInteger(host, integer);
-      const cap = size === "i64" ? capacity : B.tmp();
-      if (size !== "i64") B.line(`${cap} = zext ${size} ${capacity} to i64`);
-      fits = B.tmp();
-      B.line(`${fits} = icmp ule i64 ${wide}, ${cap}`);
-      if (spec.dataView && integer.range.max > Number.MAX_SAFE_INTEGER) {
-        const safe = B.tmp(),
-          both = B.tmp();
-        B.line(`${safe} = icmp ule i64 ${wide}, ${Number.MAX_SAFE_INTEGER}`);
-        B.line(`${both} = and i1 ${fits}, ${safe}`);
-        fits = both;
+      if (size === "i32" && integer.type === "i32" && (!integer.signed || integer.range.min >= 0)) {
+        // Non-negative i32 offset on a 32-bit target: compare directly in i32
+        // without widening to i64 and truncating back.
+        fits = B.tmp();
+        B.line(`${fits} = icmp ule i32 ${integer.name}, ${capacity}`);
+        index = integer.name;
+      } else {
+        const wide = widenInteger(host, integer);
+        const cap = size === "i64" ? capacity : B.tmp();
+        if (size !== "i64") B.line(`${cap} = zext ${size} ${capacity} to i64`);
+        fits = B.tmp();
+        B.line(`${fits} = icmp ule i64 ${wide}, ${cap}`);
+        if (spec.dataView && integer.range.max > Number.MAX_SAFE_INTEGER) {
+          const safe = B.tmp(),
+            both = B.tmp();
+          B.line(`${safe} = icmp ule i64 ${wide}, ${Number.MAX_SAFE_INTEGER}`);
+          B.line(`${both} = and i1 ${fits}, ${safe}`);
+          fits = both;
+        }
+        index = size === "i64" ? wide : B.tmp();
+        if (size !== "i64") B.line(`${index} = trunc i64 ${wide} to ${size}`);
       }
-      index = size === "i64" ? wide : B.tmp();
-      if (size !== "i64") B.line(`${index} = trunc i64 ${wide} to ${size}`);
     } else {
       let normalized = offset.name;
       if (spec.dataView) {

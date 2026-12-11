@@ -468,6 +468,7 @@ static bool cp_filter(const ScrFsCp *job, const ScrStr *src, const ScrStr *dest,
   scr_dyn_release(args[0]);
   scr_dyn_release(args[1]);
   if (!result) return false;
+
   bool ok = true;
   if (!promise_form) {
     if (result->kind == SCR_DYN_PROMISE) {

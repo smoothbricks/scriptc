@@ -186,6 +186,102 @@ console.log(sum(kept));`),
     expect(dispatch).not.toContain("@sc_bf__x25_Circle_scale(");
     expect(dispatch).not.toContain("@sc_bf__x25_Rect_scale(");
   });
+
+  test("Int32 interface method results lower to unboxed i32 dispatch in closed world", async () => {
+    const llvm = await emittedLlvm(
+      "int32-result",
+      `import type { Int32 } from "@scriptc/types";
+interface Writer {
+  write(buf: Uint8Array): Int32;
+}
+class BufWriter implements Writer {
+  total: Int32 = 0;
+  write(buf: Uint8Array): Int32 {
+    this.total = (this.total + buf.length) | 0;
+    return this.total;
+  }
+}
+function run(w: Writer, buf: Uint8Array): Int32 {
+  const status: Int32 = w.write(buf);
+  return status;
+}
+console.log(run(new BufWriter(), new Uint8Array([1, 2, 3])));
+`,
+    );
+    expect(llvm).toMatch(/define internal i32 @sc_bf__x25_dyn_class_protocol_\d+\.i32\(/);
+    expect(llvm).toMatch(/define internal i32 @sc_bf_run\.i32\(/);
+    expect(bodies(llvm, "sc_bf_run")).toMatch(/call i32 @sc_bf__x25_dyn_class_protocol_\d+\.i32\(/);
+  });
+
+  test("Int32 interface method refuses open exported callers and accepts closed callers", async () => {
+    const openSrc = `import type { Int32 } from "@scriptc/types";
+export interface Writer {
+  write(buf: Uint8Array): Int32;
+}
+class BufWriter implements Writer {
+  write(buf: Uint8Array): Int32 {
+    return buf.length | 0;
+  }
+}
+export function runOpen(w: Writer, buf: Uint8Array): Int32 {
+  const status: Int32 = w.write(buf);
+  return status;
+}
+export function touch(): Int32 {
+  return new BufWriter().write(new Uint8Array(1));
+}
+`;
+    const openKey = createHash("sha256").update(openSrc).digest("hex").slice(0, 16);
+    const openDir = join(cacheDir, `iface-open-${openKey}`);
+    mkdirSync(openDir, { recursive: true });
+    const openFile = join(openDir, "open.ts");
+    writeFileSync(openFile, openSrc);
+    const openRes = await compile(openFile, {
+      outPath: join(openDir, "open.o"),
+      outDir: openDir,
+      backend: "llvm",
+      outputKind: "obj",
+      keepExports: true,
+    });
+    expect(openRes.ok).toBe(false);
+    if (!openRes.ok) {
+      expect(openRes.diagnostics.some((d) => d.code === "SC7003")).toBe(true);
+    }
+
+    const closedSrc = `import type { Int32 } from "@scriptc/types";
+export interface Writer {
+  write(buf: Uint8Array): Int32;
+}
+class BufWriter implements Writer {
+  write(buf: Uint8Array): Int32 {
+    return buf.length | 0;
+  }
+}
+export class Runner {
+  run(w: Writer, buf: Uint8Array): Int32 {
+    const status: Int32 = w.write(buf);
+    return status;
+  }
+}
+export function entry(buf: Uint8Array): Int32 {
+  const r = new Runner();
+  return r.run(new BufWriter(), buf);
+}
+`;
+    const closedKey = createHash("sha256").update(closedSrc).digest("hex").slice(0, 16);
+    const closedDir = join(cacheDir, `iface-closed-${closedKey}`);
+    mkdirSync(closedDir, { recursive: true });
+    const closedFile = join(closedDir, "closed.ts");
+    writeFileSync(closedFile, closedSrc);
+    const closedRes = await compile(closedFile, {
+      outPath: join(closedDir, "closed.o"),
+      outDir: closedDir,
+      backend: "llvm",
+      outputKind: "obj",
+      keepExports: true,
+    });
+    expect(closedRes.ok).toBe(true);
+  });
 });
 
 test("a callback-field implementation keeps the checked fallback", async () => {

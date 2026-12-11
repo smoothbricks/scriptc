@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSet.h"
 
@@ -19,6 +20,9 @@ struct ProgramPartitions {
   // definition was internal, and is promoted to hidden visibility only when
   // another partition references it.
   llvm::StringSet<> PublicSymbols;
+  // Local definitions in the original module mapped to true for private
+  // linkage and false for internal linkage.
+  llvm::StringMap<bool> LocalSymbols;
   // The bytes of the function definitions placed in each partition.
   std::vector<uint64_t> FunctionBytes;
 };
@@ -44,7 +48,8 @@ struct ProgramPartitions {
 std::optional<ProgramPartitions> partitionProgramText(llvm::StringRef Text,
                                                       unsigned Count,
                                                       bool SkipDominated,
-                                                      unsigned Jobs);
+                                                      unsigned Jobs,
+                                                      bool BalanceClusters = false);
 
 // Whether the largest partition would hold more than two thirds of the
 // program's function bytes.

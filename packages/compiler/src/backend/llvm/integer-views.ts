@@ -17,7 +17,13 @@ const LOOP_KINDS: readonly IrNodeKind[] = ["for", "forOf", "while", "doWhile"];
  * compare converts the stored number back, and LLVM moves that number's
  * conversion into the join of a NaN-coded typed-array read (`phi [sitofp x,
  * 0.0]`), where nothing folds it back to the integer. */
-export function findIntegerViews(fn: IrFunction, nodes?: IrNodeIndex): Set<string> {
+export function findIntegerViews(
+  fn: IrFunction,
+  nodes?: IrNodeIndex,
+  finiteU32Inputs?: ReadonlySet<IrExpr>,
+  compareMayUseWord?: (read: IrExpr) => boolean,
+  mayAddRanges?: (node: IrExpr | IrStmt) => boolean,
+): Set<string> {
   const wanted = new Set<string>();
   if (fn.async || fn.generator) return wanted;
   // Every view is wanted inside a loop: a body without one wants none.
@@ -31,6 +37,14 @@ export function findIntegerViews(fn: IrFunction, nodes?: IrNodeIndex): Set<strin
   const excluded = new Set(
     [...(fn.captures ?? []), ...(fn.classCaptures ?? [])].map((c) => c.localId),
   );
+  // Start with the original demand. A guard can remove it only if every
+  // other read in the function is a plain numeric comparison. Unknown consumers keep
+  // the view; this proof does not need a list of lowering intrinsics.
+  let guardedOnly: Set<string> | undefined;
+  if (finiteU32Inputs?.size) {
+    guardedOnly = new Set();
+    for (const use of finiteU32Inputs) if (use.kind === "varRef") guardedOnly.add(use.localId);
+  }
   let loopDepth = 0;
   const operand = (expr: IrExpr): void => {
     if (loopDepth > 0 && expr.kind === "varRef" && expr.type.kind === "f64")
@@ -43,11 +57,26 @@ export function findIntegerViews(fn: IrFunction, nodes?: IrNodeIndex): Set<strin
     if (!value || !bitwiseValue(value)) nonBitwise.add(localId);
   };
   const expr = (node: IrExpr): boolean => {
+    if (guardedOnly?.size && loopDepth && mayAddRanges?.(node)) guardedOnly.clear();
+    if (guardedOnly?.size && node.kind === "varRef" && !finiteU32Inputs?.has(node))
+      guardedOnly.delete(node.localId);
     if (node.kind === "assignExpr") stored(node.localId, node.value);
     else if (node.kind === "incDec") nonBitwise.add(node.localId);
-    else if (loopDepth > 0 && node.kind === "bin" && COMPARES.has(node.op)) {
-      for (const side of [node.left, node.right])
-        if (side.kind === "varRef" && side.type.kind === "f64") compared.add(side.localId);
+    else if (node.kind === "bin" && COMPARES.has(node.op)) {
+      for (const side of [node.left, node.right]) {
+        if (side.kind !== "varRef" || side.type.kind !== "f64") continue;
+        if (loopDepth > 0) compared.add(side.localId);
+        // A direct comparison can spend the eager word too, for example a
+        // charCodeAt local compared to a literal. Ask its existing range
+        // owner; if demand is unknown, keep the view.
+        if (guardedOnly?.has(side.localId) && compareMayUseWord?.(side) !== false)
+          guardedOnly.delete(side.localId);
+      }
+      if (guardedOnly?.size && node.left.type.kind === "f64" && node.right.type.kind === "f64") {
+        if (node.left.kind !== "varRef") expr(node.left);
+        if (node.right.kind !== "varRef") expr(node.right);
+        return true;
+      }
     }
     if (
       node.kind === "bin" &&
@@ -77,6 +106,7 @@ export function findIntegerViews(fn: IrFunction, nodes?: IrNodeIndex): Set<strin
       node.kind === "while" ||
       node.kind === "doWhile";
     if (loop) loopDepth++;
+    if (guardedOnly?.size && loopDepth && mayAddRanges?.(node)) guardedOnly.clear();
     if (node.kind === "varDecl") {
       initialized.add(node.localId);
       declared.add(node.localId);
@@ -100,6 +130,7 @@ export function findIntegerViews(fn: IrFunction, nodes?: IrNodeIndex): Set<strin
   // A conversion observed only after a floating loop must not add work to
   // each iteration. Expression results still carry their existing views.
   fn.body.every(stmt);
+  if (guardedOnly) for (const id of guardedOnly) wanted.delete(id);
   for (const id of compared) if (declared.has(id) && !nonBitwise.has(id)) wanted.add(id);
   const eligible = new Set(
     fn.locals

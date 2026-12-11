@@ -368,7 +368,7 @@ jobs:
           if [ "${{ matrix.use_zig }}" = true ]; then
             CC=zig AR=zig pnpm --filter @scriptc/${{ matrix.runtime }} build:native
           else
-            CC=clang AR=llvm-ar pnpm --filter @scriptc/${{ matrix.runtime }} build:native
+            CC=clang AR=ar pnpm --filter @scriptc/${{ matrix.runtime }} build:native
           fi
       # PowerShell returns only its last command's exit code, so a helper that
       # failed to link let the runtime pack step report success and shipped a

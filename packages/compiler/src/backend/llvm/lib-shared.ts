@@ -104,6 +104,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "sharedArrayBuffer.new": "scr_shared_array_buffer_new",
   "sharedArrayBuffer.is": "scr_shared_array_buffer_is",
   "arrayBuffer.new": "scr_array_buffer_new",
+  "arrayBuffer.storage": "scr_array_buffer_storage",
   "arrayBuffer.newResizable": "scr_js_buffer_new_resizable",
   "sharedArrayBuffer.newGrowable": "scr_js_buffer_new_growable",
   "arrayBuffer.armMutable": "scr_js_buffers_arm",
@@ -1693,6 +1694,12 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.setGeneratorMembers": "scr_dyn_set_generator_members",
   "dyn.iteratorHelperMethod": "scr_dyn_iterator_helper_method",
   "dyn.collectionIteratorIndex": "scr_dyn_collection_iterator_index",
+
+  "dyn.newCollectionIterator": "scr_dyn_new_collection_iterator",
+  "dyn.stepCollectionIterator": "scr_dyn_collection_iterator_index",
+  "dyn.collectionIteratorNumber": "scr_dyn_collection_iterator_number",
+  "dyn.collectionIteratorString": "scr_dyn_collection_iterator_string",
+  "dyn.collectionIteratorBoolean": "scr_dyn_collection_iterator_boolean",
   "dyn.mapSeedEntries": "scr_dyn_map_seed_entries",
   "dyn.mapSeedEntry": "scr_dyn_map_seed_entry",
   "dyn.arrLen": "scr_dyn_arr_len",
@@ -2148,6 +2155,9 @@ export const LIB_FN_SYMS: Record<string, string> = {
   // writes borrow their payloads; the *Dyn chunk forms and setEncoding
   // are may-throw (generic pending check). Listener registrations and
   // the client request forms have non-generic shapes — special-cased.
+  "net.fdWatchArm": "scr_net_fd_watch_arm_id",
+  "net.fdWatchDisarm": "scr_net_fd_watch_disarm_id",
+  "net.fdWatchClose": "scr_net_fd_watch_close_id",
   "net.serverPort": "scr_net_server_port",
   "net.serverListening": "scr_net_server_listening",
   "net.listenPortDyn": "scr_net_listen_port_dyn",
@@ -3055,4 +3065,7 @@ export const USES_TIMERS_LIB_FNS = new Set<IrLibFn>([
   "nodeIsland.applyTo",
   "nodeIsland.construct",
   "nodeIsland.instanceof",
+  // An armed descriptor watch keeps the loop alive until it is disarmed.
+  "net.fdWatchOpen",
+  "net.fdWatchArm",
 ]);

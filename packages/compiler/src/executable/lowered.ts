@@ -39,6 +39,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
 import type { CompileFailure, CompileRequestOptions } from "../compile-types.js";
+import { contentDigest } from "../native/cache.js";
 import { iceDiag, nativeCodegenDiag, type ScrDiagnostic } from "../diagnostics/diagnostic.js";
 import { frontendEnvironment } from "../frontend/environment.js";
 import {
@@ -83,7 +84,7 @@ export function loweringOptions(
   options: CompileRequestOptions,
 ): Omit<
   CompileRequestOptions,
-  "outPath" | "outDir" | "emitLowered" | "fromLowered" | "fromLoweredAccept" | "fromModule"
+  "outPath" | "outDir" | "emitLowered" | "fromLowered" | "fromLoweredAccept" | "fromModule" | "facts"
 > {
   const {
     outPath: _outPath,
@@ -92,6 +93,7 @@ export function loweringOptions(
     fromLowered: _fromLowered,
     fromLoweredAccept: _fromLoweredAccept,
     fromModule: _fromModule,
+    facts: _facts,
     ...lowering
   } = options;
   return lowering;
@@ -305,6 +307,10 @@ function ffiDigest(options: CompileRequestOptions): string | null {
   }
 }
 
+function proofsDigest(options: CompileRequestOptions): string | null {
+  return options.facts === undefined ? null : contentDigest(options.facts.identity);
+}
+
 /** What this build would record: the manifest's dependencies. */
 function buildManifest(
   entryPath: string,
@@ -317,13 +323,19 @@ function buildManifest(
 > {
   const environment: [string, string][] = [];
   for (const [name, value] of frontendEnvironment()) environment.push([name, value ?? ""]);
+  const serializedOptions = JSON.parse(JSON.stringify(loweringOptions(options))) as Record<
+    string,
+    unknown
+  >;
+  const pDigest = proofsDigest(options);
+  if (pDigest !== null) serializedOptions["factsDigest"] = pDigest;
   return {
     compiler: build.compiler(),
     entry: resolve(entryPath),
     platform: buildPlatform,
     ffi: ffiDigest(options),
     // Through JSON, as a file's manifest is read: without absent options.
-    options: JSON.parse(JSON.stringify(loweringOptions(options))) as Record<string, unknown>,
+    options: serializedOptions,
     environment,
     outputs: build.outputs.map((path) => resolve(path)),
   };
@@ -626,6 +638,31 @@ function writeLoweredProgram(path: string, bytes: Buffer): void {
   invalidateTrackedPath(path);
 }
 
+const PROOF_OPTION_KEYS = ["factsDigest", "requireProofs", "allowUnverifiedCheckFree"] as const;
+
+/** A proof/facts contract mismatch between the lowered artifact and the
+ * current build, or null when they match. Resuming from lowered IR skips
+ * `checkContracts`, so `--from-lowered-accept=options` must never waive this. */
+function loweredProofMismatch(
+  program: LoweredProgram,
+  current: Pick<LoweredManifest, "options">,
+  options: CompileRequestOptions,
+): string | null {
+  if (program.manifest === null) {
+    if (options.facts !== undefined || options.requireProofs === true) {
+      return "the file holds only an IR module without recorded proof facts";
+    }
+    return null;
+  }
+  const differing: string[] = [];
+  for (const key of PROOF_OPTION_KEYS) {
+    if (JSON.stringify(program.manifest.options[key]) !== JSON.stringify(current.options[key])) {
+      differing.push(key);
+    }
+  }
+  return differing.length === 0 ? null : `differs in ${differing.join(", ")}`;
+}
+
 function fromLoweredProgram(
   entryPath: string,
   options: CompileRequestOptions,
@@ -650,6 +687,14 @@ function fromLoweredProgram(
     compiler: build.compiler,
     outputs: [...build.outputs, path],
   });
+  const proofMismatch = loweredProofMismatch(program, current, options);
+  if (proofMismatch !== null) {
+    return refusal(
+      entryPath,
+      `--from-lowered: ${path} cannot be reused across changed proof facts (${proofMismatch})`,
+      "lower the program again with --emit-lowered so contracts are checked against the current facts",
+    );
+  }
   const accepted = new Set<string>(options.fromLoweredAccept ?? []);
   const mismatches = loweredMismatches(program, current);
   const refused = mismatches.filter((mismatch) => !accepted.has(mismatch.kind));

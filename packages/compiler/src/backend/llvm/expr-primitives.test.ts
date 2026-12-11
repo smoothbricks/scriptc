@@ -1,4 +1,9 @@
+import { execFileSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "vitest";
+import { compile } from "../../index.js";
 import {
   BOOL,
   BYTES_U8,
@@ -39,7 +44,7 @@ test("LLVM emits bitwise number operators as native i32 instructions", () => {
   expect(llvm).toMatch(/ = and i32 .*?, .*?$/m);
   expect(llvm).toMatch(/ = or i32 .*?, .*?$/m);
   expect(llvm).toMatch(/ = xor i32 .*?, .*?$/m);
-  expect(llvm).toMatch(/ = shl i32 .*?, .*?$/m);
+  expect(llvm).toMatch(/ = shl(?: nsw)? i32 .*?, .*?$/m);
   expect(llvm).toMatch(/ = ashr i32 .*?, .*?$/m);
   expect(llvm).toMatch(/ = lshr i32 .*?, .*?$/m);
   expect(llvm).toMatch(/ = and i32 .*?, 31$/m);
@@ -493,6 +498,73 @@ test("a bitwise conversion of a constant-divisor quotient divides in integers", 
   expect(body("shift_count_zero")).toMatch(/ = sdiv i64 10, 3$/m);
 });
 
+test("a floor quotient of an exact integer by a power of two is an arithmetic shift", () => {
+  const ref = (): IrExpr => ({ kind: "varRef", localId: "x", type: F64, loc });
+  const num = (value: number): IrExpr => ({ kind: "numLit", value, type: F64, loc });
+  const bin = (op: "/" | "|" | ">>>" | "+", left: IrExpr, right: IrExpr): IrExpr => ({
+    kind: "bin",
+    op,
+    left,
+    right,
+    type: F64,
+    loc,
+  });
+  const floor = (dividend: IrExpr, divisor: number): IrExpr => ({
+    kind: "libCall",
+    fn: "math.floor",
+    args: [bin("/", dividend, num(divisor))],
+    type: F64,
+    loc,
+  });
+  const unsigned = bin(">>>", ref(), num(0));
+  const signed = bin("|", ref(), num(0));
+  const returning = (name: string, value: IrExpr) => ({
+    name,
+    params: [{ name: "x", localId: "x", type: F64 }],
+    returnType: F64,
+    locals: [{ id: "x", name: "x", type: F64, mutable: false }],
+    loc,
+    body: [{ kind: "return" as const, loc, value }],
+  });
+  const shifts: [string, IrExpr, number][] = [
+    ["unsigned_by_8", floor(unsigned, 8), 3],
+    // [2^32, 2^33): a 32-bit shift would drop the high bits.
+    ["past_uint32", floor(bin("+", unsigned, num(2 ** 32)), 8), 3],
+    ["signed_by_64", floor(signed, 64), 6],
+    ["by_one", floor(signed, 1), 0],
+    ["by_2_52", floor(unsigned, 2 ** 52), 52],
+  ];
+  const floats: [string, IrExpr][] = [
+    ["unknown_dividend", floor(ref(), 8)],
+    ["fractional_dividend", floor(num(2.5), 2)],
+    ["negative_zero_dividend", floor(num(-0), 8)],
+    // 0 / -8 is -0, which no shift gives.
+    ["negative_divisor", floor(signed, -8)],
+    ["odd_divisor", floor(signed, 3)],
+    ["fractional_divisor", floor(signed, 0.5)],
+    ["divisor_2_53", floor(unsigned, 2 ** 53)],
+  ];
+  const mod = fixture();
+  mod.functions = [
+    { name: "__main", params: [], returnType: VOID, locals: [], body: [], loc },
+    ...shifts.map(([name, value]) => returning(name, value)),
+    ...floats.map(([name, value]) => returning(name, value)),
+  ];
+  const llvm = emitLlvmModule(mod);
+  const body = (name: string): string =>
+    new RegExp(`^define internal [^\\n]*@sc_[bf]+_${name}(?:\\.i32)?\\([^]*?^}`, "m").exec(
+      llvm,
+    )![0];
+  for (const [name, , shift] of shifts) {
+    expect(body(name), name).toMatch(new RegExp(` = ashr i64 .*, ${shift}$`, "m"));
+    expect(body(name), name).not.toMatch(/ = fdiv double |@llvm\.floor\.f64/);
+  }
+  for (const [name] of floats) {
+    expect(body(name), name).toMatch(/ = call double @llvm\.floor\.f64/);
+    expect(body(name), name).not.toMatch(/ = ashr i64 /);
+  }
+});
+
 test("a quotient conversion evaluates a side-effecting dividend once", () => {
   const num = (value: number): IrExpr => ({ kind: "numLit", value, type: F64, loc });
   const arr = (): IrExpr => ({
@@ -598,4 +670,106 @@ test("an integral store with a bounded product converts through one i64", () => 
   expect(body).toContain("fptosi double");
   expect(body).toContain("to i64");
   expect(body).toMatch(/ = select i1 .*, i32 .*, i32 0$/m);
+});
+
+test("proven non-overflowing Int32 sums and loop induction preserve nsw while possible overflow stays wrapping", async () => {
+  const source = `
+export function lcpChunk(
+  a: Uint8Array,
+  offA: number,
+  b: Uint8Array,
+  offB: number,
+  limit: number,
+): number {
+  let i = 0;
+  while (i + 16 <= limit) {
+    const oA = (offA + i) | 0;
+    const oB = (offB + i) | 0;
+    if (a[oA] !== b[oB]) break;
+    i = (i + 16) | 0;
+  }
+  while (i < limit) {
+    const oA = (offA + i) | 0;
+    const oB = (offB + i) | 0;
+    if (a[oA] !== b[oB]) break;
+    i = (i + 1) | 0;
+  }
+  return i;
+}
+
+export function boundedWhileStep(limit: number): number {
+  const lim = limit & 0x7fffffff;
+  let i = 0;
+  let acc = 0;
+  while (i < lim) {
+    acc = (acc + 1) | 0;
+    i = (i + 1) | 0;
+  }
+  return acc;
+}
+
+export function wrappingAdd(x: number, y: number): number {
+  return ((x | 0) + (y | 0)) | 0;
+}
+
+export function wrappingSub(x: number, y: number): number {
+  return ((x | 0) - (y | 0)) | 0;
+}
+
+const u1 = new Uint8Array(40);
+const u2 = new Uint8Array(40);
+for (let k = 0; k < 40; k++) {
+  u1[k] = k & 255;
+  u2[k] = k & 255;
+}
+u2[35] = 99;
+const lcp = lcpChunk(u1, 0, u2, 0, 40);
+const cnt = boundedWhileStep(25);
+const wrapMax = wrappingAdd(0x7fffffff, 1);
+const wrapMin = wrappingSub(-0x80000000, 1);
+console.log(lcp, cnt, wrapMax, wrapMin);
+`;
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-nsw-i32-"));
+  try {
+    const entry = join(dir, "main.ts");
+    const llPath = join(dir, "main.ll");
+    const binPath = join(dir, "main");
+    await writeFile(entry, source);
+    const llRes = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+      keepExports: true,
+    });
+    expect(llRes.ok).toBe(true);
+    const ll = await readFile(llPath, "utf8");
+    // In lcpChunk's versioned fast loops, (off + i) | 0 and (i + 16) | 0 / (i + 1) | 0 emit `add nsw i32`!
+    const lcpFn = /^define [^\n]*@sc_b?f_[^\n(]*lcpChunk[^]*?^}/m.exec(ll)![0];
+    const fastBlocks = [
+      ...lcpFn.matchAll(/^bytes\.version\.fast\d+:$[^]*?^bytes\.version\.done\d+:$/gm),
+    ];
+    expect(fastBlocks.length).toBeGreaterThanOrEqual(2);
+    for (const [fast] of fastBlocks) {
+      expect(fast).toMatch(/ = add nsw i32 /);
+      expect(fast).not.toMatch(/ = add i32 /);
+      expect(fast).not.toContain("bytes.index");
+    }
+    // In boundedWhileStep, i < (limit & 0x7fffffff) proves i + 1 <= 2^31 - 1 -> `add nsw i32`!
+    const boundedFn = /^define [^\n]*@sc_b?f_[^\n(]*boundedWhileStep[^]*?^}/m.exec(ll)![0];
+    expect(boundedFn).toMatch(/ = add nsw i32 %\S+, %\S+$/m);
+    // In wrappingAdd / wrappingSub, signed 32-bit overflow is possible -> MUST NOT emit `nsw`!
+    const wrapAddFn = /^define [^\n]*@sc_b?f_[^\n(]*wrappingAdd[^]*?^}/m.exec(ll)![0];
+    expect(wrapAddFn).toMatch(/ = add i32 /);
+    expect(wrapAddFn).not.toMatch(/ = add nsw i32 /);
+    const wrapSubFn = /^define [^\n]*@sc_b?f_[^\n(]*wrappingSub[^]*?^}/m.exec(ll)![0];
+    expect(wrapSubFn).toMatch(/ = sub i32 /);
+    expect(wrapSubFn).not.toMatch(/ = sub nsw i32 /);
+    // Behavioral runtime check including exact 32-bit wrap-around!
+    const binRes = await compile(entry, { outDir: dir, outPath: binPath });
+    expect(binRes.ok).toBe(true);
+    const stdout = execFileSync(binPath, [], { encoding: "utf8", timeout: 10000 }).trim();
+    expect(stdout).toBe("35 25 -2147483648 2147483647");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

@@ -669,6 +669,344 @@ console.log(total, saved.length);
   for (const fn of entries) expect(groups.leakFree.has(fn.name)).toBe(true);
 });
 
+test("a typed array made by size runs no program code, so its constructor stays leak-free", async () => {
+  const mod = await moduleFor(`
+class Sized {
+  readonly words = new Int32Array(8);
+  readonly block = new Uint8Array(64);
+  constructor() {
+    this.reset();
+  }
+  reset(): void {
+    this.words.fill(0);
+  }
+  sum(): number {
+    return this.words[0]! + this.block[0]!;
+  }
+}
+class Iterated {
+  readonly block: Uint8Array;
+  constructor(src: any) {
+    this.block = new Uint8Array(src);
+  }
+  sum(): number {
+    return this.block[0]!;
+  }
+}
+function sized(): Sized {
+  return new Sized();
+}
+function iterated(src: any): Iterated {
+  return new Iterated(src);
+}
+let total = 0;
+for (let r = 0; r < 3; r++) total += sized().sum() + iterated(JSON.parse("[1, 2]")).sum();
+console.log(total);
+`);
+  const groups = analyzeRegionGroups(mod);
+  // \`new Int32Array(8)\` zero-fills storage or throws a RangeError: it calls
+  // nothing the program wrote, so the object its constructor fills is a
+  // group member and the builder's result a root.
+  expect(groups.leakFree.has("%Sized.constructor")).toBe(true);
+  expect(groups.fresh.has("sized")).toBe(true);
+  expect(callsOf(mod, "sized").some((c) => groups.roots.has(c))).toBe(true);
+  // A typed array built from a dynamic value converts it, which can run a
+  // \`valueOf\` or an iterator the program wrote.
+  expect(groups.leakFree.has("%Iterated.constructor")).toBe(false);
+  expect(callsOf(mod, "iterated").some((c) => groups.roots.has(c))).toBe(false);
+});
+
+test("a builder that returns its object or null is fresh, and its result a root", async () => {
+  const mod = await moduleFor(`
+class Cell {
+  next: Cell | null;
+  value: number;
+  constructor(value: number, next: Cell | null) {
+    this.value = value;
+    this.next = next;
+  }
+}
+const shared = new Cell(-1, null);
+function chain(n: number): Cell | null {
+  if (n < 0) return null;
+  let head: Cell | null = null;
+  for (let i = 0; i < n; i++) head = new Cell(i, head);
+  return head;
+}
+function sharedOrNull(n: number): Cell | null {
+  return n < 0 ? null : shared;
+}
+function sum(c: Cell | null): number {
+  let s = 0;
+  for (let at = c; at !== null; at = at.next) s += at.value;
+  return s;
+}
+let total = 0;
+for (let r = -1; r < 4; r++) total += sum(chain(r)) + sum(sharedOrNull(r));
+console.log(total);
+`);
+  const groups = analyzeRegionGroups(mod);
+  // The null arm holds no reference: every value the builder returns is
+  // one it allocated.
+  expect(groups.fresh.has("chain")).toBe(true);
+  expect(callsOf(mod, "chain").some((c) => groups.roots.has(c))).toBe(true);
+  // A module object returned beside null is not the builder's own.
+  expect(groups.fresh.has("sharedOrNull")).toBe(false);
+  expect(callsOf(mod, "sharedOrNull").some((c) => groups.roots.has(c))).toBe(false);
+});
+
+const COLUMN_LIST = `
+let kept: readonly Uint8Array[] = [];
+const stash: Uint8Array[] = [];
+class Holder {
+  cols: readonly Uint8Array[] = [];
+}
+const holder = new Holder();
+function readsOnly(cols: readonly Uint8Array[], rows: number): number {
+  let s = 0;
+  for (let i = 0; i < cols.length; i++) {
+    const col = cols[i]!;
+    const view = new DataView(col.buffer, col.byteOffset, col.byteLength);
+    for (let r = 0; r < rows && r < col.byteLength; r++) s += view.getUint8(r);
+  }
+  return s;
+}
+function sumColumn(col: Uint8Array): number {
+  let s = 0;
+  for (let r = 0; r < col.length; r++) s += col[r]!;
+  return s + col.byteOffset;
+}
+function sumsFirst(cols: readonly Uint8Array[]): number {
+  return sumColumn(cols[0]!);
+}
+function passesDown(cols: readonly Uint8Array[], rows: number): number {
+  return readsOnly(cols, rows) + 1;
+}
+function keepsList(cols: readonly Uint8Array[]): number {
+  kept = cols;
+  return kept.length;
+}
+function keepsElement(cols: readonly Uint8Array[]): number {
+  stash.push(cols[0]!);
+  return stash.length;
+}
+function keepsSubarray(cols: readonly Uint8Array[]): number {
+  stash.push(cols[0]!.subarray(1));
+  return stash.length;
+}
+function keepsLoopElement(cols: readonly Uint8Array[]): number {
+  for (const col of cols) stash.push(col);
+  return stash.length;
+}
+function keepsLoopElementOfAlias(cols: readonly Uint8Array[]): number {
+  const same = cols;
+  for (const col of same) stash.push(col.subarray(0));
+  return stash.length;
+}
+function keepsCopy(cols: readonly Uint8Array[]): number {
+  kept = cols.slice();
+  return kept.length;
+}
+function storesInField(cols: readonly Uint8Array[]): number {
+  holder.cols = cols;
+  return holder.cols.length;
+}
+function storesInCallLocal(cols: readonly Uint8Array[]): number {
+  const local = new Holder();
+  local.cols = cols;
+  return local.cols.length;
+}
+function returnsElement(cols: readonly Uint8Array[]): Uint8Array {
+  return cols[0]!;
+}
+function returnsView(cols: readonly Uint8Array[]): DataView {
+  const col = cols[0]!;
+  return new DataView(col.buffer, col.byteOffset, col.byteLength);
+}
+function callsBack(cols: readonly Uint8Array[], f: (c: Uint8Array) => number): number {
+  return f(cols[0]!);
+}
+function* yields(cols: readonly Uint8Array[]): Generator<number> {
+  yield cols.length;
+}
+class Box {
+  data: Uint8Array;
+  constructor(data: Uint8Array) {
+    this.data = data;
+  }
+}
+function stashBytes(box: Box): number {
+  stash.push(box.data);
+  return stash.length;
+}
+function boxes(): number {
+  let n = 0;
+  for (let i = 0; i < 3; i++) n += stashBytes(new Box(new Uint8Array(4)));
+  return n;
+}
+const cols = [new Uint8Array([1, 2, 3]), new Uint8Array([4, 5])];
+console.log(
+  readsOnly(cols, 2) + passesDown(cols, 2) + keepsList(cols) + keepsElement(cols) + storesInField(cols) +
+    storesInCallLocal(cols) + sumsFirst(cols) + boxes() + keepsSubarray(cols) + keepsCopy(cols) + keepsLoopElement(cols) + keepsLoopElementOfAlias(cols) + returnsElement(cols).length + returnsView(cols).byteLength +
+    callsBack(cols, (c) => stash.push(c)) + [...yields(cols)].length,
+);
+`;
+
+test("a column list is lent only where no element, buffer or view of it outlives the call", async () => {
+  const mod = await moduleFor(COLUMN_LIST);
+  const groups = analyzeRegionGroups(mod);
+  const lent = (fn: string): boolean => groups.loan.get(fn)?.has(0) === true;
+  expect(["readsOnly", "passesDown", "sumsFirst"].filter((fn) => !lent(fn))).toEqual([]);
+  // The arena follows its own references only: a typed array read out of a
+  // box is no group member, so keeping it keeps no box, and the box stays a
+  // root although the callee lends nothing.
+  expect(lent("stashBytes")).toBe(false);
+  const boxRoots: Node[] = [];
+  const visit = (node: Node): void => {
+    if (node.kind === "new" && node.className === "Box" && groups.roots.has(node))
+      boxRoots.push(node);
+    const kids: Node[] = [];
+    children(node, kids);
+    for (const k of kids) visit(k);
+  };
+  for (const fn of mod.functions) if (fn.name === "boxes") for (const s of fn.body) visit(s);
+  expect(boxRoots).toHaveLength(1);
+  // A lent value is never returned past its owner, stored in a field, a
+  // collection or an atom, or live across a yield; a callback may keep what
+  // it is handed. A call-local holder is a store too.
+  const escapes = [
+    "keepsList",
+    "keepsElement",
+    "storesInField",
+    "storesInCallLocal",
+    "returnsElement",
+    "returnsView",
+    "callsBack",
+    "yields",
+    "keepsSubarray",
+    "keepsCopy",
+    "keepsLoopElement",
+    "keepsLoopElementOfAlias",
+  ];
+  expect(escapes.filter(lent)).toEqual([]);
+});
+
+test("a for…of loop variable over a lent list is part of what the list lends", async () => {
+  const mod = await moduleFor(`
+const stash: Uint8Array[] = [];
+function keep(cols: readonly Uint8Array[]): number {
+  for (const col of cols) stash.push(col);
+  return stash.length;
+}
+console.log(keep([new Uint8Array(1)]));
+`);
+  // An array's for…of lowers to an indexed loop; other iterations lower to a
+  // forOf statement. Write this loop in that form: its variable binds each
+  // element, and keeping one keeps the list.
+  const keep = mod.functions.find((fn) => fn.name === "keep")!;
+  const block = keep.body[0]!;
+  if (block.kind !== "block") throw new Error(`keep lowered to ${block.kind}`);
+  const [iterator, loop] = block.body;
+  if (iterator?.kind !== "varDecl" || iterator.init === null || loop?.kind !== "for")
+    throw new Error("keep's loop lowered to another shape");
+  const [element, ...rest] = loop.body;
+  if (element?.kind !== "varDecl") throw new Error("keep's loop binds no element first");
+  block.body = [
+    iterator,
+    { kind: "forOf", localId: element.localId, iterable: iterator.init, body: rest, loc: loop.loc },
+  ];
+  expect(analyzeRegionGroups(mod).loan.get("keep")?.has(0)).toBe(false);
+});
+
+test("loan analysis follows pure return-through helpers and rejects escaping results", async () => {
+  const mod = await moduleFor(`
+const stash: Uint8Array[] = [];
+const closures: (() => number)[] = [];
+function readAt(c: Uint8Array, i: number): number {
+  return i < c.byteLength ? c[i]! : 0;
+}
+function pick(which: number, a: Uint8Array, b: Uint8Array): Uint8Array {
+  return which === 0 ? a : b;
+}
+function pickTwoHop(which: number, a: Uint8Array, b: Uint8Array, c: Uint8Array): Uint8Array {
+  if (which === 2) return c;
+  return pick(which, a, b);
+}
+function pickRec(n: number, a: Uint8Array, b: Uint8Array): Uint8Array {
+  if (n <= 0) return a;
+  return pickRec(n - 1, b, a);
+}
+function stashAndReturn(a: Uint8Array): Uint8Array {
+  stash.push(a);
+  return a;
+}
+function borrowsPicked(cols: readonly Uint8Array[], which: number): number {
+  return readAt(pick(which, cols[0]!, cols[1]!), 0);
+}
+function borrowsTwoHop(cols: readonly Uint8Array[], which: number): number {
+  return readAt(pickTwoHop(which, cols[0]!, cols[1]!, cols[2]!), 0);
+}
+function borrowsRec(cols: readonly Uint8Array[], n: number): number {
+  return readAt(pickRec(n, cols[0]!, cols[1]!), 0);
+}
+function borrowsBound(cols: readonly Uint8Array[], which: number): number {
+  const chosen = pick(which, cols[0]!, cols[1]!);
+  return readAt(chosen, 0);
+}
+function storesPicked(cols: readonly Uint8Array[], which: number): number {
+  stash.push(pick(which, cols[0]!, cols[1]!));
+  return 0;
+}
+function storesBound(cols: readonly Uint8Array[], which: number): number {
+  const chosen = pick(which, cols[0]!, cols[1]!);
+  stash.push(chosen);
+  return 0;
+}
+function capturesBound(cols: readonly Uint8Array[], which: number): number {
+  const chosen = pick(which, cols[0]!, cols[1]!);
+  closures.push(() => readAt(chosen, 0));
+  return 0;
+}
+function returnsPicked(cols: readonly Uint8Array[], which: number): Uint8Array {
+  return pick(which, cols[0]!, cols[1]!);
+}
+function callsStashingSelector(cols: readonly Uint8Array[]): number {
+  return readAt(stashAndReturn(cols[0]!), 0);
+}
+const cols = [new Uint8Array(2), new Uint8Array(2), new Uint8Array(2)];
+console.log(
+  borrowsPicked(cols, 0) +
+    borrowsTwoHop(cols, 1) +
+    borrowsRec(cols, 2) +
+    borrowsBound(cols, 0) +
+    storesPicked(cols, 0) +
+    storesBound(cols, 0) +
+    capturesBound(cols, 0) +
+    returnsPicked(cols, 0).byteLength +
+    callsStashingSelector(cols),
+);
+`);
+  const groups = analyzeRegionGroups(mod);
+  const lent = (fn: string, param = 0): boolean => groups.loan.get(fn)?.has(param) === true;
+  expect(
+    ["borrowsPicked", "borrowsTwoHop", "borrowsRec", "borrowsBound"].filter((f) => !lent(f)),
+  ).toEqual([]);
+  // The selector helpers themselves return their arguments, so they are not loans directly.
+  expect(lent("pick", 1)).toBe(false);
+  expect(lent("pick", 2)).toBe(false);
+  expect(lent("pickTwoHop", 1)).toBe(false);
+  expect(lent("pickRec", 1)).toBe(false);
+  expect(
+    [
+      "storesPicked",
+      "storesBound",
+      "capturesBound",
+      "returnsPicked",
+      "callsStashingSelector",
+    ].filter((f) => lent(f)),
+  ).toEqual([]);
+});
+
 test("the source table names the allocation kinds", () => {
   const allocations = Object.entries(SOURCE_KINDS)
     .filter(([, how]) => how === "allocation")

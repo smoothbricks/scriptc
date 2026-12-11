@@ -75,7 +75,7 @@ test("the pin file has one well-formed line per archive", () => {
       `node-v${node}-linux-x64.tar.xz`,
       `zig-x86_64-linux-${zig}.tar.xz`,
       `zig-aarch64-linux-${zig}.tar.xz`,
-      "llvm-snapshot.gpg.key",
+      "LLVM-23.1.3-macOS-ARM64.tar.xz",
     ]),
   );
 });
@@ -93,7 +93,7 @@ test("the verifier and the pin file keep LF line endings in every checkout", () 
 test("every download of a toolchain archive is checked against the pin file", () => {
   // A file that fetches from one of these origins must also run the verifier.
   const origins =
-    /github\.com\/llvm\/llvm-project\/releases\/download|nodejs\.org\/dist\/.*\.tar|ziglang\.org\/download|apt\.llvm\.org\/llvm-snapshot\.gpg\.key/;
+    /github\.com\/llvm\/llvm-project\/releases\/download|nodejs\.org\/dist\/.*\.tar|ziglang\.org\/download/;
   const scripts = ["scripts/sandbox-bootstrap.sh", "scripts/install-zig.sh", "Dockerfile.sandbox"];
   const fetching = [...workflows, ...actions, ...scripts].filter((path) =>
     origins.test(read(path)),
@@ -104,24 +104,51 @@ test("every download of a toolchain archive is checked against the pin file", ()
       ".github/actions/release-toolchain/action.yml",
       ".github/workflows/llvm-dist.yml",
       ".github/actions/llvm-linux/action.yml",
+      ".github/actions/llvm-macos/action.yml",
       ...scripts,
     ]),
   );
+  // No CI workflow or action installs floating Homebrew llvm@23.
+  for (const path of [...workflows, ...actions]) {
+    expect(read(path), path).not.toContain("brew install llvm@23");
+  }
+  const unpackPattern = /\b(tar\s+-x|unzip\b|7z\.exe|\$sevenZip\s+x\b)/;
   for (const path of fetching) {
     const text = read(path);
-    const downloads = text.split("\n").filter((line) => origins.test(line)).length;
-    const checks = text.split("verify-toolchain.sh").length - 1;
-    expect(checks, `${path}: ${downloads} downloads`).toBeGreaterThanOrEqual(downloads);
+    const lines = text.split("\n");
+    const downloadLines = lines
+      .map((line, idx) => ({ line, idx }))
+      .filter(({ line }) => origins.test(line));
+    const verifyLines = lines
+      .map((line, idx) => ({ line, idx }))
+      .filter(({ line }) => line.includes("verify-toolchain.sh"));
+    expect(verifyLines.length, `${path}: ${downloadLines.length} downloads`).toBeGreaterThanOrEqual(
+      downloadLines.length,
+    );
+    // Every download must be followed by a verify-toolchain.sh call before any extraction.
+    for (const { idx: dlIdx } of downloadLines) {
+      const nextVerify = verifyLines.find(({ idx }) => idx > dlIdx);
+      expect(
+        nextVerify,
+        `${path}:${dlIdx + 1} missing verify-toolchain.sh after download`,
+      ).toBeDefined();
+      const between = lines.slice(dlIdx + 1, nextVerify!.idx);
+      expect(
+        between.some((l) => unpackPattern.test(l)),
+        `${path}:${dlIdx + 1} unpacks before verify-toolchain.sh`,
+      ).toBe(false);
+    }
     // Nothing trusts a checksum list fetched from the same place as the archive.
     expect(text, path).not.toContain("SHASUMS256.txt");
   }
   // Every LLVM archive name a workflow can download has a pin.
   const pinned = read(pinFile);
   for (const name of [
-    "LLVM-22.1.8-Linux-X64.tar.xz",
-    "LLVM-22.1.8-Linux-ARM64.tar.xz",
-    "clang+llvm-22.1.8-x86_64-pc-windows-msvc.tar.xz",
-    "llvm-project-22.1.8.src.tar.xz",
+    "LLVM-23.1.3-Linux-X64.tar.xz",
+    "LLVM-23.1.3-Linux-ARM64.tar.xz",
+    "LLVM-23.1.3-macOS-ARM64.tar.xz",
+    "clang+llvm-23.1.3-x86_64-pc-windows-msvc.tar.xz",
+    "llvm-project-23.1.3.src.tar.xz",
   ]) {
     expect(pinned).toContain(`  ${name}\n`);
   }

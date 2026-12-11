@@ -1987,6 +1987,11 @@ export function walkTypeFields(node: IrType, walker: IrFieldWalker, skipType: bo
       walker.string(node.className);
       return;
     }
+    case "collectionIterator": {
+      walker.string(node.kind);
+      walker.string(node.elem);
+      return;
+    }
     case "cryptoHash": {
       walker.string(node.kind);
       return;
@@ -3460,6 +3465,7 @@ export type IrFieldsCurrent = [
   Unread<FieldsNotRead<Extract<IrType, { kind: "childStream" }>, "kind">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "childWriter" }>, "kind">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "classval" }>, "kind" | "className">>,
+  Unread<FieldsNotRead<Extract<IrType, { kind: "collectionIterator" }>, "kind" | "elem">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "cryptoHash" }>, "kind">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "cryptoHmac" }>, "kind">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "date" }>, "kind">>,

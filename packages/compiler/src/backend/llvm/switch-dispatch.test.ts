@@ -135,16 +135,19 @@ test("long string labels select by their first word and confirm the rest inline"
   expect(prefix.match(/i64 7957695015192261990, label/g)).toHaveLength(1);
   expect(body.match(/call zeroext i1 @sc_streq_/g)).toHaveLength(4);
   expect(body).not.toContain("@sc_str_eq");
-  const mod = emitLlvmModuleFor(["functions", long]);
+  const mod = emitLlvmModuleFor(["functions", "functionz", long]);
   const helper = (name: string) =>
     new RegExp(`^define internal [^\\n]*@sc_streq_${name}(?:\\.i32)?\\([^]*?^}`, "m");
-  const short = helper("\\d+").exec(mod)![0];
+  const short = helper("9").exec(mod)![0];
   expect(short).toContain("icmp eq i64 %len, 9");
   expect(short).toContain("load i64, ptr %data, align 1");
   expect(short).toContain("load i8, ptr %p1, align 1");
   expect(short).not.toContain("@scr_str_eq");
-  expect(mod).toMatch(
-    /icmp eq i64 %len, 44\n  br i1 %samelen, label %bytes, label %no\nbytes:\n  %eq = call zeroext i1 @scr_str_eq/,
+  // Same-length literals share a single parameterized helper definition.
+  expect(mod.match(/^define internal [^\n]*@sc_streq_9\(/gm)).toHaveLength(1);
+  expect(mod).toMatch(/call zeroext i1 @sc_streq_long\(ptr [^,]+, i64 44, ptr @sc_lit_/);
+  expect(helper("long").exec(mod)![0]).toMatch(
+    /icmp eq i64 %len, %expected_len\n  br i1 %samelen, label %bytes, label %no\nbytes:\n  %eq = call zeroext i1 @scr_str_eq/,
   );
 });
 

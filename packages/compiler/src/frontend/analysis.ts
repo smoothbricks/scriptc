@@ -25,6 +25,7 @@ export function analyzeWithFrontend(
   opts: AnalyzeOptions,
   buildPlatform: string,
   createFrontend: FrontendFactory,
+  buildArch?: string,
 ): AnalyzeResult {
   let ffi: FfiProfile | null = null;
   if (opts.ffiProfilePath !== undefined) {
@@ -239,6 +240,7 @@ export function analyzeWithFrontend(
         ...(opts.strict === true ? { strict: true } : {}),
         ...(opts.coverage === "reached" ? { coverageRemainder: false } : {}),
         targetPlatform: buildPlatform,
+        ...(buildArch !== undefined ? { targetArch: buildArch } : {}),
         ...(islandsActive ? { nodeIslands: islands } : {}),
         ...(ffi !== null ? { ffiImports: ffi.functions } : {}),
         ...(opts.tier !== undefined ? { tierMode: opts.tier } : {}),

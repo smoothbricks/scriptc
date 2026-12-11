@@ -7,6 +7,7 @@ import { nodeCompilerPackage } from "./compiler-package-node.js";
 import { effectGate } from "./effect-gate.js";
 import { setIslandBuildHost } from "./host.js";
 import { scanModuleSyntax, sourceKindOf } from "./tla-syntax.js";
+import { runProbe } from "./probe-host.js";
 
 export function installNodeIslandBuildHost(): void {
   setIslandBuildHost({
@@ -18,5 +19,6 @@ export function installNodeIslandBuildHost(): void {
     },
     effectGate,
     moduleSyntax: (path, text) => scanModuleSyntax(parseSourceFile(path, text, sourceKindOf(path))),
+    probe: runProbe,
   });
 }

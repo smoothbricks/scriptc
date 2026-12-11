@@ -36,6 +36,7 @@ import {
   stepDrivable,
 } from "../lower-generators.js";
 import { classGeneratorIterable, iteratesThroughGenerator } from "../class-iterables.js";
+import { withCollectionIteration } from "./for-of.js";
 import {
   iteratorSlotAdapter,
   lowerArrayIteratorValue,
@@ -1699,7 +1700,6 @@ function walkCollection(
         ? valRead()
         : keyRead();
   const vId = frame.local("v", seedT, false);
-  const exit = (): IrStmt => ({ kind: "exprStmt", expr: iter("iterExit", [], VOID), loc });
   const loop: IrStmt = {
     kind: "for",
     init: { kind: "varDecl", localId: iId, init: iter("iterStart", [], F64), loc },
@@ -1734,17 +1734,7 @@ function walkCollection(
     ...(labels && { labels }),
     loc,
   };
-  return [
-    { kind: "exprStmt", expr: iter("iterEnter", [], VOID), loc },
-    {
-      kind: "tryCatch",
-      tryBody: [loop],
-      catchBody: null,
-      catchLocalId: null,
-      finallyBody: [exit()],
-      loc,
-    },
-  ];
+  return withCollectionIteration(loop, iter("iterEnter", [], VOID), iter("iterExit", [], VOID));
 }
 
 /** A flatMap stage's inner walk over the callback's result in local

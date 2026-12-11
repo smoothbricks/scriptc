@@ -11,6 +11,7 @@ import {
 } from "../../ir/ir.js";
 import { InternalCompilerError } from "../../errors.js";
 import { emitInlineArrayGet, inlineFieldTail } from "./inline-arrays.js";
+import { emitDynCheckedLocalArrayRead } from "./live-array-access.js";
 import { everyStmtList } from "../../ir/traverse.js";
 import { analyzeCallLifetimes, type CallLifetimes } from "./call-lifetimes.js";
 import type { LlValue, LlvmEmitterContext } from "./expr-context.js";
@@ -822,6 +823,8 @@ export function emitLocalArrayRead(
   localSlot: string,
   inline = true,
 ): { slot: string; type: IrType } | null {
+  const direct = emitDynCheckedLocalArrayRead(host, read, localSlot);
+  if (direct !== undefined) return direct;
   const B = host.B;
   const array = host.emitStableReceiver(read.array, [read.index]);
   const loopIndex = inline ? host.emitIntegerLoopIndex(read.index) : null;
@@ -903,7 +906,9 @@ export function emitLocalArrayRead(
       B.startBlock(present);
       const value = B.tmp();
       host.declare("declare ptr @scr_arr_borrow_ref(ptr, double)");
-      B.line(`${value} = call ptr @scr_arr_borrow_ref(ptr ${array.name}, double ${index.name})`);
+      B.line(
+        `${value} = call ptr @scr_arr_borrow_ref(ptr ${array.name}, double ${index.name})${READ_FALLBACK}`,
+      );
       store(value);
     } else if (host.retargetedView(arrayElem) !== undefined) {
       // A shared array's present slot may hold NULL (a unit arm a union
@@ -914,7 +919,7 @@ export function emitLocalArrayRead(
       host.declare("declare ptr @scr_arr_peek_ref(ptr, double) memory(read)");
       const value = B.tmp(),
         found = B.tmp();
-      B.line(`${value} = call ptr @scr_arr_peek_ref(ptr ${array.name}, double ${index.name})`);
+      B.line(`${value} = call ptr @scr_arr_peek_ref(ptr ${array.name}, double ${index.name}) cold`);
       B.line(`${found} = icmp ne ptr ${value}, null`);
       B.condBr(found, present, no);
       B.startBlock(present);

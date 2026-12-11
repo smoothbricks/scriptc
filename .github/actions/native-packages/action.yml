@@ -69,10 +69,8 @@ runs:
           node_modules/.cache/scriptc-icu-sources/icu4c-*-sources.tgz
           node_modules/.cache/scriptc-icu-data/icu4c-*-data-bin-l.zip
         key: icu-downloads-v1-${{ hashFiles('packages/runtime-pack-common/scripts/icu-inputs.mjs') }}
-    - name: Install macOS LLVM
+    - uses: ./.github/actions/llvm-macos
       if: runner.os == 'macOS' && inputs.helper == 'true' && steps.helper.outputs.cache-hit != 'true'
-      shell: bash
-      run: brew install llvm@22
     # The macOS helper links lld in process; Homebrew's lld keg is shared, so
     # the static LLVM and lld come from the pinned source build.
     - uses: ./.github/actions/macos-lld

@@ -31,16 +31,10 @@ import { arrayValueRead, arrayValueType } from "../array-values.js";
  *     for (%i = %m.iterStart; %i < %m.iterCount; %i++) {
  *       if (%m.iterLive(%i)) { <bindings>; <body> }
  *     }
- *   } catch (%c) { %m.iterExit(); rethrow %c; }
- *   %m.iterExit();
+ *   } finally { %m.iterExit(); }
  *
- * catch-and-rethrow instead of a finally because break/continue/return
- * may not cross a finally (the emitter's documented contract) and a
- * for-of body legitimately contains all three: break/continue bind to
- * the desugared loop INSIDE the plain try (jumps out of plain try need
- * nothing), and every `return` in the body gets an iterExit inserted
- * before it (exitBeforeReturns) so the depth count stays exact on that
- * path too. A `[k, v]` head of plain identifiers binds straight from
+ * Cleanup runs when control actually leaves the walk, after evaluating a
+ * return expression and any catch inside the loop. A [k, v] head binds straight from
  * iterKey/iterValue — the tuple record never materializes; an identifier
  * head binds the checker's own [K, V] tuple built per iteration. */
 /** The iterator-method projections a for-of can ride directly:
@@ -903,48 +897,18 @@ function lowerForOfMapOrSet(
   }
 }
 
-/** Rewrites a lowered for-of-over-Map/Set body so every `return` runs the
- * loop's iterExit first (JS closes the live iterator before returning).
- * Recurses through every nested statement list; nested functions are
- * lifted elsewhere and never appear here, so every return found exits
- * THIS function through the active iteration. */
-export function exitBeforeReturns(stmts: IrStmt[], make: () => IrStmt): IrStmt[] {
-  const walk = (list: IrStmt[]): IrStmt[] =>
-    list.flatMap((s): IrStmt[] => {
-      switch (s.kind) {
-        case "return":
-          return [make(), s];
-        case "if":
-          return [{ ...s, then: walk(s.then), else_: s.else_ ? walk(s.else_) : null }];
-        case "for":
-          return [{ ...s, body: walk(s.body) }];
-        case "while":
-        case "doWhile":
-        case "forOf":
-        case "block":
-          return [{ ...s, body: walk(s.body) }];
-        case "switch":
-          return [
-            {
-              ...s,
-              cases: s.cases.map((c) => {
-                if (!c) throw new InternalCompilerError("missing switch clause");
-                return { ...c, body: walk(c.body) };
-              }),
-            },
-          ];
-        case "tryCatch":
-          return [
-            {
-              ...s,
-              tryBody: walk(s.tryBody),
-              catchBody: s.catchBody ? walk(s.catchBody) : null,
-              finallyBody: s.finallyBody ? walk(s.finallyBody) : null,
-            },
-          ];
-        default:
-          return [s];
-      }
-    });
-  return walk(stmts);
+/** Keep the collection's slot indices stable until the walk actually exits. */
+export function withCollectionIteration(loop: IrStmt, enter: IrExpr, exit: IrExpr): IrStmt[] {
+  const loc = loop.loc;
+  return [
+    { kind: "exprStmt", expr: enter, loc },
+    {
+      kind: "tryCatch",
+      tryBody: [loop],
+      catchBody: null,
+      catchLocalId: null,
+      finallyBody: [{ kind: "exprStmt", expr: exit, loc }],
+      loc,
+    },
+  ];
 }
