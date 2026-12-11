@@ -1058,8 +1058,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   // export-init objects run all module initializers eagerly inside
   // `exportInit` so steady exports never pay lazy-init guards.
   const prunedMod = dropUnusedModuleInitializers(folded);
-  const prunedNodes =
-    prunedMod === folded ? foldedNodes : new IrNodeIndex(prunedMod, foldedNodes);
+  const prunedNodes = prunedMod === folded ? foldedNodes : new IrNodeIndex(prunedMod, foldedNodes);
   const mod =
     options.keepExports === true ||
     options.exportInit !== undefined ||
@@ -1089,23 +1088,25 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                               options,
                               inlineExpressionFunctions(
                                 dropUnusedConstantGlobals(
-                                foldConstantGlobals(
-                                  copyStableCaptures(
-                                    resolveSelfCaptures(
-                                      hoistFinalFieldReads(
-                                        freezeInitOnlyGlobals(
-                                          holdCharLocalsAsUnits(
-                                            dropUnwrittenPropertyBags(
-                                              lowerByteSearches(
-                                                encodeHexAppendLoops(
-                                                  runPairedWhileLoopsAsFor(
-                                                    shareDataViewWindows(mod, nodes),
+                                  foldConstantGlobals(
+                                    copyStableCaptures(
+                                      resolveSelfCaptures(
+                                        hoistFinalFieldReads(
+                                          freezeInitOnlyGlobals(
+                                            holdCharLocalsAsUnits(
+                                              dropUnwrittenPropertyBags(
+                                                lowerByteSearches(
+                                                  encodeHexAppendLoops(
+                                                    runPairedWhileLoopsAsFor(
+                                                      shareDataViewWindows(mod, nodes),
+                                                      nodes,
+                                                      provenBytesGets,
+                                                    ),
                                                     nodes,
-                                                    provenBytesGets,
                                                   ),
+                                                  facts,
                                                   nodes,
                                                 ),
-                                                facts,
                                                 nodes,
                                               ),
                                               nodes,
@@ -1124,10 +1125,8 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                                 ),
                                 nodes,
                               ),
-                              nodes,
                             ),
-                          ),
-                          nodes,
+                            nodes,
                           ),
                           nodes,
                         ),
@@ -3107,8 +3106,7 @@ export class LlEmitter {
     // IR from before workerThreads existed was compiled thread-local whenever
     // it linked the worker units, so an absent field keeps that answer.
     this.threadLocalCode =
-      (mod.workerThreads ?? mod.workers === true) === true ||
-      mod.threadInstances === true;
+      (mod.workerThreads ?? mod.workers === true) === true || mod.threadInstances === true;
     const host = options.targetTriple || `${process.arch}-${process.platform}`;
     this.stackGuardTsd =
       mod.workers === true && mod.lib === undefined && !this.wasi && /apple|darwin/.test(host)
@@ -11880,7 +11878,12 @@ export class LlEmitter {
    * every thread's stack (a large program then cannot start at the default
    * stack limit). */
   get jsIcTableMode(): boolean {
-    return this.mod.workers === true && this.mod.lib === undefined;
+    return (
+      this.mod.workers === true &&
+      this.mod.lib === undefined &&
+      !this.wasmFreestanding &&
+      (!this.omitMain || this.exportInit !== null)
+    );
   }
 
   /** The thread-local pointer to one source file's IC table. Cached by

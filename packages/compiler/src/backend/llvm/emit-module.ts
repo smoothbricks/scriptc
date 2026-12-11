@@ -1625,6 +1625,67 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
         `  store ptr %raw, ptr @sc_ic_head`,
       );
     out.push(`  %data = getelementptr inbounds i8, ptr %raw, i64 16`, `  ret ptr %data`, `}`, ``);
+    if (emitter.omitMain && emitter.exportInit !== null) {
+      // An exported initializer has no @main / @sc_context_entry to create
+      // @sc_ic_key or populate the thread's table pointers: initialize the
+      // process-wide key once atomically (on POSIX) and allocate this thread's
+      // per-file tables idempotently before module initializers run.
+      const entries = [...emitter.icFileSiteCounts];
+      const firstSlot = emitter.icFileSlot(entries[0]![0]);
+      if (!emitter.targetWindows) {
+        out.push(
+          `@sc_ic_key_state = internal global i32 0, align 4`,
+          `define internal void @sc_ic_ensure_key() {`,
+          `entry:`,
+          `  %state = load atomic i32, ptr @sc_ic_key_state acquire, align 4`,
+          `  %ready = icmp eq i32 %state, 2`,
+          `  br i1 %ready, label %done, label %try_claim`,
+          `try_claim:`,
+          `  %cas = cmpxchg ptr @sc_ic_key_state, i32 0, i32 1 acq_rel acquire, align 4`,
+          `  %won = extractvalue { i32, i1 } %cas, 1`,
+          `  br i1 %won, label %create, label %spin`,
+          `create:`,
+          `  %key = call i32 @pthread_key_create(ptr @sc_ic_key, ptr @sc_ic_free_blocks)`,
+          `  store atomic i32 2, ptr @sc_ic_key_state release, align 4`,
+          `  br label %done`,
+          `spin:`,
+          `  %s = load atomic i32, ptr @sc_ic_key_state acquire, align 4`,
+          `  %s_done = icmp eq i32 %s, 2`,
+          `  br i1 %s_done, label %done, label %spin`,
+          `done:`,
+          `  ret void`,
+          `}`,
+          ``,
+        );
+      }
+      const allocs: string[] = [];
+      let idx = 0;
+      for (const [group, count] of entries) {
+        const slot = `%ic_table.${idx++}`;
+        allocs.push(
+          `  ${slot} = call ptr @sc_ic_new(i64 ${count * JS_IC_WORDS * 8})`,
+          `  store ptr ${slot}, ptr @${emitter.icFileSlot(group)}`,
+        );
+      }
+      out.push(
+        `define internal void @sc_ic_init_thread() {`,
+        `entry:`,
+        `  %first = load ptr, ptr @${firstSlot}`,
+        `  %inited = icmp ne ptr %first, null`,
+        `  br i1 %inited, label %done, label %init`,
+        `init:`,
+        ...(!emitter.targetWindows ? [`  call void @sc_ic_ensure_key()`] : []),
+        ...allocs,
+        ...(emitter.targetWindows
+          ? [`  %ic.release = call i32 @scr_context_atexit(ptr @sc_ic_release_thread)`]
+          : []),
+        `  br label %done`,
+        `done:`,
+        `  ret void`,
+        `}`,
+        ``,
+      );
+    }
   }
   if (nodeIslandModulesCall !== null) out.push(...nodeIslandModulesCall.globals);
   for (const table of emitter.constantNumericTables.values()) {
@@ -2057,6 +2118,9 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
           ]
         : [
             ...(emitter.stackChecks?.size ? [`  call void @scr_stack_guard_init()`] : []),
+            ...(emitter.jsIcTableMode && emitter.icFileSiteCounts.size > 0
+              ? [`  call void @sc_ic_init_thread()`]
+              : []),
             ...(emitter.supportClosure ? stamps : []),
             `  call void @${mangleFunction(emitter.mod.entry)}() noinline`,
           ];
