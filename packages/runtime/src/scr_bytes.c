@@ -49,7 +49,7 @@ static double scr_td_lookup(ScrStr *text) {
   static const char suffix[] = "\" encoding is not supported";
   size_t length = sizeof prefix - 1 + text->len + sizeof suffix - 1;
   char *message = malloc(length + 1);
-  if (!message) scr_trap("scriptc: out of memory\n");
+  if (!message) SCR_OOM_RET(-1);
   memcpy(message, prefix, sizeof prefix - 1);
   memcpy(message + sizeof prefix - 1, text->data, text->len);
   memcpy(message + sizeof prefix - 1 + text->len, suffix, sizeof suffix);
@@ -358,6 +358,33 @@ double scr_bytes_to_u8_clamp(double value) {
 static SCR_TL size_t scr_array_buffers_local;
 static size_t scr_array_buffers_shared;
 
+/* Written by any thread that attaches a table, read by any thread that
+ * releases a view: both atomic, as the array operations' table is. */
+static void (*scr_bytes_properties_release_fn)(struct ScrDyn *);
+
+void scr_bytes_properties_install(void (*release)(struct ScrDyn *)) {
+  __atomic_store_n(&scr_bytes_properties_release_fn, release, __ATOMIC_RELAXED);
+}
+
+/* ToIndex of an ArrayBuffer length that is already a number, with Node's
+ * "Invalid array buffer length" RangeError; false when it threw. */
+bool scr_array_buffer_length_index(double number, size_t *bytes) {
+  double size = isnan(number) ? 0 : trunc(number);
+  if (!(size >= 0) || size > 9007199254740991.0 || size > (double)(SIZE_MAX / 8)) {
+    static const char msg[] = "Invalid array buffer length";
+    scr_throw_error_msg(SCR_ERR_RANGE, msg, sizeof msg - 1);
+    return false;
+  }
+  *bytes = (size_t)size;
+  return true;
+}
+
+ScrBytes *scr_array_buffer_storage(double length) {
+  size_t bytes;
+  if (!scr_array_buffer_length_index(length, &bytes)) return NULL;
+  return scr_bytes_new(SCR_BYTES_U8, (double)bytes);
+}
+
 double scr_array_buffers_held(bool shared) {
   return shared ? (double)__atomic_load_n(&scr_array_buffers_shared, __ATOMIC_RELAXED)
                 : (double)scr_array_buffers_local;
@@ -373,18 +400,25 @@ void scr_array_buffers_share(size_t n) {
   __atomic_fetch_add(&scr_array_buffers_shared, n, __ATOMIC_RELAXED);
 }
 
-/* An owner of `len` elements of `elem` over malloc storage `data`, counting
- * `held` bytes of it in scr_array_buffers_held. */
+/* An owner of `len` elements of `elem` over storage `data`, counting `held`
+ * bytes of it in scr_array_buffers_held. When `free_on_fail` is true, `data`
+ * is malloc storage freed here if header allocation fails. */
 __attribute__((always_inline)) static inline ScrBytes *
-scr_bytes_own(uint8_t *data, size_t len, ScrBytesElem elem, size_t held) {
+scr_bytes_own_ex(uint8_t *data, size_t len, ScrBytesElem elem, size_t held, bool free_on_fail) {
   if (!data && len) scr_trap("scriptc: NULL owned byte storage\n");
   ScrBytes *b = malloc(sizeof(ScrBytes));
-  if (!b) scr_bytes_oom();
+  if (!b) {
+    if (free_on_fail) free(data);
+    SCR_OOM_RET(NULL);
+  }
   b->rc = 1;
   b->len = len;
   b->elem = elem;
   b->data = data ? data : malloc(1);
-  if (!b->data) scr_bytes_oom();
+  if (!b->data) {
+    free(b);
+    SCR_OOM_RET(NULL);
+  }
   b->backing = NULL;
   b->is_buffer = false;
   b->is_data_view = false;
@@ -393,6 +427,7 @@ scr_bytes_own(uint8_t *data, size_t len, ScrBytesElem elem, size_t held) {
   b->shared = NULL;
   b->properties = NULL;
   b->properties_traced = false;
+  b->borrowed = false;
   scr_bytes_set_held(b, held);
   scr_array_buffers_local += held;
 #ifdef SCR_RC_AUDIT
@@ -401,31 +436,43 @@ scr_bytes_own(uint8_t *data, size_t len, ScrBytesElem elem, size_t held) {
   return b;
 }
 
+__attribute__((always_inline)) static inline ScrBytes *
+scr_bytes_own(uint8_t *data, size_t len, ScrBytesElem elem, size_t held) {
+  return scr_bytes_own_ex(data, len, elem, held, true);
+}
+
 /* Adopt private malloc storage without clearing or copying its contents. The
  * caller transfers ownership; views keep it alive through the usual owner. */
 ScrBytes *scr_bytes_take_data(uint8_t *data, size_t len) {
-  return scr_bytes_own(data, len, SCR_BYTES_U8, len);
+  return scr_bytes_own_ex(data, len, SCR_BYTES_U8, len, true);
+}
+
+/* Adopt mmap-backed shared storage without freeing it on header OOM; the
+ * caller unmaps `data` when NULL is returned. */
+ScrBytes *scr_bytes_take_mapped(uint8_t *data, size_t len) {
+  return scr_bytes_own_ex(data, len, SCR_BYTES_U8, len, false);
 }
 
 /* Only complete, non-observable initialization may use private storage. */
 static ScrBytes *scr_bytes_alloc_private(ScrBytesElem elem, size_t len) {
   size_t width = scr_bytes_elem_size(elem);
-  if (len > SIZE_MAX / width) scr_bytes_oom();
+  if (len > SIZE_MAX / width) SCR_OOM_RET(NULL);
   uint8_t *data = malloc(len ? len * width : 1);
-  if (!data) scr_bytes_oom();
+  if (!data) SCR_OOM_RET(NULL);
   return scr_bytes_own(data, len, elem, len * width);
 }
 
 static ScrBytes *scr_bytes_alloc(ScrBytesElem elem, size_t len) {
   size_t width = scr_bytes_elem_size(elem);
-  if (len > SIZE_MAX / width) scr_bytes_oom();
+  if (len > SIZE_MAX / width) SCR_OOM_RET(NULL);
   uint8_t *data = calloc(len ? len : 1, width);
-  if (!data) scr_bytes_oom();
+  if (!data) SCR_OOM_RET(NULL);
   return scr_bytes_own(data, len, elem, len * width);
 }
 
 ScrBytes *scr_bytes_from_external(void *data, size_t length) {
   ScrBytes *b = scr_bytes_alloc(SCR_BYTES_U8, 0);
+  if (!b) return NULL;
   /* Keep the owned empty allocation for NULL/zero-length views: existing
    * view operations may add zero to the data pointer. */
   if (data) {
@@ -436,6 +483,158 @@ ScrBytes *scr_bytes_from_external(void *data, size_t length) {
   b->len = length;
   scr_bytes_set_held(b, 0);
   return b;
+}
+
+static uint8_t scr_external_empty_byte;
+
+#define SCR_BYTES_MAX_SAFE_LEN ((uint64_t)9007199254740991ULL)
+
+ScrBytes *scr_bytes_from_ptr(uint64_t addr, size_t length) {
+  if ((uint64_t)length > SCR_BYTES_MAX_SAFE_LEN) {
+    scr_trap("scriptc: externalBytesView length exceeds 2^53 - 1\n");
+  }
+#if !defined(__wasm__)
+  if (addr == 0 && length > 0) {
+    scr_trap("scriptc: externalBytesView requires a non-null pointer for non-zero length\n");
+  }
+#endif
+  ScrBytes *b = malloc(sizeof(ScrBytes));
+  if (!b) SCR_OOM_RET(NULL);
+  b->rc = 1;
+  b->len = length;
+  b->elem = SCR_BYTES_U8;
+#if defined(__wasm__)
+  b->data = (uint8_t *)(uintptr_t)addr;
+#else
+  b->data = (addr == 0) ? &scr_external_empty_byte : (uint8_t *)(uintptr_t)addr;
+#endif
+  b->backing = NULL;
+  b->is_buffer = false;
+  b->is_data_view = false;
+  b->external = true;
+  b->untransferable = true;
+  b->shared = NULL;
+  b->properties = NULL;
+  b->properties_traced = false;
+  b->borrowed = false;
+  scr_bytes_set_held(b, 0);
+#ifdef SCR_RC_AUDIT
+  scr_live_bytes++;
+#endif
+  return b;
+}
+
+void scr_bytes_update_external(ScrBytes *view, uint64_t addr, size_t length) {
+  if (!view || !view->external || view->backing != NULL || view->elem != SCR_BYTES_U8 ||
+      view->borrowed) {
+    scr_trap("scriptc: updateExternalBytesView requires an external Uint8Array root\n");
+  }
+  if ((uint64_t)length > SCR_BYTES_MAX_SAFE_LEN) {
+    scr_trap("scriptc: updateExternalBytesView length exceeds 2^53 - 1\n");
+  }
+#if !defined(__wasm__)
+  if (addr == 0 && length > 0) {
+    scr_trap("scriptc: updateExternalBytesView requires a non-null pointer for non-zero length\n");
+  }
+  view->data = (addr == 0) ? &scr_external_empty_byte : (uint8_t *)(uintptr_t)addr;
+#else
+  view->data = (uint8_t *)(uintptr_t)addr;
+#endif
+  view->len = length;
+}
+
+ScrBytes *scr_bytes_wasm_linear_memory(void) {
+#if defined(__wasm__)
+  size_t bytes = (size_t)__builtin_wasm_memory_size(0) * 65536u;
+  return scr_bytes_from_ptr(0, bytes);
+#else
+  return scr_bytes_from_ptr(0, 0);
+#endif
+}
+
+/* ── borrowed views (FFI format 8) ─────────────────────────────────────
+ * Each live view over memory an FFI binding lent, and each view derived
+ * from one, with the release family and owner value it was lent under.
+ * Views are created, released and detached on the thread that borrowed
+ * them, so the registry is per thread. */
+typedef struct ScrBorrow {
+  ScrBytes *view;
+  uint64_t owner;
+  uint32_t family;
+} ScrBorrow;
+static SCR_TL ScrBorrow *scr_borrows;
+static SCR_TL size_t scr_borrows_len;
+static SCR_TL size_t scr_borrows_cap;
+/* A detached view's data: never NULL, because a zero offset applied to a
+ * NULL pointer is undefined behavior, and never the lent memory. */
+static uint8_t scr_borrow_detached_byte;
+
+static void scr_borrow_add(ScrBytes *view, uint32_t family, uint64_t owner) {
+  if (scr_borrows_len == scr_borrows_cap) {
+    size_t cap = scr_borrows_cap ? scr_borrows_cap * 2 : 8;
+    ScrBorrow *grown = realloc(scr_borrows, cap * sizeof *grown);
+    if (!grown) scr_bytes_oom();
+    scr_borrows = grown;
+    scr_borrows_cap = cap;
+  }
+  scr_borrows[scr_borrows_len++] = (ScrBorrow){.view = view, .owner = owner, .family = family};
+  view->borrowed = true;
+}
+
+/* The registry's storage goes when its last view does, so a program that
+ * ends with no borrow holds none. */
+static void scr_borrow_drop_empty(void) {
+  if (scr_borrows_len != 0) return;
+  free(scr_borrows);
+  scr_borrows = NULL;
+  scr_borrows_cap = 0;
+}
+
+/* A freed view leaves the registry; a view detached before it was freed
+ * already left it. */
+static void scr_borrow_forget(const ScrBytes *view) {
+  for (size_t i = 0; i < scr_borrows_len; i++) {
+    if (scr_borrows[i].view != view) continue;
+    scr_borrows[i] = scr_borrows[--scr_borrows_len];
+    scr_borrow_drop_empty();
+    return;
+  }
+}
+
+/* A view over a borrowed owner joins the owner's borrow. An owner already
+ * detached is length 0, so the view over it is empty and needs no entry. */
+static void scr_borrow_derive(ScrBytes *view, const ScrBytes *owner) {
+  for (size_t i = 0; i < scr_borrows_len; i++) {
+    if (scr_borrows[i].view != owner) continue;
+    scr_borrow_add(view, scr_borrows[i].family, scr_borrows[i].owner);
+    return;
+  }
+}
+
+ScrBytes *scr_ffi_borrow_view(uint8_t *data, size_t len, uint32_t family, uint64_t owner) {
+  if (!data) return NULL;
+  if ((uint64_t)len > SCR_BYTES_MAX_SAFE_LEN) {
+    scr_trap("scriptc: borrowed bytes view length exceeds 2^53 - 1\n");
+  }
+  ScrBytes *view = scr_bytes_from_external(data, len);
+  if (!view) return NULL;
+  scr_borrow_add(view, family, owner);
+  return view;
+}
+
+void scr_ffi_borrow_detach(uint32_t family, uint64_t owner) {
+  size_t i = 0;
+  while (i < scr_borrows_len) {
+    ScrBorrow *entry = &scr_borrows[i];
+    if (entry->family != family || entry->owner != owner) {
+      i++;
+      continue;
+    }
+    entry->view->len = 0;
+    entry->view->data = &scr_borrow_detached_byte;
+    *entry = scr_borrows[--scr_borrows_len];
+  }
+  scr_borrow_drop_empty();
 }
 
 ScrBytes *scr_bytes_new(ScrBytesElem elem, double n) {
@@ -460,6 +659,7 @@ ScrBytes *scr_bytes_from_data(const uint8_t *data, size_t len) {
     scr_trap("scriptc: native callback passed a NULL span with nonzero length\n");
   }
   ScrBytes *b = scr_bytes_alloc_private(SCR_BYTES_U8, len);
+  if (!b) return NULL;
   if (len != 0) memcpy(b->data, data, len);
   return b;
 }
@@ -480,12 +680,13 @@ static void scr_bytes_raw_out(ScrBytes *b, uint8_t *dst, const void *src, size_t
  * publishing them with scr_bytes_raw_out. */
 static uint8_t *scr_bytes_scratch(size_t n) {
   uint8_t *scratch = malloc(n ? n : 1);
-  if (!scratch) scr_bytes_oom();
+  if (!scratch) SCR_OOM_RET(NULL);
   return scratch;
 }
 
 ScrBytes *scr_bytes_copy(const ScrBytes *src) {
   ScrBytes *b = scr_bytes_alloc_private(src->elem, src->len);
+  if (!b) return NULL;
   scr_bytes_raw_in(src, b->data, src->data, src->len * scr_bytes_elem_size(src->elem));
   return b;
 }
@@ -511,6 +712,7 @@ void scr_bytes_copy_brand(ScrBytes *dst, const ScrBytes *src) {
 void scr_bytes_release(ScrBytes *b) {
   if (!b || b->rc == SIZE_MAX) return; /* NULL: an uninitialized `let` local */
   if (--b->rc == 0) {
+    if (b->borrowed) scr_borrow_forget(b);
     scr_weak_dispose_inline(b);
     if (b->properties) scr_dyn_consumer_ops_acquire()->release(b->properties);
     if (b->backing) {
@@ -1113,11 +1315,13 @@ ScrBytes *scr_bytes_convert(ScrBytesElem elem, const ScrBytes *src) {
       return NULL;
     }
     ScrBytes *out = scr_bytes_alloc_private(elem, src->len);
+    if (!out) return NULL;
     if (src->len) memcpy(out->data, src->data, src->len * 8);
     return out;
   }
 #endif
   ScrBytes *out = scr_bytes_alloc_private(elem, src->len);
+  if (!out) return NULL;
   scr_bytes_convert_span(out->data, elem, src->data, src->elem, src->len);
   return out;
 }
@@ -1143,6 +1347,7 @@ ScrBytes *scr_bytes_slice(const ScrBytes *b, double start, double end) {
   size_t count = e > s ? e - s : 0;
   size_t esize = scr_bytes_elem_size(b->elem);
   ScrBytes *out = scr_bytes_alloc_private(b->elem, count);
+  if (!out) return NULL;
   scr_bytes_raw_in(b, out->data, b->data + s * esize, count * esize);
   return out;
 }
@@ -1225,11 +1430,11 @@ ScrBytes *scr_bytes_subarray(ScrBytes *b, double start, double end) {
   size_t count = e > s ? e - s : 0;
   ScrBytes *owner = b->backing ? b->backing : b;
   ScrBytes *v = malloc(sizeof(ScrBytes));
-  if (!v) scr_bytes_oom();
+  if (!v) SCR_OOM_RET(NULL);
   v->rc = 1;
   v->len = count;
   v->elem = b->elem;
-  v->data = b->data + s * scr_bytes_elem_size(b->elem);
+  v->data = (uint8_t *)((uintptr_t)b->data + s * scr_bytes_elem_size(b->elem));
   v->backing = scr_bytes_retain(owner);
   v->is_buffer = b->is_buffer;
   v->is_data_view = false;
@@ -1238,6 +1443,8 @@ ScrBytes *scr_bytes_subarray(ScrBytes *b, double start, double end) {
   v->shared = owner->shared;
   v->properties = NULL;
   v->properties_traced = false;
+  v->borrowed = false;
+  if (owner->borrowed) scr_borrow_derive(v, owner);
   scr_bytes_set_held(v, 0);
 #ifdef SCR_RC_AUDIT
   scr_live_bytes++;
@@ -1337,7 +1544,7 @@ void scr_bytes_set_from(ScrBytes *dst, const ScrBytes *src, double offset) {
     /* Snapshot raw source bytes before cross-kind writes. Distinct external
      * wrappers can alias even without a shared backing identity. */
     uint8_t *copy = malloc(source_bytes ? source_bytes : 1);
-    if (!copy) scr_bytes_oom();
+    if (!copy) SCR_OOM_RET_VOID();
     memcpy(copy, src->data, source_bytes);
     scr_bytes_convert_span(target, dst->elem, copy, src->elem, src->len);
     free(copy);
@@ -1604,6 +1811,39 @@ double scr_js_bytes_byte_offset(const ScrBytes *b) {
 }
 #endif
 
+/* Allocates a view over an already-resolved, live `owner` with validated
+ * byte offset `byte_off` and element count `len`. */
+static ScrBytes *scr_bytes_view_alloc(ScrBytes *owner, ScrBytesElem elem,
+                                      size_t byte_off, size_t len,
+                                      bool is_data_view, bool tracking) {
+  ScrBytes *v = malloc(sizeof(ScrBytes));
+  if (!v) SCR_OOM_RET(NULL);
+  v->rc = 1;
+  v->len = len;
+  v->elem = elem;
+  v->data = (uint8_t *)((uintptr_t)owner->data + byte_off);
+  v->backing = scr_bytes_retain(owner);
+  v->is_buffer = false;
+  v->is_data_view = is_data_view;
+  v->external = false;
+  v->untransferable = false;
+  v->shared = owner->shared;
+  v->properties = NULL;
+  v->properties_traced = false;
+  v->borrowed = false;
+  if (owner->borrowed) scr_borrow_derive(v, owner);
+  scr_bytes_set_held(v, 0);
+#ifdef SCR_RC_AUDIT
+  scr_live_bytes++;
+#endif
+#ifdef SCR_JS_OBJECT_MODEL
+  scr_js_buffer_register(v, tracking);
+#else
+  (void)tracking;
+#endif
+  return v;
+}
+
 ScrBytes *scr_dataview_new(ScrBytes *src, double byte_off, bool has_len, double byte_len) {
   /* `x.buffer` names the ONE buffer behind x — for a view src that is its
    * owner's storage, so indices stay buffer-relative exactly like JS. */
@@ -1614,11 +1854,11 @@ ScrBytes *scr_dataview_new(ScrBytes *src, double byte_off, bool has_len, double 
     return NULL;
   }
 #endif
-  double buf_bytes = (double)(owner->len * scr_bytes_elem_size(owner->elem));
+  size_t buf_bytes = owner->len * scr_bytes_elem_size(owner->elem);
   /* ToIndex on the offset; every bad value takes Node's ONE message
    * (negative, > 2^53-1, Infinity, and past-the-end alike). */
   double off = (byte_off != byte_off) ? 0 : trunc(byte_off);
-  if (!(off >= 0) || off > 9007199254740991.0 || off > buf_bytes) {
+  if (!(off >= 0) || off > 9007199254740991.0 || (uint64_t)off > (uint64_t)buf_bytes) {
     char num[32];
     size_t numlen = scr_f64_to_str(off, num);
     char msg[96];
@@ -1627,10 +1867,11 @@ ScrBytes *scr_dataview_new(ScrBytes *src, double byte_off, bool has_len, double 
     scr_throw_error_msg(SCR_ERR_RANGE, msg, (size_t)mlen);
     return NULL;
   }
-  double len;
+  size_t off_bytes = (size_t)(uint64_t)off;
+  size_t len_bytes;
   if (has_len) {
-    len = (byte_len != byte_len) ? 0 : trunc(byte_len);
-    if (!(len >= 0) || len > 9007199254740991.0 || off + len > buf_bytes) {
+    double len = (byte_len != byte_len) ? 0 : trunc(byte_len);
+    if (!(len >= 0) || len > 9007199254740991.0 || (uint64_t)len > (uint64_t)(buf_bytes - off_bytes)) {
       char num[32];
       size_t numlen = scr_f64_to_str(len, num);
       char msg[64];
@@ -1638,70 +1879,94 @@ ScrBytes *scr_dataview_new(ScrBytes *src, double byte_off, bool has_len, double 
       scr_throw_error_msg(SCR_ERR_RANGE, msg, (size_t)mlen);
       return NULL;
     }
+    len_bytes = (size_t)(uint64_t)len;
   } else {
-    len = buf_bytes - off;
+    len_bytes = buf_bytes - off_bytes;
   }
-  ScrBytes *v = malloc(sizeof(ScrBytes));
-  if (!v) scr_bytes_oom();
-  v->rc = 1;
-  v->len = (size_t)len; /* elem u8 — len IS the byte length */
-  v->elem = SCR_BYTES_U8;
-  v->data = owner->data + (size_t)off;
-  v->backing = scr_bytes_retain(owner);
-  v->is_buffer = false;
-  v->is_data_view = true;
-  v->external = false;
-  v->untransferable = false;
-  v->shared = owner->shared;
-  v->properties = NULL;
-  v->properties_traced = false;
-  scr_bytes_set_held(v, 0);
-#ifdef SCR_RC_AUDIT
-  scr_live_bytes++;
-#endif
-#ifdef SCR_JS_OBJECT_MODEL
-  scr_js_buffer_register(v, !has_len);
-#endif
-  return v;
+  return scr_bytes_view_alloc(owner, SCR_BYTES_U8, off_bytes, len_bytes, true, !has_len);
+}
+
+/* A view's RangeError naming a number as JavaScript prints it. */
+static void scr_bytes_view_range_error(const char *prefix, double value, const char *suffix) {
+  char num[32];
+  size_t numlen = scr_f64_to_str(value, num);
+  char msg[96];
+  int mlen = snprintf(msg, sizeof msg, "%s%.*s%s", prefix, (int)numlen, num, suffix);
+  scr_throw_error_msg(SCR_ERR_RANGE, msg, (size_t)mlen);
+}
+
+static bool scr_bytes_view_offset_to_index(ScrBytesElem elem, double offset, uint64_t *off_out) {
+  double off = isnan(offset) ? 0 : trunc(offset);
+  if (!(off >= 0) || off > 9007199254740991.0) {
+    scr_bytes_view_range_error("Start offset ", offset, " is outside the bounds of the buffer");
+    return false;
+  }
+  uint64_t off_u64 = (uint64_t)off;
+  size_t width = scr_bytes_elem_size(elem);
+  if ((off_u64 & (uint64_t)(width - 1)) != 0) {
+    char msg[96];
+    int mlen = snprintf(msg, sizeof msg, "start offset of %s should be a multiple of %zu",
+                        scr_bytes_elem_name(elem), width);
+    scr_throw_error_msg(SCR_ERR_RANGE, msg, (size_t)mlen);
+    return false;
+  }
+  *off_out = off_u64;
+  return true;
+}
+
+bool scr_bytes_view_offset_check(ScrBytesElem elem, double offset) {
+  uint64_t ignored;
+  return scr_bytes_view_offset_to_index(elem, offset, &ignored);
 }
 
 ScrBytes *scr_bytes_buffer_view(ScrBytes *src, ScrBytesElem elem,
-                               double offset, bool has_len, double length) {
+                                double offset, bool has_len, double length) {
   ScrBytes *owner = src->backing ? src->backing : src;
+  uint64_t off_u64;
+  if (!scr_bytes_view_offset_to_index(elem, offset, &off_u64)) return NULL;
+  uint64_t count_u64 = 0;
+  if (has_len) {
+    double count = isnan(length) ? 0 : trunc(length);
+    if (!(count >= 0) || count > 9007199254740991.0) {
+      scr_bytes_view_range_error("Invalid typed array length: ", length, "");
+      return NULL;
+    }
+    count_u64 = (uint64_t)count;
+  }
 #ifdef SCR_JS_OBJECT_MODEL
   if (!scr_js_bytes_live(owner)) {
     scr_js_bytes_throw_detached("Construct");
     return NULL;
   }
+  bool tracking = !has_len && scr_js_owner_resizable(owner);
+#else
+  bool tracking = false;
 #endif
   size_t width = scr_bytes_elem_size(elem);
-  double available = scr_bytes_byte_len(owner);
-  double off = isnan(offset) ? 0 : trunc(offset);
-  double count = isnan(length) ? 0 : trunc(length);
-  if (off < 0 || off > 9007199254740991.0 || off > available ||
-      fmod(off, (double)width) != 0 ||
-      (has_len && (count < 0 || count > 9007199254740991.0 || count > (available - off) / (double)width)) ||
-      (!has_len &&
-#ifdef SCR_JS_OBJECT_MODEL
-       !scr_js_owner_resizable(owner) &&
-#endif
-       fmod(available - off, (double)width) != 0)) {
-    static const char msg[] = "Invalid typed array buffer range";
-    scr_throw_error_msg(SCR_ERR_RANGE, msg, sizeof msg - 1);
+  size_t avail_bytes = owner->len * scr_bytes_elem_size(owner->elem);
+  if (!has_len && !tracking && (avail_bytes & (width - 1)) != 0) {
+    char msg[96];
+    int mlen = snprintf(msg, sizeof msg, "byte length of %s should be a multiple of %zu",
+                        scr_bytes_elem_name(elem), width);
+    scr_throw_error_msg(SCR_ERR_RANGE, msg, (size_t)mlen);
     return NULL;
   }
-  ScrBytes *view = scr_dataview_new(owner, off, true,
-      has_len ? count * (double)width : available - off);
-  if (!view) return NULL;
-  view->elem = elem;
-  view->len /= width;
-  view->is_data_view = false;
-  /* The initial registration (inside scr_dataview_new) recorded a byte
-   * view; this one states the element kind and the tracking flag. */
-#ifdef SCR_JS_OBJECT_MODEL
-  scr_js_buffer_register(view, !has_len);
-#endif
-  return view;
+  if (!has_len && off_u64 > (uint64_t)avail_bytes) {
+    scr_bytes_view_range_error("Start offset ", offset, " is outside the bounds of the buffer");
+    return NULL;
+  }
+  size_t elem_len;
+  if (has_len) {
+    if (off_u64 > (uint64_t)avail_bytes ||
+        count_u64 > (uint64_t)((avail_bytes - (size_t)off_u64) / width)) {
+      scr_bytes_view_range_error("Invalid typed array length: ", length, "");
+      return NULL;
+    }
+    elem_len = (size_t)count_u64;
+  } else {
+    elem_len = (avail_bytes - (size_t)off_u64) / width;
+  }
+  return scr_bytes_view_alloc(owner, elem, (size_t)off_u64, elem_len, false, !has_len);
 }
 
 #ifdef SCR_JS_OBJECT_MODEL
@@ -1939,6 +2204,7 @@ static ScrStr *scr_bytes_decode_utf8_options(const uint8_t *in, size_t n, bool f
   if (fatal) { scr_td_invalid("utf-8"); return NULL; }
   size_t length = scr_bytes_utf8_repair(in, n, prefix, next, NULL);
   ScrStr *s = scr_str_alloc_raw(length, length);
+  if (!s) return NULL;
   scr_bytes_utf8_repair(in, n, prefix, next, s->data);
   s->data[length] = '\0';
   return s;
@@ -1972,6 +2238,7 @@ ScrStr *scr_str_adopt_utf8_lossy(ScrStr *raw, size_t ascii) {
   next += ascii;
   size_t length = scr_bytes_utf8_repair(in, n, prefix, next, NULL);
   ScrStr *s = scr_str_alloc_raw(length, length);
+  if (!s) { scr_str_release(raw); return NULL; }
   scr_bytes_utf8_repair(in, n, prefix, next, s->data);
   s->data[length] = '\0';
   scr_str_release(raw);
@@ -2297,6 +2564,7 @@ static ScrStr *scr_bytes_encode_b64(const uint8_t *in, size_t n, bool url) {
   if (groups > (SIZE_MAX - suffix) / 4) scr_bytes_oom();
   size_t outlen = groups * 4 + suffix;
   ScrStr *s = scr_str_alloc_raw(outlen, outlen);
+  if (!s) return NULL;
   char *out = s->data;
   size_t i = 0, o = 0;
   for (; i < groups * 3; i += 3) {
@@ -3261,6 +3529,7 @@ static ScrStr *scr_bytes_decode_utf16le(const uint8_t *in, size_t n) {
   size_t units = n / 2;
   if (units > SIZE_MAX / 3) scr_bytes_oom();
   ScrStr *s = scr_str_alloc_raw(0, units * 3);
+  if (!s) return NULL;
   uint8_t *out = (uint8_t *)s->data;
   size_t o = 0, u = 0;
   while (u < units) {
@@ -3375,6 +3644,7 @@ static ScrStr *scr_bytes_latin1_text(const uint8_t *in, size_t n) {
   size_t high = scr_bytes_count_high(in, n);
   if (n > SIZE_MAX - high) scr_bytes_oom();
   ScrStr *s = scr_str_alloc_raw(n + high, n + high);
+  if (!s) return NULL;
   uint8_t *out = (uint8_t *)s->data;
   if (high == 0) {
     memcpy(out, in, n);
@@ -3416,6 +3686,7 @@ ScrStr *scr_bytes_to_str(const ScrBytes *b, const ScrStr *enc) {
   if (scr_enc_is(enc, "hex")) {
     if (n > SIZE_MAX / 2) scr_bytes_oom();
     ScrStr *s = scr_str_alloc_raw(n * 2, n * 2);
+    if (!s) return NULL;
     char *out = s->data;
     for (size_t i = 0; i < n; i++) {
       out[i * 2] = scr_hex_digits[in[i] >> 4];
@@ -3431,6 +3702,7 @@ ScrStr *scr_bytes_to_str(const ScrBytes *b, const ScrStr *enc) {
   if (scr_enc_is(enc, "ascii")) {
     /* Node's ascii decode masks the high bit: byte & 0x7f. */
     ScrStr *s = scr_str_alloc_raw(n, n);
+    if (!s) return NULL;
     for (size_t i = 0; i < n; i++) s->data[i] = (char)(in[i] & 0x7f);
     s->data[n] = '\0';
     return s;
@@ -3608,7 +3880,7 @@ static ScrBytes *scr_bytes_conversion_storage_in(ScrBytesSink *sink, size_t capa
     return &sink->header;
   }
   uint8_t *data = malloc(capacity ? capacity : 1);
-  if (!data) scr_bytes_oom();
+  if (!data) SCR_OOM_RET(NULL);
   return scr_bytes_own(data, 0, SCR_BYTES_U8, capacity);
 }
 
@@ -3647,6 +3919,7 @@ static inline void scr_b64_put_group(uint8_t *out, uint32_t bits) {
 
 static ScrBytes *scr_bytes_decode_b64(ScrBytesSink *sink, const uint8_t *in, size_t n) {
   ScrBytes *b = scr_bytes_conversion_storage_in(sink, n / 4 * 3 + 2);
+  if (!b) return NULL;
   /* A local copy: a byte store could otherwise change b->data. */
   uint8_t *out = b->data;
   const uint32_t(*t)[256] = scr_b64_shifted;
@@ -3817,12 +4090,14 @@ static ScrBytes *scr_bytes_encode_str(ScrBytesSink *sink, const ScrStr *s, const
     }
     /* A local copy: a byte store could otherwise change b->data. */
     ScrBytes *b = scr_bytes_conversion_storage_in(sink, n);
+    if (!b) return NULL;
     b->len = scr_latin1_into(b->data, in, n, false, 0, s->ascii);
     return b;
   }
   if (scr_enc_is(enc, "utf16le")) {
-    if (n > SIZE_MAX / 2) scr_bytes_oom();
+    if (n > SIZE_MAX / 2) SCR_OOM_RET(NULL);
     ScrBytes *b = scr_bytes_conversion_storage_in(sink, n * 2);
+    if (!b) return NULL;
     size_t o = 0, i = 0;
     while (i < n) {
       uint32_t cp = scr_bytes_next_cp(in, n, &i);
@@ -3850,8 +4125,10 @@ static ScrBytes *scr_bytes_encode_str(ScrBytesSink *sink, const ScrStr *s, const
     ScrBytes *narrowed = NULL;
     if (!scr_str_known_ascii(s) && scr_bytes_ascii_prefix(in, n) != n) {
       ScrStr *latin1 = scr_str_new("latin1", 6);
+      if (!latin1) return NULL;
       narrowed = scr_bytes_encode_str(NULL, s, latin1);
       scr_str_release(latin1);
+      if (!narrowed) return NULL;
       in = narrowed->data;
       n = narrowed->len;
     }
@@ -3859,6 +4136,10 @@ static ScrBytes *scr_bytes_encode_str(ScrBytesSink *sink, const ScrStr *s, const
     if (hex) {
       /* Stop at the first invalid pair, discarding an odd tail. */
       b = scr_bytes_conversion_storage_in(sink, n / 2);
+      if (!b) {
+        scr_bytes_release(narrowed);
+        return NULL;
+      }
       uint8_t *dst = b->data;
       size_t pairs = n / 2, o = 0;
       for (; o < pairs; o++) {
@@ -3876,6 +4157,7 @@ static ScrBytes *scr_bytes_encode_str(ScrBytesSink *sink, const ScrStr *s, const
   /* utf8: ScrStr storage IS the bytes, once lone surrogates become U+FFFD
    * (same length) */
   ScrBytes *b = scr_bytes_conversion_storage_in(sink, n);
+  if (!b) return NULL;
   memcpy(b->data, in, n);
   if (!s->ascii) scr_wtf8_to_utf8((char *)b->data, n);
   b->len = n;
@@ -3895,7 +4177,16 @@ ScrBytes *scr_bytes_from_str(const ScrStr *s, const ScrStr *enc) {
  * one reference to the current slab and each view another, so a slab is
  * freed once it is replaced and its last view is released (Node keeps a
  * slab alive the same way). */
+#if defined(__wasm__) && !defined(__wasi__)
+/* Freestanding wasm32 keeps a compact 8 KiB default Buffer pool slab so a
+ * first pooled Buffer fits inside the module's initial heap tail instead of
+ * forcing a 2-page (128 KiB) memory.grow. */
+#define SCR_BUFFER_POOL_DEFAULT 8192.0
+#define SCR_BUFFER_POOL_DEFAULT_HALF 4096u
+#else
 #define SCR_BUFFER_POOL_DEFAULT 65536.0
+#define SCR_BUFFER_POOL_DEFAULT_HALF 32768u
+#endif
 size_t scr_num_received(double v, char out[48]);
 static SCR_TL double scr_pool_setting = SCR_BUFFER_POOL_DEFAULT;
 static SCR_TL ScrBytes *scr_pool_slab;
@@ -3904,7 +4195,7 @@ static SCR_TL bool scr_pool_started;
 static SCR_TL bool scr_pool_registered; /* scr_buffer_pool_reset runs at context exit */
 
 /* Buffer.poolSize >>> 1, kept with the setting. */
-static SCR_TL size_t scr_pool_half = 32768;
+static SCR_TL size_t scr_pool_half = SCR_BUFFER_POOL_DEFAULT_HALF;
 
 SCR_TL void (*scr_buffer_pool_refresh_hook)(void) = NULL;
 SCR_TL void (*scr_buffer_pool_publish_hook)(double size) = NULL;
@@ -3976,7 +4267,7 @@ static bool scr_pool_reserve(size_t reserve) {
  * past it to the next 8-byte boundary (Node's alignPool). */
 static ScrBytes *scr_pool_take(size_t len) {
   ScrBytes *v = malloc(sizeof(ScrBytes));
-  if (!v) scr_bytes_oom();
+  if (!v) SCR_OOM_RET(NULL);
   v->rc = 1;
   v->len = len;
   v->elem = SCR_BYTES_U8;
@@ -3989,6 +4280,7 @@ static ScrBytes *scr_pool_take(size_t len) {
   v->shared = NULL;
   v->properties = NULL;
   v->properties_traced = false;
+  v->borrowed = false;
   scr_bytes_set_held(v, 0);
 #ifdef SCR_RC_AUDIT
   scr_live_bytes++;
@@ -4001,7 +4293,7 @@ static ScrBytes *scr_pool_take(size_t len) {
 /* An empty Buffer (Node's new FastBuffer()): its own zero-length buffer. */
 static ScrBytes *scr_buffer_empty(void) {
   ScrBytes *b = scr_bytes_alloc(SCR_BYTES_U8, 0);
-  b->is_buffer = true;
+  if (b) b->is_buffer = true;
   return b;
 }
 
@@ -4060,6 +4352,7 @@ ScrBytes *scr_buffer_from_bytes(const ScrBytes *src) {
   if (n < scr_pool_threshold()) {
     if (!scr_pool_reserve(n)) return NULL;
     ScrBytes *v = scr_pool_take(n);
+    if (!v) return NULL;
     if (src->elem == SCR_BYTES_U8 || src->elem == SCR_BYTES_U8C || src->elem == SCR_BYTES_I8) {
       scr_bytes_raw_in(src, v->data, src->data, n);
     } else {
@@ -4068,7 +4361,7 @@ ScrBytes *scr_buffer_from_bytes(const ScrBytes *src) {
     return v;
   }
   ScrBytes *b = scr_bytes_convert(SCR_BYTES_U8, src);
-  b->is_buffer = true;
+  if (b) b->is_buffer = true;
   return b;
 }
 
@@ -4082,11 +4375,12 @@ ScrBytes *scr_buffer_from_arr(const ScrArr *arr) {
      * straight into the slab. */
     if (!scr_pool_reserve(n)) return NULL;
     ScrBytes *v = scr_pool_take(n);
+    if (!v) return NULL;
     scr_bytes_fill_from_arr(v->data, SCR_BYTES_U8, arr);
     return v;
   }
   ScrBytes *b = scr_bytes_from_arr(SCR_BYTES_U8, arr);
-  b->is_buffer = true;
+  if (b) b->is_buffer = true;
   return b;
 }
 
@@ -4097,6 +4391,7 @@ double scr_bytes_byte_length_str(ScrStr *s, const ScrStr *enc);
  * ArrayBuffer. */
 static ScrBytes *scr_buffer_from_str_unpooled(const ScrStr *s, const ScrStr *enc, size_t length) {
   ScrBytes *b = scr_bytes_encode_str(NULL, s, enc);
+  if (!b) return NULL;
   b->is_buffer = true;
   if (b->len >= length) return b;
   /* The encoders' storage bound covers the byte length. */
@@ -4136,6 +4431,7 @@ ScrBytes *scr_buffer_from_str(const ScrStr *s, const ScrStr *enc) {
   ScrBytesSink sink = {
       .at = scr_pool_slab->data + scr_pool_offset, .room = scr_pool_room(), .cap = SIZE_MAX};
   ScrBytes *b = scr_bytes_encode_str(&sink, s, enc);
+  if (!b) return NULL;
   size_t actual = b->len;
   if (b != &sink.header) {
     /* The encoder's storage bound exceeded the room; the bytes written
@@ -4227,6 +4523,10 @@ ScrBytes *scr_buffer_pool_adopt(ScrBytes *b) {
     return NULL;
   }
   ScrBytes *v = scr_pool_take(n);
+  if (!v) {
+    scr_bytes_release(b);
+    return NULL;
+  }
   memcpy(v->data, b->data, n);
   scr_bytes_release(b);
   return v;
@@ -4296,6 +4596,7 @@ ScrBytes *scr_bytes_from_str_checked(const ScrStr *s, const ScrStr *enc) {
 
 ScrBytes *scr_bytes_from_arr(ScrBytesElem elem, const ScrArr *arr) {
   ScrBytes *b = scr_bytes_alloc_private(elem, arr->len);
+  if (!b) return NULL;
   scr_bytes_fill_from_arr(b->data, elem, arr);
   return b;
 }
@@ -4935,6 +5236,7 @@ ScrBytes *scr_bytes_concat_len(const ScrArr *list, double total) {
   if (list->len == 0) return scr_bytes_alloc(SCR_BYTES_U8, 0);
   if (!scr_bytes_validate_off("length", total, 9007199254740991.0)) return NULL;
   ScrBytes *b = scr_bytes_alloc(SCR_BYTES_U8, (size_t)total);
+  if (!b) return NULL;
   size_t o = 0;
   for (size_t i = 0; i < list->len && o < b->len; i++) {
     ScrBytes *part = scr_bytes_concat_item(list, i);
@@ -5002,6 +5304,7 @@ ScrBytes *scr_bytes_concat(const ScrArr *list) {
     scr_bytes_release(part);
   }
   ScrBytes *b = scr_bytes_alloc(SCR_BYTES_U8, total);
+  if (!b) return NULL;
   size_t o = 0;
   for (size_t i = 0; i < list->len; i++) {
     ScrBytes *part = scr_bytes_concat_item(list, i);
@@ -5306,6 +5609,7 @@ ScrArr *scr_bytes_to_arr(const ScrBytes *b) {
   if (scr_bytes_elem_is_bigint(b->elem)) scr_trap("scriptc: numeric read of a BigInt typed array\n");
 #endif
   ScrArr *out = scr_arr_new(SCR_ELEM_F64, b->len ? b->len : 1);
+  if (!out) return NULL;
   for (size_t i = 0; i < b->len; i++) {
     scr_arr_push_f64(out, scr_bytes_get(b, (double)i));
   }
@@ -5317,6 +5621,7 @@ ScrStr *scr_bytes_join(const ScrBytes *b, const ScrStr *separator) {
   if (!scr_js_typed_method_ok(b, "join")) return scr_str_new("", 0);
 #endif
   ScrArr *values = scr_bytes_to_arr(b);
+  if (!values) return NULL;
   ScrStr *out = scr_arr_join(values, (ScrStr *)separator);
   scr_arr_release(values);
   return out;

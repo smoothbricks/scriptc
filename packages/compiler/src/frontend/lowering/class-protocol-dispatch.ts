@@ -15,6 +15,7 @@ import {
   type IrType,
 } from "../../ir/ir.js";
 import { isJsSourceFile, locOf } from "../program.js";
+import { interfaceMethodInt32ContractKey } from "../contract-types.js";
 import * as ts from "../ts7/adapter.js";
 import { type Lowerer } from "./lowerer.js";
 import { findMethodOn, upcastTo, type ClassInfo } from "./lower-classes.js";
@@ -179,6 +180,7 @@ interface ProtocolSignature {
   params: IrType[];
   result: IrType;
   returnsVoid: boolean;
+  contractKey: string | null;
 }
 
 /** The protocol method's parameter and result types, when every parameter
@@ -205,34 +207,41 @@ function protocolSignature(
     return null;
   const signature = lowerer.checker.getResolvedSignature(call);
   const declaration = signature && signature.declaration;
+  const contractKey = interfaceMethodInt32ContractKey(lowerer.checker, declaration);
+  const fail = (): null => {
+    if (contractKey !== null) lowerer.openInterfaceMethodContracts.add(contractKey);
+    return null;
+  };
   if (
     !signature ||
     !declaration ||
     !(ts.isMethodSignatureDeclaration(declaration) || ts.isMethodDeclaration(declaration)) ||
     (declaration.typeParameters?.nodes.length ?? 0) > 0
   )
-    return null;
+    return fail();
   const declared = (declaration.parameters.nodes ?? []).filter(
     (param) => !(ts.isIdentifier(param.name) && param.name.text === "this"),
   );
   const symbols = signature.getParameters();
   if (symbols.length !== declared.length || call.arguments.nodes.length !== declared.length)
-    return null;
+    return fail();
   const records = (id: string) => lowerer.shapes.get(id);
   const unions = (id: string) => lowerer.unions.get(id);
   const params: IrType[] = [];
   for (let i = 0; i < declared.length; i++) {
     const param = declared[i]!;
-    if (param.dotDotDotToken || param.questionToken || param.initializer) return null;
+    if (param.dotDotDotToken || param.questionToken || param.initializer) return fail();
     const mapped = lowerer.mapTypeOf(lowerer.checker.getTypeOfSymbol(symbols[i]!));
-    if (!mapped || mapped.kind === "void" || !canConvertToDyn(mapped, records, unions)) return null;
+    if (!mapped || mapped.kind === "void" || !canConvertToDyn(mapped, records, unions))
+      return fail();
     params.push(mapped);
   }
   const returned = lowerer.checker.getReturnTypeOfSignature(signature);
-  if ((returned.flags & ts.TypeFlags.Void) !== 0) return { params, result: DYN, returnsVoid: true };
+  if ((returned.flags & ts.TypeFlags.Void) !== 0)
+    return { params, result: DYN, returnsVoid: true, contractKey };
   const result = lowerer.mapTypeOf(returned);
-  if (!result || result.kind === "void" || !canDynCheckTo(result, records, unions)) return null;
-  return { params, result, returnsVoid: false };
+  if (!result || result.kind === "void" || !canDynCheckTo(result, records, unions)) return fail();
+  return { params, result, returnsVoid: false, contractKey };
 }
 
 /** `s.m(args)` on a class-backed protocol receiver: the arguments and the
@@ -246,12 +255,17 @@ export function lowerProtocolMethodCall(
 ): IrExpr | null {
   // An optional chain that already guarded this step (`s?.m(x)`, the chain
   // re-dispatching with the narrowed receiver) calls like a plain one.
-  if (
-    recv.type.kind !== "dyn" ||
-    lowerer.chainBlocked(call, access) ||
-    call.arguments.nodes.some(ts.isSpreadElement)
-  )
+  if (recv.type.kind !== "dyn" || lowerer.chainBlocked(call, access)) return null;
+  if (call.arguments.nodes.some(ts.isSpreadElement)) {
+    try {
+      const sig = lowerer.checker.getResolvedSignature(call);
+      const key = interfaceMethodInt32ContractKey(lowerer.checker, sig?.declaration);
+      if (key !== null) lowerer.openInterfaceMethodContracts.add(key);
+    } catch {
+      // ignore checker errors on spread call
+    }
     return null;
+  }
   let signature: ProtocolSignature | null;
   try {
     signature = protocolSignature(lowerer, call, access);
@@ -259,7 +273,7 @@ export function lowerProtocolMethodCall(
     return null;
   }
   if (!signature) return null;
-  const { params, result, returnsVoid } = signature;
+  const { params, result, returnsVoid, contractKey } = signature;
   const loc = locOf(call);
   const method = access.name.text;
   // A const binding already holds the receiver for the whole call; other
@@ -277,7 +291,17 @@ export function lowerProtocolMethodCall(
   );
   const probed =
     !args.every(effectFree) || !call.arguments.nodes.every((arg) => stableArgument(lowerer, arg));
-  const key = JSON.stringify([method, params.map(typeKey), typeKey(result), returnsVoid, probed]);
+  const key =
+    contractKey !== null
+      ? JSON.stringify([
+          method,
+          params.map(typeKey),
+          typeKey(result),
+          returnsVoid,
+          probed,
+          contractKey,
+        ])
+      : JSON.stringify([method, params.map(typeKey), typeKey(result), returnsVoid, probed]);
   let dispatch = lowerer.protocolDispatches.get(key);
   if (!dispatch) {
     const index = lowerer.protocolDispatches.size;
@@ -362,6 +386,11 @@ export function lowerProtocolMethodCall(
     };
     lowerer.protocolDispatches.set(key, dispatch);
     lowerer.liftedFns.push(fn, fallback, ...(probe ? [probe] : []));
+  }
+  if (contractKey !== null) {
+    let set = lowerer.interfaceMethodDispatches.get(contractKey);
+    if (!set) lowerer.interfaceMethodDispatches.set(contractKey, (set = new Set()));
+    set.add(dispatch.fn.name);
   }
   const callee = dispatch.probe ? lowerer.declareHiddenLocal("%protocolCallee", DYN) : null;
   if (dispatch.probe && callee)

@@ -218,7 +218,8 @@ test("a timer armed during a turn runs after that turn's immediates", async () =
   expect(result.stdout).toBe(
     "a timer armed during a turn runs after that turn's immediates\n" +
       "a timer armed by an I/O callback runs after that turn's immediates\n" +
-      "a timer armed by a startup tick runs before that turn's immediates\n",
+      "a timer armed by a startup tick runs before that turn's immediates\n" +
+      "a parked batch is dispatched at the net station, as a polled one is\n",
   );
   expect(withoutContextWarning(result.stderr)).toBe("");
 });

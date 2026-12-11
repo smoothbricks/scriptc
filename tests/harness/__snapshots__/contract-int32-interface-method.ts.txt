@@ -1,0 +1,53 @@
+contract-int32-interface-method.ts:12:12 - error SC7002: the value returned from 'BadImplWriter.write' (Int32) is not provably an int32: 'buf.length + 0.5'
+
+  11 |   write(buf: Uint8Array): number {
+  12 |     return buf.length + 0.5;
+     |            ^~~~~~~~~~~~~~~~
+  13 |   }
+
+  hint: make the int32 conversion explicit, for example '(buf.length + 0.5) | 0', so Node computes the same value
+
+contract-int32-interface-method.ts:28:12 - error SC7002: the value returned from 'SubOverrideWriter.write' (Int32) is not provably an int32: 'buf.length / 2'
+
+  27 |   override write(buf: Uint8Array): number {
+  28 |     return buf.length / 2;
+     |            ^~~~~~~~~~~~~~
+  29 |   }
+
+  hint: make the int32 conversion explicit, for example '(buf.length / 2) | 0', so Node computes the same value
+
+contract-int32-interface-method.ts:33:27 - error SC7003: the Int32 contract on 'LiteralOnlyWriter.write' cannot be checked: a non-class value (such as an object literal) can reach the interface receiver
+
+  32 | interface LiteralOnlyWriter {
+  33 |   write(buf: Uint8Array): Int32;
+     |                           ^~~~~
+  34 | }
+
+  hint: pass instances of closed compiled classes implementing the interface, or remove Int32
+
+contract-int32-interface-method.ts:37:27 - error SC7003: the Int32 contract on 'DynamicWriter.write' cannot be checked: the interface receiver can come from dynamic or external code whose implementers scriptc does not see
+
+  36 | interface DynamicWriter {
+  37 |   write(buf: Uint8Array): Int32;
+     |                           ^~~~~
+  38 | }
+
+  hint: pass instances of closed compiled classes implementing the interface, or remove Int32
+
+contract-int32-interface-method.ts:55:10 - error SC7002: the value returned from 'callLit' (Int32) is not provably an int32: 'w.write(b)'
+
+  54 | function callLit(w: LiteralOnlyWriter, b: Uint8Array): Int32 {
+  55 |   return w.write(b);
+     |          ^~~~~~~~~~
+  56 | }
+
+  hint: make the int32 conversion explicit, for example 'w.write(b) | 0', so Node computes the same value
+
+contract-int32-interface-method.ts:59:10 - error SC7002: the value returned from 'callDyn' (Int32) is not provably an int32: 'w.write(b)'
+
+  58 | function callDyn(w: DynamicWriter, b: Uint8Array): Int32 {
+  59 |   return w.write(b);
+     |          ^~~~~~~~~~
+  60 | }
+
+  hint: make the int32 conversion explicit, for example 'w.write(b) | 0', so Node computes the same value

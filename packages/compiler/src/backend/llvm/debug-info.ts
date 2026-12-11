@@ -1,6 +1,6 @@
 import { emittedSourcePath, type SourcePathMap } from "../../source-path-map.js";
 import { llvmQuoted as quoted } from "../literals.js";
-import { basename, dirname } from "node:path";
+import { basename, dirname, relative, sep } from "node:path";
 import {
   isUnitType,
   typeKey,
@@ -11,13 +11,18 @@ import {
   type IrUnionDef,
   type SrcLoc,
 } from "../../ir/ir.js";
-import { SourceLocations, type SourcePosition } from "../source-locations.js";
+import type { SourceLocations, SourcePosition } from "../source-locations.js";
 import { mangleFunction } from "../mangle.js";
 
 /** A request a range emitter made of its debug info that added nodes
  * (LlvmDebugInfo.record), with the ids it answered. */
 export type DebugRequest =
-  | { readonly op: "function"; readonly fn: string; readonly result: string }
+  | {
+      readonly op: "function";
+      readonly fn: string;
+      readonly symbol?: string;
+      readonly result: string;
+    }
   | {
       readonly op: "local";
       readonly local: IrLocal;
@@ -28,7 +33,7 @@ export type DebugRequest =
     }
   | {
       readonly op: "location";
-      readonly loc: SrcLoc;
+      readonly loc: SrcLoc | null;
       readonly fn: string;
       readonly result: string;
     };
@@ -51,13 +56,14 @@ export class LlvmDebugInfo {
   private readonly lexicalScopes = new Map<string, { loc: SrcLoc; id: string }[]>();
   private readonly types = new Map<string, string>();
   private readonly units = new Map<string, { id: string; globalList: string; globals: string[] }>();
-  private readonly source: SourceLocations;
   private readonly version: string;
   private readonly dwarf: string;
+  private readonly annotations = new Map<string, string>();
+  private originType?: string;
 
   constructor(
-    sourceFile: string,
-    sources: ReadonlyMap<string, string>,
+    private readonly sourceFile: string,
+    private readonly source: SourceLocations,
     private readonly pointerBits = 64,
     private readonly unions: readonly IrUnionDef[] = [],
     /** Unions whose values are the nullable arm pointer itself. */
@@ -70,15 +76,21 @@ export class LlvmDebugInfo {
     /** Whether local variables and their types are described, or only the
      * line table (dev's default). */
     private readonly fullVariables = true,
+    /** Precomputed origin strings keyed by IR function name when artifact
+     * origins are enabled (plain map, never a callback, to keep LlvmDebugInfo
+     * statically typed in the self-hosted compiler build). */
+    private readonly originByFunction?: ReadonlyMap<string, string>,
+    private readonly linkedOrigins = false,
   ) {
-    this.source = new SourceLocations(sources);
     this.unit(sourceFile);
     this.version = this.add('!{i32 2, !"Debug Info Version", i32 3}');
     this.dwarf = this.add('!{i32 2, !"Dwarf Version", i32 4}');
   }
 
   private add(node: string): string {
-    const id = `!${this.nodes.length}`;
+    // Release builds emit TBAA pairs in lanes 1 and 2. Lane 3 is solely
+    // for source metadata (including when parallel function ranges merge).
+    const id = `!${this.originByFunction ? this.nodes.length * 4 + 3 : this.nodes.length}`;
     this.nodes.push(`${id} = ${node}`);
     return id;
   }
@@ -88,8 +100,15 @@ export class LlvmDebugInfo {
     if (file === undefined) {
       const emitted =
         this.sourcePathMap === undefined ? path : emittedSourcePath(this.sourcePathMap, path);
+      const emittedRoot =
+        this.sourcePathMap === undefined
+          ? this.sourceFile
+          : emittedSourcePath(this.sourcePathMap, this.sourceFile);
+      const directory = this.originByFunction
+        ? relative(dirname(emittedRoot), dirname(emitted)).split(sep).join("/") || "."
+        : dirname(emitted);
       file = this.add(
-        `!DIFile(filename: ${quoted(basename(emitted))}, directory: ${quoted(dirname(emitted))})`,
+        `!DIFile(filename: ${quoted(basename(emitted))}, directory: ${quoted(directory)})`,
       );
       this.files.set(path, file);
     }
@@ -105,7 +124,7 @@ export class LlvmDebugInfo {
       const globalList = this.add("!{}");
       const emissionKind = this.fullVariables ? "FullDebug" : "LineTablesOnly";
       const id = this.add(
-        `distinct !DICompileUnit(language: DW_LANG_C11, file: ${file}, producer: "scriptc", isOptimized: false, runtimeVersion: 0, emissionKind: ${emissionKind}, globals: ${globalList})`,
+        `distinct !DICompileUnit(language: DW_LANG_C11, file: ${file}, producer: "scriptc", isOptimized: ${!!this.originByFunction}, runtimeVersion: 0, emissionKind: ${this.originByFunction && !this.linkedOrigins ? "NoDebug" : emissionKind}, globals: ${globalList})`,
       );
       unit = { id, globalList, globals: [] };
       this.units.set(path, unit);
@@ -137,7 +156,7 @@ export class LlvmDebugInfo {
     };
     for (const request of requests) {
       if (request.op === "function") {
-        own(request.result, this.function(functionNamed(request.fn)));
+        own(request.result, this.function(functionNamed(request.fn), request.symbol));
         continue;
       }
       const fn = ids.get(request.fn) ?? request.fn;
@@ -151,17 +170,36 @@ export class LlvmDebugInfo {
     }
   }
 
-  function(fn: IrFunction): string | null {
+  function(fn: IrFunction, symbol?: string): string | null {
     const before = this.nodes.length;
-    const id = this.functionNode(fn);
+    const id = this.functionNode(fn, symbol);
     if (this.requests !== null && id !== null && this.nodes.length > before)
-      this.requests.push({ op: "function", fn: fn.name, result: id });
+      this.requests.push({
+        op: "function",
+        fn: fn.name,
+        ...(symbol === undefined ? {} : { symbol }),
+        result: id,
+      });
     return id;
   }
 
-  private functionNode(fn: IrFunction): string | null {
+  private functionNode(fn: IrFunction, symbol?: string): string | null {
     const pos = this.source.position(fn.loc);
     if (pos === null) return null;
+    if (this.originByFunction) {
+      const origin = this.originByFunction.get(fn.name);
+      if (!origin) return null;
+      let annotation = this.annotations.get(origin);
+      if (!annotation) {
+        annotation = this.add(`!{${this.add(`!{!"scriptc.origin.v1", !${quoted(origin)}}`)}}`);
+        this.annotations.set(origin, annotation);
+      }
+      const file = this.file(pos.file);
+      this.originType ??= this.add("!DISubroutineType(types: !{})");
+      return this.add(
+        `distinct !DISubprogram(name: ${quoted(fn.name)}, linkageName: ${quoted(symbol ?? mangleFunction(fn.name))}, scope: ${file}, file: ${file}, line: ${pos.line}, type: ${this.originType}, spFlags: DISPFlagDefinition, unit: ${this.unit(pos.file).id}, annotations: ${annotation})`,
+      );
+    }
     const file = this.file(pos.file);
     const signature = this.add(
       `!DISubroutineType(types: ${this.add(`!{${[fn.returnType, ...fn.params.map((p) => p.type)].map((t) => this.type(t)).join(", ")}}`)})`,
@@ -393,7 +431,7 @@ export class LlvmDebugInfo {
     return this.source.position(loc);
   }
 
-  location(loc: SrcLoc, fn: string | null): string | null {
+  location(loc: SrcLoc | null, fn: string | null): string | null {
     const before = this.nodes.length;
     const id = this.locationNode(loc, fn);
     if (this.requests !== null && fn !== null && id !== null && this.nodes.length > before)
@@ -401,8 +439,16 @@ export class LlvmDebugInfo {
     return id;
   }
 
-  private locationNode(loc: SrcLoc, fn: string | null): string | null {
+  private locationNode(loc: SrcLoc | null, fn: string | null): string | null {
     if (fn === null) return null;
+    if (loc === null) {
+      let id = this.locations.get(fn);
+      if (id === undefined) {
+        id = this.add(`!DILocation(line: 0, scope: ${fn})`);
+        this.locations.set(fn, id);
+      }
+      return id;
+    }
     const pos = this.source.position(loc);
     if (pos === null) return null;
     // Initializers and compiler-generated entry wrappers can span files.
@@ -428,7 +474,8 @@ export class LlvmDebugInfo {
 
   render(): string {
     for (const unit of this.units.values()) {
-      this.nodes[Number(unit.globalList.slice(1))] =
+      const id = Number(unit.globalList.slice(1));
+      this.nodes[this.originByFunction ? (id - 3) / 4 : id] =
         `${unit.globalList} = !{${unit.globals.join(", ")}}`;
     }
     return [

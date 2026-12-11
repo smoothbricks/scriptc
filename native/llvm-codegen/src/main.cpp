@@ -64,7 +64,10 @@ int version(int Argc, char **Argv) {
       // that also run against older helpers.
       {"features", json::Array{"runtime-unit-profile", "profile-functions",
                                 "runtime-unit-optional-bitcode",
-                                "partition-jobs", "dispatch-opt", "partition"}},
+                                "partition-jobs", "dispatch-opt", "partition",
+                                "link-support", "link-support-filetype",
+                                "codegen-threads", "disable-llvm-passes",
+                                "optimize"}},
   };
   outs() << formatv("{0}\n", json::Value(std::move(Response)));
   return 0;
@@ -82,6 +85,8 @@ int scriptc::runCommand(int Argc, char **Argv) {
     return version(Argc, Argv);
   if (Argc >= 2 && StringRef(Argv[1]) == "runtime-unit")
     return scriptc::runtimeUnit(Argc, Argv);
+  if (Argc >= 2 && StringRef(Argv[1]) == "link-support")
+    return scriptc::linkSupport(Argc, Argv);
   if (Argc >= 2 && StringRef(Argv[1]) == "prune-import")
     return scriptc::pruneImport(Argc, Argv);
   if (Argc >= 2 && StringRef(Argv[1]) == "merge-profiles")
@@ -90,6 +95,18 @@ int scriptc::runCommand(int Argc, char **Argv) {
     return scriptc::profileFunctions(Argc, Argv);
   if (Argc >= 2 && StringRef(Argv[1]) == "partition")
     return scriptc::partitionOnly(Argc, Argv);
+  if (Argc >= 2 && StringRef(Argv[1]) == "optimize") {
+    std::optional<scriptc::OptimizeOptions> Options =
+        scriptc::parseOptimizeOptions(Argc, Argv);
+    if (!Options)
+      return scriptc::reportError(
+          "usage",
+          "optimize requires --input <file> --output <file> and accepts "
+          "--filetype <ir|bc> --target <triple> --opt-level <0|1|2|3|s|z> "
+          "--relocation-model pic --diagnostic-format json "
+          "--source-path <path> --jobs <n> --partitions <n>");
+    return scriptc::optimizeIr(*Options);
+  }
   if (Argc >= 2 && StringRef(Argv[1]) == "emit") {
     std::optional<scriptc::EmitOptions> Options =
         scriptc::parseEmitOptions(Argc, Argv);
@@ -100,12 +117,14 @@ int scriptc::runCommand(int Argc, char **Argv) {
           "--filetype <obj|asm> --target <triple> --opt-level <0|1|2|3|s|z> "
           "--relocation-model pic --diagnostic-format json "
           "--source-path <path> --import-bitcode <file> --cache-dir <dir> "
-          "--jobs <n> --profile-generate <pattern> --profile-use <file.profdata>");
+          "--jobs <n> --codegen-threads <n> --disable-llvm-passes --split codegen "
+          "--profile-generate <pattern> --profile-use <file.profdata>");
     return scriptc::emit(*Options);
   }
   return scriptc::reportError("usage",
                               "expected 'version --format=json', 'emit', 'partition', "
-                              "'runtime-unit', 'prune-import', 'merge-profiles', "
+                              "'optimize', 'runtime-unit', 'prune-import', "
+                              "'link-support', 'merge-profiles', "
                               "'profile-functions', or 'serve --socket <path>'");
 }
 

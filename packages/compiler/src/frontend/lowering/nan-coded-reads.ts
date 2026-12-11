@@ -1,9 +1,65 @@
 import * as ts from "../ts7/adapter.js";
 import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import { isJsSourceFile } from "../program.js";
-import type { IrBytesElem } from "../../ir/ir.js";
-import { isIntegerBytesElem } from "../../ir/ir.js";
+import type { IrBytesElem, IrWrittenSource } from "../../ir/ir.js";
+import { BYTES_ELEMENT_SIZE, isIntegerBytesElem } from "../../ir/ir.js";
+import type {
+  EntryRequirements,
+  FactsRefusal,
+  FunctionFacts,
+  ModuleFacts,
+  ProvenFacts,
+} from "../../contracts/facts.js";
 import { indexReadInBounds } from "./runtime-optional-bounds.js";
+import { hasCheckFreeJsDocTag } from "../contract-types.js";
+
+function writtenOffset(edits: readonly number[], pos: number, end: boolean): number {
+  let shift = 0;
+  for (let i = 0; i < edits.length; i += 3) {
+    const start = edits[i]!;
+    const stop = edits[i + 1]!;
+    const from = start + shift;
+    const to = from + edits[i + 2]!;
+    if (end ? pos <= from : pos < from) break;
+    if (end ? pos <= to : pos < to) return end ? stop : start;
+    shift += to - from - (stop - start);
+  }
+  return pos - shift;
+}
+
+function lineStarts(text: string): number[] {
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch === 13 && text.charCodeAt(i + 1) === 10) i++;
+    if (ch === 10 || ch === 13 || ch === 0x2028 || ch === 0x2029) starts.push(i + 1);
+  }
+  return starts;
+}
+
+function utf16ToUtf8Offset(text: string, utf16Offset: number): number {
+  if (utf16Offset <= 0) return 0;
+  const clamped = Math.min(utf16Offset, text.length);
+  return Buffer.byteLength(text.slice(0, clamped), "utf8");
+}
+
+function spendableFunctionFacts(facts: FunctionFacts): boolean {
+  const requirements: EntryRequirements | null | undefined = facts.requirements;
+  return requirements === null || requirements?.established === true;
+}
+
+function accessReceiverNames(expr: ts.Expression): readonly string[] {
+  const recv = withoutParenthesesTypeWrappers(expr);
+  if (ts.isIdentifier(recv)) return [recv.text];
+  if (ts.isPropertyAccessExpression(recv)) {
+    const field = recv.name.text;
+    const obj = withoutParenthesesTypeWrappers(recv.expression);
+    if (ts.isIdentifier(obj)) return [field, `${obj.text}.${field}`];
+    if (obj.kind === ts.SyntaxKind.ThisKeyword) return [field, `this.${field}`];
+    return [field];
+  }
+  return [];
+}
 
 /* NaN-coded typed-array reads.
  *
@@ -237,6 +293,12 @@ export class NanCodedReads {
   private readonly reads = new Map<ts.ElementAccessExpression, IrBytesElem>();
   /** Typed-array element reads proven to name an existing element. */
   private readonly presentReads = new Map<ts.ElementAccessExpression, IrBytesElem>();
+  private readonly checkFreeFns = new Map<ts.Node, boolean>();
+  private readonly provenModules = new Map<string, ModuleFacts | FactsRefusal | undefined>();
+  private readonly provenFnFacts = new Map<ts.Node, FunctionFacts | null>();
+  private readonly provenCheckFreeReads = new Map<ts.ElementAccessExpression, boolean>();
+  private readonly writtenByFile = new Map<string, IrWrittenSource>();
+  private readonly lineStartsByFile = new Map<string, number[]>();
   private readonly counters = new Map<ts.Symbol, boolean>();
   private readonly fixedLengths = new Map<ts.Symbol, ts.NewExpression | null>();
   private readonly stableReceivers = new Map<ts.Symbol, boolean>();
@@ -267,11 +329,25 @@ export class NanCodedReads {
   constructor(
     private readonly host: NanCodedHost,
     private readonly files: readonly ts.SourceFile[],
-  ) {}
+    private readonly requireProofs = false,
+    private readonly provenFacts: ProvenFacts | null = null,
+    writtenSources?: readonly IrWrittenSource[],
+  ) {
+    for (const source of writtenSources ?? []) this.writtenByFile.set(source.file, source);
+  }
 
   /** The read lowers to a double holding NaN for an invalid index. */
   isNumericRead(read: ts.ElementAccessExpression): boolean {
     return this.numericReads.has(read) || this.presentReads.has(read);
+  }
+
+  /** The read is a TypeScript typed-array read covered by CheckFree:
+   * - without `--require-proofs` / `--facts`, any typed-array read inside a
+   *   `CheckFree` / `@checkfree` function;
+   * - under `--require-proofs` / `--facts`, only a typed-array read attested
+   *   in-bounds by the proven facts inside a spendable CheckFree function. */
+  isCheckFreeRead(read: ts.ElementAccessExpression): boolean {
+    return this.provenCheckFreeBytesRead(read);
   }
 
   /** Both operands of this equality are NaN-coded values that may stand
@@ -479,7 +555,179 @@ export class NanCodedReads {
    * Code it cannot see (a getter, a conversion hook) cannot reach either
    * operand: `t` is a fixed-length typed array no other code can reach, and
    * only the reading function itself writes `i`. */
+  /** Whether `fn` carries `/** @checkfree *\/` JSDoc or a `CheckFree<...>` return wrapper. */
+  private isCheckFreeFunction(fn: ts.Node | null | undefined): boolean {
+    if (fn === null || fn === undefined) return false;
+    const cached = this.checkFreeFns.get(fn);
+    if (cached !== undefined) return cached;
+    let result = false;
+    const sf = ts.getSourceFileOfNode(fn);
+    if (ts.sourceTextIncludes(sf, "@checkfree") && hasCheckFreeJsDocTag(fn)) {
+      result = true;
+    }
+    if (!result && ts.isFunctionLikeDeclaration(fn) && fn.type !== undefined) {
+      let t: ts.TypeNode | undefined = fn.type;
+      while (t !== undefined && ts.isTypeReferenceNode(t)) {
+        const name = ts.isIdentifier(t.typeName)
+          ? t.typeName.text
+          : ts.isQualifiedName(t.typeName)
+            ? t.typeName.right.text
+            : "";
+        if (name === "CheckFree") {
+          result = true;
+          break;
+        }
+        if (name === "NoThrow" && t.typeArguments?.nodes.length === 1) {
+          t = t.typeArguments.nodes[0];
+        } else {
+          break;
+        }
+      }
+    }
+    this.checkFreeFns.set(fn, result);
+    return result;
+  }
+
+  private provenModuleOf(sf: ts.SourceFile): ModuleFacts | null {
+    if (this.provenFacts === null) return null;
+    if (this.provenModules.has(sf.fileName)) {
+      const cached = this.provenModules.get(sf.fileName);
+      return cached !== undefined && !("refused" in cached) ? cached : null;
+    }
+    const text = this.writtenByFile.get(sf.fileName)?.text ?? sf.text;
+    const answer = this.provenFacts.module(sf.fileName, text);
+    this.provenModules.set(sf.fileName, answer);
+    return answer !== undefined && !("refused" in answer) ? answer : null;
+  }
+
+  private writtenSpanOf(
+    sf: ts.SourceFile,
+    node: ts.Node,
+  ): { text: string; start: number; end: number; startByte: number; endByte: number } {
+    const written = this.writtenByFile.get(sf.fileName);
+    const text = written?.text ?? sf.text;
+    const rawStart = ts.tokenStartOfNode(node);
+    const rawEnd = node.end;
+    const start = written === undefined ? rawStart : writtenOffset(written.edits, rawStart, false);
+    const end = written === undefined ? rawEnd : writtenOffset(written.edits, rawEnd, true);
+    return {
+      text,
+      start,
+      end,
+      startByte: utf16ToUtf8Offset(text, start),
+      endByte: utf16ToUtf8Offset(text, end),
+    };
+  }
+
+  private lineColOf(sf: ts.SourceFile, text: string, start: number): { line: number; col: number } {
+    let starts = this.lineStartsByFile.get(sf.fileName);
+    if (starts === undefined) {
+      starts = lineStarts(text);
+      this.lineStartsByFile.set(sf.fileName, starts);
+    }
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >>> 1;
+      if (starts[mid]! <= start) lo = mid;
+      else hi = mid - 1;
+    }
+    return { line: lo + 1, col: start - starts[lo]! + 1 };
+  }
+
+  private provenFunctionFactsOf(fn: ts.Node | null | undefined): FunctionFacts | null {
+    if (fn === null || fn === undefined || this.provenFacts === null) return null;
+    if (this.provenFnFacts.has(fn)) return this.provenFnFacts.get(fn) ?? null;
+    let answer: FunctionFacts | null = null;
+    if (ts.isFunctionLikeDeclaration(fn)) {
+      const isAsync =
+        ts.canHaveModifiers(fn) &&
+        ts.getModifiers(fn)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) === true;
+      const isGen = fn.asteriskToken !== undefined;
+      if (!isAsync && !isGen) {
+        const sf = ts.getSourceFileOfNode(fn);
+        const modFacts = this.provenModuleOf(sf);
+        if (modFacts !== null) {
+          const span = this.writtenSpanOf(sf, fn);
+          const { line, col } = this.lineColOf(sf, span.text, span.start);
+          let method = false;
+          const names: string[] = [];
+          if (
+            ts.isMethodDeclaration(fn) &&
+            fn.parent !== undefined &&
+            (ts.isClassDeclaration(fn.parent) || ts.isClassExpression(fn.parent))
+          ) {
+            method = true;
+            const clsName = fn.parent.name?.text;
+            const methodName = fn.name && ts.isIdentifier(fn.name) ? fn.name.text : undefined;
+            if (clsName !== undefined && methodName !== undefined) {
+              names.push(`${clsName}.${methodName}`);
+            }
+          } else {
+            if (fn.name && ts.isIdentifier(fn.name)) names.push(fn.name.text);
+            const p = fn.parent;
+            if (
+              p !== undefined &&
+              ts.isVariableDeclaration(p) &&
+              p.initializer === fn &&
+              ts.isIdentifier(p.name) &&
+              !names.includes(p.name.text)
+            ) {
+              names.push(p.name.text);
+            }
+          }
+          if (names.length > 0) {
+            const found = modFacts.function({
+              startByte: span.startByte,
+              endByte: span.endByte,
+              line,
+              col,
+              names,
+              method,
+            });
+            if (found !== undefined) answer = found;
+          }
+        }
+      }
+    }
+    this.provenFnFacts.set(fn, answer);
+    return answer;
+  }
+
+  private provenCheckFreeBytesRead(read: ts.ElementAccessExpression): boolean {
+    const cached = this.provenCheckFreeReads.get(read);
+    if (cached !== undefined) return cached;
+    let result = false;
+    const sf = ts.getSourceFileOfNode(read);
+    const elem = this.host.bytesElemOf(read.expression);
+    if (elem !== null && !isJsSourceFile(sf)) {
+      const fn = this.containingFunction(read);
+      if (!this.requireProofs) {
+        result = this.isCheckFreeFunction(fn);
+      } else if (this.provenFacts !== null) {
+        const fnFacts = this.provenFunctionFactsOf(fn);
+        if (fnFacts !== null && fnFacts.checkFree && spendableFunctionFacts(fnFacts)) {
+          const receiver = accessReceiverNames(read.expression);
+          if (receiver.length > 0) {
+            const span = this.writtenSpanOf(sf, read);
+            result = fnFacts.inBounds({
+              startByte: span.startByte,
+              endByte: span.endByte,
+              kind: "typedArrayGet",
+              width: BYTES_ELEMENT_SIZE[elem],
+              receiver,
+              statement: false,
+            });
+          }
+        }
+      }
+    }
+    this.provenCheckFreeReads.set(read, result);
+    return result;
+  }
+
   private presentRead(read: ts.ElementAccessExpression): boolean {
+    if (this.provenCheckFreeBytesRead(read)) return true;
     const array = withoutParenthesesTypeWrappers(read.expression);
     const index = withoutParenthesesTypeWrappers(read.argumentExpression);
     if (!ts.isIdentifier(array) || !ts.isIdentifier(index)) return false;

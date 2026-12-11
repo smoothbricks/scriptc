@@ -63,12 +63,17 @@ typedef SRWLOCK ScrNiLock;
 #define SCR_NI_LOCK_INITIALIZER SRWLOCK_INIT
 static inline void scr_ni_lock_enter(ScrNiLock *lock) { AcquireSRWLockExclusive(lock); }
 static inline void scr_ni_lock_leave(ScrNiLock *lock) { ReleaseSRWLockExclusive(lock); }
-#elif !defined(__wasi__)
+#elif !defined(__wasi__) && !defined(SCR_FREESTANDING)
 #include <pthread.h>
 typedef pthread_mutex_t ScrNiLock;
 #define SCR_NI_LOCK_INITIALIZER PTHREAD_MUTEX_INITIALIZER
 static inline void scr_ni_lock_enter(ScrNiLock *lock) { pthread_mutex_lock(lock); }
 static inline void scr_ni_lock_leave(ScrNiLock *lock) { pthread_mutex_unlock(lock); }
+#else
+typedef int ScrNiLock;
+#define SCR_NI_LOCK_INITIALIZER 0
+static inline void scr_ni_lock_enter(ScrNiLock *lock) { (void)lock; }
+static inline void scr_ni_lock_leave(ScrNiLock *lock) { (void)lock; }
 #endif
 
 /* Island operations from other threads. Node runs on the thread that

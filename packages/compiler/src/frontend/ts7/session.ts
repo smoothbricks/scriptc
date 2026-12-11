@@ -1,7 +1,8 @@
 import { ts7Diagnostic, type Ts7Diagnostic } from "./diagnostic.js";
 import type { SourceFile } from "./ast-types.js";
 import { AstFile, AstNode } from "./ast-node.js";
-import { Ts7RpcClient } from "./rpc-client.js";
+import type { QueryTransport, Ts7BorrowedQuery } from "./query-transport.js";
+import { rpcQueryTransport, Ts7RpcClient } from "./rpc-client.js";
 import { Ts7FrameLimitError } from "./rpc-wire.js";
 import { SemanticChecker } from "./semantic-checker.js";
 import { SemanticSnapshot, type SemanticDocument } from "./semantic-model.js";
@@ -30,7 +31,7 @@ export interface Ts7ProjectCompilerOptions extends Ts7CompilerOptionsData {
   allowSyntheticDefaultImports?: boolean;
 }
 
-interface Ts7ReportedProjectData extends Ts7ProjectData {
+export interface Ts7ReportedProjectData extends Ts7ProjectData {
   compilerOptions: Ts7ProjectCompilerOptions;
 }
 
@@ -147,9 +148,22 @@ export function diagnosticContextOff<T extends ProgramQuery>(body: T): T & { con
   return checkerBackend() === "tsc-ts" ? { ...body, context: false } : body;
 }
 
+export type { QueryTransport, Ts7BorrowedQuery } from "./query-transport.js";
+
+const EMPTY_PAYLOAD = new Uint8Array(0);
+
+export interface Ts7SessionOptions {
+  collectTiming?: boolean;
+  /** True when the session reads a caller-lent Program and Checker without
+   * owning project or snapshot lifecycle (`parseConfigFile`, `updateSnapshot`,
+   * `release` are refused; `borrowSnapshot` is admitted once). */
+  borrowed?: boolean;
+}
+
 /** Platform-independent session over an already connected transport. The
- * host chooses how to start tsgo; no JavaScript SDK constructs the snapshot,
- * program, AST, or semantic objects exposed by this client. */
+ * host chooses how to supply queries (a spawned RPC channel or an in-process
+ * `QueryTransport`); no JavaScript SDK constructs the snapshot, program, AST,
+ * or semantic objects exposed by this client. */
 export class Ts7Session {
   readonly cache = new Ts7SourceCache();
   readonly timing: Ts7Timing;
@@ -159,11 +173,25 @@ export class Ts7Session {
   /** Whether the server speaks TypeScript 7.1's protocol (initialize). */
   private ts71 = false;
   private closed = false;
+  private readonly transport: QueryTransport;
+  private readonly borrowed: boolean;
 
   constructor(
-    private readonly rpc: Ts7RpcClient,
-    collectTiming = false,
+    transport: Ts7RpcClient | QueryTransport | Ts7BorrowedQuery,
+    options: boolean | Ts7SessionOptions = false,
   ) {
+    const collectTiming = typeof options === "boolean" ? options : (options.collectTiming ?? false);
+    const borrowedOption = typeof options === "boolean" ? false : (options.borrowed ?? false);
+    if (typeof transport === "function") {
+      this.transport = { request: transport };
+      this.borrowed = true;
+    } else if ("requestBytes" in transport) {
+      this.transport = rpcQueryTransport(transport);
+      this.borrowed = borrowedOption;
+    } else {
+      this.transport = transport;
+      this.borrowed = borrowedOption;
+    }
     this.timing = new Ts7Timing(collectTiming);
   }
 
@@ -175,7 +203,7 @@ export class Ts7Session {
     this.ensureOpen();
     const payload = Buffer.from(json, "utf8");
     const start = this.timing.enabled ? performance.now() : 0;
-    const bytes = this.rpc.requestBytes(method, payload);
+    const bytes = this.transport.request(method, payload);
     if (this.timing.enabled)
       this.timing.record(
         method,
@@ -212,6 +240,8 @@ export class Ts7Session {
   }
 
   parseConfigFile(file: SemanticDocument): Ts7ConfigData {
+    if (this.borrowed)
+      throw new Error("a borrowed TypeScript session cannot parse a project config");
     this.initialize();
     const data = this.request<Ts7ConfigData>("parseConfigFile", { file });
     // TypeScript 7.1 also reports the raw config, errors and compileOnSave.
@@ -229,7 +259,20 @@ export class Ts7Session {
     return this.ts71;
   }
 
+  borrowSnapshot(id: number, project: Ts7ReportedProjectData): Ts7SessionSnapshot {
+    if (!this.borrowed || this.snapshots.size !== 0)
+      throw new Error("only a fresh borrowed session admits an existing TypeScript program");
+    const snapshot = new Ts7SessionSnapshot(
+      { snapshot: id, projects: [project] },
+      this,
+      this.initialize(),
+    );
+    this.snapshots.add(snapshot);
+    return snapshot;
+  }
+
   updateSnapshot(params: Ts7Update = {}): Ts7SessionSnapshot {
+    if (this.borrowed) throw new Error("a borrowed TypeScript session cannot update the owner");
     const paths = this.initialize();
     const data = this.ts71
       ? this.snapshot71(params)
@@ -305,6 +348,7 @@ export class Ts7Session {
   release(snapshot: Ts7SessionSnapshot): void {
     this.snapshots.delete(snapshot);
     if (snapshot !== this.latest) this.cache.release(snapshot.id);
+    if (this.borrowed) return;
     // A 7.1 server keeps the latest snapshot as the next update's base
     // (snapshot71), which releases it after deriving from it.
     if (this.ts71 && snapshot === this.latest) return;
@@ -313,9 +357,15 @@ export class Ts7Session {
 
   getTimingInfo(): Ts7TimingInfo {
     this.ensureOpen();
-    if (!this.timing.enabled) return this.timing.info();
+    if (!this.timing.enabled || this.borrowed || this.transport.hasServerTiming !== true)
+      return this.timing.info();
     // Meta requests are intentionally absent from the client timing ring.
-    const server = parseSemanticJson<Ts7ServerTiming>(this.rpc.requestText("getServerTiming", ""));
+    const bytes = this.transport.request("getServerTiming", EMPTY_PAYLOAD);
+    const text =
+      bytes.length === 0
+        ? "null"
+        : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
+    const server = parseSemanticJson<Ts7ServerTiming>(text);
     return this.timing.info(server);
   }
 
@@ -331,7 +381,7 @@ export class Ts7Session {
       this.snapshots.clear();
       this.latest = undefined;
       this.cache.clear();
-      this.rpc.close();
+      this.transport.close?.();
     }
   }
 }

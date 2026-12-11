@@ -92,16 +92,18 @@ test("the managed-image bootstrap pins the custom image's Node, pnpm, and LLVM",
   );
   expect(bootstrap).toContain("< .node-version");
   expect(bootstrap).toContain("ARG PNPM_VERSION=");
-  expect(bootstrap).toContain("llvm-toolchain-${llvm_distro}-22");
-  expect(bootstrap).toContain("install -D -m 0644");
-  expect(bootstrap).toContain("clang-22");
-  expect(bootstrap).toContain("libclang-rt-22-dev");
-  expect(bootstrap).toContain("llvm-22-dev");
+  expect(bootstrap).toContain("LLVM-23.1.3-Linux-X64");
+  expect(bootstrap).toContain("verify-toolchain.sh");
+  expect(bootstrap.indexOf("verify-toolchain.sh")).toBeLessThan(bootstrap.indexOf("tar -xJf"));
   expect(bootstrap).toContain("ninja-build");
   // CI links with ld.lld; without it Sandbox binaries link with GNU ld.
-  expect(bootstrap).toContain("lld-22");
+  expect(bootstrap).toContain("ld.lld");
   const dockerfile = readFileSync(new URL("../../Dockerfile.sandbox", import.meta.url), "utf8");
-  expect(dockerfile).toContain("lld-22");
+  expect(dockerfile).toContain("LLVM-23.1.3-Linux-X64");
+  expect(dockerfile).toContain("ENV LLVM_DIR=/usr/local/llvm-23.1.3/lib/cmake/llvm");
+  expect(dockerfile).toContain("verify-toolchain.sh");
+  expect(dockerfile.indexOf("verify-toolchain.sh")).toBeLessThan(dockerfile.indexOf("tar -xJf"));
+  expect(dockerfile).toContain("ld.lld");
 });
 
 test("a custom image does not select the Sandbox team or project", () => {

@@ -52,10 +52,40 @@ struct EmitOptions {
   // "off" (the program's own level) or "light" (the O1 function
   // simplification over the large ones, and nothing more).
   std::string DispatchOpt = "off";
+  // Skip the middle-end IR optimization pipeline and run only machine code
+  // generation at OptLevel's CodeGenOptLevel (including parallel codegen).
+  bool DisableLlvmPasses = false;
+  // Parallel post-optimization code generation threads for a single object
+  // output: 0 selects automatically when the module is large enough, 1
+  // disables splitting, N > 1 splits into up to N parallel parts. Unset
+  // checks SCRIPTC_CODEGEN_THREADS before defaulting to 0.
+  std::optional<unsigned> CodegenThreads;
 };
 
 std::optional<EmitOptions> parseEmitOptions(int Argc, char **Argv);
 int emit(const EmitOptions &Options);
+
+struct OptimizeOptions {
+  std::string Input;
+  std::string Output;
+  // "ir" writes textual LLVM assembly (.ll); "bc" writes LLVM bitcode (.bc).
+  std::string FileType = "ir";
+  std::string Target;
+  std::string OptLevel = "2";
+  std::string RelocationModel = "pic";
+  std::string DiagnosticFormat = "json";
+  std::string SourcePath;
+  // Maximum worker threads for parallel optimization (0: hardware concurrency,
+  // 1: run the single-module pipeline directly).
+  unsigned Jobs = 0;
+  // Number of ThinLTO partitions to split into for parallel middle-end
+  // optimization (0: select automatically from module size and Jobs,
+  // 1: run the single-module pipeline directly).
+  unsigned Partitions = 0;
+};
+
+std::optional<OptimizeOptions> parseOptimizeOptions(int Argc, char **Argv);
+int optimizeIr(const OptimizeOptions &Options);
 
 // How a profile matched the functions of one optimized module: functions
 // that received its counts, functions whose control flow changed since it

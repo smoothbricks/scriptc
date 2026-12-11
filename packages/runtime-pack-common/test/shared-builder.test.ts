@@ -22,3 +22,18 @@ test("every platform runtime pack builds with the shared builder and matrix", ()
     expect(existsSync(join(packagesRoot, name, "runtime-pack-matrix.mjs")), name).toBe(false);
   }
 });
+
+// Nix per-platform runtime-pack derivations stage only runtime,
+// runtime-pack-common, and the target platform's own pack directory. Any import
+// from runtime-pack-common into a sibling runtime-* pack breaks Linux builds.
+test("runtime-pack-common does not depend on platform-specific runtime packs", () => {
+  const scriptsDir = join(packagesRoot, "runtime-pack-common", "scripts");
+  const scripts = readdirSync(scriptsDir).filter((name) => name.endsWith(".mjs"));
+  expect(scripts.length).toBeGreaterThan(0);
+  for (const name of scripts) {
+    const source = readFileSync(join(scriptsDir, name), "utf8");
+    expect(source, `runtime-pack-common/scripts/${name}`).not.toMatch(
+      /["']\.\.\/\.\.\/runtime-(?!pack-common)/,
+    );
+  }
+});

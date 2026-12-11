@@ -65,6 +65,7 @@ const SHN_LORESERVE = 0xff00;
 const SHN_COMMON = 0xfff2;
 const SHN_XINDEX = 0xffff;
 const STB_LOCAL = 0;
+const STV_HIDDEN = 2;
 
 interface ElfSection {
   nameOffset: number;
@@ -98,7 +99,11 @@ interface ElfSymbol {
  * section groups in the same pass. The input is the combined object a
  * relocatable link produced; the output is byte-rebuilt (fresh layout,
  * same section content). */
-export function localizeElfObject(object: Uint8Array, keep: ReadonlySet<string>): Uint8Array {
+export function localizeElfObject(
+  object: Uint8Array,
+  keep: ReadonlySet<string>,
+  options: { demoteHiddenOnly?: boolean } = {},
+): Uint8Array {
   const view = new DataView(object.buffer, object.byteOffset, object.byteLength);
   if (object.byteLength < 64 || view.getUint32(0, false) !== 0x7f454c46) {
     fail("not an ELF object");
@@ -224,8 +229,11 @@ export function localizeElfObject(object: Uint8Array, keep: ReadonlySet<string>)
     if (i === 0) continue;
     const binding = sym.info >> 4;
     const defined = sym.shndx !== SHN_UNDEF && !(sym.reserved && sym.shndx === SHN_COMMON);
-    if (binding !== STB_LOCAL && defined && !keep.has(sym.name)) {
+    const shouldDemote =
+      options.demoteHiddenOnly === true ? (sym.other & 0x3) === STV_HIDDEN : !keep.has(sym.name);
+    if (binding !== STB_LOCAL && defined && shouldDemote) {
       sym.info = (STB_LOCAL << 4) | (sym.info & 0xf);
+      if (options.demoteHiddenOnly === true) sym.other = sym.other & ~0x3;
     }
   }
 

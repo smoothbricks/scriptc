@@ -16,6 +16,7 @@ import { afterEach, expect, test } from "vitest";
 import {
   emitNativeArtifact,
   nativeProgramOptimizationLevel,
+  optimizeNativeIr,
   writeLlvmSource,
   NativeCodegenError,
   validateNativeCodegenVersion,
@@ -27,13 +28,21 @@ import {
   nativeBuildPartitions,
   nativeCodegenAvailableBytes,
   nativeCodegenJobs,
+  nativeCodegenThreadsFromEnv,
   nativeHelperFailureMessage,
   nativePartitionPaths,
   nativeProgramPartitions,
 } from "./native-codegen-core.js";
 import { nativeCodegenDiag } from "../diagnostics/diagnostic.js";
 import { nativeArtifactDependenciesStillMatch } from "./native-toolchain.js";
-import { LINUX_X64_GNU_TARGET, MACOS_ARM64_TARGET, WASM32_WASI_TARGET } from "./targets.js";
+import {
+  IOS_ARM64_TARGET,
+  IOS_SIMULATOR_ARM64_TARGET,
+  LINUX_ARM64_GNU_TARGET,
+  LINUX_X64_GNU_TARGET,
+  MACOS_ARM64_TARGET,
+  WASM32_WASI_TARGET,
+} from "./targets.js";
 import { compilerReleaseVersion } from "../library/sidecar.js";
 
 const dirs: string[] = [];
@@ -67,7 +76,7 @@ async function fakePackage(
     ok: true,
     protocol_version: options.protocol ?? "1",
     scriptc_package_version: options.packageVersion ?? compilerReleaseVersion(),
-    llvm_version: "22.1.8",
+    llvm_version: "23.1.3",
     host_triple: "arm64-apple-darwin24.0.0",
     targets: ["AArch64"],
     supported_targets: [MACOS_ARM64_TARGET.llvmTriple],
@@ -343,7 +352,7 @@ test("accepts a WASI-capable helper whose default host target differs", () => {
         ok: true,
         protocol_version: "1",
         scriptc_package_version: compilerReleaseVersion(),
-        llvm_version: "22.1.8",
+        llvm_version: "23.1.3",
         host_triple: "arm64-apple-darwin25.0.0",
         targets: ["AArch64", "WebAssembly"],
         supported_targets: [helper.defaultTarget, WASM32_WASI_TARGET.llvmTriple],
@@ -945,4 +954,682 @@ test("a non-Error thrown without text still names the internal failure", () => {
   expect(failureText("")).toBe("internal compiler error (a non-Error value was thrown)");
   expect(failureText("   ")).toBe("internal compiler error (a non-Error value was thrown)");
   expect(failureText("plain text")).toBe("plain text");
+});
+
+test("nativeCodegenThreadsFromEnv parses valid thread counts and ignores invalid values", () => {
+  expect(nativeCodegenThreadsFromEnv({})).toBeUndefined();
+  expect(nativeCodegenThreadsFromEnv({ SCRIPTC_CODEGEN_THREADS: "" })).toBeUndefined();
+  expect(nativeCodegenThreadsFromEnv({ SCRIPTC_CODEGEN_THREADS: "abc" })).toBeUndefined();
+  expect(nativeCodegenThreadsFromEnv({ SCRIPTC_CODEGEN_THREADS: "-1" })).toBeUndefined();
+  expect(nativeCodegenThreadsFromEnv({ SCRIPTC_CODEGEN_THREADS: "1025" })).toBeUndefined();
+  expect(nativeCodegenThreadsFromEnv({ SCRIPTC_CODEGEN_THREADS: "0" })).toBe(0);
+  expect(nativeCodegenThreadsFromEnv({ SCRIPTC_CODEGEN_THREADS: "1" })).toBe(1);
+  expect(nativeCodegenThreadsFromEnv({ SCRIPTC_CODEGEN_THREADS: " 8 " })).toBe(8);
+});
+
+test("emitNativeArtifact forwards --disable-llvm-passes when advertised and keys cache separately", async () => {
+  const pkg = await fakePackage();
+  const versionWithFeature = JSON.stringify({
+    ok: true,
+    protocol_version: "1",
+    scriptc_package_version: compilerReleaseVersion(),
+    llvm_version: "23.1.3",
+    host_triple: "arm64-apple-darwin24.0.0",
+    targets: ["AArch64"],
+    supported_targets: [MACOS_ARM64_TARGET.llvmTriple],
+    default_target: MACOS_ARM64_TARGET.llvmTriple,
+    data_layout: MACOS_ARM64_TARGET.dataLayout,
+    features: ["codegen-threads", "disable-llvm-passes"],
+  });
+  await writeFile(
+    pkg.bin,
+    (await readFile(pkg.bin, "utf8")).replace(
+      /printf '%s\\n' '\{[^\n]+\}'/,
+      `printf '%s\\n' '${versionWithFeature}'`,
+    ),
+  );
+  const cacheRoot = join(pkg.root, "cache");
+  await emitNativeArtifact({
+    ...request(pkg.root, pkg.packageJson, join(pkg.root, "a.o")),
+    cacheRoot,
+    optimization: "3",
+    codegenThreads: 4,
+    disableLlvmPasses: false,
+  });
+  await emitNativeArtifact({
+    ...request(pkg.root, pkg.packageJson, join(pkg.root, "b.o")),
+    cacheRoot,
+    optimization: "3",
+    codegenThreads: 4,
+    disableLlvmPasses: true,
+  });
+  const calls = (await readFile(pkg.log, "utf8")).trim().split("\n");
+  expect(calls).toHaveLength(2);
+  expect(calls[0]).not.toContain("--disable-llvm-passes");
+  expect(calls[1]).toContain("--disable-llvm-passes");
+  expect(calls[1]).toContain("--codegen-threads 4");
+});
+
+test("optimizeNativeIr forwards optimize flags when advertised and refuses when absent", async () => {
+  const pkg = await fakePackage();
+  const out = join(pkg.root, "opt.ll");
+  await expect(
+    optimizeNativeIr({
+      outputPath: out,
+      llvm: "define i32 @answer() { ret i32 42 }\n",
+      optimization: "3",
+      target: MACOS_ARM64_TARGET,
+      helperHost: { platform: "darwin", arch: "arm64" },
+      resolvePackageJson: () => pkg.packageJson,
+    }),
+  ).rejects.toThrow("does not support the 'optimize' subcommand");
+
+  const versionWithOptimize = JSON.stringify({
+    ok: true,
+    protocol_version: "1",
+    scriptc_package_version: compilerReleaseVersion(),
+    llvm_version: "23.1.3",
+    host_triple: "arm64-apple-darwin24.0.0",
+    targets: ["AArch64"],
+    supported_targets: [MACOS_ARM64_TARGET.llvmTriple],
+    default_target: MACOS_ARM64_TARGET.llvmTriple,
+    data_layout: MACOS_ARM64_TARGET.dataLayout,
+    features: ["codegen-threads", "disable-llvm-passes", "optimize"],
+  });
+  await writeFile(
+    pkg.bin,
+    (await readFile(pkg.bin, "utf8"))
+      .replace(/printf '%s\\n' '\{[^\n]+\}'/, `printf '%s\\n' '${versionWithOptimize}'`)
+      .replace('if [ "$1" = "emit" ]; then', 'if [ "$1" = "emit" ] || [ "$1" = "optimize" ]; then'),
+  );
+  await optimizeNativeIr({
+    outputPath: out,
+    llvm: "define i32 @answer() { ret i32 42 }\n",
+    sourcePath: "app.ts",
+    optimization: "3",
+    fileType: "bc",
+    jobs: 4,
+    partitions: 4,
+    target: MACOS_ARM64_TARGET,
+    helperHost: { platform: "darwin", arch: "arm64" },
+    resolvePackageJson: () => pkg.packageJson,
+  });
+  const calls = (await readFile(pkg.log, "utf8")).trim().split("\n");
+  expect(calls[calls.length - 1]).toContain("optimize ");
+  expect(calls[calls.length - 1]).toContain("--filetype bc");
+  expect(calls[calls.length - 1]).toContain("--opt-level 3");
+  expect(calls[calls.length - 1]).toContain("--jobs 4");
+  expect(calls[calls.length - 1]).toContain("--partitions 4");
+  expect(calls[calls.length - 1]).toContain("--source-path app.ts");
+
+  // When `partitions` is omitted, `optimizeNativeIr` delegates default sizing
+  // to the helper's `chooseOptimizePartitions` (single authority).
+  await optimizeNativeIr({
+    outputPath: out,
+    llvm: "define i32 @answer() { ret i32 42 }\n",
+    optimization: "3",
+    target: MACOS_ARM64_TARGET,
+    helperHost: { platform: "darwin", arch: "arm64" },
+    resolvePackageJson: () => pkg.packageJson,
+  });
+  const callsAfter = (await readFile(pkg.log, "utf8")).trim().split("\n");
+  expect(callsAfter[callsAfter.length - 1]).not.toContain("--partitions");
+});
+
+test.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
+  "optimizeNativeIr preserves linkonce_odr, restores internal/private/llvm.used linkages, stays job-deterministic, and deduplicates DICompileUnit",
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-opt-par-"));
+    dirs.push(dir);
+    const { execFileSync } = await import("node:child_process");
+
+    // 1. Cross-partition noinline helpers + private constant + internal global
+    // in llvm.used + linkonce_odr definition (forces parsed-split path).
+    const parts: string[] = [
+      `@keep_used = internal global i32 9`,
+      `@.priv_str = private unnamed_addr constant [6 x i8] c"hello\\00"`,
+      `@llvm.used = appending global [1 x ptr] [ptr @keep_used], section "llvm.metadata"`,
+      `define linkonce_odr i32 @odr_helper(i32 %x) noinline {\n  %a = add i32 %x, 7\n  %b = xor i32 %a, 3\n  ret i32 %b\n}`,
+      `define i64 @pub.llvm.123(i64 %x) noinline {\n  %r = add i64 %x, 11\n  ret i64 %r\n}`,
+    ];
+    for (let i = 0; i < 12; i++) {
+      parts.push(
+        `define internal i32 @helper_${i}(i32 %x) noinline {\n  %g = load volatile i32, ptr @keep_used\n  %a = add i32 %x, %g\n  %b = add i32 %a, ${i + 1}\n  %c = call i32 @odr_helper(i32 %b)\n  ret i32 %c\n}`,
+        `define i32 @export_${i}(i32 %x) {\n  %r = call i32 @helper_${i}(i32 %x)\n  %n = call i32 @helper_${(i + 1) % 12}(i32 %r)\n  %p = load volatile i8, ptr @.priv_str\n  %pe = zext i8 %p to i32\n  %out = add i32 %n, %pe\n  ret i32 %out\n}`,
+      );
+    }
+    const source = parts.join("\n\n") + "\n";
+    const singleOut = join(dir, "single.ll");
+    const par4Jobs2 = join(dir, "par4-j2.ll");
+    const par4Jobs8 = join(dir, "par4-j8.ll");
+    const par8Out = join(dir, "par8.ll");
+    const bcOutA = join(dir, "par4-a.bc");
+    const bcOutB = join(dir, "par4-b.bc");
+
+    await optimizeNativeIr({
+      outputPath: singleOut,
+      llvm: source,
+      optimization: "3",
+      fileType: "ir",
+      jobs: 1,
+      partitions: 1,
+      target: MACOS_ARM64_TARGET,
+    });
+    await optimizeNativeIr({
+      outputPath: par4Jobs2,
+      llvm: source,
+      optimization: "3",
+      fileType: "ir",
+      jobs: 2,
+      partitions: 4,
+      target: MACOS_ARM64_TARGET,
+    });
+    await optimizeNativeIr({
+      outputPath: par4Jobs8,
+      llvm: source,
+      optimization: "3",
+      fileType: "ir",
+      jobs: 8,
+      partitions: 4,
+      target: MACOS_ARM64_TARGET,
+    });
+    await optimizeNativeIr({
+      outputPath: par8Out,
+      llvm: source,
+      optimization: "3",
+      fileType: "ir",
+      jobs: 4,
+      partitions: 8,
+      target: MACOS_ARM64_TARGET,
+    });
+    await optimizeNativeIr({
+      outputPath: bcOutA,
+      llvm: source,
+      optimization: "3",
+      fileType: "bc",
+      jobs: 4,
+      partitions: 4,
+      target: MACOS_ARM64_TARGET,
+    });
+    await optimizeNativeIr({
+      outputPath: bcOutB,
+      llvm: source,
+      optimization: "3",
+      fileType: "bc",
+      jobs: 2,
+      partitions: 4,
+      target: MACOS_ARM64_TARGET,
+    });
+
+    const singleIr = await readFile(singleOut, "utf8");
+    const par4J2Ir = await readFile(par4Jobs2, "utf8");
+    const par4J8Ir = await readFile(par4Jobs8, "utf8");
+    const par8Ir = await readFile(par8Out, "utf8");
+
+    // Identical bytes across --jobs 2 and --jobs 8 even without --source-path,
+    // and no ThinLTO !guid metadata residue.
+    expect(par4J2Ir).toBe(par4J8Ir);
+    expect(par4J2Ir).not.toContain("!guid");
+
+    // Internal helpers stay internal (never hidden, no .llvm.<n> promotion
+    // suffix), private globals stay private, llvm.used internal global stays
+    // internal, preexisting `.llvm.` public symbols survive, and public
+    // exports match single-module output.
+    for (let i = 0; i < 12; i++) {
+      expect(par4J2Ir).toMatch(new RegExp(`^define internal [^\\n]*@helper_${i}\\b`, "m"));
+      expect(par4J2Ir).toMatch(new RegExp(`^define [^\\n]*@export_${i}\\b`, "m"));
+      expect(singleIr).toMatch(new RegExp(`^define [^\\n]*@export_${i}\\b`, "m"));
+    }
+    expect(par4J2Ir).toMatch(/^define [^\n]*@pub\.llvm\.123\b/m);
+    expect(par4J2Ir).not.toMatch(/^define hidden /m);
+    expect(par4J2Ir).not.toMatch(/@helper_\d+\.llvm\.\d+/);
+    expect(par4J2Ir).toMatch(/^@keep_used = internal global i32 9/m);
+    expect(par4J2Ir).toMatch(/^@\.priv_str = private /m);
+
+    // Preexisting `.llvm.` public symbols also survive on the text-partition path.
+    const textPubParts: string[] = [
+      `define i64 @pub.llvm.123(i64 %x) noinline {\n  %r = add i64 %x, 11\n  ret i64 %r\n}`,
+    ];
+    for (let i = 0; i < 12; i++) {
+      textPubParts.push(
+        `define internal i32 @th_${i}(i32 %x) noinline {\n  %a = add i32 %x, ${i + 1}\n  ret i32 %a\n}`,
+        `define i32 @te_${i}(i32 %x) {\n  %r = call i32 @th_${i}(i32 %x)\n  %n = call i32 @th_${(i + 1) % 12}(i32 %r)\n  ret i32 %n\n}`,
+      );
+    }
+    const textPubOut = join(dir, "text-pub-llvm.ll");
+    await optimizeNativeIr({
+      outputPath: textPubOut,
+      llvm: textPubParts.join("\n\n") + "\n",
+      optimization: "3",
+      fileType: "ir",
+      jobs: 4,
+      partitions: 4,
+      target: MACOS_ARM64_TARGET,
+    });
+    const textPubIr = await readFile(textPubOut, "utf8");
+    expect(textPubIr).toMatch(/^define [^\n]*@pub\.llvm\.123\b/m);
+
+    // linkonce_odr definitions survive at 4 and 8 partitions and leave no
+    // dangling undefined symbol in the emitted object file.
+    for (const [label, irText] of [
+      ["par4", par4J2Ir],
+      ["par8", par8Ir],
+    ] as const) {
+      const objPath = join(dir, `${label}.o`);
+      await emitNativeArtifact({
+        outputPath: objPath,
+        llvm: irText,
+        sourcePath: `${label}.ts`,
+        outputKind: "obj",
+        optimization: "3",
+        disableLlvmPasses: true,
+        target: MACOS_ARM64_TARGET,
+      });
+      const undef = execFileSync("nm", ["-u", objPath], { encoding: "utf8" });
+      expect(undef).not.toContain("odr_helper");
+      expect(par8Ir).toMatch(/^define linkonce_odr [^\n]*@odr_helper\b/m);
+    }
+
+    const bcBytesA = await readFile(bcOutA);
+    const bcBytesB = await readFile(bcOutB);
+    const magic = bcBytesA.subarray(0, 4).toString("hex");
+    expect(["4243c0de", "dec0170b"]).toContain(magic);
+    // Bitcode output is byte-identical across repeated runs and job counts.
+    expect(bcBytesA.equals(bcBytesB)).toBe(true);
+
+    // Debug compile units collapse back to 1 distinct !DICompileUnit even with
+    // unit-scoped DIGlobalVariable globals, non-empty enums lists, and
+    // #dbg_value SSA parameter records that must keep non-poison locations.
+    const dbgFns: string[] = [`@dbg_seed = internal global i32 42, !dbg !6`];
+    const dbgMeta: string[] = [
+      `!llvm.dbg.cu = !{!0}`,
+      `!llvm.module.flags = !{!3, !4}`,
+      `!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, producer: "scriptc-test", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug, enums: !8, globals: !7)`,
+      `!1 = !DIFile(filename: "app.ts", directory: "/src")`,
+      `!2 = !{}`,
+      `!3 = !{i32 7, !"Dwarf Version", i32 4}`,
+      `!4 = !{i32 2, !"Debug Info Version", i32 3}`,
+      `!5 = !DISubroutineType(types: !2)`,
+      `!6 = !DIGlobalVariableExpression(var: !9, expr: !DIExpression())`,
+      `!7 = !{!6}`,
+      `!8 = !{!10}`,
+      `!9 = distinct !DIGlobalVariable(name: "dbg_seed", scope: !0, file: !1, line: 1, type: !11, isLocal: true, isDefinition: true)`,
+      `!10 = !DICompositeType(tag: DW_TAG_enumeration_type, name: "Kind", file: !1, line: 1, baseType: !11, size: 32, elements: !2)`,
+      `!11 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed)`,
+    ];
+    let mdId = 20;
+    for (let i = 0; i < 8; i++) {
+      const spId = mdId++;
+      const locId = mdId++;
+      const varId = mdId++;
+      dbgFns.push(
+        `define internal i32 @dbg_h_${i}(i32 %x) noinline !dbg !${spId} {\n    #dbg_value(i32 %x, !${varId}, !DIExpression(), !${locId})\n  %g = load volatile i32, ptr @dbg_seed, !dbg !${locId}\n  %r = add i32 %x, %g, !dbg !${locId}\n  ret i32 %r, !dbg !${locId}\n}`,
+      );
+      dbgMeta.push(
+        `!${spId} = distinct !DISubprogram(name: "dbg_h_${i}", scope: !1, file: !1, line: ${i + 2}, type: !5, scopeLine: ${i + 2}, spFlags: DISPFlagLocalToUnit | DISPFlagDefinition, unit: !0)`,
+        `!${locId} = !DILocation(line: ${i + 2}, column: 1, scope: !${spId})`,
+        `!${varId} = !DILocalVariable(name: "x", arg: 1, scope: !${spId}, file: !1, line: ${i + 2}, type: !11)`,
+      );
+      const expSpId = mdId++;
+      const expLocId = mdId++;
+      dbgFns.push(
+        `define i32 @dbg_e_${i}(i32 %x) !dbg !${expSpId} {\n  %a = call i32 @dbg_h_${i}(i32 %x), !dbg !${expLocId}\n  %b = call i32 @dbg_h_${(i + 1) % 8}(i32 %a), !dbg !${expLocId}\n  ret i32 %b, !dbg !${expLocId}\n}`,
+      );
+      dbgMeta.push(
+        `!${expSpId} = distinct !DISubprogram(name: "dbg_e_${i}", scope: !1, file: !1, line: ${i + 20}, type: !5, scopeLine: ${i + 20}, spFlags: DISPFlagDefinition, unit: !0)`,
+        `!${expLocId} = !DILocation(line: ${i + 20}, column: 1, scope: !${expSpId})`,
+      );
+    }
+    const dbgOut = join(dir, "dbg-par4.ll");
+    await optimizeNativeIr({
+      outputPath: dbgOut,
+      llvm: `${dbgFns.join("\n\n")}\n\n${dbgMeta.join("\n")}\n`,
+      optimization: "2",
+      fileType: "ir",
+      jobs: 4,
+      partitions: 4,
+      target: MACOS_ARM64_TARGET,
+    });
+    const dbgIr = await readFile(dbgOut, "utf8");
+    const cuMatches = dbgIr.match(/distinct !DICompileUnit\(/g) ?? [];
+    expect(cuMatches).toHaveLength(1);
+    const gvMatches = dbgIr.match(/!DIGlobalVariable\(name: "dbg_seed"/g) ?? [];
+    expect(gvMatches).toHaveLength(1);
+    expect(dbgIr).toContain('name: "Kind"');
+    // #dbg_value SSA argument records preserve their live SSA value (never killed to poison).
+    const liveDbgValues = dbgIr.match(/#dbg_value\(i32 %[A-Za-z0-9_.]+,/g) ?? [];
+    expect(liveDbgValues).toHaveLength(8);
+    expect(dbgIr).not.toMatch(/#dbg_value\([^)]*poison/);
+  },
+);
+
+test.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
+  "single-object emit with --profile-use succeeds and preserves block labels for --record-profile-blocks",
+  async () => {
+    const { spawnSync } = await import("node:child_process");
+    const { fileURLToPath, pathToFileURL } = await import("node:url");
+    const resolveProfdata = async (): Promise<string | null> => {
+      if (spawnSync("llvm-profdata", ["--version"], { encoding: "utf8" }).status === 0) {
+        return "llvm-profdata";
+      }
+      try {
+        const targetsPath = fileURLToPath(
+          new URL("../../../../native/llvm-codegen/targets.mjs", import.meta.url),
+        );
+        const { resolveLlvmDir } = (await import(pathToFileURL(targetsPath).href)) as {
+          resolveLlvmDir: () => string;
+        };
+        const llvmPrefix = dirname(dirname(dirname(resolveLlvmDir())));
+        const candidates = [join(llvmPrefix, "bin", "llvm-profdata")];
+        const llvmConfig = spawnSync(join(llvmPrefix, "bin", "llvm-config"), ["--bindir"], {
+          encoding: "utf8",
+        });
+        if (llvmConfig.status === 0 && llvmConfig.stdout.trim() !== "") {
+          candidates.push(join(llvmConfig.stdout.trim(), "llvm-profdata"));
+        }
+        for (const candidate of candidates) {
+          if (spawnSync(candidate, ["--version"], { encoding: "utf8" }).status === 0) {
+            return candidate;
+          }
+        }
+      } catch {
+        // No LLVM_DIR or llvm-config 23.1.3 on this host.
+      }
+      return null;
+    };
+    const profdataBin = await resolveProfdata();
+    if (profdataBin === null) return;
+
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-pgo-single-"));
+    dirs.push(dir);
+    const proftext = join(dir, "train.proftext");
+    const profdata = join(dir, "train.profdata");
+    const blocksFile = join(dir, "out.blocks");
+    const objOut = join(dir, "out.o");
+
+    await writeFile(
+      proftext,
+      [
+        "# IR level Instrumentation Flag",
+        ":ir",
+        "answer",
+        "# Func Hash:",
+        "146835647075900052",
+        "# Num Counters:",
+        "2",
+        "# Counter Values:",
+        "42",
+        "7",
+        "",
+      ].join("\n"),
+    );
+    const merge = spawnSync(profdataBin, ["merge", proftext, "-o", profdata], {
+      encoding: "utf8",
+    });
+    expect(merge.status, merge.stderr).toBe(0);
+    const digest = createHash("sha256")
+      .update(await readFile(profdata))
+      .digest("hex");
+
+    const ir = [
+      "declare i32 @side_a(i32)",
+      "declare i32 @side_b(i32)",
+      "define i32 @answer(i32 %x) {",
+      "entry:",
+      "  %c = icmp sgt i32 %x, 0",
+      "  br i1 %c, label %pos, label %neg",
+      "pos:",
+      "  %a = call i32 @side_a(i32 %x)",
+      "  ret i32 %a",
+      "neg:",
+      "  %b = call i32 @side_b(i32 %x)",
+      "  ret i32 %b",
+      "}",
+      "",
+    ].join("\n");
+
+    const artifact = await emitNativeArtifact({
+      outputPath: objOut,
+      llvm: ir,
+      sourcePath: "pgo.ts",
+      outputKind: "obj",
+      optimization: "2",
+      profile: {
+        use: { path: profdata, digest, contextSensitive: false },
+        recordBlocks: blocksFile,
+      },
+      target: MACOS_ARM64_TARGET,
+      cacheRoot: join(dir, "cache"),
+    });
+
+    const objBytes = await readFile(objOut);
+    expect(objBytes.length).toBeGreaterThan(0);
+    expect(artifact.profileMatch?.annotated).toBe(1);
+    const blocks = await readFile(blocksFile, "utf8");
+    expect(blocks).toContain("entry");
+    expect(blocks).toContain("pos");
+    expect(blocks).toContain("neg");
+  },
+);
+
+test.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
+  "single-object parallel codegen is deterministic across --jobs and supports Mach-O NoDebug compile units",
+  async () => {
+    const { spawnSync } = await import("node:child_process");
+    const { fileURLToPath } = await import("node:url");
+    const helperBin = fileURLToPath(
+      new URL("../../../llvm-darwin-arm64/bin/scriptc-llvm-codegen", import.meta.url),
+    );
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-cg-par-"));
+    dirs.push(dir);
+    const fns: string[] = [];
+    for (let i = 0; i < 16; i++) {
+      fns.push(
+        `define internal i32 @local_${i}(i32 %x) noinline {\n  %a = add i32 %x, ${i + 1}\n  %b = mul i32 %a, 3\n  ret i32 %b\n}`,
+        `define i32 @pub_${i}(i32 %x) {\n  %a = call i32 @local_${i}(i32 %x)\n  %b = call i32 @local_${(i + 1) % 16}(i32 %a)\n  ret i32 %b\n}`,
+      );
+    }
+    const noDebugMeta = [
+      "!llvm.dbg.cu = !{!0}",
+      '!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, producer: "scriptc", isOptimized: true, runtimeVersion: 0, emissionKind: NoDebug)',
+      '!1 = !DIFile(filename: "app.ts", directory: "/src")',
+    ].join("\n");
+    const llvm = `${fns.join("\n\n")}\n\n${noDebugMeta}\n`;
+    const irPath = join(dir, "in.ll");
+    await writeFile(irPath, llvm);
+
+    const outJ1 = join(dir, "j1.o");
+    const outJ4 = join(dir, "j4.o");
+    for (const [out, jobs] of [
+      [outJ1, "1"],
+      [outJ4, "4"],
+    ] as const) {
+      const run = spawnSync(
+        helperBin,
+        [
+          "emit",
+          "--input",
+          irPath,
+          "--output",
+          out,
+          "--filetype",
+          "obj",
+          "--target",
+          MACOS_ARM64_TARGET.llvmTriple,
+          "--opt-level",
+          "2",
+          "--relocation-model",
+          "pic",
+          "--codegen-threads",
+          "4",
+          "--jobs",
+          jobs,
+        ],
+        { encoding: "utf8" },
+      );
+      expect(run.status, run.stderr).toBe(0);
+    }
+
+    const bytes1 = await readFile(outJ1);
+    const bytes4 = await readFile(outJ4);
+    expect(bytes1.length).toBeGreaterThan(0);
+    expect(bytes1.equals(bytes4)).toBe(true);
+  },
+);
+
+test.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
+  "macOS arm64 uses apple-m1 baseline CPU (LSE) while iOS arm64 and Linux arm64 stay generic",
+  async () => {
+    expect(MACOS_ARM64_TARGET.cpu).toBe("apple-m1");
+    expect(IOS_ARM64_TARGET.cpu).toBe("generic");
+    expect(IOS_SIMULATOR_ARM64_TARGET.cpu).toBe("generic");
+    expect(LINUX_ARM64_GNU_TARGET.cpu).toBe("generic");
+
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-darwin-cpu-"));
+    dirs.push(dir);
+    // Atomic RMW proves the actual TargetMachine CPU: apple-m1 has LSE
+    // (`ldaddal`), while generic arm64 (iOS 15 A9-A12 and Linux arm64) must
+    // emit LL/SC (`ldaxr`) and never `ldaddal`.
+    const atomicIr = [
+      "define i64 @inc(ptr %p) {",
+      "entry:",
+      "  %old = atomicrmw add ptr %p, i64 1 seq_cst",
+      "  ret i64 %old",
+      "}",
+      "",
+    ].join("\n");
+
+    const macAsmPath = join(dir, "mac.s");
+    await emitNativeArtifact({
+      outputPath: macAsmPath,
+      llvm: atomicIr,
+      sourcePath: "atomic.ts",
+      outputKind: "asm",
+      optimization: "2",
+      target: MACOS_ARM64_TARGET,
+      cacheRoot: join(dir, "cache-mac"),
+    });
+    const macAsm = await readFile(macAsmPath, "utf8");
+    expect(macAsm).toContain("ldaddal");
+
+    for (const [label, target] of [
+      ["ios", IOS_ARM64_TARGET],
+      ["ios-sim", IOS_SIMULATOR_ARM64_TARGET],
+      ["linux-arm64", LINUX_ARM64_GNU_TARGET],
+    ] as const) {
+      const asmPath = join(dir, `${label}.s`);
+      await emitNativeArtifact({
+        outputPath: asmPath,
+        llvm: atomicIr,
+        sourcePath: "atomic.ts",
+        outputKind: "asm",
+        optimization: "2",
+        target,
+        cacheRoot: join(dir, `cache-${label}`),
+      });
+      const asm = await readFile(asmPath, "utf8");
+      expect(asm, label).toContain("ldaxr");
+      expect(asm, label).not.toContain("ldaddal");
+    }
+  },
+);
+
+test("default LLVM SLP threshold vectorizes constant byte stores and keeps x86-64 loop-carried periodicity scalar", async () => {
+  const { compile, deserializeModule } = await import("../index.js");
+  const { emitLlvmModule } = await import("./llvm/emitter.js");
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-slp-"));
+  dirs.push(dir);
+
+  // Five contiguous constant i8 stores vectorize the leading 4 bytes into a
+  // 32-bit store under LLVM's default SLP threshold (0) on both arm64 and x86-64.
+  const constStoreIr = [
+    "define void @writeTag(ptr %p) {",
+    "entry:",
+    "  store i8 116, ptr %p, align 1",
+    "  %p1 = getelementptr inbounds i8, ptr %p, i64 1",
+    "  store i8 105, ptr %p1, align 1",
+    "  %p2 = getelementptr inbounds i8, ptr %p, i64 2",
+    "  store i8 101, ptr %p2, align 1",
+    "  %p3 = getelementptr inbounds i8, ptr %p, i64 3",
+    "  store i8 115, ptr %p3, align 1",
+    "  %p4 = getelementptr inbounds i8, ptr %p, i64 4",
+    "  store i8 33, ptr %p4, align 1",
+    "  ret void",
+    "}",
+    "",
+  ].join("\n");
+
+  for (const [label, target] of [
+    ["arm64", MACOS_ARM64_TARGET],
+    ["x64", LINUX_X64_GNU_TARGET],
+  ] as const) {
+    const optPath = join(dir, `opt-${label}.ll`);
+    await optimizeNativeIr({
+      outputPath: optPath,
+      llvm: constStoreIr,
+      optimization: "3",
+      fileType: "ir",
+      jobs: 1,
+      partitions: 1,
+      target,
+    });
+    const optIr = await readFile(optPath, "utf8");
+    expect(optIr, label).toMatch(/store (<4 x i8>|i32)/);
+  }
+
+  // Loop-carried symmetric f64 periodicity check (`|x - ox| + |y - oy| < eps`):
+  // under LLVM 23's default SLP threshold (0), x86-64 emits zero packed
+  // double-precision vector instructions (whereas `-slp-threshold=2` packs it).
+  const entry = join(dir, "periodicity.ts");
+  const outIr = join(dir, "periodicity.ir.json");
+  await writeFile(
+    entry,
+    `const MAX = 4000;
+function sample(px: number, py: number): number {
+  let x = 0;
+  let y = 0;
+  let ox = 0;
+  let oy = 0;
+  let i = 0;
+  while (i < MAX) {
+    const nx = x * x - y * y + px;
+    const ny = 2 * x * y + py;
+    ox = x;
+    oy = y;
+    x = nx;
+    y = ny;
+    if (Math.abs(x - ox) + Math.abs(y - oy) < 1e-15) break;
+    if (x * x + y * y > 4) break;
+    i++;
+  }
+  return i;
+}
+let sum = 0;
+for (let j = 0; j < 2000; j++) sum += sample(-1.5 + j / 2000, -0.5);
+console.log(sum);
+`,
+  );
+  const irRes = await compile(entry, {
+    outDir: dir,
+    outPath: outIr,
+    outputKind: "ir",
+  });
+  expect(irRes.ok, irRes.ok ? "" : irRes.diagnostics.map((d) => d.message).join("\n")).toBe(true);
+  const llvm = emitLlvmModule(deserializeModule(await readFile(outIr, "utf8")), {
+    targetTriple: LINUX_X64_GNU_TARGET.llvmTriple,
+  });
+  const asmPath = join(dir, "periodicity-x64.s");
+  await emitNativeArtifact({
+    outputPath: asmPath,
+    llvm,
+    sourcePath: "periodicity.ts",
+    outputKind: "asm",
+    optimization: "3",
+    target: LINUX_X64_GNU_TARGET,
+    cacheRoot: join(dir, "cache-periodicity-x64"),
+  });
+  const x64Asm = await readFile(asmPath, "utf8");
+  const packedArithmetic =
+    x64Asm.match(/\b(?:unpcklpd|unpckhpd|addpd|subpd|mulpd|divpd|cmpltpd|cmplepd)\b/g)?.length ?? 0;
+  expect(packedArithmetic).toBe(0);
 });

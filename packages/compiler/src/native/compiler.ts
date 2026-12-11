@@ -35,6 +35,7 @@ import {
   verifyNativeHelper,
   type NativeHelperVerification,
 } from "../backend/native-tools.js";
+import { hasRelocatableLinkerOnPath } from "../backend/native-codegen.js";
 import {
   type NativeRuntimeSelection,
   installNativeRuntimeData,
@@ -49,6 +50,7 @@ import { nativeProgramOptimizationLevel } from "../backend/native-codegen.js";
 import {
   failureText,
   NativeCodegenError,
+  nativeCodegenThreadsFromEnv,
   nativePartitionPaths,
   nativeProgramPartitions,
   GENERATED_DISPATCH_OPT,
@@ -58,7 +60,7 @@ import { nativeCodegenDiag, type ScrDiagnostic } from "../diagnostics/diagnostic
 import { loadFfiProfile, type FfiProfile } from "../ffi/ffi-manifest.js";
 import { analyzeWithFrontend } from "../frontend/analysis.js";
 import { analyzeWithVerdictCache } from "../coverage/verdict-cache.js";
-import type { FrontendFactory } from "../frontend/pipeline.js";
+import type { BorrowedFrontend, FrontendFactory } from "../frontend/pipeline.js";
 import { runNativeFrontend } from "../frontend/pipeline-native.js";
 import type { FrontendInputSnapshot } from "../frontend/input-tracker.js";
 import { loadLibraryProfile } from "../library/library-profile.js";
@@ -71,6 +73,7 @@ import { clearFenceEvalCaches } from "../library/fence-eval.js";
 import { archiveNativeLibrary, localizeNativeLibrary, linkNativeWasmLibrary } from "./library.js";
 import { compilerInstalledPackage, type NativeToolchain } from "./toolchain.js";
 import { setIslandBuildHost } from "../node-islands/host.js";
+import { runProbe } from "../node-islands/probe-host.js";
 import { createComptimeEvaluator } from "../frontend/comptime.js";
 import { contentDigest, fileDigest, partsDigest, type NativeCache } from "./cache.js";
 import {
@@ -218,6 +221,7 @@ export class NativeCompiler {
     // Island builds (executable/islands.ts) find the libnode pack installed
     // with this compiler and build their probe host from its runtime sources.
     setIslandBuildHost({
+      probe: runProbe,
       compilerPackage: (name) => compilerInstalledPackage(toolchain, name),
       runtimeSources: () =>
         toolchain.runtimeSourceRoot === undefined ? null : join(toolchain.runtimeSourceRoot, "src"),
@@ -392,6 +396,14 @@ export class NativeCompiler {
             identity: readFileSync(join(toolchain.helperPackageRoot, "package.json"), "utf8"),
             version: toolchain.compilerVersion,
             ...(partitions > 1 ? { partitions } : {}),
+            ...(() => {
+              const threads = nativeCodegenThreadsFromEnv();
+              if (threads !== undefined) return { codegenThreads: threads };
+              if (partitions === 1 && outputKind === "obj") {
+                return hasRelocatableLinkerOnPath(toolchain.target) ? {} : { relocMerge: false };
+              }
+              return {};
+            })(),
             ...(profile === undefined ? {} : { profile: nativeProfileKey(profile) }),
           }),
         );
@@ -629,9 +641,13 @@ export class NativeCompiler {
     return objects;
   }
 
-  async compile(entry: string, options: CompileRequestOptions): Promise<CompileRequestResult> {
+  async compile(
+    entry: string,
+    options: CompileRequestOptions,
+    borrowed?: BorrowedFrontend,
+  ): Promise<CompileRequestResult> {
     const sink: NativeCompileSink = { warnings: [], sources: new Map() };
-    const result = await this.compileWithWarnings(entry, options, sink);
+    const result = await this.compileWithWarnings(entry, options, sink, borrowed);
     // Divergence warnings and the islands the build ran ride a successful
     // result (never a failure).
     if (!result.ok) return result;
@@ -645,6 +661,7 @@ export class NativeCompiler {
     entry: string,
     options: CompileRequestOptions,
     sink: NativeCompileSink,
+    borrowed: BorrowedFrontend | undefined,
   ): Promise<CompileRequestResult> {
     const timing = compilationTiming();
     const toolchain = this.toolchain;
@@ -703,7 +720,10 @@ export class NativeCompiler {
       // kept executable without one, and would also skip the mode check.
       const observingUnits = (unitsModeValue() ?? "") !== "";
       const unchangedKey =
-        outputKind === "exe" && !usesLoweredProgram(options) && !observingUnits
+        borrowed === undefined &&
+        outputKind === "exe" &&
+        !usesLoweredProgram(options) &&
+        !observingUnits
           ? unchangedBuildKey({
               entry,
               options,
@@ -742,7 +762,7 @@ export class NativeCompiler {
         options,
         ffi,
         toolchain,
-        this.frontend,
+        borrowed ?? this.frontend,
         this.cache,
         timing,
         (inputs) => {
@@ -783,7 +803,14 @@ export class NativeCompiler {
       timing("llvm-write");
       if (outputKind === "llvm") {
         renameSync(stagedOutput, output);
-        return { ok: true, artifact: { kind: "llvm", path: output } };
+        return {
+          ok: true,
+          artifact: {
+            kind: "llvm",
+            path: output,
+            ...(options.reportLlvmTarget && { llvmTriple: target.llvmTriple }),
+          },
+        };
       }
       const object =
         outputKind === "exe"
@@ -980,12 +1007,20 @@ export class NativeCompiler {
           const refusal = staticExecutableRefusal(target, true, readFileSync(linkMap, "utf8"));
           if (refusal !== null) throw new NativeCodegenError("SC3002", refusal);
         }
-        if (target.platform === "darwin" && optimization === "dev" && !options.strip) {
+        if (
+          target.platform === "darwin" &&
+          (optimization === "dev" || options.artifactOrigins) &&
+          !options.strip
+        ) {
           runNativeTool(toolchain.dsymutil, [stagedOutput, "-o", stagedOutput + ".dSYM"]);
         }
         if (cacheable) executableCache?.publish(stagedOutput);
       }
-      if (target.platform === "darwin" && optimization === "dev" && !options.strip) {
+      if (
+        target.platform === "darwin" &&
+        (optimization === "dev" || options.artifactOrigins) &&
+        !options.strip
+      ) {
         rmSync(output + ".dSYM", { recursive: true, force: true });
         renameSync(stagedOutput + ".dSYM", output + ".dSYM");
       }
@@ -1005,7 +1040,10 @@ export class NativeCompiler {
       // same). Nothing else selects a data artifact, so the pack is asked
       // only for Intl programs.
       if (features.intl === true) installNativeRuntimeData(selectPack(), output);
-      if (target.platform === "darwin" && (optimization !== "dev" || options.strip))
+      if (
+        target.platform === "darwin" &&
+        ((optimization !== "dev" && !options.artifactOrigins) || options.strip)
+      )
         rmSync(output + ".dSYM", { recursive: true, force: true });
       // A build that found divergence warnings lowers again (their sources
       // are not part of the record), so it records nothing. Neither does a
@@ -1028,7 +1066,9 @@ export class NativeCompiler {
               )
             : []),
           // Darwin keeps a dev build's debug information beside the executable.
-          ...(target.platform === "darwin" && optimization === "dev" && options.strip !== true
+          ...(target.platform === "darwin" &&
+          (optimization === "dev" || options.artifactOrigins) &&
+          !options.strip
             ? [output + ".dSYM"]
             : []),
         ];

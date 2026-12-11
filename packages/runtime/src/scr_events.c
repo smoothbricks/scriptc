@@ -878,6 +878,16 @@ void scr_stdin_remove_data(ScrClosure *cb) {
  * node:readline's created-after-the-end probe. */
 bool scr_stdin_ended(void) { return scr_stdin_eof || scr_stdin_destroyed; }
 
+/* True when stdin has an active consumer that accepts chunks directly
+ * (flowing 'data'/resume, or a parked for-await waiter with no 'data'
+ * listeners, which pulls even while paused, as Node's async iterator does).
+ * 'readable' listeners keep input buffered for read(). */
+static bool scr_stdin_can_deliver(void) {
+  if (scr_stdin_nreadable) return false;
+  if (!scr_stdin_paused && (scr_stdin_ndata > 0 || scr_stdin_flowing)) return true;
+  return scr_stdin_waiter != NULL && scr_stdin_ndata == 0;
+}
+
 /* The loop keep-alive/watch predicate: a consumer exists and the stream
  * can still deliver. 'end'/'error' listeners alone do not keep the loop
  * alive (a paused Node stdin with only those never flows — the process
@@ -889,8 +899,7 @@ static bool scr_stdin_watching(void) {
    * while a read wants more than is held (the 64 KiB mark, or a larger
    * read(size)), and stops until something drains it. */
   if (scr_stdin_nreadable) return !scr_stdin_read_eof && scr_stdin_read_demand > scr_stdin_buffered;
-  return (!scr_stdin_paused && (scr_stdin_ndata > 0 || scr_stdin_flowing)) ||
-         scr_stdin_waiter != NULL ||
+  return scr_stdin_can_deliver() ||
          (!scr_stdin_read_eof && scr_stdin_read_demand > scr_stdin_buffered);
 }
 
@@ -1036,7 +1045,7 @@ static void scr_stdin_deliver(ScrBytes *chunk);
 /* A chunk that arrived (moves): delivered, or buffered while paused or
  * without a consumer. */
 static void scr_stdin_arrived(ScrBytes *chunk) {
-  if (scr_stdin_paused || scr_stdin_nreadable || (!scr_stdin_ndata && !scr_stdin_flowing && !scr_stdin_waiter)) {
+  if (!scr_stdin_can_deliver()) {
     if (scr_stdin_nreadable && scr_stdin_readable_need) scr_stdin_queue_readable();
     scr_stdin_hold(chunk);
     return;
@@ -1050,8 +1059,7 @@ static void scr_stdin_service(void) {
   /* Buffered input goes to a consumer: 'data' listeners, a resumed
    * stream, or a parked for-await read. After the last 'readable' listener
    * it stays buffered until one arrives, as in Node. */
-  if (!scr_stdin_paused && !scr_stdin_nreadable && scr_stdin_buffered &&
-      (scr_stdin_ndata > 0 || scr_stdin_flowing || scr_stdin_waiter != NULL)) {
+  if (scr_stdin_buffered && scr_stdin_can_deliver()) {
     ScrBytes *chunk = scr_stdin_take(scr_stdin_buffered);
     scr_stdin_deliver(chunk);
     scr_bytes_release(chunk);
@@ -1098,10 +1106,8 @@ static void scr_stdin_service(void) {
   int rc = poll(&pfd, 1, 0);
   if (rc <= 0 || !(pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) return;
   if (pfd.revents & POLLNVAL) {
-    /* The descriptor is closed — a daemon or wrapper launched the program
-     * with `<&-`. poll answers POLLNVAL immediately on every call, so the
-     * stream must end here: Node's stdin emits 'end' and lets the loop
-     * exit instead of spinning at 100% CPU. */
+    /* The descriptor is closed (or non-pollable /dev/null on macOS). Ending
+     * stdin cleanly avoids spinning at 100% CPU. */
     scr_stdin_reached_eof();
     return;
   }
@@ -1109,7 +1115,19 @@ static void scr_stdin_service(void) {
   char buf[65536];
   ssize_t n = read(0, buf, sizeof buf);
   if (n < 0) {
-    if (errno == EINTR || errno == EAGAIN) return;
+    if (errno == EINTR) return;
+    if (errno == EAGAIN
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+        || errno == EWOULDBLOCK
+#endif
+    ) {
+#if !defined(_WIN32) && !defined(__wasi__)
+      /* A hung-up descriptor with no readable data cannot resolve on a
+       * subsequent poll and would spin; treat as EOF. */
+      if ((pfd.revents & POLLHUP) && !(pfd.revents & POLLIN)) scr_stdin_reached_eof();
+#endif
+      return;
+    }
     /* Real read failure: 'error' listeners get Node's Error shape via the
      * child adapters; the stream then ends without an event (no 'end' after
      * 'error', like Node). No listener: treated as EOF. */
@@ -2702,14 +2720,22 @@ void scr_stdin_data_thunk_str(ScrClosure *cb, ScrStr *text) {
 
 static bool scr_events_pending(void) { return scr_stdin_pending(); }
 
+/* Userspace stdin state that can make progress without polling fd 0:
+ * buffered bytes or an already-observed EOF waiting for an active consumer. */
+static bool scr_events_ready(void) {
+  if (scr_stdin_eof || scr_stdin_destroyed || !scr_stdin_can_deliver()) return false;
+  return scr_stdin_buffered > 0 || scr_stdin_read_eof;
+}
+
 /* A worker's fed stdin has no descriptor to poll: its chunks arrive in
  * the worker's mailbox, which the worker unit waits on while
- * scr_stdin_fed_waiting answers true. */
+ * scr_stdin_fed_waiting answers true. Once EOF has been read from fd 0,
+ * stop polling the descriptor so the idle poll cannot spin on it. */
 static bool scr_events_watching(void) {
   /* scr_stdin_watching, not pending: an unref'd stream still wants the
    * poll sleep while other work keeps the loop alive. */
   return (scr_context_is_main() && scr_sig_watched > 0) ||
-         (!scr_stdin_fed && scr_stdin_watching());
+         (!scr_stdin_fed && !scr_stdin_read_eof && scr_stdin_watching());
 }
 
 /* One dispatch pass at a loop turn: wake-pipe bytes are consumed (safe
@@ -2724,11 +2750,12 @@ static void scr_events_dispatch(void) {
 }
 
 /* Fds the loop's idle poll(2) should watch (POLLIN): the wake pipe while
- * any signal is watched, fd 0 while stdin has a consumer. */
+ * any signal is watched, fd 0 while stdin has a consumer and has not yet
+ * observed EOF on the descriptor. */
 static int scr_events_pollfds(int out[2]) {
   int n = 0;
   if (scr_context_is_main() && scr_sig_watched > 0 && scr_wake_pipe[0] >= 0) out[n++] = scr_wake_pipe[0];
-  if (scr_context_is_main() && scr_stdin_watching()) out[n++] = 0;
+  if (scr_context_is_main() && !scr_stdin_read_eof && scr_stdin_watching()) out[n++] = 0;
   return n;
 }
 
@@ -2778,8 +2805,8 @@ void scr_events_install(void) {
 #endif
   scr_atexit(scr_events_cleanup_atexit);
   scr_atexit(scr_exit_atexit);
-  scr_loop_set_events(&scr_events_pending, &scr_events_watching, &scr_events_dispatch,
-                       &scr_events_pollfds);
+  scr_loop_set_events(&scr_events_pending, &scr_events_watching, &scr_events_ready,
+                       &scr_events_dispatch, &scr_events_pollfds);
   scr_process_exit_hook = &scr_run_exit_listeners;
   scr_process_before_exit_hook = &scr_run_before_exit_listeners;
   scr_stdin_destroy_hook = &scr_stdin_destroy;

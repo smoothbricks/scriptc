@@ -37,44 +37,77 @@ export function literalWords(bytes: Uint8Array): LiteralWord[] {
   return words;
 }
 
-/** An internal function `i1 (ptr)` testing a string for equality with one
- * literal: the byte length first, then the bytes, which are read only once
- * the length proves they exist. `literal` is the interned ScrStr, used by
- * the runtime fallback for literals longer than INLINE_LITERAL_BYTES. */
-export function literalEqualityDefinition(
-  name: string,
-  bytes: Uint8Array,
-  literal: string,
+/** The parameter signature of the length-bucketed equality helper for `length`
+ * bytes (`0 <= length <= INLINE_LITERAL_BYTES`). */
+export function literalEqualityWordWidths(length: number): number[] {
+  const widths: number[] = [];
+  for (let offset = 0; offset < length; offset += 8) {
+    widths.push(Math.min(8, length - offset) * 8);
+  }
+  return widths;
+}
+
+/** An internal length-bucketed helper testing a string for equality against any
+ * literal of `bucket` bytes (or `"long"` for literals longer than
+ * `INLINE_LITERAL_BYTES`). Sharing one parameterized helper per byte length
+ * keeps the module's call graph to at most 34 helpers instead of one per
+ * distinct string literal, while letting LLVM inline and fold the immediate
+ * word constants identically at hot sites. */
+export function literalEqualityHelperDefinition(
+  bucket: string,
   sizeType: "i32" | "i64",
   attrs: string,
 ): string[] {
+  if (bucket === "long") {
+    return [
+      `define internal zeroext i1 @sc_streq_long(ptr %s, ${sizeType} %expected_len, ptr %lit) inlinehint ${attrs} {`,
+      `entry:`,
+      `  %len.p = getelementptr inbounds %ScrStr, ptr %s, i32 0, i32 1`,
+      `  %len = load ${sizeType}, ptr %len.p`,
+      `  %samelen = icmp eq ${sizeType} %len, %expected_len`,
+      `  br i1 %samelen, label %bytes, label %no`,
+      `bytes:`,
+      `  %eq = call zeroext i1 @scr_str_eq(ptr %s, ptr %lit)`,
+      `  ret i1 %eq`,
+      `no:`,
+      `  ret i1 false`,
+      `}`,
+    ];
+  }
+  const length = Number(bucket);
+  const widths = literalEqualityWordWidths(length);
+  const wordParams = widths.map((bits, index) => `i${bits} %w${index}`);
+  const params = ["ptr %s", ...wordParams].join(", ");
   const lines = [
-    `define internal zeroext i1 ${name}(ptr %s) ${attrs} {`,
+    `define internal zeroext i1 @sc_streq_${length}(${params}) inlinehint ${attrs} {`,
     `entry:`,
     `  %len.p = getelementptr inbounds %ScrStr, ptr %s, i32 0, i32 1`,
     `  %len = load ${sizeType}, ptr %len.p`,
-    `  %samelen = icmp eq ${sizeType} %len, ${bytes.length}`,
+    `  %samelen = icmp eq ${sizeType} %len, ${length}`,
   ];
-  if (bytes.length === 0) {
+  if (length === 0) {
     lines.push(`  ret i1 %samelen`, `}`);
     return lines;
   }
   lines.push(`  br i1 %samelen, label %bytes, label %no`, `bytes:`);
-  if (bytes.length > INLINE_LITERAL_BYTES) {
-    lines.push(`  %eq = call zeroext i1 @scr_str_eq(ptr %s, ptr ${literal})`, `  ret i1 %eq`);
+  lines.push(`  %data = getelementptr inbounds %ScrStr, ptr %s, i32 1`);
+  if (widths.length === 1) {
+    const type = `i${widths[0]!}`;
+    lines.push(`  %v0 = load ${type}, ptr %data, align 1`);
+    lines.push(`  %eq = icmp eq ${type} %v0, %w0`);
+    lines.push(`  ret i1 %eq`);
   } else {
-    lines.push(`  %data = getelementptr inbounds %ScrStr, ptr %s, i32 1`);
     let any = "";
-    literalWords(bytes).forEach((word, index) => {
+    widths.forEach((bits, index) => {
       const pointer = index === 0 ? "%data" : `%p${index}`;
       if (index > 0) {
-        lines.push(`  ${pointer} = getelementptr inbounds i8, ptr %data, i32 ${word.offset}`);
+        lines.push(`  ${pointer} = getelementptr inbounds i8, ptr %data, i32 ${index * 8}`);
       }
-      const type = `i${word.bits}`;
-      lines.push(`  %w${index} = load ${type}, ptr ${pointer}, align 1`);
-      lines.push(`  %x${index} = xor ${type} %w${index}, ${word.value}`);
+      const type = `i${bits}`;
+      lines.push(`  %v${index} = load ${type}, ptr ${pointer}, align 1`);
+      lines.push(`  %x${index} = xor ${type} %v${index}, %w${index}`);
       let wide = `%x${index}`;
-      if (word.bits < 64) {
+      if (bits < 64) {
         wide = `%z${index}`;
         lines.push(`  ${wide} = zext ${type} %x${index} to i64`);
       }

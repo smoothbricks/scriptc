@@ -1925,13 +1925,40 @@ ScrDyn *scr_crypto_x509_legacy_object(ScrBytes *der) {
  * the release to no one, as the fetch unit does (scr_fetch.c). */
 extern SCR_TL const ScrDynHandlePropsHooks *scr_dyn_handle_props_hooks __attribute__((weak));
 
+/* A member whose pki unit a static-only program does not link. */
+static void scr_x509_unlinked(const char *what);
+
 /* The pki unit's certificate-key calls (scr_pki.c): a program that carries a
  * certificate statically does not link it, so the dynamic handle's members
  * answer a refusal there; a dynamic certificate links it through
  * crypto.x509Dyn (runtime-features.ts). */
+#if defined(__APPLE__)
+/* Mach-O refuses an undefined weak reference in an executable or static
+ * library archive link. Weak definitions here satisfy links without scr_pki.c
+ * (reporting the same SC2020 refusal), while scr_pki.c's strong definitions
+ * replace them whenever the pki unit is linked. */
+__attribute__((weak)) ScrDyn *scr_crypto_x509_public_key(ScrBytes *der) {
+  (void)der;
+  scr_x509_unlinked("X509Certificate.publicKey");
+  return NULL;
+}
+__attribute__((weak)) bool scr_crypto_x509_verify(ScrBytes *der, ScrDyn *key) {
+  (void)der;
+  (void)key;
+  scr_x509_unlinked("X509Certificate.verify");
+  return false;
+}
+__attribute__((weak)) bool scr_crypto_x509_check_private_key(ScrBytes *der, ScrDyn *key) {
+  (void)der;
+  (void)key;
+  scr_x509_unlinked("X509Certificate.checkPrivateKey");
+  return false;
+}
+#else
 extern ScrDyn *scr_crypto_x509_public_key(ScrBytes *der) __attribute__((weak));
 extern bool scr_crypto_x509_verify(ScrBytes *der, ScrDyn *key) __attribute__((weak));
 extern bool scr_crypto_x509_check_private_key(ScrBytes *der, ScrDyn *key) __attribute__((weak));
+#endif
 
 /* ── the dynamic representation ───────────────────────────────────────── */
 
@@ -2114,14 +2141,16 @@ static ScrDyn *scr_x509_dyn_invoke(void *p, ScrDyn *self, const char *method, Sc
       scr_x509_unlinked("X509Certificate.verify");
       return NULL;
     }
-    return scr_dyn_new_bool(scr_crypto_x509_verify(h->der, a0));
+    bool ok = scr_crypto_x509_verify(h->der, a0);
+    return scr_exc_pending() ? NULL : scr_dyn_new_bool(ok);
   }
   if (SCR_X509_IS("checkPrivateKey")) {
     if (!scr_crypto_x509_check_private_key) {
       scr_x509_unlinked("X509Certificate.checkPrivateKey");
       return NULL;
     }
-    return scr_dyn_new_bool(scr_crypto_x509_check_private_key(h->der, a0));
+    bool ok = scr_crypto_x509_check_private_key(h->der, a0);
+    return scr_exc_pending() ? NULL : scr_dyn_new_bool(ok);
   }
   if (SCR_X509_IS("checkIssued")) {
     ScrBytes *other = scr_x509_dyn_der_of(a0);

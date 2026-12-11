@@ -2,12 +2,14 @@
 import { InternalCompilerError } from "../../errors.js";
 import { undefinedArmTag } from "../../ir/analysis.js";
 import { DYN, F64, STRING, type IrExpr, type IrType } from "../../ir/ir.js";
+import { floorPowerOfTwoQuotient, floorQuotientRange } from "../../ir/integer-ranges.js";
 import { mangleRecordNew } from "../mangle.js";
 import { arrNewCall, traceArg, vAdapters } from "./shapes.js";
 import type { LlvmEmitterContext, LibCallExpr, LlValue } from "./expr-context.js";
 import { f64Lit } from "./common.js";
 import { emitAlwaysThrowLibCall, LIB_FN_SYMS } from "./lib-shared.js";
 import { emitTruncF64 } from "./trunc.js";
+import { exactInteger, integerNumber, widenInteger } from "./integer-values.js";
 import { markWrappingOperands } from "./wrapping-sums.js";
 
 const FS_ALWAYS_THROW_SYMS: Readonly<Record<string, string>> = {
@@ -1618,12 +1620,41 @@ export function emitPrimitiveLibCall(host: LlvmEmitterContext, e: LibCallExpr): 
     const exponent = host.emitExpr(e.args[1]!);
     return { name: emitPowF64(host, base.name, exponent.name, e.args[1]!), type: e.type };
   }
+  if (e.fn === "math.floor") {
+    const quotient = floorPowerOfTwoQuotient(e);
+    if (quotient) {
+      // An exact integer dividend: the floor quotient by 2^k is the
+      // arithmetic shift of its i64, also when negative, and the i64 keeps
+      // every bit of a dividend past 32 bits.
+      const dividend = host.emitExpr(quotient.dividend);
+      const integer = exactInteger(host, dividend, quotient.dividend);
+      const range = integer ? floorQuotientRange(integer.range, quotient.shift) : null;
+      if (integer && range) {
+        const shifted = B.tmp();
+        B.line(`${shifted} = ashr i64 ${widenInteger(host, integer)}, ${quotient.shift}`);
+        return integerNumber(host, shifted, range, e.type);
+      }
+      const divided = B.tmp(),
+        t = B.tmp();
+      host.declare(`declare double @llvm.floor.f64(double)`);
+      B.line(`${divided} = fdiv double ${dividend.name}, ${f64Lit(2 ** quotient.shift)}`);
+      B.line(`${t} = call double @llvm.floor.f64(double ${divided})`);
+      return { name: t, type: e.type };
+    }
+  }
   if (e.fn === "math.floor" || e.fn === "math.ceil") {
     const intr = e.fn === "math.floor" ? "floor" : "ceil";
     const v = host.emitExpr(e.args[0]!);
     host.declare(`declare double @llvm.${intr}.f64(double)`);
     const t = B.tmp();
     B.line(`${t} = call double @llvm.${intr}.f64(double ${v.name})`);
+    return { name: t, type: e.type };
+  }
+  if (e.fn === "number.isNaN") {
+    // NaN is the one number unequal to itself.
+    const v = host.emitExpr(e.args[0]!);
+    const t = B.tmp();
+    B.line(`${t} = fcmp uno double ${v.name}, ${v.name}`);
     return { name: t, type: e.type };
   }
   if (e.fn === "math.abs") {
@@ -1727,7 +1758,9 @@ export function emitPrimitiveLibCall(host: LlvmEmitterContext, e: LibCallExpr): 
       host.declare(`declare ptr @scr_str_from_char_code_one(double)`);
       const t = B.tmp();
       B.line(`${t} = call ptr @scr_str_from_char_code_one(double ${code.name})`);
-      return host.own({ name: t, type: e.type });
+      const out = host.own({ name: t, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
+      return out;
     }
     if (
       e.fn === "string.fromCharCode" &&
@@ -1751,7 +1784,9 @@ export function emitPrimitiveLibCall(host: LlvmEmitterContext, e: LibCallExpr): 
       B.line(
         `${t} = call ptr @scr_str_from_char_codes(ptr ${slot}, ${host.sizeType} ${codes.length})`,
       );
-      return host.own({ name: t, type: e.type });
+      const out = host.own({ name: t, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
+      return out;
     }
     // One packed f64[] (the frontend built it) or one bytes value (the
     // spread-typed-array form); +1 string.
@@ -1763,7 +1798,7 @@ export function emitPrimitiveLibCall(host: LlvmEmitterContext, e: LibCallExpr): 
     const t = B.tmp();
     B.line(`${t} = call ptr @${sym}(ptr ${v.name})`);
     const out = host.own({ name: t, type: e.type });
-    if (e.fn === "string.fromCodePoint") host.emitPendingCheck();
+    if (e.fn === "string.fromCodePoint" || host.wasmFreestanding) host.emitPendingCheck();
     return out;
   }
   return host.emitGenericLibCall(e);

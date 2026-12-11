@@ -121,12 +121,13 @@ test("a dispatching x86-64 build copies the program's functions with a loop", ()
   for (const [name] of coroutines) expect(defs.has(`${name}.v3`), name).toBe(false);
   // Functions used as values are referenced by their dispatching name.
   expect(ll).not.toMatch(/ptr @[\w.$-]+\.(v3|base)(?!\()/);
+  expect(ll).not.toContain("sanitize_address");
   expect(ll).toMatch(
-    /^attributes #3 = \{ sanitize_address uwtable "target-cpu"="x86-64-v3" "scriptc-cpu-copy" \}$/m,
-  );
-  // Unsanitized builds leave sanitize_address out of the copies' groups too.
-  expect(emit({ ...x86, cpuDispatch: true, sanitizeAttributes: false })).toMatch(
     /^attributes #3 = \{ uwtable "target-cpu"="x86-64-v3" "scriptc-cpu-copy" \}$/m,
+  );
+  // Sanitized builds add sanitize_address to the copies' groups too.
+  expect(emit({ ...x86, cpuDispatch: true, sanitizeAttributes: true })).toMatch(
+    /^attributes #3 = \{ sanitize_address uwtable "target-cpu"="x86-64-v3" "scriptc-cpu-copy" \}$/m,
   );
   // main sets the level before anything else runs.
   expect(defs.get("main")).toMatch(
@@ -212,11 +213,12 @@ test("an x86-64-v3 target gives the program's functions baseline copies, and alw
   expect(emit({ ...x86, targetCpu: "x86-64-v3", cpuDispatch: true })).toBe(ll);
   expect(ll).toMatch(/^define internal double @sc_bf_dot\.base\([^\n]* #5 /m);
   expect(ll).toMatch(/^define internal double @sc_bf_dot\.v3\([^\n]* #3 /m);
-  expect(ll).toMatch(/^attributes #0 = \{ sanitize_address uwtable "target-cpu"="x86-64-v3" \}$/m);
+  expect(ll).not.toContain("sanitize_address");
+  expect(ll).toMatch(/^attributes #0 = \{ uwtable "target-cpu"="x86-64-v3" \}$/m);
   expect(ll).toMatch(
-    /^attributes #3 = \{ sanitize_address uwtable "target-cpu"="x86-64-v3" "scriptc-cpu-copy" \}$/m,
+    /^attributes #3 = \{ uwtable "target-cpu"="x86-64-v3" "scriptc-cpu-copy" \}$/m,
   );
-  expect(ll).toMatch(/^attributes #5 = \{ sanitize_address uwtable \}$/m);
+  expect(ll).toMatch(/^attributes #5 = \{ uwtable \}$/m);
   // The level is 3 from the start; nothing detects or stores it.
   expect(ll).toMatch(/^@sc_cpu_level = hidden global i32 3$/m);
   expect(ll).not.toContain("@sc_cpu_level_init");

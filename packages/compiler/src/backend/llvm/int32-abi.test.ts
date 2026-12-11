@@ -228,3 +228,65 @@ test("scalar union results return tag and payload bits on direct calls", () => {
   expect(wrapper).toContain("call { i32, i64 } @sc_f_maybe.i32(double %p0)");
   expect(wrapper).toContain("call ptr @scr_union_new_f64(i32 0, double ");
 });
+
+test("kept exports derive external ABI strictly from declared contracts, never body inference", () => {
+  const optional: IrType = { kind: "union", unionId: "u0" };
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "main",
+    unions: [{ id: "u0", arms: [F64, UNDEFINED_T] }],
+    exportedFunctions: ["first", "pick", "declaredI32"],
+    contracts: {
+      int32Params: ["declaredI32\0x"],
+      int32Returns: ["declaredI32"],
+    },
+    functions: [
+      fn("main", [], [], VOID),
+      // Inferred int32 return literal without Int32 contract: external ABI stays double.
+      fn("first", [], [ret(num(42))]),
+      // Scalar union return without contract: external ABI stays boxed ptr.
+      fn(
+        "pick",
+        ["n"],
+        [
+          {
+            kind: "if",
+            cond: { kind: "bin", op: ">", left: ref("n"), right: num(0), type: BOOL, loc },
+            then: [
+              ret({
+                kind: "unionWrap",
+                unionId: "u0",
+                tag: 0,
+                value: ref("n"),
+                type: optional,
+                loc,
+              }),
+            ],
+            else_: [
+              ret({
+                kind: "unionWrap",
+                unionId: "u0",
+                tag: 1,
+                value: { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+                type: optional,
+                loc,
+              }),
+            ],
+            loc,
+          },
+        ],
+        optional,
+      ),
+      // Explicitly declared Int32 param + return contract: external ABI uses i32.
+      fn("declaredI32", ["x"], [ret(bin("|", ref("x"), num(0)))]),
+    ],
+  };
+  expect(validateModule(mod)).toEqual([]);
+  const llvm = emitLlvmModule(mod, { keepExports: true, omitMain: true });
+  expect(llvm).toMatch(/^define double @first\(\)/m);
+  expect(llvm).not.toMatch(/^define i32 @first\(/m);
+  expect(llvm).toMatch(/^define ptr @pick\(double %a0\)/m);
+  expect(llvm).not.toMatch(/^define \{ i32, i64 \} @pick\(/m);
+  expect(llvm).toMatch(/^define i32 @declaredI32\(i32 %a0\)/m);
+});

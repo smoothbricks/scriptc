@@ -1,7 +1,9 @@
 import { arrayClassDescriptor, classEnvironmentIndex } from "./classes.js";
 import { mangleClassStruct } from "../mangle.js";
 import { mangleRecordNew } from "../mangle.js";
+import { bigintLiteralValue } from "../../ir/uint64-trees.js";
 import { emitBigIntWrap } from "./bigint-wrap.js";
+import { emitUInt64LibCall } from "./uint64-values.js";
 import { emitBorrowedInput, emitBorrowedInputs } from "./borrowed-inputs.js";
 import { borrowsIteratorInputs, borrowsJsonInputs } from "./checked-value-lifetimes.js";
 import { emitTlsLibCall } from "./lib-tls.js";
@@ -15,7 +17,7 @@ import { InternalCompilerError } from "../../errors.js";
 import { nodeThrowExpr } from "../../ir/build.js";
 
 import { MAY_THROW_LIB_FNS } from "../../ir/builtin-effects.js";
-import { BYTES_ELEMENT_SIZE, F64, type IrExpr, type IrType } from "../../ir/ir.js";
+import { BYTES_ELEMENT_SIZE, F64, isRefCounted, type IrExpr, type IrType } from "../../ir/ir.js";
 import type { IrLibFn } from "../../ir/builtin-signatures.js";
 import { LlvmUnsupportedError } from "./unsupported.js";
 import { emitJsLibCall } from "./jsval.js";
@@ -1495,8 +1497,29 @@ function emitSymbolLibCall(
   // The result joins its frame BEFORE the pending check so an unwind
   // releases the dummy (NULL for refcounted returns) harmlessly.
   const out = host.own({ name: t, type: e.type });
-  if (MAY_THROW_LIB_FNS.has(e.fn)) host.emitPendingCheck();
+  if (
+    (MAY_THROW_LIB_FNS.has(e.fn) && !provenNonThrowingLibCall(host, e)) ||
+    (host.wasmFreestanding && isRefCounted(e.type))
+  ) {
+    host.emitPendingCheck();
+  }
   return out;
+}
+
+function provenNonThrowingLibCall(host: LlvmEmitterContext, e: LibCallExpr): boolean {
+  if ((e.fn === "bigint.asUintN" || e.fn === "bigint.asIntN") && e.args.length === 2) {
+    const bits = e.args[0]!;
+    if (bits.kind === "numLit") {
+      return Number.isInteger(bits.value) && bits.value >= 0 && bits.value <= 64;
+    }
+    const range = host.integerRanges.get(bits);
+    return range != null && range.min >= 0 && range.max <= 64;
+  }
+  if (e.fn === "bigint.shr" && e.args.length === 2) {
+    const shift = bigintLiteralValue(e.args[1]!);
+    return shift !== null && shift >= 0n;
+  }
+  return false;
 }
 
 /** SameValue over doubles, as scr_assert_same_value_f64 computes it: equal
@@ -1676,6 +1699,8 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
     if (sym) return host.own({ name: host.retainFrame(sym, e.type), type: e.type });
   }
   if (e.fn.startsWith("bigint.")) {
+    const u64 = emitUInt64LibCall(host, e);
+    if (u64) return u64;
     // Small-value operator trees run in 64-bit registers (bigint-wrap.ts).
     const fused = emitBigIntWrap(host, e);
     if (fused) return fused;

@@ -5,14 +5,21 @@
  */
 import { execFile, execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { compile, compileLibrary } from "@scriptc/compiler";
 import { emitNativeArtifact } from "../../packages/compiler/src/backend/native-codegen.js";
 import { WASM32_WASI_TARGET } from "../../packages/compiler/src/backend/targets.js";
+import {
+  granted,
+  proven,
+  scratch,
+  source as byteSearches,
+} from "../../packages/compiler/test/byte-search-fixture.js";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = join(import.meta.dirname, "../..");
@@ -101,6 +108,52 @@ function expectedExitCode(entry: string): number {
   return match === null ? 0 : Number(match[1]);
 }
 
+test.skipIf(!zigOnPath())(
+  "synchronous WASI objects link together without the async runtime",
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-wasi-objects-"));
+    const prior = process.env["SCRIPTC_TARGET"];
+    process.env["SCRIPTC_TARGET"] = "wasm32-wasi";
+    try {
+      for (const name of ["first", "second"]) {
+        const entry = join(dir, `${name}.ts`);
+        const outPath = join(dir, `${name}.o`);
+        await writeFile(entry, `export function ${name}(): number { return 42; }\n`);
+        const result = await compile(entry, {
+          outDir: dir,
+          outPath,
+          outputKind: "obj",
+          keepExports: true,
+        });
+        if (!result.ok) throw new Error(result.diagnostics.map((d) => d.message).join("\n"));
+      }
+      const wasm = join(dir, "both.wasm");
+      await execFileAsync("zig", [
+        "cc",
+        "-target",
+        "wasm32-wasi",
+        "-nostdlib",
+        "-Wl,--no-entry",
+        "-Wl,--export=first",
+        "-Wl,--export=second",
+        join(dir, "first.o"),
+        join(dir, "second.o"),
+        "-o",
+        wasm,
+      ]);
+      const { instance } = await WebAssembly.instantiate(await readFile(wasm));
+      for (const name of ["first", "second"]) {
+        const fn = instance.exports[name];
+        expect(typeof fn === "function" && fn()).toBe(42);
+      }
+    } finally {
+      if (prior === undefined) delete process.env["SCRIPTC_TARGET"];
+      else process.env["SCRIPTC_TARGET"] = prior;
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
 describe.skipIf(!zigOnPath() || !wasmPackInstalled())("wasm32-wasi differential", () => {
   let oldCc: string | undefined;
   let oldTarget: string | undefined;
@@ -117,6 +170,56 @@ describe.skipIf(!zigOnPath() || !wasmPackInstalled())("wasm32-wasi differential"
     else process.env["SCRIPTC_CC"] = oldCc;
     if (oldTarget === undefined) delete process.env["SCRIPTC_TARGET"];
     else process.env["SCRIPTC_TARGET"] = oldTarget;
+  });
+
+  test("two independent coroutine objects resume through the same WASI runtime", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-wasi-coroutines-"));
+    try {
+      async function compileModule(name: string) {
+        const entry = join(dir, `${name}.ts`);
+        await writeFile(
+          entry,
+          `async function step${name}(): Promise<void> { await Promise.resolve(7); console.log("resumed-${name}"); }\n` +
+            `export function start${name}(): void { step${name}(); }\n`,
+        );
+        const result = await compile(entry, {
+          outDir: dir,
+          outPath: join(dir, `${name}.o`),
+          outputKind: "obj",
+          keepExports: true,
+          nativeLinkInfo: true,
+        });
+        if (!result.ok) throw new Error(result.diagnostics.map((d) => d.message).join("\n"));
+        if (result.artifact.kind !== "obj" || !result.artifact.nativeLinkInfo)
+          throw new Error("expected an externally linkable WASI object");
+        return result.artifact.nativeLinkInfo;
+      }
+      const first = await compileModule("A");
+      const second = await compileModule("B");
+      const main = join(dir, "main.c");
+      await writeFile(
+        main,
+        '#include "scr_readline.h"\nvoid startA(void); void startB(void);\n' +
+          "int main(void) { startA(); startB(); return scr_loop_run(0); }\n",
+      );
+      const wasm = join(dir, "both.wasm");
+      await execFileAsync("zig", [
+        "cc",
+        ...first.link.driver_flags,
+        "-I",
+        join(repoRoot, "packages/runtime/src"),
+        main,
+        ...first.link.input_order,
+        second.program.object,
+        ...first.link.system_libraries.map((lib) => `-l${lib}`),
+        "-o",
+        wasm,
+      ]);
+      const result = await run(process.execPath, ["--no-warnings", "-e", WASI_RUNNER, wasm]);
+      expect(result).toEqual({ exitCode: 0, stdout: "resumed-A\nresumed-B\n", stderr: "" });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   test.each([
@@ -640,5 +743,40 @@ ${[0, 1, 2]
     const node = await execFileAsync(process.execPath, [entry]);
     expect(result.stdout).toBe(node.stdout);
     expect(result.stderr).toBe(node.stderr);
+  });
+
+  test("a proven byte search answers what Node answers, by SIMD128 and by words", async () => {
+    const dir = await scratch("scriptc-wasi-byte-search-");
+    try {
+      const entry = join(dir, "main.ts");
+      await writeFile(entry, byteSearches);
+      const node = await run(process.execPath, ["--no-warnings", entry]);
+      expect(node.exitCode).toBe(0);
+      // i8x16.eq then i8x16.bitmask: the SIMD128 compare, which only the
+      // SIMD128 build has.
+      const bitmask = Buffer.from([0xfd, 0x23, 0xfd, 0x64]);
+      for (const cpu of [undefined, "simd128"] as const) {
+        const outPath = join(dir, `${cpu ?? "words"}.wasm`);
+        const result = await compile(entry, {
+          outDir: dir,
+          outPath,
+          facts: proven(entry, granted),
+          ...(cpu === undefined ? {} : { targetCpu: cpu }),
+        });
+        if (!result.ok) throw new Error(result.diagnostics.map((d) => d.message).join("\n"));
+        expect((await readFile(outPath)).includes(bitmask), cpu ?? "words").toBe(cpu === "simd128");
+        const wasm = await run(process.execPath, [
+          "--no-warnings",
+          "--experimental-wasi-unstable-preview1",
+          "-e",
+          WASI_RUNNER,
+          outPath,
+        ]);
+        expect(wasm.stdout, cpu ?? "words").toBe(node.stdout);
+        expect(wasm.exitCode).toBe(0);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

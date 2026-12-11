@@ -56,6 +56,7 @@ import { requestGeneralStreamSurface } from "../general-streams.js";
 import { builtRecordResultType } from "../built-record-results.js";
 import { dynamicArrayOperand } from "./array-literals.js";
 import { isOptionalReadlineCursorRead } from "../builtins/readline.js";
+import { pureArraySubinterfaceElement } from "../../type-mapper.js";
 import { literalValues } from "../../literal-values.js";
 import { literalUnionArm } from "../../union-discriminants.js";
 import { checkedArmExtraction } from "../coercions/unions.js";
@@ -202,7 +203,11 @@ export function lowerTernary(
       const t = lowerer.checker.getTypeAtLocation(argIdent);
       const constituents = t.isUnionType() ? ts.constituentTypes(t) : [];
       const nonArray = constituents.filter(
-        (a) => !lowerer.checker.isArrayType(a) && !lowerer.checker.isTupleType(a),
+        (a) =>
+          !lowerer.checker.isArrayType(a) &&
+          !lowerer.checker.isTupleType(a) &&
+          pureArraySubinterfaceElement(a, lowerer.checker, (sf) => lowerer.isStdlibFile(sf)) ===
+            null,
       );
       const mapped = lowerer.mapTypeOf(t);
       const armCount = mapped?.kind === "union" ? lowerer.arrayValueTags(mapped.unionId).length : 0;
@@ -2159,7 +2164,11 @@ export function runtimeOptionalGuardIds(
       ts.isBinaryExpression(expr) &&
       expr.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandToken &&
       expr.operatorToken.kind !== ts.SyntaxKind.BarBarToken &&
-      expr.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionToken
+      expr.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionToken &&
+      // `a ||= b`, `a &&= b` and `a ??= b` evaluate `b` only when `a` decides, so `b` proves nothing.
+      expr.operatorToken.kind !== ts.SyntaxKind.BarBarEqualsToken &&
+      expr.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandEqualsToken &&
+      expr.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionEqualsToken
     ) {
       // Both operands of a comparison/arithmetic operator are evaluated.
       // Only member reads prove presence; bare identifiers need truth.
@@ -2200,6 +2209,13 @@ export function runtimeOptionalGuardIds(
   };
   collect(node, truthy);
   if (candidates.length === 0) return candidates;
+  const written = assignedRuntimeOptionalRoots(lowerer, node);
+  return candidates.filter((local) => !written.has(lowerer.runtimeOptionalRootOf(local)));
+}
+
+/** The runtime-optional roots `node` writes: an assignment target (a destructuring one included)
+ * or a `++`/`--` operand, outside nested functions. */
+export function assignedRuntimeOptionalRoots(lowerer: Lowerer, node: ts.Node): Set<IrLocal> {
   const assigned = new Set<IrLocal>();
   const visit = (part: ts.Node): void => {
     if (ts.isFunctionLike(part)) return;
@@ -2230,7 +2246,59 @@ export function runtimeOptionalGuardIds(
     ts.forEachChild(part, visit);
   };
   visit(node);
-  return candidates.filter((local) => !assigned.has(lowerer.runtimeOptionalRootOf(local)));
+  return assigned;
+}
+
+/** The bindings `guard` proves present under `outcome` while `body` runs, less any binding `body`
+ * writes: a write inside `body` ends what the guard proved for the reads after it. */
+export function runtimeOptionalGuardIdsFor(
+  lowerer: Lowerer,
+  guard: ts.Expression,
+  outcome: boolean,
+  body: ts.Node,
+): IrLocal[] {
+  const ids = runtimeOptionalGuardIds(lowerer, guard, outcome);
+  if (ids.length === 0) return ids;
+  const written = assignedRuntimeOptionalRoots(lowerer, body);
+  return ids.filter((local) => !written.has(lowerer.runtimeOptionalRootOf(local)));
+}
+
+/** The runtime-optional roots `node` reads through a member access, an element access or a call:
+ * the reads that carry the undefined arm's static TypeError unless a presence test narrowed them. */
+export function receiverRuntimeOptionalRoots(lowerer: Lowerer, node: ts.Node): Set<IrLocal> {
+  const roots = new Set<IrLocal>();
+  const visit = (part: ts.Node): void => {
+    if (ts.isFunctionLike(part)) return;
+    if (
+      (ts.isPropertyAccessExpression(part) ||
+        ts.isElementAccessExpression(part) ||
+        ts.isCallExpression(part)) &&
+      !part.questionDotToken
+    ) {
+      let receiver: ts.Expression = part.expression;
+      while (ts.isParenthesizedExpression(receiver)) receiver = receiver.expression;
+      const local = runtimeOptionalLocalOf(lowerer, receiver);
+      if (local !== null) roots.add(lowerer.runtimeOptionalRootOf(local));
+    }
+    ts.forEachChild(part, visit);
+  };
+  visit(node);
+  return roots;
+}
+
+/** `runtimeOptionalGuardIdsFor`, kept to the bindings `body` reads through a member access, an
+ * element access or a call. A value use of the tested binding (a comparison, an argument) keeps
+ * its optional form, which the representation passes after lowering recognize. */
+export function runtimeOptionalReceiverIdsFor(
+  lowerer: Lowerer,
+  guard: ts.Expression,
+  outcome: boolean,
+  body: ts.Node,
+): IrLocal[] {
+  const ids = runtimeOptionalGuardIdsFor(lowerer, guard, outcome, body);
+  if (ids.length === 0) return ids;
+  const received = receiverRuntimeOptionalRoots(lowerer, body);
+  return ids.filter((local) => received.has(lowerer.runtimeOptionalRootOf(local)));
 }
 
 export function withRuntimeOptionalNarrowed<T>(

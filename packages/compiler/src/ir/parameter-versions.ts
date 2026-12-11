@@ -1,3 +1,4 @@
+import { extendContractsForClones } from "./clone-contracts.js";
 import { analyzeInt32Slots } from "./int32-slots.js";
 import { BOOL, F64, type IrExpr, type IrFunction, type IrModule, type IrStmt } from "./ir.js";
 import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "./node-index.js";
@@ -159,7 +160,9 @@ function loopBounds(
   index: IrNodeIndex | undefined,
 ): Set<string> {
   const params = new Set(
-    fn.params.filter((param) => param.type.kind === "f64").map((param) => param.localId),
+    fn.params
+      .filter((param) => param.type.kind === "f64" && param.byRef === undefined)
+      .map((param) => param.localId),
   );
   const result = new Set<string>();
   if (params.size === 0) return result;
@@ -265,6 +268,7 @@ export function versionLoopBoundParameters(
   const names = new Set(mod.functions.map((fn) => symbolName(fn.name)));
   const replaced = new Map<IrFunction, IrFunction>();
   const added: IrFunction[] = [];
+  const sourceOf = new Map<string, string>();
   let versions = 0;
   for (const { fn, params } of candidates) {
     if (versions >= MAX_VERSIONS) break;
@@ -284,6 +288,8 @@ export function versionLoopBoundParameters(
     // The fallback runs only for a bound that is not an int32, so its loops
     // take the copy without the integer form (plainLoops).
     added.push({ ...implementation, name: fallbackName, body: fn.body, plainLoops: true });
+    sourceOf.set(name, fn.name);
+    sourceOf.set(fallbackName, fn.name);
     const loc = fn.body[0]?.loc ?? { file: mod.sourceFile, start: 0, end: 0 };
     const read = (localId: string): IrExpr => ({ kind: "varRef", localId, type: F64, loc });
     const int32 = (localId: string): IrExpr => ({
@@ -362,8 +368,10 @@ export function versionLoopBoundParameters(
     });
   }
   if (added.length === 0) return mod;
+  const contracts = mod.contracts ? extendContractsForClones(mod.contracts, sourceOf) : undefined;
   return {
     ...mod,
+    ...(contracts !== undefined ? { contracts } : {}),
     functions: [...mod.functions.map((fn) => replaced.get(fn) ?? fn), ...added],
   };
 }

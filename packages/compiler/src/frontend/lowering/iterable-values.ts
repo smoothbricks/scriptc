@@ -5,11 +5,9 @@
  * generator, an array, Map or Set iterator, a checked-dynamic iterator —
  * enters the generator arm, single-pass as in JavaScript.
  *
- * Consumers open an iterator over the current arm the way for-of's
- * GetIterator does: an array, Set, Map or string arm starts a fresh live
- * walk (the sources' own iterator helpers), the generator arm is itself.
- * for-of gives the array arm its own array loop, so iterating an Iterable
- * that holds an array runs at array-loop speed. */
+ * A plain synchronous for-of walks concrete arms directly, retaining live
+ * length/order; only the protocol path opens an iterator over the arm.
+ * The generator arm is already its own iterator. */
 import * as ts from "../ts7/adapter.js";
 import { locOf } from "../program.js";
 import { varRef, numLit } from "../../ir/build.js";
@@ -17,6 +15,8 @@ import {
   BOOL,
   DYN,
   F64,
+  UNDEFINED_T,
+  VOID,
   iterableArmsElem,
   typeEquals,
   type IrExpr,
@@ -24,7 +24,7 @@ import {
   type IrType,
   type SrcLoc,
 } from "../../ir/ir.js";
-import { typeKey } from "../type-mapper.js";
+import { genResultRecord, iterableUnionType, typeKey } from "../type-mapper.js";
 import { keyedHelperName } from "./stable-names.js";
 import { PoisonError, type Lowerer } from "./lowerer.js";
 import { collectionMemberGranted } from "./handle-properties.js";
@@ -35,8 +35,11 @@ import {
   lowerArrayIteratorValue,
   lowerCollectionIteratorValue,
   lowerStringIteratorValue,
+  walkCollectionCursor,
 } from "./iterator-adapters.js";
 import { arrayValueRead, arrayValueType } from "./array-values.js";
+
+import { lowerForOfMap, lowerForOfSet } from "./containers/for-of.js";
 
 /** An iterable union and the tags of its arms. */
 export interface IterableUnion {
@@ -44,8 +47,8 @@ export interface IterableUnion {
   type: IrType & { kind: "union" };
   elem: IrType;
   arms: readonly IrType[];
-  /** The generator arm: a sync generator over `elem`. */
-  gen: GenType;
+  /** Libraries admit no generator in a native collection Iterable slot. */
+  gen: GenType | null;
 }
 
 /** The iterable union `t` names, or null. */
@@ -65,16 +68,39 @@ function iterableSlotUnionOf(lowerer: Lowerer, t: IrType): IterableUnion | null 
   if (t.kind !== "union") return null;
   const arms = lowerer.unions.get(t.unionId)?.arms;
   if (!arms) return null;
-  const elem = iterableArmsElem(arms);
+  let elem = iterableArmsElem(arms);
+  const gen = arms.find((arm) => arm.kind === "generator") ?? null;
+  if (elem === null && gen === null && lowerer.typeCtx.libraryCollections === true) {
+    const array = arms.find((arm) => arm.kind === "array");
+    if (array !== undefined) {
+      const native = iterableUnionType(array.elem, lowerer.shapes, lowerer.unions, true);
+      const nativeArms = native?.kind === "union" ? lowerer.unions.get(native.unionId)?.arms : null;
+      let ordinary = 0;
+      for (const arm of arms) if (arm.kind !== "undefinedT" && arm.kind !== "nullT") ordinary++;
+      if (
+        nativeArms &&
+        nativeArms.length === ordinary &&
+        nativeArms.every((arm) => arms.some((candidate) => typeEquals(arm, candidate)))
+      )
+        elem = array.elem;
+    }
+  }
   if (elem === null) return null;
-  const gen = arms.find((arm) => arm.kind === "generator") as GenType;
   return { unionId: t.unionId, type: t, elem, arms, gen };
 }
 
 /** The generator arm of an iterable union (what a generator function
  * declared to return Iterable<T> returns), or `t` itself. */
-export function iterableGeneratorArm(lowerer: Lowerer, t: IrType): IrType {
-  return iterableUnionOf(lowerer, t)?.gen ?? t;
+export function iterableGeneratorArm(lowerer: Lowerer, t: IrType, source: ts.Type): IrType {
+  const info = iterableUnionOf(lowerer, t);
+  if (info?.gen) return info.gen;
+  if (lowerer.typeCtx.libraryCollections !== true || !source.isTypeReference()) return t;
+  const symbol = source.getTarget()?.getSymbol();
+  if (!symbol || ts.symbolName(symbol) !== "Iterable" || !lowerer.isStdlibSymbol(symbol)) return t;
+  const elem = t.kind === "array" ? t.elem : info?.elem;
+  return elem && genResultRecord(elem, VOID, lowerer.shapes, lowerer.unions)
+    ? { kind: "generator", yieldT: elem, retT: VOID, nextT: UNDEFINED_T }
+    : t;
 }
 
 /** A value flowing into an iterable-typed slot, optional or nullable
@@ -95,7 +121,7 @@ export function iterableSlotValue(lowerer: Lowerer, expr: IrExpr, expected: IrTy
     loc: expr.loc,
   });
   if (lowerer.armTag(info.unionId, expr.type) >= 0) return wrap(expr);
-  if (expr.type.kind === "generator" || expr.type.kind === "dyn") {
+  if (info.gen !== null && (expr.type.kind === "generator" || expr.type.kind === "dyn")) {
     const adapted = iteratorSlotAdapter(lowerer, expr, info.gen);
     if (adapted && typeEquals(adapted.type, info.gen)) return wrap(adapted);
   }
@@ -121,6 +147,12 @@ export function iterableSlotValue(lowerer: Lowerer, expr: IrExpr, expected: IrTy
  * instead (iterableArmWalk). */
 export function iterableGenerator(lowerer: Lowerer, value: IrExpr, info: IterableUnion): IrExpr {
   const loc = value.loc;
+
+  const gen = info.gen;
+  if (gen === null) {
+    lowerer.pushDiag(noLoweringDiag("opening an iterator over this library Iterable", loc));
+    throw new PoisonError();
+  }
   const key = `iterableOf:${typeKey(info.type)}`;
   let name = lowerer.valueHelpers.get(key);
   if (!name) {
@@ -173,7 +205,7 @@ export function iterableGenerator(lowerer: Lowerer, value: IrExpr, info: Iterabl
         unionId: info.unionId,
         tag: genTag,
         value: u,
-        type: info.gen,
+        type: gen,
         loc,
       },
       loc,
@@ -183,13 +215,13 @@ export function iterableGenerator(lowerer: Lowerer, value: IrExpr, info: Iterabl
     lowerer.liftedFns.push({
       name,
       params: [{ localId: "u.0", name: "u", type: info.type }],
-      returnType: info.gen,
+      returnType: gen,
       locals: [{ id: "u.0", name: "u", type: info.type, mutable: false }],
       body,
       loc,
     });
   }
-  return { kind: "call", callee: name, args: [value], type: info.gen, loc };
+  return { kind: "call", callee: name, args: [value], type: gen, loc };
 }
 
 /** GetIterator on one arm of an iterable union: a fresh live walk of an
@@ -240,28 +272,51 @@ function declaresClass(body: ts.Statement): boolean {
   return found;
 }
 
-/** `for (x of iterable)` over an iterable union:
- *
- *   { const %src = <iterable>;
- *     if (%src is the array arm) {
- *       const %arr = <array arm>;
- *       for (let %cur = 0; %cur < %arr.length; %cur++) { const x = %arr[%cur]; <body> }
- *     } else {
- *       for (const x of GetIterator(%src)) <body>     // the generator for-of
- *     }
- *   }
- *
- * The array arm walks exactly like an array for-of (live length, the
- * backend's dense-array loop forms), so an Iterable holding an array
- * iterates at array speed; every other arm drives its iterator with the
- * generator for-of's IteratorClose rules. The body lowers once for each
- * loop; a body that declares a class lowers only once, in the generator
- * for-of over every arm. */
+export function lowerForOfCollectionCursor(
+  lowerer: Lowerer,
+  stmt: ts.ForOfStatement,
+  source: IrExpr,
+  labels?: string[],
+): IrStmt | null {
+  if (source.type.kind !== "collectionIterator") return null;
+  const loc = locOf(stmt);
+  lowerer.scopes.push(new Map());
+  try {
+    const walk = walkCollectionCursor(
+      lowerer,
+      source,
+      loc,
+      (item) => [
+        ...generatorLoopBinding(lowerer, stmt, item, item.type),
+        ...lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement), labels),
+      ],
+      labels,
+    );
+    return walk === null ? null : { kind: "block", body: walk, loc };
+  } finally {
+    lowerer.scopes.pop();
+  }
+}
+
+function narrowForOfArm<T extends IrType>(
+  unionId: string,
+  tag: number,
+  type: T,
+  value: IrExpr,
+  loc: SrcLoc,
+): IrExpr & { type: T } {
+  return { kind: "unionNarrow", unionId, tag, value, type, loc };
+}
+
+/** Evaluate the iterable once, then walk its concrete arm directly. Keep the
+ * general protocol for loops that suspend, declare a class, or name a label
+ * (the concrete Map/Set loops do not yet support labeled jumps). */
 export function lowerForOfIterable(
   lowerer: Lowerer,
   stmt: ts.ForOfStatement,
   iterable: IrExpr,
   info: IterableUnion,
+  stringLoop: (source: IrExpr) => IrStmt,
   labels?: string[],
 ): IrStmt {
   const loc = locOf(stmt);
@@ -273,9 +328,7 @@ export function lowerForOfIterable(
       labels,
     );
   const arrayTag = info.arms.findIndex((arm) => arm.kind === "array");
-  // A union without an array arm (`Set<T> | Generator<T>`) has only the
-  // generator loop.
-  if (stmt.awaitModifier || declaresClass(stmt.statement) || arrayTag < 0)
+  if (stmt.awaitModifier || labels !== undefined || declaresClass(stmt.statement) || arrayTag < 0)
     return generatorLoop(iterable);
   const arrT = info.arms[arrayTag]!;
   lowerer.scopes.push(new Map());
@@ -322,13 +375,77 @@ export function lowerForOfIterable(
             loc,
           },
           body: [...binding, ...body],
-          ...(labels && { labels }),
           loc,
         };
       } finally {
         lowerer.scopes.pop();
       }
     })();
+    const gen = info.gen;
+    let nonArray: IrStmt[] | null =
+      gen === null
+        ? null
+        : [
+            lowerForOfGenerator(
+              lowerer,
+              stmt,
+              narrowForOfArm(info.unionId, lowerer.armTag(info.unionId, gen), gen, srcRef(), loc),
+            ),
+          ];
+    for (let tag = info.arms.length - 1; tag >= 0; tag--) {
+      const arm = info.arms[tag]!;
+      let direct: IrStmt;
+      switch (arm.kind) {
+        case "map":
+          direct = lowerForOfMap(
+            lowerer,
+            stmt,
+            narrowForOfArm(info.unionId, tag, arm, srcRef(), loc),
+            arm,
+          );
+          break;
+        case "set":
+          direct = lowerForOfSet(
+            lowerer,
+            stmt,
+            narrowForOfArm(info.unionId, tag, arm, srcRef(), loc),
+            arm,
+          );
+          break;
+        case "collectionIterator": {
+          const loop = lowerForOfCollectionCursor(
+            lowerer,
+            stmt,
+            narrowForOfArm(info.unionId, tag, arm, srcRef(), loc),
+          );
+          if (loop === null) throw new PoisonError();
+          direct = loop;
+          break;
+        }
+        case "string":
+          direct = stringLoop(narrowForOfArm(info.unionId, tag, arm, srcRef(), loc));
+          break;
+        default:
+          continue;
+      }
+      nonArray = [
+        {
+          kind: "if",
+          cond: {
+            kind: "unionIsTag",
+            unionId: info.unionId,
+            tag,
+            negated: false,
+            value: srcRef(),
+            type: BOOL,
+            loc,
+          },
+          then: [direct],
+          else_: nonArray,
+          loc,
+        },
+      ];
+    }
     return {
       kind: "block",
       body: [
@@ -360,7 +477,7 @@ export function lowerForOfIterable(
             },
             arrayLoop,
           ],
-          else_: [generatorLoop(srcRef())],
+          else_: nonArray,
           loc,
         },
       ],

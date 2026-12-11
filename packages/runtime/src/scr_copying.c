@@ -60,6 +60,7 @@ static uint64_t copying_arr_retain_slot(const ScrArr *a, uint64_t slot) {
 
 ScrArr *scr_arr_to_reversed(const ScrArr *a) {
   ScrArr *out = copying_arr_new_like(a, a->len);
+  if (!out) return NULL;
   copying_arr_append_range(out, a, 0, a->len, true);
   return out;
 }
@@ -79,6 +80,7 @@ ScrArr *scr_arr_to_spliced(const ScrArr *a, double start,
   }
   size_t out_len = a->len - ndelete + items->len;
   ScrArr *out = copying_arr_new_like(a, out_len);
+  if (!out) return NULL;
   copying_arr_append_range(out, a, 0, from, false);
   copying_arr_append_range(out, items, 0, items->len, false);
   copying_arr_append_range(out, a, from + ndelete, a->len - from - ndelete, false);
@@ -106,6 +108,7 @@ ScrArr *scr_arr_with_f64(ScrArr *a, double index, double value) {
   size_t i;
   if (!copying_arr_with_index(a, index, &i)) return NULL;
   ScrArr *out = copying_arr_new_like(a, a->len);
+  if (!out) return NULL;
   copying_arr_append_range(out, a, 0, a->len, false);
   scr_arr_set_f64(out, (double)i, value);
   return out;
@@ -115,6 +118,7 @@ ScrArr *scr_arr_with_bool(ScrArr *a, double index, bool value) {
   size_t i;
   if (!copying_arr_with_index(a, index, &i)) return NULL;
   ScrArr *out = copying_arr_new_like(a, a->len);
+  if (!out) return NULL;
   copying_arr_append_range(out, a, 0, a->len, false);
   scr_arr_set_bool(out, (double)i, value);
   return out;
@@ -124,6 +128,7 @@ ScrArr *scr_arr_with_ref(ScrArr *a, double index, void *value) {
   size_t i;
   if (!copying_arr_with_index(a, index, &i)) return NULL;
   ScrArr *out = copying_arr_new_like(a, a->len);
+  if (!out) return NULL;
   copying_arr_append_range(out, a, 0, a->len, false);
   uint64_t retained =
       copying_arr_retain_slot(a, copying_slot_from_ptr(value));
@@ -135,6 +140,7 @@ ScrArr *scr_arr_with_undefined(ScrArr *a, double index) {
   size_t i;
   if (!copying_arr_with_index(a, index, &i)) return NULL;
   ScrArr *out = copying_arr_new_like(a, a->len);
+  if (!out) return NULL;
   copying_arr_append_range(out, a, 0, a->len, false);
   scr_arr_set_undefined(out, (double)i);
   return out;
@@ -143,6 +149,7 @@ ScrArr *scr_arr_with_undefined(ScrArr *a, double index) {
 ScrBytes *scr_bytes_to_reversed(const ScrBytes *b) {
   SCR_BYTES_SNAPSHOT(b);
   ScrBytes *out = scr_bytes_new(b->elem, (double)b->len);
+  if (!out) return NULL;
   size_t width = scr_bytes_elem_size(b->elem);
   /* Copy the stored representation without numeric conversion. Views may
    * be unaligned, so fixed-width memcpy preserves both alignment safety

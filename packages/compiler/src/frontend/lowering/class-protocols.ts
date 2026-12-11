@@ -1469,6 +1469,21 @@ export class ClassProtocols {
     }[] = [];
     /** Expressions whose values are observed as whole objects. */
     const observed: ts.Expression[] = [];
+    /** How each `observed` expression is observed for dictionary-view
+     * analysis: pure own-property / prototype-free reads ("value"), strict
+     * equality ("strictEq", paired with the sibling operand in observedPeers),
+     * or general identity / metadata observation ("identity"). */
+    const observedKinds: ("identity" | "value" | "strictEq")[] = [];
+    const observedPeers: (ts.Expression | undefined)[] = [];
+    const pushObserved = (
+      expr: ts.Expression,
+      kind: "identity" | "value" | "strictEq",
+      peer?: ts.Expression,
+    ): void => {
+      observed.push(expr);
+      observedKinds.push(kind);
+      observedPeers.push(peer);
+    };
     /** Receivers whose type arguments or elements are observed (Set and Map
      * keys, array search haystacks). */
     const observedContainers: ts.Expression[] = [];
@@ -1520,10 +1535,22 @@ export class ClassProtocols {
           !isNullishLiteral(node.right) &&
           !isPrimitiveLiteral(node.left) &&
           !isPrimitiveLiteral(node.right)
-        )
-          observed.push(node.left, node.right);
-        else if (op === ts.SyntaxKind.InstanceOfKeyword) observed.push(node.left);
-        else if (op === ts.SyntaxKind.InKeyword) observed.push(node.right);
+        ) {
+          const strict =
+            op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+            op === ts.SyntaxKind.ExclamationEqualsEqualsToken;
+          pushObserved(
+            node.left,
+            strict ? "strictEq" : "identity",
+            strict ? node.right : undefined,
+          );
+          pushObserved(
+            node.right,
+            strict ? "strictEq" : "identity",
+            strict ? node.left : undefined,
+          );
+        } else if (op === ts.SyntaxKind.InstanceOfKeyword) pushObserved(node.left, "value");
+        else if (op === ts.SyntaxKind.InKeyword) pushObserved(node.right, "value");
         else if (op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment)
           write(node.left);
       } else if (
@@ -1534,17 +1561,22 @@ export class ClassProtocols {
         write(node.operand);
       } else if (ts.isDeleteExpression(node)) {
         write(node.expression);
-      } else if (ts.isSpreadAssignment(node) || ts.isTemplateSpan(node)) {
-        observed.push(node.expression);
+      } else if (ts.isSpreadAssignment(node)) {
+        pushObserved(node.expression, "value");
+      } else if (ts.isTemplateSpan(node)) {
+        pushObserved(node.expression, "identity");
       } else if (ts.isForInStatement(node)) {
-        observed.push(node.expression);
+        pushObserved(node.expression, "value");
       } else if (ts.isSwitchStatement(node)) {
         // `switch` matches its cases with ===.
         const cases = node.caseBlock.clauses.nodes
           .filter(ts.isCaseClause)
           .map((clause) => clause.expression)
           .filter((expr) => !isNullishLiteral(expr) && !isPrimitiveLiteral(expr));
-        if (cases.length > 0) observed.push(node.expression, ...cases);
+        if (cases.length > 0) {
+          pushObserved(node.expression, "identity");
+          for (const expr of cases) pushObserved(expr, "identity");
+        }
       } else if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
         const callee = node.expression;
         const args = node.arguments?.nodes ?? [];
@@ -1559,12 +1591,21 @@ export class ClassProtocols {
             (OBSERVER_FUNCTIONS.has(callee.text) ||
               (ts.isNewExpression(node) && IDENTITY_CONSTRUCTORS.has(callee.text))))
         ) {
-          observed.push(...args.filter((arg) => !ts.isSpreadElement(arg)));
+          const pureOwnKeyRead =
+            owner === "Object" &&
+            (member === "keys" || member === "values" || member === "entries");
+          for (const arg of args) {
+            if (!ts.isSpreadElement(arg)) pushObserved(arg, pureOwnKeyRead ? "value" : "identity");
+          }
           // Object.assign(target, ...) and Object.defineProperty write the target.
           if (owner === "Object" && args[0] !== undefined && OBJECT_WRITERS.has(member ?? ""))
             writes.push({ receiver: args[0], name: null });
         } else if (member !== null && IDENTITY_METHODS.has(member)) {
-          observed.push(...args.filter((arg) => !ts.isSpreadElement(arg)));
+          // Only args[0] is compared by identity (the key/element/search
+          // needle); args[1] of Map#set(k, v) or indexOf(x, fromIndex) is a
+          // stored value or numeric offset, not an identity probe.
+          const first = args[0];
+          if (first !== undefined && !ts.isSpreadElement(first)) pushObserved(first, "identity");
           observedContainers.push((callee as ts.PropertyAccessExpression).expression);
         } else {
           for (const arg of args) {
@@ -1695,7 +1736,17 @@ export class ClassProtocols {
         else if (names !== "all") names.add(name);
       }
     }
-    this.markDictionaryViews(sites, sourceNodes, observedNodes, writeNodes);
+    this.markDictionaryViews(
+      sites,
+      sourceNodes,
+      observed,
+      observedNodes,
+      observedKinds,
+      observedPeers,
+      writes,
+      writeNodes,
+      facts.written,
+    );
     for (let i = 0; i < looseArguments.length; i++) {
       const type = typeOf(looseNodes[i]!);
       if (type === undefined) continue;
@@ -2184,7 +2235,10 @@ export class ClassProtocols {
    * structural type. */
   private originsOf(source: ts.Type, facts: FlowFacts): Set<ts.Symbol> {
     const out = new Set<ts.Symbol>();
+    const seen = new Set<ts.Type>();
     const add = (type: ts.Type): void => {
+      if (seen.has(type)) return;
+      seen.add(type);
       if (type.isUnionType() || type.isIntersectionType()) {
         for (const part of ts.constituentTypes(type)) add(part);
         return;
@@ -2687,8 +2741,13 @@ export class ClassProtocols {
       contextual?: ts.Expression;
     }[],
     sourceNodes: readonly ts.Expression[],
+    observed: readonly ts.Expression[],
     observedNodes: readonly ts.Expression[],
+    observedKinds: readonly ("identity" | "value" | "strictEq")[],
+    observedPeers: readonly (ts.Expression | undefined)[],
+    writes: readonly { receiver: ts.Expression; name: string | null }[],
     writeNodes: readonly ts.Expression[],
+    written: ReadonlyMap<ts.Symbol, Set<string> | "all">,
   ): void {
     // The calls the sites' arguments belong to, by callee name, built on
     // first use.
@@ -2740,7 +2799,49 @@ export class ClassProtocols {
         }),
       ),
     );
-    const received = new Set<ts.Type>();
+    let recordWrites: { type: ts.Type; name: string | null }[] | null = null;
+    const writtenRecordTargets = (): readonly { type: ts.Type; name: string | null }[] => {
+      if (recordWrites === null) {
+        recordWrites = [];
+        for (let i = 0; i < writeNodes.length; i++) {
+          const targetType = attempt(() => this.checker.getTypeAtLocation(writeNodes[i]!));
+          if (targetType === undefined) continue;
+          const parts = targetType.isUnionType() ? ts.constituentTypes(targetType) : [targetType];
+          for (const part of parts) {
+            if (this.isRecordWithFields(part)) {
+              recordWrites.push({ type: part, name: writes[i]!.name });
+            }
+          }
+        }
+      }
+      return recordWrites;
+    };
+    /** Whether `type` is a plain, accessor-free record whose fields are never
+     * written in the program. A dictionary copy of such a record has the same
+     * own enumerable properties and prototype as the original, so pure own-key
+     * reads (Object.keys/values/entries, for-in, in, spread, instanceof) give
+     * identical answers; only dictionary writes or identity observations can
+     * distinguish the copy. */
+    const isImmutablePlainRecord = (type: ts.Type | undefined): boolean => {
+      if (type === undefined || !this.isRecordWithFields(type)) return false;
+      const props = this.checker.getPropertiesOfType(type);
+      for (const prop of props) {
+        if ((prop.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)) !== 0)
+          return false;
+      }
+      const sym = type.getSymbol();
+      if (sym !== undefined && written.has(sym)) return false;
+      const propNames = new Set(props.map((p) => ts.symbolName(p)));
+      for (const entry of writtenRecordTargets()) {
+        if (entry.name !== null && !propNames.has(entry.name)) continue;
+        if (attempt(() => this.checker.isTypeAssignableTo(type, entry.type)) === true) return false;
+      }
+      return true;
+    };
+    // Dictionary value types receiving live/mutable/class sources vs only
+    // immutable plain records.
+    const receivedLive = new Set<ts.Type>();
+    const receivedPlain = new Set<ts.Type>();
     const proxied = new Set<ts.Type>();
     const proxiedIndexed: ts.Type[] = [];
     for (const { index, sourceType, proxy } of candidates) {
@@ -2760,23 +2861,65 @@ export class ClassProtocols {
         if (value === undefined || (value.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any)) !== 0)
           continue;
         if (proxy) proxied.add(value);
-        else if (sourceType === undefined || this.dictionaryValueType(sourceType) !== value)
-          received.add(value);
+        else if (sourceType === undefined || this.dictionaryValueType(sourceType) !== value) {
+          if (isImmutablePlainRecord(sourceType)) receivedPlain.add(value);
+          else receivedLive.add(value);
+        }
       }
     }
-    if (received.size === 0 && proxied.size === 0 && proxiedIndexed.length === 0) return;
-    // The dictionary values the program writes through or observes.
-    const seen = new Set<ts.Type>();
-    for (const node of [...writeNodes, ...observedNodes]) {
+    if (
+      receivedLive.size === 0 &&
+      receivedPlain.size === 0 &&
+      proxied.size === 0 &&
+      proxiedIndexed.length === 0
+    )
+      return;
+    // The dictionary values the program writes through or observes: `seenAny`
+    // covers every observation (needed when a class instance or mutable record
+    // flows in), while `seenIdentity` covers writes and genuine identity
+    // observations (pure own-property reads and comparisons against a fresh
+    // object-literal const sentinel of the same dictionary type cannot tell an
+    // immutable plain record from its dictionary copy).
+    const seenAny = new Set<ts.Type>();
+    const seenIdentity = new Set<ts.Type>();
+    for (const node of writeNodes) {
       const type = attempt(() => this.checker.getTypeAtLocation(node));
       const parts =
         type === undefined ? [] : type.isUnionType() ? ts.constituentTypes(type) : [type];
       for (const part of parts) {
         const value = this.dictionaryValueType(part);
-        if (value !== undefined) seen.add(value);
+        if (value !== undefined) {
+          seenAny.add(value);
+          seenIdentity.add(value);
+        }
       }
     }
-    for (const value of received) if (seen.has(value)) this.dictionaryViews.add(value);
+    for (let i = 0; i < observedNodes.length; i++) {
+      const node = observedNodes[i]!;
+      const kind = observedKinds[i]!;
+      const type = attempt(() => this.checker.getTypeAtLocation(node));
+      const parts =
+        type === undefined ? [] : type.isUnionType() ? ts.constituentTypes(type) : [type];
+      for (const part of parts) {
+        const value = this.dictionaryValueType(part);
+        if (value === undefined) continue;
+        seenAny.add(value);
+        if (kind === "identity") {
+          seenIdentity.add(value);
+        } else if (kind === "strictEq") {
+          const expr = observed[i]!;
+          const peer = observedPeers[i];
+          if (
+            !this.isFreshDictionarySentinel(expr, value) &&
+            (peer === undefined || !this.isFreshDictionarySentinel(peer, value))
+          ) {
+            seenIdentity.add(value);
+          }
+        }
+      }
+    }
+    for (const value of receivedLive) if (seenAny.has(value)) this.dictionaryViews.add(value);
+    for (const value of receivedPlain) if (seenIdentity.has(value)) this.dictionaryViews.add(value);
     for (const value of proxied) this.dictionaryViews.add(value);
     for (const type of proxiedIndexed) {
       this.indexedViews.add(type);
@@ -2801,6 +2944,30 @@ export class ClassProtocols {
     return this.checker
       .getIndexInfosOfType(type)
       .some((index) => (index.keyType.flags & ts.TypeFlags.Number) !== 0);
+  }
+
+  /** Whether `expr` names a `const` binding initialized directly with a fresh
+   * object literal whose type is already a dictionary of `value`. Such a
+   * sentinel never aliases an existing non-dictionary record, so `x === expr`
+   * gives the same answer whether converted records are copied or live. */
+  private isFreshDictionarySentinel(expr: ts.Expression, value: ts.Type): boolean {
+    let current = expr;
+    while (ts.isParenthesizedExpression(current)) current = current.expression;
+    if (!ts.isIdentifier(current)) return false;
+    const decl = attempt(() => this.checker.getSymbolAtLocation(current))?.valueDeclaration;
+    if (
+      decl === undefined ||
+      !ts.isVariableDeclaration(decl) ||
+      !ts.isVariableDeclarationList(decl.parent) ||
+      (decl.parent.flags & ts.NodeFlags.Const) === 0 ||
+      decl.initializer === undefined
+    )
+      return false;
+    let init = decl.initializer;
+    while (ts.isParenthesizedExpression(init)) init = init.expression;
+    if (!ts.isObjectLiteralExpression(init)) return false;
+    const type = attempt(() => this.checker.getTypeAtLocation(current));
+    return type !== undefined && this.dictionaryValueType(type) === value;
   }
 
   /** `new Proxy(target, handler)` over the standard library's Proxy
@@ -3020,13 +3187,19 @@ export class ClassProtocols {
     );
   }
 
-  private carriesIdentity(type: ts.Type, marked: ReadonlySet<ts.Symbol>): boolean {
+  private carriesIdentity(
+    type: ts.Type,
+    marked: ReadonlySet<ts.Symbol>,
+    seen: Set<ts.Type> = new Set(),
+  ): boolean {
+    if (seen.has(type)) return false;
+    seen.add(type);
     if (type.isUnionType() || type.isIntersectionType())
-      return ts.constituentTypes(type).some((part) => this.carriesIdentity(part, marked));
+      return ts.constituentTypes(type).some((part) => this.carriesIdentity(part, marked, seen));
     if ((type.flags & ts.TypeFlags.Object) === 0) return false;
     if (this.checker.isArrayType(type)) {
       const [element] = this.checker.getTypeArguments(type as ts.TypeReference);
-      return element !== undefined && this.carriesIdentity(element, marked);
+      return element !== undefined && this.carriesIdentity(element, marked, seen);
     }
     if (this.isProgramClassInstance(type)) return true;
     // A Map or Set is a live collection: a record built from it answers the
@@ -3081,13 +3254,22 @@ export class ClassProtocols {
     marked: Set<ts.Symbol>,
     site: { node: ts.CallExpression | ts.NewExpression; index: number } | null,
     record: boolean,
+    seen: Map<ts.Type, Set<ts.Type>> = new Map(),
   ): boolean {
+    let seenTargets = seen.get(source);
+    if (seenTargets !== undefined) {
+      if (seenTargets.has(target)) return false;
+      seenTargets.add(target);
+    } else {
+      seenTargets = new Set([target]);
+      seen.set(source, seenTargets);
+    }
     if (source.isUnionType()) {
       let changed = false;
       for (const part of ts.constituentTypes(source))
         if (
           this.carriesIdentity(part, marked) &&
-          this.markTarget(part, target, marked, site, false)
+          this.markTarget(part, target, marked, site, false, seen)
         )
           changed = true;
       return changed;
@@ -3106,14 +3288,16 @@ export class ClassProtocols {
       }
       let changed = false;
       for (const part of accepting)
-        if (this.markTarget(source, part, marked, site, false)) changed = true;
+        if (this.markTarget(source, part, marked, site, false, seen)) changed = true;
       return changed;
     }
     if (this.checker.isArrayType(source) && this.checker.isArrayType(target)) {
       const [from] = this.checker.getTypeArguments(source as ts.TypeReference);
       const [to] = this.checker.getTypeArguments(target as ts.TypeReference);
       return (
-        from !== undefined && to !== undefined && this.markTarget(from, to, marked, site, false)
+        from !== undefined &&
+        to !== undefined &&
+        this.markTarget(from, to, marked, site, false, seen)
       );
     }
     if (!this.isStructuralTarget(target)) return false;

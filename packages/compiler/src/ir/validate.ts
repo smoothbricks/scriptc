@@ -5,6 +5,7 @@
  */
 import { validByteNumberToken } from "./byte-numbers.js";
 import { localScopeUses } from "./local-scopes.js";
+import { parseProbePrototype } from "./probe-prototype.js";
 import type {
   IrClassDef,
   IrExpr,
@@ -34,6 +35,7 @@ import {
   F64,
   ffiClassType,
   ffiSourceParamTypes,
+  isFfiBorrowedReturn,
   funcHiddenParamCount,
   isDirentShape,
   isDynTypedRefType,
@@ -48,6 +50,7 @@ import {
   isSupportedArrayElem,
   isSupportedIndexValue,
   isSupportedMapKey,
+  collectionCursorBackingClosed,
   isSupportedMapValue,
   isSupportedSetElem,
   isUnitType,
@@ -1191,6 +1194,8 @@ function validateFunction(
   // return type is frontend breakage (mapType never produces them).
   for (const l of fn.locals) {
     if (l.tdz && !l.boxed) err(`TDZ local "${l.name}" must be boxed`, fn.loc);
+    if (l.stackCell && !l.boxed) err(`stackCell local "${l.name}" must be boxed`, fn.loc);
+    if (l.stackCell && l.tdz) err(`stackCell local "${l.name}" cannot be TDZ`, fn.loc);
     if (isUnitType(l.type)) err(`local "${l.name}" has bare unit type ${l.type.kind}`, fn.loc);
   }
   if (isUnitType(fn.returnType)) {
@@ -1202,8 +1207,17 @@ function validateFunction(
   for (const p of fn.params) {
     if (p.type.kind === "caught" && !fn.name.startsWith("%caught."))
       err(`param "${p.name}" is caught-typed`, fn.loc);
-    if (!locals.has(p.localId)) {
+    const local = locals.get(p.localId);
+    if (!local) {
       err(`param "${p.name}" has no local entry "${p.localId}"`, fn.loc);
+    } else if (p.byRef !== undefined) {
+      if (fn.async || fn.generator !== undefined)
+        err(`byRef param "${p.name}" is not allowed on async/generator functions`, fn.loc);
+      if (!local.boxed) err(`byRef param "${p.name}" local "${p.localId}" must be boxed`, fn.loc);
+      if (p.byRef === "slot" && !local.stackCell)
+        err(`byRef("slot") param "${p.name}" local "${p.localId}" must be stackCell`, fn.loc);
+      if (p.byRef === "box" && local.stackCell)
+        err(`byRef("box") param "${p.name}" local "${p.localId}" cannot be stackCell`, fn.loc);
     }
   }
   for (const c of [...(fn.captures ?? []), ...(fn.classCaptures ?? [])]) {
@@ -2348,25 +2362,33 @@ function validateFunction(
                                     ? { argTypes: [STRING, F64, F64, F64], minArgs: 4, result: F64 }
                                     : e.method === "dataViewNew"
                                       ? { argTypes: [F64, F64], minArgs: 0, result: BYTES_U8 }
-                                      : e.method.startsWith("dvSet")
+                                      : e.method === "bufferView"
                                         ? {
-                                            // dvSet*: [offset, value], the 8-bit setters take no littleEndian.
-                                            argTypes:
-                                              e.method === "dvSetUint8" || e.method === "dvSetInt8"
-                                                ? [F64, F64]
-                                                : [F64, F64, BOOL],
-                                            minArgs: 2,
-                                            result: VOID,
+                                            argTypes: [F64, F64],
+                                            minArgs: 0,
+                                            result: e.type.kind === "bytes" ? e.type : BYTES_U8,
                                           }
-                                        : {
-                                            // dvGet*: the 8-bit getters take no littleEndian.
-                                            argTypes:
-                                              e.method === "dvGetUint8" || e.method === "dvGetInt8"
-                                                ? [F64]
-                                                : [F64, BOOL],
-                                            minArgs: 1,
-                                            result: F64,
-                                          });
+                                        : e.method.startsWith("dvSet")
+                                          ? {
+                                              // dvSet*: [offset, value], the 8-bit setters take no littleEndian.
+                                              argTypes:
+                                                e.method === "dvSetUint8" ||
+                                                e.method === "dvSetInt8"
+                                                  ? [F64, F64]
+                                                  : [F64, F64, BOOL],
+                                              minArgs: 2,
+                                              result: VOID,
+                                            }
+                                          : {
+                                              // dvGet*: the 8-bit getters take no littleEndian.
+                                              argTypes:
+                                                e.method === "dvGetUint8" ||
+                                                e.method === "dvGetInt8"
+                                                  ? [F64]
+                                                  : [F64, BOOL],
+                                              minArgs: 1,
+                                              result: F64,
+                                            });
         if (e.args.length < sig.minArgs || e.args.length > sig.argTypes.length) {
           err(`bytesIntrinsic ${e.method}: ${e.args.length} args`, e.loc);
         }
@@ -2836,7 +2858,32 @@ function validateFunction(
         }
         e.args.forEach((a, i) => {
           const p = callee.params[i];
-          if (p) expectType(a, p.type, `call ${e.callee} arg ${i}`);
+          if (p) {
+            expectType(a, p.type, `call ${e.callee} arg ${i}`);
+            if (p.byRef !== undefined) {
+              if (a.kind !== "varRef") {
+                err(`call ${e.callee} byRef arg ${i} must be a varRef`, e.loc);
+              } else {
+                const callerLocal = locals.get(a.localId);
+                if (!callerLocal || !callerLocal.boxed) {
+                  err(
+                    `call ${e.callee} byRef arg ${i} local "${a.localId}" must be a boxed local`,
+                    e.loc,
+                  );
+                } else if (p.byRef === "slot" && !callerLocal.stackCell) {
+                  err(
+                    `call ${e.callee} byRef("slot") arg ${i} local "${a.localId}" must be stackCell`,
+                    e.loc,
+                  );
+                } else if (p.byRef === "box" && callerLocal.stackCell) {
+                  err(
+                    `call ${e.callee} byRef("box") arg ${i} local "${a.localId}" cannot be stackCell`,
+                    e.loc,
+                  );
+                }
+              }
+            }
+          }
         });
         const expected = callSiteReturnType(callee);
         if (!typeEquals(e.type, expected)) {
@@ -2864,9 +2911,21 @@ function validateFunction(
             expectType(arg, expectedParam, `FFI call ${e.import} arg ${i}`);
           }
         });
-        const expected = ffiClassType(entry.returns);
+        const returns = entry.returns;
+        if (isFfiBorrowedReturn(returns)) {
+          // The declaration's `Uint8Array | null` (frontend native-ffi.ts).
+          const arms = e.type.kind === "union" ? (unions.get(e.type.unionId)?.arms ?? []) : [];
+          if (
+            arms.length !== 2 ||
+            !arms.some((arm) => typeEquals(arm, BYTES_U8)) ||
+            !arms.some((arm) => arm.kind === "nullT")
+          )
+            err(`FFI call ${e.import} type is not Uint8Array | null for borrowed-bytes`, e.loc);
+          break;
+        }
+        const expected = ffiClassType(returns);
         if (!typeEquals(e.type, expected)) {
-          err(`FFI call ${e.import} type ${e.type.kind} != return class ${entry.returns}`, e.loc);
+          err(`FFI call ${e.import} type ${e.type.kind} != return class ${returns}`, e.loc);
         }
         break;
       }
@@ -4247,6 +4306,142 @@ function validateFunction(
       }
       return;
     }
+    if (e.name === "experimental.comptimeHoleU32") {
+      if (e.args.length !== 2)
+        err("experimental.comptimeHoleU32 takes exactly two arguments", e.loc);
+      for (const a of e.args) {
+        checkExpr(a);
+        if (a.type.kind !== "f64") err("experimental.comptimeHoleU32 arguments must be f64", a.loc);
+      }
+      if (e.type.kind !== "f64") err("experimental.comptimeHoleU32 must have type f64", e.loc);
+      return;
+    }
+    if (e.name === "bytes.firstEqual") {
+      if (e.args.length !== 6) err("bytes.firstEqual takes exactly six arguments", e.loc);
+      for (const a of e.args) checkExpr(a);
+      const [receiver, base, end, needle, width, tail] = e.args;
+      if (receiver?.type.kind !== "bytes" || receiver.type.elem !== "u8")
+        err("bytes.firstEqual receiver must be u8 bytes", e.loc);
+      for (const a of [base, end, needle])
+        if (a?.type.kind !== "f64") err("bytes.firstEqual operands must be f64", e.loc);
+      if (width?.kind !== "numLit" || (width.value !== 4 && width.value !== 16))
+        err("bytes.firstEqual width must be the literal 4 or 16", e.loc);
+      if (tail?.kind !== "numLit" || (tail.value !== 0 && tail.value !== 1))
+        err("bytes.firstEqual tail must be the literal 0 or 1", e.loc);
+      if (e.type.kind !== "f64") err("bytes.firstEqual must have type f64", e.loc);
+      return;
+    }
+    if (e.name === "experimental.popcnt32" || e.name === "experimental.ctz32") {
+      if (e.args.length !== 1) err(`${e.name} takes exactly one argument`, e.loc);
+      for (const a of e.args) {
+        checkExpr(a);
+        if (a.type.kind !== "f64") err(`${e.name} argument must be f64`, a.loc);
+      }
+      if (e.type.kind !== "f64") err(`${e.name} must have type f64`, e.loc);
+      return;
+    }
+    if (e.name === "experimental.popcnt64" || e.name === "experimental.ctz64") {
+      if (e.args.length !== 1) err(`${e.name} takes exactly one argument`, e.loc);
+      for (const a of e.args) {
+        checkExpr(a);
+        if (a.type.kind !== "bigint") err(`${e.name} argument must be bigint`, a.loc);
+      }
+      if (e.type.kind !== "f64") err(`${e.name} must have type f64`, e.loc);
+      return;
+    }
+    if (e.name === "experimental.pointerSize" || e.name === "experimental.wasmMemorySize") {
+      if (e.args.length !== 0) err(`${e.name} takes no arguments`, e.loc);
+      if (e.type.kind !== "f64") err(`${e.name} must have type f64`, e.loc);
+      return;
+    }
+    if (e.name === "experimental.wasmMemoryGrow") {
+      if (e.args.length !== 1) err("experimental.wasmMemoryGrow takes exactly one argument", e.loc);
+      for (const a of e.args) {
+        checkExpr(a);
+        if (a.type.kind !== "f64") err("experimental.wasmMemoryGrow argument must be f64", a.loc);
+      }
+      if (e.type.kind !== "f64") err("experimental.wasmMemoryGrow must have type f64", e.loc);
+      return;
+    }
+    if (e.name === "experimental.wasmLinearMemoryView") {
+      if (e.args.length !== 0) err("experimental.wasmLinearMemoryView takes no arguments", e.loc);
+      if (e.type.kind !== "bytes" || e.type.elem !== "u8")
+        err("experimental.wasmLinearMemoryView must have type u8 bytes", e.loc);
+      return;
+    }
+    if (e.name === "experimental.externalBytesView") {
+      if (e.args.length !== 2)
+        err("experimental.externalBytesView takes exactly two arguments", e.loc);
+      for (const a of e.args) checkExpr(a);
+      if (e.args[0] && e.args[0].type.kind !== "f64" && e.args[0].type.kind !== "bigint")
+        err("experimental.externalBytesView ptr argument must be f64 or bigint", e.args[0].loc);
+      if (e.args[1] && e.args[1].type.kind !== "f64")
+        err("experimental.externalBytesView length argument must be f64", e.args[1].loc);
+      if (e.type.kind !== "bytes" || e.type.elem !== "u8")
+        err("experimental.externalBytesView must have type u8 bytes", e.loc);
+      return;
+    }
+    if (e.name === "experimental.updateExternalBytesView") {
+      if (e.args.length !== 3)
+        err("experimental.updateExternalBytesView takes exactly three arguments", e.loc);
+      for (const a of e.args) checkExpr(a);
+      if (e.args[0] && (e.args[0].type.kind !== "bytes" || e.args[0].type.elem !== "u8"))
+        err("experimental.updateExternalBytesView view must be u8 bytes", e.args[0].loc);
+      if (e.args[1] && e.args[1].type.kind !== "f64" && e.args[1].type.kind !== "bigint")
+        err(
+          "experimental.updateExternalBytesView ptr argument must be f64 or bigint",
+          e.args[1].loc,
+        );
+      if (e.args[2] && e.args[2].type.kind !== "f64")
+        err("experimental.updateExternalBytesView length argument must be f64", e.args[2].loc);
+      if (e.type.kind !== "void")
+        err("experimental.updateExternalBytesView must have type void", e.loc);
+      return;
+    }
+    if (e.name === "experimental.probeEnabled") {
+      if (e.args.length !== 2) err("experimental.probeEnabled takes exactly two arguments", e.loc);
+      for (const a of e.args) {
+        checkExpr(a);
+        if (a.kind !== "strLit")
+          err("experimental.probeEnabled arguments must be string literals", a.loc);
+      }
+      if (e.type.kind !== "f64") err("experimental.probeEnabled must have type f64", e.loc);
+      return;
+    }
+    if (e.name === "experimental.probeFire") {
+      if (e.args.length < 2 || e.args.length > 8)
+        err("experimental.probeFire takes 2 to 8 arguments", e.loc);
+      const proto = e.args[1]?.kind === "strLit" ? parseProbePrototype(e.args[1].value) : null;
+      if (typeof proto === "string") err(`experimental.probeFire ${proto}`, e.loc);
+      const wire = proto !== null && typeof proto !== "string" ? proto.wire : null;
+      if (wire !== null && wire.length !== e.args.length - 2)
+        err("experimental.probeFire prototype arity differs from its payload", e.loc);
+      for (let i = 0; i < e.args.length; i++) {
+        const a = e.args[i]!;
+        checkExpr(a);
+        if (i < 2) {
+          if (a.kind !== "strLit")
+            err("experimental.probeFire provider and name must be string literals", a.loc);
+          continue;
+        }
+        const w = wire?.[i - 2];
+        const numeric = a.type.kind === "f64" || a.type.kind === "bigint";
+        if (w === "char*") {
+          const bytes = a.kind === "varRef" && a.type.kind === "bytes" && a.type.elem === "u8";
+          if (a.kind !== "strLit" && !bytes)
+            err(
+              "experimental.probeFire char* payload must be a string literal or a u8 bytes variable",
+              a.loc,
+            );
+        } else if (w === "uint8_t" || w === "uint32_t") {
+          if (a.type.kind !== "f64") err(`experimental.probeFire ${w} payload must be f64`, a.loc);
+        } else if (!numeric) {
+          err("experimental.probeFire payload arguments must be f64 or bigint", a.loc);
+        }
+      }
+      if (e.type.kind !== "void") err("experimental.probeFire must have type void", e.loc);
+      return;
+    }
     if (e.name === "module.await") {
       if (e.args.length !== 1) err("module.await takes exactly one argument", e.loc);
       for (const a of e.args) {
@@ -4499,7 +4694,35 @@ function validateFunction(
     // The server listeners() entries answer the event's listener array,
     // whose element signature the event (a literal at the call site)
     // selects; their own check below requires a func array.
+    if (e.fn === "dyn.newCollectionIterator") {
+      const source = e.args[0]?.type;
+      const set = e.args[1];
+      const keys = e.args[2];
+      const lane =
+        source?.kind === "set"
+          ? source.elem.kind
+          : source?.kind === "map" && keys?.kind === "boolLit"
+            ? keys.value
+              ? source.key.kind
+              : source.value.kind
+            : null;
+      if (
+        lane === null ||
+        e.type.kind !== "collectionIterator" ||
+        e.type.elem !== lane ||
+        set?.kind !== "boolLit" ||
+        set.value !== (source?.kind === "set") ||
+        keys?.kind !== "boolLit"
+      )
+        err("collection cursor must be built from an exact typed Map/Set projection", e.loc);
+
+      if (source && !collectionCursorBackingClosed(source))
+        err("collection backing can retain its own cursor", e.loc);
+    }
+    if (e.fn === "dyn.stepCollectionIterator" && e.args[0]?.type.kind !== "collectionIterator")
+      err("collection cursor stepping requires a typed collection iterator", e.loc);
     const variableResult =
+      e.fn === "dyn.newCollectionIterator" ||
       e.fn === "net.serverListeners" ||
       e.fn === "http.serverListeners" ||
       // The typed encodeInto answers the call site's own { read, written }
