@@ -776,7 +776,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         )
       : {};
   const slotFacts =
-    provenGets.provenBytesGets !== undefined ? { ...rawSlotFacts, ...provenGets } : rawSlotFacts;
+    provenGets.provenBytesGets !== undefined || provenGets.exprRanges !== undefined
+      ? { ...rawSlotFacts, ...provenGets }
+      : rawSlotFacts;
   emitter.lentSites = emitter.lentSitesOf(numericFn);
   emitter.attestedNonZeroDivisors =
     fnFacts !== null && emitter.factsIndex !== null

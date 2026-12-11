@@ -2,7 +2,11 @@
 import { InternalCompilerError } from "../../errors.js";
 import { undefinedArmTag } from "../../ir/analysis.js";
 import { DYN, F64, STRING, type IrExpr, type IrType } from "../../ir/ir.js";
-import { floorPowerOfTwoQuotient, floorQuotientRange } from "../../ir/integer-ranges.js";
+import {
+  floorPowerOfTwoQuotient,
+  floorQuotientRange,
+  withinInt32,
+} from "../../ir/integer-ranges.js";
 import { mangleRecordNew } from "../mangle.js";
 import { arrNewCall, traceArg, vAdapters } from "./shapes.js";
 import type { LlvmEmitterContext, LibCallExpr, LlValue } from "./expr-context.js";
@@ -1608,7 +1612,37 @@ export function emitPrimitiveLibCall(host: LlvmEmitterContext, e: LibCallExpr): 
     return { name: t, type: e.type };
   }
   if (e.fn === "math.trunc") {
-    const v = host.emitExpr(e.args[0]!);
+    const arg = e.args[0]!;
+    if (arg.kind === "bin" && arg.op === "/") {
+      const dividend = host.emitExpr(arg.left);
+      const divisor = host.emitExpr(arg.right);
+      const lInt = exactInteger(host, dividend, arg.left);
+      const rInt = exactInteger(host, divisor, arg.right);
+      if (
+        lInt !== null &&
+        rInt !== null &&
+        withinInt32(lInt.range) &&
+        withinInt32(rInt.range) &&
+        lInt.range.min >= 0 &&
+        rInt.range.min > 0
+      ) {
+        const divided = B.tmp();
+        B.line(`${divided} = udiv i64 ${widenInteger(host, lInt)}, ${widenInteger(host, rInt)}`);
+        return integerNumber(
+          host,
+          divided,
+          {
+            min: Math.trunc(lInt.range.min / rInt.range.max),
+            max: Math.trunc(lInt.range.max / rInt.range.min),
+          },
+          e.type,
+        );
+      }
+      const divided = B.tmp();
+      B.line(`${divided} = fdiv double ${dividend.name}, ${divisor.name}`);
+      return { name: emitTruncF64(host, divided), type: e.type };
+    }
+    const v = host.emitExpr(arg);
     return { name: emitTruncF64(host, v.name), type: e.type };
   }
   if (e.fn === "math.pow" && e.args[0]!.kind === "numLit" && e.args[0]!.value === 2) {

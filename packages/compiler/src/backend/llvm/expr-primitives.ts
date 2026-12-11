@@ -396,6 +396,66 @@ function emitIntegerQuotient(
   return integerNumber(host, number, result, e.type);
 }
 
+/**
+ * `(x / y) | 0` (or other ToInt32 bitwise identity) with a non-constant divisor
+ * `y`.
+ */
+function dynamicIntegerQuotient(e: ExprOf<"bin">): (IrExpr & { kind: "bin" }) | null {
+  if (e.op === ">>>") return null;
+  const value = bitwiseIdentityOperand(e);
+  const division = value === "left" ? e.left : value === "right" ? e.right : null;
+  if (division === null || division.kind !== "bin" || division.op !== "/") return null;
+  if (division.right.kind === "numLit") return null;
+  return division;
+}
+
+/**
+ * Lower `(x / y) | 0` directly to `udiv`/`sdiv i64` when both operands are
+ * proven exact int32 integers, `y` is proven non-zero (by range or attested
+ * proof), and `INT32_MIN / -1` is ruled out.
+ */
+function emitDynamicIntegerQuotient(
+  host: LlvmEmitterContext,
+  e: ExprOf<"bin">,
+  division: IrExpr & { kind: "bin" },
+  numerator: LlValue,
+  denominator: LlValue,
+): LlValue | null {
+  const lInt = exactInteger(host, numerator, division.left);
+  const rInt = exactInteger(host, denominator, division.right);
+  if (lInt === null || rInt === null) return null;
+  const lr = lInt.range;
+  const rr = rInt.range;
+  if (!withinInt32(lr) || !withinInt32(rr)) return null;
+  const nonZero = rr.min > 0 || rr.max < 0 || host.attestedNonZeroDivisors.has(division);
+  if (!nonZero) return null;
+  // Rule out INT32_MIN / -1 (whose real quotient is 2^31, outside int32).
+  if (lr.min <= -2147483648 && rr.min <= -1 && rr.max >= -1) return null;
+  let result: IntegerRange;
+  if (rr.min > 0) {
+    result = {
+      min: lr.min < 0 ? Math.trunc(lr.min / rr.min) : Math.trunc(lr.min / rr.max),
+      max: lr.max > 0 ? Math.trunc(lr.max / rr.min) : Math.trunc(lr.max / rr.max),
+    };
+  } else if (rr.max < 0) {
+    const a = Math.trunc(lr.min / rr.max);
+    const b = Math.trunc(lr.min / rr.min);
+    const c = Math.trunc(lr.max / rr.max);
+    const d = Math.trunc(lr.max / rr.min);
+    result = { min: Math.min(a, b, c, d), max: Math.max(a, b, c, d) };
+  } else {
+    result = INT32_RANGE;
+  }
+  if (!withinInt32(result)) return null;
+  const B = host.B;
+  const dividend = widenInteger(host, lInt);
+  const divisor = widenInteger(host, rInt);
+  const divided = B.tmp();
+  const op = lr.min >= 0 && rr.min > 0 ? "udiv" : "sdiv";
+  B.line(`${divided} = ${op} i64 ${dividend}, ${divisor}`);
+  return integerNumber(host, divided, result, e.type);
+}
+
 export function emitOperatorExpr(
   host: LlvmEmitterContext,
   e: ExprOf<"bin" | "unary" | "incDec" | "fieldIncDec" | "assignExpr" | "seqExpr">,
@@ -529,6 +589,19 @@ export function emitOperatorExpr(
           // emitting it after the dividend keeps left-to-right evaluation.
           if (shape.division === e.left) preLeft = value;
           else preRight = value;
+        } else {
+          const dynDiv = dynamicIntegerQuotient(e);
+          if (dynDiv !== null) {
+            const dividend = host.emitExpr(dynDiv.left);
+            const divisor = host.emitExpr(dynDiv.right);
+            const quotient = emitDynamicIntegerQuotient(host, e, dynDiv, dividend, divisor);
+            if (quotient !== null) return quotient;
+            const divided = B.tmp();
+            B.line(`${divided} = fdiv double ${dividend.name}, ${divisor.name}`);
+            const value: LlValue = { name: divided, type: dynDiv.type };
+            if (dynDiv === e.left) preLeft = value;
+            else preRight = value;
+          }
         }
       }
       const operands = identity

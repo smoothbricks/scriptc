@@ -6,7 +6,7 @@ import { stripCloneSuffix } from "../ir/clone-contracts.js";
 import { byteNumberAccess } from "../ir/byte-numbers.js";
 import { BYTES_ELEMENT_SIZE } from "../ir/ir.js";
 import type { IrClassDef, IrExpr, IrFunction, IrLocal, IrStmt, SrcLoc } from "../ir/ir.js";
-import type { IntegerSlotFacts } from "../ir/integer-ranges.js";
+import type { IntegerRange, IntegerSlotFacts } from "../ir/integer-ranges.js";
 import type { ByteSearchLoop } from "../ir/byte-search-loops.js";
 import { everyStmtList } from "../ir/traverse.js";
 import type {
@@ -18,6 +18,7 @@ import type {
   FunctionFacts,
   ModuleFacts,
   ProvenFacts,
+  ProvenIntegerRange,
   SourceBytes,
 } from "./facts.js";
 
@@ -236,8 +237,11 @@ export class FactsIndex {
     return nodes;
   }
 
-  /** Every `bigint.div` / `bigint.mod` node of `fn` whose divisor the facts
-   * prove non-zero, named by the operation's span or the divisor's. */
+  /**
+   * Every `bigint.div` / `bigint.mod` or numeric `/` / `%` node of `fn` whose
+   * divisor the facts prove non-zero, named by the operation's span or the
+   * divisor's.
+   */
   attestedNonZeroDivisors(fn: IrFunction, facts: FunctionFacts): Set<IrExpr> {
     const out = new Set<IrExpr>();
     if (!spendable(facts)) return out;
@@ -249,8 +253,17 @@ export class FactsIndex {
           e.args.length === 2 &&
           !zeroBigIntLiteral(e.args[1]) &&
           (facts.nonZero(this.bytesOf(e.loc)) || facts.nonZero(this.bytesOf(e.args[1]!.loc)))
-        )
+        ) {
           out.add(e);
+        } else if (
+          e.kind === "bin" &&
+          (e.op === "/" || e.op === "%") &&
+          e.type.kind === "f64" &&
+          !(e.right.kind === "numLit" && e.right.value === 0) &&
+          (facts.nonZero(this.bytesOf(e.loc)) || facts.nonZero(this.bytesOf(e.right.loc)))
+        ) {
+          out.add(e);
+        }
         return true;
       },
       stmt: () => true,
@@ -330,25 +343,75 @@ export class FactsIndex {
     return facts.requirements.facts.filter(wellFormed);
   }
 
-  /** Proven in-bounds TypedArray reads for `analyzeIntegerRanges` /
-   * `analyzeIntegerRangeFacts`, matching `expr-bytes.ts:emitScopedBytesGet`:
-   * an attested `bytesIntrinsic` `"get"` with `invalidNaN: true` is non-NaN
-   * only in a spendable CheckFree function (any index), or otherwise when its
-   * index is a proven exact integer. */
+  /**
+   * Proven exact-integer expression ranges for `fn`, validated fail-closed
+   * against IR literals and safe-integer bounds.
+   */
+  attestedExprRanges(fn: IrFunction, facts: FunctionFacts): Map<IrExpr, IntegerRange> {
+    const out = new Map<IrExpr, IntegerRange>();
+    if (fn.async || fn.generator || !spendable(facts) || facts.exprRange === undefined) return out;
+    const query = facts.exprRange;
+    const valid = (r: ProvenIntegerRange | undefined): IntegerRange | undefined => {
+      if (
+        r === undefined ||
+        !Number.isSafeInteger(r.min) ||
+        !Number.isSafeInteger(r.max) ||
+        Object.is(r.min, -0) ||
+        Object.is(r.max, -0) ||
+        r.min > r.max
+      )
+        return undefined;
+      return { min: r.min, max: r.max };
+    };
+    everyStmtList(fn.body, {
+      expr: (e) => {
+        if (e.type.kind !== "f64") return true;
+        const range = valid(query(this.bytesOf(e.loc)));
+        if (range === undefined) return true;
+        // A numeric literal that contradicts the proven range drops the fact.
+        if (
+          e.kind === "numLit" &&
+          (!Number.isSafeInteger(e.value) ||
+            Object.is(e.value, -0) ||
+            e.value < range.min ||
+            e.value > range.max)
+        )
+          return true;
+        out.set(e, range);
+        return true;
+      },
+      stmt: () => true,
+    });
+    return out;
+  }
+
+  /**
+   * Proven in-bounds TypedArray reads and expression integer ranges for
+   * `analyzeIntegerRanges` / `analyzeIntegerRangeFacts`, matching
+   * `expr-bytes.ts:emitScopedBytesGet`: an attested `bytesIntrinsic` `"get"`
+   * with `invalidNaN: true` is non-NaN only in a spendable CheckFree function
+   * (any index), or otherwise when its index is a proven exact integer.
+   */
   provenBytesGetsFor(
     fn: IrFunction,
     isCheckFree: boolean,
     attested?: ReadonlySet<IrExpr | IrStmt>,
     facts?: FunctionFacts | null,
-  ): Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree"> {
+  ): Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree" | "exprRanges"> {
     if (fn.async || fn.generator) return {};
     const fnFacts = facts !== undefined ? facts : this.functionFor(fn);
     if (fnFacts === null || !spendable(fnFacts)) return {};
     const gets = attested ?? this.attestedAccesses(fn, fnFacts);
-    if (gets.size === 0) return {};
+    const exprRanges = this.attestedExprRanges(fn, fnFacts);
+    if (gets.size === 0 && exprRanges.size === 0) return {};
     return {
-      provenBytesGets: gets,
-      ...(isCheckFree && fnFacts.checkFree ? { provenBytesGetsCheckFree: true } : {}),
+      ...(gets.size > 0
+        ? {
+            provenBytesGets: gets,
+            ...(isCheckFree && fnFacts.checkFree ? { provenBytesGetsCheckFree: true } : {}),
+          }
+        : {}),
+      ...(exprRanges.size > 0 ? { exprRanges } : {}),
     };
   }
 }

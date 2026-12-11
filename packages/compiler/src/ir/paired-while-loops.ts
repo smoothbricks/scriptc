@@ -50,7 +50,7 @@ export function runPairedWhileLoopsAsFor(
   nodes?: IrNodeIndex,
   provenBytesGets?: (
     fn: IrFunction,
-  ) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree">,
+  ) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree" | "exprRanges">,
 ): IrModule {
   const loops = nodes?.scan(WHILE_KINDS);
   let changed = false;
@@ -192,7 +192,7 @@ function rewriteFunction(
   fn: IrFunction,
   provenBytesGets?: (
     fn: IrFunction,
-  ) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree">,
+  ) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree" | "exprRanges">,
 ): IrFunction {
   const locals = new Map(fn.locals.map((l) => [l.id, l]));
   const candidates = findCandidates(fn, locals);

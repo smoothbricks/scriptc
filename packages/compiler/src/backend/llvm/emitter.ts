@@ -889,7 +889,9 @@ function provenBytesGetsResolver(
   mod: IrModule,
   facts: FactsIndex | null,
 ):
-  | ((fn: IrFunction) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree">)
+  | ((
+      fn: IrFunction,
+    ) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree" | "exprRanges">)
   | undefined {
   if (facts === null) return undefined;
   const checkFreeSet = new Set(mod.contracts?.checkFree ?? []);
@@ -908,7 +910,7 @@ function analyzeModuleInt32Slots(
   revise?: (fnName: string, dropped: ReadonlySet<string>) => IrFunction,
   provenBytesGets?: (
     fn: IrFunction,
-  ) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree">,
+  ) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree" | "exprRanges">,
 ): Int32SlotAnalysis {
   const nodeIndex = new IrNodeIndex(mod, previous);
   const initializerBindings = findInitializerBindings(mod, nodeIndex);
@@ -1235,7 +1237,7 @@ function verifyInt32Selection(
   analysis: Int32SlotAnalysis | null,
   provenBytesGets?: (
     fn: IrFunction,
-  ) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree">,
+  ) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree" | "exprRanges">,
 ): void {
   let last: Int32SlotAnalysis | null = null;
   const reference = selectInt32Arrays(

@@ -1694,3 +1694,124 @@ test("nullish coalescing over safe integer typed-array reads carries the union i
   expect(ranges.get(f64Or)).toBeNull();
   expect(ranges.get(nonIntFallback)).toBeNull();
 });
+
+test("ternary else branch narrows TypedArray length against an int32 local", () => {
+  const bytesRef: IrExpr = {
+    loc,
+    kind: "varRef",
+    localId: "loadsMs",
+    type: { kind: "bytes", elem: "i32" },
+  };
+  const lenCond: IrExpr = {
+    loc,
+    kind: "bytesIntrinsic",
+    receiver: bytesRef,
+    method: "length",
+    args: [],
+    type: F64,
+  };
+  const lenElse: IrExpr = {
+    loc,
+    kind: "bytesIntrinsic",
+    receiver: bytesRef,
+    method: "length",
+    args: [],
+    type: F64,
+  };
+  const shardCond: IrExpr = {
+    loc,
+    kind: "varRef",
+    localId: "shardCount",
+    type: F64,
+  };
+  const shardThen: IrExpr = {
+    loc,
+    kind: "varRef",
+    localId: "shardCount",
+    type: F64,
+  };
+  const tern: IrExpr = {
+    loc,
+    kind: "ternary",
+    cond: {
+      loc,
+      kind: "bin",
+      op: "<",
+      left: shardCond,
+      right: lenCond,
+      type: BOOL,
+    },
+    then: shardThen,
+    else_: lenElse,
+    type: F64,
+  };
+  const f = fn([{ loc, kind: "return", value: tern }]);
+  f.locals.push(
+    {
+      id: "loadsMs",
+      name: "loadsMs",
+      type: { kind: "bytes", elem: "i32" },
+      mutable: false,
+    },
+    { id: "shardCount", name: "shardCount", type: F64, mutable: false },
+  );
+  const ranges = analyzeIntegerRanges(f, {
+    params: new Map([["shardCount", { min: 2, max: 2147483647 }]]),
+  });
+  expect(ranges.get(lenElse)).toEqual({ min: 0, max: 2147483647 });
+  expect(ranges.get(tern)).toEqual({ min: 0, max: 2147483647 });
+});
+
+test("scaled-local guard narrows multiplier operand for bounded stride arithmetic", () => {
+  const edgeCount: IrExpr = {
+    loc,
+    kind: "varRef",
+    localId: "edgeCount",
+    type: F64,
+  };
+  const maxLen: IrExpr = { loc, kind: "varRef", localId: "maxLen", type: F64 };
+  const prodCond: IrExpr = {
+    loc,
+    kind: "bin",
+    op: "*",
+    left: edgeCount,
+    right: num(7),
+    type: F64,
+  };
+  const prodBody: IrExpr = {
+    loc,
+    kind: "bin",
+    op: "*",
+    left: { loc, kind: "varRef", localId: "edgeCount", type: F64 },
+    right: num(7),
+    type: F64,
+  };
+  const f = fn([
+    {
+      loc,
+      kind: "if",
+      cond: {
+        loc,
+        kind: "bin",
+        op: ">",
+        left: prodCond,
+        right: maxLen,
+        type: BOOL,
+      },
+      then: [{ loc, kind: "return", value: num(0) }],
+      else_: null,
+    },
+    { loc, kind: "return", value: prodBody },
+  ]);
+  f.locals.push(
+    { id: "edgeCount", name: "edgeCount", type: F64, mutable: false },
+    { id: "maxLen", name: "maxLen", type: F64, mutable: false },
+  );
+  const ranges = analyzeIntegerRanges(f, {
+    params: new Map([
+      ["edgeCount", { min: 0, max: 2147483647 }],
+      ["maxLen", { min: 0, max: 2147483647 }],
+    ]),
+  });
+  expect(ranges.get(prodBody)).toEqual({ min: 0, max: 2147483646 });
+});

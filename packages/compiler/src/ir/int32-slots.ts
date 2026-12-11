@@ -1606,7 +1606,7 @@ export interface Int32SlotInputs {
    * caller's proven facts (`FactsIndex.provenBytesGetsFor`). */
   provenBytesGets?: (
     fn: IrFunction,
-  ) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree">;
+  ) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree" | "exprRanges">;
   /** Revises a function of a module marked for int32 array candidates when
    * candidates drop (int32-arrays.ts Int32ArrayRevision): the function
    * marked without the `dropped` candidates. With it, a candidate that drops
