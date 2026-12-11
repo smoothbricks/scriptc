@@ -88,17 +88,33 @@ function isNameCode(code: number): boolean {
   );
 }
 
-/** The end of the string literal whose opening quote is at `at`, or the text's
- * end when it is unterminated. LLVM escapes a quote inside a literal as `\22`,
- * so the next quote closes it. */
+/**
+ * The end of the double-quoted LLVM string literal whose opening quote is at
+ * `at`, bounded by the next quote or newline. LLVM IR escapes quotes inside
+ * literals as `\22`, so the next `"` closes it.
+ */
 function stringEnd(text: string, at: number): number {
   const close = text.indexOf('"', at + 1);
-  return close < 0 ? text.length : close + 1;
+  const nl = text.indexOf("\n", at + 1);
+  if (close >= 0 && (nl < 0 || close < nl)) return close + 1;
+  return nl < 0 ? text.length : nl;
 }
 
-/** Whether a quote at `at` opens a `c"..."` literal. */
+/**
+ * The end of the `; ...` LLVM comment starting at `at` (at the newline or end
+ * of text).
+ */
+function commentEnd(text: string, at: number): number {
+  const nl = text.indexOf("\n", at + 1);
+  return nl < 0 ? text.length : nl;
+}
+
+/**
+ * Whether `text[at]` opens a double-quoted LLVM string literal (including
+ * `c"..."`, attribute values, section names, and metadata strings).
+ */
 function isStringQuote(text: string, at: number): boolean {
-  return text.charCodeAt(at) === 34 && at > 0 && text.charCodeAt(at - 1) === 99;
+  return text.charCodeAt(at) === 34;
 }
 
 /** The end of the name starting at `at`, a character after a sigil. */
@@ -114,6 +130,10 @@ function segments(text: string): Segment[] {
   const out: Segment[] = [];
   let literal = 0;
   for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 59 /* ; */) {
+      i = commentEnd(text, i) - 1;
+      continue;
+    }
     if (isStringQuote(text, i)) {
       i = stringEnd(text, i) - 1;
       continue;
@@ -152,6 +172,10 @@ function stripComment(text: string): string {
 function feedNormalized(hash: number, text: string, from: number, to: number): number {
   const feed = (code: number): number => Math.imul(hash ^ code, FNV_PRIME) >>> 0;
   for (let i = from; i < to; i++) {
+    if (text.charCodeAt(i) === 59 /* ; */) {
+      i = Math.min(to, commentEnd(text, i)) - 1;
+      continue;
+    }
     if (isStringQuote(text, i)) {
       const end = Math.min(to, stringEnd(text, i));
       for (; i < end; i++) hash = feed(text.charCodeAt(i));
@@ -248,6 +272,10 @@ function globalFoldable(definition: string, name: string): boolean {
 /** The index of the first `=`, ignoring `c"..."` string literals. */
 function equalsAt(text: string): number {
   for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 59 /* ; */) {
+      i = commentEnd(text, i) - 1;
+      continue;
+    }
     if (isStringQuote(text, i)) {
       i = stringEnd(text, i) - 1;
       continue;
@@ -261,6 +289,10 @@ function equalsAt(text: string): number {
 function bracketDepth(text: string): number {
   let depth = 0;
   for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 59 /* ; */) {
+      i = commentEnd(text, i) - 1;
+      continue;
+    }
     if (isStringQuote(text, i)) {
       i = stringEnd(text, i) - 1;
       continue;
@@ -712,6 +744,10 @@ export function renameSymbols(text: string, renamed: ReadonlyMap<string, string>
   let out = "";
   let literal = 0;
   for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 59 /* ; */) {
+      i = commentEnd(text, i) - 1;
+      continue;
+    }
     if (isStringQuote(text, i)) {
       i = stringEnd(text, i) - 1;
       continue;

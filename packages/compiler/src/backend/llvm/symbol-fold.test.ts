@@ -524,3 +524,51 @@ entry:
 `;
   expect(foldSymbolIdenticalBodies(source, true)).toBe(source);
 });
+
+test('renameSymbols and folding are not desynchronized by strings ending in c" or quotes in comments', () => {
+  const source = `; note with stray quote " and c" inside comment
+%KeepT = type { i64, i8, double }
+%DropT = type { i64, i8, double }
+define internal void @sc_rrelease_keep(ptr %o) {
+entry:
+  ret void
+}
+define internal void @sc_rrelease_drop(ptr %o) {
+entry:
+  ret void
+}
+define internal double @sc_bf__x25_fn_a(ptr %p) "attr"="scriptc" {
+entry:
+  %v = getelementptr inbounds %KeepT, ptr %p, i64 0, i32 2
+  %x = load double, ptr %v
+  call void @sc_rrelease_keep(ptr %p)
+  ret double %x
+}
+define internal double @sc_bf__x25_fn_b(ptr %p) "attr"="scriptc" {
+entry:
+  %v = getelementptr inbounds %DropT, ptr %p, i64 0, i32 2
+  %x = load double, ptr %v
+  call void @sc_rrelease_drop(ptr %p)
+  ret double %x
+}
+define internal double @caller(ptr %p) "producer"="scriptc" {
+entry:
+  ; comment with "quote" and c"trap
+  %v = getelementptr inbounds %DropT, ptr %p, i64 0, i32 2
+  %x = load double, ptr %v
+  call void @sc_rrelease_drop(ptr %p)
+  ret double %x
+}
+`;
+  const folded = foldSymbolIdenticalBodies(source);
+  expect(folded).not.toContain("%DropT");
+  expect(folded).toContain("getelementptr inbounds %KeepT, ptr %p, i64 0, i32 2");
+  expect(
+    renameSymbols(
+      'define void @f() "k"="scriptc" {\n  ; "stray\n  %p = getelementptr %Old, ptr null\n  @s = constant [4 x i8] c"%Old"\n}\n',
+      new Map([["%Old", "%New"]]),
+    ),
+  ).toBe(
+    'define void @f() "k"="scriptc" {\n  ; "stray\n  %p = getelementptr %New, ptr null\n  @s = constant [4 x i8] c"%Old"\n}\n',
+  );
+});
