@@ -1894,10 +1894,16 @@ class Int32Contracts {
               fnFacts,
             )
           : {};
+      const mergedExprRanges =
+        reads.size === 0
+          ? provenGets.exprRanges
+          : provenGets.exprRanges === undefined
+            ? reads
+            : new Map([...provenGets.exprRanges, ...reads]);
       const ranges = analyzeIntegerRanges(numeric, {
         ...facts,
         ...provenGets,
-        ...(reads.size > 0 ? { exprRanges: reads } : {}),
+        ...(mergedExprRanges !== undefined ? { exprRanges: mergedExprRanges } : {}),
       });
       if (elementFunctions.has(fn.name)) elementRanges.set(fn.name, ranges);
       if (dynamicWrites.size > 0)
