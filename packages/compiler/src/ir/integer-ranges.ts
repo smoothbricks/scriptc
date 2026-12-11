@@ -1203,6 +1203,25 @@ export function analyzeIntegerRangeFacts(
               };
             }
           }
+        } else if ((e.fn === "math.floor" || e.fn === "math.ceil") && e.args.length === 1) {
+          const direct = args[0] ?? null;
+          if (direct !== null) range = direct;
+        } else if (e.fn === "math.abs" && e.args.length === 1) {
+          const direct = args[0] ?? null;
+          if (direct !== null) {
+            if (direct.min >= 0) {
+              range = direct;
+            } else if (direct.max <= 0) {
+              const lo = -direct.max;
+              const hi = -direct.min;
+              if (Number.isSafeInteger(lo) && Number.isSafeInteger(hi)) {
+                range = { min: lo, max: hi };
+              }
+            } else {
+              const hi = Math.max(-direct.min, direct.max);
+              if (Number.isSafeInteger(hi)) range = { min: 0, max: hi };
+            }
+          }
         }
         break;
       }

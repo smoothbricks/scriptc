@@ -920,3 +920,61 @@ export function strideOffset(e: Int32, edges: Uint8Array): Int32 {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("lowers exact-integer Math.min/max/abs/floor/ceil/trunc and redundant low-bit masks without float intrinsics", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-int-math-mask-"));
+  try {
+    await symlink(resolve(process.cwd(), "node_modules"), join(dir, "node_modules"));
+    const entry = join(dir, "main.ts");
+    const llPath = join(dir, "main.ll");
+    await writeFile(
+      entry,
+      `
+import type { Int32 } from "@scriptc/types";
+
+export function exactMathAndMask(a: Int32, b: Int32): Int32 {
+  if (a < 0 || a > 255 || b < 0 || b > 255) return 0;
+  const clamped = Math.max(0, a);
+  const absA = Math.abs(clamped);
+  const fl = Math.floor(absA);
+  const ce = Math.ceil(fl);
+  const tr = Math.trunc(ce);
+  const lo = Math.min(tr, b);
+  return lo & 255;
+}
+
+export function signedAbsInt(x: Int32): Int32 {
+  if (x < -1000 || x > 1000) return 0;
+  return Math.abs(x);
+}
+`,
+    );
+    const res = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+      keepExports: true,
+    });
+    expect(
+      res.ok,
+      res.ok ? "" : res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+    ).toBe(true);
+    const ll = await readFile(llPath, "utf8");
+    const fnStart = ll.indexOf("exactMathAndMask");
+    const fnEnd = ll.indexOf("signedAbsInt");
+    const exactBody = ll.slice(fnStart, fnEnd);
+    expect(exactBody).not.toContain("@llvm.maximum.f64");
+    expect(exactBody).not.toContain("@llvm.minimum.f64");
+    expect(exactBody).not.toContain("@llvm.fabs.f64");
+    expect(exactBody).not.toContain("@llvm.floor.f64");
+    expect(exactBody).not.toContain("@llvm.ceil.f64");
+    expect(exactBody).not.toContain("@llvm.trunc.f64");
+    expect(exactBody).toContain("icmp slt i32");
+    expect(exactBody).not.toContain("and i32");
+    const absBody = ll.slice(fnEnd);
+    expect(absBody).toContain("@llvm.abs.i32");
+    expect(absBody).not.toContain("@llvm.fabs.f64");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

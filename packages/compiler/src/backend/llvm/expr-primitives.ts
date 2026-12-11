@@ -841,6 +841,31 @@ export function emitOperatorExpr(
             };
           }
         }
+        // `x & mask` where `mask` is `2^W - 1` (`0..0x7fffffff`) and `x` is
+        // proven within `[0, mask]` is an exact bit-for-bit identity.
+        if (e.op === "&") {
+          const checkMaskIdentity = (
+            operand: IrExpr,
+            value: LlValue,
+            maskExpr: IrExpr,
+          ): LlValue | null => {
+            if (maskExpr.kind !== "numLit" || !Number.isSafeInteger(maskExpr.value)) return null;
+            const mask = maskExpr.value | 0;
+            if (mask < 0 || ((mask + 1) & mask) !== 0) return null;
+            const range = value.integer?.range ?? host.integerRanges.get(operand);
+            if (!range || range.min < 0 || range.max > mask) return null;
+            const uint32 = host.emitToUint32(value.name, operand, value.uint32);
+            return {
+              name: value.name,
+              type: e.type,
+              uint32,
+              ...(value.integer ? { integer: value.integer } : {}),
+            };
+          };
+          const maskedId =
+            checkMaskIdentity(e.left, l, e.right) ?? checkMaskIdentity(e.right, r, e.left);
+          if (maskedId !== null) return maskedId;
+        }
         const left = host.emitToUint32(l.name, e.left, l.uint32);
         let right = host.emitToUint32(r.name, e.right, r.uint32);
         if (e.op === "<<" || e.op === ">>" || e.op === ">>>") {

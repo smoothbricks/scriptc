@@ -1815,3 +1815,36 @@ test("scaled-local guard narrows multiplier operand for bounded stride arithmeti
   });
   expect(ranges.get(prodBody)).toEqual({ min: 0, max: 2147483646 });
 });
+
+test("tracks exact integer ranges through Math.abs, Math.floor, and Math.ceil", () => {
+  const x: IrExpr = { loc, kind: "varRef", localId: "x", type: F64 };
+  const absExpr: IrExpr = {
+    loc,
+    kind: "libCall",
+    fn: "math.abs",
+    args: [x],
+    type: F64,
+  };
+  const floorExpr: IrExpr = {
+    loc,
+    kind: "libCall",
+    fn: "math.floor",
+    args: [absExpr],
+    type: F64,
+  };
+  const ceilExpr: IrExpr = {
+    loc,
+    kind: "libCall",
+    fn: "math.ceil",
+    args: [floorExpr],
+    type: F64,
+  };
+  const f = fn([{ loc, kind: "return", value: ceilExpr }]);
+  f.locals.push({ id: "x", name: "x", type: F64, mutable: false });
+  const ranges = analyzeIntegerRanges(f, {
+    params: new Map([["x", { min: -50, max: 20 }]]),
+  });
+  expect(ranges.get(absExpr)).toEqual({ min: 0, max: 50 });
+  expect(ranges.get(floorExpr)).toEqual({ min: 0, max: 50 });
+  expect(ranges.get(ceilExpr)).toEqual({ min: 0, max: 50 });
+});
