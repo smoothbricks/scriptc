@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { expect, test } from "vitest";
 import { compile } from "../../index.js";
 import {
@@ -769,6 +769,153 @@ console.log(lcp, cnt, wrapMax, wrapMin);
     expect(binRes.ok).toBe(true);
     const stdout = execFileSync(binPath, [], { encoding: "utf8", timeout: 10000 }).trim();
     expect(stdout).toBe("35 25 -2147483648 2147483647");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("dynamic proven non-zero Int32 division and ternary length narrowing compile without fdiv or manual | 0", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-dyn-div-"));
+  const entry = join(dir, "main.ts");
+  const llPath = join(dir, "out.ll");
+  try {
+    await symlink(resolve(process.cwd(), "node_modules"), join(dir, "node_modules"));
+    await writeFile(
+      entry,
+      `
+import type { Int32 } from "@scriptc/types";
+
+export function selectMinLoadShard(loadsMs: Int32Array, shardCount: Int32): Int32 {
+  if (shardCount <= 1 || loadsMs.length <= 1) return 0;
+  const limit: Int32 = shardCount < loadsMs.length ? shardCount : loadsMs.length;
+  return limit;
+}
+
+export function planParts(totalBytes: Int32, partSizeBytes: Int32): Int32 {
+  if (totalBytes <= 0 || partSizeBytes <= 0) return 0;
+  return ((totalBytes - 1) / partSizeBytes) | 0;
+}
+
+export function truncParts(totalBytes: Int32, partSizeBytes: Int32): Int32 {
+  if (totalBytes < 0 || partSizeBytes <= 0) return 0;
+  return Math.trunc(totalBytes / partSizeBytes);
+}
+
+export function signedDiv(a: Int32, b: Int32): Int32 {
+  if (b <= 0) return 0;
+  return (a / b) | 0;
+}
+
+export function unguardedDiv(a: Int32, b: Int32): Int32 {
+  return (a / b) | 0;
+}
+`,
+    );
+    const res = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+      keepExports: true,
+    });
+    expect(
+      res.ok,
+      res.ok ? "" : res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+    ).toBe(true);
+    const ll = await readFile(llPath, "utf8");
+    const fnBody = (name: string): string => {
+      const m = new RegExp(`^define [^\\n]*@sc_b?f_[^\\n(]*${name}[^]*?^}`, "m").exec(ll);
+      expect(m, name).not.toBeNull();
+      return m![0];
+    };
+    expect(fnBody("planParts")).toMatch(/ = udiv i64 /);
+    expect(fnBody("planParts")).not.toMatch(/ = fdiv double /);
+    expect(fnBody("truncParts")).toMatch(/ = udiv i64 /);
+    expect(fnBody("truncParts")).not.toMatch(/ = fdiv double /);
+    expect(fnBody("signedDiv")).toMatch(/ = sdiv i64 /);
+    expect(fnBody("signedDiv")).not.toMatch(/ = fdiv double /);
+    expect(fnBody("unguardedDiv")).toMatch(/ = fdiv double /);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("ProvenFacts.exprRange satisfies Int32 contracts and fails closed on invalid bounds", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-expr-range-"));
+  const entry = join(dir, "main.ts");
+  const llPath = join(dir, "out.ll");
+  try {
+    await symlink(resolve(process.cwd(), "node_modules"), join(dir, "node_modules"));
+    const src = `import type { Int32 } from "@scriptc/types";
+
+export function strideOffset(e: Int32, edges: Uint8Array): Int32 {
+  if (e < 0) return 0;
+  const off: Int32 = e * 7;
+  return off;
+}
+`;
+    await writeFile(entry, src);
+    const exprText = "e * 7";
+    const startByte = Buffer.byteLength(src.slice(0, src.indexOf(exprText)), "utf8");
+    const endByte = startByte + Buffer.byteLength(exprText, "utf8");
+
+    const okRes = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+      keepExports: true,
+      facts: {
+        identity: new Uint8Array([1]),
+        module: () => ({
+          function: () => ({
+            checkFree: false,
+            requirements: null,
+            disjointParams: [],
+            inBounds: () => false,
+            nonZero: () => false,
+            stepLocal: () => false,
+            byteSearch: () => undefined,
+            exprRange: (site) =>
+              site.startByte === startByte && site.endByte === endByte
+                ? { min: 0, max: 2147483647 }
+                : undefined,
+          }),
+        }),
+      },
+    });
+    expect(
+      okRes.ok,
+      okRes.ok ? "" : okRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+    ).toBe(true);
+
+    // Out-of-int32 proven range must still refuse SC7002.
+    const badRes = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+      keepExports: true,
+      facts: {
+        identity: new Uint8Array([2]),
+        module: () => ({
+          function: () => ({
+            checkFree: false,
+            requirements: null,
+            disjointParams: [],
+            inBounds: () => false,
+            nonZero: () => false,
+            stepLocal: () => false,
+            byteSearch: () => undefined,
+            exprRange: (site) =>
+              site.startByte === startByte && site.endByte === endByte
+                ? { min: 0, max: 3000000000 }
+                : undefined,
+          }),
+        }),
+      },
+    });
+    expect(badRes.ok).toBe(false);
+    if (!badRes.ok) {
+      expect(badRes.diagnostics.some((d) => d.code === "SC7002")).toBe(true);
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

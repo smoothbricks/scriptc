@@ -798,7 +798,59 @@ export function analyzeIntegerRangeFacts(
     );
     return range;
   }
+  function pureExprKey(e: IrExpr): string | null {
+    if (e.type.kind !== "f64") return null;
+    if (
+      e.kind === "bytesIntrinsic" &&
+      (e.method === "length" || e.method === "byteLength" || e.method === "byteOffset") &&
+      e.args.length === 0 &&
+      e.receiver.kind === "varRef" &&
+      !captures.has(e.receiver.localId)
+    )
+      return `\0bytes.${e.method}:${e.receiver.localId}`;
+    if (
+      e.kind === "strIntrinsic" &&
+      (e.method === "length" || e.method === "byteLength") &&
+      e.args.length === 0 &&
+      e.receiver.kind === "varRef" &&
+      !captures.has(e.receiver.localId)
+    )
+      return `\0str.${e.method}:${e.receiver.localId}`;
+    if (
+      e.kind === "arrIntrinsic" &&
+      e.method === "length" &&
+      e.args.length === 0 &&
+      e.receiver.kind === "varRef" &&
+      !captures.has(e.receiver.localId)
+    )
+      return `\0arr.length:${e.receiver.localId}`;
+    if (e.kind === "fieldGet" && e.obj.kind === "varRef" && !captures.has(e.obj.localId))
+      return `\0field.${e.field}:${e.obj.localId}`;
+    return null;
+  }
+  function clearPureForLocal(facts: Facts, id: string): void {
+    const suffix = `:${id}`;
+    for (const k of facts.keys()) {
+      if (k.startsWith("\0") && k.endsWith(suffix)) facts.delete(k);
+    }
+  }
+  function clearAllPure(facts: Facts): void {
+    for (const k of facts.keys()) {
+      if (k.startsWith("\0")) facts.delete(k);
+    }
+  }
+  function intersectPure(e: IrExpr, range: IntegerRange | null, facts: Facts): IntegerRange | null {
+    const key = pureExprKey(e);
+    if (key === null) return range;
+    const narrowed = facts.get(key);
+    if (!narrowed) return range;
+    if (!range) return narrowed;
+    const min = Math.max(range.min, narrowed.min);
+    const max = Math.min(range.max, narrowed.max);
+    return min <= max ? { min, max } : range;
+  }
   function set(facts: Facts, id: string, range: IntegerRange | null): void {
+    clearPureForLocal(facts, id);
     if (range && eligible.has(id)) facts.set(id, range);
     else facts.delete(id);
   }
@@ -823,7 +875,12 @@ export function analyzeIntegerRangeFacts(
     return result;
   }
   function invalidate(facts: Facts, nodes: (IrExpr | IrStmt)[]): void {
-    for (const node of nodes) for (const id of writes(node)) facts.delete(id);
+    for (const node of nodes) {
+      for (const id of writes(node)) {
+        facts.delete(id);
+        clearPureForLocal(facts, id);
+      }
+    }
   }
   /** Invalidate the region's writes, keeping int32- and uint32-closed
    * locals at their closed range. `entry` is the state before any of the
@@ -839,8 +896,119 @@ export function analyzeIntegerRangeFacts(
     invariant: ReadonlyMap<string, IntegerRange>,
   ): void {
     const closed = closedLocals(nodes, entry, invariant);
+    clearAllPure(facts);
     invalidate(facts, nodes);
     for (const [id, range] of closed) facts.set(id, range);
+  }
+  function scaledRef(e: IrExpr): { localId: string; scale: number } | null {
+    if (e.kind !== "bin" || e.op !== "*" || e.type.kind !== "f64") return null;
+    const posConst = (x: IrExpr): number | null =>
+      x.kind === "numLit" && Number.isSafeInteger(x.value) && x.value >= 2 && x.value <= 2 ** 31
+        ? x.value
+        : null;
+    const right = posConst(e.right);
+    if (e.left.kind === "varRef" && e.left.type.kind === "f64" && right !== null)
+      return { localId: e.left.localId, scale: right };
+    const left = posConst(e.left);
+    if (e.right.kind === "varRef" && e.right.type.kind === "f64" && left !== null)
+      return { localId: e.right.localId, scale: left };
+    return null;
+  }
+  function narrowSide(ref: IrExpr, bound: IrExpr, op: string, facts: Facts): void {
+    const literalBound =
+      bound.kind === "numLit" && Number.isFinite(bound.value)
+        ? { min: bound.value, max: bound.value }
+        : ranges.get(bound);
+    if (!literalBound) return;
+    const target = offsetRef(ref);
+    if (target !== null) {
+      // An Int32 contract local holds an int32 even where the dataflow has
+      // no fact for it (loop headers, after unknown regions).
+      const previous =
+        facts.get(target.localId) ??
+        (eligible.has(target.localId) ? (slots.locals?.(target.localId) ?? undefined) : undefined);
+      if (!previous) return;
+      // `x + c < b` bounds x as `x < b - c` does. A sum that rounds has a
+      // magnitude of at least 2^53, so against a bound within 2^52 every
+      // comparison answers as the exact sum would.
+      const offset = target.offset;
+      if (
+        offset !== 0 &&
+        (Math.abs(offset) > 2 ** 31 ||
+          Math.abs(literalBound.min) > 2 ** 52 ||
+          Math.abs(literalBound.max) > 2 ** 52)
+      )
+        return;
+      // The sum `x + c` is an integer, so the bound rounds to an integer first
+      // and the offset comes off after: integer arithmetic below 2^53 is exact,
+      // where subtracting the offset from a fractional bound could round
+      // across an integer.
+      let { min, max } = previous;
+      if (op === "<") max = Math.min(max, Math.ceil(literalBound.max) - 1 - offset);
+      else if (op === "<=") max = Math.min(max, Math.floor(literalBound.max) - offset);
+      else if (op === ">") min = Math.max(min, Math.floor(literalBound.min) + 1 - offset);
+      else if (op === ">=") min = Math.max(min, Math.ceil(literalBound.min) - offset);
+      else if (op === "===") {
+        min = Math.max(min, Math.ceil(literalBound.min) - offset);
+        max = Math.min(max, Math.floor(literalBound.max) - offset);
+      } else if (
+        op === "!==" &&
+        literalBound.min === literalBound.max &&
+        Number.isInteger(literalBound.min)
+      ) {
+        // Excluding one value narrows a range that ends at it.
+        const excluded = literalBound.min - offset;
+        if (min === excluded) min += 1;
+        else if (max === excluded) max -= 1;
+      }
+      if (min <= max && Number.isInteger(min) && Number.isInteger(max))
+        facts.set(target.localId, { min, max });
+      return;
+    }
+    const scaled = scaledRef(ref);
+    if (scaled !== null) {
+      const previous =
+        facts.get(scaled.localId) ??
+        (eligible.has(scaled.localId) ? (slots.locals?.(scaled.localId) ?? undefined) : undefined);
+      if (!previous || Math.abs(literalBound.min) > 2 ** 52 || Math.abs(literalBound.max) > 2 ** 52)
+        return;
+      let { min, max } = previous;
+      const s = scaled.scale;
+      if (op === "<") max = Math.min(max, Math.floor((Math.ceil(literalBound.max) - 1) / s));
+      else if (op === "<=") max = Math.min(max, Math.floor(Math.floor(literalBound.max) / s));
+      else if (op === ">") min = Math.max(min, Math.floor(Math.floor(literalBound.min) / s) + 1);
+      else if (op === ">=") min = Math.max(min, Math.ceil(Math.ceil(literalBound.min) / s));
+      else if (op === "===") {
+        min = Math.max(min, Math.ceil(Math.ceil(literalBound.min) / s));
+        max = Math.min(max, Math.floor(Math.floor(literalBound.max) / s));
+      }
+      if (min <= max && Number.isInteger(min) && Number.isInteger(max))
+        facts.set(scaled.localId, { min, max });
+      return;
+    }
+    const key = pureExprKey(ref);
+    if (key !== null) {
+      const previous = facts.get(key) ?? ranges.get(ref);
+      if (!previous) return;
+      let { min, max } = previous;
+      if (op === "<") max = Math.min(max, Math.ceil(literalBound.max) - 1);
+      else if (op === "<=") max = Math.min(max, Math.floor(literalBound.max));
+      else if (op === ">") min = Math.max(min, Math.floor(literalBound.min) + 1);
+      else if (op === ">=") min = Math.max(min, Math.ceil(literalBound.min));
+      else if (op === "===") {
+        min = Math.max(min, Math.ceil(literalBound.min));
+        max = Math.min(max, Math.floor(literalBound.max));
+      } else if (
+        op === "!==" &&
+        literalBound.min === literalBound.max &&
+        Number.isInteger(literalBound.min)
+      ) {
+        if (min === literalBound.min) min += 1;
+        else if (max === literalBound.min) max -= 1;
+      }
+      if (min <= max && Number.isInteger(min) && Number.isInteger(max))
+        facts.set(key, { min, max });
+    }
   }
   function refine(condition: IrExpr, truth: boolean, facts: Facts): void {
     // A comparison constrains operand snapshots. If evaluating it writes a
@@ -858,47 +1026,7 @@ export function analyzeIntegerRangeFacts(
       return;
     }
     if (condition.kind !== "bin") return;
-    let ref = condition.left;
-    let bound = condition.right;
     let op: string = condition.op;
-    if (offsetRef(ref) === null && offsetRef(bound) !== null) {
-      [ref, bound] = [bound, ref];
-      op =
-        (
-          {
-            "<": ">",
-            "<=": ">=",
-            ">": "<",
-            ">=": "<=",
-            "===": "===",
-            "!==": "!==",
-          } as Record<string, string>
-        )[op] ?? "";
-    }
-    const target = offsetRef(ref);
-    if (target === null) return;
-    const literalBound =
-      bound.kind === "numLit" && Number.isFinite(bound.value)
-        ? { min: bound.value, max: bound.value }
-        : ranges.get(bound);
-    if (!literalBound) return;
-    // An Int32 contract local holds an int32 even where the dataflow has
-    // no fact for it (loop headers, after unknown regions).
-    const previous =
-      facts.get(target.localId) ??
-      (eligible.has(target.localId) ? (slots.locals?.(target.localId) ?? undefined) : undefined);
-    if (!previous) return;
-    // `x + c < b` bounds x as `x < b - c` does. A sum that rounds has a
-    // magnitude of at least 2^53, so against a bound within 2^52 every
-    // comparison answers as the exact sum would.
-    const offset = target.offset;
-    if (
-      offset !== 0 &&
-      (Math.abs(offset) > 2 ** 31 ||
-        Math.abs(literalBound.min) > 2 ** 52 ||
-        Math.abs(literalBound.max) > 2 ** 52)
-    )
-      return;
     if (!truth)
       op =
         (
@@ -911,30 +1039,20 @@ export function analyzeIntegerRangeFacts(
             "!==": "===",
           } as Record<string, string>
         )[op] ?? "";
-    // The sum `x + c` is an integer, so the bound rounds to an integer first
-    // and the offset comes off after: integer arithmetic below 2^53 is exact,
-    // where subtracting the offset from a fractional bound could round
-    // across an integer.
-    let { min, max } = previous;
-    if (op === "<") max = Math.min(max, Math.ceil(literalBound.max) - 1 - offset);
-    else if (op === "<=") max = Math.min(max, Math.floor(literalBound.max) - offset);
-    else if (op === ">") min = Math.max(min, Math.floor(literalBound.min) + 1 - offset);
-    else if (op === ">=") min = Math.max(min, Math.ceil(literalBound.min) - offset);
-    else if (op === "===") {
-      min = Math.max(min, Math.ceil(literalBound.min) - offset);
-      max = Math.min(max, Math.floor(literalBound.max) - offset);
-    } else if (
-      op === "!==" &&
-      literalBound.min === literalBound.max &&
-      Number.isInteger(literalBound.min)
-    ) {
-      // Excluding one value narrows a range that ends at it.
-      const excluded = literalBound.min - offset;
-      if (min === excluded) min += 1;
-      else if (max === excluded) max -= 1;
-    }
-    if (min <= max && Number.isInteger(min) && Number.isInteger(max))
-      facts.set(target.localId, { min, max });
+    if (!op) return;
+    const mirror =
+      (
+        {
+          "<": ">",
+          "<=": ">=",
+          ">": "<",
+          ">=": "<=",
+          "===": "===",
+          "!==": "!==",
+        } as Record<string, string>
+      )[op] ?? "";
+    narrowSide(condition.left, condition.right, op, facts);
+    if (mirror) narrowSide(condition.right, condition.left, mirror, facts);
   }
   function expr(e: IrExpr, facts: Facts, finiteInput?: IrExpr): IntegerRange | null {
     let range: IntegerRange | null = null;
@@ -1070,6 +1188,21 @@ export function analyzeIntegerRangeFacts(
             e.fn === "math.min"
               ? { min: Math.min(...mins), max: Math.min(...maxes) }
               : { min: Math.max(...mins), max: Math.max(...maxes) };
+        } else if (e.fn === "math.trunc" && e.args.length === 1) {
+          const arg = e.args[0]!;
+          const direct = args[0] ?? null;
+          if (direct !== null) {
+            range = direct;
+          } else if (arg.kind === "bin" && arg.op === "/") {
+            const lr = ranges.get(arg.left);
+            const rr = ranges.get(arg.right);
+            if (lr && rr && withinInt32(lr) && withinInt32(rr) && lr.min >= 0 && rr.min > 0) {
+              range = {
+                min: Math.trunc(lr.min / rr.max),
+                max: Math.trunc(lr.max / rr.min),
+              };
+            }
+          }
         }
         break;
       }
@@ -1079,7 +1212,7 @@ export function analyzeIntegerRangeFacts(
         const numeric = byteNumberAccess(e);
         if (numeric && !numeric.write) range = byteNumberRange(numeric);
         else if (e.method === "length" || e.method === "byteLength" || e.method === "byteOffset")
-          range = BYTES_LENGTH_RANGE;
+          range = intersectPure(e, BYTES_LENGTH_RANGE, facts);
         else if (
           e.method === "get" &&
           (e.invalidNaN !== true ||
@@ -1092,7 +1225,11 @@ export function analyzeIntegerRangeFacts(
           range = bytesElemRange(e.receiver.type.elem);
         break;
       }
-      case "arrIntrinsic":
+      case "arrIntrinsic": {
+        const arrNarrowed =
+          e.method === "length" && e.args.length === 0 && e.receiver.kind === "varRef"
+            ? intersectPure(e, UNSIGNED, facts)
+            : null;
         // Callbacks and arguments can have writes hidden in lazy lowering.
         havoc(facts, [e], facts);
         everyExprChild(
@@ -1106,9 +1243,16 @@ export function analyzeIntegerRangeFacts(
             return true;
           },
         );
-        if (e.method === "length") range = UNSIGNED;
+        if (e.method === "length") range = arrNarrowed ?? UNSIGNED;
         break;
-      case "strIntrinsic":
+      }
+      case "strIntrinsic": {
+        const strNarrowed =
+          (e.method === "length" || e.method === "byteLength") &&
+          e.args.length === 0 &&
+          e.receiver.kind === "varRef"
+            ? intersectPure(e, { min: 0, max: STRING_MAX_UNITS }, facts)
+            : null;
         // The conservative child handling of unknown forms; only the result
         // range is new: a length or a found index is an int32.
         havoc(facts, [e], facts);
@@ -1124,16 +1268,18 @@ export function analyzeIntegerRangeFacts(
           },
         );
         if (e.type.kind === "f64") {
-          if (e.method === "length") range = { min: 0, max: STRING_MAX_UNITS };
+          if (e.method === "length") range = strNarrowed ?? { min: 0, max: STRING_MAX_UNITS };
           // A string holds at most SCR_STR_MAX_CAP (0x7fffffff) bytes.
-          else if (e.method === "byteLength") range = { min: 0, max: STRING_MAX_UNITS };
+          else if (e.method === "byteLength")
+            range = strNarrowed ?? { min: 0, max: STRING_MAX_UNITS };
           // An empty needle is found at the clamped position, up to the length.
           else if (e.method === "indexOf") range = { min: -1, max: STRING_MAX_UNITS };
         }
         break;
+      }
       case "fieldGet":
         expr(e.obj, facts);
-        range = slotRange(e);
+        range = intersectPure(e, slotRange(e), facts);
         break;
       case "unionNarrow":
         // Only modules with narrowed reads take this rule: the narrow
