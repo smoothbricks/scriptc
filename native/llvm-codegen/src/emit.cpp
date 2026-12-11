@@ -3,6 +3,7 @@
 #include "cache.h"
 #include "cpu-copies.h"
 #include "diagnostics.h"
+#include "object-merge.h"
 #include "partition.h"
 #include "profile-blocks.h"
 #include "runtime-import.h"
@@ -27,14 +28,18 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineModuleInfo.h"
+#include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/DiagnosticHandler.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/DiagnosticPrinter.h"
+#include "llvm/IR/GlobalIFunc.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/ModuleSummaryIndex.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/IRReader/IRReader.h"
+#include "llvm/Linker/Linker.h"
 #include "llvm/LTO/LTO.h"
 #include "llvm/Pass.h"
 #include "llvm/PassInfo.h"
@@ -49,6 +54,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/ThreadPool.h"
@@ -57,7 +63,15 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Triple.h"
+#include "llvm/Transforms/IPO/DeadArgumentElimination.h"
+#include "llvm/Transforms/IPO/GlobalDCE.h"
+#include "llvm/Transforms/IPO/GlobalOpt.h"
+#include "llvm/Transforms/IPO/Inliner.h"
+#include "llvm/Transforms/IPO/SCCP.h"
+#include "llvm/Transforms/Scalar/CorrelatedValuePropagation.h"
+#include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Utils/SplitModule.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 
 #include <algorithm>
 #include <chrono>
@@ -81,15 +95,16 @@ static constexpr const char *ProfileImportMultiplier = "2";
 // The thin link's size limit, in instructions, for a callee it imports into
 // a partition that calls it. See limitImports().
 static constexpr const char *ImportInstructionLimit = "40";
-// The SLP vectorizer's minimum estimated gain, in its cost units, over the
-// scalar code it replaces. See raiseSlpThreshold().
-static constexpr const char *SlpGainThreshold = "2";
 
 std::optional<EmitOptions> parseEmitOptions(int Argc, char **Argv) {
   EmitOptions Options;
   Options.Target = DefaultTarget.str();
   for (int I = 2; I < Argc; ++I) {
     StringRef Arg(Argv[I]);
+    if (Arg == "--disable-llvm-passes") {
+      Options.DisableLlvmPasses = true;
+      continue;
+    }
     if (!Arg.starts_with("--") || I + 1 >= Argc)
       return std::nullopt;
     StringRef Value(Argv[++I]);
@@ -117,6 +132,12 @@ std::optional<EmitOptions> parseEmitOptions(int Argc, char **Argv) {
       if (Value.getAsInteger(10, Options.Jobs) || Options.Jobs > 1024)
         return std::nullopt;
     }
+    else if (Arg == "--codegen-threads") {
+      unsigned Threads = 0;
+      if (Value.getAsInteger(10, Threads) || Threads > 1024)
+        return std::nullopt;
+      Options.CodegenThreads = Threads;
+    }
     else if (Arg == "--profile-generate")
       Options.ProfileGenerate = Value.str();
     else if (Arg == "--profile-use")
@@ -137,18 +158,78 @@ std::optional<EmitOptions> parseEmitOptions(int Argc, char **Argv) {
   return Options;
 }
 
-static OptimizationLevel optimizationLevel(StringRef Level) {
+std::optional<OptimizeOptions> parseOptimizeOptions(int Argc, char **Argv) {
+  OptimizeOptions Options;
+  Options.Target = DefaultTarget.str();
+  for (int I = 2; I < Argc; ++I) {
+    StringRef Arg(Argv[I]);
+    if (!Arg.starts_with("--") || I + 1 >= Argc)
+      return std::nullopt;
+    StringRef Value(Argv[++I]);
+    if (Arg == "--input")
+      Options.Input = Value.str();
+    else if (Arg == "--output")
+      Options.Output = Value.str();
+    else if (Arg == "--filetype")
+      Options.FileType = Value.str();
+    else if (Arg == "--target")
+      Options.Target = Value.str();
+    else if (Arg == "--opt-level")
+      Options.OptLevel = Value.str();
+    else if (Arg == "--relocation-model")
+      Options.RelocationModel = Value.str();
+    else if (Arg == "--diagnostic-format")
+      Options.DiagnosticFormat = Value.str();
+    else if (Arg == "--source-path")
+      Options.SourcePath = Value.str();
+    else if (Arg == "--jobs") {
+      if (Value.getAsInteger(10, Options.Jobs) || Options.Jobs > 1024)
+        return std::nullopt;
+    } else if (Arg == "--partitions") {
+      if (Value.getAsInteger(10, Options.Partitions) ||
+          Options.Partitions > MaxPartitions)
+        return std::nullopt;
+    } else
+      return std::nullopt;
+  }
+  if (Options.Input.empty() || Options.Output.empty())
+    return std::nullopt;
+  return Options;
+}
+
+struct OptimizationPolicy {
+  OptimizationLevel Level = OptimizationLevel::O2;
+  bool OptSize = false;
+  bool MinSize = false;
+};
+
+static OptimizationPolicy optimizationPolicy(StringRef Level) {
   if (Level == "0")
-    return OptimizationLevel::O0;
+    return {OptimizationLevel::O0, false, false};
   if (Level == "1")
-    return OptimizationLevel::O1;
+    return {OptimizationLevel::O1, false, false};
   if (Level == "3")
-    return OptimizationLevel::O3;
+    return {OptimizationLevel::O3, false, false};
   if (Level == "s")
-    return OptimizationLevel::Os;
+    return {OptimizationLevel::O2, true, false};
   if (Level == "z")
-    return OptimizationLevel::Oz;
-  return OptimizationLevel::O2;
+    return {OptimizationLevel::O2, true, true};
+  return {OptimizationLevel::O2, false, false};
+}
+
+// LLVM 23 removed OptimizationLevel::Os and OptimizationLevel::Oz; size
+// optimization is driven by optsize / minsize function attributes with O2.
+static void applySizeAttributes(Module &M, OptimizationPolicy Policy) {
+  if (!Policy.OptSize && !Policy.MinSize)
+    return;
+  for (Function &F : M) {
+    if (F.isDeclaration() || F.hasFnAttribute(Attribute::OptimizeNone))
+      continue;
+    if (Policy.OptSize)
+      F.addFnAttr(Attribute::OptimizeForSize);
+    if (Policy.MinSize)
+      F.addFnAttr(Attribute::MinSize);
+  }
 }
 
 namespace {
@@ -158,16 +239,20 @@ struct EmitFailure {
   std::string Message;
 };
 
-/// The tuning pipeline for `Level`: both vectorizers for optimized builds and
-/// the loop tuning an O3 build expects, without enabling floating-point
-/// reassociation.
-PipelineTuningOptions tuningFor(OptimizationLevel Level) {
+// Library defaults leave SLP vectorization disabled. Enable both
+// vectorizers for speed builds, and the loop tuning an O3 build expects,
+// without permitting floating-point reassociation or changing the
+// size/debug optimization policies.
+PipelineTuningOptions tuningFor(OptimizationPolicy Policy) {
   PipelineTuningOptions Tuning;
-  if (Level == OptimizationLevel::O2 || Level == OptimizationLevel::O3) {
+  if (!Policy.OptSize && !Policy.MinSize &&
+      (Policy.Level == OptimizationLevel::O2 ||
+       Policy.Level == OptimizationLevel::O3)) {
     Tuning.LoopVectorization = true;
     Tuning.SLPVectorization = true;
   }
-  if (Level == OptimizationLevel::O3) {
+  if (!Policy.OptSize && !Policy.MinSize &&
+      Policy.Level == OptimizationLevel::O3) {
     Tuning.LoopInterleaving = true;
     Tuning.LoopUnrolling = true;
     Tuning.CallGraphProfile = true;
@@ -270,36 +355,24 @@ void limitProfileImports() {
 // into every partition that calls it, and each partition then optimizes and
 // compiles its imported copies again. On tsc-ts (64 partitions) a limit of 40
 // takes about 7% off the helper's time, and the program runs as fast; 30 and
-// below made it run 1-8% slower.
-/// Keeps LLVM's default import limit at O3, where the cross-partition inlining
-/// pays for the build time, and caps the other levels at
-/// ImportInstructionLimit. The option is process-wide, so every emit resets it
-/// before choosing.
-void setImportInstructionLimit(OptimizationLevel Level) {
+// below made it run 1-8% slower. The limit is a process-wide option; reset it
+// per command so `optimize` and O3 `emit` can keep LLVM's default (100) while
+// other multi-output `emit` levels use 40 even in a resident `serve` process.
+void setImportInstructionLimit(StringRef Limit) {
   cl::Option *Option =
       cl::getRegisteredOptions().lookup("import-instr-limit");
-  if (Option == nullptr) return;
+  if (Option == nullptr)
+    return;
   Option->reset();
-  if (Level == OptimizationLevel::O3) return;
-  Option->addOccurrence(0, "import-instr-limit", ImportInstructionLimit);
+  if (!Limit.empty())
+    Option->addOccurrence(0, "import-instr-limit", Limit);
 }
 
-// The SLP vectorizer's cost model can estimate a break-even gain for packing
-// independent scalar operations into one vector. When those operations carry
-// a loop's state, the insertion and extraction of the packed values land in
-// the loop-carried chain, and the packing runs slower than the scalar code it
-// replaces. LLVM vectorizes at any gain above zero, which includes those
-// break-even packs; requiring a small positive gain leaves them scalar and
-// keeps the packs whose gain is real. The threshold is a process-wide option;
-// the helper sets it once.
-void raiseSlpThreshold() {
-  static const bool Raised = [] {
-    if (cl::Option *Option = cl::getRegisteredOptions().lookup("slp-threshold"))
-      Option->addOccurrence(0, "slp-threshold", SlpGainThreshold);
-    return true;
-  }();
-  (void)Raised;
+void setImportInstructionLimit(OptimizationLevel Level) {
+  setImportInstructionLimit(Level == OptimizationLevel::O3 ? "" : ImportInstructionLimit);
 }
+
+void limitImports() { setImportInstructionLimit(ImportInstructionLimit); }
 
 // Drops the names of a partition's struct types before its summary is
 // written. Every partition declares the program's types under the same
@@ -448,8 +521,7 @@ bool hasHashMismatchTag(const Function &F) {
 
 // Whether F has counts from a profile.
 bool hasProfileCounts(const Function &F) {
-  std::optional<Function::ProfileCount> Entry = F.getEntryCount();
-  return Entry && !Entry->isSynthetic();
+  return F.getEntryCount().has_value();
 }
 
 // Runs right after the profile annotation, before inlining and dead code
@@ -680,9 +752,9 @@ struct Pipeline {
   ModuleAnalysisManager MAM;
   PassBuilder PB;
 
-  Pipeline(TargetMachine &Machine, OptimizationLevel Level,
+  Pipeline(TargetMachine &Machine, OptimizationPolicy Policy,
            std::optional<PGOOptions> Profile = std::nullopt)
-      : PB(&Machine, tuningFor(Level), std::move(Profile), &Callbacks) {
+      : PB(&Machine, tuningFor(Policy), std::move(Profile), &Callbacks) {
     PB.registerModuleAnalyses(MAM);
     PB.registerCGSCCAnalyses(CGAM);
     PB.registerFunctionAnalyses(FAM);
@@ -741,8 +813,7 @@ struct Pipeline {
           Done = true;
           if (const auto *M = llvm::any_cast<const Module *>(&IR))
             for (const Function &F : **M) {
-              std::optional<Function::ProfileCount> Entry = F.getEntryCount();
-              if (!F.isDeclaration() && Entry && !Entry->isSynthetic())
+              if (!F.isDeclaration() && F.getEntryCount().has_value())
                 Names.push_back(getIRPGOFuncName(F));
             }
         });
@@ -979,32 +1050,75 @@ std::optional<EmitFailure> publish(StringRef TemporaryPath,
 }
 
 std::optional<EmitFailure>
-emitModule(Module &M, TargetMachine &Machine, OptimizationLevel Level,
-           std::optional<PGOOptions> Profile, CodeGenFileType Type,
-           StringRef OutputPath, std::vector<SmallString<256>> &Temporaries,
-           ProfileMatch &Match, DispatchOptimization DispatchMode) {
-  bool Annotating = Profile && Profile->Action == PGOOptions::IRUse;
-  std::string ProfileUse = Annotating ? Profile->ProfileFile : "";
-  MatchWeigher Weigher(M);
-  if (Annotating)
-    M.getContext().setDiagnosticHandler(
-        std::make_unique<ProfileMatchHandler>(Match, &Weigher.Mismatched));
-  Pipeline P(Machine, Level, std::move(Profile));
-  simplifyDispatchHelpers(M, P, DispatchMode);
-  if (Annotating) {
-    // Registered first, so it lists the functions the profile itself
-    // annotated, before block counts recover any.
-    P.collectAnnotated(Weigher.Annotated);
-    P.afterProfileAnnotation(Match);
+generateSingleOutputCode(const EmitOptions &Options, Module &M,
+                         TargetMachine &Machine, CodeGenFileType Type,
+                         StringRef OutputPath,
+                         std::vector<SmallString<256>> &Temporaries);
+
+// Restores the context's default diagnostic handler on scope exit so no
+// handler retains a pointer to stack-local MatchWeigher state into code
+// generation (while keeping getDiagHandlerPtr() non-null for legacy PM passes).
+struct DiagHandlerReset {
+  LLVMContext &Ctx;
+  bool Active = false;
+  ~DiagHandlerReset() {
+    if (Active)
+      Ctx.setDiagnosticHandler(std::make_unique<DiagnosticHandler>());
   }
-  P.PB.buildPerModuleDefaultPipeline(Level).run(M, P.MAM);
-  if (Annotating)
-    Weigher.weigh(ProfileUse, Match);
-  useBaselineBodies(M);
-  if (std::optional<EmitFailure> Failure =
-          verify(M, "post_optimization_verification_failed"))
-    return Failure;
-  return generateCode(M, Machine, Type, OutputPath, Temporaries);
+};
+
+// Strips non-global IR value names (arguments, basic blocks, instructions)
+// after parsing and disables future local name creation on the context. This
+// cuts single-module bitcode size nearly in half (removing ~45% VALUE_SYMTAB)
+// and reduces peak memory and string-table hashing across passes.
+void stripLocalValueNames(Module &M) {
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    for (Argument &Arg : F.args())
+      Arg.setName("");
+    for (BasicBlock &BB : F) {
+      BB.setName("");
+      for (Instruction &I : BB)
+        I.setName("");
+    }
+  }
+  M.getContext().setDiscardValueNames(true);
+}
+
+std::optional<EmitFailure>
+emitModule(const EmitOptions &Options, Module &M, TargetMachine &Machine,
+           OptimizationPolicy Policy, std::optional<PGOOptions> Profile,
+           CodeGenFileType Type, StringRef OutputPath,
+           std::vector<SmallString<256>> &Temporaries, ProfileMatch &Match,
+           DispatchOptimization DispatchMode) {
+  if (!Options.DisableLlvmPasses) {
+    applySizeAttributes(M, Policy);
+    bool Annotating = Profile && Profile->Action == PGOOptions::IRUse;
+    std::string ProfileUse = Annotating ? Profile->ProfileFile : "";
+    MatchWeigher Weigher(M);
+    DiagHandlerReset ResetDiag{M.getContext(), Annotating};
+    if (Annotating)
+      M.getContext().setDiagnosticHandler(
+          std::make_unique<ProfileMatchHandler>(Match, &Weigher.Mismatched));
+    Pipeline P(Machine, Policy, std::move(Profile));
+    simplifyDispatchHelpers(M, P, DispatchMode);
+    if (Annotating) {
+      // Registered first, so it lists the functions the profile itself
+      // annotated, before block counts recover any.
+      P.collectAnnotated(Weigher.Annotated);
+      P.afterProfileAnnotation(Match);
+    }
+    P.PB.buildPerModuleDefaultPipeline(Policy.Level).run(M, P.MAM);
+    if (Annotating)
+      Weigher.weigh(ProfileUse, Match);
+    useBaselineBodies(M);
+    if (std::optional<EmitFailure> Failure =
+            verify(M, "post_optimization_verification_failed"))
+      return Failure;
+  }
+  return generateSingleOutputCode(Options, M, Machine, Type, OutputPath,
+                                  Temporaries);
 }
 
 // Bytes of each partition's module, as LLVM assembly or bitcode, plus the
@@ -1107,7 +1221,8 @@ private:
 };
 
 // Parses one partition into its own context with the requested target.
-Expected<std::unique_ptr<Module>> loadPartition(const EmitOptions &Options,
+Expected<std::unique_ptr<Module>> loadPartition(StringRef SourcePath,
+                                                StringRef Target,
                                                 StringRef Bytes, size_t Index,
                                                 LLVMContext &Context,
                                                 TargetMachine &Machine) {
@@ -1121,15 +1236,23 @@ Expected<std::unique_ptr<Module>> loadPartition(const EmitOptions &Options,
     Diagnostic.print("scriptc-llvm-codegen", Stream);
     return createStringError(inconvertibleErrorCode(), Stream.str());
   }
-  if (!Options.SourcePath.empty())
-    Mod->setSourceFileName(moduleSourceName(Options.SourcePath));
-  Mod->setTargetTriple(Triple(Options.Target));
+  if (!SourcePath.empty())
+    Mod->setSourceFileName(moduleSourceName(SourcePath));
+  Mod->setTargetTriple(Triple(Target));
   Mod->setDataLayout(Machine.createDataLayout());
   if (verifyOnLoad())
     if (std::optional<EmitFailure> Failure =
             verify(*Mod, "verification_failed"))
       return createStringError(inconvertibleErrorCode(), Failure->Message);
   return std::move(Mod);
+}
+
+Expected<std::unique_ptr<Module>> loadPartition(const EmitOptions &Options,
+                                                StringRef Bytes, size_t Index,
+                                                LLVMContext &Context,
+                                                TargetMachine &Machine) {
+  return loadPartition(Options.SourcePath, Options.Target, Bytes, Index,
+                       Context, Machine);
 }
 
 // A raw_ostream that only hashes what is written to it.
@@ -1219,7 +1342,8 @@ compileUnoptimizedPartitions(const EmitOptions &Options,
       return Failures.set({"partition_failed", toString(Mod.takeError())});
     identifyDebugUnits(**Mod, Identity);
     // The O0 pipeline still lowers coroutines and always-inline calls.
-    Pipeline P(*Machine, OptimizationLevel::O0, profileOptions(Options));
+    Pipeline P(*Machine, {OptimizationLevel::O0, false, false},
+               profileOptions(Options));
     P.PB.buildPerModuleDefaultPipeline(OptimizationLevel::O0)
         .run(**Mod, P.MAM);
     raw_svector_ostream Output(Objects[I]);
@@ -1243,8 +1367,9 @@ compileUnoptimizedPartitions(const EmitOptions &Options,
 // after importing, so an edit recompiles only the partitions it can affect.
 std::optional<EmitFailure>
 compileOptimizedPartitions(const EmitOptions &Options,
-                           const PartitionPlan &Plan, OptimizationLevel Level,
-                           StringRef Salt, const ArtifactCache &Cache,
+                           const PartitionPlan &Plan,
+                           OptimizationPolicy Policy, StringRef Salt,
+                           const ArtifactCache &Cache,
                            std::vector<SmallVector<char, 0>> &Objects,
                            ProfileMatch &Match) {
   size_t Count = Plan.Modules.size();
@@ -1301,12 +1426,13 @@ compileOptimizedPartitions(const EmitOptions &Options,
         return Failures.set(std::move(*Failure));
     }
     DispatchOptimization DispatchMode = dispatchOptimization(Options);
+    applySizeAttributes(Mod, Policy);
     SmallVector<char, 0> Bitcode;
     {
       raw_svector_ostream Stream(Bitcode);
       // Profile instrumentation or annotation happens here, before the thin
       // link; the post-link optimization reads the annotated weights.
-      Pipeline P(*Machine, Level, profileOptions(Options));
+      Pipeline P(*Machine, Policy, profileOptions(Options));
       simplifyDispatchHelpers(Mod, P, DispatchMode);
       if (Annotating) {
         // Registered first, so it lists the functions the profile itself
@@ -1318,7 +1444,8 @@ compileOptimizedPartitions(const EmitOptions &Options,
       // the backend's optimization after the import more to do: measured on
       // three Native SDK apps it built no faster at 8 lanes and its
       // executables were 0.9% larger.
-      ModulePassManager MPM = P.PB.buildThinLTOPreLinkDefaultPipeline(Level);
+      ModulePassManager MPM =
+          P.PB.buildThinLTOPreLinkDefaultPipeline(Policy.Level);
       MPM.addPass(UnnameStructTypes());
       // The module hash is set at the thin link instead (see Names).
       MPM.addPass(BitcodeWriterPass(Stream, /*ShouldPreserveUseListOrder=*/false,
@@ -1346,7 +1473,7 @@ compileOptimizedPartitions(const EmitOptions &Options,
 
   lto::Config Config;
   Triple TargetTriple(Options.Target);
-  Config.CPU = "generic";
+  Config.CPU = defaultTargetCpu(TargetTriple).str();
   Config.Options = targetOptions(TargetTriple);
   // A definition another partition references is promoted out of internal
   // linkage before the thin link, which decides what stays external from
@@ -1365,10 +1492,10 @@ compileOptimizedPartitions(const EmitOptions &Options,
   Config.RelocModel = Reloc::PIC_;
   Config.CodeModel = CodeModel::Small;
   Config.CGOptLevel = codeGenLevel(Options.OptLevel);
-  Config.OptLevel = Level == OptimizationLevel::O1   ? 1
-                    : Level == OptimizationLevel::O3 ? 3
-                                                     : 2;
-  Config.PTO = tuningFor(Level);
+  Config.OptLevel = Policy.Level == OptimizationLevel::O1   ? 1
+                    : Policy.Level == OptimizationLevel::O3 ? 3
+                                                            : 2;
+  Config.PTO = tuningFor(Policy);
   // The thin backend instruments or annotates context-sensitive counts after
   // its inlining (see profileOptions).
   if (!Options.ProfileGenerate.empty() && !Options.ProfileUse.empty()) {
@@ -1480,7 +1607,7 @@ compileOptimizedPartitions(const EmitOptions &Options,
     }
     return true;
   };
-  setImportInstructionLimit(Level);
+  setImportInstructionLimit(Policy.Level);
   if (!Options.ProfileUse.empty())
     limitProfileImports();
   lto::LTO Link(std::move(Config),
@@ -1593,7 +1720,7 @@ compilePartitions(const EmitOptions &Options, const PartitionPlan &Plan,
   if (Options.OptLevel == "0")
     return compileUnoptimizedPartitions(Options, Plan, Salt, Cache, Objects);
   return compileOptimizedPartitions(Options, Plan,
-                                    optimizationLevel(Options.OptLevel), Salt,
+                                    optimizationPolicy(Options.OptLevel), Salt,
                                     Cache, Objects, Match);
 }
 
@@ -1704,36 +1831,67 @@ struct CodegenSplit {
   SmallVector<char, 0> Bitcode;
   // The output that holds each definition, by name.
   StringMap<size_t> PartOf;
+  // Local definitions promoted to hidden external visibility so parts can
+  // reference each other; single-object merges demote them back to local.
+  StringSet<> PromotedSymbols;
 };
+
+bool hasBlockAddress(const Function &F) {
+  for (const BasicBlock &BB : F)
+    if (BB.hasAddressTaken())
+      return true;
+  return false;
+}
 
 // Divides an optimized module's definitions among Count outputs for code
 // generation. Functions are divided in module order into runs of about the
 // same instruction count, so linking the outputs in order lays the functions
-// out as one module would; a function that would take its run past an even
-// share starts the next run. A local definition that another output uses
-// becomes hidden so the outputs can reference each other; the others stay
-// local. Variables and aliases go with output 0 unless a comdat, an aliasee
-// or an ifunc resolver places them. When one run would hold more than three
-// quarters of the instructions, dividing cannot shorten code generation: the
-// result is empty and M is unchanged. Placement depends only on the module.
+// out as one module would; each run targets an even share of the remaining
+// instructions so later runs do not accumulate excess work. A local definition
+// that another output uses becomes hidden so the outputs can reference each
+// other; the others stay local. Variables, aliases, and functions whose blocks
+// have their address taken go with output 0 unless a comdat, an aliasee or an
+// ifunc resolver places them. When one run would hold more than three quarters
+// of the instructions, dividing cannot shorten code generation: the result is
+// empty and M is unchanged. Placement depends only on the module.
 std::optional<CodegenSplit> splitForCodegen(Module &M, size_t Count) {
+  if (Count < 2)
+    return std::nullopt;
   uint64_t Total = 0;
-  for (const Function &F : M)
-    if (!F.isDeclaration())
-      Total += F.getInstructionCount() + 1;
   DenseMap<const GlobalValue *, size_t> Part;
   DenseMap<const Comdat *, size_t> ComdatPart;
   std::vector<uint64_t> Load(Count, 0);
-  uint64_t Share = (Total + Count - 1) / Count;
-  size_t Current = 0;
-  uint64_t InRun = 0;
   for (Function &F : M) {
     if (F.isDeclaration())
       continue;
     uint64_t Size = F.getInstructionCount() + 1;
-    if (InRun > 0 && InRun + Size > Share && Current + 1 < Count) {
-      ++Current;
-      InRun = 0;
+    Total += Size;
+    if (hasBlockAddress(F)) {
+      Part[&F] = 0;
+      Load[0] += Size;
+      if (const Comdat *C = F.getComdat())
+        ComdatPart.try_emplace(C, 0);
+    }
+  }
+  if (Total == 0)
+    return std::nullopt;
+  size_t Current = 0;
+  uint64_t Remaining = Total;
+  uint64_t InRun = Load[0];
+  for (Function &F : M) {
+    if (F.isDeclaration() || Part.contains(&F))
+      continue;
+    uint64_t Size = F.getInstructionCount() + 1;
+    size_t PartsLeft = Count - Current;
+    uint64_t Share = (Remaining + PartsLeft - 1) / PartsLeft;
+    if (InRun > 0 && Current + 1 < Count && InRun + Size > Share) {
+      uint64_t Overshoot = (InRun + Size) - Share;
+      uint64_t Undershoot = Share > InRun ? Share - InRun : 0;
+      if (Overshoot >= Undershoot) {
+        Remaining -= InRun;
+        ++Current;
+        InRun = 0;
+      }
     }
     size_t Target = Current;
     if (const Comdat *C = F.getComdat()) {
@@ -1742,7 +1900,10 @@ std::optional<CodegenSplit> splitForCodegen(Module &M, size_t Count) {
     }
     Part[&F] = Target;
     Load[Target] += Size;
-    InRun += Size;
+    if (Target == Current)
+      InRun += Size;
+    else if (Remaining >= Size)
+      Remaining -= Size;
   }
   if (*std::max_element(Load.begin(), Load.end()) * 4 > Total * 3)
     return std::nullopt;
@@ -1781,15 +1942,23 @@ std::optional<CodegenSplit> splitForCodegen(Module &M, size_t Count) {
     }
     return false;
   };
+  CodegenSplit Split;
   for (GlobalValue &GV : M.global_values()) {
+    bool Promoted = false;
     if (GV.hasLocalLinkage() && UsedElsewhere(GV, PartOf(&GV))) {
       GV.setLinkage(GlobalValue::ExternalLinkage);
       GV.setVisibility(GlobalValue::HiddenVisibility);
+      Promoted = true;
     }
     if (!GV.hasName())
       GV.setName("scr.split");
+    if (Promoted) {
+      StringRef Name = GV.getName();
+      if (Name.starts_with("\x01"))
+        Name = Name.drop_front();
+      Split.PromotedSymbols.insert(Name);
+    }
   }
-  CodegenSplit Split;
   for (const GlobalValue &GV : M.global_values())
     if (!GV.isDeclaration())
       Split.PartOf[GV.getName()] = PartOf(&GV);
@@ -1847,7 +2016,7 @@ void keepCodegenPart(Module &P, const StringMap<size_t> &PartOf, size_t I) {
       GV.setLinkage(GlobalValue::ExternalLinkage);
     }
   if (I != 0)
-    P.setModuleInlineAsm("");
+    P.removeModuleInlineAsm();
   // Constant expressions that only the removed bodies used remain as users.
   for (GlobalVariable &GV : make_early_inc_range(P.globals()))
     if (GV.isDeclaration()) {
@@ -1863,6 +2032,31 @@ void keepCodegenPart(Module &P, const StringMap<size_t> &PartOf, size_t I) {
     }
 }
 
+// Lazily parses the split bitcode and materializes only the function bodies
+// assigned to PartIndex before reducing other definitions to declarations.
+Expected<std::unique_ptr<Module>>
+loadCodegenPart(StringRef Bitcode, const StringMap<size_t> &PartOf,
+                size_t PartIndex, LLVMContext &Context) {
+  Expected<std::unique_ptr<Module>> Parsed = getLazyBitcodeModule(
+      MemoryBufferRef(Bitcode, "part"), Context,
+      /*ShouldLazyLoadMetadata=*/false);
+  if (!Parsed)
+    return Parsed.takeError();
+  std::unique_ptr<Module> Part = std::move(*Parsed);
+  if (Error Err = Part->materializeMetadata())
+    return std::move(Err);
+  for (Function &F : *Part) {
+    auto It = PartOf.find(F.getName());
+    if (It != PartOf.end() && It->second == PartIndex) {
+      if (Error Err = F.materialize())
+        return std::move(Err);
+    }
+  }
+  keepCodegenPart(*Part, PartOf, PartIndex);
+  Part->setMaterializer(nullptr);
+  return Part;
+}
+
 // Optimizes M whole, as a single output would, then divides its definitions
 // among the outputs and generates code for each on its own thread. The first
 // output is generated from M with Machine; the others from copies of M read
@@ -1873,30 +2067,34 @@ void keepCodegenPart(Module &P, const StringMap<size_t> &PartOf, size_t I) {
 // the module whole, the other outputs are empty objects.
 std::optional<EmitFailure>
 emitSplitCodegen(const EmitOptions &Options, Module &M, TargetMachine &Machine,
-                 OptimizationLevel Level, ProfileMatch &Match) {
-  bool Annotating = !Options.ProfileUse.empty();
-  MatchWeigher Weigher(M);
-  if (Annotating)
-    M.getContext().setDiagnosticHandler(
-        std::make_unique<ProfileMatchHandler>(Match, &Weigher.Mismatched));
-  DispatchOptimization DispatchMode = dispatchOptimization(Options);
-  {
-    Pipeline P(Machine, Level, profileOptions(Options));
-    simplifyDispatchHelpers(M, P, DispatchMode);
-    if (Annotating) {
-      // Registered first, so it lists the functions the profile itself
-      // annotated, before block counts recover any.
-      P.collectAnnotated(Weigher.Annotated);
-      P.afterProfileAnnotation(Match);
+                 OptimizationPolicy Policy, ProfileMatch &Match) {
+  if (!Options.DisableLlvmPasses) {
+    applySizeAttributes(M, Policy);
+    bool Annotating = !Options.ProfileUse.empty();
+    MatchWeigher Weigher(M);
+    DiagHandlerReset ResetDiag{M.getContext(), Annotating};
+    if (Annotating)
+      M.getContext().setDiagnosticHandler(
+          std::make_unique<ProfileMatchHandler>(Match, &Weigher.Mismatched));
+    DispatchOptimization DispatchMode = dispatchOptimization(Options);
+    {
+      Pipeline P(Machine, Policy, profileOptions(Options));
+      simplifyDispatchHelpers(M, P, DispatchMode);
+      if (Annotating) {
+        // Registered first, so it lists the functions the profile itself
+        // annotated, before block counts recover any.
+        P.collectAnnotated(Weigher.Annotated);
+        P.afterProfileAnnotation(Match);
+      }
+      P.PB.buildPerModuleDefaultPipeline(Policy.Level).run(M, P.MAM);
     }
-    P.PB.buildPerModuleDefaultPipeline(Level).run(M, P.MAM);
+    if (Annotating)
+      Weigher.weigh(Options.ProfileUse, Match);
+    useBaselineBodies(M);
+    if (std::optional<EmitFailure> Failure =
+            verify(M, "post_optimization_verification_failed"))
+      return Failure;
   }
-  if (Annotating)
-    Weigher.weigh(Options.ProfileUse, Match);
-  useBaselineBodies(M);
-  if (std::optional<EmitFailure> Failure =
-          verify(M, "post_optimization_verification_failed"))
-    return Failure;
   size_t Count = Options.Outputs.size();
   std::optional<CodegenSplit> Split = splitForCodegen(M, Count);
   std::string Identifier = M.getModuleIdentifier();
@@ -1919,21 +2117,20 @@ emitSplitCodegen(const EmitOptions &Options, Module &M, TargetMachine &Machine,
     // The context must outlive the target machine: the subtarget caches the
     // GlobalISel selector, whose builder holds metadata handles into it.
     LLVMContext Context;
+    Context.setDiscardValueNames(true);
     std::unique_ptr<TargetMachine> PartMachine =
         createTargetMachine(Options.Target, Options.OptLevel, LookupError);
     if (!PartMachine)
       return Failures.set({"target_machine_failed", LookupError});
     std::unique_ptr<Module> Part;
     if (Split) {
-      Expected<std::unique_ptr<Module>> Parsed = parseBitcodeFile(
-          MemoryBufferRef(
-              StringRef(Split->Bitcode.data(), Split->Bitcode.size()), "part"),
-          Context);
-      if (!Parsed)
+      Expected<std::unique_ptr<Module>> Loaded = loadCodegenPart(
+          StringRef(Split->Bitcode.data(), Split->Bitcode.size()),
+          Split->PartOf, I, Context);
+      if (!Loaded)
         return Failures.set(
-            {"partition_failed", toString(Parsed.takeError())});
-      Part = std::move(*Parsed);
-      keepCodegenPart(*Part, Split->PartOf, I);
+            {"partition_failed", toString(Loaded.takeError())});
+      Part = std::move(*Loaded);
     } else {
       Part = std::make_unique<Module>(Identifier, Context);
       Part->setSourceFileName(SourceFileName);
@@ -1957,6 +2154,204 @@ emitSplitCodegen(const EmitOptions &Options, Module &M, TargetMachine &Machine,
       for (const SmallString<256> &Temporary : Paths)
         sys::fs::remove(Temporary);
   return Failure;
+}
+
+unsigned resolveCodegenThreads(const EmitOptions &Options) {
+  if (Options.CodegenThreads)
+    return *Options.CodegenThreads;
+  if (const char *Env = std::getenv("SCRIPTC_CODEGEN_THREADS")) {
+    StringRef Text = StringRef(Env).trim();
+    unsigned Parsed = 0;
+    if (!Text.empty() && !Text.getAsInteger(10, Parsed) && Parsed <= 1024)
+      return Parsed;
+  }
+  return 0;
+}
+
+// Apple ld -r demotes every private external (hidden) symbol to non-external.
+// Skip Mach-O single-object merging if the module already defines a non-local
+// hidden symbol so its visibility is preserved verbatim.
+bool hasPreexistingHiddenGlobal(const Module &M) {
+  for (const GlobalValue &GV : M.global_values())
+    if (!GV.isDeclaration() && !GV.hasLocalLinkage() &&
+        GV.hasHiddenVisibility())
+      return true;
+  return false;
+}
+
+// Returns true when any compile unit in M requests DWARF emission (NoDebug
+// compile units emitted for origin-only metadata produce no DWARF for ld -r).
+bool hasDwarfDebugInfo(const Module &M) {
+  for (const DICompileUnit *CU : M.debug_compile_units())
+    if (CU && CU->getEmissionKind() != DICompileUnit::NoDebug)
+      return true;
+  return false;
+}
+
+size_t chooseSingleOutputCodegenParts(const EmitOptions &Options,
+                                      const Module &M,
+                                      const Triple &TargetTriple) {
+  unsigned Requested = resolveCodegenThreads(Options);
+  if (Requested == 1)
+    return 1;
+  if (!canMergeRelocatableObjects(TargetTriple))
+    return 1;
+  // Apple ld -r demotes private external symbols and strips DWARF debug info
+  // (including DW_TAG_LLVM_annotation metadata), so keep single-threaded
+  // emission on Mach-O when the module defines hidden globals or DWARF units.
+  if (TargetTriple.isOSBinFormatMachO() &&
+      (hasPreexistingHiddenGlobal(M) || hasDwarfDebugInfo(M)))
+    return 1;
+
+  size_t DefinedFunctions = 0;
+  uint64_t TotalInstructions = 0;
+  for (const Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    ++DefinedFunctions;
+    TotalInstructions += F.getInstructionCount();
+  }
+  if (DefinedFunctions < 2)
+    return 1;
+
+  // Derive the part count strictly from the module (never from host hardware
+  // threads or --jobs) so emitted object bytes are identical across machines.
+  size_t Parts = 1;
+  if (Requested == 0) {
+    bool Unoptimized = Options.OptLevel == "0";
+    size_t MinFunctions = Unoptimized ? 256 : 128;
+    uint64_t MinInstructions = Unoptimized ? 65536 : 16384;
+    if (DefinedFunctions < MinFunctions || TotalInstructions < MinInstructions)
+      return 1;
+    constexpr size_t MaxAutoParts = 4;
+    size_t MaxAuto = std::min<size_t>(MaxAutoParts, MaxPartitions);
+    size_t ByWork = std::min<size_t>(
+        DefinedFunctions / 32, static_cast<size_t>(TotalInstructions / 8192));
+    Parts = std::min(MaxAuto, ByWork);
+  } else {
+    Parts = std::min<size_t>(
+        {static_cast<size_t>(Requested), MaxPartitions, DefinedFunctions});
+  }
+  return Parts >= 2 ? Parts : 1;
+}
+
+// Emits a single object file after whole-program middle-end optimization. When
+// the module is large enough (or --codegen-threads > 1 is requested) and the
+// host can relocatably merge objects for the target, machine code generation
+// runs concurrently across parts and combines them into one relocatable object
+// with all promoted local symbols restored to local linkage.
+std::optional<EmitFailure>
+generateSingleOutputCode(const EmitOptions &Options, Module &M,
+                         TargetMachine &Machine, CodeGenFileType Type,
+                         StringRef OutputPath,
+                         std::vector<SmallString<256>> &Temporaries) {
+  if (Type != CodeGenFileType::ObjectFile)
+    return generateCode(M, Machine, Type, OutputPath, Temporaries);
+
+  Triple TargetTriple = M.getTargetTriple();
+  size_t Parts = chooseSingleOutputCodegenParts(Options, M, TargetTriple);
+  if (Parts < 2)
+    return generateCode(M, Machine, Type, OutputPath, Temporaries);
+
+  std::optional<CodegenSplit> Split = splitForCodegen(M, Parts);
+  if (!Split)
+    return generateCode(M, Machine, Type, OutputPath, Temporaries);
+
+  std::vector<bool> HasPartDef(Parts, false);
+  HasPartDef[0] = true;
+  for (const auto &Entry : Split->PartOf)
+    if (Entry.second < Parts)
+      HasPartDef[Entry.second] = true;
+  std::vector<size_t> ActiveParts;
+  ActiveParts.reserve(Parts);
+  for (size_t I = 0; I < Parts; ++I)
+    if (HasPartDef[I])
+      ActiveParts.push_back(I);
+
+  size_t ActiveCount = ActiveParts.size();
+  std::vector<std::vector<SmallString<256>>> PartTemporaries(ActiveCount);
+  SharedFailure Failures;
+
+  EmitOptions ThreadOptions = Options;
+  size_t HostThreads =
+      std::max<unsigned>(1, hardware_concurrency().compute_thread_count());
+  size_t DesiredThreads =
+      Options.Jobs == 0 ? std::min<size_t>(ActiveCount, HostThreads)
+                        : std::min<size_t>(ActiveCount, Options.Jobs);
+  ThreadOptions.Jobs = static_cast<unsigned>(std::max<size_t>(1, DesiredThreads));
+
+  forEachPartition(ThreadOptions, ActiveCount, [&](size_t Slot) {
+    size_t PartIndex = ActiveParts[Slot];
+    std::string PartBase =
+        (OutputPath + ".cgpart" + std::to_string(PartIndex) + ".o").str();
+    if (PartIndex == 0) {
+      keepCodegenPart(M, Split->PartOf, 0);
+      if (std::optional<EmitFailure> Failure =
+              generateCode(M, Machine, CodeGenFileType::ObjectFile, PartBase,
+                           PartTemporaries[Slot]))
+        Failures.set(std::move(*Failure));
+      return;
+    }
+    std::string LookupError;
+    // The context must outlive the target machine: the subtarget caches the
+    // GlobalISel selector, whose builder holds metadata handles into it.
+    LLVMContext Context;
+    Context.setDiscardValueNames(true);
+    std::unique_ptr<TargetMachine> PartMachine =
+        createTargetMachine(Options.Target, Options.OptLevel, LookupError);
+    if (!PartMachine)
+      return Failures.set({"target_machine_failed", LookupError});
+    Expected<std::unique_ptr<Module>> Loaded = loadCodegenPart(
+        StringRef(Split->Bitcode.data(), Split->Bitcode.size()),
+        Split->PartOf, PartIndex, Context);
+    if (!Loaded)
+      return Failures.set({"partition_failed", toString(Loaded.takeError())});
+    std::unique_ptr<Module> Part = std::move(*Loaded);
+    if (std::optional<EmitFailure> Failure =
+            generateCode(*Part, *PartMachine, CodeGenFileType::ObjectFile,
+                         PartBase, PartTemporaries[Slot]))
+      return Failures.set(std::move(*Failure));
+  });
+
+  auto CleanupParts = [&]() {
+    for (const std::vector<SmallString<256>> &Paths : PartTemporaries)
+      for (const SmallString<256> &Temporary : Paths)
+        sys::fs::remove(Temporary);
+  };
+
+  if (std::optional<EmitFailure> Failure = Failures.take()) {
+    CleanupParts();
+    return Failure;
+  }
+
+  std::vector<std::string> PartFiles;
+  PartFiles.reserve(ActiveCount);
+  for (size_t Slot = 0; Slot < ActiveCount; ++Slot) {
+    if (PartTemporaries[Slot].empty()) {
+      CleanupParts();
+      return EmitFailure{"partition_failed",
+                         "parallel codegen worker produced no object file"};
+    }
+    PartFiles.emplace_back(PartTemporaries[Slot][0].str());
+  }
+
+  SmallString<256> MergedPath(OutputPath);
+  MergedPath.append(".tmp-%%%%%%");
+  int MergedFd = -1;
+  if (std::error_code EC =
+          sys::fs::createUniqueFile(MergedPath, MergedFd, MergedPath)) {
+    CleanupParts();
+    return EmitFailure{"output_open_failed", EC.message()};
+  }
+  sys::Process::SafelyCloseFileDescriptor(MergedFd);
+  Temporaries.push_back(MergedPath);
+
+  std::optional<std::string> MergeError = mergeRelocatableObjects(
+      TargetTriple, PartFiles, MergedPath, Split->PromotedSymbols);
+  CleanupParts();
+  if (MergeError)
+    return EmitFailure{"object_merge_failed", *MergeError};
+  return std::nullopt;
 }
 
 // Lists the annotated and the mismatched functions of one module in
@@ -2005,7 +2400,8 @@ std::optional<std::string> optimizeModule(Module &M, TargetMachine &Machine,
                                           const std::string &ProfileGenerate,
                                           const std::string &ProfileUse,
                                           ModuleProfileMatch &Result) {
-  OptimizationLevel Level = optimizationLevel(OptLevel);
+  OptimizationPolicy Policy = optimizationPolicy(OptLevel);
+  applySizeAttributes(M, Policy);
   std::optional<PGOOptions> Profile;
   if (Instrument) {
     Profile = PGOOptions(ProfileGenerate, "", "", "", PGOOptions::IRInstr);
@@ -2024,6 +2420,7 @@ std::optional<std::string> optimizeModule(Module &M, TargetMachine &Machine,
   StringMap<std::string> ProfileNames;
   std::vector<std::string> MismatchedNames;
   std::vector<std::string> AnnotatedNames;
+  DiagHandlerReset ResetDiag{M.getContext(), Annotating};
   if (Annotating) {
     for (const Function &F : M)
       if (!F.isDeclaration())
@@ -2032,12 +2429,12 @@ std::optional<std::string> optimizeModule(Module &M, TargetMachine &Machine,
         std::make_unique<ProfileMatchHandler>(Match, &MismatchedNames));
   }
   {
-    Pipeline P(Machine, Level, std::move(Profile));
+    Pipeline P(Machine, Policy, std::move(Profile));
     if (Annotating) {
       P.afterProfileAnnotation(Match);
       P.collectAnnotated(AnnotatedNames);
     }
-    P.PB.buildPerModuleDefaultPipeline(Level).run(M, P.MAM);
+    P.PB.buildPerModuleDefaultPipeline(Policy.Level).run(M, P.MAM);
   }
   Result.Annotated = Match.Annotated.load();
   Result.Mismatched = Match.Mismatched.load();
@@ -2098,7 +2495,6 @@ int emit(const EmitOptions &Options) {
                        "--profile-blocks and --record-profile-blocks require "
                        "--profile-use",
                        Options.DiagnosticFormat);
-  raiseSlpThreshold();
   if (!Options.ProfileUse.empty())
     reportMissingProfiles();
   if (std::optional<EmitFailure> Failure = inspectProfile(Options))
@@ -2110,6 +2506,14 @@ int emit(const EmitOptions &Options) {
     return reportError("invalid_split",
                        "--split codegen requires several outputs, an "
                        "optimized build, and no cache directory",
+                       Options.DiagnosticFormat);
+  if (Options.DisableLlvmPasses &&
+      (!Options.ImportBitcode.empty() || !Options.ProfileGenerate.empty() ||
+       !Options.ProfileUse.empty() ||
+       (Options.Outputs.size() > 1 && !Options.SplitCodegen)))
+    return reportError("invalid_disable_llvm_passes",
+                       "--disable-llvm-passes cannot be combined with "
+                       "--import-bitcode, PGO flags, or ThinLTO partitions",
                        Options.DiagnosticFormat);
   if (Options.Outputs.size() > 1 && !Options.SplitCodegen)
     return emitPartitions(Options);
@@ -2142,6 +2546,11 @@ int emit(const EmitOptions &Options) {
   if (verifyModule(*Mod, &VerificationStream))
     return reportError("verification_failed", VerificationStream.str(),
                        Options.DiagnosticFormat);
+  // Keep basic-block labels when profiling is enabled: --record-profile-blocks
+  // and --profile-blocks key alignment on block label prefixes (entry/if.t/...).
+  if (Options.ProfileUse.empty() && Options.ProfileGenerate.empty() &&
+      Options.RecordProfileBlocks.empty() && Options.ProfileBlocks.empty())
+    stripLocalValueNames(*Mod);
 
   // Runtime bitcode import is the `speed` posture's opt-in; without it the
   // module reaches the pipeline exactly as emitted.
@@ -2165,14 +2574,14 @@ int emit(const EmitOptions &Options) {
                          ImportStream.str(), Options.DiagnosticFormat);
   }
 
-  OptimizationLevel Level = optimizationLevel(Options.OptLevel);
+  OptimizationPolicy Policy = optimizationPolicy(Options.OptLevel);
   CodeGenFileType Type = Options.FileType == "obj"
                              ? CodeGenFileType::ObjectFile
                              : CodeGenFileType::AssemblyFile;
   if (Options.SplitCodegen) {
     ProfileMatch Match;
     std::optional<EmitFailure> Failure =
-        emitSplitCodegen(Options, *Mod, *Machine, Level, Match);
+        emitSplitCodegen(Options, *Mod, *Machine, Policy, Match);
     if (!Failure)
       Failure = writeRecordedBlocks(Options);
     if (Failure)
@@ -2185,7 +2594,7 @@ int emit(const EmitOptions &Options) {
   std::vector<SmallString<256>> Temporaries;
   ProfileMatch Match;
   std::optional<EmitFailure> Failure =
-      emitModule(*Mod, *Machine, Level, profileOptions(Options), Type,
+      emitModule(Options, *Mod, *Machine, Policy, profileOptions(Options), Type,
                  Options.Outputs[0], Temporaries, Match,
                  dispatchOptimization(Options));
   if (!Failure)
@@ -2200,6 +2609,782 @@ int emit(const EmitOptions &Options) {
   }
   if (!Options.ProfileUse.empty())
     reportProfileMatch(Match);
+  return 0;
+}
+
+namespace {
+
+ThreadPoolStrategy optimizeLaneStrategy(unsigned Jobs) {
+  ThreadPoolStrategy Strategy = hardware_concurrency();
+  if (Jobs != 0) {
+    Strategy.ThreadsRequested = Jobs;
+    Strategy.Limit = true;
+  }
+  return Strategy;
+}
+
+std::optional<EmitFailure>
+writeOptimizedModule(Module &M, StringRef FileType, StringRef OutputPath) {
+  SmallString<256> TemporaryPath(OutputPath);
+  TemporaryPath.append(".tmp-%%%%%%");
+  int TemporaryFd = -1;
+  if (std::error_code EC =
+          sys::fs::createUniqueFile(TemporaryPath, TemporaryFd, TemporaryPath))
+    return EmitFailure{"output_open_failed", EC.message()};
+  {
+    raw_fd_ostream Output(TemporaryFd, true);
+    if (FileType == "bc")
+      WriteBitcodeToFile(M, Output);
+    else
+      M.print(Output, nullptr);
+    Output.flush();
+    if (Output.has_error()) {
+      std::string Message = Output.error().message();
+      Output.clear_error();
+      sys::fs::remove(TemporaryPath);
+      return EmitFailure{"output_write_failed", Message};
+    }
+  }
+  if (std::optional<EmitFailure> Failure = publish(TemporaryPath, OutputPath)) {
+    sys::fs::remove(TemporaryPath);
+    return Failure;
+  }
+  return std::nullopt;
+}
+
+struct OriginalLinkage {
+  GlobalValue::LinkageTypes Linkage = GlobalValue::ExternalLinkage;
+  GlobalValue::VisibilityTypes Visibility = GlobalValue::DefaultVisibility;
+};
+
+std::string optimizeModuleIdentity(const OptimizeOptions &Options) {
+  return Options.SourcePath.empty() ? std::string("scriptc-module")
+                                    : moduleSourceName(Options.SourcePath);
+}
+
+// Collapses duplicate DICompileUnits produced by partitioning and ThinLTO
+// importing back onto one canonical unit per distinct unit identity, remapping
+// all metadata references (subprograms, unit-scoped global variables, types,
+// locations, and named metadata) and merging unit-level metadata lists in
+// deterministic llvm.dbg.cu operand order.
+void deduplicateDebugCompileUnits(Module &M) {
+  NamedMDNode *DbgCU = M.getNamedMetadata("llvm.dbg.cu");
+  if (!DbgCU || DbgCU->getNumOperands() <= 1)
+    return;
+
+  StringMap<DICompileUnit *> Canonical;
+  SmallVector<DICompileUnit *, 4> UniqueCUs;
+  SmallVector<std::pair<DICompileUnit *, DICompileUnit *>, 16> Duplicates;
+  ValueToValueMapTy VMap;
+  for (unsigned I = 0; I < DbgCU->getNumOperands(); ++I) {
+    auto *CU = dyn_cast_or_null<DICompileUnit>(DbgCU->getOperand(I));
+    if (!CU)
+      continue;
+    DISourceLanguageName Lang = CU->getSourceLanguage();
+    DIFile *File = CU->getFile();
+    std::string Key;
+    raw_string_ostream KeyStream(Key);
+    KeyStream << Lang.getName() << '\0' << Lang.hasVersionedName() << '\0'
+              << (Lang.hasVersionedName() ? Lang.getVersion() : 0u) << '\0'
+              << Lang.getDialect() << '\0'
+              << (File ? File->getFilename() : StringRef()) << '\0'
+              << (File ? File->getDirectory() : StringRef()) << '\0'
+              << CU->getProducer() << '\0'
+              << static_cast<unsigned>(CU->getEmissionKind()) << '\0'
+              << CU->getFlags() << '\0' << CU->isOptimized() << '\0'
+              << CU->getSplitDebugFilename() << '\0' << CU->getDWOId();
+    auto [It, Inserted] = Canonical.try_emplace(Key, CU);
+    if (Inserted) {
+      UniqueCUs.push_back(CU);
+      VMap.MD()[CU].reset(CU);
+    } else if (It->second != CU) {
+      Duplicates.push_back({CU, It->second});
+      VMap.MD()[CU].reset(It->second);
+    }
+  }
+  if (Duplicates.empty())
+    return;
+
+  ValueMapper Mapper(VMap, RF_ReuseAndMutateDistinctMDs | RF_IgnoreMissingLocals);
+
+  // Remap all references to duplicate DICompileUnits across functions,
+  // globals (including DIGlobalVariableExpression attachments), and named
+  // metadata nodes.
+  for (Function &F : M) {
+    Mapper.remapFunction(F);
+    SmallVector<std::pair<unsigned, MDNode *>, 4> MDs;
+    F.getAllMetadata(MDs);
+    if (!MDs.empty()) {
+      F.clearMetadata();
+      for (auto [Kind, MD] : MDs) {
+        if (Metadata *Mapped = Mapper.mapMetadata(*MD))
+          F.addMetadata(Kind, *cast<MDNode>(Mapped));
+      }
+    }
+  }
+  for (GlobalVariable &GV : M.globals()) {
+    SmallVector<std::pair<unsigned, MDNode *>, 4> MDs;
+    GV.getAllMetadata(MDs);
+    if (!MDs.empty()) {
+      GV.clearMetadata();
+      for (auto [Kind, MD] : MDs) {
+        if (Metadata *Mapped = Mapper.mapMetadata(*MD))
+          GV.addMetadata(Kind, *cast<MDNode>(Mapped));
+      }
+    }
+  }
+  for (NamedMDNode &NMD : M.named_metadata()) {
+    if (NMD.getName() == "llvm.dbg.cu")
+      continue;
+    for (unsigned I = 0; I < NMD.getNumOperands(); ++I) {
+      if (MDNode *Op = NMD.getOperand(I)) {
+        if (Metadata *Mapped = Mapper.mapMetadata(*Op))
+          NMD.setOperand(I, cast<MDNode>(Mapped));
+      }
+    }
+  }
+
+  // Merge unit-level metadata arrays in deterministic llvm.dbg.cu operand
+  // order, mapping every operand first so duplicate DIGlobalVariables and
+  // other unit-scoped metadata collapse cleanly onto the canonical CU.
+  auto MergeMDArray = [&](auto GetArray, auto ReplaceArray) {
+    for (DICompileUnit *Canon : UniqueCUs) {
+      SmallVector<Metadata *, 16> Items;
+      SmallPtrSet<const Metadata *, 16> Seen;
+      bool AnyDuplicate = false;
+      auto Append = [&](Metadata *Raw, bool FromDuplicate) {
+        auto *Arr = dyn_cast_or_null<MDTuple>(Raw);
+        if (!Arr)
+          return;
+        for (const MDOperand &Op : Arr->operands()) {
+          Metadata *MD = Op.get();
+          if (!MD)
+            continue;
+          if (Metadata *Mapped = Mapper.mapMetadata(*MD))
+            MD = Mapped;
+          if (Seen.insert(MD).second) {
+            Items.push_back(MD);
+            if (FromDuplicate)
+              AnyDuplicate = true;
+          }
+        }
+      };
+      Append(GetArray(Canon), /*FromDuplicate=*/false);
+      for (const auto &[DupCU, TargetCanon] : Duplicates) {
+        if (TargetCanon != Canon)
+          continue;
+        Append(GetArray(DupCU), /*FromDuplicate=*/true);
+      }
+      if (AnyDuplicate || !Items.empty()) {
+        MDTuple *MergedArr = Items.empty() ? nullptr : MDNode::get(M.getContext(), Items);
+        if (MergedArr != dyn_cast_or_null<MDTuple>(GetArray(Canon)))
+          ReplaceArray(Canon, MergedArr);
+      }
+    }
+  };
+  MergeMDArray(
+      [](DICompileUnit *CU) { return CU->getRawEnumTypes(); },
+      [](DICompileUnit *CU, MDTuple *Arr) {
+        CU->replaceEnumTypes(DICompositeTypeArray(Arr));
+      });
+  MergeMDArray(
+      [](DICompileUnit *CU) { return CU->getRawRetainedTypes(); },
+      [](DICompileUnit *CU, MDTuple *Arr) {
+        CU->replaceRetainedTypes(DITypeArray(Arr));
+      });
+  // Deduplicate DIGlobalVariableExpression entries in each canonical CU's
+  // `globals:` list by variable identity + expression, preferring the copy
+  // attached via `!dbg` to a live GlobalVariable so DWARF does not repeat a
+  // module-level variable once per partition.
+  {
+    SmallPtrSet<const Metadata *, 16> AttachedGVEs;
+    for (const GlobalVariable &GV : M.globals()) {
+      SmallVector<std::pair<unsigned, MDNode *>, 4> MDs;
+      GV.getAllMetadata(MDs);
+      for (auto [Kind, MD] : MDs) {
+        if (Kind == LLVMContext::MD_dbg)
+          AttachedGVEs.insert(MD);
+      }
+    }
+    for (DICompileUnit *Canon : UniqueCUs) {
+      SmallVector<Metadata *, 16> Items;
+      SmallPtrSet<const Metadata *, 16> Seen;
+      StringMap<size_t> ByVarKey;
+      auto AppendGlobal = [&](Metadata *Raw) {
+        auto *Arr = dyn_cast_or_null<MDTuple>(Raw);
+        if (!Arr)
+          return;
+        for (const MDOperand &Op : Arr->operands()) {
+          Metadata *MD = Op.get();
+          if (!MD)
+            continue;
+          if (Metadata *Mapped = Mapper.mapMetadata(*MD))
+            MD = Mapped;
+          if (!Seen.insert(MD).second)
+            continue;
+          if (auto *GVE = dyn_cast<DIGlobalVariableExpression>(MD)) {
+            if (DIGlobalVariable *DGV = GVE->getVariable()) {
+              DIFile *VarFile = DGV->getFile();
+              std::string VarKey;
+              raw_string_ostream VarKeyStream(VarKey);
+              VarKeyStream << DGV->getName() << '\0' << DGV->getLinkageName()
+                           << '\0'
+                           << (VarFile ? VarFile->getFilename() : StringRef())
+                           << '\0'
+                           << (VarFile ? VarFile->getDirectory() : StringRef())
+                           << '\0' << DGV->getLine() << '\0'
+                           << DGV->isLocalToUnit() << '\0';
+              if (DIExpression *Expr = GVE->getExpression()) {
+                for (uint64_t Elem : Expr->getElements())
+                  VarKeyStream << Elem << ',';
+              }
+              auto [It, Inserted] = ByVarKey.try_emplace(VarKey, Items.size());
+              if (Inserted) {
+                Items.push_back(MD);
+              } else if (!AttachedGVEs.contains(Items[It->second]) &&
+                         AttachedGVEs.contains(MD)) {
+                Items[It->second] = MD;
+              }
+              continue;
+            }
+          }
+          Items.push_back(MD);
+        }
+      };
+      AppendGlobal(Canon->getRawGlobalVariables());
+      for (const auto &[DupCU, TargetCanon] : Duplicates) {
+        if (TargetCanon != Canon)
+          continue;
+        AppendGlobal(DupCU->getRawGlobalVariables());
+      }
+      MDTuple *MergedArr =
+          Items.empty() ? nullptr : MDNode::get(M.getContext(), Items);
+      if (MergedArr != dyn_cast_or_null<MDTuple>(Canon->getRawGlobalVariables()))
+        Canon->replaceGlobalVariables(
+            DIGlobalVariableExpressionArray(MergedArr));
+    }
+  }
+  MergeMDArray(
+      [](DICompileUnit *CU) { return CU->getRawImportedEntities(); },
+      [](DICompileUnit *CU, MDTuple *Arr) {
+        CU->replaceImportedEntities(DIImportedEntityArray(Arr));
+      });
+  MergeMDArray(
+      [](DICompileUnit *CU) { return CU->getRawMacros(); },
+      [](DICompileUnit *CU, MDTuple *Arr) {
+        CU->replaceMacros(DIMacroNodeArray(Arr));
+      });
+
+  DbgCU->clearOperands();
+  for (DICompileUnit *CU : UniqueCUs)
+    DbgCU->addOperand(CU);
+}
+
+std::optional<EmitFailure>
+optimizeSingleModule(const OptimizeOptions &Options, Module &M,
+                     TargetMachine &Machine, OptimizationPolicy Policy) {
+  std::string Identity = optimizeModuleIdentity(Options);
+  M.setModuleIdentifier(Identity);
+  M.setSourceFileName(Identity);
+  if (Options.FileType == "bc")
+    stripLocalValueNames(M);
+  applySizeAttributes(M, Policy);
+  {
+    Pipeline P(Machine, Policy);
+    P.PB.buildPerModuleDefaultPipeline(Policy.Level).run(M, P.MAM);
+  }
+  useBaselineBodies(M);
+  if (std::optional<EmitFailure> Failure =
+          verify(M, "post_optimization_verification_failed"))
+    return Failure;
+  return writeOptimizedModule(M, Options.FileType, Options.Output);
+}
+
+unsigned chooseOptimizePartitions(const OptimizeOptions &Options,
+                                  uint64_t InputBytes) {
+  if (Options.OptLevel == "0" || Options.OptLevel == "s" ||
+      Options.OptLevel == "z" || Options.Partitions == 1)
+    return 1;
+  if (Options.Partitions >= 2)
+    return std::min<unsigned>(Options.Partitions,
+                              static_cast<unsigned>(MaxPartitions));
+  // Keep modules under 2 MiB on the single-module path (ThinLTO split/merge
+  // overhead outweighs parallelism below that size), target ~2 MiB per
+  // partition capped at 8, and derive the count strictly from input size so
+  // output never depends on host thread count or --jobs.
+  constexpr uint64_t MinParallelBytes = 2 * 1024 * 1024;
+  constexpr uint64_t TargetPartitionBytes = 2 * 1024 * 1024;
+  if (InputBytes < MinParallelBytes)
+    return 1;
+  unsigned BySize = static_cast<unsigned>(
+      std::max<uint64_t>(2, (InputBytes + TargetPartitionBytes - 1) /
+                                TargetPartitionBytes));
+  return std::min<unsigned>(
+      BySize, std::min<unsigned>(8u, static_cast<unsigned>(MaxPartitions)));
+}
+
+bool isBitcodePrefix(StringRef Bytes) {
+  if (Bytes.size() < 4)
+    return false;
+  auto B0 = static_cast<unsigned char>(Bytes[0]);
+  auto B1 = static_cast<unsigned char>(Bytes[1]);
+  auto B2 = static_cast<unsigned char>(Bytes[2]);
+  auto B3 = static_cast<unsigned char>(Bytes[3]);
+  return (B0 == 'B' && B1 == 'C' && B2 == 0xc0 && B3 == 0xde) ||
+         (B0 == 0xde && B1 == 0xc0 && B2 == 0x17 && B3 == 0x0b);
+}
+
+// Optimizes a partitioned module concurrently through LLVM's in-process
+// ThinLTO middle-end pipeline, captures each partition's post-link optimized
+// IR before codegen, links the partitions back into one unified module,
+// strips ThinLTO residue, restores pre-split symbol names and linkages, runs
+// post-merge whole-module cleanup (IPSCCP, DAE, GlobalOpt, internal inlining,
+// GlobalDCE), verifies, and writes the result as IR or bitcode.
+std::optional<EmitFailure>
+optimizeParallelPartitions(const OptimizeOptions &Options,
+                           const PartitionPlan &Plan,
+                           const StringSet<> &OrigAvailableExternally,
+                           const StringMap<OriginalLinkage> &OrigLinkages,
+                           OptimizationPolicy Policy) {
+  size_t Count = Plan.Modules.size();
+  ThreadPoolStrategy Strategy = optimizeLaneStrategy(Options.Jobs);
+  std::vector<std::unique_ptr<MemoryBuffer>> Summaries(Count);
+  SharedFailure Failures;
+
+  {
+    DefaultThreadPool Pool(Strategy);
+    for (size_t I = 0; I < Count; ++I) {
+      Pool.async([&, I] {
+        std::string LookupError;
+        LLVMContext Context;
+        std::unique_ptr<TargetMachine> Machine =
+            createTargetMachine(Options.Target, Options.OptLevel, LookupError);
+        if (!Machine)
+          return Failures.set({"target_machine_failed", LookupError});
+        Expected<std::unique_ptr<Module>> Loaded =
+            loadPartition(Options.SourcePath, Options.Target, Plan.Modules[I],
+                          I, Context, *Machine);
+        if (!Loaded)
+          return Failures.set(
+              {isBitcodePrefix(Plan.Modules[I]) ? "partition_failed"
+                                                : "text_partition_failed",
+               toString(Loaded.takeError())});
+        Module &Mod = **Loaded;
+        if (Options.FileType == "bc")
+          stripLocalValueNames(Mod);
+        applySizeAttributes(Mod, Policy);
+        SmallVector<char, 0> Bitcode;
+        {
+          raw_svector_ostream Stream(Bitcode);
+          Pipeline P(*Machine, Policy);
+          ModulePassManager MPM =
+              P.PB.buildThinLTOPreLinkDefaultPipeline(Policy.Level);
+          MPM.addPass(BitcodeWriterPass(Stream,
+                                        /*ShouldPreserveUseListOrder=*/false,
+                                        /*EmitSummaryIndex=*/true,
+                                        /*EmitModuleHash=*/false));
+          MPM.run(Mod, P.MAM);
+        }
+        Summaries[I] = MemoryBuffer::getMemBufferCopy(
+            StringRef(Bitcode.data(), Bitcode.size()));
+      });
+    }
+    Pool.wait();
+  }
+  if (std::optional<EmitFailure> Failure = Failures.take())
+    return Failure;
+
+  lto::Config Config;
+  Triple TargetTriple(Options.Target);
+  Config.CPU = defaultTargetCpu(TargetTriple).str();
+  Config.Options = targetOptions(TargetTriple);
+  Config.RelocModel = Reloc::PIC_;
+  Config.CodeModel = CodeModel::Small;
+  Config.CGOptLevel = codeGenLevel(Options.OptLevel);
+  Config.OptLevel = Policy.Level == OptimizationLevel::O1   ? 1
+                    : Policy.Level == OptimizationLevel::O3 ? 3
+                                                            : 2;
+  Config.PTO = tuningFor(Policy);
+  Config.CGFileType = CodeGenFileType::ObjectFile;
+  Config.DefaultTriple = Options.Target;
+  Config.DiagHandler = [&](const DiagnosticInfo &Info) {
+    if (Info.getSeverity() != DS_Error)
+      return;
+    std::string Message;
+    raw_string_ostream Stream(Message);
+    DiagnosticPrinterRawOStream Printer(Stream);
+    Info.print(Printer);
+    Failures.set({"partition_failed", Stream.str()});
+  };
+
+  std::vector<SmallVector<char, 0>> OptimizedBitcode(Count);
+  Config.PreCodeGenModuleHook = [&](unsigned Task, const Module &Optimized) {
+    size_t I = Task - 1;
+    if (I >= Count)
+      return false;
+    Module &Mod = const_cast<Module &>(Optimized);
+    useBaselineBodies(Mod);
+    // Strip ThinLTO-imported available_externally bodies back to declarations
+    // so only the prevailing partition carries each definition into the merge.
+    for (Function &F : Mod) {
+      if (F.hasAvailableExternallyLinkage() &&
+          !OrigAvailableExternally.contains(F.getName())) {
+        F.deleteBody();
+        F.setComdat(nullptr);
+      }
+    }
+    for (GlobalVariable &GV : Mod.globals()) {
+      if (GV.hasAvailableExternallyLinkage() &&
+          !OrigAvailableExternally.contains(GV.getName())) {
+        GV.setInitializer(nullptr);
+        GV.setComdat(nullptr);
+        GV.setLinkage(GlobalValue::ExternalLinkage);
+      }
+    }
+    for (GlobalVariable &GV : make_early_inc_range(Mod.globals()))
+      if (GV.isDeclaration()) {
+        GV.removeDeadConstantUsers();
+        if (GV.use_empty())
+          GV.eraseFromParent();
+      }
+    for (Function &F : make_early_inc_range(Mod))
+      if (F.isDeclaration()) {
+        F.removeDeadConstantUsers();
+        if (F.use_empty())
+          F.eraseFromParent();
+      }
+    raw_svector_ostream Stream(OptimizedBitcode[I]);
+    WriteBitcodeToFile(Mod, Stream);
+    return false;
+  };
+
+  std::vector<std::string> Names(Count);
+  for (size_t I = 0; I < Count; ++I)
+    Names[I] = "partition-" + std::to_string(I);
+  Config.CombinedIndexHook = [&Names](const ModuleSummaryIndex &Index,
+                                      const DenseSet<GlobalValue::GUID> &) {
+    StringMap<ModuleHash> &Paths =
+        const_cast<ModuleSummaryIndex &>(Index).modulePaths();
+    for (size_t I = 0; I < Names.size(); ++I) {
+      auto It = Paths.find(Names[I]);
+      if (It != Paths.end())
+        It->second = {0, static_cast<uint32_t>(I + 1), 0, 0, 0};
+    }
+    return true;
+  };
+  // Reset the process-wide ThinLTO import instruction limit to LLVM's default
+  // (100 instructions) so `optimize` does not inherit `emit`'s stricter cap of
+  // 40; cross-partition calls above that limit are handled after merge once
+  // local linkages are restored.
+  setImportInstructionLimit("");
+  lto::LTO Link(std::move(Config), lto::createInProcessThinBackend(Strategy));
+  StringSet<> SeenDefined;
+  for (size_t I = 0; I < Count; ++I) {
+    Expected<std::unique_ptr<lto::InputFile>> Input = lto::InputFile::create(
+        MemoryBufferRef(Summaries[I]->getBuffer(), Names[I]));
+    if (!Input)
+      return EmitFailure{"partition_failed", toString(Input.takeError())};
+    std::vector<lto::SymbolResolution> Resolutions;
+    for (const lto::InputFile::Symbol &Symbol : (*Input)->symbols()) {
+      lto::SymbolResolution Resolution;
+      if (!Symbol.isUndefined()) {
+        bool Public = Plan.PublicSymbols.contains(Symbol.getIRName());
+        Resolution.Prevailing = SeenDefined.insert(Symbol.getIRName()).second;
+        Resolution.VisibleToRegularObj = Public;
+        Resolution.FinalDefinitionInLinkageUnit = !Public;
+      }
+      Resolutions.push_back(Resolution);
+    }
+    if (Error Err = Link.add(std::move(*Input), Resolutions))
+      return EmitFailure{"partition_failed", toString(std::move(Err))};
+  }
+  std::vector<SmallVector<char, 0>> UnusedObjects(Count);
+  Error Err = Link.run([&](unsigned Task, const Twine &)
+                           -> Expected<std::unique_ptr<CachedFileStream>> {
+    size_t I = Task - 1;
+    if (I >= Count)
+      return createStringError(inconvertibleErrorCode(),
+                               "unexpected regular LTO output");
+    UnusedObjects[I].clear();
+    return std::make_unique<ObjectStream>(UnusedObjects[I]);
+  });
+  if (Err)
+    return EmitFailure{"partition_failed", toString(std::move(Err))};
+  if (std::optional<EmitFailure> Failure = Failures.take())
+    return Failure;
+  // Release pre-link summaries before deserializing optimized partitions.
+  Summaries.clear();
+
+  // Link every partition into a fresh Module so the destination holds no
+  // stale pointer-keyed ValueToGUIDMap entries parsed from partition 0's
+  // bitcode (which otherwise makes bitcode GUIDLIST output non-deterministic).
+  LLVMContext MergedContext;
+  if (Options.FileType == "bc")
+    MergedContext.setDiscardValueNames(true);
+  std::string Identity = optimizeModuleIdentity(Options);
+  auto Merged = std::make_unique<Module>(Identity, MergedContext);
+  Merged->setSourceFileName(Identity);
+  for (size_t I = 0; I < Count; ++I) {
+    if (OptimizedBitcode[I].empty())
+      return EmitFailure{"partition_failed",
+                         "parallel optimization partition produced empty bitcode"};
+    Expected<std::unique_ptr<Module>> Part = parseBitcodeFile(
+        MemoryBufferRef(StringRef(OptimizedBitcode[I].data(),
+                                  OptimizedBitcode[I].size()),
+                        Names[I]),
+        MergedContext);
+    // Free each partition buffer as soon as it is parsed.
+    SmallVector<char, 0>().swap(OptimizedBitcode[I]);
+    if (!Part)
+      return EmitFailure{"partition_failed", toString(Part.takeError())};
+    if (I == 0) {
+      Merged->setTargetTriple((*Part)->getTargetTriple());
+      Merged->setDataLayout((*Part)->getDataLayout());
+    }
+    if (Linker::linkModules(*Merged, std::move(*Part)))
+      return EmitFailure{"partition_failed",
+                         "failed to merge optimized partition into module"};
+  }
+
+  std::string LookupError;
+  std::unique_ptr<TargetMachine> Machine =
+      createTargetMachine(Options.Target, Options.OptLevel, LookupError);
+  if (!Machine)
+    return EmitFailure{"target_machine_failed", LookupError};
+  Merged->setTargetTriple(TargetTriple);
+  Merged->setDataLayout(Machine->createDataLayout());
+
+  // Strip ThinLTO !guid attachments and collapse duplicate DICompileUnits
+  // introduced by partitioning and cross-partition importing.
+  unsigned GuidMD = Merged->getMDKindID("guid");
+  for (Function &F : *Merged)
+    F.setMetadata(GuidMD, nullptr);
+  for (GlobalVariable &GV : Merged->globals())
+    GV.setMetadata(GuidMD, nullptr);
+  deduplicateDebugCompileUnits(*Merged);
+
+  // Strip ThinLTO promotion suffixes (.llvm.<hash>) whenever the full name was
+  // not already present in the input and the original base name is unoccupied,
+  // then restore each symbol's pre-split linkage and visibility directly
+  // (checking full name before base name so preexisting `.llvm.` names keep
+  // their original linkage).
+  for (GlobalValue &GV : Merged->global_values()) {
+    StringRef Name = GV.getName();
+    if (OrigLinkages.contains(Name) || Plan.PublicSymbols.contains(Name))
+      continue;
+    StringRef BaseName =
+        ModuleSummaryIndex::getOriginalNameBeforePromote(Name);
+    if (BaseName != Name && Merged->getNamedValue(BaseName) == nullptr)
+      GV.setName(BaseName);
+  }
+  for (GlobalValue &GV : Merged->global_values()) {
+    if (GV.isDeclaration())
+      continue;
+    StringRef FullName = GV.getName();
+    StringRef BaseName =
+        ModuleSummaryIndex::getOriginalNameBeforePromote(FullName);
+    auto It = OrigLinkages.find(FullName);
+    if (It == OrigLinkages.end() && BaseName != FullName)
+      It = OrigLinkages.find(BaseName);
+    if (It != OrigLinkages.end()) {
+      if (GlobalValue::isLocalLinkage(It->second.Linkage)) {
+        GV.setVisibility(GlobalValue::DefaultVisibility);
+        GV.setDLLStorageClass(GlobalValue::DefaultStorageClass);
+        GV.setLinkage(It->second.Linkage);
+      } else {
+        GV.setLinkage(It->second.Linkage);
+        GV.setVisibility(It->second.Visibility);
+      }
+    } else if (!GV.hasLocalLinkage() && !GV.hasAppendingLinkage() &&
+               !Plan.PublicSymbols.contains(FullName) &&
+               !Plan.PublicSymbols.contains(BaseName)) {
+      GV.setVisibility(GlobalValue::DefaultVisibility);
+      GV.setDLLStorageClass(GlobalValue::DefaultStorageClass);
+      GV.setLinkage(GlobalValue::InternalLinkage);
+    }
+  }
+
+  // Run lightweight whole-module cleanup over the merged, re-internalized IR.
+  // Each partition already ran full pre-link and ThinLTO backend optimization
+  // (including cross-partition importing and inlining) in parallel; running a
+  // third whole-module inliner/simplification pass here is serial and slower
+  // than optimizing whole. GlobalOpt + GlobalDCE clean up newly internalized
+  // dead globals/functions in milliseconds.
+  {
+    Pipeline P(*Machine, Policy);
+    ModulePassManager Cleanup;
+    Cleanup.addPass(GlobalOptPass());
+    Cleanup.addPass(GlobalDCEPass());
+    Cleanup.run(*Merged, P.MAM);
+  }
+  if (std::optional<EmitFailure> Failure =
+          verify(*Merged, "post_optimization_verification_failed"))
+    return Failure;
+  return writeOptimizedModule(*Merged, Options.FileType, Options.Output);
+}
+
+} // namespace
+
+int optimizeIr(const OptimizeOptions &Options) {
+  if (!supportsTarget(Options.Target))
+    return reportError("unsupported_target",
+                       Twine("unsupported target '") + Options.Target +
+                           "' (supported: " + AllowedTargets + ")",
+                       Options.DiagnosticFormat);
+  if (Options.FileType != "ir" && Options.FileType != "bc")
+    return reportError("invalid_filetype", "filetype must be ir or bc",
+                       Options.DiagnosticFormat);
+  if (Options.OptLevel != "0" && Options.OptLevel != "1" &&
+      Options.OptLevel != "2" && Options.OptLevel != "3" &&
+      Options.OptLevel != "s" && Options.OptLevel != "z")
+    return reportError("invalid_opt_level",
+                       "opt-level must be 0, 1, 2, 3, s, or z",
+                       Options.DiagnosticFormat);
+  if (Options.RelocationModel != "pic")
+    return reportError("invalid_relocation_model",
+                       "only the pic relocation model is supported",
+                       Options.DiagnosticFormat);
+
+  initializeTargets();
+  OptimizationPolicy Policy = optimizationPolicy(Options.OptLevel);
+
+  uint64_t InputBytes = 0;
+  if (std::error_code EC = sys::fs::file_size(Options.Input, InputBytes))
+    return reportError("input_read_failed", EC.message(),
+                       Options.DiagnosticFormat);
+
+  unsigned Parts = chooseOptimizePartitions(Options, InputBytes);
+  bool SkipDominated = Options.Partitions == 0;
+  if (Parts >= 2) {
+    // Fast path: split emitter assembly text directly so partitions parse
+    // concurrently without a single-threaded whole-module parse.
+    ErrorOr<std::unique_ptr<MemoryBuffer>> Input =
+        MemoryBuffer::getFile(Options.Input, /*IsText=*/false,
+                              /*RequiresNullTerminator=*/false);
+    if (Input && !isBitcodePrefix((*Input)->getBuffer())) {
+      std::optional<ProgramPartitions> Text = partitionProgramText(
+          (*Input)->getBuffer(), Parts, SkipDominated, Options.Jobs,
+          /*BalanceClusters=*/true);
+      if (Text && Text->Sources.empty()) {
+        Parts = 1;
+      } else if (Text) {
+        Input->reset();
+        StringMap<OriginalLinkage> OrigLinkages;
+        for (const auto &Entry : Text->LocalSymbols) {
+          OrigLinkages.try_emplace(
+              Entry.getKey(),
+              OriginalLinkage{Entry.getValue() ? GlobalValue::PrivateLinkage
+                                               : GlobalValue::InternalLinkage,
+                              GlobalValue::DefaultVisibility});
+        }
+        PartitionPlan Plan{std::move(Text->Sources),
+                           std::move(Text->PublicSymbols)};
+        StringSet<> OrigAvailableExternally;
+        std::optional<EmitFailure> Failure = optimizeParallelPartitions(
+            Options, Plan, OrigAvailableExternally, OrigLinkages, Policy);
+        if (!Failure)
+          return 0;
+        if (Failure->Code != "text_partition_failed")
+          return reportError(Failure->Code, Failure->Message,
+                             Options.DiagnosticFormat);
+        // Fall through to parsed split / whole-module path only when text
+        // partitioning encountered an unexpected IR construct during parse.
+      }
+    }
+  }
+
+  SMDiagnostic ParseDiagnostic;
+  LLVMContext Context;
+  std::unique_ptr<Module> Mod =
+      parseIRFile(Options.Input, ParseDiagnostic, Context);
+  if (!Mod) {
+    std::string Detail;
+    raw_string_ostream Stream(Detail);
+    ParseDiagnostic.print("scriptc-llvm-codegen", Stream);
+    return reportError("invalid_ir", Stream.str(), Options.DiagnosticFormat);
+  }
+  if (!Options.SourcePath.empty())
+    Mod->setSourceFileName(moduleSourceName(Options.SourcePath));
+
+  std::string LookupError;
+  std::unique_ptr<TargetMachine> Machine =
+      createTargetMachine(Options.Target, Options.OptLevel, LookupError);
+  if (!Machine)
+    return reportError("target_machine_failed", LookupError,
+                       Options.DiagnosticFormat);
+
+  Triple TargetTriple(Options.Target);
+  Mod->setTargetTriple(TargetTriple);
+  Mod->setDataLayout(Machine->createDataLayout());
+  if (std::optional<EmitFailure> Failure = verify(*Mod, "verification_failed"))
+    return reportError(Failure->Code, Failure->Message,
+                       Options.DiagnosticFormat);
+
+  if (Parts >= 2) {
+    size_t DefinedFunctions = 0;
+    uint64_t TotalInstructions = 0;
+    uint64_t MaxInstructions = 0;
+    for (const Function &F : *Mod) {
+      if (F.isDeclaration())
+        continue;
+      ++DefinedFunctions;
+      uint64_t Count = F.getInstructionCount();
+      TotalInstructions += Count;
+      MaxInstructions = std::max(MaxInstructions, Count);
+    }
+    if (DefinedFunctions < 4 ||
+        (SkipDominated && MaxInstructions * 3 > TotalInstructions * 2)) {
+      Parts = 1;
+    } else if (Parts > DefinedFunctions / 2) {
+      Parts = static_cast<unsigned>(std::max<size_t>(2, DefinedFunctions / 2));
+    }
+  }
+
+  if (Parts < 2) {
+    if (std::optional<EmitFailure> Failure =
+            optimizeSingleModule(Options, *Mod, *Machine, Policy))
+      return reportError(Failure->Code, Failure->Message,
+                         Options.DiagnosticFormat);
+    return 0;
+  }
+
+  PartitionPlan Plan;
+  StringSet<> OrigAvailableExternally;
+  StringMap<OriginalLinkage> OrigLinkages;
+  for (GlobalValue &GV : Mod->global_values()) {
+    if (GV.hasAvailableExternallyLinkage())
+      OrigAvailableExternally.insert(GV.getName());
+    if (GV.isDeclaration())
+      continue;
+    OrigLinkages.try_emplace(
+        GV.getName(), OriginalLinkage{GV.getLinkage(), GV.getVisibility()});
+    if (!GV.hasLocalLinkage())
+      Plan.PublicSymbols.insert(GV.getName());
+    // SplitModule places a linkonce/linkonce_odr definition in one partition
+    // and declarations in others; pre-link passes in the defining partition
+    // would delete it as unreferenced if left linkonce. Promote to weak/weak_odr
+    // across partitioning and restore the original linkage after merge.
+    if (GV.getLinkage() == GlobalValue::LinkOnceAnyLinkage)
+      GV.setLinkage(GlobalValue::WeakAnyLinkage);
+    else if (GV.getLinkage() == GlobalValue::LinkOnceODRLinkage)
+      GV.setLinkage(GlobalValue::WeakODRLinkage);
+  }
+  SplitModule(*Mod, Parts, [&](std::unique_ptr<Module> Partition) {
+    Plan.Modules.emplace_back();
+    raw_string_ostream Stream(Plan.Modules.back());
+    WriteBitcodeToFile(*Partition, Stream);
+  });
+  // Release the monolithic parsed module before spinning up worker contexts.
+  Mod.reset();
+  Machine.reset();
+  if (Plan.Modules.size() != Parts)
+    return reportError("partition_failed",
+                       "LLVM produced an unexpected number of program partitions",
+                       Options.DiagnosticFormat);
+  if (std::optional<EmitFailure> Failure = optimizeParallelPartitions(
+          Options, Plan, OrigAvailableExternally, OrigLinkages, Policy))
+    return reportError(Failure->Code, Failure->Message,
+                       Options.DiagnosticFormat);
   return 0;
 }
 

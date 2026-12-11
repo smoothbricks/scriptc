@@ -11,8 +11,9 @@ import type { WidthCopyFact } from "./frontend/lowering/width-copies.js";
 import type { TierMode } from "./frontend/tier-analysis.js";
 import type { NodeIslandOptions } from "./node-islands/policy.js";
 import type { Defines } from "./frontend/defines.js";
+import type { ProvenFacts } from "./contracts/facts.js";
 
-export type CompileOutputKind = "ir" | "llvm" | "asm" | "obj" | "exe";
+export type CompileOutputKind = "ir" | "llvm" | "asm" | "obj" | "wasm" | "exe";
 
 export interface CompileBaseOptions {
   /** The Node island policy's command-line half (`--node-islands`,
@@ -131,11 +132,14 @@ export interface CompileBaseOptions {
 
   /** Eligible packages compile automatically. Explicit names override automatic selection heuristics. */
   npmStatic?: readonly string[] | "auto";
-  /** `--define`: the executable sets each defined `process.env.NAME` when
-   * it starts, whatever its environment holds, and JavaScript `if`
-   * statements the values decide compile only their taken branches (the
-   * untaken branches' modules never load). */
+  /** `--define`: compile-time constant definitions. `process.env.NAME` (string)
+   * sets the environment variable when the executable starts and resolves
+   * conditions that read it at build time; plain identifier keys `NAME`
+   * (string, boolean, or finite number) fold directly into constant literals
+   * and prune untaken branches before lowering. */
   define?: Defines;
+  /** Alias for `define`: compile-time constant definitions (`KEY -> string | boolean | number`). */
+  defines?: Defines;
   /** Shape inference's typed overlay for opted-in packages' JavaScript.
    * True enables it, false disables it (`--no-shape-overlay`); unset
    * follows SCRIPTC_SHAPE_OVERLAY. A package opts out with
@@ -148,6 +152,8 @@ export interface CompileBaseOptions {
   /** Attach the machine-readable external link recipe to an object result.
    * Valid only with outputKind "obj"; it never invokes a linker. */
   nativeLinkInfo?: boolean;
+  /** Report the canonical target used to lower textual LLVM for an external object compiler. */
+  reportLlvmTarget?: boolean;
   /** `--tier` (frontend/tier-analysis.ts). "static-only" keeps every demotion
    * request a refusal (design invariant I2). Until demotion lands both modes
    * compile exactly as before. */
@@ -158,6 +164,67 @@ export interface CompileBaseOptions {
    * of becoming islands or refusals. Outside strict the default build is
    * unchanged. */
   strict?: boolean;
+  /** `--keep-exports`: keep entry-module `export function` declarations alive
+   * and emit them as global `T` symbols with native scalar ABI in
+   * `--emit=obj`/`--emit=asm`/`--emit=llvm` (for copy-and-patch stencils). */
+  keepExports?: boolean;
+  /** `--lto-exports`: the kept exports are LLVM IR that LTO links into its
+   * callers. Valid only with `keepExports` and outputKind "llvm". Their
+   * functions omit the `no-builtin-*` attributes of `keepExports`, which LLVM
+   * refuses to inline into a caller without them; LLVM may then call
+   * `memset`/`memcpy` from them, so they are never copy-and-patch stencils. */
+  ltoExports?: boolean;
+  /** `--export-init <symbol>`: with `keepExports`, emit the global function
+   * `i32 <symbol>()` that evaluates the entry module (and so every module it
+   * imports) and returns 1 when that evaluation threw, else 0. A kept export
+   * reads module-level values only after its host called it; a repeat call
+   * evaluates nothing (the module's run-once guard). */
+  exportInit?: string;
+  /** `--init-bodies <path>`: with `exportInit`, write the symbols of the
+   * bodies that initializer runs (the initializer, the entry function and each
+   * module's initializer) to `path` as a JSON array of strings. An audit of
+   * the artifact knows them from the functions a program wrote by this list
+   * alone: a symbol name shows nothing, and no text in the artifact is the
+   * compiler's word. */
+  initBodiesPath?: string;
+  /** `--support-closure`: with `keepExports`, link the runtime bodies the
+   * exports and the initializer reach into the artifact, internal to it, so
+   * it links no scriptc runtime: its one module is all the code its object
+   * runs, and an audit of that module reads every body. The bodies come from
+   * the library flavor (`--lib`'s units and flags), so the graph must be
+   * async_free. */
+  supportClosure?: boolean;
+  /** `--thread-instances`: with `supportClosure`, the artifact holds one
+   * runtime instance per thread rather than one per process. Its module
+   * values and the support closure's runtime state are thread-local
+   * (`-DSCR_THREAD_INSTANCES`, the library flavor's instance_per_thread), and
+   * each thread initializes its instance through `<export-init>.per_thread`,
+   * the one name such an artifact defines its initializer under. */
+  threadInstances?: boolean;
+  /** Attach declaration and instruction origins to LLVM for an external native object audit. */
+  artifactOrigins?: boolean;
+  /** The caller's proven facts (contracts/facts.ts): checks are dropped
+   * only where they cover the site and the IR does not contradict them.
+   * Implies `requireProofs: true`, whatever `allowUnverifiedCheckFree` says. */
+  facts?: ProvenFacts;
+  /** `--require-proofs`: refuse any `@checkfree` / `CheckFree<T>` function
+   * the facts do not prove CheckFree, with SC7005. */
+  requireProofs?: boolean;
+  /** Target triple override (`--target <triple>`, e.g. `wasm32`, `wasm32-wasi`).
+   * Overrides `SCRIPTC_TARGET` for this compilation. */
+  target?: string;
+  /** Import WebAssembly linear memory from `env.memory` (`--wasm-import-memory` /
+   * `--import-memory`) instead of exporting module-owned memory. Valid only for
+   * WebAssembly builds. */
+  wasmImportMemory?: boolean;
+  /** Maximum WebAssembly linear memory size in bytes (`--wasm-max-memory <bytes>`,
+   * forwarded as `--max-memory=<bytes>` to `wasm-ld`). Must be a positive
+   * multiple of 65536 and at most 4294967296 (4 GiB). Valid only for
+   * WebAssembly builds. */
+  wasmMaxMemory?: number;
+  /** Explicit opt-out allowing unverified `@checkfree` annotations when no
+   * facts are given. */
+  allowUnverifiedCheckFree?: boolean;
 }
 
 /** Executable compile options. This remains the compatibility type for the
@@ -184,9 +251,10 @@ export interface CompileRequestOptions extends CompileBaseOptions {
 
 export type CompileArtifact =
   | { kind: "ir"; path: string }
-  | { kind: "llvm"; path: string }
+  | { kind: "llvm"; path: string; llvmTriple?: string }
   | { kind: "asm"; path: string }
   | { kind: "obj"; path: string; nativeLinkInfo?: NativeLinkInfo }
+  | { kind: "wasm"; path: string }
   | {
       kind: "exe";
       path: string;
@@ -228,7 +296,7 @@ export interface CompileWarnings {
 export type CompileSourceResult =
   | ({
       ok: true;
-      artifact: Extract<CompileArtifact, { kind: "ir" | "llvm" | "asm" | "obj" }>;
+      artifact: Extract<CompileArtifact, { kind: "ir" | "llvm" | "asm" | "obj" | "wasm" }>;
     } & CompileWarnings)
   | CompileFailure;
 
@@ -255,12 +323,16 @@ export type CompileRequestResult = CompileSourceResult | CompileExecutableResult
 
 export interface CompileLibraryOptions {
   profilePath: string;
+  /** Direct native C imports, resolved by the embedder's final link. */
+  ffiProfilePath?: string;
   /** Where the archive and the kept program TU land. */
   outDir: string;
   /** Artifact path. Default: <stem>.lib.a, or <stem>.wasm for wasm32-wasi. */
   outPath?: string;
   emitIr?: boolean;
   sanitize?: boolean;
+  facts?: ProvenFacts;
+  requireProofs?: boolean;
 }
 
 export type CompileLibraryResult =
@@ -294,6 +366,8 @@ export interface AnalyzeOptions {
   npmStatic?: readonly string[] | "auto";
   /** `--define` (see CompileBaseOptions.define). */
   define?: Defines;
+  /** Alias for `define` (see CompileBaseOptions.defines). */
+  defines?: Defines;
   /** Analyze with the outbound native bindings from this FFI manifest. */
   ffiProfilePath?: string;
   /** Coverage-only external host type surfaces: exact bare module

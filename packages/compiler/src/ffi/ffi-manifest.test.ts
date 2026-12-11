@@ -197,3 +197,143 @@ test("mutable byte spans require format 6 and cannot be returns or callback argu
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("format 8 borrowed-bytes returns name an integer owner and a release of the same class", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-ffi-borrowed-"));
+  const file = join(dir, "ffi.json");
+  const view = (borrow: unknown, params: unknown[] = ["i32"]) => ({
+    name: "lockedView",
+    symbol: "locked_view",
+    params,
+    returns: { "borrowed-bytes": borrow },
+  });
+  const free = { name: "lockedFree", symbol: "locked_free", params: ["i32"], returns: "void" };
+  const load = (format: number, functions: unknown[]) => {
+    writeFileSync(file, JSON.stringify({ ffi_format: format, functions }));
+    return loadFfiProfile(file);
+  };
+  try {
+    const accepted = load(8, [view({ owner: 0, released_by: "lockedFree" }), free]);
+    expect(accepted.ok).toBe(true);
+    if (accepted.ok)
+      expect(accepted.profile.functions[0]?.returns).toEqual({
+        borrowedBytes: { owner: 0, releasedBy: "lockedFree" },
+      });
+
+    const refused: [number, unknown[], string][] = [
+      [
+        7,
+        [view({ owner: 0, released_by: "lockedFree" }), free],
+        "'functions[0].returns' must be a string",
+      ],
+      [8, [view({ owner: 1, released_by: "lockedFree" }), free], "'lockedView' has 1 parameter(s)"],
+      [8, [view({ owner: -1, released_by: "lockedFree" }), free], "must be a parameter index"],
+      [
+        8,
+        [view({ owner: 0, released_by: "lockedFree" }, ["f64"]), { ...free, params: ["f64"] }],
+        "which must be one of",
+      ],
+      [8, [view({ owner: 0, released_by: "lockedFree" }, ["bytes"]), free], "which must be one of"],
+      [8, [view({ owner: 0, released_by: "missing" }), free], "not a function of this manifest"],
+      [
+        8,
+        [view({ owner: 0, released_by: "lockedView" }), free],
+        "names the borrowing function itself",
+      ],
+      [
+        8,
+        [view({ owner: 0, released_by: "lockedFree" }), { ...free, params: ["u32"] }],
+        "parameter 0 must have the owner's class 'i32'",
+      ],
+      [
+        8,
+        [view({ owner: 0, released_by: "lockedFree" }), { ...free, params: [] }],
+        "parameter 0 must have the owner's class 'i32'",
+      ],
+      [8, [view({ owner: 0, released_by: "lockedFree", extra: 1 }), free], "unknown field"],
+      [
+        8,
+        [view({ owner: 0, released_by: "lockedFree" }), { ...free, params: ["i32", "bytes"] }],
+        "must take no bytes, mutable-bytes, callback or context parameter",
+      ],
+      [
+        8,
+        [
+          view({ owner: 0, released_by: "lockedFree" }),
+          { ...free, params: ["i32", "mutable-bytes"] },
+        ],
+        "must take no bytes, mutable-bytes, callback or context parameter",
+      ],
+      [
+        8,
+        [
+          view({ owner: 0, released_by: "lockedFree" }),
+          {
+            ...free,
+            params: [
+              "i32",
+              { callback: { id: "cb", params: [], returns: "void", lifetime: "call" } },
+            ],
+          },
+        ],
+        "must take no bytes, mutable-bytes, callback or context parameter",
+      ],
+      [8, [view({ owner: 0 }), free], "released_by' must be a string"],
+      [
+        8,
+        [{ ...view({ owner: 0, released_by: "lockedFree" }), library: "native" }, free],
+        "exposes only scalar and pointer signatures",
+      ],
+      [
+        8,
+        [{ ...free, returns: "borrowed-bytes" }],
+        "or a borrowed-bytes object, got 'borrowed-bytes'",
+      ],
+    ];
+    for (const [format, functions, message] of refused) {
+      const result = load(format, functions);
+      expect(result.ok, message).toBe(false);
+      if (!result.ok) expect(result.diagnostics[0]?.message).toContain(message);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("wasm_module defaults on root and overrides per function", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-ffi-wasm-module-"));
+  const file = join(dir, "ffi.json");
+  try {
+    writeFileSync(
+      file,
+      JSON.stringify({
+        ffi_format: 7,
+        wasm_module: "host",
+        functions: [
+          { name: "fnA", symbol: "fn_a", params: ["i32"], returns: "i32" },
+          { name: "fnB", symbol: "fn_b", wasm_module: "custom", params: ["i32"], returns: "i32" },
+        ],
+      }),
+    );
+    const ok = loadFfiProfile(file);
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(ok.profile.functions[0]?.wasmModule).toBe("host");
+      expect(ok.profile.functions[1]?.wasmModule).toBe("custom");
+    }
+
+    for (const bad of [
+      { ffi_format: 7, wasm_module: "", functions: [] },
+      { ffi_format: 7, wasm_module: "a\0b", functions: [] },
+      {
+        ffi_format: 7,
+        functions: [{ name: "fnA", symbol: "fn_a", wasm_module: "", params: [], returns: "void" }],
+      },
+    ]) {
+      writeFileSync(file, JSON.stringify(bad));
+      expect(loadFfiProfile(file).ok).toBe(false);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

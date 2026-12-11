@@ -1,9 +1,105 @@
 import { InternalCompilerError } from "../../errors.js";
-import { readFile, writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { readFile, rename, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { localizeElfObject, mergeAndLocalizeCoffObjects } from "../object-localize.js";
+import type { NativeTargetSpec } from "../targets.js";
 import { type CcDriver, targetPlatform } from "./driver.js";
 import { execFileAsync, subprocessFailureDetail } from "./process.js";
+
+const EMPTY_KEEP = new Set<string>();
+const toolAvailabilityCache = new Map<string, boolean>();
+
+function hasTool(command: string, args: readonly string[]): boolean {
+  const key = `${command}\0${args.join("\0")}`;
+  const cached = toolAvailabilityCache.get(key);
+  if (cached !== undefined) return cached;
+  const available = spawnSync(command, args, { stdio: "ignore" }).status === 0;
+  toolAvailabilityCache.set(key, available);
+  return available;
+}
+
+function hostArchMatchesTarget(arch: NativeTargetSpec["architecture"]): boolean {
+  return (
+    (arch === "arm64" && process.arch === "arm64") || (arch === "x64" && process.arch === "x64")
+  );
+}
+
+/** Whether this host can relocatably merge ThinLTO partition objects into one
+ * object file for `target` while demoting partition-promoted hidden symbols
+ * back to local linkage. */
+export function canMergePartitionObjects(target: NativeTargetSpec): boolean {
+  if (target.objectFormat === "macho") {
+    return (
+      process.platform === "darwin" &&
+      (target.architecture === "arm64" || target.architecture === "x64")
+    );
+  }
+  if (target.objectFormat === "elf") {
+    if (process.platform === "linux" && hostArchMatchesTarget(target.architecture)) return true;
+    return target.defaultLinker === "zig" && hasTool("zig", ["version"]);
+  }
+  return false;
+}
+
+/** Relocatably merges ThinLTO partition objects into a single object at
+ * `outputPath`, demoting partition-promoted hidden symbols back to local
+ * linkage while keeping all externally visible definitions intact. */
+export async function mergePartitionObjects(
+  target: NativeTargetSpec,
+  partPaths: readonly string[],
+  outputPath: string,
+): Promise<void> {
+  const staged = join(
+    dirname(outputPath),
+    `.${basename(outputPath)}.merge-${process.pid}-${Date.now()}.o`,
+  );
+  const run = async (argv: readonly string[]): Promise<void> => {
+    try {
+      await execFileAsync(argv[0]!, [...argv.slice(1)]);
+    } catch (err) {
+      throw new Error(
+        `${argv[0]} failed while merging partitioned objects: ${subprocessFailureDetail(err)}`,
+      );
+    }
+  };
+  try {
+    if (target.objectFormat === "macho") {
+      const arch = target.architecture === "arm64" ? "arm64" : "x86_64";
+      // Apple ld64 `-r` without `-keep_private_externs` automatically demotes
+      // private extern (hidden) symbols back to non-external local symbols.
+      await run(["ld", "-r", "-arch", arch, ...partPaths, "-o", staged]);
+    } else if (target.objectFormat === "elf") {
+      if (process.platform === "linux" && hostArchMatchesTarget(target.architecture)) {
+        await run(["ld", "-r", "--force-group-allocation", ...partPaths, "-o", staged]);
+      } else {
+        await run([
+          target.defaultLinker,
+          ...target.defaultLinkerArgs,
+          "-target",
+          target.linkerTargetTriple,
+          "-nostdlib",
+          "-r",
+          ...partPaths,
+          "-o",
+          staged,
+        ]);
+      }
+      await writeFile(
+        staged,
+        localizeElfObject(await readFile(staged), EMPTY_KEEP, { demoteHiddenOnly: true }),
+      );
+    } else {
+      throw new InternalCompilerError(
+        `partition object merge is unsupported for object format '${target.objectFormat}'`,
+      );
+    }
+    await rename(staged, outputPath);
+  } catch (err) {
+    await rm(staged, { force: true }).catch(() => {});
+    throw err;
+  }
+}
 
 /* Demotes in process (localizeElfObject), rewriting the object in place. */
 async function localizeInProcess(object: string, keepSymbols: readonly string[]): Promise<void> {

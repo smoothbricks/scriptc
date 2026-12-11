@@ -28,6 +28,7 @@
  * Verified facts land on the IR as `contracts` (IrContracts). */
 import type { DiagnosticCode } from "../diagnostics/codes.js";
 import type { ScrDiagnostic } from "../diagnostics/diagnostic.js";
+import { findBytesHeaderMutators } from "../ir/bytes-header-mutators.js";
 import type {
   IrClassDef,
   IrContracts,
@@ -40,7 +41,8 @@ import type {
 } from "../ir/ir.js";
 import { isRefCounted, typeKey } from "../ir/ir.js";
 import { ALWAYS_THROW_LIB_FNS } from "../ir/builtin-effects.js";
-import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
+import { everyExprChild, everyStmtChild, everyStmtList } from "../ir/traverse.js";
+import { isUInt64Value, type UInt64Mode } from "../ir/uint64-trees.js";
 import {
   analyzeIntegerRanges,
   INT32_RANGE,
@@ -53,13 +55,18 @@ import {
 import { findInitializerBindings, withInitializerBindings } from "../ir/initializer-bindings.js";
 import { unshareNodes } from "../ir/unshare.js";
 import {
+  dynamicallyStoredFamilies,
   dynamicStoreWrites,
   functionCallFacts,
   Int32Slots,
   int32Literal,
   type DynamicStoreWrite,
 } from "../ir/int32-slots.js";
+import { provenCharCodeReads } from "../ir/string-index-bounds.js";
 import { computeMayThrow, type MayThrowReason } from "../backend/may-throw.js";
+import { stripCloneSuffix } from "../ir/clone-contracts.js";
+import { specializeDirectCallbacks } from "../ir/direct-callback-specialization.js";
+import { VirtualTargets } from "../ir/virtual-targets.js";
 import {
   computeTraced,
   explainCycle,
@@ -76,6 +83,14 @@ import {
 } from "../frontend/contract-types.js";
 import { planInlineArrays } from "../ir/inline-arrays.js";
 import { checkInlineArraySources } from "../ir/inline-array-sources.js";
+import { FactsIndex, spendable } from "./facts-index.js";
+import type { ProvenFacts } from "./facts.js";
+import { stepLocalRefusals } from "./step-local.js";
+
+export interface ProofCheckOptions {
+  facts?: ProvenFacts;
+  requireProofs?: boolean;
+}
 
 /** The largest array index: 2^32 - 2 (ECMA-262 array index). */
 const MAX_ARRAY_INDEX = 2 ** 32 - 2;
@@ -190,13 +205,44 @@ function baseName(file: string): string {
   return slash >= 0 ? file.slice(slash + 1) : file;
 }
 
+const EMPTY_ANNOTATIONS: ContractAnnotations = {
+  functions: new Map(),
+  bindings: new Map(),
+  fields: new Map(),
+  recordFields: [],
+  interfaceMethods: [],
+  acyclic: [],
+  classes: new Map(),
+  inlineArrays: new Map(),
+  singleOwner: new Map(),
+  diagnostics: [],
+  count: 0,
+};
+/** An array of typed arrays: what checkImmutableParams proves of a kept
+ * export's parameter. */
+const isColumnList = (type: IrType): boolean => type.kind === "array" && type.elem.kind === "bytes";
+
+/** Whether a kept export takes a column list, so the contracts run although
+ * no annotation asks for them. */
+export function keepsColumnLists(mod: IrModule): boolean {
+  const kept = new Set(mod.exportedFunctions ?? []);
+  return mod.functions.some(
+    (fn) => kept.has(fn.name) && fn.params.some((p) => isColumnList(p.type)),
+  );
+}
 export function checkContracts(
   mod: IrModule,
-  annotations: ContractAnnotations,
+  annotations: ContractAnnotations | undefined,
   sourceTexts: ReadonlyMap<string, string>,
+  proofs?: ProofCheckOptions,
 ): ContractCheckResult {
   // Range proofs are keyed by node identity: check the module emission sees.
-  const checker = new ContractChecker(unshareNodes(mod), annotations, sourceTexts);
+  const checker = new ContractChecker(
+    unshareNodes(mod),
+    annotations ?? EMPTY_ANNOTATIONS,
+    sourceTexts,
+    proofs,
+  );
   return checker.run();
 }
 
@@ -211,16 +257,26 @@ class ContractChecker {
   private readonly localsByLoc = new Map<string, { fn: IrFunction; localId: string }[]>();
   private readonly globalsByLoc = new Map<string, string[]>();
   private readonly classesByLoc = new Map<string, IrClassDef[]>();
+  /** Every class's implementation of each method name. */
+  private readonly methodImpls = new Map<string, string[]>();
+  private readonly virtualTargets: VirtualTargets;
   private readonly contracts: IrContracts = {};
   /** Whether any verified fact was recorded. */
   private recorded = false;
+  readonly factsIndex: FactsIndex | null;
+  private readonly requireProofs: boolean;
 
   constructor(
     readonly mod: IrModule,
     readonly notes: ContractAnnotations,
     readonly sources: ReadonlyMap<string, string>,
+    proofs?: ProofCheckOptions,
   ) {
-    this.positions = new SourceLocations(sources);
+    this.positions = new SourceLocations(sources, undefined, mod.writtenSources);
+    this.factsIndex = proofs?.facts
+      ? new FactsIndex(proofs.facts, this.positions, mod.classes)
+      : null;
+    this.requireProofs = proofs?.requireProofs === true || proofs?.facts !== undefined;
     for (const fn of mod.functions) {
       this.functions.set(fn.name, fn);
       // Synthetic dynamic-class helpers (%dyn.*) carry the location of the
@@ -235,7 +291,9 @@ class ContractChecker {
     for (const cls of mod.classes ?? []) {
       this.classes.set(cls.name, cls);
       push(this.classesByLoc, contractLocKey(cls.loc), cls);
+      for (const m of cls.methods ?? []) push(this.methodImpls, m, `%${cls.name}.${m}`);
     }
+    this.virtualTargets = new VirtualTargets(mod.classes ?? []);
   }
 
   /* ── reporting ── */
@@ -260,18 +318,34 @@ class ContractChecker {
     this.diagnostics.push({ code, loc, message, hint });
   }
 
+  /** The implementations a virtual call can run, or null when a
+   * runtime-provided or unknown class keeps the dispatch out of view. A proof
+   * about the call's result rests on this answer alone. */
+  virtualTargetsOf(className: string, method: string): readonly string[] | null {
+    return this.virtualTargets.targets(className, method);
+  }
+
+  /** The module functions a virtual call can run: the implementations its
+   * receiver's class admits, as lowering dispatches them (VirtualTargets),
+   * or every implementation of the method name when a runtime-provided or
+   * unknown class keeps the dispatch out of view. */
+  dispatchTargets(className: string, method: string): readonly string[] {
+    return this.virtualTargets.targets(className, method) ?? this.methodImpls.get(method) ?? [];
+  }
+
   displayName(fnName: string): string {
-    const fn = this.functions.get(fnName);
-    const method = /^%(.*)\.([^.]+)$/.exec(fnName);
-    if (method && !fnName.startsWith("%fn") && !fnName.startsWith("%init")) {
+    const baseName = stripCloneSuffix(fnName);
+    const fn = this.functions.get(baseName);
+    const method = /^%(.*)\.([^.]+)$/.exec(baseName);
+    if (method && !baseName.startsWith("%fn") && !baseName.startsWith("%init")) {
       const cls = this.classes.get(method[1]!);
       const owner = cls?.jsName ?? method[1]!;
       return `${owner}.${method[2]}`;
     }
     if (fn?.sourceName !== undefined && fn.sourceName !== "<anonymous>") return fn.sourceName;
-    if (fn !== undefined && /^%fn\.[0-9a-f]{12}$/.test(fnName))
+    if (fn !== undefined && /^%fn\.[0-9a-f]{12}$/.test(baseName))
       return `the function at ${this.where(fn.loc)}`;
-    return fnName.replace(/^%/, "");
+    return baseName.replace(/^%/, "");
   }
 
   /** A short TypeScript-like spelling of an IR type, for messages. */
@@ -351,14 +425,19 @@ class ContractChecker {
     this.checkProgramLifetime();
     this.checkInlineArrays();
     this.checkSingleOwner();
-    this.checkNoThrow();
+    this.checkCheckFree();
+    this.checkStepLocal();
     this.checkAcyclic();
     const elements = new Int32ElementContracts(this);
     elements.analyze();
     const int32 = new Int32Contracts(this, elements);
     int32.run();
+    const uint64 = new UInt64Contracts(this);
+    uint64.run();
+    this.checkNoThrow();
     const immutable = new ImmutableContracts(this);
     immutable.run();
+    this.checkImmutableParams();
     if (this.diagnostics.length > 0)
       return { diagnostics: this.diagnostics, warnings: this.warnings, contracts: null };
     const c = this.contracts;
@@ -372,6 +451,28 @@ class ContractChecker {
     this.recorded = true;
   }
 
+  /** The parameters of kept exports that are arrays of typed arrays, and that
+   * no write reaches through any reference: not the array, not an element,
+   * not a buffer or a view over one. A binding may lend such a parameter as a
+   * shared slice of slices (a host never hands a shared slice to code that
+   * writes it); `readonly` in the type says nothing about the elements.
+   * Inferred, never annotated: a parameter some
+   * write or unchecked escape reaches is recorded nowhere and reports
+   * nothing. */
+  private checkImmutableParams(): void {
+    const proven: string[] = [];
+    for (const name of this.mod.exportedFunctions ?? []) {
+      const fn = this.functions.get(name);
+      if (fn === undefined) continue;
+      fn.params.forEach((param, index) => {
+        if (!isColumnList(param.type)) return;
+        const pass = new ImmutableContracts(this, `l:${fn.name}\0${param.localId}`);
+        pass.run();
+        if (pass.reachesNoWrite()) proven.push(`${fn.name}\0${index}`);
+      });
+    }
+    this.record("immutableParams", proven);
+  }
   /* ── ProgramLifetime ── */
 
   /** `class C implements ProgramLifetime`: a memory-only promise, so no
@@ -733,7 +834,27 @@ class ContractChecker {
     // contract holds on every platform. Every function on a call cycle counts
     // as checking it, a superset of the functions the backend picks, so the
     // answer does not depend on that choice.
-    const mt = computeMayThrow(this.mod, { stackChecks: "everyCycleMember", explain: true });
+    const modForMayThrow = specializeDirectCallbacks(
+      this.recorded
+        ? {
+            ...this.mod,
+            contracts: { ...this.mod.contracts, ...this.contracts },
+          }
+        : this.mod,
+    );
+    const mt = computeMayThrow(modForMayThrow, {
+      stackChecks: "everyCycleMember",
+      explain: true,
+      ...(this.factsIndex !== null ? { facts: this.factsIndex } : {}),
+      ...(this.requireProofs ? { requireProofs: true } : {}),
+    });
+    const versionsByBase = new Map<string, string[]>();
+    for (const candidate of modForMayThrow.functions) {
+      const base = stripCloneSuffix(candidate.name);
+      const list = versionsByBase.get(base);
+      if (list) list.push(candidate.name);
+      else versionsByBase.set(base, [candidate.name]);
+    }
     const proven: string[] = [];
     for (const { fn, note } of targets) {
       if (fn.async === true || fn.generator !== undefined) {
@@ -745,15 +866,17 @@ class ContractChecker {
         );
         continue;
       }
-      if (!mt.fns.has(fn.name)) {
+      const versions = versionsByBase.get(fn.name) ?? [fn.name];
+      const throwingName = versions.find((name) => mt.fns.has(name));
+      if (throwingName === undefined) {
         proven.push(fn.name);
         continue;
       }
       const steps: string[] = [];
       // The function's own stack guard throws on entry, outside any handler.
-      const ownStackGuard = mt.stackChecks?.has(fn.name) === true;
+      const ownStackGuard = mt.stackChecks?.has(throwingName) === true;
       const seen = new Set<string>();
-      let current: string | undefined = fn.name;
+      let current: string | undefined = throwingName;
       while (current !== undefined && !seen.has(current) && steps.length < 8) {
         seen.add(current);
         const reason: MayThrowReason | undefined = mt.why?.get(current);
@@ -786,6 +909,108 @@ class ContractChecker {
     }
     this.record("noThrow", proven);
   }
+
+  /* ── CheckFree ── */
+
+  /** The files the build carries text for, as SourceLocations.files names
+   * them: every source, and every file read only in a rewritten form. */
+  private sourceFiles(): string[] {
+    const files: string[] = [];
+    this.sources.forEach((_, file) => files.push(file));
+    for (const source of this.mod.writtenSources ?? [])
+      if (!this.sources.has(source.file)) files.push(source.file);
+    return files;
+  }
+  private checkCheckFree(): void {
+    // Fail closed when the provider refuses a compiled file: its facts were
+    // proven on other text, so none of them hold here.
+    const refused = this.factsIndex?.refusals(this.sourceFiles()) ?? [];
+    if (refused.length > 0) {
+      for (const { file, reason } of refused) {
+        this.report(
+          "SC7005",
+          { file, start: 0, end: 0 },
+          `the proven facts for '${baseName(file)}' are refused: ${reason}`,
+          "prove the current source again and pass the new facts",
+        );
+      }
+      return;
+    }
+
+    const bytesHeaderMutators = findBytesHeaderMutators(this.mod);
+    const names = new Set<string>();
+    for (const [key, list] of this.notes.functions) {
+      for (const note of list) {
+        if (note.marker !== "CheckFree") continue;
+        for (const fn of this.fnByLoc.get(key) ?? []) {
+          if (
+            !this.requireProofs &&
+            (this.mod.bytesHeadersMutable === true || bytesHeaderMutators.has(fn.name))
+          ) {
+            this.report(
+              "SC7005",
+              note.loc,
+              `CheckFree on '${note.name}' is not allowed when typed-array view headers can mutate or detach during execution`,
+              "remove CheckFree or avoid mutating/detaching typed-array views",
+            );
+            continue;
+          }
+          if (this.requireProofs || this.factsIndex !== null) {
+            const fnFacts = this.factsIndex?.functionFor(fn) ?? null;
+            if (fnFacts === null || !fnFacts.checkFree || !spendable(fnFacts)) {
+              this.report(
+                "SC7005",
+                note.loc,
+                fnFacts?.checkFree === true
+                  ? `CheckFree on '${note.name}' rests on entry obligations its callers do not all establish`
+                  : `CheckFree on '${note.name}' requires a proven CheckFree fact`,
+                "pass proven facts for this function (--facts <module>) or remove CheckFree",
+              );
+              continue;
+            }
+          }
+          names.add(fn.name);
+        }
+      }
+    }
+    // Also honor functions the facts prove CheckFree directly.
+    if (this.factsIndex !== null) {
+      for (const fn of this.mod.functions) {
+        if (fn.async === true || fn.generator !== undefined) continue;
+        if (
+          !this.requireProofs &&
+          (this.mod.bytesHeadersMutable === true || bytesHeaderMutators.has(fn.name))
+        ) {
+          continue;
+        }
+        const fnFacts = this.factsIndex.functionFor(fn);
+        if (fnFacts !== null && fnFacts.checkFree && spendable(fnFacts)) {
+          names.add(fn.name);
+        }
+      }
+    }
+    if (names.size > 0) this.record("checkFree", [...names]);
+  }
+
+  /* ── step-local allocations ── */
+
+  /** Refuses each step-local fact the IR contradicts (step-local.ts). A
+   * refused file is reported by checkCheckFree and proves nothing. */
+  private checkStepLocal(): void {
+    const index = this.factsIndex;
+    if (index === null || index.refusals(this.sourceFiles()).length > 0) return;
+    for (const fn of this.mod.functions) {
+      const fnFacts = index.functionFor(fn);
+      if (fnFacts === null) continue;
+      for (const { site, reason } of stepLocalRefusals(fn, index.attestedStepLocal(fn, fnFacts)))
+        this.report(
+          "SC7005",
+          site.loc,
+          `the proven facts make '${this.text(site.loc)}' step-local, but ${reason}`,
+          "prove the current source again; a step-local value is read and passed down, never kept past its step",
+        );
+    }
+  }
 }
 
 /** The explicit int32 form of a written expression: `x++` and compound
@@ -816,6 +1041,30 @@ function push<K, V>(map: Map<K, V[]>, key: K, value: V): void {
   else map.set(key, [value]);
 }
 
+/** The hidden ABI slot of the defaulted parameter whose body local is `bodyLocal`, or null when `bodyLocal` is not
+ * the body copy of one. The lowerer marks the slot (`IrParam.defaultOf`) where it builds the prologue
+ * `const x = slot is undefined ? e : narrow(slot)` (lowerer.declareParams); a program's own optional parameter and
+ * a ternary it writes the same way are never marked, so they are not taken for it. The prologue is read for `e`. */
+function defaultedSlot(fn: IrFunction, bodyLocal: string): string | null {
+  const slot = fn.params.find((p) => p.defaultOf === bodyLocal);
+  if (slot === undefined) return null;
+  for (const s of fn.body) {
+    if (s.kind !== "varDecl" || s.localId !== bodyLocal) continue;
+    const init = s.init;
+    if (init?.kind !== "ternary" || init.cond.kind !== "unionIsTag" || init.cond.negated)
+      return null;
+    const read = init.else_.kind === "unionNarrow" ? init.else_.value : null;
+    const test = init.cond.value;
+    return read?.kind === "varRef" &&
+      test.kind === "varRef" &&
+      read.localId === slot.localId &&
+      test.localId === slot.localId
+      ? slot.localId
+      : null;
+  }
+  return null;
+}
+
 /* ─────────────────────────────── Int32 ─────────────────────────────── */
 
 class Int32Contracts {
@@ -825,6 +1074,14 @@ class Int32Contracts {
   private readonly params = new Map<string, ContractNote>(); // fn\0localId
   private readonly returns = new Map<string, ContractNote>(); // fn
   private readonly locals = new Map<string, ContractNote>(); // fn\0localId or \0globalId
+  /** `%dyn.class.protocol.<n>` helpers proven closed-world for an Int32
+   * interface method contract: every reachable receiver class dispatches to
+   * a verified Int32 method arm, so the fallback return is unreachable. */
+  private readonly verifiedProtocolDispatches = new Set<string>();
+  /** The hidden ABI slot (`number | undefined`) of each defaulted parameter `x: Int32 = e`, with the note of `x`:
+   * the body local `x` reads the slot only when an argument was passed, so every argument must be an int32
+   * (or the undefined that selects the default), which the call sites are checked for. */
+  private readonly defaulted = new Map<string, ContractNote>(); // fn\0slotLocalId
 
   constructor(
     private readonly c: ContractChecker,
@@ -901,6 +1158,8 @@ class Int32Contracts {
         this.locals.set(`${b.fn.name}\0${b.id}`, note);
         if (b.fn.params.some((p) => p.localId === b.id))
           this.params.set(`${b.fn.name}\0${b.id}`, note);
+        const slot = defaultedSlot(b.fn, b.id);
+        if (slot !== null) this.defaulted.set(`${b.fn.name}\0${slot}`, note);
       }
     }
     for (const [key, note] of c.notes.fields) {
@@ -931,7 +1190,556 @@ class Int32Contracts {
     }
     // Captured bindings: every capture of an Int32 local shares its box.
     this.propagateCaptures();
+    if (c.notes.interfaceMethods.length > 0) this.bindInterfaceMethods();
     return true;
+  }
+
+  /** Bind and verify Int32 return contracts declared on interface methods
+   * (`interface I { m(...): Int32 }`). Every explicitly implementing class
+   * method and every class method reachable through a closed-world protocol
+   * dispatch is checked as an Int32 return; open or non-class implementers
+   * are refused with SC7003. */
+  private bindInterfaceMethods(): void {
+    const c = this.c;
+    const mod = c.mod;
+    const children = new Map<string, string[]>();
+    for (const cls of c.classes.values()) if (cls.base) push(children, cls.base, cls.name);
+    const subtree = (name: string): string[] => {
+      const out: string[] = [];
+      const stack = [name];
+      while (stack.length) {
+        const next = stack.pop()!;
+        out.push(next);
+        for (const child of children.get(next) ?? []) stack.push(child);
+      }
+      return out;
+    };
+    const calls = functionCallFacts(mod, c.classes, subtree);
+    const exported = new Set(mod.exportedFunctions ?? []);
+    const dynamicFields = dynamicallyStoredFamilies(mod, this.slots);
+    const constructed = new Set<string>();
+    const callSites = new Map<string, { caller: IrFunction; args: IrExpr[]; offset: number }[]>();
+    const fieldWrites = new Map<string, { fn: IrFunction; value: IrExpr }[]>();
+    const globalWrites = new Map<string, { fn: IrFunction; value: IrExpr }[]>();
+    const recordFieldWrites = new Map<string, { fn: IrFunction; value: IrExpr }[]>();
+    const openRecordShapes = new Set<string>();
+    const arrayWrites = new Map<string, { fn: IrFunction; value: IrExpr }[]>();
+    const openArrays = new Set<string>();
+    const localWrites = new Map<string, { fn: IrFunction; kind: "expr"; value: IrExpr }[]>();
+    const localForOf = new Map<string, { fn: IrFunction; iterable: IrExpr }[]>();
+    const openLocals = new Set<string>();
+    const globalsById = new Map((mod.globals ?? []).map((g) => [g.id, g]));
+    const fnParamIndex = new Map<string, Map<string, number>>();
+    for (const fn of mod.functions) {
+      const idx = new Map<string, number>();
+      fn.params.forEach((p, i) => idx.set(p.localId, i));
+      fnParamIndex.set(fn.name, idx);
+    }
+    const bindingKey = (fn: IrFunction, id: string): string =>
+      fn.locals.some((l) => l.id === id) ? `${fn.name}\0${id}` : `\0${id}`;
+    const markArrayOpen = (fn: IrFunction, expr: IrExpr): void => {
+      if (expr.kind === "varRef") openArrays.add(bindingKey(fn, expr.localId));
+    };
+    for (const fn of mod.functions) {
+      const localMap = new Map(fn.locals.map((l) => [l.id, l]));
+      for (const l of fn.locals) if (l.boxed) openLocals.add(`${fn.name}\0${l.id}`);
+      for (const cap of fn.captures ?? []) openLocals.add(`${fn.name}\0${cap.localId}`);
+      walk(fn.body, {
+        stmt: (s) => {
+          if (s.kind === "varDecl" && s.init) {
+            const key = bindingKey(fn, s.localId);
+            if (localMap.has(s.localId))
+              push(localWrites, key, { fn, kind: "expr", value: s.init });
+            else push(globalWrites, s.localId, { fn, value: s.init });
+          } else if (s.kind === "assign") {
+            const key = bindingKey(fn, s.localId);
+            if (localMap.has(s.localId))
+              push(localWrites, key, { fn, kind: "expr", value: s.value });
+            else push(globalWrites, s.localId, { fn, value: s.value });
+          } else if (s.kind === "forOf") {
+            push(localForOf, bindingKey(fn, s.localId), { fn, iterable: s.iterable });
+          } else if (s.kind === "tryCatch" && s.catchLocalId !== null) {
+            openLocals.add(bindingKey(fn, s.catchLocalId));
+          } else if (s.kind === "fieldSet") {
+            const family = this.slots.family(s.className, s.field);
+            if (family !== null) push(fieldWrites, family, { fn, value: s.value });
+          } else if (s.kind === "recordSet") {
+            push(recordFieldWrites, `${s.shapeId}\0${s.field}`, { fn, value: s.value });
+          } else if (s.kind === "arraySet") {
+            if (s.arr.kind === "varRef")
+              push(arrayWrites, bindingKey(fn, s.arr.localId), { fn, value: s.value });
+          }
+        },
+        expr: (e) => {
+          if (e.kind === "assignExpr") {
+            const key = bindingKey(fn, e.localId);
+            if (localMap.has(e.localId))
+              push(localWrites, key, { fn, kind: "expr", value: e.value });
+            else push(globalWrites, e.localId, { fn, value: e.value });
+          } else if (e.kind === "new") {
+            constructed.add(e.className);
+            push(callSites, `%${e.className}.constructor`, {
+              caller: fn,
+              args: e.args,
+              offset: 1,
+            });
+          } else if (e.kind === "call") {
+            push(callSites, e.callee, { caller: fn, args: e.args, offset: 0 });
+          } else if (e.kind === "virtualCall") {
+            for (const impl of c.dispatchTargets(e.className, e.method))
+              push(callSites, impl, { caller: fn, args: e.args, offset: 0 });
+          } else if (e.kind === "recordLit" && e.type.kind === "record") {
+            for (const f of e.fields)
+              push(recordFieldWrites, `${e.type.shapeId}\0${f.name}`, { fn, value: f.value });
+          } else if (e.kind === "dynFrom") {
+            if (e.value.type.kind === "record") openRecordShapes.add(e.value.type.shapeId);
+            if (e.value.type.kind === "array") markArrayOpen(fn, e.value);
+          } else if (e.kind === "arrIntrinsic") {
+            if (e.method === "push" || e.method === "unshift") {
+              if (e.receiver.kind === "varRef") {
+                const key = bindingKey(fn, e.receiver.localId);
+                for (const arg of e.args) push(arrayWrites, key, { fn, value: arg });
+              }
+            } else if (
+              e.method !== "length" &&
+              e.method !== "slice" &&
+              e.method !== "indexOf" &&
+              e.method !== "includes"
+            ) {
+              markArrayOpen(fn, e.receiver);
+            }
+          } else if (e.kind === "libCall") {
+            for (const arg of e.args) if (arg.type.kind === "array") markArrayOpen(fn, arg);
+          }
+        },
+      });
+    }
+
+    const checkMethodReturn = (fnName: string, note: ContractNote): boolean => {
+      const fn = c.functions.get(fnName);
+      if (!fn) {
+        this.refuse(
+          note,
+          `'${c.displayName(fnName)}' is not a compiled function`,
+          "implement the interface with closed compiled classes, or remove Int32",
+        );
+        return false;
+      }
+      if (fn.async === true || fn.generator !== undefined) {
+        this.refuse(
+          note,
+          "async functions and generators return promises or iterators",
+          "annotate the awaited value where it is stored instead",
+        );
+        return false;
+      }
+      if (fn.returnType.kind !== "f64") {
+        this.refuse(
+          note,
+          "the result is not a plain number",
+          "write Int32 only on a number result",
+        );
+        return false;
+      }
+      if (!this.returns.has(fn.name)) this.returns.set(fn.name, note);
+      return true;
+    };
+
+    const parseDispatchArms = (dispatchFn: IrFunction): Map<string, readonly string[] | null> => {
+      const arms = new Map<string, readonly string[] | null>();
+      for (const stmt of dispatchFn.body) {
+        if (stmt.kind !== "if" || stmt.else_ !== null) continue;
+        const cond = stmt.cond;
+        if (
+          cond.kind !== "libCall" ||
+          cond.fn !== "dyn.typedRefKeyIs" ||
+          cond.args.length !== 2 ||
+          cond.args[0]!.kind !== "varRef" ||
+          cond.args[0]!.localId !== "p.0" ||
+          cond.args[1]!.kind !== "strLit" ||
+          !cond.args[1]!.value.startsWith("object:")
+        )
+          continue;
+        const clsName = cond.args[1]!.value.slice("object:".length);
+        const retStmt = stmt.then.length === 1 ? stmt.then[0] : undefined;
+        if (retStmt?.kind !== "return" || !retStmt.value) {
+          arms.set(clsName, null);
+          continue;
+        }
+        const val = retStmt.value;
+        if (val.kind === "call") arms.set(clsName, [val.callee]);
+        else if (val.kind === "virtualCall")
+          arms.set(clsName, c.virtualTargetsOf(val.className, val.method));
+        else arms.set(clsName, null);
+      }
+      return arms;
+    };
+
+    type ClosedResult = { closed: true; classes: Set<string> } | { closed: false; why: string };
+    const resolveReceiver = (rootFn: IrFunction, rootExpr: IrExpr): ClosedResult => {
+      const classes = new Set<string>();
+      const visited = new Set<string>();
+      const traceArray = (fn: IrFunction, arr: IrExpr): string | null => {
+        if (arr.kind === "arrayLit") {
+          const spreadSet = new Set(arr.spreads ?? []);
+          for (let i = 0; i < arr.elems.length; i++) {
+            const err = spreadSet.has(i)
+              ? traceArray(fn, arr.elems[i]!)
+              : traceExpr(fn, arr.elems[i]!);
+            if (err !== null) return err;
+          }
+          return null;
+        }
+        if (arr.kind === "ternary") {
+          return traceArray(fn, arr.then) ?? traceArray(fn, arr.else_);
+        }
+        if (arr.kind === "seqExpr") return traceArray(fn, arr.result);
+        if (arr.kind === "varRef") {
+          const key = bindingKey(fn, arr.localId);
+          const visitKey = `arr:${key}`;
+          if (visited.has(visitKey)) return null;
+          visited.add(visitKey);
+          if (openArrays.has(key) || openLocals.has(key))
+            return "an array holding interface receivers may be modified by code scriptc does not see";
+          for (const w of arrayWrites.get(key) ?? []) {
+            const err = traceExpr(w.fn, w.value);
+            if (err !== null) return err;
+          }
+          const isLocal = fn.locals.some((l) => l.id === arr.localId);
+          if (!isLocal) {
+            const g = globalsById.get(arr.localId);
+            if (!g) return "an interface receiver array comes from an unknown global";
+            const writes = globalWrites.get(arr.localId) ?? [];
+            if (writes.length === 0)
+              return "an interface receiver array global has no visible initializer";
+            for (const w of writes) {
+              const err = traceArray(w.fn, w.value);
+              if (err !== null) return err;
+            }
+            return null;
+          }
+          const paramIdx = fnParamIndex.get(fn.name)?.get(arr.localId);
+          if (paramIdx !== undefined) {
+            const paramErr = traceParam(fn, paramIdx, true);
+            if (paramErr !== null) return paramErr;
+          }
+          for (const w of localWrites.get(key) ?? []) {
+            const err = traceArray(w.fn, w.value);
+            if (err !== null) return err;
+          }
+          return null;
+        }
+        return "an interface receiver array comes from code whose elements scriptc does not see";
+      };
+
+      const traceParam = (fn: IrFunction, paramIdx: number, asArray: boolean): string | null => {
+        if (exported.has(fn.name))
+          return `'${c.displayName(fn.name)}' is exported, so callers outside the build can pass implementers scriptc does not see`;
+        if (calls.valueEscaped.has(fn.name))
+          return `'${c.displayName(fn.name)}' is used as a value (callback, class value or export), so its callers are not all visible`;
+        if (calls.runtimeVirtual(fn.name))
+          return `the runtime calls '${c.displayName(fn.name)}', so its callers are not all visible`;
+        const sites = callSites.get(fn.name) ?? [];
+        for (const site of sites) {
+          if (paramIdx < site.offset) continue;
+          const arg = site.args[paramIdx - site.offset];
+          if (arg === undefined)
+            return `a call to '${c.displayName(fn.name)}' passes no receiver argument`;
+          const err = asArray ? traceArray(site.caller, arg) : traceExpr(site.caller, arg);
+          if (err !== null) return err;
+        }
+        return null;
+      };
+
+      const addClassSubtree = (className: string): string | null => {
+        for (const clsName of subtree(className)) {
+          const def = c.classes.get(clsName);
+          if (!def || def.runtime)
+            return `'${clsName}' is a runtime-provided or unknown class, so its implementation cannot be checked`;
+          classes.add(clsName);
+        }
+        return null;
+      };
+
+      const traceExpr = (fn: IrFunction, expr: IrExpr, unionFilterTag?: number): string | null => {
+        if (expr.kind === "dynFrom") {
+          const valType = expr.value.type;
+          if (valType.kind === "object") return addClassSubtree(valType.className);
+          if (valType.kind === "dyn") return traceExpr(fn, expr.value);
+          // `undefined` and `null` (from constructor field zero-init or dense-array
+          // hole checks) always throw TypeError on member call and never return.
+          if (valType.kind === "undefinedT" || valType.kind === "nullT") return null;
+          if (valType.kind === "union") {
+            const def = mod.unions?.find((u) => u.id === valType.unionId);
+            if (!def) return "the interface receiver comes from an unknown union";
+            for (const arm of def.arms) {
+              if (arm.kind === "undefinedT" || arm.kind === "nullT") continue;
+              if (arm.kind !== "object")
+                return "a non-class value can reach the interface receiver";
+              const err = addClassSubtree(arm.className);
+              if (err !== null) return err;
+            }
+            return null;
+          }
+          return "a non-class value (such as an object literal) can reach the interface receiver";
+        }
+        if (expr.kind === "unionNarrow") {
+          return traceExpr(fn, expr.value, expr.tag);
+        }
+        if (expr.kind === "unionWrap") {
+          if (unionFilterTag !== undefined && expr.tag !== unionFilterTag) return null;
+          return traceExpr(fn, expr.value);
+        }
+        if (expr.kind === "ternary") {
+          return (
+            traceExpr(fn, expr.then, unionFilterTag) ?? traceExpr(fn, expr.else_, unionFilterTag)
+          );
+        }
+        if (expr.kind === "seqExpr") return traceExpr(fn, expr.result, unionFilterTag);
+        if (expr.kind === "varRef") {
+          const key = bindingKey(fn, expr.localId);
+          const visitKey = `var:${key}:${unionFilterTag ?? ""}`;
+          if (visited.has(visitKey)) return null;
+          visited.add(visitKey);
+          if (openLocals.has(key))
+            return "the interface receiver is stored in a captured or catch binding whose writes are not all visible";
+          const isLocal = fn.locals.some((l) => l.id === expr.localId);
+          if (!isLocal) {
+            const g = globalsById.get(expr.localId);
+            if (!g) return "the interface receiver comes from an unknown global";
+            const writes = globalWrites.get(expr.localId) ?? [];
+            if (writes.length === 0)
+              return "the interface receiver global has no visible initializer";
+            for (const w of writes) {
+              const err = traceExpr(w.fn, w.value, unionFilterTag);
+              if (err !== null) return err;
+            }
+            return null;
+          }
+          const paramIdx = fnParamIndex.get(fn.name)?.get(expr.localId);
+          if (paramIdx !== undefined) {
+            const paramErr = traceParam(fn, paramIdx, false);
+            if (paramErr !== null) return paramErr;
+          }
+          for (const w of localWrites.get(key) ?? []) {
+            const err = traceExpr(w.fn, w.value, unionFilterTag);
+            if (err !== null) return err;
+          }
+          for (const fo of localForOf.get(key) ?? []) {
+            const err = traceArray(fo.fn, fo.iterable);
+            if (err !== null) return err;
+          }
+          return null;
+        }
+        if (expr.kind === "fieldGet") {
+          const family = this.slots.family(expr.className, expr.field);
+          if (family === null || dynamicFields.has(family))
+            return `field '${expr.field}' may be written from dynamic code whose implementers scriptc does not see`;
+          const owner = family.slice(0, family.indexOf("\0"));
+          for (
+            let cls = c.classes.get(owner);
+            cls;
+            cls = cls.base ? c.classes.get(cls.base) : undefined
+          ) {
+            if (
+              cls.runtime ||
+              cls.genericOf !== undefined ||
+              (cls.base && !c.classes.has(cls.base))
+            )
+              return `field '${expr.field}' belongs to a generic or runtime class`;
+          }
+          const visitKey = `field:${family}:${unionFilterTag ?? ""}`;
+          if (visited.has(visitKey)) return null;
+          visited.add(visitKey);
+          const writes = fieldWrites.get(family) ?? [];
+          if (writes.length === 0)
+            return `field '${expr.field}' has no visible class-instance store`;
+          for (const w of writes) {
+            const err = traceExpr(w.fn, w.value, unionFilterTag);
+            if (err !== null) return err;
+          }
+          return null;
+        }
+        if (expr.kind === "recordGet") {
+          if (openRecordShapes.has(expr.shapeId))
+            return `record property '${expr.field}' escapes to dynamic code`;
+          const key = `${expr.shapeId}\0${expr.field}`;
+          const visitKey = `rec:${key}:${unionFilterTag ?? ""}`;
+          if (visited.has(visitKey)) return null;
+          visited.add(visitKey);
+          const writes = recordFieldWrites.get(key) ?? [];
+          if (writes.length === 0)
+            return `record property '${expr.field}' has no visible class-instance store`;
+          for (const w of writes) {
+            const err = traceExpr(w.fn, w.value, unionFilterTag);
+            if (err !== null) return err;
+          }
+          return null;
+        }
+        if (expr.kind === "arrayGet") return traceArray(fn, expr.arr);
+        if (expr.kind === "call") {
+          const callee = c.functions.get(expr.callee);
+          if (!callee) return `'${c.displayName(expr.callee)}' is not a compiled function`;
+          const visitKey = `ret:${callee.name}:${unionFilterTag ?? ""}`;
+          if (visited.has(visitKey)) return null;
+          visited.add(visitKey);
+          let err: string | null = null;
+          walk(callee.body, {
+            stmt: (s) => {
+              if (err !== null || s.kind !== "return") return;
+              if (!s.value) err = `'${c.displayName(callee.name)}' can return undefined`;
+              else err = traceExpr(callee, s.value, unionFilterTag);
+            },
+          });
+          return err;
+        }
+        if (expr.kind === "virtualCall") {
+          const targets = c.virtualTargetsOf(expr.className, expr.method);
+          if (!targets || targets.length === 0)
+            return `virtual call '${expr.className}.${expr.method}' cannot be resolved to closed targets`;
+          for (const target of targets) {
+            const callee = c.functions.get(target);
+            if (!callee) return `'${c.displayName(target)}' is not a compiled function`;
+            const visitKey = `ret:${callee.name}:${unionFilterTag ?? ""}`;
+            if (visited.has(visitKey)) continue;
+            visited.add(visitKey);
+            let err: string | null = null;
+            walk(callee.body, {
+              stmt: (s) => {
+                if (err !== null || s.kind !== "return") return;
+                if (!s.value) err = `'${c.displayName(callee.name)}' can return undefined`;
+                else err = traceExpr(callee, s.value, unionFilterTag);
+              },
+            });
+            if (err !== null) return err;
+          }
+          return null;
+        }
+        return "the interface receiver can come from dynamic or external code whose implementers scriptc does not see";
+      };
+
+      const err = traceExpr(rootFn, rootExpr);
+      return err === null ? { closed: true, classes } : { closed: false, why: err };
+    };
+
+    for (const im of c.notes.interfaceMethods) {
+      for (const classKey of im.classKeys) {
+        for (const cls of c.classesAt(classKey)) {
+          const targets = c.virtualTargetsOf(cls.name, im.method);
+          if (targets === null) {
+            this.refuse(
+              im.note,
+              `'${cls.jsName ?? cls.name}.${im.method}' dispatches through a runtime-provided or unknown class`,
+              "implement the interface with closed compiled classes, or remove Int32",
+            );
+          } else if (targets.length === 0) {
+            if (cls.fields.some((f) => f.name === im.method)) {
+              this.refuse(
+                im.note,
+                `'${cls.jsName ?? cls.name}.${im.method}' is a property rather than a method, so its return value is not checked`,
+                `declare '${im.method}' as a class method, or remove Int32`,
+              );
+            }
+          } else {
+            for (const target of targets) checkMethodReturn(target, im.note);
+          }
+        }
+      }
+      if (im.hasOpenUse) {
+        this.refuse(
+          im.note,
+          `not every implementer of '${im.note.name}' is a closed class method`,
+          "implement the interface with compiled classes rather than object literals or dynamic values, or remove Int32",
+        );
+      }
+      for (const dispatchName of im.dispatches) {
+        const dispatchFn = c.functions.get(dispatchName);
+        if (!dispatchFn) continue;
+        if (dispatchFn.returnType.kind !== "f64") {
+          this.refuse(
+            im.note,
+            "the result is not a plain number",
+            "write Int32 only on a number result",
+          );
+          continue;
+        }
+        const armTargets = parseDispatchArms(dispatchFn);
+        const sites = callSites.get(dispatchName) ?? [];
+        const reachableClasses = new Set<string>();
+        let dispatchOk = true;
+        for (const site of sites) {
+          const recv = site.args[0];
+          if (!recv) {
+            this.refuse(
+              im.note,
+              "the interface call has no receiver argument",
+              "pass an instance of a compiled class implementing the interface, or remove Int32",
+            );
+            dispatchOk = false;
+            break;
+          }
+          const resolved = resolveReceiver(site.caller, recv);
+          if (!resolved.closed) {
+            this.refuse(
+              im.note,
+              resolved.why,
+              "pass instances of closed compiled classes implementing the interface, or remove Int32",
+            );
+            dispatchOk = false;
+            break;
+          }
+          for (const clsName of resolved.classes) reachableClasses.add(clsName);
+        }
+        if (!dispatchOk) continue;
+        if (reachableClasses.size === 0) {
+          this.refuse(
+            im.note,
+            `no concrete class implementer is visible for '${im.note.name}'`,
+            "instantiate a compiled class implementing the interface, or remove Int32",
+          );
+          continue;
+        }
+        let verifiedArms = 0;
+        for (const clsName of reachableClasses) {
+          const arm = armTargets.get(clsName);
+          if (arm === undefined) {
+            if (!constructed.has(clsName)) continue;
+            this.refuse(
+              im.note,
+              `'${c.classes.get(clsName)?.jsName ?? clsName}.${im.method}' does not dispatch as a native class method`,
+              `implement '${im.method}' as an ordinary class method matching the interface signature, or remove Int32`,
+            );
+            dispatchOk = false;
+            break;
+          }
+          if (arm === null || arm.length === 0) {
+            this.refuse(
+              im.note,
+              `'${c.classes.get(clsName)?.jsName ?? clsName}.${im.method}' dispatches through a runtime-provided or unknown class`,
+              "implement the interface with closed compiled classes, or remove Int32",
+            );
+            dispatchOk = false;
+            break;
+          }
+          for (const target of arm) {
+            if (!checkMethodReturn(target, im.note)) dispatchOk = false;
+            verifiedArms++;
+          }
+        }
+        if (dispatchOk && verifiedArms === 0) {
+          this.refuse(
+            im.note,
+            `no concrete class implementer is visible for '${im.note.name}'`,
+            "instantiate a compiled class implementing the interface, or remove Int32",
+          );
+          dispatchOk = false;
+        }
+        if (dispatchOk) {
+          this.returns.set(dispatchName, im.note);
+          this.verifiedProtocolDispatches.add(dispatchName);
+        }
+      }
+    }
   }
 
   private propagateCaptures(): void {
@@ -993,7 +1801,7 @@ class Int32Contracts {
           );
       }
     }
-    if (this.params.size > 0) {
+    if (this.params.size + this.defaulted.size > 0) {
       const children = new Map<string, string[]>();
       for (const cls of c.classes.values()) if (cls.base) push(children, cls.base, cls.name);
       const subtree = (name: string): string[] => {
@@ -1007,9 +1815,10 @@ class Int32Contracts {
         return out;
       };
       const calls = functionCallFacts(mod, c.classes, subtree);
-      for (const [key, note] of this.params) {
+      const exported = new Set(mod.exportedFunctions ?? []);
+      for (const [key, note] of [...this.params, ...this.defaulted]) {
         const fnName = key.slice(0, key.indexOf("\0"));
-        if (calls.valueEscaped.has(fnName))
+        if (calls.valueEscaped.has(fnName) && !exported.has(fnName))
           this.refuse(
             note,
             `'${c.displayName(fnName)}' is used as a value (callback, class value or export), so its callers are not all visible`,
@@ -1036,6 +1845,7 @@ class Int32Contracts {
         return family !== null && this.fields.has(family) ? INT32_RANGE : null;
       },
       call: (callee) => (this.returns.has(callee) ? INT32_RANGE : null),
+      dispatchTargets: (className, method) => this.c.virtualTargetsOf(className, method),
       boxed: (localId) => (this.locals.has(`${fnName}\0${localId}`) ? INT32_RANGE : null),
       locals: (localId) =>
         this.locals.has(`${fnName}\0${localId}`) || this.locals.has(`\0${localId}`)
@@ -1047,9 +1857,6 @@ class Int32Contracts {
 
   private writes(): void {
     const c = this.c;
-    const methodImpls = new Map<string, string[]>();
-    for (const cls of c.classes.values())
-      for (const m of cls.methods ?? []) push(methodImpls, m, `%${cls.name}.${m}`);
     const bindings = findInitializerBindings(c.mod);
     const fail = (note: ContractNote, value: IrExpr | null, at: SrcLoc, what: string): void => {
       const shown = value ? c.text(value.loc) : "";
@@ -1074,7 +1881,24 @@ class Int32Contracts {
         push(dynamicWrites, write.family, write);
     for (const fn of c.mod.functions) {
       const numeric = withInitializerBindings(fn, bindings.get(fn.name) ?? []);
-      const ranges = analyzeIntegerRanges(numeric, this.int32Facts(fn.name));
+      // A `charCodeAt` whose index is proven inside the string reads a code unit, not NaN (string-index-bounds.ts).
+      const reads = provenCharCodeReads(fn);
+      const facts = this.int32Facts(fn.name);
+      const fnFacts = c.factsIndex?.functionFor(fn) ?? null;
+      const provenGets =
+        c.factsIndex !== null
+          ? c.factsIndex.provenBytesGetsFor(
+              numeric,
+              !c.mod.workers && fnFacts?.checkFree === true,
+              undefined,
+              fnFacts,
+            )
+          : {};
+      const ranges = analyzeIntegerRanges(numeric, {
+        ...facts,
+        ...provenGets,
+        ...(reads.size > 0 ? { exprRanges: reads } : {}),
+      });
       if (elementFunctions.has(fn.name)) elementRanges.set(fn.name, ranges);
       if (dynamicWrites.size > 0)
         for (const [family, note] of this.fields) {
@@ -1114,13 +1938,35 @@ class Int32Contracts {
         const target = c.functions.get(callee);
         if (!target) return;
         target.params.forEach((param, i) => {
-          const note = this.params.get(`${callee}\0${param.localId}`);
+          const key = `${callee}\0${param.localId}`;
+          const slotNote = this.defaulted.get(key);
+          const note = this.params.get(key) ?? slotNote;
           if (!note) return;
           const arg = args[i - offset];
           if (i < offset) return;
-          if (arg === undefined) fail(note, null, at, "a call passes no argument for");
+          if (slotNote) {
+            // A missing argument and an undefined one both select the default, which is checked where it is stored.
+            if (arg !== undefined && !defaultedArgument(arg))
+              fail(note, arg, arg.loc, "the argument for");
+          } else if (arg === undefined) fail(note, null, at, "a call passes no argument for");
           else if (!int32(arg)) fail(note, arg, arg.loc, "the argument for");
         });
+      };
+      // `x: Int32 = e`: the prologue stores `slot is undefined ? e : narrow(slot)`; the narrowed arm is the
+      // caller's argument, checked at the call, so only the default `e` is proven here.
+      const defaultOf = (id: string, value: IrExpr): IrExpr | null => {
+        const slot = defaultedSlot(fn, id);
+        return slot !== null &&
+          this.defaulted.has(`${fn.name}\0${slot}`) &&
+          value.kind === "ternary"
+          ? value.then
+          : null;
+      };
+      // An argument for a defaulted slot: the undefined arm, or an int32 in the number arm.
+      const defaultedArgument = (arg: IrExpr): boolean => {
+        if (arg.kind !== "unionWrap") return false;
+        const arm = c.mod.unions?.find((u) => u.id === arg.unionId)?.arms[arg.tag];
+        return arm?.kind === "undefinedT" || (arm?.kind === "f64" && int32(arg.value));
       };
       const incDecStored = (e: IrExpr, prefix: boolean, op: "+" | "-"): boolean => {
         const result = ranges.get(e);
@@ -1133,7 +1979,10 @@ class Int32Contracts {
           if (s.kind === "varDecl" || s.kind === "assign") {
             const note = localNote(s.localId);
             const value = s.kind === "varDecl" ? s.init : s.value;
-            if (note && value && !int32(value))
+            const dflt = s.kind === "varDecl" && value ? defaultOf(s.localId, value) : null;
+            if (note && dflt) {
+              if (!int32(dflt)) fail(note, dflt, dflt.loc, "the default stored into");
+            } else if (note && value && !int32(value))
               fail(note, value, value.loc, "the value stored into");
           } else if (s.kind === "forOf" || (s.kind === "tryCatch" && s.catchLocalId !== null)) {
             const id = s.kind === "forOf" ? s.localId : s.catchLocalId!;
@@ -1156,7 +2005,11 @@ class Int32Contracts {
               fail(note, s.value, s.value.loc, "the value stored into");
           } else if (s.kind === "return") {
             const note = this.returns.get(fn.name);
-            if (note && (!s.value || !int32(s.value)))
+            if (
+              note &&
+              !this.verifiedProtocolDispatches.has(fn.name) &&
+              (!s.value || !int32(s.value))
+            )
               fail(note, s.value, s.value?.loc ?? s.loc, "the value returned from");
           }
         },
@@ -1189,7 +2042,8 @@ class Int32Contracts {
           } else if (e.kind === "call") checkArgs(e.callee, e.args, 0, e.loc);
           else if (e.kind === "new") checkArgs(`%${e.className}.constructor`, e.args, 1, e.loc);
           else if (e.kind === "virtualCall")
-            for (const impl of methodImpls.get(e.method) ?? []) checkArgs(impl, e.args, 0, e.loc);
+            for (const impl of c.dispatchTargets(e.className, e.method))
+              checkArgs(impl, e.args, 0, e.loc);
         },
       });
     }
@@ -1198,6 +2052,157 @@ class Int32Contracts {
         e.type.kind === "f64" && withinInt32(elementRanges.get(fn.name)?.get(e));
       return proven(value) || this.elements.provenElement(fn, value, proven);
     });
+  }
+}
+
+/* ─────────────────────────────── UInt64 ────────────────────────────── */
+
+class UInt64Contracts {
+  private readonly params = new Map<string, ContractNote>();
+  private readonly returns = new Map<string, ContractNote>();
+  private readonly locals = new Map<string, ContractNote>();
+
+  constructor(private readonly c: ContractChecker) {}
+
+  run(): void {
+    const c = this.c;
+    for (const [key, list] of c.notes.functions) {
+      for (const note of list) {
+        if (note.marker !== "UInt64") continue;
+        for (const fn of c.functionsAt(key)) {
+          if (fn.async === true || fn.generator !== undefined) {
+            this.refuse(
+              note,
+              "async functions and generators return promises or iterators",
+              "annotate the awaited value where it is stored instead",
+            );
+            continue;
+          }
+          if (fn.returnType.kind !== "bigint") {
+            this.refuse(
+              note,
+              "the result is not a plain bigint",
+              "write UInt64 only on a bigint result",
+            );
+            continue;
+          }
+          this.returns.set(fn.name, note);
+        }
+      }
+    }
+    for (const [key, note] of c.notes.bindings) {
+      if (note.marker !== "UInt64") continue;
+      for (const b of c.bindingsOf(key)) {
+        const type = b.fn
+          ? b.fn.locals.find((l) => l.id === b.id)?.type
+          : c.mod.globals?.find((g) => g.id === b.id)?.type;
+        if (type?.kind !== "bigint") {
+          this.refuse(
+            note,
+            "the binding is not a plain bigint (optional and union types are not uint64 slots)",
+            "declare it as a required UInt64",
+          );
+          continue;
+        }
+        if (b.fn === null) {
+          this.locals.set(`\0${b.id}`, note);
+          continue;
+        }
+        this.locals.set(`${b.fn.name}\0${b.id}`, note);
+        if (b.fn.params.some((p) => p.localId === b.id))
+          this.params.set(`${b.fn.name}\0${b.id}`, note);
+      }
+    }
+    for (const [, note] of c.notes.fields) {
+      if (note.marker !== "UInt64") continue;
+      this.refuse(
+        note,
+        "UInt64 is checked on parameters, variables, function results and members of object types",
+        "return the value in an object type ({ value: UInt64 }) or keep it in a UInt64 variable",
+      );
+    }
+    const fields = this.recordFields();
+    c.record("uint64Params", [...this.params.keys()]);
+    c.record("uint64Returns", [...this.returns.keys()]);
+    c.record("uint64Locals", [...this.locals.keys()]);
+    c.record("uint64Fields", [...fields.keys()]);
+  }
+
+  /** The UInt64 members of object types, by `${shapeId}\0${field}`. A heap
+   * record keeps a BigInt in the field; the contract lets a record returned
+   * in registers hold the 64 bits instead. So every value written into the
+   * field must be a UInt64 (ir/uint64-trees.ts): by an object literal, an
+   * assignment (a compound one assigns the operator's result) or a spread's
+   * override. A read of the field is not one here: the object may be a
+   * value the program did not build (`input as Row`), whose field is any
+   * bigint, so a member copied from another object is narrowed with
+   * `BigInt.asUintN`, which costs nothing when that object is in registers. */
+  private recordFields(): Map<string, ContractNote> {
+    const c = this.c;
+    const fields = new Map<string, ContractNote>();
+    for (const { note, unit, field, optional } of c.notes.recordFields) {
+      const shapeId = unit?.startsWith("record:") === true ? unit.slice("record:".length) : null;
+      const shape = c.mod.records?.find((r) => r.id === shapeId);
+      const def = shape?.fields.find((f) => f.name === field);
+      // A type the program never builds has no shape: only what its
+      // declaration says can be refused.
+      const required =
+        !optional && (unit === null || (def?.optional !== true && def?.type.kind === "bigint"));
+      if (!required || shape?.indexValue !== undefined) {
+        this.refuse(
+          note,
+          "the member is not a required plain bigint of a record type",
+          "declare it as a required UInt64 member of an object type",
+        );
+        continue;
+      }
+      if (shapeId !== null) fields.set(`${shapeId}\0${field}`, note);
+    }
+    if (fields.size === 0) return fields;
+    for (const fn of c.mod.functions) {
+      const leaf = (e: IrExpr): UInt64Mode | null =>
+        (
+          e.kind === "varRef"
+            ? this.locals.has(`${fn.name}\0${e.localId}`)
+            : e.kind === "call" && this.returns.has(e.callee)
+        )
+          ? "exact"
+          : null;
+      const written = (shapeId: string, field: string, value: IrExpr, at: SrcLoc): void => {
+        const note = fields.get(`${shapeId}\0${field}`);
+        if (note === undefined || isUInt64Value(value, leaf)) return;
+        c.report(
+          "SC7003",
+          at,
+          `the UInt64 contract on '${note.name}' cannot be checked: a value stored into it here is not a UInt64`,
+          "store a UInt64 variable, parameter or result, an unsigned 64-bit literal, or narrow the value with BigInt.asUintN(64, value)",
+        );
+      };
+      everyStmtList(fn.body, {
+        stmt: (s) => {
+          if (s.kind === "recordSet") written(s.shapeId, s.field, s.value, s.loc);
+          return true;
+        },
+        expr: (e) => {
+          if (e.type.kind !== "record") return true;
+          if (e.kind === "recordLit")
+            for (const f of e.fields) written(e.type.shapeId, f.name, f.value, e.loc);
+          if (e.kind === "recordClone")
+            for (const f of e.overrides) written(e.type.shapeId, f.name, f.value, e.loc);
+          return true;
+        },
+      });
+    }
+    return fields;
+  }
+
+  private refuse(note: ContractNote, why: string, hint: string): void {
+    this.c.report(
+      "SC7003",
+      note.loc,
+      `the UInt64 contract on '${note.name}' cannot be checked: ${why}`,
+      hint,
+    );
   }
 }
 
@@ -1317,6 +2322,53 @@ const OBSERVE = new Set<IrExpr["kind"]>([
 ]);
 /** Library calls that only read their arguments (console output). */
 const LIB_READS = /^(console\.|inspect\.|json\.stringify)/;
+/** Typed-array methods that write their receiver's bytes. */
+const BYTES_WRITES: ReadonlySet<string> = new Set([
+  "copyWithin",
+  "sortNumeric",
+  "sortCompare",
+  "setFrom",
+  "setFromDyn",
+  "writeNum",
+  "writeNumVar",
+  "fill",
+  "fillNum",
+  "fillStr",
+  "fillElem",
+  "swap16",
+  "swap32",
+  "swap64",
+  "writeStr",
+  "dvSetUint8",
+  "dvSetInt8",
+  "dvSetUint16",
+  "dvSetInt16",
+  "dvSetUint32",
+  "dvSetInt32",
+  "dvSetFloat16",
+  "dvSetFloat32",
+  "dvSetFloat64",
+]);
+/** Typed-array methods whose result shares the receiver's bytes: its buffer,
+ * a view over them, or the receiver itself. */
+const BYTES_ALIASES: ReadonlySet<string> = new Set([
+  "buffer",
+  "subarray",
+  "dataViewNew",
+  "copyWithin",
+  "sortNumeric",
+  "sortCompare",
+  "fill",
+  "fillNum",
+  "fillStr",
+  "fillElem",
+  "swap16",
+  "swap32",
+  "swap64",
+]);
+/** `new DataView(buffer, …)` and the typed-array views over a buffer: the
+ * result shares the buffer's bytes. */
+const isBufferView = (fn: string): boolean => fn.startsWith("arrayBuffer.view");
 
 class ImmutableContracts {
   /** Annotated slots: storing into them requires a fresh or immutable value. */
@@ -1327,16 +2379,28 @@ class ImmutableContracts {
   private readonly via = new Map<string, string>();
   /** Functions whose results are fresh (factory functions). */
   private readonly freshFns = new Set<string>();
-  private readonly methodImpls = new Map<string, string[]>();
   private readonly slots: Int32Slots;
   /** freshLocalsOf results, valid once the factory set is final. */
   private readonly freshLocalsCache = new Map<string, Set<string>>();
   private factoriesFinal = false;
+  /** With a seed: the writes and unchecked escapes the final pass met, in
+   * place of diagnostics. */
+  private readonly hits: string[] | null;
 
-  constructor(private readonly c: ContractChecker) {
+  /** `seed`: check the one slot instead of the annotations, and record what
+   * reaches it instead of reporting it (checkImmutableParams). */
+  constructor(
+    private readonly c: ContractChecker,
+    private readonly seed: string | null = null,
+  ) {
     this.slots = new Int32Slots(c.classes);
-    for (const cls of c.classes.values())
-      for (const m of cls.methods ?? []) push(this.methodImpls, m, `%${cls.name}.${m}`);
+    this.hits = seed === null ? null : [];
+  }
+
+  /** With a seed, after run(): whether no write and no unchecked escape
+   * reaches a value that may come from it. */
+  reachesNoWrite(): boolean {
+    return this.hits !== null && this.hits.length === 0;
   }
 
   private refuse(note: ContractNote, why: string, hint: string): void {
@@ -1349,8 +2413,9 @@ class ImmutableContracts {
   }
 
   run(): void {
-    this.bind();
-    if (this.annotated.size === 0) return;
+    if (this.seed === null) this.bind();
+    else this.mayHold.add(this.seed);
+    if (this.annotated.size === 0 && this.seed === null) return;
     for (const key of this.annotated.keys()) this.mayHold.add(key);
     this.computeFreshFunctions();
     // Grow the may-hold set to a fixpoint, then report from the final pass.
@@ -1360,7 +2425,7 @@ class ImmutableContracts {
       if (this.mayHold.size === before) break;
     }
     this.pass(true);
-    this.immortalGlobals();
+    if (this.seed === null) this.immortalGlobals();
   }
 
   private bind(): void {
@@ -1470,7 +2535,19 @@ class ImmutableContracts {
       samePlace(arr, index.receiver);
     const arrayIndex = (arr: IrExpr, index: IrExpr): boolean => {
       if (appendsTo(arr, index)) return true;
-      ranges ??= analyzeIntegerRanges(fn);
+      if (ranges === undefined) {
+        const fnFacts = this.c.factsIndex?.functionFor(fn) ?? null;
+        const provenGets =
+          this.c.factsIndex !== null
+            ? this.c.factsIndex.provenBytesGetsFor(
+                fn,
+                !this.c.mod.workers && fnFacts?.checkFree === true,
+                undefined,
+                fnFacts,
+              )
+            : {};
+        ranges = analyzeIntegerRanges(fn, provenGets);
+      }
       const range = ranges.get(index);
       return (
         range !== null && range !== undefined && range.min >= 0 && range.max <= MAX_ARRAY_INDEX
@@ -1832,6 +2909,10 @@ class ImmutableContracts {
       };
       const mutate = (target: IrExpr, at: SrcLoc, what: string): void => {
         if (!report || !derived(target)) return;
+        if (this.hits !== null) {
+          this.hits.push(`${what} at ${c.where(at)}`);
+          return;
+        }
         const shown = c.text(target.loc);
         const origin = this.originOf(fn, target);
         const subject =
@@ -1845,6 +2926,10 @@ class ImmutableContracts {
       };
       const escape = (value: IrExpr, at: SrcLoc, what: string): void => {
         if (!report || !derived(value)) return;
+        if (this.hits !== null) {
+          this.hits.push(`${what} at ${c.where(at)}`);
+          return;
+        }
         c.report(
           "SC7005",
           at,
@@ -1933,7 +3018,8 @@ class ImmutableContracts {
             case "new":
               return args(`%${e.className}.constructor`, e.args, 1, e.loc);
             case "virtualCall":
-              for (const impl of this.methodImpls.get(e.method) ?? []) args(impl, e.args, 0, e.loc);
+              for (const impl of c.dispatchTargets(e.className, e.method))
+                args(impl, e.args, 0, e.loc);
               return;
             case "fieldIncDec":
               return mutate(e.obj, e.loc, `'${c.text(e.loc)}'`);
@@ -1990,7 +3076,18 @@ class ImmutableContracts {
               });
               return;
             }
+            // A typed array's own operations read it, write it, or make a
+            // view of it (derivedExpr); none hands it to unchecked code.
+            case "bytesIntrinsic":
+              if (BYTES_WRITES.has(e.method)) mutate(e.receiver, e.loc, `'${c.text(e.loc)}'`);
+              // `source.copy(target, …)` writes its target.
+              if (e.method === "copy" && e.args[0] !== undefined)
+                mutate(e.args[0], e.loc, `'${c.text(e.loc)}'`);
+              return;
+            case "bytesNew":
+              return;
             case "libCall":
+              if (isBufferView(e.fn)) return;
               if (!LIB_READS.test(e.fn) && !ALWAYS_THROW_LIB_FNS.has(e.fn))
                 for (const a of e.args) escape(a, a.loc, `the library call ${e.fn}`);
               return;
@@ -2132,7 +3229,9 @@ class ImmutableContracts {
         return this.mayHold.has(`r:${e.callee}`);
       }
       case "virtualCall":
-        return (this.methodImpls.get(e.method) ?? []).some((impl) => this.mayHold.has(`r:${impl}`));
+        return this.c
+          .dispatchTargets(e.className, e.method)
+          .some((impl) => this.mayHold.has(`r:${impl}`));
       case "ternary":
         return derived(e.then) || derived(e.else_);
       case "logical":
@@ -2140,6 +3239,12 @@ class ImmutableContracts {
         return derived(e.left) || derived(e.right);
       case "seqExpr":
         return derived(e.result);
+      case "bytesIntrinsic":
+        return BYTES_ALIASES.has(e.method) && derived(e.receiver);
+      case "bytesNew":
+        return e.source !== null && derived(e.source);
+      case "libCall":
+        return isBufferView(e.fn) && e.args[0] !== undefined && derived(e.args[0]);
       case "assignExpr":
         return derived(e.value);
       case "upcast":

@@ -12,7 +12,8 @@ import type { IrLibFn } from "../../ir/builtin-signatures.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "../../ir/node-index.js";
 import { borrowsMapMutationReceiver, borrowsMapReadInputs } from "./map-read-lifetimes.js";
-import { preservesRegexInputs, VirtualTargets } from "./reference-effects.js";
+import { VirtualTargets } from "../../ir/virtual-targets.js";
+import { preservesRegexInputs } from "./reference-effects.js";
 import { borrowsStringInputs } from "./string-lifetimes.js";
 import { preservesDynTest } from "./checked-value-lifetimes.js";
 import { isStableReceiverOperand } from "../../ir/analysis.js";
@@ -249,6 +250,7 @@ export class ReferenceWrites {
     private readonly immutable: ImmutableFields | null = null,
     /** The module's node index, read instead of walking the bodies. */
     private readonly nodes?: IrNodeIndex,
+    externalEntries?: ReadonlySet<string>,
   ) {
     this.key(HEAP_KEY);
     this.unions = new Map((types.unions ?? []).map((u) => [u.id, u]));
@@ -260,7 +262,10 @@ export class ReferenceWrites {
     this.freshConstructors = [...functions.values()].every((fn) =>
       this.onlySuperCalls(fn, constructors),
     );
-    this.callTargets = new CallTargets(functions, this.virtualTargets, nodes);
+    // Foreign callers can pass closures absent from the module, including
+    // to an export which also has known internal call sites.
+    this.foreignFunctionValues = externalEntries !== undefined && externalEntries.size > 0;
+    this.callTargets = new CallTargets(functions, this.virtualTargets, nodes, externalEntries);
     this.solve(constructors);
   }
 
@@ -511,13 +516,26 @@ export class ReferenceWrites {
       case "intrinsic":
         // A TDZ test reads; publication only makes objects immortal; intern
         // tables store published values and write no script object;
-        // ThreadSlots reads write nothing.
+        // ThreadSlots reads and byte searches write nothing.
         if (
           e.name !== "module.tdzCheck" &&
           e.name !== "threads.publish" &&
           !e.name.startsWith("itable.") &&
           e.name !== "slots.get" &&
-          e.name !== "slots.has"
+          e.name !== "slots.has" &&
+          e.name !== "experimental.comptimeHoleU32" &&
+          e.name !== "experimental.popcnt32" &&
+          e.name !== "experimental.ctz32" &&
+          e.name !== "experimental.popcnt64" &&
+          e.name !== "experimental.ctz64" &&
+          e.name !== "experimental.probeEnabled" &&
+          e.name !== "experimental.probeFire" &&
+          e.name !== "experimental.pointerSize" &&
+          e.name !== "experimental.wasmMemorySize" &&
+          e.name !== "experimental.wasmMemoryGrow" &&
+          e.name !== "experimental.wasmLinearMemoryView" &&
+          e.name !== "experimental.externalBytesView" &&
+          e.name !== "bytes.firstEqual"
         )
           sink.all();
         return;
@@ -834,6 +852,24 @@ export class ReferenceWrites {
 
   /** Writes of evaluating an expression, with its operands. */
   expr(e: IrExpr): Writes {
+    // Fast-path pure leaf expressions with no children and no writes (exact
+    // subset of `nodeWrites`'s no-write list above) to avoid allocating a parts
+    // array, query sink, and child callbacks per leaf node.
+    switch (e.kind) {
+      case "varRef":
+      case "numLit":
+      case "strLit":
+      case "boolLit":
+      case "unitLit":
+      case "closure":
+      case "chainRecv":
+      case "regexLit":
+      case "classRef":
+      case "fieldAbsent":
+        return null;
+      default:
+        break;
+    }
     const known = this.exprCache.get(e);
     if (known !== undefined) return known;
     const parts: Writes[] = [];
@@ -886,13 +922,22 @@ export class ReferenceWrites {
   }
 
   union(parts: readonly Writes[]): Writes {
+    let single: Uint32Array | null = null;
     let out: Uint32Array | null = null;
-    for (const p of parts) {
-      if (p === null) continue;
-      if (out === null) out = new Uint32Array(this.words);
-      orInto(out, p);
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (p === undefined || p === null) continue;
+      if (single === null) {
+        single = p;
+      } else if (p !== single) {
+        if (out === null) {
+          out = new Uint32Array(this.words);
+          out.set(single);
+        }
+        orInto(out, p);
+      }
     }
-    return out;
+    return out ?? single;
   }
 
   /** A bitset over known keys; keys nothing writes are dropped. */
@@ -1144,7 +1189,9 @@ class CallTargets {
     private readonly functions: ReadonlyMap<string, IrFunction>,
     virtualTargets: VirtualTargets,
     private readonly nodes: IrNodeIndex | undefined,
+    externalEntries?: ReadonlySet<string>,
   ) {
+    if (externalEntries) for (const name of externalEntries) this.opaque.add(name);
     const site = (callee: string, caller: IrFunction, args: readonly IrExpr[]): void => {
       let list = this.sites.get(callee);
       if (!list) this.sites.set(callee, (list = []));

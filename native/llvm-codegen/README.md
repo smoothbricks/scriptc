@@ -1,24 +1,24 @@
 # scriptc LLVM code-generation helper
 
 This out-of-process helper owns LLVM assembly and object emission for
-scriptc. It is built against exactly LLVM 22.1.8 and currently contains only
+scriptc. It is built against exactly LLVM 23.1.3 and currently contains only
 the AArch64 backend. The shipping `@scriptc/llvm-darwin-arm64` package builds
 and carries the executable; the compiler resolves that package directly and
 never searches `PATH` for this program.
 
 The ordinary workspace `pnpm -r build` does not rebuild this release artifact.
-On macOS arm64, install CMake, Ninja, and Homebrew `llvm@22`, then build it
-explicitly when working on native emission or preparing a package:
+On macOS arm64, enter `nix develop` (or point `LLVM_DIR` at the pinned
+`LLVM-23.1.3-macOS-ARM64` release archive with CMake and Ninja installed), then
+build it explicitly when working on native emission or preparing a package:
 
 ```console
-$ brew install cmake ninja llvm@22
-$ pnpm --filter @scriptc/llvm-darwin-arm64 build:native
+$ nix develop --command pnpm --filter @scriptc/llvm-darwin-arm64 build:native
 ```
 
 The protocol is intentionally small and versioned:
 
 The packaged helper itself requires macOS 15 or newer because that is the
-minimum version of the pinned LLVM bottle it statically links. Its emitted
+minimum version of the pinned LLVM 23.1.3 release archive it statically links. Its emitted
 assembly and objects separately target macOS 14 via the triple below.
 
 ```console
@@ -28,12 +28,12 @@ scriptc-llvm-codegen emit --input app.ll --output app.o --filetype obj \
   --relocation-model pic --diagnostic-format json --source-path app.ts
 ```
 
-Emission uses LLVM 22's default per-module O2 pipeline, including coroutine
+Emission uses LLVM 23's default per-module O2 pipeline, including coroutine
 lowering, verifies before and after optimization, and publishes through a
 private sibling file so a failed or interrupted request cannot truncate the
 requested output.
 
-The helper links its own copy of LLVM 22.1.8's memory dependence analysis (`src/llvm/MemoryDependenceAnalysis.cpp`) with one change from a later LLVM (llvm/llvm-project#223456): an `!invariant.group` load whose pointer is a constant gets no dependency from other loads of that pointer. A constant's uses span every function in the module, and in LLVM 22.1.8 GVN could replace such a load with a load from another function, which crashed the optimizer.
+The helper links its own copy of LLVM 23.1.3's memory dependence analysis (`src/llvm/MemoryDependenceAnalysis.cpp`) with one change from a later LLVM (llvm/llvm-project#223456): an `!invariant.group` load whose pointer is a constant gets no dependency from other loads of that pointer. A constant's uses span every function in the module, and in LLVM 23.1.3 GVN could replace such a load with a load from another function, which crashed the optimizer.
 
 Repeating `--output` divides the program into that many partitions, which are compiled concurrently and linked together. The helper splits the emitter's LLVM assembly text directly, so partitions also parse concurrently; input outside the emitter's narrow grammar is parsed whole and split with LLVM instead. Internal definitions that no other definition reaches are left out of every partition, and the others become hidden so partitions can reference each other. At opt-level 0 each partition is compiled independently. Optimized partitions follow the ThinLTO model: each is simplified and summarized on its own thread, a thin link decides which small functions every partition imports for inlining and which hidden definitions become internal again, and each partition is then optimized and compiled on its own thread. Partition placement depends only on the module and the partition count, so output never depends on the host.
 
@@ -48,6 +48,21 @@ WebAssembly code generation differs from LLVM's default pipeline in two ways tha
 `--cache-dir <dir>` names a private directory the caller owns for one helper build. Simplified partitions are stored under the hash of their exact source and objects under the hash of the exact module after importing, each with a trailing digest and published by rename, so a rebuild recompiles only the partitions an edit can affect. Partitions drop the names of their struct types before the thin link, which would otherwise number same-named types from different partitions in an order that any edit can shift, changing the module after importing in partitions the edit did not touch.
 
 `--jobs <n>` caps how many partitions a build parses, optimizes, thin-links and compiles at once (the default is one per hardware thread). scriptc passes the number the build's available memory can give a per-partition peak; the objects it emits do not depend on the count.
+
+`--codegen-threads <n>` (or `SCRIPTC_CODEGEN_THREADS`) controls parallel post-optimization machine code generation for a single object output (`--filetype obj` with one `--output`). The whole-program middle-end optimization pipeline always runs on the unified module (unless `--disable-llvm-passes` is passed); when `n` is `0` (the default) and the optimized module is large enough on a host that can merge relocatable objects for the target, machine code generation splits the optimized functions across worker threads and merges the resulting parts into one relocatable object with all promoted internal symbols demoted back to local linkage. Passing `1` disables splitting and emits directly on one thread; `n > 1` requests up to `n` parallel parts. Targets without a host relocatable merger (such as WebAssembly and COFF), and Mach-O modules carrying DWARF compile units (`!llvm.dbg.cu`) or preexisting hidden globals, fall back cleanly to single-threaded emission so DWARF metadata and visibility are preserved verbatim.
+
+`--disable-llvm-passes` skips the middle-end IR optimization pipeline (`buildPerModuleDefaultPipeline`) while keeping `TargetMachine` at the requested `--opt-level` `CodeGenOptLevel` and running single-object (including `--codegen-threads`) or `--split codegen` machine code generation directly on pre-optimized IR.
+
+`optimize` runs LLVM middle-end optimization and writes a single optimized LLVM IR (`.ll`, `--filetype ir`, default) or bitcode (`.bc`, `--filetype bc`) module without running machine code generation:
+
+```console
+scriptc-llvm-codegen optimize --input app.ll --output app.opt.ll \
+  --target arm64-apple-macosx14.0.0 --opt-level 3 --jobs 8
+```
+
+For modules of at least 2 MiB at opt-levels 1, 2, or 3 (unless `--partitions 1` is passed), `optimize` chooses a partition count strictly from input size (up to 8, or `--partitions <n>`) so the output never depends on host thread count or `--jobs`. It splits the module into balanced ThinLTO partitions (parsing emitter text directly when possible, otherwise splitting the parsed module while keeping `linkonce`/`linkonce_odr` definitions alive across partitions), runs pre-link simplification and post-link ThinLTO optimization concurrently across `--jobs` threads, captures each partition's optimized IR before machine code generation, links the partitions back into one unified module, strips ThinLTO `!guid` metadata, deduplicates debug compile units, strips `.llvm.<hash>` promotion suffixes when the original name is free, restores pre-split symbol linkages and visibilities, runs lightweight post-merge cleanup (`GlobalOpt` and `GlobalDCE`), and verifies before publishing atomically. Partitioned optimization follows the ThinLTO model rather than whole-module `-O3`, because cross-partition globals and functions are external during per-partition passes before post-merge cleanup runs. Modules below 2 MiB, `--opt-level 0|s|z`, and `--partitions 1` run the single-module pipeline directly.
+
+`link-support` links the runtime bitcode units a kept-export program reaches into its module without cloning the program module and lazily materializes only the runtime units reachability joins; `--filetype ir` (default) writes textual LLVM IR and `--filetype bc` writes LLVM bitcode.
 
 `--import-bitcode <unit.bc>`, given once per runtime-pack unit that ships bitcode, imports runtime functions for inlining; scriptc's program builds do not pass it. Small runtime functions reachable from the program's runtime calls are imported as `available_externally` so LLVM can inline them; the runtime objects remain the only definitions. The helper never runs a sanitizer pass, so with import it also drops the emitter's inert `sanitize_address` attributes, which would otherwise block that inlining. Without `--import-bitcode` the module is optimized exactly as emitted.
 
@@ -71,12 +86,12 @@ Import bitcode keeps only what a program build can import: the importable bodies
 
 ## Linux release builds
 
-The Linux helper packages are released linked against LLVM 22.1.8 built from its release sources with ThinLTO and with `llvm.profdata.gz`, a profile of the helper's own code generation (`llvm-dist.mjs`). The helper's code generation is 5-9% faster with it than when the helper links LLVM's release archive, and its objects are identical. The release workflow downloads that build from the `LLVM_DIST_TAG` release of this repository; when the archive is missing, the helper links LLVM's release archive instead.
+The Linux helper packages are released linked against LLVM 23.1.3 built from its release sources with ThinLTO and with `llvm.profdata.gz`, a profile of the helper's own code generation (`llvm-dist.mjs`). The helper's code generation is 5-9% faster with it than when the helper links LLVM's release archive, and its objects are identical. The release workflow downloads that build from the `LLVM_DIST_TAG` release of this repository; when the archive is missing, the helper links LLVM's release archive instead.
 
-To build and use it locally, with clang, lld and llvm-profdata 22.1.8 on `PATH` (LLVM's release archive for the host has them):
+To build and use it locally, with clang, lld and llvm-profdata 23.1.3 on `PATH` (LLVM's release archive for the host has them):
 
 ```console
-$ node scripts/build-llvm-dist.mjs --source llvm-project-22.1.8.src --prefix <dir>
+$ node scripts/build-llvm-dist.mjs --source llvm-project-23.1.3.src --prefix <dir>
 $ LLVM_DIR=<dir>/lib/cmake/llvm SCRIPTC_LLVM_THINLTO=1 pnpm --filter @scriptc/llvm-linux-x64-gnu build:native
 ```
 

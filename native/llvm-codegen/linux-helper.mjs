@@ -13,7 +13,7 @@ import {
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { helperLlvmDistArgs } from "./llvm-dist.mjs";
-import { nativeTargetCmakeArgs } from "./targets.mjs";
+import { nativeTargetCmakeArgs, resolveLlvmDir } from "./targets.mjs";
 
 const DATA_LAYOUTS = {
   x64: "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
@@ -26,11 +26,12 @@ const DATA_LAYOUTS = {
  * executable to `output`. musl builds take the compilers from CC and CXX. */
 export function buildLinuxHelper({ arch, libc, version, build, output }) {
   const triple = `${arch === "x64" ? "x86_64" : "aarch64"}-unknown-linux-${libc}`;
+  const llvmDir = resolveLlvmDir();
   // CMake drops the other definitions when a reconfigure changes the
   // compiler, so a build directory configured for another LLVM or build
   // kind starts over.
   const kind = JSON.stringify({
-    llvm: process.env.LLVM_DIR ?? null,
+    llvm: llvmDir,
     thinLTO: process.env.SCRIPTC_LLVM_THINLTO === "1",
     profileGenerate: process.env.SCRIPTC_LLVM_PROFILE_GENERATE === "1",
     cc: process.env.CC ?? null,
@@ -56,7 +57,7 @@ export function buildLinuxHelper({ arch, libc, version, build, output }) {
             `-DCMAKE_CXX_COMPILER=${process.env.CXX ?? "c++"}`,
           ]
         : []),
-      `-DLLVM_DIR=${process.env.LLVM_DIR ?? "/usr/lib/llvm-22/lib/cmake/llvm"}`,
+      `-DLLVM_DIR=${llvmDir}`,
       `-DSCRIPTC_PACKAGE_VERSION=${version}`,
       `-DSCRIPTC_DEFAULT_TARGET=${triple}`,
       `-DSCRIPTC_DEFAULT_DATA_LAYOUT=${DATA_LAYOUTS[arch]}`,

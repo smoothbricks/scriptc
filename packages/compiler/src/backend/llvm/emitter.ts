@@ -14,6 +14,12 @@ import { type ArraySearchKind } from "./array-search.js";
 import { emitStringInputs } from "./string-lifetimes.js";
 import { emitThreadSlotsIntrinsic } from "./thread-slots.js";
 import { emitParallelIntrinsic } from "./parallel-loops.js";
+import { emitUInt64, findUInt64Globals } from "./uint64-values.js";
+import { parseProbePrototype, probeWireCType } from "../../ir/probe-prototype.js";
+import { blake3Hex } from "../../blake3.js";
+import { FactsIndex } from "../../contracts/facts-index.js";
+import type { ProvenFacts } from "../../contracts/facts.js";
+import { dirname, relative, sep } from "node:path";
 import {
   CYC_BUF,
   CYC_HDR,
@@ -41,6 +47,7 @@ import {
 import { containsLoop, loopTestsEveryIteration } from "../loop-polls.js";
 import type {
   IrBytesElem,
+  IrClassDef,
   IrExpr,
   IrFfiCallbackParam,
   IrFfiImport,
@@ -92,6 +99,7 @@ import {
 import { scalarizeLiteralResults, scalarizeNumericRecords } from "../../ir/scalar-records.js";
 import { addRecordResultEntries, resultEntryName } from "./record-results.js";
 import { specializeCallbackCalls } from "../../ir/callback-specialization.js";
+import { specializeDirectCallbacks } from "../../ir/direct-callback-specialization.js";
 import {
   type ChunkResult,
   EmitJournal,
@@ -114,6 +122,7 @@ import {
 import { inlineArraysApply, programLifetimeClassOf } from "./inline-arrays.js";
 import { pairRowSums } from "../../ir/row-pairs.js";
 import { jamSaturatingLoops } from "../../ir/saturating-loop-jams.js";
+import { emitByteSearch, lowerByteSearches } from "./byte-searches.js";
 import { jamRuntimeCountLoops } from "../../ir/runtime-jam-loops.js";
 import {
   allocatedLiteral,
@@ -137,8 +146,11 @@ import {
   withinInt32,
   type IntegerRange,
   type IntegerRanges,
+  type IntegerSlotFacts,
 } from "../../ir/integer-ranges.js";
+import { stripCloneSuffix } from "../../ir/clone-contracts.js";
 import { unshareNodes } from "../../ir/unshare.js";
+import { shareDataViewWindows } from "../../ir/data-view-windows.js";
 import { rollLiteralTables } from "../../ir/literal-tables.js";
 import { runPairedWhileLoopsAsFor } from "../../ir/paired-while-loops.js";
 import { copyStableCaptures } from "../../ir/capture-values.js";
@@ -153,10 +165,12 @@ import {
 import { analyzeFinalFields, type FinalFields } from "../../ir/final-fields.js";
 import { foldConstantGlobals } from "../../ir/constant-globals.js";
 import { dropUnusedConstantGlobals } from "../../ir/unused-constants.js";
+import { pruneUnreadPureGlobals } from "../../ir/dead-globals.js";
 import { dropUnwrittenPropertyBags } from "../../ir/property-bags.js";
 import { freezeInitOnlyGlobals } from "../../ir/init-only-globals.js";
 import { hoistFinalFieldReads } from "../../ir/field-values.js";
 import { holdCharLocalsAsUnits } from "../../ir/char-unit-locals.js";
+import { encodeHexAppendLoops } from "../../ir/hex-append-loops.js";
 import { versionUnionArmLoops } from "../../ir/union-arm-loops.js";
 import { unitSafeFunctions, type UnitSafeFunctions } from "./string-unit-versions.js";
 import { stringScanInline } from "./string-reads.js";
@@ -167,6 +181,13 @@ import {
   SCALAR_UNION_RESULT,
   type Int32Abi,
 } from "./int32-abi.js";
+import {
+  attachRecordUnionAbis,
+  boxRecordUnion,
+  emitReleaseUnboxedRecordUnion,
+  recordUnionUnboxRequested,
+  type RecordUnionLayout,
+} from "./record-union-abi.js";
 import { type Int32Local } from "./int32-locals.js";
 import {
   findIntegerClones,
@@ -191,6 +212,8 @@ import {
   hasRetainedFfiCallback,
   type FfiCallbackAdapter,
 } from "../ffi-callbacks.js";
+import { findBytesHeaderMutators } from "../../ir/bytes-header-mutators.js";
+import { VirtualTargets } from "../../ir/virtual-targets.js";
 import { computeMayThrow } from "../may-throw.js";
 import { deferClosedInitializers, initializerTrace } from "../lazy-initializers.js";
 import { dropUnusedModuleInitializers } from "../unused-module-inits.js";
@@ -258,7 +281,7 @@ import { matchMapRead, pointerMapGet, type MapReadLifetimes } from "./map-read-l
 import { type MapEntryFusion } from "./map-entry-fusion.js";
 import { type RecordEntryFusion } from "./record-entry-fusion.js";
 import { emitBorrowedFieldSequence, guardedValue } from "./borrowed-receivers.js";
-import { emitBorrowedInputs } from "./borrowed-inputs.js";
+import { emitBorrowedInput, emitBorrowedInputs } from "./borrowed-inputs.js";
 import { findWalkBorrows, type WalkBorrowHost } from "./walk-borrows.js";
 import { eachNodeOfKinds, IrNodeIndex, type IrNodeKind } from "../../ir/node-index.js";
 import { lastUseRead, returnMoveReads } from "./local-extents.js";
@@ -267,7 +290,12 @@ import { ReferenceEffects } from "./reference-effects.js";
 import { ReferenceWrites, type Writes } from "./reference-writes.js";
 import { LlvmDebugInfo } from "./debug-info.js";
 import { StackCallbacks } from "./stack-callbacks.js";
-import { findAppendedArrayLiterals, reservedArrayLength } from "./appended-array-literals.js";
+import {
+  appendingLoopLength,
+  findAppendedArrayLiterals,
+  reservedArrayLength,
+  type ReservedLength,
+} from "./appended-array-literals.js";
 import { AmbientReceiverReaders, findConstantCallbacks } from "./constant-callbacks.js";
 import { findAlwaysInlineClosures } from "./inline-budget.js";
 import {
@@ -304,10 +332,12 @@ import { emitIntrinsicExpr, emitSerializationExpr, emitAsyncExpr } from "./expr-
 import { PublishWalkers } from "./publish.js";
 import {
   computeConstructionFacts,
+  computeFreshBytesFields,
   computeImmutableFields,
   stableGlobals,
   type ImmutableFields,
 } from "../immutability.js";
+import { spendable } from "../../contracts/facts-index.js";
 import { computeCycleMutability, hierarchyUnitOfClass } from "../cycle-mutability.js";
 import { computePublishedTypes, type PublishedTypes } from "../publication.js";
 import { emitExpr } from "./expr-dispatch.js";
@@ -367,6 +397,7 @@ import {
   emitToUint32,
   emitBytesSet,
   emitBytesIntrinsic,
+  matchSafeBytesRead,
 } from "./expr-bytes.js";
 import {
   borrowedRecordKeyGetOr,
@@ -437,6 +468,8 @@ import {
   planArenas,
   type ArenaPlan,
 } from "./arenas.js";
+import { lentNewSym, SCR_EXC_TERMINATE } from "./lent-region.js";
+import { columnLoanExports } from "./region-groups.js";
 import { children, type Node } from "./region-ir.js";
 import {
   LlDyn,
@@ -507,7 +540,7 @@ import {
   traceAdapter,
 } from "./shapes.js";
 import type { ExprOf, LibCallExpr, LlStreamTypedRefAdapter, LlValue } from "./expr-context.js";
-import { INLINE_LITERAL_BYTES } from "./string-literal-equality.js";
+import { INLINE_LITERAL_BYTES, literalWords } from "./string-literal-equality.js";
 import {
   inlinableNumberFunction,
   withSpeculativeValue,
@@ -519,7 +552,10 @@ import {
   emitFfiCallbackDefs,
   emitLibDefs,
   emitModuleParts,
+  moduleDeclaresRuntimeSymbol,
+  recordModuleDeclaresRuntimeSymbol,
   emitParts,
+  initBodySymbols,
   helperDefs,
   workerMinFunctions,
 } from "./emit-module.js";
@@ -594,6 +630,13 @@ export function ffiCallbackDummyLl(callback: IrFfiCallbackParam["callback"]): st
   }
 }
 
+export interface LlTryHandler {
+  label: string;
+  used: boolean;
+  frameDepth: number;
+  scopeDepth: number;
+}
+
 export interface LlScopeEntry {
   slot: string;
   type: IrType;
@@ -604,6 +647,9 @@ export interface LlScopeEntry {
   /** A lazily created box: the slot stays null on paths that build no
    * environment, which skip the release call. */
   lazy?: boolean;
+  /** An unboxed discriminated-record union slot whose active pointer lanes
+   * are released by switching on its tag (record-union-abi.ts). */
+  unboxedRecordUnion?: RecordUnionLayout;
 }
 
 /** Process primitives for forked emission workers. */
@@ -625,6 +671,8 @@ export interface LlvmTargetOptions {
    * (what the emitter tests read bodies from) sets it so a test sees the body
    * it asked for; every real build folds. */
   noBodyFold?: boolean;
+  /** Disable unboxed discriminated-record union register returns (default true). */
+  unboxRecordUnions?: boolean;
   /** C ABI target; omitted direct emission uses the host ABI. */
   targetTriple?: string;
   /** Linux (glibc and musl) executables: functions reached only by direct
@@ -686,6 +734,9 @@ export interface LlvmTargetOptions {
    * column constants): the sources stay in the compiler, only the numbers
    * reach the executable. */
   positionSources?: ReadonlyMap<string, string>;
+  /** Expose source origins in explicitly requested textual LLVM. */
+  sourceOrigins?: boolean;
+  artifactOrigins?: boolean | "linked";
   /** The file a location names, read when `positionSources` holds no text for
    * it: a build from an IR artifact, which records the file names and offsets
    * but not the sources (source-text-loader.ts). */
@@ -704,12 +755,37 @@ export interface LlvmTargetOptions {
   boxedUnions?: ReadonlySet<string>;
   /** Select the WASI libc entry-point convention. */
   wasi?: boolean;
+  /** Freestanding WebAssembly module (`--target=wasm32 --emit=wasm`): emit
+   * zero-boilerplate lazy module initialization in exported wrappers, Wasm
+   * export/import attributes, and library trap-overlay symbols. */
+  wasmFreestanding?: boolean;
   /** Library archive assembly may move the volatile identity getters into a
    * separate translation unit. Public/direct emission keeps them by default. */
   emitLibraryIdentity?: boolean;
   /** Program objects carry a strong reference to the matching runtime ABI
    * marker so a manual link against an incompatible runtime fails. */
   runtimeAbiMarker?: boolean;
+  /** `--keep-exports`: emit global external-linkage symbols for `mod.exportedFunctions`. */
+  keepExports?: boolean;
+  /** `--lto-exports`: the kept exports inline into their LTO callers, so no
+   * function carries the stencil `no-builtin-*` attributes. */
+  ltoExports?: boolean;
+  /** `--export-init`: the symbol of the module initializer emitted in place
+   * of the omitted `@main` (emit-module.ts exportInitDefinition). */
+  exportInit?: string;
+  /** `--support-closure`: the artifact links the runtime bodies it reaches
+   * into itself (link-support), so it owns that runtime instance: its
+   * initializer sets the instance up as `main` does, and it defines the
+   * library trap funnel's overlay table. */
+  supportClosure?: boolean;
+  /** Omit `@main` / runtime init glue (used with `--keep-exports` on obj/asm/llvm). */
+  omitMain?: boolean;
+  /** The caller's proven facts (contracts/facts.ts): bounds, disjoint
+   * parameters, non-zero divisors, proven index ranges, step-local sites. */
+  facts?: ProvenFacts;
+  /** Strict proof mode: never use blanket `findAllBytesAccesses`; elide bounds
+   * checks ONLY for locally proven or fact-covered accesses. */
+  requireProofs?: boolean;
   /** Emit live-object audit notes in emitted new/free helpers. Only the
    * sanitized lane's SCR_RC_AUDIT runtime counts them; production plain
    * builds pass false so release/dev objects carry no empty calls.
@@ -725,8 +801,8 @@ export interface LlvmTargetOptions {
   /** Mark every emitted function `sanitize_address`, which the sanitized
    * lane's `-fsanitize=address` link needs to instrument it. Without a
    * sanitizer pass the attribute still turns off shrink-wrapping and
-   * speculative loads, so plain builds pass false. Defaults to true for
-   * direct emission. */
+   * speculative loads, so it is emitted only when requested (defaults to
+   * false). */
   sanitizeAttributes?: boolean;
   /** Define `scr_detached_exit` so the Linux runtime hands the address-space
    * teardown after `process.exit` to a helper process (`--detached-exit`).
@@ -809,10 +885,30 @@ export interface Int32SlotAnalysis {
  * (Int32SlotInputs.revise), and `mod` is the module it started from. The
  * node index of `mod` takes the nodes `previous` recorded for the functions
  * both hold. */
+function provenBytesGetsResolver(
+  mod: IrModule,
+  facts: FactsIndex | null,
+):
+  | ((fn: IrFunction) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree">)
+  | undefined {
+  if (facts === null) return undefined;
+  const checkFreeSet = new Set(mod.contracts?.checkFree ?? []);
+  const isCheckFree = (name: string): boolean => {
+    if (mod.workers === true) return false;
+    if (checkFreeSet.has(name)) return true;
+    const stripped = stripCloneSuffix(name);
+    return stripped !== name && checkFreeSet.has(stripped);
+  };
+  return (fn) => facts.provenBytesGetsFor(fn, isCheckFree(fn.name));
+}
+
 function analyzeModuleInt32Slots(
   mod: IrModule,
   previous: IrNodeIndex | undefined,
   revise?: (fnName: string, dropped: ReadonlySet<string>) => IrFunction,
+  provenBytesGets?: (
+    fn: IrFunction,
+  ) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree">,
 ): Int32SlotAnalysis {
   const nodeIndex = new IrNodeIndex(mod, previous);
   const initializerBindings = findInitializerBindings(mod, nodeIndex);
@@ -821,6 +917,7 @@ function analyzeModuleInt32Slots(
     dynamicStores,
     initializerBindings,
     nodes: nodeIndex,
+    ...(provenBytesGets === undefined ? {} : { provenBytesGets }),
     ...(revise === undefined ? {} : { revise }),
   });
   return { mod, nodeIndex, initializerBindings, dynamicStores, slots };
@@ -892,9 +989,14 @@ interface PreparedModule {
 function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedModule {
   // Facts are keyed by node identity: emit the same module whether it was
   // lowered in memory or read back from its serialized form.
+  // Prune unread pure module globals before rolling literal tables so large
+  // dead tables (for example, tables only referenced from eliminated branches)
+  // neither build init loops nor emit static data.
+  const unshared = unshareNodes(input);
+  const pruned = options.debugSources !== undefined ? unshared : pruneUnreadPureGlobals(unshared);
   // Large literals build their rows in loops first: every later pass and
   // the emitter then see the loop, not thousands of row expressions.
-  const rolled = rollLiteralTables(unshareNodes(input));
+  const rolled = rollLiteralTables(pruned);
   // Each proof selectInt32Arrays asks for analyzes a marked module; the
   // emitter of the module it returns reuses the last one. A proof that
   // revised functions analyzed the module of the functions it ended with.
@@ -906,20 +1008,27 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
     revising: boolean;
     nodes: IrNodeIndex | undefined;
   } = { last: null, functions: null, revising: true, nodes: undefined };
+  const facts = moduleFacts(rolled, options, writtenPositionsOf(rolled, options));
+  const provenBytesGets = provenBytesGetsResolver(rolled, facts);
   const proven = (marked: IrModule, revise: Int32ArrayRevision | null): Int32ArrayProof | null => {
     rounds.functions = null;
     if (revise === null || !rounds.revising) {
-      rounds.last = analyzeModuleInt32Slots(marked, rounds.nodes);
+      rounds.last = analyzeModuleInt32Slots(marked, rounds.nodes, undefined, provenBytesGets);
       rounds.nodes = rounds.last.nodeIndex;
       return { kept: keptInt32Arrays(rounds.last), functions: null };
     }
     const latest = new Map<string, IrFunction>();
     try {
-      rounds.last = analyzeModuleInt32Slots(marked, rounds.nodes, (fnName, dropped) => {
-        const fn = revise(fnName, dropped);
-        latest.set(fnName, fn);
-        return fn;
-      });
+      rounds.last = analyzeModuleInt32Slots(
+        marked,
+        rounds.nodes,
+        (fnName, dropped) => {
+          const fn = revise(fnName, dropped);
+          latest.set(fnName, fn);
+          return fn;
+        },
+        provenBytesGets,
+      );
     } catch (error) {
       if (!(error instanceof Int32RevisionConflict)) throw error;
       rounds.last = null;
@@ -933,22 +1042,33 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   // Keep source storage intact for debugger inspection in dev builds.
   if (options.debugSources !== undefined) return { mod: rolled, analysis: null, nodes: undefined };
   const timing = options.timing ?? (() => {});
+  // A read of a module constant is its literal before the initializers are
+  // deferred: a function that reads only such constants of a deferred
+  // module names none of its globals, so it gets no guard.
+  const rolledNodes = new IrNodeIndex(rolled);
+  const folded = foldConstantGlobals(rolled, rolledNodes);
+  const foldedNodes = folded === rolled ? rolledNodes : new IrNodeIndex(folded, rolledNodes);
   // Module initializers that only compute run at the first use of what
   // they make; every pass after this one sees their guards as ordinary
-  // statements.
-  const rolledNodes = new IrNodeIndex(rolled);
-  // A module whose exports nothing reads and whose top-level code only
-  // computes on its own state costs nothing: its initializer (and with it
-  // its loads, spliced into its callers) is dropped before the initializer
-  // passes see it.
-  const pruned = dropUnusedModuleInitializers(rolled);
-  const prunedNodes = pruned === rolled ? rolledNodes : new IrNodeIndex(pruned, rolledNodes);
-  const mod = deferClosedInitializers(pruned, prunedNodes, initializerTrace(pruned));
+  // statements. A module whose exports nothing reads and whose top-level code
+  // only computes on its own state costs nothing: its initializer is dropped
+  // before the initializer passes see it. Library-style kept-export /
+  // export-init objects run all module initializers eagerly inside
+  // `exportInit` so steady exports never pay lazy-init guards.
+  const prunedMod = dropUnusedModuleInitializers(folded);
+  const prunedNodes =
+    prunedMod === folded ? foldedNodes : new IrNodeIndex(prunedMod, foldedNodes);
+  const mod =
+    options.keepExports === true ||
+    options.exportInit !== undefined ||
+    prunedMod.threadInstances === true
+      ? prunedMod
+      : deferClosedInitializers(prunedMod, prunedNodes, initializerTrace(prunedMod));
   // One index of the module the passes start from. Each pass skips the
   // functions the index records without the node kinds it rewrites, and
   // reads its scans of whole bodies from the index; it walks the functions
   // an earlier pass rewrote, which the index does not record.
-  const nodes = mod === pruned ? prunedNodes : new IrNodeIndex(mod, prunedNodes);
+  const nodes = mod === prunedMod ? prunedNodes : new IrNodeIndex(mod, prunedNodes);
   rounds.nodes = nodes;
   const passed = versionUnionArmLoops(
     versionParameters(
@@ -956,16 +1076,17 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
         scalarizeLiteralResults(
           scalarizeNumericRecords(
             specializeCallbackCalls(
-              specializeNumericCalls(
-                specializeConstantArrayLengths(
-                  specializeTypedArguments(
-                    pairRowSums(
-                      jamRuntimeCountLoops(
-                        jamSaturatingLoops(
-                          inlineArraysPass(
-                            options,
-                            inlineExpressionFunctions(
-                              dropUnusedConstantGlobals(
+              specializeDirectCallbacks(
+                specializeNumericCalls(
+                  specializeConstantArrayLengths(
+                    specializeTypedArguments(
+                      pairRowSums(
+                        jamRuntimeCountLoops(
+                          jamSaturatingLoops(
+                            inlineArraysPass(
+                              options,
+                              inlineExpressionFunctions(
+                                dropUnusedConstantGlobals(
                                 foldConstantGlobals(
                                   copyStableCaptures(
                                     resolveSelfCaptures(
@@ -973,7 +1094,18 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                                         freezeInitOnlyGlobals(
                                           holdCharLocalsAsUnits(
                                             dropUnwrittenPropertyBags(
-                                              runPairedWhileLoopsAsFor(mod, nodes),
+                                              lowerByteSearches(
+                                                encodeHexAppendLoops(
+                                                  runPairedWhileLoopsAsFor(
+                                                    shareDataViewWindows(mod, nodes),
+                                                    nodes,
+                                                    provenBytesGets,
+                                                  ),
+                                                  nodes,
+                                                ),
+                                                facts,
+                                                nodes,
+                                              ),
                                               nodes,
                                             ),
                                             nodes,
@@ -994,9 +1126,12 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                             ),
                           ),
                           nodes,
+                          ),
+                          nodes,
                         ),
                         nodes,
                       ),
+                      mangleFunction,
                       nodes,
                     ),
                     mangleFunction,
@@ -1041,13 +1176,46 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
     }
   }
   if (process.env["SCRIPTC_INT32_VERIFY"] === "1")
-    verifyInt32Selection(passed, emitted, prepared?.mod === emitted ? prepared : null);
+    verifyInt32Selection(
+      passed,
+      emitted,
+      prepared?.mod === emitted ? prepared : null,
+      provenBytesGets,
+    );
   timing("llvm-emit-int32");
   return {
     mod: emitted,
     analysis: prepared?.mod === emitted ? prepared : null,
     nodes: rounds.nodes,
   };
+}
+
+/** The source as written, when the build reads positions from it. */
+function writtenPositionsOf(mod: IrModule, options: LlvmTargetOptions): SourceLocations | null {
+  return options.positionSources === undefined
+    ? null
+    : new SourceLocations(
+        options.positionSources,
+        options.positionSourceLoader,
+        mod.writtenSources,
+      );
+}
+
+/** The caller's facts bound to `mod`'s source as written: through its written
+ * positions when the build has them, else through its debug sources. */
+function moduleFacts(
+  mod: IrModule,
+  options: LlvmTargetOptions,
+  written: SourceLocations | null,
+): FactsIndex | null {
+  return options.facts === undefined
+    ? null
+    : new FactsIndex(
+        options.facts,
+        written ??
+          new SourceLocations(options.debugSources ?? new Map(), undefined, mod.writtenSources),
+        mod.classes,
+      );
 }
 
 /** The emitter of a prepared module: its whole-program analyses, which
@@ -1065,12 +1233,15 @@ function verifyInt32Selection(
   passed: IrModule,
   emitted: IrModule,
   analysis: Int32SlotAnalysis | null,
+  provenBytesGets?: (
+    fn: IrFunction,
+  ) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree">,
 ): void {
   let last: Int32SlotAnalysis | null = null;
   const reference = selectInt32Arrays(
     passed,
     (marked) => {
-      last = analyzeModuleInt32Slots(marked, undefined);
+      last = analyzeModuleInt32Slots(marked, undefined, undefined, provenBytesGets);
       return { kept: keptInt32Arrays(last), functions: null };
     },
     resultEntryTargets,
@@ -1079,7 +1250,10 @@ function verifyInt32Selection(
   if (text(reference) !== text(emitted))
     throw new InternalCompilerError("int32 selection: the revised module differs from the rounds'");
   const facts = (mod: IrModule, prepared: Int32SlotAnalysis | null): string =>
-    (prepared?.mod === mod ? prepared : analyzeModuleInt32Slots(mod, undefined)).slots.summary(mod);
+    (prepared?.mod === mod
+      ? prepared
+      : analyzeModuleInt32Slots(mod, undefined, undefined, provenBytesGets)
+    ).slots.summary(mod);
   const expected = facts(reference, last);
   const actual = facts(emitted, analysis);
   if (expected !== actual) {
@@ -1222,14 +1396,20 @@ export function emitLlvmModuleSource(
   // IR validation, contracts and the frontend's disposal run after lowering without checks.
   relieveHeapPressure(true);
   const parts = emitModuleText(input, options);
+  const hasRuntime = moduleDeclaresRuntimeSymbol(parts);
   // A large build's function texts are byte parts: they stay off the V8 heap
   // and the file writer takes them as they are.
-  if (parts.some((part) => typeof part !== "string"))
-    return parts.flatMap((part, index) => (index === 0 ? [part] : ["\n", part]));
+  if (parts.some((part) => typeof part !== "string")) {
+    const out = parts.flatMap((part, index) => (index === 0 ? [part] : ["\n", part]));
+    if (hasRuntime !== undefined) recordModuleDeclaresRuntimeSymbol(out, hasRuntime);
+    return out;
+  }
   const texts = parts as readonly string[];
   const length = texts.reduce((total, part) => total + part.length, Math.max(0, texts.length - 1));
   if (length <= 256 * 1024 * 1024) return texts.join("\n");
-  return texts.flatMap((part, index) => (index === 0 ? [part] : ["\n", part]));
+  const out = texts.flatMap((part, index) => (index === 0 ? [part] : ["\n", part]));
+  if (hasRuntime !== undefined) recordModuleDeclaresRuntimeSymbol(out, hasRuntime);
+  return out;
 }
 
 export function llStrBytes(text: string): string {
@@ -1462,7 +1642,7 @@ export class LlEmitter {
     if (this.debug !== null) return;
     let tag = this.fieldAliasTags.get(field);
     if (tag === undefined) {
-      tag = 2 + this.fieldAliasTags.size * 2;
+      tag = this.nextFieldTag();
       this.fieldAliasTags.set(field, tag);
     }
     this.journal?.entry("tag", field, tag);
@@ -1475,7 +1655,7 @@ export class LlEmitter {
     if (this.debug !== null) return "";
     let tag = this.fieldAliasTags.get(category);
     if (tag === undefined) {
-      tag = 2 + this.fieldAliasTags.size * 2;
+      tag = this.nextFieldTag();
       this.fieldAliasTags.set(category, tag);
     }
     this.journal?.entry("tag", category, tag);
@@ -1745,6 +1925,12 @@ export class LlEmitter {
     return fieldAliasMetadata(this);
   }
   readonly debug: LlvmDebugInfo | null;
+  /** Locations keep source identity through LLVM transformations; unlike
+   * full DWARF they never change the lowering or request local variables. */
+  readonly locations: LlvmDebugInfo | null;
+  private nextFieldTag(): number {
+    return 2 + this.fieldAliasTags.size * (this.locations !== this.debug ? 4 : 2);
+  }
   /** Projection-only scalar objects may live in frame storage (stack-objects.ts). */
   readonly stackObjects: boolean;
   debugScope: string | null = null;
@@ -1792,6 +1978,27 @@ export class LlEmitter {
   private readonly stackGuardTsd: "aarch64" | "x86_64" | null;
   readonly emitLibraryIdentity: boolean;
   readonly runtimeAbiMarker: boolean;
+  readonly keepExports: boolean;
+  readonly ltoExports: boolean;
+  readonly wasmFreestanding: boolean;
+  readonly exportInit: string | null;
+  readonly supportClosure: boolean;
+  readonly omitMain: boolean;
+  readonly exportedFunctions: ReadonlySet<string>;
+  /** Kept exports also emitted under their loan name (columnLoanExports). */
+  readonly columnLoans: ReadonlySet<string>;
+  /** Kept exports opted into an external destination-slot entry (`<name>$scr_into`). */
+  readonly exportIntoFunctions: ReadonlySet<string>;
+  readonly checkFreeFunctions: ReadonlySet<string>;
+  readonly factsIndex: FactsIndex | null;
+  readonly requireProofs: boolean;
+  /** `bigint.div` / `bigint.mod` nodes in the current function whose
+   * divisor the facts prove non-zero. */
+  attestedNonZeroDivisors: ReadonlySet<IrExpr> = new Set();
+  readonly elfProbeSemaphores = new Set<string>();
+  readonly bytesHeaderMutators: ReadonlySet<string>;
+  currentBytesHeadersMutable = false;
+  currentCheckFree = false;
   readonly detachedExit: boolean;
   readonly stdoutBuffering: boolean;
   readonly nodeIslandModuleData: Uint8Array | null;
@@ -2031,7 +2238,7 @@ export class LlEmitter {
   readonly unwindAbi: Set<string>;
   /** Whether the function being emitted is one of unwindAbi. */
   currentUnwindAbi = false;
-  readonly indirectMayThrow: boolean;
+  indirectMayThrow: boolean;
   /** Worker programs: the functions that poll for termination on entry
    * (workerTerminationPolls); null outside worker programs. */
   readonly workerEntryPolls: ReadonlySet<string> | null;
@@ -2051,6 +2258,9 @@ export class LlEmitter {
   /** Construction-only class and record fields (immutability.ts); null
    * where the facts are disabled. */
   private readonly immutableFields: ImmutableFields | null;
+  /** Construction-only class fields whose every store writes a fresh
+   * unshared `bytesNew` allocation: distinct fields cannot alias. */
+  private readonly freshBytesFields: ReadonlySet<string>;
   /** Constructor function names: their bodies may still write their own
    * `this`'s construction-only fields. */
   readonly constructorFunctions: ReadonlySet<string>;
@@ -2058,6 +2268,7 @@ export class LlEmitter {
   /** Method names with at least one may-throw implementation — the
    * virtualCall pending check's key. */
   readonly mayThrowMethods = new Set<string>();
+  readonly virtualTargets: VirtualTargets;
   /** Async functions awaited directly at some `await f(...)` site; each
    * gets an await-call entry (emitAsyncAwaitCall). */
   readonly awaitCallees = new Set<string>();
@@ -2076,10 +2287,11 @@ export class LlEmitter {
   /** Locals whose array literal emitStmts left for the `await Promise.all`
    * that reads them (deferredPromiseAllLocal). */
   private readonly deferredPromiseAllEntries = new Map<string, ExprOf<"arrayLit">>();
-  /** Empty array literals that a capacity hint follows directly
-   * (reservedArrayLength), with that hint. Constructing the literal with
-   * the hinted capacity consumes the hint, which then emits nothing. */
-  readonly reservedArrayLengths = new Map<IrExpr, IrStmt & { kind: "arraySetLength" }>();
+  /** Empty array literals constructed with a capacity: one a hint directly
+   * after them gives (reservedArrayLength), or the length of the counted loop
+   * that appends to them next (appendingLoopLength). Constructing the literal
+   * with that capacity consumes the hint, which then emits nothing. */
+  readonly reservedArrayLengths = new Map<IrExpr, ReservedLength>();
   readonly consumedReserves = new Set<IrStmt>();
   /** The promise a `return` emitted past its finally regions already
    * produced for its adopting await (borrowed from the return's parked
@@ -2252,32 +2464,49 @@ export class LlEmitter {
   B = new BlockBuilder();
   frames: LlValue[][] = [];
   scopes: LlScopeEntry[][] = [];
+  /** Non-nullable ref locals (`bytes` / `object`) initialized by a `varDecl`
+   * with a non-null initializer in each active lexical scope, so inner loops
+   * know the slot holds a non-null pointer before entry. */
+  private readonly scopeInitializedRefs = new WeakMap<LlScopeEntry[], Set<string>>();
+
+  noteInitializedRefLocal(localId: string): void {
+    const top = this.scopes[this.scopes.length - 1];
+    if (top === undefined) return;
+    let set = this.scopeInitializedRefs.get(top);
+    if (set === undefined) {
+      set = new Set();
+      this.scopeInitializedRefs.set(top, set);
+    }
+    set.add(localId);
+  }
+
+  isInitializedRefLocal(localId: string): boolean {
+    for (let i = this.scopes.length - 1; i >= 0; i--) {
+      if (this.scopeInitializedRefs.get(this.scopes[i]!)?.has(localId)) return true;
+    }
+    return false;
+  }
   /** Scope slots dominate every throw site. Share their exceptional cleanup
-   * for identical live bindings and handlers; statement temporaries stay at
-   * their own throw sites because their SSA values are path-dependent,
-   * unless a site holds many of them (unwindReleases). A live list longer
-   * than UNWIND_CHAIN_MIN_VALUES bindings releases from a shared chain
-   * instead (unwindChainBlocks): a throw site adds only a block for the bindings
-   * declared since the previous site rather than one full release sequence
-   * per site. */
+   * via LIFO suffix-chained blocks (each releasing one scope entry and
+   * branching to the next) and one shared function-level cleanup block for
+   * entry-null-initialized top-level scope slots; statement temporaries stay
+   * at their own throw sites unless a site holds many of them (unwindReleases). */
   readonly unwindCleanups = new Map<
     string,
-    { label: string; entries: LlScopeEntry[]; terminator: string }
+    {
+      label: string;
+      entries: LlScopeEntry[];
+      next: string | null;
+      terminator: string | null;
+      directUses: number;
+    }
   >();
-  /** The blocks of the many-binding cleanup chain (emitUnwind), in creation
-   * order: each releases its bindings in order and branches to `next`. */
-  readonly unwindChainBlocks: { label: string; entries: LlScopeEntry[]; next: string }[] = [];
-  /** A scope's chain blocks by the block they continue to: each entry
-   * releases the scope's first `count` bindings and then continues. A throw
-   * site whose scope has grown since releases only the new bindings and
-   * continues into the previous chain. */
-  readonly unwindScopeChains = new Map<
-    LlScopeEntry[],
-    Map<string, { count: number; label: string }[]>
-  >();
-  /** The block ending a chain (the handler branch or the dummy return), by
-   * its terminator text. */
-  readonly unwindTerminators = new Map<string, string>();
+  /** Shared function-level unwind cleanup blocks (keyed by terminator) that
+   * release all entry-null-initialized plain slots in `scopes[0]`. */
+  readonly fnCleanups = new Map<string, { label: string; terminator: string }>();
+  /** Local/param slots guaranteed initialized (to null or a valid owned ptr)
+   * in the function entry block before any throwable statement runs. */
+  readonly entryNullSlots = new Set<string>();
   /** The shared release blocks of throw sites that hold more than
    * UNWIND_CHAIN_MIN_VALUES statement values (emitUnwind), in creation
    * order: each releases one value and branches to `next`. */
@@ -2347,6 +2576,10 @@ export class LlEmitter {
   readonly untypedIntegrity: boolean;
   /** Functions whose direct calls use i32 parameters or results. */
   readonly int32Abis: ReadonlyMap<string, Int32Abi>;
+  /** Qualifying unboxed discriminated-record union layouts by unionId. */
+  readonly recordUnionLayouts = new Map<string, RecordUnionLayout>();
+  /** Functions whose `.i32` entry returns an unboxed discriminated-record union struct. */
+  readonly recordUnionProducers = new Map<string, RecordUnionLayout>();
   /** Pure number functions with speculative integer clones. */
   readonly integerClones: IntegerClones;
   /** The records integer clones read (64-bit layouts). */
@@ -2378,11 +2611,16 @@ export class LlEmitter {
       pendingTestLines: (dest: string) => this.pendingTestLines(dest),
       cloneReferences: this.cloneReferences,
       executableTls: this.executableTls,
+      threadLocalStackGuard: this.executableTls || this.mod.threadInstances === true,
     };
   }
   /** Immutable module constants (contract types) whose graphs become
    * immortal once initialized: their reads need no reference counting. */
   readonly immortalGlobals: ReadonlySet<string>;
+  /** Module bindings declared UInt64 (contract types) that hold a UInt64
+   * whenever they hold a value, each with its literal's word when its one
+   * store is a literal (uint64-values.ts findUInt64Globals). */
+  readonly uint64Globals: ReadonlyMap<string, bigint | null>;
   /** ProgramLifetime hierarchy roots (contract types): their instances are
    * immortal from construction (classes.ts programLifetimeClass). */
   readonly programLifetime: ReadonlySet<string>;
@@ -2503,9 +2741,16 @@ export class LlEmitter {
    * not a constructor (where they change), not async or a generator. */
   finalFieldBorrows = false;
   integerRanges: IntegerRanges = new Map();
+  finiteU32Inputs: ReadonlySet<IrExpr> | undefined;
   /** The current function's parameters whose every call passes an array of a
    * known number of present elements (IrParam.constLength). */
   constLengthParams = new Map<string, number>();
+  /** The current function's `byRef: "slot"` parameter localIds: `%p_<id>` is
+   * already the raw pointer to the caller's typed stack cell. */
+  byRefSlotParams = new Set<string>();
+  /** The current function's `byRef: "box"` parameter localIds: `%p_<id>` is a
+   * borrowed `%ScrBox*` owned by the caller. */
+  byRefBoxParams = new Set<string>();
   /** The current function's bounded for-loop cursors (integer-ranges.ts). */
   integerLoopRanges: ReadonlyMap<IrStmt, ReadonlyMap<string, IntegerRange>> = new Map();
   /** Number arrays of the current function whose every present element is
@@ -2550,6 +2795,13 @@ export class LlEmitter {
   bytesHeaders: BytesHeaderScope | null = null;
   /** The parameters of the function being emitted. */
   currentParameters: ReadonlySet<string> = new Set();
+  /** Parameters the caller borrows across this function's entire execution
+   * (callLifetimes.borrowed), so loads of their immutable headers cannot sink
+   * past a release inside the body. */
+  currentBorrowedParameters: ReadonlySet<string> = new Set();
+  currentReassignedParameters: ReadonlySet<string> = new Set();
+  /** Index of module globals by id (avoids repeated linear scans of mod.globals). */
+  readonly globalById: ReadonlyMap<string, NonNullable<IrModule["globals"]>[number]>;
   /** Loop versions with alias scopes in the current function; it names
    * their scopes. */
   aliasScopedVersions = 0;
@@ -2565,6 +2817,9 @@ export class LlEmitter {
   int32Locals = new Map<string, Int32Local>();
   /** The written values (and `++`/`--` nodes) the int32 proof covers. */
   int32LocalWrites: ReadonlySet<IrExpr> = new Set();
+  /** Bigint locals of the current function stored as unboxed `i64`
+   * (UInt64 contract, uint64-values.ts); their slots are `alloca i64`. */
+  uint64Locals = new Set<string>();
   /** Enclosing try-with-FINALLY regions, innermost last: a `return`
    * inside one runs every crossed finally (innermost first) before the
    * actual ret — the runtime ABI’s pending-return path, with the finally
@@ -2585,20 +2840,25 @@ export class LlEmitter {
    * releases frames/scopes down to the recorded depths and branches to
    * `label` (the catch, or the exception-path finally) instead of
    * returning out of the function. Entering a try emits no code. */
-  tryStack: {
-    label: string;
-    used: boolean;
-    frameDepth: number;
-    scopeDepth: number;
-  }[] = [];
+  tryStack: LlTryHandler[] = [];
   /** Return type of the function being emitted — the unwind path returns
    * a dummy of this type (never read: callers check the flag first). */
   currentReturnType: IrType = VOID;
   /** The current body returns its number result as i32. */
   currentInt32Result = false;
+  /** The current body returns its bigint result as unboxed i64 (UInt64). */
+  currentUInt64Result = false;
   /** The function's i32 entry returns its scalar union result as tag and
    * payload bits (Int32Abi.union). */
   currentUnionResult = false;
+  /** The function's i32 entry returns an unboxed discriminated-record union
+   * struct (Int32Abi.recordUnion). */
+  currentRecordUnionLayout: RecordUnionLayout | null = null;
+  /** Non-escaping locals in the current function stored as unboxed
+   * discriminated-record union stack structs (record-union-abi.ts). */
+  unboxedRecordUnionLocals = new Map<string, RecordUnionLayout>();
+  /** Unboxed record-union locals in the current function that are reassigned. */
+  unboxedRecordUnionWritten = new Set<string>();
   /** Active only while emitting a body lowered with LLVM's
    * switched-coroutine intrinsics (wasm32 async bodies and generators,
    * native synchronous generators, and the native async bodies
@@ -2637,8 +2897,13 @@ export class LlEmitter {
    * position of its latest call or throw site (structured fields, no
    * per-statement text). */
   readonly stackPositions: boolean;
-  private readonly positionOf: ((loc: SrcLoc) => SourcePosition | null) | null;
+  readonly positionOf: ((loc: SrcLoc) => SourcePosition | null) | null;
   private readonly sourceTextOf: ((file: string) => string | undefined) | undefined;
+  private readonly originModules = new Map<string, string>();
+  /** The position sources read as the files are written
+   * (IrModule.writtenSources): what positions, artifact origins and proof
+   * certificate spans name. Null without position sources. */
+  private readonly writtenPositions: SourceLocations | null;
   /** Whether the function being emitted has a source frame to position. */
   frameActive = false;
   /** The executable prints its frame chain when it aborts. */
@@ -2659,6 +2924,10 @@ export class LlEmitter {
   currentFrameName: string | undefined = undefined;
   /** The positions of the frame of the function being emitted, when it has
    * a positioned frame. */
+  /** The script path pre-stored in `%source_frame.script` at function entry,
+   * and whether any site inside the body stored a different script path. */
+  currentFrameScript: string | null = null;
+  frameScriptChanged = false;
   framePositions: FramePositions | null = null;
   private frameCapturesValue: {
     anchors: ReadonlySet<string>;
@@ -2697,6 +2966,8 @@ export class LlEmitter {
     // One walk finds the dynamic field stores every analysis below consults.
     const dynamicStores =
       int32Analysis?.dynamicStores ?? dynamicFieldStores(mod, undefined, undefined, this.nodeIndex);
+    this.writtenPositions = writtenPositionsOf(mod, options);
+    this.factsIndex = moduleFacts(mod, options, this.writtenPositions);
     // Started before the other analyses, which may run while a forked
     // process computes it (startInt32Slots).
     if (int32Analysis !== null) this.int32SlotsValue = int32Analysis.slots;
@@ -2708,8 +2979,8 @@ export class LlEmitter {
     // build: AddressSanitizer instruments every store into a frame, and
     // the sanitized builds of large programs took past the test lanes'
     // limits with a store per statement.
-    this.positionedFrames =
-      options.debugSources !== undefined && options.sanitizeAttributes === false;
+    this.sanitizeAttributes = options.sanitizeAttributes === true;
+    this.positionedFrames = options.debugSources !== undefined && !this.sanitizeAttributes;
     this.stackTraces = this.positionedFrames || observesStacks(mod, this.nodeIndex);
     // A release build whose program observes stacks records the position of
     // each call and throw site in the frame, instead of the per-statement
@@ -2724,12 +2995,10 @@ export class LlEmitter {
       positionSources === undefined
         ? options.positionSourceLoader
         : (file) => positionSources.get(file) ?? options.positionSourceLoader?.(file);
+    const writtenPositions = this.writtenPositions;
     this.positionOf =
-      this.stackPositions && positionSources !== undefined
-        ? (() => {
-            const locations = new SourceLocations(positionSources, options.positionSourceLoader);
-            return (loc: SrcLoc) => locations.position(loc);
-          })()
+      this.stackPositions && writtenPositions !== null
+        ? (loc: SrcLoc) => writtenPositions.position(loc)
         : null;
     // A build that carries debug sources can say where a checked conversion
     // is, so its conversions report their failures (scr_conversion_trace.c).
@@ -2757,13 +3026,36 @@ export class LlEmitter {
         ? null
         : new LlvmDebugInfo(
             mod.sourceFile,
-            options.debugSources,
+            new SourceLocations(options.debugSources, undefined, mod.writtenSources),
             options.pointerBits,
             mod.unions,
             this.nullableUnions.armTypes(),
             options.sourcePathMap,
             options.debugInfo !== "line-tables",
           );
+    this.globalById = new Map((mod.globals ?? []).map((g) => [g.id, g]));
+    this.locations =
+      this.debug ??
+      (options.artifactOrigins && this.writtenPositions !== null
+        ? (() => {
+            const originByFunction = new Map<string, string>();
+            for (const fn of mod.functions) {
+              const origin = this.sourceOrigin(fn);
+              if (origin !== undefined) originByFunction.set(fn.name, origin);
+            }
+            return new LlvmDebugInfo(
+              mod.sourceFile,
+              this.writtenPositions,
+              options.pointerBits,
+              undefined,
+              undefined,
+              options.sourcePathMap,
+              true,
+              originByFunction,
+              options.artifactOrigins === "linked",
+            );
+          })()
+        : null);
     this.constantNumericTables = findConstantNumericTables(mod);
     this.staticArrayTables = findStaticArrayTables(mod);
     this.untypedIntegrity = mod.untypedIntegrity === true;
@@ -2776,8 +3068,14 @@ export class LlEmitter {
       dynamicStores.names.size === 0;
     this.foreignElementKeys = new Set(mod.foreignElementKeys ?? []);
     this.retargetedElementKeys = findRetargetedElementKeys(mod);
-    this.int32Abis = this.debug === null ? findInt32Abis(mod, this.int32Slots) : new Map();
+    const int32AbisMap =
+      this.debug === null ? findInt32Abis(mod, this.int32Slots) : new Map<string, Int32Abi>();
+    this.int32Abis = int32AbisMap;
     this.immortalGlobals = new Set(mod.contracts?.immortalGlobals ?? []);
+    this.uint64Globals =
+      this.debug === null
+        ? findUInt64Globals(mod, this.nodeIndex)
+        : new Map<string, bigint | null>();
     this.programLifetime = new Set(mod.contracts?.programLifetime ?? []);
     this.finalFields = analyzeFinalFields(mod, false, dynamicStores, this.nodeIndex);
     this.sizeType = options.pointerBits === 32 ? "i32" : "i64";
@@ -2807,7 +3105,8 @@ export class LlEmitter {
     // IR from before workerThreads existed was compiled thread-local whenever
     // it linked the worker units, so an absent field keeps that answer.
     this.threadLocalCode =
-      (mod.workerThreads ?? mod.workers === true) === true || mod.lib?.threadInstances === true;
+      (mod.workerThreads ?? mod.workers === true) === true ||
+      mod.threadInstances === true;
     const host = options.targetTriple || `${process.arch}-${process.platform}`;
     this.stackGuardTsd =
       mod.workers === true && mod.lib === undefined && !this.wasi && /apple|darwin/.test(host)
@@ -2819,12 +3118,22 @@ export class LlEmitter {
         : null;
     this.emitLibraryIdentity = options.emitLibraryIdentity !== false;
     this.runtimeAbiMarker = options.runtimeAbiMarker === true;
+    this.keepExports = options.keepExports === true;
+    this.ltoExports = options.ltoExports === true;
+    this.wasmFreestanding = options.wasmFreestanding === true;
+    this.exportInit = options.exportInit ?? null;
+    this.supportClosure = options.supportClosure === true;
+    this.omitMain = options.omitMain === true;
+    this.exportedFunctions = new Set(mod.exportedFunctions ?? []);
+    this.columnLoans = this.keepExports ? columnLoanExports(mod) : new Set();
+    this.checkFreeFunctions = new Set(mod.contracts?.checkFree ?? []);
+    this.requireProofs = options.requireProofs === true || this.factsIndex !== null;
+    if (this.omitMain) this.stackTraces = false;
     this.detachedExit = options.detachedExit === true;
     this.stdoutBuffering = options.stdoutBuffering === true;
     this.nodeIslandModuleData = options.nodeIslandModuleData ?? null;
     this.targetCpu = options.targetCpu;
     this.targetTriple = options.targetTriple ?? "";
-    this.sanitizeAttributes = options.sanitizeAttributes !== false;
     const copyable =
       !this.wasi &&
       mod.lib === undefined &&
@@ -2884,10 +3193,18 @@ export class LlEmitter {
     const construction = computeConstructionFacts(mod, this.nodeIndex);
     this.freshFieldStores = construction.freshStores;
     this.publishedTypes = computePublishedTypes(mod, this.nodeIndex, construction);
+    this.virtualTargets = new VirtualTargets(mod.classes ?? []);
+    this.bytesHeaderMutators = findBytesHeaderMutators(mod);
+    this.currentBytesHeadersMutable = mod.bytesHeadersMutable === true;
     const mt = computeMayThrow(mod, {
       stackChecks: !this.wasi && mod.lib === undefined && !windows,
       published: this.publishedTypes,
       nodes: this.nodeIndex,
+      int32Slots: this.int32Slots,
+      pointerBits: this.sizeType === "i32" ? 32 : 64,
+      ...(this.wasmFreestanding ? { fallibleAlloc: true } : {}),
+      ...(this.factsIndex !== null ? { facts: this.factsIndex } : {}),
+      ...(this.requireProofs ? { requireProofs: true } : {}),
     });
     this.mayThrow = mt.fns;
     const linuxUnwind = options.targetTriple
@@ -2932,11 +3249,13 @@ export class LlEmitter {
           mod,
           this.positionedFrames ? null : this.stackChecks,
           this.publishedTypes,
+          this.mayThrow,
         )
       : new Set();
     // One field-mutability answer serves immutable fields and traced shapes.
     const cycleMutability = computeCycleMutability(mod, hierarchyUnitOfClass(mod), dynamicStores);
     this.immutableFields = computeImmutableFields(mod, dynamicStores, cycleMutability);
+    this.freshBytesFields = computeFreshBytesFields(mod, this.immutableFields, this.nodeIndex);
     this.constructorFunctions = new Set((mod.classes ?? []).map((c) => `%${c.name}.constructor`));
     this.indirectMayThrow = mt.indirect || mod.workers === true;
     for (const cls of mod.classes ?? []) {
@@ -2965,7 +3284,7 @@ export class LlEmitter {
       nullableField: (e) => this.nullableFieldGet(e) !== null,
       inlineField: (e) => this.inlineFieldGet(e),
       arrayRead: (e) => this.optionalArrayReads.get(e) !== null,
-      scalarCall: (e) => this.scalarResultCall(e),
+      scalarCall: (e) => this.scalarResultCall(e) || matchSafeBytesRead(e) !== null,
     };
     this.checkedNarrows = new CheckedNarrows(this.fnByName);
     this.referenceEffects = new ReferenceEffects(
@@ -2982,6 +3301,7 @@ export class LlEmitter {
         { unions: mod.unions, records: mod.records },
         this.immutableFields,
         this.nodeIndex,
+        this.keepExports ? this.exportedFunctions : undefined,
       );
     // Inline array fields (ir/inline-arrays.ts), where the module passes
     // prepared their reads and constructions.
@@ -3195,8 +3515,9 @@ export class LlEmitter {
         pointerBits: options.pointerBits,
         wasi: options.wasi,
         targetTriple: options.targetTriple,
-        threadInstances: mod.lib?.threadInstances === true,
+        threadInstances: mod.threadInstances === true,
       }),
+      ...(this.wasmFreestanding ? { fallibleAlloc: true } : {}),
       // Worker programs keep one allocator per script thread: the inline
       // paths address its thread-local state. This follows the runtime
       // units' mode, not threadLocalCode: a worker-mode allocator defines
@@ -3222,6 +3543,7 @@ export class LlEmitter {
       unitInstanceRef: (unionId, tag) => this.unitInstanceRef(unionId, tag),
       retypeGuardRef: (unionId) => this.retypeGuardRef(unionId),
       fieldAbsentTestIn: (B, value, unionId) => this.fieldAbsentTestIn(B, value, unionId),
+      normalizeAbsentFieldIn: (B, value, t) => this.normalizeAbsentFieldIn(B, value, t),
       absentInstanceRef: (unionId) => this.absentInstanceRef(unionId),
       keepLoopLive: () => {
         this.usesTimers = true;
@@ -3544,6 +3866,28 @@ export class LlEmitter {
         if (broken[0] !== undefined) throw broken[0];
       }
     }
+    if (
+      this.debug === null &&
+      mod.lib === undefined &&
+      recordUnionUnboxRequested() &&
+      options.unboxRecordUnions !== false
+    ) {
+      const layouts = attachRecordUnionAbis(
+        mod,
+        int32AbisMap,
+        this.int32Slots,
+        this.recordsById,
+        this.unionsById,
+        this.inlineUnions,
+        this.publishedTypes,
+        (t) => this.isTreeValue(t),
+        this.borrowedReturns,
+      );
+      for (const [id, layout] of layouts) this.recordUnionLayouts.set(id, layout);
+      for (const [name, abi] of int32AbisMap) {
+        if (abi.recordUnion !== undefined) this.recordUnionProducers.set(name, abi.recordUnion);
+      }
+    }
     // Group arenas: off with lifetime regions, which own their classes'
     // allocation, and in libraries, whose exports any host code calls.
     // Planned after the tree classes, which keep the general allocator:
@@ -3584,6 +3928,8 @@ export class LlEmitter {
         this.shapeHost.arenasClosed = this.arenas.allClosed;
       }
     }
+    this.planLentRegion();
+    this.exportIntoFunctions = this.planExportIntoFunctions();
     // Arena shapes are known only now; the plan's target set is shared by
     // every host that copied the shape host, so dropping them here reaches
     // all of them.
@@ -3601,11 +3947,16 @@ export class LlEmitter {
   private startInt32Slots(dynamicStores: DynamicFieldStores): void {
     const mod = this.mod;
     const nodes = this.nodeIndex;
+    const provenBytesGets =
+      this.targetOptions.debugSources === undefined
+        ? provenBytesGetsResolver(mod, this.factsIndex)
+        : undefined;
     const analyze = (): Int32Slots =>
       analyzeInt32Slots(mod, {
         dynamicStores,
         initializerBindings: this.initializerBindings,
         nodes,
+        ...(provenBytesGets === undefined ? {} : { provenBytesGets }),
       });
     const fork = this.targetOptions.forkPrimitives;
     if (
@@ -3719,6 +4070,7 @@ export class LlEmitter {
             bridged.map(textOfPart),
             this.cpuCopies,
             this.cpuCopies === "dispatch" ? this.copySelection() : undefined,
+            new Set(this.exportInit === null ? [] : initBodySymbols(this.mod, this.exportInit)),
           );
     const all: TextPart[] =
       this.heapCensus === null ? out : [...out, this.heapCensus.definitions().join("\n")];
@@ -4041,14 +4393,21 @@ export class LlEmitter {
     }
     return eligible;
   }
+  // Cached result of `parkingFunctions(this)`. Needs no invalidation when
+  // `selectStacklessAsync` replaces fiber bodies with coroutine bodies because
+  // every coroutine body emits `@scr_fiber_self` (emit-function.ts), keeping
+  // its parking-set membership invariant.
+  private parkingFunctionsCache: Set<string> | null | undefined = undefined;
+
   parkingFunctions(): Set<string> | null {
-    return parkingFunctions(this);
+    if (this.parkingFunctionsCache !== undefined) return this.parkingFunctionsCache;
+    return (this.parkingFunctionsCache = parkingFunctions(this));
   }
 
   private mangledFunctions: Map<string, string> | null = null;
 
-  /** The module functions whose ordinary or borrowed body `text` mentions. */
-  *mentionedFunctions(text: string): Generator<string> {
+  /** Visit ordinary and borrowed mentions in text order, stopping when the visitor says true. */
+  someMentionedFunction(text: string, visit: (callee: string) => boolean): boolean {
     if (this.mangledFunctions === null) {
       this.mangledFunctions = new Map();
       for (const fn of this.mod.functions) {
@@ -4071,9 +4430,11 @@ export class LlEmitter {
         continue;
       }
       const callee = this.mangledFunctions.get(text.slice(at + 1, end));
-      if (callee !== undefined) yield callee;
+      if (callee !== undefined && visit(callee)) return true;
       at = text.indexOf("@sc_", end);
     }
+
+    return false;
   }
 
   /** Chooses the native async functions and async generators whose bodies
@@ -4098,8 +4459,13 @@ export class LlEmitter {
    * through the resolution procedure, which never parks the body: a promise
    * it holds is adopted by a reaction on it (scr_promise_resolve_dyn). The
    * runtime traps if a stackless body ever parks. */
-  selectStacklessAsync(fnDefs: TextPart[], keepText?: (text: string) => TextPart): void {
+  selectStacklessAsync(
+    fnDefs: TextPart[],
+    keepText?: (text: string) => TextPart,
+    onReplace?: (text: string) => void,
+  ): void {
     if (!this.stacklessAsyncAllowed) return;
+    if (!this.mod.functions.some((fn) => fn.async === true)) return;
     const parks = this.parkingFunctions();
     if (parks === null) return;
     // Coroutine bodies emitted below are the only inline-await callers, and
@@ -4108,11 +4474,14 @@ export class LlEmitter {
     // so no callee has an inline await entry there.
     this.inlineAwaitable =
       this.mod.workers === true ? new Set<string>() : this.neverParkingAsync(parks);
+
+    let checking = "";
+    const mentionsParkingCallee = (callee: string): boolean =>
+      callee !== checking && parks.has(callee);
     const qualifies = (fn: IrFunction, text: string, suspends: RegExp): boolean => {
       if (suspends.test(text)) return false;
-      for (const callee of this.mentionedFunctions(text))
-        if (callee !== fn.name && parks.has(callee)) return false;
-      return true;
+      checking = fn.name;
+      return !this.someMentionedFunction(text, mentionsParkingCallee);
     };
     this.mod.functions.forEach((fn, index) => {
       if (fn.async !== true) return;
@@ -4131,6 +4500,7 @@ export class LlEmitter {
         return;
       }
       // A spilled module keeps the coroutine body on disk with the rest.
+      onReplace?.(coroText);
       const part = keepText === undefined ? bytesOfText(coroText) : keepText(coroText);
       fnDefs[index] = part;
       this.fnDefText.set(fn.name, part);
@@ -4403,23 +4773,18 @@ export class LlEmitter {
   }
 
   /** Stores `loc`'s position in the current frame: the caller's frame names
-   * the call or throw site still running, as V8's does. */
+   * the call or throw site still running, as V8's does. `fn` and the
+   * function's default `script` are initialized once at frame entry, so each
+   * site updates `line` and `column` with a single packed 64-bit store. */
   private emitStackPosition(loc: SrcLoc): void {
     const position = this.positionOf?.(loc) ?? null;
     if (position === null) return;
-    const shape = "{ ptr, ptr, ptr, ptr, i32, i32 }";
-    const slot = (index: number): string => {
-      const name = this.B.tmp();
-      this.B.line(
-        `${name} = getelementptr inbounds ${shape}, ptr %source_frame, i32 0, i32 ${index}`,
-      );
-      return name;
-    };
-    const fn = this.currentFrameName === undefined ? "null" : this.cstr(this.currentFrameName);
-    this.B.line(`store ptr ${fn}, ptr ${slot(2)}`);
-    this.B.line(`store ptr ${this.cstr(position.file)}, ptr ${slot(3)}`);
-    this.B.line(`store i32 ${position.line}, ptr ${slot(4)}`);
-    this.B.line(`store i32 ${position.column}, ptr ${slot(5)}`);
+    if (this.frameScriptChanged || position.file !== this.currentFrameScript) {
+      this.frameScriptChanged = true;
+      this.B.line(`store ptr ${this.cstr(position.file)}, ptr %source_frame.script`);
+    }
+    const packed = (BigInt(position.column >>> 0) << 32n) | BigInt(position.line >>> 0);
+    this.B.line(`store i64 ${packed}, ptr %source_frame.pos, align 4`);
   }
 
   conversionTraceAt(loc: SrcLoc): (() => void) | undefined {
@@ -4923,19 +5288,28 @@ export class LlEmitter {
     return name;
   }
 
-  /** The inline equality test against one string literal (an
-   * `i1 (ptr)` helper LLVM inlines at each site), by literal symbol. */
-  literalEquals(text: string): string {
-    const literal = this.internLiteral(text);
-    const name = `@sc_streq_${literal.slice("@sc_lit_".length)}`;
-    this.journal?.entry("literalEquality", text, name);
-    if (!this.literalEqualities.has(text)) {
-      this.literalEqualities.set(text, name);
-      if (Buffer.byteLength(text, "utf8") > INLINE_LITERAL_BYTES) {
+  /** Inline equality call against one string literal through the shared
+   * length-bucketed `@sc_streq_<N>` / `@sc_streq_long` helper. */
+  literalEqualsCall(text: string, subject: string): string {
+    const bytes = wtf8Bytes(text);
+    if (bytes.length > INLINE_LITERAL_BYTES) {
+      const literal = this.internLiteral(text);
+      this.journal?.entry("literalEquality", "long", "@sc_streq_long");
+      if (!this.literalEqualities.has("long")) {
+        this.literalEqualities.set("long", "@sc_streq_long");
         this.declare(`declare zeroext i1 @scr_str_eq(ptr, ptr)`);
       }
+      return `call zeroext i1 @sc_streq_long(ptr ${subject}, ${this.sizeType} ${bytes.length}, ptr ${literal})`;
     }
-    return name;
+    const bucket = String(bytes.length);
+    const name = `@sc_streq_${bucket}`;
+    this.journal?.entry("literalEquality", bucket, name);
+    if (!this.literalEqualities.has(bucket)) {
+      this.literalEqualities.set(bucket, name);
+    }
+    if (bytes.length === 0) return `call zeroext i1 @sc_streq_0(ptr ${subject})`;
+    const args = literalWords(bytes).map((w) => `i${w.bits} ${w.value}`);
+    return `call zeroext i1 ${name}(ptr ${subject}, ${args.join(", ")})`;
   }
 
   /** `@`-ref of an immortal ScrBigInt holding `value`, or null when the
@@ -5141,6 +5515,25 @@ export class LlEmitter {
     );
   }
 
+  /** Normalizes an undefined-armed union value loaded from a record field slot
+   * so the ABSENT sentinel (`@sc_nullable_absent` or `@sc_absent_<union>`)
+   * surfaces as the ordinary `undefined` unit arm (`null` / `@sc_unit_...`)
+   * and never escapes its slot. */
+  normalizeAbsentField(value: string, t: IrType): string {
+    return this.normalizeAbsentFieldIn(this.B, value, t);
+  }
+
+  normalizeAbsentFieldIn(B: BlockBuilder, value: string, t: IrType): string {
+    if (t.kind !== "union") return value;
+    const undefTag = undefinedArmTag(t, this.unionsById);
+    if (undefTag < 0) return value;
+    const absent = this.fieldAbsentTestIn(B, value, t.unionId);
+    const unit = this.unitInstanceRef(t.unionId, undefTag);
+    const out = B.tmp();
+    B.line(`${out} = select i1 ${absent}, ptr ${unit}, ptr ${value}`);
+    return out;
+  }
+
   /** Loads a record field slot as a VALUE: an undefined-armed union slot
    * holding the ABSENT state surfaces as the ordinary undefined arm, so
    * absence never travels beyond its slot (a later `{ f: r.f }` is an
@@ -5152,12 +5545,7 @@ export class LlEmitter {
       return stackUnionBox(this.B, this.sizeType, tag, present);
     }
     const v = this.loadField(ptr, t, false);
-    if (t.kind !== "union" || undefinedArmTag(t, this.unionsById) < 0) return v;
-    const absent = this.fieldAbsentTest(v, t.unionId);
-    const unit = this.unitInstanceRef(t.unionId, undefinedArmTag(t, this.unionsById));
-    const out = this.B.tmp();
-    this.B.line(`${out} = select i1 ${absent}, ptr ${unit}, ptr ${v}`);
-    return out;
+    return this.normalizeAbsentField(v, t);
   }
 
   declare(decl: string): void {
@@ -5376,6 +5764,14 @@ export class LlEmitter {
       if (e.arena === true) continue;
       // A last-use move in this very block left the slot NULL.
       if (this.movedSlotBlock.get(e.slot) === this.B.currentLabel()) continue;
+      if (e.unboxedRecordUnion !== undefined) {
+        if (this.B.isTerminated()) continue;
+        const val = this.B.tmp();
+        this.B.line(`${val} = load ${e.unboxedRecordUnion.llType}, ptr ${e.slot}`);
+        emitReleaseUnboxedRecordUnion(this, val, e.unboxedRecordUnion);
+        this.B.line(`store ${e.unboxedRecordUnion.dummy}, ptr ${e.slot}`);
+        continue;
+      }
       const t = this.B.tmp();
       this.B.line(`${t} = load ptr, ptr ${e.slot}`);
       if (e.boxed && e.lazy) {
@@ -5448,33 +5844,254 @@ export class LlEmitter {
    * result of the function's own return type: with nothing to release, the
    * unwind returns it as the dummy, so a call in tail position keeps a single
    * return and stays eligible for tail-call and recursion elimination. */
-  emitUnwind(passThrough?: string): void {
-    if (this.mod.workers && this.tryStack.length > 0) {
-      const stop = this.B.newLabel("context.stop");
-      const ordinary = this.B.newLabel("context.throw");
-      if (this.executableTls) {
-        // A set stop bit unwinds while the active cell may still be clear:
-        // install the termination sentinel before skipping the handlers.
-        const word = this.loadExcFlag();
-        const bit = this.B.tmp();
-        const stopped = this.B.tmp();
-        this.B.line(`${bit} = and i32 ${word}, 2`);
-        this.B.line(`${stopped} = icmp ne i32 ${bit}, 0`);
-        this.B.condBr(stopped, stop, ordinary);
-        this.B.startBlock(stop);
-        this.declare(`declare zeroext i1 @scr_context_checkpoint()`);
-        this.B.line(`call zeroext i1 @scr_context_checkpoint()`);
-      } else {
-        this.declare(`declare zeroext i1 @scr_context_stopping()`);
-        const stopped = this.B.tmp();
-        this.B.line(`${stopped} = call zeroext i1 @scr_context_stopping()`);
-        this.B.condBr(stopped, stop, ordinary);
-        this.B.startBlock(stop);
+  private unwindTerminator(
+    target: LlTryHandler | undefined,
+    passThrough?: string,
+    allowPassThrough = false,
+  ): string {
+    if (target) {
+      target.used = true;
+      return `br label %${target.label}`;
+    }
+    if (this.currentCoro !== null) return `br label %${this.currentCoro.finalLabel}`;
+    if (this.currentUnwindAbi && this.inLandingPad) return UNWIND_RESUME;
+    if (this.currentUnwindAbi) {
+      this.declare(UNWIND_RAISE_DECLARATION);
+      return UNWIND_RAISE;
+    }
+    const t = this.llType(this.currentReturnType);
+    if (
+      allowPassThrough &&
+      passThrough !== undefined &&
+      !this.currentInt32Result &&
+      !this.currentUInt64Result &&
+      this.currentRecordUnionLayout === null &&
+      !this.currentUnionResult &&
+      (t === "double" || t === "i1")
+    ) {
+      return `ret ${t} ${passThrough}`;
+    }
+    return t === "void"
+      ? "ret void"
+      : this.currentInt32Result
+        ? "ret i32 0"
+        : this.currentUInt64Result
+          ? "ret i64 0"
+          : this.currentRecordUnionLayout !== null
+            ? `ret ${this.currentRecordUnionLayout.dummy}`
+            : this.currentUnionResult
+              ? `ret ${SCALAR_UNION_DUMMY}`
+              : t === "double"
+                ? `ret double ${f64Lit(0)}`
+                : t === "i1"
+                  ? "ret i1 false"
+                  : "ret ptr null";
+  }
+
+  isEntryNullPlainEntry(entry: LlScopeEntry): boolean {
+    return (
+      entry.arena !== true &&
+      entry.unboxedRecordUnion === undefined &&
+      entry.lazy !== true &&
+      this.entryNullSlots.has(entry.slot)
+    );
+  }
+
+  private scopeEntryKey(entry: LlScopeEntry): string {
+    const kind = entry.arena
+      ? "arena"
+      : entry.unboxedRecordUnion
+        ? `uru:${entry.unboxedRecordUnion.unionId}`
+        : entry.boxed
+          ? entry.lazy
+            ? "@scr_box_release:lazy"
+            : "@scr_box_release"
+          : releaseSym(this.shapeHost, entry.type);
+    return `${entry.slot}\0${kind}`;
+  }
+
+  private getFnCleanup(terminator: string): string {
+    let cleanup = this.fnCleanups.get(terminator);
+    if (!cleanup) {
+      cleanup = { label: this.B.newLabel("exc.cleanup"), terminator };
+      this.fnCleanups.set(terminator, cleanup);
+    }
+    return cleanup.label;
+  }
+
+  /** Resolves the shared unwind cleanup block label for `scopes[scopeDepth..]`
+   * ending in `terminator`. Uses a single shared function-level cleanup block
+   * for entry-null-initialized plain top-level slots and LIFO suffix-chained
+   * single-entry blocks for everything else (avoiding O(K^2) cleanup bloat). */
+  private resolveUnwindCleanup(scopeDepth: number, terminator: string): string {
+    const arenas: LlScopeEntry[] = [];
+    const regular: LlScopeEntry[] = [];
+    const canUseFnCleanup =
+      this.wasmFreestanding &&
+      scopeDepth === 0 &&
+      !this.currentUnwindAbi &&
+      this.currentCoro === null;
+    let hasScope0Arena = false;
+    if (canUseFnCleanup && this.scopes.length > 0) {
+      for (const entry of this.scopes[0]!) {
+        if (entry.arena === true) {
+          hasScope0Arena = true;
+          break;
+        }
       }
-      const handlers = this.tryStack;
-      this.tryStack = [];
-      this.emitUnwind();
-      this.tryStack = handlers;
+    }
+    const useFnCleanup = canUseFnCleanup && !hasScope0Arena;
+    // Collect entries from outermost (tail) to innermost (head), and oldest to
+    // newest within each scope, so suffix-chaining runs newest-first (LIFO).
+    for (let i = scopeDepth; i < this.scopes.length; i++) {
+      for (const entry of this.scopes[i]!) {
+        if (entry.arena === true) {
+          arenas.push(entry);
+        } else if (useFnCleanup && i === 0 && this.isEntryNullPlainEntry(entry)) {
+          // Released by the shared function-level cleanup block at the tail.
+          continue;
+        } else {
+          regular.push(entry);
+        }
+      }
+    }
+    let nextLabel: string;
+    if (useFnCleanup) {
+      nextLabel = this.getFnCleanup(terminator);
+    } else if (terminator.startsWith("br label %")) {
+      nextLabel = terminator.slice("br label %".length);
+    } else {
+      const termKey = `\0term\0${terminator}`;
+      let termBlock = this.unwindCleanups.get(termKey);
+      if (!termBlock) {
+        termBlock = {
+          label: this.B.newLabel("exc.cleanup"),
+          entries: [],
+          next: null,
+          terminator,
+          directUses: 0,
+        };
+        this.unwindCleanups.set(termKey, termBlock);
+      }
+      nextLabel = termBlock.label;
+    }
+    // Arenas run last (closest to the tail), regular entries run before them.
+    let headKey: string | null = null;
+    const chainOne = (entry: LlScopeEntry): void => {
+      const key = `${this.scopeEntryKey(entry)}\0->${nextLabel}`;
+      let block = this.unwindCleanups.get(key);
+      if (!block) {
+        block = {
+          label: this.B.newLabel("exc.cleanup"),
+          entries: [entry],
+          next: nextLabel,
+          terminator: null,
+          directUses: 0,
+        };
+        this.unwindCleanups.set(key, block);
+      }
+      nextLabel = block.label;
+      headKey = key;
+    };
+    for (const arena of arenas) chainOne(arena);
+    for (const entry of regular) chainOne(entry);
+    if (headKey !== null) this.unwindCleanups.get(headKey)!.directUses++;
+    else if (!useFnCleanup && !terminator.startsWith("br label %")) {
+      const termBlock = this.unwindCleanups.get(`\0term\0${terminator}`);
+      if (termBlock !== undefined) termBlock.directUses++;
+    }
+    return nextLabel;
+  }
+
+  /** If unwinding at the current point needs no per-site instructions (no
+   * worker/region preamble, no inline frame temp releases, and no scalar
+   * tail-call passThrough), returns the shared label to branch directly to. */
+  private directUnwindTarget(passThrough?: string): string | null {
+    if (this.scopes.length === 0 || this.mod.workers || this.shapeHost.lentShapes !== undefined)
+      return null;
+    const target = this.tryStack[this.tryStack.length - 1];
+    const frameDepth = target?.frameDepth ?? 0;
+    const scopeDepth = target?.scopeDepth ?? 0;
+    let held = 0;
+    for (let i = this.frames.length - 1; i >= frameDepth; i--) held += this.frames[i]!.length;
+    const chained = held > UNWIND_CHAIN_MIN_VALUES;
+    if (held > 0 && !chained) return null;
+    // Preserve scalar tail-call pass-through when there is nothing to release.
+    if (
+      passThrough !== undefined &&
+      !chained &&
+      !target &&
+      this.currentCoro === null &&
+      !this.currentUnwindAbi &&
+      !this.currentInt32Result &&
+      !this.currentUInt64Result &&
+      this.currentRecordUnionLayout === null &&
+      !this.currentUnionResult
+    ) {
+      let hasScopeEntries = false;
+      for (let i = scopeDepth; i < this.scopes.length; i++) {
+        if (this.scopes[i]!.length > 0) {
+          hasScopeEntries = true;
+          break;
+        }
+      }
+      if (!hasScopeEntries) return null;
+    }
+    const terminator = this.unwindTerminator(target);
+    const cleanupLabel = this.resolveUnwindCleanup(scopeDepth, terminator);
+    return chained ? this.unwindReleaseChain(frameDepth, cleanupLabel) : cleanupLabel;
+  }
+
+  emitUnwind(passThrough?: string): void {
+    // A step region that runs out ends the step (lent-region.ts): its
+    // termination skips the program's handlers like a worker's stop does.
+    const region = this.shapeHost.lentShapes !== undefined;
+    if ((this.mod.workers || region) && this.tryStack.length > 0) {
+      const ordinary = this.B.newLabel("context.throw");
+      const pastHandlers = (): void => {
+        const handlers = this.tryStack;
+        this.tryStack = [];
+        this.emitUnwind();
+        this.tryStack = handlers;
+      };
+      if (this.mod.workers) {
+        const stop = this.B.newLabel("context.stop");
+        const next = region ? this.B.newLabel("region.check") : ordinary;
+        if (this.executableTls) {
+          // A set stop bit unwinds while the active cell may still be clear:
+          // install the termination sentinel before skipping the handlers.
+          const word = this.loadExcFlag();
+          const bit = this.B.tmp();
+          const stopped = this.B.tmp();
+          this.B.line(`${bit} = and i32 ${word}, 2`);
+          this.B.line(`${stopped} = icmp ne i32 ${bit}, 0`);
+          this.B.condBr(stopped, stop, next);
+          this.B.startBlock(stop);
+          this.declare(`declare zeroext i1 @scr_context_checkpoint()`);
+          this.B.line(`call zeroext i1 @scr_context_checkpoint()`);
+        } else {
+          this.declare(`declare zeroext i1 @scr_context_stopping()`);
+          const stopped = this.B.tmp();
+          this.B.line(`${stopped} = call zeroext i1 @scr_context_stopping()`);
+          this.B.condBr(stopped, stop, next);
+          this.B.startBlock(stop);
+        }
+        pastHandlers();
+        if (region) this.B.startBlock(next);
+      }
+      if (region) {
+        const stop = this.B.newLabel("region.stop");
+        this.declare(`declare ptr @scr_exc_current_cell()`);
+        const cell = this.B.tmp();
+        const kind = this.B.tmp();
+        const ended = this.B.tmp();
+        this.B.line(`${cell} = call ptr @scr_exc_current_cell()`);
+        this.B.line(`${kind} = load i32, ptr ${cell} ; ScrExcCell.kind`);
+        this.B.line(`${ended} = icmp eq i32 ${kind}, ${SCR_EXC_TERMINATE}`);
+        this.B.condBr(ended, stop, ordinary);
+        this.B.startBlock(stop);
+        pastHandlers();
+      }
       this.B.startBlock(ordinary);
     }
     const target = this.tryStack[this.tryStack.length - 1];
@@ -5491,141 +6108,20 @@ export class LlEmitter {
     const chained = held > UNWIND_CHAIN_MIN_VALUES;
     if (!chained)
       for (let i = this.frames.length - 1; i >= frameDepth; i--) this.releaseTemps(this.frames[i]!);
-    let terminator: string;
-    if (target) {
-      target.used = true;
-      terminator = `br label %${target.label}`;
-    } else if (this.currentCoro !== null) {
-      terminator = `br label %${this.currentCoro.finalLabel}`;
-    } else if (this.currentUnwindAbi && this.inLandingPad) {
-      // The unwind that entered the landing pad goes on to the caller's.
-      terminator = UNWIND_RESUME;
-    } else if (this.currentUnwindAbi) {
-      // The caller's invoke takes the exception at its landing pad.
-      this.declare(UNWIND_RAISE_DECLARATION);
-      terminator = UNWIND_RAISE;
-    } else {
-      const t = this.llType(this.currentReturnType);
-      terminator =
-        t === "void"
-          ? "ret void"
-          : this.currentInt32Result
-            ? "ret i32 0"
-            : this.currentUnionResult
-              ? `ret ${SCALAR_UNION_DUMMY}`
-              : t === "double"
-                ? `ret double ${f64Lit(0)}`
-                : t === "i1"
-                  ? "ret i1 false"
-                  : "ret ptr null";
-    }
-    // Copy the scopes now: later declarations extend these lexical scopes.
-    // Their bindings release in releaseScope's order: each scope's bindings
-    // in declaration order, its arena list after them.
-    const liveScopes: LlScopeEntry[][] = [];
-    const entries: LlScopeEntry[] = [];
-    for (let i = this.scopes.length - 1; i >= scopeDepth; i--) {
-      const scope = this.scopes[i]!;
-      liveScopes.push(scope);
-      for (const entry of scope) if (entry.arena !== true) entries.push(entry);
-      for (const entry of scope) if (entry.arena === true) entries.push(entry);
-    }
-    if (entries.length === 0 && !chained) {
-      if (
-        passThrough !== undefined &&
-        !target &&
-        this.currentCoro === null &&
-        !this.currentUnwindAbi &&
-        !this.currentInt32Result
-      ) {
-        const t = this.llType(this.currentReturnType);
-        if (t === "double" || t === "i1") terminator = `ret ${t} ${passThrough}`;
+    let hasScopeEntries = false;
+    for (let i = scopeDepth; i < this.scopes.length; i++) {
+      if (this.scopes[i]!.length > 0) {
+        hasScopeEntries = true;
+        break;
       }
-      this.B.terminate(terminator);
+    }
+    if (!hasScopeEntries && !chained) {
+      this.B.terminate(this.unwindTerminator(target, passThrough, true));
       return;
     }
-    let cleanup: string;
-    const chainedScopes =
-      entries.length > UNWIND_CHAIN_MIN_VALUES && !entries.some((entry) => entry.arena === true);
-    if (!chainedScopes) {
-      // Few live bindings: one block releases them all and ends in the
-      // handler (or the dummy return). Release order and the handler are
-      // part of the block's identity.
-      let key = terminator;
-      for (const entry of entries)
-        key += `\0${entry.slot}\0${entry.boxed ? "@scr_box_release" : releaseSym(this.shapeHost, entry.type)}`;
-      let shared = this.unwindCleanups.get(key);
-      if (!shared) {
-        shared = { label: this.B.newLabel("exc.cleanup"), entries, terminator };
-        this.unwindCleanups.set(key, shared);
-      }
-      cleanup = shared.label;
-    } else {
-      // Many live bindings: release from the shared chain, so a site adds
-      // only the bindings declared since the previous site rather than one
-      // full release sequence per site.
-      cleanup = this.unwindScopeChain(liveScopes, 0, terminator);
-    }
-    this.B.br(chained ? this.unwindReleaseChain(frameDepth, cleanup) : cleanup);
-  }
-
-  /** The head of the shared blocks that release the live scopes from
-   * `depth` outward, innermost first, and then end with `terminator`.
-   *
-   * A scope's bindings live in its scope array, which only ever gains
-   * entries at the end, so the release of an earlier throw site is a prefix
-   * of a later site's. Each block releases the bindings a site added since
-   * the last block at that scope and continues into the previous chain; a
-   * function that declares a binding between every two throw sites emits
-   * one block per site instead of one full release sequence per site.
-   * Scopes with arena lists keep the single-block cleanup (emitUnwind):
-   * their lists drop after all the scope's bindings, which a prefix chain
-   * cannot order across sites. */
-  private unwindScopeChain(
-    scopes: readonly LlScopeEntry[][],
-    depth: number,
-    terminator: string,
-  ): string {
-    const next =
-      depth + 1 < scopes.length
-        ? this.unwindScopeChain(scopes, depth + 1, terminator)
-        : this.unwindTerminator(terminator);
-    const scope = scopes[depth]!;
-    if (scope.length === 0) return next;
-    let byNext = this.unwindScopeChains.get(scope);
-    if (byNext === undefined) {
-      byNext = new Map();
-      this.unwindScopeChains.set(scope, byNext);
-    }
-    let chains = byNext.get(next);
-    if (chains === undefined) {
-      chains = [];
-      byNext.set(next, chains);
-    }
-    let previous: { count: number; label: string } | undefined;
-    for (const chain of chains)
-      if (chain.count <= scope.length && (previous === undefined || chain.count > previous.count))
-        previous = chain;
-    if (previous !== undefined && previous.count === scope.length) return previous.label;
-    const label = this.B.newLabel("exc.release");
-    this.unwindChainBlocks.push({
-      label,
-      entries: scope.slice(previous?.count ?? 0),
-      next: previous?.label ?? next,
-    });
-    chains.push({ count: scope.length, label });
-    return label;
-  }
-
-  /** The label of the block that only ends the chain: the handler branch or
-   * the dummy return, shared by every chain with the same terminator. */
-  private unwindTerminator(terminator: string): string {
-    let label = this.unwindTerminators.get(terminator);
-    if (label === undefined) {
-      label = this.B.newLabel("exc.cleanup");
-      this.unwindTerminators.set(terminator, label);
-    }
-    return label;
+    const terminator = this.unwindTerminator(target);
+    const cleanupLabel = this.resolveUnwindCleanup(scopeDepth, terminator);
+    this.B.br(chained ? this.unwindReleaseChain(frameDepth, cleanupLabel) : cleanupLabel);
   }
 
   /** The label of the shared blocks that release the statement frames from
@@ -5688,7 +6184,11 @@ export class LlEmitter {
    * programs keep the runtime call, which is emitPendingCheck's path there
    * too (workers also observe cross-thread termination in it). */
   pendingTestLines(dest: string): string[] {
-    if (this.mod.lib !== undefined || this.mod.workers === true) {
+    if (
+      this.mod.lib !== undefined ||
+      this.mod.workers === true ||
+      this.mod.threadInstances === true
+    ) {
       this.declare(`declare zeroext i1 @scr_exc_pending()`);
       return [`  ${dest} = call zeroext i1 @scr_exc_pending()`];
     }
@@ -5747,16 +6247,21 @@ export class LlEmitter {
       B.condBr(guard, test, skip);
       B.startBlock(test);
     }
-    if (this.mod.lib !== undefined) {
+    if (this.mod.lib !== undefined || this.mod.threadInstances === true) {
       this.declare(`declare zeroext i1 @scr_exc_pending()`);
       const p = B.tmp();
       B.line(`${p} = call zeroext i1 @scr_exc_pending()`);
-      const lu = B.newLabel("exc.u");
       const lk = B.newLabel("exc.k");
-      B.condBr(p, lu, lk);
-      B.startBlock(lu);
-      onUnwind?.();
-      this.emitUnwind(through);
+      const direct = onUnwind === undefined ? this.directUnwindTarget(through) : null;
+      if (direct !== null) {
+        B.condBr(p, direct, lk);
+      } else {
+        const lu = B.newLabel("exc.u");
+        B.condBr(p, lu, lk);
+        B.startBlock(lu);
+        onUnwind?.();
+        this.emitUnwind(through);
+      }
       B.startBlock(lk);
       if (skip !== undefined) {
         B.br(skip);
@@ -5818,27 +6323,71 @@ export class LlEmitter {
     const cold = B.tmp();
     B.line(`${hit} = icmp ne i32 ${word}, 0`);
     B.line(`${cold} = call i1 @llvm.expect.i1(i1 ${hit}, i1 false)`);
-    const lu = B.newLabel("exc.u");
     const lk = B.newLabel("exc.k");
     if (!exact) {
       this.declare(`declare zeroext i1 @scr_exc_pending()`);
       const slow = B.newLabel("exc.s");
+      const lu = B.newLabel("exc.u");
       B.condBr(cold, slow, lk);
       B.startBlock(slow);
       const p = B.tmp();
       B.line(`${p} = call zeroext i1 @scr_exc_pending()`);
       B.condBr(p, lu, lk);
+      B.startBlock(lu);
+      onUnwind?.();
+      this.emitUnwind(through);
     } else {
-      B.condBr(cold, lu, lk);
+      const direct = onUnwind === undefined ? this.directUnwindTarget(through) : null;
+      if (direct !== null) {
+        B.condBr(cold, direct, lk);
+      } else {
+        const lu = B.newLabel("exc.u");
+        B.condBr(cold, lu, lk);
+        B.startBlock(lu);
+        onUnwind?.();
+        this.emitUnwind(through);
+      }
     }
-    B.startBlock(lu);
-    onUnwind?.();
-    this.emitUnwind(through);
     B.startBlock(lk);
     if (skip !== undefined) {
       B.br(skip);
       B.startBlock(skip);
     }
+  }
+
+  /** Freestanding wasm32 fallible-allocation check on a freshly returned `ptr`
+   * that is NULL iff allocation failed with a pending OOM/exception. Tests
+   * `icmp eq ptr` directly in a register (no `@scr_exc_active` load, no dead
+   * release of the NULL pointer) and branches straight to the shared unwind
+   * cleanup when no per-site temps need releasing. */
+  emitNullCheck(ptrName: string): void {
+    const B = this.B;
+    if (B.isTerminated()) return;
+    this.declare(`declare i1 @llvm.expect.i1(i1, i1)`);
+    const isNull = B.tmp();
+    const cold = B.tmp();
+    B.line(`${isNull} = icmp eq ptr ${ptrName}, null`);
+    B.line(`${cold} = call i1 @llvm.expect.i1(i1 ${isNull}, i1 false)`);
+    const lk = B.newLabel("exc.k");
+    const direct = this.directUnwindTarget();
+    if (direct !== null) {
+      B.condBr(cold, direct, lk);
+      B.startBlock(lk);
+      return;
+    }
+    const lu = B.newLabel("exc.u");
+    B.condBr(cold, lu, lk);
+    B.startBlock(lu);
+    this.emitUnwind();
+    B.startBlock(lk);
+  }
+
+  /** Like `own(val)`, but in freestanding wasm32 verifies the freshly
+   * allocated pointer is non-null BEFORE pushing it onto the expression frame
+   * (avoiding a dead `release(null)` and `exc.u` trampoline on OOM). */
+  ownFallible(val: LlValue): LlValue {
+    if (this.wasmFreestanding) this.emitNullCheck(val.name);
+    return this.own(val);
   }
 
   /** After a runtime call that ALWAYS leaves an exception pending (the
@@ -5867,6 +6416,15 @@ export class LlEmitter {
     // called only from a loop's entry-range version
     // (loop-entry-versions.ts). Debug builds keep the call.
     if (
+      this.currentBytesHeadersMutable &&
+      this.mod.bytesHeadersMutable !== true &&
+      !this.bytesHeaderMutators.has(callee)
+    ) {
+      // A bytes-header mutator calling a non-mutator must not inline the
+      // callee's `!invariant.load` header loads across an external-view
+      // update in this caller.
+      line = withCallAttribute(line, "noinline");
+    } else if (
       this.debug === null &&
       (this.loopInlining.callees.has(callee) ||
         this.loopInlining.bodyCalls.get(this.currentFunctionName)?.has(callee) === true ||
@@ -5986,7 +6544,8 @@ export class LlEmitter {
       B.line(`${fallback} = inttoptr i64 ${raw} to ptr`);
       test(fallback);
     } else {
-      const tl = this.mod.workers === true ? "thread_local " : "";
+      const tl =
+        this.mod.workers === true || this.mod.threadInstances === true ? "thread_local " : "";
       this.declare(`@scr_stack_guard = external ${tl}global ptr`);
       const guard = B.tmp();
       B.line(`${guard} = load ptr, ptr @scr_stack_guard`);
@@ -5998,6 +6557,18 @@ export class LlEmitter {
     B.startBlock(ok);
   }
 
+  /** Whether a virtual call can reach any may-throw implementation in its
+   * static receiver hierarchy (or across all classes when the receiver is not
+   * a closed static class). */
+  virtualCallMayThrow(e: Extract<IrExpr, { kind: "virtualCall" }>): boolean {
+    const resolved = this.virtualTargets.targets(e.className, e.method);
+    if (resolved !== null) {
+      const impls = e.targets !== undefined ? e.targets.map((c) => `%${c}.${e.method}`) : resolved;
+      return impls.some((name) => this.mayThrow.has(name));
+    }
+    return this.mayThrowMethods.has(e.method);
+  }
+
   /** Whether the emitter follows this call with a pending test (the
    * conditions in expr-calls.ts). */
   private callTestsPending(e: IrExpr): boolean {
@@ -6007,7 +6578,7 @@ export class LlEmitter {
       case "new":
         return this.mayThrow.has(`%${e.className}.constructor`);
       case "virtualCall":
-        return this.mayThrowMethods.has(e.method);
+        return this.virtualCallMayThrow(e);
       case "callValue":
         return this.indirectMayThrow;
       default:
@@ -6420,7 +6991,9 @@ export class LlEmitter {
   ): void {
     const B = this.B;
     const tag = this.unionTag(uName, def.id);
-    const bad = B.newLabel("u.bad");
+    this.needsBadTag = true;
+    const sharedBad = B.sharedTrapBlock("u.bad", "u.bad", [`call void @sc_bad_tag()`]);
+    const bad = sharedBad ?? B.newLabel("u.bad");
     const labels: string[] = [];
     if (fieldGroups) {
       for (const group of fieldGroups) {
@@ -6455,10 +7028,11 @@ export class LlEmitter {
         arm(a, i);
       });
     }
-    B.startBlock(bad);
-    this.needsBadTag = true;
-    B.line(`call void @sc_bad_tag()`);
-    B.terminate(`unreachable`);
+    if (sharedBad === null) {
+      B.startBlock(bad);
+      B.line(`call void @sc_bad_tag()`);
+      B.terminate(`unreachable`);
+    }
   }
 
   /** The +1 extraction of a union's single narrowed arm (unionNarrow /
@@ -6509,11 +7083,13 @@ export class LlEmitter {
     if (v.type.kind === "f64" || v.type.kind === "procStream") {
       this.declare(`declare ptr @scr_union_new_f64(i32, double)`);
       B.line(`${t} = call ptr @scr_union_new_f64(i32 ${tag}, double ${v.name})`);
+      if (this.wasmFreestanding) this.emitNullCheck(t);
       return t;
     }
     if (v.type.kind === "bool") {
       this.declare(`declare ptr @scr_union_new_bool(i32, i1 zeroext)`);
       B.line(`${t} = call ptr @scr_union_new_bool(i32 ${tag}, i1 ${v.name})`);
+      if (this.wasmFreestanding) this.emitNullCheck(t);
       return t;
     }
     const rc = vAdapters(this.shapeHost, v.type);
@@ -6521,6 +7097,7 @@ export class LlEmitter {
     B.line(
       `${t} = call ptr @scr_union_new_ref(i32 ${tag}, ptr ${v.name}, ptr ${rc.retain}, ptr ${rc.release}, ptr ${traceArg(this.shapeHost, v.type)})`,
     );
+    if (this.wasmFreestanding) this.emitNullCheck(t);
     return t;
   }
 
@@ -7194,6 +7771,7 @@ export class LlEmitter {
     LOOPS.of(this).bytesLoopEntries ??= findInitializedByteLoopBindings(fn);
     const initialized = LOOPS.of(this).bytesLoopEntries!.get(s);
     if (!initialized) return null;
+    LOOPS.of(this).bytesLoopDisjoint ??= this.buildBytesLoopDisjoint(fn);
     const invariantGlobals = new Set(this.stableGlobals);
     for (const global of this.initializerBindings.get(fn.name) ?? [])
       invariantGlobals.add(global.id);
@@ -7211,9 +7789,78 @@ export class LlEmitter {
         owned: this.bytesOwned,
         scalarStrings: new Set(this.stringSlices.keys()),
         unitSafeFunctions: this.unitSafeFunctions(),
+        disjointPair: LOOPS.of(this).bytesLoopDisjoint!,
       },
       paired,
     );
+  }
+
+  /** Static disjointness predicate for typed-array receiver locals in `fn`:
+   * certified disjoint parameter pairs and distinct construction-only class
+   * fields initialized strictly to fresh `bytesNew` allocations. */
+  private buildBytesLoopDisjoint(fn: IrFunction): (a: string, b: string) => boolean {
+    const fnFacts = this.factsIndex?.functionFor(fn) ?? null;
+    const hasCertified =
+      fnFacts !== null && spendable(fnFacts) && fnFacts.disjointParams.length > 0;
+    const hasFreshFields = !this.inConstructor && this.freshBytesFields.size > 0;
+    if (!hasCertified && !hasFreshFields) return () => false;
+    const rebound = new Set<string>();
+    const declCount = new Map<string, number>();
+    const declInit = new Map<string, IrExpr>();
+    everyStmtList(fn.body, {
+      expr: (e) => {
+        if (e.kind === "assignExpr" || e.kind === "incDec") rebound.add(e.localId);
+        return true;
+      },
+      stmt: (st) => {
+        if (st.kind === "varDecl") {
+          declCount.set(st.localId, (declCount.get(st.localId) ?? 0) + 1);
+          if (st.init !== null) declInit.set(st.localId, st.init);
+        } else if (st.kind === "assign" || st.kind === "forOf") {
+          rebound.add(st.localId);
+        } else if (st.kind === "tryCatch" && st.catchLocalId !== null) {
+          rebound.add(st.catchLocalId);
+        }
+        return true;
+      },
+    });
+    const certifiedPairs = new Set<string>();
+    if (hasCertified) {
+      for (const [ai, bi] of fnFacts.disjointParams) {
+        if (!Number.isInteger(ai) || !Number.isInteger(bi)) continue;
+        if (ai < 0 || bi < 0 || ai >= fn.params.length || bi >= fn.params.length || ai === bi)
+          continue;
+        const pa = fn.params[ai]!;
+        const pb = fn.params[bi]!;
+        if (pa.type.kind !== "bytes" || pb.type.kind !== "bytes") continue;
+        if (rebound.has(pa.localId) || rebound.has(pb.localId)) continue;
+        certifiedPairs.add(`${pa.localId}\0${pb.localId}`);
+        certifiedPairs.add(`${pb.localId}\0${pa.localId}`);
+      }
+    }
+    const fieldTag = new Map<string, string>();
+    if (hasFreshFields && this.immutableFields !== null) {
+      for (const [id, init] of declInit) {
+        if (rebound.has(id) || declCount.get(id) !== 1) continue;
+        const local = this.currentLocals.get(id);
+        if (!local || local.boxed || local.tdz || this.captureIds.has(id)) continue;
+        if (
+          init.kind === "fieldGet" &&
+          init.type.kind === "bytes" &&
+          this.immutableFields.classField(init.className, init.field)
+        ) {
+          const key = this.immutableFields.classFieldKey(init.className, init.field);
+          if (this.freshBytesFields.has(key)) fieldTag.set(id, key);
+        }
+      }
+    }
+    return (a: string, b: string): boolean => {
+      if (a === b) return false;
+      if (certifiedPairs.has(`${a}\0${b}`)) return true;
+      const fa = fieldTag.get(a);
+      const fb = fieldTag.get(b);
+      return fa !== undefined && fb !== undefined && fa !== fb;
+    };
   }
 
   private unitSafe: UnitSafeFunctions | null | undefined;
@@ -7239,6 +7886,14 @@ export class LlEmitter {
   } {
     const local = this.currentLocals.get(id);
     if (local) {
+      if (local.stackCell) {
+        return {
+          kind: "local",
+          slot: this.byRefSlotParams.has(id) ? `%p_${mangleLocal(id)}` : `%${mangleLocal(id)}`,
+          type: local.type,
+          local,
+        };
+      }
       return {
         kind: local.boxed ? "boxed" : "local",
         slot: `%${mangleLocal(id)}`,
@@ -7258,9 +7913,8 @@ export class LlEmitter {
   emitDebugLocal(local: IrLocal, slot: string, arg = 0, captured = false): void {
     const debug = this.debug?.local(local, this.debugScope, arg, captured);
     if (!debug) return;
-    this.declare("declare void @llvm.dbg.declare(metadata, metadata, metadata)");
     this.B.entryAllocas.push(
-      `call void @llvm.dbg.declare(metadata ptr ${slot}, metadata ${debug.variable}, metadata ${debug.expression}), !dbg ${debug.location}`,
+      `#dbg_declare(ptr ${slot}, ${debug.variable}, ${debug.expression}, ${debug.location})`,
     );
   }
 
@@ -7837,9 +8491,51 @@ export class LlEmitter {
     }
     return copies;
   }
+  private sourceOrigin(fn: IrFunction): string | undefined {
+    const positions = this.writtenPositions;
+    const loc = fn.origin ?? fn.loc;
+    const source = positions?.text(loc.file);
+    if (positions === null || source === undefined || !fn.sourceName || loc.start < 0) return;
+    // The span as written: the function's own declaration in the file a
+    // checker read, whatever the build rewrote inside it.
+    const { file, start, end } = positions.span(loc);
+    if (start >= end || end > source.length) return;
+    let origin = this.originModules.get(file);
+    if (origin === undefined) {
+      const path = relative(dirname(this.mod.sourceFile), file).split(sep).join("/");
+      origin = `${Buffer.from(path, "utf8").toString("base64url")} ${blake3Hex(source)}`;
+      this.originModules.set(file, origin);
+    }
+    return `${origin} ${start} ${end}`;
+  }
   emitFunction(fn: IrFunction): string {
     try {
-      return emitFunction(this, fn);
+      let text = emitFunction(this, fn);
+      if (this.targetOptions.requireProofs !== true && this.targetOptions.sourceOrigins !== true)
+        return text;
+      const origin = this.sourceOrigin(fn);
+      if (!origin) return text;
+      const locations = this.locations;
+      if (locations && locations !== this.debug) {
+        // Adapters are emitted beside their body by this invocation, not
+        // rediscovered by a name match. Each LLVM definition needs its own
+        // distinct subprogram. Their synthetic calls have no source line.
+        text = text.replace(
+          /^define ([^\n]*?)@("[^"]+"|[^\s(]+)(\([^\n]*?) \{(.*\n[\s\S]*?^\})/gm,
+          (definition: string, lead: string, symbol: string, signature: string, body: string) => {
+            if (signature.includes(" !dbg ")) return definition;
+            const scope = locations.function(fn, symbol);
+            if (!scope) return definition;
+            const site = locations.location(null, scope);
+            const adapter = body.replace(
+              /^([ \t]+(?:[^;\n]*? = )?(?:(?:tail|musttail|notail) )?(?:call|invoke) [^;\n]+?)([ \t]*(?:;[^\n]*)?)$/gm,
+              (_: string, op: string, comment: string) => `${op}, !dbg ${site}${comment}`,
+            );
+            return `define ${lead}@${symbol}${signature} !dbg ${scope} {${adapter}`;
+          },
+        );
+      }
+      return `; scriptc.origin.v1 ${origin}\n${text}\n; scriptc.origin.end`;
     } catch (error) {
       // A refusal raised outside the function's statements (its signature,
       // locals and frame) takes the function's span.
@@ -7853,7 +8549,7 @@ export class LlEmitter {
   chunkResult(): ChunkResult {
     return {
       entries: this.journal!.entries,
-      debugRequests: this.debug?.recorded() ?? [],
+      debugRequests: this.locations?.recorded() ?? [],
       flags: {
         usesCoroutines: this.usesCoroutines,
         usesTimers: this.usesTimers,
@@ -7893,7 +8589,7 @@ export class LlEmitter {
     // request adds).
     replayJournal(this, chunk.entries, names, tags);
     const debugIds = new Map<string, string>();
-    this.debug?.replay(chunk.debugRequests, (name) => this.functionNamed(name), debugIds);
+    this.locations?.replay(chunk.debugRequests, (name) => this.functionNamed(name), debugIds);
     const flags = chunk.flags;
     this.usesCoroutines ||= flags.usesCoroutines;
     this.usesTimers ||= flags.usesTimers;
@@ -7996,6 +8692,7 @@ export class LlEmitter {
         return;
       case "literalEquality":
         addEntry(this.literalEqualities, key, value as string);
+        if (key === "long") this.declare(`declare zeroext i1 @scr_str_eq(ptr, ptr)`);
         return;
       case "bigint":
         {
@@ -8104,7 +8801,7 @@ export class LlEmitter {
       case "tag": {
         let own = this.fieldAliasTags.get(key);
         if (own === undefined) {
-          own = 2 + this.fieldAliasTags.size * 2;
+          own = this.nextFieldTag();
           this.fieldAliasTags.set(key, own);
         }
         if (own !== value) tags.set(value as number, own);
@@ -8129,7 +8826,7 @@ export class LlEmitter {
       null,
       this.nodeIndex,
     );
-    chunk.debug?.record();
+    chunk.locations?.record();
     return chunk;
   }
 
@@ -8137,15 +8834,24 @@ export class LlEmitter {
    * that is not a direct call (closures, dispatch, adapters, the runtime)
    * enters here. A pending exception passes through to its caller. */
   emitInt32AbiWrapper(fn: IrFunction, symbol: string, abi: Int32Abi): string {
+    const borrowed = this.callLifetimes.borrowed.get(fn.name);
     const lines: string[] = [];
     const params: string[] = [];
     const args: string[] = [];
     fn.params.forEach((param, index) => {
-      const type = this.llType(param.type);
+      const type = param.byRef !== undefined ? "ptr" : this.llType(param.type);
       params.push(`${type} %p${index}`);
       if (abi.params[index]) {
         lines.push(`  %a${index} = fptosi double %p${index} to i32`);
         args.push(`i32 %a${index}`);
+      } else if (abi.uint64Params?.[index]) {
+        this.declare(`declare i64 @scr_bigint_to_u64(ptr)`);
+        lines.push(`  %a${index} = call i64 @scr_bigint_to_u64(ptr %p${index})`);
+        if (!borrowed?.has(index)) {
+          this.declare(`declare void @scr_bigint_release(ptr)`);
+          lines.push(`  call void @scr_bigint_release(ptr %p${index})`);
+        }
+        args.push(`i64 %a${index}`);
       } else args.push(`${type} %p${index}`);
     });
     const ret = this.llType(fn.returnType);
@@ -8154,17 +8860,84 @@ export class LlEmitter {
       // Box the register pair for every caller of the ordinary ABI.
       const B = new BlockBuilder();
       this.B = B;
-      for (const line of lines) B.line(line.trim());
-      const pair = B.tmp();
-      B.line(`${pair} = call ${SCALAR_UNION_RESULT} ${entry}`);
-      B.terminate(`ret ptr ${this.boxScalarUnion(pair, fn.returnType)}`);
+      const savedUnion = this.currentUnionResult;
+      const savedRecordUnion = this.currentRecordUnionLayout;
+      const savedInt32 = this.currentInt32Result;
+      const savedUInt64 = this.currentUInt64Result;
+      const savedTry = this.tryStack;
+      const savedScopes = this.scopes;
+      const savedFrames = this.frames;
+      this.currentUnionResult = false;
+      this.currentRecordUnionLayout = null;
+      this.currentInt32Result = false;
+      this.currentUInt64Result = false;
+      this.tryStack = [];
+      this.scopes = [];
+      this.frames = [];
+      try {
+        for (const line of lines) B.line(line.trim());
+        const pair = B.tmp();
+        B.line(`${pair} = call ${SCALAR_UNION_RESULT} ${entry}`);
+        B.terminate(`ret ptr ${this.boxScalarUnion(pair, fn.returnType)}`);
+      } finally {
+        this.currentUnionResult = savedUnion;
+        this.currentRecordUnionLayout = savedRecordUnion;
+        this.currentInt32Result = savedInt32;
+        this.currentUInt64Result = savedUInt64;
+        this.tryStack = savedTry;
+        this.scopes = savedScopes;
+        this.frames = savedFrames;
+      }
       return `define internal ptr @${symbol}(${params.join(", ")}) ${FN_ATTRS} {\n${B.render()}\n}`;
     }
-    const call = `call ${abi.result ? "i32" : ret} ${entry}`;
+    if (abi.recordUnion !== undefined) {
+      // Box the unboxed register struct for indirect/exported/ordinary ABI callers.
+      const layout = abi.recordUnion;
+      const B = new BlockBuilder();
+      this.B = B;
+      const savedUnion = this.currentUnionResult;
+      const savedRecordUnion = this.currentRecordUnionLayout;
+      const savedInt32 = this.currentInt32Result;
+      const savedUInt64 = this.currentUInt64Result;
+      const savedTry = this.tryStack;
+      const savedScopes = this.scopes;
+      const savedFrames = this.frames;
+      this.currentUnionResult = false;
+      this.currentRecordUnionLayout = null;
+      this.currentInt32Result = false;
+      this.currentUInt64Result = false;
+      this.tryStack = [];
+      this.scopes = [];
+      this.frames = [];
+      try {
+        for (const line of lines) B.line(line.trim());
+        const agg = B.tmp();
+        B.line(`${agg} = call ${layout.llType} ${entry}`);
+        B.terminate(`ret ptr ${boxRecordUnion(this, agg, layout)}`);
+      } finally {
+        this.currentUnionResult = savedUnion;
+        this.currentRecordUnionLayout = savedRecordUnion;
+        this.currentInt32Result = savedInt32;
+        this.currentUInt64Result = savedUInt64;
+        this.tryStack = savedTry;
+        this.scopes = savedScopes;
+        this.frames = savedFrames;
+      }
+      return `define internal ptr @${symbol}(${params.join(", ")}) ${FN_ATTRS} {\n${B.render()}\n}`;
+    }
+    const callRet = abi.result ? "i32" : abi.uint64Result ? "i64" : ret;
+    const call = `call ${callRet} ${entry}`;
     if (ret === "void") lines.push(`  ${call}`, "  ret void");
     else if (abi.result)
       lines.push(`  %r = ${call}`, `  %d = sitofp i32 %r to double`, `  ret double %d`);
-    else lines.push(`  %r = ${call}`, `  ret ${ret} %r`);
+    else if (abi.uint64Result) {
+      this.declare(`declare ptr @scr_bigint_from_mag64(i64, i1 zeroext)`);
+      lines.push(
+        `  %r = ${call}`,
+        `  %b = call ptr @scr_bigint_from_mag64(i64 %r, i1 zeroext false)`,
+        `  ret ptr %b`,
+      );
+    } else lines.push(`  %r = ${call}`, `  ret ${ret} %r`);
     return `define internal ${ret} @${symbol}(${params.join(", ")}) ${FN_ATTRS} {\nentry:\n${lines.join("\n")}\n}`;
   }
 
@@ -8303,7 +9076,9 @@ export class LlEmitter {
   ): string {
     const B = new BlockBuilder();
     this.B = B;
-    const params = fn.params.map((param, index) => `${this.llType(param.type)} %p${index}`);
+    const params = fn.params.map(
+      (param, index) => `${param.byRef !== undefined ? "ptr" : this.llType(param.type)} %p${index}`,
+    );
     // Lifted bodies receive their closure first (the callValue ABI).
     if (fn.captures !== undefined) params.unshift("ptr %sc_env");
     const ret = this.llType(fn.returnType);
@@ -8363,15 +9138,19 @@ export class LlEmitter {
     return canBorrowCallArgument(this, value);
   }
 
-  /** A plain-pointer read of a construction-only field outside any
-   * constructor (ImmutableFields). */
-  immutableRead(e: ExprOf<"fieldGet" | "recordGet">): boolean {
+  /** A field no code replaces after construction; not a lifetime-invariant load. */
+  constructionOnlyField(e: ExprOf<"fieldGet" | "recordGet">): boolean {
     if (this.inConstructor || this.immutableFields === null) return false;
-    const t = e.type.kind;
-    if (t !== "object" && t !== "record" && t !== "array" && t !== "string") return false;
     return e.kind === "fieldGet"
       ? this.immutableFields.classField(e.className, e.field)
       : this.immutableFields.recordField(e.shapeId, e.field);
+  }
+  /** A plain-pointer read of a construction-only field outside any
+   * constructor (ImmutableFields). */
+  immutableRead(e: ExprOf<"fieldGet" | "recordGet">): boolean {
+    const t = e.type.kind;
+    if (t !== "object" && t !== "record" && t !== "array" && t !== "string") return false;
+    return this.constructionOnlyField(e);
   }
 
   /** A projection read whose locations nothing writes while a borrowed
@@ -8601,6 +9380,7 @@ export class LlEmitter {
       !this.lastUseMovesAllowed() ||
       fn.async ||
       fn.generator !== undefined ||
+      this.currentLocals.get(localId)?.boxed === true ||
       (this.walkBorrowsByFunction.get(fn.name)?.size ?? 0) > 0 ||
       this.reboundByFunction.get(fn.name)?.has(localId) === true ||
       this.integerViews.has(localId)
@@ -8640,7 +9420,9 @@ export class LlEmitter {
     value: IrExpr | null,
   ): { scope: LlScopeEntry[]; entry: LlScopeEntry; index: number } | null {
     if (value === null || value.kind !== "varRef" || !isRefCounted(value.type)) return null;
-    if (this.currentBorrowedReturn || this.currentCoro !== null) return null;
+    if (this.currentBorrowedReturn || this.currentCoro !== null || this.currentUInt64Result)
+      return null;
+    if (this.uint64Locals.has(value.localId)) return null;
     const binding = this.binding(value.localId);
     if (binding.kind !== "local" || binding.local === undefined || binding.local.boxed) return null;
     if (!typeEquals(binding.type, value.type) || !typeEquals(this.currentReturnType, value.type))
@@ -8788,8 +9570,9 @@ export class LlEmitter {
         if (this.B.isTerminated()) return;
         if (cursor) cursor.index = i;
         this.stmtCursor = cursor;
-        const reserve = reservedArrayLength(stmts, i);
-        if (reserve !== null) this.reservedArrayLengths.set(reserve.literal, reserve.hint);
+        const reserve =
+          reservedArrayLength(stmts, i) ?? appendingLoopLength(stmts, i, this.numericLocals);
+        if (reserve !== null) this.reservedArrayLengths.set(reserve.literal, reserve);
         const deferred = this.deferredPromiseAllLocal(stmts, i);
         if (deferred !== null) {
           this.deferredPromiseAllEntries.set((stmts[i] as { localId: string }).localId, deferred);
@@ -8846,7 +9629,7 @@ export class LlEmitter {
       return;
     }
     const previous = this.B.debugLocation;
-    this.B.debugLocation = this.debug?.location(s.loc, this.debugScope) ?? null;
+    this.B.debugLocation = this.locations?.location(s.loc, this.debugScope) ?? null;
     const positions = this.framePositions;
     const outerPosition = positions === null ? null : positions.enter(s);
     if (this.stackPositions && this.frameActive) {
@@ -9013,6 +9796,22 @@ export class LlEmitter {
       this.emitSequence(() => {
         for (const s of e.stmts) this.emitStmt(s);
       });
+      return;
+    }
+    if (
+      e.kind === "seqExpr" &&
+      e.result.kind === "bytesIntrinsic" &&
+      (e.result.method === "fillElem" || e.result.method === "fillNum")
+    ) {
+      const fill = e.result;
+      this.emitSequence(() => {
+        for (const s of e.stmts) this.emitStmt(s);
+        emitBytesIntrinsic(this, fill, true);
+      });
+      return;
+    }
+    if (e.kind === "bytesIntrinsic" && (e.method === "fillElem" || e.method === "fillNum")) {
+      emitBytesIntrinsic(this, e, true);
       return;
     }
     if (e.kind === "dynInvoke" && e.calleeNameValue === undefined) {
@@ -9243,6 +10042,7 @@ export class LlEmitter {
       B.line(`${raw} = call ptr @scr_str_concat_move(ptr ${head}, ptr ${right.name})`);
     }
     B.line(`store ptr ${raw}, ptr ${b.slot}`);
+    if (this.wasmFreestanding) this.emitPendingCheck();
     return { name: raw, type: left.type }; // moved into the binding
   }
 
@@ -9341,6 +10141,26 @@ export class LlEmitter {
 
   emitIntrinsicExpr(e: ExprOf<"intrinsic">): LlValue {
     if (e.name === "threads.publish") return this.emitPublish(e);
+    if (e.name === "experimental.comptimeHoleU32") return this.emitComptimeHoleU32(e);
+    if (
+      e.name === "experimental.popcnt32" ||
+      e.name === "experimental.ctz32" ||
+      e.name === "experimental.popcnt64" ||
+      e.name === "experimental.ctz64"
+    )
+      return this.emitBitIntrinsic(e);
+    if (e.name === "experimental.probeEnabled") return this.emitProbeEnabled(e);
+    if (e.name === "bytes.firstEqual") return emitByteSearch(this, e);
+    if (e.name === "experimental.probeFire") return this.emitProbeFire(e);
+    if (
+      e.name === "experimental.pointerSize" ||
+      e.name === "experimental.wasmMemorySize" ||
+      e.name === "experimental.wasmMemoryGrow" ||
+      e.name === "experimental.wasmLinearMemoryView" ||
+      e.name === "experimental.externalBytesView" ||
+      e.name === "experimental.updateExternalBytesView"
+    )
+      return this.emitMemoryIntrinsic(e);
     if (
       e.name === "region.create" ||
       e.name === "region.enter" ||
@@ -9352,6 +10172,450 @@ export class LlEmitter {
     if (e.name.startsWith("slots.")) return emitThreadSlotsIntrinsic(this, e);
     if (e.name.startsWith("par.")) return emitParallelIntrinsic(this, e);
     return emitIntrinsicExpr(this, e);
+  }
+
+  emitComptimeHoleU32(e: ExprOf<"intrinsic">): LlValue {
+    const B = this.B;
+    const rawLo = e.args[0]?.kind === "numLit" ? e.args[0].value : 0;
+    const rawHi = e.args[1]?.kind === "numLit" ? e.args[1].value : 0;
+    const tagLo = rawLo & 0xffff;
+    const tagHi = rawHi & 0xffff;
+    const triple = this.targetTriple;
+    const isArm64 =
+      /^(arm64|aarch64)/i.test(triple) || (triple === "" && !this.wasi && process.arch === "arm64");
+    if (isArm64) {
+      const hexLo = `0x${tagLo.toString(16).toUpperCase()}`;
+      const hexHi = `0x${tagHi.toString(16).toUpperCase()}`;
+      const bits = B.tmp();
+      const num = B.tmp();
+      B.line(
+        `${bits} = call i32 asm "movz \${0:w}, #${hexLo}\\0A\\09movk \${0:w}, #${hexHi}, lsl #16", "=r"()`,
+      );
+      B.line(`${num} = uitofp i32 ${bits} to double`);
+      return {
+        name: num,
+        type: { kind: "f64" },
+        uint32: bits,
+        integer: { name: bits, type: "i32", signed: false, range: { min: 0, max: 4294967295 } },
+      };
+    }
+    const packed = (((tagHi & 0xffff) << 16) | (tagLo & 0xffff)) >>> 0;
+    return {
+      name: f64Lit(packed),
+      type: { kind: "f64" },
+      uint32: String(packed),
+      integer: {
+        name: String(packed),
+        type: "i32",
+        signed: false,
+        range: { min: packed, max: packed },
+      },
+    };
+  }
+
+  emitBitIntrinsic(e: ExprOf<"intrinsic">): LlValue {
+    const B = this.B;
+    if (e.name === "experimental.popcnt32" || e.name === "experimental.ctz32") {
+      const arg = this.emitExpr(e.args[0]!);
+      const x = this.emitToUint32(arg.name, e.args[0]!, arg.uint32);
+      const bits = B.tmp();
+      const num = B.tmp();
+      if (e.name === "experimental.popcnt32") {
+        this.declare(`declare i32 @llvm.ctpop.i32(i32)`);
+        B.line(`${bits} = call i32 @llvm.ctpop.i32(i32 ${x})`);
+      } else {
+        this.declare(`declare i32 @llvm.cttz.i32(i32, i1 immarg)`);
+        B.line(`${bits} = call i32 @llvm.cttz.i32(i32 ${x}, i1 false)`);
+      }
+      B.line(`${num} = sitofp i32 ${bits} to double`);
+      return {
+        name: num,
+        type: { kind: "f64" },
+        uint32: bits,
+        integer: { name: bits, type: "i32", signed: true, range: { min: 0, max: 32 } },
+      };
+    }
+    const x64 = emitUInt64(this, e.args[0]!);
+    const wide = B.tmp();
+    const bits = B.tmp();
+    const num = B.tmp();
+    if (e.name === "experimental.popcnt64") {
+      this.declare(`declare i64 @llvm.ctpop.i64(i64)`);
+      B.line(`${wide} = call i64 @llvm.ctpop.i64(i64 ${x64})`);
+    } else {
+      this.declare(`declare i64 @llvm.cttz.i64(i64, i1 immarg)`);
+      B.line(`${wide} = call i64 @llvm.cttz.i64(i64 ${x64}, i1 false)`);
+    }
+    B.line(`${bits} = trunc i64 ${wide} to i32`);
+    B.line(`${num} = sitofp i32 ${bits} to double`);
+    return {
+      name: num,
+      type: { kind: "f64" },
+      uint32: bits,
+      integer: { name: bits, type: "i32", signed: true, range: { min: 0, max: 64 } },
+    };
+  }
+
+  private emitPtrArgU64(expr: IrExpr): string {
+    if (expr.type.kind === "bigint") return emitUInt64(this, expr);
+    const B = this.B;
+    const val = this.emitExpr(expr);
+    if (val.uint32 !== undefined) {
+      const z = B.tmp();
+      B.line(`${z} = zext i32 ${val.uint32} to i64`);
+      return z;
+    }
+    const addr = B.tmp();
+    B.line(`${addr} = fptoui double ${val.name} to i64`);
+    return addr;
+  }
+
+  private emitSizeArg(expr: IrExpr): string {
+    const B = this.B;
+    const val = this.emitExpr(expr);
+    if (this.sizeType === "i32") {
+      return this.emitToUint32(val.name, expr, val.uint32);
+    }
+    if (val.uint32 !== undefined) {
+      const z = B.tmp();
+      B.line(`${z} = zext i32 ${val.uint32} to i64`);
+      return z;
+    }
+    // Validate non-negative safe-integer bounds before `fptoui double to i64`
+    // so negative, NaN, or > 2^53-1 lengths trap cleanly instead of producing
+    // LLVM poison that violates `!range !{i64 0, i64 9007199254740992}`.
+    const geZero = B.tmp();
+    const leMax = B.tmp();
+    const inRange = B.tmp();
+    const okLabel = B.newLabel("size.ok");
+    const badLabel = B.newLabel("size.bad");
+    B.line(`${geZero} = fcmp oge double ${val.name}, ${f64Lit(0)}`);
+    B.line(`${leMax} = fcmp ole double ${val.name}, ${f64Lit(9007199254740991)}`);
+    B.line(`${inRange} = and i1 ${geZero}, ${leMax}`);
+    B.condBr(inRange, okLabel, badLabel);
+    B.startBlock(badLabel);
+    this.declare(`declare void @scr_trap(ptr) noreturn`);
+    B.line(
+      `call void @scr_trap(ptr ${this.cstr("scriptc: external bytes view length out of range\\n")})`,
+    );
+    B.terminate("unreachable");
+    B.startBlock(okLabel);
+    const n = B.tmp();
+    B.line(`${n} = fptoui double ${val.name} to i64`);
+    return n;
+  }
+
+  emitMemoryIntrinsic(e: ExprOf<"intrinsic">): LlValue {
+    const B = this.B;
+    if (e.name === "experimental.pointerSize") {
+      const width = this.sizeType === "i32" ? 4 : 8;
+      return {
+        name: f64Lit(width),
+        type: { kind: "f64" },
+        uint32: String(width),
+        integer: {
+          name: String(width),
+          type: "i32",
+          signed: false,
+          range: { min: width, max: width },
+        },
+      };
+    }
+    if (e.name === "experimental.wasmMemorySize") {
+      if (!this.wasi) {
+        return {
+          name: f64Lit(0),
+          type: { kind: "f64" },
+          uint32: "0",
+          integer: { name: "0", type: "i32", signed: false, range: { min: 0, max: 0 } },
+        };
+      }
+      this.declare(`declare i32 @llvm.wasm.memory.size.i32(i32 immarg)`);
+      const pages = B.tmp();
+      const num = B.tmp();
+      B.line(`${pages} = call i32 @llvm.wasm.memory.size.i32(i32 0)`);
+      B.line(`${num} = uitofp i32 ${pages} to double`);
+      return {
+        name: num,
+        type: { kind: "f64" },
+        uint32: pages,
+        integer: { name: pages, type: "i32", signed: false, range: { min: 0, max: 65536 } },
+      };
+    }
+    if (e.name === "experimental.wasmMemoryGrow") {
+      const deltaExpr = e.args[0]!;
+      if (!this.wasi) {
+        this.emitExpr(deltaExpr);
+        return {
+          name: f64Lit(-1),
+          type: { kind: "f64" },
+          integer: { name: "-1", type: "i32", signed: true, range: { min: -1, max: -1 } },
+        };
+      }
+      const deltaVal = this.emitExpr(deltaExpr);
+      const deltaI32 = this.emitToUint32(deltaVal.name, deltaExpr, deltaVal.uint32);
+      this.declare(`declare i32 @llvm.wasm.memory.grow.i32(i32 immarg, i32)`);
+      const prev = B.tmp();
+      const num = B.tmp();
+      B.line(`${prev} = call i32 @llvm.wasm.memory.grow.i32(i32 0, i32 ${deltaI32})`);
+      B.line(`${num} = sitofp i32 ${prev} to double`);
+      return {
+        name: num,
+        type: { kind: "f64" },
+        integer: { name: prev, type: "i32", signed: true, range: { min: -1, max: 65536 } },
+      };
+    }
+    if (e.name === "experimental.wasmLinearMemoryView") {
+      this.declare(`declare ptr @scr_bytes_wasm_linear_memory()`);
+      const view = B.tmp();
+      B.line(`${view} = call ptr @scr_bytes_wasm_linear_memory()`);
+      return this.own({ name: view, type: e.type });
+    }
+    if (e.name === "experimental.externalBytesView") {
+      const addr = this.emitPtrArgU64(e.args[0]!);
+      const len = this.emitSizeArg(e.args[1]!);
+      this.declare(`declare ptr @scr_bytes_from_ptr(i64, ${this.sizeType})`);
+      const view = B.tmp();
+      B.line(`${view} = call ptr @scr_bytes_from_ptr(i64 ${addr}, ${this.sizeType} ${len})`);
+      return this.own({ name: view, type: e.type });
+    }
+    // experimental.updateExternalBytesView
+    const view = this.emitExpr(e.args[0]!);
+    const addr = this.emitPtrArgU64(e.args[1]!);
+    const len = this.emitSizeArg(e.args[2]!);
+    this.declare(`declare void @scr_bytes_update_external(ptr, i64, ${this.sizeType})`);
+    B.line(
+      `call void @scr_bytes_update_external(ptr ${view.name}, i64 ${addr}, ${this.sizeType} ${len})`,
+    );
+    return { name: "", type: e.type };
+  }
+
+  private usdtTargetKind(): "wasm" | "darwin" | "elf" {
+    const triple = this.targetTriple;
+    if (this.wasi || /wasm/i.test(triple)) return "wasm";
+    if (/apple|darwin/i.test(triple) || (triple === "" && process.platform === "darwin"))
+      return "darwin";
+    return "elf";
+  }
+
+  private elfSemaSymbol(provider: string, name: string): string {
+    const safeP = provider.replace(/[^A-Za-z0-9_]/g, "_");
+    const safeN = name.replace(/[^A-Za-z0-9_]/g, "_");
+    const sym = `__usdt_sema_${safeP}_${safeN}`;
+    this.elfProbeSemaphores.add(sym);
+    return sym;
+  }
+
+  emitProbeEnabled(e: ExprOf<"intrinsic">): LlValue {
+    const B = this.B;
+    const provider = e.args[0]?.kind === "strLit" ? e.args[0].value : "scriptc";
+    const name = e.args[1]?.kind === "strLit" ? e.args[1].value : "probe";
+    const kind = this.usdtTargetKind();
+    if (kind === "wasm") {
+      return {
+        name: f64Lit(0),
+        type: { kind: "f64" },
+        uint32: "0",
+        integer: { name: "0", type: "i32", signed: true, range: { min: 0, max: 0 } },
+      };
+    }
+    if (kind === "darwin") {
+      const symProv = provider.replace(/-/g, "__");
+      const symName = name.replace(/-/g, "__");
+      const fnSym = `"__dtrace_isenabled$${symProv}$${symName}$v1"`;
+      this.declare(`declare i32 @${fnSym}() nounwind`);
+      const bits = B.tmp();
+      const num = B.tmp();
+      B.line(`${bits} = call i32 @${fnSym}()`);
+      B.line(`call void asm sideeffect "", ""()`);
+      B.line(`${num} = sitofp i32 ${bits} to double`);
+      return {
+        name: num,
+        type: { kind: "f64" },
+        uint32: bits,
+        integer: {
+          name: bits,
+          type: "i32",
+          signed: true,
+          range: { min: -2147483648, max: 2147483647 },
+        },
+      };
+    }
+    // Linux ELF: load the 16-bit .probes semaphore written by bpftrace/SystemTap.
+    const sema = this.elfSemaSymbol(provider, name);
+    const raw = B.tmp();
+    const bits = B.tmp();
+    const num = B.tmp();
+    B.line(`${raw} = load volatile i16, ptr @${sema}, align 2`);
+    B.line(`${bits} = zext i16 ${raw} to i32`);
+    B.line(`${num} = sitofp i32 ${bits} to double`);
+    return {
+      name: num,
+      type: { kind: "f64" },
+      uint32: bits,
+      integer: { name: bits, type: "i32", signed: true, range: { min: 0, max: 65535 } },
+    };
+  }
+
+  emitProbeFire(e: ExprOf<"intrinsic">): LlValue {
+    const B = this.B;
+    const provider = e.args[0]?.kind === "strLit" ? e.args[0].value : "scriptc";
+    const spelled = e.args[1]?.kind === "strLit" ? e.args[1].value : "probe";
+    const proto = parseProbePrototype(spelled);
+    if (typeof proto === "string") throw new Error(`experimental.probeFire: ${proto}`);
+    const name = proto.name;
+    const payloadExprs = e.args.slice(2);
+    const kind = this.usdtTargetKind();
+    if (kind === "wasm") {
+      return { name: "", type: { kind: "void" } };
+    }
+    // `llTy`/`val` are the Mach-O call operand: every integer zero-extended to
+    // the register DTrace reads as argN. `sdtTy`/`sdtVal` are the ELF operand at
+    // the width its note states.
+    const argVals: {
+      llTy: string;
+      val: string;
+      cTypeHex: string;
+      sdtWidth: string;
+      sdtTy: string;
+      sdtVal: string;
+    }[] = [];
+    const hex = (text: string): string => Buffer.from(text, "utf8").toString("hex");
+    for (let i = 0; i < payloadExprs.length; i++) {
+      const argExpr = payloadExprs[i]!;
+      const wire = proto.wire?.[i];
+      if (wire === undefined) {
+        if (argExpr.type.kind === "bigint") {
+          const v64 = emitUInt64(this, argExpr);
+          argVals.push({
+            llTy: "i64",
+            val: v64,
+            cTypeHex: hex("uint64_t"),
+            sdtWidth: "8",
+            sdtTy: "i64",
+            sdtVal: v64,
+          });
+        } else {
+          const v = this.emitExpr(argExpr);
+          const v32 = this.emitToUint32(v.name, argExpr, v.uint32);
+          argVals.push({
+            llTy: "i32",
+            val: v32,
+            cTypeHex: hex("int"),
+            sdtWidth: "-4",
+            sdtTy: "i32",
+            sdtVal: v32,
+          });
+        }
+        continue;
+      }
+      const cTypeHex = hex(probeWireCType(wire));
+      if (wire === "char*") {
+        let ptr: string;
+        if (argExpr.kind === "strLit") ptr = this.cstr(argExpr.value);
+        // The probe reads the bytes and keeps nothing: the variable's own
+        // reference holds them across the site.
+        else ptr = this.emitBytesData(emitBorrowedInput(this, argExpr).name);
+        argVals.push({
+          llTy: "ptr",
+          val: ptr,
+          cTypeHex,
+          sdtWidth: "8",
+          sdtTy: "ptr",
+          sdtVal: ptr,
+        });
+        continue;
+      }
+      if (wire === "uint64_t" && argExpr.type.kind === "bigint") {
+        const v64 = emitUInt64(this, argExpr);
+        argVals.push({
+          llTy: "i64",
+          val: v64,
+          cTypeHex,
+          sdtWidth: "8",
+          sdtTy: "i64",
+          sdtVal: v64,
+        });
+        continue;
+      }
+      const v = this.emitExpr(argExpr);
+      let v32 = this.emitToUint32(v.name, argExpr, v.uint32);
+      if (wire === "uint8_t") {
+        const masked = B.tmp();
+        B.line(`${masked} = and i32 ${v32}, 255`);
+        v32 = masked;
+      }
+      const v64 = B.tmp();
+      B.line(`${v64} = zext i32 ${v32} to i64`);
+      if (wire === "uint64_t")
+        argVals.push({
+          llTy: "i64",
+          val: v64,
+          cTypeHex,
+          sdtWidth: "8",
+          sdtTy: "i64",
+          sdtVal: v64,
+        });
+      else
+        argVals.push({
+          llTy: "i64",
+          val: v64,
+          cTypeHex,
+          sdtWidth: wire === "uint8_t" ? "1" : "4",
+          sdtTy: "i32",
+          sdtVal: v32,
+        });
+    }
+    if (kind === "darwin") {
+      const symProv = provider.replace(/-/g, "__");
+      const symName = name.replace(/-/g, "__");
+      const typeSuffix = argVals.map((a) => `$${a.cTypeHex}`).join("");
+      const fnSym = `"__dtrace_probe$${symProv}$${symName}$v1${typeSuffix}"`;
+      const declSig = argVals.map((a) => a.llTy).join(", ");
+      const callArgs = argVals.map((a) => `${a.llTy} ${a.val}`).join(", ");
+      this.declare(`declare void @${fnSym}(${declSig}) nounwind`);
+      B.line(`call void asm sideeffect ".reference ___dtrace_typedefs$$${symProv}$$v2", ""()`);
+      B.line(`call void @${fnSym}(${callArgs})`);
+      B.line(
+        `call void asm sideeffect ".reference ___dtrace_stability$$${symProv}$$v1$$1_1_0_1_1_0_1_1_0_1_1_0_1_1_0", ""()`,
+      );
+      return { name: "", type: { kind: "void" } };
+    }
+    // Linux ELF: emit a single `nop` + SystemTap `.note.stapsdt` descriptor.
+    const sema = this.elfSemaSymbol(provider, name);
+    const sdtArgs = argVals.map((a, idx) => `${a.sdtWidth}@$${idx}`).join(" ");
+    const constraints = argVals.map(() => "r").join(",");
+    const asmArgs = argVals.map((a) => `${a.sdtTy} ${a.sdtVal}`).join(", ");
+    const asmTemplate = [
+      `990: nop`,
+      `.pushsection .note.stapsdt,"?","note"`,
+      `.balign 4`,
+      `.4byte 992f-991f, 994f-993f, 3`,
+      `991: .asciz "stapsdt"`,
+      `992: .balign 4`,
+      `993: .8byte 990b`,
+      `.8byte _.stapsdt.base`,
+      `.8byte ${sema}`,
+      `.asciz "${provider}"`,
+      // The note names a probe as DTrace does: `__` in the symbol is `-`.
+      `.asciz "${name.replace(/__/g, "-")}"`,
+      `.asciz "${sdtArgs}"`,
+      `994: .balign 4`,
+      `.popsection`,
+      `.ifndef _.stapsdt.base`,
+      `.pushsection .stapsdt.base,"aG","progbits",.stapsdt.base,comdat`,
+      `.weak _.stapsdt.base`,
+      `.hidden _.stapsdt.base`,
+      `_.stapsdt.base: .space 1`,
+      `.size _.stapsdt.base, 1`,
+      `.popsection`,
+      `.endif`,
+    ]
+      .join("\\0A\\09")
+      // A quote inside an LLVM string literal is its escape.
+      .replace(/"/g, "\\22");
+    B.line(`call void asm sideeffect "${asmTemplate}", "${constraints}"(${asmArgs})`);
+    return { name: "", type: { kind: "void" } };
   }
 
   /** The ScrSlots block of the ThreadSlots family `name`. */
@@ -10288,8 +11552,13 @@ export class LlEmitter {
   }
 
   /** Whether emitExpr opens an arena for `e`: a root call or `new` of a
-   * counted value. */
-  opensArena(e: Node): e is Extract<IrExpr, { kind: "call" | "new" }> {
+   * counted value. Returns plain `boolean` (not a type predicate) because
+   * non-root `call`/`new` nodes return `false`. */
+  opensArena(e: Node): boolean {
+    if (e.kind === "call") {
+      const layout = this.int32Abis.get(e.callee)?.recordUnion;
+      if (layout !== undefined && !layout.hasPtrs) return false;
+    }
     return (
       this.arenas !== null &&
       // region-sites.ts opensArena asks the same of a plan.
@@ -10336,7 +11605,8 @@ export class LlEmitter {
     // the other's, so the scope drops it first: the lists are reversed.
     const visit = (node: Node): void => {
       if (node.kind === "varDecl") declared.add(node.localId);
-      const root = this.opensArena(node) ? node : null;
+      const root =
+        (node.kind === "call" || node.kind === "new") && this.opensArena(node) ? node : null;
       const local = root === null ? null : (arenas.groups.drops.get(root) ?? null);
       // Entered here, so the locals keep the order of their first root.
       if (local !== null && !this.arenaDropsByLocal.has(local))
@@ -10391,9 +11661,167 @@ export class LlEmitter {
     }
   }
 
+  /** Kept exports whose proven facts opt into an external destination-slot
+   * entry (`<name>$scr_into`) and whose record result can be written
+   * directly into caller-provided record storage. Ineligible shapes or
+   * bodies fail closed by emitting no entry. */
+  private planExportIntoFunctions(): ReadonlySet<string> {
+    const out = new Set<string>();
+    if (!this.keepExports || this.factsIndex === null) return out;
+    for (const fn of this.mod.functions) {
+      if (!this.exportedFunctions.has(fn.name)) continue;
+      if (fn.returnType.kind !== "record") continue;
+      if (!this.fnByName.has(resultEntryName(fn.name))) continue;
+      const facts = this.factsIndex.functionFor(fn);
+      if (facts?.exportInto !== true) continue;
+      const shapeId = fn.returnType.shapeId;
+      const shape = this.recordsById.get(shapeId);
+      if (
+        shape === undefined ||
+        shape.indexValue !== undefined ||
+        shape.freezable === true ||
+        this.publishedTypes?.recordGuarded(shapeId) === true ||
+        this.shapeHost.tracedShapes.has(`record:${shapeId}`) ||
+        this.shapeHost.recordViews?.partialTargets.has(shapeId) === true
+      )
+        continue;
+      out.add(fn.name);
+    }
+    return out;
+  }
+
+  /** The step-local sites (lent-region.ts) of the function being emitted:
+   * the allocations its certificate attests whose layout has a step
+   * constructor. Set when a function's emission starts. */
+  lentSites: ReadonlySet<IrExpr> = new Set();
+
+  /** Whether site `e` of the function being emitted takes the lent step
+   * region; its constructor may throw, so the site checks at once. */
+  lentSite(e: IrExpr): boolean {
+    return this.lentSites.has(e);
+  }
+
+  /** The step-local sites of `fn` (a function as emitted) that the module's
+   * step constructors cover. */
+  lentSitesOf(fn: IrFunction): ReadonlySet<IrExpr> {
+    const index = this.factsIndex;
+    const shapes = this.shapeHost.lentShapes;
+    const classes = this.shapeHost.lentClasses;
+    if (index === null || (shapes === undefined && classes === undefined)) return new Set();
+    const facts = index.functionFor(fn);
+    if (facts === null) return new Set();
+    const out = new Set<IrExpr>();
+    for (const e of index.attestedStepLocal(fn, facts))
+      if (
+        e.type.kind === "record"
+          ? shapes?.has(e.type.shapeId) === true
+          : e.kind === "new" && classes?.has(e.className) === true
+      )
+        out.add(e);
+    return out;
+  }
+
+  /** A layout the step region can hold: counted (a header whose immortal
+   * count makes retains and releases no-ops), untraced, of fixed size, and
+   * built by a plain constructor. Layouts with reference-counted fields
+   * record an intrusive disposal node inside the region buffer so region
+   * reset releases every owned heap reference before reclaiming the bytes.
+   * Every other attested site keeps the heap. */
+  private lentRecord(shapeId: string): boolean {
+    const shape = this.recordsById.get(shapeId);
+    return (
+      shape !== undefined &&
+      shape.indexValue === undefined &&
+      shape.freezable !== true &&
+      this.publishedTypes?.recordGuarded(shapeId) !== true &&
+      traceAdapter(this.shapeHost, { kind: "record", shapeId }) === null
+    );
+  }
+
+  private lentClass(className: string): boolean {
+    const meta = this.classMeta.get(className);
+    return (
+      meta !== undefined &&
+      !meta.tree &&
+      !meta.compact &&
+      !meta.idInRc &&
+      !meta.threadSlot &&
+      meta.def.arrayElem === undefined &&
+      meta.root.def.arrayElem === undefined &&
+      meta.root.def.runtime !== true &&
+      !this.programLifetime.has(className) &&
+      this.inlineTailOf(className) === undefined &&
+      this.publishedTypes?.classGuarded(className) !== true &&
+      traceAdapter(this.shapeHost, { kind: "object", className }) === null &&
+      !this.hasLocalCaptures(meta.def)
+    );
+  }
+
+  /** Whether `def` or any of its bases holds a private class-environment slot
+   * outside its declared fields. */
+  private hasLocalCaptures(def: IrClassDef): boolean {
+    for (let cls: IrClassDef | undefined = def; cls !== undefined;) {
+      if (cls.localCaptures !== undefined) return true;
+      cls = cls.base === undefined ? undefined : this.classMeta.get(cls.base)?.def;
+    }
+    return false;
+  }
+
+  /** The record shapes and classes that get a step constructor: those of the
+   * module's attested step-local allocations that the region can hold. */
+  private planLentRegion(): void {
+    const index = this.factsIndex;
+    if (index === null || this.mod.lifetimeRegions === true) return;
+    const shapes = new Set<string>();
+    const classes = new Set<string>();
+    const ending = new Set<string>();
+    for (const fn of this.mod.functions) {
+      const facts = index.functionFor(fn);
+      if (facts === null) continue;
+      for (const e of index.attestedStepLocal(fn, facts)) {
+        if (e.type.kind === "record") {
+          if (!this.lentRecord(e.type.shapeId)) continue;
+          shapes.add(e.type.shapeId);
+        } else if (e.kind === "new" && this.lentClass(e.className)) classes.add(e.className);
+        else continue;
+        ending.add(fn.name);
+      }
+    }
+    if (shapes.size === 0 && classes.size === 0) return;
+    this.shapeHost.lentShapes = shapes;
+    this.shapeHost.lentClasses = classes;
+    this.markStepEnds(ending);
+    // A record view has no object to place.
+    const viewTargets = this.recordViewTargets;
+    if (viewTargets !== null) for (const id of shapes) viewTargets.delete(id);
+  }
+
+  /** A function with a step site can end the step, and so can every
+   * function that can call one: the may-throw fixpoint, asked about step
+   * ends (computeMayThrow `endsStep`), follows the same direct, construction,
+   * virtual and indirect edges, with no handler stopping it. Ending a step
+   * is no throw (the program cannot catch it, and a NoThrow contract is
+   * about what it can), so those functions join only the emitter's checks:
+   * `mayThrow` here, never the contract checker's, and every caller checks
+   * the pending flag after the call. */
+  private markStepEnds(ending: ReadonlySet<string>): void {
+    const ends = computeMayThrow(this.mod, {
+      endsStep: ending,
+      published: this.publishedTypes,
+      nodes: this.nodeIndex,
+    });
+    for (const name of ends.fns) this.mayThrow.add(name);
+    if (ends.indirect) this.indirectMayThrow = true;
+    for (const cls of this.mod.classes ?? [])
+      for (const m of cls.methods ?? [])
+        if (ends.fns.has(`%${cls.name}.${m}`)) this.mayThrowMethods.add(m);
+  }
+
   /** The arena-aware constructor of `newSym` for an allocation of a
-   * record shape or class in the function being emitted, or `newSym`. */
+   * record shape or class in the function being emitted, the step
+   * constructor for a step-local site, or `newSym`. */
   allocSym(newSym: string, e: IrExpr): string {
+    if (this.lentSites.has(e)) return lentNewSym(newSym);
     const arenas = this.arenas;
     if (arenas === null) return newSym;
     const planned =
@@ -10761,8 +12189,8 @@ export class LlEmitter {
     return emitBytesData(this, receiver);
   }
 
-  emitBytesLength(elem: IrBytesElem, receiver: string, bytes: boolean): LlValue {
-    return emitBytesLength(this, elem, receiver, bytes);
+  emitBytesLength(elem: IrBytesElem, receiver: string, bytes: boolean, invariant = false): LlValue {
+    return emitBytesLength(this, elem, receiver, bytes, invariant);
   }
 
   emitBytesGet(

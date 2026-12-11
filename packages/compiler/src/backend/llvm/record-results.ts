@@ -1,4 +1,5 @@
 import { constructorEscapePoint } from "../cycle-mutability.js";
+import { extendContractsForClones } from "../../ir/clone-contracts.js";
 import {
   VOID,
   type IrClassDef,
@@ -17,7 +18,12 @@ import { RESULT_DST_ID, resultEntryName } from "../result-slots.js";
 
 const RECORD_WRITE_KINDS: readonly IrNodeKind[] = ["recordSet", "recordKeySet", "recordKeyDelete"];
 
-export { RESULT_DST_ID, RESULT_ENTRY_PREFIX, resultEntryName } from "../result-slots.js";
+export {
+  EXPORT_INTO_SUFFIX,
+  RESULT_DST_ID,
+  RESULT_ENTRY_PREFIX,
+  resultEntryName,
+} from "../result-slots.js";
 
 function distinctNames(names: readonly string[]): boolean {
   return new Set(names).size === names.length;
@@ -437,5 +443,17 @@ export function addRecordResultEntries(mod: IrModule, nodes?: IrNodeIndex): IrMo
       body,
     });
   }
-  return added.length === 0 ? mod : { ...mod, functions: [...mod.functions, ...added] };
+  if (added.length === 0) return mod;
+  let contracts = mod.contracts;
+  if (contracts !== undefined) {
+    const sourceOf = new Map<string, string>();
+    for (const fn of candidates)
+      if (producers.has(fn.name)) sourceOf.set(resultEntryName(fn.name), fn.name);
+    contracts = extendContractsForClones(contracts, sourceOf, { skipReturns: true });
+  }
+  return {
+    ...mod,
+    functions: [...mod.functions, ...added],
+    ...(contracts !== undefined ? { contracts } : {}),
+  };
 }

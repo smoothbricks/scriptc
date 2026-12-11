@@ -62,6 +62,9 @@ export interface WalkerHost extends ShapeHost {
   /** i1: a value loaded from an undefined-armed record field slot is the
    * slot's ABSENT state. */
   fieldAbsentTestIn(B: BlockBuilder, value: string, unionId: string): string;
+  /** Normalize an undefined-armed record field slot's ABSENT sentinel to its
+   * ordinary `undefined` unit arm. */
+  normalizeAbsentFieldIn(B: BlockBuilder, value: string, t: IrType): string;
   /** `@`-ref of the optional checked-dynamic field slot's ABSENT marker
    * (an immortal ScrDyn, address-compared). */
   dynAbsentRef(): string;
@@ -331,13 +334,7 @@ export class LlWalkers {
     const raw = B.tmp();
     B.line(`${raw} = load ${fieldTy}, ptr ${p}`);
     if (t.kind === "union" && this.host.nullableUnions.has(t.unionId)) {
-      if (undefinedArmTag(t, this.host.unionsById) < 0) return raw;
-      // A nullable slot's ABSENT sentinel reads as undefined (NULL); the
-      // boxed ABSENT state already carries the undefined tag.
-      const absent = this.host.fieldAbsentTestIn(B, raw, t.unionId);
-      const value = B.tmp();
-      B.line(`${value} = select i1 ${absent}, ptr null, ptr ${raw}`);
-      return value;
+      return this.host.normalizeAbsentFieldIn(B, raw, t);
     }
     if (fieldTy !== "i8") return raw;
     const b = B.tmp();

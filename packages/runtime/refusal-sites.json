@@ -1087,12 +1087,6 @@
  },
  {
   "file": "scr_json.c",
-  "function": "scr_dyn_get_prototype_unsupported",
-  "message": "Object.getPrototypeOf on this value is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_json.c",
   "function": "scr_dyn_class_integrity_fence",
   "message": " of an object held in an untyped value is not supported yet",
   "code": "SC2020"
@@ -2409,6 +2403,12 @@
   "file": "scr_exception.c",
   "function": "scr_prepare_stack_trace_thunk",
   "message": "Error.prepareStackTrace is a Node value that native code does not provide as a value",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_fs_cp.c",
+  "function": "cp_filter",
+  "message": "fs.cp filter promises have no native library lowering",
   "code": "SC2020"
  },
  {

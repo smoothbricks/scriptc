@@ -6,6 +6,7 @@ import { noteBytesReceiver } from "./expr-bytes.js";
 import {
   type LlEmitter,
   type LlScopeEntry,
+  type LlTryHandler,
   adoptingAwaitOf,
   MAX_BYTES_LOOP_VERSION_DEPTH,
 } from "./emitter.js";
@@ -93,6 +94,8 @@ import type { LlValue } from "./expr-context.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "../../ir/traverse.js";
 import { widenInteger } from "./integer-values.js";
 import { SCALAR_UNION_RESULT } from "./int32-abi.js";
+import { emitReleaseUnboxedRecordUnion, emitUnboxedRecordUnionValue } from "./record-union-abi.js";
+import { emitUInt64 } from "./uint64-values.js";
 import { emitLiteralSwitch } from "./switch-dispatch.js";
 import {
   SPECULATIVE_RANGE,
@@ -202,6 +205,25 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         emitter.storeInt32Local(s.localId, emitter.emitExpr(s.init), s.init);
         break;
       }
+      if (emitter.uint64Locals.has(s.localId)) {
+        const val = s.init ? emitUInt64(emitter, s.init) : "0";
+        B.line(`store i64 ${val}, ptr %${mangleLocal(s.localId)}`);
+        break;
+      }
+      const unboxedRecordUnion = emitter.unboxedRecordUnionLocals.get(s.localId);
+      if (unboxedRecordUnion !== undefined && s.init !== null) {
+        const slot = `%${mangleLocal(s.localId)}`;
+        const val = emitUnboxedRecordUnionValue(emitter, s.init, unboxedRecordUnion);
+        B.line(`store ${unboxedRecordUnion.llType} ${val}, ptr ${slot}`);
+        if (unboxedRecordUnion.hasPtrs) {
+          emitter.scopes[emitter.scopes.length - 1]!.push({
+            slot,
+            type: emitter.currentLocals.get(s.localId)!.type,
+            unboxedRecordUnion,
+          });
+        }
+        break;
+      }
       const b = emitter.binding(s.localId);
       // A piece of a streamed split's indexed loop: the cursor's +1 moves
       // into this local, which the iteration's scope releases.
@@ -220,6 +242,13 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       // that value like the box it replaces did: closures created later
       // read the slot, so it takes none of the borrowed forms below.
       const owning = emitter.valueBindings.has(s.localId);
+      if (s.init?.kind === "closure" && b.kind === "local" && !owning) {
+        const callback = emitter.stackCallbacks.emitLocal(emitter, s.localId, s.init);
+        if (callback !== null) {
+          B.line(`store ptr ${callback.name}, ptr ${b.slot}`);
+          break;
+        }
+      }
       if (
         emitter.borrowedMapGets.has(s.localId) &&
         b.kind === "local" &&
@@ -370,6 +399,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
             : boxNewCall(emitter.shapeHost, b.type);
         const box = B.tmp();
         B.line(`${box} = ${boxNew} ; let ${llvmCommentText(b.local!.name)} (boxed)`);
+        if (emitter.wasmFreestanding) emitter.emitNullCheck(box);
         B.line(`store ptr ${box}, ptr ${b.slot}`);
         emitter.scopes[emitter.scopes.length - 1]!.push({
           slot: b.slot,
@@ -405,7 +435,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         if (isRefCounted(b.type)) {
           B.line(`store ptr null, ptr ${b.slot}`);
           emitter.scopes[emitter.scopes.length - 1]!.push({ slot: b.slot, type: b.type });
-        } else if (owning) {
+        } else if (owning || b.local?.stackCell === true) {
           // The box this slot replaces started zeroed.
           B.line(`store ${emitter.llType(b.type)} zeroinitializer, ptr ${b.slot}`);
         }
@@ -509,6 +539,25 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       }
       if (emitter.int32Locals.has(s.localId)) {
         emitter.storeInt32Local(s.localId, emitter.emitExpr(s.value), s.value);
+        break;
+      }
+      if (emitter.uint64Locals.has(s.localId)) {
+        const val = emitUInt64(emitter, s.value);
+        B.line(`store i64 ${val}, ptr %${mangleLocal(s.localId)}`);
+        break;
+      }
+      const unboxedAssign = emitter.unboxedRecordUnionLocals.get(s.localId);
+      if (unboxedAssign !== undefined) {
+        const slot = `%${mangleLocal(s.localId)}`;
+        const val = emitUnboxedRecordUnionValue(emitter, s.value, unboxedAssign);
+        if (unboxedAssign.hasPtrs) {
+          const old = B.tmp();
+          B.line(`${old} = load ${unboxedAssign.llType}, ptr ${slot}`);
+          B.line(`store ${unboxedAssign.llType} ${val}, ptr ${slot}`);
+          emitReleaseUnboxedRecordUnion(emitter, old, unboxedAssign);
+        } else {
+          B.line(`store ${unboxedAssign.llType} ${val}, ptr ${slot}`);
+        }
         break;
       }
       const owner = emitter.reboundOwnerSlots.get(s.localId);
@@ -1084,7 +1133,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         for (const f of keyed) {
           const hit = B.tmp();
           B.line(
-            `${hit} = call zeroext i1 ${emitter.literalEquals(f.name)}(ptr ${key.name}) ; ${llvmCommentText(f.name)}`,
+            `${hit} = ${emitter.literalEqualsCall(f.name, key.name)} ; ${llvmCommentText(f.name)}`,
           );
           const lh = B.newLabel("rks.h");
           const ln = B.newLabel("rks.n");
@@ -1153,7 +1202,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         // typeEquals(f.type, iv) — the frontend fences everything else.
         const hit = B.tmp();
         B.line(
-          `${hit} = call zeroext i1 ${emitter.literalEquals(f.name)}(ptr ${key.name}) ; ${llvmCommentText(f.name)}`,
+          `${hit} = ${emitter.literalEqualsCall(f.name, key.name)} ; ${llvmCommentText(f.name)}`,
         );
         const lh = B.newLabel("rks.h");
         const ln = B.newLabel("rks.n");
@@ -2162,10 +2211,22 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       }
       let v: LlValue | null = null;
       const moved =
-        emitter.finallyStack.length === 0 && !emitter.currentUnionResult
+        emitter.finallyStack.length === 0 &&
+        !emitter.currentUnionResult &&
+        emitter.currentRecordUnionLayout === null
           ? emitter.movableReturn(s.value)
           : null;
-      if (s.value !== null && emitter.currentUnionResult) {
+      if (s.value !== null && emitter.currentUInt64Result) {
+        const u64Val = emitUInt64(emitter, s.value);
+        v = { name: u64Val, type: s.value.type };
+      } else if (s.value !== null && emitter.currentRecordUnionLayout !== null) {
+        const structVal = emitUnboxedRecordUnionValue(
+          emitter,
+          s.value,
+          emitter.currentRecordUnionLayout,
+        );
+        v = { name: structVal, type: s.value.type };
+      } else if (s.value !== null && emitter.currentUnionResult) {
         // The tag and payload bits leave in registers; a heap box the
         // value needed is released with its frame below.
         const box = emitter.emitUnionProjection(s.value);
@@ -2218,7 +2279,13 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       }
       if (emitter.finallyStack.length > 0) {
         let pretSlot: string | null = null;
-        if (v !== null && isRefCounted(v.type) && !emitter.currentUnionResult) {
+        if (
+          v !== null &&
+          isRefCounted(v.type) &&
+          !emitter.currentUnionResult &&
+          !emitter.currentUInt64Result &&
+          emitter.currentRecordUnionLayout === null
+        ) {
           pretSlot = B.slot();
           B.entryAllocas.push(`${pretSlot} = alloca ptr ; pending return (through finally)`);
           B.line(`store ptr ${v.name}, ptr ${pretSlot}`);
@@ -2254,6 +2321,9 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         } else if (v === null) B.terminate("ret void");
         else if (emitter.currentInt32Result)
           B.terminate(`ret i32 ${emitter.int32Argument(v, s.value!)}`);
+        else if (emitter.currentUInt64Result) B.terminate(`ret i64 ${v.name}`);
+        else if (emitter.currentRecordUnionLayout !== null)
+          B.terminate(`ret ${emitter.currentRecordUnionLayout.llType} ${v.name}`);
         else if (emitter.currentUnionResult) B.terminate(`ret ${SCALAR_UNION_RESULT} ${v.name}`);
         else B.terminate(`ret ${emitter.llType(s.value!.type)} ${v.name}`);
       }
@@ -2359,6 +2429,16 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
     }
   }
   const frame = emitter.frames.pop()!;
+  if (s.kind === "varDecl" && s.init !== null && !B.isTerminated()) {
+    const local = emitter.currentLocals.get(s.localId);
+    if (
+      local !== undefined &&
+      local.boxed !== true &&
+      (local.type.kind === "bytes" || local.type.kind === "object")
+    ) {
+      emitter.noteInitializedRefLocal(s.localId);
+    }
+  }
   // return/throw already released their frames on the jump path; the
   // fall-through releases after them would be dead double-release code.
   if (
@@ -2446,7 +2526,7 @@ export function emitTryCatch(emitter: LlEmitter, s: IrStmt & { kind: "tryCatch" 
   const endLabel = B.newLabel("try.e");
   const afterTryLabel = hasFinally ? B.newLabel("try.f") : endLabel;
 
-  const handler = {
+  const handler: LlTryHandler = {
     label: hasCatch ? catchLabel : finExcLabel,
     used: false,
     frameDepth: emitter.frames.length,
@@ -2467,7 +2547,7 @@ export function emitTryCatch(emitter: LlEmitter, s: IrStmt & { kind: "tryCatch" 
 
   // Exceptions raised in the CATCH body unwind to the exception-path
   // finally (pending stays set through it) when one exists.
-  const excHandler = {
+  const excHandler: LlTryHandler = {
     label: finExcLabel,
     used: !hasCatch && handler.used,
     frameDepth: emitter.frames.length,
@@ -2543,7 +2623,7 @@ export function emitTryCatch(emitter: LlEmitter, s: IrStmt & { kind: "tryCatch" 
       B.line(`${stash} = call ptr @scr_exc_take() ; stash across finally`);
       B.line(`store ptr ${stash}, ptr ${stashSlot}`);
       emitter.scopes.push([{ slot: stashSlot, type: CAUGHT }]);
-      const suppressHandler =
+      const suppressHandler: LlTryHandler | null =
         s.suppressFinallyErrors || s.dropFinallyErrors
           ? {
               label: B.newLabel("try.fs"),
@@ -2623,9 +2703,7 @@ export function emitSwitch(emitter: LlEmitter, s: IrStmt & { kind: "switch" }): 
       nullableString.cases.forEach((c, i) => {
         if (c.test?.kind !== "strLit") return;
         const hit = B.tmp();
-        B.line(
-          `${hit} = call zeroext i1 ${emitter.literalEquals(c.test.value)}(ptr ${value.name})`,
-        );
+        B.line(`${hit} = ${emitter.literalEqualsCall(c.test.value, value.name)}`);
         const next = B.newLabel("sw.t");
         B.condBr(hit, caseLabels[i]!, next);
         B.startBlock(next);
@@ -2641,7 +2719,7 @@ export function emitSwitch(emitter: LlEmitter, s: IrStmt & { kind: "switch" }): 
       const t = emitter.emitExpr(c.test);
       const hit = B.tmp();
       if (c.test.kind === "strLit") {
-        B.line(`${hit} = call zeroext i1 ${emitter.literalEquals(c.test.value)}(ptr ${disc.name})`);
+        B.line(`${hit} = ${emitter.literalEqualsCall(c.test.value, disc.name)}`);
       } else if (c.test.type.kind === "string") {
         emitter.declare(`declare zeroext i1 @scr_str_eq(ptr, ptr)`);
         B.line(`${hit} = call zeroext i1 @sc_str_eq(ptr ${disc.name}, ptr ${t.name})`);
@@ -2814,10 +2892,15 @@ function bytesAliasScopes(
   const scope = (receiver: number): string => `!{!"${name}.${version}.${receiver}", ${domain}}`;
   const attachments = new Map<number, string>();
   for (const receiver of scopes.receivers) {
-    const others = scopes.receivers.filter((other) => other !== receiver).map(scope);
+    const isWritten = scopes.written.has(receiver);
+    const others = scopes.receivers
+      .filter((other) => other !== receiver && (isWritten || scopes.written.has(other)))
+      .map(scope);
     attachments.set(
       receiver,
-      `, !alias.scope !{${scope(receiver)}}, !noalias !{${others.join(", ")}}`,
+      others.length > 0
+        ? `, !alias.scope !{${scope(receiver)}}, !noalias !{${others.join(", ")}}`
+        : `, !alias.scope !{${scope(receiver)}}`,
     );
   }
   const result = new Map<IrExpr | IrStmt, string>();
@@ -2862,6 +2945,15 @@ function emitVersionedLoop(
     version.sharedCopy && unitsFast === undefined
       ? B.newLabel("bytes.version.fast.shared")
       : undefined;
+  const originalHeaders = emitter.bytesHeaders;
+  if (emitter.debug === null) {
+    emitter.bytesHeaders = emitLoopBytesHeaders(
+      emitter,
+      s,
+      emitter.currentParameters,
+      originalHeaders,
+    );
+  }
   const guard = emitBytesLoopVersionGuard(emitter, version, fast, slow, unitsFast, sharedFast);
   const units = guard?.units ?? null;
   const originalBounds = emitter.bytesBounds,
@@ -2936,6 +3028,7 @@ function emitVersionedLoop(
     emitter.stringUnitReads = originalUnitReads;
     emitter.stringLengthReads = originalLengthReads;
     emitter.bytesAliasScopes = originalScopes;
+    emitter.bytesHeaders = originalHeaders;
     LOOPS.of(emitter).provenCountedGuards.delete(s);
     LOOPS.of(emitter).bytesLoopVersioning.delete(s);
   }
@@ -2979,33 +3072,37 @@ export function emitLoopCopies(
           emitter.speculationContext(),
         )
       : null;
-  if (!plan) {
-    const ordinary = (exit: string): void => {
-      const proven = allowed ? planProvenLoop(emitter, loop) : null;
-      if (proven) emitProvenLoop(emitter, proven, exit, emitCopy);
-      else emitCopy(exit);
-    };
-    const kinds =
-      allowed &&
-      emitter.speculativeLoopsEnabled &&
-      emitter.loopCopiesEnabled &&
-      emitter.int32Slots.checkedInt32Arrays.size > 0 &&
-      emitter.int32Kinds === null &&
-      emitter.speculation === null &&
-      emitter.speculationResume === null
-        ? planInt32KindLoop(
-            loop,
-            (id) => emitter.checkedInt32Local(id),
-            (e) => withinInt32(emitter.integerRanges.get(e)),
-          )
-        : null;
-    if (kinds) emitInt32KindLoop(emitter, kinds, exit, kinds.writes.size > 0 ? emitCopy : ordinary);
-    else ordinary(exit);
-    return;
-  }
   const outer = emitter.bytesHeaders;
-  emitter.bytesHeaders = emitLoopBytesHeaders(emitter, loop, emitter.currentParameters) ?? outer;
+  if (emitter.debug === null) {
+    emitter.bytesHeaders =
+      emitLoopBytesHeaders(emitter, loop, emitter.currentParameters, outer) ?? outer;
+  }
   try {
+    if (!plan) {
+      const ordinary = (exit: string): void => {
+        const proven = allowed ? planProvenLoop(emitter, loop) : null;
+        if (proven) emitProvenLoop(emitter, proven, exit, emitCopy);
+        else emitCopy(exit);
+      };
+      const kinds =
+        allowed &&
+        emitter.speculativeLoopsEnabled &&
+        emitter.loopCopiesEnabled &&
+        emitter.int32Slots.checkedInt32Arrays.size > 0 &&
+        emitter.int32Kinds === null &&
+        emitter.speculation === null &&
+        emitter.speculationResume === null
+          ? planInt32KindLoop(
+              loop,
+              (id) => emitter.checkedInt32Local(id),
+              (e) => withinInt32(emitter.integerRanges.get(e)),
+            )
+          : null;
+      if (kinds)
+        emitInt32KindLoop(emitter, kinds, exit, kinds.writes.size > 0 ? emitCopy : ordinary);
+      else ordinary(exit);
+      return;
+    }
     emitSpeculativeLoop(emitter, plan, exit, emitCopy);
   } finally {
     emitter.bytesHeaders = outer;
@@ -3769,6 +3866,21 @@ export function emitStringSelfConcatAssign(
     B.line(`${raw} = call ptr @scr_str_concat(ptr ${snapshot.name}, ptr ${right.name})`);
   }
   const result = emitter.own({ name: raw, type: left.type });
+  if (emitter.wasmFreestanding) {
+    // Restore the pre-concat string into the binding on OOM unwind: the slot
+    // was cleared above to make `snapshot` unique for in-place growth, and on
+    // OOM the old string is still intact (`raw` for consuming char-code append,
+    // `snapshot.name` otherwise).
+    const restoreSrc = charCode !== null ? raw : snapshot.name;
+    emitter.emitPendingCheck(undefined, false, undefined, () => {
+      const restored =
+        b.kind === "local"
+          ? emitter.retainFrame(restoreSrc, left.type)
+          : emitter.retainHeap(restoreSrc, left.type);
+      if (b.kind === "boxed") emitter.boxSet(emitter.loadBox(b.slot), b.type, restored);
+      else B.line(`store ptr ${restored}, ptr ${b.slot}`);
+    });
+  }
   if (retainForYield) {
     const stored =
       b.kind === "local"

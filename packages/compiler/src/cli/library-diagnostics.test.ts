@@ -27,6 +27,7 @@ function host(result: CompileLibraryResult): CliHost {
     compile: unexpected,
     compileLibrary: async () => result,
     resolveProvenanceSources: unexpected,
+    loadFacts: unexpected,
     warmNativeCaches: unexpected,
     mergeProfiles: unexpected,
     typePatches: unexpected,

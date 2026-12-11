@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, type Hash } from "node:crypto";
-import { closeSync, constants, openSync, readSync } from "node:fs";
+import { accessSync, closeSync, constants, openSync, readSync } from "node:fs";
 import { createRequire } from "node:module";
 import {
   access,
@@ -13,7 +13,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import {
   buildCacheRoot,
@@ -34,6 +34,7 @@ import {
   nativeCodegenTarget,
   nativeCodegenTargetRefusal,
   nativeHelperForTarget,
+  objectTargetEnvironment,
   type NativeHelperSpec,
   type NativeTargetSpec,
 } from "./targets.js";
@@ -52,6 +53,7 @@ import { ensureExecutable } from "../executable-mode.js";
 import {
   NativeCodegenError,
   nativeCodegenJobs,
+  nativeCodegenThreadsFromEnv,
   nativeHelperFailureMessage,
   nativePartitionPaths,
   parseJsonObject,
@@ -134,6 +136,11 @@ export interface NativeCodegenOptions {
   cacheRoot?: string | null;
   /** Program partitions, written to nativePartitionPaths(outputPath). */
   partitions?: number;
+  /** Parallel post-opt codegen threads for single-object emission (0 = auto,
+   * 1 = disabled, N > 1 = explicit part count). */
+  codegenThreads?: number;
+  /** Skip middle-end LLVM IR optimization passes and run machine codegen only. */
+  disableLlvmPasses?: boolean;
   /** Profile-guided optimization: instrumentation or an indexed profile. */
   profile?: NativeProfileOptions;
   /** Level for the emitter's generated dynamic-dispatch helpers, chosen from
@@ -362,6 +369,35 @@ function updateHashFromFile(hash: Hash, file: string): void {
   }
 }
 
+/** Whether `PATH` holds a relocatable linker (`ld` on Mach-O, `ld.lld`/`ld` on
+ * ELF) that `scriptc-llvm-codegen` can use to merge single-object parallel
+ * codegen parts. Recorded in object cache keys so a fallback-to-serial build
+ * without a linker on `PATH` never aliases a parallel-split object. */
+export function hasRelocatableLinkerOnPath(target: NativeTargetSpec): boolean {
+  const candidates =
+    target.objectFormat === "macho"
+      ? ["ld"]
+      : target.objectFormat === "elf"
+        ? ["ld.lld", "ld"]
+        : [];
+  if (candidates.length === 0) return false;
+  const pathEnv = process.env["PATH"] ?? "";
+  if (pathEnv === "") return false;
+  const dirs = pathEnv.split(delimiter);
+  for (const name of candidates) {
+    for (const dir of dirs) {
+      if (dir === "") continue;
+      try {
+        accessSync(join(dir, name), constants.X_OK);
+        return true;
+      } catch {
+        // Not executable in this PATH directory.
+      }
+    }
+  }
+  return false;
+}
+
 function cacheKey(
   options: NativeCodegenOptions,
   target: NativeTargetSpec,
@@ -393,6 +429,17 @@ function cacheKey(
       .update("\0")
       .update(basename(options.sourcePath))
       .update((options.partitions ?? 1) > 1 ? `\0partitions:${options.partitions}` : "")
+      .update(
+        (() => {
+          const threads = options.codegenThreads ?? nativeCodegenThreadsFromEnv();
+          if (threads !== undefined) return `\0codegen-threads:${threads}`;
+          if ((options.partitions ?? 1) === 1 && options.outputKind === "obj") {
+            return hasRelocatableLinkerOnPath(target) ? "" : "\0no-reloc-merge";
+          }
+          return "";
+        })(),
+      )
+      .update(options.disableLlvmPasses === true ? "\0disable-llvm-passes" : "")
       .update(options.profile === undefined ? "" : `\0${nativeProfileKey(options.profile)}`)
       .digest("hex")
   );
@@ -474,6 +521,160 @@ export async function readProfileFunctionNames(profilePath: string): Promise<str
     return functions.filter((name): name is string => typeof name === "string");
   } catch {
     return null;
+  }
+}
+
+/** Links into a kept-export program the runtime bodies it reaches, from the
+ * library flavor's unit bitcode (the helper's `link-support`), and writes the
+ * linked module directly to `outputPath` without round-tripping large IR text
+ * through the Node heap. */
+export async function linkNativeSupportToFile(
+  llvm: LlvmInput,
+  bitcode: readonly string[],
+  outputPath: string,
+  scratchDir: string,
+  targetOverride?: NativeTargetSpec,
+  fileType: "ir" | "bc" = "ir",
+): Promise<void> {
+  const env = objectTargetEnvironment(process.env);
+  const target = targetOverride ?? nativeCodegenTarget(env);
+  if (target === null) {
+    throw new NativeCodegenError(
+      "SC3002",
+      nativeCodegenTargetRefusal(env) ?? "kept-export objects are unsupported for this target",
+      "unsupported_target",
+    );
+  }
+  const helper = await resolveHelper(target);
+  if (
+    fileType !== "ir" &&
+    helper.identity.version.features?.includes("link-support-filetype") !== true
+  ) {
+    throw new NativeCodegenError(
+      "SC3002",
+      "the installed LLVM native helper does not support 'link-support --filetype'",
+      "unsupported_feature",
+    );
+  }
+  const input = join(scratchDir, "program.ll");
+  if (isLlvmFile(llvm)) await copyFile(llvm.file, input);
+  else await writeLlvmSource(input, llvm, 0o600);
+  const helperTarget =
+    target.llvmTriple === "wasm32-unknown-unknown" &&
+    !helper.identity.version.supported_targets.includes("wasm32-unknown-unknown")
+      ? "wasm32-unknown-wasi"
+      : target.llvmTriple;
+  await mkdir(dirname(outputPath), { recursive: true });
+  await invoke(helper.binaryPath, [
+    "link-support",
+    "--input",
+    input,
+    "--output",
+    outputPath,
+    "--target",
+    helperTarget,
+    ...(fileType === "ir" ? [] : ["--filetype", fileType]),
+    ...bitcode.flatMap((unit) => ["--bitcode", unit]),
+  ]);
+}
+
+/** Links into a kept-export program the runtime bodies it reaches, from the
+ * library flavor's unit bitcode (the helper's `link-support`), and answers
+ * the linked module's text: the artifact's whole code, which its object
+ * compile and its audit read. `scratchDir` is the caller's private directory. */
+export async function linkNativeSupport(
+  llvm: LlvmInput,
+  bitcode: readonly string[],
+  scratchDir: string,
+  targetOverride?: NativeTargetSpec,
+): Promise<string> {
+  const output = join(scratchDir, "support.ll");
+  await linkNativeSupportToFile(llvm, bitcode, output, scratchDir, targetOverride);
+  return readFile(output, "utf8");
+}
+
+export interface OptimizeNativeIrOptions {
+  readonly outputPath: string;
+  readonly llvm: LlvmInput;
+  readonly sourcePath?: string;
+  readonly optimization?: NativeCodegenOptions["optimization"];
+  readonly fileType?: "ir" | "bc";
+  readonly jobs?: number;
+  readonly partitions?: number;
+  readonly target?: NativeTargetSpec;
+  readonly resolvePackageJson?: (specifier: string) => string;
+  readonly helperHost?: NativeCodegenOptions["helperHost"];
+}
+
+/** Runs LLVM middle-end optimization on an IR or bitcode input through the
+ * helper's `optimize` subcommand, using parallel ThinLTO partitions on large
+ * modules and merging the optimized result back into a single IR or bitcode
+ * file at `options.outputPath`. When `options.partitions` is omitted, the
+ * helper's `chooseOptimizePartitions` is the single authority for sizing. */
+export async function optimizeNativeIr(options: OptimizeNativeIrOptions): Promise<void> {
+  const target = options.target ?? nativeCodegenTarget();
+  if (target === null) {
+    throw new NativeCodegenError(
+      "SC3002",
+      nativeCodegenTargetRefusal() ?? "native IR optimization is unsupported for this target",
+      "unsupported_target",
+    );
+  }
+  const helper = await resolveHelper(target, options.resolvePackageJson, options.helperHost);
+  if (helper.identity.version.features?.includes("optimize") !== true) {
+    throw new NativeCodegenError(
+      "SC3002",
+      "the installed LLVM native helper does not support the 'optimize' subcommand",
+      "unsupported_feature",
+    );
+  }
+  await mkdir(dirname(options.outputPath), { recursive: true });
+  const stage = privateSiblingPath(options.outputPath, `native-opt-${options.fileType ?? "ir"}`);
+  const input = privateSiblingPath(options.outputPath, "native-opt-input");
+  try {
+    if (isLlvmFile(options.llvm)) await copyFile(options.llvm.file, input);
+    else await writeLlvmSource(input, options.llvm, 0o600);
+    const optLevel = options.optimization ?? "2";
+    const helperTarget =
+      target.llvmTriple === "wasm32-unknown-unknown" &&
+      !helper.identity.version.supported_targets.includes("wasm32-unknown-unknown")
+        ? "wasm32-unknown-wasi"
+        : target.llvmTriple;
+    await invoke(helper.binaryPath, [
+      "optimize",
+      "--input",
+      input,
+      "--output",
+      stage,
+      "--filetype",
+      options.fileType ?? "ir",
+      "--target",
+      helperTarget,
+      "--opt-level",
+      optLevel,
+      "--relocation-model",
+      target.relocationModel,
+      "--diagnostic-format",
+      "json",
+      ...(options.partitions === undefined ? [] : ["--partitions", String(options.partitions)]),
+      ...(options.sourcePath === undefined ? [] : ["--source-path", options.sourcePath]),
+      ...(options.jobs === undefined ? [] : ["--jobs", String(options.jobs)]),
+    ]);
+    const emitted = await stat(stage).catch(() => null);
+    if (emitted === null || !emitted.isFile() || emitted.size === 0) {
+      throw new NativeCodegenError(
+        "SC3004",
+        "LLVM native helper completed without producing a non-empty optimized artifact",
+        "empty_output",
+      );
+    }
+    await chmod(stage, artifactMode());
+    await rename(stage, options.outputPath);
+  } finally {
+    await Promise.all([
+      rm(stage, { force: true }).catch(() => undefined),
+      rm(input, { force: true }).catch(() => undefined),
+    ]);
   }
 }
 
@@ -570,6 +771,12 @@ export async function emitNativeArtifact(
   try {
     if (isLlvmFile(options.llvm)) await copyFile(options.llvm.file, input);
     else await writeLlvmSource(input, options.llvm, 0o600);
+    const helperTarget =
+      target.llvmTriple === "wasm32-unknown-unknown" &&
+      !helper.identity.version.supported_targets.includes("wasm32-unknown-unknown")
+        ? "wasm32-unknown-wasi"
+        : target.llvmTriple;
+    const codegenThreads = options.codegenThreads ?? nativeCodegenThreadsFromEnv();
     const { stdout } = await invoke(helper.binaryPath, [
       "emit",
       "--input",
@@ -578,7 +785,7 @@ export async function emitNativeArtifact(
       "--filetype",
       options.outputKind,
       "--target",
-      target.llvmTriple,
+      helperTarget,
       "--opt-level",
       options.optimization ?? "2",
       "--relocation-model",
@@ -599,6 +806,14 @@ export async function emitNativeArtifact(
               }),
             ),
           ]),
+      ...(codegenThreads === undefined ||
+      helper.identity.version.features?.includes("codegen-threads") !== true
+        ? []
+        : ["--codegen-threads", String(codegenThreads)]),
+      ...(options.disableLlvmPasses === true &&
+      helper.identity.version.features?.includes("disable-llvm-passes") === true
+        ? ["--disable-llvm-passes"]
+        : []),
       ...(partitionCache === null ? [] : ["--cache-dir", partitionCache]),
       ...(dispatchOpt === undefined ? [] : ["--dispatch-opt", dispatchOpt]),
       ...nativeProfileHelperArgs(options.profile),

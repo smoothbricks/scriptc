@@ -10,7 +10,8 @@ import {
   type IrFunction,
   type IrStmt,
 } from "../../ir/ir.js";
-import { ReferenceEffects, VirtualTargets, preservesRegexInputs } from "./reference-effects.js";
+import { VirtualTargets } from "../../ir/virtual-targets.js";
+import { ReferenceEffects, preservesRegexInputs } from "./reference-effects.js";
 
 const loc = { file: "effects.ts", start: 0, end: 0 };
 const number: IrExpr = { kind: "numLit", value: 1, type: F64, loc };
@@ -212,6 +213,15 @@ test("virtual calls preserve references only when every reachable override does"
   expect(targets.targets("B", "run")).toEqual(["%A.run", "%C.run"]);
   expect(targets.targets("A", "size")).toEqual(["%B.size"]);
   expect(targets.targets("D", "run")).toEqual(["%A.run"]);
+  // An abstract re-declaration over a concrete ancestor: a subclass without
+  // its own body (F) still dispatches to A.run, as its vtable does.
+  const redeclared = new VirtualTargets([
+    ...classes,
+    cls("E", ["run"], "A", { abstract: true, abstractMethods: ["run"] }),
+    cls("F", [], "E"),
+    cls("G", ["run"], "E"),
+  ]);
+  expect(redeclared.targets("E", "run")).toEqual(["%A.run", "%G.run"]);
   expect(
     new VirtualTargets([...classes, cls("E", ["run"], "D", { runtime: true })]).targets("A", "run"),
   ).toBe(null);

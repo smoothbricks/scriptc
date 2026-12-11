@@ -24,6 +24,16 @@ export interface SrcLoc {
   end: number;
 }
 
+/** A source file the module was lowered from in a rewritten form (the
+ * declaration-typed boundary's casts, frontend/decl-projection.ts). The
+ * module's locations in `file` are offsets of the rewritten text; `text` is
+ * the file as written and `edits` the rewrite, as triples in source order:
+ * the written range [start, end) became `length` code units. */
+export interface IrWrittenSource {
+  file: string;
+  text: string;
+  edits: number[];
+}
 /* ── types ─────────────────────────────────────────────────────────────── */
 
 /** Numeric typed-array element kinds with a native representation. BigInt
@@ -308,6 +318,7 @@ export type IrType =
    * digest state owns no script values and cannot participate in a cycle. */
   | { kind: "cryptoHash" }
   | { kind: "cryptoHmac" }
+
   /** Heap, refcounted closure. `rest` marks a variadic function value.
    * `restAbi: "typed"` spells one trailing typed array in `params`; static
    * call sites pack their surplus arguments into it before `callValue`.
@@ -435,7 +446,9 @@ export type IrType =
    * Unlike undefinedT it is JSON-representable: JSON `null` matches a
    * nullT arm in dynCheck, and a null-armed union stringifies as `null`. */
   | { kind: "nullT" }
-  | { kind: "void" }; // return position only
+  | { kind: "void" } // return position only
+  /** A native Map/Set cursor: the existing live, counted iterator value, never a fiber. */
+  | { kind: "collectionIterator"; elem: "f64" | "string" | "bool" };
 
 const POINTER_HANDLE_KINDS = [
   "stats",
@@ -457,6 +470,8 @@ const POINTER_HANDLE_KINDS = [
   "secureCtx",
   "cryptoHash",
   "cryptoHmac",
+
+  "collectionIterator",
   "fsWatcher",
   "watchEvents",
   "statWatcher",
@@ -551,6 +566,8 @@ export const RUNTIME_RC_STEMS: Record<IrType["kind"], string> = {
   secureCtx: "scr_secure_ctx",
   cryptoHash: "scr_crypto_hash",
   cryptoHmac: "scr_crypto_hash",
+
+  collectionIterator: "scr_dyn",
   func: "scr_closure",
   object: "",
   classval: "scr_classobj",
@@ -664,6 +681,39 @@ export const HTTPCLIENTREQ_T: IrType = { kind: "httpClientReq" };
 export const SECURECTX_T: IrType = { kind: "secureCtx" };
 export const CRYPTOHASH_T: IrType = { kind: "cryptoHash" };
 export const CRYPTOHMAC_T: IrType = { kind: "cryptoHmac" };
+
+/** The native cursor owns the collection, but that edge is not traced.
+ * Only scalar backing slots can prove there is no way back to the cursor.
+ * A record with only scalar fields can still keep undeclared own values. */
+export function collectionCursorBackingClosed(collection: IrType): boolean {
+  const scalar = (type: IrType): boolean => {
+    switch (type.kind) {
+      case "f64":
+      case "bool":
+      case "bigint":
+      case "string":
+      case "symbol":
+      case "nullT":
+      case "undefinedT":
+        return true;
+      default:
+        return false;
+    }
+  };
+  return (
+    (collection.kind === "set" && scalar(collection.elem)) ||
+    (collection.kind === "map" && scalar(collection.key) && scalar(collection.value))
+  );
+}
+
+export type CollectionIteratorType = Extract<IrType, { kind: "collectionIterator" }>;
+export const COLLECTION_ITERATORS: Readonly<
+  Record<CollectionIteratorType["elem"], CollectionIteratorType>
+> = {
+  f64: { kind: "collectionIterator", elem: "f64" },
+  string: { kind: "collectionIterator", elem: "string" },
+  bool: { kind: "collectionIterator", elem: "bool" },
+};
 export const FSWATCHER_T: IrType = { kind: "fsWatcher" };
 export const WATCHEVENTS_T: IrType = { kind: "watchEvents" };
 export const STATWATCHER_T: IrType = { kind: "statWatcher" };
@@ -1029,6 +1079,7 @@ export const RECORD_VIEW_LEAF_KINDS: ReadonlySet<IrType["kind"]> = new Set<IrTyp
 ]);
 
 export function typeKey(t: IrType): string {
+  if (t.kind === "collectionIterator") return "collectionIterator:" + t.elem;
   if (HANDLE_KINDS.has(t.kind)) return t.kind;
   switch (t.kind) {
     case "f64":
@@ -1190,6 +1241,8 @@ export function typeEquals(a: IrType, b: IrType): boolean {
       return b.kind === "union" && a.unionId === b.unionId;
     case "promise":
       return b.kind === "promise" && typeEquals(a.inner, b.inner);
+    case "collectionIterator":
+      return b.kind === "collectionIterator" && a.elem === b.elem;
     case "generator":
       return (
         b.kind === "generator" &&
@@ -1294,6 +1347,12 @@ export interface IrModule {
    * package, version, suggested range, selector, where it is declared,
    * declared type. */
   declOrigins?: string[];
+  /** The files the module was lowered from in a rewritten form. Every
+   * location the build names to another tool (an artifact origin, a proof
+   * certificate's span) is read through them as an offset of the text as
+   * written (backend/source-locations.ts). Absent when no file was
+   * rewritten. */
+  writtenSources?: IrWrittenSource[];
   /** The program constructs LifetimeRegion (@scriptc/experimental): every
    * ProgramLifetime instance lives in a counted region (the region.*
    * intrinsics; backend/llvm/regions.ts). */
@@ -1332,13 +1391,21 @@ export interface IrModule {
    * collector header (backend/weak-keys.ts). Sorted; absent when the
    * program has no such call. */
   weakKeys?: string[];
-  /** A JavaScript source may resize, grow or detach an ArrayBuffer
-   * (frontend/lowering/buffers.ts `mutableBuffers`): a view's ScrBytes header
-   * is no longer fixed at construction, so bytes header loads keep their
-   * alias tag but lose `!invariant.load`, and typed-array loop versioning
-   * (bytes-loop-versions.ts) is off for this program. Absent in every other
-   * program, whose IR and LLVM are unchanged. */
+  /** A view's ScrBytes header (length, data pointer) may change under a
+   * call after its construction: a JavaScript source may resize, grow or
+   * detach an ArrayBuffer (frontend/lowering/buffers.ts `mutableBuffers`),
+   * or the program calls the `released_by` binding of an FFI borrowed-bytes
+   * return, which detaches that owner's views (ffi-manifest.ts format 8).
+   * Bytes header loads keep their alias tag but lose `!invariant.load`, and
+   * typed-array loop versioning (bytes-loop-versions.ts) is off for this
+   * program. Absent in every other program, whose IR and LLVM are
+   * unchanged. */
   bytesHeadersMutable?: true;
+  /** The JavaScript views registry (scr_js_buffers.c) is armed: the
+   * `mutableBuffers` fact. View operations then report Node's TypeError on
+   * a detached or out-of-bounds view (`byteLength`, `byteOffset`, every
+   * runtime view operation may throw). Implies bytesHeadersMutable. */
+  bytesViewsRegistry?: true;
   /** typeKeys of the array types whose values the program may freeze
    * (frontend frozen-records.ts): their writes test the array's frozen bit
    * (SCR_ARR_FROZEN) and throw Node's TypeError when it is set. */
@@ -1413,6 +1480,17 @@ export interface IrModule {
    * prototype whose closure captures the array forms a cycle the collector
    * can reclaim. Only programs that prototype an array of the kind pay. */
   prototypeOverrideArrayKinds?: number[];
+  /** `--keep-exports`: entry module's exported function names kept alive and
+   * emitted as global symbols in `--emit=obj`/`--emit=asm`/`--emit=llvm`. */
+  exportedFunctions?: string[];
+  /** Thread-instanced state: the program TU's mutable statics — module
+   * globals, run-once guards, and the lazily-compiled regex literal caches —
+   * are thread-local storage, matching the runtime units compiled with
+   * -DSCR_THREAD_INSTANCES: one full runtime instance per thread, each
+   * initialized by its own call of the module's initializer. Set from a
+   * library profile's abi.instance_per_thread, or for a kept-export artifact
+   * that carries its support closure (--thread-instances). */
+  threadInstances?: true;
 }
 
 /** A WebAssembly module whose bytes the build saw, validated within the
@@ -1445,6 +1523,17 @@ export interface IrContracts {
   /** Int32 locals (`${function}\0${localId}`, including every capture of a
    * captured binding) and module globals (`\0${globalId}`). */
   int32Locals?: string[];
+  /** UInt64 parameters: `${function}\0${localId}`. */
+  uint64Params?: string[];
+  /** Functions whose result is an unboxed unsigned 64-bit integer (UInt64). */
+  uint64Returns?: string[];
+  /** UInt64 locals (`${function}\0${localId}`) and module globals (`\0${globalId}`). */
+  uint64Locals?: string[];
+  /** UInt64 fields of record shapes (`${shapeId}\0${field}`): every record
+   * literal of the shape gives the field a UInt64, so a record union returned
+   * in registers holds it as an `i64` (llvm/record-union-abi.ts). A heap
+   * record of the shape still holds a BigInt. */
+  uint64Fields?: string[];
   /** Number-array slots whose arrays hold only int32 elements (Int32[]):
    * every element store into any array that can reach them was proven an
    * int32, so a present element read through them is an int32 (holes and
@@ -1455,6 +1544,8 @@ export interface IrContracts {
   int32Elements?: string[];
   /** Functions that cannot throw (NoThrow). */
   noThrow?: string[];
+  /** Functions whose TypedArray / DataView accesses omit bounds checks (CheckFree / @checkfree). */
+  checkFree?: string[];
   /** Acyclic classes and object types, as cycle-analysis units
    * (`object:<class>`, `record:<id>`, `union:<id>`): proven unable to lie
    * on a reference cycle, so they carry no cycle header. */
@@ -1480,6 +1571,10 @@ export interface IrContracts {
    * drops their reference count and frees a subtree through its owner. A
    * class the proof rejects is a compile error (SC7010). */
   singleOwner?: string[];
+  /** Parameters of kept exports that are arrays of typed arrays and that no
+   * write and no unchecked escape reaches through any reference
+   * (`${function}\0${index}`): contracts/check.ts checkImmutableParams. */
+  immutableParams?: string[];
 }
 
 export type IrFfiValueParamClass =
@@ -1625,23 +1720,39 @@ export function ffiSourceParamTypes(params: readonly IrFfiParam[]): IrType[] {
   });
 }
 
+/** Format 8's borrowed-bytes return: a Uint8Array (or null) aliasing native
+ * memory named by argument `owner`, valid until a call of `releasedBy` with
+ * the same value. */
+export interface IrFfiBorrowedBytes {
+  borrowedBytes: { owner: number; releasedBy: string };
+}
+
+export function isFfiBorrowedReturn(
+  returns: IrFfiReturnClass | IrFfiBorrowedBytes,
+): returns is IrFfiBorrowedBytes {
+  return typeof returns === "object";
+}
+
 /** One outbound native FFI declaration. Format 1 contains only value
  * classes. Format 2 additionally carries exact-position callback/context
  * entries. Format 3 adds callback copy-in cstrings and spans. Format 4 adds
- * retained callbacks and resolved release entries. Outer string/bytes
- * values still expand to pointer+length pairs; callbacks, releases, and
- * contexts are each one native pointer slot. */
+ * retained callbacks and resolved release entries. Format 8 adds the
+ * borrowed-bytes return. Outer string/bytes values still expand to
+ * pointer+length pairs; callbacks, releases, and contexts are each one
+ * native pointer slot. */
 export interface IrFfiImport {
   /** The signature-only ambient TypeScript binding name. */
   name: string;
   /** The external C symbol. */
   symbol: string;
+  /** WebAssembly import module name (defaults to "env" on wasm32 targets). */
+  wasmModule?: string;
   /** Exact node:ffi.dlopen library name when exposed as a checked callable. */
   library?: string;
   callbackOperation?: "register" | "release";
   callbackTarget?: string;
   params: IrFfiParam[];
-  returns: IrFfiReturnClass;
+  returns: IrFfiReturnClass | IrFfiBorrowedBytes;
 }
 
 /** One export-map entry, resolved: the external ccc symbol, the IR
@@ -1735,12 +1846,6 @@ export interface IrLibSection {
   /** The declared result-arena reset entry; null selects the auto-reset
    * posture (every entry prologue resets the arena). */
   resultResetSymbol: string | null;
-  /** Thread-instanced state (the profile's abi.instance_per_thread): both
-   * backends emit the program TU's mutable statics — module globals,
-   * run-once guards, and the lazily-compiled regex literal caches — as
-   * thread-local storage, matching the runtime objects compiled with
-   * -DSCR_THREAD_INSTANCES: one full instance per embedder thread. */
-  threadInstances: boolean;
   /** The host-callback registration symbol; present exactly when
    * `callbacks` is (the profile pairs them — SC4001 otherwise). Both
    * fields stay ABSENT on callback-free profiles so their serialized IR
@@ -2375,6 +2480,12 @@ export interface IrFunction {
   name: string;
   /** Source function name for native error stack frames. */
   sourceName?: string;
+  /** The source function whose code a function the compiler made runs,
+   * when that is not the function's own location: a lone array call's loop
+   * stands in its inlined callback. Its artifact origin names this
+   * declaration; `loc`, its debug position and its certificate binding stay
+   * its own. */
+  origin?: SrcLoc;
   /** The function's JavaScript `name` when it differs from sourceName: an
    * object literal's method. Present only in modules that box function
    * values into checked values (function-names.ts). */
@@ -2500,6 +2611,15 @@ export interface IrParam {
    * names a present element. Specialized calls set it (constant-length
    * clones); every other caller leaves it off. */
   constLength?: number;
+  /** The hidden ABI slot of a defaulted parameter `x: T = e` whose body copy is the local with this id: the lowerer
+   * builds the prologue `const x = slot is undefined ? e : narrow(slot)`, and nothing else sets this. A parameter the
+   * program declared (optional, or a union with undefined) never has it, whatever its uses look like. */
+  defaultOf?: string;
+  /** Passed by pointer to the caller's mutable storage cell (used for
+   * non-escaping mutable captures threaded into specialized direct callbacks):
+   * - `"slot"`: raw `ptr` to an unboxed caller stack slot (`alloca llType(type)`).
+   * - `"box"`: borrowed `ptr` to a caller-owned `%ScrBox`. */
+  byRef?: "slot" | "box";
 }
 
 export interface IrGlobal {
@@ -2536,6 +2656,12 @@ export interface IrLocal {
    * (a shared binding — mutations are visible through every capture). All
    * access, including in the declaring function, goes through the box. */
   boxed?: true;
+  /** Paired with `boxed`: the binding's address never escapes its declaring
+   * frame (only passed to `byRef: "slot"` parameters, never captured by a
+   * surviving `closure` or `classRef`), so it lives directly in a typed stack
+   * slot (`alloca llType(type)`) with ordinary scope cleanup instead of a
+   * `%ScrBox`. */
+  stackCell?: true;
   /** A forward-captured lexical binding (a function declared BEFORE the binding it
    * captures): the box is allocated TDZ-empty at scope entry (a `varDecl`
    * with `init: null`) so earlier closures can capture it, and the source
@@ -3053,7 +3179,12 @@ export type IrStrIntrinsicMethod =
  * DataView(x.buffer, byteOffset?, byteLength?)`) takes the BYTES value x
  * as the receiver (the frontend peels the syntactic `.buffer`) and 0–2
  * f64 args (omitted args OMITTED, like slice) → a fresh bytes<u8> view
- * retaining x's owner, THROWS Node's RangeErrors on bad indices; the
+ * retaining x's owner, THROWS Node's RangeErrors on bad indices;
+ * `bufferView` (`new T(buffer, byteOffset?, length?)` over a buffer that
+ * never exists as a value) takes that buffer's storage as the receiver and
+ * the same 0–2 f64 args → a fresh bytes<elem> view of the result's element
+ * kind retaining the storage's owner, THROWING V8's RangeErrors of
+ * InitializeTypedArrayFromArrayBuffer in its order; the
  * `dvGet*` getters take one f64 byte offset plus, on the multi-byte kinds,
  * an optional bool littleEndian (omitted = big-endian, the JS default) →
  * f64, THROWING Node's constant "Offset is outside the bounds of the
@@ -3157,6 +3288,7 @@ export type IrBytesIntrinsicMethod =
   | "writeStr"
   | "byteOffset"
   | "dataViewNew"
+  | "bufferView"
   | "dvGetUint8"
   | "dvGetInt8"
   | "dvGetUint16"
@@ -3200,6 +3332,7 @@ export const MAY_THROW_BYTES_METHODS: ReadonlySet<IrBytesIntrinsicMethod> = new 
   "swap64",
   "writeStr",
   "dataViewNew",
+  "bufferView",
   "dvGetUint8",
   "dvGetInt8",
   "dvGetUint16",
@@ -4577,6 +4710,33 @@ export type IrExpr =
         /* @scriptc/threads publish(value): one argument, the result is the
          * same value (and type); its graph becomes immortal and immutable. */
         | "threads.publish"
+        /* @scriptc/experimental comptimeHoleU32(tagLo, tagHi): emits an ARM64
+         * `movz`/`movk` 32-bit immediate hole for copy-and-patch stencils, or
+         * the packed u32 constant on non-ARM64 targets. */
+        | "experimental.comptimeHoleU32"
+        | "experimental.popcnt32"
+        | "experimental.ctz32"
+        | "experimental.popcnt64"
+        | "experimental.ctz64"
+        | "experimental.probeEnabled"
+        | "experimental.probeFire"
+        | "experimental.pointerSize"
+        | "experimental.wasmMemorySize"
+        | "experimental.wasmMemoryGrow"
+        | "experimental.wasmLinearMemoryView"
+        | "experimental.externalBytesView"
+        | "experimental.updateExternalBytesView"
+        /* A proven first-equal byte search (backend/llvm/byte-searches.ts):
+         * bytes.firstEqual (receiver bytes, base f64, end f64, needle f64,
+         * width numLit 4 | 16, tail numLit 1 when `base + width` is proven
+         * within the receiver's length, else 0) → f64. The first `i` in
+         * `[base, end)` whose byte equals `needle` answers `i - base`, no
+         * such byte -1 (a needle that is no integer in 0..255 equals none),
+         * and -2 when the run-time placement or a shared backing sends the
+         * search to its scalar loop. Only the byte search lowering makes it,
+         * for a loop whose facts prove `0 <= base <= end <= base + width`.
+         * It reads the receiver and never throws. */
+        | "bytes.firstEqual"
         /* LifetimeRegion (@scriptc/experimental), in modules with
          * lifetimeRegions: region.create () → f64, a fresh region id;
          * region.enter (f64 id) → void makes it the thread's current

@@ -70,7 +70,12 @@
  *            declared native ABI classes (SC5003), native toolchain
  *            failures while applying a valid profile (SC5004), and a
  *            binding the program does not declare, which is a warning
- *            (SC5005)
+ *            (SC5005), and a borrowed-bytes view that escapes its owner's
+ *            lifetime: stored in a field (SC5006), a collection (SC5007) or a
+ *            module binding (SC5008), live across an await (SC5009) or a yield
+ *            (SC5010), captured by a closure that is stored or retained
+ *            (SC5011), used after its owner's release (SC5012), or passed
+ *            where the compiler cannot show it is not retained (SC5013)
  *   SC6xxx  divergences: the program compiles, but the native binary can
  *            behave differently from Node at this site — WARNINGS, never
  *            build failures (coverage --fail-on=divergences opts in):
@@ -221,7 +226,8 @@ export type TypeFailureFamily =
   | "thenable"
   | "record-member"
   | "unsupported"
-  | "dyn-field-policy";
+  | "dyn-field-policy"
+  | "runtime-symbol-brand";
 
 /** A type failure's structured payload: what the commit points of the
  * localized-failure design inspect (PoisonError.failure carries the same
@@ -1245,7 +1251,8 @@ export function ffiSignatureDiag(name: string, detail: string, loc: SrcLoc): Scr
       "(Uint8Array/Buffer); format 2 also accepts call-scoped callback descriptors with explicit context slots; " +
       "format 3 callback parameters additionally accept cstring/string (TypeScript string) and bytes (Uint8Array); " +
       "format 4 adds retained callback descriptors and explicit release references; " +
-      "return classes: f64/u8/u32/i32, bool, and void",
+      "return classes: f64/u8/u32/i32, bool, and void; " +
+      "format 8 adds borrowed-bytes returns, declared as 'Uint8Array | null'",
   };
 }
 
@@ -1261,6 +1268,50 @@ export function ffiNativeBuildDiag(detail: string, profilePath: string): ScrDiag
     hint:
       "check that every native symbol and system library exists, archive/object ordering is correct, " +
       "and each input matches the selected target",
+  };
+}
+
+/** How a borrowed-bytes view leaves its owner's lifetime
+ * (frontend/lowering/borrowed-views.ts). */
+export type BorrowedViewEscape =
+  | "field"
+  | "collection"
+  | "module"
+  | "await"
+  | "yield"
+  | "closure"
+  | "released"
+  | "retained";
+
+const BORROWED_VIEW_CODES = {
+  field: "SC5006",
+  collection: "SC5007",
+  module: "SC5008",
+  await: "SC5009",
+  yield: "SC5010",
+  closure: "SC5011",
+  released: "SC5012",
+  retained: "SC5013",
+} as const satisfies Record<BorrowedViewEscape, DiagnosticCode>;
+
+/** SC5006-SC5013 — a view an FFI borrowed-bytes binding returned is
+ * second-class: it may be read, written through,
+ * passed down and returned, never kept past its owner. `origin` names the
+ * borrowing call; `detail` says how the view escapes. */
+export function borrowedViewDiag(
+  escape: BorrowedViewEscape,
+  origin: string,
+  detail: string,
+  loc: SrcLoc,
+): ScrDiagnostic {
+  return {
+    code: BORROWED_VIEW_CODES[escape],
+    message: `the view borrowed from ${origin} ${detail}`,
+    loc,
+    hint:
+      "a borrowed view is valid only until its owner is released: read it, write through it, " +
+      "pass it down to a function that does not keep it, or return it; to keep the bytes, copy them " +
+      "(new Uint8Array(view)) or the numbers read from them",
   };
 }
 
@@ -1735,6 +1786,22 @@ export function intersectionTypeDiag(typeText: string, loc: SrcLoc): ScrDiagnost
     loc,
     milestone: "M2",
     hint: "restate the intersection as a single interface or type literal with the combined members; mixin-produced intersections compile where the mixin chain pins one instantiation",
+  };
+}
+
+/** An object type carrying a symbol brand whose key has a run-time value
+ * (`T & { readonly [DYN]: true }` over `const DYN = Symbol.for(...)`). The
+ * brand is a real property of the value, which `DYN in v` reads, and a
+ * record shape holds no symbol-keyed member: erasing it would answer such
+ * tests wrongly, so the type is refused. A brand over a key declared without
+ * a value (`declare const BRAND: unique symbol`) is phantom and erased. */
+export function runtimeSymbolBrandDiag(typeText: string, key: string, loc: SrcLoc): ScrDiagnostic {
+  return {
+    code: "SC2022",
+    message: `values of type '${typeText}' cannot be compiled: its brand member '[${key}]' is keyed by a symbol with a run-time value, and no record representation holds a symbol-keyed member`,
+    loc,
+    milestone: "M2",
+    hint: `declare the brand's key without a value ('declare const ${key}: unique symbol') when the brand is a type-level marker, or carry the distinction the brand tests in a class or a discriminant field`,
   };
 }
 

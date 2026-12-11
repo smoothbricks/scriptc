@@ -4,6 +4,8 @@ import { afterAll, expect, test } from "vitest";
 import * as ts from "../frontend/ts7/adapter.js";
 import { BOOL, F64, VOID, type IrExpr, type IrModule, type IrStmt, type IrType } from "./ir.js";
 import {
+  EXPR_KIND_FIRST_BYTE,
+  STMT_KIND_FIRST_BYTE,
   everyModuleNode,
   everyTypeChild,
   everyExpr,
@@ -347,4 +349,38 @@ test("type traversal visits all structural children and leaves named shapes as r
       expect(count).toBe(stop + 1);
     }
   }
+});
+
+test("first-byte dispatch tables match every IR expr and stmt kind and dispatch without unhandled errors", () => {
+  const noop = () => true;
+  const stub = new Proxy<Record<string, unknown>>(
+    {},
+    {
+      get(target, prop) {
+        if (prop in target) return target[prop as string];
+        return undefined;
+      },
+    },
+  );
+  const dispatchMustNotBeUnhandled = (run: () => void) => {
+    try {
+      run();
+    } catch (err) {
+      if (err instanceof Error && err.message === "unhandled IR node") throw err;
+    }
+  };
+  for (const [kind, code] of Object.entries(EXPR_KIND_FIRST_BYTE)) {
+    expect(code).toBe(kind.charCodeAt(0));
+    dispatchMustNotBeUnhandled(() =>
+      everyExprChild(Object.assign(Object.create(stub), { kind }) as IrExpr, noop, noop),
+    );
+  }
+  for (const [kind, code] of Object.entries(STMT_KIND_FIRST_BYTE)) {
+    expect(code).toBe(kind.charCodeAt(0));
+    dispatchMustNotBeUnhandled(() =>
+      everyStmtChild(Object.assign(Object.create(stub), { kind }) as IrStmt, noop, noop),
+    );
+  }
+  expect(Object.keys(EXPR_KIND_FIRST_BYTE).length).toBeGreaterThanOrEqual(99);
+  expect(Object.keys(STMT_KIND_FIRST_BYTE).length).toBeGreaterThanOrEqual(27);
 });

@@ -233,6 +233,8 @@ export function everyTypeChild(node: IrType, visit: (node: IrType) => boolean): 
     case "secureCtx":
     case "cryptoHash":
     case "cryptoHmac":
+
+    case "collectionIterator":
     case "object":
     case "classval":
     case "moduleNs":
@@ -316,6 +318,112 @@ export interface IrTransform {
   expr: (expr: IrExpr) => IrExpr;
   stmt: (stmt: IrStmt) => IrStmt;
 }
+
+/** Compile-time exhaustiveness witness for `everyExprChild`: adding a new
+ * `IrExpr` variant fails type-checking here so the first-byte jump table
+ * below cannot silently drift out of sync with `ir.ts`. */
+export const EXPR_KIND_FIRST_BYTE = {
+  varRef: 118,
+  viewOf: 118,
+  viewSource: 118,
+  virtualCall: 118,
+  call: 99,
+  closure: 99,
+  chainRecv: 99,
+  classRef: 99,
+  callValue: 99,
+  constCell: 99,
+  caughtTest: 99,
+  caughtNarrow: 99,
+  caughtCheck: 99,
+  caughtToDyn: 99,
+  dynFrom: 100,
+  dynCheck: 100,
+  dynTest: 100,
+  downcast: 100,
+  dynHasKey: 100,
+  dynDestrCheck: 100,
+  dynIterN: 100,
+  dynCall: 100,
+  dynScalarEq: 100,
+  dynInvoke: 100,
+  dynArrLit: 100,
+  dynObjLit: 100,
+  dynKeyGet: 100,
+  strLit: 115,
+  selfRef: 115,
+  strEq: 115,
+  strConcat: 115,
+  strCmp: 115,
+  seqExpr: 115,
+  strIntrinsic: 115,
+  setIntrinsic: 115,
+  setNew: 115,
+  libCall: 108,
+  logical: 108,
+  fieldGet: 102,
+  fieldIncDec: 102,
+  ffiCall: 102,
+  fieldAbsent: 102,
+  recordGet: 114,
+  recordOvfKeys: 114,
+  recordNullProto: 114,
+  recordHas: 114,
+  recordLit: 114,
+  recordClone: 114,
+  recordKeyGet: 114,
+  recordOvfHas: 114,
+  regexLit: 114,
+  regexIntrinsic: 114,
+  unitLit: 117,
+  upcast: 117,
+  unionWrap: 117,
+  unionRetype: 117,
+  unionNarrow: 117,
+  unionDisc: 117,
+  unionIsTag: 117,
+  unary: 117,
+  unionFuncEq: 117,
+  unionKeyGet: 117,
+  unionEq: 117,
+  arrayGet: 97,
+  arrayHas: 97,
+  arrayState: 97,
+  arrIntrinsic: 97,
+  arrayLit: 97,
+  assignExpr: 97,
+  awaitExpr: 97,
+  awaitUnionExpr: 97,
+  arrayNewLen: 97,
+  boolLit: 98,
+  bin: 98,
+  bytesIntrinsic: 98,
+  bytesNew: 98,
+  ternary: 116,
+  toBool: 116,
+  toString: 116,
+  templateStrings: 116,
+  numLit: 110,
+  nullish: 110,
+  new: 110,
+  newValue: 110,
+  newPromise: 110,
+  intrinsic: 105,
+  incDec: 105,
+  instanceOf: 105,
+  instanceOfValue: 105,
+  moduleNsRef: 109,
+  mapIntrinsic: 109,
+  mapNew: 109,
+  orDefault: 111,
+  optChain: 111,
+  promiseWithResolvers: 112,
+  promiseVoidWiden: 112,
+  arrayRetype: 97,
+  genResume: 103,
+  jsonStringify: 106,
+  yieldExpr: 121,
+} as const satisfies Record<IrExpr["kind"], number>;
 
 /** Visit immediate children, stopping on the first false result. */
 export function everyExprChild(
@@ -538,9 +646,41 @@ export function everyExprChild(
     case "jsonStringify":
       return expr(node.value);
   }
-  node satisfies never;
   throw new Error("unhandled IR node");
 }
+
+/** Compile-time exhaustiveness witness for `everyStmtChild`: adding a new
+ * `IrStmt` variant fails type-checking here so the first-byte jump table
+ * below cannot silently drift out of sync with `ir.ts`. */
+export const STMT_KIND_FIRST_BYTE = {
+  return: 114,
+  recordSet: 114,
+  recordKeySet: 114,
+  recordKeyDelete: 114,
+  runtimeFence: 114,
+  rethrow: 114,
+  if: 105,
+  varDecl: 118,
+  exprStmt: 101,
+  assign: 97,
+  arraySet: 97,
+  arraySetLength: 97,
+  arraySetUndefined: 97,
+  arrayDelete: 97,
+  block: 98,
+  break: 98,
+  bytesSet: 98,
+  fieldSet: 102,
+  for: 102,
+  forOf: 102,
+  while: 119,
+  doWhile: 100,
+  switch: 115,
+  continue: 99,
+  throw: 116,
+  tryCatch: 116,
+  genBindBarrier: 103,
+} as const satisfies Record<IrStmt["kind"], number>;
 
 /** Visit immediate children, stopping on the first false result. */
 export function everyStmtChild(
@@ -548,86 +688,112 @@ export function everyStmtChild(
   expr: (expr: IrExpr) => boolean,
   stmt: (stmt: IrStmt) => boolean,
 ): boolean {
-  // The most common node kinds come first: the engine tests string cases
-  // one after another, in source order.
-  switch (node.kind) {
-    case "return":
-      return node.value === null || expr(node.value);
-    case "if":
-      return (
-        expr(node.cond) &&
-        everyOf(node.then, stmt) &&
-        (node.else_ === null || everyOf(node.else_, stmt))
-      );
-    case "varDecl":
-      return node.init === null || expr(node.init);
-    case "exprStmt":
-      return expr(node.expr);
-    case "assign":
-      return expr(node.value);
-    case "block":
-      return everyOf(node.body, stmt);
-    case "fieldSet":
-      return expr(node.obj) && expr(node.value);
-    case "while":
-      return expr(node.cond) && everyOf(node.body, stmt);
-    case "doWhile":
-      return everyOf(node.body, stmt) && expr(node.cond);
-    case "switch": {
-      if (!expr(node.disc)) return false;
-      const length = node.cases.length;
-      for (let i = 0; i < length; i++) {
-        const child = node.cases[i]!;
-        if (child.test !== null && !expr(child.test)) return false;
-        if (!everyOf(child.body, stmt)) return false;
+  switch (node.kind.charCodeAt(0)) {
+    case 114 /* r */:
+      switch (node.kind) {
+        case "return":
+          return node.value === null || expr(node.value);
+        case "recordSet":
+          return expr(node.obj) && expr(node.value);
+        case "recordKeySet":
+          return expr(node.obj) && expr(node.key) && expr(node.value);
+        case "recordKeyDelete":
+          return expr(node.obj) && expr(node.key);
+        case "runtimeFence":
+        case "rethrow":
+          return true;
       }
-      return true;
-    }
-    case "for":
-      return (
-        (node.init === null || stmt(node.init)) &&
-        (node.cond === null || expr(node.cond)) &&
-        (node.update === null || stmt(node.update)) &&
-        everyOf(node.body, stmt)
-      );
-    case "arraySet":
-      return expr(node.arr) && expr(node.index) && expr(node.value);
-    case "arraySetLength":
-      return expr(node.arr) && expr(node.length);
-    case "arraySetUndefined":
-      return expr(node.arr) && expr(node.index);
-    case "arrayDelete":
-      return expr(node.arr) && expr(node.index);
-    case "bytesSet":
-      return expr(node.arr) && expr(node.index) && expr(node.value);
-    case "forOf":
-      return expr(node.iterable) && everyOf(node.body, stmt);
-    case "recordSet":
-      return expr(node.obj) && expr(node.value);
-    case "recordKeySet":
-      return expr(node.obj) && expr(node.key) && expr(node.value);
-    case "recordKeyDelete":
-      return expr(node.obj) && expr(node.key);
-    case "break":
-      return true;
-    case "continue":
-      return true;
-    case "throw":
-      return expr(node.value);
-    case "runtimeFence":
-      return true;
-    case "genBindBarrier":
-      return true;
-    case "rethrow":
-      return true;
-    case "tryCatch":
-      return (
-        everyOf(node.tryBody, stmt) &&
-        (node.catchBody === null || everyOf(node.catchBody, stmt)) &&
-        (node.finallyBody === null || everyOf(node.finallyBody, stmt))
-      );
+      break;
+    case 105 /* i */:
+      if (node.kind === "if") {
+        return (
+          expr(node.cond) &&
+          everyOf(node.then, stmt) &&
+          (node.else_ === null || everyOf(node.else_, stmt))
+        );
+      }
+      break;
+    case 118 /* v */:
+      if (node.kind === "varDecl") return node.init === null || expr(node.init);
+      break;
+    case 101 /* e */:
+      if (node.kind === "exprStmt") return expr(node.expr);
+      break;
+    case 97 /* a */:
+      switch (node.kind) {
+        case "assign":
+          return expr(node.value);
+        case "arraySet":
+          return expr(node.arr) && expr(node.index) && expr(node.value);
+        case "arraySetLength":
+          return expr(node.arr) && expr(node.length);
+        case "arraySetUndefined":
+        case "arrayDelete":
+          return expr(node.arr) && expr(node.index);
+      }
+      break;
+    case 98 /* b */:
+      switch (node.kind) {
+        case "block":
+          return everyOf(node.body, stmt);
+        case "break":
+          return true;
+        case "bytesSet":
+          return expr(node.arr) && expr(node.index) && expr(node.value);
+      }
+      break;
+    case 102 /* f */:
+      switch (node.kind) {
+        case "fieldSet":
+          return expr(node.obj) && expr(node.value);
+        case "for":
+          return (
+            (node.init === null || stmt(node.init)) &&
+            (node.cond === null || expr(node.cond)) &&
+            (node.update === null || stmt(node.update)) &&
+            everyOf(node.body, stmt)
+          );
+        case "forOf":
+          return expr(node.iterable) && everyOf(node.body, stmt);
+      }
+      break;
+    case 119 /* w */:
+      if (node.kind === "while") return expr(node.cond) && everyOf(node.body, stmt);
+      break;
+    case 100 /* d */:
+      if (node.kind === "doWhile") return everyOf(node.body, stmt) && expr(node.cond);
+      break;
+    case 115 /* s */:
+      if (node.kind === "switch") {
+        if (!expr(node.disc)) return false;
+        const length = node.cases.length;
+        for (let i = 0; i < length; i++) {
+          const child = node.cases[i]!;
+          if (child.test !== null && !expr(child.test)) return false;
+          if (!everyOf(child.body, stmt)) return false;
+        }
+        return true;
+      }
+      break;
+    case 99 /* c */:
+      if (node.kind === "continue") return true;
+      break;
+    case 116 /* t */:
+      switch (node.kind) {
+        case "throw":
+          return expr(node.value);
+        case "tryCatch":
+          return (
+            everyOf(node.tryBody, stmt) &&
+            (node.catchBody === null || everyOf(node.catchBody, stmt)) &&
+            (node.finallyBody === null || everyOf(node.finallyBody, stmt))
+          );
+      }
+      break;
+    case 103 /* g */:
+      if (node.kind === "genBindBarrier") return true;
+      break;
   }
-  node satisfies never;
   throw new Error("unhandled IR node");
 }
 

@@ -9,7 +9,7 @@ set(SCRIPTC_DEFAULT_DATA_LAYOUT
     CACHE STRING "Data layout for SCRIPTC_DEFAULT_TARGET")
 set(SCRIPTC_TARGET_BACKENDS "AArch64;X86;WebAssembly" CACHE STRING
     "Semicolon-separated LLVM target backends compiled into the helper")
-set(SCRIPTC_ALLOWED_TARGETS "arm64-apple-macosx14.0.0,x86_64-apple-macosx14.0.0,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-msvc,wasm32-unknown-wasi,arm64-apple-ios15.0.0,arm64-apple-ios15.0.0-simulator,aarch64-unknown-linux-android26" CACHE STRING
+set(SCRIPTC_ALLOWED_TARGETS "arm64-apple-macosx14.0.0,x86_64-apple-macosx14.0.0,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-msvc,wasm32-unknown-wasi,wasm32-unknown-unknown,arm64-apple-ios15.0.0,arm64-apple-ios15.0.0-simulator,aarch64-unknown-linux-android26" CACHE STRING
     "Comma-separated target triples accepted by this helper")
 set(SCRIPTC_HELPER_ARCH "arm64" CACHE STRING
     "macOS architecture of the helper executable")
@@ -32,7 +32,7 @@ option(SCRIPTC_LLVM_PROFILE_GENERATE
 if(APPLE)
   set(CMAKE_OSX_ARCHITECTURES "${SCRIPTC_HELPER_ARCH}" CACHE STRING
       "Architectures for the macOS helper" FORCE)
-  # Homebrew's pinned LLVM 22 bottle is built for macOS 15. The helper must
+  # Homebrew's pinned LLVM 23 bottle is built for macOS 15. The helper must
   # tell the truth about that host requirement; the objects it emits retain
   # their separate arm64-apple-macosx14.0.0 deployment target.
   set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING
@@ -64,7 +64,7 @@ if(SCRIPTC_STATIC_LINUX_BUILD AND NOT TARGET zstd::libzstd_shared)
   add_library(zstd::libzstd_shared INTERFACE IMPORTED)
 endif()
 
-find_package(LLVM 22.1.8 EXACT REQUIRED CONFIG)
+find_package(LLVM 23.1.3 EXACT REQUIRED CONFIG)
 
 # LLVM's exported Support target names zstd's shared target even when the
 # selected LLVM components are static. The npm sidecar must not retain a
@@ -87,10 +87,11 @@ add_executable(scriptc-llvm-codegen
   src/cpu-copies.cpp
   src/diagnostics.cpp
   src/emit.cpp
-  # LLVM 22.1.8's MemoryDependenceAnalysis with llvm/llvm-project#223456,
+  # LLVM 23.1.3's MemoryDependenceAnalysis with llvm/llvm-project#223456,
   # linked in place of LLVMAnalysis's copy (see the file's header).
   src/llvm/MemoryDependenceAnalysis.cpp
   src/main.cpp
+  src/object-merge.cpp
   src/partition.cpp
   src/profile-blocks.cpp
   src/profile.cpp
@@ -267,9 +268,17 @@ if(APPLE)
   target_link_options(scriptc-llvm-codegen PRIVATE
     "LINKER:-exported_symbol,_main"
     "LINKER:-dead_strip"
-    # Homebrew's unversioned LLVM 22 bottle adds Z3 as an unconditional
-    # transitive dylib even though this helper never reaches the solver. Drop
-    # unused dylibs so the npm sidecar remains runnable without Homebrew.
+    # Drop unused transitive dylibs (such as Z3 from some LLVM distributions)
+    # so the helper binary carries no unnecessary runtime dependencies.
     "LINKER:-dead_strip_dylibs"
   )
+  # The upstream macOS ARM64 LLVM release archive ships ThinLTO bitcode in its
+  # static libraries alongside a matching libLTO.dylib. Point Apple ld at that
+  # library when present so it parses LLVM 23.1.3 bitcode instead of Xcode's
+  # older bundled libLTO.
+  if(EXISTS "${LLVM_LIBRARY_DIR}/libLTO.dylib")
+    target_link_options(scriptc-llvm-codegen PRIVATE
+      "LINKER:-lto_library,${LLVM_LIBRARY_DIR}/libLTO.dylib"
+    )
+  endif()
 endif()

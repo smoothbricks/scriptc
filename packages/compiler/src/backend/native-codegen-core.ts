@@ -6,7 +6,7 @@ import type { NativeOptimization } from "./optimization.js";
 import type { NativeHelperSpec, NativeTargetSpec } from "./targets.js";
 
 export const NATIVE_CODEGEN_PROTOCOL_VERSION = "1";
-export const NATIVE_CODEGEN_LLVM_VERSION = "22.1.8";
+export const NATIVE_CODEGEN_LLVM_VERSION = "23.1.3";
 
 export type NativeCodegenOutputKind = "asm" | "obj";
 
@@ -390,6 +390,17 @@ export function nativeHelperFailureMessage(failure: NativeHelperFailure): {
   };
 }
 
+/** Parses SCRIPTC_CODEGEN_THREADS (0 = auto, 1 = disabled, N > 1 = explicit
+ * part count) when set to a valid integer in [0, 1024]. */
+export function nativeCodegenThreadsFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): number | undefined {
+  const raw = env["SCRIPTC_CODEGEN_THREADS"]?.trim();
+  if (raw === undefined || raw === "" || !/^\d+$/.test(raw)) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= 1024 ? parsed : undefined;
+}
+
 export interface NativeCodegenVersion {
   ok: true;
   protocol_version: string;
@@ -463,7 +474,11 @@ export function validateNativeCodegenVersion(
   }
   if (
     !Array.isArray(value["supported_targets"]) ||
-    !value["supported_targets"].includes(target.llvmTriple)
+    (!value["supported_targets"].includes(target.llvmTriple) &&
+      !(
+        target.llvmTriple === "wasm32-unknown-unknown" &&
+        value["supported_targets"].includes("wasm32-unknown-wasi")
+      ))
   ) {
     mismatch("supported_targets", `an array containing ${target.llvmTriple}`);
   }

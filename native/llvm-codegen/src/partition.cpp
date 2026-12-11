@@ -35,6 +35,7 @@ enum class SymbolKind : uint8_t { Function, Variable, Declaration };
 struct Symbol {
   SymbolKind Kind = SymbolKind::Declaration;
   bool Local = false;
+  bool Private = false;
   StringRef Name;
   // Definition header line, or the complete declaration line.
   StringRef Header;
@@ -348,10 +349,14 @@ size_t findUnquoted(StringRef Text, char Wanted) {
 
 bool parseFunctionHeader(StringRef Line, Symbol &S) {
   StringRef Rest = Line.drop_front(sizeof("define ") - 1);
-  if (Rest.consume_front("internal ") || Rest.consume_front("private "))
+  if (Rest.consume_front("internal ")) {
     S.Local = true;
-  else if (startsWithLinkage(Rest))
+  } else if (Rest.consume_front("private ")) {
+    S.Local = true;
+    S.Private = true;
+  } else if (startsWithLinkage(Rest)) {
     return false;
+  }
   size_t At = Rest.find('@');
   if (At == StringRef::npos)
     return false;
@@ -425,10 +430,14 @@ bool parseGlobal(StringRef Line, Symbol &S) {
     return true;
   }
   S.Kind = SymbolKind::Variable;
-  if (Rest.consume_front("internal ") || Rest.consume_front("private "))
+  if (Rest.consume_front("internal ")) {
     S.Local = true;
-  else if (startsWithLinkage(Rest))
+  } else if (Rest.consume_front("private ")) {
+    S.Local = true;
+    S.Private = true;
+  } else if (startsWithLinkage(Rest)) {
     return false;
+  }
   StringRef Cursor = Rest;
   std::string Qualifiers;
   StringRef Keyword;
@@ -577,7 +586,8 @@ bool dominatedPartitions(ArrayRef<uint64_t> FunctionBytes) {
 std::optional<ProgramPartitions> partitionProgramText(StringRef Text,
                                                       unsigned Count,
                                                       bool SkipDominated,
-                                                      unsigned Jobs) {
+                                                      unsigned Jobs,
+                                                      bool BalanceClusters) {
   if (Count < 2)
     return std::nullopt;
   std::vector<StringRef> Header, Types, Attributes, NamedMetadata;
@@ -904,7 +914,43 @@ std::optional<ProgramPartitions> partitionProgramText(StringRef Text,
     auto Copy = CopyRoots.find(Roots[I]);
     if (Copy != CopyRoots.end())
       Roots[I] = Copy->second;
-    if (Symbols[I].Kind == SymbolKind::Function)
+  }
+  // For ThinLTO parallel optimize, single-referrer chains can still accumulate
+  // >50% of a module under one entry root. Cap each root's function bytes to
+  // the mean partition size so ThinLTO partitions stay balanced while cross-
+  // partition importing handles inlining across the split.
+  if (BalanceClusters && Count > 1) {
+    uint64_t TotalFnBytes = 0;
+    for (unsigned I = 0; I < Symbols.size(); ++I) {
+      if (Symbols[I].Kind == SymbolKind::Function && Live[I])
+        TotalFnBytes += Symbols[I].Header.size() + Symbols[I].Body.size();
+    }
+    uint64_t ClusterCap =
+        std::max<uint64_t>(MaxInlinedBodyBytes, TotalFnBytes / Count);
+    std::vector<uint64_t> ClusterBytes(Symbols.size(), 0);
+    for (unsigned I = 0; I < Symbols.size(); ++I) {
+      if (Symbols[I].Kind != SymbolKind::Function || !Live[I])
+        continue;
+      if (Roots[I] == I)
+        ClusterBytes[I] += Symbols[I].Header.size() + Symbols[I].Body.size();
+    }
+    for (unsigned I = 0; I < Symbols.size(); ++I) {
+      if (Symbols[I].Kind != SymbolKind::Function || !Live[I])
+        continue;
+      unsigned Root = Roots[I];
+      if (Root == I)
+        continue;
+      uint64_t Bytes = Symbols[I].Header.size() + Symbols[I].Body.size();
+      if (ClusterBytes[Root] + Bytes > ClusterCap) {
+        Roots[I] = I;
+        ClusterBytes[I] += Bytes;
+      } else {
+        ClusterBytes[Root] += Bytes;
+      }
+    }
+  }
+  for (unsigned I = 0; I < Symbols.size(); ++I) {
+    if (Symbols[I].Kind == SymbolKind::Function && Live[I])
       Symbols[I].Partition = stableHash(Symbols[Roots[I]].Name) % Count;
   }
   placeGroups(Symbols, Roots, Count);
@@ -930,9 +976,14 @@ std::optional<ProgramPartitions> partitionProgramText(StringRef Text,
       Symbols[I].Partition = stableHash(Symbols[I].Name) % Count;
 
   ProgramPartitions Result;
-  for (const Symbol &S : Symbols)
-    if (S.Kind != SymbolKind::Declaration && !S.Local)
+  for (const Symbol &S : Symbols) {
+    if (S.Kind == SymbolKind::Declaration)
+      continue;
+    if (S.Local)
+      Result.LocalSymbols.try_emplace(S.Name, S.Private);
+    else
       Result.PublicSymbols.insert(S.Name);
+  }
 
   Result.Sources.resize(Count);
   Result.FunctionBytes.assign(Count, 0);

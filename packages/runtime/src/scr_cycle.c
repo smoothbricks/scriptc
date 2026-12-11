@@ -370,7 +370,11 @@ SCR_TL size_t scr_cyc_old_freed = 0;
 /* Descriptor copies by registry id. Id 0 stays empty (an unregistered type).
  * Explicitly initialized so library localization can demote it: a tentative
  * definition is a COMMON symbol on Mach-O, and COMMON symbols stay global. */
+#ifdef SCR_CYC_LAZY_TYPES
+ScrCycType *scr_cyc_type_slabs[SCR_CYC_NSLABS] = {0};
+#else
 ScrCycType scr_cyc_types[SCR_CYC_MAX_TYPES] = {0};
+#endif
 static uint32_t scr_cyc_ntypes = 1;
 
 /* Assign `type` its id on its first allocation; any thread may get there
@@ -383,8 +387,40 @@ uint32_t scr_cyc_register(ScrCycType *type) {
   if (fresh >= SCR_CYC_MAX_TYPES) scr_trap("scriptc: too many cycle-collected types\n");
   /* Copy the fields another thread never writes; `id` may be published
    * concurrently by a racing registration. */
+#ifdef SCR_CYC_LAZY_TYPES
+  uint32_t slab_idx;
+  uint32_t slab_off;
+  size_t slab_len;
+  if (fresh < SCR_CYC_SLAB_MIN) {
+    slab_idx = 0;
+    slab_off = fresh;
+    slab_len = SCR_CYC_SLAB_MIN;
+  } else {
+    uint32_t bit = 31u - (uint32_t)__builtin_clz(fresh);
+    slab_idx = bit - (SCR_CYC_SLAB_MIN_SHIFT - 1u);
+    slab_off = fresh - (1u << bit);
+    slab_len = (size_t)1u << bit;
+  }
+  ScrCycType *slab = __atomic_load_n(&scr_cyc_type_slabs[slab_idx], __ATOMIC_ACQUIRE);
+  if (!slab) {
+    ScrCycType *alloc = calloc(slab_len, sizeof *alloc);
+    if (!alloc) scr_cyc_oom();
+    ScrCycType *expected_slab = NULL;
+    if (__atomic_compare_exchange_n(&scr_cyc_type_slabs[slab_idx], &expected_slab, alloc, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      scr_lsan_immortal(alloc);
+      slab = alloc;
+    } else {
+      free(alloc);
+      slab = expected_slab;
+    }
+  }
+  slab[slab_off] = (ScrCycType){
+      .trace = type->trace, .free_fn = type->free_fn, .kind = type->kind, .id = fresh};
+#else
   scr_cyc_types[fresh] = (ScrCycType){
       .trace = type->trace, .free_fn = type->free_fn, .kind = type->kind, .id = fresh};
+#endif
   __atomic_thread_fence(__ATOMIC_RELEASE);
   uint32_t expected = 0;
   if (__atomic_compare_exchange_n(&type->id, &expected, fresh, false, __ATOMIC_ACQ_REL,
@@ -395,6 +431,9 @@ uint32_t scr_cyc_register(ScrCycType *type) {
 
 void *scr_cyc_alloc(size_t size, ScrCycType *type) {
   void *obj = scr_cyc_alloc_inline(size, type);
+#ifdef SCR_FALLIBLE_OOM
+  if (!obj) return NULL;
+#endif
   if (type->trace == scr_cyc_no_children) scr_cyc_hdr(obj)->buf = SCR_CYC_ACYCLIC;
   return obj;
 }
@@ -410,10 +449,11 @@ void scr_cyc_free(void *obj) { scr_cyc_free_inline(obj); }
 static __attribute__((noinline, cold)) void scr_cyc_grow(ScrVec *vec) {
   /* Candidate positions are 31-bit (ScrCycHdr.buf). */
   if (vec->cap > (size_t)(SCR_CYC_BUFFERED_BIT - 1) / 2) scr_cyc_oom();
-  vec->cap = vec->cap ? vec->cap * 2 : 64;
-  void **grown = realloc(vec->v, vec->cap * sizeof *grown);
+  size_t next_cap = vec->cap ? vec->cap * 2 : 64;
+  void **grown = realloc(vec->v, next_cap * sizeof *grown);
   if (!grown) scr_cyc_oom();
   vec->v = grown;
+  vec->cap = next_cap;
 }
 
 static __attribute__((noinline)) void scr_cyc_push(ScrVec *vec, void *obj) {
@@ -1259,7 +1299,13 @@ static size_t scr_cyc_nursery_bypassing = 0;
 
 /* Closure bodies' statistics (see "closures ... are judged per closure
  * body" above): a direct-mapped table, allocated on first use. */
+#if defined(__wasm__) && !defined(__wasi__)
+#define SCR_CYC_SITE_BITS 8
+#define SCR_CYC_KINDS_INIT 32u
+#else
 #define SCR_CYC_SITE_BITS 12
+#define SCR_CYC_KINDS_INIT 256u
+#endif
 #define SCR_CYC_SITES (1u << SCR_CYC_SITE_BITS)
 typedef struct ScrCycSite {
   const void *fn;
@@ -1313,7 +1359,7 @@ static inline const void *scr_cyc_site_fn(const void *obj, uint32_t kind) {
 
 /* The statistics of `kind` (nonzero), growing the table to cover it. */
 static SCR_CYC_COMPACT ScrCycKind *scr_cyc_kind_grow(uint32_t kind) {
-  size_t cap = scr_cyc_kinds_cap ? scr_cyc_kinds_cap : 256;
+  size_t cap = scr_cyc_kinds_cap ? scr_cyc_kinds_cap : SCR_CYC_KINDS_INIT;
   while (cap <= kind) cap *= 2;
   ScrCycKind *kinds = realloc(scr_cyc_kinds, cap * sizeof *kinds);
   if (!kinds) scr_cyc_oom();
@@ -2711,4 +2757,4 @@ void scr_cyc_context_cleanup(void) {
 }
 
 /* Last in this file, so that nothing before it moves (see scr_rc.h). */
-const ScrCycType *scr_cyc_type_of(const void *obj) { return &scr_cyc_types[((const ScrCycHdr *)obj - 1)->id]; }
+const ScrCycType *scr_cyc_type_of(const void *obj) { return scr_cyc_type((const ScrCycHdr *)obj - 1); }

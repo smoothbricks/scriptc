@@ -177,7 +177,7 @@ function emitStringSwitch(
         const item = same[index]!;
         const hit = B.tmp();
         const next = index + 1 < same.length ? B.newLabel("sw.equal") : fallback;
-        B.line(`${hit} = call zeroext i1 ${host.literalEquals(item.value)}(ptr ${disc.name})`);
+        B.line(`${hit} = ${host.literalEqualsCall(item.value, disc.name)}`);
         B.condBr(hit, item.label, next);
         if (next !== fallback) B.startBlock(next);
       }

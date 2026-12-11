@@ -118,12 +118,29 @@ test("reference arguments use a private box and keep an independent payload owne
 
 test("owned adapters release borrowed parameters while preserving returned payloads", () => {
   const mod = fixture();
+  mod.functions[0]!.body.push(
+    effect({
+      kind: "closure",
+      fnName: "read",
+      captures: [],
+      type: { kind: "func", params: [optional], ret: record },
+      loc,
+    }),
+  );
   const ir = emit(mod);
   const adapter = body(ir, "sc_f_read");
   expect(adapter).toContain("%result = call ptr @sc_bf_read(ptr %p0)");
   expect(adapter).toContain("call void @scr_union_release(ptr %p0)");
   expect(adapter).toContain("ret ptr %result");
   expect(adapter.indexOf("@sc_bf_read")).toBeLessThan(adapter.indexOf("@scr_union_release"));
+});
+
+test("unreferenced owned adapters are omitted when only direct borrowed calls exist", () => {
+  const mod = fixture();
+  mod.functions[0]!.body.push(effect(call("read", [wrap(fresh())], record)));
+  const ir = emit(mod);
+  expect(ir).toContain("define internal ptr @sc_bf_read(");
+  expect(ir).not.toContain("@sc_f_read(");
 });
 
 test("plain function values retain the owned ABI", () => {
@@ -239,6 +256,15 @@ test("forwarded parameters never retain or release a borrowed stack box", () => 
     loc,
   };
   mod.functions.push(outer);
+  mod.functions[0]!.body.push(
+    effect({
+      kind: "closure",
+      fnName: "outer",
+      captures: [],
+      type: { kind: "func", params: [optional], ret: record },
+      loc,
+    }),
+  );
   const ir = emit(mod),
     forwarded = body(ir, "sc_bf_outer");
   expect(forwarded).toContain("@sc_bf_read(");
@@ -257,7 +283,16 @@ test("mixed signatures transfer owned arguments and retain only borrowed snapsho
     { kind: "assign", localId: "saved", value: wrap(fresh()), loc },
     ret(ref("saved")),
   ];
-  mod.functions[0]!.body.push(effect(call("read", [wrap(fresh()), wrap(fresh())], optional)));
+  mod.functions[0]!.body.push(
+    effect(call("read", [wrap(fresh()), wrap(fresh())], optional)),
+    effect({
+      kind: "closure",
+      fnName: "read",
+      captures: [],
+      type: { kind: "func", params: [optional, optional], ret: optional },
+      loc,
+    }),
+  );
   const ir = emit(mod),
     main = body(ir, "sc_f_main"),
     adapter = body(ir, "sc_f_read");
@@ -276,7 +311,16 @@ test("a shared argument expression gets a stack box only at a projection-only po
   fn.returnType = optional;
   fn.body = [effect(narrow(ref("value"), record)), ret(ref("saved"))];
   const argument = wrap(fresh());
-  mod.functions[0]!.body.push(effect(call("read", [argument, argument], optional)));
+  mod.functions[0]!.body.push(
+    effect(call("read", [argument, argument], optional)),
+    effect({
+      kind: "closure",
+      fnName: "read",
+      captures: [],
+      type: { kind: "func", params: [optional, optional], ret: optional },
+      loc,
+    }),
+  );
   const ir = emit(mod);
   const main = body(ir, "sc_f_main");
   expect(main.match(/call ptr @scr_union_new_ref/g)).toHaveLength(1);
@@ -382,7 +426,16 @@ test("checked payload errors retain caller cleanup and owned adapter cleanup", (
       ],
     }),
   );
-  mod.functions[0]!.body.push(effect(call("read", [wrap(fresh())], record)));
+  mod.functions[0]!.body.push(
+    effect(call("read", [wrap(fresh())], record)),
+    effect({
+      kind: "closure",
+      fnName: "read",
+      captures: [],
+      type: { kind: "func", params: [optional], ret: record },
+      loc,
+    }),
+  );
   const ir = emit(mod),
     main = body(ir, "sc_f_main");
   expect(main).toMatch(PENDING_CHECK);

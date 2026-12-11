@@ -6,6 +6,7 @@ import {
   DYN,
   funcHiddenParamCount,
   isDynTypedRefType,
+  isFfiBorrowedReturn,
   isFfiCallbackParam,
   isFfiContextParam,
   isFfiReleaseParam,
@@ -13,6 +14,7 @@ import {
   typeEquals,
   typeKey,
   type IrExpr,
+  type IrFfiImport,
   type IrFunction,
   classValueConstructor,
   type IrType,
@@ -21,6 +23,8 @@ import { DYN_KIND } from "./dyn.js";
 import { liveRefView } from "./expr-stream-bridges.js";
 import { arrElemInit, arrOps, typedRefConstructor, traceArg, vAdapters } from "./shapes.js";
 import { INT32_ABI_SUFFIX, SCALAR_UNION_RESULT } from "./int32-abi.js";
+import { boxRecordUnion } from "./record-union-abi.js";
+import { boxUInt64, emitUInt64 } from "./uint64-values.js";
 import { dispatchesCall, INTEGER_DISPATCH_SUFFIX } from "./integer-clones.js";
 import {
   canStackObject,
@@ -51,6 +55,7 @@ import {
   type LlClassMeta,
 } from "./classes.js";
 import { LlvmUnsupportedError } from "./unsupported.js";
+import { nullableReference } from "./lib-abi.js";
 import type { LlvmEmitterContext, ExprOf, LlValue } from "./expr-context.js";
 import {
   llvmCommentText,
@@ -74,7 +79,9 @@ import {
 } from "./borrowed-inputs.js";
 import type { Writes } from "./reference-writes.js";
 import { capsuleCallSite, emitCapsuleCall, emitJsIcCall, jsIcSiteOf } from "./js-ic.js";
+import { emitDynCheckedSafeArrayCall } from "./live-array-access.js";
 import { emitClassMembership, emitDowncastGuard } from "./narrow-guards.js";
+import { emitCheckedNarrowReceiver } from "./checked-narrows.js";
 import { registerContentReplay } from "./emit-journal.js";
 import { exactInteger } from "./integer-values.js";
 import { libHostStateDecl } from "./lib-host-state.js";
@@ -168,13 +175,17 @@ export function emitCallExpr(
   resultSlot?: LlValue,
   /** The slow path of a numeric index read: emit the helper call itself. */
   plainCall = false,
+  /** Caller consumes an unboxed UInt64 `i64` directly without boxing. */
+  unboxedU64 = false,
+  /** Caller consumes an unboxed discriminated-record union register struct directly without boxing. */
+  unboxedRecordUnion = false,
 ): LlValue {
   const B = host.B;
   switch (e.kind) {
     case "call": {
       const callee = host.fnByName.get(e.callee);
       if (!callee) throw new InternalCompilerError(`llvm emitter bug: unknown callee ${e.callee}`);
-      if (!plainCall && !awaitEntry && !resultSlot && !stackResult) {
+      if (!plainCall && !awaitEntry && !resultSlot && !stackResult && !unboxedRecordUnion) {
         // A property helper called from dynamic-tier code is an inline
         // cache site (two-tier design S4).
         const site = jsIcSiteOf(host, e);
@@ -183,10 +194,33 @@ export function emitCallExpr(
         // receiver can call directly.
         const capsuleCalls = capsuleCallSite(host, e, callee);
         if (capsuleCalls) return emitCapsuleCall(host, e, callee, capsuleCalls);
+        // Inline the tag-match fast path of checked single-arm extractions so
+        // wide unions avoid calling out-of-line on the happy path while keeping
+        // the per-arm TypeError path cold and out of line.
+        const checkedNarrow = !unboxedU64 ? host.checkedNarrows.get(e) : null;
+        if (checkedNarrow !== null) {
+          const peeked = emitCheckedNarrowReceiver(host, checkedNarrow);
+          if (peeked !== null) {
+            return host.own({ name: host.retainFrame(peeked.name, e.type), type: e.type });
+          }
+        }
       }
       if (callee.fastRead === "index" && !plainCall && !awaitEntry && !resultSlot) {
         const indexed = emitNumericIndexRead(host, e, callee);
         if (indexed) return indexed;
+      }
+      if (
+        !plainCall &&
+        !awaitEntry &&
+        !resultSlot &&
+        !stackResult &&
+        e.callee.startsWith("%arr.idxOr.") &&
+        e.args.length === 2 &&
+        e.args[0]!.kind === "dynCheck" &&
+        e.args[0]!.type.kind === "array"
+      ) {
+        const direct = emitDynCheckedSafeArrayCall(host, e.callee, e.args[0]!, e.args[1]!, e.type);
+        if (direct) return direct;
       }
       if (callee.captures !== undefined)
         throw new InternalCompilerError(
@@ -202,12 +236,26 @@ export function emitCallExpr(
             host.referenceWrites?.summary(e.callee),
           )
         : [];
+      const abi = awaitEntry ? undefined : host.int32Abis.get(e.callee);
       // Borrowed snapshots live through this call, not through the whole
       // enclosing expression. Otherwise a large initializer accumulates
       // owners and repeats their cleanup at every later throwing call.
       if (borrowed) host.frames.push([]);
       let suffixes: Writes[] | undefined;
       const args = e.args.map((a, index) => {
+        const param = callee.params[index];
+        if (param?.byRef !== undefined) {
+          if (a.kind !== "varRef")
+            throw new InternalCompilerError(
+              `llvm emitter bug: byRef call argument ${index} to ${e.callee} must be varRef`,
+            );
+          const ptr =
+            param.byRef === "slot" ? host.binding(a.localId).slot : host.captureBox(a.localId);
+          return { name: ptr, type: a.type };
+        }
+        if (abi?.uint64Params?.[index]) {
+          return { name: emitUInt64(host, a), type: a.type };
+        }
         // A fresh instance of a frame class that the parameter keeps in the
         // callee's frame (frame-escapes.ts) is built in the caller's frame;
         // the call's statement frame releases its reference fields.
@@ -280,14 +328,22 @@ export function emitCallExpr(
       // This also preserves snapshots when a later argument mutates its
       // source, and releases earlier arguments if evaluation throws.
       args.forEach((a, index) => {
-        if (!borrowed?.has(index)) host.toFrame(a);
+        if (
+          !borrowed?.has(index) &&
+          !abi?.uint64Params?.[index] &&
+          callee.params[index]?.byRef === undefined
+        )
+          host.toFrame(a);
       });
-      const abi = awaitEntry ? undefined : host.int32Abis.get(e.callee);
       const argList = args
         .map((a, i) =>
-          abi?.params[i]
-            ? `i32 ${host.int32Argument(a, e.args[i]!)}`
-            : `${host.llType(callee.params[i]!.type)} ${a.name}`,
+          callee.params[i]?.byRef !== undefined
+            ? `ptr ${a.name}`
+            : abi?.params[i]
+              ? `i32 ${host.int32Argument(a, e.args[i]!)}`
+              : abi?.uint64Params?.[i]
+                ? `i64 ${a.name}`
+                : `${host.llType(callee.params[i]!.type)} ${a.name}`,
         )
         .join(", ");
       if (awaitEntry === "direct") {
@@ -363,12 +419,30 @@ export function emitCallExpr(
         if (stackResult) return host.stackScalarUnion(t, e.type);
         return host.own({ name: host.boxScalarUnion(t, e.type), type: e.type });
       }
+      if (abi?.recordUnion !== undefined) {
+        const layout = abi.recordUnion;
+        const invoked = host.emitDirectCall(
+          `${t} = call ${layout.llType} ${target}(${argList})`,
+          e.callee,
+        );
+        if (!invoked && host.mayThrow.has(e.callee)) host.emitPendingCheck();
+        if (borrowed) host.releaseTemps(host.frames.pop()!);
+        if (unboxedRecordUnion) return { name: t, type: e.type };
+        return host.own({ name: boxRecordUnion(host, t, layout), type: e.type });
+      }
       if (abi?.result) {
         const invoked = host.emitDirectCall(`${t} = call i32 ${target}(${argList})`, e.callee);
         const out = host.int32Result(t, e.type);
         if (!invoked && host.mayThrow.has(e.callee)) host.emitPendingCheck(out);
         if (borrowed) host.releaseTemps(host.frames.pop()!);
         return out;
+      }
+      if (abi?.uint64Result) {
+        const invoked = host.emitDirectCall(`${t} = call i64 ${target}(${argList})`, e.callee);
+        if (!invoked && host.mayThrow.has(e.callee)) host.emitPendingCheck();
+        if (borrowed) host.releaseTemps(host.frames.pop()!);
+        if (unboxedU64) return { name: t, type: e.type };
+        return boxUInt64(host, t, e.type);
       }
       const invoked = host.emitDirectCall(
         `${t} = call ${host.llType(e.type)} ${target}(${argList})`,
@@ -381,6 +455,17 @@ export function emitCallExpr(
         // argument snapshots that keep it reachable are released.
         if (!invoked && host.mayThrow.has(e.callee)) host.emitPendingCheck();
         out = host.own({ name: host.retainFrame(t, e.type), type: e.type });
+      } else if (
+        !invoked &&
+        host.mayThrow.has(e.callee) &&
+        !host.mod.workers &&
+        isRefCounted(e.type)
+      ) {
+        // In non-worker programs a throwing callee returns NULL for a
+        // refcounted result, so check before `own` to avoid a dead
+        // release(null) and allow branching directly to the shared cleanup.
+        host.emitPendingCheck();
+        out = host.own({ name: t, type: e.type });
       } else {
         out = host.own({ name: t, type: e.type });
         if (!invoked && host.mayThrow.has(e.callee)) host.emitPendingCheck(out);
@@ -533,7 +618,7 @@ export function emitCallExpr(
           // registered fn, trap with the call site's SC4025 constant when it
           // is still NULL (scr_library_cb_require's contract), load the ctx,
           // and bracket the typed indirect call.
-          host.declare(libHostStateDecl(host.mod.lib?.threadInstances === true));
+          host.declare(libHostStateDecl(host.mod.threadInstances === true));
           host.declare(`declare void @scr_trap(ptr)`);
           const fnSlot = B.tmp();
           B.line(
@@ -697,6 +782,9 @@ export function emitCallExpr(
       }
       const nativeArgs: string[] = [];
       const nativeParamTypes: string[] = [];
+      // The native integer of each integer or pointer argument, by ABI
+      // index: a borrow's owner and a release's parameter 0 (format 8).
+      const integerArgs = new Map<number, string>();
       entry.params.forEach((param, i) => {
         if (isFfiCallbackParam(param)) {
           const adapter = host.ffiCallbackAdapter(entry.name, param.callback.id);
@@ -732,6 +820,7 @@ export function emitCallExpr(
             B.line(`${raw} = call ${ty} @scr_bigint_to_${param}(ptr ${arg.name})`);
             nativeParamTypes.push(ty);
             nativeArgs.push(`${ty} ${raw}`);
+            integerArgs.set(i, raw);
             break;
           }
           case "f64":
@@ -772,9 +861,11 @@ export function emitCallExpr(
               const nativeParam = ffiNativeParamLl(param, host.ffiExtendNarrowIntegers);
               nativeParamTypes.push(nativeParam);
               nativeArgs.push(`${nativeParam} ${narrow}`);
+              integerArgs.set(i, narrow);
             } else {
               nativeParamTypes.push("i32");
               nativeArgs.push(`i32 ${asU32}`);
+              integerArgs.set(i, asU32);
             }
             break;
           }
@@ -788,6 +879,7 @@ export function emitCallExpr(
             B.line(`${asI32} = fptosi double ${asDouble} to i32`);
             nativeParamTypes.push("i32");
             nativeArgs.push(`i32 ${asI32}`);
+            integerArgs.set(i, asI32);
             break;
           }
           case "string": {
@@ -828,10 +920,40 @@ export function emitCallExpr(
           }
         }
       });
-      const retTy = ffiNativeTypeLl(entry.returns);
-      const retAbi = ffiNativeReturnLl(entry.returns, host.ffiExtendNarrowIntegers);
-      host.declare(`declare ${retAbi} @${entry.symbol}(${nativeParamTypes.join(", ")})`);
-      const call = `call ${retAbi} @${entry.symbol}(${nativeArgs.join(", ")})`;
+      // A borrow's owner and its release's parameter 0 have one class
+      // (ffi-manifest.ts checkBorrows), so both widen to the same key.
+      const ownerKey = (index: number): string => {
+        const cls = entry.params[index];
+        const value = integerArgs.get(index);
+        if (typeof cls !== "string" || value === undefined)
+          throw new InternalCompilerError(
+            `llvm emitter bug: FFI '${entry.name}' parameter ${index} is not an integer owner`,
+          );
+        if (cls === "i64" || cls === "u64") return value;
+        const wide = B.tmp();
+        if (cls === "pointer") B.line(`${wide} = ptrtoint ptr ${value} to i64`);
+        else
+          B.line(
+            `${wide} = ${cls.startsWith("i") ? "sext" : "zext"} ${ffiNativeTypeLl(cls)} ${value} to i64`,
+          );
+        return wide;
+      };
+      const ffiImports = host.mod.ffiImports ?? [];
+      // A released_by binding detaches every view of its owner value before
+      // the native function frees or unlocks the memory behind them.
+      if (
+        ffiImports.some(
+          (other) =>
+            isFfiBorrowedReturn(other.returns) &&
+            other.returns.borrowedBytes.releasedBy === entry.name,
+        )
+      ) {
+        host.declare(`declare void @scr_ffi_borrow_detach(i32, i64)`);
+        B.line(
+          `call void @scr_ffi_borrow_detach(i32 ${borrowFamily(ffiImports, entry.name)}, i64 ${ownerKey(0)})`,
+        );
+      }
+      const returns = entry.returns;
       const restoreRawContexts = (): void => {
         for (let i = rawContexts.length - 1; i >= 0; i--) {
           const saved = rawContexts[i]!;
@@ -862,6 +984,44 @@ export function emitCallExpr(
         }
       };
       const callbacksMayThrow = callbackArgs.size > 0 || host.ffiHasRetainedCallback;
+      const wasmImportAttrs = host.wasi
+        ? ` "wasm-import-module"="${(entry.wasmModule ?? "env").replaceAll('"', '\\"')}" "wasm-import-name"="${entry.symbol.replaceAll('"', '\\"')}"`
+        : "";
+      if (isFfiBorrowedReturn(returns)) {
+        // `uint8_t *symbol(params..., size_t *len)`: the view aliases the
+        // native bytes (scr_bytes_from_external) and is registered under its
+        // release's family and owner value; NULL is null.
+        const { owner, releasedBy } = returns.borrowedBytes;
+        const key = ownerKey(owner);
+        const lenSlot = B.tmp();
+        B.entryAllocas.push(`${lenSlot} = alloca ${host.sizeType}`);
+        B.line(`store ${host.sizeType} 0, ptr ${lenSlot}`);
+        host.declare(
+          `declare ptr @${entry.symbol}(${[...nativeParamTypes, "ptr"].join(", ")})${wasmImportAttrs}`,
+        );
+        const data = B.tmp();
+        B.line(
+          `${data} = call ptr @${entry.symbol}(${[...nativeArgs, `ptr ${lenSlot}`].join(", ")})`,
+        );
+        restoreRawContexts();
+        finishRetainedReleases();
+        const len = B.tmp();
+        B.line(`${len} = load ${host.sizeType}, ptr ${lenSlot}`);
+        host.declare(`declare ptr @scr_ffi_borrow_view(ptr, ${host.sizeType}, i32, i64)`);
+        const view = B.tmp();
+        B.line(
+          `${view} = call ptr @scr_ffi_borrow_view(ptr ${data}, ${host.sizeType} ${len}, i32 ${borrowFamily(ffiImports, releasedBy)}, i64 ${key})`,
+        );
+        const result = nullableReference(host, e.type, view, "bytes", "nullT");
+        if (callbacksMayThrow || host.wasmFreestanding) host.emitPendingCheck();
+        return result;
+      }
+      const retTy = ffiNativeTypeLl(returns);
+      const retAbi = ffiNativeReturnLl(returns, host.ffiExtendNarrowIntegers);
+      host.declare(
+        `declare ${retAbi} @${entry.symbol}(${nativeParamTypes.join(", ")})${wasmImportAttrs}`,
+      );
+      const call = `call ${retAbi} @${entry.symbol}(${nativeArgs.join(", ")})`;
       if (entry.returns === "void") {
         B.line(call);
         restoreRawContexts();
@@ -954,7 +1114,7 @@ export function emitCallExpr(
           `${c} = call ptr @scr_closure_new_values(ptr @${host.callTarget(e.fnName)}, ${host.sizeType} ${layout.boxes}, ptr ${host.environmentValues(layout)}, ${host.sizeType} ptrtoint (ptr getelementptr (${type}, ptr null, i32 1) to ${host.sizeType}))`,
         );
       }
-      const out = host.own({ name: c, type: e.type });
+      const out = host.ownFallible({ name: c, type: e.type });
       const functionKind =
         host.closureFunctionKind(target) | (layout === null ? 0 : CLOSURE_KIND.VALUES);
       if (functionKind) {
@@ -1444,7 +1604,15 @@ export function emitCallExpr(
       const o = B.tmp();
       B.line(`${o} = call ptr @${host.allocSym(mangleClassNew(e.className), e)}(${count})`);
       host.heapCensus?.countNew((line) => B.line(line), e.className);
-      const out = host.own({ name: o, type: e.type });
+      // A full step region ends the step (lent-region.ts); freestanding wasm32
+      // raises a catchable out-of-memory error when allocation returns NULL.
+      let out: LlValue;
+      if (host.lentSite(e)) {
+        out = host.own({ name: o, type: e.type });
+        host.emitPendingCheck();
+      } else {
+        out = host.ownFallible({ name: o, type: e.type });
+      }
       emitConstruction(host, e, o, ctor);
       return out;
     }
@@ -1459,6 +1627,7 @@ export function emitCallExpr(
         B.line(
           `${value} = call ptr @scr_classobj_new(ptr @${sym}, ${host.sizeType} ${e.captures.length})`,
         );
+        const out = host.ownFallible({ name: value, type: e.type });
         e.captures.forEach((id, index) => {
           const box = host.captureBox(id);
           const owned = host.retainBox(box);
@@ -1468,7 +1637,7 @@ export function emitCallExpr(
           B.line(`${slot} = getelementptr inbounds ptr, ptr ${caps}, ${host.sizeType} ${index}`);
           B.line(`store ptr ${owned}, ptr ${slot}`);
         });
-        return host.own({ name: value, type: e.type });
+        return out;
       }
       return host.own({ name: host.retainFrame(`@${sym}`, e.type), type: e.type });
     }
@@ -1498,7 +1667,8 @@ export function emitCallExpr(
       const t = B.tmp();
       B.line(`${t} = call ptr ${thunk}(ptr ${callee.name}${argList ? ", " + argList : ""})`);
       const out = host.own({ name: t, type: e.type });
-      if (newValueMayThrow(cls, host.classMeta.get(cls), host.mayThrow)) host.emitPendingCheck();
+      if (host.wasmFreestanding || newValueMayThrow(cls, host.classMeta.get(cls), host.mayThrow))
+        host.emitPendingCheck();
       return out;
     }
     case "instanceOfValue": {
@@ -1691,14 +1861,20 @@ export function emitCallExpr(
         });
         B.startBlock(done);
         if (e.type.kind === "void") {
-          if (host.mayThrowMethods.has(e.method)) host.emitPendingCheck();
+          if (host.virtualCallMayThrow(e)) host.emitPendingCheck();
           if (borrowed.size > 0) host.releaseTemps(host.frames.pop()!);
           return { name: "", type: e.type };
         }
         const t = B.tmp();
         B.line(`${t} = phi ${ret} ${incoming.join(", ")}`);
-        const out = host.own({ name: t, type: e.type });
-        if (host.mayThrowMethods.has(e.method)) host.emitPendingCheck();
+        let out: LlValue;
+        if (host.virtualCallMayThrow(e) && !host.mod.workers && isRefCounted(e.type)) {
+          host.emitPendingCheck();
+          out = host.own({ name: t, type: e.type });
+        } else {
+          out = host.own({ name: t, type: e.type });
+          if (host.virtualCallMayThrow(e)) host.emitPendingCheck();
+        }
         if (borrowed.size > 0) {
           host.toFrame(out);
           host.releaseTemps(host.frames.pop()!);
@@ -1708,14 +1884,20 @@ export function emitCallExpr(
       }
       if (e.type.kind === "void") {
         B.line(`call void ${fn}(${argList})`);
-        if (host.mayThrowMethods.has(e.method)) host.emitPendingCheck();
+        if (host.virtualCallMayThrow(e)) host.emitPendingCheck();
         if (borrowed.size > 0) host.releaseTemps(host.frames.pop()!);
         return { name: "", type: e.type };
       }
       const t = B.tmp();
       B.line(`${t} = call ${host.llType(e.type)} ${fn}(${argList})`);
-      const out = host.own({ name: t, type: e.type });
-      if (host.mayThrowMethods.has(e.method)) host.emitPendingCheck();
+      let out: LlValue;
+      if (host.virtualCallMayThrow(e) && !host.mod.workers && isRefCounted(e.type)) {
+        host.emitPendingCheck();
+        out = host.own({ name: t, type: e.type });
+      } else {
+        out = host.own({ name: t, type: e.type });
+        if (host.virtualCallMayThrow(e)) host.emitPendingCheck();
+      }
       if (borrowed.size > 0) {
         host.toFrame(out);
         host.releaseTemps(host.frames.pop()!);
@@ -1729,6 +1911,15 @@ export function emitCallExpr(
       throw new InternalCompilerError("unreachable");
     }
   }
+}
+
+/** The runtime id of a borrow's release (scr_ffi_borrow_view and
+ * scr_ffi_borrow_detach): the release binding's index in the manifest. */
+function borrowFamily(ffiImports: readonly IrFfiImport[], releasedBy: string): number {
+  const index = ffiImports.findIndex((entry) => entry.name === releasedBy);
+  if (index < 0)
+    throw new InternalCompilerError(`llvm emitter bug: unknown FFI release '${releasedBy}'`);
+  return index;
 }
 
 /** The vtable entry symbols of a closed virtual call's implementations
@@ -1761,7 +1952,7 @@ function guardedVirtualTargets(
   return symbols;
 }
 
-/** A constructor call's arguments after the receiver, i32 where the
+/** A constructor call's arguments after the receiver, i32/i64 where the
  * constructor's i32 entry takes them. */
 function ctorArguments(
   host: LlvmEmitterContext,
@@ -1774,7 +1965,9 @@ function ctorArguments(
   return args.map((a, i) =>
     abi?.params[i + 1]
       ? `i32 ${host.int32Argument(a, exprs[i]!)}`
-      : `${host.llType(ctor.params[i + 1]!.type)} ${a.name}`,
+      : abi?.uint64Params?.[i + 1]
+        ? `i64 ${a.name}`
+        : `${host.llType(ctor.params[i + 1]!.type)} ${a.name}`,
   );
 }
 
@@ -1802,15 +1995,21 @@ export function emitBorrowedResultCall(host: LlvmEmitterContext, e: ExprOf<"call
   const callee = host.fnByName.get(e.callee);
   if (!callee || !host.borrowedReturns.has(e.callee))
     throw new InternalCompilerError(`llvm emitter bug: borrowed result of ${e.callee}`);
-  const args = e.args.map((arg) =>
-    isRefCounted(arg.type) ? host.emitReadReceiver(arg) : host.emitExpr(arg),
-  );
   const abi = host.int32Abis.get(e.callee);
+  const args = e.args.map((arg, i) =>
+    abi?.uint64Params?.[i]
+      ? { name: emitUInt64(host, arg), type: arg.type }
+      : isRefCounted(arg.type)
+        ? host.emitReadReceiver(arg)
+        : host.emitExpr(arg),
+  );
   const argList = args
     .map((a, i) =>
       abi?.params[i]
         ? `i32 ${host.int32Argument(a, e.args[i]!)}`
-        : `${host.llType(callee.params[i]!.type)} ${a.name}`,
+        : abi?.uint64Params?.[i]
+          ? `i64 ${a.name}`
+          : `${host.llType(callee.params[i]!.type)} ${a.name}`,
     )
     .join(", ");
   const t = host.B.tmp();
@@ -1833,6 +2032,7 @@ export function emitConstruction(
 ): void {
   const B = host.B;
   const ctorName = `%${e.className}.constructor`;
+  const abi = host.int32Abis.get(ctorName);
   const borrowed = host.callLifetimes.borrowed.get(ctorName);
   if (borrowed) {
     // The borrowed constructor body, like a direct call: this frame
@@ -1849,6 +2049,9 @@ export function emitConstruction(
     );
     host.frames.push([]);
     const args = e.args.map((a, i) => {
+      if (abi?.uint64Params?.[i + 1]) {
+        return { name: emitUInt64(host, a), type: a.type };
+      }
       if (borrowed.has(i + 1)) {
         if (projected?.has(i + 1) && canStackUnion(a, host.boxedUnionsById))
           return emitStackUnion(host, a).value;
@@ -1862,7 +2065,7 @@ export function emitConstruction(
       return host.emitExpr(a);
     });
     args.forEach((a, i) => {
-      if (!borrowed.has(i + 1)) host.toFrame(a);
+      if (!borrowed.has(i + 1) && !abi?.uint64Params?.[i + 1]) host.toFrame(a);
     });
     const self = borrowed.has(0)
       ? o
@@ -1874,20 +2077,36 @@ export function emitConstruction(
     const argList = [`ptr ${self}`, ...ctorArguments(host, ctorName, ctor, args, e.args)].join(
       ", ",
     );
+    const ctorNoInline =
+      host.currentBytesHeadersMutable &&
+      host.mod.bytesHeadersMutable !== true &&
+      !host.bytesHeaderMutators.has(ctorName)
+        ? " noinline"
+        : "";
     B.line(
-      `call void @${mangleBorrowedFunction(ctorName)}${host.int32Abis.has(ctorName) ? INT32_ABI_SUFFIX : ""}(${argList})`,
+      `call void @${mangleBorrowedFunction(ctorName)}${abi ? INT32_ABI_SUFFIX : ""}(${argList})${ctorNoInline}`,
     );
     if (host.mayThrow.has(ctorName)) host.emitPendingCheck();
     host.releaseTemps(host.frames.pop()!);
     return;
   }
-  const args = e.args.map((a) => host.emitExpr(a));
-  for (const a of args) host.toFrame(a);
+  const args = e.args.map((a, i) =>
+    abi?.uint64Params?.[i + 1] ? { name: emitUInt64(host, a), type: a.type } : host.emitExpr(a),
+  );
+  args.forEach((a, i) => {
+    if (!abi?.uint64Params?.[i + 1]) host.toFrame(a);
+  });
   const r = B.tmp();
   B.line(`${r} = call ptr @${mangleClassRetain(e.className)}(ptr ${o})`);
   const argList = [`ptr ${r}`, ...ctorArguments(host, ctorName, ctor, args, e.args)].join(", ");
+  const ctorNoInline =
+    host.currentBytesHeadersMutable &&
+    host.mod.bytesHeadersMutable !== true &&
+    !host.bytesHeaderMutators.has(ctorName)
+      ? " noinline"
+      : "";
   B.line(
-    `call void @${mangleFunction(ctorName)}${host.int32Abis.has(ctorName) ? INT32_ABI_SUFFIX : ""}(${argList})`,
+    `call void @${mangleFunction(ctorName)}${abi ? INT32_ABI_SUFFIX : ""}(${argList})${ctorNoInline}`,
   );
   if (host.mayThrow.has(`%${e.className}.constructor`)) host.emitPendingCheck();
 }

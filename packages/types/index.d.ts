@@ -24,11 +24,46 @@
  * changes behave as in JavaScript. */
 export type Int32 = number;
 
+/** A bigint that is always an unsigned 64-bit integer (`0n <= x < 2n ** 64n`).
+ * scriptc stores `UInt64` locals, parameters and function results in unboxed
+ * 64-bit integer (`i64`) registers and lowers arithmetic, bitwise operations,
+ * comparisons and `BigInt(x)` conversions directly to native `i64` instructions
+ * without heap allocation or reference counting. Crossing into a plain `bigint`
+ * boundary boxes once; `Number(u64)` lowers to `uitofp i64 to double`.
+ *
+ * An expression keeps the value JavaScript gives it. `+`, `-`, `*`, `~` and a
+ * left shift by a constant below 64 can leave 64 bits, so they run in 64 bits
+ * only where the result is stored into a `UInt64` or narrowed with
+ * `BigInt.asUintN(64, ...)`; anywhere else, and as an operand of `/`, `%`,
+ * `>>`, a comparison or `Number()`, such a result is computed as a `bigint`.
+ * `&`, `|`, `^`, `/`, `%` and `>>` of `UInt64` operands stay in 64 bits
+ * everywhere. A left shift by a variable or a wider amount, and `BigInt(x)` of
+ * a number not proven an integer, are computed as a `bigint` with their errors.
+ * A member copied from another object (`{ value: other.value }`) is narrowed
+ * with `BigInt.asUintN(64, other.value)`: the other object may not be one the
+ * program built.
+ *
+ * A required `UInt64` member of an object type (`{ found: true; value: UInt64 }
+ * | { found: false }`) is checked: every value written into the member, by an
+ * object literal, an assignment or a spread, must be a `UInt64` or be narrowed
+ * with `BigInt.asUintN`. A function that returns such a union from object
+ * literals returns it in registers, with the member as its 64 bits, to a
+ * caller that only reads it; a result that is stored holds a `bigint`. */
+export type UInt64 = bigint;
+
 /** Return-type wrapper: the function never throws. scriptc proves that no
  * throw, throwing call or throwing operation can escape the function, or
  * reports the path that can throw. Callers then need no exception checks
  * after calls to it. */
 export type NoThrow<T> = T;
+
+/** Return-type wrapper: TypedArray and DataView element accesses inside this
+ * function are guaranteed in-bounds by caller or data-structure invariants
+ * (also enabled by a `/** @checkfree *\/` JSDoc tag on the function or method).
+ * scriptc elides per-access bounds checks on TypedArray and DataView reads and
+ * writes, hoists invariant `%ScrBytes` header pointers, and emits direct
+ * indexed loads and stores. Under Node.js, `CheckFree<T>` erases to `T`. */
+export type CheckFree<T> = T;
 
 /** A deeply read-only view of `T`. TypeScript already rejects direct writes
  * through it; scriptc also checks that no write reaches the value through
@@ -71,3 +106,18 @@ export interface AcyclicObject {}
  * Instances can be published to other threads (`@scriptc/threads`) like any
  * other class instance. */
 export interface ProgramLifetime {}
+
+/** A Uint8Array seen through its readers alone: its length, its byte length
+ * and its elements. It declares no `buffer`, `subarray`, setter or other
+ * member that can write, detach or resize the bytes it views, so TypeScript
+ * refuses a write through the view itself. It is a view type, not a
+ * capability: the value is the Uint8Array it views, so a runtime check such
+ * as `view instanceof Uint8Array` recovers that writable object. A
+ * `Uint8Array` is assignable to it; it is not assignable back. scriptc
+ * represents it as the Uint8Array it views, so passing one costs nothing;
+ * under Node.js it is the same object. */
+export interface ReadonlyUint8Array {
+  readonly length: number;
+  readonly byteLength: number;
+  readonly [index: number]: number;
+}

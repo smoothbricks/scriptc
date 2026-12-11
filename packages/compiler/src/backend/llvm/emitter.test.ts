@@ -1,3 +1,9 @@
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { compile, deserializeModule } from "../../index.js";
 import { textOfPart } from "../../text-parts.js";
 import { expect, test } from "vitest";
 import {
@@ -116,6 +122,68 @@ test("separate LLVM parts preserve complete module bytes in native, WASI, and de
     // A parts array carries its own separators (the writer concatenates).
     expect(typeof source === "string" ? source : source.map(textOfPart).join("")).toBe(expected);
   }
+});
+
+test("borrowed owned-call adapters preserve spilled FileTextPart and off-heap function bodies", () => {
+  const greetType: IrType = { kind: "func", params: [STRING], ret: F64 };
+  const greet: IrFunction = {
+    name: "greet",
+    params: [{ name: "s", localId: "s", type: STRING }],
+    returnType: F64,
+    locals: [{ id: "s", name: "s", type: STRING, mutable: false }],
+    body: [{ kind: "return", value: { kind: "numLit", value: 1, type: F64, loc }, loc }],
+    loc,
+  };
+  const base = moduleFor([
+    {
+      kind: "exprStmt",
+      expr: { kind: "closure", fnName: "greet", captures: [], type: greetType, loc },
+      loc,
+    },
+  ]);
+  const module: IrModule = {
+    ...base,
+    functions: [...base.functions, greet],
+  };
+  const inMemory = emitLlvmModule(module, {});
+  const spilled = emitLlvmModule(module, { offHeapTextChars: 0 });
+  const offHeapExpected = emitLlvmModule(module, {
+    targetTriple: "x86_64-unknown-linux-gnu",
+    unwindAbi: true,
+  });
+  const offHeap = emitLlvmModule(module, {
+    targetTriple: "x86_64-unknown-linux-gnu",
+    unwindAbi: true,
+    offHeapTextChars: 0,
+  });
+  expect(spilled).not.toContain("[object Object]");
+  expect(spilled).toContain("@sc_bf_greet");
+  expect(spilled).toContain("@sc_f_greet");
+  expect(spilled).toBe(inMemory);
+  expect(offHeap).toBe(offHeapExpected);
+});
+
+test("synchronous generator scaffolding still emits when a module has no async functions", () => {
+  const gen: IrFunction = {
+    name: "syncGen",
+    params: [],
+    returnType: F64,
+    generator: {
+      yieldT: F64,
+      nextT: VOID,
+      resultType: { kind: "record", shapeId: "IterResult" },
+    },
+    locals: [],
+    body: [{ kind: "return", value: { kind: "numLit", value: 1, type: F64, loc }, loc }],
+    loc,
+  };
+  const base = moduleFor([]);
+  const module: IrModule = {
+    ...base,
+    functions: [...base.functions, gen],
+  };
+  const llvm = emitLlvmModule(module, {});
+  expect(llvm).toContain("@sc_gs_syncGen");
 });
 
 test("the shared indexed-read helpers carry an inline hint", () => {
@@ -306,12 +374,15 @@ test("throw sites with many live bindings release from a shared chain", () => {
   // bindings alone would be one per site. The old emission wrote the whole
   // live list at every site: quadratic, about 20,000 calls at 200 bindings.
   expect(large).toBeLessThan(6 * 400);
-  // The chain keeps every release in its own block with the no-merge mark.
+  // The chain keeps every release in its own block with the no-merge mark,
+  // branching into the preceding block until the function's tail terminator.
   const blocks = [
-    ...workBody(emitLlvmModule(wideModule(200))).matchAll(/^exc\.release\d+:\n((?:  [^\n]*\n)+)/gm),
+    ...workBody(emitLlvmModule(wideModule(200))).matchAll(
+      /^exc\.(?:release|cleanup)\d+:\n((?:  [^\n]*\n)+)/gm,
+    ),
   ];
-  expect(blocks.length).toBeGreaterThan(0);
-  for (const block of blocks) expect(block[1]!).toMatch(/br label %exc\.(?:release|cleanup)\d+\n$/);
+  const chained = blocks.filter((b) => /br label %exc\.(?:release|cleanup)\d+\n$/.test(b[1]!));
+  expect(chained.length).toBeGreaterThanOrEqual(190);
 });
 
 test("detached exit defines the runtime opt-in symbol only when requested", () => {
@@ -331,27 +402,32 @@ test("a target CPU level reaches every function attribute group and nothing else
   // x86-64-v3 also gives the program's functions baseline copies
   // (cpu-dispatch-emission.test.ts); x86-64-v4 changes only the groups.
   const v4 = emitLlvmModule(module, { targetCpu: "x86-64-v4" });
-  expect(v4).toMatch(/^attributes #0 = \{ sanitize_address uwtable "target-cpu"="x86-64-v4" \}$/m);
+  expect(v4).toMatch(/^attributes #0 = \{ uwtable "target-cpu"="x86-64-v4" \}$/m);
   expect(v4.replaceAll(' "target-cpu"="x86-64-v4"', "")).toBe(plain);
   expect(emitLlvmModule(module, { targetCpu: "baseline" })).toBe(plain);
 });
 
 test("only sanitized builds mark the emitted functions sanitize_address", () => {
   const module = moduleFor([call()]);
-  const sanitized = emitLlvmModule(module);
-  expect(emitLlvmModule(module, { sanitizeAttributes: true })).toBe(sanitized);
-  expect(sanitized).toMatch(/^attributes #0 = \{ sanitize_address uwtable \}$/m);
-  const plain = emitLlvmModule(module, { sanitizeAttributes: false });
+  const plain = emitLlvmModule(module);
+  expect(emitLlvmModule(module, { sanitizeAttributes: false })).toBe(plain);
   expect(plain).not.toContain("sanitize_address");
   expect(plain).toMatch(/^attributes #0 = \{ uwtable \}$/m);
-  const v3 = emitLlvmModule(module, { sanitizeAttributes: false, targetCpu: "x86-64-v3" });
+  const v3 = emitLlvmModule(module, { targetCpu: "x86-64-v3" });
+  expect(v3).not.toContain("sanitize_address");
   expect(v3).toMatch(/^attributes #0 = \{ uwtable "target-cpu"="x86-64-v3" \}$/m);
+  const sanitized = emitLlvmModule(module, { sanitizeAttributes: true });
+  expect(sanitized).toMatch(/^attributes #0 = \{ sanitize_address uwtable \}$/m);
+  const sanitizedV3 = emitLlvmModule(module, { sanitizeAttributes: true, targetCpu: "x86-64-v3" });
+  expect(sanitizedV3).toMatch(
+    /^attributes #0 = \{ sanitize_address uwtable "target-cpu"="x86-64-v3" \}$/m,
+  );
 });
 
 test("native functions get unwind tables and wasm32-wasi functions do not", () => {
   const module = moduleFor([call()]);
-  expect(emitLlvmModule(module)).toMatch(/^attributes #0 = \{ sanitize_address uwtable \}$/m);
-  const wasi = emitLlvmModule(module, { wasi: true, pointerBits: 32, sanitizeAttributes: false });
+  expect(emitLlvmModule(module)).toMatch(/^attributes #0 = \{ uwtable \}$/m);
+  const wasi = emitLlvmModule(module, { wasi: true, pointerBits: 32 });
   expect(wasi).not.toContain("uwtable");
   // A group needs an attribute: an ignored string attribute stands in.
   expect(wasi).toMatch(/^attributes #0 = \{ "scriptc-function" \}$/m);
@@ -869,7 +945,9 @@ test("different union field offsets retain per-variant dispatch", () => {
     const llvm = emitLlvmModule(sharedFieldModule(prefixes, STRING));
     const body = /^define internal [^\n]*@sc_bf_read(?:\.i32)?\([^]*?^}/m.exec(llvm)![0];
     expect(body).toContain("switch i32");
-    expect(body.match(/call ptr @scr_str_retain_v/g)).toHaveLength(2);
+    const destinations = [...body.matchAll(/i32 \d+, label %(u\.a\d+)/g)].map((match) => match[1]);
+    expect(new Set(destinations).size).toBe(2);
+    expect(body.match(/call ptr @scr_str_retain_v/g)).toHaveLength(1);
   }
 });
 
@@ -882,7 +960,7 @@ test("partially shared union layouts emit one read per storage prefix", () => {
   );
   const body = /^define internal [^\n]*@sc_bf_read(?:\.i32)?\([^]*?^}/m.exec(llvm)![0];
   expect(body).toContain("switch i32");
-  expect(body.match(/call ptr @scr_str_retain_v/g)).toHaveLength(2);
+  expect(body.match(/call ptr @scr_str_retain_v/g)).toHaveLength(1);
   const destinations = [...body.matchAll(/i32 \d+, label %(u\.a\d+)/g)].map((match) => match[1]);
   expect(destinations).toHaveLength(128);
   expect(new Set(destinations).size).toBe(2);
@@ -1039,4 +1117,100 @@ test("emission reports the module's runtime features it computed", () => {
   emitLlvmModuleSource(mod, { runtimeFeaturesOut: out });
   expect(out.runtimeFeatures).toBeDefined();
   expect(out.runtimeFeatures).toEqual(moduleRuntimeFeatures(mod));
+});
+
+test("trap helpers and exception-throw declarations carry cold attributes", () => {
+  const llvm = emitLlvmModule(sharedFieldModule([[], [BOOL]], STRING));
+  expect(llvm).toContain("declare void @scr_trap(ptr) cold noreturn");
+  expect(llvm).toMatch(/define internal void @sc_oom\(\)[^\n]*noinline cold noreturn/);
+  expect(llvm).toMatch(/define internal void @sc_bad_tag\(\)[^\n]*noinline cold noreturn/);
+  const throwLlvm = emitLlvmModule(
+    moduleFor([
+      {
+        kind: "throw",
+        value: { kind: "strLit", value: "boom", type: STRING, loc },
+        loc,
+      },
+    ]),
+  );
+  expect(throwLlvm).toContain("declare void @scr_throw_str(ptr) cold");
+});
+
+test("LlTryHandler identity contract and try/finally unwind emission stay intact", async () => {
+  // Structural guard: `unwindTerminator`, `tryStack`, and every handler
+  // creation site must share the exact `LlTryHandler` interface so self-
+  // compilation never copies through a narrower structural parameter type and
+  // silently drops `target.used = true`. `opensArena` must return plain
+  // `boolean`, never a narrowing type predicate.
+  const emitterSrc = readFileSync(new URL("./emitter.ts", import.meta.url), "utf8");
+  const stmtsSrc = readFileSync(new URL("./emit-statements.ts", import.meta.url), "utf8");
+  expect(emitterSrc).toMatch(/\btryStack:\s*LlTryHandler\[\]/);
+  expect(emitterSrc).toMatch(/unwindTerminator\(\s*target:\s*LlTryHandler\s*\|\s*undefined\b/);
+  expect(emitterSrc).toMatch(/\bopensArena\(e:\s*Node\):\s*boolean\b/);
+  expect(stmtsSrc).toMatch(/\bconst handler:\s*LlTryHandler\s*=/);
+  expect(stmtsSrc).toMatch(/\bconst excHandler:\s*LlTryHandler\s*=/);
+  expect(stmtsSrc).toMatch(/\bconst suppressHandler:\s*LlTryHandler\s*\|\s*null\s*=/);
+
+  const src = `
+function runTryFinally(): string {
+  const log: string[] = [];
+  try {
+    try {
+      log.push("try1");
+      throw new Error("boom1");
+    } finally {
+      log.push("fin1");
+    }
+  } catch {
+    log.push("catch1");
+  }
+  try {
+    try {
+      log.push("try2");
+      throw new Error("boom2");
+    } catch {
+      log.push("catch2");
+      throw new Error("rethrow2");
+    } finally {
+      log.push("fin2");
+    }
+  } catch {
+    log.push("outer2");
+  }
+  return log.join(",");
+}
+
+console.log(runTryFinally());
+`;
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-try-handler-"));
+  try {
+    const entry = join(dir, "main.ts");
+    const outIr = join(dir, "main.ir.json");
+    const outBin = join(dir, "main");
+    await writeFile(entry, src);
+    const irRes = await compile(entry, {
+      outDir: dir,
+      outPath: outIr,
+      outputKind: "ir",
+      keepExports: true,
+    });
+    expect(irRes.ok, irRes.ok ? "" : irRes.diagnostics.map((d) => d.message).join("\n")).toBe(true);
+    const llvm = emitLlvmModule(deserializeModule(await readFile(outIr, "utf8")));
+    const refs = new Set([...llvm.matchAll(/label %(try\.fx\d+)\b/g)].map((m) => m[1]!));
+    expect(refs.size).toBeGreaterThanOrEqual(2);
+    for (const label of refs) {
+      expect(llvm).toContain(`${label}:`);
+    }
+
+    const res = await compile(entry, {
+      outDir: dir,
+      outPath: outBin,
+      outputKind: "exe",
+    });
+    expect(res.ok, res.ok ? "" : res.diagnostics.map((d) => d.message).join("\n")).toBe(true);
+    const out = execFileSync(outBin, { encoding: "utf8" }).trim();
+    expect(out).toBe("try1,fin1,catch1,try2,catch2,fin2,outer2");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

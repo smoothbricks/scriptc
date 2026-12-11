@@ -431,6 +431,7 @@ import {
   nodeValueDiag,
   indexSignatureTypeDiag,
   intersectionTypeDiag,
+  runtimeSymbolBrandDiag,
   noLoweringDiag,
   nodeIslandNativeUseDiag,
   nodeIslandWorkerInstanceDiag,
@@ -466,8 +467,10 @@ import type {
   IrStmt,
   IrType,
   IrUnionDef,
+  IrWrittenSource,
   SrcLoc,
 } from "../../ir/ir.js";
+import type { ProvenFacts } from "../../contracts/facts.js";
 import {
   adoptsAtTypedSlot,
   arrayOf,
@@ -552,6 +555,7 @@ import {
   UnionRegistry,
   withNullArm as withNullArmCanonical,
   withUndefinedArm as withUndefinedArmCanonical,
+  runtimeSymbolBrandKey,
   widenPublicParamRecord,
 } from "../type-mapper.js";
 import {
@@ -743,6 +747,7 @@ import {
 } from "./function-returns.js";
 import { lowerCall, lowerPromiseMethodCall, lowerFilterNarrowCall } from "./lower-calls.js";
 import { lowerFfiCall, validateFfiImports, type FfiValidationResult } from "./native-ffi.js";
+import { refuseBorrowedViewEscapes } from "./borrowed-views.js";
 import {
   isTopLevelFnSymbol,
   lowerNestedFunctionDecl,
@@ -1445,6 +1450,10 @@ export interface LowerOptions {
    * path.delimiter / os.EOL lower as the win32 literals; path.posix and
    * path.win32 keep answering THEIR platform everywhere, like Node's. */
   targetPlatform?: string;
+  /** The architecture the build targets (`"arm64"`, `"x64"`, `"wasm32"`).
+   * Defaults to `"wasm32"` for WebAssembly platforms, otherwise the host
+   * architecture. Used to constant-fold `process.arch` and `pointerSize()`. */
+  targetArch?: string;
   /** `--define` values: %main sets each defined `process.env.NAME` first,
    * and writes to one are refused. */
   define?: Defines | undefined;
@@ -1474,6 +1483,13 @@ export interface LowerOptions {
    * libExportUnit), so a re-exported function seeds the unit of the module
    * that declares it. */
   libRoots?: readonly string[];
+  /** `--keep-exports`: seed reachability with every entry-module runtime
+   * function export (including re-exports) and record their IR function names
+   * on `IrModule.exportedFunctions`. */
+  keepExports?: boolean;
+  /** `--thread-instances`: the kept-export module is thread-instanced
+   * (`IrModule.threadInstances`). */
+  threadInstances?: boolean;
   /** Outbound native FFI declarations from a validated format-1 manifest.
    * Calls of their exact ambient TypeScript bindings lower to direct C ABI
    * imports; without this option ambient declarations keep Node's ordinary
@@ -1495,6 +1511,16 @@ export interface LowerOptions {
   externalTypeSpecifiersByFile?: ReadonlyMap<string, readonly string[]>;
   /** `--tier` (tier-analysis.ts); "auto" when absent. */
   tierMode?: TierMode;
+  /** `--require-proofs` / `--facts`: whole-body CheckFree annotations in source
+   * do not grant element presence or omit `invalidNaN` during lowering; only
+   * accesses attested by `provenFacts` in a spendable CheckFree function drop
+   * NaN/undefined. */
+  requireProofs?: boolean;
+  /** The caller's proven facts (`--facts`), consulted per-read by
+   * `NanCodedReads` under `requireProofs`. */
+  provenFacts?: ProvenFacts;
+  /** Written-source offset tables for rewritten files (pipeline.ts). */
+  writtenSources?: readonly IrWrittenSource[];
   /** Coverage only: compute the tier-assignment report (`--explain-dynamic`).
    * `preflight` holds the import and package refusals coverage reports
    * beside the lowering's own blockers; they request module demotions. */
@@ -1567,6 +1593,8 @@ export interface DegradedType {
 
 /** The Lowerer's pass configuration (see lowerToIr). */
 export interface LowererMode {
+  /** Compile against the library's synchronous collection representation. */
+  libraryCollections?: boolean;
   /** LoadResult.moduleEdges: every program file's module edges, require()
    * edges included. Lowering reads it for the retryable-entry fact. */
   moduleEdges?: ReadonlyMap<ts.SourceFile, readonly CycleEdge[]> | undefined;
@@ -1586,6 +1614,7 @@ export interface LowererMode {
    * and the records it makes (see the sharded build's merge). */
   recordSource?: ReadonlyMap<string, UnitRecord> | null | undefined;
   recordSink?: Map<string, UnitRecord> | null | undefined;
+
   /** Symbols whose deferred diagnostics reachable emit already flushed —
    * the remainder must not report them a second time. */
   alreadyFlushed?: ReadonlySet<ts.Symbol>;
@@ -1686,10 +1715,19 @@ export interface LowererMode {
   /** The build's target platform (LowerOptions.targetPlatform — lowerToIr
    * passes it to every pass). Defaults to the host. */
   targetPlatform?: string;
+  /** The build's target architecture (LowerOptions.targetArch — lowerToIr
+   * passes it to every pass). */
+  targetArch?: string;
   /** LowerOptions.define, shared by every pass. */
   define?: Defines | undefined;
   /** LowerOptions.tierMode, shared by every pass. */
   tierMode?: TierMode;
+  /** LowerOptions.requireProofs, shared by every pass. */
+  requireProofs?: boolean;
+  /** LowerOptions.provenFacts, shared by every pass. */
+  provenFacts?: ProvenFacts;
+  /** LowerOptions.writtenSources, shared by every pass. */
+  writtenSources?: readonly IrWrittenSource[];
   workerTargets?: readonly ts.SourceFile[];
   /** The modules only worker entries reach (see Lowerer.workerOnlyModules). */
   workerOnlyModules?: ReadonlySet<ts.SourceFile>;
@@ -2049,6 +2087,9 @@ function lowerToIrWithIslands(
     phaseLast = now;
   };
   const targetPlatform = options.targetPlatform ?? process.platform;
+  const targetArch =
+    options.targetArch ??
+    (targetPlatform === "wasm32" || targetPlatform === "wasi" ? "wasm32" : process.arch);
   const startupCrash = options.startupCrash ?? null;
   // Unit shards every pass of this build retains (shard-retention.ts). The
   // sharded path is a development gate for the ordered merge; 1 keeps the
@@ -2111,6 +2152,9 @@ function lowerToIrWithIslands(
   const externalTypeSpecifiersByFile =
     options.externalTypeSpecifiersByFile ?? directExternalTypeSpecifiersByFile(externalTypes);
   const tierMode = options.tierMode ?? "auto";
+  const requireProofs = options.requireProofs === true;
+  const provenFacts = options.provenFacts;
+  const writtenSources = options.writtenSources;
   const runtimeOptionalReport = options.tierReport !== undefined;
   // `--coverage=reached` has no remainder pass, so the reached pass reports
   // the body diagnostics of the functions it reaches whose signature
@@ -2146,6 +2190,7 @@ function lowerToIrWithIslands(
   let ffiValidation: FfiValidationResult;
   {
     const validation = new Lowerer(program, entry, moduleOrder, {
+      libraryCollections: options.libRoots !== undefined,
       facts,
       shards: shardCount,
       reuseOwn: options.reuseOwn,
@@ -2160,6 +2205,7 @@ function lowerToIrWithIslands(
       legacyDecoratorFiles: options.legacyDecoratorFiles,
       decoratorMetadataFiles: options.decoratorMetadataFiles,
       targetPlatform,
+      targetArch,
       define: options.define,
       startupCrash,
       admittedOpinions: options.admittedOpinions,
@@ -2176,6 +2222,9 @@ function lowerToIrWithIslands(
       externalTypeSpecifiersByFile,
       abortOnStreamFlags: abortReplacedPasses,
       tierMode,
+      requireProofs,
+      ...(provenFacts !== undefined ? { provenFacts } : {}),
+      ...(writtenSources !== undefined ? { writtenSources } : {}),
       runtimeOptionalReport,
       coverageReached,
       typeClaims,
@@ -2192,6 +2241,7 @@ function lowerToIrWithIslands(
       ffiImports.length === 0
         ? validation
         : new Lowerer(program, entry, moduleOrder, {
+            libraryCollections: options.libRoots !== undefined,
             facts,
             shards: shardCount,
             reuseOwn: options.reuseOwn,
@@ -2206,6 +2256,7 @@ function lowerToIrWithIslands(
             legacyDecoratorFiles: options.legacyDecoratorFiles,
             decoratorMetadataFiles: options.decoratorMetadataFiles,
             targetPlatform,
+            targetArch,
             define: options.define,
             startupCrash,
             admittedOpinions: options.admittedOpinions,
@@ -2221,6 +2272,9 @@ function lowerToIrWithIslands(
             externalTypes,
             externalTypeSpecifiersByFile,
             tierMode,
+            requireProofs,
+            ...(provenFacts !== undefined ? { provenFacts } : {}),
+            ...(writtenSources !== undefined ? { writtenSources } : {}),
             runtimeOptionalReport,
             coverageReached,
             typeClaims,
@@ -2238,8 +2292,14 @@ function lowerToIrWithIslands(
   let pushDownAborted = false;
   let reachable: Set<string>;
   let result: LowerResult;
+  const exportedRootNames =
+    options.keepExports === true ? [...pushDownEmit.runtimeExportNames(entry)] : [];
+  const effectiveLibRoots: readonly string[] | undefined =
+    exportedRootNames.length > 0
+      ? [...new Set([...(options.libRoots ?? []), ...exportedRootNames])]
+      : options.libRoots;
   try {
-    const emitted = pushDownEmit.emitReachable(options.libRoots, options.unitStore ?? null);
+    const emitted = pushDownEmit.emitReachable(effectiveLibRoots, options.unitStore ?? null);
     reachable = emitted.reachable;
     result = emitted.result;
   } catch (e) {
@@ -2335,6 +2395,7 @@ function lowerToIrWithIslands(
         ? new Set([...resultLowerer.dynamicClassValues, ...requested])
         : resultLowerer.dynamicClassValues;
       const pass = new Lowerer(program, entry, moduleOrder, {
+        libraryCollections: options.libRoots !== undefined,
         facts,
         shards: shardCount,
         reuseOwn: options.reuseOwn,
@@ -2356,6 +2417,7 @@ function lowerToIrWithIslands(
             }
           : {}),
         targetPlatform,
+        targetArch,
         define: options.define,
         startupCrash,
         admittedOpinions: options.admittedOpinions,
@@ -2370,6 +2432,9 @@ function lowerToIrWithIslands(
         externalTypes,
         externalTypeSpecifiersByFile,
         tierMode,
+        requireProofs,
+        ...(provenFacts !== undefined ? { provenFacts } : {}),
+        ...(writtenSources !== undefined ? { writtenSources } : {}),
         runtimeOptionalReport,
         coverageReached,
         typeClaims,
@@ -2383,7 +2448,7 @@ function lowerToIrWithIslands(
       for (const d of ffiValidation.diagnostics) pass.pushDiag(d);
       let emitted: ReturnType<Lowerer["emitReachable"]>;
       try {
-        emitted = pass.emitReachable(options.libRoots);
+        emitted = pass.emitReachable(effectiveLibRoots);
       } catch (e) {
         const recovered = lowerFailureFromPoison(e, pass);
         if (recovered === null) throw e;
@@ -2441,6 +2506,7 @@ function lowerToIrWithIslands(
     const wholeSlotDegradation = resultLowerer.wholeSlotDegradation;
     const dynamicClassValues = dynamicClassValuesOf(resultLowerer);
     const general = new Lowerer(program, entry, moduleOrder, {
+      libraryCollections: options.libRoots !== undefined,
       facts,
       shards: shardCount,
       reuseOwn: options.reuseOwn,
@@ -2455,6 +2521,7 @@ function lowerToIrWithIslands(
       legacyDecoratorFiles: options.legacyDecoratorFiles,
       decoratorMetadataFiles: options.decoratorMetadataFiles,
       targetPlatform,
+      targetArch,
       define: options.define,
       startupCrash,
       admittedOpinions: options.admittedOpinions,
@@ -2470,6 +2537,9 @@ function lowerToIrWithIslands(
       externalTypes,
       externalTypeSpecifiersByFile,
       tierMode,
+      requireProofs,
+      ...(provenFacts !== undefined ? { provenFacts } : {}),
+      ...(writtenSources !== undefined ? { writtenSources } : {}),
       runtimeOptionalReport,
       coverageReached,
       typeClaims,
@@ -2489,7 +2559,7 @@ function lowerToIrWithIslands(
     result = releasedLowerResult();
     const phase = dyn ? "dyn-streams-relower" : "general-streams-relower";
     try {
-      const generalEmitted = general.emitReachable(options.libRoots);
+      const generalEmitted = general.emitReachable(effectiveLibRoots);
       reachable = generalEmitted.reachable;
       result = generalEmitted.result;
     } catch (e) {
@@ -2545,6 +2615,7 @@ function lowerToIrWithIslands(
   // without such a settled fence retain checker-backed IR exactly once.
   if (resultLowerer.requiresHistoricalOrderRelower) {
     const emit = new Lowerer(program, entry, moduleOrder, {
+      libraryCollections: options.libRoots !== undefined,
       facts,
       shards: shardCount,
       reuseOwn: options.reuseOwn,
@@ -2562,6 +2633,7 @@ function lowerToIrWithIslands(
       ...(dynNodeStreams ? { dynNodeStreams: true } : {}),
       reachable,
       targetPlatform,
+      targetArch,
       define: options.define,
       startupCrash,
       admittedOpinions: options.admittedOpinions,
@@ -2579,6 +2651,9 @@ function lowerToIrWithIslands(
       externalTypes,
       externalTypeSpecifiersByFile,
       tierMode,
+      requireProofs,
+      ...(provenFacts !== undefined ? { provenFacts } : {}),
+      ...(writtenSources !== undefined ? { writtenSources } : {}),
       runtimeOptionalReport,
       coverageReached,
       typeClaims,
@@ -2633,6 +2708,16 @@ function lowerToIrWithIslands(
     }
     result = { ...result, libExportUnits };
   }
+  if (options.keepExports === true && result.module !== null && exportedRootNames.length > 0) {
+    const exportedUnits: string[] = [];
+    for (const name of exportedRootNames) {
+      const unit = resultLowerer.libExportUnit(name);
+      if (unit !== null && !exportedUnits.includes(unit)) exportedUnits.push(unit);
+    }
+    if (exportedUnits.length > 0) result.module.exportedFunctions = exportedUnits;
+  }
+  if (options.threadInstances === true && result.module !== null)
+    result.module.threadInstances = true;
   // Divergence warnings over the program's own modules: computed once,
   // after lowering, from the same checker (never part of a failure).
   // Width copies are read off the functions of the pass whose result
@@ -2738,23 +2823,39 @@ function lowerToIrWithIslands(
   // type the module never uses has no unit (mapping it now only touches the
   // lowerer's tables, never the finished module).
   const lowered = result.module;
-  const contracts = collectContractAnnotations(program.getTypeChecker(), moduleOrder, (type) => {
-    if (lowered === null) return null;
-    const mapped = panicSafe(() => resultLowerer.mapTypeOf(type), null);
-    if (mapped?.kind === "object")
-      return lowered.classes?.some((c) => c.name === mapped.className)
-        ? `object:${mapped.className}`
-        : null;
-    if (mapped?.kind === "record")
-      return lowered.records?.some((r) => r.id === mapped.shapeId)
-        ? `record:${mapped.shapeId}`
-        : null;
-    if (mapped?.kind === "union")
-      return lowered.unions?.some((u) => u.id === mapped.unionId)
-        ? `union:${mapped.unionId}`
-        : null;
-    return null;
-  });
+  const contracts = collectContractAnnotations(
+    program.getTypeChecker(),
+    moduleOrder,
+    (type) => {
+      if (lowered === null) return null;
+      const mapped = panicSafe(() => resultLowerer.mapTypeOf(type), null);
+      if (mapped?.kind === "object")
+        return lowered.classes?.some((c) => c.name === mapped.className)
+          ? `object:${mapped.className}`
+          : null;
+      if (mapped?.kind === "record")
+        return lowered.records?.some((r) => r.id === mapped.shapeId)
+          ? `record:${mapped.shapeId}`
+          : null;
+      if (mapped?.kind === "union")
+        return lowered.unions?.some((u) => u.id === mapped.unionId)
+          ? `union:${mapped.unionId}`
+          : null;
+      return null;
+    },
+    (methodKey, ifaceType) => {
+      const dispatchSet = resultLowerer.interfaceMethodDispatches.get(methodKey);
+      const dispatches: string[] = [];
+      if (dispatchSet !== undefined) for (const name of dispatchSet) dispatches.push(name);
+      let hasOpenUse = resultLowerer.openInterfaceMethodContracts.has(methodKey);
+      if (!hasOpenUse && lowered !== null && ifaceType !== null) {
+        const mapped = panicSafe(() => resultLowerer.mapTypeOf(ifaceType), null);
+        if (mapped?.kind === "record" && lowered.records?.some((r) => r.id === mapped.shapeId))
+          hasOpenUse = true;
+      }
+      return { dispatches, hasOpenUse };
+    },
+  );
   timing("contract-annotations", { found: contracts.count });
   if (contracts.diagnostics.length > 0)
     result = {
@@ -2860,6 +2961,7 @@ function lowerToIrWithIslands(
       inlineRequireCycleCalls,
       dynamicImportRejections: options.dynamicImportRejections,
       targetPlatform,
+      targetArch,
       define: options.define,
       ffiImports,
       libraryCallbacks,
@@ -2873,6 +2975,9 @@ function lowerToIrWithIslands(
       externalTypes,
       externalTypeSpecifiersByFile,
       tierMode,
+      requireProofs,
+      ...(provenFacts !== undefined ? { provenFacts } : {}),
+      ...(writtenSources !== undefined ? { writtenSources } : {}),
       runtimeOptionalReport,
     });
   // `--coverage=reached` skips this pass: lowering every unreached body is
@@ -6144,6 +6249,14 @@ export class Lowerer {
   /** Typed calls through class-backed protocols, by signature; class
    * dynamic dispatch adds their native arms (class-protocol-dispatch.ts). */
   readonly protocolDispatches = new Map<string, ProtocolDispatch>();
+  /** Protocol dispatch helpers (`%dyn.class.protocol.<n>`) created for calls
+   * to Int32-annotated interface methods, keyed by the method signature's
+   * contractLocKey. */
+  readonly interfaceMethodDispatches = new Map<string, Set<string>>();
+  /** Int32-annotated interface method keys whose calls could not lower
+   * through typed protocol dispatch (e.g. spread arguments or optional/rest
+   * parameters). */
+  readonly openInterfaceMethodContracts = new Set<string>();
   /** Bindings no other function assigns (class-protocol-dispatch.ts). */
   readonly protocolOwnedBindings = new Map<ts.Symbol, boolean>();
   /** Field names whose complete source census stores only lexical arrows. */
@@ -7334,6 +7447,8 @@ export class Lowerer {
       checkedTable("observedInstalledMembers", () => this.observedInstalledMembers.size),
       checkedTable("replacedSymbolMethods", () => this.replacedSymbolMethods.size),
       checkedTable("protocolDispatches", () => this.protocolDispatches.size),
+      checkedTable("interfaceMethodDispatches", () => this.interfaceMethodDispatches.size),
+      checkedTable("openInterfaceMethodContracts", () => this.openInterfaceMethodContracts.size),
       checkedTable("protocolOwnedBindings", () => this.protocolOwnedBindings.size),
       checkedTable("receiverFreeCallbackFields", () => this.receiverFreeCallbackFields.size),
       checkedTable("reprototypedClasses", () => this.reprototypedClasses.decls.size),
@@ -7559,11 +7674,15 @@ export class Lowerer {
     // the pass (`--coverage=reached`), fixed before any unit lowers.
     "coverageReached",
     "tierMode",
+    "requireProofs",
+    "provenFacts",
+    "writtenSources",
     "runtimeOptionalReport",
     "typeClaims",
     "generalNodeStreams",
     "dynNodeStreams",
     "targetPlatform",
+    "targetArch",
     "define",
     "startupCrash",
     "projectCheckJs",
@@ -8130,6 +8249,12 @@ export class Lowerer {
    * refuse and fence exactly as before. Stage S6 demotes the units of
    * committed refusals in "auto" and keeps them refusals in "static-only". */
   readonly tierMode: TierMode;
+  /** LowererMode.requireProofs. */
+  readonly requireProofs: boolean;
+  /** LowererMode.provenFacts. */
+  readonly provenFacts: ProvenFacts | null;
+  /** LowererMode.writtenSources. */
+  readonly writtenSources: readonly IrWrittenSource[] | undefined;
   /** LowererMode.runtimeOptionalReport. */
   readonly runtimeOptionalReport: boolean;
   /** LowererMode.typeClaims. */
@@ -8174,7 +8299,17 @@ export class Lowerer {
    * selects the platform-keyed builtin surfaces (builtinModuleFnsOf /
    * builtinModuleConstOf in surfaces.ts). */
   readonly targetPlatform: string;
+  /** The build's target architecture (`"arm64"` | `"x64"` | `"wasm32"`). */
+  readonly targetArch: string;
   readonly define: Defines | undefined;
+  /** Pointer width in bytes for the target (4 on wasm32/wasi, 8 on 64-bit native). */
+  get targetPointerSize(): number {
+    return this.targetArch === "wasm32" ||
+      this.targetPlatform === "wasm32" ||
+      this.targetPlatform === "wasi"
+      ? 4
+      : 8;
+  }
   /** LowererMode.startupCrash — buildMain opens %main with the throw. */
   readonly startupCrash: StartupCrash | null;
   /** The project's tsconfig sets `checkJs`. */
@@ -8877,8 +9012,16 @@ export class Lowerer {
     this.coverageReached = mode.coverageReached ?? false;
     this.startupCrash = mode.startupCrash ?? null;
     this.targetPlatform = mode.targetPlatform ?? process.platform;
+    this.targetArch =
+      mode.targetArch ??
+      (this.targetPlatform === "wasm32" || this.targetPlatform === "wasi"
+        ? "wasm32"
+        : process.arch);
     this.define = mode.define;
     this.tierMode = mode.tierMode ?? "auto";
+    this.requireProofs = mode.requireProofs === true;
+    this.provenFacts = mode.provenFacts ?? null;
+    this.writtenSources = mode.writtenSources;
     this.runtimeOptionalReport = mode.runtimeOptionalReport === true;
     this.typeClaims = mode.typeClaims === true;
     this.runtimeOptionalProvenance = this.runtimeOptionalReport
@@ -8914,6 +9057,7 @@ export class Lowerer {
     const islands = this.nodeIslands;
     const shadow = canonShadowHook(this.checker);
     this.typeCtx = {
+      libraryCollections: mode.libraryCollections === true,
       ...(islands !== null ? { foreignType: (t: ts.Type) => this.foreignType(t) } : {}),
       checker: this.checker,
       untypedArrayPropertyType: (decl) => untypedArrayPropertyType(this, decl),
@@ -13609,6 +13753,9 @@ export class Lowerer {
         methodOverridden: (fn) => (familyBySymbol.get(fn)?.length ?? 1) > 1,
       },
       sourceFiles,
+      this.requireProofs,
+      this.provenFacts,
+      this.writtenSources,
     );
     nanCoded.analyze();
     this.nanCodedReads = nanCoded;
@@ -17439,6 +17586,13 @@ export class Lowerer {
     // another union's arm, where the program can tell the copy from the
     // object is refused while a module can still fail.
     this.timedPass("refuseObservedCopies", () => refuseObservedCopies(this, functions));
+    // A view an FFI borrowed-bytes binding returned is second-class: every
+    // escape of one is refused here, once every
+    // closure is lifted. A program that releases one has view headers a
+    // call can change.
+    const borrowsReleased = this.timedPass("refuseBorrowedViewEscapes", () =>
+      refuseBorrowedViewEscapes(this, functions),
+    );
     this.timedPass("finalizeRecordLinks", () => finalizeRecordLinks(this, functions));
     this.timedPass("finalizeGeneratorArrays", () => finalizeGeneratorArrays(this, functions));
     // The statics lookup installs before value boxing, so the function
@@ -17647,7 +17801,8 @@ export class Lowerer {
               ? { freezableArrays: [...this.freezableArrays].sort() }
               : {}),
             ...(this.untypedIntegrity ? { untypedIntegrity: true as const } : {}),
-            ...(buffersMutable ? { bytesHeadersMutable: true as const } : {}),
+            ...(buffersMutable || borrowsReleased ? { bytesHeadersMutable: true as const } : {}),
+            ...(buffersMutable ? { bytesViewsRegistry: true as const } : {}),
             ...(sloppyDynWrites.length > 0 ? { sloppyDynWrites } : {}),
             ...(sloppyArrayWriteKeys.length > 0 ? { sloppyArrayWrites: sloppyArrayWriteKeys } : {}),
             ...(isNodeEsmFile(this.entry, this.program) ? {} : { commonJsEntry: true }),
@@ -17675,6 +17830,36 @@ export class Lowerer {
       if (folded !== null) {
         module.recordSourcesFolded = folded;
         module.functions = withoutUnreachedFunctions(module, lifted).functions;
+      }
+      // Prune unused outbound FFI declarations (e.g. target-specific FFI calls
+      // that sat inside eliminated dead branches) so neither LLVM IR nor WASM
+      // import tables declare uncalled foreign symbols. Library callback
+      // channels keep their full declared table.
+      if (module.ffiImports !== undefined && !this.libraryCallbacks) {
+        const usedFfi = new Set<string>();
+        for (const fn of module.functions) {
+          everyStmtList(fn.body, {
+            stmt: () => true,
+            expr: (e) => {
+              if (e.kind === "ffiCall") usedFfi.add(e.import);
+              return true;
+            },
+          });
+        }
+        for (const entry of module.ffiImports) {
+          if (
+            usedFfi.has(entry.name) &&
+            typeof entry.returns === "object" &&
+            "borrowedBytes" in entry.returns
+          ) {
+            usedFfi.add(entry.returns.borrowedBytes.releasedBy);
+          }
+        }
+        const kept = module.ffiImports.filter(
+          (entry) => entry.library !== undefined || usedFfi.has(entry.name),
+        );
+        if (kept.length === 0) delete module.ffiImports;
+        else if (kept.length !== module.ffiImports.length) module.ffiImports = kept;
       }
       // A hidden local that a later expression of another statement reads
       // again (a branch reading what its condition saved) is owned by the
@@ -20248,7 +20433,8 @@ export class Lowerer {
       this.checker.getConstructSignatures(widened).length === 0 &&
       !this.checker.isTupleType(widened) &&
       !this.checker.isArrayLikeType(widened) &&
-      this.checker.getIndexInfosOfType(widened).length > 0
+      this.checker.getIndexInfosOfType(widened).length > 0 &&
+      runtimeSymbolBrandKey(widened, this.checker) === null
     ) {
       // STANDARD-LIBRARY interface/class types that carry index signatures
       // (the typed arrays — Int8Array..Float16Array): the honest story is
@@ -20367,6 +20553,19 @@ export class Lowerer {
         "overloads",
         overloadedSignatureTypeDiag(this.checker.typeToString(type), locOf(node)),
       );
+    }
+    // A run-time SYMBOL BRAND (SC2022), on the type or one of its union arms:
+    // the brand is a property of the value no record holds, never erased
+    // and never degraded to the checked dynamic.
+    for (const part of widened.isUnionType() ? ts.constituentTypes(widened) : [widened]) {
+      const key = runtimeSymbolBrandKey(part, this.checker);
+      if (key !== null)
+        this.typeFail(
+          node,
+          type,
+          "runtime-symbol-brand",
+          runtimeSymbolBrandDiag(this.checker.typeToString(part), key, locOf(node)),
+        );
     }
     // INTERSECTIONS that resolved to no lowering (SC2008). The ones that
     // compile never get here: member intersections intern through the
@@ -26428,7 +26627,8 @@ export class Lowerer {
         if (undefTag < 0) this.unsupported("SC1090", decl, "this parameter form"); // defensive
         const loc = locOf(decl);
         const slot = this.declareHiddenLocal(name, abi);
-        params.push({ localId: slot.id, name, type: abi });
+        const slotParam: IrParam = { localId: slot.id, name, type: abi };
+        params.push(slotParam);
         const inRef = (): IrExpr => ({ kind: "varRef", localId: slot.id, type: abi, loc });
         if (typeEquals(shape.bodyType, abi)) {
           // The default may ITSELF be undefined (`x = process.env.FOO`):
@@ -26500,6 +26700,7 @@ export class Lowerer {
         // local (tsc separately rejects `x = x`).
         const dflt = defaultValue(decl.initializer, shape.bodyType);
         const body = this.declareLocal(decl.name, name, shape.bodyType, true);
+        slotParam.defaultOf = body.id;
         prologue.push({
           kind: "varDecl",
           localId: body.id,

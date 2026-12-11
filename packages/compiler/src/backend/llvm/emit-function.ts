@@ -8,16 +8,23 @@ import {
   mentionsSuspension,
 } from "./emitter.js";
 import {
+  BYTES_ELEMENT_SIZE,
   type IrExpr,
   type IrFunction,
   type IrModule,
   type IrStmt,
   type IrType,
   isRefCounted,
+  isUnitType,
+  typeEquals,
   typeKey,
 } from "../../ir/ir.js";
+import { byteNumberAccess } from "../../ir/byte-numbers.js";
+import { spendable } from "../../contracts/facts-index.js";
+import { stripCloneSuffix } from "../../ir/clone-contracts.js";
 import { INT32_FALLBACK_SUFFIX } from "../../ir/parameter-versions.js";
 import { planJsGroups } from "../../ir/js-groups.js";
+import { COLUMN_LOAN_SUFFIX } from "./region-groups.js";
 import { jsImmediates } from "./jsval.js";
 import { textOfPart } from "../../text-parts.js";
 import { BlockBuilder } from "./blocks.js";
@@ -46,9 +53,20 @@ import { findLocalStackUnions } from "./stack-unions.js";
 import { findLocalStackObjects, findReassignedStackObjects } from "./stack-objects.js";
 import { findLocalUnionStorage } from "./local-union-storage.js";
 import { INT32_RANGE, analyzeIntegerRangeFacts } from "../../ir/integer-ranges.js";
-import { beginLoopEntryVersions } from "./loop-entry-versions.js";
-import { findBytesBounds, hasInvalidNaNGet } from "./bytes-bounds.js";
+import { beginLoopEntryVersions, hasLoopEntryVersions } from "./loop-entry-versions.js";
+import { isByteWindowLimit } from "./byte-windows.js";
+import { visitByteLoopAccess } from "./bytes-loop-versions.js";
+import {
+  findAllBytesAccesses,
+  findBytesBounds,
+  hasInvalidNaNGet,
+  verifiedBytesBounds,
+} from "./bytes-bounds.js";
+import { emitFunctionBytesHeaders } from "./bytes-headers.js";
+import { emitBytesHeaderLength } from "./expr-bytes.js";
+import { everyStmtList } from "../../ir/traverse.js";
 import { findInt32Locals } from "./int32-locals.js";
+import { findUInt64Locals, unboxUInt64 } from "./uint64-values.js";
 import { findIntegerViews } from "./integer-views.js";
 import {
   mangleArgPack,
@@ -64,20 +82,23 @@ import {
   mangleGenSpawn,
   mangleGlobal,
   mangleLocal,
+  mangleRecordStruct,
   mangleTrampoline,
 } from "../mangle.js";
 import { InternalCompilerError } from "../../errors.js";
 import { classEnvironmentIndex } from "./classes.js";
-import { FN_ATTRS, boxNewCall, releaseSym, traceArg, vAdapters } from "./shapes.js";
+import { FN_ATTRS, boxNewCall, releaseSym, retainSym, traceArg, vAdapters } from "./shapes.js";
 import type { LlValue } from "./expr-context.js";
 import { INT32_ABI_SUFFIX, SCALAR_UNION_RESULT } from "./int32-abi.js";
+import { findUnboxedRecordUnionLocals, type RecordUnionLayout } from "./record-union-abi.js";
 import { llvmCommentText, f64Lit } from "./common.js";
-import { RESULT_ENTRY_PREFIX } from "./record-results.js";
+import { EXPORT_INTO_SUFFIX, RESULT_ENTRY_PREFIX, resultEntryName } from "./record-results.js";
+import { SHAPE_WORD_INDEX, type PointerUnion } from "./nullable-unions.js";
 import { emitIntegerClone, emitIntegerDispatcher } from "./integer-clones.js";
 import { beginFunctionLoops, LOOPS } from "./loop-state.js";
 import { beginFunctionLanes } from "./lanes.js";
 import { runningExtremumUpdates } from "./running-extrema.js";
-import { findIntegerOrNaNLocals } from "./wrapping-sums.js";
+import { findIntegerOrNaNLocals, integerOrNaNRange } from "./wrapping-sums.js";
 import { UNWIND_PERSONALITY, UNWIND_RESUME_DECLARATION, UNWIND_SLOT } from "./unwind-abi.js";
 import { frameText } from "./frame-positions.js";
 import { isLazyGroupRun } from "../lazy-initializers.js";
@@ -118,6 +139,325 @@ export function closureInlineHint(profileGuided: boolean, ownNodes: number | und
   return profileGuided && (ownNodes === undefined || ownNodes >= 64);
 }
 
+/** Parameter indices of `fn` that are borrowed, unboxed, unreassigned
+ * `bytes` parameters whose every use in `fn.body` is a pure non-retaining
+ * read (element load, length/offset read, non-writing numeric read, or
+ * pointer identity comparison). Marking them `readonly` lets LLVM alias
+ * analysis and LICM know calls to `fn` cannot write through that pointer. */
+function findReadOnlyBytesParams(
+  fn: IrFunction,
+  borrowed: ReadonlySet<number> | undefined,
+  emitter: LlEmitter,
+): ReadonlySet<number> {
+  if (
+    emitter.debug !== null ||
+    borrowed === undefined ||
+    fn.async === true ||
+    fn.generator !== undefined
+  ) {
+    return new Set();
+  }
+  const indexByLocal = new Map<string, number>();
+  for (let i = 0; i < fn.params.length; i++) {
+    const p = fn.params[i]!;
+    if (p.type.kind !== "bytes" || p.byRef !== undefined || !borrowed.has(i)) continue;
+    const local = emitter.currentLocals.get(p.localId);
+    if (
+      local === undefined ||
+      local.boxed === true ||
+      local.tdz === true ||
+      emitter.captureIds.has(p.localId)
+    ) {
+      continue;
+    }
+    indexByLocal.set(p.localId, i);
+  }
+  if (indexByLocal.size === 0) return new Set();
+  const readOnlyRefs = new Set<IrExpr>();
+  const disqualified = new Set<string>();
+  const allowRef = (e: IrExpr | undefined): void => {
+    if (e?.kind === "varRef" && indexByLocal.has(e.localId)) readOnlyRefs.add(e);
+  };
+  everyStmtList(fn.body, {
+    expr: (e) => {
+      if (e.kind === "assignExpr" || e.kind === "incDec") {
+        disqualified.add(e.localId);
+      } else if (e.kind === "bytesIntrinsic") {
+        const numeric = byteNumberAccess(e);
+        if (
+          e.method === "get" ||
+          e.method === "length" ||
+          e.method === "byteLength" ||
+          e.method === "byteOffset" ||
+          (numeric !== null && !numeric.write)
+        ) {
+          allowRef(e.receiver);
+        }
+      } else if (
+        e.kind === "call" &&
+        e.callee.startsWith("%bytes.idxOr.") &&
+        e.args.length === 2 &&
+        e.args[0]!.type.kind === "bytes"
+      ) {
+        allowRef(e.args[0]);
+      } else if (
+        e.kind === "libCall" &&
+        (e.fn === "bigint.dataViewGet" || e.fn === "bigint.bufferRead")
+      ) {
+        allowRef(e.args[0]);
+      } else if (e.kind === "bin" && (e.op === "===" || e.op === "!==")) {
+        allowRef(e.left);
+        allowRef(e.right);
+      } else if (e.kind === "varRef" && indexByLocal.has(e.localId) && !readOnlyRefs.has(e)) {
+        disqualified.add(e.localId);
+      }
+      return true;
+    },
+    stmt: (s) => {
+      if (s.kind === "assign" || s.kind === "forOf" || s.kind === "varDecl") {
+        disqualified.add(s.localId);
+      } else if (s.kind === "tryCatch" && s.catchLocalId !== null) {
+        disqualified.add(s.catchLocalId);
+      }
+      return true;
+    },
+  });
+  const result = new Set<number>();
+  for (const [id, index] of indexByLocal) {
+    if (!disqualified.has(id)) result.add(index);
+  }
+  return result;
+}
+
+/** Collect the positive `unionIsTag(unionId, tag, varRef(localId))` tags tested
+ * by `cond` (either a single test or a `||`-chain of them), or null if `cond`
+ * tests anything else. */
+function unionTagConditionTags(
+  cond: IrExpr,
+  unionId: string,
+  localId: string,
+  out: number[],
+): boolean {
+  if (cond.kind === "unionIsTag") {
+    if (
+      cond.negated ||
+      cond.unionId !== unionId ||
+      cond.value.kind !== "varRef" ||
+      cond.value.localId !== localId
+    )
+      return false;
+    out.push(cond.tag);
+    return true;
+  }
+  if (cond.kind === "logical" && cond.op === "||") {
+    return (
+      unionTagConditionTags(cond.left, unionId, localId, out) &&
+      unionTagConditionTags(cond.right, unionId, localId, out)
+    );
+  }
+  return false;
+}
+
+/** Unit-arm pointer encoding of a shape/class union (`null` or `NULLABLE_NULL`). */
+function pointerUnionUnitEncoding(
+  union: Extract<PointerUnion, { repr: "shapes" | "classes" }>,
+  tag: number,
+): "null" | "sentinel" | null {
+  if (tag === union.unitTag) return "null";
+  if (union.nullTag >= 0 && tag === union.nullTag) return "sentinel";
+  return null;
+}
+
+/** Whether `stmts` (the `then` branch of an arm covering `tags` of `fromId`)
+ * is a pure pointer pass-through between two pointer-tagged unions of the same
+ * family (`shapes -> shapes` or `classes -> classes`). */
+function isPointerUnionPassThrough(
+  emitter: LlEmitter,
+  fromPtr: Extract<PointerUnion, { repr: "shapes" | "classes" }>,
+  toPtr: Extract<PointerUnion, { repr: "shapes" | "classes" }>,
+  fromId: string,
+  toId: string,
+  localId: string,
+  tags: readonly number[],
+  stmts: readonly IrStmt[],
+): boolean {
+  if (stmts.length !== 1) return false;
+  const only = stmts[0]!;
+  if (only.kind !== "return" || only.value === null) return false;
+  const fromDef = emitter.unionsById.get(fromId);
+  const toDef = emitter.unionsById.get(toId);
+  if (!fromDef || !toDef) return false;
+  const val = only.value;
+  if (val.kind === "unionRetype") {
+    if (
+      val.fromId !== fromId ||
+      val.unionId !== toId ||
+      val.value.kind !== "varRef" ||
+      val.value.localId !== localId
+    )
+      return false;
+    return tags.every((tag) => {
+      const arm = fromDef.arms[tag];
+      const dst = toDef.arms[tag];
+      if (!arm || !dst || !typeEquals(arm, dst)) return false;
+      if (!isUnitType(arm)) return true;
+      const fe = pointerUnionUnitEncoding(fromPtr, tag);
+      const te = pointerUnionUnitEncoding(toPtr, tag);
+      return fe !== null && fe === te;
+    });
+  }
+  if (val.kind === "unionWrap" && val.unionId === toId && tags.length === 1) {
+    const srcTag = tags[0]!;
+    const dstTag = val.tag;
+    const srcArm = fromDef.arms[srcTag];
+    const dstArm = toDef.arms[dstTag];
+    if (!srcArm || !dstArm || !typeEquals(srcArm, dstArm)) return false;
+    if (isUnitType(srcArm)) {
+      if (val.value.kind !== "unitLit") return false;
+      const fe = pointerUnionUnitEncoding(fromPtr, srcTag);
+      const te = pointerUnionUnitEncoding(toPtr, dstTag);
+      return fe !== null && fe === te;
+    }
+    return (
+      val.value.kind === "unionNarrow" &&
+      val.value.unionId === fromId &&
+      val.value.tag === srcTag &&
+      val.value.value.kind === "varRef" &&
+      val.value.value.localId === localId
+    );
+  }
+  return false;
+}
+
+/** Compact emission for single-parameter union tag-dispatch helpers
+ * (`%union.retag.*`, `%union.narrow.*`): evaluates `unionTag` once and
+ * dispatches via a single `switch` instead of an `O(arms)` chain of `if`
+ * blocks (each inlining `@sc_stag`), and collapses unchanged record/class
+ * pass-through arms between same-family pointer unions into one shared return
+ * block (or a 3-line unconditional return when every arm passes through). */
+function tryEmitCompactUnionDispatch(emitter: LlEmitter, fn: IrFunction): boolean {
+  if (
+    fn.params.length !== 1 ||
+    fn.captures !== undefined ||
+    fn.classCaptures !== undefined ||
+    fn.async === true ||
+    fn.generator !== undefined ||
+    emitter.int32Abis.has(fn.name) ||
+    fn.body.length < 2
+  )
+    return false;
+  const param = fn.params[0]!;
+  if (param.byRef !== undefined || param.type.kind !== "union") return false;
+  const local = emitter.currentLocals.get(param.localId);
+  if (!local || local.boxed || local.tdz || local.stackCell) return false;
+  const fromId = param.type.unionId;
+  const fromDef = emitter.unionsById.get(fromId);
+  if (!fromDef) return false;
+  const lastStmt = fn.body[fn.body.length - 1]!;
+  const arms: { tags: number[]; stmts: IrStmt[] }[] = [];
+  const seen = new Set<number>();
+  for (let i = 0; i < fn.body.length - 1; i++) {
+    const stmt = fn.body[i]!;
+    if (stmt.kind !== "if" || stmt.else_ !== null || stmt.then.length === 0) return false;
+    const tail = stmt.then[stmt.then.length - 1]!;
+    if (tail.kind !== "return" && tail.kind !== "throw") return false;
+    const tags: number[] = [];
+    if (!unionTagConditionTags(stmt.cond, fromId, param.localId, tags) || tags.length === 0)
+      return false;
+    for (const tag of tags) {
+      if (seen.has(tag)) return false;
+      seen.add(tag);
+    }
+    arms.push({ tags, stmts: stmt.then });
+  }
+
+  const fromPtr = emitter.nullableUnions.of(param.type);
+  const toId = fn.returnType.kind === "union" ? fn.returnType.unionId : null;
+  const toPtr = toId !== null ? emitter.nullableUnions.of(fn.returnType) : null;
+  const samePointerRepr =
+    fromPtr !== null &&
+    toPtr !== null &&
+    ((fromPtr.repr === "shapes" && toPtr.repr === "shapes") ||
+      (fromPtr.repr === "classes" && toPtr.repr === "classes"));
+
+  const passTags: number[] = [];
+  const otherArms: { tags: number[]; stmts: IrStmt[] }[] = [];
+  for (const arm of arms) {
+    if (
+      samePointerRepr &&
+      toId !== null &&
+      isPointerUnionPassThrough(
+        emitter,
+        fromPtr as Extract<PointerUnion, { repr: "shapes" | "classes" }>,
+        toPtr as Extract<PointerUnion, { repr: "shapes" | "classes" }>,
+        fromId,
+        toId,
+        param.localId,
+        arm.tags,
+        arm.stmts,
+      )
+    ) {
+      for (const tag of arm.tags) passTags.push(tag);
+    } else {
+      otherArms.push(arm);
+    }
+  }
+  // Only rewrite when we actually save branches/tag loads (either collapsing
+  // pass-through arms or replacing >= 2 sequential unionIsTag checks with a switch).
+  if (passTags.length === 0 && arms.length < 2) return false;
+
+  const B = emitter.B;
+  const slot = `%${mangleLocal(param.localId)}`;
+  const paramBorrowed = emitter.callLifetimes.borrowed.get(fn.name)?.has(0) === true;
+  const borrowedResult = paramBorrowed && emitter.borrowedReturns.has(fn.name);
+  const emitPassReturn = (val: string): void => {
+    let result = val;
+    if (borrowedResult) {
+      result = val;
+    } else if (paramBorrowed) {
+      result = B.tmp();
+      B.line(`${result} = call ptr ${retainSym(emitter.shapeHost, fn.returnType)}(ptr ${val})`);
+    } else {
+      B.line(`store ptr null, ptr ${slot}`);
+    }
+    emitter.releaseScope(emitter.scopes[0]!);
+    B.terminate(`ret ptr ${result}`);
+  };
+
+  const u = B.tmp();
+  B.line(`${u} = load ptr, ptr ${slot}`);
+  if (samePointerRepr && otherArms.length === 0 && passTags.length === fromDef.arms.length) {
+    emitPassReturn(u);
+    return true;
+  }
+
+  const tag = emitter.unionTag(u, fromId);
+  const defaultLabel = B.newLabel("udisp.def");
+  const passLabel = passTags.length > 0 ? B.newLabel("udisp.pass") : null;
+  const armLabels = otherArms.map((_, i) => B.newLabel(`udisp.a${i}_`));
+  const cases: string[] = [];
+  if (passLabel !== null) {
+    for (const t of passTags) cases.push(`i32 ${t}, label %${passLabel}`);
+  }
+  otherArms.forEach((arm, i) => {
+    for (const t of arm.tags) cases.push(`i32 ${t}, label %${armLabels[i]!}`);
+  });
+  B.terminate(`switch i32 ${tag}, label %${defaultLabel} [ ${cases.join(" ")} ]`);
+
+  if (passLabel !== null) {
+    B.startBlock(passLabel);
+    emitPassReturn(u);
+  }
+  otherArms.forEach((arm, i) => {
+    B.startBlock(armLabels[i]!);
+    emitter.emitStmts(arm.stmts, true);
+    if (!B.isTerminated()) B.br(defaultLabel);
+  });
+  B.startBlock(defaultLabel);
+  emitter.emitStmts([lastStmt], true);
+  return true;
+}
+
 export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const B = new BlockBuilder();
   emitter.B = B;
@@ -139,19 +479,61 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   // Fiber switches restore the active exception cell before control
   // returns to a synchronous frame (emitPendingCheck).
   B.excCellInvariant = fn.async !== true && fn.generator === undefined;
-  emitter.debugScope = emitter.debug?.function(fn) ?? null;
-  B.debugLocation = emitter.debug?.location(fn.loc, emitter.debugScope) ?? null;
+  emitter.debugScope = emitter.locations?.function(fn) ?? null;
+  B.debugLocation =
+    emitter.locations?.location(emitter.debug === null ? null : fn.loc, emitter.debugScope) ?? null;
   emitter.frames = [];
   emitter.scopes = [];
   emitter.unwindCleanups.clear();
-  emitter.unwindChainBlocks.length = 0;
-  emitter.unwindScopeChains.clear();
-  emitter.unwindTerminators.clear();
+  emitter.fnCleanups.clear();
+  emitter.entryNullSlots.clear();
   emitter.unwindReleases.length = 0;
   emitter.unwindReleaseLabels.clear();
   emitter.jumpTargets = [];
   emitter.currentLocals = new Map(fn.locals.map((l) => [l.id, l]));
   emitter.currentParameters = new Set(fn.params.map((p) => p.localId));
+  const borrowedIndices = emitter.callLifetimes.borrowed.get(fn.name);
+  emitter.currentBorrowedParameters =
+    borrowedIndices !== undefined
+      ? new Set(fn.params.filter((_p, i) => borrowedIndices.has(i)).map((p) => p.localId))
+      : new Set();
+  const reassignedParams = new Set<string>();
+  if (emitter.currentParameters.size > 0) {
+    for (const p of fn.params) {
+      if (emitter.currentLocals.get(p.localId)?.boxed === true) reassignedParams.add(p.localId);
+    }
+    everyStmtList(fn.body, {
+      expr: (e) => {
+        if (
+          (e.kind === "assignExpr" || e.kind === "incDec") &&
+          emitter.currentParameters.has(e.localId)
+        )
+          reassignedParams.add(e.localId);
+        return true;
+      },
+      stmt: (s) => {
+        if (
+          (s.kind === "assign" || s.kind === "forOf" || s.kind === "varDecl") &&
+          emitter.currentParameters.has(s.localId)
+        )
+          reassignedParams.add(s.localId);
+        else if (
+          s.kind === "tryCatch" &&
+          s.catchLocalId !== null &&
+          emitter.currentParameters.has(s.catchLocalId)
+        )
+          reassignedParams.add(s.catchLocalId);
+        return true;
+      },
+    });
+  }
+  emitter.currentReassignedParameters = reassignedParams;
+  emitter.byRefSlotParams.clear();
+  emitter.byRefBoxParams.clear();
+  for (const p of fn.params) {
+    if (p.byRef === "slot") emitter.byRefSlotParams.add(p.localId);
+    else if (p.byRef === "box") emitter.byRefBoxParams.add(p.localId);
+  }
   emitter.lazyCaptureBoxes.clear();
   emitter.lazyStackBoxes.clear();
   // An unchanged captured parameter keeps its value in a plain slot; the
@@ -251,6 +633,8 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   emitter.integerLoopBindings.clear();
   emitter.integerTemps.clear();
   emitter.integerTempsEnabled = emitter.debug === null && !fn.async && !fn.generator;
+  emitter.currentBytesHeadersMutable =
+    emitter.mod.bytesHeadersMutable === true || emitter.bytesHeaderMutators.has(fn.name);
   beginFunctionLoops(emitter, fn, numericFn);
   beginFunctionLanes(emitter, numericFn);
   emitter.speculativeLoopsEnabled = LOOPS.of(emitter).countedLoopsEnabled;
@@ -364,18 +748,62 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
           parameters: new Set(fn.params.map((param) => param.localId)),
         })
       : new Map();
-  const slotFacts = emitter.int32Slots.facts(fn.name);
+  const rawSlotFacts = emitter.int32Slots.facts(fn.name);
+  const fnFacts = emitter.factsIndex?.functionFor(fn) ?? null;
+  const attested =
+    fnFacts !== null && emitter.factsIndex !== null
+      ? emitter.factsIndex.attestedAccesses(numericFn, fnFacts)
+      : null;
+  const checkFreeBase = (name: string): boolean => {
+    if (emitter.checkFreeFunctions.has(name)) return true;
+    const stripped = stripCloneSuffix(name);
+    return stripped !== name && emitter.checkFreeFunctions.has(stripped);
+  };
+  emitter.currentCheckFree =
+    emitter.debug === null &&
+    !emitter.currentBytesHeadersMutable &&
+    !fn.async &&
+    !fn.generator &&
+    (fnFacts === null || spendable(fnFacts)) &&
+    checkFreeBase(fn.name);
+  const provenGets =
+    emitter.factsIndex !== null
+      ? emitter.factsIndex.provenBytesGetsFor(
+          numericFn,
+          emitter.currentCheckFree,
+          attested ?? undefined,
+          fnFacts,
+        )
+      : {};
+  const slotFacts =
+    provenGets.provenBytesGets !== undefined ? { ...rawSlotFacts, ...provenGets } : rawSlotFacts;
+  emitter.lentSites = emitter.lentSitesOf(numericFn);
+  emitter.attestedNonZeroDivisors =
+    fnFacts !== null && emitter.factsIndex !== null
+      ? emitter.factsIndex.attestedNonZeroDivisors(numericFn, fnFacts)
+      : new Set();
   let rangeFacts = analyzeIntegerRangeFacts(numericFn, slotFacts);
-  const bytesBounds =
-    emitter.mod.bytesHeadersMutable === true
+  const pointerBits = emitter.sizeType === "i32" ? 32 : 64;
+  const bytesBounds = emitter.requireProofs
+    ? verifiedBytesBounds(
+        numericFn,
+        rangeFacts.ranges,
+        emitter.currentBytesHeadersMutable,
+        attested ?? undefined,
+        pointerBits,
+      )
+    : emitter.currentBytesHeadersMutable
       ? new Set<IrExpr | IrStmt>()
-      : findBytesBounds(numericFn, rangeFacts.ranges);
+      : emitter.currentCheckFree
+        ? findAllBytesAccesses(numericFn)
+        : findBytesBounds(numericFn, rangeFacts.ranges, pointerBits);
   // A read the static proofs cover cannot answer NaN, so its value has the
   // element's range. The bounds proof reads only index facts, so one more
   // round feeds those element ranges back in, and two settle it.
   if (hasInvalidNaNGet(bytesBounds))
     rangeFacts = analyzeIntegerRangeFacts(numericFn, slotFacts, undefined, bytesBounds);
   emitter.integerRanges = rangeFacts.ranges;
+  emitter.finiteU32Inputs = rangeFacts.finiteU32Inputs;
   emitter.integerLoopRanges = rangeFacts.loopRanges;
   beginLoopEntryVersions(emitter, numericFn, slotFacts, rangeFacts);
   emitter.int32Elements = slotFacts.elements ?? null;
@@ -420,7 +848,50 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   emitter.currentReturnType = fn.returnType;
   const int32Abi = emitter.int32Abis.get(fn.name);
   emitter.currentInt32Result = int32Abi?.result === true;
+  emitter.currentUInt64Result = int32Abi?.uint64Result === true;
+  emitter.currentRecordUnionLayout = int32Abi?.recordUnion ?? null;
   emitter.currentUnionResult = int32Abi?.union === true;
+  const unboxedRecordUnions =
+    emitter.debug === null && emitter.recordUnionLayouts.size > 0
+      ? findUnboxedRecordUnionLocals(
+          fn,
+          emitter.recordUnionLayouts,
+          emitter.recordsById,
+          emitter.recordUnionProducers,
+          emitter.currentRecordUnionLayout,
+        )
+      : { locals: new Map<string, RecordUnionLayout>(), written: new Set<string>() };
+  emitter.unboxedRecordUnionLocals = unboxedRecordUnions.locals;
+  emitter.unboxedRecordUnionWritten = unboxedRecordUnions.written;
+  emitter.uint64Locals =
+    emitter.debug === null
+      ? findUInt64Locals(
+          fn,
+          emitter.mod,
+          emitter,
+          new Set([...emitter.valueBindings, ...emitter.lazyCaptureBoxes.keys()]),
+        )
+      : new Set();
+  for (const id of emitter.unboxedRecordUnionLocals.keys()) {
+    emitter.localStackUnions.delete(id);
+    emitter.localUnionStorageProofs.delete(id);
+    emitter.localArrayReads.delete(id);
+    emitter.mapReadLifetimes.locals.delete(id);
+  }
+  for (const id of emitter.uint64Locals) {
+    emitter.localArrayReads.delete(id);
+    emitter.mapReadLifetimes.locals.delete(id);
+  }
+  if (
+    emitter.walkBorrows.size > 0 &&
+    (emitter.unboxedRecordUnionLocals.size > 0 || emitter.uint64Locals.size > 0)
+  ) {
+    emitter.walkBorrows = new Set(
+      [...emitter.walkBorrows].filter(
+        (id) => !emitter.unboxedRecordUnionLocals.has(id) && !emitter.uint64Locals.has(id),
+      ),
+    );
+  }
   emitter.currentGenerator = fn.generator ?? null;
   emitter.currentAsyncGenerator = fn.async === true && fn.generator !== undefined;
   emitter.currentBorrowedReturn = emitter.borrowedReturns.has(fn.name);
@@ -495,7 +966,36 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
 
   const paramIds = new Set(fn.params.map((p) => p.localId));
   if (emitter.debug === null) {
-    for (const id of findIntegerViews(numericFn, emitter.nodeIndex)) {
+    // An eager slot is shared by *all* loop copies. Only discount it when
+    // the baseline comparison facts apply to every copy. For byte versions
+    // an unproved access suffices to keep the original policy; do not plan
+    // (or emit) all their guards a second time to save a single slot.
+    const discounts =
+      rangeFacts.finiteU32Inputs?.size && !hasLoopEntryVersions(emitter)
+        ? rangeFacts.finiteU32Inputs
+        : undefined;
+    for (const id of findIntegerViews(
+      numericFn,
+      emitter.nodeIndex,
+      discounts,
+      discounts ? (read) => integerOrNaNRange(emitter, read) !== null : undefined,
+      discounts
+        ? (node) => {
+            if (
+              node.kind === "for" &&
+              LOOPS.of(emitter).byteWindowsEnabled &&
+              node.cond?.kind === "bin" &&
+              (isByteWindowLimit(node.cond.left) || isByteWindowLimit(node.cond.right))
+            )
+              return true;
+            return (
+              LOOPS.of(emitter).bytesLoopVersionsEnabled &&
+              !emitter.bytesBounds.has(node) &&
+              visitByteLoopAccess(node)
+            );
+          }
+        : undefined,
+    )) {
       // An i32 slot is its own view.
       if (emitter.int32Locals.has(id)) continue;
       const slot = B.slot();
@@ -547,18 +1047,28 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     }
   }
   for (const local of emitter.currentLocals.values()) {
-    // Boxed locals' slots hold their capture BOX (a ptr); captured
-    // (env-borrowed) locals bind the incoming box below. A caught-typed
-    // local is a catch binding: its slot holds the ScrCaught snapshot
-    // box the catch prologue takes (scr_exc_take).
-    const slotTy =
-      local.boxed ||
+    // A `byRef: "slot"` parameter already arrives as a pointer to the caller's
+    // typed stack cell (`%p_<id>`), so it needs no local alloca.
+    if (emitter.byRefSlotParams.has(local.id)) continue;
+    // Boxed locals' slots hold their capture BOX (a ptr); stackCell locals
+    // hold their payload directly (`llType(local.type)`) on the declaring
+    // frame's stack; captured (env-borrowed) locals bind the incoming box
+    // below. A caught-typed local is a catch binding: its slot holds the
+    // ScrCaught snapshot box the catch prologue takes (scr_exc_take).
+    const unboxedRecordUnion = emitter.unboxedRecordUnionLocals.get(local.id);
+    const isBoxPtr =
+      (local.boxed && !local.stackCell) ||
       (emitter.captureIds.has(local.id) && !valueBindings.has(local.id)) ||
-      local.type.kind === "caught"
-        ? "ptr"
-        : emitter.int32Locals.has(local.id)
-          ? "i32"
-          : emitter.llType(local.type);
+      local.type.kind === "caught";
+    const slotTy = isBoxPtr
+      ? "ptr"
+      : emitter.int32Locals.has(local.id)
+        ? "i32"
+        : emitter.uint64Locals.has(local.id)
+          ? "i64"
+          : unboxedRecordUnion !== undefined
+            ? unboxedRecordUnion.llType
+            : emitter.llType(local.type);
     B.entryAllocas.push(
       `%${mangleLocal(local.id)} = alloca ${slotTy} ; ${llvmCommentText(local.name)}`,
     );
@@ -573,8 +1083,17 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     // Refcounted/boxed locals start NULL (the C prologue's `= NULL`):
     // scope-exit releases run whether or not an assign ever did.
     if (paramIds.has(local.id) || emitter.captureIds.has(local.id)) continue;
-    if (local.boxed || isRefCounted(local.type)) {
-      B.line(`store ptr null, ptr %${mangleLocal(local.id)}`);
+    if (emitter.uint64Locals.has(local.id)) continue;
+    if (unboxedRecordUnion !== undefined) {
+      if (unboxedRecordUnion.hasPtrs) {
+        B.line(`store ${unboxedRecordUnion.dummy}, ptr %${mangleLocal(local.id)}`);
+      }
+      continue;
+    }
+    if ((local.boxed && !local.stackCell) || isRefCounted(local.type)) {
+      const slot = `%${mangleLocal(local.id)}`;
+      B.line(`store ptr null, ptr ${slot}`);
+      emitter.entryNullSlots.add(slot);
     }
   }
   // A body holding thousands of capture boxes compiles unoptimized, its
@@ -670,7 +1189,22 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const borrowed = emitter.callLifetimes.borrowed.get(fn.name);
   for (const [index, p] of fn.params.entries()) {
     const local = emitter.currentLocals.get(p.localId)!;
+    if (p.byRef === "slot") continue;
     const slot = `%${mangleLocal(p.localId)}`;
+    if (p.byRef === "box") {
+      B.line(`store ptr %p_${mangleLocal(p.localId)}, ptr ${slot} ; ${p.name} (byRef box)`);
+      continue;
+    }
+    if (local.stackCell) {
+      B.line(
+        `store ${emitter.llType(p.type)} %p_${mangleLocal(p.localId)}, ptr ${slot} ; ${p.name} (stack cell param)`,
+      );
+      if (isRefCounted(p.type) && !borrowed?.has(index)) {
+        fnScope.push({ slot, type: p.type });
+        emitter.entryNullSlots.add(slot);
+      }
+      continue;
+    }
     if (local.boxed) {
       const box = B.tmp();
       B.line(
@@ -679,6 +1213,18 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       emitter.boxSet(box, p.type, `%p_${mangleLocal(p.localId)}`);
       B.line(`store ptr ${box}, ptr ${slot}`);
       fnScope.push({ slot, type: p.type, boxed: true });
+      continue;
+    }
+    if (emitter.uint64Locals.has(p.localId)) {
+      if (int32Abi?.uint64Params?.[index]) {
+        B.line(`store i64 %p_${mangleLocal(p.localId)}.u64, ptr ${slot}`);
+      } else {
+        const unboxed = unboxUInt64(emitter, `%p_${mangleLocal(p.localId)}`);
+        B.line(`store i64 ${unboxed}, ptr ${slot}`);
+        if (isRefCounted(p.type) && !borrowed?.has(index)) {
+          emitter.releaseFrame(`%p_${mangleLocal(p.localId)}`, p.type);
+        }
+      }
       continue;
     }
     const incoming: LlValue = { name: `%p_${mangleLocal(p.localId)}`, type: p.type };
@@ -692,6 +1238,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     emitter.storeIntegerView(p.localId, incoming);
     if (isRefCounted(p.type) && !borrowed?.has(index)) {
       fnScope.push({ slot, type: p.type });
+      emitter.entryNullSlots.add(slot);
       emitter.noteParameterMove(fn, p.localId, slot);
     }
     if (emitter.reboundByFunction.get(fn.name)?.has(p.localId) && borrowed?.has(index)) {
@@ -701,6 +1248,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       B.entryAllocas.push(`${owner} = alloca ptr`);
       B.line(`store ptr null, ptr ${owner}`);
       fnScope.push({ slot: owner, type: p.type });
+      emitter.entryNullSlots.add(owner);
       emitter.reboundOwnerSlots.set(p.localId, owner);
     }
   }
@@ -738,10 +1286,20 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
           ? `    at ${emitter.emittedSourceFile(fn.loc.file)}`
           : frameText(fn.sourceName, emitter.emittedSourceFile(fn.loc.file))),
     );
+    const frameShape = "{ ptr, ptr, ptr, ptr, i32, i32 }";
+    const defaultFn =
+      emitter.stackPositions && emitter.currentFrameName !== undefined
+        ? emitter.cstr(emitter.currentFrameName)
+        : "null";
+    const defaultScriptPath = emitter.stackPositions
+      ? (emitter.positionOf?.(fn.loc)?.file ?? null)
+      : null;
+    const defaultScript = defaultScriptPath === null ? "null" : emitter.cstr(defaultScriptPath);
     if (
       B.excCellInvariant &&
       emitter.mod.lib === undefined &&
       emitter.mod.workers !== true &&
+      emitter.mod.threadInstances !== true &&
       emitter.sizeType === "i64" &&
       // Unoptimized code would keep the inline push's values in stack
       // slots of their own; the calls add the frame's 40 bytes and no more.
@@ -758,29 +1316,239 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       B.line(`store ptr %source_frame.previous, ptr %source_frame`);
       B.line(`%source_frame.text = getelementptr inbounds i8, ptr %source_frame, i64 8`);
       B.line(`store ptr ${frame}, ptr %source_frame.text`);
-      // No call/throw site runs yet: the frame holds its constant line.
+      // No call/throw site runs yet: line == 0 keeps the frame on its constant
+      // line while pre-populating fn and script once for all sites in the body.
       B.line(`%source_frame.fn = getelementptr inbounds i8, ptr %source_frame, i64 16`);
-      B.line(`store ptr null, ptr %source_frame.fn`);
+      B.line(`store ptr ${defaultFn}, ptr %source_frame.fn`);
       B.line(`%source_frame.script = getelementptr inbounds i8, ptr %source_frame, i64 24`);
-      B.line(`store ptr null, ptr %source_frame.script`);
-      B.line(`%source_frame.line = getelementptr inbounds i8, ptr %source_frame, i64 32`);
-      B.line(`store i32 0, ptr %source_frame.line`);
-      B.line(`%source_frame.column = getelementptr inbounds i8, ptr %source_frame, i64 36`);
-      B.line(`store i32 0, ptr %source_frame.column`);
+      B.line(`store ptr ${defaultScript}, ptr %source_frame.script`);
+      B.line(`%source_frame.pos = getelementptr inbounds i8, ptr %source_frame, i64 32`);
+      B.line(`store i64 0, ptr %source_frame.pos, align 4`);
       B.line(`store ptr %source_frame, ptr %source_frame.chain`);
       B.returnEpilogue = `store ptr %source_frame.previous, ptr %source_frame.chain`;
     } else {
       emitter.declare(`declare void @scr_stack_enter(ptr, ptr)`);
       emitter.declare(`declare void @scr_stack_leave(ptr)`);
       B.line(`call void @scr_stack_enter(ptr %source_frame, ptr ${frame})`);
+      if (emitter.stackPositions) {
+        if (defaultFn !== "null") {
+          B.line(
+            `%source_frame.fn = getelementptr inbounds ${frameShape}, ptr %source_frame, i32 0, i32 2`,
+          );
+          B.line(`store ptr ${defaultFn}, ptr %source_frame.fn`);
+        }
+        B.line(
+          `%source_frame.script = getelementptr inbounds ${frameShape}, ptr %source_frame, i32 0, i32 3`,
+        );
+        if (defaultScript !== "null") {
+          B.line(`store ptr ${defaultScript}, ptr %source_frame.script`);
+        }
+        B.line(
+          `%source_frame.pos = getelementptr inbounds ${frameShape}, ptr %source_frame, i32 0, i32 4`,
+        );
+      }
       B.returnEpilogue = `call void @scr_stack_leave(ptr %source_frame)`;
     }
+    emitter.currentFrameScript = defaultScriptPath;
+    emitter.frameScriptChanged = false;
     emitter.framePositions = positions;
     emitter.frameActive = true;
   }
   if (emitter.stackChecks?.has(fn.name)) emitter.emitStackCheck();
   if (emitter.workerEntryPolls?.has(fn.name)) emitter.emitPendingCheck(undefined, true);
-  emitter.emitStmts(fn.body, true);
+  const prevBytesHeaders = emitter.bytesHeaders;
+  const prevBytesAliasScopes = emitter.bytesAliasScopes;
+  if (emitter.currentCheckFree || emitter.debug === null) {
+    emitter.bytesHeaders = emitFunctionBytesHeaders(emitter, fn) ?? prevBytesHeaders;
+  }
+  if (
+    emitter.debug === null &&
+    fnFacts !== null &&
+    emitter.factsIndex !== null &&
+    !emitter.currentBytesHeadersMutable
+  ) {
+    const reqs = emitter.factsIndex.verifiedRequires(numericFn, fnFacts);
+    if (reqs.length > 0) {
+      const sizeTy = emitter.sizeType;
+      const paramI64 = new Map<number, string>();
+      const loadParamI64 = (idx: number): string | null => {
+        const cached = paramI64.get(idx);
+        if (cached !== undefined) return cached;
+        const p = fn.params[idx];
+        if (p === undefined) return null;
+        const i32Local = emitter.int32Locals.get(p.localId);
+        if (i32Local === undefined) return null;
+        const v32 = B.tmp();
+        B.line(`${v32} = load i32, ptr ${emitter.binding(p.localId).slot}`);
+        const v64 = B.tmp();
+        B.line(`${v64} = ${i32Local.signed ? "sext" : "zext"} i32 ${v32} to i64`);
+        paramI64.set(idx, v64);
+        return v64;
+      };
+      const bytesLenI64 = new Map<string, string>();
+      const loadBytesLenI64 = (idx: number, byteLength: boolean): string | null => {
+        const key = `${idx}:${byteLength ? 1 : 0}`;
+        const cached = bytesLenI64.get(key);
+        if (cached !== undefined) return cached;
+        const p = fn.params[idx];
+        if (p === undefined || p.type.kind !== "bytes") return null;
+        const local = emitter.currentLocals.get(p.localId);
+        if (local === undefined || local.boxed === true) return null;
+        const header =
+          emitter.bytesHeaders !== null && emitter.bytesHeaders.fn === emitter.currentFunctionName
+            ? emitter.bytesHeaders.locals.get(p.localId)
+            : undefined;
+        let lenSz: string;
+        if (header !== undefined) {
+          lenSz = header.length;
+        } else {
+          const view = B.tmp();
+          B.line(
+            `${view} = load ptr, ptr ${emitter.binding(p.localId).slot}${emitter.slotAlias(p.localId)}`,
+          );
+          lenSz = emitBytesHeaderLength(emitter, view);
+        }
+        const elemSize = BYTES_ELEMENT_SIZE[p.type.elem];
+        let countSz = lenSz;
+        if (byteLength && elemSize !== 1) {
+          countSz = B.tmp();
+          B.line(`${countSz} = shl ${sizeTy} ${lenSz}, ${Math.log2(elemSize)}`);
+        }
+        let len64 = countSz;
+        if (sizeTy !== "i64") {
+          len64 = B.tmp();
+          B.line(`${len64} = zext ${sizeTy} ${countSz} to i64`);
+        }
+        bytesLenI64.set(key, len64);
+        return len64;
+      };
+      for (const req of reqs) {
+        if (req.kind === "nonNeg") {
+          const val = loadParamI64(req.paramIndex);
+          if (val === null) continue;
+          emitter.declare("declare void @llvm.assume(i1)");
+          const cmp = B.tmp();
+          B.line(`${cmp} = icmp sge i64 ${val}, 0`);
+          B.line(`call void @llvm.assume(i1 ${cmp})`);
+        } else {
+          const val = loadParamI64(req.paramIndex);
+          const len = loadBytesLenI64(req.bytesParamIndex, req.byteLength);
+          if (val === null || len === null) continue;
+          let lhs = val;
+          if (req.shift > 0) {
+            const shifted = B.tmp();
+            B.line(`${shifted} = shl nsw i64 ${lhs}, ${req.shift}`);
+            lhs = shifted;
+          }
+          if (req.offset > 0) {
+            const added = B.tmp();
+            B.line(`${added} = add nsw i64 ${lhs}, ${req.offset}`);
+            lhs = added;
+          }
+          emitter.declare("declare void @llvm.assume(i1)");
+          const cmp = B.tmp();
+          B.line(`${cmp} = icmp sle i64 ${lhs}, ${len}`);
+          B.line(`call void @llvm.assume(i1 ${cmp})`);
+        }
+      }
+    }
+  }
+  if (
+    emitter.debug === null &&
+    !emitter.currentBytesHeadersMutable &&
+    fnFacts !== null &&
+    spendable(fnFacts) &&
+    fnFacts.disjointParams.length > 0
+  ) {
+    const rebound = new Set<string>();
+    everyStmtList(fn.body, {
+      expr: (e) => {
+        if (e.kind === "assignExpr" || e.kind === "incDec") rebound.add(e.localId);
+        return true;
+      },
+      stmt: (s) => {
+        if (s.kind === "assign" || s.kind === "forOf" || s.kind === "varDecl")
+          rebound.add(s.localId);
+        else if (s.kind === "tryCatch" && s.catchLocalId !== null) rebound.add(s.catchLocalId);
+        return true;
+      },
+    });
+    const disjointWith = new Map<number, Set<number>>();
+    const paramIndexByLocal = new Map<string, number>();
+    for (const [a, b] of fnFacts.disjointParams) {
+      if (!Number.isInteger(a) || !Number.isInteger(b)) continue;
+      if (a < 0 || b < 0 || a >= fn.params.length || b >= fn.params.length || a === b) continue;
+      const pa = fn.params[a]!;
+      const pb = fn.params[b]!;
+      if (pa.type.kind !== "bytes" || pb.type.kind !== "bytes") continue;
+      if (rebound.has(pa.localId) || rebound.has(pb.localId)) continue;
+      paramIndexByLocal.set(pa.localId, a);
+      paramIndexByLocal.set(pb.localId, b);
+      let sa = disjointWith.get(a);
+      if (!sa) disjointWith.set(a, (sa = new Set()));
+      sa.add(b);
+      let sb = disjointWith.get(b);
+      if (!sb) disjointWith.set(b, (sb = new Set()));
+      sb.add(a);
+    }
+    if (disjointWith.size > 0) {
+      const version = emitter.aliasScopedVersions++;
+      const cleanName = emitter.currentFunctionName.replace(/[^A-Za-z0-9_.$%]/g, "_");
+      const domain = '!{!"scriptc typed-array views"}';
+      const scope = (idx: number): string => `!{!"${cleanName}.cert.${version}.${idx}", ${domain}}`;
+      const perParamAttachment = new Map<number, string>();
+      const declaredScopes: string[] = [];
+      for (const idx of [...disjointWith.keys()].sort((x, y) => x - y)) {
+        declaredScopes.push(scope(idx));
+        const others = [...disjointWith.get(idx)!].sort((x, y) => x - y).map(scope);
+        perParamAttachment.set(
+          idx,
+          `, !alias.scope !{${scope(idx)}}, !noalias !{${others.join(", ")}}`,
+        );
+      }
+      const attachments = new Map<IrExpr | IrStmt, string>();
+      const attachIfParam = (node: IrExpr | IrStmt, recv: IrExpr | undefined): void => {
+        if (recv?.kind !== "varRef") return;
+        const pIdx = paramIndexByLocal.get(recv.localId);
+        if (pIdx === undefined) return;
+        attachments.set(node, perParamAttachment.get(pIdx)!);
+      };
+      everyStmtList(fn.body, {
+        expr: (e) => {
+          if (e.kind === "bytesIntrinsic" && (e.method === "get" || byteNumberAccess(e) !== null)) {
+            attachIfParam(e, e.receiver);
+          } else if (e.kind === "call" && e.callee.startsWith("%bytes.idxOr.")) {
+            attachIfParam(e, e.args[0]);
+          } else if (
+            e.kind === "libCall" &&
+            (e.fn === "bigint.dataViewGet" ||
+              e.fn === "bigint.bufferRead" ||
+              e.fn === "bigint.dataViewSet" ||
+              e.fn === "bigint.bufferWrite")
+          ) {
+            attachIfParam(e, e.args[0]);
+          }
+          return true;
+        },
+        stmt: (s) => {
+          if (s.kind === "bytesSet") attachIfParam(s, s.arr);
+          return true;
+        },
+      });
+      if (attachments.size > 0) {
+        emitter.declare("declare void @llvm.experimental.noalias.scope.decl(metadata)");
+        for (const s of declaredScopes) {
+          B.line(`call void @llvm.experimental.noalias.scope.decl(metadata !{${s}})`);
+        }
+        emitter.bytesAliasScopes = new Map([...prevBytesAliasScopes, ...attachments]);
+      }
+    }
+  }
+  if (!tryEmitCompactUnionDispatch(emitter, fn)) {
+    emitter.emitStmts(fn.body, true);
+  }
+  emitter.bytesAliasScopes = prevBytesAliasScopes;
+  emitter.bytesHeaders = prevBytesHeaders;
   emitter.frameActive = false;
   emitter.framePositions = null;
   // Implicit exit of a void function: release the function scope unless
@@ -858,24 +1626,71 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     B.br(release.next);
   }
   B.unmergedCalls = false;
-  for (const cleanup of emitter.unwindCleanups.values()) {
-    B.startBlock(cleanup.label);
-    emitter.releaseScope(cleanup.entries);
-    B.terminate(cleanup.terminator);
+  if (emitter.unwindCleanups.size > 0) {
+    // Fuse linear chains of single-predecessor cleanup blocks so entries
+    // pushed together without an intermediate unwind target share one block.
+    const byLabel = new Map<
+      string,
+      {
+        label: string;
+        entries: typeof fnScope;
+        next: string | null;
+        terminator: string | null;
+        directUses: number;
+      }
+    >();
+    const chainPreds = new Map<string, number>();
+    for (const cleanup of emitter.unwindCleanups.values()) {
+      byLabel.set(cleanup.label, cleanup);
+      if (cleanup.next !== null) {
+        chainPreds.set(cleanup.next, (chainPreds.get(cleanup.next) ?? 0) + 1);
+      }
+    }
+    // Also count references from unwindReleaseChain tails.
+    for (const rel of emitter.unwindReleases) {
+      const target = byLabel.get(rel.next);
+      if (target !== undefined) target.directUses++;
+    }
+    const canFuse = (label: string): boolean => {
+      const target = byLabel.get(label);
+      return target !== undefined && target.directUses === 0 && (chainPreds.get(label) ?? 0) === 1;
+    };
+    const keepUnmerged = emitter.unwindCleanups.size > 16;
+    if (keepUnmerged) B.unmergedCalls = true;
+    for (const cleanup of emitter.unwindCleanups.values()) {
+      if (canFuse(cleanup.label)) continue;
+      const entries = [...cleanup.entries];
+      let next = cleanup.next;
+      let terminator = cleanup.terminator;
+      while (next !== null && canFuse(next)) {
+        const succ = byLabel.get(next)!;
+        entries.push(...succ.entries);
+        next = succ.next;
+        terminator = succ.terminator;
+      }
+      B.startBlock(cleanup.label);
+      if (entries.length > 0) emitter.releaseScope(entries);
+      if (next !== null) B.br(next);
+      else B.terminate(terminator!);
+    }
+    if (keepUnmerged) B.unmergedCalls = false;
   }
-  // The many-binding cleanup chain ends each block in the block it
-  // continues to; LLVM would otherwise sink the blocks' release calls into
-  // shared successors and choose each operand with a phi.
-  B.unmergedCalls = true;
-  for (const block of emitter.unwindChainBlocks) {
-    B.startBlock(block.label);
-    emitter.releaseScope(block.entries);
-    B.br(block.next);
-  }
-  B.unmergedCalls = false;
-  for (const [terminator, label] of emitter.unwindTerminators) {
-    B.startBlock(label);
-    B.terminate(terminator);
+  if (emitter.fnCleanups.size > 0) {
+    // Release all entry-null-initialized plain top-level scope slots in LIFO
+    // order (deduplicated by slot); slots not reached yet hold NULL.
+    const seen = new Set<string>();
+    const plainTopEntries: typeof fnScope = [];
+    for (let i = fnScope.length - 1; i >= 0; i--) {
+      const entry = fnScope[i]!;
+      if (!emitter.isEntryNullPlainEntry(entry) || seen.has(entry.slot)) continue;
+      seen.add(entry.slot);
+      plainTopEntries.push(entry);
+    }
+    for (const cleanup of emitter.fnCleanups.values()) {
+      B.startBlock(cleanup.label);
+      if (plainTopEntries.length > 0) emitter.releaseScope(plainTopEntries);
+      B.terminate(cleanup.terminator);
+    }
   }
 
   if (emitter.usesLandingPads && emitter.currentUnwindAbi)
@@ -883,10 +1698,15 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   if (emitter.logArgSlots > 0) {
     B.entryAllocas.push(`%logargs = alloca [${emitter.logArgSlots} x %ScrLogArg]`);
   }
+  const readOnlyBytes = findReadOnlyBytesParams(fn, borrowed, emitter);
   const params = fn.params.map((p, index) =>
-    int32Abi?.params[index]
-      ? `i32 %p_${mangleLocal(p.localId)}${INT32_ABI_SUFFIX}`
-      : `${emitter.llType(p.type)} %p_${mangleLocal(p.localId)}`,
+    p.byRef !== undefined
+      ? `ptr %p_${mangleLocal(p.localId)}`
+      : int32Abi?.params[index]
+        ? `i32 %p_${mangleLocal(p.localId)}${INT32_ABI_SUFFIX}`
+        : int32Abi?.uint64Params?.[index]
+          ? `i64 %p_${mangleLocal(p.localId)}.u64`
+          : `${emitter.llType(p.type)}${readOnlyBytes.has(index) ? " readonly" : ""} %p_${mangleLocal(p.localId)}`,
   );
   // The i32 entry widens its i32 parameters once; the proof makes the
   // double exact, so readers of the incoming number see the same value.
@@ -900,9 +1720,13 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   if (fn.captures !== undefined) params.unshift("ptr %sc_env");
   const ret = int32Abi?.result
     ? "i32"
-    : int32Abi?.union
-      ? SCALAR_UNION_RESULT
-      : emitter.llType(fn.returnType);
+    : int32Abi?.uint64Result
+      ? "i64"
+      : int32Abi?.recordUnion !== undefined
+        ? int32Abi.recordUnion.llType
+        : int32Abi?.union
+          ? SCALAR_UNION_RESULT
+          : emitter.llType(fn.returnType);
   let attrs = coro !== null ? "#1" : FN_ATTRS;
   // The shared indexed-read helper (lowerSafeIndexRead) is a dense bounds
   // test, a state test and a load behind cold runtime fallbacks, called
@@ -970,6 +1794,321 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   }
   let body = `define internal ${ret} @${symbol}${int32Abi ? INT32_ABI_SUFFIX : ""}(${params.join(", ")}) ${attrs}${personality}${debug} { ; ${llvmCommentText(fn.name)}\n${B.render()}\n}`;
   if (int32Abi) body += "\n" + emitter.emitInt32AbiWrapper(fn, symbol, int32Abi);
+  if (emitter.keepExports && emitter.exportedFunctions.has(fn.name)) {
+    let entry: (sym: string) => string;
+    const extSym = /^[A-Za-z_][A-Za-z0-9_]*$/.test(fn.name) ? fn.name : `"${fn.name}"`;
+    // A kept export lends its pointer arguments: its caller keeps its own
+    // reference. A body that consumes a parameter (not in its borrowed set
+    // in call-lifetimes.ts) releases it, so each wrapper first takes a
+    // reference for exactly those; a borrowed parameter passes as it is.
+    // `scalar` names the parameters a wrapper passes as machine integers.
+    const lend = (scalar: (index: number) => boolean): { lines: string[]; block: string } => {
+      const lines: string[] = [];
+      if (emitter.wasmFreestanding) {
+        lines.push(`  call void @__scriptc_wasm_ensure_init()`);
+      }
+      let block = "entry";
+      fn.params.forEach((p, index) => {
+        if (
+          p.byRef !== undefined ||
+          !isRefCounted(p.type) ||
+          borrowed?.has(index) === true ||
+          scalar(index)
+        )
+          return;
+        if (emitter.llType(p.type) !== "ptr") return;
+        lines.push(
+          `  %a${index}.some = icmp ne ptr %a${index}, null`,
+          `  br i1 %a${index}.some, label %a${index}.own, label %a${index}.lent`,
+          `a${index}.own:`,
+          `  call ptr ${retainSym(emitter.shapeHost, p.type)}(ptr %a${index})`,
+          `  br label %a${index}.lent`,
+          `a${index}.lent:`,
+        );
+        block = `a${index}.lent`;
+      });
+      return { lines, block };
+    };
+    const wasmExportAttr = (exportName: string): string =>
+      emitter.wasmFreestanding ? ` "wasm-export-name"="${exportName.replaceAll('"', '\\"')}"` : "";
+    // A freestanding wasm32 export has no host exception channel: an uncaught
+    // exception escaping a top-level export must clear the pending exception
+    // (so it never leaks or poisons subsequent calls into the instance) and
+    // trap cleanly rather than silently returning 0/null/void.
+    const wasmUncaughtCheck = emitter.wasmFreestanding && emitter.mayThrow.has(fn.name);
+    if (wasmUncaughtCheck) emitter.declare(`declare void @scr_exc_clear()`);
+    const wasmUncaughtTrap = (okLabel: string): string[] => [
+      ...emitter.pendingTestLines("%exc.pend"),
+      `  br i1 %exc.pend, label %exc.uncaught, label %${okLabel}`,
+      `exc.uncaught:`,
+      `  call void @scr_exc_clear() cold`,
+      `  unreachable`,
+      `${okLabel}:`,
+    ];
+    // Derive the kept-export external signature strictly from declared
+    // contract types (`Int32`, `UInt64`), never from body-inferred int32
+    // return/parameter facts or internal unboxed union register structs.
+    const declaredInt32Params = new Set(emitter.mod.contracts?.int32Params ?? []);
+    const declaredInt32Returns = new Set(emitter.mod.contracts?.int32Returns ?? []);
+    const extParamIsI32 = fn.params.map(
+      (p) =>
+        p.byRef === undefined &&
+        p.type.kind === "f64" &&
+        declaredInt32Params.has(`${fn.name}\0${p.localId}`),
+    );
+    const extParamIsI64 = fn.params.map((_p, index) => int32Abi?.uint64Params?.[index] === true);
+    const extRetIsI32 = fn.returnType.kind === "f64" && declaredInt32Returns.has(fn.name);
+    const extRetIsI64 = int32Abi?.uint64Result === true;
+    const extRet = extRetIsI32 ? "i32" : extRetIsI64 ? "i64" : emitter.llType(fn.returnType);
+    const extParams = fn.params.map((p, index) =>
+      p.byRef !== undefined
+        ? `ptr %a${index}`
+        : extParamIsI32[index]
+          ? `i32 %a${index}`
+          : extParamIsI64[index]
+            ? `i64 %a${index}`
+            : `${emitter.llType(p.type)} %a${index}`,
+    );
+    const internalBoxesUnion = int32Abi?.recordUnion !== undefined || int32Abi?.union === true;
+    if (internalBoxesUnion) {
+      // Exported boundaries keep the boxed `ptr` ABI, so forward through the
+      // boxed entry rather than the scalarized union wrapper.
+      const { lines } = lend(
+        (index) => extParamIsI32[index] === true || extParamIsI64[index] === true,
+      );
+      const boxedArgs = fn.params.map((p, index) => {
+        if (p.byRef !== undefined) return `ptr %a${index}`;
+        if (extParamIsI32[index]) {
+          lines.push(`  %a${index}.f = sitofp i32 %a${index} to double`);
+          return `double %a${index}.f`;
+        }
+        if (extParamIsI64[index]) {
+          emitter.declare(`declare ptr @scr_bigint_from_u64(i64)`);
+          lines.push(`  %a${index}.bi = call ptr @scr_bigint_from_u64(i64 %a${index})`);
+          return `ptr %a${index}.bi`;
+        }
+        return `${emitter.llType(p.type)} %a${index}`;
+      });
+      const releaseBoxedBigInts = (): void => {
+        for (let index = 0; index < fn.params.length; index++) {
+          if (extParamIsI64[index]) {
+            emitter.declare(`declare void @scr_bigint_release(ptr)`);
+            lines.push(`  call void @scr_bigint_release(ptr %a${index}.bi)`);
+          }
+        }
+      };
+      const hasBoxedBigInts = extParamIsI64.includes(true);
+      if (wasmUncaughtCheck) {
+        lines.push(`  %r = call ptr @${symbol}(${boxedArgs.join(", ")})`);
+        if (hasBoxedBigInts) releaseBoxedBigInts();
+        lines.push(...wasmUncaughtTrap("exc.ok"), `  ret ptr %r`);
+      } else if (hasBoxedBigInts) {
+        lines.push(`  %r = call ptr @${symbol}(${boxedArgs.join(", ")})`);
+        releaseBoxedBigInts();
+        lines.push(`  ret ptr %r`);
+      } else {
+        lines.push(`  %r = tail call ptr @${symbol}(${boxedArgs.join(", ")})`, `  ret ptr %r`);
+      }
+      entry = (sym) =>
+        `\ndefine ptr @${sym}(${extParams.join(", ")}) ${FN_ATTRS}${wasmExportAttr(fn.name)} {\nentry:\n${lines.join("\n")}\n}`;
+    } else {
+      const targetSym = `${symbol}${int32Abi ? INT32_ABI_SUFFIX : ""}`;
+      const { lines, block } = lend(
+        (index) => extParamIsI32[index] === true || extParamIsI64[index] === true,
+      );
+      const callArgs = fn.params.map((p, index) => {
+        if (p.byRef !== undefined) return `ptr %a${index}`;
+        const intIsI32 = int32Abi?.params[index] === true;
+        const extIsI32 = extParamIsI32[index] === true;
+        if (intIsI32 && extIsI32) return `i32 %a${index}`;
+        if (!intIsI32 && extIsI32) {
+          lines.push(`  %a${index}.f = sitofp i32 %a${index} to double`);
+          return `double %a${index}.f`;
+        }
+        if (extParamIsI64[index]) return `i64 %a${index}`;
+        return `${emitter.llType(p.type)} %a${index}`;
+      });
+      const retNeedsWiden = ret === "i32" && extRet === "double";
+      const retNeedsNarrow = ret === "double" && extRet === "i32";
+      const finishScalarReturn = (raw: string): string[] => {
+        if (retNeedsWiden) {
+          return [`  %r.f = sitofp i32 ${raw} to double`, `  ret double %r.f`];
+        }
+        if (retNeedsNarrow) {
+          return [`  %r.i = fptosi double ${raw} to i32`, `  ret i32 %r.i`];
+        }
+        return [`  ret ${extRet} ${raw}`];
+      };
+      // A kept export hands its caller an owned result. A body whose result
+      // is borrowed from an argument (receivers.ts borrowedReturns) returns
+      // +0, so the wrapper takes the caller's reference, as the owning
+      // adapter does for program callers.
+      if (extRet === "void") {
+        if (wasmUncaughtCheck) {
+          lines.push(
+            `  call void @${targetSym}(${callArgs.join(", ")})`,
+            ...wasmUncaughtTrap("exc.ok"),
+            `  ret void`,
+          );
+        } else {
+          lines.push(`  tail call void @${targetSym}(${callArgs.join(", ")})`, `  ret void`);
+        }
+      } else if (emitter.borrowedReturns.has(fn.name) && isRefCounted(fn.returnType)) {
+        const nullPred = wasmUncaughtCheck ? "exc.ok" : block;
+        lines.push(
+          `  %r = call ptr @${targetSym}(${callArgs.join(", ")})`,
+          ...(wasmUncaughtCheck ? wasmUncaughtTrap("exc.ok") : []),
+          `  %some = icmp ne ptr %r, null`,
+          `  br i1 %some, label %own, label %done`,
+          `own:`,
+          `  %owned = call ptr ${retainSym(emitter.shapeHost, fn.returnType)}(ptr %r)`,
+          `  br label %done`,
+          `done:`,
+          `  %v = phi ptr [ %owned, %own ], [ null, %${nullPred} ]`,
+          `  ret ptr %v`,
+        );
+      } else if (wasmUncaughtCheck) {
+        lines.push(
+          `  %r = call ${ret} @${targetSym}(${callArgs.join(", ")})`,
+          ...wasmUncaughtTrap("exc.ok"),
+          ...finishScalarReturn("%r"),
+        );
+      } else if (retNeedsWiden || retNeedsNarrow) {
+        lines.push(
+          `  %r = call ${ret} @${targetSym}(${callArgs.join(", ")})`,
+          ...finishScalarReturn("%r"),
+        );
+      } else {
+        lines.push(
+          `  %r = tail call ${ret} @${targetSym}(${callArgs.join(", ")})`,
+          `  ret ${extRet} %r`,
+        );
+      }
+      entry = (sym) =>
+        `\ndefine ${extRet} @${sym}(${extParams.join(", ")}) ${FN_ATTRS}${wasmExportAttr(fn.name)} {\nentry:\n${lines.join("\n")}\n}`;
+    }
+    body += entry(extSym);
+    // The loan name exists only on an object whose own lowering proved that
+    // this function keeps and writes none of its column lists, so a binding
+    // that lends them links against nothing else.
+    if (emitter.columnLoans.has(fn.name)) body += entry(`"${fn.name}${COLUMN_LOAN_SUFFIX}"`);
+    if (emitter.exportIntoFunctions.has(fn.name) && fn.returnType.kind === "record") {
+      const shapeId = fn.returnType.shapeId;
+      const shape = emitter.recordShape(shapeId);
+      const struct = mangleRecordStruct(shapeId);
+      const intoName = resultEntryName(fn.name);
+      const intoBorrowed = emitter.callLifetimes.borrowed.get(intoName);
+      const intoInt32Abi = emitter.int32Abis.get(intoName);
+      const intoSymbol = intoBorrowed ? mangleBorrowedFunction(intoName) : mangleFunction(intoName);
+      // Match the ordinary export's parameter ABI (`0..n-1`) and append the
+      // caller's destination slot pointer last (`ptr %dst`). Call the i32
+      // entry of `%into.<name>` when its parameter widths are compatible.
+      const useIntoI32 =
+        intoInt32Abi !== undefined &&
+        fn.params.every(
+          (_p, i) =>
+            (!intoInt32Abi.params[i] || extParamIsI32[i] === true) &&
+            (intoInt32Abi.uint64Params?.[i] === true) === (extParamIsI64[i] === true),
+        );
+      const intoTargetSym = `${intoSymbol}${useIntoI32 ? INT32_ABI_SUFFIX : ""}`;
+      const intoExtParams = [
+        ...fn.params.map((p, index) =>
+          extParamIsI32[index]
+            ? `i32 %a${index}`
+            : extParamIsI64[index]
+              ? `i64 %a${index}`
+              : `${emitter.llType(p.type)} %a${index}`,
+        ),
+        "ptr %dst",
+      ];
+      const intoLines: string[] = [
+        // Initialize the record header to immortal (-1) and its shape number
+        // when tagged, matching the boxed record's layout.
+        `  store ${emitter.sizeType} -1, ptr %dst`,
+      ];
+      const shapeNumber = emitter.nullableUnions.shapeNumber(shapeId);
+      if (shapeNumber !== 0) {
+        intoLines.push(
+          `  %dst.shp = getelementptr inbounds %${struct}, ptr %dst, i64 0, i32 ${SHAPE_WORD_INDEX}`,
+          `  store i32 ${shapeNumber}, ptr %dst.shp`,
+        );
+      }
+      const fieldBase = emitter.nullableUnions.fieldBase(shapeId);
+      const refFields: { index: number; type: IrType }[] = [];
+      shape.fields.forEach((field, index) => {
+        if (!isRefCounted(field.type) || emitter.inlineUnions.record(field.type)) return;
+        refFields.push({ index: index + fieldBase, type: field.type });
+      });
+      const unwindRefs = refFields.length > 0 && emitter.mayThrow.has(intoName);
+      if (unwindRefs) {
+        for (const [i, f] of refFields.entries()) {
+          intoLines.push(
+            `  %dst.f${i} = getelementptr inbounds %${struct}, ptr %dst, i64 0, i32 ${f.index}`,
+            `  store ptr null, ptr %dst.f${i}`,
+          );
+        }
+      }
+      const intoArgs: string[] = [];
+      fn.params.forEach((p, index) => {
+        const isI32 = extParamIsI32[index] === true;
+        const isU64 = extParamIsI64[index] === true;
+        if (!isI32 && !isU64 && isRefCounted(p.type) && intoBorrowed?.has(index) !== true) {
+          if (emitter.llType(p.type) === "ptr") {
+            intoLines.push(
+              `  %a${index}.some = icmp ne ptr %a${index}, null`,
+              `  br i1 %a${index}.some, label %a${index}.own, label %a${index}.lent`,
+              `a${index}.own:`,
+              `  call ptr ${retainSym(emitter.shapeHost, p.type)}(ptr %a${index})`,
+              `  br label %a${index}.lent`,
+              `a${index}.lent:`,
+            );
+          }
+        }
+        if (isI32) {
+          if (useIntoI32 && intoInt32Abi?.params[index]) {
+            intoArgs.push(`i32 %a${index}`);
+          } else {
+            intoLines.push(`  %a${index}.f = sitofp i32 %a${index} to double`);
+            intoArgs.push(`double %a${index}.f`);
+          }
+        } else if (isU64) {
+          intoArgs.push(`i64 %a${index}`);
+        } else {
+          intoArgs.push(`${emitter.llType(p.type)} %a${index}`);
+        }
+      });
+      intoArgs.push("ptr %dst");
+      if (!unwindRefs) {
+        intoLines.push(`  tail call void @${intoTargetSym}(${intoArgs.join(", ")})`, `  ret void`);
+      } else {
+        intoLines.push(
+          `  call void @${intoTargetSym}(${intoArgs.join(", ")})`,
+          ...emitter.pendingTestLines("%pend"),
+          `  br i1 %pend, label %unwind, label %ok`,
+          `ok:`,
+          `  ret void`,
+          `unwind:`,
+        );
+        for (const [i, f] of refFields.entries()) {
+          intoLines.push(
+            `  %u${i} = load ptr, ptr %dst.f${i}`,
+            `  call void ${releaseSym(emitter.shapeHost, f.type)}(ptr %u${i})`,
+            `  store ptr null, ptr %dst.f${i}`,
+          );
+        }
+        intoLines.push(`  ret void`);
+      }
+      body += `\ndefine void @"${fn.name}${EXPORT_INTO_SUFFIX}"(${intoExtParams.join(", ")}) ${FN_ATTRS} {\nentry:\n${intoLines.join("\n")}\n}`;
+    }
+    // An export that returns a program class hands its caller the instance
+    // with its own reference; later exports borrow it (their wrappers call
+    // the borrowed body). `<export>.retire` releases that one reference, so
+    // the caller ends the instance it holds.
+    const returned =
+      fn.returnType.kind === "object" ? emitter.classMeta.get(fn.returnType.className) : undefined;
+    if (returned !== undefined && returned.def.runtime !== true)
+      body += `\ndefine void @"${fn.name}.retire"(ptr %instance) ${FN_ATTRS} {\nentry:\n  call void ${releaseSym(emitter.shapeHost, fn.returnType)}(ptr %instance)\n  ret void\n}`;
+  }
   if (emitter.integerClones.members.has(fn.name)) {
     const cloneHost = emitter.integerCloneHost();
     body += "\n" + emitIntegerClone(fn, cloneHost, emitter.stackChecks?.has(fn.name) === true);
@@ -986,11 +2125,12 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   }
   if (!borrowed) return body;
   const slot = emitter.implSlotBorrowed(fn.name);
-  const virtual =
-    slot.size > 0 && slot.size !== borrowed.size
-      ? "\n" + emitter.emitOwnedCallAdapter(fn, borrowed, slot)
-      : "";
-  return body + "\n" + emitter.emitOwnedCallAdapter(fn, borrowed) + virtual;
+  // The owned-entry adapter (@sc_f_<name>) is emitted lazily in emitModuleParts
+  // only when the module actually references that symbol (closures, vtables,
+  // indirect/owned callers, library exports). Direct calls target @sc_bf_<name>.
+  return slot.size > 0 && slot.size !== borrowed.size
+    ? body + "\n" + emitter.emitOwnedCallAdapter(fn, borrowed, slot)
+    : body;
 }
 
 /** Per-generator-function machinery — the async scaffolding's lazy
@@ -1204,24 +2344,10 @@ export function emitGenScaffolding(emitter: LlEmitter): string[] {
  * closures enter through (packs the args +1, scr_async_spawn runs the
  * fiber eagerly to its first suspension and returns the promise). */
 export function emitAsyncScaffolding(emitter: LlEmitter): string[] {
-  const out: string[] = [];
-  if (emitter.wasi) {
-    emitter.declare(`declare void @llvm.coro.resume(ptr)`);
-    emitter.declare(`declare void @llvm.coro.destroy(ptr)`);
-    out.push(
-      `define void @scr_wasi_coro_resume(ptr %handle) ${FN_ATTRS} {`,
-      `entry:`,
-      `  call void @llvm.coro.resume(ptr %handle)`,
-      `  ret void`,
-      `}`,
-      `define void @scr_wasi_coro_destroy(ptr %handle) ${FN_ATTRS} {`,
-      `entry:`,
-      `  call void @llvm.coro.destroy(ptr %handle)`,
-      `  ret void`,
-      `}`,
-      ``,
-    );
+  if (!emitter.mod.functions.some((fn) => fn.async === true && fn.generator === undefined)) {
+    return emitter.emitGenScaffolding();
   }
+  const out: string[] = [];
   const fiberless = emitter.fiberlessAsyncFunctions();
   for (const fn of emitter.mod.functions) {
     if (fn.async !== true || fn.generator !== undefined) continue;
@@ -1674,25 +2800,76 @@ export function parkingFunctions(emitter: LlEmitter): Set<string> | null {
   if (emitter.wasi) return null;
   const testSub = (text: string): boolean =>
     text.includes("@scr_test_sub") && /@scr_test_sub\b/.test(text);
-  for (const decl of emitter.decls) if (testSub(decl)) return null;
+  let hasSuspendDecl = false;
+  let hasTestSubDecl = false;
+  for (const decl of emitter.decls) {
+    if (testSub(decl)) return null;
+    if (!hasSuspendDecl && mentionsSuspension(decl)) hasSuspendDecl = true;
+    if (!hasTestSubDecl && decl.includes("@scr_test_sub")) hasTestSubDecl = true;
+  }
+  const hasAsync = emitter.mod.functions.some((fn) => fn.async === true);
+  if (!hasSuspendDecl && !hasAsync) {
+    // No suspension runtime entry point is declared and no async function
+    // exists in the module, so no function body can park.
+    return new Set<string>();
+  }
+  if (hasTestSubDecl) {
+    for (const part of emitter.fnDefText.values()) if (testSub(textOfPart(part))) return null;
+  }
+  // Filter suspension prefix checks to those actually declared in this module
+  // (plus @sc_aw_/@sc_ad_ when async functions exist) so each function body
+  // isn't scanned 9 times for undeclared suspension families.
+  const activePrefixes: string[] = [];
+  for (const decl of emitter.decls) {
+    if (decl.includes("@scr_await_") && !activePrefixes.includes("@scr_await_"))
+      activePrefixes.push("@scr_await_");
+    if (decl.includes("@scr_module_await") && !activePrefixes.includes("@scr_module_await"))
+      activePrefixes.push("@scr_module_await");
+    if (
+      decl.includes("@scr_promise_await_settled") &&
+      !activePrefixes.includes("@scr_promise_await_settled")
+    )
+      activePrefixes.push("@scr_promise_await_settled");
+    if (decl.includes("@scr_test_sub") && !activePrefixes.includes("@scr_test_sub"))
+      activePrefixes.push("@scr_test_sub");
+    if (decl.includes("@scr_gen_yield_") && !activePrefixes.includes("@scr_gen_yield_"))
+      activePrefixes.push("@scr_gen_yield_");
+    if (decl.includes("@scr_async_gen_") && !activePrefixes.includes("@scr_async_gen_"))
+      activePrefixes.push("@scr_async_gen_");
+    if (decl.includes("@scr_fiber_") && !activePrefixes.includes("@scr_fiber_"))
+      activePrefixes.push("@scr_fiber_");
+  }
+  if (hasAsync) {
+    activePrefixes.push("@sc_aw_", "@sc_ad_");
+  }
+  const bodyMentionsSuspension = (text: string): boolean => {
+    for (let i = 0; i < activePrefixes.length; i++) {
+      if (text.includes(activePrefixes[i]!)) return mentionsSuspension(text);
+    }
+    return false;
+  };
   // Reverse mention edges, then propagate "may park" to every mentioner. Each
   // function's text is decoded once, here, for both scans.
   const mentionedBy = new Map<string, Set<string>>();
   const parks = new Set<string>();
   const work: string[] = [];
+
+  let caller = "";
+  const collectMention = (callee: string): boolean => {
+    if (callee === caller) return false;
+    let callers = mentionedBy.get(callee);
+    if (callers === undefined) mentionedBy.set(callee, (callers = new Set()));
+    callers.add(caller);
+    return false;
+  };
   for (const [name, part] of emitter.fnDefText) {
     const text = textOfPart(part);
-    if (testSub(text)) return null;
-    if (mentionsSuspension(text)) {
+    if (bodyMentionsSuspension(text)) {
       parks.add(name);
       work.push(name);
     }
-    for (const callee of emitter.mentionedFunctions(text)) {
-      if (callee === name) continue;
-      let callers = mentionedBy.get(callee);
-      if (callers === undefined) mentionedBy.set(callee, (callers = new Set()));
-      callers.add(name);
-    }
+    caller = name;
+    emitter.someMentionedFunction(text, collectMention);
   }
   while (work.length > 0) {
     const callers = mentionedBy.get(work.pop()!);

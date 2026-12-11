@@ -4,6 +4,7 @@ import { prepareIrBuild, type IrBuildOptions } from "../ir/external-build.js";
 import type { DiagnosticCode } from "../diagnostics/codes.js";
 import { rmSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import type { ProvenFacts } from "../contracts/facts.js";
 import { parseArgs } from "node:util";
 import { isExactExternalTypeSpecifier } from "../frontend/program.js";
 import { renderDiagnostics } from "../diagnostics/render.js";
@@ -42,7 +43,12 @@ import { resolveOutputOptions } from "./output-options.js";
 import { selectOutputPaths } from "./paths.js";
 import { serveMcp } from "./mcp.js";
 import { CLI_OPTIONS, firstUnacceptedOption, USAGE } from "./usage.js";
-import type { Defines } from "../frontend/defines.js";
+import {
+  isIdentifierDefineKey,
+  isProcessEnvDefineKey,
+  type Defines,
+  type DefineValue,
+} from "../frontend/defines.js";
 
 /* The exit discipline: NEVER process.exit() after writing output. stdout/
  * stderr to a PIPE are async streams — process.exit() drops whatever libuv
@@ -62,30 +68,80 @@ function fail(msg: string): never {
   throw new CliExit(1);
 }
 
-/** `--define` arguments: `process.env.NAME=<JSON string>`. */
+/** \`--facts <module> [--facts-input <file>]\`, loaded by the host. */
+async function factsOption(
+  host: CliHost,
+  modulePath: string | undefined,
+  inputPath: string | undefined,
+): Promise<{ facts?: ProvenFacts }> {
+  if (modulePath === undefined) {
+    if (inputPath !== undefined) fail("scriptc: --facts-input needs --facts <module>");
+    return {};
+  }
+  let facts: ProvenFacts;
+  try {
+    facts = await host.loadFacts(
+      resolve(modulePath),
+      inputPath === undefined ? undefined : resolve(inputPath),
+    );
+  } catch (error) {
+    fail(
+      `scriptc: --facts ${modulePath}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (
+    typeof facts !== "object" ||
+    facts === null ||
+    !(facts.identity instanceof Uint8Array) ||
+    typeof facts.module !== "function"
+  ) {
+    fail(`scriptc: --facts ${modulePath}: the module did not make proven facts`);
+  }
+  return { facts };
+}
+
+/** `--define` arguments: `process.env.NAME=<JSON string>` or
+ * `NAME=<JSON string | boolean | finite number>`. */
 function parseDefines(args: readonly string[]): Defines | undefined {
   if (args.length === 0) return undefined;
-  const define: Record<string, string> = {};
+  const define: Record<string, DefineValue> = {};
   for (const arg of args) {
     const at = arg.indexOf("=");
     if (at < 0) fail(`--define=${arg}: expected <name>=<value>`);
     const key = arg.slice(0, at);
     const text = arg.slice(at + 1);
-    if (!/^process\.env\.[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
-      fail(`--define=${arg}: defining '${key}' is not supported yet (only process.env.NAME)`);
-    }
-    let value: unknown;
-    try {
-      value = JSON.parse(text);
-    } catch {
-      value = undefined;
-    }
-    if (typeof value !== "string") {
+    const isEnv = isProcessEnvDefineKey(key);
+    if (!isEnv && !isIdentifierDefineKey(key)) {
       fail(
-        `--define=${arg}: ${key} is a string, so its value must be a JSON string: --define='${key}=${JSON.stringify(text)}'`,
+        `--define=${arg}: defining '${key}' is not supported (expected an identifier NAME or process.env.NAME)`,
       );
     }
-    if (define[key] !== undefined && define[key] !== value) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = undefined;
+    }
+    let value: DefineValue;
+    if (isEnv) {
+      if (typeof parsed !== "string") {
+        fail(
+          `--define=${arg}: ${key} is a string, so its value must be a JSON string: --define='${key}=${JSON.stringify(text)}'`,
+        );
+      }
+      value = parsed;
+    } else if (
+      typeof parsed === "string" ||
+      typeof parsed === "boolean" ||
+      (typeof parsed === "number" && Number.isFinite(parsed))
+    ) {
+      value = parsed;
+    } else {
+      fail(
+        `--define=${arg}: ${key} value must be a JSON string, boolean, or finite number (for a string, quote it: --define='${key}=${JSON.stringify(text)}')`,
+      );
+    }
+    if (Object.prototype.hasOwnProperty.call(define, key) && define[key] !== value) {
       fail(`--define: ${key} is defined twice with different values`);
     }
     define[key] = value;
@@ -394,6 +450,8 @@ async function main(args: string[], host: CliHost): Promise<number> {
       ...(values.out ? { outPath: resolve(values.out) } : {}),
       emitIr: values["emit-ir"],
       sanitize: values.sanitize,
+      ...(await factsOption(host, values.facts, values["facts-input"])),
+      ...(values["require-proofs"] ? { requireProofs: true } : {}),
     });
     if (!result.ok) {
       if (printDiagnostics) {
@@ -456,6 +514,9 @@ async function main(args: string[], host: CliHost): Promise<number> {
   if (command === "coverage" && values["target-cpu"] !== undefined) {
     fail(`--target-cpu is a build/run option\n\n${USAGE}`);
   }
+  if (command === "coverage" && values.cpu !== undefined) {
+    fail(`--cpu is a build/run option\n\n${USAGE}`);
+  }
   if (command === "coverage" && values["cpu-dispatch"] !== undefined) {
     fail(`--cpu-dispatch is a build/run option\n\n${USAGE}`);
   }
@@ -484,13 +545,15 @@ async function main(args: string[], host: CliHost): Promise<number> {
   if (
     values.print !== undefined &&
     values.print !== "native-link-info" &&
+    values.print !== "llvm-target" &&
     values.print !== "diagnostics"
   ) {
     fail(
-      `unknown print kind "${values.print}" (supported: native-link-info, diagnostics)\n\n${USAGE}`,
+      `unknown print kind "${values.print}" (supported: native-link-info, llvm-target, diagnostics)\n\n${USAGE}`,
     );
   }
   const printNativeLinkInfo = values.print === "native-link-info";
+  const printLlvmTarget = values.print === "llvm-target";
   const printDiagnostics = values.print === "diagnostics";
   if (printDiagnostics && command === "run") {
     fail(`--print=diagnostics is a build/coverage option\n\n${USAGE}`);
@@ -602,6 +665,9 @@ async function main(args: string[], host: CliHost): Promise<number> {
   if (printNativeLinkInfo && values.emit !== undefined && values.emit !== "obj") {
     fail(`--print=native-link-info requires --emit=obj\n\n${USAGE}`);
   }
+  if (printLlvmTarget && (command !== "build" || values.emit !== "llvm")) {
+    fail(`--print=llvm-target requires build --emit=llvm\n\n${USAGE}`);
+  }
   if (externalTypeArgs.length > 0 && command !== "coverage") {
     fail(`--external-types is a coverage-only option\n\n${USAGE}`);
   }
@@ -660,7 +726,18 @@ async function main(args: string[], host: CliHost): Promise<number> {
   if (windowsSubsystem !== undefined && command === "coverage") {
     fail(`--windows-subsystem is only supported for executable builds\n\n${USAGE}`);
   }
-  const targetCpuOption = values["target-cpu"];
+  const envCpu = process.env["SCRIPTC_CPU"]?.trim();
+  if (
+    values["target-cpu"] !== undefined &&
+    values.cpu !== undefined &&
+    values["target-cpu"] !== values.cpu
+  ) {
+    fail(
+      `--cpu (${values.cpu}) and --target-cpu (${values["target-cpu"]}) cannot disagree\n\n${USAGE}`,
+    );
+  }
+  const targetCpuOption =
+    values.cpu ?? values["target-cpu"] ?? (envCpu && envCpu.length > 0 ? envCpu : undefined);
   if (targetCpuOption !== undefined && !isTargetCpuOption(targetCpuOption)) {
     fail(
       `unknown target CPU "${targetCpuOption}" (supported: ${TARGET_CPU_OPTIONS.join(", ")})\n\n${USAGE}`,
@@ -668,10 +745,12 @@ async function main(args: string[], host: CliHost): Promise<number> {
   }
   let targetCpu: TargetCpu | undefined = targetCpuOption === "native" ? undefined : targetCpuOption;
   if (targetCpuOption === "native") {
-    const level = hostTargetCpu();
-    if (level === null)
-      fail(`--target-cpu=native needs an x86-64 Linux or macOS build host; name a level instead`);
-    targetCpu = level;
+    const detected = hostTargetCpu();
+    if (detected === null)
+      fail(
+        `--target-cpu=native needs an x86-64 or arm64 Linux or macOS build host; name a CPU instead`,
+      );
+    targetCpu = detected;
   }
   const debugMode = values["debug"];
   if (debugMode !== undefined && debugMode !== "full" && debugMode !== "line-tables") {
@@ -851,17 +930,53 @@ async function main(args: string[], host: CliHost): Promise<number> {
   }
 
   if (output === null || !output.ok) throw new Error("internal output-option state");
-  if (windowsSubsystem !== undefined && host.sourceTargetPlatform() !== "win32") {
+  const selectedPlatform =
+    values.target !== undefined
+      ? (() => {
+          const prev = process.env["SCRIPTC_TARGET"];
+          process.env["SCRIPTC_TARGET"] = values.target;
+          try {
+            return host.sourceTargetPlatform();
+          } finally {
+            if (prev === undefined) delete process.env["SCRIPTC_TARGET"];
+            else process.env["SCRIPTC_TARGET"] = prev;
+          }
+        })()
+      : host.sourceTargetPlatform();
+  if (windowsSubsystem !== undefined && selectedPlatform !== "win32") {
     fail(`--windows-subsystem requires a Windows executable target\n\n${USAGE}`);
   }
   const { outDir, outPath } = selectOutputPaths(
     input,
     output.cliOutputKind,
     values.out,
-    output.cliOutputKind === "exe" ? host.sourceTargetPlatform() : undefined,
+    output.cliOutputKind === "exe" ? selectedPlatform : undefined,
   );
 
+  let wasmMaxMemory: number | undefined;
+  if (values["wasm-max-memory"] !== undefined) {
+    const raw = values["wasm-max-memory"];
+    if (!/^\d+$/.test(raw)) {
+      fail(
+        `--wasm-max-memory must be a positive multiple of 65536 and <= 4294967296, got "${raw}"\n\n${USAGE}`,
+      );
+    }
+    const parsed = Number(raw);
+    if (
+      !Number.isSafeInteger(parsed) ||
+      parsed <= 0 ||
+      parsed > 4294967296 ||
+      parsed % 65536 !== 0
+    ) {
+      fail(
+        `--wasm-max-memory must be a positive multiple of 65536 and <= 4294967296, got "${raw}"\n\n${USAGE}`,
+      );
+    }
+    wasmMaxMemory = parsed;
+  }
+
   let nativeLinkInfo: object | undefined;
+  let llvmTriple: string | undefined;
   let diagnosticsEnvelope: object | undefined;
   const build = async (): Promise<string> => {
     const result = await host.compile(input, {
@@ -905,6 +1020,23 @@ async function main(args: string[], host: CliHost): Promise<number> {
       ...(values["shape-overlay"] === false ? { shapeOverlay: false } : {}),
       ...(ffiProfilePath !== undefined ? { ffiProfilePath } : {}),
       ...(printNativeLinkInfo ? { nativeLinkInfo: true } : {}),
+      ...(printLlvmTarget ? { reportLlvmTarget: true } : {}),
+      ...(values["keep-exports"] || values["lto-exports"] ? { keepExports: true } : {}),
+      ...(values["lto-exports"] ? { ltoExports: true } : {}),
+      ...(values["export-init"] !== undefined ? { exportInit: values["export-init"] } : {}),
+      ...(values["init-bodies"] !== undefined
+        ? { initBodiesPath: resolve(values["init-bodies"]) }
+        : {}),
+      ...(values["artifact-origins"] ? { artifactOrigins: true } : {}),
+      ...(values["support-closure"] ? { supportClosure: true } : {}),
+      ...(values["thread-instances"] ? { threadInstances: true } : {}),
+      ...(values.target !== undefined ? { target: values.target } : {}),
+      ...(values["wasm-import-memory"] || values["import-memory"]
+        ? { wasmImportMemory: true }
+        : {}),
+      ...(wasmMaxMemory !== undefined ? { wasmMaxMemory } : {}),
+      ...(await factsOption(host, values.facts, values["facts-input"])),
+      ...(values["require-proofs"] || values.facts !== undefined ? { requireProofs: true } : {}),
       ...(tier !== undefined ? { tier } : {}),
       ...(values["emit-lowered"] === undefined
         ? {}
@@ -1010,6 +1142,8 @@ async function main(args: string[], host: CliHost): Promise<number> {
       if (!values["keep-llvm"]) rmSync(result.artifact.translationUnitPath, { force: true });
     } else if (result.artifact.kind === "obj") {
       nativeLinkInfo = result.artifact.nativeLinkInfo;
+    } else if (result.artifact.kind === "llvm") {
+      llvmTriple = result.artifact.llvmTriple;
     }
     return result.artifact.path;
   };
@@ -1022,6 +1156,9 @@ async function main(args: string[], host: CliHost): Promise<number> {
 
   if (printDiagnostics) {
     process.stdout.write(`${JSON.stringify(diagnosticsEnvelope, null, 2)}\n`);
+  } else if (printLlvmTarget) {
+    if (!llvmTriple) throw new Error("compiler returned textual LLVM without its requested target");
+    process.stdout.write(`${JSON.stringify({ llvmTriple })}\n`);
   } else if (printNativeLinkInfo) {
     if (nativeLinkInfo === undefined) throw new Error("internal native-link-info state");
     // Keep stdout pure JSON for tooling; the ordinary artifact path is in

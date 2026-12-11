@@ -20,10 +20,12 @@ import {
   pointerMapGet,
 } from "./map-read-lifetimes.js";
 import { emitBorrowedResultCall, emitCallExpr } from "./expr-calls.js";
+import { emitStackBytesRead, matchSafeBytesRead } from "./expr-bytes.js";
 import { borrowsCheckedNarrow, emitCheckedNarrowReceiver } from "./checked-narrows.js";
 import { canStackUnion, emitStackUnion } from "./stack-unions.js";
 import { emitDowncastGuard, emitUnionNarrowGuard } from "./narrow-guards.js";
 import { emitScalarOptional, isScalarOptionalSource } from "./local-union-storage.js";
+import { emitUnboxedRecordGet } from "./record-union-abi.js";
 import { borrowableInputs } from "./borrowed-inputs.js";
 import {
   borrowedRecordKeyGetOr,
@@ -66,6 +68,12 @@ export function emitReadReceiver(emitter: LlEmitter, e: IrExpr): LlValue {
   }
   if (e.kind === "varRef") {
     emitter.materializeSplitLocal(e.localId);
+    if (emitter.uint64Locals.has(e.localId)) return emitter.emitExpr(e);
+    if (emitter.unboxedRecordUnionLocals.has(e.localId)) {
+      throw new InternalCompilerError(
+        `llvm emitter bug: emitReadReceiver reached unboxed record-union local "${e.localId}"`,
+      );
+    }
     const binding = emitter.binding(e.localId);
     if (binding.kind === "boxed") {
       // A projection consumes this pointer before any user code runs.
@@ -121,6 +129,8 @@ export function emitReadReceiver(emitter: LlEmitter, e: IrExpr): LlValue {
     return emitBorrowedResultCall(emitter, e);
   const arrayRead = emitter.optionalArrayReads.get(e);
   if (arrayRead) return emitProjectedArrayRead(emitter, arrayRead);
+  const bytesRead = matchSafeBytesRead(e);
+  if (bytesRead) return emitStackBytesRead(emitter, bytesRead);
   if (e.kind === "recordKeyGet" && emitter.canBorrowReceiver(e))
     return emitBorrowedRecordKeyGet(emitter, e);
   if (e.kind === "nullish" && emitter.canBorrowReceiver(e)) {
@@ -154,6 +164,10 @@ export function emitReadReceiver(emitter: LlEmitter, e: IrExpr): LlValue {
   // An inline array field has no array to borrow: its read makes a view.
   if (e.kind === "fieldGet" && inlineFieldTail(emitter, e.className, e.field) !== undefined)
     return emitter.emitExpr(e);
+  if (e.kind === "recordGet") {
+    const unboxed = emitUnboxedRecordGet(emitter, e, true);
+    if (unboxed !== null) return unboxed;
+  }
   if (e.kind === "recordGet" || e.kind === "fieldGet") {
     const receiver = emitter.emitReadReceiver(e.obj);
     if (e.kind === "recordGet") {
@@ -193,7 +207,8 @@ export function emitReadReceiver(emitter: LlEmitter, e: IrExpr): LlValue {
     // releases them after the use, and the other arm's path leaves them
     // empty so that release skips them.
     const armSlots: LlValue[][] = [];
-    const ends: string[] = [];
+    const ends: (string | null)[] = [];
+    const terminated: boolean[] = [];
     for (const [label, value] of [
       [yes, e.then],
       [no, e.else_],
@@ -201,23 +216,44 @@ export function emitReadReceiver(emitter: LlEmitter, e: IrExpr): LlValue {
       B.startBlock(label);
       emitter.frames.push([]);
       const result = emitter.emitReadReceiver(value);
-      B.line(`store ptr ${result.name}, ptr ${slot}`);
       const frame = emitter.frames.pop()!;
-      armSlots.push(frame.filter((entry) => entry.slot === true && entry.boxed !== true));
-      emitter.releaseTemps(frame.filter((entry) => entry.slot !== true || entry.boxed === true));
-      const end = B.newLabel("read.end");
-      ends.push(end);
-      B.br(end);
+      if (B.isTerminated()) {
+        armSlots.push([]);
+        ends.push(null);
+        terminated.push(true);
+      } else {
+        B.line(`store ptr ${result.name}, ptr ${slot}`);
+        const slots = frame.filter((entry) => entry.slot === true && entry.boxed !== true);
+        armSlots.push(slots);
+        emitter.releaseTemps(frame.filter((entry) => entry.slot !== true || entry.boxed === true));
+        ends.push(B.newLabel("read.end"));
+        terminated.push(false);
+        B.br(ends[ends.length - 1]!);
+      }
     }
-    for (const [i, end] of ends.entries()) {
-      B.startBlock(end);
-      for (const entry of armSlots[1 - i]!) B.line(`store ptr null, ptr ${entry.name}`);
-      B.br(join);
+    const needsClear = armSlots[0]!.length > 0 || armSlots[1]!.length > 0;
+    if (needsClear) {
+      for (const [i, end] of ends.entries()) {
+        if (end === null) continue;
+        B.startBlock(end);
+        for (const entry of armSlots[1 - i]!) B.line(`store ptr null, ptr ${entry.name}`);
+        B.br(join);
+      }
+    } else {
+      for (const end of ends) {
+        if (end === null) continue;
+        // Rewrite the direct branch to jump straight to join without an empty trampoline block.
+        B.redirectBranch(end, join);
+      }
     }
     for (const entries of armSlots)
       for (const entry of entries)
         emitter.ownSlot(entry.name, entry.type, entry.rarelyFilled === true);
     B.startBlock(join);
+    if (terminated[0] && terminated[1]) {
+      B.terminate("unreachable");
+      return { name: "null", type: e.type };
+    }
     const value = B.tmp();
     B.line(`${value} = load ptr, ptr ${slot}`);
     return { name: value, type: e.type };
@@ -274,6 +310,9 @@ export function canBorrowCallArgument(emitter: LlEmitter, value: IrExpr): boolea
   // failing arm always throws; the successful arm projects the same
   // stable owner. The throwing arm's typed dummy owns nothing.
   if (value.kind === "unionNarrow") return emitter.canBorrowCallArgument(value.value);
+  const checkedNarrow = emitter.checkedNarrows.get(value);
+  if (checkedNarrow !== null && borrowsCheckedNarrow(emitter, value))
+    return emitter.canBorrowCallArgument(checkedNarrow.value);
   if (value.kind === "libCall") return value.fn === "error.nodeThrow";
   // A final field never changes outside constructors: while its object is
   // borrowable, so is the field's value. Nullable-pointer fields have no
@@ -301,6 +340,8 @@ export function canBorrowCallArgument(emitter: LlEmitter, value: IrExpr): boolea
   // finishes (see emitReadReceiver).
   if (value.kind === "chainRecv") return emitter.chainSlots.has(value.id);
   if (value.kind !== "varRef") return false;
+  if (emitter.uint64Locals.has(value.localId)) return false;
+  if (emitter.unboxedRecordUnionLocals.has(value.localId)) return false;
   const binding = emitter.binding(value.localId);
   // A module constant owns its value for the rest of the program.
   if (binding.kind === "global") return emitter.stableGlobals.has(value.localId);
@@ -324,6 +365,8 @@ export function canBorrowReceiver(emitter: LlEmitter, e: IrExpr): boolean {
     case "chainRecv":
       return emitter.chainSlots.has(e.id);
     case "varRef": {
+      if (emitter.uint64Locals.has(e.localId)) return false;
+      if (emitter.unboxedRecordUnionLocals.has(e.localId)) return false;
       const binding = emitter.binding(e.localId);
       return (
         binding.kind !== "boxed" ||
@@ -461,7 +504,14 @@ export function analyzeBorrowedReturns(emitter: LlEmitter): void {
     (fn) => emitter.referenceEffects.functions.has(fn.name) || emitter.referenceWrites !== null,
   );
   const candidates = preserving.filter((fn) => {
-    if (!pointer(fn.returnType) || fn.async || fn.generator || fn.captures) return false;
+    if (
+      !pointer(fn.returnType) ||
+      fn.async ||
+      fn.generator ||
+      fn.captures ||
+      fn.params.some((p) => p.byRef !== undefined)
+    )
+      return false;
     // A borrowing vtable slot dispatches to the borrowing body (or its
     // virtual adapter) directly, and virtual callers own the result.
     if (emitter.implSlotBorrowed(fn.name).size > 0) return false;
@@ -522,6 +572,7 @@ export function isStackUnionSource(emitter: LlEmitter, e: IrExpr): boolean {
     canStackUnion(e, emitter.boxedUnionsById) ||
     matchMapRead(e, emitter.boxedUnionsById) !== null ||
     emitter.optionalArrayReads.get(e) !== null ||
+    matchSafeBytesRead(e) !== null ||
     isScalarOptionalSource(e, emitter.unionSources) ||
     emitter.scalarResultCall(e) ||
     emitter.inlineFieldGet(e) ||

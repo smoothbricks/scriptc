@@ -45,21 +45,7 @@ interface EarlyLibraryCacheStamp {
     semanticIr: CachedLibraryFile | null;
     sources: CachedLibraryFile | null;
   };
-  native: {
-    backend: "llvm";
-    regex: boolean;
-    assert: boolean;
-    inspect: boolean;
-    symbol: boolean;
-    bigint: boolean;
-    searchParams: boolean;
-    emitter: boolean;
-    zlib: boolean;
-    x509: boolean;
-    copying: boolean;
-    textDecoderLegacy: boolean;
-    bigintBytes: boolean;
-  };
+  native: EarlyLibraryNativeFeatures;
   integrity: string;
 }
 
@@ -118,6 +104,7 @@ export interface EarlyLibraryNativeFeatures {
 export interface EarlyLibraryCacheOptions {
   profilePath: string;
   profileBytes: Uint8Array;
+  ffiProfileBytes?: Uint8Array;
   entryPath: string;
   outDir: string;
   outPath?: string;
@@ -129,6 +116,8 @@ export interface EarlyLibraryCacheOptions {
    * frontend classification. */
   nodeVersion: string;
   implementation: string;
+  /** The digest of the facts' identity, or "none" when --require-proofs has no facts. */
+  proofs?: string;
 }
 
 export interface EarlyLibraryCacheHit {
@@ -179,7 +168,10 @@ function validNativeFeatures(value: unknown): value is EarlyLibraryNativeFeature
   return validSharedNativeFeatures<EarlyLibraryNativeFeatures>(
     value,
     BOOLEAN_NATIVE_KEYS,
-    (native) => native.buildId === undefined || /^[0-9a-f]{16}$/.test(native.buildId),
+    (native) =>
+      (native.buildId === undefined || /^[0-9a-f]{16}$/.test(native.buildId)) &&
+      (native.declAdopt === undefined || typeof native.declAdopt === "boolean") &&
+      (native.classTestPrototype === undefined || typeof native.classTestPrototype === "boolean"),
   );
 }
 
@@ -196,6 +188,8 @@ function cacheKey(options: EarlyLibraryCacheOptions): string {
     options.compiler.join("\x1f"),
     options.nodeVersion,
     options.implementation,
+    ...(options.proofs === undefined ? [] : ["proofs", options.proofs]),
+    ...(options.ffiProfileBytes === undefined ? [] : ["static-ffi", options.ffiProfileBytes]),
   ]);
 }
 
@@ -418,7 +412,11 @@ export async function readSemanticLibraryCache(
     const semantic = frontendInputsSemanticallyMatch(
       stamp.frontend,
       previousSources,
-      carriesPositions ? tokenPositionEquivalentSource : semanticallyEqualSource,
+      options.proofs !== undefined
+        ? (before, after) => before === after
+        : carriesPositions
+          ? tokenPositionEquivalentSource
+          : semanticallyEqualSource,
       frontendOutputExclusions(
         options,
         stamp.native.backend,

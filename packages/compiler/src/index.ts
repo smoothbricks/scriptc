@@ -20,7 +20,12 @@ import {
   type CompilationTiming,
   type TimingClock,
 } from "./timing.js";
-import { prepareExecutableModule, type PreparedExecutableModule } from "./executable/prepare.js";
+import {
+  declaresRuntimeSymbol,
+  keptExportOptionRefusal,
+  prepareExecutableModule,
+  type PreparedExecutableModule,
+} from "./executable/prepare.js";
 import { finishNodeIslands } from "./executable/islands.js";
 import {
   loweringOptions,
@@ -32,6 +37,8 @@ import { nodeIslandOptionsKey } from "./node-islands/policy.js";
 import { installNodeIslandBuildHost } from "./node-islands/host-node.js";
 import {
   prepareLibrary,
+  libraryProofOptions,
+  libraryStaticImports,
   libraryLocalizeSymbols,
   libraryWasmExports,
   libraryWasmRefusal,
@@ -80,6 +87,8 @@ export type {
   AnalyzeResult,
 } from "./compile-types.js";
 import { compilePackedLibrary } from "./backend/library-pack.js";
+import { isWasmPlatform } from "./backend/target-platform.js";
+import { linkFreestandingWasm } from "./backend/wasm-freestanding.js";
 import { node24FetchCompatProfile } from "./compat/fetch-profile.js";
 import { libFnSignatures } from "./ir/builtin-signatures.js";
 import {
@@ -94,7 +103,7 @@ import { frontendProcessExecArgv } from "./frontend-process-args.js";
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, rmSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -104,6 +113,8 @@ import {
   configuredTargetPlatform,
   type NativeArtifactDependency,
 } from "./backend/native-toolchain.js";
+import { configuredTargetArch } from "./backend/target-platform.js";
+import { mergeDefines } from "./frontend/defines.js";
 import { buildCacheRoot, prepareBuildCacheRoot, pruneBuildCache } from "./backend/build-cache.js";
 import { finishObservedUnits } from "./units/finalize.js";
 import { unitsModeRefusal, unitsModeValue } from "./units/mode.js";
@@ -121,9 +132,11 @@ import {
   LlvmUnsupportedError,
   lowRegionTarget,
 } from "./backend/llvm/emitter.js";
+import { initBodySymbols } from "./backend/llvm/emit-module.js";
 import { inlineRcOption } from "./backend/llvm/shapes.js";
 import {
   emitNativeArtifact,
+  linkNativeSupportToFile,
   llvmInputBytes,
   type LlvmInput,
   NativeCodegenError,
@@ -136,10 +149,18 @@ import {
   nativeBuildPartitions,
   nativePartitionPaths,
 } from "./backend/native-codegen-core.js";
+import {
+  compileLibrarySupportBitcode,
+  startLibrarySupportBitcode,
+} from "./backend/native/library.js";
+import { canMergePartitionObjects, mergePartitionObjects } from "./backend/native/object-merge.js";
+import { moduleLibAsyncSurface } from "./library/ir-policy.js";
 import { privateSiblingPath } from "./backend/build-cache.js";
 import {
   nativeCodegenTarget,
   nativeCodegenTargetRefusal,
+  objectTargetEnvironment,
+  type NativeTargetSpec,
   staticLinkRefusal,
 } from "./backend/targets.js";
 import { windowsSubsystemLinkerArgs, type WindowsSubsystem } from "./backend/targets.js";
@@ -181,6 +202,7 @@ import {
 import {
   ffiNativeBuildDiag,
   iceDiag,
+  libAsyncSurfaceDiag,
   nativeCodegenDiag,
   type ScrDiagnostic,
 } from "./diagnostics/diagnostic.js";
@@ -223,12 +245,14 @@ import { heapCensusRequested } from "./backend/llvm/heap-census.js";
 import { debugJsIcWays } from "./backend/llvm/js-ic.js";
 import { invalidIrSourceLoc } from "./backend/llvm/invalid-ir-loc.js";
 import { dynIndexFastpath } from "./ir/js-ic.js";
+import { recordUnionUnboxRequested } from "./backend/llvm/record-union-abi.js";
 import { representationReportPath } from "./backend/llvm/repr-report.js";
 import {
   type FrontendInputSnapshot,
-  FrontendInputTracker,
+  type FrontendInputTracker,
   trackedReadFile,
 } from "./frontend/input-tracker.js";
+import { NodeFrontendInputTracker } from "./frontend/input-tracker-node.js";
 import {
   libraryFrontendImplementationFingerprint,
   publishEarlyLibraryCache,
@@ -249,6 +273,21 @@ import {
   type EarlyExecutableNativeFeatures,
 } from "./executable/executable-cache.js";
 import { compilerImplementationIdentity } from "./library/compiler-self-identity.js";
+import { contentDigest } from "./native/cache.js";
+export { blake3, blake3Hex } from "./blake3.js";
+export type {
+  AccessKind,
+  AccessSite,
+  EntryFact,
+  EntryRequirements,
+  FactsRefusal,
+  FunctionFacts,
+  FunctionSite,
+  ModuleFacts,
+  ProvenFacts,
+  ProvenFactsModule,
+  SourceBytes,
+} from "./contracts/facts.js";
 
 export const VERSION = "0.0.1";
 
@@ -475,6 +514,20 @@ export {
   type ProvenancePackageSource,
   type ProvenanceSources,
 } from "./frontend/provenance-registry.js";
+export {
+  borrowedQueryTransport,
+  type QueryTransport,
+  type Ts7BorrowedQuery,
+} from "./frontend/ts7/query-transport.js";
+export { rpcQueryTransport } from "./frontend/ts7/rpc-client.js";
+export { borrowTs7Program, createTs7Host } from "./frontend/ts7/program-host.js";
+export type { Ts7ReportedProjectData } from "./frontend/ts7/session.js";
+export {
+  optimizeNativeIr,
+  type OptimizeNativeIrOptions,
+  linkNativeSupportToFile,
+} from "./backend/native-codegen.js";
+export { borrowFrontend, type BorrowedFrontend } from "./frontend/pipeline.js";
 export * as ir from "./ir/api.js";
 
 /** Clang may print every warning from the generated/runtime translation
@@ -509,12 +562,24 @@ export function sourceTargetPlatform(env: NodeJS.ProcessEnv = process.env): stri
 }
 
 export function analyze(entryPath: string, opts: AnalyzeOptions = {}): AnalyzeResult {
+  const mergedDefine = mergeDefines(opts.define, opts.defines);
+  const { defines: _unusedDefines, ...optsWithoutDefines } = opts;
+  const effectiveOpts: AnalyzeOptions =
+    opts.defines !== undefined
+      ? { ...optsWithoutDefines, ...(mergedDefine !== undefined ? { define: mergedDefine } : {}) }
+      : opts;
   // One scope for the whole analysis: its island reload and retry lowerings
   // load the program again, and they reuse the checker that answered the
   // first load instead of starting a cold one.
   const services = beginCompileServices();
   try {
-    return analyzeWithFrontend(entryPath, opts, buildTargetPlatform(), nodeFrontend);
+    return analyzeWithFrontend(
+      entryPath,
+      effectiveOpts,
+      buildTargetPlatform(),
+      nodeFrontend,
+      configuredTargetArch(),
+    );
   } finally {
     endCompileServices(services);
   }
@@ -528,21 +593,27 @@ export async function analyzeCached(
   opts: AnalyzeOptions = {},
 ): Promise<AnalyzeResult> {
   entryPath = resolve(entryPath);
+  const mergedDefine = mergeDefines(opts.define, opts.defines);
+  const { defines: _unusedDefines, ...optsWithoutDefines } = opts;
+  const effectiveOpts: AnalyzeOptions =
+    opts.defines !== undefined
+      ? { ...optsWithoutDefines, ...(mergedDefine !== undefined ? { define: mergedDefine } : {}) }
+      : opts;
   const root = await prepareBuildCacheRoot(buildCacheRoot());
-  if (root === null || provenanceSources() !== null) return analyze(entryPath, opts);
+  if (root === null || provenanceSources() !== null) return analyze(entryPath, effectiveOpts);
   const directory = join(root, "coverage-v1");
   const implementation = await coverageCompilerIdentity(directory);
-  if (implementation === null) return analyze(entryPath, opts);
+  if (implementation === null) return analyze(entryPath, effectiveOpts);
   const { result, outcome } = analyzeWithVerdictCache(
     entryPath,
-    opts,
+    effectiveOpts,
     {
       store: fileVerdictStore(directory),
       identity: implementation.digest,
       platform: buildTargetPlatform(),
       semanticReplay: commentOnlyReplay,
     },
-    () => analyze(entryPath, opts),
+    () => analyze(entryPath, effectiveOpts),
   );
   if (process.env["SCRIPTC_TIMING"] === "1") {
     process.stderr.write(`scriptc coverage cache ${JSON.stringify({ outcome })}\n`);
@@ -651,13 +722,33 @@ export async function compile(
 ): Promise<CompileRequestResult> {
   const unitsRefusal = unitsOptionRefusal(entryPath, opts);
   if (unitsRefusal !== null) return unitsRefusal;
+  if (opts.defines !== undefined || opts.define !== undefined) {
+    try {
+      const merged = mergeDefines(opts.define, opts.defines);
+      const { defines: _unusedDefines, ...rest } = opts;
+      opts = {
+        ...rest,
+        ...(merged !== undefined ? { define: merged } : {}),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        diagnostics: [
+          nativeCodegenDiag("SC3002", err instanceof Error ? err.message : String(err), entryPath),
+        ],
+        sourceTexts: new Map(),
+      };
+    }
+  }
   clearCompileSessionCaches();
   // `shapeOverlay` reaches the frontend (and its child process) through
   // the environment the overlay reads.
   const overlayEnv = process.env["SCRIPTC_SHAPE_OVERLAY"];
   if (opts.shapeOverlay !== undefined)
     process.env["SCRIPTC_SHAPE_OVERLAY"] = opts.shapeOverlay ? "1" : "0";
-  const frontendInputs = new FrontendInputTracker();
+  const targetEnv = process.env["SCRIPTC_TARGET"];
+  if (opts.target !== undefined) process.env["SCRIPTC_TARGET"] = opts.target;
+  const frontendInputs = new NodeFrontendInputTracker();
   const warnings: CompileWarningSink = { warnings: [], sourceTexts: null };
   // compileTracked starts it for a build with no earlier build of the same invocation.
   const frontendProcess = preparesInChildProcess(opts) ? new FrontendProcess() : undefined;
@@ -669,6 +760,10 @@ export async function compile(
   } finally {
     setLibDiagnosticsStore(null);
     frontendProcess?.release();
+    if (opts.target !== undefined) {
+      if (targetEnv === undefined) delete process.env["SCRIPTC_TARGET"];
+      else process.env["SCRIPTC_TARGET"] = targetEnv;
+    }
     if (opts.shapeOverlay !== undefined) {
       if (overlayEnv === undefined) delete process.env["SCRIPTC_SHAPE_OVERLAY"];
       else process.env["SCRIPTC_SHAPE_OVERLAY"] = overlayEnv;
@@ -881,6 +976,7 @@ async function compileExecutableNative(
   profileLayout = false,
   hugeText = true,
   startupSymbols: readonly string[] = [],
+  artifactOrigins = false,
 ): Promise<void> {
   const programIsObject = /\.(?:o|obj)$/.test(llvmPath);
   const runtimePackTarget = programIsObject && !sanitize ? nativeCodegenTarget() : null;
@@ -894,6 +990,7 @@ async function compileExecutableNative(
       ffi,
       optimization: features.optimization ?? "release",
       ...(strip ? { strip: true } : {}),
+      ...(artifactOrigins ? { artifactOrigins } : {}),
       ...(staticLink ? { staticLink: true } : {}),
       ...(windowsSubsystem === undefined ? {} : { windowsSubsystem }),
       ...(profileGenerate ? { profileGenerate: true } : {}),
@@ -960,6 +1057,7 @@ async function compileExecutableNative(
     cacheIdentity: "scriptc-generated-v1",
     ...optimizationField(features.optimization),
     ...(strip ? { strip: true } : {}),
+    ...(artifactOrigins ? { artifactOrigins } : {}),
     ...(windowsSubsystem === undefined ? {} : { windowsSubsystem }),
     ...(effectiveProgramSplit === null
       ? {}
@@ -1331,12 +1429,17 @@ async function nodeUnitStore(
   const directory = join(root, "units-v1");
   const implementation = await coverageCompilerIdentity(directory);
   if (implementation === null) return null;
+  const proofsRequired =
+    opts.facts !== undefined ||
+    (opts.allowUnverifiedCheckFree !== true && opts.requireProofs === true);
   const key = createHash("sha256")
     .update(
       JSON.stringify({
         schema: 1,
         entry: resolve(entryPath),
         options: loweringOptions(opts),
+        proofsRequired,
+        facts: opts.facts === undefined ? null : contentDigest(opts.facts.identity),
         ffi,
         platform: buildPlatform,
         compiler: implementation.digest,
@@ -1385,6 +1488,7 @@ async function prepareExecutableInput(
   buildPlatform: string,
   timing: CompilationTiming,
   warningSink?: CompileWarningSink,
+  objectTarget?: NativeTargetSpec,
 ): Promise<PreparedExecutable | CompileRequestResult> {
   const outputKind = opts.outputKind ?? "exe";
   // The frontend loads of one build — the island decision's reload and every
@@ -1397,12 +1501,17 @@ async function prepareExecutableInput(
     opts.fromLowered === undefined && opts.fromModule === undefined
       ? await nodeUnitStore(entryPath, opts, ffi, buildPlatform)
       : null;
+  const freestandingWasm =
+    outputKind === "wasm" || (outputKind === "exe" && buildPlatform === "wasm32");
+  const prepareOpts =
+    freestandingWasm && opts.keepExports !== true ? { ...opts, keepExports: true } : opts;
+  const buildArch = objectTarget?.architecture ?? configuredTargetArch();
   const frontend = (): PreparedExecutableModule | CompileFailure => {
     const services = beginCompileServices();
     try {
       return prepareExecutableModule(
         entryPath,
-        opts,
+        prepareOpts,
         ffi,
         buildPlatform,
         nodeFrontend,
@@ -1410,6 +1519,8 @@ async function prepareExecutableInput(
         new Map(),
         true,
         unitStore,
+        new Map(),
+        { buildArch },
       );
     } finally {
       endCompileServices(services);
@@ -1504,20 +1615,126 @@ async function prepareExecutableInput(
     return { ok: true, artifact: { kind: "ir", path: opts.outPath } };
   }
 
-  if (outputKind === "llvm" || outputKind === "asm" || outputKind === "obj") {
-    let llvm: string | readonly TextPart[];
+  if (outputKind === "llvm" || outputKind === "asm" || outputKind === "obj" || freestandingWasm) {
+    if (
+      (opts.exportInit !== undefined || freestandingWasm) &&
+      mod.functions.some((f) => f.name === mod.entry && f.async === true)
+    ) {
+      return {
+        ok: false,
+        diagnostics: [
+          nativeCodegenDiag(
+            "SC3002",
+            freestandingWasm && opts.exportInit === undefined
+              ? "freestanding wasm32 modules evaluate module initialization synchronously: a module graph with top-level await is not supported"
+              : "--export-init evaluates the entry module synchronously: a module graph with top-level await has no such initializer",
+            entryPath,
+          ),
+        ],
+        sourceTexts,
+      };
+    }
+    // Published once the artifact is: a build that is refused leaves no list.
+    // The list never takes the artifact's file. Whether the two paths reach
+    // one file is the file system's to answer, once the artifact is there:
+    // links at either name or in any directory are followed as a write
+    // follows them. The rename then replaces a link at the list's name.
+    const publishInitBodies = async (): Promise<ScrDiagnostic | null> => {
+      if (opts.initBodiesPath === undefined || opts.exportInit === undefined) return null;
+      const artifact = await stat(opts.outPath);
+      const taken = await stat(opts.initBodiesPath).catch(() => null);
+      if (taken !== null && taken.dev === artifact.dev && taken.ino === artifact.ino) {
+        return nativeCodegenDiag(
+          "SC3002",
+          "--init-bodies and -o name the same file: the list is written beside the artifact",
+          entryPath,
+        );
+      }
+      // Written in a directory this call creates, so no other path of the
+      // build names the scratch file.
+      await mkdir(dirname(opts.initBodiesPath), { recursive: true });
+      const scratch = await mkdtemp(join(dirname(opts.initBodiesPath), ".init-bodies-"));
+      try {
+        const pending = join(scratch, "list.json");
+        await writeFile(pending, `${JSON.stringify(initBodySymbols(mod, opts.exportInit))}\n`);
+        await rename(pending, opts.initBodiesPath);
+      } finally {
+        await rm(scratch, { recursive: true, force: true });
+      }
+      return null;
+    };
+    const isWasm = isWasmPlatform(buildPlatform);
+    const keepExports = opts.keepExports === true || freestandingWasm;
+    // Build the library-runtime option bag once by spreading `features`
+    // directly so new link features never drift between callers.
+    const supportRuntimeOptions = (features: EarlyLibraryNativeFeatures) => ({
+      ...features,
+      optimization: opts.optimization === "dev" ? ("dev" as const) : ("release" as const),
+      // The closure's runtime state matches the module's statics: one
+      // instance per thread exactly when the module is thread-instanced.
+      ...(mod.threadInstances === true ? { threadInstances: true } : {}),
+    });
+    // For multi-function support-closure builds, kick off runtime support
+    // bitcode compilation before synchronous LLVM emission so the heaviest
+    // runtime C units (and persistent cache resolution) overlap on background
+    // cores while JS emits LLVM IR.
+    let prestartedSupport: {
+      scratch: string;
+      bitcode: Promise<string[]>;
+      cancel: () => void;
+    } | null = null;
+    if (opts.supportClosure === true && mod.functions.length >= 16) {
+      const asyncSurface = moduleLibAsyncSurface(mod);
+      if (asyncSurface === null) {
+        const features = libraryNativeFeatures(mod, "llvm");
+        if (features.regex !== true && features.zlib !== true) {
+          const scratch = await mkdtemp(join(tmpdir(), "scriptc-support-"));
+          try {
+            const { bitcode, cancel } = startLibrarySupportBitcode(
+              supportRuntimeOptions(features),
+              join(scratch, "units"),
+            );
+            prestartedSupport = { scratch, bitcode, cancel };
+          } catch {
+            await rm(scratch, { recursive: true, force: true }).catch(() => {});
+          }
+        }
+      }
+    }
+    const disposePrestartedSupport = async (): Promise<void> => {
+      if (prestartedSupport === null) return;
+      const pending = prestartedSupport;
+      prestartedSupport = null;
+      pending.cancel();
+      await pending.bitcode.catch(() => {});
+      await rm(pending.scratch, { recursive: true, force: true }).catch(() => {});
+    };
+    let emittedLlvm: string | readonly TextPart[];
     try {
-      llvm = emitLlvmModuleSource(mod, {
-        targetTriple: process.env["SCRIPTC_TARGET"] ?? "",
+      emittedLlvm = emitLlvmModuleSource(mod, {
+        targetTriple:
+          objectTarget?.llvmTriple ??
+          (buildPlatform === "wasm32"
+            ? "wasm32-unknown-unknown"
+            : (process.env["SCRIPTC_TARGET"] ?? "")),
         profileGuided: opts.profileUse !== undefined,
         ...debugOptions,
         positionSources: sourceTexts,
+        ...(outputKind === "llvm" ? { sourceOrigins: true } : {}),
+        ...(opts.artifactOrigins ? { artifactOrigins: true } : {}),
         ...(opts.fromLowered === undefined ? {} : { positionSourceLoader: sourceTextLoader() }),
         ...traceOptions,
         ...(await readFunctionLayout(opts)),
-        pointerBits: buildPlatform === "wasi" ? 32 : 64,
-        wasi: buildPlatform === "wasi",
-        runtimeAbiMarker: outputKind === "obj",
+        pointerBits: objectTarget?.pointerBits ?? (isWasm ? 32 : 64),
+        wasi: isWasm,
+        ...(freestandingWasm ? { wasmFreestanding: true } : {}),
+        runtimeAbiMarker: outputKind === "obj" && !keepExports,
+        ...(keepExports ? { keepExports: true, omitMain: true } : {}),
+        ...(opts.ltoExports === true ? { ltoExports: true } : {}),
+        ...(opts.exportInit !== undefined ? { exportInit: opts.exportInit } : {}),
+        ...(opts.supportClosure === true ? { supportClosure: true } : {}),
+        ...(opts.facts !== undefined ? { facts: opts.facts } : {}),
+        ...(opts.requireProofs === true || opts.facts !== undefined ? { requireProofs: true } : {}),
         // Textual output shows the code an executable gets; objects keep
         // the pending flag, since their link may not add an unwinder.
         unwindAbi:
@@ -1534,25 +1751,230 @@ async function prepareExecutableInput(
         ...targetCpuField(opts.targetCpu),
       });
     } catch (err) {
+      await disposePrestartedSupport();
       if (!(err instanceof LlvmUnsupportedError)) throw err;
       return { ok: false, diagnostics: llvmRefusalDiags(err, entryPath), sourceTexts };
     }
     timing("llvm-emit");
-    if (outputKind === "llvm") {
-      await mkdir(dirname(opts.outPath), { recursive: true });
-      await writeTextParts(opts.outPath, llvm);
-      timing("llvm-write");
-    } else {
+    const needsSupportClosure = opts.supportClosure === true && declaresRuntimeSymbol(emittedLlvm);
+    let llvm: LlvmInput = emittedLlvm;
+    let llvmWrittenToOutPath = false;
+    let supportScratchDir: string | null = null;
+    try {
+      if (freestandingWasm && outputKind === "exe") {
+        // Persist emittedLlvm once before support linking or native codegen
+        // consumes and releases any temporary FileTextPart spill files.
+        await mkdir(opts.outDir, { recursive: true });
+        await writeTextParts(defaultSourcePaths.llvm, emittedLlvm);
+        const writtenStat = await stat(defaultSourcePaths.llvm);
+        llvm = { file: defaultSourcePaths.llvm, bytes: writtenStat.size };
+      }
+      if (needsSupportClosure) {
+        // The artifact carries its typed-support closure: the runtime bodies
+        // its exports and initializer reach, linked into its one module and
+        // internal to it, from the library flavor's units. Those leave out the
+        // loop and async units, so the graph must be async_free, exactly as a
+        // library archive's. A module that declares no runtime symbol already
+        // holds every body it runs.
+        const asyncSurface = moduleLibAsyncSurface(mod);
+        if (asyncSurface !== null) {
+          await disposePrestartedSupport();
+          return {
+            ok: false,
+            diagnostics: [libAsyncSurfaceDiag(asyncSurface.surface, asyncSurface.loc)],
+            sourceTexts,
+          };
+        }
+        const features = libraryNativeFeatures(mod, "llvm");
+        const activeSupport = prestartedSupport;
+        prestartedSupport = null;
+        const scratch =
+          activeSupport?.scratch ?? (await mkdtemp(join(tmpdir(), "scriptc-support-")));
+        supportScratchDir = scratch;
+        try {
+          const bitcode =
+            activeSupport !== null
+              ? await activeSupport.bitcode
+              : await compileLibrarySupportBitcode(
+                  supportRuntimeOptions(features),
+                  join(scratch, "units"),
+                );
+          timing("support-bitcode");
+          if (outputKind === "llvm") {
+            await linkNativeSupportToFile(llvm, bitcode, opts.outPath, scratch, objectTarget);
+            llvmWrittenToOutPath = true;
+          } else {
+            // Hand off linked support closure as bitcode file (`LlvmFile`) so
+            // large modules stay off the V8 heap and skip two serial text
+            // parse/print passes.
+            const supportBcPath = join(scratch, "support.bc");
+            await linkNativeSupportToFile(
+              llvm,
+              bitcode,
+              supportBcPath,
+              scratch,
+              objectTarget,
+              "bc",
+            );
+            const supportBcStat = await stat(supportBcPath);
+            llvm = { file: supportBcPath, bytes: supportBcStat.size };
+          }
+        } catch (err) {
+          if (!(err instanceof NativeCodegenError)) throw err;
+          return {
+            ok: false,
+            diagnostics: [nativeCodegenDiag(err.diagnosticCode, err.message, entryPath)],
+            sourceTexts,
+          };
+        }
+        timing("support-link");
+      } else {
+        await disposePrestartedSupport();
+      }
+      if (freestandingWasm) {
+        const wasmScratch = await mkdtemp(join(tmpdir(), "scriptc-wasm-link-"));
+        try {
+          const objPath = join(wasmScratch, "program.o");
+          const wasmTarget = objectTarget ?? nativeCodegenTarget();
+          if (wasmTarget === null) {
+            throw new NativeCodegenError(
+              "SC3002",
+              nativeCodegenTargetRefusal() ?? "freestanding wasm32 target is unavailable",
+              "unsupported_target",
+            );
+          }
+          await emitNativeArtifact({
+            outputPath: objPath,
+            llvm,
+            outputKind: "obj",
+            sourcePath: entryPath,
+            optimization:
+              opts.optimization === "dev" ? "0" : opts.optimization === "speed" ? "3" : "2",
+            dispatchOpt: generatedDispatchOptFor(opts.optimization),
+            target: wasmTarget,
+          });
+          const features = moduleRuntimeFeatures(mod);
+          await linkFreestandingWasm({
+            programObject: objPath,
+            outPath: opts.outPath,
+            exports: mod.exportedFunctions ?? [],
+            ...(opts.exportInit !== undefined ? { exportInit: opts.exportInit } : {}),
+            ...(opts.wasmImportMemory === true ? { importMemory: true } : {}),
+            ...(opts.wasmMaxMemory !== undefined ? { maxMemory: opts.wasmMaxMemory } : {}),
+            optimization: opts.optimization ?? "release",
+            ...(opts.strip === true ? { strip: true } : {}),
+            ...(ffi !== null && ffi.libraries.length > 0 ? { extraLibraries: ffi.libraries } : {}),
+            ...(opts.targetCpu !== undefined ? { targetCpu: opts.targetCpu } : {}),
+            ...(features.bigintBytes || features.mutableBuffers ? { jsObjectModel: true } : {}),
+          });
+        } catch (err) {
+          if (!(err instanceof NativeCodegenError)) throw err;
+          const diag = nativeCodegenDiag(err.diagnosticCode, err.message, entryPath);
+          const loc = invalidIrSourceLoc(mod, err.message);
+          return {
+            ok: false,
+            diagnostics: [loc === null ? diag : { ...diag, loc }],
+            sourceTexts,
+          };
+        } finally {
+          await rm(wasmScratch, { recursive: true, force: true });
+        }
+        const sameFile = await publishInitBodies();
+        if (sameFile !== null) return { ok: false, diagnostics: [sameFile], sourceTexts };
+        if (outputKind === "exe") {
+          return {
+            ok: true,
+            binaryPath: opts.outPath,
+            llvmPath: defaultSourcePaths.llvm,
+            backend: "llvm",
+            artifact: {
+              kind: "exe",
+              path: opts.outPath,
+              translationUnitPath: defaultSourcePaths.llvm,
+              backend: "llvm",
+            },
+          };
+        }
+        return { ok: true, artifact: { kind: "wasm", path: opts.outPath } };
+      }
+      if (outputKind === "llvm") {
+        if (!llvmWrittenToOutPath) {
+          await mkdir(dirname(opts.outPath), { recursive: true });
+          await writeTextParts(opts.outPath, emittedLlvm);
+        }
+        timing("llvm-write");
+        const sameFile = await publishInitBodies();
+        if (sameFile !== null) return { ok: false, diagnostics: [sameFile], sourceTexts };
+        return {
+          ok: true,
+          artifact: {
+            kind: "llvm",
+            path: opts.outPath,
+            ...(objectTarget && { llvmTriple: objectTarget.llvmTriple }),
+          },
+        };
+      }
+      if (outputKind !== "asm" && outputKind !== "obj") {
+        throw new InternalCompilerError(`unexpected native outputKind '${outputKind}'`);
+      }
       try {
-        await emitNativeArtifact({
-          outputPath: opts.outPath,
-          llvm,
-          outputKind,
-          sourcePath: entryPath,
-          optimization: nativeProgramOptimizationLevel(opts.optimization),
-          dispatchOpt: generatedDispatchOptFor(opts.optimization),
-          ...(opts.sanitize === undefined ? {} : { sanitize: opts.sanitize }),
-        });
+        const target = outputKind === "obj" ? (objectTarget ?? nativeCodegenTarget()) : null;
+        // Apple ld -r strips DWARF debug info, so keep single-object emission on
+        // Mach-O when debug symbols are requested (matching llvm-codegen's
+        // single-output codegen merge policy).
+        const canMergePartitions =
+          outputKind === "obj" &&
+          target !== null &&
+          opts.sanitize !== true &&
+          !(target.objectFormat === "macho" && "debugSources" in debugOptions);
+        const requestedPartitions = canMergePartitions
+          ? nativeBuildPartitions(llvmInputBytes(emittedLlvm), {
+              cpuDispatch: opts.cpuDispatch === true,
+              unoptimized: opts.optimization === "dev",
+            })
+          : 1;
+        const objPartitions =
+          requestedPartitions > 1 && target !== null && canMergePartitionObjects(target)
+            ? requestedPartitions
+            : 1;
+        if (objPartitions > 1 && target !== null) {
+          await mkdir(dirname(opts.outPath), { recursive: true });
+          const partDir = await mkdtemp(join(dirname(opts.outPath), ".scriptc-obj-parts-"));
+          const partBase = join(partDir, "part.o");
+          try {
+            await emitNativeArtifact({
+              outputPath: partBase,
+              llvm,
+              outputKind: "obj",
+              sourcePath: entryPath,
+              optimization: nativeProgramOptimizationLevel(opts.optimization),
+              dispatchOpt: generatedDispatchOptFor(opts.optimization),
+              partitions: objPartitions,
+              target,
+            });
+            timing("native-object");
+            await mergePartitionObjects(
+              target,
+              nativePartitionPaths(partBase, objPartitions),
+              opts.outPath,
+            );
+            timing("object-merge");
+          } finally {
+            await rm(partDir, { recursive: true, force: true }).catch(() => {});
+          }
+        } else {
+          await emitNativeArtifact({
+            outputPath: opts.outPath,
+            llvm,
+            outputKind,
+            sourcePath: entryPath,
+            optimization: nativeProgramOptimizationLevel(opts.optimization),
+            dispatchOpt: generatedDispatchOptFor(opts.optimization),
+            ...(opts.sanitize === undefined ? {} : { sanitize: opts.sanitize }),
+            ...(objectTarget === undefined ? {} : { target: objectTarget }),
+          });
+          if (outputKind === "obj") timing("native-object");
+        }
       } catch (err) {
         if (!(err instanceof NativeCodegenError)) throw err;
         // The helper reports the emitted IR it rejected. When its message
@@ -1566,34 +1988,40 @@ async function prepareExecutableInput(
           sourceTexts,
         };
       }
-    }
-    if (outputKind === "obj" && opts.nativeLinkInfo === true) {
-      const target = nativeCodegenTarget();
-      if (target === null) {
-        throw new InternalCompilerError("native object emitted without a native target");
+      const sameFile = await publishInitBodies();
+      if (sameFile !== null) return { ok: false, diagnostics: [sameFile], sourceTexts };
+      if (outputKind === "obj" && opts.nativeLinkInfo === true) {
+        const target = nativeCodegenTarget();
+        if (target === null) {
+          throw new InternalCompilerError("native object emitted without a native target");
+        }
+        return {
+          ok: true,
+          artifact: {
+            kind: "obj",
+            path: opts.outPath,
+            nativeLinkInfo: await createNativeLinkInfo({
+              programObject: opts.outPath,
+              target,
+              features: executableNativeFeatures(
+                mod,
+                "llvm",
+                opts.optimization ?? "release",
+                opts.largePages === true,
+                opts.strip === true,
+              ),
+              ffi,
+              optimization: opts.optimization ?? "release",
+            }),
+          },
+        };
       }
-      return {
-        ok: true,
-        artifact: {
-          kind: "obj",
-          path: opts.outPath,
-          nativeLinkInfo: await createNativeLinkInfo({
-            programObject: opts.outPath,
-            target,
-            features: executableNativeFeatures(
-              mod,
-              "llvm",
-              opts.optimization ?? "release",
-              opts.largePages === true,
-              opts.strip === true,
-            ),
-            ffi,
-            optimization: opts.optimization ?? "release",
-          }),
-        },
-      };
+      return { ok: true, artifact: { kind: outputKind, path: opts.outPath } };
+    } finally {
+      if (supportScratchDir !== null) {
+        await rm(supportScratchDir, { recursive: true, force: true }).catch(() => {});
+      }
     }
-    return { ok: true, artifact: { kind: outputKind, path: opts.outPath } };
   }
 
   await mkdir(opts.outDir, { recursive: true });
@@ -1615,12 +2043,15 @@ async function prepareExecutableInput(
       profileGuided: opts.profileUse !== undefined,
       ...debugOptions,
       positionSources: sourceTexts,
+      ...(opts.artifactOrigins ? { artifactOrigins: "linked" } : {}),
       ...(opts.fromLowered === undefined ? {} : { positionSourceLoader: sourceTextLoader() }),
       ...traceOptions,
       ...(await readFunctionLayout(opts)),
       pointerBits: buildPlatform === "wasi" ? 32 : 64,
       wasi: buildPlatform === "wasi",
       runtimeAbiMarker: useRuntimePack,
+      ...(opts.facts !== undefined ? { facts: opts.facts } : {}),
+      ...(opts.requireProofs === true || opts.facts !== undefined ? { requireProofs: true } : {}),
       unwindAbi: buildPlatform === "linux" || buildPlatform === "darwin",
       startupSection: buildPlatform === "linux",
       objectAudit: opts.sanitize === true,
@@ -1788,6 +2219,8 @@ const frontendProcessEntry = fileURLToPath(new URL("./frontend-process.js", impo
 function preparesInChildProcess(opts: CompileRequestOptions): boolean {
   return (
     process.env["SCRIPTC_FRONTEND_PROCESS"] !== "0" &&
+    // The caller's facts provider is an object of this process.
+    opts.facts === undefined &&
     (opts.outputKind ?? "exe") === "exe" &&
     opts.fromModule === undefined &&
     existsSync(frontendProcessEntry)
@@ -1994,7 +2427,7 @@ export async function runFrontendProcess(requestPath: string, resultPath: string
       ? await prepareBuildCacheRoot(buildCacheRoot())
       : null,
   );
-  const frontendInputs = new FrontendInputTracker();
+  const frontendInputs = new NodeFrontendInputTracker();
   const warnings: CompileWarningSink = { warnings: [], sourceTexts: null };
   let result: FrontendProcessResult = { kind: "failed" };
   try {
@@ -2064,14 +2497,14 @@ async function compileTracked(
   const outputKind = opts.outputKind ?? "exe";
   if (
     (opts.backend !== undefined && opts.backend !== "llvm") ||
-    !["ir", "llvm", "asm", "obj", "exe"].includes(outputKind)
+    !["ir", "llvm", "asm", "obj", "wasm", "exe"].includes(outputKind)
   ) {
     return {
       ok: false,
       diagnostics: [
         nativeCodegenDiag(
           "SC3002",
-          "LLVM is the only backend; supported outputs are ir, llvm, asm, obj, and exe",
+          "LLVM is the only backend; supported outputs are ir, llvm, asm, obj, wasm, and exe",
           entryPath,
         ),
       ],
@@ -2091,11 +2524,15 @@ async function compileTracked(
       sourceTexts: new Map(),
     };
   }
-  if (opts.strip === true && outputKind !== "exe") {
+  if (opts.strip === true && outputKind !== "exe" && outputKind !== "wasm") {
     return {
       ok: false,
       diagnostics: [
-        nativeCodegenDiag("SC3002", "--strip is only supported for executable output", entryPath),
+        nativeCodegenDiag(
+          "SC3002",
+          "--strip is only supported for executable or wasm output",
+          entryPath,
+        ),
       ],
       sourceTexts: new Map(),
     };
@@ -2149,6 +2586,30 @@ async function compileTracked(
           entryPath,
         ),
       ],
+      sourceTexts: new Map(),
+    };
+  }
+  if (
+    opts.artifactOrigins &&
+    ((outputKind !== "llvm" && outputKind !== "exe") || opts.ltoExports || opts.strip)
+  ) {
+    return {
+      ok: false,
+      diagnostics: [
+        nativeCodegenDiag(
+          "SC3002",
+          "--artifact-origins requires an unstripped --emit=llvm or --emit=exe without --lto-exports",
+          entryPath,
+        ),
+      ],
+      sourceTexts: new Map(),
+    };
+  }
+  const keptExportRefusal = keptExportOptionRefusal(opts, outputKind);
+  if (keptExportRefusal !== null) {
+    return {
+      ok: false,
+      diagnostics: [nativeCodegenDiag("SC3002", keptExportRefusal, entryPath)],
       sourceTexts: new Map(),
     };
   }
@@ -2228,6 +2689,34 @@ async function compileTracked(
     ffi = loaded.profile;
     ffiProfileBytes = loaded.profileBytes;
   }
+  let proofsCacheKey: { hash: string; requireProofs: boolean } | undefined;
+  if (opts.facts !== undefined || opts.requireProofs === true) {
+    const requireProofs =
+      opts.facts !== undefined ||
+      (opts.allowUnverifiedCheckFree !== true && opts.requireProofs === true);
+    proofsCacheKey = {
+      hash: opts.facts !== undefined ? contentDigest(opts.facts.identity) : "none",
+      requireProofs,
+    };
+  }
+  let objectTarget: NativeTargetSpec | undefined;
+  if (opts.reportLlvmTarget) {
+    const selected = nativeCodegenTarget(objectTargetEnvironment(process.env));
+    if (outputKind !== "llvm" || !selected) {
+      return {
+        ok: false,
+        diagnostics: [
+          nativeCodegenDiag(
+            "SC3002",
+            `cannot report an LLVM object target for ${process.env["SCRIPTC_TARGET"] ?? "host"} with --emit=${outputKind}`,
+            entryPath,
+          ),
+        ],
+        sourceTexts: new Map(),
+      };
+    }
+    objectTarget = selected;
+  }
   let buildPlatform: string;
   if (outputKind === "exe") {
     // Target semantics are needed before choosing the helper/runtime-pack
@@ -2250,7 +2739,7 @@ async function compileTracked(
     }
   } else {
     try {
-      buildPlatform = sourceTargetPlatform();
+      buildPlatform = objectTarget?.platform ?? sourceTargetPlatform();
     } catch (err) {
       return {
         ok: false,
@@ -2264,7 +2753,7 @@ async function compileTracked(
         sourceTexts: new Map(),
       };
     }
-    if (outputKind === "asm" || outputKind === "obj") {
+    if (outputKind === "asm" || outputKind === "obj" || outputKind === "wasm") {
       const refusal = nativeCodegenTargetRefusal();
       if (refusal !== null) {
         return {
@@ -2288,10 +2777,86 @@ async function compileTracked(
       }
     }
   }
+  if (outputKind === "wasm" && !isWasmPlatform(buildPlatform)) {
+    return {
+      ok: false,
+      diagnostics: [
+        nativeCodegenDiag(
+          "SC3002",
+          "--emit=wasm requires a wasm32 or wasm32-wasi target (use --target=wasm32 or SCRIPTC_TARGET=wasm32)",
+          entryPath,
+        ),
+      ],
+      sourceTexts: new Map(),
+    };
+  }
+  if (opts.wasmImportMemory === true && !isWasmPlatform(buildPlatform)) {
+    return {
+      ok: false,
+      diagnostics: [
+        nativeCodegenDiag(
+          "SC3002",
+          "--wasm-import-memory requires a wasm32 or wasm32-wasi target",
+          entryPath,
+        ),
+      ],
+      sourceTexts: new Map(),
+    };
+  }
+  if (opts.wasmMaxMemory !== undefined) {
+    if (!isWasmPlatform(buildPlatform)) {
+      return {
+        ok: false,
+        diagnostics: [
+          nativeCodegenDiag(
+            "SC3002",
+            "--wasm-max-memory requires a wasm32 or wasm32-wasi target",
+            entryPath,
+          ),
+        ],
+        sourceTexts: new Map(),
+      };
+    }
+    const maxMem = opts.wasmMaxMemory;
+    if (
+      !Number.isSafeInteger(maxMem) ||
+      maxMem <= 0 ||
+      maxMem > 4294967296 ||
+      maxMem % 65536 !== 0
+    ) {
+      return {
+        ok: false,
+        diagnostics: [
+          nativeCodegenDiag(
+            "SC3002",
+            `--wasm-max-memory must be a positive multiple of 65536 and <= 4294967296, got ${String(maxMem)}`,
+            entryPath,
+          ),
+        ],
+        sourceTexts: new Map(),
+      };
+    }
+  }
+  // wasm32 without the atomics feature lowers thread-local storage to
+  // ordinary globals: its object would hold one process instance under the
+  // per-thread initializer's name.
+  if (opts.threadInstances === true && isWasmPlatform(buildPlatform)) {
+    return {
+      ok: false,
+      diagnostics: [
+        nativeCodegenDiag(
+          "SC3002",
+          "--thread-instances gives each thread its own runtime instance, and a wasm target keeps thread-local storage as ordinary globals, one instance for the module: it is refused for wasm targets",
+          entryPath,
+        ),
+      ],
+      sourceTexts: new Map(),
+    };
+  }
   const targetCpuRefusal = targetCpuTargetRefusal(
     opts.targetCpu,
     buildPlatform,
-    nativeCodegenTarget()?.architecture ?? process.arch,
+    (objectTarget ?? nativeCodegenTarget())?.architecture ?? process.arch,
   );
   if (targetCpuRefusal !== null) {
     return {
@@ -2346,14 +2911,19 @@ async function compileTracked(
       sourceTexts: new Map(),
     };
   }
+  const freestandingWasm =
+    outputKind === "wasm" || (outputKind === "exe" && buildPlatform === "wasm32");
   // A build that records block counts reuses no cached executable.
   const cacheRoot =
-    outputKind === "exe" && provenanceSources() === null && profile?.recordBlocks === undefined
+    outputKind === "exe" &&
+    !freestandingWasm &&
+    provenanceSources() === null &&
+    profile?.recordBlocks === undefined
       ? await prepareBuildCacheRoot(buildCacheRoot())
       : null;
   configureLibDiagnostics(cacheRoot);
   let earlyCacheOptions: EarlyExecutableCacheOptions | null = null;
-  if (outputKind === "exe") {
+  if (outputKind === "exe" && !freestandingWasm) {
     const helperObjectRoute =
       opts.nativeProgramObject === true || usesPrecompiledRuntimePack(opts, "llvm");
     // An attribution build emits different code, so it is its own cache entry.
@@ -2401,6 +2971,12 @@ async function compileTracked(
         : {}),
       ...(jsIcWays === null ? {} : { jsIcWays }),
       ...(dynIndexFastpath() ? { dynIndexFastpath: true as const } : {}),
+      ...(!recordUnionUnboxRequested() ? { unboxResult: false as const } : {}),
+      ...(opts.keepExports === true ? { keepExports: true as const } : {}),
+      ...(opts.threadInstances === true ? { threadInstances: true as const } : {}),
+      ...(opts.exportInit !== undefined ? { exportInit: opts.exportInit } : {}),
+      ...(opts.artifactOrigins ? { artifactOrigins: true as const } : {}),
+      ...(proofsCacheKey !== undefined ? { proofs: proofsCacheKey } : {}),
       ffiProfile:
         opts.ffiProfilePath === undefined || ffiProfileBytes === null
           ? null
@@ -2589,6 +3165,7 @@ async function compileTracked(
         nativeProfileLayout(profile),
         opts.hugeText !== false,
         startupSymbols,
+        opts.artifactOrigins,
       );
       if (nativeProgramObject !== null && opts.nativeProgramObject === true) {
         await rename(nativeProgramObject.linkPath, nativeProgramObject.artifactPath);
@@ -2660,7 +3237,15 @@ async function compileTracked(
           frontendInputs,
           warningSink,
         )
-      : await prepareExecutableInput(entryPath, opts, ffi, buildPlatform, timing, warningSink);
+      : await prepareExecutableInput(
+          entryPath,
+          opts,
+          ffi,
+          buildPlatform,
+          timing,
+          warningSink,
+          objectTarget,
+        );
   if ("ok" in prepared) return prepared;
   const buildSources: BuildSources = {
     llvmPath: prepared.llvmPath,
@@ -2745,6 +3330,7 @@ async function compileTracked(
       nativeProfileLayout(profile),
       opts.hugeText !== false,
       startupSymbols,
+      opts.artifactOrigins,
     );
     timing("native-link");
     if (nativeProgramObject !== null && opts.nativeProgramObject === true) {
@@ -3071,7 +3657,7 @@ async function emitSemanticLibraryHit(
 
 export async function compileLibrary(opts: CompileLibraryOptions): Promise<CompileLibraryResult> {
   clearCompileSessionCaches();
-  const frontendInputs = new FrontendInputTracker();
+  const frontendInputs = new NodeFrontendInputTracker();
   try {
     return await frontendInputs.run(() => compileLibraryTracked(opts, frontendInputs));
   } catch (error) {
@@ -3093,7 +3679,7 @@ export async function compileLibrary(opts: CompileLibraryOptions): Promise<Compi
 
 async function compileLibraryTracked(
   opts: CompileLibraryOptions,
-  frontendInputs: FrontendInputTracker,
+  frontendInputs: NodeFrontendInputTracker,
 ): Promise<CompileLibraryResult> {
   const timingOn = process.env["SCRIPTC_TIMING"] === "1";
   const timingStart = performance.now();
@@ -3219,6 +3805,9 @@ async function compileLibraryTracked(
     }
   }
 
+  const proofs = libraryProofOptions(opts);
+  const ffi = libraryStaticImports(profile, opts.ffiProfilePath, buildPlatform);
+  if (!ffi.ok) return ffi;
   const cacheRoot =
     provenanceSources() === null ? await prepareBuildCacheRoot(buildCacheRoot()) : null;
   const earlyCacheOptions: EarlyLibraryCacheOptions = {
@@ -3233,6 +3822,10 @@ async function compileLibraryTracked(
     compiler: [process.env["SCRIPTC_CC"] ?? "clang"],
     nodeVersion: process.version,
     implementation: await libraryFrontendImplementationFingerprint(),
+    ...(proofs !== undefined
+      ? { proofs: proofs.facts !== undefined ? contentDigest(proofs.facts.identity) : "none" }
+      : {}),
+    ...(ffi.bytes === undefined ? {} : { ffiProfileBytes: ffi.bytes }),
   };
   const earlyHit = await readEarlyLibraryCache(
     cacheRoot,
@@ -3290,6 +3883,9 @@ async function compileLibraryTracked(
     buildPlatform,
     nodeFrontend,
     timing,
+    proofs,
+    ffi.imports,
+    configuredTargetArch(),
   );
   if (!prepared.ok) return prepared;
   const { mod, sourceTexts, sidecarJson } = prepared;
@@ -3310,6 +3906,7 @@ async function compileLibraryTracked(
       objectAudit: opts.sanitize === true,
       sanitizeAttributes: opts.sanitize === true,
       timing,
+      ...(proofs !== undefined ? { ...proofs, positionSources: sourceTexts } : {}),
       ...inlineRcOption(profile.optimization, opts.sanitize === true),
       // A dev library carries the sources a dev executable does, so native
       // debuggers and stack frames name the TypeScript lines.

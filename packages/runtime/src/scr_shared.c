@@ -124,7 +124,17 @@ ScrBytes *scr_bytes_new_shared(size_t bytes, size_t capacity) {
   size_t mapped = 0;
   uint8_t *data = scr_shared_storage(capacity, &mapped);
   if (!data) return NULL;
+#if SCR_SHARED_MMAP
+  ScrBytes *owner =
+      mapped ? scr_bytes_take_mapped(data, capacity) : scr_bytes_take_data(data, capacity);
+  if (!owner) {
+    if (mapped) munmap(data, mapped);
+    return NULL;
+  }
+#else
   ScrBytes *owner = scr_bytes_take_data(data, capacity);
+  if (!owner) return NULL;
+#endif
   owner->len = bytes; /* the reserved bytes past the length read 0 */
   scr_bytes_make_shared_with(owner, mapped);
   return owner;
@@ -132,6 +142,7 @@ ScrBytes *scr_bytes_new_shared(size_t bytes, size_t capacity) {
 
 ScrBytes *scr_shared_wrap(ScrSharedBytes *storage) {
   ScrBytes *bytes = scr_bytes_from_external(storage->data, storage->length);
+  if (!bytes) return NULL;
   bytes->external = false;
   bytes->shared = scr_shared_retain(storage);
   return bytes;

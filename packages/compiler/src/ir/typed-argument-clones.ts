@@ -1,3 +1,4 @@
+import { extendContractsForClones } from "./clone-contracts.js";
 import {
   BOOL,
   DYN,
@@ -855,6 +856,7 @@ export function specializeTypedArguments(
     return value;
   }
 
+  const sourceOf = new Map<string, string>();
   function cloneFor(target: IrFunction, paramIndex: number, type: RecordType): IrFunction | null {
     const key = `${target.name}\0${paramIndex}\0${typeKey(type)}`;
     const known = clones.get(key);
@@ -881,6 +883,7 @@ export function specializeTypedArguments(
           names.add(symbolName(name));
           clone = { ...candidate, name };
           cloneCounts.set(target.name, count + 1);
+          sourceOf.set(name, sourceOf.get(target.name) ?? target.name);
           pending.push(clone);
         }
       }
@@ -958,5 +961,10 @@ export function specializeTypedArguments(
   for (let position = 0; position < pending.length; position++)
     additions.push(rewriteFunction(pending[position]!));
   if (!additions.length) return mod;
-  return { ...mod, functions: [...rewritten, ...additions] };
+  const contracts = mod.contracts ? extendContractsForClones(mod.contracts, sourceOf) : undefined;
+  return {
+    ...mod,
+    ...(contracts !== undefined ? { contracts } : {}),
+    functions: [...rewritten, ...additions],
+  };
 }

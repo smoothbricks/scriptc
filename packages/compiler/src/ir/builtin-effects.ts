@@ -256,6 +256,7 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "sourceMap.new",
   "bytes.construct",
   "arrayBuffer.new",
+  "arrayBuffer.storage",
   "sharedArrayBuffer.new",
   "arrayBuffer.newResizable",
   "sharedArrayBuffer.newGrowable",

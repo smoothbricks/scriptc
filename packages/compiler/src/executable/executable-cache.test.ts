@@ -4,11 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { CLI_COMMANDS, CLI_OPTIONS } from "../cli/usage.js";
-import {
-  FrontendInputTracker,
-  trackedFileExists,
-  trackedReadFile,
-} from "../frontend/input-tracker.js";
+import { NodeFrontendInputTracker as FrontendInputTracker } from "../frontend/input-tracker-node.js";
+import { trackedFileExists, trackedReadFile } from "../frontend/input-tracker.js";
 import { nativeProgramPartitions } from "../backend/native-codegen-core.js";
 import type { ScrDiagnostic } from "../diagnostics/diagnostic.js";
 import {
@@ -926,6 +923,7 @@ const OPTION_KEY_RULES: Record<string, KeyRule> = {
   "large-pages": { keyed: (o) => ({ ...o, largePages: true }) },
   exceptions: { keyed: (o) => ({ ...o, exceptions: "rare" }) },
   "target-cpu": { keyed: (o) => ({ ...o, targetCpu: "x86-64-v3" }) },
+  cpu: { keyed: (o) => ({ ...o, targetCpu: "apple-m5" }) },
   "cpu-dispatch": { keyed: (o) => ({ ...o, cpuDispatch: true }) },
   "profile-generate": { keyed: (o) => ({ ...o, profile: "generate:/tmp/profile-%p" }) },
   "profile-use": { keyed: (o) => ({ ...o, profile: "use:0123abcd" }) },
@@ -943,6 +941,27 @@ const OPTION_KEY_RULES: Record<string, KeyRule> = {
   },
   "npm-static": { keyed: (o) => ({ ...o, npmStatic: ["a-package"] }) },
   "shape-overlay": { keyed: (o) => ({ ...o, shapeOverlay: true }) },
+  "keep-exports": { keyed: (o) => ({ ...o, keepExports: true }) },
+  "artifact-origins": { keyed: (o) => ({ ...o, artifactOrigins: true }) },
+  "lto-exports": {
+    unkeyed:
+      "--lto-exports is refused for every output but LLVM IR, and only executables are cached",
+  },
+  "export-init": { keyed: (o) => ({ ...o, exportInit: "module_init" }) },
+  "thread-instances": { keyed: (o) => ({ ...o, threadInstances: true }) },
+  "init-bodies": {
+    unkeyed:
+      "--init-bodies is refused for every output but LLVM IR, assembly and objects, and only executables are cached",
+  },
+  "support-closure": {
+    unkeyed:
+      "--support-closure is refused for every output but LLVM IR and objects, and only executables are cached",
+  },
+  facts: { keyed: (o) => ({ ...o, proofs: { hash: "a".repeat(64), requireProofs: true } }) },
+  "facts-input": {
+    keyed: (o) => ({ ...o, proofs: { hash: "b".repeat(64), requireProofs: true } }),
+  },
+  "require-proofs": { keyed: (o) => ({ ...o, proofs: { hash: "none", requireProofs: true } }) },
   "provenance-sources": {
     unkeyed: "a build that rewrites its sources for provenance uses no cache (cacheRoot is null)",
   },
@@ -981,6 +1000,19 @@ const OPTION_KEY_RULES: Record<string, KeyRule> = {
   node: { keyed: (o) => ({ ...o, nodeIslands: "node:another-package" }) },
   define: {
     keyed: (o) => ({ ...o, define: JSON.stringify({ "process.env.NODE_ENV": '"production"' }) }),
+  },
+  target: { keyed: (o) => ({ ...o, target: "wasm32-wasi:wasi:arm64:runtime-pack" }) },
+  "wasm-import-memory": {
+    unkeyed:
+      "--wasm-import-memory applies to freestanding wasm32 builds, which bypass the native executable cache (cacheRoot is null)",
+  },
+  "import-memory": {
+    unkeyed:
+      "alias for --wasm-import-memory; freestanding wasm32 builds bypass the native executable cache",
+  },
+  "wasm-max-memory": {
+    unkeyed:
+      "--wasm-max-memory applies to freestanding wasm32 builds, which bypass the native executable cache (cacheRoot is null)",
   },
 };
 

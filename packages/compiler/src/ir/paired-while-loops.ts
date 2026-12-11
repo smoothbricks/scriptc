@@ -1,5 +1,9 @@
 import { matchIntegerPairedForLoop } from "./integer-loops.js";
-import { analyzeIntegerRanges, type IntegerRange } from "./integer-ranges.js";
+import {
+  analyzeIntegerRanges,
+  type IntegerRange,
+  type IntegerSlotFacts,
+} from "./integer-ranges.js";
 import {
   F64,
   type IrExpr,
@@ -41,12 +45,18 @@ const WHILE_KINDS: readonly IrNodeKind[] = ["while"];
  * after the loop, so they need no final value. A loop that the paired match
  * would refuse is left as it is. `nodes`, an index of `mod`, lets the
  * pass skip the functions without a while loop. */
-export function runPairedWhileLoopsAsFor(mod: IrModule, nodes?: IrNodeIndex): IrModule {
+export function runPairedWhileLoopsAsFor(
+  mod: IrModule,
+  nodes?: IrNodeIndex,
+  provenBytesGets?: (
+    fn: IrFunction,
+  ) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree">,
+): IrModule {
   const loops = nodes?.scan(WHILE_KINDS);
   let changed = false;
   const functions = mod.functions.map((fn) => {
     if (lacksKinds(fn, loops)) return fn;
-    const next = rewriteFunction(fn);
+    const next = rewriteFunction(fn, provenBytesGets);
     if (next !== fn) changed = true;
     return next;
   });
@@ -178,7 +188,12 @@ function findCandidates(fn: IrFunction, locals: ReadonlyMap<string, IrLocal>): C
   return candidates;
 }
 
-function rewriteFunction(fn: IrFunction): IrFunction {
+function rewriteFunction(
+  fn: IrFunction,
+  provenBytesGets?: (
+    fn: IrFunction,
+  ) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree">,
+): IrFunction {
   const locals = new Map(fn.locals.map((l) => [l.id, l]));
   const candidates = findCandidates(fn, locals);
   if (candidates.length === 0) return fn;
@@ -240,7 +255,7 @@ function rewriteFunction(fn: IrFunction): IrFunction {
     for (const local of fresh) forLocals.set(local.id, local);
     // A start reads its counter on entry, which holds the initializer's
     // value, with that value's range.
-    ranges ??= analyzeIntegerRanges(fn);
+    ranges ??= analyzeIntegerRanges(fn, provenBytesGets?.(fn));
     const startRanges = new Map<IrExpr, IntegerRange | null>();
     if (candidate.init?.kind === "block")
       for (const decl of candidate.init.body) {

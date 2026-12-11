@@ -15,7 +15,7 @@ class Triple;
 namespace scriptc {
 
 inline constexpr llvm::StringLiteral ProtocolVersion = "1";
-inline constexpr llvm::StringLiteral LlvmVersion = "22.1.8";
+inline constexpr llvm::StringLiteral LlvmVersion = "23.1.3";
 #ifndef SCRIPTC_DEFAULT_TARGET
 #define SCRIPTC_DEFAULT_TARGET "arm64-apple-macosx14.0.0"
 #endif
@@ -37,9 +37,11 @@ inline constexpr llvm::StringLiteral AllowedTargets = SCRIPTC_ALLOWED_TARGETS;
 
 void initializeTargets();
 bool supportsTarget(llvm::StringRef Triple);
-// The target options and code generation level every helper target machine
-// uses, shared with the partitioned optimizer's configuration.
+// The target options, default baseline CPU, and code generation level every
+// helper target machine uses, shared with the partitioned optimizer's
+// configuration.
 llvm::TargetOptions targetOptions(const llvm::Triple &TargetTriple);
+llvm::StringRef defaultTargetCpu(const llvm::Triple &TargetTriple);
 // Lays out code by a profile's context-sensitive counts when `Enabled`: one
 // section per function, and cold blocks split into .text.split sections.
 // ELF targets only; the helper sets it before any target machine of an emit.

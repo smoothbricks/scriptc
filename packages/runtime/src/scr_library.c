@@ -40,6 +40,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+static _Noreturn void scr_library_abort(void) {
+#ifdef __wasm__
+  __builtin_trap();
+#else
+  abort();
+#endif
+}
+
 /* ── sink registration + poison ───────────────────────────────────────── */
 
 static SCR_TL ScrLibSinkFn scr_library_sink = NULL;
@@ -284,7 +292,7 @@ static void scr_library_heap_abandon(void) {
  * entry prologue below), and the remediation is the profile's for that
  * code when the program TU's overlay table declares one. */
 
-#if !defined(__wasi__) && (defined(__GNUC__) || defined(__clang__))
+#if !defined(__wasm__) && (defined(__GNUC__) || defined(__clang__))
 #define SCR_TRAP_ADDR() ((uint64_t)(uintptr_t)__builtin_return_address(0))
 #else
 #define SCR_TRAP_ADDR() ((uint64_t)0)
@@ -397,7 +405,7 @@ static _Noreturn void scr_library_trap_deliver(const char *msg, size_t len, uint
     scr_library_sink(scr_library_sink_ctx, (const uint8_t *)msg, len, addr);
   }
 #endif
-  abort();
+  scr_library_abort();
 }
 
 __attribute__((noinline)) _Noreturn void scr_trap(const char *msg) {
@@ -412,13 +420,190 @@ __attribute__((noinline)) _Noreturn void scr_trap_len(const char *msg, size_t le
   scr_library_trap_deliver(msg, len, SCR_TRAP_ADDR());
 }
 
+/* Formats trap diagnostics directly without depending on libc vsnprintf so
+ * SCR_LIB archives stay self-contained on every platform including freestanding
+ * targets such as wasm32-unknown-unknown. */
+static size_t scr_trap_fmt_u64(char *buf, size_t pos, size_t limit, uint64_t v, unsigned base,
+                               bool upper) {
+  static const char lower_digits[] = "0123456789abcdef";
+  static const char upper_digits[] = "0123456789ABCDEF";
+  const char *digits = upper ? upper_digits : lower_digits;
+  char tmp[24];
+  size_t k = 0;
+  do {
+    tmp[k++] = digits[v % base];
+    v /= base;
+  } while (v != 0);
+  while (k > 0 && pos < limit) buf[pos++] = tmp[--k];
+  return pos;
+}
+
+static size_t scr_trap_fmt_i64(char *buf, size_t pos, size_t limit, int64_t v) {
+  uint64_t mag;
+  if (v < 0) {
+    if (pos < limit) buf[pos++] = '-';
+    mag = (uint64_t)(-(v + 1)) + 1;
+  } else {
+    mag = (uint64_t)v;
+  }
+  return scr_trap_fmt_u64(buf, pos, limit, mag, 10, false);
+}
+
+static size_t scr_trap_vformat(char *buf, size_t cap, const char *fmt, va_list ap) {
+  if (cap == 0) return 0;
+  size_t pos = 0;
+  size_t limit = cap - 1;
+  while (*fmt != '\0' && pos < limit) {
+    if (*fmt != '%') {
+      buf[pos++] = *fmt++;
+      continue;
+    }
+    fmt++;
+    if (*fmt == '%') {
+      buf[pos++] = '%';
+      fmt++;
+      continue;
+    }
+    /* Skip flags. */
+    while (*fmt == '-' || *fmt == '+' || *fmt == ' ' || *fmt == '#' || *fmt == '0') fmt++;
+    /* Width (consume '*' argument if present). */
+    if (*fmt == '*') {
+      (void)va_arg(ap, int);
+      fmt++;
+    } else {
+      while (*fmt >= '0' && *fmt <= '9') fmt++;
+    }
+    /* Precision (consume '*' argument if present, and respect %.*s). */
+    int prec = -1;
+    if (*fmt == '.') {
+      fmt++;
+      if (*fmt == '*') {
+        prec = va_arg(ap, int);
+        if (prec < 0) prec = -1;
+        fmt++;
+      } else {
+        prec = 0;
+        while (*fmt >= '0' && *fmt <= '9') {
+          prec = prec * 10 + (*fmt - '0');
+          fmt++;
+        }
+      }
+    }
+    enum { LEN_NONE, LEN_HH, LEN_H, LEN_L, LEN_LL, LEN_Z, LEN_J, LEN_T, LEN_BIGL } mod = LEN_NONE;
+    if (*fmt == 'z') {
+      mod = LEN_Z;
+      fmt++;
+    } else if (*fmt == 'j') {
+      mod = LEN_J;
+      fmt++;
+    } else if (*fmt == 't') {
+      mod = LEN_T;
+      fmt++;
+    } else if (*fmt == 'L') {
+      mod = LEN_BIGL;
+      fmt++;
+    } else if (*fmt == 'h') {
+      fmt++;
+      if (*fmt == 'h') {
+        mod = LEN_HH;
+        fmt++;
+      } else {
+        mod = LEN_H;
+      }
+    } else if (*fmt == 'l') {
+      fmt++;
+      if (*fmt == 'l') {
+        mod = LEN_LL;
+        fmt++;
+      } else {
+        mod = LEN_L;
+      }
+    }
+    char spec = *fmt;
+    if (spec == '\0') break;
+    fmt++;
+    switch (spec) {
+    case 's': {
+      const char *s = va_arg(ap, const char *);
+      if (s == NULL) s = "(null)";
+      int rem = prec;
+      while (*s != '\0' && pos < limit && rem != 0) {
+        buf[pos++] = *s++;
+        if (rem > 0) rem--;
+      }
+      break;
+    }
+    case 'c':
+      buf[pos++] = (char)va_arg(ap, int);
+      break;
+    case 'd':
+    case 'i': {
+      int64_t v;
+      if (mod == LEN_L) v = (int64_t)va_arg(ap, long);
+      else if (mod == LEN_LL) v = (int64_t)va_arg(ap, long long);
+      else if (mod == LEN_Z) v = (int64_t)va_arg(ap, ssize_t);
+      else if (mod == LEN_J) v = (int64_t)va_arg(ap, intmax_t);
+      else if (mod == LEN_T) v = (int64_t)va_arg(ap, ptrdiff_t);
+      else v = (int64_t)va_arg(ap, int);
+      if (mod == LEN_HH) v = (signed char)v;
+      else if (mod == LEN_H) v = (short)v;
+      pos = scr_trap_fmt_i64(buf, pos, limit, v);
+      break;
+    }
+    case 'o':
+    case 'u':
+    case 'x':
+    case 'X': {
+      uint64_t v;
+      if (mod == LEN_L) v = (uint64_t)va_arg(ap, unsigned long);
+      else if (mod == LEN_LL) v = (uint64_t)va_arg(ap, unsigned long long);
+      else if (mod == LEN_Z) v = (uint64_t)va_arg(ap, size_t);
+      else if (mod == LEN_J) v = (uint64_t)va_arg(ap, uintmax_t);
+      else if (mod == LEN_T) v = (uint64_t)va_arg(ap, size_t);
+      else v = (uint64_t)va_arg(ap, unsigned int);
+      if (mod == LEN_HH) v = (unsigned char)v;
+      else if (mod == LEN_H) v = (unsigned short)v;
+      unsigned base = spec == 'o' ? 8 : (spec == 'u' ? 10 : 16);
+      pos = scr_trap_fmt_u64(buf, pos, limit, v, base, spec == 'X');
+      break;
+    }
+    case 'f':
+    case 'F':
+    case 'e':
+    case 'E':
+    case 'g':
+    case 'G':
+    case 'a':
+    case 'A': {
+      if (mod == LEN_BIGL) (void)va_arg(ap, long double);
+      else (void)va_arg(ap, double);
+      const char *placeholder = "<float>";
+      while (*placeholder != '\0' && pos < limit) buf[pos++] = *placeholder++;
+      break;
+    }
+    case 'p': {
+      const char *prefix = "0x";
+      while (*prefix != '\0' && pos < limit) buf[pos++] = *prefix++;
+      pos = scr_trap_fmt_u64(buf, pos, limit, (uint64_t)(uintptr_t)va_arg(ap, const void *), 16,
+                             false);
+      break;
+    }
+    default:
+      buf[pos++] = '%';
+      if (pos < limit) buf[pos++] = spec;
+      break;
+    }
+  }
+  buf[pos] = '\0';
+  return pos;
+}
+
 __attribute__((noinline)) _Noreturn void scr_trap_fmt(const char *fmt, ...) {
   static SCR_TL char buf[512]; /* no malloc on the invariant-failure path */
   va_list ap;
   va_start(ap, fmt);
-  int n = vsnprintf(buf, sizeof buf, fmt, ap);
+  size_t len = scr_trap_vformat(buf, sizeof buf, fmt, ap);
   va_end(ap);
-  size_t len = n < 0 ? 0 : (size_t)n >= sizeof buf ? sizeof buf - 1 : (size_t)n;
   scr_library_trap_deliver(buf, len, SCR_TRAP_ADDR());
 }
 
@@ -449,7 +634,7 @@ void scr_library_entry(bool reset_arena, const char *entry_symbol) {
   /* A poisoned library's entries abort deterministically — never through the
    * sink again (it received its exactly-once message when the trap fired),
    * never into a heap whose invariants already failed. */
-  if (scr_library_poisoned) abort();
+  if (scr_library_poisoned) scr_library_abort();
   if (reset_arena) scr_library_arena_reset();
 }
 

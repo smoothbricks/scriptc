@@ -353,9 +353,22 @@ export interface EarlyExecutableCacheOptions {
    * forming the property key (on by default; SCRIPTC_DYN_INDEX_FASTPATH=0
    * opts out) (backend/llvm/js-ic.ts). */
   dynIndexFastpath?: true;
+  /** Omitted unless SCRIPTC_UNBOX_RESULT=0 disables the unboxed
+   * discriminated-record union return ABI (backend/llvm/record-union-abi.ts). */
+  unboxResult?: false;
   /** Raw manifest identity: path and bytes. Native archives remain under the
    * stricter native cache's independent dependency validation. */
   ffiProfile: { path: string; bytes: Uint8Array } | null;
+  /** Omitted unless `--keep-exports` is set. */
+  keepExports?: true;
+  /** Omitted unless `--thread-instances` is set. */
+  threadInstances?: true;
+  /** Omitted unless `--export-init` is set. */
+  exportInit?: string;
+  artifactOrigins?: true;
+  /** Omitted unless `--facts` or `--require-proofs` is set. `hash` is the
+   * digest of the facts' identity bytes when facts are supplied, or `"none"`. */
+  proofs?: { hash: string; requireProofs: boolean };
   target: string;
   compiler: string[];
   nativeEnvironment: string;
@@ -547,6 +560,14 @@ function cacheKey(options: EarlyExecutableCacheOptions): string {
     ...(options.jsInference ? ["js-inference"] : []),
     ...(options.jsIcWays !== undefined ? [`js-ic-ways:${options.jsIcWays}`] : []),
     ...(options.dynIndexFastpath ? ["dyn-index-fastpath"] : []),
+    ...(options.unboxResult === false ? ["no-unbox-result"] : []),
+    ...(options.keepExports ? ["keep-exports"] : []),
+    ...(options.threadInstances ? ["thread-instances"] : []),
+    ...(options.exportInit !== undefined ? [`export-init:${options.exportInit}`] : []),
+    ...(options.artifactOrigins ? ["artifact-origins"] : []),
+    ...(options.proofs !== undefined
+      ? [`proofs:${options.proofs.hash}:${options.proofs.requireProofs ? "strict" : "lax"}`]
+      : []),
     options.npmStatic === null
       ? "<npm-static-off>"
       : options.npmStatic === "auto"
@@ -609,6 +630,16 @@ function routeKey(options: Omit<EarlyExecutableRouteOptions, "nativeEnvironment"
   if (options.jsInference) hash.update("js-inference\0");
   if (options.jsIcWays !== undefined) hash.update(`js-ic-ways:${options.jsIcWays}\0`);
   if (options.dynIndexFastpath) hash.update("dyn-index-fastpath\0");
+  if (options.unboxResult === false) hash.update("no-unbox-result\0");
+  if (options.keepExports) hash.update("keep-exports\0");
+  if (options.threadInstances) hash.update("thread-instances\0");
+  if (options.exportInit !== undefined) hash.update(`export-init:${options.exportInit}\0`);
+  if (options.artifactOrigins) hash.update("artifact-origins\0");
+  if (options.proofs !== undefined) {
+    hash.update(
+      `proofs:${options.proofs.hash}:${options.proofs.requireProofs ? "strict" : "lax"}\0`,
+    );
+  }
   hash
     .update(
       options.npmStatic === null
@@ -819,6 +850,7 @@ async function readExecutableCache(
           options.target.split(":")[1] ?? "",
           options.optimization,
           options.strip,
+          options.artifactOrigins,
         ) !==
           (stamp.files.debugSymbols !== undefined)) ||
       (stamp.files.executable === null) !== (stamp.nativeDependencies === null) ||
@@ -1168,6 +1200,7 @@ export async function publishEarlyExecutableCache(
         options.target.split(":")[1] ?? "",
         options.optimization,
         options.strip,
+        options.artifactOrigins,
       )
     ) {
       const bytes = await readDarwinDebugSymbols(options.outPath);

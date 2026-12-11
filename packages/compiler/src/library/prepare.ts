@@ -1,5 +1,5 @@
 import { dirname, resolve } from "node:path";
-import type { CompileFailure } from "../compile-types.js";
+import type { CompileFailure, CompileLibraryOptions } from "../compile-types.js";
 import { frontendDisposed } from "../frontend/dispose-hook.js";
 import {
   fenceSpeculativeWasiFunctions,
@@ -16,6 +16,7 @@ import {
   libSidecarDiag,
   libUnmappableSignatureDiag,
   iceDiag,
+  ffiProfileDiag,
   LIB_INBOUND_BYTES_TRAP_CODE,
   LIB_RUNTIME_TRAP_CODES,
   type ScrDiagnostic,
@@ -46,6 +47,7 @@ import {
 } from "./sidecar.js";
 import { validateSidecar } from "./sidecar-validate.js";
 import type { EntryExport } from "../frontend/lib-exports.js";
+import { loadFfiProfile } from "../ffi/ffi-manifest.js";
 import type { ContractFacts } from "../frontend/lib-contract.js";
 import type { LowerResult } from "../frontend/lowering/lowerer.js";
 import type { FrontendFactory } from "../frontend/pipeline.js";
@@ -58,7 +60,68 @@ import {
 } from "../ir/ir.js";
 import { moduleLibAsyncSurface, moduleLibNondeterministicSurface } from "./ir-policy.js";
 import { validateModule } from "../ir/validate.js";
-import { checkContracts } from "../contracts/check.js";
+import { checkContracts, type ProofCheckOptions } from "../contracts/check.js";
+
+/** The facts a library build checks and lowers with. */
+export function libraryProofOptions(options: CompileLibraryOptions): ProofCheckOptions | undefined {
+  if (options.facts !== undefined) return { facts: options.facts, requireProofs: true };
+  return options.requireProofs === true ? { requireProofs: true } : undefined;
+}
+
+/** The archive declares these symbols; only the embedder links definitions. */
+export function libraryStaticImports(
+  profile: LibraryProfile,
+  path: string | undefined,
+  platform: string,
+): { ok: true; imports?: IrFfiImport[]; bytes?: Uint8Array } | CompileFailure {
+  if (path === undefined) return { ok: true };
+  const fail = (diagnostics: ScrDiagnostic[]): CompileFailure => ({
+    ok: false,
+    diagnostics: decorateLibraryRefusals(diagnostics, profile),
+    sourceTexts: new Map(),
+  });
+  const loaded = loadFfiProfile(resolve(path));
+  if (!loaded.ok) return fail(loaded.diagnostics);
+  const ffi = loaded.profile;
+  if (
+    platform === "wasi" ||
+    ffi.libraries.length > 0 ||
+    ffi.systemLibraries.length > 0 ||
+    (ffi.frameworks?.length ?? 0) > 0 ||
+    ffi.functions.some(
+      (fn) =>
+        fn.library !== undefined ||
+        fn.callbackOperation !== undefined ||
+        fn.params.some((param) => typeof param === "object"),
+    )
+  ) {
+    return fail([
+      ffiProfileDiag(
+        "a native library only admits direct static functions; the embedder links their symbols",
+        path,
+      ),
+    ]);
+  }
+  if (profile.callbacks.length > 0) {
+    return fail([
+      ffiProfileDiag(
+        "a library with registered callback channels cannot declare static imports",
+        path,
+      ),
+    ]);
+  }
+  if (profile.sidecar !== null) {
+    return fail([ffiProfileDiag("sidecar identity does not cover static imports", path)]);
+  }
+  const owned = new Set(libraryAbiSymbols(profile));
+  const collision = ffi.functions.find(({ name, symbol }) => owned.has(name) || owned.has(symbol));
+  if (collision !== undefined) {
+    return fail([
+      ffiProfileDiag(`static import '${collision.name}' overlaps a library ABI symbol`, path),
+    ]);
+  }
+  return { ok: true, imports: ffi.functions, bytes: loaded.profileBytes };
+}
 
 /** The marshalling-class fit over IR types (design §4.2 + the ratified
  * integer plumbing classes): number is every f64-backed class, bool/string
@@ -255,7 +318,6 @@ function resolveLibrarySection(
     sinkRegisterSymbol: profile.sinkRegisterSymbol,
     collectSymbol: profile.collectSymbol,
     resultResetSymbol: profile.resultResetSymbol,
-    threadInstances: profile.instancePerThread,
     // Host-callback channels: declaration order is the runtime slot
     // assignment, and the unregistered-call trap text is assembled HERE,
     // once, for consistent constant bytes (a DETECTED
@@ -540,6 +602,9 @@ export function prepareLibrary(
   buildPlatform: string,
   createFrontend: FrontendFactory,
   timing: (phase: string, detail?: Record<string, unknown>) => void = () => {},
+  proofs?: ProofCheckOptions,
+  staticImports?: readonly IrFfiImport[],
+  buildArch?: string,
 ): PreparedLibrary | CompileFailure {
   const entryPath = profile.entry;
   // Library and executable graphs share automatic package eligibility.
@@ -613,27 +678,30 @@ export function prepareLibrary(
     // lower to ffiCall nodes (the classes are a subset of the FFI's), and
     // `libraryCallbacks` flips the recognition to the library flavor —
     // SC4024 diagnostics, unused channels legal, undeclared references
-    // refused with the callback teaching. The library lane never loads a
-    // native-FFI manifest, so the channel set owns the surface outright.
-    // A cstring channel parameter is a string on the TypeScript side; the
-    // channel's own classes (lib.callbacks) drive the marshalling.
+    // refused with the callback teaching. Direct static native imports
+    // instead use the normal manifest validation and calling convention.
     const cbImports: IrFfiImport[] = profile.callbacks.map((cb) => ({
       name: cb.name,
       symbol: cb.name,
       params: cb.params.map((cls) => (cls === "cstring" ? "string" : cls)),
       returns: cb.returns,
     }));
+    const ffiImports = staticImports ?? cbImports;
     const integerSlotRoots: string[] = [];
     for (const slot of profile.sidecar?.integerSlots ?? []) {
       const name = /^helpers\.([^.]+)\.(?:params\[\d+\]|return)$/.exec(slot.slot)?.[1];
       if (name !== undefined) integerSlotRoots.push(name);
     }
+    const proofsRequired = proofs?.facts !== undefined || proofs?.requireProofs === true;
     try {
       lowered = fe.lower({
         targetPlatform: buildPlatform,
+        ...(buildArch !== undefined ? { targetArch: buildArch } : {}),
         // Library artifacts are static-tier only (two-tier design I2).
         tierMode: "static-only",
-        ...(cbImports.length > 0 ? { ffiImports: cbImports } : {}),
+        ...(proofsRequired ? { requireProofs: true } : {}),
+        ...(proofs?.facts !== undefined ? { provenFacts: proofs.facts } : {}),
+        ...(ffiImports.length > 0 ? { ffiImports } : {}),
         ...(cbImports.length > 0 ? { libraryCallbacks: true } : {}),
         // The profile-mapped exports are called from OUTSIDE the graph:
         // they seed reachability beside the entry's top level (an
@@ -693,8 +761,9 @@ export function prepareLibrary(
   const fenced = evaluateLibraryFences(mod, profile);
   if (fenced.length > 0) return fail(fenced);
   mod.lib = resolved.lib;
-  if (lowered.contracts) {
-    const checked = checkContracts(mod, lowered.contracts, sourceTexts);
+  if (profile.instancePerThread) mod.threadInstances = true;
+  if (lowered.contracts || proofs !== undefined) {
+    const checked = checkContracts(mod, lowered.contracts, sourceTexts, proofs);
     timing("contracts");
     if (checked.diagnostics.length > 0) return fail(checked.diagnostics);
     if (checked.contracts) mod.contracts = checked.contracts;
@@ -791,20 +860,22 @@ export function prepareLibrary(
   return { ok: true, mod, sourceTexts, sidecarJson };
 }
 
+function libraryAbiSymbols(profile: LibraryProfile): string[] {
+  return [
+    profile.initSymbol,
+    profile.sinkRegisterSymbol,
+    ...(profile.collectSymbol !== null ? [profile.collectSymbol] : []),
+    ...(profile.resultResetSymbol !== null ? [profile.resultResetSymbol] : []),
+    ...(profile.callbackRegisterSymbol !== null ? [profile.callbackRegisterSymbol] : []),
+    ...(profile.sidecar !== null
+      ? [profile.sidecar.buildIdSymbol, profile.sidecar.abiVersionSymbol]
+      : []),
+    ...profile.exports.map((entry) => entry.symbol),
+  ];
+}
+
 export function libraryLocalizeSymbols(profile: LibraryProfile): string[] | undefined {
-  return profile.localizeRuntime
-    ? [
-        profile.initSymbol,
-        profile.sinkRegisterSymbol,
-        ...(profile.collectSymbol !== null ? [profile.collectSymbol] : []),
-        ...(profile.resultResetSymbol !== null ? [profile.resultResetSymbol] : []),
-        ...(profile.callbackRegisterSymbol !== null ? [profile.callbackRegisterSymbol] : []),
-        ...(profile.sidecar !== null
-          ? [profile.sidecar.buildIdSymbol, profile.sidecar.abiVersionSymbol]
-          : []),
-        ...profile.exports.map((entry) => entry.symbol),
-      ]
-    : undefined;
+  return profile.localizeRuntime ? libraryAbiSymbols(profile) : undefined;
 }
 
 export function libraryWasmExports(profile: LibraryProfile): string[] {
@@ -826,16 +897,7 @@ export function libraryWasmRefusal(
   sanitize: boolean,
 ): ScrDiagnostic | null {
   const reserved = new Set(["scriptc_alloc", "scriptc_free", "memory", "_initialize", "_start"]);
-  const symbols = [
-    profile.initSymbol,
-    profile.sinkRegisterSymbol,
-    profile.collectSymbol,
-    profile.resultResetSymbol,
-    profile.callbackRegisterSymbol,
-    ...profile.exports.map((entry) => entry.symbol),
-    profile.sidecar?.buildIdSymbol,
-    profile.sidecar?.abiVersionSymbol,
-  ];
+  const symbols = libraryAbiSymbols(profile);
   const surface = sanitize
     ? "sanitized library builds"
     : profile.instancePerThread

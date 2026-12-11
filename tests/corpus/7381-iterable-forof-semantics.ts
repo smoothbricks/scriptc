@@ -120,3 +120,57 @@ function* doubled(src: Iterable<number>): Generator<number, void, undefined> {
   for (const x of src) yield x * 2;
 }
 asyncSum([4, 5]).then((v) => console.log("async", v, [...doubled([1, 2])], [...doubled(new Set([7]))]));
+
+
+const set = new Set([1, 2, 3]);
+function liveSet(src: Iterable<number>): string {
+  const seen: number[] = [];
+  for (const value of src) {
+    seen.push(value);
+    if (value === 1) {
+      set.delete(2);
+      set.add(4);
+      set.add(2);
+    } else if (value === 3) {
+      set.clear();
+      set.add(5);
+    }
+  }
+  return seen.join(",");
+}
+const map = new Map<string, number>([["a", 1], ["b", 2]]);
+function liveMap(src: Iterable<[string, number]>): string {
+  const seen: string[] = [];
+  for (const [key, value] of src) {
+    seen.push(key + String(value));
+    if (key === "a") {
+      map.delete("b");
+      map.set("c", 3);
+      map.set("b", 4);
+    }
+  }
+  return seen.join(",");
+}
+console.log("live set", liveSet(set), "live map", liveMap(map));
+
+
+const recovered = new Set([1, 2, 3]);
+function fail(): string {
+  throw new Error("return expression failed");
+}
+function stayInLoop(src: Iterable<number>): string {
+  const seen: number[] = [];
+  for (const item of src) {
+    seen.push(item);
+    if (item !== 1) continue;
+    try {
+      return fail();
+    } catch {
+      recovered.clear();
+      recovered.add(4);
+      recovered.add(5);
+    }
+  }
+  return seen.join(",");
+}
+console.log("caught return", stayInLoop(recovered));

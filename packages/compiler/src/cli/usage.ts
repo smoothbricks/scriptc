@@ -23,7 +23,12 @@ export const CLI_OPTIONS = {
   libnode: { type: "string" },
   "large-pages": { type: "boolean", default: false },
   exceptions: { type: "string" },
+  target: { type: "string" },
+  "wasm-import-memory": { type: "boolean", default: false },
+  "import-memory": { type: "boolean", default: false },
+  "wasm-max-memory": { type: "string" },
   "target-cpu": { type: "string" },
+  cpu: { type: "string" },
   "cpu-dispatch": { type: "boolean" },
   "profile-generate": { type: "string" },
   "profile-use": { type: "string" },
@@ -41,6 +46,16 @@ export const CLI_OPTIONS = {
   "npm-static": { type: "string", multiple: true },
   define: { type: "string", multiple: true },
   "shape-overlay": { type: "boolean" },
+  "keep-exports": { type: "boolean", default: false },
+  "lto-exports": { type: "boolean", default: false },
+  "export-init": { type: "string" },
+  "init-bodies": { type: "string" },
+  "support-closure": { type: "boolean", default: false },
+  "thread-instances": { type: "boolean", default: false },
+  "artifact-origins": { type: "boolean", default: false },
+  facts: { type: "string" },
+  "facts-input": { type: "string" },
+  "require-proofs": { type: "boolean", default: false },
   "provenance-sources": { type: "boolean", default: false },
   "external-types": { type: "string", multiple: true },
   tier: { type: "string" },
@@ -127,7 +142,7 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
       {
         term: "--emit <kind>",
         help: [
-          "primary output: ir, llvm, asm, obj, or exe",
+          "primary output: ir, llvm, asm, obj, wasm, or exe",
           "(default: exe). asm/obj use the matching platform helper",
         ],
       },
@@ -140,6 +155,7 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
         help: [
           "print machine-readable metadata instead of the output path",
           "(native-link-info implies --emit=obj and never links;",
+          "llvm-target reports the lowered object ABI triple for --emit=llvm;",
           "diagnostics prints the versioned JSON diagnostics",
           "envelope for build and coverage)",
         ],
@@ -303,16 +319,67 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
       },
     ],
   },
+  target: {
+    entries: [
+      {
+        term: "--target <triple>",
+        help: [
+          "target triple (e.g. wasm32, wasm32-wasi, x86_64-linux-musl);",
+          "overrides SCRIPTC_TARGET for this build",
+        ],
+      },
+    ],
+  },
+  "wasm-import-memory": {
+    entries: [
+      {
+        term: "--wasm-import-memory",
+        help: [
+          "wasm32: import linear memory from env.memory instead of",
+          "exporting module-owned memory (alias: --import-memory)",
+        ],
+      },
+    ],
+  },
+  "import-memory": {
+    entries: [],
+    summary: "alias for --wasm-import-memory",
+  },
+  "wasm-max-memory": {
+    entries: [
+      {
+        term: "--wasm-max-memory <bytes>",
+        help: [
+          "wasm32: maximum linear memory size in bytes (positive multiple",
+          "of 65536, <= 4294967296; forwarded to wasm-ld --max-memory)",
+        ],
+      },
+    ],
+  },
   "target-cpu": {
     entries: [
       {
-        term: "--target-cpu <baseline|x86-64-v2|x86-64-v3|x86-64-v4|native>",
+        term: "--target-cpu <baseline|x86-64-v2|x86-64-v3|x86-64-v4|apple-m1..m5|simd128|native>",
         help: [
-          "x86-64: compile the program's code for a CPU level",
-          "(default: baseline, which runs on any x86-64 CPU). The",
-          "executable then requires that level: v3 adds AVX2, BMI2",
-          "and FMA, v4 adds AVX-512. native uses the build host's",
-          "level. The runtime keeps its baseline code",
+          "compile the program's code for a target CPU (default:",
+          "baseline, portable across CPUs). x86-64 accepts v2..v4;",
+          "ARM64 accepts concrete LLVM CPU names (apple-m1..m5,",
+          "neoverse-*, cortex-*). wasm32-wasi accepts simd128.",
+          "native selects the build host's CPU. Also configurable",
+          "via --cpu or SCRIPTC_CPU.",
+          "The runtime keeps its baseline code",
+        ],
+      },
+    ],
+  },
+  cpu: {
+    entries: [
+      {
+        term: "--cpu <name>",
+        help: [
+          "alias for --target-cpu (e.g. --cpu native, --cpu apple-m5,",
+          "--cpu x86-64-v3). Also read from SCRIPTC_CPU when unset.",
+          "Default deterministic target is unchanged when omitted",
         ],
       },
     ],
@@ -465,13 +532,13 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
   define: {
     entries: [
       {
-        term: "--define <process.env.NAME=value>",
+        term: "--define <NAME=value>",
         help: [
-          "run the executable with the environment variable set to",
-          "the value, a JSON string, whatever its environment holds",
-          "(repeatable): --define='process.env.NODE_ENV=\"production\"'.",
-          "JavaScript if statements it decides compile only their",
-          "taken branch",
+          "define a compile-time constant (repeatable): either an",
+          "identifier NAME=<JSON string|boolean|number> (e.g.",
+          "--define=FEATURE=true, --define='MODE=\"fast\"') or",
+          "process.env.NAME=<JSON string> (e.g. --define='process.env.NODE_ENV=\"production\"').",
+          "Conditions they decide prune their untaken branches at build time",
         ],
       },
     ],
@@ -484,6 +551,123 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
           "compile npm packages' JavaScript without the types shape",
           'inference proves (per package: "scriptc": {"packages":',
           '{"<name>": {"shapes": false}}} in package.json)',
+        ],
+      },
+    ],
+  },
+  "keep-exports": {
+    entries: [
+      {
+        term: "--keep-exports",
+        help: [
+          "keep entry-module exported functions alive and emit them as",
+          "global symbols with native scalar ABI (--emit=obj/asm/llvm);",
+          "no function may call a compiler-synthesized memset/memcpy,",
+          "as copy-and-patch stencils require; an export lends its",
+          "pointer arguments for the call, and an export that returns",
+          "a class instance hands the caller one reference, which",
+          "<export>.retire releases",
+        ],
+      },
+    ],
+  },
+  "lto-exports": {
+    entries: [
+      {
+        term: "--lto-exports",
+        help: [
+          "--keep-exports for LLVM IR that is linked into its callers",
+          "by LTO (--emit=llvm only): the exports inline into callers of",
+          "any language, and LLVM may call memset/memcpy from them, so",
+          "they are never copy-and-patch stencils",
+        ],
+      },
+    ],
+  },
+  "export-init": {
+    entries: [
+      {
+        term: "--export-init <symbol>",
+        help: [
+          "with --keep-exports or --lto-exports, emit the global function",
+          "i32 <symbol>() that evaluates the entry module's top level:",
+          "the host calls it once before any export that reads a",
+          "module-level value; it returns 1 when the evaluation threw",
+        ],
+      },
+    ],
+  },
+  "init-bodies": {
+    entries: [
+      {
+        term: "--init-bodies <path>",
+        help: [
+          "with --export-init, write the symbols of the bodies that",
+          "initializer runs to <path> as a JSON array: the initializer,",
+          "the entry function and each module's initializer",
+        ],
+      },
+    ],
+  },
+  "support-closure": {
+    entries: [
+      {
+        term: "--support-closure",
+        help: [
+          "with --keep-exports, link the runtime bodies the exports and",
+          "the initializer reach into the artifact, internal to it, so it",
+          "links no scriptc runtime (--emit=llvm or obj; async_free graphs)",
+        ],
+      },
+    ],
+  },
+  "thread-instances": {
+    entries: [
+      {
+        term: "--thread-instances",
+        help: [
+          "with --support-closure, one runtime instance per thread: module",
+          "values and runtime state are thread-local, and each thread runs",
+          "the initializer, <export-init>.per_thread, before it calls in",
+        ],
+      },
+    ],
+  },
+  "artifact-origins": {
+    entries: [
+      {
+        term: "--artifact-origins",
+        help: ["retain TypeScript origins in LLVM IR or the linked executable's debug information"],
+      },
+    ],
+  },
+  facts: {
+    entries: [
+      {
+        term: "--facts <module>",
+        help: [
+          "a module whose default export makes the proven facts",
+          "(ProvenFacts) from the bytes of --facts-input; checks are",
+          "dropped only where a fact covers the site (implies --require-proofs)",
+        ],
+      },
+    ],
+  },
+  "facts-input": {
+    entries: [
+      {
+        term: "--facts-input <file>",
+        help: ["the bytes the --facts module reads its facts from"],
+      },
+    ],
+  },
+  "require-proofs": {
+    entries: [
+      {
+        term: "--require-proofs",
+        help: [
+          "fail closed with SC7005 on any @checkfree / CheckFree<T>",
+          "function the --facts provider does not prove CheckFree",
         ],
       },
     ],
@@ -748,7 +932,12 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "libnode",
   "large-pages",
   "exceptions",
+  "target",
+  "wasm-import-memory",
+  "import-memory",
+  "wasm-max-memory",
   "target-cpu",
+  "cpu",
   "cpu-dispatch",
   "profile-generate",
   "profile-use",
@@ -759,6 +948,16 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "npm-static",
   "define",
   "shape-overlay",
+  "keep-exports",
+  "lto-exports",
+  "export-init",
+  "init-bodies",
+  "support-closure",
+  "thread-instances",
+  "artifact-origins",
+  "facts",
+  "facts-input",
+  "require-proofs",
   "provenance-sources",
   "tier",
   "dynamic-tier-warning",
@@ -874,7 +1073,17 @@ export const CLI_COMMANDS: readonly CliCommand[] = [
       },
     ],
     positionals: [],
-    options: ["profile", "out", "emit-ir", "sanitize", "keep-llvm", "print"],
+    options: [
+      "profile",
+      "out",
+      "emit-ir",
+      "sanitize",
+      "keep-llvm",
+      "print",
+      "facts",
+      "facts-input",
+      "require-proofs",
+    ],
     toleratedOptions: [
       "libnode",
       "shape-overlay",

@@ -2236,6 +2236,7 @@ static ScrArrOps scr_ee_closure_arr_ops = { &scr_closure_retain_v, &scr_closure_
 
 ScrArr *scr_emitter_listeners(ScrEmitter *em, ScrStr *name) {
   ScrArr *out = scr_arr_new_ops(&scr_ee_closure_arr_ops, 0);
+  if (!out) return NULL;
   ScrEeBucket *b = em->reg ? scr_ee_bucket_of(em->reg, name) : NULL;
   if (b) {
     for (size_t i = 0; i < b->n; i++) {

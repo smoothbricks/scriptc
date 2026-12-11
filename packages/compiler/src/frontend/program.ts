@@ -39,6 +39,7 @@
  *    that path (no snapshot pins it). */
 
 import { isFrontendIsland } from "../node-islands/boundary.js";
+import type { IrWrittenSource } from "../ir/ir.js";
 import { builtinModules } from "node:module";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -826,6 +827,12 @@ export interface LoadResult {
    * source: diagnostics and debug positions point into it, and the frontend
    * cache compares an edit with it. Absent when there is none. */
   elidedSources?: ReadonlyMap<string, string>;
+  /** The files the lowering compiles with the declaration-typed boundary's
+   * casts (decl-projection.ts), each as written with the projection's edits.
+   * The lowering's locations in them are offsets of the projected text; the
+   * module carries these (IrModule.writtenSources) so the locations it names
+   * to other tools read as the text as written. Absent when there is none. */
+  writtenSources?: IrWrittenSource[];
   /** The TypeScript files whose tsconfig compiles class fields in the
    * constructor (`target` below ES2022, or `useDefineForClassFields: false`):
    * a class declared there assigns its parameter properties before its
@@ -857,6 +864,8 @@ export interface LoadResult {
   /** How scriptc's type world differs from the project's own tsc setup —
    * used only to label the TypeScript errors those differences cause. */
   typeWorld?: TypeWorldDifferences;
+  /** Authoritative checkJs choice of a supplied project with no Scriptc type-world rewrite. */
+  projectCheckJs?: boolean;
   /** Whether a file is a dependency's shipped JavaScript (see
    * dependencyJsPredicate): preflight reports no checker diagnostics for it,
    * and the lowering compiles it as unchecked JavaScript. */
@@ -2265,6 +2274,7 @@ function loadProgram7(
     const jsxSources = lowerProgramJsx7(program, options);
     let tscWorld: LoadResult["tscWorld"];
     const declBoundaryNotes: ScrDiagnostic[] = [];
+    let writtenSources: IrWrittenSource[] = [];
     if (jsxSources.size > 0) {
       const original = program;
       // The project world must read the original text too, so it is built
@@ -2286,9 +2296,15 @@ function loadProgram7(
       if (projection !== null) {
         const original = program;
         const baseline = new Map<string, number>();
+        const isProjectionNonUnused = (d: ts.Diagnostic): boolean =>
+          d.code !== 6133 && d.code !== 6192;
         for (const file of projection.files.keys()) {
           const sf = original.getSourceFile(file);
-          if (sf !== undefined) baseline.set(file, original.getSemanticDiagnostics(sf).length);
+          if (sf !== undefined)
+            baseline.set(
+              file,
+              original.getSemanticDiagnostics(sf).filter(isProjectionNonUnused).length,
+            );
         }
         for (const [file, text] of projection.files) host.addVirtualFile(file, text);
         host.addVirtualFile(projection.declFile, projection.declText);
@@ -2305,7 +2321,10 @@ function loadProgram7(
         for (const file of projection.files.keys()) {
           const sf = program.getSourceFile(file);
           if (sf === undefined) continue;
-          if (program.getSemanticDiagnostics(sf).length > (baseline.get(file) ?? 0)) {
+          if (
+            program.getSemanticDiagnostics(sf).filter(isProjectionNonUnused).length >
+            (baseline.get(file) ?? 0)
+          ) {
             dropped.push(file);
             host.addVirtualFile(file, original.getSourceFile(file)!.text);
           }
@@ -2327,6 +2346,9 @@ function loadProgram7(
           programRoots.pop();
           program = original;
         } else {
+          writtenSources = [...projection.written.values()].filter(
+            (w) => !dropped.includes(w.file),
+          );
           let diagnostics: readonly ts.Diagnostic[] | null = null;
           tscWorld = {
             program: original,
@@ -2506,6 +2528,7 @@ function loadProgram7(
       ...(declBoundaryNotes.length > 0 ? { declBoundaryNotes } : {}),
       ...(importWarnings.length > 0 ? { importWarnings } : {}),
       ...(elidedSources.size > 0 ? { elidedSources } : {}),
+      ...(writtenSources.length > 0 ? { writtenSources } : {}),
       ...(parameterPropertiesFirst.size > 0 ? { parameterPropertiesFirst } : {}),
       dependencyJs: dependencyJsPredicate(entry.fileName, projectSources),
       typeWorld: {
@@ -8026,6 +8049,41 @@ function typeOnlyNamespace7(decl: ts.ModuleDeclaration): boolean {
   );
 }
 
+/** Answers the host's exact runtime edge within its checked snapshot. Null
+ * is a miss in that snapshot, not permission to read an edge from disk. */
+export type BorrowedModuleResolver = (
+  from: ts.SourceFile,
+  specifier: string,
+  resolutionKind: "import" | "require" | "runtime",
+) => ts.SourceFile | null;
+
+export function borrowModuleResolution(
+  program: ts.Program,
+  resolver: BorrowedModuleResolver,
+): () => void {
+  if (program.borrowedModuleResolver !== undefined) {
+    throw new Error("TypeScript program is already borrowed");
+  }
+  program.borrowedModuleResolver = resolver;
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    program.borrowedModuleResolver = undefined;
+  };
+}
+/** Undefined means ordinary Scriptc resolution; null is the borrower's
+ * definitive miss. Runtime queries are exact (no TypeScript extension
+ * substitution), for bounded non-literal import expressions. */
+export function resolveBorrowedModule(
+  program: ts.Program,
+  from: ts.SourceFile,
+  specifier: string,
+  kind: "import" | "require" | "runtime",
+): ts.SourceFile | null | undefined {
+  const resolver = program.borrowedModuleResolver;
+  return resolver === undefined ? undefined : resolver(from, specifier, kind);
+}
 /** Resolves an import specifier from `from` to a source file of the
  * program, or null (unresolvable / outside the program). Exported (as
  * resolveImport) for the lowering: CommonJS require statements lower to
@@ -8041,6 +8099,8 @@ function resolveImport7(
    * classify it. The walks that model real loads pass the default. */
   reportMiss = true,
 ): ts.SourceFile | null {
+  const borrowed = resolveBorrowedModule(program, from, specifier, resolutionKind);
+  if (borrowed !== undefined) return borrowed;
   const resolved = resolveProjectModule(from.fileName, specifier);
   if (resolved !== null) return program.getSourceFile(resolved) ?? null;
   // A JSON document is data, not a package's module surface: Node reads it in
@@ -9772,7 +9832,7 @@ function preflightGate7(load: LoadResult): PreflightGate {
   // a call with the wrong arity, and a subclass member that does not
   // match its base (the rows that say `checkedJs: "enforce"` in
   // JS_OPINIONS).
-  const projectCheckJs = load.typeWorld?.projectCheckJs ?? false;
+  const projectCheckJs = load.projectCheckJs ?? load.typeWorld?.projectCheckJs ?? false;
   // The opinion sites this preflight admits (tsc-codes.ts, JS_OPINIONS),
   // deduped across the worlds the gate consults (the lowering world, the
   // project world, the JSX text). The lowering asks opinionAt about one of

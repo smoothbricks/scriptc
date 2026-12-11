@@ -1,5 +1,9 @@
 import { targetCpuField, targetCpuTargetRefusal } from "../backend/target-cpu.js";
-import { nativeCodegenDiag, type ScrDiagnostic } from "../diagnostics/diagnostic.js";
+import {
+  libAsyncSurfaceDiag,
+  nativeCodegenDiag,
+  type ScrDiagnostic,
+} from "../diagnostics/diagnostic.js";
 import type { CompilationTiming } from "../timing.js";
 import { existsSync, readFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
@@ -15,6 +19,8 @@ import {
   type ForkPrimitives,
   lowRegionTarget,
 } from "../backend/llvm/emitter.js";
+import { initBodySymbols } from "../backend/llvm/emit-module.js";
+import { moduleLibAsyncSurface } from "../library/ir-policy.js";
 import { inlineRcOption } from "../backend/llvm/shapes.js";
 import { carriesDebugSources, executableLinkFeatures } from "../backend/executable-features.js";
 import { sourceTextLoader } from "../backend/source-text-loader.js";
@@ -27,9 +33,14 @@ import {
   prepareLoweredProgram,
   usesLoweredProgram,
 } from "../executable/lowered.js";
-import { prepareExecutableModule } from "../executable/prepare.js";
+import {
+  declaresRuntimeSymbol,
+  keptExportOptionRefusal,
+  prepareExecutableModule,
+} from "../executable/prepare.js";
+import { mergeDefines } from "../frontend/defines.js";
 import type { FfiProfile } from "../ffi/ffi-manifest.js";
-import type { FrontendFactory } from "../frontend/pipeline.js";
+import type { BorrowedFrontend, FrontendFactory } from "../frontend/pipeline.js";
 import {
   FrontendInputTracker,
   changedFrontendInput,
@@ -55,13 +66,13 @@ import {
   tokenPositionEquivalentSource,
 } from "../frontend/token-equivalence.js";
 import { llvmBytes, wtf8Bytes } from "../backend/literals.js";
-import { prepareLibrary } from "../library/prepare.js";
+import { libraryProofOptions, libraryStaticImports, prepareLibrary } from "../library/prepare.js";
 import { libnodeCacheKeyFor } from "../node-islands/libnode.js";
 import type { LibraryProfile } from "../library/library-profile.js";
 import { serializeModuleParts } from "../ir/serialize.js";
 import { contentDigest, NATIVE_STRING_BYTES, type NativeCache } from "./cache.js";
 import { distContentIdentity } from "./compiler-identity.js";
-import { batchTextParts, joinedParts } from "./text-file.js";
+import { batchTextParts, type TextPartsProducer, visitJoinedParts } from "./text-file.js";
 import type { NativeToolchain } from "./toolchain.js";
 import { nativeFileIdentity } from "./file-identity.js";
 
@@ -92,6 +103,9 @@ export interface NativeExecutableInput {
    * "" when no pack is named or installed. A cached input is this build's
    * only while the identity is unchanged. */
   libnode?: string;
+  /** When `exportInit` is requested: the symbols of the bodies that
+   * initializer runs (initBodySymbols). */
+  initBodies?: readonly string[];
 }
 
 /** The LLVM text is a separate `frontend-llvm` entry under its digest, which
@@ -108,38 +122,41 @@ interface FrontendCacheEntry {
 }
 
 /** The entry's JSON text, generated as it is written. */
-function* frontendCacheParts(
+function frontendCacheParts(
   probes: FrontendInputSnapshot,
   input: NativeExecutableInput,
   llvmDigest: string,
-): Generator<string> {
+  emit: (part: string) => void,
+): void {
   const metadata = JSON.stringify({
     schema: "scriptc.native-frontend.v4",
     probes,
     input: { ...input, llvm: [], ir: null, llvmDigest: undefined },
     llvm: llvmDigest,
   });
-  yield metadata.slice(0, metadata.length - 1);
-  if (input.ir === null) yield ',"ir":null}';
+  emit(metadata.slice(0, metadata.length - 1));
+  if (input.ir === null) emit(',"ir":null}');
   else {
-    yield ',"ir":[';
+    emit(',"ir":[');
     for (let index = 0; index < input.ir.length; index++) {
-      if (index > 0) yield ",";
-      yield JSON.stringify(input.ir[index]!);
+      if (index > 0) emit(",");
+      emit(JSON.stringify(input.ir[index]!));
     }
-    yield "]}";
+    emit("]}");
   }
 }
 
 /** The parts while their total length stays within `limit`; past it, a
  * throw abandons the write. */
-function* boundedParts(parts: Generator<string>, limit: number): Generator<string> {
-  let length = 0;
-  for (const part of parts) {
-    length += part.length;
-    if (length > limit) throw new Error("frontend cache entry exceeds one native string");
-    yield part;
-  }
+function boundedParts(parts: TextPartsProducer, limit: number): TextPartsProducer {
+  return (emit) => {
+    let length = 0;
+    parts((part) => {
+      length += part.length;
+      if (length > limit) throw new Error("frontend cache entry exceeds one native string");
+      emit(part);
+    });
+  };
 }
 
 /** Publish an entry, and the LLVM text's entry unless `input` already names
@@ -157,14 +174,17 @@ function publishFrontendCache(
     input.llvmDigest ??
     cache.writeContentParts(
       "frontend-llvm",
-      boundedParts(joinedParts(input.llvm), NATIVE_STRING_BYTES),
+      boundedParts((emit) => visitJoinedParts(input.llvm, emit), NATIVE_STRING_BYTES),
     );
   if (llvmDigest === null) return;
   input.llvmDigest = llvmDigest;
   cache.writeParts(
     "frontend",
     key,
-    boundedParts(frontendCacheParts(probes, input, llvmDigest), NATIVE_STRING_BYTES),
+    boundedParts(
+      (emit) => frontendCacheParts(probes, input, llvmDigest, emit),
+      NATIVE_STRING_BYTES,
+    ),
   );
 }
 
@@ -254,6 +274,8 @@ function equivalentFrontendInput(
   exclusions: FrontendInputExclusions,
 ): { input: NativeExecutableInput; probes: FrontendInputSnapshot } | { reason: string | null } {
   if (options.sanitize === true) return { reason: "a sanitized build runs the frontend" };
+  if (options.artifactOrigins) return { reason: "artifact origins name the exact source bytes" };
+  if (options.facts !== undefined) return { reason: "proven facts name the exact source bytes" };
   if (options.emitIr === true || stale.ir !== null)
     return { reason: "the serialized IR carries source positions" };
   // An island program's LLVM text carries the bytes of its island modules
@@ -445,7 +467,8 @@ function nativeFrontendInputs(
   return {
     schema: 1,
     entry,
-    options,
+    options: { ...options, facts: undefined },
+    facts: options.facts === undefined ? null : contentDigest(options.facts.identity),
     ffi,
     implementation: implementationIdentity(toolchain),
     target: toolchain.target.name,
@@ -544,7 +567,7 @@ export function prepareNativeExecutable(
   options: CompileRequestOptions,
   ffi: FfiProfile | null,
   toolchain: NativeToolchain,
-  frontend: FrontendFactory,
+  frontend: FrontendFactory | BorrowedFrontend,
   cache: NativeCache | null,
   timing: CompilationTiming = () => {},
   /** The input observations this build's output depends on, when they are
@@ -552,7 +575,65 @@ export function prepareNativeExecutable(
    * cache entry is published): the unchanged-build record stores them. */
   onInputs?: (probes: FrontendInputSnapshot) => void,
 ): NativeExecutableInput | CompileFailure {
+  if (options.defines !== undefined || options.define !== undefined) {
+    try {
+      const merged = mergeDefines(options.define, options.defines);
+      const { defines: _unusedDefines, ...rest } = options;
+      options = {
+        ...rest,
+        ...(merged !== undefined ? { define: merged } : {}),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        diagnostics: [
+          nativeCodegenDiag("SC3002", err instanceof Error ? err.message : String(err), entry),
+        ],
+        sourceTexts: new Map(),
+      };
+    }
+  }
+  const borrowed = typeof frontend !== "function";
+  const factory = typeof frontend === "function" ? frontend : frontend.create;
+  if (borrowed) {
+    const refusal = usesLoweredProgram(options)
+      ? "a borrowed TypeScript program cannot use lowered program replay"
+      : options.define !== undefined
+        ? "a borrowed TypeScript program cannot use build definitions"
+        : options.nodeIslands !== undefined || options.npmStatic !== undefined
+          ? "a borrowed TypeScript program cannot change its selected module world"
+          : null;
+    if (refusal !== null) {
+      return {
+        ok: false,
+        diagnostics: [nativeCodegenDiag("SC3002", refusal, entry)],
+        sourceTexts: new Map(),
+      };
+    }
+    cache = null;
+  }
   const outputKind = options.outputKind ?? "exe";
+  const keptExportRefusal = keptExportOptionRefusal(options, outputKind);
+  if (keptExportRefusal !== null) {
+    return {
+      ok: false,
+      diagnostics: [nativeCodegenDiag("SC3002", keptExportRefusal, entry)],
+      sourceTexts: new Map(),
+    };
+  }
+  if (!borrowed && options.supportClosure === true) {
+    return {
+      ok: false,
+      diagnostics: [
+        nativeCodegenDiag(
+          "SC3002",
+          "--support-closure linking in prepareNativeExecutable is only supported for borrowed frontends whose caller runs link-support",
+          entry,
+        ),
+      ],
+      sourceTexts: new Map(),
+    };
+  }
   const targetCpuRefusal = targetCpuTargetRefusal(
     options.targetCpu,
     toolchain.target.platform,
@@ -588,8 +669,8 @@ export function prepareNativeExecutable(
   let missReason: string | null = null;
   // A toolchain input that cannot be read leaves the build to its cache misses.
   let inputs: Record<string, unknown> | null = null;
-  // A supplied module has no frontend inputs to key a cache entry by.
-  if (options.fromModule === undefined) {
+  // A supplied module or borrowed program has no frontend inputs to key a cache entry by.
+  if (options.fromModule === undefined && !borrowed) {
     try {
       inputs = nativeFrontendInputs(entry, options, ffi, toolchain);
     } catch {
@@ -645,7 +726,10 @@ export function prepareNativeExecutable(
   }
   // Why an edit that keeps the tokens still runs the frontend.
   timing("frontend-cache-miss", missReason === null ? undefined : { reason: missReason });
-  const tracker = new FrontendInputTracker(previous);
+  const tracker = new FrontendInputTracker(
+    previous,
+    typeof frontend === "function" ? undefined : frontend.readPackageJson,
+  );
   // The island steps (executable/islands.ts) follow lowering inside the
   // tracker, so the project configuration they read is an input too.
   const lowered = tracker.runSynchronous(() => {
@@ -666,11 +750,13 @@ export function prepareNativeExecutable(
                 options,
                 ffi,
                 toolchain.target.platform,
-                frontend,
+                factory,
                 timing,
                 new Map(),
                 true,
                 cache !== null && unitKey !== null ? nativeUnitStore(cache, unitKey) : null,
+                new Map(),
+                { buildArch: toolchain.target.architecture },
               ),
           )
         : {
@@ -722,6 +808,23 @@ export function prepareNativeExecutable(
       /* the observation is a report, not a build step */
     }
   }
+  if (
+    options.exportInit !== undefined &&
+    outputKind !== "exe" &&
+    prepared.mod.functions.some((f) => f.name === prepared.mod.entry && f.async === true)
+  ) {
+    return {
+      ok: false,
+      diagnostics: [
+        nativeCodegenDiag(
+          "SC3002",
+          "--export-init evaluates the entry module synchronously: a module graph with top-level await has no such initializer",
+          entry,
+        ),
+      ],
+      sourceTexts: prepared.sourceTexts,
+    };
+  }
   const ir =
     outputKind === "ir" || options.emitIr
       ? batchTextParts(serializeModuleParts(prepared.mod, compilerOwnedFileRoots()))
@@ -737,6 +840,7 @@ export function prepareNativeExecutable(
   // the link below needs the same answer and must not walk every function
   // again for it.
   const emitted: { runtimeFeatures?: RuntimeFeatures } = {};
+  const keepExports = options.keepExports === true;
   const llvm =
     outputKind === "ir"
       ? []
@@ -745,7 +849,13 @@ export function prepareNativeExecutable(
           pointerBits: toolchain.target.pointerBits,
           profileGuided: options.profileUse !== undefined,
           wasi: toolchain.target.platform === "wasi",
-          runtimeAbiMarker: outputKind === "obj" || outputKind === "exe",
+          runtimeAbiMarker: outputKind === "obj" ? !keepExports : outputKind === "exe",
+          ...(keepExports
+            ? { keepExports: true, ...(outputKind !== "exe" ? { omitMain: true } : {}) }
+            : {}),
+          ...(options.ltoExports === true ? { ltoExports: true } : {}),
+          ...(options.exportInit !== undefined ? { exportInit: options.exportInit } : {}),
+          ...(options.supportClosure === true ? { supportClosure: true } : {}),
           // As for the Node-hosted build: executables and their textual
           // LLVM and assembly, not objects.
           unwindAbi:
@@ -754,8 +864,8 @@ export function prepareNativeExecutable(
           objectAudit: options.sanitize === true,
           sanitizeAttributes: options.sanitize === true,
           lowRegion: lowRegionTarget(toolchain.target.platform, options.sanitize === true),
-          functionWorkers: emitWorkers(),
-          forkPrimitives: emitForkPrimitives(),
+          functionWorkers: borrowed ? 1 : emitWorkers(),
+          forkPrimitives: borrowed ? undefined : emitForkPrimitives(),
           timing,
           ...inlineRcOption(options.optimization, options.sanitize === true),
           ...(options.detachedExit === true && outputKind === "exe" ? { detachedExit: true } : {}),
@@ -774,14 +884,32 @@ export function prepareNativeExecutable(
               }
             : {}),
           positionSources: prepared.sourceTexts,
+          ...(outputKind === "llvm" ? { sourceOrigins: true } : {}),
+          ...(options.artifactOrigins
+            ? { artifactOrigins: outputKind === "exe" ? "linked" : true }
+            : {}),
           ...(options.fromLowered === undefined
             ? {}
             : { positionSourceLoader: sourceTextLoader() }),
           ...(conversionTrace ? { conversionTrace: true } : {}),
           ...(islandModuleData === undefined ? {} : { nodeIslandModuleData: islandModuleData }),
           runtimeFeaturesOut: emitted,
+          ...(options.facts !== undefined ? { facts: options.facts } : {}),
+          ...(options.requireProofs === true || options.facts !== undefined
+            ? { requireProofs: true }
+            : {}),
         });
   timing("llvm-emit");
+  if (options.supportClosure === true && declaresRuntimeSymbol(llvm)) {
+    const asyncSurface = moduleLibAsyncSurface(prepared.mod);
+    if (asyncSurface !== null) {
+      return {
+        ok: false,
+        diagnostics: [libAsyncSurfaceDiag(asyncSurface.surface, asyncSurface.loc)],
+        sourceTexts: prepared.sourceTexts,
+      };
+    }
+  }
   const features = executableLinkFeatures(
     prepared.mod,
     options.largePages === true && outputKind === "exe",
@@ -801,6 +929,9 @@ export function prepareNativeExecutable(
     ...(prepared.islands === undefined ? {} : { islands: prepared.islands }),
     ...(features.nodeIsland === true
       ? { libnode: libnodeIdentity(entry, options, toolchain) }
+      : {}),
+    ...(options.exportInit !== undefined
+      ? { initBodies: initBodySymbols(prepared.mod, options.exportInit) }
       : {}),
   };
   timing("link-features");
@@ -843,10 +974,30 @@ export function prepareNativeLibrary(
   options: CompileLibraryOptions,
   archivePath: string,
   toolchain: NativeToolchain,
-  frontend: FrontendFactory,
+  frontend: FrontendFactory | BorrowedFrontend,
   cache: NativeCache | null,
   timing: CompilationTiming = () => {},
 ): PreparedNativeLibrary | CompileFailure {
+  const proofs = libraryProofOptions(options);
+  const ffi = libraryStaticImports(profile, options.ffiProfilePath, toolchain.target.platform);
+  if (!ffi.ok) return ffi;
+  const factory = typeof frontend === "function" ? frontend : frontend.create;
+  if (typeof frontend !== "function") {
+    if (profile.npmStatic.length > 0) {
+      return {
+        ok: false,
+        diagnostics: [
+          nativeCodegenDiag(
+            "SC3002",
+            "a borrowed TypeScript program cannot select library packages",
+            profile.entry,
+          ),
+        ],
+        sourceTexts: new Map(),
+      };
+    }
+    cache = null;
+  }
   const stem = basename(profile.entry).replace(/\.(ts|mts|cts|js|mjs|cjs)$/, "");
   const outputPaths = [
     archivePath,
@@ -876,7 +1027,14 @@ export function prepareNativeLibrary(
           kind: "library",
           entry: profile.entry,
           profile: profile.profileBytes,
-          options,
+          options: { ...options, facts: undefined },
+          ...(proofs === undefined
+            ? {}
+            : {
+                proofHash:
+                  proofs.facts !== undefined ? contentDigest(proofs.facts.identity) : "none",
+              }),
+          ...(ffi.bytes === undefined ? {} : { ffiHash: contentDigest(ffi.bytes) }),
           implementation: implementationIdentity(toolchain),
           target: toolchain.target.name,
           declarations: toolchain.declarationsRoot ?? null,
@@ -893,7 +1051,10 @@ export function prepareNativeLibrary(
     }
   }
   timing("frontend-cache-miss");
-  const tracker = new FrontendInputTracker();
+  const tracker = new FrontendInputTracker(
+    undefined,
+    typeof frontend === "function" ? undefined : frontend.readPackageJson,
+  );
   const prepared = tracker.runSynchronous(() => {
     for (let directory = dirname(profile.entry); ; directory = dirname(directory)) {
       trackedReadFile(join(directory, "tsconfig.json"));
@@ -906,8 +1067,10 @@ export function prepareNativeLibrary(
       options.profilePath,
       toolchain.compilerVersion,
       toolchain.target.platform,
-      frontend,
+      factory,
       timing,
+      proofs,
+      ffi.imports,
     );
   });
   if (!prepared.ok) return prepared;
@@ -918,6 +1081,7 @@ export function prepareNativeLibrary(
     objectAudit: options.sanitize === true,
     sanitizeAttributes: options.sanitize === true,
     timing,
+    ...(proofs === undefined ? {} : { ...proofs, positionSources: prepared.sourceTexts }),
     ...inlineRcOption(profile.optimization, options.sanitize === true),
     // A dev library carries the sources a dev executable does, so native
     // debuggers and stack frames name the TypeScript lines.

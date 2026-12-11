@@ -1886,9 +1886,11 @@ static ScrUrl *scr_url_from_path_impl(ScrStr *path, bool win32) {
       resolved = scr_str_retain(path);
     } else {
       ScrArr *pack = scr_arr_new(SCR_ELEM_STR, 1);
+      if (!pack) return NULL;
       scr_arr_push_ref(pack, scr_str_retain(path));
       resolved = scr_path_win32_resolve(pack);
       scr_arr_release(pack);
+      if (!resolved) return NULL;
     }
     if (is_unc || (resolved->len >= 2 && resolved->data[0] == '\\' && resolved->data[1] == '\\')) {
       /* UNC path format: \\server\share\resource; an extended
@@ -1939,9 +1941,11 @@ static ScrUrl *scr_url_from_path_impl(ScrStr *path, bool win32) {
     }
   } else {
     ScrArr *pack = scr_arr_new(SCR_ELEM_STR, 1);
+    if (!pack) return NULL;
     scr_arr_push_ref(pack, scr_str_retain(path));
     resolved = scr_path_resolve(pack);
     scr_arr_release(pack);
+    if (!resolved) return NULL;
   }
   /* path.resolve strips trailing slashes — Node adds an intentional one
    * back (the input ends with a separator the resolved path lost). On
@@ -2442,6 +2446,11 @@ static ScrDyn *scr_native_sp_invoke(void *ptr, ScrDyn *self, const char *method,
     scr_str_release(found);
   } else if (!strcmp(method, "getAll")) {
     ScrArr *found = scr_sp_get_all(ptr, key);
+    if (!found) {
+      scr_str_release(key);
+      scr_str_release(value);
+      return NULL;
+    }
     result = scr_dyn_new_arr();
     for (size_t i = 0; i < found->len; i++) {
       ScrStr *text = scr_arr_get_ref(found, i);
@@ -3104,6 +3113,10 @@ ScrArr *scr_punycode_ucs2_decode(const ScrStr *input) {
   PcPoints points = {0};
   pc_code_points(input->data, input->len, &points);
   ScrArr *out = scr_arr_new(SCR_ELEM_F64, points.len);
+  if (!out) {
+    free(points.data);
+    return NULL;
+  }
   for (size_t i = 0; i < points.len; i++) scr_arr_push_f64(out, (double)points.data[i]);
   free(points.data);
   return out;

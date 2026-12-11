@@ -165,10 +165,22 @@ size_t scr_f64_to_str(double x, char *buf) {
     uint32_t v = (uint32_t)x;
     if ((double)v == x) return scr_u32_to_str(v, buf); /* 0 and -0 print "0" */
   }
-  if (isnan(x)) return (size_t)(stpcpy(buf, "NaN") - buf);
-  if (x == 0) return (size_t)(stpcpy(buf, "0") - buf); /* covers -0 */
+  if (isnan(x)) {
+    memcpy(buf, "NaN", 4);
+    return 3;
+  }
+  if (x == 0) {
+    buf[0] = '0';
+    buf[1] = '\0';
+    return 1;
+  } /* covers -0 */
   if (isinf(x)) {
-    return (size_t)(stpcpy(buf, x < 0 ? "-Infinity" : "Infinity") - buf);
+    if (x < 0) {
+      memcpy(buf, "-Infinity", 10);
+      return 9;
+    }
+    memcpy(buf, "Infinity", 9);
+    return 8;
   }
 
   char *out = buf;
@@ -784,6 +796,25 @@ int scr_f64_precision_digits(double a, int p, char *digits, int *e_out) {
     char *first = scr_prec_scaled_digits(a, p - 1 - e, end);
     int len = (int)(end - first);
     if (len == p) {
+      /* The shortest-digits exponent `e` can be 1 too high when shortest
+       * rounded up across a power of 10 (e.g. 9.9999999999999995e-8 has
+       * shortest 1e-7). If scaling at `e` yielded 10^(p-1), test `e - 1`
+       * and prefer it when it still fits in `p` digits. */
+      if (first[0] == '1') {
+        bool zeros = true;
+        for (int i = 1; i < p; i++) zeros = zeros && first[i] == '0';
+        if (zeros) {
+          char lower_buf[400];
+          char *lower_end = lower_buf + sizeof lower_buf;
+          char *lower_first = scr_prec_scaled_digits(a, p - 1 - (e - 1), lower_end);
+          if ((int)(lower_end - lower_first) == p) {
+            memcpy(digits, lower_first, (size_t)p);
+            digits[p] = '\0';
+            *e_out = e - 1;
+            return p;
+          }
+        }
+      }
       memcpy(digits, first, (size_t)p);
       digits[p] = '\0';
       *e_out = e;

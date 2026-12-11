@@ -40,6 +40,8 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     // A computed global-object read names the host-absent unit and the
     // SCR_GLOBAL_HOST_ABSENT build of the builtin lookup unit.
     ...(options.hostAbsentGlobals === true ? { hostAbsentGlobals: true } : {}),
+    ...(options.declAdopt === true ? { declAdopt: true } : {}),
+    ...(options.classTestPrototype === true ? { classTestPrototype: true } : {}),
     ...(options.recordSourceGet === true ? { recordSourceGet: true } : {}),
     ...(options.arrJoinStr === true ? { arrJoinStr: true } : {}),
     // A checked cast of a dynamic value adopts the object through

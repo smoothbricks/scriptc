@@ -38,6 +38,7 @@ import {
   int32ArrayStores,
 } from "./int32-arrays.js";
 import { everyExprChild, everyStmtChild, everyStmtList, everyTypeChild } from "./traverse.js";
+import { VirtualTargets } from "./virtual-targets.js";
 
 /** Whether `value` is a literal the i32 field slot holds exactly: a signed
  * 32-bit value that is not -0. Shared by the storage analysis and the Int32
@@ -166,7 +167,12 @@ export class Int32Slots {
    * a result when x and n are known not to be negative. */
   private readonly nonNegative = new Set<string>();
 
-  constructor(private readonly classes: ReadonlyMap<string, IrClassDef> = new Map()) {}
+  /** The module functions each virtual call can run. */
+  private readonly dispatch: VirtualTargets;
+
+  constructor(private readonly classes: ReadonlyMap<string, IrClassDef> = new Map()) {
+    this.dispatch = new VirtualTargets([...classes.values()]);
+  }
 
   /** The names of every field the class def holds (own and inherited). */
   private fieldNames(className: string): ReadonlySet<string> {
@@ -240,6 +246,7 @@ export class Int32Slots {
       field: (className, field) => (this.isField(className, field) ? INT32_RANGE : null),
       call: (callee) =>
         this.returns.has(callee) ? (this.returnRanges.get(callee) ?? level(`ret:${callee}`)) : null,
+      dispatchTargets: (className, method) => this.dispatch.targets(className, method),
       boxed: (localId) => {
         const group = this.boxGroup(fnName, localId);
         return group !== null && this.boxes.has(group) ? level(`box:${group}`) : null;
@@ -489,7 +496,8 @@ export class Int32Slots {
    * position in `mod` (function index, then walk order): two analyses of
    * equal modules hold the same facts when their summaries are equal. */
   summary(mod: IrModule): string {
-    const sorted = (values: Iterable<string>): string => [...values].sort().join(",");
+    const sorted = (values: readonly string[] | Set<string>): string =>
+      (values instanceof Set ? Array.from(values) : values.slice()).sort().join(",");
     const lines = [
       `fields ${sorted(this.fields)}`,
       `params ${sorted([...this.paramFacts].flatMap(([fn, params]) => [...params].map(([id, r]) => `${fn}\0${id}=${r.min}:${r.max}`)))}`,
@@ -1594,6 +1602,11 @@ export interface Int32SlotInputs {
   initializerBindings?: ReadonlyMap<string, IrGlobal[]>;
   /** The module's node index, read instead of walking the bodies. */
   nodes?: IrNodeIndex;
+  /** Proven in-bounds TypedArray reads for each function, supplied by the
+   * caller's proven facts (`FactsIndex.provenBytesGetsFor`). */
+  provenBytesGets?: (
+    fn: IrFunction,
+  ) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree">;
   /** Revises a function of a module marked for int32 array candidates when
    * candidates drop (int32-arrays.ts Int32ArrayRevision): the function
    * marked without the `dropped` candidates. With it, a candidate that drops
@@ -1878,8 +1891,23 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
       expr: (e) => {
         if (e.kind === "call") {
           called.add(e.callee);
-          arityChecked(functions.get(e.callee), e.args.length, 0);
+          const calleeFn = functions.get(e.callee);
+          arityChecked(calleeFn, e.args.length, 0);
           reads(`ret:${e.callee}`, fn.name);
+          if (calleeFn) {
+            e.args.forEach((arg, i) => {
+              const p = calleeFn.params[i];
+              if (!p || p.byRef === undefined) return;
+              const innerKey = boxKey(calleeFn.name, p.localId);
+              if (arg.kind !== "varRef") {
+                unstableBoxes.add(innerKey);
+              } else {
+                const a = boxRoot(boxKey(fn.name, arg.localId));
+                const b = boxRoot(innerKey);
+                if (a !== b) boxParent.set(a, b);
+              }
+            });
+          }
         } else if (e.kind === "new") {
           const constructor = `%${e.className}.constructor`;
           called.add(constructor);
@@ -1942,7 +1970,11 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
     )
       continue;
     for (const param of fn.params)
-      if (param.type.kind === "f64" && !slots.isPinned(paramKey(fn.name, param.localId))) {
+      if (
+        param.type.kind === "f64" &&
+        param.byRef === undefined &&
+        !slots.isPinned(paramKey(fn.name, param.localId))
+      ) {
         slots.addParam(fn.name, param.localId);
         slots.assumeNonNegative(paramKey(fn.name, param.localId));
       }
@@ -1972,7 +2004,11 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
   const capturedIn = (fnName: string, localId: string): boolean => {
     let ids = captureIds.get(fnName);
     if (ids === undefined) {
-      ids = new Set((functions.get(fnName)?.captures ?? []).map((c) => c.localId));
+      const target = functions.get(fnName);
+      ids = new Set([
+        ...(target?.captures ?? []).map((c) => c.localId),
+        ...(target?.params ?? []).filter((p) => p.byRef !== undefined).map((p) => p.localId),
+      ]);
       captureIds.set(fnName, ids);
     }
     return ids.has(localId);
@@ -2172,9 +2208,14 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
     // Range facts are consulted only at writes into candidate slots; slots
     // are only ever dropped, so a body without such a write needs none.
     const candidate = hasCandidateWrite(fn);
-    const ranges: IntegerRanges = candidate
-      ? analyzeIntegerRanges(numeric(fn), slots.facts(fn.name))
-      : new Map();
+    const numericFn = candidate ? numeric(fn) : null;
+    const ranges: IntegerRanges =
+      numericFn !== null
+        ? analyzeIntegerRanges(numericFn, {
+            ...slots.facts(fn.name),
+            ...inputs.provenBytesGets?.(numericFn),
+          })
+        : new Map();
     if (ranges.size > 0) lastWrites.set(fn.name, slotWrites(fn, ranges, functions, nodes));
     else lastWrites.delete(fn.name);
     const proven: IrExpr[] = [];
@@ -2387,6 +2428,8 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
             settle(`ret:${fn.name}`, s.value);
             return;
           }
+          if (fn.name.startsWith("%dyn.class.protocol.") && slots.isPinned(`ret:${fn.name}`))
+            return;
           reason(`ret:${fn.name}`, "return is not int32");
           slots.dropReturn(fn.name);
           invalidate(`ret:${fn.name}`);
@@ -2414,6 +2457,7 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
     numeric,
     (callee) => readers.get(`ret:${callee}`),
     nodes,
+    inputs.provenBytesGets,
   );
   narrowSlotRanges(
     slots,
@@ -2423,6 +2467,7 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
     ranged,
     (slot) => readers.get(slot),
     nodes,
+    inputs.provenBytesGets,
   );
   return slots;
 }
@@ -2459,6 +2504,7 @@ function rangedParameters(
   numeric: (fn: IrFunction) => IrFunction,
   callersOf: (callee: string) => ReadonlySet<string> | undefined,
   nodes: IrNodeIndex | undefined,
+  provenBytesGets?: Int32SlotInputs["provenBytesGets"],
 ): Set<string> {
   const changed = new Set<string>();
   if (retry.size === 0) return changed;
@@ -2519,7 +2565,11 @@ function rangedParameters(
     enqueue(callee);
   };
   const analyze = (fn: IrFunction): void => {
-    const ranges = analyzeIntegerRanges(numeric(fn), factsOf(fn));
+    const numericFn = numeric(fn);
+    const ranges = analyzeIntegerRanges(numericFn, {
+      ...factsOf(fn),
+      ...provenBytesGets?.(numericFn),
+    });
     const args = (callee: IrFunction | undefined, list: IrExpr[], offset: number): void => {
       if (!callee || !retried.has(callee.name)) return;
       list.forEach((arg, i) => {
@@ -2633,6 +2683,7 @@ function narrowSlotRanges(
   changed: ReadonlySet<string>,
   readersOf: (slot: string) => ReadonlySet<string> | undefined,
   nodes: IrNodeIndex | undefined,
+  provenBytesGets?: Int32SlotInputs["provenBytesGets"],
 ): void {
   // Every parameter and result slot with a fact, and that fact.
   const proven = new Map<string, IntegerRange>();
@@ -2682,7 +2733,11 @@ function narrowSlotRanges(
     fn: IrFunction,
     assumed: ReadonlyMap<string, IntegerRange>,
   ): { writes: Map<string, IntegerRange | null>; sound: boolean } => {
-    const ranges = analyzeIntegerRanges(numeric(fn), factsUnder(fn, assumed));
+    const numericFn = numeric(fn);
+    const ranges = analyzeIntegerRanges(numericFn, {
+      ...factsUnder(fn, assumed),
+      ...provenBytesGets?.(numericFn),
+    });
     let sound = true;
     const box = (localId: string, value: IrExpr): void => {
       const group = slots.boxGroup(fn.name, localId);

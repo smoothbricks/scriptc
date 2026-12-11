@@ -87,6 +87,7 @@ function stubHost(platform = "linux"): CliHost {
     typePatches: reach("typePatches"),
     run: reach("run"),
     reinvoke: (args) => ({ file: process.execPath, args }),
+    loadFacts: async () => ({ identity: new Uint8Array(), module: () => undefined }),
   };
 }
 
@@ -117,13 +118,20 @@ const SAMPLES: Record<string, Json> = {
   windows_subsystem: "console",
   libnode: "beside",
   exceptions: "rare",
+  target: "wasm32",
+  wasm_max_memory: "67108864",
   target_cpu: "baseline",
+  cpu: "baseline",
   profile_generate: join(scratch, "run-%p.profraw"),
   profile_use: join(scratch, "merged.profdata"),
   emit_lowered: join(scratch, "main.lowered"),
   from_lowered: join(scratch, "main.lowered"),
   from_lowered_accept: ["compiler"],
   ffi: ffiManifest,
+  export_init: "init_module",
+  init_bodies: join(scratch, "init-bodies.json"),
+  facts: join(scratch, "facts.mjs"),
+  facts_input: join(scratch, "facts.bin"),
   npm_static: ["auto"],
   define: ['process.env.NODE_ENV="production"'],
   external_types: [`host-module=${declaration}`],
@@ -211,7 +219,11 @@ test("the command line accepts every property of every tool, true and false", as
           ? [true, false]
           : [sample(name, schema as JsonObject)];
       for (const value of values) {
-        const args = { ...requiredArgs(definition), [name]: value };
+        const args = {
+          ...requiredArgs(definition),
+          ...(name === "facts_input" ? { facts: SAMPLES["facts"] } : {}),
+          [name]: value,
+        };
         const platform = name === "windows_subsystem" ? "win32" : "linux";
         const outcome = await dispatch(toolArgv(cmd, args), platform);
         expect(outcome, `${cmd.name} ${name}=${JSON.stringify(value)}`).toBeInstanceOf(Reached);

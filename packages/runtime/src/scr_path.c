@@ -414,13 +414,23 @@ ScrStr *scr_path_relative(ScrStr *from, ScrStr *to) {
   }
   /* from = resolve(from), to = resolve(to) — via one-element packs. */
   ScrArr *pack = scr_arr_new(SCR_ELEM_STR, 1);
+  if (!pack) return NULL;
   scr_arr_push_ref(pack, scr_str_retain(from));
   ScrStr *rfrom = scr_path_resolve(pack);
   scr_arr_release(pack);
+  if (!rfrom) return NULL;
   pack = scr_arr_new(SCR_ELEM_STR, 1);
+  if (!pack) {
+    scr_str_release(rfrom);
+    return NULL;
+  }
   scr_arr_push_ref(pack, scr_str_retain(to));
   ScrStr *rto = scr_path_resolve(pack);
   scr_arr_release(pack);
+  if (!rto) {
+    scr_str_release(rfrom);
+    return NULL;
+  }
 
   if (rfrom->len == rto->len && memcmp(rfrom->data, rto->data, rfrom->len) == 0) {
     scr_str_release(rfrom);
@@ -979,9 +989,11 @@ bool scr_path_win32_is_absolute(ScrStr *path) {
 ScrStr *scr_path_win32_to_namespaced_path(ScrStr *path) {
   if (path->len == 0) return scr_str_retain(path);
   ScrArr *pack = scr_arr_new(SCR_ELEM_STR, 1);
+  if (!pack) return NULL;
   scr_arr_push_ref(pack, scr_str_retain(path));
   ScrStr *resolved = scr_path_win32_resolve(pack);
   scr_arr_release(pack);
+  if (!resolved) return NULL;
   /* Node's `resolvedPath.length <= 2` counts UTF-16 units. */
   if (scr_str_utf16_len(resolved) <= 2) {
     scr_str_release(resolved);
@@ -1181,9 +1193,16 @@ ScrStr *scr_path_win32_extname(ScrStr *path) {
 static ScrArr *scr_path_parts(const char *p, long root[2], long dir[2], long base[2], long ext[2],
                               long name[2]) {
   ScrArr *out = scr_arr_new(SCR_ELEM_STR, 5);
+  if (!out) return NULL;
   long *spans[5] = { root, dir, base, ext, name };
-  for (int k = 0; k < 5; k++)
-    scr_arr_push_ref(out, scr_str_new(p + spans[k][0], (size_t)(spans[k][1] - spans[k][0])));
+  for (int k = 0; k < 5; k++) {
+    ScrStr *part = scr_str_new(p + spans[k][0], (size_t)(spans[k][1] - spans[k][0]));
+    if (!part) {
+      scr_arr_release(out);
+      return NULL;
+    }
+    scr_arr_push_ref(out, part);
+  }
   return out;
 }
 

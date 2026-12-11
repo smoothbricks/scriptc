@@ -10,6 +10,9 @@ All notable changes to scriptc will be documented in this file.
 - **Compiler:**
   - A JavaScript object literal that sets `__proto__` defines the data properties it names after it, as PropertyDefinitionEvaluation specifies, instead of assigning them. A setter, a getter, or a non-writable data property on the new prototype no longer intercepts a later field of that literal, and each field lands as an own property that is writable, enumerable, and configurable.
 
+- **Contract types:**
+  - `@scriptc/types` declares `ReadonlyUint8Array`, a `Uint8Array` seen through its `length`, `byteLength` and elements alone, with no member that writes, detaches or resizes its bytes. A function that only reads bytes can take one, and its callers pass any `Uint8Array` at no cost: scriptc represents the view as the `Uint8Array` it views.
+
 <!-- release:start -->
 
 ## 0.5.2

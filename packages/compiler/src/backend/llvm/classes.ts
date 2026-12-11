@@ -6,6 +6,7 @@ import {
   disposeFieldLines,
   plainRefType,
 } from "./arenas.js";
+import { lentDisposeLines, lentDisposeSym, lentNewLines } from "./lent-region.js";
 import { InternalCompilerError } from "../../errors.js";
 /** Class layouts, reference counting, hierarchy intervals, virtual tables and
  * constructor values. Opaque LLVM pointers allow virtual slots to store method
@@ -1929,6 +1930,41 @@ export function emitClassShapes(
           );
       }
     }
+    if (host.lentClasses?.has(cls.name) === true) {
+      // The emitter admits only a counted, untraced, non-capturing layout
+      // (LlEmitter.lentClass): the immortal count in place of 1, plus a
+      // disposal function when the class owns reference-counted fields.
+      const counted = `  store ${host.sizeType} 1, ptr %o`;
+      if (meta.idInRc || meta.tree || meta.compact || traced || !init.includes(counted))
+        throw new InternalCompilerError(`llvm emitter bug: no step constructor for ${cls.name}`);
+      const newSym = mangleClassNew(cls.name);
+      const dispose = refFields.length > 0 ? lentDisposeSym(newSym) : null;
+      defs.push(
+        ...lentNewLines(
+          host,
+          newSym,
+          sizeOf,
+          init.map((line) => (line === counted ? `  store ${host.sizeType} -1, ptr %o` : line)),
+          meta.hierarchy ? "%o.vt" : "%o",
+          dispose,
+        ),
+      );
+      if (dispose !== null)
+        defs.push(
+          ...lentDisposeLines(
+            newSym,
+            refFields.flatMap((f, t) =>
+              disposeFieldLines(
+                t,
+                `getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${f.index}`,
+                plainRefType(f.type),
+                releaseSym(host, f.type),
+                llvmCommentText(f.name),
+              ),
+            ),
+          ),
+        );
+    }
 
     if (traced) {
       // trace: visit exactly the cycle-capable fields; gcFree: release
@@ -2094,6 +2130,15 @@ export function emitClassObjDefs(
       `define internal ptr @${mangleCtorThunk(className)}(ptr %class${paramDecls ? ", " + paramDecls : ""}) ${FN_ATTRS} { ; construct thunk ${llvmCommentText(className)}`,
       `entry:`,
       `  %o = call ptr @${mangleClassNew(className)}()`,
+      ...(host.fallibleAlloc === true
+        ? [
+            `  %thunk.null = icmp eq ptr %o, null`,
+            `  br i1 %thunk.null, label %thunk.oom, label %thunk.ok`,
+            `thunk.oom:`,
+            `  ret ptr null`,
+            `thunk.ok:`,
+          ]
+        : []),
       // Construction through a class value: the census counts it here.
       ...(host.heapCensus?.newLines(className) ?? []),
       ...(meta.def.localCaptures !== undefined

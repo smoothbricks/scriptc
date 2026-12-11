@@ -1484,6 +1484,8 @@ ScrStr *scr_process_platform(void) {
     scr_platform_str = scr_str_new("linux", 5);
 #elif defined(__wasi__)
     scr_platform_str = scr_str_new("wasi", 4);
+#elif defined(__wasm32__)
+    scr_platform_str = scr_str_new("wasm32", 6);
 #elif defined(_WIN32)
     scr_platform_str = scr_str_new("win32", 5);
 #else
@@ -3704,6 +3706,9 @@ static void scr_uptime_anchor_init(void) {
 static SCR_TL double scr_uptime_t0_ms;
 static void scr_uptime_anchor_init(void) { scr_uptime_t0_ms = scr_uptime_now_ms(); }
 #endif
+#elif defined(__wasm__) && !defined(__wasi__)
+static double scr_uptime_t0_ms = 0.0;
+static double scr_uptime_now_ms(void) { return 0.0; }
 #else
 #include <sys/resource.h>
 #include <sys/time.h>

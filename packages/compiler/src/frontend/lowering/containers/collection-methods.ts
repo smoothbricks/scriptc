@@ -59,7 +59,12 @@ import { arrayElementRead } from "./array-iteration.js";
 import { isMimeParamsIterable } from "../builtins/mime.js";
 import { isSearchParamsIterable } from "../builtins/url.js";
 import { classGeneratorIterable } from "../class-iterables.js";
-import { generatorDrain, lowerCollectionIteratorValue } from "../iterator-adapters.js";
+import {
+  appendCollectionCursor,
+  generatorDrain,
+  lowerCollectionIteratorValue,
+  isImmediateArraySpread,
+} from "../iterator-adapters.js";
 import { collectionMemberGranted, shadowedCollectionMember } from "../handle-properties.js";
 
 /** `<collection>.forEach(...)` in a JavaScript source whose call form the
@@ -331,9 +336,8 @@ function lowerMapIterDrainCall(
   method: "keys" | "values" | "entries",
 ): IrExpr {
   const loc = locOf(call);
-  const inArraySpread =
-    ts.isSpreadElement(call.parent) && ts.isArrayLiteralExpression(call.parent.parent);
-  if (!inArraySpread) return lowerCollectionIteratorCall(lowerer, call, receiver, method);
+  if (!isImmediateArraySpread(call))
+    return lowerCollectionIteratorCall(lowerer, call, receiver, method);
   // The pushed element type. For entries the checker's own element type —
   // the [K, V] tuple behind MapIterator<[K, V]> — carries the interned
   // tuple shape the surrounding literal will intern too.
@@ -794,6 +798,13 @@ export function lowerSetMethodCall(
     );
   }
   if (COLLECTION_ITERATOR_METHODS.has(name)) {
+    if (
+      lowerer.typeCtx.libraryCollections === true &&
+      (name === "keys" || name === "values") &&
+      call.arguments.nodes.length === 0 &&
+      isImmediateArraySpread(call)
+    )
+      return lowerCollectionSpread(lowerer, receiver, call);
     return lowerCollectionIteratorCall(lowerer, call, receiver, name);
   }
   if (SET_COMBINE_METHODS.has(name)) {
@@ -1524,6 +1535,24 @@ function setFromSeedValue(
   }
   // A generator, or a class whose [Symbol.iterator] is a generator method:
   // the Set takes every value it yields, in order.
+  if (source.type.kind === "collectionIterator" && source.type.elem === setT.elem.kind) {
+    const cursor = lowerer.declareHiddenLocal("%setSeedCursor", source.type);
+    const result = lowerer.declareHiddenLocal("%setSeedResult", setT);
+    const out = varRef(result.id, setT, loc);
+    const append = appendCollectionCursor(lowerer, varRef(cursor.id, source.type, loc), out, loc);
+    if (append === null) return null;
+    return {
+      kind: "seqExpr",
+      stmts: [
+        { kind: "varDecl", localId: cursor.id, init: source, loc },
+        { kind: "varDecl", localId: result.id, init: { kind: "setNew", type: setT, loc }, loc },
+        { kind: "exprStmt", expr: append, loc },
+      ],
+      result: out,
+      type: setT,
+      loc,
+    };
+  }
   const generator =
     classGeneratorIterable(lowerer, source) ?? (source.type.kind === "generator" ? source : null);
   if (generator) {

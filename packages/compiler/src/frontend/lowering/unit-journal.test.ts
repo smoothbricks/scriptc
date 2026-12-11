@@ -86,6 +86,7 @@ const scratch = new Set([
   "shapes.inProgress",
   "shapes.currentDeclaredOrderPriority",
   "unions.inProgress",
+  "unions.pendingCollectionKeys",
 ]);
 
 /** Owned objects whose collections are listed one by one. */

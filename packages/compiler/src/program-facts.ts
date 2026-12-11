@@ -682,9 +682,24 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     source: "ir",
     scope: "runtime-build",
     setBy: "one resizable, growable or detachable ArrayBuffer operation in a JavaScript source",
-    gates: "the views registry is armed and every view's length is recomputed",
+    gates:
+      "the views registry is armed, every view's length is recomputed, and every exact DataView window is built as a view of its own",
     narrower: "the buffer",
     tracked: "designs/t262-dc",
+    lowererFields: [],
+  },
+  {
+    name: "borrowed-views-released",
+    file: `${SRC}/frontend/lowering/borrowed-views.ts`,
+    symbol: "releaseCalled",
+    source: "ir",
+    scope: "program",
+    setBy: "one call of the released_by binding of an FFI borrowed-bytes return",
+    gates:
+      "bytes headers lose !invariant.load and typed-array loop versioning is off (IrModule.bytesHeadersMutable): any call can detach a borrowed view",
+    narrower:
+      "the views a released owner can reach, once the release is an effect the call summaries carry",
+    tracked: null,
     lowererFields: [],
   },
   {
@@ -1334,6 +1349,24 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     1,
     "key",
     "the memo key of the shape overlay",
+  ),
+  scan(
+    "frontend/contract-types.ts#contractFiles",
+    1,
+    "prefilter",
+    "a file with projected contract annotations spells the projected contract prefix",
+  ),
+  scan(
+    "frontend/contract-types.ts#collectContractAnnotations",
+    1,
+    "prefilter",
+    "a file with a @checkfree JSDoc annotation spells @checkfree",
+  ),
+  scan(
+    "frontend/lowering/nan-coded-reads.ts#NanCodedReads",
+    1,
+    "prefilter",
+    "a file with a @checkfree JSDoc annotation spells @checkfree",
   ),
   scan(
     "wasm/discover.ts#Discovery",

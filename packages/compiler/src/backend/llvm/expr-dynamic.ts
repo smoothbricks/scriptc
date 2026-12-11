@@ -11,6 +11,7 @@ import { bindLiveArrayOps } from "./expr-stream-bridges.js";
 /* Focused LLVM expression emission extracted from emitter.ts. */
 import { InternalCompilerError } from "../../errors.js";
 import { emitNullableIsTag, emitNullablePresent } from "./union-repr.js";
+import { emitUnboxedUnionDisc, emitUnboxedUnionIsTag } from "./record-union-abi.js";
 import { isPointerIdentityArm } from "./nullable-unions.js";
 import { streamTypedRefEligible } from "../../ir/analysis.js";
 import {
@@ -470,6 +471,8 @@ export function emitDynamicExpr(
       return host.own({ name: v, type: arm });
     }
     case "unionDisc": {
+      const unboxedDisc = emitUnboxedUnionDisc(host, e);
+      if (unboxedDisc !== null) return unboxedDisc;
       // Shared-field read `r.kind`: switch on the runtime tag and read
       // the (same-typed) field from the concretely-typed payload.
       // Ref-counted results come out retained (+1), owned by this frame.
@@ -483,6 +486,26 @@ export function emitDynamicExpr(
       const slot = B.slot();
       B.entryAllocas.push(`${slot} = alloca ${ty}`);
       const join = B.newLabel("ud.j");
+      // Hoist the single refcount retain out of every switch arm into the join
+      // block when every arm yields a raw refcounted pointer of e.type.
+      const groups = host.unionFieldGroups(def, e.field);
+      const hoistRetain =
+        isRefCounted(e.type) &&
+        groups.every((group) => {
+          const arm = def.arms[group[0]!]!;
+          if (arm.kind === "record") {
+            const shape = host.recordShape(arm.shapeId);
+            const field = shape.fields.find((f) => f.name === e.field);
+            return field !== undefined && !host.inlineUnions.record(field.type);
+          }
+          if (arm.kind === "object") {
+            return (
+              !host.inlineUnions.classField(arm.className, e.field) &&
+              host.nullableFields.get(arm.className, e.field) === null
+            );
+          }
+          return false;
+        });
       host.unionTagSwitch(
         u.name,
         def,
@@ -518,7 +541,6 @@ export function emitDynamicExpr(
             host.recordShape(arm.shapeId).fields.find((f) => f.name === e.field)?.optional === true
           ) {
             host.declare(`declare ptr @scr_dyn_undefined()`);
-            host.declare(`declare ptr @scr_dyn_retain_v(ptr)`);
             const absent = B.tmp();
             B.line(`${absent} = icmp eq ptr ${v}, ${host.dynAbsentRef()}`);
             const lAbsent = B.newLabel("ud.absent");
@@ -526,26 +548,34 @@ export function emitDynamicExpr(
             B.condBr(absent, lAbsent, lPresent);
             B.startBlock(lAbsent);
             const un = B.tmp();
-            const r = B.tmp();
             B.line(`${un} = call ptr @scr_dyn_undefined()`);
-            B.line(`${r} = call ptr @scr_dyn_retain_v(ptr ${un})`);
-            B.line(`store ptr ${r}, ptr ${slot}`);
+            if (hoistRetain) {
+              B.line(`store ptr ${un}, ptr ${slot}`);
+            } else {
+              host.declare(`declare ptr @scr_dyn_retain_v(ptr)`);
+              const r = B.tmp();
+              B.line(`${r} = call ptr @scr_dyn_retain_v(ptr ${un})`);
+              B.line(`store ptr ${r}, ptr ${slot}`);
+            }
             B.br(join);
             B.startBlock(lPresent);
           }
-          const value = nullable
-            ? host.nullableToOwnedUnion(v, nullable)
-            : isRefCounted(e.type)
-              ? host.retainFrame(v, e.type)
-              : v;
+          const value = hoistRetain
+            ? v
+            : nullable
+              ? host.nullableToOwnedUnion(v, nullable)
+              : isRefCounted(e.type)
+                ? host.retainFrame(v, e.type)
+                : v;
           B.line(`store ${ty} ${value}, ptr ${slot}`);
           B.br(join);
         },
-        host.unionFieldGroups(def, e.field),
+        groups,
       );
       B.startBlock(join);
-      const t = B.tmp();
-      B.line(`${t} = load ${ty}, ptr ${slot}`);
+      const loaded = B.tmp();
+      B.line(`${loaded} = load ${ty}, ptr ${slot}`);
+      const t = hoistRetain ? host.retainFrame(loaded, e.type) : loaded;
       return host.own({ name: t, type: e.type });
     }
     case "unionKeyGet": {
@@ -793,6 +823,8 @@ export function emitDynamicExpr(
       return host.own({ name: t, type: e.type });
     }
     case "unionIsTag": {
+      const unboxedIsTag = emitUnboxedUnionIsTag(host, e);
+      if (unboxedIsTag !== null) return unboxedIsTag;
       // A pure tag compare — the box is borrowed, no payload is touched.
       const u = host.emitUnionProjection(e.value);
       const nullable = host.nullableUnions.get(e.unionId);
@@ -1197,7 +1229,7 @@ export function emitDynamicExpr(
         if (literal !== null) {
           // Both hold strings here; the literal's length and bytes compare inline.
           const other = wrappedStringLiteral(e.right) !== null ? l : r;
-          B.line(`${eqBytes} = call zeroext i1 ${host.literalEquals(literal)}(ptr ${other.name})`);
+          B.line(`${eqBytes} = ${host.literalEqualsCall(literal, other.name)}`);
         } else {
           host.declare(`declare zeroext i1 @scr_str_eq(ptr, ptr)`);
           B.line(`${eqBytes} = call zeroext i1 @sc_str_eq(ptr ${l.name}, ptr ${r.name})`);
@@ -1259,9 +1291,9 @@ export function emitDynamicExpr(
             const right = wrappedStringLiteral(e.right);
             const left = wrappedStringLiteral(e.left);
             if (right !== null) {
-              B.line(`${t} = call zeroext i1 ${host.literalEquals(right)}(ptr ${a})`);
+              B.line(`${t} = ${host.literalEqualsCall(right, a)}`);
             } else if (left !== null) {
-              B.line(`${t} = call zeroext i1 ${host.literalEquals(left)}(ptr ${b})`);
+              B.line(`${t} = ${host.literalEqualsCall(left, b)}`);
             } else {
               host.declare(`declare zeroext i1 @scr_str_eq(ptr, ptr)`);
               B.line(`${t} = call zeroext i1 @sc_str_eq(ptr ${a}, ptr ${b})`);

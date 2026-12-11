@@ -1,5 +1,7 @@
 import { readFileSync, realpathSync } from "node:fs";
 import type { CompileFailure, CompileRequestOptions } from "../compile-types.js";
+import { moduleDeclaresRuntimeSymbol } from "../backend/llvm/emit-module.js";
+import { textOfPart, type TextPart } from "../text-parts.js";
 import type { FfiProfile } from "../ffi/ffi-manifest.js";
 import { frontendDisposed } from "../frontend/dispose-hook.js";
 import {
@@ -24,7 +26,7 @@ import {
 import { compilerCrashDiag, isCompilerCrash } from "../diagnostics/crash-site.js";
 import type { IrModule, SrcLoc } from "../ir/ir.js";
 import { validateModule } from "../ir/validate.js";
-import { checkContracts } from "../contracts/check.js";
+import { checkContracts, keepsColumnLists } from "../contracts/check.js";
 import {
   fenceSpeculativeWasiFunctions,
   moduleWasiUnavailableSurface,
@@ -233,6 +235,7 @@ interface RoundRetry {
 export interface PrepareRoundOptions {
   reuseFirstLoad?: boolean;
   foldFenceGrowth?: boolean;
+  buildArch?: string;
 }
 
 /** What every island round of one compile shares. */
@@ -241,6 +244,7 @@ interface PrepareInputs {
   opts: CompileRequestOptions;
   ffi: FfiProfile | null;
   buildPlatform: string;
+  buildArch: string | undefined;
   createFrontend: FrontendFactory;
   timing: CompilationTiming;
   /** Whether the island decision reads the detector's scan. */
@@ -321,6 +325,7 @@ function prepareRounds(
     opts,
     ffi,
     buildPlatform,
+    buildArch: roundOptions.buildArch,
     createFrontend,
     timing,
     islandScan: true,
@@ -420,8 +425,17 @@ function prepareRound(
   inputs: PrepareInputs,
   request: RoundRequest,
 ): RoundOutcome {
-  const { entryPath, opts, createFrontend, timing, islandScan, packageMarks, buildPlatform, ffi } =
-    inputs;
+  const {
+    entryPath,
+    opts,
+    createFrontend,
+    timing,
+    islandScan,
+    packageMarks,
+    buildPlatform,
+    buildArch,
+    ffi,
+  } = inputs;
   const { islands: lowerIslands, modules: lowerModules, retryFences, unitStore } = request;
   const round = state.round++;
   traceIslandRound(
@@ -669,10 +683,17 @@ function prepareRound(
       return fail(fe.preflight);
     }
 
+    const proofsRequired =
+      opts.facts !== undefined ||
+      (opts.allowUnverifiedCheckFree !== true && opts.requireProofs === true);
     try {
       lowered = fe.lower(
         {
           ...(islandDecision !== null ? { nodeIslands: islandDecision } : {}),
+          ...(opts.keepExports ? { keepExports: true } : {}),
+          ...(opts.threadInstances === true ? { threadInstances: true } : {}),
+          ...(proofsRequired ? { requireProofs: true } : {}),
+          ...(opts.facts !== undefined ? { provenFacts: opts.facts } : {}),
           // The lowering stops as soon as one pass's failure implies a retry
           // (decideRetry above). A round that would not retry runs the full
           // pipeline, so a failing build still reports from the pass that
@@ -686,6 +707,7 @@ function prepareRound(
             );
           },
           targetPlatform: buildPlatform,
+          ...(buildArch !== undefined ? { targetArch: buildArch } : {}),
           ...(ffi !== null ? { ffiImports: ffi.functions } : {}),
           ...(opts.tier !== undefined ? { tierMode: opts.tier } : {}),
           ...(unitStore !== null ? { unitStore } : {}),
@@ -774,32 +796,59 @@ function prepareRound(
     // program with its deferred fences can be emitted.
     const outsideSubset = offModeOutsideSubset(entryPath, opts, fe, lowered);
     if (outsideSubset.length > 0) return fail(outsideSubset);
-    if (buildPlatform === "wasi") {
+    if (buildPlatform === "wasi" || buildPlatform === "wasm32") {
+      const targetName = buildPlatform === "wasm32" ? "wasm32" : "wasm32-wasi";
       const entryLoc: SrcLoc = { file: entryPath, start: 0, end: 0 };
       if (opts.sanitize) {
-        return fail([targetRefusalDiag("wasm32-wasi", "--sanitize", entryLoc)]);
+        return fail([targetRefusalDiag(targetName, "--sanitize", entryLoc)]);
       }
-      if (ffi !== null && (ffi.systemLibraries.length > 0 || (ffi.frameworks?.length ?? 0) > 0)) {
-        // A wasm32-wasi module links its C dependencies as wasm objects and
-        // archives; there is no system library directory to resolve -l
-        // names against and no Darwin framework loader.
-        return fail([
-          targetRefusalDiag(
-            "wasm32-wasi",
-            "system libraries or frameworks in an FFI manifest (link the code into a wasm archive under 'libraries' instead)",
-            entryLoc,
-          ),
-        ]);
+      if (ffi !== null) {
+        if (ffi.systemLibraries.length > 0 || (ffi.frameworks?.length ?? 0) > 0) {
+          // A wasm32-wasi module links its C dependencies as wasm objects and
+          // archives; there is no system library directory to resolve -l
+          // names against and no Darwin framework loader.
+          return fail([
+            targetRefusalDiag(
+              targetName,
+              "system libraries or frameworks in an FFI manifest (link the code into a wasm archive under 'libraries' instead)",
+              entryLoc,
+            ),
+          ]);
+        }
+        if (ffi.functions.some((fn) => fn.library !== undefined)) {
+          return fail([targetRefusalDiag(targetName, "dynamic library FFI (dlopen)", entryLoc)]);
+        }
+        if (
+          ffi.functions.some((fn) =>
+            fn.params.some(
+              (param) =>
+                typeof param === "object" &&
+                "callback" in param &&
+                "invoke" in param.callback &&
+                param.callback.invoke === "foreign",
+            ),
+          )
+        ) {
+          return fail([targetRefusalDiag(targetName, "foreign-thread FFI callbacks", entryLoc)]);
+        }
       }
       fenceSpeculativeWasiFunctions(lowered.module);
       const unavailable = moduleWasiUnavailableSurface(lowered.module);
       if (unavailable !== null) {
-        return fail([targetRefusalDiag("wasm32-wasi", unavailable.surface, unavailable.loc)]);
+        return fail([targetRefusalDiag(targetName, unavailable.surface, unavailable.loc)]);
       }
     }
     sourceTexts = fe.sourceTexts();
-    if (lowered.contracts) {
-      const checked = checkContracts(lowered.module, lowered.contracts, sourceTexts);
+    if (
+      lowered.contracts ||
+      opts.facts !== undefined ||
+      proofsRequired ||
+      keepsColumnLists(lowered.module)
+    ) {
+      const checked = checkContracts(lowered.module, lowered.contracts, sourceTexts, {
+        ...(opts.facts !== undefined ? { facts: opts.facts } : {}),
+        requireProofs: proofsRequired,
+      });
       timing("contracts");
       if (checked.diagnostics.length > 0) return fail(checked.diagnostics);
       if (checked.contracts) lowered.module.contracts = checked.contracts;
@@ -1687,4 +1736,66 @@ function loweringModules(
     });
   }
   return grown.size === known.size ? null : grown;
+}
+
+/** Validates kept-export, export-init, LTO-export, thread-instance, and
+ * support-closure option combinations shared between the Node-hosted compiler
+ * and `prepareNativeExecutable`. Returns the refusal message or null when valid. */
+export function keptExportOptionRefusal(
+  opts: {
+    readonly keepExports?: boolean;
+    readonly ltoExports?: boolean;
+    readonly exportInit?: string;
+    readonly initBodiesPath?: string;
+    readonly threadInstances?: boolean;
+    readonly supportClosure?: boolean;
+    readonly nativeLinkInfo?: boolean;
+  },
+  outputKind: string,
+): string | null {
+  if (opts.ltoExports === true && (opts.keepExports !== true || outputKind !== "llvm")) {
+    return "--lto-exports keeps exports as LLVM IR for an LTO link: it requires --emit=llvm";
+  }
+  if (opts.initBodiesPath !== undefined) {
+    if (
+      opts.exportInit === undefined ||
+      (outputKind !== "llvm" && outputKind !== "asm" && outputKind !== "obj")
+    ) {
+      return "--init-bodies lists the bodies an exported initializer runs: it requires --export-init and --emit=llvm, asm or obj";
+    }
+  }
+  if (
+    opts.exportInit !== undefined &&
+    ((opts.keepExports !== true && outputKind !== "wasm") ||
+      !/^[A-Za-z_][A-Za-z0-9_]*$/.test(opts.exportInit))
+  ) {
+    return "--export-init names the C symbol of a kept-exports module's initializer: it requires --keep-exports or --lto-exports and a C identifier";
+  }
+  if (opts.threadInstances === true && opts.supportClosure !== true) {
+    return "--thread-instances makes a kept-export artifact's runtime one instance per thread, and only an artifact that carries that runtime (--support-closure) owns it: it requires --support-closure";
+  }
+  if (
+    opts.supportClosure === true &&
+    (opts.keepExports !== true ||
+      opts.exportInit === undefined ||
+      opts.ltoExports === true ||
+      opts.nativeLinkInfo === true ||
+      (outputKind !== "llvm" && outputKind !== "obj"))
+  ) {
+    return "--support-closure links the runtime a kept-export artifact reaches into it, and its initializer sets that runtime up: it requires --keep-exports and --export-init with --emit=llvm or obj, and neither --lto-exports nor link information";
+  }
+  return null;
+}
+
+/** Whether emitted LLVM text names a scriptc runtime symbol it does not
+ * define: a function it declares or a global it takes as external. Checks the
+ * emitter's recorded declaration flag in O(1) without decoding spilled parts. */
+export function declaresRuntimeSymbol(llvm: string | readonly TextPart[]): boolean {
+  if (typeof llvm !== "string") {
+    const known = moduleDeclaresRuntimeSymbol(llvm);
+    if (known !== undefined) return known;
+  }
+  const runtime =
+    /^(?:declare [^\n@]*@"?(?:scr|sc)_|@"?(?:scr|sc)_[^\s"]*"? = (?:\w+ )*external\b)/m;
+  return (typeof llvm === "string" ? [llvm] : llvm).some((part) => runtime.test(textOfPart(part)));
 }

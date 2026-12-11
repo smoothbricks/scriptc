@@ -29,6 +29,7 @@ import {
   CRYPTOHASH_T,
   CRYPTOHMAC_T,
   DATE_T,
+  COLLECTION_ITERATORS,
   DYN,
   FOREIGN,
   F64,
@@ -80,6 +81,7 @@ import { isJsSourceFile, isNodeTypesPath, locOf } from "./program.js";
 import { isProvenanceSourceFile } from "./provenance-registry.js";
 import { functionCanReturnUndefined } from "./function-completion.js";
 import { accessorSlotProp, recordTextCodecClass, shapeHasAccessorSlots } from "../ir/ir.js";
+import { reportAfterDispose } from "./dispose-hook.js";
 // typeKey moved to ir/ir.ts (the backend needs it too, for per-type
 // helper interning); re-exported here so frontend call sites keep their
 // import path.
@@ -1458,6 +1460,11 @@ export class UnionRegistry {
    * folding one-level unfoldings in). */
   private readonly recIds = new Map<ts.Type, string>();
   private readonly pendingRec = new Set<string>();
+  /** Pending recursive union placeholders provisionally accepted as a Map key
+   * or Set element while their outer union frame is still mapping. Validated
+   * against isSupportedMapKey before finalizeRecursive and cleared when the
+   * outer union frame unwinds. */
+  private readonly pendingCollectionKeys = new Set<string>();
 
   /** The union id a back-reference to an in-progress union resolves to:
    * reuses the type's persistent recursive id or mints a PLACEHOLDER
@@ -1536,6 +1543,33 @@ export class UnionRegistry {
    * known yet (its outer frame is still mapping, or failed). */
   isPendingPlaceholder(unionId: string): boolean {
     return this.pendingRec.has(unionId);
+  }
+
+  /** Records that a pending recursive union placeholder was accepted
+   * provisionally as a Map key or Set element, so its outer union frame must
+   * verify all finalized arms are supported collection keys. */
+  notePendingCollectionKey(unionId: string): void {
+    this.pendingCollectionKeys.add(unionId);
+  }
+
+  /** Whether the pending placeholder for `t` was used as a Map key or Set
+   * element during its mapping frame. */
+  hasPendingCollectionKey(t: ts.Type): boolean {
+    const id = this.recIds.get(t);
+    return id !== undefined && this.pendingCollectionKeys.has(id);
+  }
+
+  /** Clears the pending collection-key mark for `t` when its mapping frame
+   * unwinds. */
+  clearPendingCollectionKey(t: ts.Type): void {
+    const id = this.recIds.get(t);
+    if (id !== undefined) this.pendingCollectionKeys.delete(id);
+  }
+
+  /** The recursive placeholder id for `t`, if one has been minted. */
+  pendingIdFor(t: ts.Type): string | undefined {
+    const id = this.recIds.get(t);
+    return id !== undefined && this.pendingRec.has(id) ? id : undefined;
   }
 
   /** Completes a recursive placeholder with its canonical arm list and
@@ -1827,6 +1861,8 @@ export function formatIrType(
         return append("Writable");
       case "procStream":
         return append("WriteStream");
+      case "collectionIterator":
+        return append("NativeCollectionIterator");
       case "moduleNs":
         append("module namespace '");
         append(t.moduleId);
@@ -2571,6 +2607,9 @@ export interface TypeMapperCtx {
    * generic instance's type parameters bound. Absent, every protocol type is
    * a generator. */
   asyncProtocolHoldsImplementor?: (element: ts.Type | undefined) => boolean;
+
+  /** Synchronous libraries admit only native collection values into Iterable slots. */
+  libraryCollections?: boolean;
   /** Successful context-free mappings, keyed by the
    * TypeScript server's stable type id. A generated facade can reference the
    * same large record/function type thousands of times; remapping its full
@@ -2734,12 +2773,12 @@ export function noteScopeSensitiveMapping(): void {
  * compared. A mismatch is a miscompile the sharing would have introduced,
  * so the mode throws instead of quietly recomputing: it exists to prove the
  * sharing on a corpus, never to rescue it at run time. `=stats` also prints
- * how many hits it checked when the process exits. */
+ * how many hits it checked each time a build disposes its frontend (dispose-hook.ts). */
 const verifyMemoMode = process.env["SCRIPTC_TYPE_MEMO_VERIFY"] ?? "";
 const verifySharedTypeMemo = verifyMemoMode === "1" || verifyMemoMode === "stats";
 let verifiedSharedHits = 0;
 if (verifyMemoMode === "stats") {
-  process.on("exit", () => {
+  reportAfterDispose(() => {
     process.stderr.write(`[type-memo] verified ${verifiedSharedHits} shared memo hits\n`);
   });
 }
@@ -3060,7 +3099,7 @@ let walkFrames = 0;
 let walkLongest = 0;
 let walkLongestRoot = "";
 if (walkStats || walkMemoVerify) {
-  process.on("exit", () => {
+  reportAfterDispose(() => {
     process.stderr.write(
       `[type-walk] ${walkEntriesServed} entries served, ${walkEntriesVerified} verified, ` +
         `${walkFrames} frames, longest walk ${walkLongest} (${walkLongestRoot}), entries not ` +
@@ -3943,6 +3982,65 @@ function arrayClassBaseType(
   return isJsSourceFile(ts.getSourceFileOfNode(classDecl)) ? { kind: "array", elem: DYN } : null;
 }
 
+/** Element type of a pure user interface that extends `Array<T>` or
+ * `ReadonlyArray<T>` (directly or through a chain of empty interfaces) with
+ * zero own members or extra signatures. Structurally identical to its base
+ * array type — commonly written to give a recursive array a named interface
+ * (`interface NodeList extends ReadonlyArray<Node> {}`). Interfaces that
+ * declare any own member, signature, extra base, or come from stdlib stay
+ * excluded and return null. */
+export function pureArraySubinterfaceElement(
+  type: ts.Type,
+  checker: ts.TypeChecker,
+  isStdlibFile?: (sf: ts.SourceFile) => boolean,
+  seen?: Set<ts.Type>,
+): ts.Type | null {
+  if ((type.flags & ts.TypeFlags.Object) === 0) return null;
+  if (checker.isArrayType(type) || checker.isTupleType(type)) return null;
+  const sym = type.getSymbol();
+  if (
+    sym === undefined ||
+    (sym.flags & ts.SymbolFlags.Interface) === 0 ||
+    (sym.flags & (ts.SymbolFlags.Class | ts.SymbolFlags.TypeLiteral)) !== 0 ||
+    sym.declarations.length === 0
+  ) {
+    return null;
+  }
+  for (const decl of sym.declarations) {
+    if (!ts.isInterfaceDeclaration(decl) || decl.members.nodes.length !== 0) return null;
+    if (isStdlibFile?.(ts.getSourceFileOfNode(decl))) return null;
+  }
+  if (
+    checker.getCallSignatures(type).length > 0 ||
+    checker.getConstructSignatures(type).length > 0
+  ) {
+    return null;
+  }
+  const indexInfos = checker.getIndexInfosOfType(type);
+  if (indexInfos.some((info) => (info.keyType.flags & ts.TypeFlags.Number) === 0)) return null;
+  const visited = seen ?? new Set<ts.Type>();
+  if (visited.has(type)) return null;
+  visited.add(type);
+  const target = type.isTypeReference() ? (type.getTarget() ?? type) : type;
+  const bases = checker.getBaseTypes(target as ts.InterfaceType);
+  if (bases.length !== 1) return null;
+  const base = bases[0]!;
+  const isGenericInstantiation =
+    type.isTypeReference() && checker.getTypeArguments(type as ts.TypeReference).length > 0;
+  if (checker.isArrayType(base)) {
+    if (!isGenericInstantiation) {
+      return checker.getTypeArguments(base as ts.TypeReference)[0] ?? null;
+    }
+    const numInfo = indexInfos.find((info) => (info.keyType.flags & ts.TypeFlags.Number) !== 0);
+    return numInfo?.type ?? null;
+  }
+  const innerElem = pureArraySubinterfaceElement(base, checker, isStdlibFile, visited);
+  if (innerElem === null) return null;
+  if (!isGenericInstantiation) return innerElem;
+  const numInfo = indexInfos.find((info) => (info.keyType.flags & ts.TypeFlags.Number) !== 0);
+  return numInfo?.type ?? null;
+}
+
 export function mapType(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   const shadow = ctx.canonShadow;
   if (shadow === undefined || mapTypeDepth !== 0) return mapTypeEntry(type, ctx);
@@ -4525,6 +4623,15 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   // values are T's.
   const noInferSource = noInferSourceType(type);
   if (noInferSource !== null) return mapType(noInferSource, ctx);
+  // Ambient symbol brands (`T & { readonly [BRAND]: ... }` over a
+  // `declare const BRAND: unique symbol`) and `@scriptc/types` contract
+  // brands: the brand object does not exist at run time, so the value rides
+  // `T`'s native representation. A symbol brand whose key has a run-time value
+  // exists on the value and no representation holds it: no mapping
+  // (runtimeSymbolBrandDiag names it).
+  if (runtimeSymbolBrandKey(type, checker) !== null) return null;
+  const unbranded = stripPhantomBrand(type, checker);
+  if (unbranded !== null) return mapType(unbranded, ctx);
   // Inside an erased generic signature or body, every type that mentions
   // an erased type parameter is `unknown` (`T[]`, `Map<string, T>`,
   // `[A, B]`, `T[K]`, callbacks over `T`): its values cross through the
@@ -4890,8 +4997,14 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   // Date (scalar-backed but identity-bearing in JS) and the other opaque
   // handles stay unsupported as array elements; ordinary Date locals,
   // params, fixed record/tuple fields, and promise payloads are supported.
-  if (checker.isArrayType(widened)) {
-    const elemTs = checker.getTypeArguments(widened as ts.TypeReference)[0];
+  const isDirectArray = checker.isArrayType(widened);
+  const subArrayElem = isDirectArray
+    ? null
+    : pureArraySubinterfaceElement(widened, checker, ctx.isStdlibFile);
+  if (isDirectArray || subArrayElem !== null) {
+    const elemTs = isDirectArray
+      ? checker.getTypeArguments(widened as ts.TypeReference)[0]
+      : subArrayElem!;
     if (!elemTs) return null;
     let elem = mapType(elemTs, ctx);
     // `undefined[]` (sparse literals — `[,]` — and explicit annotations):
@@ -5922,11 +6035,18 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     const args = checker.getTypeArguments(widened as ts.TypeReference);
     if (args.length !== 2) return null;
     const key = (args[0]!.flags & ts.TypeFlags.Any) !== 0 ? DYN : mapType(args[0]!, ctx);
-    if (
-      !key ||
+    if (!key) return null;
+    if (key.kind === "union" && ctx.unions.isPendingPlaceholder(key.unionId)) {
+      // Recursive union keys (`type V = string | Map<V, V>`) have no arms yet
+      // while the outer union is mapping; defer the key-domain check to
+      // finalizeRecursive so every finalized arm is validated before the union
+      // becomes visible.
+      ctx.unions.notePendingCollectionKey(key.unionId);
+    } else if (
       !isSupportedMapKey(key, key.kind === "union" ? ctx.unions.get(key.unionId)?.arms : undefined)
-    )
+    ) {
       return null;
+    }
     const value = (args[1]!.flags & ts.TypeFlags.Any) !== 0 ? DYN : mapType(args[1]!, ctx);
     if (!value || !isSupportedMapValue(value)) return null;
     return mapOf(key, value);
@@ -5945,14 +6065,17 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     const args = checker.getTypeArguments(widened as ts.TypeReference);
     if (args.length !== 1) return null;
     const elem = (args[0]!.flags & ts.TypeFlags.Any) !== 0 ? DYN : mapType(args[0]!, ctx);
-    if (
-      !elem ||
+    if (!elem) return null;
+    if (elem.kind === "union" && ctx.unions.isPendingPlaceholder(elem.unionId)) {
+      ctx.unions.notePendingCollectionKey(elem.unionId);
+    } else if (
       !isSupportedSetElem(
         elem,
         elem.kind === "union" ? ctx.unions.get(elem.unionId)?.arms : undefined,
       )
-    )
+    ) {
       return null;
+    }
     return setOf(elem);
   }
   const collectionView = mapCollectionView(widened, ctx);
@@ -6050,6 +6173,12 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   // their own `ScriptcBufferView`, so the Node signatures a program never
   // wrote do not change shape with it.
   if (isLibInterface("ArrayBufferView")) return DYN;
+  // ReadonlyUint8Array (@scriptc/types) is a Uint8Array seen through its
+  // readers alone: the value is the Uint8Array it views, so it rides the same
+  // native bytes. Provenance, not the name: a program's own interface of that
+  // name maps as a record like any other.
+  if (psym !== undefined && psym.declarations.some(isReadonlyUint8ArrayDeclaration))
+    return bytesOf("u8");
   if (isStdlibInterface("Uint8Array")) return bytesOf("u8");
   if (isStdlibInterface("Uint32Array")) return bytesOf("u32");
   if (isStdlibInterface("Uint8ClampedArray")) return bytesOf("u8c");
@@ -6943,6 +7072,19 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     if (!inner) return null;
     return { kind: "promise", inner };
   }
+  if (
+    ctx.libraryCollections === true &&
+    (isStdlibInterface("Iterator") ||
+      isStdlibInterface("IterableIterator") ||
+      isStdlibInterface("MapIterator") ||
+      isStdlibInterface("SetIterator")) &&
+    widened.isTypeReference()
+  ) {
+    const arg = checker.getTypeArguments(widened)[0];
+    const elem = arg ? mapType(arg, ctx) : null;
+    if (elem?.kind === "f64" || elem?.kind === "string" || elem?.kind === "bool")
+      return COLLECTION_ITERATORS[elem.kind];
+  }
   // Native collection iterators use checked runtime iterator objects, and a
   // web stream's async iterator is the runtime's iterator object too.
   if (
@@ -7055,7 +7197,7 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   if (isStdlibInterface("Iterable")) {
     const arg = checker.getTypeArguments(widened as ts.TypeReference)[0];
     const elem = arg ? mapType(arg, ctx) : null;
-    return elem ? iterableUnionType(elem, ctx.shapes, unions) : null;
+    return elem ? iterableUnionType(elem, ctx.shapes, unions, ctx.libraryCollections) : null;
   }
   // IteratorResult<T, TReturn> — the checker's type of `g.next()` (an
   // alias for IteratorYieldResult<T> | IteratorReturnResult<TReturn>):
@@ -8418,7 +8560,12 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
           (part.getSymbol()?.declarations.some((d) => ctx.isStdlibFile(d.getSourceFile())) ?? false)
         );
       };
-      const hasArrayPart = parts.some((part) => checker.isArrayType(part) || matchArray(part));
+      const hasArrayPart = parts.some(
+        (part) =>
+          checker.isArrayType(part) ||
+          pureArraySubinterfaceElement(part, checker, ctx.isStdlibFile) !== null ||
+          matchArray(part),
+      );
       // Subtype reduction removes every arm assignable to `{}`, so a union
       // that keeps another non-nullish arm beside an empty literal's `{}`
       // was not reduced: that `{}` arm holds only the literal's objects.
@@ -8658,6 +8805,14 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
         // same ts.Type answers differently per instantiation — so
         // recursive generic-open unions stay fenced.
         if (contextResolutions !== sensitivityAtEntry) return null;
+        const pendingId = unions.pendingIdFor(widened);
+        if (
+          pendingId !== undefined &&
+          unions.hasPendingCollectionKey(widened) &&
+          !isSupportedMapKey({ kind: "union", unionId: pendingId }, mergedArms)
+        ) {
+          return null;
+        }
         return {
           kind: "union",
           unionId: unions.finalizeRecursive(widened, mergedArms, discriminant),
@@ -8665,6 +8820,7 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
       }
       return { kind: "union", unionId: unions.intern(mergedArms, discriminant) };
     } finally {
+      unions.clearPendingCollectionKey(widened);
       unions.inProgress.delete(widened);
       if (unions.recursivePending(widened)) {
         abandonRecursive(ctx, widened, true, shapesMark, unionsMark);
@@ -10927,13 +11083,14 @@ export function iterableUnionType(
   elem: IrType,
   shapes: ShapeRegistry,
   unions: UnionRegistry,
+  collectionsOnly = false,
 ): IrType | null {
   if (elem.kind === "void" || elem.kind === "generator" || !isSupportedArrayElem(elem)) return null;
-  if (!genResultRecord(elem, VOID, shapes, unions)) return null;
-  const arms: IrType[] = [
-    { kind: "array", elem },
-    { kind: "generator", yieldT: elem, retT: VOID, nextT: UNDEFINED_T },
-  ];
+  const arms: IrType[] = [{ kind: "array", elem }];
+  if (!collectionsOnly) {
+    if (!genResultRecord(elem, VOID, shapes, unions)) return null;
+    arms.push({ kind: "generator", yieldT: elem, retT: VOID, nextT: UNDEFINED_T });
+  }
   const elemArms = elem.kind === "union" ? unions.get(elem.unionId)?.arms : undefined;
   if (isSupportedSetElem(elem, elemArms)) arms.push({ kind: "set", elem });
   if (elem.kind === "string") arms.push(STRING);
@@ -10953,6 +11110,9 @@ export function iterableUnionType(
     )
       arms.push({ kind: "map", key: k.type, value: v.type });
   }
+  if (collectionsOnly && (elem.kind === "f64" || elem.kind === "bool" || elem.kind === "string"))
+    arms.push(COLLECTION_ITERATORS[elem.kind]);
+  if (arms.length === 1) return arms[0]!;
   sortArms(arms);
   return { kind: "union", unionId: unions.intern(arms) };
 }
@@ -11547,6 +11707,253 @@ function mapErrorMetadataIntersection(type: ts.Type, ctx: TypeMapperCtx): IrType
  * with a class identity, call/construct/index signature, accessor, or a
  * non-literal value field might describe runtime behavior, so it retains the
  * SC2008 refusal instead of borrowing the primitive representation. */
+/** Whether `part` is shaped like a brand object: every member is a
+ * double-underscore tag property (`__*`) or a symbol-keyed property
+ * (`__@...`), with no call/construct/index signatures, no class identity,
+ * and no accessors. Never matches objects with real data fields. */
+function isBrandObject(part: ts.Type, checker: ts.TypeChecker): boolean {
+  if ((part.flags & ts.TypeFlags.Object) === 0) return false;
+  const sym = part.getSymbol();
+  if (sym !== undefined && (sym.flags & ts.SymbolFlags.Class) !== 0) return false;
+  if (
+    checker.getCallSignatures(part).length > 0 ||
+    checker.getConstructSignatures(part).length > 0 ||
+    checker.getIndexInfosOfType(part).length > 0
+  ) {
+    return false;
+  }
+  const props = checker.getPropertiesOfType(part);
+  if (props.length === 0) return false;
+  return props.every(
+    (prop) =>
+      (prop.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)) === 0 &&
+      ts.symbolName(prop).startsWith("__"),
+  );
+}
+
+function isBrandMarkerType(
+  value: ts.Type,
+  checker: ts.TypeChecker,
+  seen = new Set<ts.Type>(),
+): boolean {
+  if (
+    value.flags &
+    (ts.TypeFlags.StringLiteral |
+      ts.TypeFlags.NumberLiteral |
+      ts.TypeFlags.BigIntLiteral |
+      ts.TypeFlags.BooleanLiteral |
+      ts.TypeFlags.UniqueESSymbol |
+      ts.TypeFlags.EnumLiteral |
+      ts.TypeFlags.Never |
+      ts.TypeFlags.Undefined |
+      ts.TypeFlags.Void |
+      ts.TypeFlags.Null)
+  ) {
+    return true;
+  }
+  if (value.isUnionType()) {
+    return ts.constituentTypes(value).every((part) => isBrandMarkerType(part, checker, seen));
+  }
+  if ((value.flags & ts.TypeFlags.Object) === 0 || seen.has(value)) return false;
+  const sym = value.getSymbol();
+  if (sym !== undefined && (sym.flags & ts.SymbolFlags.Class) !== 0) return false;
+  if (
+    checker.getCallSignatures(value).length > 0 ||
+    checker.getConstructSignatures(value).length > 0 ||
+    checker.getIndexInfosOfType(value).length > 0
+  ) {
+    return false;
+  }
+  const props = checker.getPropertiesOfType(value);
+  if (props.length === 0) return false;
+  seen.add(value);
+  const ok = props.every(
+    (prop) =>
+      (prop.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)) === 0 &&
+      isBrandMarkerType(checker.getTypeOfSymbol(prop), checker, seen),
+  );
+  seen.delete(value);
+  return ok;
+}
+
+function isBrandMemberNameNode(name: ts.PropertyName): boolean {
+  if (ts.isIdentifier(name)) return name.text.startsWith("__");
+  if (ts.isStringLiteral(name)) return name.text.startsWith("__");
+  return ts.isComputedPropertyName(name);
+}
+
+/** Whether `node` is a type literal or interface declaring only brand members
+ * (`__*` or computed symbol property signatures, with no data fields,
+ * accessors, methods, or call/construct/index signatures). */
+function isPureBrandContainer(node: ts.Node, checker: ts.TypeChecker): boolean {
+  if (ts.isTypeLiteralNode(node)) {
+    const members = node.members.nodes;
+    if (members.length === 0) return false;
+    return members.every(
+      (m) => ts.isPropertySignatureDeclaration(m) && isBrandMemberNameNode(m.name),
+    );
+  }
+  if (ts.isInterfaceDeclaration(node)) {
+    const members = node.members.nodes;
+    if (members.length === 0) return false;
+    if (
+      !members.every((m) => ts.isPropertySignatureDeclaration(m) && isBrandMemberNameNode(m.name))
+    ) {
+      return false;
+    }
+    if (node.heritageClauses === undefined || node.heritageClauses.nodes.length === 0) {
+      return true;
+    }
+    return isBrandObject(checker.getTypeAtLocation(node), checker);
+  }
+  return false;
+}
+
+/** Whether `prop` is a nominal brand property whose declarations all sit inside
+ * pure brand containers (`{ __brand: B }`, `{ readonly __tag: "T" }`, etc.)
+ * and whose instantiated type is a brand marker. Decided from the property's
+ * own declarations rather than the enclosing type's shape so mapped types
+ * (`Readonly<U>`, `Required<U>`, `Omit<U, ...>`), `interface extends`, spreads,
+ * and rest patterns keep the field optional (`T | undefined`) instead of
+ * rejecting absent brand slots at runtime while real runtime values (such as
+ * `{ id: 1, __typename: "User" }`) are preserved when written. */
+function isPureBrandProperty(prop: ts.Symbol, fieldTs: ts.Type, checker: ts.TypeChecker): boolean {
+  const name = ts.symbolName(prop);
+  if (!name.startsWith("__") || name.startsWith("__@")) return false;
+  if ((prop.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)) !== 0) return false;
+  if (prop.declarations.length === 0) return false;
+  if (!isBrandMarkerType(fieldTs, checker)) return false;
+  return prop.declarations.every(
+    (d) =>
+      ts.isPropertySignatureDeclaration(d) &&
+      d.parent !== undefined &&
+      isPureBrandContainer(d.parent, checker),
+  );
+}
+
+/** Whether `part` is a pure phantom brand object type: every member is either
+ * a symbol-keyed property whose key has no run-time value
+ * (`declare const BRAND: unique symbol`) or a contract brand property declared
+ * by `@scriptc/types`. String-named `__*` application fields such as
+ * `{ __typename: "User" }` are real runtime data properties and are never
+ * erased. */
+function isPhantomBrandObject(part: ts.Type, checker: ts.TypeChecker): boolean {
+  if (!isBrandObject(part, checker)) return false;
+  return checker.getPropertiesOfType(part).every((prop) => {
+    const name = ts.symbolName(prop);
+    if (name.startsWith("__@")) {
+      return symbolBrandKey(prop, checker)?.runtime === false;
+    }
+    return (
+      prop.declarations.length > 0 &&
+      prop.declarations.every((d) => CONTRACT_TYPES_FILE.test(ts.getSourceFileOfNode(d).fileName))
+    );
+  });
+}
+
+/** Whether `variable` is exported from a declaration file (`.d.ts`/`.d.cts`/`.d.mts`),
+ * meaning it types a JS-backed runtime symbol exported by a companion module
+ * rather than a type-only ambient marker. */
+function isDeclarationFileExportedSymbol(
+  variable: ts.VariableDeclaration,
+  key: ts.Symbol,
+  checker: ts.TypeChecker,
+): boolean {
+  const sf = ts.getSourceFileOfNode(variable);
+  if (!sf.isDeclarationFile) return false;
+  const list = variable.parent;
+  const stmt = list !== undefined && ts.isVariableDeclarationList(list) ? list.parent : undefined;
+  if (
+    stmt !== undefined &&
+    ts.isVariableStatement(stmt) &&
+    stmt.modifiers?.nodes?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) === true
+  ) {
+    return true;
+  }
+  const modSym = checker.getSymbolAtLocation(sf);
+  if (modSym !== undefined) {
+    for (const exp of checker.getExportsOfModule(modSym)) {
+      const target = (exp.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(exp) : exp;
+      if (target === key) return true;
+    }
+  }
+  return false;
+}
+
+/** The program variable that keys the symbol-keyed property `prop`, and
+ * whether it has a run-time value (an initializer, or an exported declaration
+ * in a `.d.ts` file backed by a JavaScript module). Null when a declaration
+ * names its key otherwise (a well-known symbol, a computed expression), or
+ * the declarations disagree. */
+function symbolBrandKey(
+  prop: ts.Symbol,
+  checker: ts.TypeChecker,
+): { name: string; runtime: boolean } | null {
+  let found: { name: string; runtime: boolean } | null = null;
+  for (const declaration of prop.declarations) {
+    const name =
+      ts.isPropertySignatureDeclaration(declaration) || ts.isPropertyAssignment(declaration)
+        ? declaration.name
+        : undefined;
+    if (!ts.isComputedPropertyName(name) || !ts.isIdentifier(name.expression)) return null;
+    let key = checker.getSymbolAtLocation(name.expression);
+    if (key !== undefined && key.flags & ts.SymbolFlags.Alias) key = checker.getAliasedSymbol(key);
+    const variable = key?.valueDeclaration;
+    if (key === undefined || variable === undefined || !ts.isVariableDeclaration(variable)) {
+      return null;
+    }
+    const runtime =
+      variable.initializer !== undefined || isDeclarationFileExportedSymbol(variable, key, checker);
+    if (found !== null && found.runtime !== runtime) return null;
+    found = { name: name.expression.text, runtime };
+  }
+  return found;
+}
+
+/** The key of a run-time symbol brand an object type carries: an
+ * intersection part shaped like a brand object with a member whose symbol
+ * key has a run-time value. No record representation holds such a member
+ * (record shapes have no symbol-keyed fields), so such a type is refused
+ * rather than erased. A primitive part cannot hold any property, so a
+ * primitive brand stays the primitive's. Null when `type` carries none. */
+export function runtimeSymbolBrandKey(type: ts.Type, checker: ts.TypeChecker): string | null {
+  if (!type.isIntersectionType()) return null;
+  const parts = ts.constituentTypes(type);
+  if (parts.some((part) => (part.flags & ts.TypeFlags.Object) === 0)) return null;
+  for (const part of parts) {
+    if (!isBrandObject(part, checker)) continue;
+    for (const prop of checker.getPropertiesOfType(part)) {
+      const key = ts.symbolName(prop).startsWith("__@") ? symbolBrandKey(prop, checker) : null;
+      if (key?.runtime === true) return key.name;
+    }
+  }
+  return null;
+}
+
+/** Unwrap phantom brand intersections such as
+ * `DataView & { readonly [BRAND]: true }` over an ambient `unique symbol` or a
+ * `@scriptc/types` contract brand. Returns the single underlying runtime type
+ * `T`, or `null` if `type` is not a pure phantom brand intersection. */
+export function stripPhantomBrand(type: ts.Type, checker: ts.TypeChecker): ts.Type | null {
+  if (!type.isIntersectionType()) return null;
+  const nonBrand: ts.Type[] = [];
+  let strippedBrand = false;
+  const collect = (t: ts.Type): void => {
+    if (t.isIntersectionType()) {
+      for (const part of ts.constituentTypes(t)) collect(part);
+      return;
+    }
+    if (isPhantomBrandObject(t, checker)) {
+      strippedBrand = true;
+      return;
+    }
+    nonBrand.push(t);
+  };
+  collect(type);
+  if (!strippedBrand || nonBrand.length !== 1) return null;
+  return nonBrand[0]!;
+}
+
 function mapBrandedPrimitiveIntersection(widened: ts.Type, ctx: TypeMapperCtx): IrType | null {
   if (!widened.isIntersectionType()) return null;
   const { checker, resolveTypeParam, resolveTypeParamTs } = ctx;
@@ -11671,6 +12078,19 @@ export function noInferSourceType(type: ts.Type): ts.Type | null {
 /** The declaration file of @scriptc/types (installed, pnpm-linked or the
  * workspace package). */
 const CONTRACT_TYPES_FILE = /[\\/](?:@scriptc[\\/]types|packages[\\/]types)[\\/]index\.d\.ts$/;
+
+/** Whether `decl` is @scriptc/types' ReadonlyUint8Array or one of its
+ * members: the view whose value is the Uint8Array it views, so its members
+ * are that Uint8Array's. */
+export function isReadonlyUint8ArrayDeclaration(decl: ts.Node): boolean {
+  const owner = ts.isInterfaceDeclaration(decl) ? decl : decl.parent;
+  return (
+    owner !== undefined &&
+    ts.isInterfaceDeclaration(owner) &&
+    owner.name.text === "ReadonlyUint8Array" &&
+    CONTRACT_TYPES_FILE.test(ts.getSourceFileOfNode(owner).fileName)
+  );
+}
 
 /** `Immutable<T>` over a class, interface or object literal type resolves to
  * a mapped type declared in @scriptc/types; TypeScript drops the alias, but
@@ -13284,10 +13704,19 @@ function mapRecordTypeInner(
 
       // an options record with `signal?: AbortSignal` must not turn its
 
+      const propName = ts.symbolName(p);
+      let fieldOptional = optionalCheckedDyn(p, pt);
+      if (isPureBrandProperty(p, fieldTs, checker)) {
+        if (pt.kind === "dyn") {
+          fieldOptional = true;
+        } else {
+          pt = withUndefinedArm(pt, ctx.unions) ?? pt;
+        }
+      }
       fields.push({
-        name: ts.symbolName(p),
+        name: propName,
         type: pt,
-        ...(optionalCheckedDyn(p, pt) ? { optional: true as const } : {}),
+        ...(fieldOptional ? { optional: true as const } : {}),
       });
     }
     // getPropertiesOfType yields DECLARATION order (interface/alias/literal
@@ -13647,14 +14076,22 @@ export function describeComponentBlocker(
 
   // Arrays: the element is the failure by construction (a mappable element
   // makes the array map).
-  if (checker.isArrayType(widened)) {
-    const elemTs = checker.getTypeArguments(widened as ts.TypeReference)[0];
-    if (elemTs === undefined) return null;
-    const elem = mapType(elemTs, ctx);
-    if (!elem) {
-      return `the array shape is supported, but its element type '${text(elemTs)}' does not compile${slotReason(elemTs, ctx, depth, seen)}`;
+  {
+    const directArray = checker.isArrayType(widened);
+    const subElem = directArray
+      ? null
+      : pureArraySubinterfaceElement(widened, checker, ctx.isStdlibFile);
+    if (directArray || subElem !== null) {
+      const elemTs = directArray
+        ? checker.getTypeArguments(widened as ts.TypeReference)[0]
+        : subElem!;
+      if (elemTs === undefined) return null;
+      const elem = mapType(elemTs, ctx);
+      if (!elem) {
+        return `the array shape is supported, but its element type '${text(elemTs)}' does not compile${slotReason(elemTs, ctx, depth, seen)}`;
+      }
+      return `the array shape is supported, but '${text(elemTs)}' elements have no array representation yet`;
     }
-    return `the array shape is supported, but '${text(elemTs)}' elements have no array representation yet`;
   }
 
   // Tuples: name the first element whose type does not map. Optional/rest
@@ -13893,6 +14330,10 @@ function innerBlockedMember(
   if (checker.isArrayType(t)) {
     const elem = checker.getTypeArguments(t as ts.TypeReference)[0];
     return elem === undefined ? here : step("[]", elem);
+  }
+  const subElem = pureArraySubinterfaceElement(t, checker, ctx.isStdlibFile);
+  if (subElem !== null) {
+    return step("[]", subElem);
   }
   const symbol = t.getSymbol();
   if (

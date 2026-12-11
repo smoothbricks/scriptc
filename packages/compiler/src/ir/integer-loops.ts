@@ -140,6 +140,37 @@ function constantStep(update: IrStmt | null, id: string): number | null {
   return Number.isSafeInteger(step) && step !== 0 && Math.abs(step) <= 2147483647 ? step : null;
 }
 
+/** The largest int32. */
+const INT32_MAX = 2 ** 31 - 1;
+
+/** `c = (c + k) | 0` for a positive literal `k`, as the step `k`. The
+ * update writes ToInt32 of the sum, which equals the sum exactly when the
+ * sum is an int32. A driver that starts at an int32 and steps only below a
+ * limit `lim` with `lim - 1 + k <= INT32_MAX` (`lim + k <= INT32_MAX` for
+ * `<=`) therefore never takes another value than `c += k` would. */
+function wrappingStep(update: IrStmt | null, id: string): number | null {
+  if (
+    update?.kind !== "assign" ||
+    update.localId !== id ||
+    update.value.kind !== "bin" ||
+    update.value.op !== "|" ||
+    update.value.right.kind !== "numLit" ||
+    update.value.right.value !== 0
+  )
+    return null;
+  const sum = update.value.left;
+  if (
+    sum.kind !== "bin" ||
+    sum.op !== "+" ||
+    sum.left.kind !== "varRef" ||
+    sum.left.localId !== id ||
+    sum.right.kind !== "numLit"
+  )
+    return null;
+  const step = sum.right.value;
+  return Number.isSafeInteger(step) && step > 0 && step <= INT32_MAX ? step : null;
+}
+
 /** Pure initial values may be evaluated again on a fallback path. Bounds
  * additionally have to remain invariant throughout the loop. An array length
  * is hoisted from a condition only when `stableLength` proves the loop never
@@ -259,6 +290,15 @@ export function matchIntegerCountedForLoop(
     const steps = updates.map((u) => constantStep(u, id)).filter((v) => v !== null);
     return steps.length === 1 ? steps[0]! : null;
   };
+  // The driver alone may also step as `c = (c + k) | 0` (wrappingStep). It
+  // is then held to an int32 start and to limits under which every update
+  // it executes is the exact `c + k`.
+  const wrapStepOf = (id: string): number | null => {
+    const steps = updates.map((u) => wrappingStep(u, id)).filter((v) => v !== null);
+    return steps.length === 1 ? steps[0]! : null;
+  };
+  const driverWraps = driver !== null && stepOf(driver) === null;
+  const startBound = driverWraps ? Math.min(driverBound, INT32_MAX) : driverBound;
   // A counter's start is a stable integer that refers to no counter. An
   // unproven start is tested at run time, on a versioned loop.
   const counterStart = (
@@ -274,13 +314,17 @@ export function matchIntegerCountedForLoop(
         ? { min: start.value, max: start.value }
         : ranges.get(start);
     const guarded = !known && start.kind !== "numLit" && start.type.kind === "f64";
-    const bound = id === driver ? driverBound : Number.MAX_SAFE_INTEGER;
+    const wraps = id === driver && driverWraps;
+    const bound = id === driver ? startBound : Number.MAX_SAFE_INTEGER;
     const range = guarded ? { min: -bound, max: bound } : known;
-    const step = stepOf(id);
+    const [low, high] = wraps
+      ? [-(2 ** 31), INT32_MAX]
+      : [-Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER];
+    const step = wraps ? wrapStepOf(id) : stepOf(id);
     if (
       !range ||
-      range.min < -Number.MAX_SAFE_INTEGER ||
-      range.max > Number.MAX_SAFE_INTEGER ||
+      range.min < low ||
+      range.max > high ||
       !counterIds.every((counter) => stableLoopValue(start, locals, stmt.body, false, counter)) ||
       step === null ||
       writesLocal(stmt.body, id)
@@ -332,7 +376,12 @@ export function matchIntegerCountedForLoop(
     );
   if (!stableLoopValue(limit, locals, stmt.body, true, local.id, stableLength)) return null;
   const inclusive = op === "<=" || op === ">=";
-  const limitBound = driverBound === Number.MAX_SAFE_INTEGER ? 2 ** 53 : driverBound;
+  // A wrapping driver's last update runs at `lim - 1` (`lim` for `<=`):
+  // `lim - 1 + step <= INT32_MAX` keeps every update exact.
+  const limitBound = Math.min(
+    driverBound === Number.MAX_SAFE_INTEGER ? 2 ** 53 : driverBound,
+    driverWraps ? INT32_MAX + 1 - step : Infinity,
+  );
   const guardLimit =
     step > 0 ? limitBound - (inclusive ? 1 : 0) : -limitBound + (inclusive ? 1 : 0);
   const boundRange =
@@ -486,9 +535,27 @@ export function matchIntegerCountedForLoop(
       if ((numeric || e.method === "get") && offset && counter(offset)) useful = true;
     }
     if (
+      e.kind === "call" &&
+      e.callee.startsWith("%bytes.idxOr.") &&
+      e.args.length === 2 &&
+      e.args[0]!.type.kind === "bytes" &&
+      counter(e.args[1]!)
+    )
+      useful = true;
+    if (
       e.kind === "libCall" &&
       (e.fn === "math.imul" || e.fn === "math.clz32") &&
       e.args.some((arg) => counter(arg))
+    )
+      useful = true;
+    if (
+      e.kind === "libCall" &&
+      (((e.fn === "bigint.dataViewGet" ||
+        e.fn === "bigint.bufferRead" ||
+        e.fn === "bigint.dataViewSet") &&
+        e.args.length === 4 &&
+        counter(e.args[1]!)) ||
+        (e.fn === "bigint.bufferWrite" && e.args.length === 5 && counter(e.args[2]!)))
     )
       useful = true;
     // A string read at the counter indexes with the integer directly.
@@ -535,7 +602,7 @@ export function matchIntegerCountedForLoop(
     guarded,
     limitGuarded,
     startGuarded,
-    startBound: driverBound,
+    startBound,
     guardLimit,
     range,
     followers,
@@ -695,6 +762,30 @@ export function steppedLoopCounter(
     return { ref: side, step };
   }
   return null;
+}
+
+/** The counter of a `for` loop that declares it as 0 and counts it by 1
+ * (`i++`, `i += 1`, `i = i + 1` or `i = (i + 1) | 0`) while `i < limit`,
+ * when nothing else in the loop writes it and no closure can (it is not
+ * boxed). Each iteration then runs at the next count, and the loop runs
+ * about `limit` times; `limit` itself is re-read on each test and may
+ * change, so the count is a hint, not a proven trip count (the integer
+ * loops' matchers prove one). */
+export function unitLoopCounter(
+  stmt: IrStmt & { kind: "for" },
+  locals: ReadonlyMap<string, IrLocal>,
+): { localId: string; limit: IrExpr } | null {
+  const init = stmt.init;
+  const cond = stmt.cond;
+  if (init?.kind !== "varDecl" || init.init?.kind !== "numLit" || init.init.value !== 0)
+    return null;
+  const id = init.localId;
+  if (locals.get(id)?.boxed === true) return null;
+  if (cond?.kind !== "bin" || cond.op !== "<" || cond.left.kind !== "varRef") return null;
+  if (cond.left.localId !== id) return null;
+  if ((constantStep(stmt.update, id) ?? wrappingStep(stmt.update, id)) !== 1) return null;
+  if (writesLocal(stmt.body, id)) return null;
+  return { localId: id, limit: cond.right };
 }
 
 function isUnitIncrement(update: IrStmt | null, localId: string): boolean {

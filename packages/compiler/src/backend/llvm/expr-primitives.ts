@@ -5,6 +5,7 @@ import {
   emitInlineArrayView,
   inlineFieldTail,
 } from "./inline-arrays.js";
+import { emitDynCheckedArrayGet } from "./live-array-access.js";
 import { InternalCompilerError } from "../../errors.js";
 import { matchStringSelfConcat, undefinedArmTag } from "../../ir/analysis.js";
 import {
@@ -18,6 +19,8 @@ import { mangleRecordClone, mangleRecordNew } from "../mangle.js";
 import { arrNewCall, elemAccess } from "./shapes.js";
 import { LlvmUnsupportedError } from "./unsupported.js";
 import { offsetIndex } from "./expr-bytes.js";
+import { emitUInt64ToUint32, isUInt64ToF64 } from "./uint64-values.js";
+import { emitUnboxedRecordGet } from "./record-union-abi.js";
 import type { LlvmEmitterContext, ExprOf, LlValue } from "./expr-context.js";
 
 import {
@@ -76,6 +79,8 @@ import {
   markWrappingOperands,
 } from "./wrapping-sums.js";
 import { emitPowF64, emitPowerOfTwoQuotient, isPowerOfTwoCall } from "./lib-filesystem.js";
+import { boxUInt64, emitUInt64, emitUInt64Compare } from "./uint64-values.js";
+import { mangleLocal } from "../mangle.js";
 
 /** The signed integer predicates of the number compares. */
 const INTEGER_COMPARES: Record<string, string> = {
@@ -113,8 +118,14 @@ function emitIntegerOrNaNCompare(
   const lr = li?.range ?? integerOrNaNRange(host, e.left),
     rr = ri?.range ?? integerOrNaNRange(host, e.right);
   if (!lr || !rr) return null;
-  const signed = withinInt32(lr) && withinInt32(rr);
-  if (!signed && !(withinUint32(lr) && withinUint32(rr))) return null;
+  const lSigned = withinInt32(lr);
+  const rSigned = withinInt32(rr);
+  const lUnsigned = withinUint32(lr);
+  const rUnsigned = withinUint32(rr);
+  const signed32 = lSigned && rSigned;
+  const unsigned32 = lUnsigned && rUnsigned;
+  const mixed64 = !signed32 && !unsigned32 && (lSigned || lUnsigned) && (rSigned || rUnsigned);
+  if (!signed32 && !unsigned32 && !mixed64) return null;
   const bits = (value: LlValue, integer: LlInteger | null): string | undefined =>
     integer ? narrowInteger(host, integer) : value.uint32;
   const left = bits(l, li),
@@ -122,18 +133,33 @@ function emitIntegerOrNaNCompare(
   if (left === undefined || right === undefined) return null;
   const B = host.B;
   const compare = B.tmp();
-  B.line(
-    `${compare} = icmp ${(signed ? INTEGER_COMPARES : UNSIGNED_COMPARES)[e.op]} i32 ${left}, ${right}`,
-  );
+  if (mixed64) {
+    const lw = l.nanInteger && !li ? l.nanInteger : B.tmp();
+    if (lw !== l.nanInteger || li)
+      B.line(`${lw} = ${lSigned ? "sext" : "zext"} i32 ${left} to i64`);
+    const rw = r.nanInteger && !ri ? r.nanInteger : B.tmp();
+    if (rw !== r.nanInteger || ri)
+      B.line(`${rw} = ${rSigned ? "sext" : "zext"} i32 ${right} to i64`);
+    B.line(`${compare} = icmp ${INTEGER_COMPARES[e.op]} i64 ${lw}, ${rw}`);
+  } else {
+    B.line(
+      `${compare} = icmp ${(signed32 ? INTEGER_COMPARES : UNSIGNED_COMPARES)[e.op]} i32 ${left}, ${right}`,
+    );
+  }
   let result = compare;
   for (const [value, integer] of [
     [l, li],
     [r, ri],
   ] as const) {
-    if (integer) continue;
-    const ordered = B.tmp(),
-      combined = B.tmp();
-    B.line(`${ordered} = fcmp ord double ${value.name}, 0.0`);
+    if (integer || value.ordered === "true") continue;
+    const ordered =
+      value.ordered ??
+      (() => {
+        const t = B.tmp();
+        B.line(`${t} = fcmp ord double ${value.name}, 0.0`);
+        return t;
+      })();
+    const combined = B.tmp();
     if (e.op === "!==") {
       const unordered = B.tmp();
       B.line(`${unordered} = xor i1 ${ordered}, true`);
@@ -219,6 +245,16 @@ export function emitLiteralExpr(
         const bits = B.tmp();
         B.line(`${bits} = load i32, ptr ${host.binding(e.localId).slot}`);
         return host.int32LocalValue(e.localId, bits, e.type);
+      }
+      if (host.uint64Locals.has(e.localId)) {
+        const bits = B.tmp();
+        B.line(`${bits} = load i64, ptr %${mangleLocal(e.localId)}`);
+        return boxUInt64(host, bits, e.type);
+      }
+      if (host.unboxedRecordUnionLocals.has(e.localId)) {
+        throw new InternalCompilerError(
+          `llvm emitter bug: emitExpr reached unboxed record-union local "${e.localId}"`,
+        );
       }
       const b = host.binding(e.localId);
       if (b.kind === "global") host.checkGlobalTdz(e.localId);
@@ -367,6 +403,18 @@ export function emitOperatorExpr(
   const B = host.B;
   switch (e.kind) {
     case "bin": {
+      // Unboxed UInt64 relational comparisons: `bigint.cmp(a, b) <op> 0` -> `icmp ult/ule/ugt/uge i64`.
+      if (
+        (e.op === "<" || e.op === "<=" || e.op === ">" || e.op === ">=") &&
+        e.left.kind === "libCall" &&
+        e.left.fn === "bigint.cmp" &&
+        e.left.args.length === 2 &&
+        e.right.kind === "numLit" &&
+        e.right.value === 0
+      ) {
+        const cmp = emitUInt64Compare(host, e.op, e.left.args[0]!, e.left.args[1]!);
+        if (cmp !== null) return { name: cmp, type: e.type };
+      }
       // UTF-8 and UTF-16 disagree on length, but agree exactly on zero.
       // A literal comparison has no second operand effects; evaluate the
       // receiver once and keep its normal ownership through the load.
@@ -419,6 +467,46 @@ export function emitOperatorExpr(
       let preLeft: LlValue | null = null;
       let preRight: LlValue | null = null;
       if (isBitwiseOp(e.op)) {
+        if (
+          e.left.type.kind === "f64" &&
+          e.right.type.kind === "f64" &&
+          (isUInt64ToF64(host, e.left) || isUInt64ToF64(host, e.right))
+        ) {
+          const left =
+            emitUInt64ToUint32(host, e.left) ??
+            (() => {
+              const lv = host.emitExpr(e.left);
+              return host.emitToUint32(lv.name, e.left, lv.uint32);
+            })();
+          let right =
+            emitUInt64ToUint32(host, e.right) ??
+            (() => {
+              const rv = host.emitExpr(e.right);
+              return host.emitToUint32(rv.name, e.right, rv.uint32);
+            })();
+          if (e.op === "<<" || e.op === ">>" || e.op === ">>>") {
+            const shift = B.tmp();
+            B.line(`${shift} = and i32 ${right}, 31`);
+            right = shift;
+          }
+          const bitOp =
+            e.op === "&"
+              ? "and"
+              : e.op === "|"
+                ? "or"
+                : e.op === "^"
+                  ? "xor"
+                  : e.op === "<<"
+                    ? "shl"
+                    : e.op === ">>"
+                      ? "ashr"
+                      : "lshr";
+          const result = B.tmp();
+          const t = B.tmp();
+          B.line(`${result} = ${bitOp} i32 ${left}, ${right}`);
+          B.line(`${t} = ${e.op === ">>>" ? "uitofp" : "sitofp"} i32 ${result} to double`);
+          return { name: t, type: e.type, uint32: result };
+        }
         markWrappingOperands(host, e.left, e.right);
         // `(x / c) | 0` with a constant integer c and an integer x is the
         // truncated quotient: ToInt32 of a real quotient truncates toward
@@ -507,12 +595,49 @@ export function emitOperatorExpr(
         const li = exactInteger(host, l, e.left),
           ri = exactInteger(host, r, e.right);
         if (li && ri) {
-          const range = e.op === "%" ? null : integerArithmeticRange(e.op, li.range, ri.range);
-          if (range && withinInt32(range) && withinInt32(li.range) && withinInt32(ri.range)) {
+          if (cmp[e.op] !== undefined) {
+            if (withinInt32(li.range) && withinInt32(ri.range)) {
+              B.line(
+                `${t} = icmp ${INTEGER_COMPARES[e.op]} i32 ${narrowInteger(host, li)}, ${narrowInteger(host, ri)}`,
+              );
+              return { name: t, type: e.type };
+            }
+            if (withinUint32(li.range) && withinUint32(ri.range)) {
+              B.line(
+                `${t} = icmp ${UNSIGNED_COMPARES[e.op]} i32 ${narrowInteger(host, li)}, ${narrowInteger(host, ri)}`,
+              );
+              return { name: t, type: e.type };
+            }
+            const left = widenInteger(host, li),
+              right = widenInteger(host, ri);
+            B.line(`${t} = icmp ${INTEGER_COMPARES[e.op]} i64 ${left}, ${right}`);
+            return { name: t, type: e.type };
+          }
+          const arithRange = e.op === "%" ? null : integerArithmeticRange(e.op, li.range, ri.range);
+          const knownRange = host.integerRanges.get(e);
+          const range =
+            arithRange && knownRange
+              ? {
+                  min: Math.max(arithRange.min, knownRange.min),
+                  max: Math.min(arithRange.max, knownRange.max),
+                }
+              : arithRange;
+          const hasWideRegister =
+            (li.type === "i64" && li.name.startsWith("%")) ||
+            (ri.type === "i64" && ri.name.startsWith("%"));
+          if (
+            !hasWideRegister &&
+            range &&
+            range.min <= range.max &&
+            withinInt32(range) &&
+            withinInt32(li.range) &&
+            withinInt32(ri.range)
+          ) {
             // Int32 operands and result: 32-bit arithmetic that cannot
             // overflow. The nsw flag survives where a truncated 64-bit
             // result would lose it, so LLVM can widen loop counters such
-            // as `i = (i + 1) | 0` into 64-bit address arithmetic.
+            // as `i = (i + 1) | 0` and bounded sums `(off + i) | 0` into
+            // 64-bit address arithmetic and hoist bounds guards.
             const result = B.tmp();
             B.line(
               `${result} = ${e.op === "+" ? "add" : e.op === "-" ? "sub" : "mul"} nsw i32 ${narrowInteger(host, li)}, ${narrowInteger(host, ri)}`,
@@ -543,12 +668,13 @@ export function emitOperatorExpr(
           }
           const left = widenInteger(host, li),
             right = widenInteger(host, ri);
-          if (range) {
+          if (range && range.min <= range.max) {
             const result = B.tmp();
             B.line(
               `${result} = ${e.op === "+" ? "add" : e.op === "-" ? "sub" : "mul"} nsw i64 ${left}, ${right}`,
             );
             const number = integerNumber(host, result, range, e.type);
+            if (withinInt32(range)) return number;
             const wrapped = emitWrappingSum(host, e, l, r, li, ri);
             return wrapped === undefined ? number : { ...number, ...wrapped };
           }
@@ -568,10 +694,6 @@ export function emitOperatorExpr(
           if (e.op === "%") {
             const integer = emitSignedIntegerRemainder(host, l, li, ri);
             if (integer) return integer;
-          }
-          if (cmp[e.op] !== undefined) {
-            B.line(`${t} = icmp ${INTEGER_COMPARES[e.op]} i64 ${left}, ${right}`);
-            return { name: t, type: e.type };
           }
         }
         if (e.op === "%") {
@@ -654,7 +776,20 @@ export function emitOperatorExpr(
           right = shift;
         }
         const result = B.tmp();
-        B.line(`${result} = ${bit[e.op]} i32 ${left}, ${right}`);
+        let bitInstr: string = bit[e.op]!;
+        if (e.op === "<<" && e.right.kind === "numLit" && Number.isSafeInteger(e.right.value)) {
+          const shiftAmount = (e.right.value >>> 0) & 31;
+          const leftRange = l.integer?.range ?? host.integerRanges.get(e.left);
+          if (
+            shiftAmount <= 30 &&
+            withinInt32(leftRange) &&
+            leftRange!.min * 2 ** shiftAmount >= -2147483648 &&
+            leftRange!.max * 2 ** shiftAmount <= 2147483647
+          ) {
+            bitInstr = "shl nsw";
+          }
+        }
+        B.line(`${result} = ${bitInstr} i32 ${left}, ${right}`);
         B.line(`${t} = ${e.op === ">>>" ? "uitofp" : "sitofp"} i32 ${result} to double`);
         return { name: t, type: e.type, uint32: result };
       } else {
@@ -664,11 +799,26 @@ export function emitOperatorExpr(
       return { name: t, type: e.type };
     }
     case "unary": {
+      if (e.op === "~" && isUInt64ToF64(host, e.operand)) {
+        const value = emitUInt64ToUint32(host, e.operand)!;
+        const result = B.tmp();
+        const t = B.tmp();
+        B.line(`${result} = xor i32 ${value}, -1`);
+        B.line(`${t} = sitofp i32 ${result} to double`);
+        return { name: t, type: e.type, uint32: result };
+      }
       if (e.op === "~") markWrappingOperands(host, e.operand);
       const v = host.emitExpr(e.operand);
       const t = B.tmp();
-      if (e.op === "-") B.line(`${t} = fneg double ${v.name}`);
-      else if (e.op === "!") B.line(`${t} = xor i1 ${v.name}, true`);
+      if (e.op === "-") {
+        B.line(`${t} = fneg double ${v.name}`);
+        const vi = exactInteger(host, v, e.operand);
+        if (vi && vi.range.min >= -2147483647 && vi.range.max <= 2147483647) {
+          const neg32 = B.tmp();
+          B.line(`${neg32} = sub i32 0, ${narrowInteger(host, vi)}`);
+          return { name: t, type: e.type, uint32: neg32 };
+        }
+      } else if (e.op === "!") B.line(`${t} = xor i1 ${v.name}, true`);
       else {
         const value = host.emitToUint32(v.name, e.operand, v.uint32);
         const result = B.tmp();
@@ -710,10 +860,13 @@ export function emitOperatorExpr(
         if (!host.int32LocalWrites.has(e))
           throw new InternalCompilerError(`llvm emitter bug: unproven ++/-- of ${e.localId}`);
         // The written value is proven in the local's range: no wrap.
+        const info = host.int32Locals.get(e.localId)!;
         const old = B.tmp();
         const next = B.tmp();
         B.line(`${old} = load i32, ptr ${b.slot}`);
-        B.line(`${next} = ${e.op === "+" ? "add" : "sub"} i32 ${old}, 1`);
+        B.line(
+          `${next} = ${e.op === "+" ? "add" : "sub"} ${info.signed ? "nsw" : "nuw"} i32 ${old}, 1`,
+        );
         B.line(`store i32 ${next}, ptr ${b.slot}`);
         return host.int32LocalValue(e.localId, e.prefix ? next : old, e.type);
       }
@@ -779,6 +932,11 @@ export function emitOperatorExpr(
       const self = matchStringSelfConcat(e.localId, e.value);
       if (self) return host.emitStringSelfConcatAssign(e.localId, self.left, self.suffix, true);
       const b = host.binding(e.localId);
+      if (host.uint64Locals.has(e.localId)) {
+        const bits = emitUInt64(host, e.value);
+        B.line(`store i64 ${bits}, ptr %${mangleLocal(e.localId)}`);
+        return boxUInt64(host, bits, e.type);
+      }
       const v = host.emitExpr(e.value);
       if (host.storeInt32Local(e.localId, v, e.value)) return v;
       if (b.kind === "global") host.checkGlobalTdz(e.localId);
@@ -936,13 +1094,13 @@ export function emitStringExpr(
         host.declare(`declare ptr @scr_str_concat_f64(ptr, double)`);
         const t = B.tmp();
         B.line(`${t} = call ptr @scr_str_concat_f64(ptr ${l.name}, double ${x.name})`);
-        return host.own({ name: t, type: e.type });
+        return host.ownFallible({ name: t, type: e.type });
       }
       const [r] = emitStringInputs(host, [e.right]);
       host.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
       const t = B.tmp();
       B.line(`${t} = call ptr @scr_str_concat(ptr ${l.name}, ptr ${r!.name})`);
-      return host.own({ name: t, type: e.type });
+      return host.ownFallible({ name: t, type: e.type });
     }
     case "strEq": {
       // `s.charAt(i) === "c"` (and `s[i]`, which lowers to charAt) for a
@@ -968,9 +1126,7 @@ export function emitStringExpr(
             ? { text: e.left.value, other: r! }
             : null;
       if (literal !== null) {
-        B.line(
-          `${eq} = call zeroext i1 ${host.literalEquals(literal.text)}(ptr ${literal.other.name})`,
-        );
+        B.line(`${eq} = ${host.literalEqualsCall(literal.text, literal.other.name)}`);
       } else {
         host.declare(`declare zeroext i1 @scr_str_eq(ptr, ptr)`);
         B.line(`${eq} = call zeroext i1 @sc_str_eq(ptr ${l!.name}, ptr ${r!.name})`);
@@ -1119,7 +1275,7 @@ export function emitStringExpr(
       } else {
         throw new LlvmUnsupportedError(`toString:${v.type.kind}`, e.loc);
       }
-      return host.own({ name: t, type: e.type });
+      return host.ownFallible({ name: t, type: e.type });
     }
     case "strIntrinsic":
       return host.emitStrIntrinsic(e);
@@ -1130,7 +1286,7 @@ export function emitStringExpr(
       host.declare("declare ptr @scr_regex_literal(ptr)");
       const value = B.tmp();
       B.line(`${value} = call ptr @scr_regex_literal(ptr ${template})`);
-      return host.own({ name: value, type: e.type });
+      return host.ownFallible({ name: value, type: e.type });
     }
     case "templateStrings": {
       // One immortal static string array per template SITE (the key);
@@ -1480,9 +1636,10 @@ export function emitContainerExpr(
             ? `${arr} = call ptr @scr_arr_new_small(i32 ${kind})`
             : `${arr} = call ptr @scr_arr_new(i32 ${kind}, ${host.sizeType} ${capacity})`,
         );
-        return host.own({ name: arr, type: e.type });
+        return host.ownFallible({ name: arr, type: e.type });
       }
       const int32 = host.int32Allocations.has(e);
+      const hadReserved = host.reservedArrayLengths.has(e);
       if (int32) {
         host.declare(
           small
@@ -1495,11 +1652,11 @@ export function emitContainerExpr(
             : `${arr} = call ptr @scr_arr_new(i32 ${SCR_ELEM_I32}, ${host.sizeType} ${capacity})`,
         );
       } else {
-        const hint = host.reservedArrayLengths.get(e);
-        if (hint !== undefined) {
+        const reserved = host.reservedArrayLengths.get(e);
+        if (reserved !== undefined) {
           host.reservedArrayLengths.delete(e);
-          host.consumedReserves.add(hint);
-          const capacity = reservedCapacity(host, hint.length);
+          if (reserved.hint !== null) host.consumedReserves.add(reserved.hint);
+          const capacity = reservedCapacity(host, reserved.length);
           // The small construction's inline slots hold at least
           // SMALL_ARRAY_SLOTS elements; larger capacities are sized.
           const fits = B.tmp(),
@@ -1527,7 +1684,9 @@ export function emitContainerExpr(
             `${arr} = ${arrNewCall(host.shapeHost, elem, String(capacity), small, host.arenaSite(e))}`,
           );
       }
-      const out = host.own({ name: arr, type: e.type });
+      const out = host.ownFallible({ name: arr, type: e.type });
+      const preallocated =
+        spreadSet.size === 0 && !small && !hadReserved && capacity >= e.elems.length;
       const acc: ArrayAccess = int32 ? "i32" : elemAccess(elem);
       // A literal whose slots the construction already reserved (no spreads,
       // and a capacity that covers every element) is filled in place: the
@@ -1556,7 +1715,8 @@ export function emitContainerExpr(
             `${buffer} = alloca [${Math.min(e.elems.length, LITERAL_BATCH)} x i64]`,
           );
         }
-        if (pending.length > 0) emitArrayValues(host, arr, acc, elem, pending, false, buffer);
+        if (pending.length > 0)
+          emitArrayValues(host, arr, acc, elem, pending, false, buffer, preallocated);
         pending = [];
       };
       for (let i = 0; i < e.elems.length; i++) {
@@ -1570,6 +1730,7 @@ export function emitContainerExpr(
           B.line(
             `call void @scr_arr_reserve_spread(ptr ${arr}, ptr ${v.name}, ${host.sizeType} ${plain})`,
           );
+          if (host.wasmFreestanding) host.emitPendingCheck();
           // A literal with spreads is never an int32 allocation.
           host.emitArrayCopyLoop(arr, v.name, runtimeAccess(acc));
           continue;
@@ -1587,6 +1748,7 @@ export function emitContainerExpr(
           B.line(
             `${B.tmp()} = call double @scr_arr_push_many(ptr ${arr}, ${host.sizeType} ${run.length}, ptr ${data})`,
           );
+          if (host.wasmFreestanding && !preallocated) host.emitPendingCheck();
           i += run.length - 1;
           continue;
         }
@@ -1608,9 +1770,10 @@ export function emitContainerExpr(
       const n = host.emitExpr(e.length);
       const arr = B.tmp();
       B.line(`${arr} = ${arrNewCall(host.shapeHost, elem, "0")}`);
+      const out = host.ownFallible({ name: arr, type: e.type });
       host.declare(`declare void @scr_arr_reserve_len(ptr, double)`);
       B.line(`call void @scr_arr_reserve_len(ptr ${arr}, double ${n.name})`);
-      const out = host.own({ name: arr, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
       const acc = elemAccess(elem);
       let fill = acc === "f64" ? f64Lit(0) : acc === "bool" ? "false" : "null";
       if (elem.kind === "union") {
@@ -1642,6 +1805,12 @@ export function emitContainerExpr(
             ? host.own({ name: value, type: e.type })
             : { name: value, type: e.type };
         }
+      }
+      // An element of a dynChecked live array capsule (`iface.items[i]!`),
+      // read directly without materializing the entire array.
+      if (e.arr.kind === "dynCheck" && e.arr.type.kind === "array") {
+        const direct = emitDynCheckedArrayGet(host, e.arr, e.index, e.type);
+        if (direct) return direct;
       }
       // Element reads run no user code: a projection receiver (an array in
       // a parameter's field) stays rooted while the index preserves edges.
@@ -1768,13 +1937,14 @@ export function emitContainerExpr(
         host.declare(`declare ptr @scr_bytes_new(i32, double)`);
         const t = B.tmp();
         B.line(`${t} = call ptr @scr_bytes_new(i32 ${kind}, double ${f64Lit(0)})`);
-        return host.own({ name: t, type: e.type });
+        return host.ownFallible({ name: t, type: e.type });
       }
       const src = host.emitExpr(e.source);
       const t = B.tmp();
       if (e.source.type.kind === "f64") {
         host.declare(`declare ptr @scr_bytes_new(i32, double)`);
         B.line(`${t} = call ptr @scr_bytes_new(i32 ${kind}, double ${src.name})`);
+        if (host.wasmFreestanding) return host.ownFallible({ name: t, type: e.type });
         const out = host.own({ name: t, type: e.type });
         host.emitPendingCheck();
         return out;
@@ -1782,7 +1952,7 @@ export function emitContainerExpr(
       if (e.source.type.kind === "bytes") {
         host.declare(`declare ptr @scr_bytes_convert(i32, ptr)`);
         B.line(`${t} = call ptr @scr_bytes_convert(i32 ${kind}, ptr ${src.name})`);
-        return host.own({ name: t, type: e.type });
+        return host.ownFallible({ name: t, type: e.type });
       }
       if (e.source.type.kind === "dyn") {
         host.declare(`declare ptr @scr_bytes_from_dyn(i32, ptr, i1 zeroext)`);
@@ -1796,7 +1966,7 @@ export function emitContainerExpr(
       if (e.source.type.kind === "array") {
         host.declare(`declare ptr @scr_bytes_from_arr(i32, ptr)`);
         B.line(`${t} = call ptr @scr_bytes_from_arr(i32 ${kind}, ptr ${src.name})`);
-        return host.own({ name: t, type: e.type });
+        return host.ownFallible({ name: t, type: e.type });
       }
       throw new InternalCompilerError(
         `llvm emitter bug: bytesNew source of kind ${e.source.type.kind}`,
@@ -1865,6 +2035,8 @@ export function emitRecordExpr(
       return { name: v, type: e.type };
     }
     case "recordGet": {
+      const unboxedGet = emitUnboxedRecordGet(host, e, false);
+      if (unboxedGet !== null) return unboxedGet;
       const obj = host.emitReadReceiver(e.obj);
       if (host.partialFieldMissing(e.shapeId, e.field))
         return host.own(host.readPartialField(obj.name, e.shapeId, e.field, e.type));
@@ -1903,7 +2075,15 @@ export function emitRecordExpr(
       const shapeId = e.type.shapeId;
       const rec = B.tmp();
       B.line(`${rec} = call ptr @${host.allocSym(mangleRecordNew(shapeId), e)}()`);
-      const out = host.own({ name: rec, type: e.type });
+      // A full step region ends the step (lent-region.ts); freestanding wasm32
+      // raises a catchable out-of-memory error when allocation returns NULL.
+      let out: LlValue;
+      if (host.lentSite(e)) {
+        out = host.own({ name: rec, type: e.type });
+        host.emitPendingCheck();
+      } else {
+        out = host.ownFallible({ name: rec, type: e.type });
+      }
       // A null-prototype record: SCR_MAP_NULL_PROTO on the fresh map.
       if (e.nullProto) B.line(`store i8 1, ptr ${host.recordMapFlagsPtr(rec, shapeId)}`);
       emitRecordLitFields(host, e, rec);
@@ -1916,7 +2096,7 @@ export function emitRecordExpr(
       const source = host.emitExpr(e.source);
       const rec = B.tmp();
       B.line(`${rec} = call ptr @${mangleRecordClone(e.type.shapeId)}(ptr ${source.name})`);
-      const out = host.own({ name: rec, type: e.type });
+      const out = host.ownFallible({ name: rec, type: e.type });
       for (const f of e.overrides) {
         const v = host.emitFieldValue(f.value, host.recordFieldInline(e.type.shapeId, f.name));
         const { ptr, type, inline } = host.recordFieldPtr(rec, e.type.shapeId, f.name);

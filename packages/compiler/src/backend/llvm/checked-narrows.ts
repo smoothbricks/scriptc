@@ -132,11 +132,14 @@ export function emitCheckedNarrowReceiver(
   const tag = host.unionTag(union.name, unionId);
   const present = B.tmp();
   B.line(`${present} = icmp eq i32 ${tag}, ${narrow.tag}`);
+  host.declare(`declare i1 @llvm.expect.i1(i1, i1)`);
+  const likely = B.tmp();
+  B.line(`${likely} = call i1 @llvm.expect.i1(i1 ${present}, i1 true)`);
   const yes = B.newLabel("narrow.present"),
     no = B.newLabel("narrow.other");
-  B.condBr(present, yes, no);
+  B.condBr(likely, yes, no);
   B.startBlock(no);
-  B.line(`call ptr @${mangleBorrowedFunction(callee)}(ptr ${union.name})`);
+  B.line(`call ptr @${mangleBorrowedFunction(callee)}(ptr ${union.name}) cold`);
   host.emitPendingCheck();
   // Every arm but the target throws, so the helper never returns here.
   B.terminate("unreachable");

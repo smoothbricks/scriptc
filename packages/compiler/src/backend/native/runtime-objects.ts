@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { availableParallelism, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import {
   stageCachedFile,
@@ -41,7 +41,9 @@ export async function ensureRuntimeObjects(
   keyPrefix: string,
   verifyInputs: () => Promise<boolean>,
   protectedPaths?: Set<string>,
+  signal?: AbortSignal,
 ): Promise<Map<string, string>> {
+  if (signal?.aborted) return new Map();
   const setKey = createHash("sha256")
     .update(keyPrefix)
     .update(cflags.join("\x1f"))
@@ -70,45 +72,76 @@ export async function ensureRuntimeObjects(
     const tmpDir = await mkdtemp(join(tmpdir(), "scriptc-cache-obj-"));
     try {
       const compiled = new Map<string, string>();
-      // Modest parallelism: a flavor's objects build once, but several cold
-      // workers can race here — keep each build's CPU footprint small.
-      const width = 4;
-      for (let i = 0; i < missing.length; i += width) {
-        await Promise.all(
-          missing.slice(i, i + width).map(async (src) => {
-            const tmpObj = join(tmpDir, `${basename(src, ".c")}.o`);
-            const argv = [
-              ...(useCcache ? ["ccache"] : []),
-              ...ccArgv,
-              ...cflags,
-              "-c",
-              src,
-              "-o",
-              tmpObj,
-            ];
+      // Schedule largest units first (LPT) on a dynamic worker pool instead of
+      // fixed batch barriers so large runtime units never straggle at the tail.
+      // Cap at 4 when parallel test workers run so several cold workers
+      // building the same set do not oversubscribe the host; otherwise cap at 8.
+      const maxWidth = process.env["SCRIPTC_TEST_WORKERS"] !== undefined ? 4 : 8;
+      const width = Math.max(1, Math.min(maxWidth, availableParallelism(), missing.length));
+      const ordered = await Promise.all(
+        missing.map(async (src, index) => ({
+          src,
+          index,
+          size: (await stat(src).catch(() => null))?.size ?? 0,
+        })),
+      );
+      ordered.sort((a, b) => b.size - a.size || a.index - b.index);
+      let cursor = 0;
+      let failed = false;
+      let firstError: unknown = null;
+      const compileWorker = async (): Promise<void> => {
+        while (!failed && !signal?.aborted && cursor < ordered.length) {
+          const src = ordered[cursor++]!.src;
+          const tmpObj = join(tmpDir, `${basename(src, ".c")}.o`);
+          const argv = [
+            ...(useCcache ? ["ccache"] : []),
+            ...ccArgv,
+            ...cflags,
+            "-c",
+            src,
+            "-o",
+            tmpObj,
+          ];
+          const execOpts = {
+            ...(useCcache
+              ? {
+                  // ccache direct mode remembers only the headers selected by
+                  // its previous manifest and can miss a newly created,
+                  // higher-priority header. The scriptc object-set key already
+                  // includes the recursive runtime namespace fingerprint, so
+                  // carry it into ccache's own keyspace as well.
+                  env: {
+                    ...process.env,
+                    CCACHE_NAMESPACE: [process.env["CCACHE_NAMESPACE"], `scriptc-${setKey}`]
+                      .filter((value) => value !== undefined && value !== "")
+                      .join(":"),
+                  },
+                }
+              : {}),
+            ...(signal === undefined ? {} : { signal }),
+          };
+          try {
             await execFileAsync(
               argv[0] ?? "clang",
               argv.slice(1),
-              useCcache
-                ? {
-                    // ccache direct mode remembers only the headers selected by
-                    // its previous manifest and can miss a newly created,
-                    // higher-priority header. The scriptc object-set key already
-                    // includes the recursive runtime namespace fingerprint, so
-                    // carry it into ccache's own keyspace as well.
-                    env: {
-                      ...process.env,
-                      CCACHE_NAMESPACE: [process.env["CCACHE_NAMESPACE"], `scriptc-${setKey}`]
-                        .filter((value) => value !== undefined && value !== "")
-                        .join(":"),
-                    },
-                  }
-                : undefined,
+              Object.keys(execOpts).length > 0 ? execOpts : undefined,
             );
             compiled.set(src, tmpObj);
-          }),
-        );
-      }
+          } catch (err: unknown) {
+            if (signal?.aborted) return;
+            if (!failed) {
+              failed = true;
+              firstError = err;
+            }
+            return;
+          }
+        }
+      };
+      // Wait for every running compiler subprocess to exit before rethrowing so
+      // `finally`'s `rm(tmpDir)` never races an in-flight child process.
+      await Promise.allSettled(Array.from({ length: width }, () => compileWorker()));
+      if (signal?.aborted) return new Map();
+      if (failed) throw firstError;
       // The fingerprint was computed before these subprocesses started. Do
       // not place their outputs under that key if a checkout/package update
       // changed any runtime source or included header while clang was reading.

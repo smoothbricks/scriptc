@@ -87,6 +87,11 @@ typedef struct ScrBytes {
    * value that held this view (see scr_dyn_trace_v). In padding, so the
    * offsets compiled code uses hold. */
   bool properties_traced;
+  /* The view aliases memory an FFI borrowed-bytes binding lent, or is a
+   * view of such a view: it is in the per-thread borrow registry until it
+   * is detached or freed (scr_ffi_borrow_view). In padding, so the offsets
+   * compiled code uses hold. */
+  bool borrowed;
 #if SIZE_MAX > UINT32_MAX
   uint16_t held_hi; /* bits 32-47 of the counted storage, in padding */
 #endif
@@ -99,6 +104,12 @@ typedef struct ScrBytes {
   uint32_t held_lo; /* the counted storage, runtime-only */
 #endif
 } ScrBytes;
+
+/* Installs the release of a view's named-property table. The dynamic tier
+ * (scr_json.c), the one unit that attaches a table, installs it with every
+ * table it makes, so a program that never attaches one links no
+ * dynamic-tier symbol through scr_bytes_release. */
+void scr_bytes_properties_install(void (*release)(struct ScrDyn *));
 #if SIZE_MAX > UINT32_MAX
 _Static_assert(offsetof(ScrBytes, data) == 24 && offsetof(ScrBytes, shared) == 48 && sizeof(ScrBytes) == 64,
                "the counted storage sits in padding: compiled code reads data at 24 and shared at 48");
@@ -198,6 +209,25 @@ ScrPromise *scr_worker_heap_statistics(ScrDyn *worker);
 bool scr_shared_array_buffer_is(const ScrDyn *);
 bool scr_buffer_storage_is(const ScrDyn *);
 ScrBytes *scr_bytes_from_external(void *data, size_t length);
+/* Zero-copy external Uint8Array view over [addr, addr + length). On wasm32,
+ * addr == 0 is valid linear memory base 0; on native targets addr == 0 with
+ * length > 0 traps. Releasing the view never frees the underlying memory. +1. */
+ScrBytes *scr_bytes_from_ptr(uint64_t addr, size_t length);
+/* Updates an external Uint8Array view's base address and byte length in place
+ * with zero allocation. Traps if `view` is not an unborrowed external root. */
+void scr_bytes_update_external(ScrBytes *view, uint64_t addr, size_t length);
+/* Zero-copy Uint8Array view over the full WebAssembly linear memory
+ * [0, memory.size * 65536). Returns an empty external view off wasm32. +1. */
+ScrBytes *scr_bytes_wasm_linear_memory(void);
+/* FFI format 8 (ffi-manifest.ts): a Uint8Array over native memory `data`
+ * of `len` bytes, lent under `owner` until the call of the binding with
+ * runtime id `family` (its release) with the same owner value. NULL data
+ * is null. Views derived from it (subarray, DataView) join the borrow. +1. */
+ScrBytes *scr_ffi_borrow_view(uint8_t *data, size_t len, uint32_t family, uint64_t owner);
+/* Detach every live view of `owner` under `family` before its release
+ * runs: each reads as length 0 and no longer points into the native
+ * memory. A family and owner without live views is a no-op. */
+void scr_ffi_borrow_detach(uint32_t family, uint64_t owner);
 ScrDyn *scr_ffi_memory_module(ScrDyn *catalog);
 ScrDyn *scr_ffi_argument(ScrDyn *value, ScrStr *type);
 
@@ -267,11 +297,24 @@ bool scr_bytes_is_buffer(const ScrBytes *bytes);
 /* A fresh Uint8Array result of a Buffer's map or filter takes the Buffer
  * brand (Node's species). Borrows both. */
 void scr_bytes_copy_brand(ScrBytes *dst, const ScrBytes *src);
+/* Steps 1-2 of a typed array's construction over a buffer (ECMA-262
+ * InitializeTypedArrayFromArrayBuffer): ToIndex of the offset, then its
+ * alignment to the element, each with V8's RangeError; false when it threw. */
+bool scr_bytes_view_offset_check(ScrBytesElem elem, double offset);
 /* Views retain the root allocation; offsets are relative to its complete
- * byte storage, including when src is itself a subarray. */
+ * byte storage, including when src is itself a subarray. The checks follow
+ * InitializeTypedArrayFromArrayBuffer in order, with V8's messages, which
+ * print offset and length as given. */
 ScrBytes *scr_bytes_buffer_view(ScrBytes *src, ScrBytesElem elem,
                                double offset, bool has_len, double length);
 ScrDyn *scr_array_buffer_constructor(void);
+/* The typed core of new ArrayBuffer(length): ToIndex of a number length with
+ * Node's "Invalid array buffer length" RangeError (false when it threw). */
+bool scr_array_buffer_length_index(double number, size_t *bytes);
+/* new ArrayBuffer(length) erased into the views built over it (the buffer
+ * never exists as a value): zeroed u8 storage, +1, or NULL with the RangeError
+ * pending. */
+ScrBytes *scr_array_buffer_storage(double length);
 ScrDyn *scr_array_buffer_new(ScrDyn *length);
 ScrDyn *scr_array_buffer_from_bytes(ScrBytes *view);
 bool scr_array_buffer_is(const ScrDyn *value);
@@ -295,6 +338,7 @@ ScrBytes *scr_array_buffer_view_dv(ScrDyn *, ScrDyn *, ScrDyn *);
  * empty span. */
 ScrBytes *scr_bytes_from_data(const uint8_t *data, size_t len); /* +1 */
 ScrBytes *scr_bytes_take_data(uint8_t *data, size_t len); /* +1, consumes malloc storage */
+ScrBytes *scr_bytes_take_mapped(uint8_t *data, size_t len); /* +1, adopts mmap storage (caller unmaps on NULL) */
 /* Bytes of storage the runtime holds: the typed array, Buffer and DataView
  * owners of the calling instance (shared false), and the SharedArrayBuffer
  * storage of the process (shared true). process.memoryUsage()'s

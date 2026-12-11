@@ -53,6 +53,10 @@ export class BlockBuilder {
    * (the shared release blocks of throw sites, emit-function.ts). */
   unmergedCalls = false;
 
+  /** Shared unreachable trap blocks emitted once at the end of the function
+   * (when debugLocation is null) to avoid repeating identical trap blocks. */
+  private readonly trapBlocks = new Map<string, { label: string; lines: readonly string[] }>();
+
   constructor() {
     this.cur = { label: "entry", lines: [], term: null };
     this.blocks.push(this.cur);
@@ -192,22 +196,53 @@ export class BlockBuilder {
     this.startBlock(done);
   }
 
+  /** Return the label of a shared unreachable trap block keyed by `key`, or
+   * null when debug locations are active so each site keeps its own location. */
+  sharedTrapBlock(key: string, labelHint: string, lines: readonly string[]): string | null {
+    if (this.debugLocation !== null) return null;
+    const existing = this.trapBlocks.get(key);
+    if (existing !== undefined) return existing.label;
+    const label = this.newLabel(labelHint);
+    this.trapBlocks.set(key, { label, lines });
+    return label;
+  }
+
+  /** Redirects an unconditional `br label %from` terminator in a recently
+   * closed block straight to `%to` so no empty trampoline block is needed. */
+  redirectBranch(from: string, to: string): void {
+    const target = `br label %${from}`;
+    const replacement = `br label %${to}`;
+    for (let i = this.blocks.length - 1; i >= 0; i--) {
+      const term = this.blocks[i]!.term;
+      if (term === null) continue;
+      const trimmed = term.trimStart();
+      if (trimmed === target || trimmed.startsWith(`${target},`)) {
+        const lead = term.length - trimmed.length;
+        this.blocks[i]!.term = term.slice(0, lead) + replacement + trimmed.slice(target.length);
+        return;
+      }
+    }
+  }
+
   render(): string {
     const slots = this.volatileSlots;
-    return this.blocks
-      .map((b, i) => {
-        const body =
-          slots === null || slots.size === 0
-            ? b.lines
-            : b.lines.map((line) => volatileSlotAccess(line, slots));
-        const lines = i === 0 ? [...this.entryAllocas.map((l) => `  ${l}`), ...body] : body;
-        // A block left unterminated is a structurally unreachable join
-        // (every predecessor jumped elsewhere); the verifier still wants a
-        // terminator.
-        const term = b.term ?? "  unreachable";
-        return `${b.label}:\n${lines.join("\n")}${lines.length ? "\n" : ""}${term}`;
-      })
-      .join("\n");
+    const rendered = this.blocks.map((b, i) => {
+      const body =
+        slots === null || slots.size === 0
+          ? b.lines
+          : b.lines.map((line) => volatileSlotAccess(line, slots));
+      const lines = i === 0 ? [...this.entryAllocas.map((l) => `  ${l}`), ...body] : body;
+      // A block left unterminated is a structurally unreachable join
+      // (every predecessor jumped elsewhere); the verifier still wants a
+      // terminator.
+      const term = b.term ?? "  unreachable";
+      return `${b.label}:\n${lines.join("\n")}${lines.length ? "\n" : ""}${term}`;
+    });
+    for (const trap of this.trapBlocks.values()) {
+      const body = trap.lines.map((l) => `  ${l}`).join("\n");
+      rendered.push(`${trap.label}:\n${body}\n  unreachable`);
+    }
+    return rendered.join("\n");
   }
 }
 

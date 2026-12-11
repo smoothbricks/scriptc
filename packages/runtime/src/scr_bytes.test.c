@@ -351,3 +351,242 @@ void scr_bytes_test_copy_bytes_from(void) {
   assert(scr_bytes_live_count() == before);
 }
 
+/* FFI format 8: a release detaches every live view of its family and owner
+ * value, including subarrays and DataViews made from them, before the
+ * native memory goes. A detached view reads as length 0 and no longer
+ * points into the lent memory; views of other owners and families keep
+ * reading it; a second release of the same owner changes nothing. */
+void scr_bytes_test_borrowed_views(void) {
+  long before = scr_bytes_live_count();
+  uint8_t locked[16], other[4];
+  for (size_t i = 0; i < sizeof locked; i++) locked[i] = (uint8_t)(i + 1);
+  memset(other, 7, sizeof other);
+  assert(scr_ffi_borrow_view(NULL, 4, 3, 41) == NULL);
+  ScrBytes *view = scr_ffi_borrow_view(locked, sizeof locked, 3, 41);
+  ScrBytes *sub = scr_bytes_subarray(view, 4, 8);
+  ScrBytes *dv = scr_dataview_new(view, 2, true, 6);
+  ScrBytes *kept = scr_ffi_borrow_view(other, sizeof other, 3, 42);
+  ScrBytes *family = scr_ffi_borrow_view(other, sizeof other, 4, 41);
+  assert(view->borrowed && sub->borrowed && dv->borrowed);
+  assert(view->len == 16 && sub->len == 4 && sub->data[0] == 5 && dv->len == 6);
+  sub->data[0] = 99;
+  assert(locked[4] == 99);
+
+  scr_ffi_borrow_detach(3, 41);
+  assert(view->len == 0 && sub->len == 0 && dv->len == 0);
+  assert(view->data != locked && sub->data != locked + 4 && dv->data != locked + 2);
+  assert(scr_bytes_byte_len(view) == 0 && scr_bytes_byte_len(sub) == 0);
+  /* A view taken from a detached one is empty. */
+  ScrBytes *late = scr_bytes_subarray(view, 0, 8);
+  assert(late->len == 0);
+  assert(kept->len == 4 && kept->data[0] == 7 && family->len == 4);
+  scr_ffi_borrow_detach(3, 41);
+  assert(view->len == 0 && kept->len == 4);
+
+  scr_bytes_release(late);
+  scr_bytes_release(dv);
+  scr_bytes_release(sub);
+  scr_bytes_release(view);
+  scr_bytes_release(kept);
+  /* A view freed before its release leaves the registry: the release then
+   * touches nothing. */
+  scr_bytes_release(family);
+  scr_ffi_borrow_detach(4, 41);
+  assert(scr_bytes_live_count() == before);
+}
+
+/* Zero-copy external pointer views (scr_bytes_from_ptr /
+ * scr_bytes_update_external): reads and writes target the caller's backing
+ * storage directly, DataView/subarray derive from the view, and updating the
+ * view repoints its base and byte length without allocating or freeing the
+ * backing memory. */
+void scr_bytes_test_external_ptr_views(void) {
+  long before = scr_bytes_live_count();
+  uint8_t first[16], second[24];
+  for (size_t i = 0; i < sizeof first; i++) first[i] = (uint8_t)(0x10 + i);
+  for (size_t i = 0; i < sizeof second; i++) second[i] = (uint8_t)(0x80 + i);
+
+  ScrBytes *view = scr_bytes_from_ptr((uint64_t)(uintptr_t)first, sizeof first);
+  assert(view && view->external && view->data == first && view->len == sizeof first);
+  assert(scr_bytes_get(view, 0) == 0x10 && scr_bytes_get(view, 15) == 0x1f);
+
+  scr_bytes_set(view, 3, 0xfe);
+  assert(first[3] == 0xfe);
+
+  ScrBytes *sub = scr_bytes_subarray(view, 2, 6);
+  ScrBytes *dv = scr_dataview_new(view, 4, true, 8);
+  assert(sub->len == 4 && sub->data == first + 2 && sub->data[1] == 0xfe);
+  assert(dv->len == 8 && dv->data == first + 4);
+  scr_bytes_release(dv);
+  scr_bytes_release(sub);
+
+  /* Repoint in place to a second external buffer of different length. */
+  scr_bytes_update_external(view, (uint64_t)(uintptr_t)second, sizeof second);
+  assert(view->external && view->data == second && view->len == sizeof second);
+  assert(scr_bytes_get(view, 0) == 0x80 && scr_bytes_get(view, 23) == 0x97);
+  scr_bytes_set(view, 23, 0x42);
+  assert(second[23] == 0x42);
+
+  /* Zero-length external view (even with addr 0) is valid and never dereferences. */
+  ScrBytes *empty = scr_bytes_from_ptr(0, 0);
+  assert(empty && empty->external && empty->len == 0);
+  scr_bytes_update_external(empty, (uint64_t)(uintptr_t)first, 4);
+  assert(empty->len == 4 && empty->data == first && empty->data[0] == 0x10);
+
+  scr_bytes_release(empty);
+  scr_bytes_release(view);
+  assert(scr_bytes_live_count() == before);
+}
+
+static void expect_range_error_msg(const char *want) {
+  assert(scr_exc_pending());
+  ScrCaught *caught = scr_exc_take();
+  assert(caught->kind == SCR_EXC_OBJ);
+  ScrError *err = (ScrError *)caught->payload;
+  assert(err->name->len == 10 && memcmp(err->name->data, "RangeError", 10) == 0);
+  assert(err->message->len == strlen(want) && memcmp(err->message->data, want, err->message->len) == 0);
+  scr_caught_release(caught);
+}
+
+/* Buffer-backed view offset/length validation (bitmask alignment + shared
+ * unchecked allocator preserving ECMA-262 offset-before-length order). */
+void scr_bytes_test_buffer_view_offsets(void) {
+  long before = scr_bytes_live_count();
+
+  /* Valid aligned offsets across 1, 2, 4, 8-byte element kinds, including
+   * -0.0, -0.5, NaN, fractional truncation, and 2^53-1 boundary cases. */
+  assert(scr_bytes_view_offset_check(SCR_BYTES_U8, 0.0));
+  assert(scr_bytes_view_offset_check(SCR_BYTES_U8, -0.0));
+  assert(scr_bytes_view_offset_check(SCR_BYTES_U8, -0.5));
+  assert(scr_bytes_view_offset_check(SCR_BYTES_U8, NAN));
+  assert(scr_bytes_view_offset_check(SCR_BYTES_U8, 9007199254740991.0));
+  assert(scr_bytes_view_offset_check(SCR_BYTES_I16, -0.5));
+  assert(scr_bytes_view_offset_check(SCR_BYTES_I16, 2.9));
+  assert(scr_bytes_view_offset_check(SCR_BYTES_I16, 9007199254740990.0));
+  assert(scr_bytes_view_offset_check(SCR_BYTES_I32, 4.75));
+  assert(scr_bytes_view_offset_check(SCR_BYTES_I32, 9007199254740988.0));
+  assert(scr_bytes_view_offset_check(SCR_BYTES_F64, -0.0));
+  assert(scr_bytes_view_offset_check(SCR_BYTES_F64, 8.5));
+  assert(scr_bytes_view_offset_check(SCR_BYTES_F64, 9007199254740984.0));
+  assert(!scr_exc_pending());
+
+  /* Out-of-range offsets (negative, >= 2^53, +/-Infinity). */
+  assert(!scr_bytes_view_offset_check(SCR_BYTES_U8, -1.0));
+  expect_range_error_msg("Start offset -1 is outside the bounds of the buffer");
+  assert(!scr_bytes_view_offset_check(SCR_BYTES_I32, -1.5));
+  expect_range_error_msg("Start offset -1.5 is outside the bounds of the buffer");
+  assert(!scr_bytes_view_offset_check(SCR_BYTES_F64, 9007199254740992.0));
+  expect_range_error_msg("Start offset 9007199254740992 is outside the bounds of the buffer");
+  assert(!scr_bytes_view_offset_check(SCR_BYTES_U8, INFINITY));
+  expect_range_error_msg("Start offset Infinity is outside the bounds of the buffer");
+  assert(!scr_bytes_view_offset_check(SCR_BYTES_U8, -INFINITY));
+  expect_range_error_msg("Start offset -Infinity is outside the bounds of the buffer");
+
+  /* Misaligned offsets (including large safe integers near 2^53-1). */
+  assert(!scr_bytes_view_offset_check(SCR_BYTES_I16, 1.9));
+  expect_range_error_msg("start offset of Int16Array should be a multiple of 2");
+  assert(!scr_bytes_view_offset_check(SCR_BYTES_I16, 9007199254740991.0));
+  expect_range_error_msg("start offset of Int16Array should be a multiple of 2");
+  assert(!scr_bytes_view_offset_check(SCR_BYTES_I32, 2.0));
+  expect_range_error_msg("start offset of Int32Array should be a multiple of 4");
+  assert(!scr_bytes_view_offset_check(SCR_BYTES_I32, 9007199254740990.0));
+  expect_range_error_msg("start offset of Int32Array should be a multiple of 4");
+  assert(!scr_bytes_view_offset_check(SCR_BYTES_F64, 4.0));
+  expect_range_error_msg("start offset of Float64Array should be a multiple of 8");
+  assert(!scr_bytes_view_offset_check(SCR_BYTES_F64, 9007199254740988.0));
+  expect_range_error_msg("start offset of Float64Array should be a multiple of 8");
+
+  /* Backing byteLength alignment when length is omitted vs explicit. */
+  ScrBytes *buf10 = scr_array_buffer_storage(10);
+  ScrBytes *v_u8 = scr_bytes_buffer_view(buf10, SCR_BYTES_U8, 0, false, 0);
+  assert(v_u8 && v_u8->len == 10);
+  scr_bytes_release(v_u8);
+  ScrBytes *v_i16 = scr_bytes_buffer_view(buf10, SCR_BYTES_I16, 2, false, 0);
+  assert(v_i16 && v_i16->len == 4 && v_i16->data == buf10->data + 2);
+  scr_bytes_release(v_i16);
+
+  assert(scr_bytes_buffer_view(buf10, SCR_BYTES_I32, 0, false, 0) == NULL);
+  expect_range_error_msg("byte length of Int32Array should be a multiple of 4");
+  assert(scr_bytes_buffer_view(buf10, SCR_BYTES_F64, 0, false, 0) == NULL);
+  expect_range_error_msg("byte length of Float64Array should be a multiple of 8");
+
+  /* Explicit length bypasses whole-buffer alignment check and checks end bound. */
+  ScrBytes *v_i32 = scr_bytes_buffer_view(buf10, SCR_BYTES_I32, 4, true, 1);
+  assert(v_i32 && v_i32->len == 1 && v_i32->data == buf10->data + 4);
+  scr_bytes_release(v_i32);
+  assert(scr_bytes_buffer_view(buf10, SCR_BYTES_I32, 4, true, 2) == NULL);
+  expect_range_error_msg("Invalid typed array length: 2");
+  scr_bytes_release(buf10);
+
+  /* Fractional out-of-bounds offset preserves original offset in message, and
+   * max safe integer lengths reject cleanly without overflow. */
+  ScrBytes *buf16 = scr_array_buffer_storage(16);
+  ScrBytes *v_end = scr_bytes_buffer_view(buf16, SCR_BYTES_I32, 16.5, false, 0);
+  assert(v_end && v_end->len == 0);
+  scr_bytes_release(v_end);
+  assert(scr_bytes_buffer_view(buf16, SCR_BYTES_I32, 20.5, false, 0) == NULL);
+  expect_range_error_msg("Start offset 20.5 is outside the bounds of the buffer");
+  assert(scr_bytes_buffer_view(buf16, SCR_BYTES_F64, 0, true, 9007199254740991.0) == NULL);
+  expect_range_error_msg("Invalid typed array length: 9007199254740991");
+  assert(scr_bytes_buffer_view(buf16, SCR_BYTES_I32, 20, true, 0) == NULL);
+  expect_range_error_msg("Invalid typed array length: 0");
+
+  /* DataView bounds and edge offsets (-0.0, -0.5, NaN, out-of-bounds). */
+  ScrBytes *dv_neg0 = scr_dataview_new(buf16, -0.5, false, 0);
+  assert(dv_neg0 && dv_neg0->is_data_view && dv_neg0->len == 16 && dv_neg0->data == buf16->data);
+  scr_bytes_release(dv_neg0);
+  ScrBytes *dv_nan = scr_dataview_new(buf16, NAN, true, NAN);
+  assert(dv_nan && dv_nan->is_data_view && dv_nan->len == 0 && dv_nan->data == buf16->data);
+  scr_bytes_release(dv_nan);
+  assert(scr_dataview_new(buf16, 17.0, false, 0) == NULL);
+  expect_range_error_msg("Start offset 17 is outside the bounds of the buffer");
+  assert(scr_dataview_new(buf16, 4.0, true, 13.0) == NULL);
+  expect_range_error_msg("Invalid DataView length 13");
+  assert(scr_dataview_new(buf16, 4.0, true, 9007199254740991.0) == NULL);
+  expect_range_error_msg("Invalid DataView length 9007199254740991");
+
+  /* scr_array_buffer_view validates offset before coercing length (BigInt throws
+   * TypeError on ToNumber, so a bad offset must raise RangeError first). */
+  ScrDyn *ab = scr_array_buffer_from_bytes(buf16);
+  ScrBigInt *bi = scr_bigint_from_i64(1);
+  ScrDyn *bad_len = scr_dyn_new_bigint(bi);
+  scr_bigint_release(bi);
+  ScrDyn *bad_off = scr_dyn_new_num(3.0);
+  assert(scr_array_buffer_view(SCR_BYTES_I32, ab, bad_off, bad_len) == NULL);
+  expect_range_error_msg("start offset of Int32Array should be a multiple of 4");
+
+  ScrDyn *neg_off = scr_dyn_new_num(-4.0);
+  assert(scr_array_buffer_view(SCR_BYTES_I32, ab, neg_off, bad_len) == NULL);
+  expect_range_error_msg("Start offset -4 is outside the bounds of the buffer");
+
+  /* Valid offset + BigInt length must coerce length and throw TypeError. */
+  ScrDyn *good_off = scr_dyn_new_num(4.0);
+  assert(scr_array_buffer_view(SCR_BYTES_I32, ab, good_off, bad_len) == NULL);
+  assert(scr_exc_pending());
+  ScrCaught *tc = scr_exc_take();
+  assert(tc->kind == SCR_EXC_OBJ);
+  ScrError *terr = (ScrError *)tc->payload;
+  assert(terr->name->len == 9 && memcmp(terr->name->data, "TypeError", 9) == 0);
+  scr_caught_release(tc);
+
+  /* Valid scr_array_buffer_view offset + length construction. */
+  ScrDyn *good_len = scr_dyn_new_num(3.0);
+  ScrBytes *ok_view = scr_array_buffer_view(SCR_BYTES_I32, ab, good_off, good_len);
+  assert(ok_view && ok_view->elem == SCR_BYTES_I32 && ok_view->len == 3 &&
+         ok_view->data == buf16->data + 4);
+  scr_bytes_release(ok_view);
+
+  /* Valid DataView view over the same ArrayBuffer. */
+  ScrBytes *dv_ok = scr_array_buffer_view_dv(ab, good_off, good_len);
+  assert(dv_ok && dv_ok->is_data_view && dv_ok->len == 3 && dv_ok->data == buf16->data + 4);
+  scr_bytes_release(dv_ok);
+
+  scr_dyn_release(good_len);
+  scr_dyn_release(good_off);
+  scr_dyn_release(neg_off);
+  scr_dyn_release(bad_off);
+  scr_dyn_release(bad_len);
+  scr_dyn_release(ab);
+  scr_bytes_release(buf16);
+  assert(scr_bytes_live_count() == before);
+}

@@ -245,7 +245,7 @@ jobs:
           if [ "${{ matrix.use_zig }}" = true ]; then
             CC=zig AR=zig pnpm --filter @scriptc/${{ matrix.runtime }} build:native
           else
-            CC=clang AR=llvm-ar pnpm --filter @scriptc/${{ matrix.runtime }} build:native
+            CC=clang AR=ar pnpm --filter @scriptc/${{ matrix.runtime }} build:native
           fi
       - name: Build native packages (Windows)
         if: matrix.platform == 'windows-x64'

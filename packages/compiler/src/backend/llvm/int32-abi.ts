@@ -7,6 +7,8 @@ import {
 } from "../../ir/ir.js";
 import type { Int32Slots } from "../../ir/int32-slots.js";
 import { everyStmtList } from "../../ir/traverse.js";
+import { RESULT_ENTRY_PREFIX } from "../result-slots.js";
+import type { RecordUnionLayout } from "./record-union-abi.js";
 
 /** The i32 entry of a function: which number parameters it receives as
  * i32, and whether its number result is returned as i32 or its scalar
@@ -18,6 +20,13 @@ export interface Int32Abi {
    * `number | undefined`), returned as SCALAR_UNION_RESULT instead of a
    * heap box. */
   union: boolean;
+  /** Which bigint parameters are passed unboxed as `i64` (UInt64 contract). */
+  uint64Params?: readonly boolean[];
+  /** Whether the bigint result is returned unboxed as `i64` (UInt64 contract). */
+  uint64Result?: boolean;
+  /** Unboxed flat LLVM register struct layout for a small discriminated-record
+   * union return value (record-union-abi.ts). */
+  recordUnion?: RecordUnionLayout;
 }
 
 /** The register pair of a scalar union result: the union tag and the
@@ -59,19 +68,49 @@ export const INT32_ABI_SUFFIX = ".i32";
 export function findInt32Abis(mod: IrModule, slots: Int32Slots): Map<string, Int32Abi> {
   const result = new Map<string, Int32Abi>();
   const unions = new Map((mod.unions ?? []).map((def) => [def.id, def.arms]));
+  const uint64ParamsSet = new Set(mod.contracts?.uint64Params ?? []);
+  const uint64ReturnsSet = new Set(mod.contracts?.uint64Returns ?? []);
+  const exportedSet = new Set(mod.exportedFunctions ?? []);
   for (const fn of mod.functions) {
-    if (fn.async || fn.generator || fn.captures !== undefined || !slots.called.has(fn.name))
+    if (fn.async || fn.generator || fn.captures !== undefined) continue;
+    const uint64Result = fn.returnType.kind === "bigint" && uint64ReturnsSet.has(fn.name);
+    const uint64Params = fn.params.map(
+      (param) =>
+        param.byRef === undefined &&
+        param.type.kind === "bigint" &&
+        uint64ParamsSet.has(`${fn.name}\0${param.localId}`),
+    );
+    const hasU64 = uint64Result || uint64Params.includes(true);
+    const origName = fn.name.startsWith(RESULT_ENTRY_PREFIX)
+      ? fn.name.slice(RESULT_ENTRY_PREFIX.length)
+      : fn.name;
+    if (
+      !slots.called.has(fn.name) &&
+      !hasU64 &&
+      !exportedSet.has(fn.name) &&
+      !exportedSet.has(origName)
+    )
       continue;
     const ret = fn.returnType.kind === "f64" && slots.hasReturn(fn.name);
     const union = scalarUnionResult(fn, unions);
     let params = fn.params.map(
-      (param) => param.type.kind === "f64" && slots.hasParam(fn.name, param.localId),
+      (param) =>
+        param.byRef === undefined &&
+        param.type.kind === "f64" &&
+        slots.hasParam(fn.name, param.localId),
     );
     if (!ret && params.includes(true)) {
       const returned = returnedLocals(fn);
       params = params.map((i32, index) => i32 && !returned.has(fn.params[index]!.localId));
     }
-    if (ret || union || params.includes(true)) result.set(fn.name, { params, result: ret, union });
+    if (ret || union || params.includes(true) || hasU64) {
+      result.set(fn.name, {
+        params,
+        result: ret,
+        union,
+        ...(hasU64 ? { uint64Params, uint64Result } : {}),
+      });
+    }
   }
   return result;
 }

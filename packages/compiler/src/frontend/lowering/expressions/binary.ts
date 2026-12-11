@@ -36,6 +36,7 @@ import {
   F64,
   NULL_T,
   type IrExpr,
+  type IrLocal,
   type IrStmt,
   type IrType,
   REF_TRUTHY_KINDS,
@@ -72,7 +73,14 @@ import {
 } from "../lower-exprs.js";
 import { COMPOUND_ASSIGN_OPS, type CompoundOp, NARROW_FIRST } from "../surfaces.js";
 import { lowerElementCompoundParts } from "./element-access.js";
-import { isRuntimeOptionalHttp2StreamRead } from "./narrowing.js";
+import {
+  assignedRuntimeOptionalRoots,
+  isRuntimeOptionalHttp2StreamRead,
+  receiverRuntimeOptionalRoots,
+  runtimeOptionalGuardIds,
+  runtimeOptionalReceiverIdsFor,
+  withRuntimeOptionalNarrowed,
+} from "./narrowing.js";
 import { InternalCompilerError } from "../../../errors.js";
 import { isJsSourceFile, isJsWriteTarget7, isStrictCode, locOf } from "../../program.js";
 import { findStaticOn, storedClassValueType } from "../lower-classes.js";
@@ -3554,7 +3562,14 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
             : op === ts.SyntaxKind.GreaterThanToken
               ? ">"
               : ">=";
-      if (bothNum)
+      if (bothNum) {
+        if (arithmeticLeft.kind === "numLit" && arithmeticRight.kind === "numLit") {
+          const l = arithmeticLeft.value;
+          const r = arithmeticRight.value;
+          const value =
+            cmpOp === "<" ? l < r : cmpOp === "<=" ? l <= r : cmpOp === ">" ? l > r : l >= r;
+          return { kind: "boolLit", value, type: BOOL, loc };
+        }
         return {
           kind: "bin",
           op: cmpOp,
@@ -3563,7 +3578,17 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
           type: BOOL,
           loc,
         };
-      if (bothStr) return { kind: "strCmp", op: cmpOp, left, right, type: BOOL, loc };
+      }
+      if (bothStr) {
+        if (left.kind === "strLit" && right.kind === "strLit") {
+          const l = left.value;
+          const r = right.value;
+          const value =
+            cmpOp === "<" ? l < r : cmpOp === "<=" ? l <= r : cmpOp === ">" ? l > r : l >= r;
+          return { kind: "boolLit", value, type: BOOL, loc };
+        }
+        return { kind: "strCmp", op: cmpOp, left, right, type: BOOL, loc };
+      }
       // Dates compare by time value, the number hint of ToPrimitive. Both
       // operands evaluate before either converts, so a right operand that
       // mutates the left Date (`a < (a.setTime(t), b)`) is seen: with such
@@ -3671,8 +3696,17 @@ export function lowerStrictEquality(
   const bothStr = left.type.kind === "string" && right.type.kind === "string";
   const indexed = tryLowerIndexedComparison(lowerer, left, right, negated, loc);
   if (indexed) return indexed;
-  if (plainBothNum)
+  if (plainBothNum) {
+    if (left.kind === "numLit" && right.kind === "numLit") {
+      return {
+        kind: "boolLit",
+        value: (left.value === right.value) !== negated,
+        type: BOOL,
+        loc,
+      };
+    }
     return { kind: "bin", op: negated ? "!==" : "===", left, right, type: BOOL, loc };
+  }
   if (bothStr) {
     if (left.kind === "strLit" && right.kind === "strLit")
       return {
@@ -3686,6 +3720,14 @@ export function lowerStrictEquality(
   // bool === bool: a plain value compare (the config-drift checks'
   // `desired.lanMode !== actual.lanMode` shape).
   if (left.type.kind === "bool" && right.type.kind === "bool") {
+    if (left.kind === "boolLit" && right.kind === "boolLit") {
+      return {
+        kind: "boolLit",
+        value: (left.value === right.value) !== negated,
+        type: BOOL,
+        loc,
+      };
+    }
     return { kind: "bin", op: negated ? "!==" : "===", left, right, type: BOOL, loc };
   }
   const unitTest = lowerer.lowerUnitComparison(left, right, negated, loc);
@@ -4028,9 +4070,25 @@ function lowerLogicalPair(lowerer: Lowerer, expr: ts.BinaryExpression, left: IrE
   }
   if (left.kind === "unitLit" && op === ts.SyntaxKind.AmpersandAmpersandToken) return left;
   if (op === ts.SyntaxKind.BarBarToken && REF_TRUTHY_KINDS.has(left.type.kind)) return left;
-  let right =
-    (left.type.kind === "dyn" ? dynamicArrayOperand(lowerer, expr.right, expr) : null) ??
-    lowerer.lowerExpr(expr.right);
+  // The right operand runs only when the left decides for it: true for `&&`, false for `||`.
+  // A presence test in the left (`p !== undefined`, `p === undefined`) holds there, so a
+  // runtime-optional binding reads as present, as TypeScript's flow narrowing types it. The
+  // conditional expression and the if statement narrow the same way.
+  const rightOutcome =
+    op === ts.SyntaxKind.AmpersandAmpersandToken
+      ? true
+      : op === ts.SyntaxKind.BarBarToken
+        ? false
+        : null;
+  let right = withRuntimeOptionalNarrowed(
+    lowerer,
+    rightOutcome === null
+      ? []
+      : runtimeOptionalReceiverIdsFor(lowerer, expr.left, rightOutcome, expr.right),
+    () =>
+      (left.type.kind === "dyn" ? dynamicArrayOperand(lowerer, expr.right, expr) : null) ??
+      lowerer.lowerExpr(expr.right),
+  );
   // `logger || console` over an optional record: console flows into the
   // record the left operand holds (console-records.ts), so the pair stays
   // typed, as the checker's own result type is.
@@ -5073,7 +5131,23 @@ function lowerAbsenceAwareOrChain(lowerer: Lowerer, expr: ts.BinaryExpression): 
     }
   }
   if (nodes.length < 3) return null;
-  const lowered = nodes.map((node) => lowerAbsenceProbe(lowerer, node) ?? lowerer.lowerExpr(node));
+  // Each operand runs only when every earlier one was falsy, where their presence tests hold,
+  // unless an operand in between writes the binding: a write ends what the earlier tests proved.
+  const lowered: IrExpr[] = [];
+  let present: IrLocal[] = [];
+  for (const node of nodes) {
+    const written = assignedRuntimeOptionalRoots(lowerer, node);
+    present = present.filter((local) => !written.has(lowerer.runtimeOptionalRootOf(local)));
+    const received = receiverRuntimeOptionalRoots(lowerer, node);
+    lowered.push(
+      withRuntimeOptionalNarrowed(
+        lowerer,
+        present.filter((local) => received.has(lowerer.runtimeOptionalRootOf(local))),
+        () => lowerAbsenceProbe(lowerer, node) ?? lowerer.lowerExpr(node),
+      ),
+    );
+    present = [...present, ...runtimeOptionalGuardIds(lowerer, node, false)];
+  }
   if (
     !lowered.some(
       (value) =>

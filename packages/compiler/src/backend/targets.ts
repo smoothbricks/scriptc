@@ -19,12 +19,13 @@ export type NativeTargetName =
   | "linux-x64-musl"
   | "linux-arm64-musl"
   | "wasm32-wasi"
+  | "wasm32"
   | "ios-arm64"
   | "ios-simulator-arm64"
   | "android-arm64";
 
 export type NativeObjectFormat = "macho" | "elf" | "coff" | "wasm";
-export type NativeTargetPlatform = "darwin" | "linux" | "win32" | "wasi";
+export type NativeTargetPlatform = "darwin" | "linux" | "win32" | "wasi" | "wasm32";
 
 /** Clang's C ABI requires callers and callees to extend 8/16-bit integers
  * on Darwin, SysV x86-64, and WebAssembly. AAPCS64 and Win64 instead leave
@@ -89,7 +90,11 @@ export function executableOptimizationLinkerArgs(
   optimization: NativeOptimization,
   musl = false,
 ): string[] {
-  const stripped = platform === "wasi" || platform === "win32" || (platform === "linux" && musl);
+  const stripped =
+    platform === "wasi" ||
+    platform === "wasm32" ||
+    platform === "win32" ||
+    (platform === "linux" && musl);
   return stripped && optimization !== "dev" ? ["-Wl,--strip-debug"] : [];
 }
 
@@ -121,6 +126,7 @@ export function executableStripLinkerArgs(platform: string, strip: boolean): str
     case "win32":
       return ["-Wl,-s"];
     case "wasi":
+    case "wasm32":
       return ["-Wl,--strip-all"];
     default:
       throw new Error(`--strip is not supported for the ${platform} executable target`);
@@ -222,7 +228,7 @@ export interface NativeTargetSpec {
   name: NativeTargetName;
   llvmTriple: string;
   dataLayout: string;
-  cpu: "generic";
+  cpu: "generic" | "apple-m1";
   features: "";
   pointerBits: 32 | 64;
   endianness: "little";
@@ -327,7 +333,7 @@ export const MACOS_ARM64_TARGET: NativeTargetSpec = {
   name: "macos-arm64",
   llvmTriple: "arm64-apple-macosx14.0.0",
   dataLayout: ARM64_DARWIN_LAYOUT,
-  cpu: "generic",
+  cpu: "apple-m1",
   features: "",
   pointerBits: 64,
   endianness: "little",
@@ -552,10 +558,26 @@ export const WASM32_WASI_TARGET: NativeTargetSpec = {
   runtimePackPackage: "@scriptc/runtime-wasm32-wasi",
 };
 
+export const WASM32_TARGET: NativeTargetSpec = {
+  ...WASM32_WASI_TARGET,
+  name: "wasm32",
+  llvmTriple: "wasm32-unknown-unknown",
+  minimumOs: "Freestanding WebAssembly 1.0",
+  platform: "wasm32",
+  executableLinkerArgs: [],
+  defaultLinker: "zig",
+  defaultLinkerArgs: ["wasm-ld"],
+  linkerTargetTriple: "wasm32-freestanding",
+  runtimeSystemLibraries: [],
+  runtimeCompileDefines: ["SCR_FREESTANDING"],
+  runtimePackPackage: "@scriptc/runtime-wasm32",
+};
+
 export const IOS_ARM64_TARGET: NativeTargetSpec = {
   ...MACOS_ARM64_TARGET,
   name: "ios-arm64",
   llvmTriple: "arm64-apple-ios15.0.0",
+  cpu: "generic",
   minimumOs: "15.0",
   linkerTargetTriple: "aarch64-ios.15.0",
   supports: { asm: true, obj: true, exe: false, library: true },
@@ -591,6 +613,7 @@ export const NATIVE_TARGETS = [
   LINUX_X64_MUSL_TARGET,
   LINUX_ARM64_MUSL_TARGET,
   WASM32_WASI_TARGET,
+  WASM32_TARGET,
   IOS_ARM64_TARGET,
   IOS_SIMULATOR_ARM64_TARGET,
   ANDROID_ARM64_TARGET,
@@ -705,6 +728,10 @@ function requestedTarget(
     case "wasm32-wasi":
     case "wasm32-unknown-wasi":
       return WASM32_WASI_TARGET;
+    case "wasm32":
+    case "wasm32-unknown-unknown":
+    case "wasm32-freestanding":
+      return WASM32_TARGET;
     case "x86_64-windows-gnu":
     case "x86_64-pc-windows-msvc":
       return WINDOWS_X64_MSVC_TARGET;
@@ -754,6 +781,14 @@ export function selectNativeTarget(
     };
   }
   return target;
+}
+
+/** A Zig glibc version selects linker inputs, not a different relocatable ELF ABI.
+ * Only object-IR consumers discard that suffix; pack/link admission still checks it. */
+export function objectTargetEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const raw = env["SCRIPTC_TARGET"] ?? "";
+  const abi = raw.replace(/(-linux-gnu)\.\d+\.\d+(?:\.\d+)?$/, "$1");
+  return abi === raw ? env : { ...env, SCRIPTC_TARGET: abi };
 }
 
 /** Select only a fully described scriptc target. LLVM accepting an arbitrary

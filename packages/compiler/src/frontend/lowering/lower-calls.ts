@@ -1,6 +1,7 @@
 import { declIterationSource } from "./decl-iteration.js";
 import { lowerHistogramStatsMethodCall } from "./builtins/histogram-stats.js";
 import { isCheckerPanic } from "../../diagnostics/diagnostic.js";
+import { parseProbePrototype } from "../../ir/probe-prototype.js";
 import { reboundRequireBindingOf } from "./rebindable-requires.js";
 import { voidTruthinessNeedsRuntimeValue } from "../tsc-codes.js";
 import { awaitDynThenable } from "./thenables.js";
@@ -75,6 +76,8 @@ import {
 import { noLoweringDiag } from "../../diagnostics/diagnostic.js";
 import { lowerBuiltinCall } from "./builtin-calls.js";
 import { threadsImportOf } from "../threads-import.js";
+import { experimentalImportOf } from "../experimental-import.js";
+import { lowerCallbackArg } from "./callback-arg.js";
 import { nodeApiCalleeOf } from "../node-api-import.js";
 import {
   islandArgument,
@@ -434,7 +437,10 @@ import {
 } from "./call-arguments.js";
 import { isThisParameter, type ParamShape } from "./call-signatures.js";
 import { dynamicOverloadChoice } from "./overload-choice.js";
-import { lowerStringIteratorValue } from "./iterator-adapters.js";
+import {
+  lowerLibraryCollectionIteratorCall,
+  lowerStringIteratorValue,
+} from "./iterator-adapters.js";
 import { iterableGenerator, iterableUnionOf } from "./iterable-values.js";
 import { checkedArmExtraction } from "./coercions/unions.js";
 import { lowerScalarUnionNumber } from "./coercions/union-number.js";
@@ -2052,6 +2058,296 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
       const value = lowerer.lowerExpr(expr.arguments.nodes[0]!);
       return { kind: "intrinsic", name: "threads.publish", args: [value], type: value.type, loc };
     }
+    const expMember = experimentalImportOf(lowerer.program, named);
+    if (expMember === "comptimeHoleU32") {
+      if (
+        expr.arguments.nodes.length !== 2 ||
+        ts.isSpreadElement(expr.arguments.nodes[0]!) ||
+        ts.isSpreadElement(expr.arguments.nodes[1]!)
+      )
+        lowerer.noLowering(`comptimeHoleU32 requires 2 numeric arguments`, expr);
+      const tagLo = lowerer.lowerExpr(expr.arguments.nodes[0]!);
+      const tagHi = lowerer.lowerExpr(expr.arguments.nodes[1]!);
+      if (tagLo.type.kind !== "f64" || tagHi.type.kind !== "f64")
+        lowerer.noLowering(`comptimeHoleU32 arguments must be numbers`, expr);
+      return {
+        kind: "intrinsic",
+        name: "experimental.comptimeHoleU32",
+        args: [tagLo, tagHi],
+        type: F64,
+        loc,
+      };
+    }
+    if (expMember === "popcnt32" || expMember === "ctz32") {
+      if (expr.arguments.nodes.length !== 1 || ts.isSpreadElement(expr.arguments.nodes[0]!))
+        lowerer.noLowering(`${expMember} requires 1 numeric argument`, expr);
+      const arg = lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, F64);
+      if (arg.type.kind !== "f64")
+        lowerer.noLowering(`${expMember} argument must be a number`, expr);
+      return {
+        kind: "intrinsic",
+        name: expMember === "popcnt32" ? "experimental.popcnt32" : "experimental.ctz32",
+        args: [arg],
+        type: F64,
+        loc,
+      };
+    }
+    if (expMember === "popcnt64" || expMember === "ctz64") {
+      if (expr.arguments.nodes.length !== 1 || ts.isSpreadElement(expr.arguments.nodes[0]!))
+        lowerer.noLowering(`${expMember} requires 1 bigint argument`, expr);
+      const arg = lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, BIGINT_T);
+      if (arg.type.kind !== "bigint")
+        lowerer.noLowering(`${expMember} argument must be a bigint`, expr);
+      return {
+        kind: "intrinsic",
+        name: expMember === "popcnt64" ? "experimental.popcnt64" : "experimental.ctz64",
+        args: [arg],
+        type: F64,
+        loc,
+      };
+    }
+    if (expMember === "pointerSize") {
+      if (expr.arguments.nodes.length !== 0)
+        lowerer.noLowering(`pointerSize takes no arguments`, expr);
+      return { kind: "numLit", value: lowerer.targetPointerSize, type: F64, loc };
+    }
+    if (expMember === "wasmMemorySize") {
+      if (expr.arguments.nodes.length !== 0)
+        lowerer.noLowering(`wasmMemorySize takes no arguments`, expr);
+      return { kind: "intrinsic", name: "experimental.wasmMemorySize", args: [], type: F64, loc };
+    }
+    if (expMember === "wasmMemoryGrow") {
+      if (expr.arguments.nodes.length !== 1 || ts.isSpreadElement(expr.arguments.nodes[0]!))
+        lowerer.noLowering(`wasmMemoryGrow requires 1 numeric argument`, expr);
+      const delta = lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, F64);
+      if (delta.type.kind !== "f64")
+        lowerer.noLowering(`wasmMemoryGrow argument must be a number`, expr);
+      return {
+        kind: "intrinsic",
+        name: "experimental.wasmMemoryGrow",
+        args: [delta],
+        type: F64,
+        loc,
+      };
+    }
+    if (expMember === "wasmLinearMemoryView") {
+      if (expr.arguments.nodes.length !== 0)
+        lowerer.noLowering(`wasmLinearMemoryView takes no arguments`, expr);
+      return {
+        kind: "intrinsic",
+        name: "experimental.wasmLinearMemoryView",
+        args: [],
+        type: BYTES_U8,
+        loc,
+      };
+    }
+    if (expMember === "externalBytesView") {
+      const nodes = expr.arguments.nodes;
+      if (nodes.length !== 2 || ts.isSpreadElement(nodes[0]!) || ts.isSpreadElement(nodes[1]!))
+        lowerer.noLowering(`externalBytesView requires 2 arguments (ptr, byteLength)`, expr);
+      const ptr = lowerer.lowerExpr(nodes[0]!);
+      if (ptr.type.kind !== "f64" && ptr.type.kind !== "bigint")
+        lowerer.noLowering(`externalBytesView ptr argument must be a number or bigint`, expr);
+      const len = lowerer.lowerExprExpecting(nodes[1]!, F64);
+      if (len.type.kind !== "f64")
+        lowerer.noLowering(`externalBytesView byteLength argument must be a number`, expr);
+      return {
+        kind: "intrinsic",
+        name: "experimental.externalBytesView",
+        args: [ptr, len],
+        type: BYTES_U8,
+        loc,
+      };
+    }
+    if (expMember === "updateExternalBytesView") {
+      const nodes = expr.arguments.nodes;
+      if (
+        nodes.length !== 3 ||
+        ts.isSpreadElement(nodes[0]!) ||
+        ts.isSpreadElement(nodes[1]!) ||
+        ts.isSpreadElement(nodes[2]!)
+      )
+        lowerer.noLowering(
+          `updateExternalBytesView requires 3 arguments (view, ptr, byteLength)`,
+          expr,
+        );
+      const view = lowerer.lowerExpr(nodes[0]!);
+      if (view.type.kind !== "bytes" || view.type.elem !== "u8")
+        lowerer.noLowering(`updateExternalBytesView first argument must be a Uint8Array`, expr);
+      const ptr = lowerer.lowerExpr(nodes[1]!);
+      if (ptr.type.kind !== "f64" && ptr.type.kind !== "bigint")
+        lowerer.noLowering(`updateExternalBytesView ptr argument must be a number or bigint`, expr);
+      const len = lowerer.lowerExprExpecting(nodes[2]!, F64);
+      if (len.type.kind !== "f64")
+        lowerer.noLowering(`updateExternalBytesView byteLength argument must be a number`, expr);
+      return {
+        kind: "intrinsic",
+        name: "experimental.updateExternalBytesView",
+        args: [view, ptr, len],
+        type: VOID,
+        loc,
+      };
+    }
+    if (expMember === "descriptorWatchOpen") {
+      if (expr.arguments.nodes.length !== 1 || ts.isSpreadElement(expr.arguments.nodes[0]!))
+        lowerer.noLowering(`descriptorWatchOpen requires 1 callback argument`, expr);
+      const { cb } = lowerCallbackArg(
+        lowerer,
+        expr.arguments.nodes[0]!,
+        "descriptorWatchOpen callbacks",
+        0,
+        () => false,
+        "use ()",
+        { rejectValueReturn: true },
+      );
+      return { kind: "libCall", fn: "net.fdWatchOpen", args: [cb], type: F64, loc };
+    }
+    if (expMember === "descriptorWatchArm") {
+      const nodes = expr.arguments.nodes;
+      if (nodes.length !== 2 || ts.isSpreadElement(nodes[0]!) || ts.isSpreadElement(nodes[1]!))
+        lowerer.noLowering(`descriptorWatchArm requires 2 numeric arguments (watch, fd)`, expr);
+      const watch = lowerer.lowerExprExpecting(nodes[0]!, F64);
+      const fd = lowerer.lowerExprExpecting(nodes[1]!, F64);
+      if (watch.type.kind !== "f64" || fd.type.kind !== "f64")
+        lowerer.noLowering(`descriptorWatchArm arguments must be numbers`, expr);
+      return { kind: "libCall", fn: "net.fdWatchArm", args: [watch, fd], type: BOOL, loc };
+    }
+    if (expMember === "descriptorWatchDisarm" || expMember === "descriptorWatchClose") {
+      if (expr.arguments.nodes.length !== 1 || ts.isSpreadElement(expr.arguments.nodes[0]!))
+        lowerer.noLowering(`${expMember} requires 1 numeric argument (watch)`, expr);
+      const watch = lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, F64);
+      if (watch.type.kind !== "f64")
+        lowerer.noLowering(`${expMember} argument must be a number`, expr);
+      return {
+        kind: "libCall",
+        fn: expMember === "descriptorWatchDisarm" ? "net.fdWatchDisarm" : "net.fdWatchClose",
+        args: [watch],
+        type: VOID,
+        loc,
+      };
+    }
+    if (expMember === "probeEnabled") {
+      if (
+        expr.arguments.nodes.length !== 2 ||
+        ts.isSpreadElement(expr.arguments.nodes[0]!) ||
+        ts.isSpreadElement(expr.arguments.nodes[1]!)
+      )
+        lowerer.noLowering(
+          `probeEnabled requires 2 string literal arguments (provider, name)`,
+          expr,
+        );
+      const provNode = expr.arguments.nodes[0]!;
+      const nameNode = expr.arguments.nodes[1]!;
+      if (!ts.isStringLiteral(provNode) || !ts.isStringLiteral(nameNode))
+        lowerer.noLowering(`probeEnabled provider and name must be string literals`, expr);
+      const idRe = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+      if (!idRe.test(provNode.text) || !idRe.test(nameNode.text))
+        lowerer.noLowering(
+          `probeEnabled provider and name must match /^[A-Za-z_][A-Za-z0-9_-]*$/`,
+          expr,
+        );
+      return {
+        kind: "intrinsic",
+        name: "experimental.probeEnabled",
+        args: [
+          { kind: "strLit", value: provNode.text, type: STRING, loc: locOf(provNode) },
+          { kind: "strLit", value: nameNode.text, type: STRING, loc: locOf(nameNode) },
+        ],
+        type: F64,
+        loc,
+      };
+    }
+    if (expMember === "probeFire") {
+      const nodes = expr.arguments.nodes;
+      if (nodes.length < 2 || nodes.length > 8)
+        lowerer.noLowering(
+          `probeFire requires (provider, name) plus 0 to 6 Int32/UInt64 arguments`,
+          expr,
+        );
+      for (const n of nodes) {
+        if (ts.isSpreadElement(n))
+          lowerer.noLowering(`probeFire does not accept spread arguments`, n);
+      }
+      const provNode = nodes[0]!;
+      const nameNode = nodes[1]!;
+      if (!ts.isStringLiteral(provNode) || !ts.isStringLiteral(nameNode))
+        lowerer.noLowering(`probeFire provider and name must be string literals`, expr);
+      const idRe = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+      if (!idRe.test(provNode.text))
+        lowerer.noLowering(`probeFire provider must match /^[A-Za-z_][A-Za-z0-9_-]*$/`, expr);
+      const proto = parseProbePrototype(nameNode.text);
+      if (typeof proto === "string") lowerer.noLowering(`probeFire ${proto}`, nameNode);
+      if (proto.wire !== null && proto.wire.length !== nodes.length - 2)
+        lowerer.noLowering(
+          `probeFire prototype ${nameNode.text} declares ${proto.wire.length} argument(s), the call passes ${nodes.length - 2}`,
+          expr,
+        );
+      const loweredArgs: IrExpr[] = [
+        {
+          kind: "strLit",
+          value: provNode.text,
+          type: STRING,
+          loc: locOf(provNode),
+        },
+        {
+          kind: "strLit",
+          value: nameNode.text,
+          type: STRING,
+          loc: locOf(nameNode),
+        },
+      ];
+      for (let i = 2; i < nodes.length; i++) {
+        const node = nodes[i]!;
+        const wire = proto.wire?.[i - 2];
+        if (wire === "char*" && ts.isStringLiteral(node)) {
+          if (node.text.includes("\0"))
+            lowerer.noLowering(`probeFire char* argument ${i - 1} holds a NUL`, node);
+          loweredArgs.push({
+            kind: "strLit",
+            value: node.text,
+            type: STRING,
+            loc: locOf(node),
+          });
+          continue;
+        }
+        const arg = lowerer.lowerExpr(node);
+        const kind = arg.type.kind;
+        if (wire === undefined) {
+          if (kind !== "f64" && kind !== "bigint")
+            lowerer.noLowering(
+              `probeFire argument ${i - 1} must be an unboxed Int32 (number) or UInt64 (bigint), got ${kind}`,
+              node,
+            );
+        } else if (wire === "char*") {
+          // A C string is a string literal or a held NUL-terminated Uint8Array;
+          // a JS string has no NUL-terminated byte image to point at.
+          if (!(arg.kind === "varRef" && kind === "bytes" && arg.type.elem === "u8"))
+            lowerer.noLowering(
+              `probeFire char* argument ${i - 1} must be a string literal or a Uint8Array variable holding NUL-terminated bytes, got ${kind}`,
+              node,
+            );
+        } else if (wire === "uint64_t") {
+          if (kind !== "f64" && kind !== "bigint")
+            lowerer.noLowering(
+              `probeFire uint64_t argument ${i - 1} must be an Int32 (number) or UInt64 (bigint), got ${kind}`,
+              node,
+            );
+        } else if (kind !== "f64") {
+          lowerer.noLowering(
+            `probeFire ${wire} argument ${i - 1} must be an Int32 (number), got ${kind}`,
+            node,
+          );
+        }
+        loweredArgs.push(arg);
+      }
+      return {
+        kind: "intrinsic",
+        name: "experimental.probeFire",
+        args: loweredArgs,
+        type: VOID,
+        loc,
+      };
+    }
     const bi = lowerer.builtinImportOf(named);
     if (bi) return lowerBuiltinCall(lowerer, expr, bi, loc);
     // A call through an alias of an http/https client function whose
@@ -2732,6 +3028,7 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
       // checked value, and the dyn receiver path would read `filter` as
       // Array.prototype's. Before it, so the runtime's helper answers.
       lowerWidenedIteratorHelperCall(lowerer, expr) ??
+      lowerLibraryCollectionIteratorCall(lowerer, expr, expr.expression) ??
       // Dyn receivers (JSON.parse-derived `unknown`/`any` values) —
 
       lowerDynReceiverMethodCall(lowerer, expr, expr.expression) ??

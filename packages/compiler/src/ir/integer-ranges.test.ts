@@ -53,6 +53,48 @@ test("tracks exact additions and bitwise conversions through assignments", () =>
   expect(ranges.get(unsigned)).toEqual({ min: 0, max: 4294967295 });
 });
 
+test("a floor quotient of an exact integer by 2^k is the floor of its bounds", () => {
+  const floor = (dividend: IrExpr, divisor: number): IrExpr => ({
+    loc,
+    kind: "libCall",
+    fn: "math.floor",
+    args: [bin("/", dividend, num(divisor))],
+    type: F64,
+  });
+  const unsigned = bin(">>>", ref(), num(0));
+  const signed = bin("|", ref(), num(0));
+  const proven = {
+    unsigned: floor(unsigned, 8),
+    // [2^32, 2^33): the quotient keeps the high bits a 32-bit shift drops.
+    pastUint32: floor(bin("+", unsigned, num(2 ** 32)), 8),
+    signed: floor(signed, 8),
+    byOne: floor(signed, 1),
+  };
+  const open = {
+    unknownDividend: floor(ref(), 8),
+    fractionalDividend: floor(num(2.5), 2),
+    negativeZeroDividend: floor(num(-0), 8),
+    negativeDivisor: floor(signed, -8),
+    oddDivisor: floor(signed, 3),
+    fractionalDivisor: floor(signed, 0.5),
+    exponentPast52: floor(unsigned, 2 ** 53),
+  };
+  const ranges = analyzeIntegerRanges(
+    fn(
+      [...Object.values(proven), ...Object.values(open)].map((expr): IrStmt => ({
+        loc,
+        kind: "exprStmt",
+        expr,
+      })),
+    ),
+  );
+  expect(ranges.get(proven.unsigned)).toEqual({ min: 0, max: 536870911 });
+  expect(ranges.get(proven.pastUint32)).toEqual({ min: 536870912, max: 1073741823 });
+  expect(ranges.get(proven.signed)).toEqual({ min: -268435456, max: 268435455 });
+  expect(ranges.get(proven.byOne)).toEqual(INT32);
+  for (const [name, e] of Object.entries(open)) expect(ranges.get(e) ?? null, name).toBeNull();
+});
+
 test("element reads of Int32[] arrays that found a value are int32s", () => {
   const arrType = { kind: "array", elem: F64 } as const;
   const read = (localId: string): IrExpr => ({
@@ -1161,6 +1203,30 @@ test("whole-program slot facts seed parameters, field reads and call results", (
   expect([seeded.get(field), seeded.get(result), seeded.get(param)]).toEqual([INT32, INT32, INT32]);
 });
 
+test("a virtual call's result is the hull of its dispatch targets, and unknown when the dispatch is", () => {
+  const call = (): IrExpr => ({
+    loc,
+    kind: "virtualCall",
+    className: "%A",
+    method: "m",
+    args: [],
+    type: F64,
+  });
+  const every = call();
+  const one = call();
+  const unseen = call();
+  const facts = (targets: readonly string[] | null) => ({
+    call: (callee: string) => (callee === "%A.m" || callee === "%B.m" ? INT32 : null),
+    dispatchTargets: () => targets,
+  });
+  const ret = (value: IrExpr): IrFunction => fn([{ loc, kind: "return", value }]);
+  expect(analyzeIntegerRanges(ret(every), facts(["%A.m", "%B.m"])).get(every)).toEqual(INT32);
+  // One target without a proven result leaves the call unknown.
+  expect(analyzeIntegerRanges(ret(one), facts(["%A.m", "%C.m"])).get(one)).toBe(null);
+  // An unknown dispatch proves nothing, though every same-named function is proven.
+  expect(analyzeIntegerRanges(ret(unseen), facts(null)).get(unseen)).toBe(null);
+});
+
 test("string lengths and found indices are int32, other string reads stay unknown", () => {
   const text: IrExpr = { loc, kind: "strLit", value: "abc", type: STRING };
   const read = (method: "length" | "indexOf" | "charCodeAt", args: IrExpr[] = []): IrExpr => ({
@@ -1504,4 +1570,127 @@ test("a cursor of a loop over a typed array keeps its writes within the largest 
   // The sum of the header range passes the largest typed array length; the
   // write takes the loop range instead.
   expect(analyzeIntegerRanges(f).get(counted)).toEqual({ min: 1, max: 2 ** 48 });
+});
+
+test("ordered u32 guard proves only the immediately dominated f64 conversion input", () => {
+  const guard = (id: string, negated = true): Extract<IrStmt, { kind: "if" }> => {
+    const within: IrExpr = {
+      loc,
+      kind: "logical",
+      op: "&&",
+      type: BOOL,
+      left: { ...bin(">=", ref(id), num(0)), type: BOOL },
+      right: { ...bin("<=", ref(id), num(4294967295)), type: BOOL },
+    };
+    return {
+      loc,
+      kind: "if",
+      cond: negated ? { loc, kind: "unary", op: "!", operand: within, type: BOOL } : within,
+      then: [{ loc, kind: "return", value: num(-1) }],
+      else_: null,
+    };
+  };
+  const x = ref();
+  const convert: IrStmt = {
+    loc,
+    kind: "varDecl",
+    localId: "cell",
+    init: bin(">>>", x, num(0)),
+  };
+  for (const [body, granted] of [
+    [[guard("x"), convert], true],
+    [[guard("x", false), convert], false],
+    [[guard("other"), convert], false],
+    [[guard("x"), assign(ref("unknown")), convert], false],
+    [[guard("x"), convert, { loc, kind: "exprStmt", expr: x }], false],
+    [[{ loc, kind: "exprStmt", expr: x }, guard("x"), convert], false],
+    [[{ ...guard("x"), then: [] }, convert], false],
+  ] satisfies [IrStmt[], boolean][]) {
+    const facts = analyzeIntegerRangeFacts(fn(body));
+    expect(facts.finiteU32Inputs?.has(x) ?? false).toBe(granted);
+    expect(facts.ranges.get(x) ?? null).toBeNull();
+  }
+  expect(
+    analyzeIntegerRangeFacts(fn([guard("x"), convert], true)).finiteU32Inputs?.has(x) ?? false,
+  ).toBe(false);
+});
+
+test("nullish coalescing over safe integer typed-array reads carries the union integer range", () => {
+  const numOrUndef = { kind: "union" as const, unionId: "u_f64_undef" };
+  const idxRead = (id: string, elem: "i32" | "u32" | "u8" | "f64"): IrExpr => ({
+    loc,
+    kind: "call",
+    callee: `%bytes.idxOr.${elem}`,
+    args: [{ loc, kind: "varRef", localId: id, type: { kind: "bytes", elem } }, ref("x")],
+    type: numOrUndef,
+  });
+  const i32Or = {
+    loc,
+    kind: "nullish" as const,
+    left: idxRead("bi32", "i32"),
+    right: num(-1),
+    type: F64,
+  };
+  const u32Or = {
+    loc,
+    kind: "nullish" as const,
+    left: idxRead("bu32", "u32"),
+    right: num(0),
+    type: F64,
+  };
+  const u8Or = {
+    loc,
+    kind: "nullish" as const,
+    left: idxRead("bu8", "u8"),
+    right: num(-1),
+    type: F64,
+  };
+  const chained = {
+    loc,
+    kind: "nullish" as const,
+    left: {
+      loc,
+      kind: "nullish" as const,
+      left: idxRead("bi32", "i32"),
+      right: idxRead("bu8", "u8"),
+      type: numOrUndef,
+    },
+    right: num(-1),
+    type: F64,
+  };
+  const f64Or = {
+    loc,
+    kind: "nullish" as const,
+    left: idxRead("bf64", "f64"),
+    right: num(0),
+    type: F64,
+  };
+  const nonIntFallback = {
+    loc,
+    kind: "nullish" as const,
+    left: idxRead("bu8", "u8"),
+    right: num(1.5),
+    type: F64,
+  };
+  const f = fn([
+    { loc, kind: "exprStmt", expr: i32Or },
+    { loc, kind: "exprStmt", expr: u32Or },
+    { loc, kind: "exprStmt", expr: u8Or },
+    { loc, kind: "exprStmt", expr: chained },
+    { loc, kind: "exprStmt", expr: f64Or },
+    { loc, kind: "exprStmt", expr: nonIntFallback },
+  ]);
+  f.locals.push(
+    { id: "bi32", name: "bi32", type: { kind: "bytes", elem: "i32" }, mutable: false },
+    { id: "bu32", name: "bu32", type: { kind: "bytes", elem: "u32" }, mutable: false },
+    { id: "bu8", name: "bu8", type: { kind: "bytes", elem: "u8" }, mutable: false },
+    { id: "bf64", name: "bf64", type: { kind: "bytes", elem: "f64" }, mutable: false },
+  );
+  const ranges = analyzeIntegerRanges(f);
+  expect(ranges.get(i32Or)).toEqual({ min: -2147483648, max: 2147483647 });
+  expect(ranges.get(u32Or)).toEqual({ min: 0, max: 4294967295 });
+  expect(ranges.get(u8Or)).toEqual({ min: -1, max: 255 });
+  expect(ranges.get(chained)).toEqual({ min: -2147483648, max: 2147483647 });
+  expect(ranges.get(f64Or)).toBeNull();
+  expect(ranges.get(nonIntFallback)).toBeNull();
 });

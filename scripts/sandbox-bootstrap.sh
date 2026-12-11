@@ -10,39 +10,39 @@ if [ -z "$node_version" ] || [ -z "$pnpm_version" ] || [ -z "$zig_version" ]; th
 fi
 
 # The managed image intentionally floats its distro and language runtimes.
-# Install the same LLVM and exact Node/pnpm tuple as the custom image so
-# differential oracles do not change when the managed image is refreshed.
-. /etc/os-release
-llvm_distro=${VERSION_CODENAME:?the Sandbox image must identify its Ubuntu release}
-curl --fail --silent --show-error --location \
-  https://apt.llvm.org/llvm-snapshot.gpg.key \
-  --output /tmp/llvm-snapshot.gpg.key
-# Every download below is checked against scripts/toolchain.sha256 before it is used.
-sh scripts/verify-toolchain.sh /tmp/llvm-snapshot.gpg.key
-gpg --dearmor --yes --output /tmp/llvm-snapshot.gpg /tmp/llvm-snapshot.gpg.key
-sudo install -D -m 0644 /tmp/llvm-snapshot.gpg /etc/apt/keyrings/llvm-snapshot.gpg
-echo "deb [signed-by=/etc/apt/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/${llvm_distro}/ llvm-toolchain-${llvm_distro}-22 main" \
-  | sudo tee /etc/apt/sources.list.d/llvm22.list >/dev/null
-
+# Install the same pinned LLVM 23.1.3 release archive and exact Node/pnpm tuple
+# as the custom image so differential oracles do not change when the managed
+# image is refreshed.
 sudo apt-get update --quiet=2
 sudo env DEBIAN_FRONTEND=noninteractive apt-get install --quiet=2 --yes --no-install-recommends \
   build-essential \
   ca-certificates \
   ccache \
-  clang-22 \
   cmake \
-  libclang-rt-22-dev \
-  libpolly-22-dev \
   libzstd-dev \
-  lld-22 \
-  llvm-22-dev \
   ninja-build \
   xz-utils \
   zlib1g-dev
-sudo rm -f /usr/local/bin/clang /usr/local/bin/clang++
-sudo ln -sf clang-22 /usr/bin/clang
-sudo ln -sf clang++-22 /usr/bin/clang++
-test "$(llvm-config-22 --version)" = 22.1.8
+
+case "$(uname -m)" in
+  x86_64|amd64) llvm_asset="LLVM-23.1.3-Linux-X64" ;;
+  *) echo "unsupported sandbox architecture: $(uname -m) (linux-x64 only)" >&2; exit 1 ;;
+esac
+llvm_archive="${llvm_asset}.tar.xz"
+# Every download below is checked against scripts/toolchain.sha256 before it is used.
+curl --fail --silent --show-error --location \
+  "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.3/${llvm_archive}" \
+  --output "/tmp/${llvm_archive}"
+sh scripts/verify-toolchain.sh "/tmp/${llvm_archive}" "${llvm_archive}"
+sudo rm -rf /usr/local/llvm-23.1.3 "/usr/local/${llvm_asset}"
+sudo tar -xJf "/tmp/${llvm_archive}" --directory /usr/local
+sudo mv "/usr/local/${llvm_asset}" /usr/local/llvm-23.1.3
+for tool in clang clang++ ld.lld llvm-ar llvm-config llvm-objdump llvm-profdata; do
+  if [ -e "/usr/local/llvm-23.1.3/bin/${tool}" ]; then
+    sudo ln -sfn "/usr/local/llvm-23.1.3/bin/${tool}" "/usr/local/bin/${tool}"
+  fi
+done
+test "$(llvm-config --version)" = 23.1.3
 # CI's pinned LLVM ships ld.lld and the compiler links with it when the
 # driver finds it (beside clang's real executable): match that here.
 test -x "$(dirname "$(readlink -f "$(command -v clang)")")/ld.lld"
@@ -56,7 +56,7 @@ sudo tar -xJf "/tmp/${node_archive}" --directory /usr/local --strip-components=1
 sh scripts/install-zig.sh "$zig_version"
 sudo npm install --global "pnpm@${pnpm_version}"
 
-rm -f "/tmp/${node_archive}" /tmp/llvm-snapshot.gpg.key /tmp/llvm-snapshot.gpg
+rm -f "/tmp/${node_archive}" "/tmp/${llvm_archive}"
 sudo rm -rf /var/lib/apt/lists/*
 
 node --version

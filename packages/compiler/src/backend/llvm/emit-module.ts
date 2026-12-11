@@ -33,6 +33,8 @@ import {
 } from "../../ir/ir.js";
 import {
   FN_ATTRS,
+  INIT_BODIES_METADATA,
+  INIT_BODIES_NODE,
   limitInlineReleases,
   releaseSym,
   typedRefConstructor,
@@ -83,7 +85,7 @@ import {
   unitKeyBytes,
   unitKeyHelperDefinitions,
 } from "./string-union-keys.js";
-import { literalEqualityDefinition } from "./string-literal-equality.js";
+import { literalEqualityHelperDefinition } from "./string-literal-equality.js";
 import { STRING_READ_HELPERS, stringScanDecl, stringScanInline } from "./string-reads.js";
 import { emitLibraryIdentityLines } from "../library-identity-markers.js";
 import { InternalCompilerError } from "../../errors.js";
@@ -95,7 +97,7 @@ import {
   targetLevelDefs,
 } from "./cpu-dispatch.js";
 import { LANE_INIT_CALL, lanePlansEnabled, laneToggleDefs } from "./lanes.js";
-import type { IrFunction } from "../../ir/ir.js";
+import type { IrFunction, IrModule } from "../../ir/ir.js";
 import { ERROR_READER_PROPERTIES, errorReaderName } from "../../ir/function-references.js";
 import {
   type FunctionLayout,
@@ -218,7 +220,7 @@ function emitFunctionsOnWorkers(emitter: LlEmitter, workers: number): string[] |
       try {
         if (workerFailureRequested(range)) throw new Error("requested worker failure");
         emitter.journal = new EmitJournal(() => emitter.currentFunctionFile);
-        emitter.debug?.record();
+        emitter.locations?.record();
         const texts: string[] = [];
         for (const fn of rangeFunctions(range)) {
           texts.push(emitter.emitFunction(fn));
@@ -311,7 +313,15 @@ function readRange(dir: string, range: number): { result: ChunkResult; texts: st
 function functionAttributes(emitter: LlEmitter, hasNoInlineRecordClone: boolean): string[] {
   const cpu = targetCpuAttribute(emitter.targetCpu);
   const asan = emitter.sanitizeAttributes ? " sanitize_address" : "";
-  const common = `${asan}${emitter.wasi ? "" : " uwtable"}`;
+  // A kept export may be extracted as a copy-and-patch stencil, where a call
+  // LLVM synthesizes to memset or memcpy is a relocation the copy cannot
+  // carry. LLVM inlines a function with these attributes only into a caller
+  // that has them too, so exports linked by LTO (`--lto-exports`) omit them.
+  const noBuiltins =
+    emitter.keepExports && !emitter.ltoExports && !emitter.wasmFreestanding
+      ? ' "no-builtin-memset" "no-builtin-bzero" "no-builtin-memcpy" "no-builtin-memmove"'
+      : "";
+  const common = `${asan}${emitter.wasi ? "" : " uwtable"}${noBuiltins}`;
   const base = `${common}${cpu}` || ` "scriptc-function"`;
   return [
     `attributes #0 = {${base} }`,
@@ -636,16 +646,47 @@ function nameSitesByOwner(
  * threshold keeps its strings and touches no file. */
 const OFF_HEAP_TEXT_CHARS = 16 * 1024 * 1024;
 
+const runtimeSymbolDeclMemo = new WeakMap<readonly TextPart[], boolean>();
+
+/** O(1) lookup recorded at emit time from the emitter's declaration table so
+ * callers never decode spilled `TextPart`s to check for runtime declarations. */
+export function moduleDeclaresRuntimeSymbol(parts: readonly TextPart[]): boolean | undefined {
+  return runtimeSymbolDeclMemo.get(parts);
+}
+
+/** Propagates the emit-time runtime-declaration memo onto a derived `TextPart[]`
+ * wrapper (such as the newline-interleaved array `emitLlvmModuleSource` returns). */
+export function recordModuleDeclaresRuntimeSymbol(
+  parts: readonly TextPart[],
+  hasRuntime: boolean,
+): void {
+  runtimeSymbolDeclMemo.set(parts, hasRuntime);
+}
+
+const RUNTIME_DECL_RE =
+  /^(?:declare [^\n@]*@"?(?:scr|sc)_|@"?(?:scr|sc)_[^\s"]*"? = (?:\w+ )*external\b)/m;
+
 export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // Function bodies first (the literal/unit/fn-value tables fill as they
   // emit), then the file assembles around them — the runtime ABI’s order.
   const chunks = emitter.targetOptions.functionChunks ?? 1;
   let texts: FunctionTexts | null = null;
+  const trackOwnedRefs = emitter.callLifetimes.borrowed.size > 0;
+  const ownedRefPattern = /@(sc_f_[A-Za-z0-9_.-]+)/g;
+  const preScannedOwnedRefs = new Set<string>();
+  const recordOwnedRefsInText = (text: string): void => {
+    if (!trackOwnedRefs || !text.includes("@sc_f_")) return;
+    ownedRefPattern.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = ownedRefPattern.exec(text)) !== null) preScannedOwnedRefs.add(match[1]!);
+  };
+  let fnDefsScannedAtEmit = false;
   const fnDefs: TextPart[] =
     (chunks > 1 ? emitFunctionsInChunks(emitter, chunks) : null) ??
     emitFunctionsOnWorkers(emitter, emitter.targetOptions.functionWorkers ?? 1) ??
     [];
   if (fnDefs.length === 0) {
+    fnDefsScannedAtEmit = true;
     // A function's whole text is built once and then held until the file is
     // written; on a very large program that holding is the heap's peak. Past
     // the threshold every text emitted so far and every later one is written
@@ -660,6 +701,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     let offHeap = false;
     for (const fn of emitter.mod.functions) {
       const def = emitter.emitFunction(fn);
+      recordOwnedRefsInText(def);
       chars += def.length;
       if (spill && texts === null && chars >= offHeapChars) {
         texts = new FunctionTexts();
@@ -689,7 +731,11 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   }
   const store = texts;
   const spillText = store === null ? undefined : (text: string): TextPart => store.add(text);
-  emitter.selectStacklessAsync(fnDefs, spillText);
+  emitter.selectStacklessAsync(
+    fnDefs,
+    spillText,
+    fnDefsScannedAtEmit ? recordOwnedRefsInText : undefined,
+  );
   const siteNames = nameSitesByOwner(emitter, fnDefs, spillText);
   if (store !== null) store.finish();
   const errorViews: string[] = [];
@@ -1043,6 +1089,8 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   const globalReleases = exitReleaseLines("g");
   const asyncEntry = emitter.fnByName.get(emitter.mod.entry)?.async === true;
   const entryMayThrow = emitter.mayThrow.has(emitter.mod.entry);
+  const closureMayThrow =
+    entryMayThrow || [...emitter.exportedFunctions].some((name) => emitter.mayThrow.has(name));
   // The event loop runs when timers appeared, a promise is made (the loop's
   // end reports an unhandled rejection, Node's exit 1), OR any
   // async/generator function exists (the C main's hasAsync ||
@@ -1068,6 +1116,22 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // the out-of-line scr_exc_pending call; per-call checks inline the
   // test (pendingTestLines).
   if (entryMayThrow || runsLoop) emitter.declare(`declare zeroext i1 @scr_exc_pending()`);
+  if (emitter.wasmFreestanding && emitter.omitMain && entryMayThrow) {
+    emitter.declare(`declare void @scr_exc_clear()`);
+  }
+  // An artifact that carries its support closure owns the runtime's
+  // exception state, internal to it: when its initializer or a kept export
+  // may throw, its host reads and clears a throw through the initializer's
+  // two accessors (emitted with it below).
+  if (
+    emitter.supportClosure &&
+    emitter.omitMain &&
+    emitter.exportInit !== null &&
+    closureMayThrow
+  ) {
+    emitter.declare(`declare zeroext i1 @scr_exc_pending()`);
+    emitter.declare(`declare void @scr_exc_clear()`);
+  }
   // A synchronous program that reads the loop milestones marks the loop's
   // start and end around its exit listeners (main's epilogue below); a
   // program that runs the loop marks the start before it and the loop's
@@ -1179,15 +1243,17 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   }
   // Helpers assemble BEFORE the declaration table flushes (they add
   // write/abort declarations).
+  const publishWalkers = emitter.publishWalkersCache?.defs() ?? [];
+  const regionDefs = emitter.regions?.moduleDefs() ?? [];
   const helpers = [
     ...emitter.helperDefs(),
     ...emitArraySearchHelpers(emitter.arraySearchKinds, emitter.sizeType, (line) =>
       emitter.declare(line),
     ),
     ...emitClassMembershipHelper(emitter.classMeta, emitter.sizeType),
-    ...(emitter.publishWalkersCache?.defs() ?? []),
+    ...publishWalkers,
     ...emitter.publishedClassNamesDefs(),
-    ...(emitter.regions?.moduleDefs() ?? []),
+    ...regionDefs,
     ...(emitter.cpuDispatch
       ? cpuLevelDefs((line) => emitter.declare(line))
       : emitter.cpuCopies === "target"
@@ -1195,6 +1261,51 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
         : []),
     ...(lanePlansEnabled(emitter) ? laneToggleDefs((line) => emitter.declare(line)) : []),
   ];
+  // Emit owned-entry adapters (@sc_f_<name>) for borrowed functions only when
+  // the module actually references them (closures, vtables, indirect callers,
+  // library exports). Direct calls already target @sc_bf_<name>. Serial builds
+  // already collected `@sc_f_*` refs from each function body before spilling so
+  // spilled `FileTextPart`s are never decoded back off disk.
+  if (emitter.callLifetimes.borrowed.size > 0) {
+    const referencedOwned = new Set<string>([
+      ...preScannedOwnedRefs,
+      mangleFunction(emitter.mod.entry),
+      ...(emitter.mod.lib?.exports ?? []).map((entry) => mangleFunction(entry.fnName)),
+    ]);
+    const OWNED_REF = /@(sc_f_[A-Za-z0-9_.-]+)/g;
+    const scanRefs = (list: readonly TextPart[]): void => {
+      for (const part of list) {
+        const text = textOfPart(part);
+        if (!text.includes("@sc_f_")) continue;
+        OWNED_REF.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = OWNED_REF.exec(text)) !== null) referencedOwned.add(match[1]!);
+      }
+    };
+    if (!fnDefsScannedAtEmit) scanRefs(fnDefs);
+    scanRefs(errorViews);
+    scanRefs(shapes.defs);
+    scanRefs(classShapes.defs);
+    scanRefs(classObjDefs);
+    scanRefs(emitter.walkers.defs);
+    scanRefs(emitter.dyn.defs);
+    scanRefs(wrappers);
+    scanRefs(asyncDefs);
+    scanRefs(ffiCallbacks.defs);
+    scanRefs(ffiCallbacks.globals);
+    scanRefs(emitter.resolveThunkDefs);
+    scanRefs(helpers);
+    emitter.mod.functions.forEach((fn, index) => {
+      const borrowed = emitter.callLifetimes.borrowed.get(fn.name);
+      if (!borrowed) return;
+      if (!referencedOwned.has(mangleFunction(fn.name))) return;
+      const original = fnDefs[index]!;
+      const text = `${textOfPart(original)}\n${emitter.emitOwnedCallAdapter(fn, borrowed)}`;
+      const adapted: TextPart = typeof original === "string" ? text : bytesOfText(text);
+      fnDefs[index] = adapted;
+      emitter.fnDefText.set(fn.name, adapted);
+    });
+  }
   if (emitter.constantNumericTables.size > 0)
     emitter.declare(`declare double @scr_arr_get_number(ptr, double)`);
   // Native matchers of the regex literals inside the compiled subset.
@@ -1370,7 +1481,8 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // objects compiled with -DSCR_THREAD_INSTANCES. Immutable interned
   // data (string literals, unit arms, template arrays, vtables) stays
   // shared.
-  const tl = threadLocalGlobals(emitter.mod) ? "thread_local " : "";
+  const tl =
+    threadLocalGlobals(emitter.mod) || emitter.mod.threadInstances === true ? "thread_local " : "";
   // The program's own mutable storage follows threadLocalCode: a program
   // that links the worker units for MessageChannel but starts no Worker runs
   // compiled code on one thread only.
@@ -1404,7 +1516,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     emitter.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
     emitter.declare(`declare ptr @scr_str_new(ptr, ${emitter.sizeType})`);
   }
-  for (const d of emitter.decls) out.push(d);
+  for (const d of emitter.decls) out.push(annotateColdDecl(d));
   out.push(``);
   const flushedDecls = new Set(emitter.decls);
   {
@@ -1434,6 +1546,8 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     if (emitter.jsIcTableMode)
       for (const [group] of emitter.icFileSiteCounts)
         out.push(`@${emitter.icFileSlot(group)} = internal thread_local global ptr null`);
+    for (const sema of emitter.elfProbeSemaphores)
+      out.push(`@${sema} = internal global i16 0, section ".probes", align 2`);
     for (let n = 0; n < emitter.jsGroupCount; n++)
       out.push(
         `@${site(`sc_js_group_${n}`)} = internal ${codeTl}global [${JS_GROUP_WORDS} x i64] zeroinitializer`,
@@ -1841,6 +1955,188 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // allocate an array.
   for (const kind of prototypeArrayKinds)
     stamps.push(`  call void @scr_arr_force_cyclic_kind(double ${kind}.0)`);
+  if (emitter.omitMain) {
+    if (emitter.wasmFreestanding) {
+      if (asyncEntry) {
+        throw new InternalCompilerError(
+          "llvm emitter bug: freestanding wasm32 reached a module with top-level await",
+        );
+      }
+      out.push(
+        `@__scriptc_wasm_inited = internal global i8 0`,
+        `declare void @__wasm_call_ctors()`,
+        ``,
+        ...(entryMayThrow && emitter.exportInit !== null
+          ? [
+              `define internal void @__scriptc_wasm_run_init() ${FN_ATTRS} {`,
+              `entry:`,
+              `  %done = load i8, ptr @__scriptc_wasm_inited`,
+              `  %ok = icmp ne i8 %done, 0`,
+              `  br i1 %ok, label %ready, label %run`,
+              `run:`,
+              `  store i8 1, ptr @__scriptc_wasm_inited`,
+              `  call void @__wasm_call_ctors()`,
+              ...(emitter.stackChecks?.size ? [`  call void @scr_stack_guard_init()`] : []),
+              ...stamps,
+              `  call void @${mangleFunction(emitter.mod.entry)}() noinline`,
+              `  br label %ready`,
+              `ready:`,
+              `  ret void`,
+              `}`,
+              ``,
+              `define internal void @__scriptc_wasm_ensure_init() ${FN_ATTRS} {`,
+              `entry:`,
+              `  %done = load i8, ptr @__scriptc_wasm_inited`,
+              `  %ok = icmp ne i8 %done, 0`,
+              `  br i1 %ok, label %ready, label %run`,
+              `run:`,
+              `  call void @__scriptc_wasm_run_init()`,
+              `  %exc = call zeroext i1 @scr_exc_pending()`,
+              `  br i1 %exc, label %uncaught, label %ready`,
+              `uncaught:`,
+              `  call void @scr_exc_clear() cold`,
+              `  unreachable`,
+              `ready:`,
+              `  ret void`,
+              `}`,
+              ``,
+            ]
+          : [
+              `define internal void @__scriptc_wasm_ensure_init() ${FN_ATTRS} {`,
+              `entry:`,
+              `  %done = load i8, ptr @__scriptc_wasm_inited`,
+              `  %ok = icmp ne i8 %done, 0`,
+              `  br i1 %ok, label %ready, label %run`,
+              `run:`,
+              `  store i8 1, ptr @__scriptc_wasm_inited`,
+              `  call void @__wasm_call_ctors()`,
+              ...(emitter.stackChecks?.size ? [`  call void @scr_stack_guard_init()`] : []),
+              ...stamps,
+              `  call void @${mangleFunction(emitter.mod.entry)}() noinline`,
+              ...(entryMayThrow
+                ? [
+                    `  %exc = call zeroext i1 @scr_exc_pending()`,
+                    `  br i1 %exc, label %uncaught, label %ready`,
+                    `uncaught:`,
+                    `  call void @scr_exc_clear() cold`,
+                    `  unreachable`,
+                  ]
+                : [`  br label %ready`]),
+              `ready:`,
+              `  ret void`,
+              `}`,
+              ``,
+            ]),
+      );
+    }
+    if (emitter.exportInit !== null) {
+      if (asyncEntry) {
+        throw new InternalCompilerError(
+          "llvm emitter bug: --export-init reached a module with top-level await",
+        );
+      }
+      // The kept exports' host has no `main`: this entry is the part of it a
+      // module's values depend on. %main runs the entry's initializer and
+      // through it every imported module's; each returns at once when its
+      // module is loaded, so a repeat call changes nothing. The host learns
+      // of a top-level throw from the result; the exception stays pending
+      // for it to read (except on freestanding wasm32, which has no host
+      // exception-clear accessor and therefore clears the pending exception
+      // before returning 1). The error-class interval stamps stay main's: every
+      // kept-exports object of a host shares the runtime's one table, which
+      // no object may renumber for the others, and an object that names no
+      // runtime symbol links without the runtime. An object that emits stack
+      // checks already links against the runtime and installs the calling
+      // thread's stack guard so scr_stack_guard is never left 0 in a native
+      // library. An object that carries its support closure owns its runtime
+      // instance instead, so its initializer also stamps the intervals first,
+      // as main does; both are stores a repeat call makes again unchanged.
+      const owned = emitter.wasmFreestanding
+        ? [
+            `  call void @${entryMayThrow ? "__scriptc_wasm_run_init" : "__scriptc_wasm_ensure_init"}()`,
+          ]
+        : [
+            ...(emitter.stackChecks?.size ? [`  call void @scr_stack_guard_init()`] : []),
+            ...(emitter.supportClosure ? stamps : []),
+            `  call void @${mangleFunction(emitter.mod.entry)}() noinline`,
+          ];
+      const exportInitAttr = emitter.wasmFreestanding
+        ? ` "wasm-export-name"="${emitter.exportInit}"`
+        : "";
+      out.push(
+        `define i32 @${exportInitSymbol(emitter.mod, emitter.exportInit)}() ${FN_ATTRS}${exportInitAttr} {`,
+        `entry:`,
+        ...owned,
+        ...(entryMayThrow && emitter.wasmFreestanding
+          ? [
+              `  %exc = call zeroext i1 @scr_exc_pending()`,
+              `  br i1 %exc, label %threw, label %ok`,
+              `threw:`,
+              `  call void @scr_exc_clear() cold`,
+              `  ret i32 1`,
+              `ok:`,
+              `  ret i32 0`,
+            ]
+          : entryMayThrow
+            ? [
+                `  %exc = call zeroext i1 @scr_exc_pending()`,
+                `  %threw = zext i1 %exc to i32`,
+                `  ret i32 %threw`,
+              ]
+            : [`  ret i32 0`]),
+        `}`,
+        ``,
+      );
+      if (emitter.supportClosure && closureMayThrow) {
+        // The exception state the closure keeps internal: a host learns of
+        // an export's throw, and clears it, through these, as a host of the
+        // process runtime calls scr_exc_pending and scr_exc_clear.
+        out.push(
+          `define zeroext i1 @"${emitter.exportInit}.exc_pending"() ${FN_ATTRS} {`,
+          `entry:`,
+          `  %p = call zeroext i1 @scr_exc_pending()`,
+          `  ret i1 %p`,
+          `}`,
+          ``,
+          `define void @"${emitter.exportInit}.exc_clear"() ${FN_ATTRS} {`,
+          `entry:`,
+          `  call void @scr_exc_clear()`,
+          `  ret void`,
+          `}`,
+          ``,
+        );
+      }
+    }
+    if (emitter.supportClosure || emitter.wasmFreestanding) {
+      // The library trap funnel the closure links consults the overlay
+      // table a library profile fills; a kept-export object declares none.
+      out.push(
+        `@scr_library_trap_overlays = constant [1 x ptr] zeroinitializer`,
+        `@scr_library_trap_overlays_len = constant ${emitter.sizeType} 0`,
+        ``,
+      );
+    }
+    for (const line of emitter.inlineRcTail(flushedDecls)) out.push(line);
+    for (const line of functionAttributes(emitter, hasNoInlineRecordClone)) out.push(line);
+    out.push(``);
+    for (const line of emitter.fieldAliasMetadata()) out.push(line);
+    for (const line of loopUnrollMetadata(out)) out.push(line);
+    if (emitter.exportInit !== null) {
+      // An audit of the artifact must tell the bodies the initializer runs
+      // from ordinary functions, and after LLVM a symbol name is all a
+      // definition shows: an authored function named `_x25_init_user`
+      // mangles like a module initializer. The compiler names them here, by
+      // names that are its own (no source identifier holds `%`). LLVM keeps
+      // the list and nulls the entry of a body it removes.
+      const bodies = initBodySymbols(emitter.mod, emitter.exportInit);
+      out.push(
+        `${INIT_BODIES_METADATA} = !{!${INIT_BODIES_NODE}}`,
+        `!${INIT_BODIES_NODE} = !{${bodies.map((symbol) => `ptr @${symbol}`).join(", ")}}`,
+      );
+    }
+    if (emitter.locations !== null) out.push(emitter.locations.render());
+    return out;
+  }
   if (emitter.mod.lib !== undefined) {
     // LIBRARY mode: no @main — the profile-declared external
     // symbols specified by the library IR instead.
@@ -1852,7 +2148,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     out.push(``);
     for (const line of emitter.fieldAliasMetadata()) out.push(line);
     for (const line of loopUnrollMetadata(out)) out.push(line);
-    if (emitter.debug !== null) out.push(emitter.debug.render());
+    if (emitter.locations !== null) out.push(emitter.locations.render());
     return out;
   }
   if (emitter.abortFrames) out.push(...abortFramesDefinition(FN_ATTRS));
@@ -2115,7 +2411,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   }
   for (const line of emitter.fieldAliasMetadata()) out.push(line);
   for (const line of loopUnrollMetadata(out)) out.push(line);
-  if (emitter.debug !== null) out.push(emitter.debug.render());
+  if (emitter.locations !== null) out.push(emitter.locations.render());
   // The definitions written after the listed ones (the inline RC helpers, the
   // entry wrapper, worker and runtime glue) meet the start-up section here:
   // the ones the layout's start-up tier names go in it, and the marker's
@@ -2137,6 +2433,25 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       for (const symbol of sectionedSymbols(sectioned)) lateStartup.push(symbol);
     }
   if (lateStartup.length > 0) out.push("", `${STARTUP_ORDER_MARKER} ${lateStartup.join(" ")}`);
+  // Record runtime-symbol declaration presence directly from the declaration
+  // table and non-spilled header/tail strings so `declaresRuntimeSymbol` is
+  // O(1) and never decodes spilled function parts.
+  let hasRuntimeDecl = false;
+  for (const d of emitter.decls) {
+    if (RUNTIME_DECL_RE.test(d)) {
+      hasRuntimeDecl = true;
+      break;
+    }
+  }
+  if (!hasRuntimeDecl) {
+    for (const part of out) {
+      if (typeof part === "string" && RUNTIME_DECL_RE.test(part)) {
+        hasRuntimeDecl = true;
+        break;
+      }
+    }
+  }
+  runtimeSymbolDeclMemo.set(out, hasRuntimeDecl);
   return out;
 }
 
@@ -2417,6 +2732,16 @@ function nodeIslandModulesInstall(
   };
 }
 
+/** Marks runtime trap and exception-throw declarations as cold (and traps
+ * noreturn) so LLVM's branch-probability analysis and shrink-wrapping keep
+ * error paths and callee-saved register spills off hot fast paths. */
+function annotateColdDecl(decl: string): string {
+  if (!decl.endsWith(")")) return decl;
+  if (/^declare\b[^@]*@scr_trap(?:_len|_fmt)?\([^)]*\)$/.test(decl)) return `${decl} cold noreturn`;
+  if (/^declare\b[^@]*@scr_throw_[a-z0-9_]+\([^)]*\)$/.test(decl)) return `${decl} cold`;
+  return decl;
+}
+
 export function helperDefs(emitter: LlEmitter): string[] {
   const defs: string[] = [];
   const msgHelper = (fnName: string, msgSym: string, msg: string): void => {
@@ -2427,7 +2752,7 @@ export function helperDefs(emitter: LlEmitter): string[] {
     emitter.declare(`declare void @scr_trap(ptr)`);
     defs.push(
       `@${msgSym} = internal constant [${bytes + 1} x i8] c"${llStrBytes(msg)}"`,
-      `define internal void @${fnName}() ${FN_ATTRS} {`,
+      `define internal void @${fnName}() noinline cold noreturn ${FN_ATTRS} {`,
       `entry:`,
       `  call void @scr_trap(ptr @${msgSym})`,
       `  unreachable`,
@@ -2705,17 +3030,8 @@ export function helperDefs(emitter: LlEmitter): string[] {
       ``,
     );
   }
-  for (const [text, name] of emitter.literalEqualities) {
-    defs.push(
-      ...literalEqualityDefinition(
-        name,
-        wtf8Bytes(text),
-        emitter.internLiteral(text),
-        emitter.sizeType,
-        FN_ATTRS,
-      ),
-      ``,
-    );
+  for (const bucket of emitter.literalEqualities.keys()) {
+    defs.push(...literalEqualityHelperDefinition(bucket, emitter.sizeType, FN_ATTRS), ``);
   }
   // String length and charCodeAt read proven-ASCII strings inline: bit 31
   // of the capacity word (SCR_STR_ASCII_BIT, the low half's sign bit on
@@ -3654,6 +3970,29 @@ export function emitFfiCallbackDefs(emitter: LlEmitter): { globals: string[]; de
     defs.push(`}`, ``);
   }
   return { globals, defs };
+}
+
+/** The symbol the exported initializer `exportInit` of `mod` is defined
+ * under. A thread-instanced module's initializer evaluates the calling
+ * thread's instance, and `<exportInit>.per_thread` is its only name: a host
+ * that initializes the process once names the plain symbol and does not link
+ * against it, and a host that initializes each thread does not link against
+ * an object whose one instance is the process's. */
+export function exportInitSymbol(mod: IrModule, exportInit: string): string {
+  return mod.threadInstances === true ? `${exportInit}.per_thread` : exportInit;
+}
+
+/** The symbols of the bodies the exported initializer `exportInit` of `mod`
+ * runs: the initializer, the entry function and each module's initializer.
+ * The names they are chosen by are the compiler's own: no source identifier
+ * holds `%`. */
+export function initBodySymbols(mod: IrModule, exportInit: string): string[] {
+  return [
+    exportInitSymbol(mod, exportInit),
+    ...mod.functions
+      .filter((fn) => fn.name === mod.entry || /^%(?:init|lazy\.at)\.\d+$/.test(fn.name))
+      .map((fn) => mangleFunction(fn.name)),
+  ];
 }
 
 export function emitParts(emitter: LlEmitter): TextPart[] {

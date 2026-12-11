@@ -15,6 +15,7 @@ import {
   initializerTrace,
   type LazyInitializerVerdict,
 } from "./lazy-initializers.js";
+import { initBodySymbols } from "./llvm/emit-module.js";
 
 const loc = { file: "program.ts", start: 0, end: 1 };
 const num = (value: number): IrExpr => ({ kind: "numLit", value, type: F64, loc });
@@ -744,4 +745,26 @@ test("the trace names each module with its verdict, and only when asked", () => 
     "[initializers] eager loud.ts: a 'intrinsic' expression (offset 0 of program.ts)\n",
     "[initializers] eager program.ts: the entry module\n",
   ]);
+});
+
+test("threadInstances modules skip deferred initializers and initBodySymbols includes lazy.at places", () => {
+  const mod: IrModule = {
+    ...program(
+      [
+        seven,
+        init(1, [], [assign("%g.m1.table", call("seven", [], F64))]),
+        entry([1], []),
+      ],
+      [global("%g.m1.table")],
+    ),
+    threadInstances: true,
+  };
+  expect(deferClosedInitializers(mod)).toBe(mod);
+
+  const { threadInstances: _threadInstances, ...withoutThreadInstances } = mod;
+  const deferred = deferClosedInitializers(withoutThreadInstances);
+  const symbols = initBodySymbols(deferred, "custom_init");
+  expect(symbols).toContain("custom_init");
+  expect(symbols).toContain("sc_f__x25_init_1");
+  expect(symbols).toContain("sc_f__x25_lazy_at_1");
 });

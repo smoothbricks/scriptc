@@ -1590,6 +1590,12 @@ bool scr_dyn_iterator_step_done(const ScrDyn *iterator);
  * next live entry index of its collection, or -1 once the collection is
  * exhausted (the iterator then ends its iteration). */
 double scr_dyn_collection_iterator_index(const ScrDyn *iterator);
+
+/* The same live cursor opened directly over a typed collection projection. */
+ScrDyn *scr_dyn_new_collection_iterator(ScrMap *collection, bool set, bool keys);
+double scr_dyn_collection_iterator_number(const ScrDyn *iterator, double live_index);
+ScrStr *scr_dyn_collection_iterator_string(const ScrDyn *iterator, double live_index);
+bool scr_dyn_collection_iterator_boolean(const ScrDyn *iterator, double live_index);
 /* For util.inspect: a native iterator's kind (0 array or typed array,
  * 1 string, 2 Map, 3 Set, 4 a handle's), its selection (0 values, 1 keys,
  * 2 entries), its collection (NULL once exhausted, and for kinds other
@@ -1949,6 +1955,18 @@ ScrDyn *scr_dyn_typed_ref_key_get(const ScrDyn *d, const ScrStr *key);
 /* +1 view of an own element of a bound live array capsule; NULL for a hole
  * or an index at or past its length. */
 ScrDyn *scr_dyn_typed_ref_element(const ScrDyn *d, size_t index);
+/* Whether `d` can answer single-element reads without full materialization:
+ * a bound live array capsule, or (when `allow_dyn_arr` is true) a SCR_DYN_ARR. */
+bool scr_dyn_is_live_array(const ScrDyn *d, bool allow_dyn_arr);
+/* Reads one element of a live array without materializing the whole array.
+ * Returns +1 ScrDyn* with *state_out = 1 for a present/foreign element, NULL
+ * with *state_out = 2 for an explicit undefined element, NULL with
+ * *state_out = 0 for a hole / out-of-range / non-integer index, and NULL with
+ * *state_out = -1 when `d` is not handled here. */
+ScrDyn *scr_dyn_live_array_get(const ScrDyn *d, double index, bool allow_dyn_arr, int *state_out);
+/* Length of a live array (bound live array capsule, or SCR_DYN_ARR when
+ * `allow_dyn_arr` is true), or -1.0 for any other value. */
+double scr_dyn_live_array_len(const ScrDyn *d, bool allow_dyn_arr);
 /* d[index] for a numeric index (+1) when the receiver answers it without
  * the property-key string: an in-range element of a dyn array, or a present
  * or explicitly undefined element of a live array capsule. NULL otherwise

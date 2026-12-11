@@ -46,6 +46,7 @@ import {
   namedConstructorBox,
 } from "./held-constructors.js";
 import { recordMayKeepSource } from "./record-sources.js";
+import { conditionRunsNothing, constantCondition } from "./constant-conditions.js";
 import { recordStringCall } from "./record-links.js";
 import { nullProtoRecordShape } from "./null-prototype.js";
 import {
@@ -142,9 +143,12 @@ import { lowerTypeofExpr } from "./expressions/typeof.js";
 import { lowerIdentifierExpr } from "./expressions/identifiers.js";
 import { lowerFieldCompoundValue, lowerIncDec } from "./expressions/updates.js";
 import {
+  assignedRuntimeOptionalRoots,
   lowerTernary,
   noteStrandedInstanceRead,
+  runtimeOptionalReceiverIdsFor,
   staleReadMessage,
+  withRuntimeOptionalNarrowed,
 } from "./expressions/narrowing.js";
 import { checkedArmExtraction } from "./coercions/unions.js";
 import {
@@ -177,6 +181,8 @@ export {
   lowerTernary,
   maybeNarrow,
   runtimeOptionalGuardIds,
+  runtimeOptionalGuardIdsFor,
+  runtimeOptionalReceiverIdsFor,
   runtimeOptionalTrueIds,
   v8CalleeText,
   withRuntimeOptionalNarrowed,
@@ -2623,20 +2629,27 @@ export function lowerCondition(lowerer: Lowerer, expr: ts.Expression): IrExpr {
       const isAnd = op === ts.SyntaxKind.AmpersandAmpersandToken;
       const left = lowerer.lowerCondition(e.left);
       if (left.kind === "boolLit" && left.value !== isAnd) return left;
+      const leftConst = constantCondition(lowerer, e.left);
+      if (leftConst !== null && leftConst !== isAnd) {
+        return conditionRunsNothing(lowerer, e.left, left)
+          ? { kind: "boolLit", value: leftConst, type: BOOL, loc: locOf(e) }
+          : left;
+      }
       // The right operand evaluates only when the left already answered
-      // (true for &&, false for ||) — aliased-typeof narrows the left
-      // PROVES under that polarity hold while it lowers (`type ===
-      // 'string' && val.length > 0`, the ms entry shape).
-      const runtimeOptionalLocal = isAnd ? runtimeOptionalLocalOf(lowerer, e.left) : null;
-      const right = lowerer.narrowingAliases(aliasTypeofNarrows(lowerer, e.left, isAnd), () => {
-        if (runtimeOptionalLocal === null) return lowerer.lowerCondition(e.right);
-        lowerer.runtimeOptionalLocals.delete(lowerer.runtimeOptionalRootOf(runtimeOptionalLocal));
-        try {
-          return lowerer.lowerCondition(e.right);
-        } finally {
-          lowerer.runtimeOptionalLocals.add(lowerer.runtimeOptionalRootOf(runtimeOptionalLocal));
-        }
-      });
+      // (true for &&, false for ||) — aliased-typeof narrows, a tested local (`p && …`) and the
+      // locals the right operand reads through a member, element or call (`p !== undefined`,
+      // `p === undefined`) the left PROVES under that polarity hold while it lowers
+      // (`type === 'string' && val.length > 0`, the ms entry shape). A binding the right operand
+      // writes is not narrowed; a value use of a tested binding keeps its optional form.
+      const bare = isAnd ? runtimeOptionalLocalOf(lowerer, e.left) : null;
+      const written = assignedRuntimeOptionalRoots(lowerer, e.right);
+      const narrowed = [
+        ...(bare !== null && !written.has(lowerer.runtimeOptionalRootOf(bare)) ? [bare] : []),
+        ...runtimeOptionalReceiverIdsFor(lowerer, e.left, isAnd, e.right),
+      ];
+      const right = lowerer.narrowingAliases(aliasTypeofNarrows(lowerer, e.left, isAnd), () =>
+        withRuntimeOptionalNarrowed(lowerer, narrowed, () => lowerer.lowerCondition(e.right)),
+      );
       if (left.kind === "boolLit") return right;
       return {
         kind: "logical",
@@ -2844,6 +2857,12 @@ export function unitEffectStatements(e: IrExpr): IrStmt[] {
 
 export function ensureBool(lowerer: Lowerer, e: IrExpr, node: ts.Expression): IrExpr {
   if (e.type.kind === "bool") return e;
+  if (e.kind === "numLit") {
+    return { kind: "boolLit", value: Boolean(e.value), type: BOOL, loc: e.loc };
+  }
+  if (e.kind === "strLit") {
+    return { kind: "boolLit", value: e.value.length > 0, type: BOOL, loc: e.loc };
+  }
   if (e.type.kind === "f64" || e.type.kind === "string") {
     return { kind: "toBool", operand: e, type: BOOL, loc: e.loc };
   }

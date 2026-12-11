@@ -28,10 +28,10 @@ const BLOCK = "{ ptr, i32, i32, ptr, ptr }";
 /** Whether module globals live in thread-local storage (emit-module.ts):
  * a worker-mode or thread-instance build gives every thread its own copy. */
 export function threadLocalGlobals(mod: {
-  workers?: boolean;
-  lib?: { threadInstances?: boolean };
+  workers?: boolean | undefined;
+  threadInstances?: boolean | undefined;
 }): boolean {
-  return mod.workers === true || mod.lib?.threadInstances === true;
+  return mod.workers === true || mod.threadInstances === true;
 }
 
 /** The address of this thread's `block`. A thread-local global is reached

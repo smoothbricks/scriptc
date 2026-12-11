@@ -29,7 +29,7 @@ runs:
       if: inputs.helper == 'true'
       with:
         path: packages/llvm-${{ inputs.target }}/bin
-        key: helper-v1-${{ inputs.target }}-${{ steps.host.outputs.image }}-${{ steps.host.outputs.zig }}-${{ hashFiles('.node-version', '.github/actions/native-packages/action.yml', '.github/actions/llvm-linux/action.yml', 'native/llvm-codegen/**', 'packages/llvm-*/package.json', 'packages/llvm-*/scripts/**', 'packages/runtime/vendor/quickjs-ng/**', 'packages/runtime/src/scr_ieee754.*') }}
+        key: helper-v1-${{ inputs.target }}-${{ steps.host.outputs.image }}-${{ steps.host.outputs.zig }}-${{ hashFiles('.node-version', '.github/actions/native-packages/action.yml', '.github/actions/llvm-linux/action.yml', '.github/actions/llvm-macos/action.yml', 'native/llvm-codegen/**', 'packages/llvm-*/package.json', 'packages/llvm-*/scripts/**', 'packages/runtime/vendor/quickjs-ng/**', 'packages/runtime/src/scr_ieee754.*') }}
     # The pack's key names every file its build reads: the runtime sources,
     # the pack build's scripts, matrices, forced include and committed
     # profiles, and the LLVM helper's sources, because the helper compiles the
@@ -41,7 +41,7 @@ runs:
         path: |
           packages/runtime-${{ inputs.target }}/artifacts
           packages/runtime-${{ inputs.target }}/runtime-pack.json
-        key: runtime-v1-${{ inputs.target }}-${{ steps.host.outputs.image }}-${{ steps.host.outputs.zig }}-${{ hashFiles('.node-version', '.github/actions/native-packages/action.yml', '.github/actions/llvm-linux/action.yml', 'packages/runtime/package.json', 'packages/runtime/LICENSE', 'packages/runtime/src/**', 'packages/runtime/vendor/**', 'packages/runtime-*/package.json', 'packages/runtime-*/scripts/**', 'packages/runtime-*/*.mjs', 'packages/runtime-*/*.h', 'packages/runtime-pack-common/profiles/**', 'native/llvm-codegen/**', 'packages/llvm-*/package.json', 'packages/llvm-*/scripts/**', 'packages/runtime/vendor/quickjs-ng/**', 'packages/runtime/src/scr_ieee754.*') }}
+        key: runtime-v1-${{ inputs.target }}-${{ steps.host.outputs.image }}-${{ steps.host.outputs.zig }}-${{ hashFiles('.node-version', '.github/actions/native-packages/action.yml', '.github/actions/llvm-linux/action.yml', '.github/actions/llvm-macos/action.yml', 'packages/runtime/package.json', 'packages/runtime/LICENSE', 'packages/runtime/src/**', 'packages/runtime/vendor/**', 'packages/runtime-*/package.json', 'packages/runtime-*/scripts/**', 'packages/runtime-*/*.mjs', 'packages/runtime-*/*.h', 'packages/runtime-pack-common/profiles/**', 'native/llvm-codegen/**', 'packages/llvm-*/package.json', 'packages/llvm-*/scripts/**', 'packages/runtime/vendor/quickjs-ng/**', 'packages/runtime/src/scr_ieee754.*') }}
     # ICU's release archives are the one build input the pack build downloads
     # (packages/runtime-pack-common/scripts/icu-inputs.mjs). They are cached
     # apart from the built pack and keyed by their pins alone, so a pack whose
@@ -56,10 +56,8 @@ runs:
           node_modules/.cache/scriptc-icu-sources/icu4c-*-sources.tgz
           node_modules/.cache/scriptc-icu-data/icu4c-*-data-bin-l.zip
         key: icu-downloads-v1-${{ hashFiles('packages/runtime-pack-common/scripts/icu-inputs.mjs') }}
-    - name: Install macOS LLVM
+    - uses: ./.github/actions/llvm-macos
       if: runner.os == 'macOS' && inputs.helper == 'true' && steps.helper.outputs.cache-hit != 'true'
-      shell: bash
-      run: brew install llvm@22
     - name: Build LLVM helper
       if: inputs.helper == 'true' && steps.helper.outputs.cache-hit != 'true'
       shell: bash

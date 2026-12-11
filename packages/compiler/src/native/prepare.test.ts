@@ -17,15 +17,29 @@ import {
   nativeCodegenTarget,
   WASM32_WASI_TARGET,
 } from "../backend/targets.js";
-import { runFrontend, type FrontendFactory } from "../frontend/pipeline.js";
+import { borrowFrontend, runFrontend, type FrontendFactory } from "../frontend/pipeline.js";
 import type { ProcessFork } from "../frontend/process-fork.js";
 import { loadProgram, loadProgramWithServices } from "../frontend/program-node.js";
 import { FrontendServices } from "../frontend/services.js";
+import { isExperimentalDeclarationFile } from "../frontend/experimental-import.js";
+import { FrontendInputTracker } from "../frontend/input-tracker.js";
+import { createNodeFrontendServices } from "../frontend/services-node.js";
+import {
+  getSourceFileOfNode,
+  isImportDeclaration,
+  isStringLiteral,
+} from "../frontend/ts7/adapter.js";
+import { Ts7Host } from "../frontend/ts7/program-adapter.js";
 import { Ts7Api, ts7Executable } from "../frontend/ts7/rpc-api.js";
+import { loadLibraryProfile } from "../library/library-profile.js";
 import { deserializeModule } from "../ir/serialize.js";
 import { publishedLibnodePackPackage } from "../node-islands/libnode-pack.js";
 import { NativeCache, partsDigest } from "./cache.js";
-import { deferredFrontendCacheWrite, prepareNativeExecutable } from "./prepare.js";
+import {
+  deferredFrontendCacheWrite,
+  prepareNativeExecutable,
+  prepareNativeLibrary,
+} from "./prepare.js";
 import type { NativeToolchain } from "./toolchain.js";
 
 /** A prepared input with its LLVM parts joined: a cache hit reads the text
@@ -99,6 +113,150 @@ function fixture() {
   };
 }
 
+test("native lowering uses the caller's checked program even when disk disagrees", () => {
+  const f = fixture();
+  // This control compares leases, not the optional disk import-elision pass.
+  const checked = { strict: true, types: [], verbatimModuleSyntax: true };
+  writeFileSync(join(f.root, "tsconfig.json"), JSON.stringify({ compilerOptions: checked }));
+  writeFileSync(
+    f.entry,
+    'import { value } from "./value.js"; export function read(): number { return value; }\n',
+  );
+  const disk = "export const value = 17;\n";
+  writeFileSync(f.dependency, disk);
+  const options = {
+    ...f.options,
+    outputKind: "llvm" as const,
+    keepExports: true,
+  };
+  const toolchain = fixtureToolchain();
+  const ordinary = prepareNativeExecutable(
+    f.entry,
+    options,
+    null,
+    toolchain,
+    (path) => runFrontend(path, loadProgram),
+    f.cache,
+  );
+  if (!ordinary.ok) throw new Error(JSON.stringify(ordinary.diagnostics));
+  const services = createNodeFrontendServices();
+  const host = new Ts7Host({ cwd: f.root });
+  const manifest = join(f.root, "package.json");
+  const moduleManifest = readFileSync(manifest, "utf8");
+  const experimental = join(f.root, "experimental");
+  mkdirSync(experimental);
+  const experimentalManifest = join(experimental, "package.json");
+  const declaration = join(experimental, "index.d.ts");
+  writeFileSync(experimentalManifest, "{");
+  const declaredFile = services.parse(declaration, "export declare class LifetimeRegion {}", "ts");
+  const scope = new FrontendInputTracker(undefined, (path) =>
+    path === experimentalManifest ? '{"name":"@scriptc/experimental"}' : null,
+  );
+  expect(scope.runSynchronous(() => isExperimentalDeclarationFile(declaredFile, new Map()))).toBe(
+    true,
+  );
+  const compile = (
+    extra: { define?: { "process.env.NODE_ENV": string } } = {},
+    changeManifest = false,
+    library = false,
+  ) => {
+    const program = host.createProgram([f.entry], checked);
+    try {
+      if (changeManifest) writeFileSync(manifest, "{");
+      const run = (frontend: ReturnType<typeof borrowFrontend>) => {
+        if (!library)
+          return prepareNativeExecutable(
+            f.entry,
+            { ...options, ...extra },
+            null,
+            toolchain,
+            frontend,
+            f.cache,
+          );
+        const profilePath = join(f.root, "profile.json");
+        writeFileSync(
+          profilePath,
+          JSON.stringify({
+            profile_format: 1,
+            name: "borrowed",
+            entry: "main.ts",
+            emission: "llvm",
+            npm_static: ["fixture"],
+            abi: {
+              prefix: "b_",
+              init_symbol: "b_init",
+              sink_register_symbol: "b_sink",
+              collect_symbol: "b_collect",
+              result_reset_symbol: null,
+            },
+            exports: [{ export: "read", symbol: "b_read", params: [], returns: "f64" }],
+          }),
+        );
+        const loaded = loadLibraryProfile(profilePath);
+        if (!loaded.ok) throw new Error(JSON.stringify(loaded.diagnostics));
+        return prepareNativeLibrary(
+          loaded.profile,
+          { profilePath, outDir: options.outDir },
+          options.outPath,
+          toolchain,
+          frontend,
+          f.cache,
+        );
+      };
+      const frontend = borrowFrontend(
+        program,
+        services,
+        (source, specifier) => {
+          for (const statement of source.statements.nodes) {
+            if (!isImportDeclaration(statement) || !isStringLiteral(statement.moduleSpecifier))
+              continue;
+            if (statement.moduleSpecifier.text !== specifier) continue;
+            const declaration = program
+              .getTypeChecker()
+              .getSymbolAtLocation(statement.moduleSpecifier)?.declarations[0];
+            return declaration === undefined ? null : getSourceFileOfNode(declaration);
+          }
+          return null;
+        },
+        {
+          paths: null,
+          parameterPropertiesFirst: new Set(),
+          readPackageJson: (path: string) => (path === manifest ? moduleManifest : null),
+        },
+      );
+      const borrowed = run(frontend);
+      if (!borrowed.ok) throw new Error(JSON.stringify(borrowed.diagnostics));
+      expect(program.getSourceFile(f.entry)?.fileName).toBe(f.entry);
+      const input = "input" in borrowed ? borrowed.input : borrowed;
+      return input.llvm.join("");
+    } finally {
+      program.dispose();
+    }
+  };
+  try {
+    expect(compile()).toBe(ordinary.llvm.join(""));
+    try {
+      expect(compile({}, true)).toBe(ordinary.llvm.join(""));
+    } finally {
+      writeFileSync(manifest, moduleManifest);
+    }
+    expect(() => compile({}, false, true)).toThrow(
+      "a borrowed TypeScript program cannot select library packages",
+    );
+    expect(() => compile({ define: { "process.env.NODE_ENV": "production" } })).toThrow(
+      "a borrowed TypeScript program cannot use build definitions",
+    );
+    host.addVirtualFile(f.dependency, "export const value = 42;\n");
+    expect(compile()).not.toBe(ordinary.llvm.join(""));
+    expect(readFileSync(f.dependency, "utf8")).toBe(disk);
+    const edited = compile();
+    rmSync(f.dependency);
+    expect(compile()).toBe(edited);
+  } finally {
+    host.close();
+    services.close();
+  }
+});
 test("warm frontend reuse survives output creation and invalidates imported source edits", () => {
   const f = fixture();
   const first = f.prepare();
@@ -1274,4 +1432,73 @@ test("a preparation with no entry to publish forks nothing", () => {
   });
   deferredFrontendCacheWrite(null, primitives)();
   expect(calls).toEqual([]);
+});
+
+test("prepareNativeExecutable forwards keepExports, exportInit, supportClosure, and threadInstances for a borrowed program", () => {
+  const f = fixture();
+  const checked = { strict: true, types: [], verbatimModuleSyntax: true };
+  writeFileSync(join(f.root, "tsconfig.json"), JSON.stringify({ compilerOptions: checked }));
+  writeFileSync(
+    f.entry,
+    "let count = 1;\nexport function bump(x: number): number { count += x; return count; }\n",
+  );
+  const options = {
+    ...f.options,
+    outputKind: "llvm" as const,
+    keepExports: true,
+    exportInit: "custom_init",
+    supportClosure: true,
+    threadInstances: true,
+  };
+  const toolchain = fixtureToolchain();
+  const services = createNodeFrontendServices();
+  const host = new Ts7Host({ cwd: f.root });
+  const program = host.createProgram([f.entry], checked);
+  try {
+    const borrowed = borrowFrontend(program, services, () => null, {
+      paths: null,
+      parameterPropertiesFirst: new Set(),
+      readPackageJson: () => null,
+    });
+    const prepared = prepareNativeExecutable(f.entry, options, null, toolchain, borrowed, f.cache);
+    if (!prepared.ok) throw new Error(JSON.stringify(prepared.diagnostics));
+    const ir = prepared.llvm.join("");
+    expect(ir).toContain("define i32 @custom_init.per_thread()");
+    expect(ir).toContain("define double @bump(");
+    expect(ir).not.toContain("define i32 @main(");
+    expect(prepared.initBodies).toContain("custom_init.per_thread");
+
+    // Invalid kept-export option combinations are refused identically to the hosted compiler.
+    const badInit = prepareNativeExecutable(
+      f.entry,
+      { ...options, exportInit: "123-bad" },
+      null,
+      toolchain,
+      borrowed,
+      f.cache,
+    );
+    expect(badInit.ok).toBe(false);
+    const badLto = prepareNativeExecutable(
+      f.entry,
+      { ...f.options, outputKind: "obj", keepExports: true, ltoExports: true },
+      null,
+      toolchain,
+      borrowed,
+      f.cache,
+    );
+    expect(badLto.ok).toBe(false);
+    // keepExports on an executable keeps main (omitMain applies only to llvm/asm/obj).
+    const exeWithExports = prepareNativeExecutable(
+      f.entry,
+      { ...f.options, outputKind: "exe", keepExports: true },
+      null,
+      toolchain,
+      borrowed,
+      f.cache,
+    );
+    if (!exeWithExports.ok) throw new Error(JSON.stringify(exeWithExports.diagnostics));
+    expect(exeWithExports.llvm.join("")).toContain("define i32 @main(");
+  } finally {
+    program.dispose();
+  }
 });

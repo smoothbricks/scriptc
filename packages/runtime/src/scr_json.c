@@ -493,6 +493,23 @@ void scr_jb_string_too_long(void) {
   scr_throw_error_msg(SCR_ERR_RANGE, message, sizeof message - 1);
 }
 
+/* The high bit of `seen_cap` marks a per-builder OOM failure in fallible
+ * mode so an unrelated pending exception never causes a fresh builder to drop
+ * writes or return NULL. */
+#define SCR_JB_FAILED_BIT ((size_t)1 << (sizeof(size_t) * 8 - 1))
+
+static inline size_t scr_jb_seen_cap(const ScrJsonBuf *b) {
+  return b->seen_cap & ~SCR_JB_FAILED_BIT;
+}
+
+static inline bool scr_jb_failed(const ScrJsonBuf *b) {
+  return (b->seen_cap & SCR_JB_FAILED_BIT) != 0;
+}
+
+static inline void scr_jb_mark_failed(ScrJsonBuf *b) {
+  b->seen_cap |= SCR_JB_FAILED_BIT;
+}
+
 void scr_jb_init(ScrJsonBuf *b) {
   b->data = NULL;
   b->len = 0;
@@ -537,16 +554,26 @@ static void scr_jb_unit_remove(const ScrJsonBuf *b) {
   }
 }
 
-static void scr_jb_grow(ScrJsonBuf *b, size_t need) {
-  if (need > SIZE_MAX - sizeof(ScrStr) - 1 - b->len) scr_json_oom();
+static bool scr_jb_grow(ScrJsonBuf *b, size_t need) {
+#ifdef SCR_FALLIBLE_OOM
+  if (scr_jb_failed(b)) return false;
+#endif
+  if (need > SIZE_MAX - sizeof(ScrStr) - 1 - b->len) {
+    scr_jb_mark_failed(b);
+    SCR_OOM_RET(false);
+  }
   size_t required = b->len + need;
-  if (required <= b->cap) return;
+  if (required <= b->cap) return true;
   if (!b->data) { /* first allocation: len == 0 */
     size_t cap = scr_jb_hint >= need ? scr_jb_hint : need;
     ScrStr *s = scr_str_alloc_raw(0, cap);
+    if (!s) {
+      scr_jb_mark_failed(b);
+      return false;
+    }
     b->data = s->data;
     b->cap = s->cap; /* a reused spare block may be larger */
-    return;
+    return true;
   }
   size_t cap = b->cap;
   while (cap < required) {
@@ -557,8 +584,13 @@ static void scr_jb_grow(ScrJsonBuf *b, size_t need) {
     cap *= 2;
   }
   ScrStr *s = scr_str_regrow(SCR_JB_STR(b), cap);
+  if (!s) {
+    scr_jb_mark_failed(b);
+    return false;
+  }
   b->data = s->data;
   b->cap = cap;
+  return true;
 }
 
 /* Abandon a buffer (parser error paths). */
@@ -581,7 +613,7 @@ void scr_jb_putc(ScrJsonBuf *b, char c) {
     }
     units->units++;
   }
-  scr_jb_grow(b, 1);
+  if (!scr_jb_grow(b, 1)) return;
   b->data[b->len++] = c;
 }
 
@@ -590,7 +622,7 @@ void scr_jb_putc(ScrJsonBuf *b, char c) {
 static __attribute__((noinline, cold)) void scr_jb_write_lead_ed(ScrJsonBuf *b, const char *s,
                                                                  size_t n) {
   bool joins = scr_wtf8_joins(b->data, b->len, s, n);
-  scr_jb_grow(b, n);
+  if (!scr_jb_grow(b, n)) return;
   memcpy(b->data + b->len, s, n);
   if (!joins) {
     b->len += n;
@@ -616,7 +648,7 @@ void scr_jb_write(ScrJsonBuf *b, const char *s, size_t n) {
     scr_jb_write_lead_ed(b, s, n);
     return;
   }
-  scr_jb_grow(b, n);
+  if (!scr_jb_grow(b, n)) return;
   memcpy(b->data + b->len, s, n);
   b->len += n;
 }
@@ -633,7 +665,7 @@ void scr_jb_write_utf8(ScrJsonBuf *b, const char *s, size_t n) {
     }
     units->units += piece;
   }
-  scr_jb_grow(b, n);
+  if (!scr_jb_grow(b, n)) return;
   memcpy(b->data + b->len, s, n);
   b->len += n;
 }
@@ -658,7 +690,7 @@ void scr_jb_put_number(ScrJsonBuf *b, double v) {
     }
     units->units += n;
   }
-  scr_jb_grow(b, 32);
+  if (!scr_jb_grow(b, 32)) return;
   b->len += scr_f64_to_str(v, b->data + b->len);
 }
 
@@ -743,11 +775,11 @@ static size_t scr_json_plain_bytes(const char *data, size_t len) {
 static inline __attribute__((always_inline)) void scr_jb_put_json_chars(ScrJsonBuf *b,
                                                                       const char *data,
                                                                       size_t len, bool quoted) {
-  if (len > SIZE_MAX - 2) scr_json_oom();
+  if (len > SIZE_MAX - 2) SCR_OOM_RET_VOID();
   size_t run = scr_json_plain_bytes(data, len);
   /* The overwhelmingly common unescaped string needs one capacity check,
    * including both quotes, and no per-byte builder calls. */
-  scr_jb_grow(b, run + 2);
+  if (!scr_jb_grow(b, run + 2)) return;
   if (quoted) b->data[b->len++] = '"';
   if (run) memcpy(b->data + b->len, data, run);
   b->len += run;
@@ -773,8 +805,8 @@ static inline __attribute__((always_inline)) void scr_jb_put_json_chars(ScrJsonB
     }
     }
     run = scr_json_plain_bytes(data + i, len - i);
-    if (run > SIZE_MAX - count) scr_json_oom();
-    scr_jb_grow(b, count + run);
+    if (run > SIZE_MAX - count) SCR_OOM_RET_VOID();
+    if (!scr_jb_grow(b, count + run)) return;
     memcpy(b->data + b->len, escaped, count);
     b->len += count;
     if (run) memcpy(b->data + b->len, data + i, run);
@@ -782,7 +814,7 @@ static inline __attribute__((always_inline)) void scr_jb_put_json_chars(ScrJsonB
     i += run;
   }
   if (quoted) {
-    scr_jb_grow(b, 1);
+    if (!scr_jb_grow(b, 1)) return;
     b->data[b->len++] = '"';
   }
 }
@@ -842,6 +874,12 @@ static __attribute__((noinline, cold)) ScrStr *scr_jb_hint_grow(ScrStr *s) {
 
 ScrStr *scr_jb_finish(ScrJsonBuf *b) {
   scr_jb_unit_remove(b);
+#ifdef SCR_FALLIBLE_OOM
+  if (scr_jb_failed(b)) {
+    scr_jb_dispose(b);
+    return NULL;
+  }
+#endif
   free(b->seen);
   b->seen = NULL;
   b->seen_len = 0;
@@ -868,9 +906,9 @@ ScrStr *scr_jb_finish_join(ScrJsonBuf *b) {
 /* Write newline and a repeated gap with one reservation. Copies never
  * overlap: each doubling reads only the already initialized prefix. */
 static void scr_jb_indent(ScrJsonBuf *b, const char *gap, size_t gap_len, size_t depth) {
-  if (gap_len && depth > (SIZE_MAX - 1) / gap_len) scr_json_oom();
+  if (gap_len && depth > (SIZE_MAX - 1) / gap_len) SCR_OOM_RET_VOID();
   size_t count = gap_len * depth;
-  scr_jb_grow(b, count + 1);
+  if (!scr_jb_grow(b, count + 1)) return;
   b->data[b->len++] = '\n';
   if (!count) return;
   memcpy(b->data + b->len, gap, gap_len);
@@ -1008,12 +1046,14 @@ bool scr_jb_enter(ScrJsonBuf *b, const void *v, bool is_array) {
     scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&m));
     return false;
   }
-  if (b->seen_len == b->seen_cap) {
-    size_t cap = b->seen_cap ? b->seen_cap * 2 : 8;
+  size_t seen_cap = scr_jb_seen_cap(b);
+  if (b->seen_len == seen_cap) {
+    size_t cap = seen_cap ? seen_cap * 2 : 8;
+    if (cap >= SCR_JB_FAILED_BIT) scr_json_oom();
     ScrJsonSeenEnt *grown = realloc(b->seen, cap * sizeof *grown);
     if (!grown) scr_json_oom();
     b->seen = grown;
-    b->seen_cap = cap;
+    b->seen_cap = cap | (b->seen_cap & SCR_JB_FAILED_BIT);
   }
   ScrJsonSeenEnt *e = &b->seen[b->seen_len++];
   e->ptr = v;
@@ -1285,7 +1325,11 @@ static void scr_layout_insert(ScrLayout *child) {
 
 static void scr_layout_transitions_grow(void) {
   size_t old_cap = scr_layout_transition_mask ? scr_layout_transition_mask + 1 : 0;
+#if defined(__wasm__) && !defined(__wasi__)
+  size_t cap = old_cap ? old_cap * 2 : 32;
+#else
   size_t cap = old_cap ? old_cap * 2 : 256;
+#endif
   ScrLayout **old = scr_layout_transitions;
   scr_layout_transitions = calloc(cap, sizeof *scr_layout_transitions);
   if (!scr_layout_transitions) scr_json_oom();
@@ -1773,7 +1817,11 @@ static void scr_typed_ref_reserve(void) {
   }
   size_t old_capacity = scr_typed_ref_capacity;
   ScrDyn **old = scr_typed_ref_slots;
+#if defined(__wasm__) && !defined(__wasi__)
+  scr_typed_ref_capacity = old_capacity ? old_capacity * 2 : 64;
+#else
   scr_typed_ref_capacity = old_capacity ? old_capacity * 2 : 1024;
+#endif
   scr_typed_ref_slots = calloc(scr_typed_ref_capacity, sizeof *scr_typed_ref_slots);
   if (!scr_typed_ref_slots) scr_json_oom();
   for (size_t i = 0; i < old_capacity; i++) {
@@ -2203,7 +2251,11 @@ static void scr_weak_disposed(void *key);
  * entry counts here (each table's own name for its count is defined
  * below). So the clear reads nothing of a table the program does not link,
  * and a program that links one observer carries no symbol of the others. */
+#if defined(__wasm__) && !defined(__wasi__)
+#define SCR_DISPOSE_FILTER_BITS ((size_t)1 << 13)
+#else
 #define SCR_DISPOSE_FILTER_BITS ((size_t)1 << 16)
+#endif
 static SCR_TL struct {
   uint64_t bits[SCR_DISPOSE_FILTER_BITS / 64];
   size_t noted;
@@ -3674,6 +3726,73 @@ ScrDyn *scr_dyn_symbol_get(const ScrDyn *value, const ScrStr *key) {
  * unit from a constructor; the fill publishes with a release store and a
  * thread that finds it in progress makes its own box, which the language
  * cannot tell apart from the shared one. 0 empty, 1 being filled, 2 done. */
+#if defined(__wasm__) && !defined(__wasi__)
+/* Freestanding wasm32 allocates small-int and ASCII dyn caches lazily on first
+ * use so modules that never box dynamic primitives pay 0 static BSS bytes and
+ * run no eager startup constructor over 27+ KiB of BSS. */
+#define SCR_DYN_SMALL_INT_MIN (-16)
+#define SCR_DYN_SMALL_INT_MAX 127
+#define SCR_DYN_SMALL_INT_COUNT (SCR_DYN_SMALL_INT_MAX - SCR_DYN_SMALL_INT_MIN + 1)
+static ScrDyn *scr_dyn_small_ints = NULL;
+static ScrDyn *scr_dyn_ascii_chars = NULL;
+
+static ScrDyn *scr_dyn_small_int_at(int value) {
+  if (!scr_dyn_small_ints) {
+    ScrDyn *table = calloc(SCR_DYN_SMALL_INT_COUNT, sizeof *table);
+    if (!table) return NULL;
+    for (int i = 0; i < SCR_DYN_SMALL_INT_COUNT; i++) {
+      table[i].rc = SIZE_MAX;
+      table[i].kind = SCR_DYN_NUM;
+      table[i].v.num = (double)(i + SCR_DYN_SMALL_INT_MIN);
+    }
+    scr_dyn_small_ints = table;
+  }
+  return &scr_dyn_small_ints[value - SCR_DYN_SMALL_INT_MIN];
+}
+
+static ScrDyn *scr_dyn_ascii_fill(unsigned char c) {
+  if (!scr_dyn_ascii_chars) {
+    ScrDyn *table = calloc(128, sizeof *table);
+    if (!table) return NULL;
+    for (unsigned i = 0; i < 128; i++) {
+      table[i].rc = SIZE_MAX;
+      table[i].kind = SCR_DYN_STR;
+      table[i].v.str = scr_str_ascii_char(i);
+    }
+    scr_dyn_ascii_chars = table;
+  }
+  return &scr_dyn_ascii_chars[c];
+}
+
+const char *(*scr_gen_tag_reader)(const ScrGen *g) = NULL;
+
+ScrDyn *scr_dyn_new_num(double n) {
+  /* Preserve negative zero as a distinct payload. */
+  if (n >= SCR_DYN_SMALL_INT_MIN && n <= SCR_DYN_SMALL_INT_MAX) {
+    int value = (int)n;
+    if ((double)value == n && (value != 0 || !signbit(n))) {
+      ScrDyn *shared = scr_dyn_small_int_at(value);
+      if (shared != NULL) return shared;
+    }
+  }
+  ScrDyn *d = scr_dyn_leaf_alloc(SCR_DYN_NUM);
+  d->v.num = n;
+  return d;
+}
+
+ScrDyn *scr_dyn_new_str(ScrStr *s) {
+  /* A one-byte ASCII string is one of 128 shared values. The caller keeps
+   * its own reference to `s`, which the shared box does not need. */
+  if (s->ascii && s->len == 1) {
+    unsigned char c = (unsigned char)s->data[0];
+    ScrDyn *shared = scr_dyn_ascii_chars ? &scr_dyn_ascii_chars[c] : scr_dyn_ascii_fill(c);
+    if (shared != NULL) return shared;
+  }
+  ScrDyn *d = scr_dyn_leaf_alloc(SCR_DYN_STR);
+  d->v.str = scr_str_retain(s);
+  return d;
+}
+#else
 static ScrDyn scr_dyn_small_ints[384];
 static int scr_dyn_small_ints_state;
 
@@ -3761,6 +3880,7 @@ ScrDyn *scr_dyn_new_str(ScrStr *s) {
   d->v.str = scr_str_retain(s);
   return d;
 }
+#endif
 
 static void scr_builtin_array_prototype_cleanup(void) {
   ScrDyn *prototype = scr_builtin_array_prototype;
@@ -5818,7 +5938,10 @@ ScrDyn *scr_bytes_named_get(const ScrDyn *view, const char *key, size_t key_len)
  * table belongs to the ScrBytes, which several checked values can wrap. */
 static ScrDyn *scr_bytes_properties(const ScrDyn *v) {
   ScrBytes *bytes = v->v.bytes;
-  if (!bytes->properties) bytes->properties = scr_dyn_new_obj_null_proto();
+  if (!bytes->properties) {
+    scr_bytes_properties_install(scr_dyn_release);
+    bytes->properties = scr_dyn_new_obj_null_proto();
+  }
   return bytes->properties;
 }
 
@@ -6642,7 +6765,11 @@ static SCR_TL size_t scr_record_source_deleted;
 /* Every native object free reports to the dispose hook, and most freed
  * objects have no entry: a bit filter over the entry keys (cleared when the
  * table empties) answers those without probing the table. */
+#if defined(__wasm__) && !defined(__wasi__)
+#define SCR_RECORD_SOURCE_FILTER_BITS 14
+#else
 #define SCR_RECORD_SOURCE_FILTER_BITS 20
+#endif
 static SCR_TL uint64_t *scr_record_source_filter;
 
 static size_t scr_record_source_filter_bit(const void *rec) {
@@ -8487,6 +8614,54 @@ ScrDyn *scr_dyn_typed_ref_element(const ScrDyn *d, size_t index) {
   if (state == (double)SCR_ARR_UNDEFINED) return scr_dyn_retain(scr_dyn_undefined());
   if (state == (double)SCR_ARR_FOREIGN) return scr_arr_get_foreign(arr, (double)index);
   return NULL;
+}
+
+bool scr_dyn_is_live_array(const ScrDyn *d, bool allow_dyn_arr) {
+  if (!d) return false;
+  if (d->kind == SCR_DYN_TYPED_REF) return scr_dyn_typed_ref_array_ops(d) != NULL;
+  return allow_dyn_arr && d->kind == SCR_DYN_ARR;
+}
+
+ScrDyn *scr_dyn_live_array_get(const ScrDyn *d, double index, bool allow_dyn_arr, int *state_out) {
+  if (!d) {
+    *state_out = -1;
+    return NULL;
+  }
+  if (d->kind == SCR_DYN_TYPED_REF && scr_dyn_typed_ref_array_ops(d) != NULL) {
+    ScrArr *arr = (ScrArr *)d->v.typed_ref.ptr;
+    double state = scr_arr_state(arr, index);
+    if (state == (double)SCR_ARR_VALUE) {
+      *state_out = 1;
+      return scr_dyn_typed_ref_array_ops(d)->get(arr, index);
+    }
+    if (state == (double)SCR_ARR_FOREIGN) {
+      *state_out = 1;
+      return scr_arr_get_foreign(arr, index);
+    }
+    *state_out = (state == (double)SCR_ARR_UNDEFINED) ? 2 : 0;
+    return NULL;
+  }
+  if (allow_dyn_arr && d->kind == SCR_DYN_ARR) {
+    if (index >= 0.0 && index < (double)d->v.arr.len && trunc(index) == index) {
+      size_t i = (size_t)index;
+      if (scr_dyn_arr_has_index(d, i)) {
+        *state_out = 1;
+        return scr_dyn_retain(d->v.arr.items[i]);
+      }
+    }
+    *state_out = 0;
+    return NULL;
+  }
+  *state_out = -1;
+  return NULL;
+}
+
+double scr_dyn_live_array_len(const ScrDyn *d, bool allow_dyn_arr) {
+  if (!d) return -1.0;
+  if (d->kind == SCR_DYN_TYPED_REF && scr_dyn_typed_ref_array_ops(d) != NULL)
+    return (double)((const ScrArr *)d->v.typed_ref.ptr)->len;
+  if (allow_dyn_arr && d->kind == SCR_DYN_ARR) return (double)d->v.arr.len;
+  return -1.0;
 }
 
 SCR_TL const ScrEventRefHooks *scr_event_ref_hooks = NULL;
@@ -13382,6 +13557,33 @@ double scr_dyn_collection_iterator_index(const ScrDyn *value) {
   return iterator->index++;
 }
 
+
+static const ScrMap *scr_collection_iterator_at(const ScrDyn *value, bool *key) {
+  const ScrNativeIterator *iterator = value->v.handle.ptr;
+  if (iterator->selection == 2 || !iterator->source)
+    scr_trap("scriptc: invalid typed collection cursor read\n");
+  *key = iterator->kind == 3 || iterator->selection == 1;
+  return iterator->source->v.handle.ptr;
+}
+
+double scr_dyn_collection_iterator_number(const ScrDyn *value, double index) {
+  bool key;
+  const ScrMap *map = scr_collection_iterator_at(value, &key);
+  return key ? scr_map_iter_key_f64(map, index) : scr_map_iter_val_f64(map, index);
+}
+
+ScrStr *scr_dyn_collection_iterator_string(const ScrDyn *value, double index) {
+  bool key;
+  const ScrMap *map = scr_collection_iterator_at(value, &key);
+  return key ? scr_map_iter_key_str(map, index) : scr_map_iter_val_ref(map, index);
+}
+
+bool scr_dyn_collection_iterator_boolean(const ScrDyn *value, double index) {
+  bool key;
+  const ScrMap *map = scr_collection_iterator_at(value, &key);
+  return key ? scr_map_iter_key_bool(map, index) : scr_map_iter_val_bool(map, index);
+}
+
 static int scr_ih_method_index(const char *name, size_t len);
 static ScrDyn *scr_iterator_helper_method(ScrDyn *self, int index, ScrDyn *const *args, size_t argc);
 static ScrDyn *scr_ih_method_function(int index);
@@ -13438,6 +13640,15 @@ static ScrDyn *scr_native_iterator_new(ScrDyn *source) {
   if (iterator->kind == 2 || iterator->kind == 3) scr_map_iter_enter(source->v.handle.ptr);
   ScrDyn *result = scr_dyn_new_handle(iterator, SCR_DYNH_ITERATOR);
   scr_native_iterator_release(iterator);
+  return result;
+}
+
+
+ScrDyn *scr_dyn_new_collection_iterator(ScrMap *collection, bool set, bool keys) {
+  ScrDyn *backing = set ? scr_dyn_native_set(collection) : scr_dyn_native_map(collection);
+  ScrDyn *result = scr_native_iterator_new(backing);
+  ((ScrNativeIterator *)result->v.handle.ptr)->selection = keys ? 1 : 0;
+  scr_dyn_release(backing);
   return result;
 }
 
@@ -25756,6 +25967,10 @@ ScrArr *scr_dyn_own_key_strs_all(const ScrDyn *v) {
   }
   if (keys == NULL) return NULL;
   ScrArr *out = scr_arr_new(SCR_ELEM_STR, keys->v.arr.len);
+  if (!out) {
+    scr_dyn_release(keys);
+    return NULL;
+  }
   for (size_t i = 0; i < keys->v.arr.len; i++) {
     const ScrDyn *key = keys->v.arr.items[i];
     if (key->kind == SCR_DYN_STR) scr_arr_push_ref(out, scr_str_retain(key->v.str));
@@ -26201,6 +26416,7 @@ static ScrArr *scr_record_shared_keys(const ScrDynTypedRecordOps *record) {
   ScrArr *keys = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
   if (keys) return keys;
   ScrArr *built = scr_arr_new(SCR_ELEM_STR, record->count);
+  if (!built) return NULL;
   for (size_t i = 0; i < record->count; i++)
     scr_arr_push_ref(built, scr_str_retain(record->names[i]));
   built->rc = SIZE_MAX;
@@ -26237,6 +26453,7 @@ static ScrArr *scr_dyn_own_key_strs(const ScrDyn *v, bool shared) {
     for (size_t i = 0; i < record->count && all; i++) all = record->has(rec, i);
     if (shared && all) return scr_record_shared_keys(record);
     ScrArr *out = scr_arr_new(SCR_ELEM_STR, record->count);
+    if (!out) return NULL;
     for (size_t i = 0; i < record->count; i++)
       if (record->has(rec, i)) scr_arr_push_ref(out, scr_str_retain(record->names[i]));
     return out;
@@ -26244,10 +26461,22 @@ static ScrArr *scr_dyn_own_key_strs(const ScrDyn *v, bool shared) {
   if (v->kind != SCR_DYN_OBJ) return NULL;
   size_t *order = scr_dyn_obj_key_order(v);
   ScrArr *out = scr_arr_new(SCR_ELEM_STR, v->v.obj.len);
+  if (!out) {
+    free(order);
+    return NULL;
+  }
   for (size_t i = 0; i < v->v.obj.len; i++) {
     const ScrDynProp entry_prop = scr_dyn_obj_prop_at(v, order ? order[i] : i);
     const ScrDynProp *entry = &entry_prop;
-    if (entry->enumerable) scr_arr_push_ref(out, scr_str_new(entry->key, entry->key_len));
+    if (entry->enumerable) {
+      ScrStr *k = scr_str_new(entry->key, entry->key_len);
+      if (!k) {
+        free(order);
+        scr_arr_release(out);
+        return NULL;
+      }
+      scr_arr_push_ref(out, k);
+    }
   }
   free(order);
   return out;
@@ -26257,6 +26486,10 @@ static ScrArr *scr_dyn_own_key_strs(const ScrDyn *v, bool shared) {
 static ScrArr *scr_dyn_key_strs_from(ScrDyn *keys) {
   if (!keys) return NULL;
   ScrArr *out = scr_arr_new(SCR_ELEM_STR, keys->v.arr.len);
+  if (!out) {
+    scr_dyn_release(keys);
+    return NULL;
+  }
   for (size_t i = 0; i < keys->v.arr.len; i++)
     scr_arr_push_ref(out, scr_str_retain(keys->v.arr.items[i]->v.str));
   scr_dyn_release(keys);
@@ -26275,7 +26508,7 @@ ScrArr *scr_dyn_for_in_key_strs(const ScrDyn *v) {
   if ((v->kind != SCR_DYN_OBJ && v->kind != SCR_DYN_HANDLE) || v->prototype == NULL ||
       v->prototype == scr_builtin_object_prototype) {
     ScrArr *own = scr_dyn_own_key_strs(v, true);
-    if (own) return own;
+    if (own || scr_exc_pending()) return own;
   }
   return scr_dyn_key_strs_from(scr_dyn_for_in_keys(v));
 }
@@ -26284,7 +26517,7 @@ ScrArr *scr_dyn_for_in_key_strs(const ScrDyn *v) {
 ScrArr *scr_dyn_obj_key_strs(const ScrDyn *v) {
   if (scr_dyn_class_reflection_fence(v)) return NULL;
   ScrArr *own = scr_dyn_own_key_strs(v, false);
-  if (own) return own;
+  if (own || scr_exc_pending()) return own;
   return scr_dyn_key_strs_from(scr_dyn_obj_keys(v));
 }
 
@@ -26353,6 +26586,11 @@ static ScrArrOps scr_dyn_value_list_ops = {scr_dyn_retain_v, scr_dyn_release_v, 
  * Frees `values` unless it is `stack`. */
 static ScrArr *scr_dyn_value_list_from(uint64_t *values, size_t count, uint64_t *stack) {
   ScrArr *out = scr_arr_new_ops(&scr_dyn_value_list_ops, count);
+  if (!out) {
+    for (size_t i = 0; i < count; i++) scr_dyn_release((ScrDyn *)(uintptr_t)values[i]);
+    if (values != stack) free(values);
+    return NULL;
+  }
   scr_arr_push_many(out, count, values);
   if (values != stack) free(values);
   return out;
@@ -29942,14 +30180,7 @@ ScrDyn *scr_dyn_from_entries(ScrDyn *seed) {
 static bool scr_array_buffer_length(ScrDyn *length, size_t *bytes) {
   double number;
   if (!scr_dyn_number_coerce_js(length, &number)) return false;
-  double size = isnan(number) ? 0 : trunc(number);
-  if (!(size >= 0) || size > 9007199254740991.0 || size > (double)(SIZE_MAX / 8)) {
-    static const char msg[] = "Invalid array buffer length";
-    scr_throw_error_msg(SCR_ERR_RANGE, msg, sizeof msg - 1);
-    return false;
-  }
-  *bytes = (size_t)size;
-  return true;
+  return scr_array_buffer_length_index(number, bytes);
 }
 
 ScrDyn *scr_array_buffer_new(ScrDyn *length) {
@@ -30012,13 +30243,7 @@ ScrBytes *scr_array_buffer_view(ScrBytesElem elem, const ScrDyn *buffer,
   }
   double off, count = 0;
   if (!scr_dyn_number_coerce_js(offset, &off)) return NULL;
-  off = isnan(off) ? 0 : trunc(off);
-  if (off < 0 || off > 9007199254740991.0 ||
-      fmod(off, (double)scr_bytes_elem_size(elem)) != 0) {
-    static const char msg[] = "Invalid typed array buffer range";
-    scr_throw_error_msg(SCR_ERR_RANGE, msg, sizeof msg - 1);
-    return NULL;
-  }
+  if (!scr_bytes_view_offset_check(elem, off)) return NULL;
   bool has_len = length->kind != SCR_DYN_UNDEF;
   if (has_len && !scr_dyn_number_coerce_js(length, &count)) return NULL;
   return scr_bytes_buffer_view(buffer->v.handle.ptr, elem, off, has_len, count);

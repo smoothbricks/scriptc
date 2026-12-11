@@ -140,3 +140,14 @@ test("a keyed record read depends on every field and keyed entry of records", ()
   expect(rw.conflicts(keys!, rw.summary("quiet"))).toBe(false);
   expect(rw.conflicts(keys!, rw.summary("writer"))).toBe(true);
 });
+
+test("ReferenceWrites.union ignores null entries without narrowing failures", () => {
+  const fn = fill("readBack", [{ kind: "varDecl", localId: "x", init: element("out"), loc }]);
+  const rw = writes(fn);
+  const summary = rw.summary("readBack");
+  expect(summary).not.toBeNull();
+  expect(rw.union([null, null])).toBeNull();
+  const merged = rw.union([null, summary, null]);
+  expect(merged).not.toBeNull();
+  expect(rw.conflicts(["a"], merged)).toBe(true);
+});

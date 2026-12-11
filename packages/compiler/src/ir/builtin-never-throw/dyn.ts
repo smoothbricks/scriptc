@@ -31,4 +31,10 @@ export const dynNeverThrow: readonly IrLibFn[] = [
   // scr_value_fs_path_value catches the conversion's error and returns it
   // as a value; the call answers a string or that error.
   "dyn.validateFsPathValue",
+  // Typed cursors only read scalar storage; no user code or pending exception.
+  "dyn.newCollectionIterator",
+  "dyn.stepCollectionIterator",
+  "dyn.collectionIteratorBoolean",
+  "dyn.collectionIteratorNumber",
+  "dyn.collectionIteratorString",
 ];
