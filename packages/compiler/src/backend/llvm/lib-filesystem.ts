@@ -13,7 +13,13 @@ import type { LlvmEmitterContext, LibCallExpr, LlValue } from "./expr-context.js
 import { f64Lit } from "./common.js";
 import { emitAlwaysThrowLibCall, LIB_FN_SYMS } from "./lib-shared.js";
 import { emitTruncF64 } from "./trunc.js";
-import { exactInteger, integerNumber, widenInteger } from "./integer-values.js";
+import {
+  exactInteger,
+  int32Number,
+  integerNumber,
+  narrowInteger,
+  widenInteger,
+} from "./integer-values.js";
 import { markWrappingOperands } from "./wrapping-sums.js";
 
 const FS_ALWAYS_THROW_SYMS: Readonly<Record<string, string>> = {
@@ -1602,9 +1608,51 @@ export function emitPrimitiveLibCall(host: LlvmEmitterContext, e: LibCallExpr): 
   const B = host.B;
   if (e.fn === "math.min" || e.fn === "math.max") {
     // IEEE 754-2019 minimum/maximum: NaN propagates and -0 orders below +0,
-    // exactly Math.min/Math.max of two numbers.
+    // exactly Math.min/Math.max of two numbers. Exact integers exclude both
+    // NaN and -0, so disjoint ranges fold directly and overlapping ranges
+    // stay in integer registers (`icmp` + `select`).
     const a = host.emitExpr(e.args[0]!);
     const b = host.emitExpr(e.args[1]!);
+    const aRange = a.integer?.range ?? host.integerRanges.get(e.args[0]!);
+    const bRange = b.integer?.range ?? host.integerRanges.get(e.args[1]!);
+    if (aRange && bRange) {
+      if (e.fn === "math.min") {
+        if (aRange.max <= bRange.min) return a;
+        if (bRange.max <= aRange.min) return b;
+      } else {
+        if (aRange.min >= bRange.max) return a;
+        if (bRange.min >= aRange.max) return b;
+      }
+      const ai = exactInteger(host, a, e.args[0]!);
+      const bi = exactInteger(host, b, e.args[1]!);
+      if (ai && bi) {
+        const cmp = B.tmp();
+        const picked = B.tmp();
+        const range =
+          e.fn === "math.min"
+            ? {
+                min: Math.min(ai.range.min, bi.range.min),
+                max: Math.min(ai.range.max, bi.range.max),
+              }
+            : {
+                min: Math.max(ai.range.min, bi.range.min),
+                max: Math.max(ai.range.max, bi.range.max),
+              };
+        const pred = e.fn === "math.min" ? "slt" : "sgt";
+        if (withinInt32(ai.range) && withinInt32(bi.range)) {
+          const la = narrowInteger(host, ai);
+          const rb = narrowInteger(host, bi);
+          B.line(`${cmp} = icmp ${pred} i32 ${la}, ${rb}`);
+          B.line(`${picked} = select i1 ${cmp}, i32 ${la}, i32 ${rb}`);
+          return int32Number(host, picked, range, e.type);
+        }
+        const la = widenInteger(host, ai);
+        const rb = widenInteger(host, bi);
+        B.line(`${cmp} = icmp ${pred} i64 ${la}, ${rb}`);
+        B.line(`${picked} = select i1 ${cmp}, i64 ${la}, i64 ${rb}`);
+        return integerNumber(host, picked, range, e.type);
+      }
+    }
     const intr = e.fn === "math.min" ? "minimum" : "maximum";
     host.declare(`declare double @llvm.${intr}.f64(double, double)`);
     const t = B.tmp();
@@ -1643,6 +1691,7 @@ export function emitPrimitiveLibCall(host: LlvmEmitterContext, e: LibCallExpr): 
       return { name: emitTruncF64(host, divided), type: e.type };
     }
     const v = host.emitExpr(arg);
+    if (v.integer !== undefined || host.integerRanges.get(arg) != null) return v;
     return { name: emitTruncF64(host, v.name), type: e.type };
   }
   if (e.fn === "math.pow" && e.args[0]!.kind === "numLit" && e.args[0]!.value === 2) {
@@ -1677,8 +1726,10 @@ export function emitPrimitiveLibCall(host: LlvmEmitterContext, e: LibCallExpr): 
     }
   }
   if (e.fn === "math.floor" || e.fn === "math.ceil") {
+    const arg = e.args[0]!;
+    const v = host.emitExpr(arg);
+    if (v.integer !== undefined || host.integerRanges.get(arg) != null) return v;
     const intr = e.fn === "math.floor" ? "floor" : "ceil";
-    const v = host.emitExpr(e.args[0]!);
     host.declare(`declare double @llvm.${intr}.f64(double)`);
     const t = B.tmp();
     B.line(`${t} = call double @llvm.${intr}.f64(double ${v.name})`);
@@ -1692,7 +1743,36 @@ export function emitPrimitiveLibCall(host: LlvmEmitterContext, e: LibCallExpr): 
     return { name: t, type: e.type };
   }
   if (e.fn === "math.abs") {
-    const v = host.emitExpr(e.args[0]!);
+    const arg = e.args[0]!;
+    const v = host.emitExpr(arg);
+    const knownRange = v.integer?.range ?? host.integerRanges.get(arg);
+    if (knownRange && knownRange.min >= 0) return v;
+    const vi = exactInteger(host, v, arg);
+    if (vi) {
+      const absMax = Math.max(Math.abs(vi.range.min), Math.abs(vi.range.max));
+      if (Number.isSafeInteger(absMax)) {
+        if (vi.range.max <= 0) {
+          const negated = B.tmp();
+          const range = { min: -vi.range.max, max: -vi.range.min };
+          if (withinInt32(range) && withinInt32(vi.range)) {
+            B.line(`${negated} = sub nsw i32 0, ${narrowInteger(host, vi)}`);
+            return int32Number(host, negated, range, e.type);
+          }
+          B.line(`${negated} = sub nsw i64 0, ${widenInteger(host, vi)}`);
+          return integerNumber(host, negated, range, e.type);
+        }
+        const absVal = B.tmp();
+        const range = { min: 0, max: absMax };
+        if (withinInt32(range) && withinInt32(vi.range)) {
+          host.declare(`declare i32 @llvm.abs.i32(i32, i1 immarg)`);
+          B.line(`${absVal} = call i32 @llvm.abs.i32(i32 ${narrowInteger(host, vi)}, i1 false)`);
+          return int32Number(host, absVal, range, e.type);
+        }
+        host.declare(`declare i64 @llvm.abs.i64(i64, i1 immarg)`);
+        B.line(`${absVal} = call i64 @llvm.abs.i64(i64 ${widenInteger(host, vi)}, i1 false)`);
+        return integerNumber(host, absVal, range, e.type);
+      }
+    }
     host.declare(`declare double @llvm.fabs.f64(double)`);
     const t = B.tmp();
     B.line(`${t} = call double @llvm.fabs.f64(double ${v.name})`);
