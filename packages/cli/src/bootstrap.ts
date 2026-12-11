@@ -85,6 +85,7 @@ async function tryFastPath(): Promise<number | null> {
     return values.help ? 0 : 1;
   }
   const [command, inputArg] = positionals;
+  if ((process.env["SCRIPTC_SOURCE_OVERLAY"] ?? "") !== "") return null;
   if (command === "coverage") return coverageFastPath(values, inputArg, positionals.length);
   // SCRIPTC_UNITS=observe reports from the lowering, which the routed
   // executable cache below can skip; the full compiler owns it.

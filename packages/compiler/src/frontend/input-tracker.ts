@@ -872,13 +872,76 @@ export function clearVirtualSources(): void {
   virtualSources.clear();
 }
 
-/** The content of `path` for a reader that inspects it: the read pins the
- * whole content (a `text` probe), so no edit of the file is taken for an
- * equivalent one. The parser's read is trackedReadSource. */
+let cachedOverlayPath: string | undefined;
+let cachedOverlayMap: Map<string, string> | null = null;
+
+function envSourceOverlayMap(): Map<string, string> | null {
+  const overlayPath = process.env["SCRIPTC_SOURCE_OVERLAY"];
+  if (!overlayPath) {
+    cachedOverlayPath = undefined;
+    cachedOverlayMap = null;
+    return null;
+  }
+  if (cachedOverlayPath === overlayPath) return cachedOverlayMap;
+  cachedOverlayPath = overlayPath;
+  const map = new Map<string, string>();
+  try {
+    const raw = JSON.parse(readFileSync(overlayPath, "utf8")) as unknown;
+    if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
+      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        if (typeof v !== "string") continue;
+        const resolved = resolve(k);
+        map.set(resolved, v);
+        try {
+          const real = realpathSync(resolved);
+          if (real !== resolved) map.set(real, v);
+        } catch {
+          // Overlay path may not exist on disk; resolved path suffices.
+        }
+      }
+    }
+  } catch {
+    // Missing or unreadable overlay file yields an empty overlay.
+  }
+  cachedOverlayMap = map;
+  return map;
+}
+
+/**
+ * Whether the caller supplied an in-memory source overlay via
+ * SCRIPTC_SOURCE_OVERLAY.
+ */
+export function hasSourceOverlay(): boolean {
+  const map = envSourceOverlayMap();
+  return map !== null && map.size > 0;
+}
+
+function envSourceOverlayText(path: string): string | undefined {
+  const map = envSourceOverlayMap();
+  if (map === null || map.size === 0) return undefined;
+  const direct = map.get(path);
+  if (direct !== undefined) return direct;
+  try {
+    return map.get(realpathSync(path));
+  } catch {
+    return undefined;
+  }
+}
+
+function hasEnvSourceOverlayFor(path: string): boolean {
+  return envSourceOverlayText(path) !== undefined;
+}
+
+/**
+ * The content of `path` for a reader that inspects it: the read pins the whole
+ * content (a `text` probe), so no edit of the file is taken for an equivalent
+ * one. The parser's read is trackedReadSource.
+ */
 export function trackedReadFile(path: string): string | null {
   path = resolve(path);
   const text = trackedReadSource(path);
-  if (text !== null && !virtualSources.has(path)) activeFrontendTracker()?.noteRawRead(path);
+  if (text !== null && !virtualSources.has(path) && !hasEnvSourceOverlayFor(path))
+    activeFrontendTracker()?.noteRawRead(path);
   return text;
 }
 
@@ -897,6 +960,8 @@ export function trackedReadSource(path: string): string | null {
   if (manifest !== undefined) return manifest;
   const virtual = virtualSources.get(path);
   if (virtual !== undefined) return virtual;
+  const overlaid = envSourceOverlayText(path);
+  if (overlaid !== undefined) return overlaid;
   const tracker = activeFrontendTracker();
   const cached = tracker?.readFor(path);
   // A read of a file that had changed too shortly before it has no identity,
@@ -928,6 +993,8 @@ export function trackedReadBytes(path: string): Uint8Array | null {
   if (manifest !== undefined) return manifest === null ? null : new TextEncoder().encode(manifest);
   const virtual = virtualSources.get(path);
   if (virtual !== undefined) return new TextEncoder().encode(virtual);
+  const overlaid = envSourceOverlayText(path);
+  if (overlaid !== undefined) return new TextEncoder().encode(overlaid);
   const tracker = activeFrontendTracker();
   const cached = tracker?.bytesFor(path);
   if (cached !== undefined) return cached;
@@ -946,18 +1013,21 @@ export function trackedReadBytes(path: string): Uint8Array | null {
 export function trackedFileExists(path: string): boolean {
   path = resolve(path);
   if (virtualSources.has(path)) return true;
+  if (hasEnvSourceOverlayFor(path)) return true;
   return kindOf(path, true) === "file";
 }
 
 export function trackedDirectoryExists(path: string): boolean {
   path = resolve(path);
   if (virtualSources.has(path)) return false;
+  if (hasEnvSourceOverlayFor(path)) return false;
   return kindOf(path, true) === "directory";
 }
 
 export function trackedExists(path: string): boolean {
   path = resolve(path);
   if (virtualSources.has(path)) return true;
+  if (hasEnvSourceOverlayFor(path)) return true;
   return kindOf(path, true) !== "missing";
 }
 

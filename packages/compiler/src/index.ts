@@ -250,6 +250,7 @@ import { representationReportPath } from "./backend/llvm/repr-report.js";
 import {
   type FrontendInputSnapshot,
   type FrontendInputTracker,
+  hasSourceOverlay,
   trackedReadFile,
 } from "./frontend/input-tracker.js";
 import { NodeFrontendInputTracker } from "./frontend/input-tracker-node.js";
@@ -600,7 +601,8 @@ export async function analyzeCached(
       ? { ...optsWithoutDefines, ...(mergedDefine !== undefined ? { define: mergedDefine } : {}) }
       : opts;
   const root = await prepareBuildCacheRoot(buildCacheRoot());
-  if (root === null || provenanceSources() !== null) return analyze(entryPath, effectiveOpts);
+  if (root === null || provenanceSources() !== null || hasSourceOverlay())
+    return analyze(entryPath, effectiveOpts);
   const directory = join(root, "coverage-v1");
   const implementation = await coverageCompilerIdentity(directory);
   if (implementation === null) return analyze(entryPath, effectiveOpts);
@@ -1423,7 +1425,7 @@ async function nodeUnitStore(
   ffi: FfiProfile | null,
   buildPlatform: string,
 ): Promise<UnitStore | null> {
-  if (!unitReuseEnabled() || provenanceSources() !== null) return null;
+  if (!unitReuseEnabled() || provenanceSources() !== null || hasSourceOverlay()) return null;
   const root = await prepareBuildCacheRoot(buildCacheRoot());
   if (root === null) return null;
   const directory = join(root, "units-v1");
@@ -2423,7 +2425,9 @@ export async function runFrontendProcess(requestPath: string, resultPath: string
   setShapeOverlayMemoDir(request.shapeOverlayMemo);
   // The compile that started this process prepared the cache root.
   configureLibDiagnostics(
-    (request.opts.outputKind ?? "exe") === "exe" && provenanceSources() === null
+    (request.opts.outputKind ?? "exe") === "exe" &&
+      provenanceSources() === null &&
+      !hasSourceOverlay()
       ? await prepareBuildCacheRoot(buildCacheRoot())
       : null,
   );
@@ -2918,6 +2922,7 @@ async function compileTracked(
     outputKind === "exe" &&
     !freestandingWasm &&
     provenanceSources() === null &&
+    !hasSourceOverlay() &&
     profile?.recordBlocks === undefined
       ? await prepareBuildCacheRoot(buildCacheRoot())
       : null;
@@ -3809,7 +3814,9 @@ async function compileLibraryTracked(
   const ffi = libraryStaticImports(profile, opts.ffiProfilePath, buildPlatform);
   if (!ffi.ok) return ffi;
   const cacheRoot =
-    provenanceSources() === null ? await prepareBuildCacheRoot(buildCacheRoot()) : null;
+    provenanceSources() === null && !hasSourceOverlay()
+      ? await prepareBuildCacheRoot(buildCacheRoot())
+      : null;
   const earlyCacheOptions: EarlyLibraryCacheOptions = {
     profilePath: opts.profilePath,
     profileBytes: profile.profileBytes,
