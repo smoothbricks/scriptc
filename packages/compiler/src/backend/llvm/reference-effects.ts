@@ -12,6 +12,7 @@ import { everyExprChild, everyStmtChild, everyStmtList } from "../../ir/traverse
 import { borrowsStringInputs } from "./string-lifetimes.js";
 import { borrowsMapReadInputs } from "./map-read-lifetimes.js";
 import { byteNumberAccess } from "../../ir/byte-numbers.js";
+import { VirtualTargets } from "../../ir/virtual-targets.js";
 
 type Call = IrExpr & { kind: "call" };
 type VirtualCall = IrExpr & { kind: "virtualCall" };
@@ -226,61 +227,6 @@ function statementPreservesEdges(s: IrStmt, privateLocals?: ReadonlySet<string>)
       return !isRefCounted(s.value.type);
     default:
       return false;
-  }
-}
-
-/** The module functions a virtual call can reach: the implementation the
- * static class inherits or declares, plus every override in its subtree.
- * Runtime classes keep their dispatch out of view, so they answer null. */
-export class VirtualTargets {
-  private readonly classes = new Map<string, IrClassDef>();
-  private readonly children = new Map<string, IrClassDef[]>();
-  private readonly cache = new Map<string, readonly string[] | null>();
-
-  constructor(classes: readonly IrClassDef[]) {
-    for (const cls of classes) this.classes.set(cls.name, cls);
-    for (const cls of classes) {
-      if (cls.base === undefined) continue;
-      let list = this.children.get(cls.base);
-      if (!list) this.children.set(cls.base, (list = []));
-      list.push(cls);
-    }
-  }
-
-  targets(className: string, method: string): readonly string[] | null {
-    const key = `${className}\0${method}`;
-    const known = this.cache.get(key);
-    if (known !== undefined) return known;
-    const result = this.compute(className, method);
-    this.cache.set(key, result);
-    return result;
-  }
-
-  private compute(className: string, method: string): readonly string[] | null {
-    const declares = (cls: IrClassDef): "concrete" | "abstract" | null =>
-      cls.methods?.includes(method) !== true
-        ? null
-        : cls.abstractMethods?.includes(method) === true
-          ? "abstract"
-          : "concrete";
-    const targets = new Set<string>();
-    // The nearest declaration on the static class or its ancestors.
-    for (let name: string | undefined = className; name !== undefined;) {
-      const cls = this.classes.get(name);
-      if (!cls || cls.runtime) return null;
-      const declared = declares(cls);
-      if (declared === "concrete") targets.add(`%${cls.name}.${method}`);
-      if (declared !== null) break;
-      name = cls.base;
-    }
-    const pending = [...(this.children.get(className) ?? [])];
-    while (pending.length > 0) {
-      const cls = pending.pop()!;
-      if (cls.runtime) return null;
-      if (declares(cls) === "concrete") targets.add(`%${cls.name}.${method}`);
-      pending.push(...(this.children.get(cls.name) ?? []));
-    }
-    return [...targets];
   }
 }
 

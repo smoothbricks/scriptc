@@ -4,6 +4,7 @@ import {
   beginShapeOverlayBuild,
   excludeRefusedOverlay,
   recordShapeOverlayMemo,
+  resetShapeOverlay,
   restoreShapeOverlayState,
   setShapeOverlayDropped,
   shapeOverlayActive,
@@ -32,6 +33,8 @@ import {
   requiresOf,
   resolveImport,
   resolveNpmImport,
+  borrowModuleResolution,
+  type BorrowedModuleResolver,
   type LoadResult,
 } from "./program.js";
 import {
@@ -40,6 +43,8 @@ import {
   npmStaticIneligibleReason,
   npmStaticOffenders,
   npmStaticPackageOfPath,
+  setNpmStaticPackages,
+  setProgramDefines,
 } from "./npm-static.js";
 import {
   clearResolveCaches,
@@ -47,8 +52,10 @@ import {
   nearestPackageType,
   resolveBareModule,
   resolveWorkspaceSourceModule,
+  setProjectPathMappings,
+  setProjectRealm,
 } from "./resolve.js";
-import { isShimmedImport } from "./package-shims.js";
+import { configurePackageShims, isShimmedImport } from "./package-shims.js";
 import { trackedReadFile } from "./input-tracker.js";
 import { dirname, join } from "node:path";
 import {
@@ -68,6 +75,9 @@ import {
 import type { LowerOptions, LowerResult } from "./lowering/lowerer.js";
 import { lowerSharded } from "./lowering/sharded-build.js";
 import type { FrontendServices } from "./services.js";
+import { markFrontendInputsUnstable } from "./input-tracker.js";
+import { resetDeclBoundaryOrigins } from "./decl-projection.js";
+import { resetDeclOriginVersions } from "./lowering/decl-origin.js";
 import type { Ladder, LadderRung } from "./npm-static-ladder.js";
 import {
   isIdentifier,
@@ -79,6 +89,7 @@ import {
   carriedSourceText,
   sourceTextIncludes,
   sourceTextMatches,
+  type Program,
   type SourceFile,
 } from "./ts7/adapter.js";
 import { moduleSourceCandidates } from "./module-source-candidates.js";
@@ -89,7 +100,7 @@ import { erasedTypeOnlyImport } from "./type-only-imports.js";
 import { EXPERIMENTAL_MODULE } from "./experimental-import.js";
 import { readProjectConfig } from "../project-config.js";
 import { recordFrontendIslandReads, setFrontendIslands } from "../node-islands/boundary.js";
-import { typePatchDiagnostics } from "./type-patches/layer.js";
+import { configureTypePatches, typePatchDiagnostics } from "./type-patches/layer.js";
 import { packageDirOf } from "../node-islands/origin.js";
 import type { Defines } from "./defines.js";
 import {
@@ -728,6 +739,66 @@ function scanDroppedPackages(
   }
 }
 
+/** Native preparation needs to distinguish a supplied program before it
+ * asks the cache about disk. The factory captures a caller-owned snapshot;
+ * each result borrows it for the lifetime of the frontend alone. */
+export interface BorrowedFrontend {
+  readonly create: FrontendFactory;
+  readonly readPackageJson: (path: string) => string | null;
+}
+
+export function borrowFrontend(
+  program: Program,
+  services: FrontendServices,
+  resolveModule: BorrowedModuleResolver,
+  project: {
+    readonly paths: Readonly<Record<string, readonly string[]>> | null;
+    readonly parameterPropertiesFirst: ReadonlySet<string>;
+    readonly readPackageJson: BorrowedFrontend["readPackageJson"];
+  },
+): BorrowedFrontend {
+  return {
+    readPackageJson: project.readPackageJson,
+    create: (entryPath) => {
+      const entry = program.getSourceFile(entryPath);
+      if (entry === undefined)
+        throw new Error(`entry is not in the supplied TypeScript program: ${entryPath}`);
+      markFrontendInputsUnstable("the caller supplied the TypeScript program");
+      resetShapeOverlay();
+      configurePackageShims(entry.fileName);
+      configureTypePatches(entry.fileName, (path, text, kind) => services.parse(path, text, kind));
+      resetDeclBoundaryOrigins();
+      resetDeclOriginVersions();
+      const noPackages: string[] = [];
+      setNpmStaticPackages(noPackages);
+      setProgramDefines(undefined);
+      const release = borrowModuleResolution(program, resolveModule);
+      const load: ProgramLoader = () => {
+        setProjectRealm(entry.fileName);
+        setProjectPathMappings(project.paths);
+        return {
+          program,
+          entry,
+          moduleOrder: [],
+          configDiags: [],
+          externalTypes: new Map(),
+          externalTypeSpecifiersByFile: new Map(),
+          projectWorld: () => program,
+          projectCheckJs: program.getCompilerOptions().checkJs ?? false,
+          parameterPropertiesFirst: project.parameterPropertiesFirst,
+          services,
+          dispose: release,
+        };
+      };
+      try {
+        return loadFrontend(entry.fileName, load);
+      } catch (error) {
+        release();
+        throw error;
+      }
+    },
+  };
+}
 export function runFrontend(
   entryPath: string,
   loadProgram: ProgramLoader,
@@ -1530,6 +1601,7 @@ function loadFrontend(
         decoratorMetadataFiles: l.typeWorld?.decoratorMetadataFiles,
         externalTypes: l.externalTypes,
         externalTypeSpecifiersByFile: l.externalTypeSpecifiersByFile,
+        ...(l.writtenSources !== undefined ? { writtenSources: l.writtenSources } : {}),
       });
       const lowerLoad = (l: typeof finalLoad): LowerResult => {
         const overlay = l.shapeOverlayState;
@@ -1539,7 +1611,18 @@ function loadFrontend(
         // handed this build.
         const beforeBuild =
           overlay === undefined ? undefined : () => restoreShapeOverlayState(overlay);
-        return lowerSharded(l.program, l.entry, lowerOrder(l), lowerOptionsFor(l), beforeBuild);
+        const result = lowerSharded(
+          l.program,
+          l.entry,
+          lowerOrder(l),
+          lowerOptionsFor(l),
+          beforeBuild,
+        );
+        // Its locations in a projected file are offsets of the projected
+        // text: the module says how they read in the file as written.
+        if (result.module !== null && l.writtenSources !== undefined)
+          result.module.writtenSources = l.writtenSources;
+        return result;
       };
       const lowerOnce = (): LowerResult => lowerLoad(finalLoad);
       let lowered = lowerOnce();

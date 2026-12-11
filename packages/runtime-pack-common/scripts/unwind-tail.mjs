@@ -301,6 +301,17 @@ function readUnwindTable(object) {
     const symbols = sections[relocations.link];
     if (symbols.type !== SHT_SYMTAB)
       throw new Error("unwind tail: relocations name no symbol table");
+    // Guard against host-toolchain ELFObjectWriter corruption where STT_SECTION
+    // symbols are written with SHN_UNDEF (0), silently breaking section relocations.
+    const symbolCount = Math.floor(symbols.size / SYMBOL_SIZE);
+    for (let sym = 0; sym < symbolCount; sym++) {
+      const symAt = symbols.offset + sym * SYMBOL_SIZE;
+      if ((object[symAt + 4] & 0x0f) === 3 && object.readUInt16LE(symAt + 6) === 0) {
+        throw new Error(
+          `unwind tail: corrupt ELF symtab (STT_SECTION symbol ${sym} has st_shndx=0)`,
+        );
+      }
+    }
     const extended = sections.find(
       (candidate) => candidate.type === SHT_SYMTAB_SHNDX && candidate.link === symbols.index,
     );
@@ -330,10 +341,16 @@ export function moveUnwindTailLast(object) {
   if (table === null) throw new Error("unwind tail: the object has no .eh_frame");
   const { section, relocations, data, entries } = table;
   const tails = entries.filter((entry) => entry.target === UNWIND_TAIL_SECTION);
-  if (tails.length !== 1)
+  if (tails.length !== 1) {
+    const fdeTargets = entries
+      .filter((entry) => entry.cie !== null)
+      .map((entry) => entry.target ?? "<none>")
+      .slice(0, 12);
     throw new Error(
-      `unwind tail: expected one FDE for ${UNWIND_TAIL_SECTION}, found ${tails.length}`,
+      `unwind tail: expected one FDE for ${UNWIND_TAIL_SECTION}, found ${tails.length} ` +
+        `(entries=${entries.length}, fdeTargets=[${fdeTargets.join(", ")}])`,
     );
+  }
   const order = [...entries.filter((entry) => entry !== tails[0]), tails[0]];
   // Each entry keeps the padding its own size needs: whole words of trailing
   // DW_CFA_nop are alignment padding that depended on the other entries.

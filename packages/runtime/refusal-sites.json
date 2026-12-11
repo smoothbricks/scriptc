@@ -2346,6 +2346,12 @@
   "code": "SC2020"
  },
  {
+  "file": "scr_fs_cp.c",
+  "function": "cp_filter",
+  "message": "fs.cp filter promises have no native library lowering",
+  "code": "SC2020"
+ },
+ {
   "file": "scr_fs_stream.c",
   "function": "scr_fss_unsupported",
   "message": "",

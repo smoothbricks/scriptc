@@ -137,13 +137,23 @@ TargetOptions targetOptions(const Triple &TargetTriple) {
   return Options;
 }
 
+StringRef defaultTargetCpu(const Triple &TargetTriple) {
+  // Every Apple Silicon macOS target is at least apple-m1, matching clang's
+  // default baseline on arm64-apple-macos. iOS arm64 (A9-A12 on iOS 15) and
+  // non-Apple targets stay on "generic".
+  return (TargetTriple.isMacOSX() && TargetTriple.isAArch64()) ? "apple-m1"
+                                                               : "generic";
+}
+
 std::unique_ptr<TargetMachine> createTargetMachine(StringRef TripleName,
                                                    StringRef OptLevel,
                                                    std::string &Error,
                                                    bool RequireAllowed) {
   initializeTargets();
   if (RequireAllowed && !supportsTarget(TripleName)) {
-    Error = (Twine("target '") + TripleName + "' was not compiled into this helper").str();
+    Error = (Twine("target '") + TripleName +
+             "' was not compiled into this helper")
+                .str();
     return nullptr;
   }
   Triple TargetTriple(TripleName);
@@ -151,8 +161,9 @@ std::unique_ptr<TargetMachine> createTargetMachine(StringRef TripleName,
   if (Definition == nullptr)
     return nullptr;
   return std::unique_ptr<TargetMachine>(Definition->createTargetMachine(
-      TargetTriple, "generic", "", targetOptions(TargetTriple), Reloc::PIC_,
-      CodeModel::Small, codeGenLevel(OptLevel)));
+      TargetTriple, defaultTargetCpu(TargetTriple), "",
+      targetOptions(TargetTriple), Reloc::PIC_, CodeModel::Small,
+      codeGenLevel(OptLevel)));
 }
 
 } // namespace scriptc

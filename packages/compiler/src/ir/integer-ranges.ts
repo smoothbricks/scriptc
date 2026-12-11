@@ -1,4 +1,4 @@
-import type { IrExpr, IrFunction, IrStmt } from "./ir.js";
+import type { IrBytesElem, IrExpr, IrFunction, IrStmt } from "./ir.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "./traverse.js";
 import { byteNumberAccess, byteNumberRange } from "./byte-numbers.js";
 import {
@@ -22,6 +22,8 @@ export type IntegerRanges = ReadonlyMap<IrExpr, IntegerRange | null>;
 export interface IntegerRangeFacts {
   ranges: IntegerRanges;
   loopRanges: ReadonlyMap<IrStmt, ReadonlyMap<string, IntegerRange>>;
+  /** Ordered f64 reads in [0, 2^32-1], including fractions and -0. Not integer ranges. */
+  finiteU32Inputs?: ReadonlySet<IrExpr> | undefined;
 }
 /** Ranges assumed for locals on entry to while and for loops
  * (loop-entry-ranges.ts), after a for loop's initializer:
@@ -39,6 +41,32 @@ type Facts = Map<string, IntegerRange>;
 
 function union(left: IntegerRange, right: IntegerRange): IntegerRange {
   return { min: Math.min(left.min, right.min), max: Math.max(left.max, right.max) };
+}
+function bytesElemRange(elem: IrBytesElem): IntegerRange | null {
+  if (elem === "u8" || elem === "u8c") return { min: 0, max: 255 };
+  if (elem === "i8") return { min: -128, max: 127 };
+  if (elem === "u16") return { min: 0, max: 65535 };
+  if (elem === "i16") return { min: -32768, max: 32767 };
+  if (elem === "u32") return UNSIGNED;
+  if (elem === "i32") return SIGNED;
+  return null;
+}
+/** Range of the non-nullish number arm of a safe integer typed-array read
+ * (`%bytes.idxOr.<elem>` or a nullish chain of such reads). */
+function safeBytesElemRange(e: IrExpr): IntegerRange | null {
+  if (
+    e.kind === "call" &&
+    e.callee.startsWith("%bytes.idxOr.") &&
+    e.args.length === 2 &&
+    e.args[0]!.type.kind === "bytes"
+  )
+    return bytesElemRange(e.args[0]!.type.elem);
+  if (e.kind === "nullish") {
+    const left = safeBytesElemRange(e.left);
+    const right = safeBytesElemRange(e.right);
+    return left && right ? union(left, right) : null;
+  }
+  return null;
 }
 function merge(into: Facts, left: Facts, right: Facts): void {
   into.clear();
@@ -96,6 +124,38 @@ export function withinUint32(range: IntegerRange | null | undefined): boolean {
 export type BitwiseOp = "&" | "|" | "^" | "<<" | ">>" | ">>>";
 export function isBitwiseOp(op: string): op is BitwiseOp {
   return op === "&" || op === "|" || op === "^" || op === "<<" || op === ">>" || op === ">>>";
+}
+
+/** k when `value` is exactly 2^k with k in [0, 52], else null.
+ * Math.log2 rounds: 2^52 + 1 gives 52, so the power is compared back. */
+export function exactPowerOfTwo(value: number): number | null {
+  if (!(value >= 1)) return null;
+  const k = Math.round(Math.log2(value));
+  return k >= 0 && k <= 52 && 2 ** k === value ? k : null;
+}
+
+/** `Math.floor(a / 2^k)` with a literal 2^k, k in [0, 52]: the dividend and
+ * k. A negative divisor is no such quotient, since `0 / -8` is -0. */
+export function floorPowerOfTwoQuotient(e: IrExpr): { dividend: IrExpr; shift: number } | null {
+  if (e.kind !== "libCall" || e.fn !== "math.floor" || e.args.length !== 1) return null;
+  const quotient = e.args[0]!;
+  if (quotient.kind !== "bin" || quotient.op !== "/" || quotient.right.kind !== "numLit")
+    return null;
+  const shift = exactPowerOfTwo(quotient.right.value);
+  return shift === null ? null : { dividend: quotient.left, shift };
+}
+
+/** The values of `Math.floor(a / 2^k)` for a dividend in `dividend`. A safe
+ * integer divided by 2^k is exact, so the floor is the floor quotient: an
+ * integer, which floor division keeps monotonic, and never -0 (a dividend in
+ * (-2^k, 0) gives -1, and a range holds no -0). */
+export function floorQuotientRange(
+  dividend: IntegerRange | null,
+  shift: number,
+): IntegerRange | null {
+  if (!dividend) return null;
+  const divisor = 2 ** shift;
+  return { min: Math.floor(dividend.min / divisor), max: Math.floor(dividend.max / divisor) };
 }
 
 /** What an operand of a bitwise operator is known to be: a range of exact
@@ -224,6 +284,10 @@ export interface IntegerSlotFacts {
   params?: ReadonlyMap<string, IntegerRange>;
   field?: (className: string, field: string) => IntegerRange | null;
   call?: (callee: string) => IntegerRange | null;
+  /** The module functions a virtual call can run (ir/virtual-targets.ts),
+   * or null when the receiver's class keeps its dispatch out of view: a
+   * virtual call's result is the hull of what each of them returns. */
+  dispatchTargets?: (className: string, method: string) => readonly string[] | null;
   boxed?: (localId: string) => IntegerRange | null;
   /** Locals and globals an Int32 contract covers (ir/contract-check.ts):
    * every write anywhere is proven int32, so every read is one. */
@@ -236,6 +300,17 @@ export interface IntegerSlotFacts {
    * always throws yields no value. Only modules with int32 array candidates
    * (ir/int32-arrays.ts) set it, so no other program's ranges change. */
   narrowedReads?: boolean;
+  /** Integer ranges of expression nodes another analysis proved
+   * (contracts/check.ts), keyed by expression node. */
+  exprRanges?: ReadonlyMap<IrExpr, IntegerRange>;
+  /** TypedArray element reads (`bytesIntrinsic` `"get"`) proven in-bounds by
+   * external facts even when the IR carries `invalidNaN: true`.
+   * `provenBytesGetsCheckFree` is true only for spendable CheckFree functions
+   * (where the emitter omits the invalid-index NaN branch for any index); when
+   * false, an attested read gets an element range only if its index is itself a
+   * proven exact integer, matching `expr-bytes.ts:emitScopedBytesGet`. */
+  provenBytesGets?: ReadonlySet<IrExpr | IrStmt>;
+  provenBytesGetsCheckFree?: boolean;
 }
 
 /** A local read, or a numeric local plus or minus an integer literal
@@ -315,6 +390,57 @@ export function analyzeIntegerRanges(fn: IrFunction, slots: IntegerSlotFacts = {
   return analyzeIntegerRangeFacts(fn, slots).ranges;
 }
 
+// A two-sided positive guard excludes NaN (unlike the false edge of x < 0).
+// Only a literal return/throw before the very next conversion is needed here:
+// no intervening write, jump, coercion or effect can change the local's value.
+function guardedU32Operand(
+  previous: IrStmt | undefined,
+  init: IrExpr,
+  eligible: ReadonlySet<string>,
+): IrExpr | undefined {
+  if (
+    init.kind !== "bin" ||
+    init.op !== ">>>" ||
+    init.type.kind !== "f64" ||
+    init.right.kind !== "numLit" ||
+    init.right.value !== 0 ||
+    init.left.kind !== "varRef" ||
+    init.left.type.kind !== "f64" ||
+    !eligible.has(init.left.localId) ||
+    previous?.kind !== "if" ||
+    previous.else_ ||
+    previous.then.length !== 1 ||
+    (previous.then[0]?.kind !== "return" && previous.then[0]?.kind !== "throw")
+  )
+    return undefined;
+  const cond = previous.cond;
+  if (
+    cond.kind !== "unary" ||
+    cond.op !== "!" ||
+    cond.operand.kind !== "logical" ||
+    cond.operand.op !== "&&"
+  )
+    return undefined;
+  const id = init.left.localId;
+  const edge = (e: IrExpr): "lower" | "upper" | null => {
+    if (
+      e.kind !== "bin" ||
+      e.type.kind !== "bool" ||
+      e.left.kind !== "varRef" ||
+      e.left.localId !== id ||
+      e.left.type.kind !== "f64" ||
+      e.right.kind !== "numLit" ||
+      !Number.isFinite(e.right.value)
+    )
+      return null;
+    if ((e.op === ">=" || e.op === ">") && e.right.value >= 0) return "lower";
+    if ((e.op === "<=" || e.op === "<") && e.right.value <= 4294967295) return "upper";
+    return null;
+  };
+  const a = edge(cond.operand.left),
+    b = edge(cond.operand.right);
+  return a !== null && b !== null && a !== b ? init.left : undefined;
+}
 /** analyzeIntegerRanges with the loop ranges of the function's for loops.
  * `inBounds` names the typed-array accesses a bounds proof covers
  * (findBytesBounds, or a loop version's guard): an integer element read there
@@ -327,6 +453,7 @@ export function analyzeIntegerRangeFacts(
 ): IntegerRangeFacts {
   const ranges = new Map<IrExpr, IntegerRange | null>();
   const loopRanges = new Map<IrStmt, Map<string, IntegerRange>>();
+  let finiteU32Inputs: Set<IrExpr> | undefined;
   if (fn.async || fn.generator) return { ranges, loopRanges };
   const captures = new Set(
     [...(fn.captures ?? []), ...(fn.classCaptures ?? [])].map((c) => c.localId),
@@ -347,6 +474,19 @@ export function analyzeIntegerRangeFacts(
     const boxed = eligible.has(localId) ? null : (slots.boxed?.(localId) ?? null);
     return boxed ?? slots.locals?.(localId) ?? null;
   };
+  // A virtual call's result: the hull of every dispatch target's result, or
+  // null when a target has no proven range or the dispatch is out of view.
+  const dispatchedRange = (className: string, method: string): IntegerRange | null => {
+    const targets = slots.dispatchTargets?.(className, method);
+    if (!targets || targets.length === 0 || !slots.call) return null;
+    let hull: IntegerRange | null = null;
+    for (const target of targets) {
+      const range = slots.call(target);
+      if (range === null) return null;
+      hull = hull === null ? range : union(hull, range);
+    }
+    return hull;
+  };
   const slotRange = (e: IrExpr): IntegerRange | null =>
     e.type.kind !== "f64"
       ? null
@@ -354,9 +494,11 @@ export function analyzeIntegerRangeFacts(
         ? (slots.field?.(e.className, e.field) ?? null)
         : e.kind === "call"
           ? (slots.call?.(e.callee) ?? null)
-          : e.kind === "arrayGet" && slots.elements?.(e.arr) === true
-            ? INT32_RANGE
-            : null;
+          : e.kind === "virtualCall"
+            ? dispatchedRange(e.className, e.method)
+            : e.kind === "arrayGet" && slots.elements?.(e.arr) === true
+              ? INT32_RANGE
+              : null;
 
   /** Every write of a local in the given nodes: the written value, or null
    * for writes whose value is not an ordinary expression (++/--, for-of
@@ -417,6 +559,7 @@ export function analyzeIntegerRangeFacts(
     nodes: (IrExpr | IrStmt)[],
     entry: Facts,
     invariant: ReadonlyMap<string, IntegerRange>,
+    allowInvalidNaN = false,
   ): Map<string, IntegerRange> {
     const { values, declared } = regionWrites(nodes);
     const result = new Map<string, IntegerRange>();
@@ -460,6 +603,8 @@ export function analyzeIntegerRangeFacts(
               : null;
           }
           case "libCall": {
+            const quotient = floorPowerOfTwoQuotient(e);
+            if (quotient) return floorQuotientRange(value(quotient.dividend), quotient.shift);
             if (e.fn === "math.imul") return SIGNED;
             if (e.fn === "math.clz32") return { min: 0, max: 32 };
             if ((e.fn === "math.min" || e.fn === "math.max") && e.args.length > 0) {
@@ -474,6 +619,19 @@ export function analyzeIntegerRangeFacts(
             }
             return null;
           }
+          case "intrinsic": {
+            if (e.name === "experimental.comptimeHoleU32") return UNSIGNED;
+            if (e.name === "experimental.popcnt32" || e.name === "experimental.ctz32")
+              return { min: 0, max: 32 };
+            if (e.name === "experimental.popcnt64" || e.name === "experimental.ctz64")
+              return { min: 0, max: 64 };
+            if (e.name === "experimental.probeEnabled") return SIGNED;
+            if (e.name === "experimental.pointerSize") return { min: 4, max: 8 };
+            if (e.name === "experimental.wasmMemorySize") return UNSIGNED;
+            if (e.name === "experimental.wasmMemoryGrow") return SIGNED;
+            if (e.name === "bytes.firstEqual") return { min: -2, max: 15 };
+            return null;
+          }
           case "ternary": {
             const yes = value(e.then),
               no = value(e.else_);
@@ -482,6 +640,12 @@ export function analyzeIntegerRangeFacts(
           case "logical": {
             const left = value(e.left),
               right = value(e.right);
+            return left && right ? union(left, right) : null;
+          }
+          case "nullish": {
+            if (e.type.kind !== "f64") return null;
+            const left = safeBytesElemRange(e.left);
+            const right = value(e.right);
             return left && right ? union(left, right) : null;
           }
           case "assignExpr":
@@ -495,9 +659,25 @@ export function analyzeIntegerRangeFacts(
             if (!values.has(e.localId) && entry.has(e.localId)) return entry.get(e.localId)!;
             return boxedRange(e.localId);
           }
+          case "bytesIntrinsic": {
+            const numeric = byteNumberAccess(e);
+            if (numeric && !numeric.write) return byteNumberRange(numeric);
+            if (
+              e.method === "get" &&
+              (allowInvalidNaN ||
+                e.invalidNaN !== true ||
+                (slots.provenBytesGets?.has(e) === true &&
+                  (slots.provenBytesGetsCheckFree === true ||
+                    (e.args[0] !== undefined && value(e.args[0]) !== null)))) &&
+              e.receiver.type.kind === "bytes"
+            )
+              return bytesElemRange(e.receiver.type.elem);
+            return null;
+          }
           case "fieldGet":
           case "arrayGet":
           case "call":
+          case "virtualCall":
             return slotRange(e);
           default:
             return null;
@@ -600,6 +780,16 @@ export function analyzeIntegerRangeFacts(
     return null;
   }
   function remember(e: IrExpr, range: IntegerRange | null): IntegerRange | null {
+    const attested = slots.exprRanges?.get(e);
+    if (attested !== undefined) {
+      if (range === null) {
+        range = attested;
+      } else {
+        const min = Math.max(range.min, attested.min);
+        const max = Math.min(range.max, attested.max);
+        range = min <= max ? { min, max } : attested;
+      }
+    }
     // Shared IR objects have to satisfy the proof at every occurrence.
     const previous = ranges.get(e);
     ranges.set(
@@ -675,10 +865,14 @@ export function analyzeIntegerRangeFacts(
       [ref, bound] = [bound, ref];
       op =
         (
-          { "<": ">", "<=": ">=", ">": "<", ">=": "<=", "===": "===", "!==": "!==" } as Record<
-            string,
-            string
-          >
+          {
+            "<": ">",
+            "<=": ">=",
+            ">": "<",
+            ">=": "<=",
+            "===": "===",
+            "!==": "!==",
+          } as Record<string, string>
         )[op] ?? "";
     }
     const target = offsetRef(ref);
@@ -708,10 +902,14 @@ export function analyzeIntegerRangeFacts(
     if (!truth)
       op =
         (
-          { "<": ">=", "<=": ">", ">": "<=", ">=": "<", "===": "!==", "!==": "===" } as Record<
-            string,
-            string
-          >
+          {
+            "<": ">=",
+            "<=": ">",
+            ">": "<=",
+            ">=": "<",
+            "===": "!==",
+            "!==": "===",
+          } as Record<string, string>
         )[op] ?? "";
     // The sum `x + c` is an integer, so the bound rounds to an integer first
     // and the offset comes off after: integer arithmetic below 2^53 is exact,
@@ -738,7 +936,7 @@ export function analyzeIntegerRangeFacts(
     if (min <= max && Number.isInteger(min) && Number.isInteger(max))
       facts.set(target.localId, { min, max });
   }
-  function expr(e: IrExpr, facts: Facts): IntegerRange | null {
+  function expr(e: IrExpr, facts: Facts, finiteInput?: IrExpr): IntegerRange | null {
     let range: IntegerRange | null = null;
     switch (e.kind) {
       case "numLit":
@@ -746,6 +944,14 @@ export function analyzeIntegerRangeFacts(
           range = { min: e.value, max: e.value };
         break;
       case "varRef":
+        // One shared IR object must qualify at every evaluation. Unknown
+        // occurrences delete the fact, and a later guard cannot restore it.
+        if (e === finiteInput) {
+          if (!ranges.has(e)) {
+            finiteU32Inputs ??= new Set<IrExpr>();
+            finiteU32Inputs.add(e);
+          }
+        } else finiteU32Inputs?.delete(e);
         range = facts.get(e.localId) ?? boxedRange(e.localId);
         break;
       case "assignExpr":
@@ -761,14 +967,17 @@ export function analyzeIntegerRangeFacts(
         const sum = before ? integerArithmeticRange(e.op, before, { min: 1, max: 1 }) : null;
         const after =
           bound && sum
-            ? { min: Math.max(sum.min, bound.min), max: Math.min(sum.max, bound.max) }
+            ? {
+                min: Math.max(sum.min, bound.min),
+                max: Math.min(sum.max, bound.max),
+              }
             : sum;
         set(facts, e.localId, after);
         range = e.prefix ? after : before;
         break;
       }
       case "bin": {
-        const left = expr(e.left, facts);
+        const left = expr(e.left, facts, finiteInput);
         const right = expr(e.right, facts);
         if (e.type.kind !== "f64") break;
         if (isBitwiseOp(e.op))
@@ -811,13 +1020,43 @@ export function analyzeIntegerRangeFacts(
         if (left && right) range = union(left, right);
         break;
       }
+      case "nullish": {
+        expr(e.left, facts);
+        const skipped = new Map(facts),
+          evaluated = new Map(facts);
+        const right = expr(e.right, evaluated);
+        merge(facts, skipped, evaluated);
+        if (e.type.kind === "f64") {
+          const leftElem = safeBytesElemRange(e.left);
+          if (leftElem && right) range = union(leftElem, right);
+          else if (leftElem && slots.narrowedReads && throws(e.right)) range = leftElem;
+        }
+        break;
+      }
       case "seqExpr":
         body(e.stmts, facts);
         range = expr(e.result, facts);
         break;
+      case "intrinsic": {
+        for (const a of e.args) expr(a, facts);
+        if (e.name === "experimental.comptimeHoleU32") range = UNSIGNED;
+        else if (e.name === "experimental.popcnt32" || e.name === "experimental.ctz32")
+          range = { min: 0, max: 32 };
+        else if (e.name === "experimental.popcnt64" || e.name === "experimental.ctz64")
+          range = { min: 0, max: 64 };
+        else if (e.name === "experimental.probeEnabled") range = SIGNED;
+        else if (e.name === "experimental.pointerSize") range = { min: 4, max: 8 };
+        else if (e.name === "experimental.wasmMemorySize") range = UNSIGNED;
+        else if (e.name === "experimental.wasmMemoryGrow") range = SIGNED;
+        else if (e.name === "bytes.firstEqual") range = { min: -2, max: 15 };
+        break;
+      }
       case "libCall": {
         const args = e.args.map((a) => expr(a, facts));
-        if (e.fn === "math.imul") range = SIGNED;
+        const quotient = floorPowerOfTwoQuotient(e);
+        if (quotient)
+          range = floorQuotientRange(ranges.get(quotient.dividend) ?? null, quotient.shift);
+        else if (e.fn === "math.imul") range = SIGNED;
         else if (e.fn === "math.clz32") range = { min: 0, max: 32 };
         else if (
           (e.fn === "math.min" || e.fn === "math.max") &&
@@ -843,17 +1082,14 @@ export function analyzeIntegerRangeFacts(
           range = BYTES_LENGTH_RANGE;
         else if (
           e.method === "get" &&
-          (e.invalidNaN !== true || inBounds?.has(e)) &&
+          (e.invalidNaN !== true ||
+            inBounds?.has(e) === true ||
+            (slots.provenBytesGets?.has(e) === true &&
+              (slots.provenBytesGetsCheckFree === true ||
+                (e.args[0] !== undefined && ranges.get(e.args[0]) != null)))) &&
           e.receiver.type.kind === "bytes"
-        ) {
-          const elem = e.receiver.type.elem;
-          if (elem === "u8" || elem === "u8c") range = { min: 0, max: 255 };
-          else if (elem === "i8") range = { min: -128, max: 127 };
-          else if (elem === "u16") range = { min: 0, max: 65535 };
-          else if (elem === "i16") range = { min: -32768, max: 32767 };
-          else if (elem === "u32") range = UNSIGNED;
-          else if (elem === "i32") range = SIGNED;
-        }
+        )
+          range = bytesElemRange(e.receiver.type.elem);
         break;
       }
       case "arrIntrinsic":
@@ -973,10 +1209,15 @@ export function analyzeIntegerRangeFacts(
     };
   }
   function body(stmts: IrStmt[], facts: Facts): void {
-    for (const s of stmts) {
+    for (let i = 0; i < stmts.length; i++) {
+      const s = stmts[i]!;
       switch (s.kind) {
         case "varDecl":
-          set(facts, s.localId, s.init ? expr(s.init, facts) : null);
+          set(
+            facts,
+            s.localId,
+            s.init ? expr(s.init, facts, guardedU32Operand(stmts[i - 1], s.init, eligible)) : null,
+          );
           break;
         case "assign":
           set(facts, s.localId, boundedWrite(s.localId, s.value, facts));
@@ -1031,15 +1272,27 @@ export function analyzeIntegerRangeFacts(
           // every read in the condition, the body and the update.
           const invariant = new Map<string, IntegerRange>();
           if (counter) invariant.set(counter.id, counter.range);
-          if (s.init?.kind === "varDecl") {
-            const id = s.init.localId,
-              range = bounded.get(id),
-              other = invariant.get(id);
+          const driverId =
+            s.init?.kind === "varDecl"
+              ? s.init.localId
+              : s.init === null && s.update?.kind === "assign"
+                ? s.update.localId
+                : s.init === null &&
+                    s.update?.kind === "exprStmt" &&
+                    s.update.expr.kind === "incDec"
+                  ? s.update.expr.localId
+                  : null;
+          if (driverId !== null) {
+            const range = bounded.get(driverId),
+              other = invariant.get(driverId);
             if (range)
               invariant.set(
-                id,
+                driverId,
                 other
-                  ? { min: Math.max(range.min, other.min), max: Math.min(range.max, other.max) }
+                  ? {
+                      min: Math.max(range.min, other.min),
+                      max: Math.min(range.max, other.max),
+                    }
                   : range,
               );
           }
@@ -1095,6 +1348,10 @@ export function analyzeIntegerRangeFacts(
             body([s.update], entry);
           }
           havoc(facts, [s], facts);
+          if (s.init === null && driverId !== null) {
+            const driverRange = bounded.get(driverId);
+            if (driverRange) set(facts, driverId, driverRange);
+          }
           if (assumed) {
             invalidate(facts, [s]);
             for (const id of assumed.keys()) facts.delete(id);
@@ -1127,10 +1384,43 @@ export function analyzeIntegerRangeFacts(
           for (const [id, range] of guarded) set(loop, id, range);
           const header = new Map(loop);
           expr(s.cond, header);
-          if (s.kind === "while") {
-            refine(s.cond, true, header);
-            body(s.body, header);
-          } else body(s.body, new Map(loop));
+          const previousCounters = counterRanges;
+          if (guarded.size > 0) counterRanges = new Map([...counterRanges, ...guarded]);
+          try {
+            if (s.kind === "while") {
+              // Locals that are integer-or-NaN across the loop (e.g. arena hops
+              // reading an Int32Array with `invalidNaN: true`) cannot be NaN
+              // inside the body when a top-level `&&` conjunct of `s.cond`
+              // requires an ordered numeric comparison on them (`idx >= 0`, `idx < cap`).
+              const orderedInCond = new Set<string>();
+              const collectOrdered = (c: IrExpr): void => {
+                if (c.kind === "toBool") collectOrdered(c.operand);
+                else if (c.kind === "logical" && c.op === "&&") {
+                  collectOrdered(c.left);
+                  collectOrdered(c.right);
+                } else if (
+                  c.kind === "bin" &&
+                  (c.op === "<" || c.op === "<=" || c.op === ">" || c.op === ">=" || c.op === "===")
+                ) {
+                  const l = offsetRef(c.left);
+                  if (l !== null) orderedInCond.add(l.localId);
+                  const r = offsetRef(c.right);
+                  if (r !== null) orderedInCond.add(r.localId);
+                }
+              };
+              if (writes(s.cond).size === 0) collectOrdered(s.cond);
+              if (orderedInCond.size > 0) {
+                const orNaN = closedLocals([s], facts, guarded, true);
+                for (const [id, range] of orNaN) {
+                  if (orderedInCond.has(id) && !header.has(id)) set(header, id, range);
+                }
+              }
+              refine(s.cond, true, header);
+              body(s.body, header);
+            } else body(s.body, new Map(loop));
+          } finally {
+            counterRanges = previousCounters;
+          }
           havocWith(facts, [s], facts, guarded);
           for (const [id, range] of guarded) set(facts, id, range);
           if (assumed) {
@@ -1202,5 +1492,5 @@ export function analyzeIntegerRangeFacts(
   const entry: Facts = new Map();
   if (slots.params) for (const [id, range] of slots.params) set(entry, id, range);
   body(fn.body, entry);
-  return { ranges, loopRanges };
+  return { ranges, loopRanges, finiteU32Inputs };
 }

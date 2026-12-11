@@ -28,7 +28,9 @@ export const SINGLE_OWNER_MARKER = "SingleOwner";
 
 export type ContractMarker =
   | "Int32"
+  | "UInt64"
   | "NoThrow"
+  | "CheckFree"
   | "Immutable"
   | "Acyclic"
   | "ProgramLifetime"
@@ -36,7 +38,9 @@ export type ContractMarker =
   | typeof SINGLE_OWNER_MARKER;
 const MARKERS: ReadonlySet<string> = new Set([
   "Int32",
+  "UInt64",
   "NoThrow",
+  "CheckFree",
   "Immutable",
   "Acyclic",
   "ProgramLifetime",
@@ -76,9 +80,48 @@ export interface AcyclicNote {
   unit?: string | null;
 }
 
+/** A UInt64 member of an object type (`{ value: UInt64 }`): the record
+ * shape the type lowered to (or null when the program has none) and the
+ * field. */
+export interface RecordFieldNote {
+  note: ContractNote;
+  unit: string | null;
+  field: string;
+  optional: boolean;
+}
+
+/** An Int32 result contract on an interface method (`interface I { m(...): Int32 }`). */
+export interface InterfaceMethodNote {
+  note: ContractNote;
+  /** The method name on the interface. */
+  method: string;
+  /** Location keys of compiled classes that explicitly (or through
+   * interface `extends`) implement the declaring interface. */
+  classKeys: string[];
+  /** `%dyn.class.protocol.<n>` helpers lowered for calls whose resolved
+   * signature is this interface method. */
+  dispatches: string[];
+  /** True when the interface lowered to a non-protocol representation
+   * (such as a record) or a call bypassed typed protocol dispatch. */
+  hasOpenUse: boolean;
+}
+
+/** Lowering metadata for an Int32-annotated interface method. */
+export interface InterfaceMethodLoweringInfo {
+  dispatches: readonly string[];
+  hasOpenUse: boolean;
+}
+
 /** Maps a TypeScript type to the IR unit the program lowered it to, or
  * null when the program has no such unit. */
 export type ContractUnitResolver = (type: ts.Type) => string | null;
+
+/** Maps an interface method's location key and declaring interface type to
+ * the protocol dispatch helpers and open-use status observed during lowering. */
+export type ContractInterfaceMethodResolver = (
+  methodKey: string,
+  interfaceType: ts.Type | null,
+) => InterfaceMethodLoweringInfo;
 
 /** Contracts keyed by the declaration they annotate. Keys are SrcLoc keys
  * (contractLocKey) of the nodes the lowering stamps on the IR: function
@@ -91,6 +134,10 @@ export interface ContractAnnotations {
   bindings: Map<string, ContractNote>;
   /** Instance fields by `${class key}\0${field name}`. */
   fields: Map<string, ContractNote>;
+  /** UInt64 members of object types. */
+  recordFields: RecordFieldNote[];
+  /** Int32 result contracts on interface methods. */
+  interfaceMethods: InterfaceMethodNote[];
   /** Acyclic classes and object types. */
   acyclic: AcyclicNote[];
   /** ProgramLifetime classes (`implements ProgramLifetime`) by class key. */
@@ -148,16 +195,106 @@ function markerOfHeritage(checker: ts.TypeChecker, node: HeritageElement): Marke
 }
 
 /** The marker a type reference names, when it names one. */
-function markerTypeOf(checker: ts.TypeChecker, ref: ts.TypeReferenceNode): ContractMarker | null {
+export function markerTypeOf(
+  checker: ts.TypeChecker,
+  ref: ts.TypeReferenceNode,
+): ContractMarker | null {
   const resolution = markerOf(checker, ref);
   return resolution?.kind === "marker" ? resolution.marker : null;
+}
+
+/** When `decl` is an interface method signature whose return type carries an
+ * Int32 contract (`interface I { m(...): Int32 }`), returns the contract
+ * location key of `decl`; otherwise returns null. */
+export function interfaceMethodInt32ContractKey(
+  checker: ts.TypeChecker,
+  decl: ts.Node | undefined,
+): string | null {
+  if (
+    decl === undefined ||
+    !ts.isMethodSignatureDeclaration(decl) ||
+    decl.questionToken !== undefined ||
+    decl.type === undefined ||
+    !(ts.isIdentifier(decl.name) || ts.isStringLiteral(decl.name)) ||
+    decl.parent === undefined ||
+    !ts.isInterfaceDeclaration(decl.parent)
+  )
+    return null;
+  let current: ts.TypeNode = decl.type;
+  for (let step = 0; step < 8 && ts.isTypeReferenceNode(current); step++) {
+    const marker = markerTypeOf(checker, current);
+    if (marker === "Int32") return contractLocKey(locOf(decl));
+    if (current.typeArguments?.nodes.length === 1 && isTransparentWrapperAlias(checker, current)) {
+      current = current.typeArguments.nodes[0]!;
+      continue;
+    }
+    break;
+  }
+  return null;
+}
+
+/** Prefix of contract marker aliases emitted into `__scriptc_decl_boundary__.d.ts`
+ * when an npm package re-exports `@scriptc/types` markers across the
+ * declaration-typed boundary. */
+export const PROJECTED_CONTRACT_PREFIX = "__scriptc_contract_";
+
+/** Whether `ref` names a transparent type alias wrapper whose body is its
+ * first type parameter (`type W<T> = T` or `type W<T, ...> = T & Brand`) so
+ * an inner contract marker like `Int32` or `UInt64` still attaches to the
+ * enclosing declaration or return type. */
+export function isTransparentWrapperAlias(
+  checker: ts.TypeChecker,
+  ref: ts.TypeReferenceNode,
+): boolean {
+  const name = ref.typeName;
+  const ident = ts.isIdentifier(name)
+    ? name
+    : ts.isQualifiedName(name) && ts.isIdentifier(name.right)
+      ? name.right
+      : undefined;
+  if (ident === undefined) return false;
+  let current = symbolAt(checker, ident);
+  const seen = new Set<ts.Symbol>();
+  for (let step = 0; current !== undefined && step < 8; step++) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    const decl = current.declarations?.[0];
+    if (decl === undefined) break;
+    if (ts.isTypeAliasDeclaration(decl)) {
+      const firstParam = decl.typeParameters?.nodes[0];
+      if (firstParam === undefined) return false;
+      const paramName = firstParam.name.text;
+      const rhs = decl.type;
+      if (
+        ts.isTypeReferenceNode(rhs) &&
+        ts.isIdentifier(rhs.typeName) &&
+        rhs.typeName.text === paramName
+      ) {
+        return true;
+      }
+      if (ts.isIntersectionTypeNode(rhs)) {
+        return rhs.types.nodes.some(
+          (part) =>
+            ts.isTypeReferenceNode(part) &&
+            ts.isIdentifier(part.typeName) &&
+            part.typeName.text === paramName,
+        );
+      }
+      return false;
+    }
+    current = current.flags & ts.SymbolFlags.Alias ? aliasOf(checker, current) : undefined;
+  }
+  return false;
 }
 
 /** The module a declaration file is the entry of: the contract packages'
  * `index.d.ts`, in the workspace (`packages/<name>/index.d.ts`) or installed
  * (`node_modules/@scriptc/<name>/index.d.ts`). */
 function contractModuleOfFile(fileName: string): string | null {
-  if (/(?:^|[\\/])(?:@scriptc[\\/]types|packages[\\/]types)[\\/]index\.d\.ts$/.test(fileName))
+  if (
+    /(?:^|[\\/])(?:@scriptc[\\/]types|packages[\\/]types)[\\/]index\.d\.ts$/.test(fileName) ||
+    /(?:^|[\\/])__scriptc_decl_boundary__\.d\.ts$/.test(fileName)
+  )
     return CONTRACT_TYPES_MODULE;
   if (
     /(?:^|[\\/])(?:@scriptc[\\/]experimental|packages[\\/]experimental)[\\/]index\.d\.ts$/.test(
@@ -232,7 +369,10 @@ function markerNamed(
         current = aliasOf(checker, current);
         continue;
       }
-      const name = ts.symbolName(current);
+      const rawName = ts.symbolName(current);
+      const name = rawName.startsWith(PROJECTED_CONTRACT_PREFIX)
+        ? rawName.slice(PROJECTED_CONTRACT_PREFIX.length)
+        : rawName;
       if (!MARKERS.has(name) || markerModule(name) !== module) return null;
       return { kind: "marker", marker: name as ContractMarker };
     }
@@ -309,6 +449,9 @@ function contractFiles(
   };
   for (const sf of files) {
     if (sf.isDeclarationFile) continue;
+    if (ts.sourceTextIncludes(sf, PROJECTED_CONTRACT_PREFIX)) {
+      add(sf);
+    }
     for (const statement of sf.statements.nodes) {
       const specifier = moduleSpecifierOf(statement);
       if (specifier === null) continue;
@@ -414,18 +557,79 @@ function contractDiag(
   return { code, loc, message, hint };
 }
 
+interface PendingInterfaceMethod {
+  note: ContractNote;
+  methodKey: string;
+  method: string;
+  ifaceSymbol: ts.Symbol | undefined;
+  ifaceType: ts.Type | null;
+}
+
 /** Collect every contract annotation in the program's own TypeScript
  * modules. A file is walked when it can name a marker, directly or through
  * a re-export. */
+const JSDOC_TAG_LINE_PREFIX = /^(?:\/\*\*+|[ \t]*\*+)?[ \t]*$/;
+
+function lastJsDocHasCheckFreeTag(node: ts.Node): boolean {
+  const docs = node.jsDoc;
+  if (docs === undefined || docs.length === 0) return false;
+  const last = docs[docs.length - 1]!;
+  const tags = last.tags?.nodes;
+  if (tags === undefined) return false;
+  const text = ts.getSourceFileOfNode(node).text;
+  const commentOpen = text.indexOf("/**", last.pos);
+  const blockStart = commentOpen >= 0 && commentOpen < last.end ? commentOpen : last.pos;
+  for (const tag of tags) {
+    if (tag.kind >= ts.SyntaxKind.FirstJSDocTagNode && tag.kind <= ts.SyntaxKind.LastJSDocTagNode) {
+      const tagName = tag.tagName;
+      if (tagName === undefined || tagName.text !== "checkfree") continue;
+      // TypeScript's JSDoc parser can turn `@checkfree` inside prose
+      // (`/** Unlike readFast, this is NOT @checkfree: ... */`) into an
+      // unknown tag. Require the `@checkfree` token to open its JSDoc line
+      // (after `/**` or leading `*` + horizontal whitespace) and end cleanly.
+      const at = text.indexOf("@", tag.pos);
+      if (at < blockStart || at >= tag.end) continue;
+      const lineStart = Math.max(blockStart, text.lastIndexOf("\n", at - 1) + 1);
+      if (!JSDOC_TAG_LINE_PREFIX.test(text.slice(lineStart, at))) continue;
+      const after = at + "@checkfree".length;
+      if (!text.startsWith("@checkfree", at)) continue;
+      const next = text[after];
+      if (next !== undefined && !/\s/.test(next) && !text.startsWith("*/", after)) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Whether `node` carries an exact parsed `@checkfree` JSDoc tag on its last
+ * directly attached JSDoc block (or on the enclosing `VariableStatement` for
+ * `/** @checkfree *\/ const f = (...) => ...`). Never decides from raw text. */
+export function hasCheckFreeJsDocTag(node: ts.Node): boolean {
+  if (lastJsDocHasCheckFreeTag(node)) return true;
+  const p1 = node.parent;
+  if (p1 !== undefined && ts.isVariableDeclaration(p1) && p1.initializer === node) {
+    const stmt = p1.parent?.parent;
+    if (stmt !== undefined && ts.isVariableStatement(stmt) && lastJsDocHasCheckFreeTag(stmt))
+      return true;
+  }
+  return false;
+}
+
 export function collectContractAnnotations(
   checker: ts.TypeChecker,
   files: readonly ts.SourceFile[],
   resolveUnit: ContractUnitResolver = () => null,
+  resolveInterfaceMethod: ContractInterfaceMethodResolver = () => ({
+    dispatches: [],
+    hasOpenUse: false,
+  }),
 ): ContractAnnotations {
   const out: ContractAnnotations = {
     functions: new Map(),
     bindings: new Map(),
     fields: new Map(),
+    recordFields: [],
+    interfaceMethods: [],
     acyclic: [],
     classes: new Map(),
     inlineArrays: new Map(),
@@ -433,12 +637,46 @@ export function collectContractAnnotations(
     diagnostics: [],
     count: 0,
   };
+  const pendingInterfaceMethods: PendingInterfaceMethod[] = [];
   const kinds = new Set<ts.SyntaxKind>([
     ts.SyntaxKind.TypeReference,
     ts.SyntaxKind.ExpressionWithTypeArguments,
   ]);
   const interesting = contractFiles(checker, files);
   for (const sf of files) {
+    if (sf.isDeclarationFile) continue;
+    // Recognize `/** @checkfree */` JSDoc on function/method declarations even
+    // in files that do not import `@scriptc/types`. `sourceTextIncludes` is
+    // strictly a prefilter; the fact itself comes from parsed JSDoc tags.
+    if (ts.sourceTextIncludes(sf, "@checkfree")) {
+      const fnKinds = new Set<ts.SyntaxKind>([
+        ts.SyntaxKind.FunctionDeclaration,
+        ts.SyntaxKind.MethodDeclaration,
+        ts.SyntaxKind.FunctionExpression,
+        ts.SyntaxKind.ArrowFunction,
+        ts.SyntaxKind.GetAccessor,
+        ts.SyntaxKind.SetAccessor,
+      ]);
+      ts.walkPreorder(
+        sf,
+        (node) => {
+          if (!ts.isFunctionLikeDeclaration(node)) return;
+          if (!hasCheckFreeJsDocTag(node)) return;
+          const key = contractLocKey(locOf(node));
+          const list = out.functions.get(key) ?? [];
+          if (!list.some((n) => n.marker === "CheckFree")) {
+            list.push({
+              marker: "CheckFree",
+              loc: locOf(node),
+              name: ts.isConstructorDeclaration(node) ? "constructor" : nameText(node.name),
+            });
+            out.functions.set(key, list);
+            out.count++;
+          }
+        },
+        fnKinds,
+      );
+    }
     if (!interesting.has(sf)) continue;
     ts.walkPreorder(
       sf,
@@ -465,10 +703,76 @@ export function collectContractAnnotations(
         else if (marker === "ProgramLifetime" || marker === SINGLE_OWNER_MARKER)
           unsupported(out, node, marker);
         else if (marker === INLINE_ARRAY_MARKER) placeInlineArray(out, node);
-        else place(out, checker, node, marker);
+        else place(out, checker, node, marker, resolveUnit, pendingInterfaceMethods);
       },
       kinds,
     );
+  }
+  if (pendingInterfaceMethods.length > 0) {
+    const classKeysByIface = new Map<ts.Symbol, string[]>();
+    const wantedIfaces = new Set<ts.Symbol>();
+    for (const pending of pendingInterfaceMethods)
+      if (pending.ifaceSymbol !== undefined) wantedIfaces.add(pending.ifaceSymbol);
+    const classKinds = new Set<ts.SyntaxKind>([
+      ts.SyntaxKind.ClassDeclaration,
+      ts.SyntaxKind.ClassExpression,
+    ]);
+    const collectImplemented = (
+      type: ts.Type,
+      seen: Set<ts.Symbol>,
+      outSyms: Set<ts.Symbol>,
+    ): void => {
+      const symbol = type.getSymbol();
+      if (symbol === undefined || seen.has(symbol)) return;
+      seen.add(symbol);
+      if (wantedIfaces.has(symbol)) outSyms.add(symbol);
+      const target = type.isTypeReference() ? type.getTarget() : type;
+      if (target?.isClassOrInterface()) {
+        for (const base of checker.getBaseTypes(target)) collectImplemented(base, seen, outSyms);
+      }
+    };
+    if (wantedIfaces.size > 0) {
+      for (const sf of files) {
+        if (sf.isDeclarationFile) continue;
+        ts.walkPreorder(
+          sf,
+          (node) => {
+            if (!ts.isClassDeclaration(node) && !ts.isClassExpression(node)) return;
+            const clauses = node.heritageClauses?.nodes;
+            if (clauses === undefined || clauses.length === 0) return;
+            const matched = new Set<ts.Symbol>();
+            const seen = new Set<ts.Symbol>();
+            for (const clause of clauses) {
+              if (clause.token !== ts.SyntaxKind.ImplementsKeyword) continue;
+              for (const impl of clause.types.nodes) {
+                const implType = checker.getTypeAtLocation(impl);
+                if (implType !== undefined) collectImplemented(implType, seen, matched);
+              }
+            }
+            if (matched.size === 0) return;
+            const clsKey = contractLocKey(locOf(node));
+            for (const sym of matched) {
+              const list = classKeysByIface.get(sym);
+              if (list) list.push(clsKey);
+              else classKeysByIface.set(sym, [clsKey]);
+            }
+          },
+          classKinds,
+        );
+      }
+    }
+    for (const pending of pendingInterfaceMethods) {
+      const info = resolveInterfaceMethod(pending.methodKey, pending.ifaceType);
+      const existing =
+        pending.ifaceSymbol !== undefined ? classKeysByIface.get(pending.ifaceSymbol) : undefined;
+      out.interfaceMethods.push({
+        note: pending.note,
+        method: pending.method,
+        classKeys: existing !== undefined ? existing.slice() : [],
+        dispatches: info.dispatches.slice(),
+        hasOpenUse: info.hasOpenUse,
+      });
+    }
   }
   return out;
 }
@@ -522,18 +826,22 @@ function unsupported(out: ContractAnnotations, node: ts.Node, marker: ContractMa
   const where =
     marker === "NoThrow"
       ? "NoThrow wraps a function's written return type"
-      : marker === "Int32"
-        ? "Int32 and Int32[] are checked on parameters, variables, class instance fields and function results"
-        : marker === "ProgramLifetime"
-          ? "ProgramLifetime is checked in the implements clause of a class declaration"
-          : "Immutable is checked on parameters, variables, class instance fields and function results";
+      : marker === "CheckFree"
+        ? "CheckFree wraps a function's written return type"
+        : marker === "Int32"
+          ? "Int32 and Int32[] are checked on parameters, variables, class instance fields and function results"
+          : marker === "UInt64"
+            ? "UInt64 is checked on parameters, variables and function results"
+            : marker === "ProgramLifetime"
+              ? "ProgramLifetime is checked in the implements clause of a class declaration"
+              : "Immutable is checked on parameters, variables, class instance fields and function results";
   out.diagnostics.push(
     contractDiag(
       "SC7006",
       locOf(node),
       `the ${marker} contract is not checked in this position (${where})`,
-      marker === "NoThrow"
-        ? "write it as the function's return type annotation: function f(): NoThrow<T>"
+      marker === "NoThrow" || marker === "CheckFree"
+        ? `write it as the function's return type annotation: function f(): ${marker}<T>`
         : marker === "ProgramLifetime"
           ? "declare it on the class itself: class Node implements ProgramLifetime { ... }"
           : marker === "Int32"
@@ -649,6 +957,8 @@ function place(
   checker: ts.TypeChecker,
   ref: ts.TypeReferenceNode,
   marker: ContractMarker,
+  resolveUnit: ContractUnitResolver,
+  pendingInterfaceMethods: PendingInterfaceMethod[],
 ): void {
   let node: ts.Node = ref;
   let parent = ref.parent;
@@ -680,29 +990,66 @@ function place(
       elements = true;
     }
   }
-  // NoThrow<Int32> / NoThrow<Immutable<T>>: the inner marker is the result
-  // contract of the function the NoThrow annotates.
-  if (marker !== "NoThrow" && parent !== undefined && ts.isTypeReferenceNode(parent)) {
+  // NoThrow<Int32> / CheckFree<UInt64> / NoThrow<Wrapper<Int32>>: unwrap outer
+  // return-wrapper markers and transparent identity/brand type aliases so the
+  // inner marker attaches to the same function or binding.
+  while (parent !== undefined && ts.isTypeReferenceNode(parent)) {
     const wrapper = markerTypeOf(checker, parent);
-    if (wrapper === "NoThrow" && parent.typeArguments?.nodes[0] === node) {
+    if (
+      (wrapper === "NoThrow" || wrapper === "CheckFree") &&
+      wrapper !== marker &&
+      parent.typeArguments?.nodes[0] === node
+    ) {
       node = parent;
       parent = parent.parent;
+      continue;
     }
+    if (parent.typeArguments?.nodes[0] === node && isTransparentWrapperAlias(checker, parent)) {
+      node = parent;
+      parent = parent.parent;
+      continue;
+    }
+    break;
   }
   const note = (name: string): ContractNote =>
     elements
       ? { marker, loc: locOf(ref), name, elements: true }
       : { marker, loc: locOf(ref), name };
   if (parent === undefined) return unsupported(out, ref, marker);
+  if (ts.isTypePredicateNode(parent)) return;
   if (ts.isFunctionLike(parent) && parent.type === node) {
-    if (!ts.isFunctionLikeDeclaration(parent)) return unsupported(out, ref, marker);
-    const key = contractLocKey(locOf(parent));
-    const list = out.functions.get(key) ?? [];
-    list.push(note(ts.isConstructorDeclaration(parent) ? "constructor" : nameText(parent.name)));
-    out.functions.set(key, list);
-    return;
+    if (ts.isFunctionLikeDeclaration(parent)) {
+      const key = contractLocKey(locOf(parent));
+      const list = out.functions.get(key) ?? [];
+      list.push(note(ts.isConstructorDeclaration(parent) ? "constructor" : nameText(parent.name)));
+      out.functions.set(key, list);
+      return;
+    }
+    if (
+      marker === "Int32" &&
+      !elements &&
+      ts.isMethodSignatureDeclaration(parent) &&
+      parent.questionToken === undefined &&
+      (ts.isIdentifier(parent.name) || ts.isStringLiteral(parent.name)) &&
+      parent.parent !== undefined &&
+      ts.isInterfaceDeclaration(parent.parent)
+    ) {
+      const iface = parent.parent;
+      const ifaceSymbol = checker.getSymbolAtLocation(iface.name);
+      const ifaceType = ifaceSymbol ? checker.getDeclaredTypeOfSymbol(ifaceSymbol) : null;
+      const method = nameText(parent.name);
+      pendingInterfaceMethods.push({
+        note: note(`${iface.name.text}.${method}`),
+        methodKey: contractLocKey(locOf(parent)),
+        method,
+        ifaceSymbol,
+        ifaceType,
+      });
+      return;
+    }
+    return unsupported(out, ref, marker);
   }
-  if (marker === "NoThrow") return unsupported(out, ref, marker);
+  if (marker === "NoThrow" || marker === "CheckFree") return unsupported(out, ref, marker);
   if (
     (ts.isParameter(parent) || ts.isVariableDeclaration(parent)) &&
     parent.type === node &&
@@ -727,6 +1074,23 @@ function place(
       );
       return;
     }
+  }
+  const literal = parent.parent;
+  if (
+    marker === "UInt64" &&
+    ts.isPropertySignature(parent) &&
+    parent.type === node &&
+    ts.isIdentifier(parent.name) &&
+    literal !== undefined &&
+    ts.isTypeLiteralNode(literal)
+  ) {
+    out.recordFields.push({
+      note: note(parent.name.text),
+      unit: resolveUnit(checker.getTypeFromTypeNode(literal)),
+      field: parent.name.text,
+      optional: parent.questionToken !== undefined,
+    });
+    return;
   }
   unsupported(out, ref, marker);
 }

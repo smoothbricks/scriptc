@@ -41,6 +41,8 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     // SCR_GLOBAL_HOST_ABSENT build of the builtin lookup unit.
     ...(options.hostAbsentGlobals === true ? { hostAbsentGlobals: true } : {}),
     ...(options.ints === true ? { ints: true } : {}),
+    ...(options.declAdopt === true ? { declAdopt: true } : {}),
+    ...(options.classTestPrototype === true ? { classTestPrototype: true } : {}),
     ...(options.recordSourceGet === true ? { recordSourceGet: true } : {}),
     ...(options.tracebacks === true ? { tracebacks: true } : {}),
     ...(options.floatDigits === true ? { floatDigits: true } : {}),

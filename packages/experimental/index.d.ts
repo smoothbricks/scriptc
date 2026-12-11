@@ -146,6 +146,76 @@ export declare function parallelInto<A extends NumberArray>(
   options?: ParallelIntoOptions,
 ): void;
 
+/** Emits an ARM64 `movz`/`movk` 32-bit immediate hole (`tagLo` in bits 0..15,
+ * `tagHi` in bits 16..31) that copy-and-patch JIT engines can patch in place
+ * with zero relocations. On non-ARM64 targets and under Node.js, returns the
+ * unsigned 32-bit integer `(((tagHi & 0xffff) << 16) | (tagLo & 0xffff)) >>> 0`. */
+export declare function comptimeHoleU32(tagLo: number, tagHi: number): number;
+
+/** Hardware 32-bit population count (number of set bits in `x | 0`, 0..32).
+ * Lowers to `@llvm.ctpop.i32` (ARM64 `cnt`) in scriptc builds. */
+export declare function popcnt32(x: number): number;
+
+/** Hardware 32-bit count trailing zeros of `x | 0` (0..32, returns 32 for 0).
+ * Lowers to `@llvm.cttz.i32(x, false)` (ARM64 `rbit`+`clz`) in scriptc builds. */
+export declare function ctz32(x: number): number;
+
+/** Hardware 64-bit population count (number of set bits in unsigned 64-bit `x`, 0..64).
+ * Lowers to `@llvm.ctpop.i64` in scriptc builds without BigInt boxing. */
+export declare function popcnt64(x: bigint): number;
+
+/** Hardware 64-bit count trailing zeros of unsigned 64-bit `x` (0..64, returns 64 for 0n).
+ * Lowers to `@llvm.cttz.i64(x, false)` (ARM64 `rbit`+`clz`) in scriptc builds without BigInt boxing. */
+export declare function ctz64(x: bigint): number;
+
+/** Returns non-zero when a native USDT tracer (macOS dtrace / Linux bpftrace)
+ * is attached to `provider:name`, or 0 otherwise. Both `provider` and `name`
+ * must be string literals. Always returns 0 on WASM32 and under Node.js/Bun. */
+export declare function probeEnabled(provider: string, name: string): number;
+
+/** Fires a zero-cost native USDT probe `provider:name` with up to 6
+ * arguments. `provider` and `name` must be string literals. A bare `name`
+ * takes unboxed `Int32` (`number`, wire `int`) and `UInt64` (`bigint`, wire
+ * `uint64_t`) arguments. A D prototype `name(type, ...)` names each
+ * argument's exact wire type: `uint8_t` and `uint32_t` take a number,
+ * `uint64_t` a number or a bigint, and `char*` a string literal or a
+ * `Uint8Array` variable holding NUL-terminated bytes. Patched to a single
+ * `nop` + Mach-O `__dof` by Apple `ld` on macOS and `.note.stapsdt` on Linux;
+ * erased on WASM32 and no-op under Node.js/Bun. */
+export declare function probeFire(
+  provider: string,
+  name: string,
+  ...args: (number | bigint | string | Uint8Array)[]
+): void;
+
+/** Opens a watch that calls `ready` while a file descriptor the program
+ * owns reads ready. Returns the watch, a positive integer, or 0 when none
+ * could be made. The watch starts disarmed and is reused: arm, disarm and
+ * arm it again as often as needed, then close it.
+ *
+ * scriptc registers the descriptor with the event loop's own poller (kqueue,
+ * epoll) and never reads, writes or closes it: an eventfd, a pidfd, a
+ * kqueue, a socket. `ready` runs on the loop's thread, once per loop turn
+ * while the descriptor still reads ready, so it must drain the descriptor
+ * (or disarm) to stop being called. It may arm, disarm and close any watch,
+ * its own included. Under Node.js and Bun every descriptorWatch function
+ * throws: they have no such registration. */
+export declare function descriptorWatchOpen(ready: () => void): number;
+
+/** Arms `watch` on `fd`; an armed watch keeps the program running. Arming a
+ * watch armed on the same descriptor changes nothing; on another descriptor
+ * it moves the watch. Returns false when `watch` is not an open watch, `fd`
+ * is not a descriptor number, or the poller refuses the registration. */
+export declare function descriptorWatchArm(watch: number, fd: number): boolean;
+
+/** Disarms `watch`: no call of `ready` follows for that descriptor,
+ * including for readiness already collected. Call it before closing the
+ * descriptor. Nothing happens when the watch is disarmed or not open. */
+export declare function descriptorWatchDisarm(watch: number): void;
+
+/** Disarms `watch` and releases it and its callback. Nothing happens when
+ * the watch is not open. */
+export declare function descriptorWatchClose(watch: number): void;
 /** Computes one value per chunk of the indices `0 .. count` and folds the
  * values from left to right in chunk order:
  * `combine(... combine(combine(initial, part(c0)), part(c1)) ..., part(cn))`.
@@ -172,4 +242,43 @@ export declare function parallelFor(
   count: number,
   body: (start: number, end: number) => void,
   options?: ParallelOptions,
+): void;
+
+/** Returns the target's pointer width in bytes: `4` on 32-bit targets (such as
+ * `wasm32` and `wasm32-wasi`) and `8` on 64-bit native targets. Lowers to a
+ * compile-time constant in scriptc builds. */
+export declare function pointerSize(): number;
+
+/** Returns the current WebAssembly linear memory size in 64 KiB pages
+ * (`memory.size 0`). Lowers directly to `@llvm.wasm.memory.size.i32` on
+ * WebAssembly targets; returns `0` on native targets and under Node.js. */
+export declare function wasmMemorySize(): number;
+
+/** Grows WebAssembly linear memory by `deltaPages` 64 KiB pages
+ * (`memory.grow 0`). Returns the previous size in pages, or `-1` if growth
+ * failed. Lowers directly to `@llvm.wasm.memory.grow.i32` on WebAssembly
+ * targets; returns `-1` on native targets and under Node.js. */
+export declare function wasmMemoryGrow(deltaPages: number): number;
+
+/** Returns a zero-copy `Uint8Array` viewing the full WebAssembly linear memory
+ * `[0 .. wasmMemorySize() * 65536)`. Releasing the returned view never frees
+ * linear memory. Returns an empty `Uint8Array` on native targets and under
+ * Node.js. */
+export declare function wasmLinearMemoryView(): Uint8Array;
+
+/** Returns a zero-copy `Uint8Array` viewing `[ptr .. ptr + byteLength)` in
+ * external/linear memory without copying. Accepts a `number` (byte offset /
+ * 32-bit pointer) or `bigint` (exact 64-bit pointer). Releasing the view never
+ * frees the underlying memory. Under Node.js, throws because raw addresses are
+ * unavailable. */
+export declare function externalBytesView(ptr: number | bigint, byteLength: number): Uint8Array;
+
+/** Updates an external `Uint8Array` created by `externalBytesView` or
+ * `wasmLinearMemoryView` to point at `[ptr .. ptr + byteLength)` in place with
+ * zero allocation. Traps if `view` is not an unborrowed external root view.
+ * Under Node.js, throws because raw addresses are unavailable. */
+export declare function updateExternalBytesView(
+  view: Uint8Array,
+  ptr: number | bigint,
+  byteLength: number,
 ): void;

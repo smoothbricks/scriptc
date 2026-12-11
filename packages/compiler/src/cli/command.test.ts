@@ -86,6 +86,7 @@ async function dispatch(args: string[]): Promise<Outcome> {
     typePatches: reach("typePatches"),
     run: reach("run"),
     reinvoke: reach("reinvoke"),
+    loadFacts: async () => ({ identity: new Uint8Array(), module: () => undefined }),
   };
   stderr = "";
   const code = await runCli(args, host).catch(() => null);
@@ -107,12 +108,14 @@ const VALUES: Partial<Record<CliOptionName, string>> = {
   "windows-subsystem": "gui",
   exceptions: "rare",
   "target-cpu": "x86-64-v3",
+  cpu: "x86-64-v3",
   "external-types": `host=${declaration}`,
   tier: "static-only",
   "node-islands": "explicit",
   "from-lowered-accept": "compiler",
   define: 'process.env.NODE_ENV="production"',
   ffi: ffiManifest,
+  "wasm-max-memory": "67108864",
 };
 
 function spelling(option: CliOptionName): string {
@@ -121,6 +124,14 @@ function spelling(option: CliOptionName): string {
   return `--${option}=${VALUES[option] ?? "x"}`;
 }
 
+/** Options that only mean something beside another: each is spelled with its companions. */
+const COMPANIONS: Partial<Record<CliOptionName, readonly CliOptionName[]>> = {
+  "facts-input": ["facts"],
+};
+
+function spellings(option: CliOptionName): string[] {
+  return [...(COMPANIONS[option] ?? []).map(spelling), spelling(option)];
+}
 /** Each command's leading words and its positionals; an option goes between them. */
 const COMMAND_LINES: Record<string, readonly [string[], string[]]> = {
   build: [["build"], [entry]],
@@ -191,6 +202,7 @@ const REFUSALS: Record<string, { every?: string; by?: Partial<Record<CliOptionNa
       "large-pages": `--large-pages ${NOT_EXECUTABLE}`,
       exceptions: `--exceptions ${NOT_EXECUTABLE}`,
       "target-cpu": `--target-cpu ${NOT_EXECUTABLE}`,
+      cpu: `--cpu ${NOT_EXECUTABLE}`,
       "cpu-dispatch": `--cpu-dispatch ${NOT_EXECUTABLE}`,
       "profile-generate": `--profile-generate ${NOT_EXECUTABLE}`,
       "profile-use": `--profile-use ${NOT_EXECUTABLE}`,
@@ -246,13 +258,13 @@ test("a command takes the options its row names and refuses every other one", as
     for (const option of OPTION_NAMES) {
       // These answer before any command runs.
       if (option === "help" || option === "version") continue;
-      const outcome = await dispatch([...words, spelling(option), ...positionals]);
+      const outcome = await dispatch([...words, ...spellings(option), ...positionals]);
       const refusal = REFUSALS[cmd.name]!;
       const named =
         cmd.options.includes(option) ||
         cmd.toleratedOptions.includes(option) ||
         cmd.argv.includes(`--${option}`);
-      const where = `scriptc ${words.join(" ")} ${spelling(option)}`;
+      const where = `scriptc ${words.join(" ")} ${spellings(option).join(" ")}`;
       if (named) {
         // The row and the refusals must not both claim an option.
         expect(refusal.by?.[option], where).toBeUndefined();
@@ -274,6 +286,11 @@ test("a command takes the options its row names and refuses every other one", as
   expect(Math.min(taken, refused, unchecked)).toBeGreaterThan(0);
 });
 
+test("--facts-input means nothing without --facts and is refused alone", async () => {
+  expect(await dispatch(["build", "--facts-input=x", entry])).toEqual({
+    refused: "scriptc: --facts-input needs --facts <module>",
+  });
+});
 test("a command's row decides which options it refuses", () => {
   // The rows decide: `run` takes both options, `coverage` tolerates `--out` only, and
   // `types list` names neither.

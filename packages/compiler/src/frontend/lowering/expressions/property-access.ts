@@ -6119,6 +6119,50 @@ function unionValueRead(
     const member = lowerIndexedUnionMember(lowerer, value, indexedArms, field, locOf(expr));
     if (member) return member;
   }
+  // A union mixing strings, arrays, and typed arrays (`string | Uint8Array |
+  // readonly V[]`, `Uint8Array | readonly V[]`): every arm answers `.length`
+  // as a number, so dispatch on the union tag.
+  if (
+    field === "length" &&
+    def.arms.length > 1 &&
+    def.arms.every((arm) => arm.kind === "array" || arm.kind === "string" || arm.kind === "bytes")
+  ) {
+    return perArmUnionRead(
+      lowerer,
+      expr,
+      unionId,
+      value,
+      F64,
+      "%unionLength",
+      (arm, _tag, receiver) =>
+        arm.kind === "string"
+          ? {
+              kind: "strIntrinsic",
+              method: "length",
+              receiver,
+              args: [],
+              type: F64,
+              loc: locOf(expr),
+            }
+          : arm.kind === "bytes"
+            ? {
+                kind: "bytesIntrinsic",
+                method: "length",
+                receiver,
+                args: [],
+                type: F64,
+                loc: locOf(expr),
+              }
+            : {
+                kind: "arrIntrinsic",
+                method: "length",
+                receiver,
+                args: [],
+                type: F64,
+                loc: locOf(expr),
+              },
+    );
+  }
   return null;
 }
 

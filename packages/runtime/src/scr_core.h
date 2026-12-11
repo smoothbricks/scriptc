@@ -483,7 +483,10 @@ int scr_worker_argc(void);
 char **scr_worker_argv(void);
 extern SCR_TL const size_t *scr_context_argv_lengths;
 
-#ifdef SCR_WORKERS
+#if defined(__wasm__) && !defined(__wasi__)
+#define SCR_FALLIBLE_OOM 1
+#define scr_getenv(name) ((const char *)NULL)
+#elif defined(SCR_WORKERS)
 #define scr_getenv(name) scr_context_getenv(name)
 #else
 #define scr_getenv(name) getenv(name)
@@ -496,5 +499,22 @@ bool scr_env_no_warnings(void);
 /** Records this thread's NODE_NO_WARNINGS, called once where the thread
  * starts: the main thread from scr_init, a worker from its own environment. */
 void scr_env_no_warnings_init(void);
+
+#ifdef SCR_FALLIBLE_OOM
+SCR_COLD void scr_throw_oom(void);
+#define SCR_OOM_RET(val) \
+  do {                   \
+    scr_throw_oom();     \
+    return (val);        \
+  } while (0)
+#define SCR_OOM_RET_VOID() \
+  do {                     \
+    scr_throw_oom();       \
+    return;                \
+  } while (0)
+#else
+#define SCR_OOM_RET(val) scr_trap("scriptc: out of memory\n")
+#define SCR_OOM_RET_VOID() scr_trap("scriptc: out of memory\n")
+#endif
 
 #endif /* SCR_CORE_H */

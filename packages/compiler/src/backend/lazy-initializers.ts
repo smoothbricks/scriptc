@@ -492,7 +492,7 @@ export function deferClosedInitializers(
   nodes?: IrNodeIndex,
   explain?: (verdict: LazyInitializerVerdict) => void,
 ): IrModule {
-  if (mod.lib || mod.workers || !mod.globals?.length) return mod;
+  if (mod.lib || mod.workers || mod.threadInstances || !mod.globals?.length) return mod;
   const globals = new Map(mod.globals.map((g) => [g.id, g]));
   const fns = new Map(mod.functions.map((fn) => [fn.name, fn]));
 

@@ -159,3 +159,14 @@ test("Atomics.waitAsync is not inert: its promise creation runs user code", () =
   for (const fn of ["atomics.op", "atomics.wait", "atomics.notify"] as const)
     expect(writes(callOnly("f", fn)).summary("f")).toBeNull();
 });
+
+test("ReferenceWrites.union ignores null entries without narrowing failures", () => {
+  const fn = fill("readBack", [{ kind: "varDecl", localId: "x", init: element("out"), loc }]);
+  const rw = writes(fn);
+  const summary = rw.summary("readBack");
+  expect(summary).not.toBeNull();
+  expect(rw.union([null, null])).toBeNull();
+  const merged = rw.union([null, summary, null]);
+  expect(merged).not.toBeNull();
+  expect(rw.conflicts(["a"], merged)).toBe(true);
+});

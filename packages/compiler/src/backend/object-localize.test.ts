@@ -28,6 +28,7 @@ const SHF_EXECINSTR = 0x4n;
 const SHF_GROUP = 0x200n;
 const STB_GLOBAL = 1;
 const STB_WEAK = 2;
+const STV_HIDDEN = 2;
 const SHT_SYMTAB_SHNDX = 18;
 const SHN_LORESERVE = 0xff00;
 const SHN_COMMON = 0xfff2;
@@ -36,6 +37,7 @@ const SHN_XINDEX = 0xffff;
 interface ElfSymbolSpec {
   name: string;
   binding: number;
+  other?: number;
   shndx: number;
   value?: bigint;
 }
@@ -75,6 +77,7 @@ function buildElf(
     const at = (i + 1) * 24;
     symView.setUint32(at, sym.name === "" ? 0 : strtab.offsets.get(sym.name)!, true);
     symView.setUint8(at + 4, (sym.binding << 4) | 0);
+    symView.setUint8(at + 5, sym.other ?? 0);
     if (sym.shndx >= SHN_LORESERVE && sym.shndx !== SHN_COMMON) {
       symView.setUint16(at + 6, SHN_XINDEX, true);
       new DataView(shndxData.buffer).setUint32((i + 1) * 4, sym.shndx, true);
@@ -163,7 +166,7 @@ interface ReadElf {
     info: number;
     data: Uint8Array;
   }[];
-  symbols: { name: string; binding: number; shndx: number }[];
+  symbols: { name: string; binding: number; other: number; shndx: number }[];
   symtabInfo: number;
 }
 
@@ -221,6 +224,7 @@ function readElf(bytes: Uint8Array): ReadElf {
     symbols.push({
       name: name(strtab, view.getUint32(at, true)),
       binding: view.getUint8(at + 4) >> 4,
+      other: view.getUint8(at + 5),
       shndx,
     });
   }
@@ -273,6 +277,44 @@ describe("localizeElfObject", () => {
     const target = localized.symbols[Number(info >> 32n)]!;
     expect(target.name).toBe("helper");
     expect(info & 0xffffffffn).toBe(2n);
+  });
+
+  test("demoteHiddenOnly demotes only defined STV_HIDDEN symbols and keeps default exports", () => {
+    const rela = new Uint8Array(24);
+    const relaView = new DataView(rela.buffer);
+    relaView.setBigUint64(8, (3n << 32n) | 2n, true); // sym 3 (promoted_hidden), R_X86_64_PC32
+    const object = buildElf(
+      [
+        {
+          name: ".text",
+          type: SHT_PROGBITS,
+          flags: SHF_ALLOC | SHF_EXECINSTR,
+          data: new Uint8Array(24),
+        },
+        { name: ".rela.text", type: SHT_RELA, data: rela, link: 3, info: 1, entsize: 24n },
+      ],
+      [
+        { name: "", binding: 0, shndx: 1 },
+        { name: "public_export", binding: STB_GLOBAL, shndx: 1 },
+        { name: "promoted_hidden", binding: STB_GLOBAL, other: STV_HIDDEN, shndx: 1, value: 8n },
+        { name: "weak_hidden", binding: STB_WEAK, other: STV_HIDDEN, shndx: 1, value: 16n },
+        { name: "undef_hidden", binding: STB_GLOBAL, other: STV_HIDDEN, shndx: 0 },
+        { name: "shared_common", binding: STB_GLOBAL, other: STV_HIDDEN, shndx: SHN_COMMON },
+      ],
+      1,
+    );
+    const localized = readElf(localizeElfObject(object, new Set(), { demoteHiddenOnly: true }));
+    const byName = new Map(localized.symbols.map((s) => [s.name, s]));
+    expect(byName.get("promoted_hidden")!.binding).toBe(0);
+    expect(byName.get("promoted_hidden")!.other & 0x3).toBe(0);
+    expect(byName.get("weak_hidden")!.binding).toBe(0);
+    expect(byName.get("weak_hidden")!.other & 0x3).toBe(0);
+    expect(byName.get("public_export")!.binding).toBe(STB_GLOBAL);
+    expect(byName.get("undef_hidden")!.binding).toBe(STB_GLOBAL);
+    expect(byName.get("shared_common")!.binding).toBe(STB_GLOBAL);
+    const relaOut = localized.sections.find((s) => s.name === ".rela.text")!;
+    const info = new DataView(relaOut.data.buffer, relaOut.data.byteOffset).getBigUint64(8, true);
+    expect(localized.symbols[Number(info >> 32n)]!.name).toBe("promoted_hidden");
   });
 
   test("keeps extended section numbering when the object has SHN_LORESERVE or more sections", () => {

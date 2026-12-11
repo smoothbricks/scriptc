@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { buildComptimeEvaluator } from "../../../native/llvm-codegen/comptime/build.mjs";
-import { nativeTargetCmakeArgs } from "../../../native/llvm-codegen/targets.mjs";
+import { nativeTargetCmakeArgs, resolveLlvmDir } from "../../../native/llvm-codegen/targets.mjs";
 import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -23,7 +23,7 @@ execFileSync(
     build,
     "-G",
     "Ninja",
-    `-DLLVM_DIR=${process.env.LLVM_DIR ?? "/usr/local/opt/llvm@22/lib/cmake/llvm"}`,
+    `-DLLVM_DIR=${resolveLlvmDir()}`,
     ...(process.env.LLD_DIR === undefined ? [] : [`-DLLD_DIR=${process.env.LLD_DIR}`]),
     `-DSCRIPTC_PACKAGE_VERSION=${manifest.version}`,
     "-DSCRIPTC_HELPER_ARCH=x86_64",

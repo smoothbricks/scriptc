@@ -515,6 +515,7 @@ ScrStr *scr_sp_get(ScrSearchParams *sp, ScrStr *name) {
 
 ScrArr *scr_sp_get_all(ScrSearchParams *sp, ScrStr *name) {
   ScrArr *out = scr_arr_new(SCR_ELEM_STR, 4);
+  if (!out) return NULL;
   for (size_t i = 0; i < sp->len; i++) {
     if (sp_str_eq(sp->names[i], name)) scr_arr_push_ref(out, scr_str_retain(sp->vals[i]));
   }

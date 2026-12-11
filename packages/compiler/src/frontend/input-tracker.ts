@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { equivalentSourceEdit, type EquivalentSourceEdit } from "./token-equivalence.js";
@@ -335,8 +334,15 @@ function sourceTextPredicateKey(predicate: SourceTextPredicate): string {
     : `matches\0${predicate.flags}\0${predicate.source}`;
 }
 
-const activeTracker = new AsyncLocalStorage<FrontendInputTracker>();
+let nodeTracker: (() => FrontendInputTracker | undefined) | undefined;
 let synchronousTracker: FrontendInputTracker | undefined;
+
+/** Install the Node adapter's continuation-local lookup. Native callers do not install it. */
+export function installNodeFrontendInputLookup(
+  lookup: () => FrontendInputTracker | undefined,
+): void {
+  nodeTracker = lookup;
+}
 
 export class FrontendInputTracker {
   private readonly probes = new Map<string, FrontendInputProbe>();
@@ -368,7 +374,10 @@ export class FrontendInputTracker {
   /** `previous` is the snapshot of an earlier run whose cache entry is being
    * rebuilt: a file whose settled identity has not changed since then has the
    * content it hashed, so its digest is not computed again. */
-  constructor(previous?: FrontendInputSnapshot) {
+  constructor(
+    previous?: FrontendInputSnapshot,
+    readonly readPackageJson?: (path: string) => string | null,
+  ) {
     for (const probe of previous?.probes ?? [])
       if (probe.op === "file" && probe.identity !== undefined)
         this.known.set(probe.path, { identity: probe.identity, digest: probe.digest });
@@ -443,36 +452,25 @@ export class FrontendInputTracker {
     this.listings.clear();
   }
 
-  run<T>(fn: () => T): T {
-    const parent = activeTracker.getStore();
-    if (parent === undefined || parent === this) return activeTracker.run(this, fn);
-    return activeTracker.run(this, () => {
-      const result = fn();
-      for (const probe of this.probes.values()) parent.record(probe);
-      for (const probe of this.textProbes()) parent.record(probe);
-      if (!this.stable) parent.markUnstable();
-      return result;
-    });
+  protected forwardProbesTo(parent: FrontendInputTracker): void {
+    for (const probe of this.probes.values()) parent.record(probe);
+    for (const probe of this.textProbes()) parent.record(probe);
+    if (!this.stable) parent.markUnstable(this.unstable);
   }
 
   /** The native frontend is synchronous; its typed result need not cross an
    * async-context callback boundary. Nested trackers still propagate probes. */
   runSynchronous<T>(fn: () => T): T {
-    const parent = synchronousTracker;
+    const previous = synchronousTracker;
+    const parent = previous ?? nodeTracker?.();
     // Install the active tracker so filesystem callbacks can record probes.
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     synchronousTracker = this;
     try {
       return fn();
     } finally {
-      synchronousTracker = parent;
-      if (parent !== undefined && parent !== this) {
-        for (const probe of this.probes.values()) parent.record(probe);
-        for (const probe of this.textProbes()) parent.record(probe);
-        if (!this.stable) parent.markUnstable();
-        // The cause goes to the parent with it.
-        if (this.unstable !== undefined) parent.markUnstable(this.unstable);
-      }
+      synchronousTracker = previous;
+      if (parent !== undefined && parent !== this) this.forwardProbesTo(parent);
     }
   }
 
@@ -761,7 +759,7 @@ function record(probe: FrontendInputProbe): void {
 /** The tracker this thread's frontend runs under, if any: the synchronous
  * one the native frontend installs, else the async-context one. */
 function activeFrontendTracker(): FrontendInputTracker | undefined {
-  return synchronousTracker ?? activeTracker.getStore();
+  return synchronousTracker ?? nodeTracker?.();
 }
 
 /** Runs the synchronous `fn` under a tracker of its own, inside the running
@@ -771,16 +769,21 @@ export function observeFrontendInputs<T>(fn: () => T): {
   result: T;
   inputs: FrontendInputSnapshot;
 } {
-  const tracker = new FrontendInputTracker();
-  const result =
-    synchronousTracker !== undefined || activeTracker.getStore() === undefined
-      ? tracker.runSynchronous(fn)
-      : tracker.run(fn);
+  const tracker = new FrontendInputTracker(undefined, activeFrontendTracker()?.readPackageJson);
+  const result = tracker.runSynchronous(fn);
   return { result, inputs: tracker.snapshot() };
 }
 
 /** `path`'s kind, from this compile's answers when it already asked. */
+/** A borrowed build reads package scopes from its caller, including absence.
+ * Nested observers cannot make an absent manifest fall back to disk. */
+function borrowedPackageJson(path: string): string | null | undefined {
+  if (basename(path) !== "package.json") return undefined;
+  return activeFrontendTracker()?.readPackageJson?.(path);
+}
 function kindOf(path: string, tracked: boolean): FrontendPathKind {
+  const manifest = borrowedPackageJson(path);
+  if (manifest !== undefined) return manifest === null ? "missing" : "file";
   const tracker = activeFrontendTracker();
   const cached = tracker?.kindFor(path);
   if (cached !== undefined) return cached;
@@ -829,7 +832,7 @@ observeSourceText({
  * bypassed the tracked filesystem wrappers; `reason` names the query. No-op
  * outside a frontend run. */
 export function markFrontendInputsUnstable(reason?: string): void {
-  (synchronousTracker ?? activeTracker.getStore())?.markUnstable(reason);
+  activeFrontendTracker()?.markUnstable(reason);
 }
 
 /** The value of host fact `name` (hostFact), recorded as an input of the
@@ -890,6 +893,8 @@ export function trackedWholeText(path: string): void {
  * (SourceTextObserver). */
 export function trackedReadSource(path: string): string | null {
   path = resolve(path);
+  const manifest = borrowedPackageJson(path);
+  if (manifest !== undefined) return manifest;
   const virtual = virtualSources.get(path);
   if (virtual !== undefined) return virtual;
   const tracker = activeFrontendTracker();
@@ -919,6 +924,8 @@ export function trackedReadSource(path: string): string | null {
 /** A file's raw bytes, recorded by their digest. */
 export function trackedReadBytes(path: string): Uint8Array | null {
   path = resolve(path);
+  const manifest = borrowedPackageJson(path);
+  if (manifest !== undefined) return manifest === null ? null : new TextEncoder().encode(manifest);
   const virtual = virtualSources.get(path);
   if (virtual !== undefined) return new TextEncoder().encode(virtual);
   const tracker = activeFrontendTracker();

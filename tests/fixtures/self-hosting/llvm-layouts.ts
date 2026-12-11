@@ -6,6 +6,7 @@ import { buildClassGraph, classFieldIndex, type ClassHost } from "../../../packa
 import { emitLlvmLayouts } from "../../../packages/compiler/src/backend/llvm/layouts.js";
 import { FIRST_EMITTED_CYC_KIND } from "../../../packages/compiler/src/backend/llvm/alloc.js";
 import { LlvmDebugInfo } from "../../../packages/compiler/src/backend/llvm/debug-info.js";
+import { SourceLocations } from "../../../packages/compiler/src/backend/source-locations.js";
 import { LlWalkers, type WalkerHost } from "../../../packages/compiler/src/backend/llvm/walkers.js";
 import { BlockBuilder } from "../../../packages/compiler/src/backend/llvm/blocks.js";
 import { NULLABLE_ABSENT, NullableUnions } from "../../../packages/compiler/src/backend/llvm/nullable-unions.js";
@@ -159,7 +160,7 @@ try {
     fields: meta.def.fields.map((field) => ({ name: field.name, index: classFieldIndex(meta, field.name).index })),
     slots: meta.slots.map((slot) => ({ method: slot.method, declarer: slot.declarer.def.name, function: slot.fn.name })),
   }));
-  const debug = new LlvmDebugInfo(mod.sourceFile, new Map(request.sources.map((source) => [source.file, source.text])), request.bits, mod.unions ?? []);
+  const debug = new LlvmDebugInfo(mod.sourceFile, new SourceLocations(new Map(request.sources.map((source) => [source.file, source.text]))), request.bits, mod.unions ?? []);
   const bindings: string[] = [];
   for (const global of mod.globals ?? []) bindings.push(debug.global(global) ?? "");
   for (const fn of mod.functions) {

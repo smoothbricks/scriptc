@@ -172,3 +172,25 @@ test("rendered helper IR opens labelled blocks and ends them at branches", () =>
     ].join("\n"),
   );
 });
+
+test("redirectBranch matches exact label names without matching label prefixes", () => {
+  const blocks = new BlockBuilder();
+  blocks.condBr("%c", "arm1", "arm2");
+  blocks.startBlock("arm1");
+  blocks.debugLocation = "!9";
+  blocks.br("read.end3");
+  blocks.startBlock("arm2");
+  blocks.debugLocation = null;
+  blocks.br("read.end32");
+  blocks.redirectBranch("read.end3", "read.join1");
+  blocks.redirectBranch("read.end32", "read.join2");
+  blocks.startBlock("read.join1");
+  blocks.terminate("ret void");
+  blocks.startBlock("read.join2");
+  blocks.terminate("ret void");
+  const text = blocks.render();
+  expect(text).toContain("arm1:\n  br label %read.join1, !dbg !9");
+  expect(text).toContain("arm2:\n  br label %read.join2");
+  expect(text).not.toContain("read.end3");
+  expect(text).not.toContain("read.join12");
+});

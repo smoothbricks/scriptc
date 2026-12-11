@@ -1,6 +1,7 @@
 import { dynDesc } from "../../ir/analysis.js";
 /* Focused LLVM expression emission extracted from emitter.ts. */
 import { emitInlineArrayLength, inlineFieldTail } from "./inline-arrays.js";
+import { emitDynCheckedArrayLength } from "./live-array-access.js";
 import { arraySearchHelperName, arraySearchKind } from "./array-search.js";
 import { InternalCompilerError } from "../../errors.js";
 import { isStableReceiverOperand, undefinedArmTag } from "../../ir/analysis.js";
@@ -152,6 +153,7 @@ export function emitArrayValues(
   values: LlValue[],
   prepend = false,
   sharedBuffer?: string,
+  preallocated = false,
 ): string {
   const B = host.B;
   if (acc === "ref") values.forEach((value) => host.toHeap(value));
@@ -172,6 +174,7 @@ export function emitArrayValues(
     B.line(
       `${result} = call double @scr_arr_unshift_${flat}(ptr ${arr}, ${ty} ${values[0]!.name})`,
     );
+    if (host.wasmFreestanding) host.emitPendingCheck();
     return result;
   }
   const capacity = Math.min(values.length, 64);
@@ -213,6 +216,7 @@ export function emitArrayValues(
     B.line(
       `${result} = call double @${helper}(ptr ${arr}, ${host.sizeType} ${count}, ptr ${buffer})`,
     );
+    if (host.wasmFreestanding && !(preallocated && !prepend)) host.emitPendingCheck();
   }
   return result;
 }
@@ -317,6 +321,7 @@ function emitDiscarded(host: LlvmEmitterContext, e: IrExpr): void {
   B.line(
     `call void @scr_arr_splice_drop(ptr ${r.name}, double ${start.name}, double ${count}, ${host.sizeType} ${values.length}, ptr ${buffer})`,
   );
+  if (host.wasmFreestanding) host.emitPendingCheck();
 }
 
 export function emitArrayCopyLoop(
@@ -328,6 +333,7 @@ export function emitArrayCopyLoop(
   void acc;
   host.declare(`declare double @scr_arr_push_spread(ptr, ptr)`);
   host.B.line(`call double @scr_arr_push_spread(ptr ${dst}, ptr ${src})`);
+  if (host.wasmFreestanding) host.emitPendingCheck();
 }
 
 /** `s.charCodeAt(i)` in place of `s.charAt(i)`, the same index read as a
@@ -399,7 +405,12 @@ export function emitStrIntrinsic(
     host.declare(`declare ${m[1]} @${sym}(${m[2]})`);
     const t = B.tmp();
     B.line(`${t} = call ${retTy} @${sym}(${argText})`);
-    return owned ? host.own({ name: t, type: e.type }) : { name: t, type: e.type };
+    if (!owned) return { name: t, type: e.type };
+    const out = host.own({ name: t, type: e.type });
+    if (host.wasmFreestanding && e.method !== "repeat" && e.method !== "normalize") {
+      host.emitPendingCheck();
+    }
+    return out;
   };
   const method = e.method;
   switch (method) {
@@ -448,7 +459,9 @@ export function emitStrIntrinsic(
         const at = args[0]?.name ?? f64Lit(0);
         B.line(`${t} = call ptr @sc_str_char_at(ptr ${r.name}, double ${at})`);
       }
-      return host.own({ name: t, type: e.type });
+      const out = host.own({ name: t, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
+      return out;
     }
     case "indexOf":
       return call(
@@ -624,7 +637,9 @@ export function emitStrIntrinsic(
       }
       const t = B.tmp();
       B.line(`${t} = call ptr @sc_str_cp_at_byte(ptr ${r.name}, i64 ${wide})`);
-      return host.own({ name: t, type: e.type });
+      const out = host.own({ name: t, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
+      return out;
     }
     default: {
       const _exhaustive: never = method;
@@ -697,6 +712,10 @@ export function emitArrIntrinsic(
       const obj = host.emitStableReceiver(e.receiver.obj, e.args);
       return emitInlineArrayLength(host, obj.name, e.receiver.className, tail, e.type);
     }
+  }
+  if (e.method === "length" && e.receiver.kind === "dynCheck" && e.receiver.type.kind === "array") {
+    const direct = emitDynCheckedArrayLength(host, e.receiver, e.type);
+    if (direct) return direct;
   }
   // Every array intrinsic borrows its receiver, including mutation and
   // retained-identity results. Scalar reads also admit the narrower proof
@@ -848,6 +867,7 @@ export function emitArrIntrinsic(
       host.declare(`declare double @scr_arr_concat_copy_exact(ptr, ptr)`);
       const t = B.tmp();
       B.line(`${t} = call double @scr_arr_concat_copy_exact(ptr ${r.name}, ptr ${src.name})`);
+      if (host.wasmFreestanding) host.emitPendingCheck();
       return { name: t, type: e.type };
     }
     case "unshift": {
@@ -869,6 +889,7 @@ export function emitArrIntrinsic(
       host.declare(`declare double @scr_arr_unshift_spread(ptr, ptr)`);
       const t = B.tmp();
       B.line(`${t} = call double @scr_arr_unshift_spread(ptr ${r.name}, ptr ${src.name})`);
+      if (host.wasmFreestanding) host.emitPendingCheck();
       return { name: t, type: e.type };
     }
     case "pop":
@@ -1039,17 +1060,19 @@ export function emitArrIntrinsic(
         const helper = host.walkers.unionJoinHelper(elem.unionId);
         const t = B.tmp();
         B.line(`${t} = call ptr @${helper}(ptr ${r.name}, ptr ${sep.name})`);
-        // A join past Node's maximum string length throws its catchable
-        // RangeError and answers the empty sentinel: poll it here so the
-        // caller's catch runs (as repeat, pad and normalize do).
+        const out = host.own({ name: t, type: e.type });
+        // A join past Node's maximum string length (or fallible OOM) throws:
+        // poll it here so the caller's catch runs.
         host.emitPendingCheck();
-        return host.own({ name: t, type: e.type });
+        return out;
       }
       if (elem.kind === "date") {
         host.declare(`declare ptr @scr_date_arr_join(ptr, ptr)`);
         const t = B.tmp();
         B.line(`${t} = call ptr @scr_date_arr_join(ptr ${r.name}, ptr ${sep.name})`);
-        return host.own({ name: t, type: e.type });
+        const out = host.own({ name: t, type: e.type });
+        if (host.wasmFreestanding) host.emitPendingCheck();
+        return out;
       }
       // String elements have the typed entry (scr_arr_join_str.c, linked by
       // the arrJoinStr feature, which reads the same receiver type): it joins
@@ -1058,11 +1081,11 @@ export function emitArrIntrinsic(
       host.declare(`declare ptr @${entry}(ptr, ptr)`);
       const t = B.tmp();
       B.line(`${t} = call ptr @${entry}(ptr ${r.name}, ptr ${sep.name})`);
-      // A join past Node's maximum string length throws its catchable
-      // RangeError and answers the empty sentinel: poll it here so compiled
-      // code enters the catch handler (repeat, pad and normalize do).
+      const out = host.own({ name: t, type: e.type });
+      // A join past Node's maximum string length (or fallible OOM) throws:
+      // poll it here so compiled code enters the catch handler.
       host.emitPendingCheck();
-      return host.own({ name: t, type: e.type });
+      return out;
     }
     case "slice": {
       // Receiver borrowed; the result a fresh +1 shallow copy (ref
@@ -1072,13 +1095,17 @@ export function emitArrIntrinsic(
       host.declare(`declare ptr @scr_arr_slice(ptr, double, double)`);
       const t = B.tmp();
       B.line(`${t} = call ptr @scr_arr_slice(ptr ${r.name}, double ${start}, double ${end})`);
-      return host.own({ name: t, type: e.type });
+      const out = host.own({ name: t, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
+      return out;
     }
     case "toReversed": {
       host.declare(`declare ptr @scr_arr_to_reversed(ptr)`);
       const t = B.tmp();
       B.line(`${t} = call ptr @scr_arr_to_reversed(ptr ${r.name})`);
-      return host.own({ name: t, type: e.type });
+      const out = host.own({ name: t, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
+      return out;
     }
     case "sortPrimitive":
     case "toSortedPrimitive": {
@@ -1097,7 +1124,9 @@ export function emitArrIntrinsic(
           );
           return t;
         });
-        return host.own({ name: sorted, type: e.type });
+        const out = host.own({ name: sorted, type: e.type });
+        if (host.wasmFreestanding) host.emitPendingCheck();
+        return out;
       }
       host.declare(`declare ptr @scr_arr_sort_primitive(ptr, i1 zeroext)`);
       const result = host.emitArrayMutationResult(r.name, e.receiver.type, noOp, () => {
@@ -1107,7 +1136,9 @@ export function emitArrIntrinsic(
         );
         return t;
       });
-      return host.own({ name: result, type: e.type });
+      const out = host.own({ name: result, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
+      return out;
     }
     case "sortValues": {
       // The runtime invokes the borrowed comparator with the callValue ABI
@@ -1211,7 +1242,9 @@ export function emitArrIntrinsic(
         `${t} = call ptr @scr_arr_to_spliced(ptr ${r.name}, double ${start.name}, ` +
           `double ${count.name}, ptr ${items.name})`,
       );
-      return host.own({ name: t, type: e.type });
+      const out = host.own({ name: t, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
+      return out;
     }
     case "with": {
       const index = host.emitExpr(e.args[0]!);
@@ -1245,7 +1278,9 @@ export function emitArrIntrinsic(
       host.declare(`declare ptr @scr_arr_splice(ptr, double, double)`);
       const t = B.tmp();
       B.line(`${t} = call ptr @scr_arr_splice(ptr ${r.name}, double ${start.name}, double ${cnt})`);
-      return host.own({ name: t, type: e.type });
+      const out = host.own({ name: t, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
+      return out;
     }
     case "spliceInsert": {
       const start = host.emitExpr(e.args[0]!);
@@ -1262,7 +1297,9 @@ export function emitArrIntrinsic(
       B.line(
         `${t} = call ptr @scr_arr_splice_insert(ptr ${r.name}, double ${start.name}, double ${count.name}, ptr ${items.name})`,
       );
-      return host.own({ name: t, type: e.type });
+      const out = host.own({ name: t, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
+      return out;
     }
     case "flatCopy":
     case "flatOne": {
@@ -1272,7 +1309,9 @@ export function emitArrIntrinsic(
       B.line(
         `${t} = call ptr @scr_arr_flat_copy(ptr ${r.name}, ptr ${out.name}, i1 ${method === "flatOne" ? 1 : 0})`,
       );
-      return host.own({ name: t, type: e.type });
+      const owned = host.own({ name: t, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
+      return owned;
     }
     default: {
       const _exhaustive: never = method;
@@ -1468,6 +1507,7 @@ function emitStringKeySetToArray(
   const out = B.tmp();
   B.line(`${out} = ${arrNewCall(host.shapeHost, elem, "0")}`);
   const result = host.own({ name: out, type });
+  if (host.wasmFreestanding) host.emitPendingCheck();
   host.declare(`declare zeroext i1 @scr_map_iter_live(ptr, double)`);
   host.declare(`declare ptr @scr_map_iter_key_str(ptr, double)`);
   host.declare(`declare double @scr_arr_push_ref(ptr, ptr)`);
@@ -1483,6 +1523,7 @@ function emitStringKeySetToArray(
     B.line(`${stored} = call ptr @scr_map_iter_key_str(ptr ${set}, double ${index})`);
     const value = decodeCollectionKey(host, elem, stored);
     B.line(`call double @scr_arr_push_ref(ptr ${out}, ptr ${value})`);
+    if (host.wasmFreestanding) host.emitPendingCheck();
     B.br(next);
     B.startBlock(next);
   });
@@ -1566,7 +1607,7 @@ export function emitMapNew(host: LlvmEmitterContext, e: IrExpr & { kind: "mapNew
   const value = e.type.value;
   const kAcc = collectionKeyAccess(host.shapeHost, e.type.key);
   const m = newCollection(host, e.type.key, value);
-  const out = host.own({ name: m, type: e.type });
+  const out = host.ownFallible({ name: m, type: e.type });
   // Seeded construction: set() each pair in source order — a repeated
   // key overwrites (the runtime releases the old value).
   const vAcc = mapValueAccess(value);
@@ -1593,6 +1634,7 @@ export function mapSet(
     `declare void @scr_map_set_${kAcc}_${vAcc}(ptr, ${kTy}, ${vTy === "i1" ? "i1 zeroext" : vTy})`,
   );
   host.B.line(`call void @scr_map_set_${kAcc}_${vAcc}(ptr ${m}, ${kTy} ${key}, ${vTy} ${value})`);
+  if (host.wasmFreestanding) host.emitPendingCheck();
 }
 
 export function emitMapLikeIntrinsic(
@@ -1645,13 +1687,16 @@ export function emitMapLikeIntrinsic(
       host.declare(`declare ptr @scr_map_clone(ptr, i1 zeroext, ptr)`);
       B.line(`${result} = call ptr @scr_map_clone(ptr ${r.name}, i1 ${keysOnly}, ptr ${ops})`);
     }
-    return host.own({ name: result, type: e.type });
+    const out = host.own({ name: result, type: e.type });
+    if (host.wasmFreestanding) host.emitPendingCheck();
+    return out;
   }
   if (method === "valueSet") {
     if (receiverType.kind !== "map")
       throw new InternalCompilerError("llvm emitter bug: values from non-map");
     const result = newCollection(host, receiverType.value, { kind: "f64" });
     const out = host.own({ name: result, type: e.type });
+    if (host.wasmFreestanding) host.emitPendingCheck();
     if (host.nullableUnions.stringKey(receiverType.value) !== null) {
       emitStringKeyValuesInto(host, result, receiverType.value, r.name);
       return out;
@@ -1660,6 +1705,7 @@ export function emitMapLikeIntrinsic(
     B.line(
       `call void @scr_map_values_into(ptr ${result}, ptr ${r.name}, i1 ${receiverType.value.kind === "dyn"})`,
     );
+    if (host.wasmFreestanding) host.emitPendingCheck();
     return out;
   }
   // A generic Map/Set view may share typed native storage. These accessors
@@ -1712,6 +1758,7 @@ export function emitMapLikeIntrinsic(
         host.declare(`declare ptr @scr_set_to_arr_dyn(ptr)`);
         const result = B.tmp();
         B.line(`${result} = call ptr @scr_set_to_arr_dyn(ptr ${r.name})`);
+        if (host.wasmFreestanding) host.emitPendingCheck();
         return host.own({ name: result, type: e.type });
       }
       default:
@@ -2031,7 +2078,9 @@ export function emitMapLikeIntrinsic(
         host.declare(`declare ptr @scr_set_to_arr_${kAcc}(ptr)`);
         B.line(`${t} = call ptr @scr_set_to_arr_${kAcc}(ptr ${r.name})`);
       }
-      return host.own({ name: t, type: e.type });
+      const out = host.own({ name: t, type: e.type });
+      if (host.wasmFreestanding) host.emitPendingCheck();
+      return out;
     }
     default: {
       const _exhaustive: never = method;
@@ -2046,7 +2095,7 @@ export function emitSetNew(host: LlvmEmitterContext, e: IrExpr & { kind: "setNew
     throw new InternalCompilerError("llvm emitter bug: setNew of non-set type");
   const B = host.B;
   const s = newCollection(host, e.type.elem, { kind: "f64" });
-  const out = host.own({ name: s, type: e.type });
+  const out = host.ownFallible({ name: s, type: e.type });
   if (e.seed) {
     // Seeded construction (`new Set(values)`): one borrowed T[] whose
     // elements add() in order (duplicates keep first insertion position).
@@ -2057,6 +2106,7 @@ export function emitSetNew(host: LlvmEmitterContext, e: IrExpr & { kind: "setNew
     }
     host.declare(`declare void @scr_set_add_all(ptr, ptr)`);
     B.line(`call void @scr_set_add_all(ptr ${s}, ptr ${arr.name})`);
+    if (host.wasmFreestanding) host.emitPendingCheck();
   }
   return out;
 }

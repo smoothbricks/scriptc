@@ -9,6 +9,7 @@ import {
   type SrcLoc,
 } from "../../ir/ir.js";
 import { LlvmDebugInfo } from "./debug-info.js";
+import { SourceLocations } from "../source-locations.js";
 
 const file = "/source/日本/main.ts";
 const text = "function example(value: number) {\r\n  const outer = 1;\n  { const inner = 2; }\n}\n";
@@ -26,7 +27,7 @@ function fn(locals: IrLocal[] = []): IrFunction {
 }
 
 test("missing sources leave functions and bindings without invented positions", () => {
-  const debug = new LlvmDebugInfo(file, new Map());
+  const debug = new LlvmDebugInfo(file, new SourceLocations(new Map()));
   expect(debug.function(fn())).toBeNull();
   expect(debug.local(local("outer"), null)).toBeNull();
   expect(debug.location(loc, null)).toBeNull();
@@ -37,7 +38,7 @@ test("missing sources leave functions and bindings without invented positions", 
 test("a line-table build describes lines but no variables", () => {
   const debug = new LlvmDebugInfo(
     file,
-    new Map([[file, text]]),
+    new SourceLocations(new Map([[file, text]])),
     64,
     [],
     new Map(),
@@ -54,7 +55,7 @@ test("a line-table build describes lines but no variables", () => {
 });
 
 test("parameters retain argument numbers and source positions across CRLF", () => {
-  const debug = new LlvmDebugInfo(file, new Map([[file, text]]));
+  const debug = new LlvmDebugInfo(file, new SourceLocations(new Map([[file, text]])));
   const value = local("value");
   const scope = debug.function(fn([value]));
   const binding = debug.local(value, scope, 1);
@@ -71,7 +72,7 @@ test("nested lexical scopes bind inner locals to the smallest containing block",
   const nested: SrcLoc = { file, start: text.indexOf("{ const"), end: text.indexOf("; }") + 3 };
   const outer = local("outer");
   const inner = local("inner", nested);
-  const debug = new LlvmDebugInfo(file, new Map([[file, text]]));
+  const debug = new LlvmDebugInfo(file, new SourceLocations(new Map([[file, text]])));
   const scope = debug.function(fn([outer, inner]));
   debug.local(outer, scope);
   debug.local(inner, scope);
@@ -90,7 +91,7 @@ test("captured locals use function scope while ordinary duplicate scopes intern"
   const captured = { ...inner, id: "captured.0", name: "captured" };
   const func = fn([inner, second, captured]);
   func.captures = [{ localId: captured.id, name: captured.name, type: F64 }];
-  const debug = new LlvmDebugInfo(file, new Map([[file, text]]));
+  const debug = new LlvmDebugInfo(file, new SourceLocations(new Map([[file, text]])));
   const scope = debug.function(func);
   debug.local(captured, scope, 0, true);
   expect(debug.render().match(/distinct !DILexicalBlock\(/g)).toHaveLength(1);
@@ -98,7 +99,7 @@ test("captured locals use function scope while ordinary duplicate scopes intern"
 });
 
 test.each([32, 64])("boxed and TDZ locals use honest storage descriptions (%i-bit)", (bits) => {
-  const debug = new LlvmDebugInfo(file, new Map([[file, text]]), bits);
+  const debug = new LlvmDebugInfo(file, new SourceLocations(new Map([[file, text]])), bits);
   const boxed: IrLocal = { ...local("outer"), boxed: true };
   const tdz: IrLocal = { ...local("inner"), boxed: true, tdz: true };
   const scope = debug.function(fn([boxed, tdz]));
@@ -116,10 +117,12 @@ test("globals are attached to the correct compilation units and render is stable
   const otherLoc = { file: other, start: 0, end: 5 };
   const debug = new LlvmDebugInfo(
     file,
-    new Map([
-      [file, text],
-      [other, "const other = 1;"],
-    ]),
+    new SourceLocations(
+      new Map([
+        [file, text],
+        [other, "const other = 1;"],
+      ]),
+    ),
   );
   const first = debug.global({
     id: "first",
@@ -147,10 +150,12 @@ test("locations intern per file and scope and clamp columns to DWARF limits", ()
   const other = "/source/other.ts";
   const debug = new LlvmDebugInfo(
     file,
-    new Map([
-      [file, text],
-      [other, long],
-    ]),
+    new SourceLocations(
+      new Map([
+        [file, text],
+        [other, long],
+      ]),
+    ),
   );
   const scope = debug.function(fn());
   const pos = { file: other, start: 70000, end: 70005 };
@@ -164,7 +169,7 @@ test("locations intern per file and scope and clamp columns to DWARF limits", ()
 test.each([32, 64])(
   "nullable reference types describe tags and ABI payload offsets (%i-bit)",
   (bits) => {
-    const debug = new LlvmDebugInfo(file, new Map([[file, text]]), bits, [
+    const debug = new LlvmDebugInfo(file, new SourceLocations(new Map([[file, text]])), bits, [
       { id: "value", arms: [STRING, { kind: "undefinedT" }] },
     ]);
     const value: IrLocal = { ...local("value"), type: { kind: "union", unionId: "value" } };
@@ -178,9 +183,16 @@ test.each([32, 64])(
 );
 
 test("a sourcePathMap renames the emitted file, not the text it looks up", () => {
-  const debug = new LlvmDebugInfo(file, new Map([[file, text]]), 64, [], new Map(), {
-    filePrefixMap: [{ folder: file, prefix: "/project/src/lib.ts" }],
-  });
+  const debug = new LlvmDebugInfo(
+    file,
+    new SourceLocations(new Map([[file, text]])),
+    64,
+    [],
+    new Map(),
+    {
+      filePrefixMap: [{ folder: file, prefix: "/project/src/lib.ts" }],
+    },
+  );
   expect(debug.function(fn())).not.toBeNull();
   const rendered = debug.render();
   expect(rendered).toContain('filename: "lib.ts"');

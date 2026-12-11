@@ -28,18 +28,9 @@
  * and opening and dropping their arenas costs more than their frees. */
 import { isRefCounted, type IrFunction, type IrModule } from "../../ir/ir.js";
 import { contentOf, source, storeOf, storeTarget, type RegionGroups } from "./region-groups.js";
-import {
-  argsOf,
-  children,
-  forEachNode,
-  indexOfNode,
-  isExpr,
-  refType,
-  same,
-  transparent,
-  type Node,
-} from "./region-ir.js";
-import { VirtualTargets } from "./reference-effects.js";
+import { indexOfNode, same, transparent } from "../../ir/analysis.js";
+import { argsOf, children, forEachNode, isExpr, refType, type Node } from "./region-ir.js";
+import { VirtualTargets } from "../../ir/virtual-targets.js";
 
 export interface RegionSites {
   /** Allocation sites (and calls) whose value the group keeps. */
@@ -100,7 +91,7 @@ const callLike = (node: Node): boolean =>
 
 /** The functions that run inside the arenas of `roots`: what they call,
  * transitively, with the closures they pass. */
-export function reachableFrom(mod: IrModule, roots: Iterable<Node>): Set<string> {
+export function reachableFrom(mod: IrModule, roots: readonly Node[]): Set<string> {
   const fns = new Map(mod.functions.map((f) => [f.name, f]));
   const vt = new VirtualTargets(mod.classes ?? []);
   const reachable = new Set<string>();

@@ -1,3 +1,4 @@
+import { extendContractsForClones } from "./clone-contracts.js";
 import {
   BOOL,
   F64,
@@ -336,8 +337,15 @@ export function specializeNumericCalls(
     variants,
     nodes?.scan(REFERENCE_KINDS),
   );
+  let contracts = mod.contracts;
+  if (contracts !== undefined) {
+    const sourceOf = new Map<string, string>();
+    for (const [orig, variant] of variants) sourceOf.set(variant.name, orig);
+    contracts = extendContractsForClones(contracts, sourceOf);
+  }
   return {
     ...mod,
+    ...(contracts !== undefined ? { contracts } : {}),
     functions: unreferenced.size ? functions.filter((fn) => !unreferenced.has(fn.name)) : functions,
   };
 }

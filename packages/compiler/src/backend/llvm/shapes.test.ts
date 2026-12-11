@@ -433,3 +433,63 @@ describe("live-object audit notes", () => {
     expect(declarations.filter((decl) => decl.includes("_note()"))).toEqual([]);
   });
 });
+
+describe("table-driven record destructors", () => {
+  const leaf = { kind: "record", shapeId: "leaf" } as const;
+
+  test("records at or below TABLE_DESTROY_THRESHOLD keep inline teardown", () => {
+    const mod: IrModule = {
+      irVersion: 17,
+      sourceFile: "small.ts",
+      entry: "main",
+      functions: [],
+      records: [
+        { id: "leaf", fields: [{ name: "s", type: { kind: "string" } }] },
+        {
+          id: "small",
+          fields: Array.from({ length: 16 }, (_, i) => ({ name: `f${i}`, type: leaf })),
+        },
+      ],
+    };
+    const { host } = declarationHost();
+    const defs = emitRecordShapes({ ...host, objectAudit: false }, mod).defs.join("\n");
+    expect(defs).not.toContain("@sc_rrelease_fields");
+    expect(defs).not.toContain(".fields = internal constant");
+  });
+
+  test("records above TABLE_DESTROY_THRESHOLD use a compact field descriptor table", () => {
+    const mod: IrModule = {
+      irVersion: 17,
+      sourceFile: "large.ts",
+      entry: "main",
+      functions: [],
+      records: [
+        { id: "leaf", fields: [{ name: "s", type: { kind: "string" } }] },
+        {
+          id: "large",
+          fields: [
+            { name: "n", type: F64 },
+            ...Array.from({ length: 20 }, (_, i) => ({
+              name: `f${i}`,
+              type: i % 2 === 0 ? leaf : ({ kind: "string" } as const),
+            })),
+          ],
+        },
+      ],
+    };
+    for (const pointerBits of [64, 32] as const) {
+      const { host } = declarationHost(pointerBits);
+      const defs = emitRecordShapes({ ...host, objectAudit: false }, mod).defs.join("\n");
+      const S = pointerBits === 64 ? "i64" : "i32";
+      const rel = mangleRecordRelease("large");
+      expect(defs).toContain(
+        `define internal void @sc_rrelease_fields(ptr %o, ptr %fields, i32 %n)`,
+      );
+      expect(defs).toContain(`@${rel}.fields = internal constant [20 x { ${S}, ptr }]`);
+      expect(defs).toContain(`call void @sc_rrelease_fields(ptr %o, ptr @${rel}.fields, i32 20)`);
+      const destroy = new RegExp(`^define internal void @${rel}_destroy\\([^]*?^}`, "m").exec(defs);
+      expect(destroy).not.toBeNull();
+      expect(destroy![0].split("\n").length).toBeLessThan(15);
+    }
+  });
+});
