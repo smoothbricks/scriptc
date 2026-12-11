@@ -1133,3 +1133,22 @@ test("a replay names the first input that changed", async () => {
   expect(changedFrontendInput({ ...inputs, stable: false })).toMatchObject({ path: edited });
   expect(frontendInputsStillMatch({ ...inputs, stable: false })).toBe(false);
 });
+
+test("SCRIPTC_SOURCE_OVERLAY replaces source text in place while keeping real paths intact", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-overlay-"));
+  scratch.push(dir);
+  const file = join(dir, "mod.ts");
+  const overlayFile = join(dir, "overlay.json");
+  await writeFile(file, "export const v = 1;\n");
+  await writeFile(overlayFile, JSON.stringify({ [file]: "export const v = 42;\n" }));
+  const prev = process.env["SCRIPTC_SOURCE_OVERLAY"];
+  process.env["SCRIPTC_SOURCE_OVERLAY"] = overlayFile;
+  try {
+    expect(trackedReadFile(file)).toBe("export const v = 42;\n");
+    expect(trackedFileExists(file)).toBe(true);
+  } finally {
+    if (prev === undefined) delete process.env["SCRIPTC_SOURCE_OVERLAY"];
+    else process.env["SCRIPTC_SOURCE_OVERLAY"] = prev;
+  }
+  expect(trackedReadFile(file)).toBe("export const v = 1;\n");
+});
