@@ -27,6 +27,14 @@ export type ExperimentalMember =
   | "descriptorWatchArm"
   | "descriptorWatchDisarm"
   | "descriptorWatchClose"
+  | "copyFdRange"
+  | "flockSync"
+  | "FLOCK_SH"
+  | "FLOCK_EX"
+  | "FLOCK_NB"
+  | "FLOCK_UN"
+  | "FLOCK_OK"
+  | "FLOCK_WOULDBLOCK"
   | "pointerSize"
   | "wasmMemorySize"
   | "wasmMemoryGrow"
@@ -68,6 +76,14 @@ export function experimentalImportOf(
     member === "descriptorWatchArm" ||
     member === "descriptorWatchDisarm" ||
     member === "descriptorWatchClose" ||
+    member === "copyFdRange" ||
+    member === "flockSync" ||
+    member === "FLOCK_SH" ||
+    member === "FLOCK_EX" ||
+    member === "FLOCK_NB" ||
+    member === "FLOCK_UN" ||
+    member === "FLOCK_OK" ||
+    member === "FLOCK_WOULDBLOCK" ||
     member === "pointerSize" ||
     member === "wasmMemorySize" ||
     member === "wasmMemoryGrow" ||
