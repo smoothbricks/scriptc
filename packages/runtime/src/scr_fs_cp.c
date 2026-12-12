@@ -36,6 +36,9 @@
 #include <sys/ioctl.h>
 #include <sys/sendfile.h>
 #include <sys/syscall.h>
+#elif defined(__APPLE__)
+#include <copyfile.h>
+#include <sys/clonefile.h>
 #endif
 #endif
 
@@ -519,6 +522,10 @@ static int cp_copy_bytes(int in, int out) {
     if (!first || (errno != EINVAL && errno != ENOSYS)) return errno;
     break;
   }
+#elif defined(__APPLE__)
+  if (fcopyfile(in, out, NULL, COPYFILE_DATA) == 0) return 0;
+  if (errno != EINVAL && errno != ENOTSUP && errno != EOPNOTSUPP && errno != ENOSYS)
+    return errno;
 #endif
   enum { CP_CHUNK = 65536 };
   char *buf = malloc(CP_CHUNK);
@@ -563,6 +570,66 @@ static void cp_copyfile(const ScrStr *src, const ScrStr *dest, int mode, const c
     scr_fs_throw2(e, syscall, src, dest);
     return;
   }
+#if defined(__APPLE__)
+  if ((mode & 6) && S_ISREG(sst.st_mode)) {
+    /* APFS 1-syscall zero-copy clone via fclonefileat(2). */
+    int c = fclonefileat(in, AT_FDCWD, dest->data, 0);
+    if (c == 0) {
+      (void)chmod(dest->data, sst.st_mode & 07777);
+      close(in);
+      return;
+    }
+    int ce = errno;
+    if (ce == EEXIST && !(mode & 1)) {
+      struct stat lst;
+      if (lstat(dest->data, &lst) == 0) {
+        if (S_ISREG(lst.st_mode)) {
+          if (lst.st_dev == sst.st_dev && lst.st_ino == sst.st_ino) {
+            close(in);
+            return;
+          }
+          /* Atomic overwrite: clone to a unique sibling path then rename so
+           * dest is preserved if the target filesystem declines cloning. */
+          static unsigned long cp_clone_seq = 0;
+          unsigned long seq = __atomic_fetch_add(&cp_clone_seq, 1, __ATOMIC_RELAXED) + 1;
+          char tmp[PATH_MAX];
+          int n = snprintf(tmp, sizeof tmp, "%s.scrclone.%lu.%lu",
+                           dest->data, (unsigned long)getpid(), seq);
+          if (n > 0 && (size_t)n < sizeof tmp) {
+            if (fclonefileat(in, AT_FDCWD, tmp, 0) == 0) {
+              (void)chmod(tmp, sst.st_mode & 07777);
+              if (rename(tmp, dest->data) == 0) {
+                close(in);
+                return;
+              }
+              ce = errno;
+              unlink(tmp);
+            } else {
+              ce = errno;
+            }
+          }
+        } else {
+          struct stat dst;
+          if (stat(dest->data, &dst) == 0 && dst.st_dev == sst.st_dev && dst.st_ino == sst.st_ino) {
+            close(in);
+            return;
+          }
+        }
+      }
+    }
+    if (ce == EEXIST && (mode & 1)) {
+      close(in);
+      scr_fs_throw2(EEXIST, syscall, src, dest);
+      return;
+    }
+    if (mode & 4) {
+      close(in);
+      scr_fs_throw2(ce, syscall, src, dest);
+      return;
+    }
+    /* COPYFILE_FICLONE (not FORCE): fall through to open + fcopyfile(COPYFILE_DATA). */
+  }
+#endif
   int flags = O_WRONLY | O_CREAT | ((mode & 1) ? O_EXCL : 0);
   int out = open(dest->data, flags, sst.st_mode & 07777);
   if (out < 0) {
@@ -588,6 +655,8 @@ static void cp_copyfile(const ScrStr *src, const ScrStr *dest, int mode, const c
 #if defined(__linux__) && defined(FICLONE)
     if (ioctl(out, FICLONE, in) == 0) cloned = true;
     else if (mode & 4) e = errno;
+#elif defined(__APPLE__)
+    if (mode & 4) e = ENOTSUP;
 #else
     if (mode & 4) e = ENOSYS;
 #endif

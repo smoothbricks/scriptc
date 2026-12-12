@@ -1176,6 +1176,7 @@ export function analyzeIntegerRangeFacts(
           range = floorQuotientRange(ranges.get(quotient.dividend) ?? null, quotient.shift);
         else if (e.fn === "math.imul") range = SIGNED;
         else if (e.fn === "math.clz32") range = { min: 0, max: 32 };
+        else if (e.fn === "fs.flockSync") range = { min: 0, max: 1 };
         else if (
           (e.fn === "math.min" || e.fn === "math.max") &&
           args.length > 0 &&

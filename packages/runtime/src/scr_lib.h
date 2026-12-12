@@ -570,6 +570,11 @@ void scr_fs_append_file(ScrStr *path, ScrStr *data);
 /* One write(2) of raw bytes at `position` (-1: the current offset), with
  * the fd validation and errno shape the other fd writes report. */
 double scr_fs_write_mem(double fd, const void *data, size_t length, double position);
+/* Positioned FD-to-FD slice transfer: copies up to `length` bytes from
+ * `in_fd` at `in_offset` (without mutating `in_fd`'s offset) to `out_fd` at
+ * its current offset. Linux uses positioned sendfile(2) / copy_file_range(2)
+ * with pread+write fallback. */
+double scr_fs_copy_fd_range(double in_fd, double in_offset, double out_fd, double length);
 bool scr_fs_exists(ScrStr *path);
 /* existsSync over a statically typed byte path: the bytes decode as a string
  * and the probe runs on it, the conversion the value form also does. */
@@ -790,6 +795,11 @@ ScrStats *scr_fs_fstat(double fd); /* +1, or throws */
 void scr_fs_fchmod(double fd, double mode);
 void scr_fs_fsync(double fd);
 void scr_fs_fdatasync(double fd);
+/* Portable flock(2) over an open descriptor. `op` is a bitmask of portable
+ * flags (SH=1, EX=2, NB=4, UN=8). Returns 0 (FLOCK_OK) on acquisition/release
+ * or 1 (FLOCK_WOULDBLOCK) when NB is set and the lock is held; throws on
+ * invalid arguments or OS errors. */
+double scr_fs_flock(double fd, double op);
 void scr_fs_ftruncate(double fd, double length);
 void scr_fs_utimes(ScrStr *path, double atime, double mtime, bool nofollow);
 void scr_fs_invalid_path(const ScrDyn *value, const ScrStr *path);

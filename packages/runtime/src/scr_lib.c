@@ -148,6 +148,9 @@ static WCHAR *scr_win_wide_utf8(const char *text, size_t length) {
 #include <grp.h>
 #include <pwd.h>
 #include <sys/ioctl.h>
+#if !defined(__wasi__)
+#include <sys/file.h> /* flock */
+#endif
 #include <sys/socket.h>
 #include <sys/utsname.h>
 #include <termios.h>
@@ -176,6 +179,7 @@ static WCHAR *scr_win_wide_utf8(const char *text, size_t length) {
 #endif
 #elif defined(__APPLE__)
 #include <sys/sysctl.h> /* sysctlbyname (os.availableParallelism) */
+#include <copyfile.h> /* fcopyfile (copyFileSync) */
 #endif
 
 #define scr_sys_mkdir(p, m) mkdir((p), (m))
@@ -6236,6 +6240,74 @@ void scr_fs_fdatasync(double fd) {
 #endif
 }
 
+/* Portable flock(2) bitmask flags exposed by @scriptc/experimental:
+ *   FLOCK_SH = 1, FLOCK_EX = 2, FLOCK_NB = 4, FLOCK_UN = 8
+ * Return status constants:
+ *   FLOCK_OK = 0, FLOCK_WOULDBLOCK = 1
+ * Invalid descriptors, invalid flag combinations, and real OS errors throw
+ * Node-shaped fs errors so normal EWOULDBLOCK lease probes stay zero-throw. */
+double scr_fs_flock(double fd, double op) {
+  if (!scr_fs_fd_valid(fd)) return 0;
+  if (!(isfinite(op) && trunc(op) == op && op >= 0 && op <= 15)) {
+    char recv[48], msg[160];
+    scr_num_received(op, recv);
+    int len = snprintf(msg, sizeof msg,
+                       "The value of \"op\" is out of range. It must be an integer in [0, 15]. Received %s",
+                       recv);
+    scr_throw_error_msg_code(SCR_ERR_RANGE, msg, (size_t)len, "ERR_OUT_OF_RANGE");
+    return 0;
+  }
+  int bits = (int)op;
+  int kind = bits & (1 | 2 | 8);
+  if (kind != 1 && kind != 2 && kind != 8) {
+    scr_fs_throw_nopath(EINVAL, "flock");
+    return 0;
+  }
+  bool nonblock = (bits & 4) != 0;
+#if defined(_WIN32)
+  HANDLE h = (HANDLE)_get_osfhandle((int)fd);
+  if (h == INVALID_HANDLE_VALUE) {
+    scr_fs_throw_nopath(EBADF, "flock");
+    return 0;
+  }
+  OVERLAPPED ov;
+  memset(&ov, 0, sizeof ov);
+  BOOL ok;
+  if (kind == 8) {
+    ok = UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &ov);
+  } else {
+    DWORD flags = (kind == 2 ? LOCKFILE_EXCLUSIVE_LOCK : 0) |
+                  (nonblock ? LOCKFILE_FAIL_IMMEDIATELY : 0);
+    ok = LockFileEx(h, flags, 0, MAXDWORD, MAXDWORD, &ov);
+  }
+  if (ok) return 0;
+  DWORD err = GetLastError();
+  if (nonblock && err == ERROR_LOCK_VIOLATION) return 1;
+  int e = EIO;
+  if (err == ERROR_INVALID_HANDLE || err == ERROR_ACCESS_DENIED) e = EBADF;
+  else if (err == ERROR_INVALID_PARAMETER) e = EINVAL;
+  else if (err == ERROR_NOT_LOCKED) e = EINVAL;
+  scr_fs_throw_nopath(e, "flock");
+  return 0;
+#elif defined(__wasi__)
+  (void)nonblock;
+  scr_fs_throw_nopath(ENOSYS, "flock");
+  return 0;
+#else
+  int host_op = (kind == 1 ? LOCK_SH : kind == 2 ? LOCK_EX : LOCK_UN) |
+                (nonblock ? LOCK_NB : 0);
+  int rc;
+  do {
+    rc = flock((int)fd, host_op);
+  } while (rc < 0 && errno == EINTR);
+  if (rc == 0) return 0;
+  int e = errno;
+  if (nonblock && (e == EWOULDBLOCK || e == EAGAIN)) return 1;
+  scr_fs_throw_nopath(e, "flock");
+  return 0;
+#endif
+}
+
 /* Node's validateInteger(len, 'len'). False with the RangeError thrown. */
 bool scr_fs_truncate_len_valid(double length) {
   if (isfinite(length) && trunc(length) == length &&
@@ -7057,7 +7129,11 @@ void scr_fs_link(ScrStr *source, ScrStr *dest) {
  * file (EINVAL), and either may be missing from the kernel or the
  * filesystem (ENOSYS, EOPNOTSUPP). */
 static bool scr_fs_copy_declined(int error) {
-  return error == EXDEV || error == EINVAL || error == ENOSYS || error == EOPNOTSUPP;
+  return error == EXDEV || error == EINVAL || error == ENOSYS || error == EOPNOTSUPP
+#ifdef ENOTSUP
+         || error == ENOTSUP
+#endif
+      ;
 }
 
 /* Copies `in` to `out` from the offsets the two descriptors hold, returning
@@ -7086,6 +7162,9 @@ static int scr_fs_copy_bytes(int in, int out) {
     if (!first || !scr_fs_copy_declined(errno)) return errno;
     break;
   }
+#elif defined(__APPLE__)
+  if (fcopyfile(in, out, NULL, COPYFILE_DATA) == 0) return 0;
+  if (!scr_fs_copy_declined(errno)) return errno;
 #endif
   char buf[65536];
   for (;;) {
@@ -7105,6 +7184,116 @@ static int scr_fs_copy_bytes(int in, int out) {
       at += wrote;
     }
   }
+}
+
+static bool scr_fs_safe_nonneg_int(double v, const char *name) {
+  if (isfinite(v) && trunc(v) == v && v >= 0 && v <= 9007199254740991.0) return true;
+  char recv[48], msg[176];
+  scr_num_received(v, recv);
+  int len;
+  if (!(isfinite(v) && trunc(v) == v)) {
+    len = snprintf(msg, sizeof msg,
+                   "The value of \"%s\" is out of range. It must be an integer. Received %s",
+                   name, recv);
+  } else {
+    len = snprintf(msg, sizeof msg,
+                   "The value of \"%s\" is out of range. It must be >= 0 && <= 9007199254740991. Received %s",
+                   name, recv);
+  }
+  scr_throw_error_msg_code(SCR_ERR_RANGE, msg, (size_t)len, "ERR_OUT_OF_RANGE");
+  return false;
+}
+
+/* Positioned FD-to-FD byte slice copy: transfers up to `length` bytes from
+ * `in_fd` starting at `in_offset` (without changing `in_fd`'s file offset)
+ * into `out_fd` at its current offset. On Linux, positioned sendfile(2)
+ * handles files, pipes, sockets, and stdout/stderr in kernel DMA with zero
+ * userspace buffer copies; copy_file_range(2) and pread+write cover declines
+ * and non-Linux platforms. */
+double scr_fs_copy_fd_range(double in_fd, double in_offset, double out_fd, double length) {
+  if (!scr_fs_fd_valid(in_fd)) return 0;
+  if (!scr_fs_safe_nonneg_int(in_offset, "inOffset")) return 0;
+  if (!scr_fs_fd_valid(out_fd)) return 0;
+  if (!scr_fs_safe_nonneg_int(length, "length")) return 0;
+  if (length == 0) return 0;
+  if (out_fd == 1 || out_fd == 2) scr_stdout_settle();
+
+  int in = (int)in_fd;
+  int out = (int)out_fd;
+  uint64_t remaining = (uint64_t)length;
+  uint64_t total = 0;
+
+#if defined(__linux__)
+  {
+    off_t off = (off_t)in_offset;
+    for (bool first = true; remaining > 0; first = false) {
+      size_t chunk = remaining > ((size_t)1 << 30) ? ((size_t)1 << 30) : (size_t)remaining;
+      ssize_t n = sendfile(out, in, &off, chunk);
+      if (n > 0) {
+        total += (uint64_t)n;
+        remaining -= (uint64_t)n;
+        continue;
+      }
+      if (n == 0) return (double)total;
+      if (errno == EINTR) continue;
+      if (first && scr_fs_copy_declined(errno)) break;
+      scr_fs_throw_nopath(errno, "sendfile");
+      return 0;
+    }
+  }
+#if defined(SYS_copy_file_range)
+  if (remaining > 0) {
+    int64_t in_off = (int64_t)in_offset + (int64_t)total;
+    for (bool first = true; remaining > 0; first = false) {
+      size_t chunk = remaining > ((size_t)1 << 30) ? ((size_t)1 << 30) : (size_t)remaining;
+      ssize_t n = syscall(SYS_copy_file_range, in, &in_off, out, NULL, chunk, 0u);
+      if (n > 0) {
+        total += (uint64_t)n;
+        remaining -= (uint64_t)n;
+        continue;
+      }
+      if (n == 0) return (double)total;
+      if (errno == EINTR) continue;
+      if (first && scr_fs_copy_declined(errno)) break;
+      scr_fs_throw_nopath(errno, "copy_file_range");
+      return 0;
+    }
+  }
+#endif
+#endif
+
+  if (remaining > 0) {
+    char buf[65536];
+    double pos = in_offset + (double)total;
+    while (remaining > 0) {
+      size_t want = remaining > sizeof buf ? sizeof buf : (size_t)remaining;
+      ssize_t got;
+      do {
+        got = scr_fs_pread(in, buf, want, pos);
+      } while (got < 0 && errno == EINTR);
+      if (got < 0) {
+        scr_fs_throw_nopath(errno, "read");
+        return 0;
+      }
+      if (got == 0) break;
+      ssize_t at = 0;
+      while (at < got) {
+        ssize_t wrote;
+        do {
+          wrote = scr_fs_write_once(out, buf + at, (size_t)(got - at), false, -1);
+        } while (wrote < 0 && errno == EINTR);
+        if (wrote < 0) {
+          scr_fs_throw_nopath(errno, "write");
+          return 0;
+        }
+        at += wrote;
+      }
+      pos += (double)got;
+      total += (uint64_t)got;
+      remaining -= (uint64_t)got;
+    }
+  }
+  return (double)total;
 }
 
 /* Whether two descriptors name the same file. POSIX compares the device

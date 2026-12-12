@@ -216,6 +216,47 @@ export declare function descriptorWatchDisarm(watch: number): void;
 /** Disarms `watch` and releases it and its callback. Nothing happens when
  * the watch is not open. */
 export declare function descriptorWatchClose(watch: number): void;
+
+/** Copies up to `length` bytes from `inFd` starting at byte offset `inOffset`
+ * directly to `outFd` at its current offset without mutating `inFd`'s file
+ * offset. Returns the number of bytes transferred (fewer than `length` only on
+ * EOF of `inFd`).
+ *
+ * In scriptc builds on Linux, uses positioned `sendfile(2)` (with
+ * `copy_file_range(2)` and `pread`/`write` fallback) for zero-copy kernel DMA
+ * to files, pipes, sockets, and stdout/stderr. Under Node.js, falls back to
+ * `fs.readSync`/`fs.writeSync` over a 64 KiB buffer. */
+export declare function copyFdRange(
+  inFd: number,
+  inOffset: number,
+  outFd: number,
+  length: number,
+): number;
+
+/** Portable `flock(2)` operation bitmask: shared lock (`LOCK_SH`). */
+export declare const FLOCK_SH: 1;
+/** Portable `flock(2)` operation bitmask: exclusive lock (`LOCK_EX`). */
+export declare const FLOCK_EX: 2;
+/** Portable `flock(2)` operation bitmask: non-blocking (`LOCK_NB`). */
+export declare const FLOCK_NB: 4;
+/** Portable `flock(2)` operation bitmask: unlock (`LOCK_UN`). */
+export declare const FLOCK_UN: 8;
+
+/** `flockSync` return status: lock acquired or released (`0`). */
+export declare const FLOCK_OK: 0;
+/** `flockSync` return status: `FLOCK_NB` lock is held by another holder (`1`). */
+export declare const FLOCK_WOULDBLOCK: 1;
+
+/** Applies or removes a kernel-enforced advisory lock on open descriptor `fd`
+ * (`flock(2)` on POSIX, `LockFileEx`/`UnlockFileEx` on Windows). Pass one of
+ * `FLOCK_SH`, `FLOCK_EX`, or `FLOCK_UN`, optionally ORed with `FLOCK_NB`.
+ *
+ * Returns `FLOCK_OK` (`0`) on success, or `FLOCK_WOULDBLOCK` (`1`) when
+ * `FLOCK_NB` is set and another holder owns a conflicting lock. Throws a
+ * standard fs error on invalid arguments or OS errors (`EBADF`, `EINVAL`,
+ * `ENOSYS` on WASI). Under Node.js, throws because Node has no built-in
+ * `flock(2)`. */
+export declare function flockSync(fd: number, op: number): 0 | 1;
 /** Computes one value per chunk of the indices `0 .. count` and folds the
  * values from left to right in chunk order:
  * `combine(... combine(combine(initial, part(c0)), part(c1)) ..., part(cn))`.

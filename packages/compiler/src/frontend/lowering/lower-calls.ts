@@ -2226,6 +2226,42 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
         loc,
       };
     }
+    if (expMember === "copyFdRange") {
+      const nodes = expr.arguments.nodes;
+      if (nodes.length !== 4 || nodes.some((n) => ts.isSpreadElement(n)))
+        lowerer.noLowering(
+          `copyFdRange requires 4 numeric arguments (inFd, inOffset, outFd, length)`,
+          expr,
+        );
+      const inFd = lowerer.lowerExprExpecting(nodes[0]!, F64);
+      const inOffset = lowerer.lowerExprExpecting(nodes[1]!, F64);
+      const outFd = lowerer.lowerExprExpecting(nodes[2]!, F64);
+      const length = lowerer.lowerExprExpecting(nodes[3]!, F64);
+      if (
+        inFd.type.kind !== "f64" ||
+        inOffset.type.kind !== "f64" ||
+        outFd.type.kind !== "f64" ||
+        length.type.kind !== "f64"
+      )
+        lowerer.noLowering(`copyFdRange arguments must be numbers`, expr);
+      return {
+        kind: "libCall",
+        fn: "fs.copyFdRange",
+        args: [inFd, inOffset, outFd, length],
+        type: F64,
+        loc,
+      };
+    }
+    if (expMember === "flockSync") {
+      const nodes = expr.arguments.nodes;
+      if (nodes.length !== 2 || ts.isSpreadElement(nodes[0]!) || ts.isSpreadElement(nodes[1]!))
+        lowerer.noLowering(`flockSync requires 2 numeric arguments (fd, op)`, expr);
+      const fd = lowerer.lowerExprExpecting(nodes[0]!, F64);
+      const op = lowerer.lowerExprExpecting(nodes[1]!, F64);
+      if (fd.type.kind !== "f64" || op.type.kind !== "f64")
+        lowerer.noLowering(`flockSync arguments must be numbers`, expr);
+      return { kind: "libCall", fn: "fs.flockSync", args: [fd, op], type: F64, loc };
+    }
     if (expMember === "probeEnabled") {
       if (
         expr.arguments.nodes.length !== 2 ||

@@ -1943,6 +1943,8 @@ const MAY_THROW_LIB_FNS_PART_5: readonly IrLibFn[] = [
   "fs.fchmodSync",
   "fs.fsyncSync",
   "fs.fdatasyncSync",
+  "fs.copyFdRange",
+  "fs.flockSync",
   "fs.ftruncateSync",
   "fs.utimesSync",
   "fs.futimesSync",
