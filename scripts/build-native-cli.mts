@@ -152,7 +152,12 @@ if (target === null || target.platform === "wasi")
 // Release executables use the runtime pack's libc baseline, even when the
 // build host has a newer libc. Sanitizer builds use the host's sanitizer SDK,
 // and instrumented builds the host compiler driver's profile runtime.
-if (target.name.endsWith("-gnu") && !sanitize && profileGenerate === undefined) {
+if (
+  target.name.endsWith("-gnu") &&
+  !sanitize &&
+  profileGenerate === undefined &&
+  process.env["SCRIPTC_NATIVE_HOST_LIBC"] !== "1"
+) {
   const architecture = target.architecture === "x64" ? "x86_64" : "aarch64";
   process.env["SCRIPTC_TARGET"] = `${architecture}-linux-gnu.2.34`;
   target = nativeCodegenTarget()!;
@@ -254,45 +259,71 @@ const ffi = join(seed, "compiler.ffi.json");
 writeFileSync(ffi, JSON.stringify({ ffi_format: 6, functions, libraries }, null, 2) + "\n");
 const executable = join(bin, "scriptc" + target.outputSuffixes.exe);
 const strip = process.env["SCRIPTC_NATIVE_KEEP_SYMBOLS"] !== "1";
-const result = await compile(join(root, "packages/compiler/src/native/cli.ts"), {
-  outDir: seed,
-  outPath: executable,
-  backend: "llvm",
-  optimization,
-  strip,
-  ffiProfilePath: ffi,
-  sanitize,
-  ...(profileGenerate === undefined ? {} : { profileGenerate }),
-  ...(profileUse === undefined ? {} : { profileUse }),
-  ...(functionLayout === undefined ? {} : { functionLayout }),
-  // Built from a lowering another job did: only paths, the FFI manifest's
-  // object names and the host environment differ, and this job's checkout is
-  // the same commit the lowering job read.
-  ...(loweredIn === undefined
-    ? {}
-    : { fromLowered: loweredIn, fromLoweredAccept: ["options", "inputs"] as const }),
-  // Most of the compiler's runs are short (an unchanged rebuild takes tens of
-  // milliseconds), and a run maps every 2 MiB text window it touches whole. Text
-  // on 4 KiB pages keeps an unchanged rebuild at about a third of the peak RSS,
-  // and builds of tsc-ts take the same time. Executables the compiler builds
-  // keep huge text.
-  hugeText: false,
-  emitIr: process.env["SCRIPTC_NATIVE_EMIT_IR"] === "1",
-});
-if (!result.ok)
-  throw new Error(
-    result.diagnostics
-      .map(
-        (item) =>
-          `${item.loc ? `${item.loc.file}:${item.loc.start}: ` : ""}${item.code}: ${item.message}`,
-      )
-      .join("\n"),
-  );
-// How well the profile still describes the compiler. The profile matches
-// builds laid out like the instrumented build; a build with another layout
-// (the bootstrap seed uses none) matches fewer functions however fresh the
-// profile is, so its summary is printed without a warning.
-const match = useProfile && "artifact" in result ? result.artifact.profileMatch : undefined;
+const bootstrapCompiler = process.env["SCRIPTC_BOOTSTRAP_COMPILER"]?.trim();
+let match:
+  | {
+      annotated: number;
+      mismatched: number;
+      missing: number;
+      recovered: number;
+      unknownPartitions?: number;
+    }
+  | undefined;
+if (bootstrapCompiler !== undefined && bootstrapCompiler !== "") {
+  const args = [
+    "build",
+    join(root, "packages/compiler/src/native/cli.ts"),
+    "-o",
+    executable,
+    "--optimization",
+    optimization,
+    ...(strip ? ["--strip"] : []),
+    "--ffi",
+    ffi,
+    "--no-dynamic-tier-warning",
+    "--no-copy-warning",
+    "--no-key-order-warning",
+    ...(profileUse !== undefined ? ["--profile-use", profileUse] : []),
+  ];
+  execFileSync(bootstrapCompiler, args, { stdio: "inherit", env: process.env });
+} else {
+  const result = await compile(join(root, "packages/compiler/src/native/cli.ts"), {
+    outDir: seed,
+    outPath: executable,
+    backend: "llvm",
+    optimization,
+    strip,
+    ffiProfilePath: ffi,
+    sanitize,
+    ...(profileGenerate === undefined ? {} : { profileGenerate }),
+    ...(profileUse === undefined ? {} : { profileUse }),
+    ...(functionLayout === undefined ? {} : { functionLayout }),
+    // Built from a lowering another job did: only paths, the FFI manifest's
+    // object names and the host environment differ, and this job's checkout is
+    // the same commit the lowering job read.
+    ...(loweredIn === undefined
+      ? {}
+      : { fromLowered: loweredIn, fromLoweredAccept: ["options", "inputs"] as const }),
+    // Most of the compiler's runs are short (an unchanged rebuild takes tens of
+    // milliseconds), and a run maps every 2 MiB text window it touches whole. Text
+    // on 4 KiB pages keeps an unchanged rebuild at about a third of the peak RSS,
+    // and builds of tsc-ts take the same time. Executables the compiler builds
+    // keep huge text.
+    hugeText: false,
+    emitIr: process.env["SCRIPTC_NATIVE_EMIT_IR"] === "1",
+  });
+  if (!result.ok)
+    throw new Error(
+      result.diagnostics
+        .map(
+          (item) =>
+            `${item.loc ? `${item.loc.file}:${item.loc.start}: ` : ""}${item.code}: ${item.message}`,
+        )
+        .join("\n"),
+    );
+  match = useProfile && "artifact" in result ? result.artifact.profileMatch : undefined;
+}
+
 if (match !== undefined) {
   // The record beside the profile says how much of it the build that collected
   // it no longer matched; a build past that by more than the share fails the

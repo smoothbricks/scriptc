@@ -192,6 +192,45 @@ export function emitNativeObject(options: {
   };
 }
 
+/** Links reached library-flavor runtime bitcode units into a kept-export
+ * module via the helper's `link-support` subcommand. */
+export function linkNativeSupportTool(options: {
+  executable: string;
+  packageRoot: string;
+  compilerVersion: string;
+  target: NativeTargetSpec;
+  helper: NativeHelperSpec;
+  server?: string | null;
+  inputPath: string;
+  outputPath: string;
+  bitcodePaths: readonly string[];
+  fileType?: "ir" | "bc";
+  verified?: NativeHelperVerification;
+}): void {
+  verifyNativeHelper(options);
+  const fileType = options.fileType ?? "ir";
+  if (fileType !== "ir" && !helperHasFeature(options, "link-support-filetype")) {
+    throw new Error("the installed LLVM native helper does not support 'link-support --filetype'");
+  }
+  const helperTarget =
+    options.target.llvmTriple === "wasm32-unknown-unknown" &&
+    !nativeHelperVersion(options).supported_targets.includes("wasm32-unknown-unknown")
+      ? "wasm32-unknown-wasi"
+      : options.target.llvmTriple;
+  runHelperTool(options.server ?? null, options.executable, [
+    "link-support",
+    "--input",
+    options.inputPath,
+    "--output",
+    options.outputPath,
+    "--target",
+    helperTarget,
+    ...(fileType === "ir" ? [] : ["--filetype", fileType]),
+    ...options.bitcodePaths.flatMap((unit) => ["--bitcode", unit]),
+  ]);
+  requireNativeArtifact(options.outputPath);
+}
+
 /** Divides one LLVM module into independently compilable text modules with
  * the helper's text partitioner. Returns null when the helper predates the
  * `partition` command; a module outside the partitioner's grammar throws its

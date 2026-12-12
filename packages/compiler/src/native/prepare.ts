@@ -464,10 +464,11 @@ function nativeFrontendInputs(
   toolchain: NativeToolchain,
 ): Record<string, unknown> | null {
   if (usesLoweredProgram(options) || provenanceSources() !== null) return null;
+  const { facts: _facts, fromModule: _fromModule, ...serializableOptions } = options;
   return {
     schema: 1,
     entry,
-    options: { ...options, facts: undefined },
+    options: serializableOptions,
     facts: options.facts === undefined ? null : contentDigest(options.facts.identity),
     ffi,
     implementation: implementationIdentity(toolchain),
@@ -618,19 +619,6 @@ export function prepareNativeExecutable(
     return {
       ok: false,
       diagnostics: [nativeCodegenDiag("SC3002", keptExportRefusal, entry)],
-      sourceTexts: new Map(),
-    };
-  }
-  if (!borrowed && options.supportClosure === true) {
-    return {
-      ok: false,
-      diagnostics: [
-        nativeCodegenDiag(
-          "SC3002",
-          "--support-closure linking in prepareNativeExecutable is only supported for borrowed frontends whose caller runs link-support",
-          entry,
-        ),
-      ],
       sourceTexts: new Map(),
     };
   }
@@ -1021,13 +1009,14 @@ export function prepareNativeLibrary(
   let key: string | null = null;
   if (cache !== null && provenanceSources() === null) {
     try {
+      const { facts: _libFacts, ...serializableLibOptions } = options;
       key = contentDigest(
         JSON.stringify({
           schema: 1,
           kind: "library",
           entry: profile.entry,
           profile: profile.profileBytes,
-          options: { ...options, facts: undefined },
+          options: serializableLibOptions,
           ...(proofs === undefined
             ? {}
             : {

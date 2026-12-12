@@ -1,0 +1,835 @@
+/** Embeddable C-ABI entrypoint for running scriptc's borrowed-program frontend,
+ * IR lowering, contract verification, and LLVM IR emission inside a host
+ * process (Go, Rust, C, or STS) without spawning Node.js or tsc-ts.
+ *
+ * Metadata is returned as compact UTF-8 JSON (`scriptcEmbedCopyMeta`), and
+ * emitted LLVM IR parts are streamed directly into caller-owned memory
+ * (`scriptcEmbedCopyLlvmAt`) with zero intermediate concatenation copies. */
+import { SHARE_ENV } from "node:worker_threads";
+import type { Int32 } from "@scriptc/types";
+import { borrowTs7Program } from "../frontend/ts7/program-host.js";
+import { borrowFrontend, runFrontend, type ProgramLoader } from "../frontend/pipeline.js";
+import { borrowModuleResolution, type BorrowedModuleResolver } from "../frontend/program.js";
+import { setNpmStaticPackages, setProgramDefines } from "../frontend/npm-static.js";
+import { setProjectPathMappings, setProjectRealm } from "../frontend/resolve.js";
+import { resetShapeOverlay } from "../frontend/shape-inference/index.js";
+import { configurePackageShims } from "../frontend/package-shims.js";
+import { configureTypePatches } from "../frontend/type-patches/layer.js";
+import { resetDeclBoundaryOrigins } from "../frontend/decl-projection.js";
+import { resetDeclOriginVersions } from "../frontend/lowering/decl-origin.js";
+import { markFrontendInputsUnstable } from "../frontend/input-tracker.js";
+import { FrontendServices } from "../frontend/services.js";
+import { validateModule } from "../ir/validate.js";
+import { checkContracts, keepsColumnLists } from "../contracts/check.js";
+import { emitLlvmModuleParts, lowRegionTarget } from "../backend/llvm/emitter.js";
+import { initBodySymbols } from "../backend/llvm/emit-module.js";
+import { setDeclarationRoot } from "../frontend/dts-paths.js";
+import { loadFfiProfile } from "../ffi/ffi-manifest.js";
+import { NATIVE_TARGETS, selectNativeTarget } from "../backend/targets.js";
+import { LIB_RUNTIME_SOURCES } from "../backend/native/runtime-sources.js";
+import { blake3 } from "../blake3.js";
+import { declaresRuntimeSymbol } from "../executable/prepare.js";
+import { moduleLibAsyncSurface } from "../library/ir-policy.js";
+import { libAsyncSurfaceDiag } from "../diagnostics/diagnostic.js";
+import { moduleRuntimeFeatures, type RuntimeFeatures } from "../ir/runtime-features.js";
+import type {
+  AccessSite,
+  ByteSearchFact,
+  EntryFact,
+  EntryRequirements,
+  FactsRefusal,
+  FunctionFacts,
+  FunctionSite,
+  LoopSite,
+  ModuleFacts,
+  ProvenFacts,
+  SourceBytes,
+} from "../contracts/facts.js";
+import type { Ts7ReportedProjectData } from "../frontend/ts7/session.js";
+
+declare const SCRIPTC_EMBED_RUNTIME_DIGEST: string | undefined;
+
+declare function scriptcEmbedQueryLen(method: string, payload: Uint8Array, len: number): number;
+declare function scriptcEmbedQueryCopy(dst: Uint8Array, len: number): number;
+declare function scriptcEmbedResolveModule(
+  from: string,
+  spec: string,
+  kind: string,
+  dst: Uint8Array,
+  cap: number,
+): number;
+declare function scriptcEmbedReadPackageJson(path: string, dst: Uint8Array, cap: number): number;
+declare function scriptcEmbedFactsModuleLen(
+  file: string,
+  digest: Uint8Array,
+  digestLen: number,
+): number;
+declare function scriptcEmbedFactsModuleCopy(dst: Uint8Array, len: number): number;
+declare function scriptcEmbedFork(): number;
+declare function scriptcEmbedExit(code: number): void;
+declare function scriptcEmbedWait(pid: number): number;
+declare function scriptcEmbedExited(): number;
+
+interface EmbedLowerRequest {
+  readonly entryPath: string;
+  readonly snapshotId: number;
+  readonly project: Ts7ReportedProjectData;
+  readonly keepExports: boolean;
+  readonly ltoExports: boolean;
+  readonly exportInit: string;
+  readonly supportClosure?: boolean;
+  readonly threadInstances?: boolean;
+  readonly target?: string;
+  readonly artifactOrigins: boolean;
+  readonly ffiProfilePath: string;
+  readonly declarationRoot?: string;
+  readonly define?: Readonly<Record<string, string>>;
+  readonly emitWorkers?: number;
+}
+
+interface EmbedLowerDiag {
+  readonly code: string;
+  readonly message: string;
+}
+
+interface EmbedLowerTimings {
+  readonly frontendMs: number;
+  readonly lowerMs: number;
+  readonly validateMs: number;
+  readonly contractsMs: number;
+  readonly emitLlvmMs: number;
+  readonly supportMs: number;
+}
+
+interface EmbedLowerMeta {
+  readonly ok: boolean;
+  readonly initBodies: readonly string[];
+  readonly llvmTriple: string;
+  readonly supportSources: readonly string[];
+  readonly supportFlags: readonly string[];
+  readonly runtimeDigest: string;
+  readonly diagnostics: readonly EmbedLowerDiag[];
+  readonly error: string;
+  readonly timings?: EmbedLowerTimings;
+}
+
+const RUNTIME_SRC_DIGEST: string =
+  typeof SCRIPTC_EMBED_RUNTIME_DIGEST === "string" ? SCRIPTC_EMBED_RUNTIME_DIGEST : "";
+
+// Mirrors libraryRuntimeBuild unit order and flags 1-for-1.
+function collectSupportClosurePlan(
+  features: RuntimeFeatures,
+  platform: string,
+  isMusl: boolean,
+  runtimeCompileDefines: readonly string[],
+  threadInstances: boolean,
+): { readonly sources: string[]; readonly flags: string[] } {
+  const seen = new Set<string>();
+  const sources: string[] = [];
+  const add = (name: string): void => {
+    if (!seen.has(name)) {
+      seen.add(name);
+      sources.push(name);
+    }
+  };
+  for (let i = 0; i < LIB_RUNTIME_SOURCES.length; i += 1) {
+    add(LIB_RUNTIME_SOURCES[i]!);
+  }
+  if (platform === "win32") add("scr_win.c");
+  if (isMusl) add("scr_musl.c");
+  if (features.assert || features.symbol) add("scr_assert.c");
+  if (features.inspect || features.assertIfErrorDyn) {
+    add("scr_inspect.c");
+    add("scr_console_native.c");
+    add("scr_util_style.c");
+  }
+  if (features.symbol) add("scr_symbol.c");
+  if (features.assert && features.bigint) add("scr_bigint_assert.c");
+  if (features.emitter) {
+    add("scr_events_emitter.c");
+    add("scr_dyn_handle.c");
+  }
+  if (features.dynInvoke) add("scr_dyn_invoke.c");
+  if (features.dynInvoke && features.dynBuffer) add("scr_bytes_dyn.c");
+  if (features.dynTier) {
+    add("scr_js_value.c");
+    add("scr_js_object.c");
+  }
+  if (features.hostAbsentGlobals) add("scr_global_host_absent.c");
+  if (features.mutableBuffers) add("scr_js_buffers.c");
+  if (features.x509) add("scr_x509.c");
+  if (features.copying) add("scr_copying.c");
+  if (features.recordSourceGet) add("scr_record_source_get.c");
+  if (features.arrJoinStr) add("scr_arr_join_str.c");
+  if (features.declAdopt) add("scr_decl_adopt.c");
+  if (features.classTestPrototype) add("scr_dyn_class_test.c");
+
+  const flags: string[] = [
+    "-std=c11",
+    ...runtimeCompileDefines.map((define) => "-D" + define),
+    "-O2",
+    ...(platform === "linux" ? ["-ffunction-sections", "-fdata-sections"] : []),
+    "-fno-math-errno",
+    "-fno-strict-aliasing",
+    "-Wno-deprecated-declarations",
+    "-DSCR_LIB",
+    ...(threadInstances ? ["-DSCR_THREAD_INSTANCES"] : []),
+  ];
+  if (features.legacyTextDecoder) flags.push("-DSCR_TEXT_DECODER_LEGACY");
+  if (features.bigintBytes || features.mutableBuffers) flags.push("-DSCR_JS_OBJECT_MODEL");
+  if (features.fnMemberProps) flags.push("-DSCR_FN_MEMBER_PROPS");
+  if (features.assertIfErrorDyn) flags.push("-DSCR_ASSERT_INSPECT_OPS");
+  if (features.hostAbsentGlobals) flags.push("-DSCR_GLOBAL_HOST_ABSENT");
+  return { sources, flags };
+}
+
+interface BorrowSpan {
+  readonly startByte: number;
+  readonly endByte: number;
+  readonly line: number;
+  readonly col: number;
+}
+
+interface BorrowAccess {
+  readonly span: BorrowSpan;
+  readonly kind: string;
+  readonly receiver: string;
+  readonly width: number;
+}
+
+interface BorrowByteSearch {
+  readonly span: BorrowSpan;
+  readonly accessKind: string;
+  readonly receiver: string;
+  readonly base: string;
+  readonly end: string;
+  readonly needle: string;
+  readonly width: number;
+  readonly tail: number;
+}
+
+interface BorrowExprRange {
+  readonly span: BorrowSpan;
+  readonly min: number;
+  readonly max: number;
+}
+
+type ExtendedFunctionFacts = FunctionFacts & {
+  readonly exprRange?: (site: SourceBytes) => { readonly min: number; readonly max: number } | undefined;
+};
+
+interface BorrowFunctionEntry {
+  readonly name: string;
+  readonly span: BorrowSpan;
+  readonly facts: ExtendedFunctionFacts;
+}
+
+function sameSpan(a: SourceBytes, b: SourceBytes): boolean {
+  return a.startByte === b.startByte && a.endByte === b.endByte;
+}
+
+class FactsReader {
+  pos = 0;
+  readonly buf: Uint8Array;
+  constructor(buf: Uint8Array) {
+    this.buf = buf;
+  }
+  u8(): number {
+    const v = this.buf[this.pos] ?? 0;
+    this.pos += 1;
+    return v;
+  }
+  u32(): number {
+    const b0 = this.buf[this.pos] ?? 0;
+    const b1 = this.buf[this.pos + 1] ?? 0;
+    const b2 = this.buf[this.pos + 2] ?? 0;
+    const b3 = this.buf[this.pos + 3] ?? 0;
+    this.pos += 4;
+    return (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) >>> 0;
+  }
+  str(): string {
+    const len = this.u32();
+    const out = Buffer.from(this.buf.buffer, this.buf.byteOffset + this.pos, len).toString("utf8");
+    this.pos += len;
+    return out;
+  }
+  span(): BorrowSpan {
+    return { startByte: this.u32(), endByte: this.u32(), line: this.u32(), col: this.u32() };
+  }
+}
+
+function decodeBorrowedModuleFacts(r: FactsReader): ModuleFacts {
+  const fnCount = r.u32();
+  const functions: BorrowFunctionEntry[] = [];
+  for (let i = 0; i < fnCount; i += 1) {
+    const name = r.str();
+    const span = r.span();
+    const flags = r.u8();
+    const checkFree = (flags & 1) !== 0;
+    const exportInto = (flags & 2) !== 0;
+    let requirements: EntryRequirements | null = null;
+    if ((flags & 4) !== 0) {
+      const established = r.u8() !== 0;
+      const factCount = r.u32();
+      const entryFacts: EntryFact[] = [];
+      let valid = true;
+      for (let j = 0; j < factCount; j += 1) {
+        const kind = r.u8();
+        const paramIndex = r.u32();
+        if (kind === 1) {
+          entryFacts.push({ kind: "nonNeg", paramIndex });
+        } else if (kind === 2) {
+          const offset = r.u32();
+          const shift = r.u8();
+          const bytesParamIndex = r.u32();
+          const byteLength = r.u8() !== 0;
+          entryFacts.push({
+            kind: "leBytesLength",
+            paramIndex,
+            offset,
+            shift,
+            bytesParamIndex,
+            byteLength,
+          });
+        } else {
+          valid = false;
+        }
+      }
+      requirements = valid
+        ? { established, facts: entryFacts }
+        : { established: false, facts: [] };
+    }
+    const disjointCount = r.u32();
+    const disjointParams: (readonly [number, number])[] = [];
+    for (let j = 0; j < disjointCount; j += 1) {
+      disjointParams.push([r.u32(), r.u32()] as const);
+    }
+    const accessCount = r.u32();
+    const accesses: BorrowAccess[] = [];
+    for (let j = 0; j < accessCount; j += 1) {
+      accesses.push({ span: r.span(), kind: r.str(), receiver: r.str(), width: r.u32() });
+    }
+    const divisorCount = r.u32();
+    const divisors: BorrowSpan[] = [];
+    for (let j = 0; j < divisorCount; j += 1) divisors.push(r.span());
+    const stepLocalCount = r.u32();
+    const stepLocals: BorrowSpan[] = [];
+    for (let j = 0; j < stepLocalCount; j += 1) stepLocals.push(r.span());
+    const searchCount = r.u32();
+    const searches: BorrowByteSearch[] = [];
+    for (let j = 0; j < searchCount; j += 1) {
+      searches.push({
+        span: r.span(),
+        accessKind: r.str(),
+        receiver: r.str(),
+        base: r.str(),
+        end: r.str(),
+        needle: r.str(),
+        width: r.u32(),
+        tail: r.u8(),
+      });
+    }
+    const exprRangeCount = r.u32();
+    const exprRanges: BorrowExprRange[] = [];
+    for (let j = 0; j < exprRangeCount; j += 1) {
+      exprRanges.push({
+        span: r.span(),
+        min: Number(r.str()),
+        max: Number(r.str()),
+      });
+    }
+    const facts: ExtendedFunctionFacts = {
+      checkFree,
+      ...(exportInto ? { exportInto: true } : {}),
+      requirements,
+      disjointParams,
+      inBounds(site: AccessSite): boolean {
+        let matched = false;
+        for (const access of accesses) {
+          if (
+            access.kind !== site.kind ||
+            access.width !== site.width ||
+            !site.receiver.includes(access.receiver)
+          ) {
+            continue;
+          }
+          const covers =
+            sameSpan(access.span, site) ||
+            (site.statement &&
+              access.span.startByte === site.startByte &&
+              access.span.endByte <= site.endByte);
+          if (!covers) continue;
+          if (matched) return false;
+          matched = true;
+        }
+        return matched;
+      },
+      nonZero(site: SourceBytes): boolean {
+        for (const d of divisors) {
+          if (sameSpan(d, site)) return true;
+        }
+        return false;
+      },
+      stepLocal(site: SourceBytes): boolean {
+        for (const s of stepLocals) {
+          if (sameSpan(s, site)) return true;
+        }
+        return false;
+      },
+      byteSearch(site: LoopSite): ByteSearchFact | undefined {
+        let fact: ByteSearchFact | undefined;
+        for (const search of searches) {
+          if (
+            !sameSpan(search.span, site) ||
+            search.accessKind !== site.kind ||
+            search.receiver !== site.receiver ||
+            search.base !== site.base ||
+            search.end !== site.end ||
+            search.needle !== site.needle
+          ) {
+            continue;
+          }
+          if (fact !== undefined) return undefined;
+          const width = search.width === 4 || search.width === 16 ? search.width : undefined;
+          const tail = search.tail === 1 ? "proven" : search.tail === 2 ? "selector" : undefined;
+          if (width === undefined || tail === undefined) return undefined;
+          fact = { width, tail };
+        }
+        return fact;
+      },
+      exprRange(site: SourceBytes): { readonly min: number; readonly max: number } | undefined {
+        let found: { readonly min: number; readonly max: number } | undefined;
+        for (const er of exprRanges) {
+          if (!sameSpan(er.span, site)) continue;
+          if (found !== undefined) return undefined;
+          if (!Number.isSafeInteger(er.min) || !Number.isSafeInteger(er.max) || er.min > er.max)
+            return undefined;
+          found = { min: er.min, max: er.max };
+        }
+        return found;
+      },
+    };
+    functions.push({ name, span, facts });
+  }
+  return {
+    function(site: FunctionSite): FunctionFacts | undefined {
+      const pick = (candidates: readonly BorrowFunctionEntry[]): BorrowFunctionEntry | undefined => {
+        if (candidates.length <= 1) return candidates[0];
+        const named = candidates.filter((fn) => site.names.includes(fn.name));
+        return named.length === 1 ? named[0] : undefined;
+      };
+      const exact = pick(functions.filter((fn) => sameSpan(fn.span, site)));
+      if (exact !== undefined || site.method) return exact?.facts;
+      return pick(
+        functions.filter((fn) => fn.span.line === site.line && fn.span.col === site.col),
+      )?.facts;
+    },
+  };
+}
+
+function buildBorrowedProvenFacts(identity: Uint8Array): ProvenFacts {
+  return {
+    identity,
+    module(file: string, text: string): ModuleFacts | FactsRefusal | undefined {
+      const digest = blake3(text);
+      const n = scriptcEmbedFactsModuleLen(file, digest, digest.length);
+      if (n <= 0) {
+        if (n < 0) throw new Error("borrowed proven facts lookup failed for: " + file);
+        return undefined;
+      }
+      const buf = new Uint8Array(n);
+      const copied = scriptcEmbedFactsModuleCopy(buf, n);
+      if (copied < 0) throw new Error("borrowed proven facts copy failed for: " + file);
+      const r = new FactsReader(buf);
+      const tag = r.u8();
+      if (tag === 1) return { refused: r.str() };
+      if (tag === 2) return decodeBorrowedModuleFacts(r);
+      return undefined;
+    },
+  };
+}
+
+const EMPTY_STRS: readonly string[] = [];
+const EMPTY_DIAGS: readonly EmbedLowerDiag[] = [];
+const EMPTY_BYTES = new Uint8Array(0);
+
+let lastMetaBytes: Uint8Array = EMPTY_BYTES;
+let lastLlvmParts: readonly string[] = EMPTY_STRS;
+let lastLlvmTotalBytes: Int32 = 0;
+
+function storeMeta(meta: EmbedLowerMeta, llvmParts: readonly string[]): Int32 {
+  const metaJson = JSON.stringify(meta);
+  const metaLen = Buffer.byteLength(metaJson, "utf8");
+  const metaBuf = new Uint8Array(metaLen);
+  Buffer.from(metaBuf.buffer, metaBuf.byteOffset, metaBuf.byteLength).write(metaJson, 0, "utf8");
+  lastMetaBytes = metaBuf;
+  lastLlvmParts = llvmParts;
+  let total = 0;
+  for (let i = 0; i < llvmParts.length; i += 1) {
+    total += Buffer.byteLength(llvmParts[i]!, "utf8");
+  }
+  lastLlvmTotalBytes = total | 0;
+  return 0;
+}
+
+function setEmbedError(message: string): Int32 {
+  return storeMeta(
+    {
+      ok: false,
+      initBodies: EMPTY_STRS,
+      llvmTriple: "",
+      supportSources: EMPTY_STRS,
+      supportFlags: EMPTY_STRS,
+      runtimeDigest: "",
+      diagnostics: EMPTY_DIAGS,
+      error: message,
+    },
+    EMPTY_STRS,
+  );
+}
+
+function setEmbedDiagnostics(diagnostics: readonly EmbedLowerDiag[]): Int32 {
+  return storeMeta(
+    {
+      ok: false,
+      initBodies: EMPTY_STRS,
+      llvmTriple: "",
+      supportSources: EMPTY_STRS,
+      supportFlags: EMPTY_STRS,
+      runtimeDigest: "",
+      diagnostics,
+      error: "",
+    },
+    EMPTY_STRS,
+  );
+}
+
+export function scriptcEmbedLowerBorrowed(
+  reqBytes: Uint8Array,
+  reqLen: Int32,
+  factsIdentity: Uint8Array,
+  factsIdentityLen: Int32,
+): Int32 {
+  lastMetaBytes = EMPTY_BYTES;
+  lastLlvmParts = EMPTY_STRS;
+  lastLlvmTotalBytes = 0;
+  try {
+    const reqJson = Buffer.from(reqBytes.buffer, reqBytes.byteOffset, reqLen).toString("utf8");
+    const req = JSON.parse(reqJson) as EmbedLowerRequest;
+    setDeclarationRoot(
+      req.declarationRoot !== undefined && req.declarationRoot !== ""
+        ? req.declarationRoot
+        : "/__scriptc_borrowed_decls__",
+    );
+
+    const hostName =
+      process.platform === "darwin"
+        ? process.arch === "arm64"
+          ? "macos-arm64"
+          : "macos-x64"
+        : process.platform === "linux"
+          ? process.arch === "arm64"
+            ? "linux-arm64-gnu"
+            : "linux-x64-gnu"
+          : "windows-x64-msvc";
+    const hostSpec = NATIVE_TARGETS.find((item) => item.name === hostName) ?? NATIVE_TARGETS[0]!;
+    const target = selectNativeTarget(
+      req.target ?? process.env["SCRIPTC_TARGET"] ?? "",
+      hostSpec,
+      hostSpec.platform,
+    );
+    if (target === null) {
+      return setEmbedError("unsupported native target");
+    }
+
+    let ffiFuncs = undefined;
+    if (req.ffiProfilePath !== "") {
+      const loaded = loadFfiProfile(req.ffiProfilePath);
+      if (!loaded.ok) {
+        return setEmbedDiagnostics(
+          loaded.diagnostics.map((d) => ({ code: d.code, message: d.message })),
+        );
+      }
+      ffiFuncs = loaded.profile.functions;
+    }
+
+    let provenFacts: ProvenFacts | undefined;
+    if (factsIdentityLen > 0) {
+      const identity = new Uint8Array(factsIdentityLen);
+      for (let i = 0; i < factsIdentityLen; i += 1) identity[i] = factsIdentity[i]!;
+      provenFacts = buildBorrowedProvenFacts(identity);
+    }
+
+    const query = (method: string, payload: Uint8Array): Uint8Array => {
+      const n = scriptcEmbedQueryLen(method, payload, payload.length);
+      if (n < 0) {
+        const errLen = (-n - 1) | 0;
+        let errText = "borrowed ts7 query failed: " + method;
+        if (errLen > 0) {
+          const errBuf = new Uint8Array(errLen);
+          const copied = scriptcEmbedQueryCopy(errBuf, errLen);
+          if (copied > 0) {
+            errText = Buffer.from(errBuf.buffer, errBuf.byteOffset, copied).toString("utf8");
+          }
+        }
+        throw new Error(errText);
+      }
+      const out = new Uint8Array(n);
+      if (n > 0) {
+        const copied = scriptcEmbedQueryCopy(out, n);
+        if (copied < 0) throw new Error("borrowed ts7 query copy failed: " + method);
+      }
+      return out;
+    };
+
+    const program = borrowTs7Program(req.snapshotId, req.project, query);
+    const services = new FrontendServices(() => {
+      throw new Error("borrowed lowering does not spawn a ts7 parser");
+    });
+    const pathBuf = new Uint8Array(65536);
+    try {
+      const resolveBorrowedModule: BorrowedModuleResolver = (from, spec, kind) => {
+        const n = scriptcEmbedResolveModule(from.fileName, spec, kind, pathBuf, pathBuf.length);
+        if (n <= 0) return null;
+        const resolved = Buffer.from(pathBuf.buffer, pathBuf.byteOffset, n).toString("utf8");
+        return program.getSourceFile(resolved) ?? null;
+      };
+      const hasDefines = req.define !== undefined && Object.keys(req.define).length > 0;
+      const tFe0 = Date.now();
+      const fe = hasDefines
+        ? (() => {
+            const entry = program.getSourceFile(req.entryPath);
+            if (entry === undefined) {
+              throw new Error("entry is not in the supplied TypeScript program: " + req.entryPath);
+            }
+            markFrontendInputsUnstable("the caller supplied the TypeScript program");
+            resetShapeOverlay();
+            configurePackageShims(entry.fileName);
+            configureTypePatches(entry.fileName, (path, text, kind) =>
+              services.parse(path, text, kind),
+            );
+            resetDeclBoundaryOrigins();
+            resetDeclOriginVersions();
+            const noPackages: string[] = [];
+            setNpmStaticPackages(noPackages);
+            setProgramDefines(req.define);
+            const release = borrowModuleResolution(program, resolveBorrowedModule);
+            const load: ProgramLoader = () => {
+              setProjectRealm(entry.fileName);
+              setProjectPathMappings(null);
+              return {
+                program,
+                entry,
+                moduleOrder: [],
+                configDiags: [],
+                externalTypes: new Map(),
+                externalTypeSpecifiersByFile: new Map(),
+                projectWorld: () => program,
+                projectCheckJs: program.getCompilerOptions().checkJs ?? false,
+                parameterPropertiesFirst: new Set<string>(),
+                services,
+                dispose: release,
+              };
+            };
+            try {
+              return runFrontend(entry.fileName, load, undefined, undefined, noPackages, {
+                define: req.define!,
+              });
+            } catch (error) {
+              release();
+              throw error;
+            }
+          })()
+        : borrowFrontend(program, services, resolveBorrowedModule, {
+            paths: null,
+            parameterPropertiesFirst: new Set<string>(),
+            readPackageJson: (p: string) => {
+              const n = scriptcEmbedReadPackageJson(p, pathBuf, pathBuf.length);
+              if (n < 0) return null;
+              return Buffer.from(pathBuf.buffer, pathBuf.byteOffset, n).toString("utf8");
+            },
+          }).create(req.entryPath);
+      try {
+        const tLower0 = Date.now();
+        if (fe.preflight.length > 0) {
+          return setEmbedDiagnostics(
+            fe.preflight.map((d) => ({ code: d.code, message: d.message })),
+          );
+        }
+        const lowered = fe.lower(
+          {
+            ...(req.keepExports ? { keepExports: true } : {}),
+            ...(req.threadInstances === true ? { threadInstances: true } : {}),
+            targetPlatform: target.platform,
+            ...(ffiFuncs !== undefined ? { ffiImports: ffiFuncs } : {}),
+            ...(req.define !== undefined && Object.keys(req.define).length > 0
+              ? { define: req.define }
+              : {}),
+            tierMode: "static-only",
+          },
+          (m) => validateModule(m).length === 0,
+        );
+        const tVal0 = Date.now();
+        if (lowered.module === null) {
+          return setEmbedDiagnostics(
+            lowered.diagnostics.map((d) => ({ code: d.code, message: d.message })),
+          );
+        }
+        const validation = validateModule(lowered.module);
+        if (validation.length > 0) {
+          return setEmbedDiagnostics(
+            validation.map((v) => ({ code: "SC9000", message: v.message })),
+          );
+        }
+        const tContracts0 = Date.now();
+        const sourceTexts = fe.sourceTexts();
+        const proofsRequired = provenFacts !== undefined;
+        if (lowered.contracts || provenFacts !== undefined || keepsColumnLists(lowered.module)) {
+          const checked = checkContracts(lowered.module, lowered.contracts, sourceTexts, {
+            ...(provenFacts !== undefined ? { facts: provenFacts } : {}),
+            requireProofs: proofsRequired,
+          });
+          if (checked.diagnostics.length > 0) {
+            return setEmbedDiagnostics(
+              checked.diagnostics.map((d) => ({ code: d.code, message: d.message })),
+            );
+          }
+          if (checked.contracts) lowered.module.contracts = checked.contracts;
+        }
+        const tEmit0 = Date.now();
+        const emitWorkers =
+          req.emitWorkers !== undefined && Number.isFinite(req.emitWorkers) && req.emitWorkers > 1
+            ? Math.floor(req.emitWorkers)
+            : 1;
+        const runtimeFeaturesOut: { runtimeFeatures?: RuntimeFeatures } = {};
+        const parts = emitLlvmModuleParts(lowered.module, {
+          targetTriple: target.llvmTriple,
+          pointerBits: target.pointerBits,
+          wasi: target.platform === "wasi",
+          unwindAbi: target.platform === "linux",
+          lowRegion: lowRegionTarget(target.platform, false),
+          keepExports: req.keepExports,
+          omitMain: req.keepExports,
+          ltoExports: req.ltoExports,
+          ...(req.exportInit !== "" ? { exportInit: req.exportInit } : {}),
+          ...(req.supportClosure === true ? { supportClosure: true } : {}),
+          ...(provenFacts !== undefined ? { facts: provenFacts, requireProofs: true } : {}),
+          ...(emitWorkers > 1
+            ? {
+                functionWorkers: emitWorkers,
+                forkPrimitives: {
+                  fork: () => scriptcEmbedFork(),
+                  exit: (code: number) => scriptcEmbedExit(code),
+                  wait: (pid: number) => scriptcEmbedWait(pid),
+                  exited: () => scriptcEmbedExited(),
+                },
+              }
+            : {}),
+          runtimeFeaturesOut,
+          sourceOrigins: true,
+          artifactOrigins: req.artifactOrigins,
+          positionSources: sourceTexts,
+        });
+        const tSupport0 = Date.now();
+        let supportSources: string[] = [];
+        let supportFlags: string[] = [];
+        if (req.supportClosure === true && declaresRuntimeSymbol(parts)) {
+          const asyncSurface = moduleLibAsyncSurface(lowered.module);
+          if (asyncSurface !== null) {
+            const diag = libAsyncSurfaceDiag(asyncSurface.surface, asyncSurface.loc);
+            return setEmbedDiagnostics([{ code: diag.code, message: diag.message }]);
+          }
+          const features =
+            runtimeFeaturesOut.runtimeFeatures ?? moduleRuntimeFeatures(lowered.module);
+          if (features.regex || features.zlib) {
+            return setEmbedDiagnostics([
+              {
+                code: "SC3002",
+                message:
+                  "a kept-export object links its runtime as bitcode, and the vendored regex and zlib engines have none: build a library archive (--lib) for a program that uses them",
+              },
+            ]);
+          }
+          const plan = collectSupportClosurePlan(
+            features,
+            target.platform,
+            target.name.includes("musl"),
+            target.runtimeCompileDefines,
+            req.threadInstances === true,
+          );
+          supportSources = plan.sources;
+          supportFlags = plan.flags;
+        }
+        const initBodies =
+          req.exportInit !== "" ? initBodySymbols(lowered.module, req.exportInit) : [];
+        const tPack0 = Date.now();
+        return storeMeta(
+          {
+            ok: true,
+            initBodies,
+            llvmTriple: target.llvmTriple,
+            supportSources,
+            supportFlags,
+            runtimeDigest: RUNTIME_SRC_DIGEST,
+            diagnostics: EMPTY_DIAGS,
+            error: "",
+            timings: {
+              frontendMs: Math.max(0, tLower0 - tFe0) >>> 0,
+              lowerMs: Math.max(0, tVal0 - tLower0) >>> 0,
+              validateMs: Math.max(0, tContracts0 - tVal0) >>> 0,
+              contractsMs: Math.max(0, tEmit0 - tContracts0) >>> 0,
+              emitLlvmMs: Math.max(0, tSupport0 - tEmit0) >>> 0,
+              supportMs: Math.max(0, tPack0 - tSupport0) >>> 0,
+            },
+          },
+          parts,
+        );
+      } finally {
+        fe.dispose();
+      }
+    } finally {
+      program.dispose();
+      services.close();
+    }
+  } catch (err) {
+    return setEmbedError(err instanceof Error ? err.message : String(err));
+  }
+}
+
+export function scriptcEmbedMetaLen(): Int32 {
+  return lastMetaBytes.length | 0;
+}
+
+export function scriptcEmbedCopyMeta(dst: Uint8Array, cap: Int32): Int32 {
+  const bytes = lastMetaBytes;
+  if (bytes.length > cap || bytes.length > dst.length) return -2;
+  dst.set(bytes);
+  return bytes.length | 0;
+}
+
+export function scriptcEmbedLlvmTotalLen(): Int32 {
+  return lastLlvmTotalBytes | 0;
+}
+
+export function scriptcEmbedCopyLlvmAt(dst: Uint8Array, offset: Int32, cap: Int32): Int32 {
+  const total = lastLlvmTotalBytes;
+  if (offset < 0 || cap < total || offset + total > dst.length) return -2;
+  if (total === 0) return 0;
+  const dstBuf = Buffer.from(dst.buffer, dst.byteOffset + offset, total);
+  let written = 0;
+  for (let i = 0; i < lastLlvmParts.length; i += 1) {
+    written += dstBuf.write(lastLlvmParts[i]!, written, "utf8");
+  }
+  return written | 0;
+}
+
+export function scriptcEmbedResetResult(): void {
+  lastMetaBytes = EMPTY_BYTES;
+  lastLlvmParts = EMPTY_STRS;
+  lastLlvmTotalBytes = 0;
+}
+
+/** Ensures the compiled object selects the thread-safe workers runtime ABI. */
+export function scriptcEmbedWorkerRuntimeMarker(): boolean {
+  return SHARE_ENV !== undefined;
+}

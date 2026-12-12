@@ -460,12 +460,15 @@ export function openNativeExecutableCache(
       if (realpathSync(dsymutil) !== "/usr/bin/dsymutil") return null;
       paths.push(dsymutil);
     }
+    const { facts: _facts, fromModule: _fromModule, ...serializableOptions } = options;
     const key = contentDigest(
       JSON.stringify({
         schema: 1,
         llvm: llvmDigest(),
         partitions,
-        options,
+        options: serializableOptions,
+        ...(options.facts === undefined ? {} : { facts: contentDigest(options.facts.identity) }),
+        ...(options.fromModule === undefined ? {} : { fromModule: options.fromModule.digest }),
         ...(options.optimization === "speed"
           ? { optimizationLevel: nativeProgramOptimizationLevel(options.optimization) }
           : {}),
