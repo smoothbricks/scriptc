@@ -39,6 +39,7 @@
   "files": [
     "index.js",
     "index.d.ts",
+    "copy-fd-range.js",
     "dual-run.js",
     "dual-run.d.ts",
     "dual-run-core.js",
