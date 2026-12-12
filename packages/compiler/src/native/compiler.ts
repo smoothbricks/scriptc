@@ -29,6 +29,7 @@ import { formatNativeLinkInfo } from "../backend/native-link-info-core.js";
 import {
   emitNativeObject,
   helperHasFeature,
+  linkNativeSupportTool,
   partitionNativeObject,
   requireNativeArtifact,
   runNativeTool,
@@ -77,6 +78,8 @@ import { setIslandBuildHost } from "../node-islands/host.js";
 import { scanModuleSyntax, sourceKindOf } from "../node-islands/tla-syntax.js";
 import { Ts7SourceParser } from "../frontend/ts7/source-parser.js";
 import { createNativeTs7Api } from "../frontend/ts7/native-api.js";
+import { declaresRuntimeSymbol } from "../executable/prepare.js";
+import { buildNativeSupportClosureBitcode } from "./support-closure.js";
 import { runProbe } from "../node-islands/probe-host.js";
 import { createComptimeEvaluator } from "../frontend/comptime.js";
 import { contentDigest, fileDigest, partsDigest, type NativeCache } from "./cache.js";
@@ -861,12 +864,83 @@ export class NativeCompiler {
       const digestLlvm = (): string => (llvmDigest ??= prepared.llvmDigest ?? partsDigest(llvm));
       const inputDirectory = join(stage, "input");
       mkdirSync(inputDirectory);
-      const llvmInput = outputKind === "llvm" ? stagedOutput : join(inputDirectory, "program.ll");
+      const writeInitBodiesIfRequested = (): ScrDiagnostic | null => {
+        if (
+          options.initBodiesPath === undefined ||
+          options.exportInit === undefined ||
+          prepared.initBodies === undefined
+        ) {
+          return null;
+        }
+        const artifact = statSync(output);
+        let taken: ReturnType<typeof statSync> | null = null;
+        try {
+          taken = statSync(options.initBodiesPath);
+        } catch {
+          taken = null;
+        }
+        if (taken !== null && taken.dev === artifact.dev && taken.ino === artifact.ino) {
+          return nativeCodegenDiag(
+            "SC3002",
+            "--init-bodies and -o name the same file: the list is written beside the artifact",
+            entry,
+          );
+        }
+        mkdirSync(dirname(options.initBodiesPath), { recursive: true });
+        const scratch = mkdtempSync(join(dirname(options.initBodiesPath), ".init-bodies-"));
+        try {
+          const pending = join(scratch, "list.json");
+          writeFileSync(pending, `${JSON.stringify(prepared.initBodies)}\n`);
+          renameSync(pending, options.initBodiesPath);
+        } finally {
+          rmSync(scratch, { recursive: true, force: true });
+        }
+        return null;
+      };
+      const needsSupportClosure =
+        options.supportClosure === true &&
+        (outputKind === "obj" || outputKind === "llvm" || outputKind === "asm") &&
+        declaresRuntimeSymbol(llvm);
+      let llvmInput =
+        outputKind === "llvm" && !needsSupportClosure
+          ? stagedOutput
+          : join(inputDirectory, "program.ll");
       // In slices: the module text is never encoded whole.
       writeTextPartsSync(llvmInput, llvm);
       timing("llvm-write");
+      if (needsSupportClosure) {
+        const bitcodePaths = await buildNativeSupportClosureBitcode(
+          toolchain,
+          features,
+          { optimization, threadInstances: options.threadInstances === true },
+          join(stage, "support-units"),
+          this.cache,
+        );
+        timing("support-bitcode");
+        const linkedOutput =
+          outputKind === "llvm" ? stagedOutput : join(inputDirectory, "support.bc");
+        linkNativeSupportTool({
+          executable: toolchain.helperExecutable,
+          packageRoot: toolchain.helperPackageRoot,
+          compilerVersion: toolchain.compilerVersion,
+          target: toolchain.target,
+          helper: toolchain.helper,
+          server: this.codegenServer,
+          inputPath: llvmInput,
+          outputPath: linkedOutput,
+          bitcodePaths,
+          fileType: outputKind === "llvm" ? "ir" : "bc",
+          ...this.helperVerification(),
+        });
+        timing("support-link");
+        llvmInput = linkedOutput;
+      }
       if (outputKind === "llvm") {
         renameSync(stagedOutput, output);
+        const initBodiesError = writeInitBodiesIfRequested();
+        if (initBodiesError !== null) {
+          return { ok: false, diagnostics: [initBodiesError], sourceTexts };
+        }
         return {
           ok: true,
           artifact: {
@@ -979,6 +1053,10 @@ export class NativeCompiler {
                   },
                 );
           renameSync(stagedOutput, output);
+          const initBodiesError = writeInitBodiesIfRequested();
+          if (initBodiesError !== null) {
+            return { ok: false, diagnostics: [initBodiesError], sourceTexts };
+          }
           return {
             ok: true,
             artifact: {

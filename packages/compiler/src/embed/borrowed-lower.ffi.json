@@ -1,0 +1,65 @@
+{
+  "ffi_format": 7,
+  "functions": [
+    {
+      "name": "scriptcEmbedQueryLen",
+      "symbol": "scriptc_embed_query_len",
+      "params": ["string", "bytes", "i32"],
+      "returns": "i32"
+    },
+    {
+      "name": "scriptcEmbedQueryCopy",
+      "symbol": "scriptc_embed_query_copy",
+      "params": ["mutable-bytes", "i32"],
+      "returns": "i32"
+    },
+    {
+      "name": "scriptcEmbedResolveModule",
+      "symbol": "scriptc_embed_resolve_module",
+      "params": ["string", "string", "string", "mutable-bytes", "i32"],
+      "returns": "i32"
+    },
+    {
+      "name": "scriptcEmbedReadPackageJson",
+      "symbol": "scriptc_embed_read_package_json",
+      "params": ["string", "mutable-bytes", "i32"],
+      "returns": "i32"
+    },
+    {
+      "name": "scriptcEmbedFactsModuleLen",
+      "symbol": "scriptc_embed_facts_module_len",
+      "params": ["string", "bytes", "i32"],
+      "returns": "i32"
+    },
+    {
+      "name": "scriptcEmbedFactsModuleCopy",
+      "symbol": "scriptc_embed_facts_module_copy",
+      "params": ["mutable-bytes", "i32"],
+      "returns": "i32"
+    },
+    {
+      "name": "scriptcEmbedFork",
+      "symbol": "scriptc_embed_fork",
+      "params": [],
+      "returns": "i32"
+    },
+    {
+      "name": "scriptcEmbedExit",
+      "symbol": "scriptc_embed_exit",
+      "params": ["i32"],
+      "returns": "void"
+    },
+    {
+      "name": "scriptcEmbedWait",
+      "symbol": "scriptc_embed_wait",
+      "params": ["i32"],
+      "returns": "i32"
+    },
+    {
+      "name": "scriptcEmbedExited",
+      "symbol": "scriptc_embed_exited",
+      "params": [],
+      "returns": "i32"
+    }
+  ]
+}
