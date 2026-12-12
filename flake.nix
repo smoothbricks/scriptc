@@ -267,7 +267,10 @@
         pkgName,
         buildScript,
         useZig ? false,
-      }:
+        hasIcu ? false,
+      }: let
+        needsZig = useZig || hasIcu;
+      in
         clangStdenv.mkDerivation {
           pname = "scriptc-${pkgName}";
           version = scriptcVersion;
@@ -288,7 +291,7 @@
               llvmPackages.llvm
               llvmPackages.bintools
             ]
-            ++ lib.optionals useZig [
+            ++ lib.optionals needsZig [
               zigPkg
             ];
 
@@ -305,13 +308,15 @@
 
             export SCRIPTC_LLVM_CODEGEN="${llvmHelper}/bin/scriptc-llvm-codegen"
             export SCRIPTC_BUILD_CROSS=1
+            ${lib.optionalString needsZig ''
+              export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global-cache"
+              export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local-cache"
+              mkdir -p "$ZIG_GLOBAL_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR"
+            ''}
             ${
               if useZig
               then ''
                 unset CC AR CXX LD NIX_CFLAGS_COMPILE NIX_LDFLAGS NIX_CXXSTDLIB_COMPILE NIX_CXXSTDLIB_LINK
-                export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global-cache"
-                export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local-cache"
-                mkdir -p "$ZIG_GLOBAL_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR"
               ''
               else ''
                 export PATH="${llvmPackages.clang}/bin:${llvmPackages.bintools}/bin:$PATH"
@@ -357,10 +362,12 @@
           runtime-darwin-arm64 = mkRuntimePack {
             pkgName = "runtime-darwin-arm64";
             buildScript = "packages/runtime-darwin-arm64/scripts/build.mjs";
+            hasIcu = true;
           };
           runtime-darwin-x64 = mkRuntimePack {
             pkgName = "runtime-darwin-x64";
             buildScript = "packages/runtime-darwin-x64/scripts/build.mjs";
+            hasIcu = true;
           };
         }
         // lib.optionalAttrs clangStdenv.hostPlatform.isLinux {
