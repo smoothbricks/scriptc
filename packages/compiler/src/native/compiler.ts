@@ -71,7 +71,13 @@ import {
   libraryWasmRefusal,
 } from "../library/prepare.js";
 import { clearFenceEvalCaches } from "../library/fence-eval.js";
-import { archiveNativeLibrary, localizeNativeLibrary, linkNativeWasmLibrary } from "./library.js";
+import {
+  archiveNativeLibrary,
+  canMergeNativePartitionObjects,
+  localizeNativeLibrary,
+  linkNativeWasmLibrary,
+  mergeNativePartitionObjects,
+} from "./library.js";
 import { compilerInstalledPackage, type NativeToolchain } from "./toolchain.js";
 import { setIslandBuildHost } from "../node-islands/host.js";
 import { declaresRuntimeSymbol } from "../executable/prepare.js";
@@ -502,9 +508,32 @@ export class NativeCompiler {
         : null;
     const split = llvm === null ? null : splitLlvmLibraryProgram(llvm);
     if (split === null) {
-      const partitions = library
-        ? 1
-        : nativeProgramPartitions(statSync(input).size, optimization === "dev");
+      if (library) {
+        const partitions = canMergeNativePartitionObjects(this.toolchain, optimization, false)
+          ? nativeProgramPartitions(statSync(input).size, optimization === "dev")
+          : 1;
+        if (partitions > 1) {
+          const partDir = join(stage, "lib-parts");
+          mkdirSync(partDir, { recursive: true });
+          const partBase = join(partDir, "part" + this.toolchain.target.outputSuffixes.obj);
+          const emitted = this.emitObject(
+            input,
+            partBase,
+            source,
+            optimization,
+            "obj",
+            partitions,
+            profile,
+            llvmDigest,
+          );
+          mergeNativePartitionObjects(this.toolchain, stage, emitted.paths, output);
+          return emitted.profileMatch === undefined
+            ? { paths: [output] }
+            : { paths: [output], profileMatch: emitted.profileMatch };
+        }
+        return this.emitObject(input, output, source, optimization, "obj", 1, profile, llvmDigest);
+      }
+      const partitions = nativeProgramPartitions(statSync(input).size, optimization === "dev");
       return this.emitObject(
         input,
         output,
@@ -937,6 +966,7 @@ export class NativeCompiler {
             optimization,
             stage,
           );
+          timing("native-object");
         } else if (outputKind === "exe") {
           const objects = this.emitProgramObject(
             llvmInput,
@@ -950,7 +980,34 @@ export class NativeCompiler {
           );
           programObjects = objects.paths;
           profileMatch = objects.profileMatch;
-        } else
+          timing("native-object");
+        } else if (
+          outputKind === "obj" &&
+          canMergeNativePartitionObjects(toolchain, optimization, options.strip === true)
+        ) {
+          const partitions = nativeProgramPartitions(statSync(llvmInput).size, optimization === "dev");
+          if (partitions > 1) {
+            const partDir = join(stage, "obj-parts");
+            mkdirSync(partDir, { recursive: true });
+            const partBase = join(partDir, "part" + target.outputSuffixes.obj);
+            const emitted = this.emitObject(
+              llvmInput,
+              partBase,
+              entry,
+              optimization,
+              "obj",
+              partitions,
+              undefined,
+              digestLlvm,
+            );
+            timing("native-object");
+            mergeNativePartitionObjects(toolchain, stage, emitted.paths, object);
+            timing("object-merge");
+          } else {
+            this.emitObject(llvmInput, object, entry, optimization, "obj", 1, undefined, digestLlvm);
+            timing("native-object");
+          }
+        } else {
           this.emitObject(
             llvmInput,
             object,
@@ -958,7 +1015,8 @@ export class NativeCompiler {
             optimization,
             outputKind === "asm" ? "asm" : "obj",
           );
-        timing("native-object");
+          timing("native-object");
+        }
         if (outputKind === "asm" || outputKind === "obj") {
           const pack =
             outputKind === "obj" && options.nativeLinkInfo

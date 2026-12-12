@@ -643,8 +643,10 @@
           chmod -R u+w "$work"
 
           cores="$NIX_BUILD_CORES"; [ -n "$cores" ] || cores=4
-          if [ "$cores" -gt 16 ]; then cores=16; fi
+          if [ "$cores" -gt 64 ]; then cores=64; fi
           if [ "$cores" -lt 1 ]; then cores=1; fi
+          emit_cores="$cores"
+          if [ "$emit_cores" -gt 16 ]; then emit_cores=16; fi
 
           export PATH="${llvmPackages.clang}/bin:${llvmPackages.llvm}/bin:${llvmPackages.lld}/bin:${llvmPackages.bintools}/bin:${zigPkg}/bin:$PATH"
           export SCRIPTC_CC="${llvmPackages.clang}/bin/clang"
@@ -653,7 +655,7 @@
           export SCRIPTC_NATIVE_PROFILE_USE=""
           export SCRIPTC_NATIVE_PROFILE_STRICT=0
           export SCRIPTC_BOOTSTRAP_COMPILER="${scriptcSeed}/bin/scriptc-seed"
-          export SCRIPTC_EMIT_WORKERS="$cores"
+          export SCRIPTC_EMIT_WORKERS="$emit_cores"
           export SCRIPTC_CODEGEN_THREADS="$cores"
           export SCRIPTC_TIMING=1
 
@@ -751,10 +753,12 @@
           chmod -R u+w "$work"
 
           cores="$NIX_BUILD_CORES"; [ -n "$cores" ] || cores=4
-          if [ "$cores" -gt 16 ]; then cores=16; fi
+          if [ "$cores" -gt 64 ]; then cores=64; fi
           if [ "$cores" -lt 1 ]; then cores=1; fi
+          emit_cores="$cores"
+          if [ "$emit_cores" -gt 16 ]; then emit_cores=16; fi
 
-          export SCRIPTC_EMIT_WORKERS="$cores"
+          export SCRIPTC_EMIT_WORKERS="$emit_cores"
           export SCRIPTC_CODEGEN_THREADS="$cores"
           export SCRIPTC_TIMING=1
 
