@@ -23,6 +23,8 @@ import {
   runNativeToolAsync,
 } from "../backend/native-tools.js";
 import { LINUX_X64_GNU_TARGET, MACOS_ARM64_TARGET } from "../backend/targets.js";
+import { canMergeNativePartitionObjects } from "./library.js";
+import { nativePartitionPaths } from "../backend/native-codegen-core.js";
 import { F64, VOID, type IrFunction, type IrModule } from "../ir/ir.js";
 import { SANITIZER_FLAG } from "../backend/sanitizer-checks.js";
 import { contentDigest, NativeCache } from "./cache.js";
@@ -935,6 +937,143 @@ test.skipIf(process.platform !== "linux")(
     expect(partitionNativeObject).not.toHaveBeenCalled();
     expect(runNativeToolAsync).toHaveBeenCalledTimes(1);
     expect(vi.mocked(runNativeToolAsync).mock.calls[0]![1]).toContain(SANITIZER_FLAG);
+  },
+  60_000,
+);
+
+test(
+  "large --emit=obj builds partition LLVM codegen and relocatably merge partition objects",
+  async () => {
+    const directory = mkdtempSync(join(tmpdir(), "scriptc-native-obj-parts-"));
+    directories.push(directory);
+    const entry = join(directory, "main.ts");
+    const output = join(directory, "main.o");
+    writeFileSync(entry, "export function main(): void {}\n");
+    const loc = { file: entry, start: 0, end: 0 };
+    const functions: IrFunction[] = [
+      { name: "%main", params: [], locals: [], body: [], returnType: VOID, loc },
+    ];
+    for (let index = 0; index < 2000; index++) {
+      functions.push({
+        name: `%f${index}`,
+        params: [],
+        locals: [],
+        body: [
+          {
+            kind: "return",
+            value: { kind: "numLit", value: index, type: F64, loc },
+            loc,
+          },
+        ],
+        returnType: F64,
+        loc,
+      });
+    }
+    const module: IrModule = { irVersion: 17, sourceFile: entry, entry: "%main", functions };
+    vi.mocked(runNativeFrontend).mockReturnValue({
+      preflight: [],
+      entryText: () => "",
+      entryExports: () => new Map(),
+      entryContract: () => {
+        throw new Error("unexpected contract request");
+      },
+      sourceTexts: () => new Map(),
+      npmStatic: [],
+      npmImportSites: new Map(),
+      dispose: () => {},
+      lower: () => ({
+        module,
+        diagnostics: [],
+        runtimeFences: [],
+        stats: { statementsTotal: 0, statementsFailed: 0, functionsSkipped: 0 },
+      }),
+    });
+    const emitCalls: { outputPath: string; partitions: number }[] = [];
+    vi.mocked(emitNativeObject).mockImplementation((opts) => {
+      const count = opts.partitions ?? 1;
+      emitCalls.push({ outputPath: opts.outputPath, partitions: count });
+      const paths = nativePartitionPaths(opts.outputPath, count);
+      for (const part of paths) writeFileSync(part, "part");
+      return { outputs: paths, profileMatch: null };
+    });
+    // Minimal valid ELF64 relocatable object with 1 null section + empty strtab/symtab.
+    const makeMinimalElf = (): Buffer => {
+      const shoff = 64;
+      const shnum = 3; // 0: NULL, 1: .strtab, 2: .symtab
+      const shTableSize = shnum * 64;
+      const strtabOff = shoff + shTableSize;
+      const symtabOff = strtabOff + 8;
+      const buf = Buffer.alloc(symtabOff + 24);
+      buf.writeUInt32BE(0x7f454c46, 0);
+      buf[4] = 2; // ELFCLASS64
+      buf[5] = 1; // ELFDATA2LSB
+      buf[6] = 1; // EV_CURRENT
+      buf.writeUInt16LE(1, 16); // ET_REL
+      buf.writeUInt16LE(62, 18); // EM_X86_64
+      buf.writeUInt32LE(1, 20); // EV_CURRENT
+      buf.writeBigUInt64LE(BigInt(shoff), 40);
+      buf.writeUInt16LE(64, 52); // ehsize
+      buf.writeUInt16LE(64, 58); // shentsize
+      buf.writeUInt16LE(shnum, 60);
+      buf.writeUInt16LE(1, 62); // shstrndx -> .strtab
+      const s1 = shoff + 64;
+      buf.writeUInt32LE(3, s1 + 4); // SHT_STRTAB
+      buf.writeBigUInt64LE(BigInt(strtabOff), s1 + 24);
+      buf.writeBigUInt64LE(1n, s1 + 32);
+      buf.writeBigUInt64LE(1n, s1 + 48);
+      const s2 = shoff + 128;
+      buf.writeUInt32LE(2, s2 + 4); // SHT_SYMTAB
+      buf.writeBigUInt64LE(BigInt(symtabOff), s2 + 24);
+      buf.writeBigUInt64LE(24n, s2 + 32);
+      buf.writeUInt32LE(1, s2 + 40); // sh_link -> .strtab
+      buf.writeUInt32LE(1, s2 + 44); // sh_info -> first global index
+      buf.writeBigUInt64LE(8n, s2 + 48);
+      buf.writeBigUInt64LE(24n, s2 + 56);
+      return buf;
+    };
+    const mergeCalls: { cmd: string; args: string[] }[] = [];
+    vi.mocked(execFileSync).mockImplementation((cmd, args) => {
+      const list = (args ?? []) as string[];
+      mergeCalls.push({ cmd: String(cmd), args: list });
+      const outIdx = list.indexOf("-o");
+      if (outIdx >= 0) writeFileSync(list[outIdx + 1]!, makeMinimalElf());
+      return "";
+    });
+    const target = LINUX_X64_GNU_TARGET;
+    const toolchain: NativeToolchain = {
+      compilerVersion: "0.0.0",
+      target,
+      helper: target.helper,
+      ts7Executable: "unused",
+      helperExecutable: "unused",
+      helperPackageRoot: "unused",
+      runtimePackRoot: "unused",
+      linker: "clang",
+      linkerArgs: [],
+      relocatableLinker: "/usr/bin/ld",
+      dsymutil: "unused",
+    };
+    expect(canMergeNativePartitionObjects(toolchain, "release", false)).toBe(true);
+    expect(
+      canMergeNativePartitionObjects(
+        { ...toolchain, target: MACOS_ARM64_TARGET },
+        "dev",
+        false,
+      ),
+    ).toBe(false);
+    const compiler = new NativeCompiler(toolchain);
+    const result = await compiler.compile(entry, {
+      outDir: directory,
+      outPath: output,
+      backend: "llvm",
+      optimization: "release",
+      outputKind: "obj",
+    });
+    expect(result).toMatchObject({ ok: true, artifact: { kind: "obj", path: output } });
+    expect(emitCalls).toHaveLength(1);
+    expect(emitCalls[0]!.partitions).toBeGreaterThan(1);
+    expect(mergeCalls.some((c) => c.args.includes("-r"))).toBe(true);
+    expect(readFileSync(output).subarray(0, 4)).toEqual(Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
   },
   60_000,
 );
