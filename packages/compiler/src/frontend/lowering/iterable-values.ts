@@ -172,8 +172,8 @@ export function iterableGenerator(lowerer: Lowerer, value: IrExpr, info: Iterabl
         type: arm,
         loc,
       };
-      const walk = iterableArmWalk(lowerer, arm, narrowed, info.gen, loc);
-      if (walk === null || !typeEquals(walk.type, info.gen)) {
+      const walk = iterableArmWalk(lowerer, arm, narrowed, gen, loc);
+      if (walk === null || !typeEquals(walk.type, gen)) {
         lowerer.pushDiag(
           noLoweringDiag(
             `iterating an Iterable<${lowerer.fmt(info.elem)}> that holds a ${arm.kind}`,
