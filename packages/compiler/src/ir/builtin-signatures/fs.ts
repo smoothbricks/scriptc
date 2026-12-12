@@ -126,6 +126,8 @@ export const fsSignatures = defineLibFnSignatures({
   "fs.fchmodSyncDyn": { argTypes: [DYN, DYN], result: VOID },
   "fs.fsyncSync": { argTypes: [F64], result: VOID },
   "fs.fdatasyncSync": { argTypes: [F64], result: VOID },
+  "fs.copyFdRange": { argTypes: [F64, F64, F64, F64], result: F64 },
+  "fs.flockSync": { argTypes: [F64, F64], result: F64 },
   "fs.ftruncateSync": { argTypes: [F64, F64], result: VOID },
   "fs.utimesSync": { argTypes: [DYN, DYN, DYN], result: VOID },
   "fs.futimesSync": { argTypes: [DYN, DYN, DYN], result: VOID },

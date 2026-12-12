@@ -1012,6 +1012,13 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
         expr,
         'open slots with new ThreadSlots("name")',
       );
+    const expConst = experimentalImportOf(lowerer.program, expr);
+    if (expConst === "FLOCK_SH") return { kind: "numLit", value: 1, type: F64, loc };
+    if (expConst === "FLOCK_EX") return { kind: "numLit", value: 2, type: F64, loc };
+    if (expConst === "FLOCK_NB") return { kind: "numLit", value: 4, type: F64, loc };
+    if (expConst === "FLOCK_UN") return { kind: "numLit", value: 8, type: F64, loc };
+    if (expConst === "FLOCK_OK") return { kind: "numLit", value: 0, type: F64, loc };
+    if (expConst === "FLOCK_WOULDBLOCK") return { kind: "numLit", value: 1, type: F64, loc };
   }
   {
     const bi = lowerer.builtinImportOf(expr);
