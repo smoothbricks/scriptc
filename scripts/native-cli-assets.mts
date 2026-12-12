@@ -6,6 +6,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
@@ -57,6 +58,9 @@ function normalizeLineEndings(directory: string): void {
 export function stageHelperOverride(helperDirectory: string, helperPath: string): string {
   const staged = join(helperDirectory, "bin", "scriptc-llvm-codegen");
   mkdirSync(dirname(staged), { recursive: true });
+  if (existsSync(staged) && realpathSync(helperPath) === realpathSync(staged)) {
+    return staged;
+  }
   cpSync(helperPath, staged);
   chmodSync(staged, 0o755);
   return staged;

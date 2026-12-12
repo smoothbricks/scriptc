@@ -76,6 +76,37 @@
     # official statically-linked Zig 0.16.0 release binary (built with Zig's own
     # Clang toolchain) on Linux so both packages and devShells emit valid ELF
     # symbol tables.
+    # Published Stage-0 native scriptc seeds from npm for fast native self-hosting
+    # across all supported platforms (eliminates the ~15m Node.js bootstrap).
+    scriptcSeedVersion = "0.5.2";
+    npmRegistryHost = "registry.npmjs.org";
+    scriptcSeedRelease = {
+      x86_64-linux = {
+        cliPkg = "cli-linux-x64-gnu";
+        cliHash = "sha512-B1iU764G97gGGtuQhrWIreGYqHFIOYy3AzCwbp9xppGzULo89uRm+5kWLLKOEmIwrxBnB2sfQNBjOuCWwkypgw==";
+        llvmPkg = "llvm-linux-x64-gnu";
+        llvmHash = "sha512-ryTkdxIXWGPP4N5Ik9Xz3aK3kiOamhwKYSkk8GGTkHOoHzKhNr0ww+t1fGSOHaMMsCZJk+LkJpm20hgAXFYoog==";
+        runtimePkg = "runtime-linux-x64-gnu";
+        runtimeHash = "sha512-Ea8y9hpoXnolESL9lSUcsuPBi8UccNQxYKm9rugTnSuFjc7LtnrRotXBLK/G+wcUw49VJ77e4Xcm/i4Rr2lYYw==";
+      };
+      aarch64-linux = {
+        cliPkg = "cli-linux-arm64-gnu";
+        cliHash = "sha512-5O57cNeD5epZy7au4N0PL8/gyGat4X4R0i5jQ36Lbq5aKouXBZm5U0JkWmSO6P1meMIb7ag/gEfL5a/J1u6+gg==";
+        llvmPkg = "llvm-linux-arm64-gnu";
+        llvmHash = "sha512-Lx6+aKksPoGqazEclGaBesUJXcnyD7hCtyDRVK+t6QGE7kZnMexCUYo2AZjdutSOhofp2UP8PJOlrA7JuxPxhQ==";
+        runtimePkg = "runtime-linux-arm64-gnu";
+        runtimeHash = "sha512-n8Dm7nC+y6jHOpgfZ5I77qiq1br2olbCb6zSmz8dxiBaenlCKT4Cfh8Bp/mogBw8hNJc958hI/PzBtAKPHRY3w==";
+      };
+      aarch64-darwin = {
+        cliPkg = "cli-darwin-arm64";
+        cliHash = "sha512-8ASpEnXmwiUiY3HVaqbS6ovwxCUcUzFab1bs1GNUD74na9kwMt59rK5tD4w5LFsRtBiODbSixgh1TdmxCxsrrQ==";
+        llvmPkg = "llvm-darwin-arm64";
+        llvmHash = "sha512-Iw8D5THVTIlunFZZrssd5TeilXZabrLX7FWswwRUNe/rlLfja4xBUxVH9NwWdceFt0lDoXR+rogCMlsTC3yPRA==";
+        runtimePkg = "runtime-darwin-arm64";
+        runtimeHash = "sha512-NvfkDbpE+KdNS2MErWlOBjbkYvhJKJQcVliqrIvb5yiLSxuA+7c+iNxWRv9wjHK7L0NpxsmMYCnxAsLoOSVj0Q==";
+      };
+    };
+
     zigLinuxRelease = {
       x86_64-linux = {
         url = "https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz";
@@ -367,7 +398,13 @@
         root = ./.;
         fileset = lib.fileset.unions [
           pnpmManifestFileset
+          ./LICENSE
           ./scripts/materialize-node-types.mjs
+          ./scripts/build-native-cli.mts
+          ./scripts/build-native-cli-profile.mjs
+          ./scripts/native-cli-assets.mts
+          ./scripts/native-cli-bundle.mjs
+          ./scripts/build-embed-archive.mjs
           ./tsconfig.base.json
           ./packages
         ];
@@ -383,8 +420,13 @@
         hash = "sha256-s/N07xNBFWYFmRLGhZnmHv0wLYN0Nc+3mbDvEA4JmZU=";
       };
 
-      scriptc = pkgs.stdenvNoCC.mkDerivation {
-        pname = "scriptc";
+      runtimePackTargetName = pkgName:
+        if pkgName == "runtime-darwin-arm64" then "macos-arm64"
+        else if pkgName == "runtime-darwin-x64" then "macos-x64"
+        else lib.removePrefix "runtime-" pkgName;
+
+      scriptcJs = pkgs.stdenvNoCC.mkDerivation {
+        pname = "scriptc-js";
         version = scriptcVersion;
         src = scriptcSrc;
 
@@ -425,10 +467,11 @@
           runHook preInstall
 
           local dest="$out/libexec/scriptc"
-          mkdir -p "$dest/packages" "$out/bin"
+          mkdir -p "$dest/packages" "$dest/scripts" "$out/bin"
 
-          cp package.json pnpm-workspace.yaml "$dest/"
+          cp package.json pnpm-workspace.yaml LICENSE tsconfig.base.json "$dest/"
           cp -R node_modules "$dest/node_modules"
+          cp scripts/build-native-cli.mts              scripts/build-native-cli-profile.mjs              scripts/native-cli-assets.mts              scripts/native-cli-bundle.mjs              scripts/build-embed-archive.mjs              "$dest/scripts/"
 
           for pkg in \
             cli \
@@ -456,10 +499,8 @@
           # Remove pnpm workspace symlinks pointing to non-bundled optional platform packages.
           find "$dest" -type l ! -exec test -e {} \; -delete
 
-          # Wrap scriptc with pinned Node 24 and Nix LLVM 23.1.3 toolchain on PATH.
-          # Only default SCRIPTC_LINKER to host clang when no cross target is requested,
-          # so cross targets (e.g. linux-musl via zig cc) keep their target defaultLinker.
-          cat > "$out/bin/scriptc" <<EOF
+          # Wrap Node-hosted scriptc with pinned Node 24 and Nix LLVM 23.1.3 toolchain on PATH.
+          cat > "$out/bin/scriptc-js" <<EOF
           #!${pkgs.runtimeShell}
           set -euo pipefail
           export PATH="${llvmPackages.clang}/bin:${llvmPackages.llvm}/bin:${llvmPackages.lld}/bin:${llvmPackages.bintools}/bin:${zigPkg}/bin:\$PATH"
@@ -474,6 +515,302 @@
             export SCRIPTC_LINKER="\''${SCRIPTC_LINKER:-${llvmPackages.clang}/bin/clang}"
           fi
           exec "${node}/bin/node" "$dest/packages/cli/dist/bootstrap.js" "\$@"
+          EOF
+          chmod 755 "$out/bin/scriptc-js"
+          ln -s scriptc-js "$out/bin/scriptc"
+
+          runHook postInstall
+        '';
+      };
+
+      # 3b. Stage-0 published native scriptc seed paired with its matching published
+      # LLVM helper and runtime pack (used solely to compile Stage-1 scriptcNative,
+      # which is then wired to our Nix LLVM 23 helper and runtime packs).
+      seedSpec = scriptcSeedRelease.${system};
+      scriptcSeedCliTarball = pkgs.fetchurl {
+        url = "https://" + npmRegistryHost + "/@scriptc/${seedSpec.cliPkg}/-/${seedSpec.cliPkg}-${scriptcSeedVersion}.tgz";
+        hash = seedSpec.cliHash;
+      };
+      scriptcSeedLlvmTarball = pkgs.fetchurl {
+        url = "https://" + npmRegistryHost + "/@scriptc/${seedSpec.llvmPkg}/-/${seedSpec.llvmPkg}-${scriptcSeedVersion}.tgz";
+        hash = seedSpec.llvmHash;
+      };
+      scriptcSeedRuntimeTarball = pkgs.fetchurl {
+        url = "https://" + npmRegistryHost + "/@scriptc/${seedSpec.runtimePkg}/-/${seedSpec.runtimePkg}-${scriptcSeedVersion}.tgz";
+        hash = seedSpec.runtimeHash;
+      };
+
+      scriptcSeed = pkgs.stdenvNoCC.mkDerivation {
+        pname = "scriptc-seed";
+        version = scriptcSeedVersion;
+        src = scriptcSeedCliTarball;
+        sourceRoot = "package";
+
+        nativeBuildInputs =
+          [
+            node
+          ]
+          ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+            pkgs.autoPatchelfHook
+          ];
+
+        buildInputs = lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+          pkgs.stdenv.cc.cc.lib
+          pkgs.zlib
+          pkgs.zstd
+        ];
+
+        dontConfigure = true;
+        dontBuild = true;
+        dontStrip = true;
+
+        installPhase = ''
+          runHook preInstall
+
+          local dest="$out/libexec/scriptc-seed"
+          mkdir -p "$dest" "$out/bin" "$dest/lib/llvm" "$dest/lib/${seedSpec.runtimePkg}"
+          cp -a dist/. "$dest/"
+
+          tar -xzf "${scriptcSeedLlvmTarball}" --strip-components=1 -C "$dest/lib/llvm"
+          tar -xzf "${scriptcSeedRuntimeTarball}" --strip-components=1 -C "$dest/lib/${seedSpec.runtimePkg}"
+
+          chmod 755 "$dest/bin/scriptc"
+          chmod 755 "$dest/lib/llvm/bin/scriptc-llvm-codegen" "$dest/lib/llvm/bin/scriptc-comptime"
+          if [ -f "$dest/lib/tsc-ts/lib/tsc-ts" ]; then
+            chmod 755 "$dest/lib/tsc-ts/lib/tsc-ts"
+          fi
+          if [ -f "$dest/lib/typescript/lib/tsc" ]; then
+            chmod 755 "$dest/lib/typescript/lib/tsc"
+          fi
+
+          "${node}/bin/node" --input-type=module -e '
+            import fs from "node:fs";
+            const manifestPath = process.argv[1];
+            const runtimePkg = process.argv[2];
+            const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+            manifest.llvm_package = "../lib/llvm";
+            manifest.runtime_pack = "../lib/" + runtimePkg;
+            manifest.runtime_packs = [{ target: manifest.target, path: "../lib/" + runtimePkg }];
+            manifest.linker = "clang";
+            manifest.linker_args = [];
+            fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+          ' "$dest/bin/scriptc.json" "${seedSpec.runtimePkg}"
+
+          cat > "$out/bin/scriptc-seed" <<EOF
+          #!${pkgs.runtimeShell}
+          set -euo pipefail
+          unset SCRIPTC_LLVM_HELPER SCRIPTC_TOOLCHAIN SCRIPTC_RUNTIME_PACK
+          export PATH="${llvmPackages.clang}/bin:${llvmPackages.llvm}/bin:${llvmPackages.lld}/bin:${llvmPackages.bintools}/bin:${zigPkg}/bin:\$PATH"
+          export SCRIPTC_CC="\''${SCRIPTC_CC:-clang}"
+          export SCRIPTC_LINKER="\''${SCRIPTC_LINKER:-${llvmPackages.clang}/bin/clang}"
+          exec "$dest/bin/scriptc" "\$@"
+          EOF
+          chmod 755 "$out/bin/scriptc-seed"
+
+          runHook postInstall
+        '';
+      };
+
+      # 4. Self-hosted native scriptc binary, compiled once in Nix across all host platforms.
+      scriptcNative = clangStdenv.mkDerivation {
+        pname = "scriptc-native";
+        version = scriptcVersion;
+        dontUnpack = true;
+        dontConfigure = true;
+        dontStrip = true;
+        hardeningDisable = ["all"];
+
+        nativeBuildInputs = [
+          node
+          llvmPackages.clang
+          llvmPackages.llvm
+          llvmPackages.lld
+          llvmPackages.bintools
+          zigPkg
+        ];
+
+        buildInputs = darwinBuildInputs;
+
+        buildPhase = ''
+          runHook preBuild
+
+          export HOME="$TMPDIR/home"
+          export SCRIPTC_CACHE_DIR="$TMPDIR/scriptc-cache"
+          mkdir -p "$HOME" "$SCRIPTC_CACHE_DIR"
+
+          work="$TMPDIR/work"
+          cp -a "${scriptcJs}/libexec/scriptc" "$work"
+          chmod -R u+w "$work"
+
+          cores="$NIX_BUILD_CORES"; [ -n "$cores" ] || cores=4
+          if [ "$cores" -gt 16 ]; then cores=16; fi
+          if [ "$cores" -lt 1 ]; then cores=1; fi
+
+          export PATH="${llvmPackages.clang}/bin:${llvmPackages.llvm}/bin:${llvmPackages.lld}/bin:${llvmPackages.bintools}/bin:${zigPkg}/bin:$PATH"
+          export SCRIPTC_CC="${llvmPackages.clang}/bin/clang"
+          export SCRIPTC_LINKER="${llvmPackages.clang}/bin/clang"
+          export SCRIPTC_NATIVE_HOST_LIBC=1
+          export SCRIPTC_NATIVE_PROFILE_USE=""
+          export SCRIPTC_NATIVE_PROFILE_STRICT=0
+          export SCRIPTC_BOOTSTRAP_COMPILER="${scriptcSeed}/bin/scriptc-seed"
+          export SCRIPTC_EMIT_WORKERS="$cores"
+          export SCRIPTC_CODEGEN_THREADS="$cores"
+          export SCRIPTC_TIMING=1
+
+          mkdir -p "$TMPDIR/dist"
+          (
+            cd "$work"
+            "${node}/bin/node" --max-old-space-size=8192 --import tsx               scripts/build-native-cli.mts "$TMPDIR/dist"
+          )
+
+          runHook postBuild
+        '';
+
+        installPhase = ''
+          runHook preInstall
+
+          local dest="$out/libexec/scriptc-native"
+          mkdir -p "$dest" "$out/bin"
+          cp -a "$TMPDIR/dist/." "$dest/"
+
+          # Deduplicate the LLVM helper & wire all Nix-built runtime packs (host + cross) into manifest.
+          rm -rf "$dest/lib/llvm/bin"
+          ln -s "${llvmHelper}/bin" "$dest/lib/llvm/bin"
+
+          ${lib.concatMapStringsSep "\n" (pkgName: ''
+            rm -rf "$dest/lib/${pkgName}"
+            mkdir -p "$dest/lib/${pkgName}"
+            cp "${scriptcJs}/libexec/scriptc/packages/${pkgName}/package.json" "$dest/lib/${pkgName}/package.json"
+            ln -s "${runtimePacks.${pkgName}}/artifacts" "$dest/lib/${pkgName}/artifacts"
+            ln -s "${runtimePacks.${pkgName}}/runtime-pack.json" "$dest/lib/${pkgName}/runtime-pack.json"
+          '') runtimePackNames}
+
+          # Normalize manifest linker to "clang" (resolved via wrapper PATH) and register all runtime packs.
+          "${node}/bin/node" --input-type=module -e '
+            import fs from "node:fs";
+            const manifestPath = process.argv[1];
+            const runtimePacks = JSON.parse(process.argv[2]);
+            const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+            manifest.linker = "clang";
+            manifest.linker_args = [];
+            manifest.runtime_packs = runtimePacks;
+            fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+          ' "$dest/bin/scriptc.json" '${builtins.toJSON (map (pkgName: {
+            target = runtimePackTargetName pkgName;
+            path = "../lib/${pkgName}";
+          }) runtimePackNames)}'
+
+          cat > "$out/bin/scriptc-native" <<EOF
+          #!${pkgs.runtimeShell}
+          set -euo pipefail
+          export PATH="${llvmPackages.clang}/bin:${llvmPackages.llvm}/bin:${llvmPackages.lld}/bin:${llvmPackages.bintools}/bin:${zigPkg}/bin:\$PATH"
+          export SCRIPTC_CC="\''${SCRIPTC_CC:-clang}"
+          has_target_arg=0
+          for arg in "\$@"; do
+            case "\$arg" in
+              --target|--target=*) has_target_arg=1; break ;;
+            esac
+          done
+          if [ -z "\''${SCRIPTC_TARGET:-}" ] && [ "\$has_target_arg" -eq 0 ]; then
+            export SCRIPTC_LINKER="\''${SCRIPTC_LINKER:-${llvmPackages.clang}/bin/clang}"
+          fi
+          exec "$dest/bin/scriptc" "\$@"
+          EOF
+          chmod 755 "$out/bin/scriptc-native"
+          ln -s scriptc-native "$out/bin/scriptc"
+
+          runHook postInstall
+        '';
+      };
+
+      # 5. Precompiled embeddable borrowed-lowering static library (libscriptc_embed.a),
+      #    compiled with self-hosted scriptc-native (zero Node.js compiler bootstrap).
+      scriptcEmbed = clangStdenv.mkDerivation {
+        pname = "scriptc-embed";
+        version = scriptcVersion;
+        dontUnpack = true;
+        dontConfigure = true;
+        dontStrip = true;
+        hardeningDisable = ["all"];
+
+        nativeBuildInputs = [
+          node
+          llvmPackages.llvm
+          llvmPackages.bintools
+        ];
+
+        buildPhase = ''
+          runHook preBuild
+
+          export HOME="$TMPDIR/home"
+          export SCRIPTC_CACHE_DIR="$TMPDIR/scriptc-cache"
+          mkdir -p "$HOME" "$SCRIPTC_CACHE_DIR"
+
+          work="$TMPDIR/work"
+          cp -a "${scriptcJs}/libexec/scriptc" "$work"
+          chmod -R u+w "$work"
+
+          cores="$NIX_BUILD_CORES"; [ -n "$cores" ] || cores=4
+          if [ "$cores" -gt 16 ]; then cores=16; fi
+          if [ "$cores" -lt 1 ]; then cores=1; fi
+
+          export SCRIPTC_EMIT_WORKERS="$cores"
+          export SCRIPTC_CODEGEN_THREADS="$cores"
+          export SCRIPTC_TIMING=1
+
+          mkdir -p "$TMPDIR/embed-out"
+          (
+            cd "$work"
+            "${node}/bin/node" scripts/build-embed-archive.mjs \
+              --compiler "${scriptcNative}/bin/scriptc-native" \
+              --runtime-pack "${runtimePack}" \
+              --runtime-src "$work/packages/runtime/src" \
+              --ar "${llvmPackages.llvm}/bin/llvm-ar" \
+              --nm "${llvmPackages.llvm}/bin/llvm-nm" \
+              --out-dir "$TMPDIR/embed-out"
+          )
+
+          runHook postBuild
+        '';
+
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out"
+          cp -a "$TMPDIR/embed-out/." "$out/"
+          runHook postInstall
+        '';
+      };
+
+      # 6. Unified scriptc package: runs self-hosted scriptc-native by default,
+      #    falling back to scriptc-js only for --facts (dynamic JS module load),
+      #    and keeps libexec/scriptc available for tooling/benchmarks.
+      scriptc = pkgs.stdenvNoCC.mkDerivation {
+        pname = "scriptc";
+        version = scriptcVersion;
+        dontUnpack = true;
+        dontConfigure = true;
+        dontBuild = true;
+
+        installPhase = ''
+          runHook preInstall
+
+          mkdir -p "$out/bin" "$out/libexec"
+          ln -s "${scriptcJs}/libexec/scriptc" "$out/libexec/scriptc"
+          ln -s "${scriptcNative}/libexec/scriptc-native" "$out/libexec/scriptc-native"
+          ln -s "${scriptcJs}/bin/scriptc-js" "$out/bin/scriptc-js"
+          ln -s "${scriptcNative}/bin/scriptc-native" "$out/bin/scriptc-native"
+
+          cat > "$out/bin/scriptc" <<EOF
+          #!${pkgs.runtimeShell}
+          set -euo pipefail
+          for arg in "\$@"; do
+            case "\$arg" in
+              --facts|--facts=*|--facts-input|--facts-input=*)
+                exec "${scriptcJs}/bin/scriptc-js" "\$@"
+                ;;
+            esac
+          done
+          exec "${scriptcNative}/bin/scriptc-native" "\$@"
           EOF
           chmod 755 "$out/bin/scriptc"
 
@@ -491,6 +828,10 @@
     in ({
       inherit scriptc;
       default = scriptc;
+      scriptc-js = scriptcJs;
+      scriptc-seed = scriptcSeed;
+      scriptc-native = scriptcNative;
+      embed = scriptcEmbed;
       llvm-helper = llvmHelper;
       runtime-pack = runtimePack;
     } // runtimePacks));

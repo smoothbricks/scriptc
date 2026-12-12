@@ -25,6 +25,7 @@ export const NATIVE_RECIPE_IMPLEMENTATION_PATHS = [
   "vendor-archives",
   "native/process",
   "native/runtime-inputs",
+  "native/runtime-sources",
   "native/session",
   "native/driver",
   "native/tool-identity",
@@ -44,49 +45,7 @@ export const NATIVE_RECIPE_IMPLEMENTATION_PATHS = [
   "native/cache-warm",
 ].map((stem) => join(backendDir, `${stem}${extname(implementationPath)}`));
 
-export const EXECUTABLE_RUNTIME_SOURCES = [
-  "scr_context.c",
-  "scr_shared.c",
-  "scr_number.c",
-  "scr_bigint.c",
-  "scr_string.c",
-  "scr_grapheme.c",
-  "scr_array.c",
-  "scr_bytes.c",
-  "scr_bytes_io.c",
-  "scr_fs_cp.c",
-  "scr_map.c",
-  "scr_closure.c",
-  "scr_ffi.c",
-  "scr_object.c",
-  "scr_union.c",
-  "scr_exception.c",
-  "scr_unwind.c",
-  "scr_error.c",
-  "scr_console.c",
-  "scr_lib.c",
-  "scr_hash.c",
-  "scr_path.c",
-  "scr_os.c",
-  "scr_url.c",
-  "scr_url_params.c",
-  "scr_json.c",
-  "scr_node_builtin.c",
-  "scr_async.c",
-  "scr_crypto_async.c",
-  "scr_child.c",
-  "scr_cycle.c",
-  "scr_publish.c",
-  "scr_region.c",
-  "scr_arena.c",
-  "scr_itable.c",
-  "scr_slots.c",
-  "scr_parallel.c",
-  "scr_alloc.c",
-  "scr_cipher_info.c",
-  "scr_ieee754.c",
-  "scr_glibc_math.c",
-] as const;
+export { EXECUTABLE_RUNTIME_SOURCES, LIB_RUNTIME_SOURCES } from "./runtime-sources.js";
 
 export function runtimeSrcDir(): string {
   const testRoot = process.env["SCRIPTC_TEST_RUNTIME_SRC_DIR"];
@@ -94,16 +53,6 @@ export function runtimeSrcDir(): string {
   const require = createRequire(import.meta.url);
   return join(dirname(require.resolve("@scriptc/runtime/package.json")), "src");
 }
-
-/** The library base: the executable lane's unconditional sources minus the
- * fiber/loop and child-process units, plus the library-mode TU. */
-export const LIB_RUNTIME_SOURCES = [
-  ...EXECUTABLE_RUNTIME_SOURCES.filter(
-    (f) =>
-      f !== "scr_async.c" && f !== "scr_crypto_async.c" && f !== "scr_child.c" && f !== "scr_ffi.c",
-  ),
-  "scr_library.c",
-];
 
 export async function nativeSourceFiles(
   directory: string,
