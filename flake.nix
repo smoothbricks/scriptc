@@ -404,20 +404,31 @@
         fileset = pnpmManifestFileset;
       };
 
+      embedOverlayFileset = lib.fileset.unions [
+        ./scripts/build-embed-archive.mjs
+        ./packages/compiler/src/embed
+      ];
+
+      embedOverlaySrc = lib.fileset.toSource {
+        root = ./.;
+        fileset = embedOverlayFileset;
+      };
+
       scriptcSrc = lib.fileset.toSource {
         root = ./.;
-        fileset = lib.fileset.unions [
-          pnpmManifestFileset
-          ./LICENSE
-          ./scripts/materialize-node-types.mjs
-          ./scripts/build-native-cli.mts
-          ./scripts/build-native-cli-profile.mjs
-          ./scripts/native-cli-assets.mts
-          ./scripts/native-cli-bundle.mjs
-          ./scripts/build-embed-archive.mjs
-          ./tsconfig.base.json
-          ./packages
-        ];
+        fileset =
+          lib.fileset.difference (lib.fileset.unions [
+            pnpmManifestFileset
+            ./LICENSE
+            ./scripts/materialize-node-types.mjs
+            ./scripts/build-native-cli.mts
+            ./scripts/build-native-cli-profile.mjs
+            ./scripts/native-cli-assets.mts
+            ./scripts/native-cli-bundle.mjs
+            ./tsconfig.base.json
+            ./packages
+          ])
+          embedOverlayFileset;
       };
 
       pnpmDeps = pkgs.fetchPnpmDeps {
@@ -481,7 +492,11 @@
 
           cp package.json pnpm-workspace.yaml LICENSE tsconfig.base.json "$dest/"
           cp -R node_modules "$dest/node_modules"
-          cp scripts/build-native-cli.mts              scripts/build-native-cli-profile.mjs              scripts/native-cli-assets.mts              scripts/native-cli-bundle.mjs              scripts/build-embed-archive.mjs              "$dest/scripts/"
+          cp scripts/build-native-cli.mts \
+            scripts/build-native-cli-profile.mjs \
+            scripts/native-cli-assets.mts \
+            scripts/native-cli-bundle.mjs \
+            "$dest/scripts/"
 
           for pkg in \
             cli \
@@ -653,11 +668,10 @@
           cp -a "${scriptcJs}/libexec/scriptc" "$work"
           chmod -R u+w "$work"
 
-          cores="$NIX_BUILD_CORES"; [ -n "$cores" ] || cores=4
-          if [ "$cores" -gt 64 ]; then cores=64; fi
-          if [ "$cores" -lt 1 ]; then cores=1; fi
-          emit_cores="$cores"
-          if [ "$emit_cores" -gt 16 ]; then emit_cores=16; fi
+          cores="$NIX_BUILD_CORES"
+          if [ -z "$cores" ] || [ "$cores" -lt 1 ] 2>/dev/null; then
+            cores="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
+          fi
 
           export PATH="${llvmPackages.clang}/bin:${llvmPackages.llvm}/bin:${llvmPackages.lld}/bin:${llvmPackages.bintools}/bin:${zigPkg}/bin:$PATH"
           export SCRIPTC_CC="${llvmPackages.clang}/bin/clang"
@@ -666,10 +680,9 @@
           export SCRIPTC_NATIVE_PROFILE_USE=""
           export SCRIPTC_NATIVE_PROFILE_STRICT=0
           export SCRIPTC_BOOTSTRAP_COMPILER="${scriptcSeed}/bin/scriptc-seed"
-          export SCRIPTC_EMIT_WORKERS="$emit_cores"
+          export SCRIPTC_EMIT_WORKERS="$cores"
           export SCRIPTC_CODEGEN_THREADS="$cores"
           export SCRIPTC_TIMING=1
-
           mkdir -p "$TMPDIR/dist"
           (
             cd "$work"
@@ -764,17 +777,19 @@
           work="$TMPDIR/work"
           cp -a "${scriptcJs}/libexec/scriptc" "$work"
           chmod -R u+w "$work"
+          cp -a "${embedOverlaySrc}/scripts/build-embed-archive.mjs" "$work/scripts/build-embed-archive.mjs"
+          mkdir -p "$work/packages/compiler/src"
+          cp -a "${embedOverlaySrc}/packages/compiler/src/embed" "$work/packages/compiler/src/embed"
+          chmod -R u+w "$work/scripts/build-embed-archive.mjs" "$work/packages/compiler/src/embed"
 
-          cores="$NIX_BUILD_CORES"; [ -n "$cores" ] || cores=4
-          if [ "$cores" -gt 64 ]; then cores=64; fi
-          if [ "$cores" -lt 1 ]; then cores=1; fi
-          emit_cores="$cores"
-          if [ "$emit_cores" -gt 16 ]; then emit_cores=16; fi
+          cores="$NIX_BUILD_CORES"
+          if [ -z "$cores" ] || [ "$cores" -lt 1 ] 2>/dev/null; then
+            cores="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
+          fi
 
-          export SCRIPTC_EMIT_WORKERS="$emit_cores"
+          export SCRIPTC_EMIT_WORKERS="$cores"
           export SCRIPTC_CODEGEN_THREADS="$cores"
           export SCRIPTC_TIMING=1
-
           mkdir -p "$TMPDIR/embed-out"
           (
             cd "$work"
