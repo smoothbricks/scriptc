@@ -10303,19 +10303,6 @@ function isNeverArrayType(type: ts.Type, checker: ts.TypeChecker): boolean {
   );
 }
 
-/** A TypeScript property assignment `name: []` whose type is `never[]`. */
-function emptyNeverArrayProp(p: ts.Symbol, fieldTs: ts.Type, checker: ts.TypeChecker): boolean {
-  const d = p.valueDeclaration;
-  if (d === undefined || !ts.isPropertyAssignment(d)) return false;
-  if (isJsSourceFile(ts.getSourceFileOfNode(d))) return false;
-  if (!ts.isArrayLiteralExpression(d.initializer) || d.initializer.elements.nodes.length > 0)
-    return false;
-  return (
-    checker.isArrayType(fieldTs) &&
-    (checker.getTypeArguments(fieldTs as ts.TypeReference)[0]!.flags & ts.TypeFlags.Never) !== 0
-  );
-}
-
 /** A JavaScript object literal's property typed `never[]` (`{ issues: [] }`).
  * Nothing checks a JavaScript file's later writes, which can push any value
  * onto it (`ctx.common.issues.push(issue)`), so it holds the checked-dynamic
@@ -13868,11 +13855,13 @@ function mapRecordTypeInner(
       ) {
         pt = arrayOf(unitOnlyUnion(ctx.unions));
       }
-      // A TypeScript property initialized with an empty literal and typed
-      // `never[]` (`const out = { files: [] }`) holds no element, so it maps
-      // like the empty tuple: the unit-only element array. never's f64
-      // element would make it a `number[]` field.
-      if (pt?.kind === "array" && emptyNeverArrayProp(p, fieldTs, checker))
+      // A TypeScript property typed `never[]` (whether from an empty object-literal
+      // initializer `const out = { files: [] }` or a generic instantiation like
+      // `KilnxOk<never[]>`) holds no element, so it maps like the empty tuple:
+      // the unit-only element array. never's f64 element would make it a
+      // `number[]` field. JavaScript object-literal `never[]` properties stay
+      // outside this rule so `jsNeverArrayProp` below lifts them to `DYN`.
+      if (pt?.kind === "array" && !jsObjectLiteralProperty(p) && isNeverArrayType(fieldTs, checker))
         pt = arrayOf(unitOnlyUnion(ctx.unions));
       // That array of nothing is the same array under every name that
       // reaches it, so where a declared type names its elements it is an
