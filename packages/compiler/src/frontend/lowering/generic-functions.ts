@@ -643,6 +643,20 @@ function chosenBindingsInstance(
  * `new Map()`, `new Set()`) where the call itself has one
  * (`const out: string[] = id([])`, a typed argument, a return). Null when
  * the call passes none, names its type arguments, or has no destination. */
+function hasDisjointLiteralProperty(checker: ts.TypeChecker, a: ts.Type, b: ts.Type): boolean {
+  if ((a.flags & ts.TypeFlags.Object) === 0 || (b.flags & ts.TypeFlags.Object) === 0) return false;
+  for (const ap of checker.getPropertiesOfType(a)) {
+    const aVals = literalValues(checker.getTypeOfSymbol(ap));
+    if (aVals === null || aVals.length === 0) continue;
+    const bp = checker.getPropertyOfType(b, ts.symbolName(ap));
+    if (!bp) continue;
+    const bVals = literalValues(checker.getTypeOfSymbol(bp));
+    if (bVals === null || bVals.length === 0) continue;
+    if (!aVals.some((v) => bVals.includes(v))) return true;
+  }
+  return false;
+}
+
 function emptyArgumentDestination(
   lowerer: Lowerer,
   expr: ts.CallExpression,
@@ -651,7 +665,58 @@ function emptyArgumentDestination(
   if ((expr.typeArguments?.nodes.length ?? 0) > 0) return null;
   if (!expr.arguments.nodes.some((arg) => lowerer.freshEmptyContainer(arg) !== null)) return null;
   if (keyofConstrainedTypeParams(info).size > 0) return null;
-  return lowerer.checker.getContextualType(expr) ?? null;
+  const contextual = lowerer.checker.getContextualType(expr);
+  if (contextual !== undefined) {
+    return lowerer.typeParamTsResolver(contextual) ?? contextual;
+  }
+  // Inside an uncontextualized function or arrow (e.g. `const res = ctx.spanSync(..., (span) => {
+  // if (...) return span.ok([]); return span.ok(bursted); })`), the call itself has no contextual
+  // type, yet the enclosing function's resolved return type (merging all return branches) names
+  // the destination.
+  let node: ts.Node = expr;
+  while (
+    node.parent !== undefined &&
+    (ts.isParenthesizedExpression(node.parent) ||
+      (ts.isConditionalExpression(node.parent) &&
+        (node.parent.whenTrue === node || node.parent.whenFalse === node)))
+  ) {
+    node = node.parent;
+  }
+  const parent = node.parent;
+  let fn: ts.SignatureDeclaration | null = null;
+  if (parent !== undefined && ts.isArrowFunction(parent) && parent.body === node) {
+    fn = parent;
+  } else if (parent !== undefined && ts.isReturnStatement(parent) && parent.expression === node) {
+    let cur: ts.Node | undefined = parent.parent;
+    while (cur !== undefined) {
+      if (
+        ts.isFunctionDeclaration(cur) ||
+        ts.isFunctionExpression(cur) ||
+        ts.isArrowFunction(cur) ||
+        ts.isMethodDeclaration(cur) ||
+        ts.isGetAccessorDeclaration(cur)
+      ) {
+        fn = cur;
+        break;
+      }
+      cur = cur.parent;
+    }
+  }
+  if (fn === null) return null;
+  const sig = lowerer.checker.getSignatureFromDeclaration(fn);
+  if (!sig) return null;
+  let ret = lowerer.checker.getReturnTypeOfSignature(sig);
+  ret = lowerer.typeParamTsResolver(ret) ?? ret;
+  if (
+    fn.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) === true &&
+    (ret.flags & ts.TypeFlags.Object) !== 0 &&
+    ((ret as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) !== 0 &&
+    ts.symbolNameOf(ret.getSymbol()) === "Promise"
+  ) {
+    const inner = lowerer.checker.getTypeArguments(ret as ts.TypeReference)[0];
+    if (inner !== undefined) ret = lowerer.typeParamTsResolver(inner) ?? inner;
+  }
+  return ret;
 }
 
 /** Binds the type parameters of a call that passes a fresh empty container
@@ -675,28 +740,56 @@ function fillEmptyContainerBindings(
   bindings: Map<ts.Symbol, IrType>,
   tsBindings: Map<ts.Symbol, ts.Type>,
 ): boolean {
-  const wanted = new Map<ts.Symbol, ts.Type>();
-  typeParamUnifier(
-    lowerer,
-    info,
-    new Map<ts.Symbol, IrType>(),
-    wanted,
-  )(
-    lowerer.checker.getReturnTypeOfSignature(declSig),
-    lowerer.checker.getNonNullableType(destination),
-  );
+  const wanted = new Map<ts.Symbol, ts.Type[]>();
+  const record = (d: ts.Type, i: ts.Type): void => {
+    const armWanted = new Map<ts.Symbol, ts.Type>();
+    typeParamUnifier(lowerer, info, new Map<ts.Symbol, IrType>(), armWanted)(d, i);
+    for (const [tp, target] of armWanted) {
+      let list = wanted.get(tp);
+      if (!list) wanted.set(tp, (list = []));
+      list.push(target);
+    }
+  };
+  const declRet = lowerer.checker.getReturnTypeOfSignature(declSig);
+  const dest = lowerer.checker.getNonNullableType(destination);
+  if (!declRet.isUnionType() && dest.isUnionType()) {
+    // A single generic return (e.g. `KilnxOk<T>`) flowing into a union
+    // destination (`KilnxOk<readonly Action[]> | KilnxErr`, or an async
+    // function's `Result | PromiseLike<Result>`) unifies against each
+    // compatible arm and fills the container only when all matching arms agree.
+    for (const part of ts.constituentTypes(dest)) {
+      if (part.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Never)) continue;
+      if (hasDisjointLiteralProperty(lowerer.checker, declRet, part)) continue;
+      record(declRet, part);
+    }
+  } else {
+    record(declRet, dest);
+  }
   let changed = false;
   for (const tp of info.typeParams) {
     const inferred = tsBindings.get(tp);
-    const target = wanted.get(tp);
-    if (!inferred || !target) continue;
-    const filled = filledContainerType(lowerer, inferred, target);
-    const mapped = filled ? lowerer.mapTypeOf(filled) : null;
-    if (!filled || !mapped) continue;
+    const targets = wanted.get(tp);
+    if (!inferred || !targets || targets.length === 0) continue;
+    let chosenFilled: ts.Type | null = null;
+    let chosenMapped: IrType | null = null;
+    let ambiguous = false;
+    for (const target of targets) {
+      const filled = filledContainerType(lowerer, inferred, target);
+      const mapped = filled ? lowerer.mapTypeOf(filled) : null;
+      if (!filled || !mapped) continue;
+      if (chosenMapped === null) {
+        chosenFilled = filled;
+        chosenMapped = mapped;
+      } else if (!typeEquals(chosenMapped, mapped)) {
+        ambiguous = true;
+        break;
+      }
+    }
+    if (ambiguous || !chosenFilled || !chosenMapped) continue;
     const current = bindings.get(tp);
-    if (current && typeEquals(current, mapped)) continue;
-    bindings.set(tp, mapped);
-    tsBindings.set(tp, filled);
+    if (current && typeEquals(current, chosenMapped)) continue;
+    bindings.set(tp, chosenMapped);
+    tsBindings.set(tp, chosenFilled);
     changed = true;
   }
   return changed;

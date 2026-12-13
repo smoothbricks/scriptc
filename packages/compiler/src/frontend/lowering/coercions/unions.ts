@@ -19,6 +19,7 @@ import type { IrExpr, IrType, SrcLoc } from "../../../ir/ir.js";
 import { BOOL, F64, isUnitType, STRING, typeEquals } from "../../../ir/ir.js";
 import { typeKey } from "../../type-mapper.js";
 import { armWidthLift } from "./structural-plans.js";
+import { untypedEmptyArraySlot } from "../empty-array-places.js";
 import type { Lowerer } from "../lowerer.js";
 
 /** Validate the complete union conversion before interning helpers.
@@ -263,6 +264,10 @@ export function strandedCoercionTrap(
     // all, so the mismatch proves the lie the same way a unit does.
     what = `a '${lowerer.fmt(src)}' value`;
   } else if (src.kind === "record" || src.kind === "array") {
+    // An undecided empty array (`never[]` / `readonly []`) reaching a typed
+    // array slot inside a union is not a lying assertion; let requireExactShape
+    // surface SC2015 instead of silently emitting a runtime TypeError trap.
+    if (untypedEmptyArraySlot(lowerer, src, expected, 0) !== null) return null;
     // Zero width-lift candidates proves no honest mapping was missed.
     const candidates = def.arms.filter(
       (arm) =>
