@@ -107,6 +107,17 @@
       };
     };
 
+    # Pinned forked Stage-0 native scriptc seed binaries built from smoothbricks/scriptc
+    # (includes --keep-exports, --export-init, --ffi, --define, and parallel partitioned --emit=obj).
+    # On platforms with a pinned forked seed, both scriptcNative and scriptcEmbed compile directly
+    # with scriptcSeed in parallel (eliminating serialization of scriptcEmbed behind scriptcNative).
+    scriptcForkedSeedVersion = "0.5.2-dd034dfbf0";
+    scriptcForkedSeedRelease = {
+      x86_64-linux = {
+        url = "https://github.com/smoothbricks/scriptc/releases/download/seed-0.5.2-dd034dfbf0/scriptc-fork-seed-0.5.2-dd034dfbf0-linux-x64-gnu.tar.xz";
+        hash = "sha256-AiLrDtOfZ1fiGF74/v7EKNKc/DOQtSoe1YkzT2KxkWE=";
+      };
+    };
     zigLinuxRelease = {
       x86_64-linux = {
         url = "https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz";
@@ -549,9 +560,13 @@
         '';
       };
 
-      # 3b. Stage-0 published native scriptc seed paired with its matching published
-      # LLVM helper and runtime pack (used solely to compile Stage-1 scriptcNative,
-      # which is then wired to our Nix LLVM 23 helper and runtime packs).
+      # 3b. Stage-0 published native scriptc seed.
+      # When a forked smoothbricks/scriptc seed is pinned for the host platform, use it directly
+      # wired against the Nix-built llvmHelper + runtimePack so BOTH scriptcNative and scriptcEmbed
+      # compile in parallel with zero dependency from scriptcEmbed on scriptcNative.
+      # Otherwise fall back to the upstream npm seed for scriptcNative and compile scriptcEmbed
+      # with scriptcNative.
+      hasForkedSeed = builtins.hasAttr system scriptcForkedSeedRelease;
       seedSpec = scriptcSeedRelease.${system};
       scriptcSeedCliTarball = pkgs.fetchurl {
         url = "https://" + npmRegistryHost + "/@scriptc/${seedSpec.cliPkg}/-/${seedSpec.cliPkg}-${scriptcSeedVersion}.tgz";
@@ -566,76 +581,174 @@
         hash = seedSpec.runtimeHash;
       };
 
-      scriptcSeed = pkgs.stdenvNoCC.mkDerivation {
-        pname = "scriptc-seed";
-        version = scriptcSeedVersion;
-        src = scriptcSeedCliTarball;
-        sourceRoot = "package";
-
-        nativeBuildInputs =
-          [
-            node
-          ]
-          ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
-            pkgs.autoPatchelfHook
-          ];
-
-        buildInputs = lib.optionals pkgs.stdenv.hostPlatform.isLinux [
-          pkgs.stdenv.cc.cc.lib
-          pkgs.zlib
-          pkgs.zstd
-        ];
-
-        dontConfigure = true;
-        dontBuild = true;
-        dontStrip = true;
-
-        installPhase = ''
-          runHook preInstall
-
-          local dest="$out/libexec/scriptc-seed"
-          mkdir -p "$dest" "$out/bin" "$dest/lib/llvm" "$dest/lib/${seedSpec.runtimePkg}"
-          cp -a dist/. "$dest/"
-
-          tar -xzf "${scriptcSeedLlvmTarball}" --strip-components=1 -C "$dest/lib/llvm"
-          tar -xzf "${scriptcSeedRuntimeTarball}" --strip-components=1 -C "$dest/lib/${seedSpec.runtimePkg}"
-
-          chmod 755 "$dest/bin/scriptc"
-          chmod 755 "$dest/lib/llvm/bin/scriptc-llvm-codegen" "$dest/lib/llvm/bin/scriptc-comptime"
-          if [ -f "$dest/lib/tsc-ts/lib/tsc-ts" ]; then
-            chmod 755 "$dest/lib/tsc-ts/lib/tsc-ts"
-          fi
-          if [ -f "$dest/lib/typescript/lib/tsc" ]; then
-            chmod 755 "$dest/lib/typescript/lib/tsc"
-          fi
-
-          "${node}/bin/node" --input-type=module -e '
-            import fs from "node:fs";
-            const manifestPath = process.argv[1];
-            const runtimePkg = process.argv[2];
-            const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-            manifest.llvm_package = "../lib/llvm";
-            manifest.runtime_pack = "../lib/" + runtimePkg;
-            manifest.runtime_packs = [{ target: manifest.target, path: "../lib/" + runtimePkg }];
-            manifest.linker = "clang";
-            manifest.linker_args = [];
-            fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
-          ' "$dest/bin/scriptc.json" "${seedSpec.runtimePkg}"
-
-          cat > "$out/bin/scriptc-seed" <<EOF
-          #!${pkgs.runtimeShell}
-          set -euo pipefail
-          unset SCRIPTC_LLVM_HELPER SCRIPTC_TOOLCHAIN SCRIPTC_RUNTIME_PACK
-          export PATH="${llvmPackages.clang}/bin:${llvmPackages.llvm}/bin:${llvmPackages.lld}/bin:${llvmPackages.bintools}/bin:${zigPkg}/bin:\$PATH"
-          export SCRIPTC_CC="\''${SCRIPTC_CC:-clang}"
-          export SCRIPTC_LINKER="\''${SCRIPTC_LINKER:-${llvmPackages.clang}/bin/clang}"
-          exec "$dest/bin/scriptc" "\$@"
-          EOF
-          chmod 755 "$out/bin/scriptc-seed"
-
-          runHook postInstall
-        '';
+      runtimeSourcesOnly = lib.fileset.toSource {
+        root = ./packages/runtime/src;
+        fileset = ./packages/runtime/src;
       };
+
+      forkedSeedMetaSrc = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [
+          ./packages/${meta.llvmPkg}/package.json
+          ./packages/${meta.runtimePkg}/package.json
+        ];
+      };
+
+      scriptcSeed =
+        if hasForkedSeed
+        then
+          pkgs.stdenvNoCC.mkDerivation {
+            pname = "scriptc-seed";
+            version = scriptcForkedSeedVersion;
+            src = pkgs.fetchurl scriptcForkedSeedRelease.${system};
+            sourceRoot = "scriptc-seed";
+
+            nativeBuildInputs =
+              [
+                node
+              ]
+              ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+                pkgs.autoPatchelfHook
+              ];
+
+            buildInputs = lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+              pkgs.stdenv.cc.cc.lib
+              pkgs.zlib
+              pkgs.zstd
+            ];
+
+            dontConfigure = true;
+            dontBuild = true;
+            dontStrip = true;
+
+            installPhase = ''
+              runHook preInstall
+
+              local dest="$out/libexec/scriptc-seed"
+              mkdir -p "$dest" "$out/bin" "$dest/lib/llvm" "$dest/lib/${meta.runtimePkg}"
+              cp -a . "$dest/"
+              chmod -R u+w "$dest"
+
+              cp "${forkedSeedMetaSrc}/packages/${meta.llvmPkg}/package.json" "$dest/lib/llvm/package.json"
+              ln -s "${llvmHelper}/bin" "$dest/lib/llvm/bin"
+
+              cp "${forkedSeedMetaSrc}/packages/${meta.runtimePkg}/package.json" "$dest/lib/${meta.runtimePkg}/package.json"
+              ln -s "${runtimePack}/artifacts" "$dest/lib/${meta.runtimePkg}/artifacts"
+              ln -s "${runtimePack}/runtime-pack.json" "$dest/lib/${meta.runtimePkg}/runtime-pack.json"
+              ln -s "${runtimeSourcesOnly}" "$dest/lib/runtime-sources"
+
+              chmod 755 "$dest/bin/scriptc"
+              if [ -f "$dest/lib/tsc-ts/lib/tsc-ts" ]; then
+                chmod 755 "$dest/lib/tsc-ts/lib/tsc-ts"
+              fi
+              if [ -f "$dest/lib/typescript/lib/tsc" ]; then
+                chmod 755 "$dest/lib/typescript/lib/tsc"
+              fi
+
+              "${node}/bin/node" --input-type=module -e '
+                import fs from "node:fs";
+                const manifestPath = process.argv[1];
+                const runtimePkg = process.argv[2];
+                const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+                manifest.llvm_package = "../lib/llvm";
+                manifest.runtime_pack = "../lib/" + runtimePkg;
+                manifest.runtime_packs = [{ target: manifest.target, path: "../lib/" + runtimePkg }];
+                manifest.runtime_sources = "../lib/runtime-sources";
+                manifest.linker = "clang";
+                manifest.linker_args = [];
+                fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+              ' "$dest/bin/scriptc.json" "${meta.runtimePkg}"
+
+              cat > "$out/bin/scriptc-seed" <<EOF
+              #!${pkgs.runtimeShell}
+              set -euo pipefail
+              unset SCRIPTC_LLVM_HELPER SCRIPTC_TOOLCHAIN SCRIPTC_RUNTIME_PACK
+              export PATH="${llvmPackages.clang}/bin:${llvmPackages.llvm}/bin:${llvmPackages.lld}/bin:${llvmPackages.bintools}/bin:${zigPkg}/bin:\$PATH"
+              export SCRIPTC_CC="\''${SCRIPTC_CC:-clang}"
+              export SCRIPTC_LINKER="\''${SCRIPTC_LINKER:-${llvmPackages.clang}/bin/clang}"
+              exec "$dest/bin/scriptc" "\$@"
+              EOF
+              chmod 755 "$out/bin/scriptc-seed"
+
+              runHook postInstall
+            '';
+          }
+        else
+          pkgs.stdenvNoCC.mkDerivation {
+            pname = "scriptc-seed";
+            version = scriptcSeedVersion;
+            src = scriptcSeedCliTarball;
+            sourceRoot = "package";
+
+            nativeBuildInputs =
+              [
+                node
+              ]
+              ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+                pkgs.autoPatchelfHook
+              ];
+
+            buildInputs = lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+              pkgs.stdenv.cc.cc.lib
+              pkgs.zlib
+              pkgs.zstd
+            ];
+
+            dontConfigure = true;
+            dontBuild = true;
+            dontStrip = true;
+
+            installPhase = ''
+              runHook preInstall
+
+              local dest="$out/libexec/scriptc-seed"
+              mkdir -p "$dest" "$out/bin" "$dest/lib/llvm" "$dest/lib/${seedSpec.runtimePkg}"
+              cp -a dist/. "$dest/"
+
+              tar -xzf "${scriptcSeedLlvmTarball}" --strip-components=1 -C "$dest/lib/llvm"
+              tar -xzf "${scriptcSeedRuntimeTarball}" --strip-components=1 -C "$dest/lib/${seedSpec.runtimePkg}"
+
+              chmod 755 "$dest/bin/scriptc"
+              chmod 755 "$dest/lib/llvm/bin/scriptc-llvm-codegen" "$dest/lib/llvm/bin/scriptc-comptime"
+              if [ -f "$dest/lib/tsc-ts/lib/tsc-ts" ]; then
+                chmod 755 "$dest/lib/tsc-ts/lib/tsc-ts"
+              fi
+              if [ -f "$dest/lib/typescript/lib/tsc" ]; then
+                chmod 755 "$dest/lib/typescript/lib/tsc"
+              fi
+
+              "${node}/bin/node" --input-type=module -e '
+                import fs from "node:fs";
+                const manifestPath = process.argv[1];
+                const runtimePkg = process.argv[2];
+                const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+                manifest.llvm_package = "../lib/llvm";
+                manifest.runtime_pack = "../lib/" + runtimePkg;
+                manifest.runtime_packs = [{ target: manifest.target, path: "../lib/" + runtimePkg }];
+                manifest.linker = "clang";
+                manifest.linker_args = [];
+                fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+              ' "$dest/bin/scriptc.json" "${seedSpec.runtimePkg}"
+
+              cat > "$out/bin/scriptc-seed" <<EOF
+              #!${pkgs.runtimeShell}
+              set -euo pipefail
+              unset SCRIPTC_LLVM_HELPER SCRIPTC_TOOLCHAIN SCRIPTC_RUNTIME_PACK
+              export PATH="${llvmPackages.clang}/bin:${llvmPackages.llvm}/bin:${llvmPackages.lld}/bin:${llvmPackages.bintools}/bin:${zigPkg}/bin:\$PATH"
+              export SCRIPTC_CC="\''${SCRIPTC_CC:-clang}"
+              export SCRIPTC_LINKER="\''${SCRIPTC_LINKER:-${llvmPackages.clang}/bin/clang}"
+              exec "$dest/bin/scriptc" "\$@"
+              EOF
+              chmod 755 "$out/bin/scriptc-seed"
+
+              runHook postInstall
+            '';
+          };
+
+      embedCompiler =
+        if hasForkedSeed
+        then "${scriptcSeed}/bin/scriptc-seed"
+        else "${scriptcNative}/bin/scriptc-native";
 
       # 4. Self-hosted native scriptc binary, compiled once in Nix across all host platforms.
       scriptcNative = clangStdenv.mkDerivation {
@@ -698,7 +811,8 @@
           local dest="$out/libexec/scriptc-native"
           mkdir -p "$dest" "$out/bin"
           cp -a "$TMPDIR/dist/." "$dest/"
-
+          # Drop the ~1.5 GB intermediate LLVM IR left beside the compiled CLI binary.
+          rm -f "$dest/bin/cli.ll"
           # Deduplicate the LLVM helper & wire the single host runtime pack into manifest.
           rm -rf "$dest/lib/llvm/bin"
           ln -s "${llvmHelper}/bin" "$dest/lib/llvm/bin"
@@ -794,7 +908,7 @@
           (
             cd "$work"
             "${node}/bin/node" scripts/build-embed-archive.mjs \
-              --compiler "${scriptcNative}/bin/scriptc-native" \
+              --compiler "${embedCompiler}" \
               --runtime-pack "${runtimePack}" \
               --runtime-src "$work/packages/runtime/src" \
               --ar "${llvmPackages.llvm}/bin/llvm-ar" \
