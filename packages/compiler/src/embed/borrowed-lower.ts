@@ -80,6 +80,7 @@ interface EmbedLowerRequest {
   readonly supportClosure?: boolean;
   readonly threadInstances?: boolean;
   readonly target?: string;
+  readonly wasmFreestanding?: boolean;
   readonly artifactOrigins: boolean;
   readonly ffiProfilePath: string;
   readonly declarationRoot?: string;
@@ -105,6 +106,7 @@ interface EmbedLowerMeta {
   readonly ok: boolean;
   readonly initBodies: readonly string[];
   readonly llvmTriple: string;
+  readonly jsObjectModel?: boolean;
   readonly supportSources: readonly string[];
   readonly supportFlags: readonly string[];
   readonly runtimeDigest: string;
@@ -701,11 +703,34 @@ export function scriptcEmbedLowerBorrowed(
           req.emitWorkers !== undefined && Number.isFinite(req.emitWorkers) && req.emitWorkers > 1
             ? Math.floor(req.emitWorkers)
             : 1;
+        const isWasm =
+          target.platform === "wasi" || target.platform === "wasm32";
+        const wasmFreestanding =
+          req.wasmFreestanding === true ||
+          (req.wasmFreestanding === undefined &&
+            target.platform === "wasm32" &&
+            req.keepExports);
+        const loweredEntry = lowered.module.entry;
+        if (
+          wasmFreestanding &&
+          lowered.module.functions.some(
+            (f) => f.name === loweredEntry && f.async === true,
+          )
+        ) {
+          return setEmbedDiagnostics([
+            {
+              code: "SC3002",
+              message:
+                "freestanding wasm32 modules evaluate module initialization synchronously: a module graph with top-level await is not supported",
+            },
+          ]);
+        }
         const runtimeFeaturesOut: { runtimeFeatures?: RuntimeFeatures } = {};
         const parts = emitLlvmModuleParts(lowered.module, {
           targetTriple: target.llvmTriple,
           pointerBits: target.pointerBits,
-          wasi: target.platform === "wasi",
+          wasi: isWasm,
+          ...(wasmFreestanding ? { wasmFreestanding: true } : {}),
           unwindAbi: target.platform === "linux",
           lowRegion: lowRegionTarget(target.platform, false),
           keepExports: req.keepExports,
@@ -760,6 +785,14 @@ export function scriptcEmbedLowerBorrowed(
           supportSources = plan.sources;
           supportFlags = plan.flags;
         }
+        const featuresForMeta =
+          runtimeFeaturesOut.runtimeFeatures ??
+          (wasmFreestanding
+            ? moduleRuntimeFeatures(lowered.module)
+            : undefined);
+        const jsObjectModel =
+          featuresForMeta !== undefined &&
+          (featuresForMeta.bigintBytes || featuresForMeta.mutableBuffers);
         const initBodies =
           req.exportInit !== "" ? initBodySymbols(lowered.module, req.exportInit) : [];
         const tPack0 = Date.now();
@@ -768,6 +801,7 @@ export function scriptcEmbedLowerBorrowed(
             ok: true,
             initBodies,
             llvmTriple: target.llvmTriple,
+            jsObjectModel,
             supportSources,
             supportFlags,
             runtimeDigest: RUNTIME_SRC_DIGEST,
