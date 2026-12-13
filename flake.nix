@@ -384,7 +384,10 @@
         };
 
       runtimePack = runtimePacks.${meta.runtimePkg};
-      runtimePackNames = builtins.attrNames runtimePacks;
+      # Default builds only the single running system target. Cross runtime packs
+      # remain lazy standalone outputs (packages.<system>.runtime-*) and are wired
+      # only into the opt-in wrapper packages below.
+      hostRuntimePackNames = [meta.runtimePkg];
 
       # 3. Full scriptc compiler + CLI package, built offline from workspace sources.
       pnpmManifestFileset = lib.fileset.unions [
@@ -491,7 +494,7 @@
             threads \
             types \
             ${meta.llvmPkg} \
-            ${lib.concatStringsSep " " runtimePackNames}; do
+            ${lib.concatStringsSep " " hostRuntimePackNames}; do
             cp -R "packages/$pkg" "$dest/packages/$pkg"
           done
 
@@ -500,10 +503,11 @@
           ln -s "${llvmHelper}/bin" "$dest/packages/${meta.llvmPkg}/bin"
 
           ${lib.concatMapStringsSep "\n" (pkgName: ''
-            rm -rf "$dest/packages/${pkgName}/artifacts" "$dest/packages/${pkgName}/runtime-pack.json"
-            ln -s "${runtimePacks.${pkgName}}/artifacts" "$dest/packages/${pkgName}/artifacts"
-            ln -s "${runtimePacks.${pkgName}}/runtime-pack.json" "$dest/packages/${pkgName}/runtime-pack.json"
-          '') runtimePackNames}
+              rm -rf "$dest/packages/${pkgName}/artifacts" "$dest/packages/${pkgName}/runtime-pack.json"
+              ln -s "${runtimePacks.${pkgName}}/artifacts" "$dest/packages/${pkgName}/artifacts"
+              ln -s "${runtimePacks.${pkgName}}/runtime-pack.json" "$dest/packages/${pkgName}/runtime-pack.json"
+            '')
+            hostRuntimePackNames}
 
           # Remove pnpm workspace symlinks pointing to non-bundled optional platform packages.
           find "$dest" -type l ! -exec test -e {} \; -delete
@@ -684,19 +688,20 @@
           mkdir -p "$dest" "$out/bin"
           cp -a "$TMPDIR/dist/." "$dest/"
 
-          # Deduplicate the LLVM helper & wire all Nix-built runtime packs (host + cross) into manifest.
+          # Deduplicate the LLVM helper & wire the single host runtime pack into manifest.
           rm -rf "$dest/lib/llvm/bin"
           ln -s "${llvmHelper}/bin" "$dest/lib/llvm/bin"
 
           ${lib.concatMapStringsSep "\n" (pkgName: ''
-            rm -rf "$dest/lib/${pkgName}"
-            mkdir -p "$dest/lib/${pkgName}"
-            cp "${scriptcJs}/libexec/scriptc/packages/${pkgName}/package.json" "$dest/lib/${pkgName}/package.json"
-            ln -s "${runtimePacks.${pkgName}}/artifacts" "$dest/lib/${pkgName}/artifacts"
-            ln -s "${runtimePacks.${pkgName}}/runtime-pack.json" "$dest/lib/${pkgName}/runtime-pack.json"
-          '') runtimePackNames}
+              rm -rf "$dest/lib/${pkgName}"
+              mkdir -p "$dest/lib/${pkgName}"
+              cp "${scriptcJs}/libexec/scriptc/packages/${pkgName}/package.json" "$dest/lib/${pkgName}/package.json"
+              ln -s "${runtimePacks.${pkgName}}/artifacts" "$dest/lib/${pkgName}/artifacts"
+              ln -s "${runtimePacks.${pkgName}}/runtime-pack.json" "$dest/lib/${pkgName}/runtime-pack.json"
+            '')
+            hostRuntimePackNames}
 
-          # Normalize manifest linker to "clang" (resolved via wrapper PATH) and register all runtime packs.
+          # Normalize manifest linker to "clang" (resolved via wrapper PATH) and register the host runtime pack.
           "${node}/bin/node" --input-type=module -e '
             import fs from "node:fs";
             const manifestPath = process.argv[1];
@@ -707,9 +712,10 @@
             manifest.runtime_packs = runtimePacks;
             fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
           ' "$dest/bin/scriptc.json" '${builtins.toJSON (map (pkgName: {
-            target = runtimePackTargetName pkgName;
-            path = "../lib/${pkgName}";
-          }) runtimePackNames)}'
+              target = runtimePackTargetName pkgName;
+              path = "../lib/${pkgName}";
+            })
+            hostRuntimePackNames)}'
 
           cat > "$out/bin/scriptc-native" <<EOF
           #!${pkgs.runtimeShell}
@@ -838,16 +844,122 @@
           platforms = systems;
         };
       };
+      # Lightweight wrapper over the already-built scriptcNative + scriptcJs that wires extra
+      # cross-target runtime packs without recompiling scriptcNative or scriptcJs.
+      mkScriptcWithPacks = name: extraPackNames: let
+        allPackNames = lib.unique (hostRuntimePackNames ++ extraPackNames);
+      in
+        pkgs.stdenvNoCC.mkDerivation {
+          pname = "scriptc-${name}";
+          version = scriptcVersion;
+          dontUnpack = true;
+          dontConfigure = true;
+          dontBuild = true;
+
+          installPhase = ''
+            runHook preInstall
+
+            local nat="$out/libexec/scriptc-native"
+            mkdir -p "$nat/bin" "$nat/lib" "$out/bin" "$out/libexec"
+            ln -s "${scriptcJs}/libexec/scriptc" "$out/libexec/scriptc"
+            ln -s "${scriptcJs}/bin/scriptc-js" "$out/bin/scriptc-js"
+
+            for entry in "${scriptcNative}/libexec/scriptc-native"/*; do
+              base="$(basename "$entry")"
+              if [ "$base" != "bin" ] && [ "$base" != "lib" ]; then
+                ln -s "$entry" "$nat/$base"
+              fi
+            done
+            for entry in "${scriptcNative}/libexec/scriptc-native/bin"/*; do
+              base="$(basename "$entry")"
+              if [ "$base" != "scriptc.json" ]; then
+                ln -s "$entry" "$nat/bin/$base"
+              fi
+            done
+            for entry in "${scriptcNative}/libexec/scriptc-native/lib"/*; do
+              base="$(basename "$entry")"
+              ln -s "$entry" "$nat/lib/$base"
+            done
+
+            ${lib.concatMapStringsSep "\n" (pkgName: ''
+                if [ ! -e "$nat/lib/${pkgName}" ]; then
+                  mkdir -p "$nat/lib/${pkgName}"
+                  cp "${./packages}/${pkgName}/package.json" "$nat/lib/${pkgName}/package.json"
+                  ln -s "${runtimePacks.${pkgName}}/artifacts" "$nat/lib/${pkgName}/artifacts"
+                  ln -s "${runtimePacks.${pkgName}}/runtime-pack.json" "$nat/lib/${pkgName}/runtime-pack.json"
+                fi
+              '')
+              extraPackNames}
+
+            "${node}/bin/node" --input-type=module -e '
+              import fs from "node:fs";
+              const src = process.argv[1];
+              const dst = process.argv[2];
+              const packs = JSON.parse(process.argv[3]);
+              const manifest = JSON.parse(fs.readFileSync(src, "utf8"));
+              manifest.runtime_packs = packs;
+              fs.writeFileSync(dst, JSON.stringify(manifest, null, 2) + "\n");
+            ' "${scriptcNative}/libexec/scriptc-native/bin/scriptc.json" "$nat/bin/scriptc.json" '${builtins.toJSON (map (pkgName: {
+                target = runtimePackTargetName pkgName;
+                path = "../lib/${pkgName}";
+              })
+              allPackNames)}'
+
+            cat > "$out/bin/scriptc-native" <<EOF
+            #!${pkgs.runtimeShell}
+            set -euo pipefail
+            export PATH="${llvmPackages.clang}/bin:${llvmPackages.llvm}/bin:${llvmPackages.lld}/bin:${llvmPackages.bintools}/bin:${zigPkg}/bin:\$PATH"
+            export SCRIPTC_TOOLCHAIN="\''${SCRIPTC_TOOLCHAIN:-$nat/bin/scriptc.json}"
+            export SCRIPTC_CC="\''${SCRIPTC_CC:-clang}"
+            has_target_arg=0
+            for arg in "\$@"; do
+              case "\$arg" in
+                --target|--target=*) has_target_arg=1; break ;;
+              esac
+            done
+            if [ -z "\''${SCRIPTC_TARGET:-}" ] && [ "\$has_target_arg" -eq 0 ]; then
+              export SCRIPTC_LINKER="\''${SCRIPTC_LINKER:-${llvmPackages.clang}/bin/clang}"
+            fi
+            exec "$nat/bin/scriptc" "\$@"
+            EOF
+            chmod 755 "$out/bin/scriptc-native"
+
+            cat > "$out/bin/scriptc" <<EOF
+            #!${pkgs.runtimeShell}
+            set -euo pipefail
+            for arg in "\$@"; do
+              case "\$arg" in
+                --facts|--facts=*|--facts-input|--facts-input=*)
+                  exec "${scriptcJs}/bin/scriptc-js" "\$@"
+                  ;;
+              esac
+            done
+            exec "$out/bin/scriptc-native" "\$@"
+            EOF
+            chmod 755 "$out/bin/scriptc"
+
+            runHook postInstall
+          '';
+        };
+
+      scriptcLinuxMusl = mkScriptcWithPacks "linux-musl" [
+        "runtime-linux-x64-musl"
+        "runtime-linux-arm64-musl"
+      ];
+      scriptcCross = mkScriptcWithPacks "cross" (builtins.attrNames runtimePacks);
     in ({
-      inherit scriptc;
-      default = scriptc;
-      scriptc-js = scriptcJs;
-      scriptc-seed = scriptcSeed;
-      scriptc-native = scriptcNative;
-      embed = scriptcEmbed;
-      llvm-helper = llvmHelper;
-      runtime-pack = runtimePack;
-    } // runtimePacks));
+        inherit scriptc;
+        default = scriptc;
+        scriptc-js = scriptcJs;
+        scriptc-seed = scriptcSeed;
+        scriptc-native = scriptcNative;
+        scriptc-linux-musl = scriptcLinuxMusl;
+        scriptc-cross = scriptcCross;
+        embed = scriptcEmbed;
+        llvm-helper = llvmHelper;
+        runtime-pack = runtimePack;
+      }
+      // runtimePacks));
 
     devShells = forAllSystems (system: let
       pkgs = nixpkgs.legacyPackages.${system};
