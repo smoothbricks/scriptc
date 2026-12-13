@@ -700,7 +700,14 @@ export function untypedEmptyArraySlot(
   depth: number,
 ): IrType | null {
   if (depth > 4) return null;
-  if (expected.kind === "union" && actual.kind !== "union") {
+  if (actual.kind === "union") {
+    for (const arm of lowerer.unions.get(actual.unionId)?.arms ?? []) {
+      const found = untypedEmptyArraySlot(lowerer, arm, expected, depth + 1);
+      if (found !== null) return found;
+    }
+    return null;
+  }
+  if (expected.kind === "union") {
     for (const arm of lowerer.unions.get(expected.unionId)?.arms ?? []) {
       if (arm.kind !== actual.kind) continue;
       const found = untypedEmptyArraySlot(lowerer, actual, arm, depth + 1);
