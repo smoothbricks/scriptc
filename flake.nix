@@ -274,11 +274,23 @@
 
       # 2. Precompiled runtime packs (host + cross targets), built offline from
       #    vendored C sources using pinned Nix clang 23.1.3 / Zig 0.16.0 + llvm-helper.
+      # Pinned macOS 15 SDK fetched lazily from nixpkgs's apple-sdk metadata
+      # (pure fetchurl + pbzx + cpio, works natively on Linux hosts) so ICU's
+      # Darwin build can include <tzfile.h> via SDKROOT when cross-compiling
+      # runtime-darwin-* packs from Linux.
+      macosCrossSdk =
+        let
+          sdkVersions = builtins.fromJSON (builtins.readFile (pkgs.path + "/pkgs/by-name/ap/apple-sdk/metadata/versions.json"));
+          fetchSdk = pkgs.callPackage (pkgs.path + "/pkgs/by-name/ap/apple-sdk/common/fetch-sdk.nix") {};
+        in
+          fetchSdk sdkVersions."15";
+
       mkRuntimePack = {
         pkgName,
         buildScript,
         useZig ? false,
         hasIcu ? false,
+        darwinSdkRoot ? null,
       }: let
         needsZig = useZig || hasIcu;
       in
@@ -319,6 +331,9 @@
 
             export SCRIPTC_LLVM_CODEGEN="${llvmHelper}/bin/scriptc-llvm-codegen"
             export SCRIPTC_BUILD_CROSS=1
+            ${lib.optionalString (darwinSdkRoot != null) ''
+              export SDKROOT="${darwinSdkRoot}"
+            ''}
             ${lib.optionalString needsZig ''
               export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global-cache"
               export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local-cache"
@@ -356,6 +371,11 @@
           '';
         };
 
+      darwinPackCrossArgs = lib.optionalAttrs (!clangStdenv.hostPlatform.isDarwin) {
+        useZig = true;
+        darwinSdkRoot = macosCrossSdk;
+      };
+
       runtimePacks =
         {
           runtime-linux-x64-musl = mkRuntimePack {
@@ -368,18 +388,16 @@
             buildScript = "packages/runtime-linux-arm64-musl/scripts/build.mjs";
             useZig = true;
           };
-        }
-        // lib.optionalAttrs clangStdenv.hostPlatform.isDarwin {
-          runtime-darwin-arm64 = mkRuntimePack {
+          runtime-darwin-arm64 = mkRuntimePack ({
             pkgName = "runtime-darwin-arm64";
             buildScript = "packages/runtime-darwin-arm64/scripts/build.mjs";
             hasIcu = true;
-          };
-          runtime-darwin-x64 = mkRuntimePack {
+          } // darwinPackCrossArgs);
+          runtime-darwin-x64 = mkRuntimePack ({
             pkgName = "runtime-darwin-x64";
             buildScript = "packages/runtime-darwin-x64/scripts/build.mjs";
             hasIcu = true;
-          };
+          } // darwinPackCrossArgs);
         }
         // lib.optionalAttrs clangStdenv.hostPlatform.isLinux {
           runtime-linux-x64-gnu = mkRuntimePack {
