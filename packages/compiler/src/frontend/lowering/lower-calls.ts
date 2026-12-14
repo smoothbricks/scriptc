@@ -2264,6 +2264,35 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
         lowerer.noLowering(`flockSync arguments must be numbers`, expr);
       return { kind: "libCall", fn: "fs.flockSync", args: [fd, op], type: F64, loc };
     }
+    if (expMember === "preadSync") {
+      const nodes = expr.arguments.nodes;
+      if (nodes.length !== 5 || nodes.some((n) => ts.isSpreadElement(n)))
+        lowerer.noLowering(
+          `preadSync requires 5 arguments (fd, buffer, offset, length, position)`,
+          expr,
+        );
+      const fd = lowerer.lowerExprExpecting(nodes[0]!, F64);
+      const buffer = lowerer.lowerExprExpecting(nodes[1]!, BYTES_U8);
+      const offset = lowerer.lowerExprExpecting(nodes[2]!, F64);
+      const length = lowerer.lowerExprExpecting(nodes[3]!, F64);
+      const position = lowerer.lowerExprExpecting(nodes[4]!, F64);
+      if (buffer.type.kind !== "bytes" || buffer.type.elem !== "u8")
+        lowerer.noLowering(`preadSync second argument must be a Uint8Array`, expr);
+      if (
+        fd.type.kind !== "f64" ||
+        offset.type.kind !== "f64" ||
+        length.type.kind !== "f64" ||
+        position.type.kind !== "f64"
+      )
+        lowerer.noLowering(`preadSync numeric arguments must be numbers`, expr);
+      return {
+        kind: "libCall",
+        fn: "fs.preadSync",
+        args: [fd, buffer, offset, length, position],
+        type: F64,
+        loc,
+      };
+    }
     if (expMember === "probeEnabled") {
       if (
         expr.arguments.nodes.length !== 2 ||

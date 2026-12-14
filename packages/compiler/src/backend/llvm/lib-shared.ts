@@ -874,6 +874,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "fs.fsyncSync": "scr_fs_fsync",
   "fs.fdatasyncSync": "scr_fs_fdatasync",
   "fs.copyFdRange": "scr_fs_copy_fd_range",
+
+  "fs.preadSync": "scr_fs_pread_sync",
   "fs.flockSync": "scr_fs_flock",
   "fs.ftruncateSync": "scr_fs_ftruncate",
   "fs.readvSync": "scr_fs_readv_sync",

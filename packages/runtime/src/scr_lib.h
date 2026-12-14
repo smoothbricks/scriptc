@@ -581,6 +581,10 @@ double scr_fs_write_mem(double fd, const void *data, size_t length, double posit
  * its current offset. Linux uses positioned sendfile(2) / copy_file_range(2)
  * with pread+write fallback. */
 double scr_fs_copy_fd_range(double in_fd, double in_offset, double out_fd, double length);
+
+/* Unboxed positioned read into a Uint8Array window without mutating fd's
+ * file offset (@scriptc/experimental preadSync). */
+double scr_fs_pread_sync(double fd, ScrBytes *buf, double offset, double length, double position);
 bool scr_fs_exists(ScrStr *path);
 /* existsSync over a statically typed byte path: the bytes decode as a string
  * and the probe runs on it, the conversion the value form also does. */
