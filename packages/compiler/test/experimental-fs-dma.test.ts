@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { openSync, closeSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
 import {
   copyFdRange,
+  preadSync,
   FLOCK_EX,
   FLOCK_NB,
   FLOCK_OK,
@@ -60,6 +61,55 @@ describe("experimental kernel-DMA copyFdRange, flockSync, and COPYFILE_FICLONE",
     }
   });
 
+  test("Node.js fallback preadSync performs positioned reads without mutating fd offset", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-preadsync-node-"));
+    try {
+      const srcPath = join(dir, "src.bin");
+      const payload = new Uint8Array(4096);
+      for (let i = 0; i < payload.length; i++) payload[i] = (i * 29 + 11) & 0xff;
+      writeFileSync(srcPath, payload);
+
+      const fd = openSync(srcPath, "r");
+      try {
+        // Advance sequential offset by 8 bytes first so we can prove preadSync preserves it.
+        const seqHead = Buffer.alloc(8);
+        expect(readSync(fd, seqHead, 0, 8, null)).toBe(8);
+        expect(seqHead.equals(Buffer.from(payload.subarray(0, 8)))).toBe(true);
+        const buf = new Uint8Array(64);
+        buf.fill(0xaa);
+        // Arbitrary offset + non-zero buffer offset
+        expect(preadSync(fd, buf, 10, 32, 1234)).toBe(32);
+        expect(buf[9]).toBe(0xaa);
+        expect(buf[42]).toBe(0xaa);
+        expect(
+          Buffer.from(buf.subarray(10, 42)).equals(Buffer.from(payload.subarray(1234, 1266))),
+        ).toBe(true);
+        // Partial EOF read
+        const tail = new Uint8Array(32);
+        expect(preadSync(fd, tail, 4, 20, 4086)).toBe(10);
+        expect(
+          Buffer.from(tail.subarray(4, 14)).equals(Buffer.from(payload.subarray(4086, 4096))),
+        ).toBe(true);
+        // Read past EOF returns 0
+        expect(preadSync(fd, tail, 0, 16, 8192)).toBe(0);
+        // Zero-length read (including at buffer end and empty buffer)
+        expect(preadSync(fd, tail, 32, 0, 100)).toBe(0);
+        expect(preadSync(fd, new Uint8Array(0), 0, 0, 0)).toBe(0);
+        // Negative position and out-of-bounds reject with RangeError
+        expect(() => preadSync(fd, tail, 0, 4, -1)).toThrow(RangeError);
+        expect(() => preadSync(fd, tail, 30, 4, 0)).toThrow(RangeError);
+        // Sequential fd offset stayed at byte 8
+        const seqNext = Buffer.alloc(8);
+        expect(readSync(fd, seqNext, 0, 8, null)).toBe(8);
+        expect(seqNext.equals(Buffer.from(payload.subarray(8, 16)))).toBe(true);
+      } finally {
+        closeSync(fd);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("compiled executable runs kernel copyFdRange (file + stdout), flockSync (in-process + cross-process), and COPYFILE_FICLONE", async () => {
     const dir = await mkdtemp(join(tmpdir(), "scriptc-fs-dma-exe-"));
     try {
@@ -81,6 +131,7 @@ import { spawnSync } from "node:child_process";
 import {
   copyFdRange,
   flockSync,
+  preadSync,
   FLOCK_EX,
   FLOCK_NB,
   FLOCK_OK,
@@ -203,6 +254,54 @@ try {
 const cloned = readFileSync(cloneDst);
 const cloneOk = cloned.length === bytes.length && cloned[4096] === bytes[4096];
 
+// 4. preadSync: arbitrary offset, non-zero buffer offset, subarray view, partial EOF, 0-length, unchanged fd cursor
+const preadFd = openSync(srcPath, "r");
+const preadSeq1 = new Uint8Array(4);
+readSync(preadFd, preadSeq1, 0, 4, null);
+const preadBuf = new Uint8Array(64);
+preadBuf.fill(0xee);
+const preadMid = preadSync(preadFd, preadBuf, 8, 32, 5000);
+let preadMidOk = preadBuf[7] === 0xee && preadBuf[40] === 0xee;
+for (let i = 0; i < 32 && preadMidOk; i++) {
+  if (preadBuf[8 + i] !== bytes[5000 + i]) preadMidOk = false;
+}
+const preadSub = preadBuf.subarray(44, 60);
+const preadSubN = preadSync(preadFd, preadSub, 2, 10, 12345);
+let preadSubOk = preadSub[1] === 0xee && preadSub[12] === 0xee;
+for (let i = 0; i < 10 && preadSubOk; i++) {
+  if (preadSub[2 + i] !== bytes[12345 + i]) preadSubOk = false;
+}
+const preadEofBuf = new Uint8Array(32);
+const preadPartial = preadSync(preadFd, preadEofBuf, 4, 24, bytes.length - 10);
+let preadPartialOk = true;
+for (let i = 0; i < 10 && preadPartialOk; i++) {
+  if (preadEofBuf[4 + i] !== bytes[bytes.length - 10 + i]) preadPartialOk = false;
+}
+const preadPastEof = preadSync(preadFd, preadEofBuf, 0, 16, bytes.length + 100);
+const preadZero = preadSync(preadFd, preadEofBuf, 32, 0, 0);
+const preadEmptyZero = preadSync(preadFd, new Uint8Array(0), 0, 0, 128);
+let preadNegPosCode = "";
+try {
+  preadSync(preadFd, preadEofBuf, 0, 4, -1);
+} catch (err) {
+  preadNegPosCode = (err as { code?: string }).code ?? "";
+}
+let preadOobCode = "";
+try {
+  preadSync(preadFd, preadEofBuf, 28, 8, 0);
+} catch (err) {
+  preadOobCode = (err as { code?: string }).code ?? "";
+}
+// Verify sequential cursor stayed at byte 4 (right after preadSeq1)
+const preadSeq2 = new Uint8Array(4);
+readSync(preadFd, preadSeq2, 0, 4, null);
+const preadCursorOk =
+  preadSeq2[0] === bytes[4] &&
+  preadSeq2[1] === bytes[5] &&
+  preadSeq2[2] === bytes[6] &&
+  preadSeq2[3] === bytes[7];
+closeSync(preadFd);
+
 console.log(
   "\\n" +
     JSON.stringify({
@@ -227,6 +326,18 @@ console.log(
       exclCode,
       cloneOk,
       consts: [FLOCK_SH, FLOCK_EX, FLOCK_NB, FLOCK_UN, FLOCK_OK, FLOCK_WOULDBLOCK],
+      preadMid,
+      preadMidOk,
+      preadSubN,
+      preadSubOk,
+      preadPartial,
+      preadPartialOk,
+      preadPastEof,
+      preadZero,
+      preadEmptyZero,
+      preadNegPosCode,
+      preadOobCode,
+      preadCursorOk,
     }),
 );
 `,
@@ -268,6 +379,18 @@ console.log(
         exclCode: "EEXIST",
         cloneOk: true,
         consts: [1, 2, 4, 8, 0, 1],
+        preadMid: 32,
+        preadMidOk: true,
+        preadSubN: 10,
+        preadSubOk: true,
+        preadPartial: 10,
+        preadPartialOk: true,
+        preadPastEof: 0,
+        preadZero: 0,
+        preadEmptyZero: 0,
+        preadNegPosCode: "ERR_OUT_OF_RANGE",
+        preadOobCode: "ERR_OUT_OF_RANGE",
+        preadCursorOk: true,
       });
       // Confirm cloned file exists and matches
       expect((await readFile(join(workDir, "cloned.bin"))).length).toBe(131072);

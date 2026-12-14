@@ -40,6 +40,7 @@
     "index.js",
     "index.d.ts",
     "copy-fd-range.js",
+    "pread-sync.js",
     "dual-run.js",
     "dual-run.d.ts",
     "dual-run-core.js",
