@@ -8,6 +8,8 @@ if (
   process.exit(0);
 }
 process.env.SCRIPTC_RUNTIME_PACK_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+const crossFromNonDarwin = process.platform !== "darwin";
+const zigTargetArgs = ["-target", "x86_64-macos.14.0"];
 process.env.SCRIPTC_RUNTIME_PACK_CONFIG = JSON.stringify({
   platform: "darwin",
   runtimeDefines: [],
@@ -19,10 +21,20 @@ process.env.SCRIPTC_RUNTIME_PACK_CONFIG = JSON.stringify({
     object_format: "macho",
     minimum_os: "14.0",
   },
-  targetArgs: ["-target", "x86_64-apple-macosx14.0.0"],
+  ...(crossFromNonDarwin
+    ? {
+        compiler: "zig",
+        compilerArgs: ["cc"],
+        archiver: "zig",
+        archiverArgs: ["ar"],
+        targetArgs: zigTargetArgs,
+      }
+    : {
+        targetArgs: ["-target", "x86_64-apple-macosx14.0.0"],
+      }),
   // The ICU archive builds with Zig's C++ driver, which spells the target
   // its own way.
-  zigTargetArgs: ["-target", "x86_64-macos.14.0"],
+  zigTargetArgs,
   compileFlags: [],
   // Intl over ICU built into the pack, as linux-x64-gnu builds it: the
   // pinned ICU 78.3 release compiles with Zig's C++ driver for this target,
