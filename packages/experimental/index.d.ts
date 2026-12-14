@@ -233,6 +233,24 @@ export declare function copyFdRange(
   length: number,
 ): number;
 
+/**
+ * Performs a positioned read of up to `length` bytes from open descriptor `fd`
+ * starting at byte offset `position` into `buffer` starting at byte offset
+ * `offset`, without mutating `fd`'s file offset. Returns the number of bytes
+ * read (`0` on EOF or when `length === 0`).
+ *
+ * In scriptc builds, lowers directly to an unboxed `pread(2)` runtime call
+ * (`ReadFile` with `OVERLAPPED` + position restore on Windows) with zero
+ * JavaScript wrapper allocation. Under Node.js, delegates to `fs.readSync`.
+ */
+export declare function preadSync(
+  fd: number,
+  buffer: Uint8Array,
+  offset: number,
+  length: number,
+  position: number,
+): number;
+
 /** Portable `flock(2)` operation bitmask: shared lock (`LOCK_SH`). */
 export declare const FLOCK_SH: 1;
 /** Portable `flock(2)` operation bitmask: exclusive lock (`LOCK_EX`). */

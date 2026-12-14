@@ -30,6 +30,7 @@ export type ExperimentalMember =
   | "descriptorWatchDisarm"
   | "descriptorWatchClose"
   | "copyFdRange"
+  | "preadSync"
   | "flockSync"
   | "FLOCK_SH"
   | "FLOCK_EX"
@@ -81,6 +82,7 @@ export function experimentalImportOf(
     member === "descriptorWatchDisarm" ||
     member === "descriptorWatchClose" ||
     member === "copyFdRange" ||
+    member === "preadSync" ||
     member === "flockSync" ||
     member === "FLOCK_SH" ||
     member === "FLOCK_EX" ||

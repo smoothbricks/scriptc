@@ -7428,6 +7428,57 @@ double scr_fs_copy_fd_range(double in_fd, double in_offset, double out_fd, doubl
   return (double)total;
 }
 
+
+/* Unboxed positioned read into a Uint8Array window without mutating fd's
+ * current file offset (@scriptc/experimental preadSync). */
+double scr_fs_pread_sync(double fd, ScrBytes *buf, double offset, double length,
+                         double position) {
+  if (!scr_fs_fd_valid(fd)) return 0;
+  if (!scr_fs_safe_nonneg_int(offset, "offset")) return 0;
+  if (!scr_fs_safe_nonneg_int(length, "length")) return 0;
+  if (!scr_fs_safe_nonneg_int(position, "position")) return 0;
+  size_t bytelen = buf->len;
+  if (offset > (double)bytelen) {
+    char recv[48], msg[160];
+    scr_num_received(offset, recv);
+    int len = snprintf(msg, sizeof msg,
+                       "The value of \"offset\" is out of range. It must be <= %zu. Received %s",
+                       bytelen, recv);
+    scr_throw_error_msg_code(SCR_ERR_RANGE, msg, (size_t)len, "ERR_OUT_OF_RANGE");
+    return 0;
+  }
+  size_t off = (size_t)offset;
+  if (length > (double)(bytelen - off)) {
+    char recv[48], msg[160];
+    scr_num_received(length, recv);
+    int len = snprintf(msg, sizeof msg,
+                       "The value of \"length\" is out of range. It must be <= %zu. Received %s",
+                       bytelen - off, recv);
+    scr_throw_error_msg_code(SCR_ERR_RANGE, msg, (size_t)len, "ERR_OUT_OF_RANGE");
+    return 0;
+  }
+  size_t want = (size_t)length;
+  if (want == 0) return 0;
+  uint8_t *bounce = buf->shared ? malloc(want) : NULL;
+  if (buf->shared && !bounce) scr_trap("scriptc: out of memory\n");
+  uint8_t *destination = bounce ? bounce : buf->data + off;
+  ssize_t n;
+  do {
+    n = scr_fs_pread((int)fd, destination, want, (int64_t)position);
+  } while (n < 0 && errno == EINTR);
+  int read_error = errno;
+  if (bounce) {
+    if (n > 0) scr_bytes_write(buf, off, bounce, (size_t)n);
+    free(bounce);
+  }
+  errno = read_error;
+  if (n < 0) {
+    scr_fs_throw_nopath(errno, "read");
+    return 0;
+  }
+  return (double)n;
+}
+
 /* Whether two descriptors name the same file. POSIX compares the device
  * and inode numbers. On Windows the CRT's struct stat carries a drive
  * number and no file index, so distinct files on one drive compare

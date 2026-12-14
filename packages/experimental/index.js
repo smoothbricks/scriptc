@@ -84,6 +84,8 @@ export const FLOCK_WOULDBLOCK = 1;
 
 export { copyFdRange } from "./copy-fd-range.js";
 
+export { preadSync } from "./pread-sync.js";
+
 export function flockSync(_fd, _op) {
   throw new Error("flockSync needs a scriptc build: this runtime has no built-in flock(2)");
 }
