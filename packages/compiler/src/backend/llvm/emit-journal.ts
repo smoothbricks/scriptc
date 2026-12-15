@@ -133,6 +133,10 @@ export interface ChunkResult {
   readonly fnValues: readonly string[];
   readonly arraySearchKinds: readonly string[];
   readonly recordCloneShapes: readonly string[];
+  /** ELF `.probes` semaphore globals the range's bodies referenced
+   * (`emitProbeEnabled` / `emitProbeFire`); the merging emitter defines them
+   * in `emitModuleParts`. */
+  readonly elfProbeSemaphores: readonly string[];
   readonly awaitCallees: readonly string[];
   readonly adoptCallees: readonly string[];
   readonly directAwaitCallees: readonly string[];

@@ -8590,6 +8590,7 @@ export class LlEmitter {
       fnValues: [...this.fnValues],
       arraySearchKinds: [...this.arraySearchKinds],
       recordCloneShapes: [...this.recordCloneShapes],
+      elfProbeSemaphores: [...this.elfProbeSemaphores],
       awaitCallees: [...this.awaitCallees],
       adoptCallees: [...this.adoptCallees],
       directAwaitCallees: [...this.directAwaitCallees],
@@ -8633,6 +8634,7 @@ export class LlEmitter {
     for (const name of chunk.fnValues) this.fnValues.add(name);
     for (const kind of chunk.arraySearchKinds) this.arraySearchKinds.add(kind as ArraySearchKind);
     for (const shapeId of chunk.recordCloneShapes) this.recordCloneShapes.add(shapeId);
+    for (const sema of chunk.elfProbeSemaphores) this.elfProbeSemaphores.add(sema);
     for (const name of chunk.awaitCallees) this.awaitCallees.add(name);
     for (const name of chunk.adoptCallees) this.adoptCallees.add(name);
     for (const name of chunk.directAwaitCallees) this.directAwaitCallees.add(name);
