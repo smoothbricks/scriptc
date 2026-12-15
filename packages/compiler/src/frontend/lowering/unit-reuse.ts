@@ -92,6 +92,11 @@ export interface UnitReuseHooks {
   /** Whether every declaration of the binding `identifier` names is inside
    * `container`. */
   isLocal(identifier: ts.Identifier, container: ts.Node): boolean;
+  /** When `--define` is active, whether any implementation file writes or
+   * deletes an environment variable through a computed name. Hashed into
+   * the program digest so adding or removing such a write invalidates cached
+   * units whose folded conditions depend on it. */
+  computedEnvironmentWrite?(): boolean;
 }
 
 /** A unit store in `directory`: the program entry for `key` under
@@ -903,6 +908,9 @@ export class UnitReuse {
     const digest = createHash("sha256").update(
       `${PROGRAM_MAGIC}\n${IR_VERSION}\n${IR_CODEC_LAYOUT}\n`,
     );
+    if (hooks.computedEnvironmentWrite !== undefined) {
+      digest.update(`computedEnvWrite=${hooks.computedEnvironmentWrite() ? "1" : "0"}\n`);
+    }
     for (const sf of files) {
       const file = fileTable(sf, hooks, previous?.tables.get(sf.fileName));
       tables.set(sf.fileName, file.table);
