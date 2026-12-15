@@ -1179,4 +1179,60 @@ describe("straight-line declared-field refinement", () => {
     expect(v.outcome).toBe("refuse");
     expect(v.obligation).toBe("range");
   });
+
+  test("tryCatch with varDecl, seqExpr, and genBindBarrier havocs cleanly without reflection", () => {
+    const mod: IrModule = {
+      irVersion: 17,
+      sourceFile: "test.ts",
+      entry: "f",
+      functions: [
+        sink("sendU64"),
+        {
+          name: "f",
+          loc,
+          returnType: VOID,
+          params: [],
+          locals: [
+            { id: "x.0", name: "x", type: F64, mutable: true },
+            { id: "y.0", name: "y", type: F64, mutable: true },
+            { id: "err.0", name: "err", type: { kind: "caught" }, mutable: false },
+          ],
+          body: [
+            decl("x.0", num(5)),
+            {
+              kind: "tryCatch",
+              tryBody: [
+                decl("y.0", num(1)),
+                { kind: "genBindBarrier", loc },
+                {
+                  kind: "exprStmt",
+                  expr: {
+                    kind: "seqExpr",
+                    stmts: [assign("x.0", num(9))],
+                    result: ref("y.0"),
+                    type: F64,
+                    loc,
+                  },
+                  loc,
+                },
+              ],
+              catchBody: [send(ref("x.0"), "sendU64")],
+              catchLocalId: "err.0",
+              finallyBody: [send(num(42), "sendU64")],
+              loc,
+            },
+          ],
+        },
+      ],
+    };
+    const verdicts = checkLibraryIntegerSlots(mod, CFG);
+    // In catch: x.0 was assigned inside seqExpr inside tryBody -> havoced to TOP -> refused.
+    // In finally: literal 42 -> proven [42, 42].
+    expect(verdicts).toHaveLength(2);
+    expect(verdicts[0]!.outcome).toBe("refuse");
+    expect(verdicts[0]!.obligation).toBe("wholeness");
+    expect(verdicts[1]!.outcome).toBe("prove");
+    expect(verdicts[1]!.provenLo).toBe(42);
+    expect(verdicts[1]!.provenHi).toBe(42);
+  });
 });

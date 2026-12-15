@@ -161,6 +161,25 @@ export interface IrClassGraphNode {
   readonly children: readonly IrClassGraphNode[];
 }
 
+const MAX_UNION_DESC_ARMS = 8;
+const MAX_DISCRIMINANT_DESC_VALUES = 4;
+
+function formatDiscriminantLiteral(value: string | number | boolean): string {
+  return typeof value === "string" ? JSON.stringify(value) : String(value);
+}
+
+function formatDiscriminantArm(
+  field: string,
+  values: readonly (string | number | boolean)[],
+): string {
+  if (values.length <= MAX_DISCRIMINANT_DESC_VALUES) {
+    return `{ ${field}: ${values.map(formatDiscriminantLiteral).join(" | ")} }`;
+  }
+  const kept = MAX_DISCRIMINANT_DESC_VALUES - 1;
+  const head = values.slice(0, kept).map(formatDiscriminantLiteral).join(" | ");
+  return `{ ${field}: ${head} | ... (${values.length - kept} more) }`;
+}
+
 /** Short human description of a dynCheck target for error messages. */
 export function dynDesc(
   t: IrType,
@@ -203,7 +222,27 @@ export function dynDesc(
       const def = unionsById.get(t.unionId);
       if (!def)
         throw new InternalCompilerError(`IR analysis bug: dynDesc of unknown union ${t.unionId}`);
-      return def.arms.map((arm) => dynDesc(arm, recordsById, unionsById)).join(" | ");
+      const disc = def.discriminant;
+      let discByTag: Map<number, readonly (string | number | boolean)[]> | null = null;
+      if (disc !== undefined) {
+        discByTag = new Map();
+        for (const c of disc.cases) discByTag.set(c.tag, c.values);
+      }
+      const labels: string[] = [];
+      const seen = new Set<string>();
+      for (let i = 0; i < def.arms.length; i++) {
+        const arm = def.arms[i]!;
+        const discValues = discByTag?.get(i);
+        const label =
+          disc !== undefined && discValues !== undefined && discValues.length > 0
+            ? formatDiscriminantArm(disc.field, discValues)
+            : dynDesc(arm, recordsById, unionsById);
+        if (seen.has(label)) continue;
+        seen.add(label);
+        labels.push(label);
+      }
+      if (labels.length <= MAX_UNION_DESC_ARMS) return labels.join(" | ");
+      return `${labels.slice(0, MAX_UNION_DESC_ARMS).join(" | ")} | ... (${labels.length - MAX_UNION_DESC_ARMS} more)`;
     }
     case "func":
       return "function";

@@ -121,6 +121,7 @@ static size_t scr_origin_field(const char *origin, int index, const char **out) 
 static const char *scr_origin_arm(const char *kind, size_t len) {
   if (len == 5 && memcmp(kind, "array", 5) == 0) return "unknown[]";
   if (len == 8 && memcmp(kind, "function", 8) == 0) return "Function";
+  if (len >= 8 && memcmp(kind, "object (", 8) == 0) return "object";
   return NULL; /* the kind itself (undefined, null, string, number, ...) */
 }
 

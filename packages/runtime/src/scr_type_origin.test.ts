@@ -62,6 +62,13 @@ test.skipIf(process.platform === "win32")(
       }
       // Values without shell syntax stay bare.
       expect(commands[0]).toBe("scriptc types patch kit Profile.email '| undefined'");
+      // Discriminant details on `got object (...)` still suggest a valid `| object` patch arm.
+      const discOut = await exec(bin, [
+        "kit",
+        "Node.stmt",
+        'expected { kind: "IfStmt" } | { kind: "ReturnStmt" } at $, got object (kind: "TryStmt")',
+      ]);
+      expect(discOut.stdout).toContain("scriptc types patch kit Node.stmt '| object'");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
