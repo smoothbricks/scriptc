@@ -562,12 +562,13 @@ test("an import of an anonymous default export lowers again when its signature c
   }
 }, 300_000);
 
-test("a stored unit holds no condition --define decided, so a computed write added elsewhere finds it right", async () => {
-  // `mode` spells DEV and nothing of the environment, so its stored record
-  // applies after `setup` gains a write through a computed name. A build
-  // that reuses units therefore leaves the condition to the run: the record
-  // holds both branches, where a build without reuse keeps only the one the
-  // define selects until the program has such a write.
+test("adding a computed environment write invalidates stored units that folded --define conditions", async () => {
+  // `mode` spells DEV and nothing of the environment, so a name-based change
+  // walk alone would apply its stored record after `setup` gains a write
+  // through a computed name. UnitReuse hashes `changesEnvironmentByComputedName`
+  // into the program digest when `--define` is active, so both reused and plain
+  // builds fold `--define` before the write exists, and adding the write
+  // invalidates cached units so `mode` re-lowers with both branches.
   const workspace = await Workspace.create({
     "flags.ts": 'export const DEV = process.env.NODE_ENV !== "production";\n',
     "check.ts": [
@@ -597,17 +598,21 @@ test("a stored unit holds no condition --define decided, so a computed write add
   workspace.define = { "process.env.NODE_ENV": "production" };
   const development = '"development branch"';
   try {
-    await workspace.both();
+    await workspace.build();
     const before = await workspace.both();
+    expect(before.reused).toBe(before.plain);
     expect(has(before.applied, "mode")).toBe(true);
-    expect(before.reused).toContain(development);
-    expect(before.plain).not.toContain(development);
+    expect(before.reused).not.toContain(development);
     await workspace.edit("setup.ts", "console.log(name);", 'process.env[name] = "development";');
-    // build() holds the IR with reuse to the IR without it, which now
-    // evaluates the condition too.
-    const applied = await workspace.build();
-    expect(has(applied, "mode")).toBe(true);
-    expect(has(applied, "setup")).toBe(false);
+    const after = await workspace.both();
+    expect(after.reused).toBe(after.plain);
+    expect(after.reused).toContain(development);
+    expect(has(after.applied, "mode")).toBe(false);
+    expect(has(after.applied, "setup")).toBe(false);
+    // Once the updated program digest is cached, subsequent unchanged builds
+    // reuse `mode` again.
+    const steady = await workspace.build();
+    expect(has(steady, "mode")).toBe(true);
   } finally {
     await workspace.dispose();
   }
