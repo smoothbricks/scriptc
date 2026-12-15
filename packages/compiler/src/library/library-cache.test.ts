@@ -732,7 +732,7 @@ test("a dev library reuses cached LLVM only when an edit keeps source positions"
 test("a --no-wasm-simd library build does not reuse the SIMD-enabled cache entry", async () => {
   const f = await fixture();
   const tracker = new FrontendInputTracker();
-  tracker.run(() => {
+  tracker.runSynchronous(() => {
     trackedReadSource(f.source);
   });
   const native = {
