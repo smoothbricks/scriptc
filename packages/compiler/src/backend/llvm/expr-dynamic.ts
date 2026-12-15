@@ -980,7 +980,7 @@ export function emitDynamicExpr(
           if (literal.kind === "strLit") {
             // A literal side compares its length and bytes inline, as typed
             // string equality does (no runtime call for short literals).
-            B.line(`${eq} = call zeroext i1 ${host.literalEquals(literal.value)}(ptr ${sv})`);
+            B.line(`${eq} = ${host.literalEqualsCall(literal.value, sv)}`);
           } else {
             host.declare(`declare zeroext i1 @scr_str_eq(ptr, ptr)`);
             B.line(`${eq} = call zeroext i1 @sc_str_eq(ptr ${sv}, ptr ${s.name})`);
