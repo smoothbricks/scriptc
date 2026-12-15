@@ -638,7 +638,7 @@ function stdioModeChain(
     helper = keyedHelperName(lowerer, "%stdio.mode", key);
     lowerer.arrHofHelpers.set(`stdio.mode:${key}`, helper);
     const value = varRef("m.0", STRING, at);
-    const body: IrStmt[] = names.map((name) => ({
+    const body: IrStmt[] = names.map((name): IrStmt => ({
       kind: "if",
       cond: {
         kind: "strEq",

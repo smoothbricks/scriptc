@@ -93,18 +93,19 @@ export function widthCoerce(lowerer: Lowerer, expr: IrExpr, expected: IrType): I
     const optional = optionalArrayHelper(lowerer, expr.type, expected, expr.loc);
     if (optional)
       return { kind: "call", callee: optional, args: [expr], type: expected, loc: expr.loc };
-    // The source element IS one arm of the destination's union element
-    // type: the array itself carries over where the union's values are the
-    // arm pointers (arrayRetype), as the erased cast does in Node.js.
+    // The source element IS one unconditional arm of the destination's union
+    // element type (not a record requiring discriminant routing): the array
+    // itself carries over where the union's values are the arm pointers
+    // (arrayRetype), as the erased cast does in Node.js.
     if (expected.elem.kind === "union") {
-      const tag = lowerer.armTag(expected.elem.unionId, expr.type.elem);
-      if (tag >= 0) {
+      const elemLift = lowerer.widthLiftPlan(expr.type.elem, expected.elem);
+      if (elemLift?.how === "wrap") {
         const fallback = lowerer.arrayWidthHelper(expr.type, expected, expr.loc);
         if (fallback)
           return {
             kind: "arrayRetype",
             unionId: expected.elem.unionId,
-            tag,
+            tag: elemLift.tag,
             value: expr,
             fallback,
             type: expected,
