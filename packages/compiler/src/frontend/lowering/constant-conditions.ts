@@ -10,7 +10,6 @@ import { denotesEnvironment } from "./builtins/environment.js";
 import { erasedGlobalBindingOf } from "./global-object-writes.js";
 import { ambientUndefinedVarSymbolOf } from "./lower-namespaces.js";
 import type { Lowerer } from "./lowerer.js";
-import { unitReuseEnabled } from "./unit-reuse.js";
 
 /* Conditions that have one value in every run of the program:
  *
@@ -46,8 +45,9 @@ import { unitReuseEnabled } from "./unit-reuse.js";
  * as under Node. The same holds where the build cannot read every writer
  * at all (definedConditionsFollowTheRun): in a program that runs code in
  * Node.js, whose JavaScript shares the process's environment and is not
- * lowered, and in a build that reuses lowered units, whose stored units
- * are not lowered again when another declaration gains such a write.
+ * lowered. A build that reuses lowered units (unit-reuse.ts) hashes
+ * `changesEnvironmentByComputedName` into its program digest when `--define`
+ * is active, so adding or removing a computed write invalidates cached units.
  *
  * In addition to boolean literals and `process.env.NAME` defines, pure
  * compile-time constants include target constants (`process.arch`,
@@ -341,14 +341,9 @@ function definedCondition(lowerer: Lowerer, e: ts.Expression): boolean | null {
  *
  *     import { configure } from "island-package"; // sets process.env.NODE_ENV
  *     configure();
- *     if (process.env.NODE_ENV !== "production") check();
- *
- * - The build reuses lowered units (unit-reuse.ts). A stored unit that
- *   holds a folded condition spells only the names of its own text, so it
- *   would apply unchanged after another declaration gains
- *   `process.env[name] = v`. */
+ *     if (process.env.NODE_ENV !== "production") check(); */
 function definedConditionsFollowTheRun(lowerer: Lowerer): boolean {
-  return unitReuseEnabled() || lowerer.mayRunInNode();
+  return lowerer.mayRunInNode();
 }
 
 /** Whether the program writes or deletes an environment variable through a
@@ -364,7 +359,7 @@ function definedConditionsFollowTheRun(lowerer: Lowerer): boolean {
  * variable. A key that reads a `const` string binding names the same
  * variable in every run, so the build can read it and it is not counted
  * here (constant-keys.ts). */
-function changesEnvironmentByComputedName(lowerer: Lowerer): boolean {
+export function changesEnvironmentByComputedName(lowerer: Lowerer): boolean {
   if (lowerer.computedEnvironmentWrite !== null) return lowerer.computedEnvironmentWrite;
   let found = false;
   for (const sf of lowerer.program.getImplementationSourceFiles()) {

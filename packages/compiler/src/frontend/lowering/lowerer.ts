@@ -58,6 +58,7 @@ import {
   decodeRecordFunction,
 } from "./unit-journal.js";
 import { UnitReuse, unitReuseVerify, verifyStoredUnit, type UnitStore } from "./unit-reuse.js";
+import { changesEnvironmentByComputedName } from "./constant-conditions.js";
 import { ShardRetention, shardCountOf } from "./shard-retention.js";
 import {
   moduleNamespaceBuiltinDynValue,
@@ -7794,8 +7795,8 @@ export class Lowerer {
     // function of its modules, read again when a unit replays.
     "globalObjectWrites",
     "globalThisWrittenNames",
-    // Asked only where no unit is recorded: a build that reuses units leaves
-    // the conditions `--define` decides to the run (constant-conditions.ts).
+    // Pure program-wide scan over implementation source files, hashed into
+    // UnitReuse's program digest when --define is active (constant-conditions.ts).
     "computedEnvironmentWrite",
     "stringIndexBoundsCache",
     "functionLocalSubclasses",
@@ -18824,6 +18825,9 @@ export class Lowerer {
                     declaration.end <= container.end,
                 );
               },
+              ...(this.define !== undefined
+                ? { computedEnvironmentWrite: () => changesEnvironmentByComputedName(this) }
+                : {}),
             },
           );
     const recorded =
