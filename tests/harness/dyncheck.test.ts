@@ -698,7 +698,9 @@ console.log("unreachable", s.kind);
 `,
     );
     expect(r.exitCode).toBe(1);
-    expect(r.stderr).toContain("Uncaught TypeError: expected object | object at $, got object");
+    expect(r.stderr).toContain(
+      'Uncaught TypeError: expected { kind: "rect" } | { kind: "circle" } at $, got object (kind: "circle")',
+    );
   });
 
   test("a union read by its discriminant fails with every arm named, as arm-by-arm tests do", async () => {
@@ -733,15 +735,16 @@ for (const input of inputs) {
 }
 `,
     );
-    const any = "number | object | object | object | object | object | string";
+    const any =
+      'number | { kind: "add" | "mul" } | { kind: "str" } | { kind: "neg" } | { kind: "list" } | { kind: "num" } | string';
     expect(r.exitCode).toBe(0);
     expect(r.stdout).toBe(
       [
+        `expected ${any} at $, got object (kind: "num")`,
+        `expected ${any} at $, got object (kind: "nope")`,
+        `expected ${any} at $, got object (kind: 7)`,
         `expected ${any} at $, got object`,
-        `expected ${any} at $, got object`,
-        `expected ${any} at $, got object`,
-        `expected ${any} at $, got object`,
-        `expected ${any} at $, got object`,
+        `expected ${any} at $, got object (kind: "neg")`,
         `expected ${any} at $, got boolean`,
         '{"items":["a",3,{"kind":"mul","left":"x","right":2}],"kind":"list"}',
         "",
@@ -778,13 +781,13 @@ for (const input of inputs) {
 }
 `,
     );
-    const any = "object | object | object | object";
+    const any = '{ kind: "rect" } | { kind: "circle" } | { kind: "tri" } | { kind: "square" }';
     expect(r.exitCode).toBe(0);
     expect(r.stdout).toBe(
       [
         "matched square",
-        `expected ${any} at $, got object`,
-        `expected ${any} at $, got object`,
+        `expected ${any} at $, got object (kind: "circle")`,
+        `expected ${any} at $, got object (kind: "hexagon")`,
         "",
       ].join("\n"),
     );
@@ -896,21 +899,24 @@ box("box deep rest", '{"value":1,"rest":[{"value":2,"rest":[{"value":3,"rest":[1
 box("box child array", '{"value":1,"rest":null,"child":[]}');
 `,
     );
+    const expr =
+      '{ kind: "neg" } | { kind: "call" } | { kind: "str" } | { kind: "add" } | { kind: "opt" } | { kind: "num" }';
+    const stmt = '{ kind: "expr" } | { kind: "ret" } | { kind: "block" }';
     expect(r.exitCode).toBe(0);
     expect(r.stdout.trimEnd().split("\n")).toEqual([
       "valid ok neg",
-      "deep wrong field error expected object | object | object | object | object | object at $, got object",
-      "deep unknown kind error expected object | object | object | object | object | object at $, got object",
-      "deep string node error expected object | object | object | object | object | object at $, got object",
-      "deep missing field error expected object | object | object | object | object | object at $, got object",
-      "deep array arg error expected object | object | object | object | object | object at $, got object",
-      "optional inner error expected object | object | object | object | object | object at $, got object",
-      "optional label error expected object | object | object | object | object | object at $, got object",
-      "stmt deep error expected object | object | object at $, got object",
+      `deep wrong field error expected ${expr} at $, got object (kind: "neg")`,
+      `deep unknown kind error expected ${expr} at $, got object (kind: "neg")`,
+      `deep string node error expected ${expr} at $, got object (kind: "neg")`,
+      `deep missing field error expected ${expr} at $, got object (kind: "neg")`,
+      `deep array arg error expected ${expr} at $, got object (kind: "neg")`,
+      `optional inner error expected ${expr} at $, got object (kind: "neg")`,
+      `optional label error expected ${expr} at $, got object (kind: "neg")`,
+      `stmt deep error expected ${stmt} at $, got object (kind: "block")`,
       "ret null ok ret",
-      "fn deep error expected object | object | object at $.body[0], got object",
-      "list element error expected object | object | object | object | object | object at $[1], got object",
-      "kind not string error expected object | object | object | object | object | object at $, got object",
+      `fn deep error expected ${stmt} at $.body[0], got object (kind: "ret")`,
+      `list element error expected ${expr} at $[1], got object (kind: "neg")`,
+      `kind not string error expected ${expr} at $, got object (kind: "neg")`,
       "valid list ok 2",
       "box valid ok 1",
       "box deep child error expected number at $.child.child.value, got string",
@@ -950,7 +956,7 @@ console.log("getter calls", calls);
     );
     expect(r.exitCode).toBe(0);
     expect(r.stdout.trimEnd().split("\n")).toEqual([
-      "expected object | object | object | object at $.operand, got object",
+      'expected { kind: "neg" } | { kind: "add" } | { kind: "str" } | { kind: "num" } at $.operand, got object (kind: "num")',
       "getter calls 2",
     ]);
   });
@@ -985,7 +991,7 @@ console.log(JSON.stringify(plain));
     );
     expect(r.exitCode).toBe(0);
     expect(r.stdout.trimEnd().split("\n")).toEqual([
-      "expected object | object at $.inner, got object",
+      'expected { tag: "y" } | { tag: "x" } at $.inner, got object (tag: "x")',
       "getter calls 2",
       '{"kind":"a","inner":{"tag":"y","s":"z"}}',
     ]);
@@ -1025,7 +1031,7 @@ console.log(JSON.stringify(plain));
     );
     expect(r.exitCode).toBe(0);
     expect(r.stdout.trimEnd().split("\n")).toEqual([
-      "expected object | object at $.inner, got object",
+      'expected { tag: "y" } | { tag: "x" } at $.inner, got object (tag: "x")',
       "getter calls 2 leaves 4",
       '{"kind":"a","inner":{"tag":"y","s":"z"}}',
     ]);
