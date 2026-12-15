@@ -20667,6 +20667,88 @@ static SCR_TL const char *scr_dyn_inferred_site_name;
 
 void scr_dyn_inferred_site(const char *site) { scr_dyn_inferred_site_name = site; }
 
+/* Reads an own plain data property without running getters, proxies or
+ * full view materialization: safe on the cold dynCheck failure path.
+ * Sets *owned = true when the returned ScrDyn carries a fresh reference. */
+static ScrDyn *scr_dyn_peek_plain_prop(const ScrDyn *d, const char *key, size_t key_len,
+                                       bool *owned) {
+  *owned = false;
+  if (!d) return NULL;
+  const ScrDyn *obj = NULL;
+  if (d->kind == SCR_DYN_OBJ) {
+    obj = d;
+  } else if (d->kind == SCR_DYN_TYPED_REF) {
+    if (d->v.typed_ref.materialized && d->v.typed_ref.materialized->kind == SCR_DYN_OBJ) {
+      obj = d->v.typed_ref.materialized;
+    } else {
+      const ScrDynTypedRecordOps *ops = scr_typed_ref_record_ops(d);
+      if (!ops) return NULL;
+      for (size_t i = 0; i < ops->count; i++) {
+        if (ops->names[i]->len == key_len && memcmp(ops->names[i]->data, key, key_len) == 0) {
+          if (!ops->fixed && !ops->has(d->v.typed_ref.ptr, i)) return NULL;
+          *owned = true;
+          return ops->get(d->v.typed_ref.ptr, i);
+        }
+      }
+      return NULL;
+    }
+  } else {
+    return NULL;
+  }
+  if (scr_dyn_is_layout(obj)) {
+    uint32_t slot = scr_layout_find(obj->v.obj.layout, key, key_len);
+    return slot == UINT32_MAX ? NULL : scr_dyn_slot_borrow((ScrDyn *)obj, slot);
+  }
+  ScrDynEntry *entry = scr_dyn_find_entry(obj, key, key_len);
+  if (!entry || entry->accessor || entry->class_view) return NULL;
+  return entry->value;
+}
+
+/* Appends ` (<key>: <literal>)` when a failing object carries a scalar
+ * discriminant property (`kind`, `type`, `tag`, or `$`). Keeps error
+ * messages concise (strings longer than 64 bytes are skipped) and never
+ * runs user code. */
+static void scr_dyn_append_discriminant(ScrJsonBuf *b, const ScrDyn *got) {
+  if (!got || (got->kind != SCR_DYN_OBJ && got->kind != SCR_DYN_TYPED_REF)) return;
+  static const struct {
+    const char *name;
+    size_t len;
+  } keys[] = {
+      {"kind", 4},
+      {"type", 4},
+      {"tag", 3},
+      {"$", 1},
+  };
+  for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+    bool owned = false;
+    ScrDyn *val = scr_dyn_peek_plain_prop(got, keys[i].name, keys[i].len, &owned);
+    if (!val) continue;
+    bool shown = false;
+    if (val->kind == SCR_DYN_STR && val->v.str && val->v.str->len <= 64) {
+      scr_jb_puts(b, " (");
+      scr_jb_write(b, keys[i].name, keys[i].len);
+      scr_jb_puts(b, ": ");
+      scr_jb_put_json_str(b, val->v.str);
+      scr_jb_putc(b, ')');
+      shown = true;
+    } else if (val->kind == SCR_DYN_NUM && isfinite(val->v.num)) {
+      scr_jb_puts(b, " (");
+      scr_jb_write(b, keys[i].name, keys[i].len);
+      scr_jb_puts(b, ": ");
+      scr_jb_put_number(b, val->v.num);
+      scr_jb_putc(b, ')');
+      shown = true;
+    } else if (val->kind == SCR_DYN_BOOL) {
+      scr_jb_puts(b, " (");
+      scr_jb_write(b, keys[i].name, keys[i].len);
+      scr_jb_puts(b, val->v.b ? ": true)" : ": false)");
+      shown = true;
+    }
+    if (owned) scr_dyn_release(val);
+    if (shown) return;
+  }
+}
+
 static void scr_dyn_inferred_fact_fail(const char *site, const ScrDynPath *path, const char *want,
                                        const ScrDyn *got) {
   const char *space = strchr(site, ' ');
@@ -20682,6 +20764,7 @@ static void scr_dyn_inferred_fact_fail(const char *site, const ScrDynPath *path,
   scr_dyn_path_render(&b, path);
   scr_jb_puts(&b, ", got ");
   scr_jb_puts(&b, scr_dyn_kind_name(got));
+  scr_dyn_append_discriminant(&b, got);
   scr_jb_puts(&b, "). This is a bug in scriptc's shape analysis, not in the program's data. "
                   "Rebuild with --no-shape-overlay, or set \"scriptc\": {\"packages\": {\"");
   for (size_t i = 0; i < pkg_len; i++) scr_jb_putc(&b, site[i]);
@@ -20715,6 +20798,7 @@ void scr_dyn_check_fail(const ScrDynPath *path, const char *want, const ScrDyn *
   scr_dyn_path_render(&b, path);
   scr_jb_puts(&b, ", got ");
   scr_jb_puts(&b, scr_dyn_kind_name(got));
+  scr_dyn_append_discriminant(&b, got);
   /* The value has no wrong shape: it is a Node island's object, which this
    * type has no way to hold. Say so, and what does hold it. */
   if (scr_ni_dyn_handle(got))

@@ -83,6 +83,13 @@ test("json runtime: parser, dyn, dynCheck failure path, stringify buffer", async
       `Uncaught RangeError: Maximum call stack size exceeded`,
       `Uncaught TypeError: expected number at $.items[2].price, got string`,
       `Uncaught TypeError: expected object at $, got undefined`,
+      `Uncaught TypeError: expected { kind: "IfStmt" } | { kind: "ReturnStmt" } at $, got object (kind: "TryStmt")`,
+      `Uncaught TypeError: expected { kind: 1 } at $, got object (kind: 7)`,
+      `Uncaught TypeError: expected { type: "stmt" } at $, got object (type: "expr")`,
+      `Uncaught TypeError: expected { tag: "y" } at $, got object (tag: "x")`,
+      `Uncaught TypeError: expected { $: "leaf" } at $, got object ($: "node")`,
+      `Uncaught TypeError: expected object at $, got object`,
+      `Uncaught TypeError: expected object at $, got object`,
       ``,
     ].join("\n"),
   );

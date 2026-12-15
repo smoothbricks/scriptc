@@ -1,5 +1,6 @@
 import { expect, test } from "vitest";
 import {
+  dynDesc,
   isStableReceiverOperand,
   matchFieldSelfConcat,
   matchStringSelfConcat,
@@ -16,7 +17,10 @@ import {
   bytesOf,
   type IrExpr,
   type IrLibFn,
+  type IrRecordShape,
   type IrStmt,
+  type IrType,
+  type IrUnionDef,
 } from "./ir.js";
 
 const loc = { file: "analysis.ts", start: 0, end: 0 };
@@ -282,4 +286,107 @@ test("only audited scalar Math lowerings qualify, not reference arguments or oth
   expect(isStableReceiverOperand(math("math.random"), "bytes")).toBe(false);
   expect(isStableReceiverOperand(math("num.fromString", str("3")), "bytes")).toBe(false);
   expect(isStableReceiverOperand(math("math.floor", str("3")), "bytes")).toBe(false);
+});
+
+test("dynDesc names discriminated union arms, deduplicates repeated labels, and summarizes wide unions", () => {
+  const shape = (id: string, fields: { name: string; type: IrType }[] = []): IrRecordShape => ({
+    id,
+    fields,
+  });
+  const records = new Map<string, IrRecordShape>([
+    ["r0", shape("r0", [{ name: "kind", type: STRING }])],
+    ["r1", shape("r1", [{ name: "kind", type: STRING }])],
+    ["r2", shape("r2", [{ name: "a", type: F64 }])],
+    ["r3", shape("r3", [{ name: "b", type: STRING }])],
+    ["r4", { id: "r4", fields: [{ name: "0", type: F64 }], tuple: true }],
+  ]);
+  const unions = new Map<string, IrUnionDef>([
+    [
+      "u_disc",
+      {
+        id: "u_disc",
+        arms: [{ kind: "record", shapeId: "r0" }, { kind: "record", shapeId: "r1" }, F64],
+        discriminant: {
+          field: "kind",
+          cases: [
+            { tag: 0, values: ["circle"] },
+            { tag: 1, values: ["add", "mul"] },
+          ],
+        },
+      },
+    ],
+    [
+      "u_dedup",
+      {
+        id: "u_dedup",
+        arms: [{ kind: "record", shapeId: "r2" }, { kind: "record", shapeId: "r3" }, UNDEFINED_T],
+      },
+    ],
+    [
+      "u_objects_only",
+      {
+        id: "u_objects_only",
+        arms: [
+          { kind: "record", shapeId: "r2" },
+          { kind: "record", shapeId: "r3" },
+        ],
+      },
+    ],
+    [
+      "u_wide_disc_values",
+      {
+        id: "u_wide_disc_values",
+        arms: [{ kind: "record", shapeId: "r0" }, NULL_T],
+        discriminant: {
+          field: "tag",
+          cases: [{ tag: 0, values: ["a", "b", "c", "d", "e", "f"] }],
+        },
+      },
+    ],
+  ]);
+
+  // Single-type descriptions stay unchanged.
+  expect(dynDesc({ kind: "record", shapeId: "r2" }, records, unions)).toBe("object");
+  expect(dynDesc({ kind: "record", shapeId: "r4" }, records, unions)).toBe("array");
+  expect(dynDesc({ kind: "object", className: "%Point" }, records, unions)).toBe("Point");
+
+  // Discriminated union arms render their discriminant literal(s) instead of "object".
+  expect(dynDesc({ kind: "union", unionId: "u_disc" }, records, unions)).toBe(
+    '{ kind: "circle" } | { kind: "add" | "mul" } | number',
+  );
+
+  // Undiscriminated record arms deduplicate to a single "object".
+  expect(dynDesc({ kind: "union", unionId: "u_dedup" }, records, unions)).toBe(
+    "object | undefined",
+  );
+  expect(dynDesc({ kind: "union", unionId: "u_objects_only" }, records, unions)).toBe("object");
+
+  // Excessive literal values on one arm summarize cleanly.
+  expect(dynDesc({ kind: "union", unionId: "u_wide_disc_values" }, records, unions)).toBe(
+    '{ tag: "a" | "b" | "c" | ... (3 more) } | null',
+  );
+
+  // Wide 81-arm union summarizes cleanly instead of repeating "object | object | ...".
+  const wideRecords = new Map<string, IrRecordShape>();
+  const wideArms: IrType[] = [];
+  const wideCases: { tag: number; values: string[] }[] = [];
+  for (let i = 0; i < 81; i++) {
+    const id = `rw${i}`;
+    wideRecords.set(id, shape(id, [{ name: "kind", type: STRING }]));
+    wideArms.push({ kind: "record", shapeId: id });
+    wideCases.push({ tag: i, values: [`Stmt${i}`] });
+  }
+  const wideUnions = new Map<string, IrUnionDef>([
+    [
+      "u_wide",
+      {
+        id: "u_wide",
+        arms: wideArms,
+        discriminant: { field: "kind", cases: wideCases },
+      },
+    ],
+  ]);
+  expect(dynDesc({ kind: "union", unionId: "u_wide" }, wideRecords, wideUnions)).toBe(
+    '{ kind: "Stmt0" } | { kind: "Stmt1" } | { kind: "Stmt2" } | { kind: "Stmt3" } | { kind: "Stmt4" } | { kind: "Stmt5" } | { kind: "Stmt6" } | { kind: "Stmt7" } | ... (73 more)',
+  );
 });

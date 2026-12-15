@@ -1253,6 +1253,44 @@ int main(void) {
     scr_dyn_check_fail(NULL, "object", NULL);
     scr_exc_print_uncaught(); /* "TypeError: expected object at $, got undefined" */
     scr_dyn_release(got);
+
+    /* Discriminant reporting on failed object/union checks. */
+    ScrDyn *obj_kind_str = parse_ok("{\"kind\":\"TryStmt\",\"x\":1}", "disc kind str");
+    scr_dyn_check_fail(NULL, "{ kind: \"IfStmt\" } | { kind: \"ReturnStmt\" }", obj_kind_str);
+    scr_exc_print_uncaught();
+    scr_dyn_release(obj_kind_str);
+
+    ScrDyn *obj_kind_num = parse_ok("{\"kind\":7}", "disc kind num");
+    scr_dyn_check_fail(NULL, "{ kind: 1 }", obj_kind_num);
+    scr_exc_print_uncaught();
+    scr_dyn_release(obj_kind_num);
+
+    ScrDyn *obj_type_str = parse_ok("{\"type\":\"expr\"}", "disc type str");
+    scr_dyn_check_fail(NULL, "{ type: \"stmt\" }", obj_type_str);
+    scr_exc_print_uncaught();
+    scr_dyn_release(obj_type_str);
+
+    ScrDyn *obj_tag_str = parse_ok("{\"tag\":\"x\"}", "disc tag str");
+    scr_dyn_check_fail(NULL, "{ tag: \"y\" }", obj_tag_str);
+    scr_exc_print_uncaught();
+    scr_dyn_release(obj_tag_str);
+
+    ScrDyn *obj_dollar_str = parse_ok("{\"$\":\"node\"}", "disc $ str");
+    scr_dyn_check_fail(NULL, "{ $: \"leaf\" }", obj_dollar_str);
+    scr_exc_print_uncaught();
+    scr_dyn_release(obj_dollar_str);
+
+    ScrDyn *obj_plain = parse_ok("{\"a\":1}", "plain obj");
+    scr_dyn_check_fail(NULL, "object", obj_plain);
+    scr_exc_print_uncaught();
+    scr_dyn_release(obj_plain);
+
+    ScrDyn *obj_long_kind = parse_ok(
+        "{\"kind\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+        "long kind");
+    scr_dyn_check_fail(NULL, "object", obj_long_kind);
+    scr_exc_print_uncaught();
+    scr_dyn_release(obj_long_kind);
   }
 
   /* ── stringify buffer ───────────────────────────────────────────── */

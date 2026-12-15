@@ -72,6 +72,7 @@
  * Runs ONLY for library builds whose profile declares at least one
  * integer slot; the executable lane never calls it. */
 import type { IrExpr, IrFunction, IrModule, IrNumBinOp, IrStmt, IrType, SrcLoc } from "../ir/ir.js";
+import { everyExprChild, everyStmtChild, everyTypeChild } from "../ir/traverse.js";
 
 /* ── the abstract domain ────────────────────────────────────────────────── */
 
@@ -642,28 +643,19 @@ function globalEffectsOf(mod: IrModule): GlobalEffects {
   const calls = new Map<string, Set<string>>();
   const unknown = new Set<string>();
 
-  // The full IrType, not a structural `{ kind: string }`: the native
-  // compiler would extract that one record arm and trap on bytes, array
-  // and every other arm that carries more fields.
-  const typeHasFunc = (t: IrType): boolean => JSON.stringify(t).includes('"func"');
-
   for (const fn of mod.functions) {
     const w = new Set<string>();
     const c = new Set<string>();
     let u = false;
-    const visitExpr = (e: IrExpr): void => {
+    const visitExpr = (e: IrExpr): boolean => {
       switch (e.kind) {
         case "assignExpr":
-          if (isGlobalId(e.localId)) w.add(e.localId);
-          visitExpr(e.value);
-          return;
         case "incDec":
           if (isGlobalId(e.localId)) w.add(e.localId);
-          return;
+          break;
         case "call":
           c.add(e.callee);
-          e.args.forEach(visitExpr);
-          return;
+          break;
         case "callValue":
         case "newValue":
         case "dynCall":
@@ -674,86 +666,18 @@ function globalEffectsOf(mod: IrModule): GlobalEffects {
           u = true;
           break;
         case "libCall":
-          if (e.args.some((a) => typeHasFunc(a.type))) u = true;
+          if (e.args.some((a) => typeContainsFunc(a.type))) u = true;
           break;
-        case "seqExpr":
-          e.stmts.forEach(visitStmt);
-          visitExpr(e.result);
-          return;
         default:
           break;
       }
-      for (const [key, v] of Object.entries(e as unknown as Record<string, unknown>)) {
-        if (Array.isArray(v)) {
-          for (const item of v) {
-            if (item !== null && typeof item === "object" && "kind" in (item as object)) {
-              const it = item as { kind: unknown };
-              if (typeof it.kind === "string") visitExpr(item as IrExpr);
-            } else if (item !== null && typeof item === "object") {
-              // field-shaped entries ({ name, value } etc.)
-              for (const sub of Object.values(item as object)) {
-                if (
-                  sub !== null &&
-                  typeof sub === "object" &&
-                  typeof (sub as { kind?: unknown }).kind === "string"
-                ) {
-                  visitExpr(sub as IrExpr);
-                }
-              }
-            }
-          }
-        } else if (
-          v !== null &&
-          typeof v === "object" &&
-          typeof (v as { kind?: unknown }).kind === "string" &&
-          key !== "type"
-        ) {
-          visitExpr(v as IrExpr);
-        }
-      }
+      return everyExprChild(e, visitExpr, visitStmt);
     };
-    const visitStmt = (s: IrStmt): void => {
-      switch (s.kind) {
-        case "assign":
-          if (isGlobalId(s.localId)) w.add(s.localId);
-          visitExpr(s.value);
-          return;
-        case "varDecl":
-          if (s.init !== null) visitExpr(s.init);
-          return;
-        default:
-          break;
-      }
-      for (const v of Object.values(s as unknown as Record<string, unknown>)) {
-        if (Array.isArray(v)) {
-          for (const item of v) {
-            if (
-              item !== null &&
-              typeof item === "object" &&
-              typeof (item as { kind?: unknown }).kind === "string"
-            ) {
-              const node = item as { kind: string };
-              if (isStmtKind(node.kind)) visitStmt(item as IrStmt);
-              else visitExpr(item as IrExpr);
-            } else if (item !== null && typeof item === "object") {
-              // switch cases: { test, body }
-              const cs = item as { test?: IrExpr | null; body?: IrStmt[] };
-              if (cs.test !== undefined && cs.test !== null) visitExpr(cs.test);
-              if (Array.isArray(cs.body)) cs.body.forEach(visitStmt);
-            }
-          }
-        } else if (
-          v !== null &&
-          typeof v === "object" &&
-          typeof (v as { kind?: unknown }).kind === "string"
-        ) {
-          const node = v as { kind: string };
-          if (isStmtKind(node.kind)) visitStmt(v as IrStmt);
-          else visitExpr(v as IrExpr);
-        }
-      }
+    const visitStmt = (s: IrStmt): boolean => {
+      if (s.kind === "assign" && isGlobalId(s.localId)) w.add(s.localId);
+      return everyStmtChild(s, visitExpr, visitStmt);
     };
-    fn.body.forEach(visitStmt);
+    for (const s of fn.body) visitStmt(s);
     writes.set(fn.name, w);
     calls.set(fn.name, c);
     if (u) unknown.add(fn.name);
@@ -781,36 +705,6 @@ function globalEffectsOf(mod: IrModule): GlobalEffects {
   }
   return { perFn: writes, havocAll: unknown };
 }
-
-const STMT_KINDS = new Set([
-  "varDecl",
-  "assign",
-  "exprStmt",
-  "if",
-  "while",
-  "doWhile",
-  "switch",
-  "for",
-  "arraySet",
-  "arraySetLength",
-  "arraySetUndefined",
-  "arrayDelete",
-  "bytesSet",
-  "forOf",
-  "return",
-  "fieldSet",
-  "recordSet",
-  "recordKeySet",
-  "recordKeyDelete",
-  "break",
-  "continue",
-  "block",
-  "throw",
-  "runtimeFence",
-  "rethrow",
-  "tryCatch",
-]);
-const isStmtKind = (k: string): boolean => STMT_KINDS.has(k);
 
 /* ── the analyzer ──────────────────────────────────────────────────────── */
 
@@ -1172,59 +1066,15 @@ class FnAnalyzer {
   private havocForCatch(entry: Env, tryBody: IrStmt[]): Env {
     const out = cloneEnv(entry);
     const assigned = new Set<string>();
-    const visitStmt = (s: IrStmt): void => {
+    const visitStmt = (s: IrStmt): boolean => {
       if (s.kind === "assign" || s.kind === "varDecl") assigned.add(s.localId);
-      for (const v of Object.values(s as unknown as Record<string, unknown>)) {
-        if (Array.isArray(v)) {
-          for (const item of v) {
-            if (
-              item !== null &&
-              typeof item === "object" &&
-              typeof (item as { kind?: unknown }).kind === "string"
-            ) {
-              const node = item as { kind: string };
-              if (isStmtKind(node.kind)) visitStmt(item as IrStmt);
-              else visitExpr(item as IrExpr);
-            } else if (item !== null && typeof item === "object") {
-              const cs = item as { body?: IrStmt[] };
-              if (Array.isArray(cs.body)) cs.body.forEach(visitStmt);
-            }
-          }
-        } else if (
-          v !== null &&
-          typeof v === "object" &&
-          typeof (v as { kind?: unknown }).kind === "string"
-        ) {
-          const node = v as { kind: string };
-          if (isStmtKind(node.kind)) visitStmt(v as IrStmt);
-          else visitExpr(v as IrExpr);
-        }
-      }
+      return everyStmtChild(s, visitExpr, visitStmt);
     };
-    const visitExpr = (e: IrExpr): void => {
+    const visitExpr = (e: IrExpr): boolean => {
       if (e.kind === "assignExpr" || e.kind === "incDec") assigned.add(e.localId);
-      if (e.kind === "seqExpr") e.stmts.forEach(visitStmt);
-      for (const v of Object.values(e as unknown as Record<string, unknown>)) {
-        if (Array.isArray(v)) {
-          for (const item of v) {
-            if (
-              item !== null &&
-              typeof item === "object" &&
-              typeof (item as { kind?: unknown }).kind === "string"
-            ) {
-              visitExpr(item as IrExpr);
-            }
-          }
-        } else if (
-          v !== null &&
-          typeof v === "object" &&
-          typeof (v as { kind?: unknown }).kind === "string"
-        ) {
-          visitExpr(v as IrExpr);
-        }
-      }
+      return everyExprChild(e, visitExpr, visitStmt);
     };
-    tryBody.forEach(visitStmt);
+    for (const s of tryBody) visitStmt(s);
     for (const id of assigned) {
       if (this.bindingCarriesNumber(id)) out.set(id, { ...TOP });
     }
@@ -1914,47 +1764,21 @@ function mergeInto(dst: Env, src: Env | null): void {
   for (const [k, v] of src) dst.set(k, v);
 }
 
-function typeContainsFunc(t: unknown): boolean {
-  return JSON.stringify(t).includes('"func"');
+function typeContainsFunc(t: IrType): boolean {
+  const check = (node: IrType): boolean => node.kind !== "func" && everyTypeChild(node, check);
+  return !check(t);
 }
 
 /** Every direct IrExpr child of a node, order-preserving (evaluation
  * order for the shapes we don't model precisely). */
 function childExprs(e: IrExpr): IrExpr[] {
   const out: IrExpr[] = [];
-  for (const [key, v] of Object.entries(e as unknown as Record<string, unknown>)) {
-    if (key === "type") continue;
-    if (Array.isArray(v)) {
-      for (const item of v) {
-        if (item !== null && typeof item === "object") {
-          if (
-            typeof (item as { kind?: unknown }).kind === "string" &&
-            !isStmtKind((item as { kind: string }).kind)
-          ) {
-            out.push(item as IrExpr);
-          } else {
-            for (const sub of Object.values(item as object)) {
-              if (
-                sub !== null &&
-                typeof sub === "object" &&
-                typeof (sub as { kind?: unknown }).kind === "string" &&
-                !isStmtKind((sub as { kind: string }).kind)
-              ) {
-                out.push(sub as IrExpr);
-              }
-            }
-          }
-        }
-      }
-    } else if (
-      v !== null &&
-      typeof v === "object" &&
-      typeof (v as { kind?: unknown }).kind === "string" &&
-      !isStmtKind((v as { kind: string }).kind)
-    ) {
-      out.push(v as IrExpr);
-    }
-  }
+  const collectExpr = (child: IrExpr): boolean => {
+    out.push(child);
+    return true;
+  };
+  const collectStmt = (child: IrStmt): boolean => everyStmtChild(child, collectExpr, collectStmt);
+  everyExprChild(e, collectExpr, collectStmt);
   return out;
 }
 
