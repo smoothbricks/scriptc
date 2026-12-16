@@ -2181,4 +2181,134 @@ describe.runIf(helper !== null)("LLVM program partitions", () => {
     });
     expect(await exitCode(dir, [recoveredObj!], "corrupt-fallback-exe")).toBe(expectedExit());
   });
+
+  test("Linux ELF single-object merge handles promoted internal thread_local with dead and CodeGen-eliminated cross-part refs", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-elf-tls-merge-"));
+    dirs.push(dir);
+    const ir = [
+      'target triple = "x86_64-unknown-linux-gnu"',
+      "",
+      "@tls_dead_intrinsic = internal thread_local unnamed_addr global ptr null, align 8",
+      "@tls_dead_branch = internal thread_local unnamed_addr global ptr null, align 8",
+      "",
+      "define i64 @use_tls_part0(i64 %x) {",
+      "entry:",
+      "  %p1 = call align 8 ptr @llvm.threadlocal.address.p0(ptr align 8 @tls_dead_intrinsic)",
+      "  %v1 = load ptr, ptr %p1, align 8",
+      "  %p2 = call align 8 ptr @llvm.threadlocal.address.p0(ptr align 8 @tls_dead_branch)",
+      "  %v2 = load ptr, ptr %p2, align 8",
+      "  %i1 = ptrtoint ptr %v1 to i64",
+      "  %i2 = ptrtoint ptr %v2 to i64",
+      "  %s1 = add i64 %x, %i1",
+      "  %s2 = add i64 %s1, %i2",
+      "  %s3 = add i64 %s2, 1",
+      "  %s4 = add i64 %s3, 2",
+      "  ret i64 %s4",
+      "}",
+      "",
+      "define i64 @dead_refs_part1(i64 %x) {",
+      "entry:",
+      "  ; Dead @llvm.threadlocal.address intrinsic (reproduces O3-folded static SCR_TL).",
+      "  %dead_addr = call align 8 ptr @llvm.threadlocal.address.p0(ptr align 8 @tls_dead_intrinsic)",
+      "  br i1 false, label %never, label %exit",
+      "never:",
+      "  ; Live IR use inside an unreachable-at-CodeGen branch (dropped by SelectionDAG/MachineDCE).",
+      "  %p2 = call align 8 ptr @llvm.threadlocal.address.p0(ptr align 8 @tls_dead_branch)",
+      "  %v2 = load ptr, ptr %p2, align 8",
+      "  %i2 = ptrtoint ptr %v2 to i64",
+      "  br label %exit",
+      "exit:",
+      "  %res = phi i64 [ %x, %entry ], [ %i2, %never ]",
+      "  %a = add i64 %res, 1",
+      "  %b = add i64 %a, 2",
+      "  %c = add i64 %b, 3",
+      "  %d = add i64 %c, 4",
+      "  ret i64 %d",
+      "}",
+      "",
+      "define i32 @main() {",
+      "entry:",
+      "  %r0 = call i64 @use_tls_part0(i64 1)",
+      "  %r1 = call i64 @dead_refs_part1(i64 2)",
+      "  %sum = add i64 %r0, %r1",
+      "  %ret = trunc i64 %sum to i32",
+      "  ret i32 %ret",
+      "}",
+      "",
+      "declare nonnull ptr @llvm.threadlocal.address.p0(ptr nonnull)",
+      "",
+    ].join("\n");
+
+    const input = join(dir, "tls-merge.ll");
+    const elfObj = join(dir, "tls-merge.o");
+    await writeFile(input, ir);
+    await execFileAsync(helper, [
+      "emit",
+      "--input",
+      input,
+      "--output",
+      elfObj,
+      "--filetype",
+      "obj",
+      "--opt-level",
+      "3",
+      "--disable-llvm-passes",
+      "--codegen-threads",
+      "2",
+      "--target",
+      "x86_64-unknown-linux-gnu",
+    ]);
+
+    const bytes = await readFile(elfObj);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const shoff = Number(view.getBigUint64(40, true));
+    const shnum = view.getUint16(60, true) || Number(view.getBigUint64(shoff + 32, true));
+    let symOff = 0;
+    let symBytes = 0;
+    let strOff = 0;
+    let strBytes = 0;
+    for (let i = 0; i < shnum; i++) {
+      const at = shoff + i * 64;
+      if (view.getUint32(at + 4, true) === 2) {
+        symOff = Number(view.getBigUint64(at + 24, true));
+        symBytes = Number(view.getBigUint64(at + 32, true));
+        const strIdx = view.getUint32(at + 40, true);
+        strOff = Number(view.getBigUint64(shoff + strIdx * 64 + 24, true));
+        strBytes = Number(view.getBigUint64(shoff + strIdx * 64 + 32, true));
+        break;
+      }
+    }
+    const readStr = (off: number): string => {
+      let end = strOff + off;
+      while (end < strOff + strBytes && bytes[end] !== 0) end++;
+      return Buffer.from(bytes.subarray(strOff + off, end)).toString("utf8");
+    };
+    const symbols = new Map<string, { bind: number; type: number; shndx: number }>();
+    for (let s = 1; s < symBytes / 24; s++) {
+      const base = symOff + s * 24;
+      const name = readStr(view.getUint32(base, true));
+      const info = bytes[base + 4]!;
+      const shndx = view.getUint16(base + 6, true);
+      if (name) symbols.set(name, { bind: info >> 4, type: info & 0x0f, shndx });
+    }
+    for (const tlsName of ["tls_dead_intrinsic", "tls_dead_branch"]) {
+      const sym = symbols.get(tlsName);
+      expect(sym, tlsName).toBeDefined();
+      expect(sym!.bind, tlsName).toBe(0); // STB_LOCAL
+      expect(sym!.type, tlsName).toBe(6); // STT_TLS
+      expect(sym!.shndx, tlsName).not.toBe(0);
+    }
+
+    if (process.platform === "linux" && process.arch === "x64") {
+      const cc = process.env["CC"] ?? "clang";
+      const exe = join(dir, "tls-merge-exe");
+      await execFileAsync(cc, [elfObj, "-o", exe]);
+      const status = await execFileAsync(exe, []).then(
+        () => 0,
+        (err: { code?: number }) => err.code ?? -1,
+      );
+      // use_tls_part0(1) = 4, dead_refs_part1(2) = 12 -> 16
+      expect(status).toBe(16);
+    }
+  });
 });

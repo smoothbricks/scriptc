@@ -34,6 +34,8 @@
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/DiagnosticPrinter.h"
 #include "llvm/IR/GlobalIFunc.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/ModuleSummaryIndex.h"
@@ -1971,6 +1973,20 @@ std::optional<CodegenSplit> splitForCodegen(Module &M, size_t Count) {
     }
     return false;
   };
+  for (GlobalVariable &GV : M.globals()) {
+    if (!GV.isThreadLocal())
+      continue;
+    SmallVector<Instruction *, 8> Dead;
+    for (User *U : GV.users()) {
+      if (auto *II = dyn_cast<IntrinsicInst>(U)) {
+        if (II->getIntrinsicID() == Intrinsic::threadlocal_address &&
+            II->use_empty())
+          Dead.push_back(II);
+      }
+    }
+    for (Instruction *I : Dead)
+      I->eraseFromParent();
+  }
   CodegenSplit Split;
   for (GlobalValue &GV : M.global_values()) {
     bool Promoted = false;
@@ -2046,9 +2062,24 @@ void keepCodegenPart(Module &P, const StringMap<size_t> &PartOf, size_t I) {
     }
   if (I != 0)
     P.removeModuleInlineAsm();
-  // Constant expressions that only the removed bodies used remain as users.
+  // Constant expressions that only the removed bodies used remain as users,
+  // and O3 can leave dead @llvm.threadlocal.address calls that CodeGen later
+  // drops, leaving an unreferenced `.hidden` STT_NOTYPE symbol that ld.bfd
+  // rejects against an STT_TLS definition.
   for (GlobalVariable &GV : make_early_inc_range(P.globals()))
     if (GV.isDeclaration()) {
+      if (GV.isThreadLocal()) {
+        SmallVector<Instruction *, 8> Dead;
+        for (User *U : GV.users()) {
+          if (auto *II = dyn_cast<IntrinsicInst>(U)) {
+            if (II->getIntrinsicID() == Intrinsic::threadlocal_address &&
+                II->use_empty())
+              Dead.push_back(II);
+          }
+        }
+        for (Instruction *I : Dead)
+          I->eraseFromParent();
+      }
       GV.removeDeadConstantUsers();
       if (GV.use_empty())
         GV.eraseFromParent();
