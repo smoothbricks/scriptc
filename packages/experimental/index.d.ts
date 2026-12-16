@@ -372,7 +372,7 @@ export type PosixFd = Int32 & PosixBrand<"PosixFd">;
 export type UnixSocketFd = Int32 & PosixBrand<"PosixFd" | "UnixSocketFd">;
 /** Branded bound/listening Unix domain socket descriptor. */
 export type UnixListenerFd = Int32 & PosixBrand<"PosixFd" | "UnixListenerFd">;
-/** Branded anonymous shared-memory file descriptor. */
+/** Branded mappable regular/memfd shared-memory file descriptor with non-zero backing extent. */
 export type SharedMemFd = Int32 & PosixBrand<"PosixFd" | "SharedMemFd">;
 /** Branded advisory-lock file descriptor. */
 export type LockFd = Int32 & PosixBrand<"PosixFd" | "LockFd">;
@@ -467,13 +467,13 @@ export declare function posixAbsPath(path: string): PosixAbsPath | undefined;
 
 /** Kernel-verified admission for an open descriptor (`fcntl(F_GETFD)`). Returns `PosixFd` or `-EBADF`. */
 export declare function posixVerifyFd(rawFd: Int32): NoThrow<PosixFd | PosixErrno>;
-/** Kernel-verified admission for a non-listening `AF_UNIX` `SOCK_STREAM` socket descriptor. Returns `UnixSocketFd` or `-ENOTSOCK`/`-EINVAL`/`-EBADF`. */
+/** Kernel-verified admission for a connected `AF_UNIX` `SOCK_STREAM` socket descriptor (`getpeername` `AF_UNIX`, `SO_TYPE === SOCK_STREAM`, `SO_ACCEPTCONN === 0`). Returns `UnixSocketFd` or `-ENOTSOCK`/`-ENOTCONN`/`-EINVAL`/`-EBADF`. */
 export declare function posixVerifyUnixSocketFd(rawFd: Int32): NoThrow<UnixSocketFd | PosixErrno>;
 /** Kernel-verified admission for a listening `AF_UNIX` `SOCK_STREAM` socket descriptor (`SO_ACCEPTCONN !== 0`). Returns `UnixListenerFd` or `-ENOTSOCK`/`-EINVAL`/`-EBADF`. */
 export declare function posixVerifyUnixListenerFd(
   rawFd: Int32,
 ): NoThrow<UnixListenerFd | PosixErrno>;
-/** Kernel-verified admission for a regular/memfd shared-memory descriptor (`S_ISREG`). Returns `SharedMemFd` or `-EINVAL`/`-EBADF`. */
+/** Kernel-verified admission for a mappable regular/memfd shared-memory descriptor with non-zero backing extent (`S_ISREG` and `st_size > 0`). Returns `SharedMemFd` or `-EINVAL`/`-EBADF`. */
 export declare function posixVerifySharedMemFd(rawFd: Int32): NoThrow<SharedMemFd | PosixErrno>;
 /** Kernel-verified admission for a regular advisory-lock file descriptor (`S_ISREG`). Returns `LockFd` or `-EINVAL`/`-EBADF`. */
 export declare function posixVerifyLockFd(rawFd: Int32): NoThrow<LockFd | PosixErrno>;
@@ -534,13 +534,16 @@ export declare function posixConnectUnix(
   path: PosixAbsPath,
   nonblock: Int32,
 ): NoThrow<UnixSocketFd | PosixErrno>;
-/** Accepts a client from `listener` (`CLOEXEC | NONBLOCK`), populating `outPeerUidPid2` with `[peerUid, peerPid]`. Returns `UnixSocketFd` or `-errno`. */
+/** Accepts a client from `listener` (`CLOEXEC | NONBLOCK`), populating `outPeerUidPid2` with unsigned `[peerUid, peerPid]`. Returns `UnixSocketFd` or `-errno`. */
 export declare function posixAcceptUnix(
   listener: UnixListenerFd,
-  outPeerUidPid2: Int32Array,
+  outPeerUidPid2: Uint32Array,
 ): NoThrow<UnixSocketFd | PosixErrno>;
-/** Reads peer credentials `[uid, pid]` for connected Unix socket `fd` into `outUidPid2`. Returns `0` or `-errno`. */
-export declare function posixPeerCredUnix(fd: UnixSocketFd, outUidPid2: Int32Array): NoThrow<Int32>;
+/** Reads unsigned peer credentials `[uid, pid]` for connected Unix socket `fd` into `outUidPid2`. Returns `0` or `-errno`. */
+export declare function posixPeerCredUnix(
+  fd: UnixSocketFd,
+  outUidPid2: Uint32Array,
+): NoThrow<Int32>;
 /** Sends `buf[offset..offset+length)` with up to 64 `SCM_RIGHTS` FDs from `ancFds[0..ancCount)` over `fd` (`MSG_NOSIGNAL | MSG_DONTWAIT`). Returns bytes sent or `-errno`. */
 export declare function posixSendmsgUnix(
   fd: UnixSocketFd,

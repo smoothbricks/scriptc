@@ -19757,6 +19757,10 @@ static bool scr_posix_i32_ok(const ScrBytes *b, size_t min_elems) {
   return b != NULL && b->elem == SCR_BYTES_I32 && b->len >= min_elems;
 }
 
+static bool scr_posix_u32_ok(const ScrBytes *b, size_t min_elems) {
+  return b != NULL && b->elem == SCR_BYTES_U32 && b->len >= min_elems;
+}
+
 static bool scr_posix_path_valid(const ScrStr *path) {
   return path != NULL && path->len > 0 && memchr(path->data, 0, path->len) == NULL;
 }
@@ -19810,13 +19814,13 @@ static int64_t scr_posix_monotonic_ms(void) {
   return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
 }
 
-static int scr_posix_peer_cred_fd(int fd, int32_t *uid_out, int32_t *pid_out) {
+static int scr_posix_peer_cred_fd(int fd, uint32_t *uid_out, uint32_t *pid_out) {
 #if defined(__linux__)
   struct ucred cr;
   socklen_t len = (socklen_t)sizeof cr;
   if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &len) != 0) return -errno;
-  *uid_out = (int32_t)cr.uid;
-  *pid_out = (int32_t)cr.pid;
+  *uid_out = (uint32_t)cr.uid;
+  *pid_out = (uint32_t)cr.pid;
   return 0;
 #elif defined(__APPLE__)
   uid_t euid = 0;
@@ -19825,8 +19829,8 @@ static int scr_posix_peer_cred_fd(int fd, int32_t *uid_out, int32_t *pid_out) {
   pid_t peer_pid = -1;
   socklen_t plen = (socklen_t)sizeof peer_pid;
   if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peer_pid, &plen) != 0) return -errno;
-  *uid_out = (int32_t)euid;
-  *pid_out = (int32_t)peer_pid;
+  *uid_out = (uint32_t)euid;
+  *pid_out = (uint32_t)peer_pid;
   return 0;
 #else
   (void)fd;
@@ -20022,7 +20026,7 @@ double scr_posix_verify_unix_socket_fd(double raw_fd_d) {
   socklen_t salen = (socklen_t)sizeof sa;
   memset(&sa, 0, sizeof sa);
   if (getsockname(fd, (struct sockaddr *)&sa, &salen) != 0) return -(double)errno;
-  if (sa.ss_family != AF_UNIX) return -(double)EINVAL;
+  if (salen < (socklen_t)sizeof(sa_family_t) || sa.ss_family != AF_UNIX) return -(double)EINVAL;
   int stype = 0;
   socklen_t stlen = (socklen_t)sizeof stype;
   if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &stlen) != 0) return -(double)errno;
@@ -20034,6 +20038,11 @@ double scr_posix_verify_unix_socket_fd(double raw_fd_d) {
     return -(double)EINVAL;
   }
 #endif
+  struct sockaddr_storage peer;
+  socklen_t peerlen = (socklen_t)sizeof peer;
+  memset(&peer, 0, sizeof peer);
+  if (getpeername(fd, (struct sockaddr *)&peer, &peerlen) != 0) return -(double)errno;
+  if (peerlen < (socklen_t)sizeof(sa_family_t) || peer.ss_family != AF_UNIX) return -(double)EINVAL;
   return (double)fd;
 }
 
@@ -20067,7 +20076,7 @@ double scr_posix_verify_shared_mem_fd(double raw_fd_d) {
     rc = fstat(fd, &st);
   } while (rc < 0 && errno == EINTR);
   if (rc != 0) return -(double)errno;
-  if (!S_ISREG(st.st_mode)) return -(double)EINVAL;
+  if (!S_ISREG(st.st_mode) || st.st_size <= 0) return -(double)EINVAL;
   return (double)fd;
 }
 
@@ -20342,7 +20351,7 @@ double scr_posix_connect_unix(ScrStr *path, double nonblock_d) {
 double scr_posix_accept_unix(double listener_d, ScrBytes *out_peer_uid_pid2) {
   int lfd = -1;
   if (!scr_posix_fd_arg(listener_d, &lfd)) return -(double)EBADF;
-  if (!scr_posix_i32_ok(out_peer_uid_pid2, 2)) return -(double)EINVAL;
+  if (!scr_posix_u32_ok(out_peer_uid_pid2, 2)) return -(double)EINVAL;
   int cfd;
 #if defined(__linux__) && defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)
   do {
@@ -20362,12 +20371,12 @@ double scr_posix_accept_unix(double listener_d, ScrBytes *out_peer_uid_pid2) {
   }
 #endif
   scr_posix_set_nosigpipe(cfd);
-  int32_t uid = -1, pid = -1;
+  uint32_t uid = UINT32_MAX, pid = UINT32_MAX;
   if (scr_posix_peer_cred_fd(cfd, &uid, &pid) != 0) {
-    uid = -1;
-    pid = -1;
+    uid = UINT32_MAX;
+    pid = UINT32_MAX;
   }
-  int32_t peer[2] = { uid, pid };
+  uint32_t peer[2] = { uid, pid };
   scr_bytes_write(out_peer_uid_pid2, 0, peer, sizeof peer);
   return (double)cfd;
 }
@@ -20375,11 +20384,11 @@ double scr_posix_accept_unix(double listener_d, ScrBytes *out_peer_uid_pid2) {
 double scr_posix_peer_cred_unix(double fd_d, ScrBytes *out_uid_pid2) {
   int fd = -1;
   if (!scr_posix_fd_arg(fd_d, &fd)) return -(double)EBADF;
-  if (!scr_posix_i32_ok(out_uid_pid2, 2)) return -(double)EINVAL;
-  int32_t uid = -1, pid = -1;
+  if (!scr_posix_u32_ok(out_uid_pid2, 2)) return -(double)EINVAL;
+  uint32_t uid = 0, pid = 0;
   int rc = scr_posix_peer_cred_fd(fd, &uid, &pid);
   if (rc != 0) return (double)rc;
-  int32_t out[2] = { uid, pid };
+  uint32_t out[2] = { uid, pid };
   scr_bytes_write(out_uid_pid2, 0, out, sizeof out);
   return 0.0;
 }
@@ -20676,6 +20685,14 @@ ScrBytes *scr_posix_mmap_shared(double fd_d, double byte_length_d) {
       byte_length <= 0) {
     return scr_bytes_from_ptr(0, 0);
   }
+  struct stat st;
+  int st_rc;
+  do {
+    st_rc = fstat(fd, &st);
+  } while (st_rc < 0 && errno == EINTR);
+  if (st_rc != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)byte_length) {
+    return scr_bytes_from_ptr(0, 0);
+  }
   void *ptr = mmap(NULL, (size_t)byte_length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   if (ptr == MAP_FAILED) return scr_bytes_from_ptr(0, 0);
   ScrBytes *view = scr_bytes_mmap_view(ptr, (size_t)byte_length);
@@ -20689,10 +20706,11 @@ ScrBytes *scr_posix_mmap_shared(double fd_d, double byte_length_d) {
 double scr_posix_munmap_shared(ScrBytes *view) {
   void *ptr = NULL;
   size_t len = 0;
-  int rc = scr_bytes_mmap_detach(view, &ptr, &len);
+  int rc = scr_bytes_mmap_lookup(view, &ptr, &len);
   if (rc < 0) return -(double)EINVAL;
   if (rc == 0) return 0.0;
   if (munmap(ptr, len) != 0) return -(double)errno;
+  scr_bytes_mmap_commit_detach(ptr);
   return 0.0;
 }
 
@@ -20747,6 +20765,15 @@ double scr_posix_spawn_inheriting(ScrStr *program, ScrBytes *argv_nul, double ar
       if (tmp[i] < 0) {
         free(tmp);
         ret_val = -EBADF;
+        goto cleanup;
+      }
+      int fl;
+      do {
+        fl = fcntl((int)tmp[i], F_GETFD);
+      } while (fl < 0 && errno == EINTR);
+      if (fl < 0) {
+        ret_val = -errno;
+        free(tmp);
         goto cleanup;
       }
       inherit_arr[i] = (int)tmp[i];
@@ -20847,6 +20874,9 @@ double scr_posix_spawn_inheriting(ScrStr *program, ScrBytes *argv_nul, double ar
   err_pipe[0] = -1;
 
   if (read_err != 0 || got != 0) {
+    if (read_err != 0 || got != sizeof child_err || child_err <= 0) {
+      (void)kill(pid, SIGKILL);
+    }
     int st = 0;
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     if (got == sizeof child_err && child_err > 0) ret_val = -(int)child_err;
@@ -20932,21 +20962,25 @@ double scr_posix_wait_pid_exit(double pid_d, double timeout_ms_d, ScrBytes *out_
   p.fd = pfd;
   p.events = POLLIN;
   p.revents = 0;
-  int wait_ms = timeout_ms < 0 ? -1 : (int)timeout_ms;
   int prc;
+  bool first = true;
   for (;;) {
-    prc = poll(&p, 1, wait_ms);
-    if (prc < 0 && errno == EINTR) {
-      if (timeout_ms > 0) {
-        int64_t rem = deadline - scr_posix_monotonic_ms();
-        if (rem <= 0) {
+    int wait_ms = -1;
+    if (timeout_ms > 0) {
+      int64_t rem = deadline - scr_posix_monotonic_ms();
+      if (rem <= 0) {
+        if (!first) {
           close(pfd);
           return 0.0;
         }
+        wait_ms = 0;
+      } else {
         wait_ms = rem > INT_MAX ? INT_MAX : (int)rem;
       }
-      continue;
     }
+    first = false;
+    prc = poll(&p, 1, wait_ms);
+    if (prc < 0 && errno == EINTR) continue;
     break;
   }
   int perr = errno;
@@ -21094,10 +21128,10 @@ double scr_posix_exec_replace(ScrStr *program, ScrBytes *argv_nul, double argv_c
   rc = -errno;
 
 restore_and_fail:
-  for (int32_t i = 0; i < modified; i++) {
+  for (int32_t j = modified - 1; j >= 0; j--) {
     int r_rc;
     do {
-      r_rc = fcntl((int)fds_tmp[i], F_SETFD, orig_flags[i]);
+      r_rc = fcntl((int)fds_tmp[j], F_SETFD, orig_flags[j]);
     } while (r_rc < 0 && errno == EINTR);
   }
   free(orig_flags);
