@@ -10559,7 +10559,7 @@ export class LlEmitter {
       this.declare(`declare ptr @scr_bytes_wasm_linear_memory()`);
       const view = B.tmp();
       B.line(`${view} = call ptr @scr_bytes_wasm_linear_memory()`);
-      return this.own({ name: view, type: e.type });
+      return this.ownFallible({ name: view, type: e.type });
     }
     if (e.name === "experimental.externalBytesView") {
       const addr = this.emitPtrArgU64(e.args[0]!);
@@ -10567,7 +10567,7 @@ export class LlEmitter {
       this.declare(`declare ptr @scr_bytes_from_ptr(i64, ${this.sizeType})`);
       const view = B.tmp();
       B.line(`${view} = call ptr @scr_bytes_from_ptr(i64 ${addr}, ${this.sizeType} ${len})`);
-      return this.own({ name: view, type: e.type });
+      return this.ownFallible({ name: view, type: e.type });
     }
     // experimental.updateExternalBytesView
     const view = this.emitExpr(e.args[0]!);
