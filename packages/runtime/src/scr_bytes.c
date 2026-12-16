@@ -1825,7 +1825,7 @@ bool scr_bytes_same_buffer(const ScrBytes *a, const ScrBytes *b) {
 }
 
 size_t scr_bytes_byte_offset_sz(const ScrBytes *b) {
-  if (!b || !b->backing) return 0;
+  if (!b || !b->backing || b->data == &scr_borrow_detached_byte) return 0;
   const ScrBytes *root = b->backing;
   uintptr_t p = (uintptr_t)b->data;
   uintptr_t base = (uintptr_t)root->data;
