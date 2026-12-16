@@ -455,4 +455,113 @@ console.log(readBox(b) + makeView(0, 0).byteLength);
     const mod = await import(expJsPath);
     expect(mod.POSIX_SIGUSR1).toBe(process.platform === "darwin" ? 30 : 10);
   });
+
+  test("scr_bytes_byte_offset_sz, scr_bytes_same_buffer, and scr_bytes_is_shared are total and CheckFree (zero scr_trap / external calls)", async () => {
+    const scrBytesSrc = await readFile(
+      resolve(import.meta.dirname, "../../runtime/src/scr_bytes.c"),
+      "utf8",
+    );
+    const match = /size_t scr_bytes_byte_offset_sz\([\s\S]*?\n\}/.exec(scrBytesSrc);
+    expect(match).not.toBeNull();
+    expect(match![0]).not.toContain("scr_bytes_elem_size");
+    expect(match![0]).not.toContain("scr_trap");
+    const isSharedMatch = /bool scr_bytes_is_shared\([\s\S]*?\n\}/.exec(scrBytesSrc);
+    expect(isSharedMatch).not.toBeNull();
+    expect(isSharedMatch![0]).not.toContain("scr_trap");
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "x.buffer instanceof SharedArrayBuffer / ArrayBuffer lowers zero-alloc via scr_bytes_is_shared and matches runtime semantics",
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), "scriptc-bytes-is-shared-"));
+      try {
+        await linkWorkspacePackages(dir);
+        const entry = join(dir, "main.ts");
+        const llPath = join(dir, "main.ll");
+        const outExe = join(dir, "main");
+        await writeFile(
+          entry,
+          `import type { CheckFree, Int32, NoThrow } from "@scriptc/types";
+
+export function isSabU8(a: Uint8Array): CheckFree<NoThrow<Int32>> {
+  return a.buffer instanceof SharedArrayBuffer ? 1 : 0;
+}
+
+export function isAbDv(a: DataView): CheckFree<NoThrow<Int32>> {
+  return a.buffer instanceof ArrayBuffer ? 1 : 0;
+}
+
+const ab = new ArrayBuffer(32);
+const sab = new SharedArrayBuffer(32);
+const u8Ab = new Uint8Array(ab, 4, 16);
+const dvAb = new DataView(ab, 4, 16);
+const u8Sab = new Uint8Array(sab, 4, 16);
+const dvSab = new DataView(sab, 4, 16);
+
+console.log(
+  JSON.stringify({
+    u8AbIsSab: isSabU8(u8Ab),
+    u8SabIsSab: isSabU8(u8Sab),
+    dvAbIsAb: isAbDv(dvAb),
+    dvSabIsAb: isAbDv(dvSab),
+    u8AbIsAb: u8Ab.buffer instanceof ArrayBuffer,
+    u8SabIsAb: u8Sab.buffer instanceof ArrayBuffer,
+    dvAbIsSab: dvAb.buffer instanceof SharedArrayBuffer,
+    dvSabIsSab: dvSab.buffer instanceof SharedArrayBuffer,
+  }),
+);
+`,
+        );
+
+        const llRes = await compile(entry, {
+          outDir: dir,
+          outPath: llPath,
+          outputKind: "llvm",
+          keepExports: true,
+        });
+        expect(
+          llRes.ok,
+          llRes.ok ? "" : llRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+        ).toBe(true);
+        const ll = await readFile(llPath, "utf8");
+        const fnSab = ll.match(/define internal i32 @sc_(?:b)?f_isSabU8\.i32\([\s\S]*?\n\}/)?.[0];
+        const fnAb = ll.match(/define internal i32 @sc_(?:b)?f_isAbDv\.i32\([\s\S]*?\n\}/)?.[0];
+        expect(fnSab).toBeDefined();
+        expect(fnAb).toBeDefined();
+        expect(fnSab).toContain("@scr_bytes_is_shared(");
+        expect(fnSab).not.toContain("@scr_array_buffer_from_bytes");
+        expect(fnSab).not.toContain("@scr_shared_array_buffer_is");
+        expect(fnSab).not.toContain("@scr_trap");
+        expect(fnAb).toContain("@scr_bytes_is_shared(");
+        expect(fnAb).not.toContain("@scr_array_buffer_from_bytes");
+        expect(fnAb).not.toContain("@scr_array_buffer_is");
+        expect(fnAb).not.toContain("@scr_trap");
+
+        const exeRes = await compile(entry, {
+          outDir: dir,
+          outPath: outExe,
+          tier: "static-only",
+        });
+        expect(
+          exeRes.ok,
+          exeRes.ok ? "" : exeRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+        ).toBe(true);
+        const { stdout, stderr } = await execFileAsync(outExe, []);
+        expect(stderr).toBe("");
+        expect(JSON.parse(stdout.trim())).toEqual({
+          u8AbIsSab: 0,
+          u8SabIsSab: 1,
+          dvAbIsAb: 1,
+          dvSabIsAb: 0,
+          u8AbIsAb: true,
+          u8SabIsAb: false,
+          dvAbIsSab: false,
+          dvSabIsSab: true,
+        });
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
 });
