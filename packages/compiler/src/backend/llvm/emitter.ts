@@ -10309,18 +10309,26 @@ export class LlEmitter {
     const val = this.emitExpr(expr);
     const integer = exactInteger(this, val, expr);
     if (integer !== null) {
-      if (integer.type === "i64" && integer.range.min >= 0) return integer.name;
-      if (integer.type === "i32") {
-        const z = B.tmp();
-        B.line(`${z} = zext i32 ${integer.name} to i64`);
-        return z;
+      if (integer.type === "i64") {
+        if (integer.range.min >= 0) return integer.name;
+        if (integer.range.min >= -2147483648 && integer.range.max <= 4294967295) {
+          const m = B.tmp();
+          B.line(`${m} = and i64 ${integer.name}, 4294967295`);
+          return m;
+        }
+        const neg = B.tmp();
+        const masked = B.tmp();
+        const res = B.tmp();
+        B.line(`${neg} = icmp slt i64 ${integer.name}, 0`);
+        B.line(`${masked} = and i64 ${integer.name}, 4294967295`);
+        B.line(`${res} = select i1 ${neg}, i64 ${masked}, i64 ${integer.name}`);
+        return res;
       }
-      if (integer.range.min >= -2147483648 && integer.range.max <= 4294967295) {
-        const m = B.tmp();
-        B.line(`${m} = and i64 ${integer.name}, 4294967295`);
-        return m;
-      }
-    } else if (val.uint32 !== undefined) {
+      const z = B.tmp();
+      B.line(`${z} = zext i32 ${integer.name} to i64`);
+      return z;
+    }
+    if (val.uint32 !== undefined) {
       const z = B.tmp();
       B.line(`${z} = zext i32 ${val.uint32} to i64`);
       return z;
