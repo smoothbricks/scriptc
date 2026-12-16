@@ -14,7 +14,6 @@
 // compiles: every chunk runs on the calling thread, in chunk order, so a
 // program prints the same either way.
 
-import { constants as osConstants } from "node:os";
 import { publish } from "@scriptc/threads";
 
 export function comptimeHoleU32(tagLo, tagHi) {
@@ -147,7 +146,7 @@ export const POSIX_SIGKILL = 9;
 export const POSIX_SIGPIPE = 13;
 export const POSIX_SIGALRM = 14;
 export const POSIX_SIGTERM = 15;
-export const POSIX_SIGUSR1 = osConstants.signals.SIGUSR1 ?? 10;
+export const POSIX_SIGUSR1 = typeof process !== "undefined" && process.platform === "darwin" ? 30 : 10;
 
 export const POSIX_STDIN_FD = 0;
 export const POSIX_STDOUT_FD = 1;
