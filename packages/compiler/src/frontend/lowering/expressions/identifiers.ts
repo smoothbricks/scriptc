@@ -1038,10 +1038,13 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
     if (expConst === "POSIX_STDIO_INHERIT") return { kind: "numLit", value: 0, type: F64, loc };
     if (expConst === "POSIX_STDIO_NULL") return { kind: "numLit", value: 1, type: F64, loc };
     if (expConst === "POSIX_STDIO_PIPE") return { kind: "numLit", value: 2, type: F64, loc };
-    if (expConst === "POSIX_SIGTERM") return { kind: "numLit", value: 15, type: F64, loc };
-    if (expConst === "POSIX_SIGKILL") return { kind: "numLit", value: 9, type: F64, loc };
-    if (expConst === "POSIX_SIGINT") return { kind: "numLit", value: 2, type: F64, loc };
     if (expConst === "POSIX_SIGHUP") return { kind: "numLit", value: 1, type: F64, loc };
+    if (expConst === "POSIX_SIGINT") return { kind: "numLit", value: 2, type: F64, loc };
+    if (expConst === "POSIX_SIGQUIT") return { kind: "numLit", value: 3, type: F64, loc };
+    if (expConst === "POSIX_SIGKILL") return { kind: "numLit", value: 9, type: F64, loc };
+    if (expConst === "POSIX_SIGPIPE") return { kind: "numLit", value: 13, type: F64, loc };
+    if (expConst === "POSIX_SIGALRM") return { kind: "numLit", value: 14, type: F64, loc };
+    if (expConst === "POSIX_SIGTERM") return { kind: "numLit", value: 15, type: F64, loc };
     if (expConst === "POSIX_SIGUSR1")
       return { kind: "libCall", fn: "posix.sigusr1", args: [], type: F64, loc };
     if (expConst === "POSIX_STDIN_FD") return { kind: "numLit", value: 0, type: F64, loc };

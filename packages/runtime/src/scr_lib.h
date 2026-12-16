@@ -1032,6 +1032,12 @@ void scr_fs_rename_thunk0(ScrClosure *cb, ScrError *err);
  * Every numeric intrinsic returns < 0 (-errno) on failure and never throws;
  * scr_posix_mmap_shared returns a 0-length external view on failure. */
 double scr_posix_sigusr1(void);
+bool scr_posix_is_abs_path(ScrStr *path);
+double scr_posix_verify_fd(double raw_fd);
+double scr_posix_verify_unix_socket_fd(double raw_fd);
+double scr_posix_verify_unix_listener_fd(double raw_fd);
+double scr_posix_verify_shared_mem_fd(double raw_fd);
+double scr_posix_verify_lock_fd(double raw_fd);
 double scr_posix_close(double fd);
 double scr_posix_dup(double fd);
 double scr_posix_set_cloexec(double fd, double cloexec);
@@ -1049,7 +1055,7 @@ double scr_posix_getpid(void);
 double scr_posix_socketpair_unix(ScrBytes *out_fds2);
 double scr_posix_bind_unix_listener(ScrStr *path, double mode_octal, double backlog);
 double scr_posix_connect_unix(ScrStr *path, double nonblock);
-double scr_posix_accept_unix(double listener, ScrBytes *out_meta3);
+double scr_posix_accept_unix(double listener, ScrBytes *out_peer_uid_pid2);
 double scr_posix_peer_cred_unix(double fd, ScrBytes *out_uid_pid2);
 double scr_posix_sendmsg_unix(double fd, ScrBytes *buf, double offset, double length,
                               ScrBytes *anc_fds, double anc_count);
@@ -1065,7 +1071,7 @@ double scr_posix_munmap_shared(ScrBytes *view);
 double scr_posix_spawn_inheriting(ScrStr *program, ScrBytes *argv_nul, double argv_count,
                                   ScrBytes *env_nul, double env_count, ScrBytes *inherit_fds,
                                   double inherit_count, double stdio_mode,
-                                  ScrBytes *out_pid_in_out_err4);
+                                  ScrBytes *out_stdio3);
 double scr_posix_waitpid_nonblock(double pid, ScrBytes *out_status2);
 double scr_posix_wait_pid_exit(double pid, double timeout_ms, ScrBytes *out_status2);
 double scr_posix_kill(double pid, double sig);
