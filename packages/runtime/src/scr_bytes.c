@@ -1838,18 +1838,38 @@ void scr_bytes_set_from_dyn(ScrBytes *dst, const ScrDyn *src, double offset) {
 
 bool scr_bytes_same_buffer(const ScrBytes *a, const ScrBytes *b) {
   if (!a || !b) return a == b;
+  if (a->shared != NULL || b->shared != NULL) {
+    return a->shared != NULL && a->shared == b->shared;
+  }
   const ScrBytes *ra = a->backing ? a->backing : a;
   const ScrBytes *rb = b->backing ? b->backing : b;
-  return ra == rb && (a->shared != NULL) == (b->shared != NULL);
+  return ra == rb;
+}
+
+bool scr_bytes_is_shared(const ScrBytes *b) {
+  return b != NULL && b->shared != NULL;
 }
 
 size_t scr_bytes_byte_offset_sz(const ScrBytes *b) {
   if (!b || !b->backing) return 0;
   const ScrBytes *root = b->backing;
+  unsigned shift;
+  switch (root->elem) {
+    case SCR_BYTES_U8: case SCR_BYTES_U8C: case SCR_BYTES_I8: shift = 0; break;
+    case SCR_BYTES_U16: case SCR_BYTES_I16: case SCR_BYTES_F16: shift = 1; break;
+    case SCR_BYTES_U32: case SCR_BYTES_I32: case SCR_BYTES_F32: shift = 2; break;
+    case SCR_BYTES_F64:
+#ifdef SCR_JS_OBJECT_MODEL
+    case SCR_BYTES_I64: case SCR_BYTES_U64:
+#endif
+      shift = 3;
+      break;
+    default:
+      return 0;
+  }
   uintptr_t p = (uintptr_t)b->data;
   uintptr_t base = (uintptr_t)root->data;
-  size_t elem_size = scr_bytes_elem_size(root->elem);
-  size_t root_bytes = root->len <= SIZE_MAX / elem_size ? root->len * elem_size : SIZE_MAX;
+  size_t root_bytes = root->len <= (SIZE_MAX >> shift) ? (root->len << shift) : SIZE_MAX;
   if (p < base) return 0;
   size_t delta = (size_t)(p - base);
   if (delta > root_bytes) return 0;

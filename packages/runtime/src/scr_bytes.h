@@ -390,6 +390,8 @@ double scr_bytes_byte_len(const ScrBytes *b); /* len * elem size */
  * scr_array_buffer_from_bytes(a), scr_array_buffer_from_bytes(b)) without
  * allocating or refcounting ArrayBuffer/SharedArrayBuffer handles. */
 bool scr_bytes_same_buffer(const ScrBytes *a, const ScrBytes *b);
+/* Zero-allocation check whether a view's backing storage is a SharedArrayBuffer. */
+bool scr_bytes_is_shared(const ScrBytes *b);
 /* Byte offset within the backing ArrayBuffer as an exact size_t (0 for owners). */
 size_t scr_bytes_byte_offset_sz(const ScrBytes *b);
 double scr_bytes_byte_offset(const ScrBytes *b);
