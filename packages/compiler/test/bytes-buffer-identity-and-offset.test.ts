@@ -391,4 +391,59 @@ console.log(
     },
     30_000,
   );
+
+  test("deduplicates @scr_trap declaration when emitSizeArg coexists with another @scr_trap site", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-scr-trap-dedup-"));
+    try {
+      await linkWorkspacePackages(dir);
+      const entry = join(dir, "main.ts");
+      const llPath = join(dir, "main.ll");
+      const objPath = join(dir, "main.o");
+      await writeFile(
+        entry,
+        `import { externalBytesView } from "@scriptc/experimental";
+
+type Box = { kind: "a"; value: number } | { kind: "b"; text: string };
+
+export function readBox(box: Box): number {
+  if (box.kind === "a") return box.value;
+  return box.text.length;
+}
+
+export function makeView(ptr: number, len: number): Uint8Array {
+  return externalBytesView(ptr, len + 0.5);
+}
+
+const b: Box = process.argv.length > 1 ? { kind: "a", value: 1 } : { kind: "b", text: "ok" };
+console.log(readBox(b) + makeView(0, 0).byteLength);
+`,
+      );
+      const llRes = await compile(entry, {
+        outDir: dir,
+        outPath: llPath,
+        outputKind: "llvm",
+        keepExports: true,
+      });
+      expect(
+        llRes.ok,
+        llRes.ok ? "" : llRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+      ).toBe(true);
+      const ll = await readFile(llPath, "utf8");
+      const trapDecls = ll.match(/^declare\b[^\n]*@scr_trap\b[^\n]*/gm) ?? [];
+      expect(trapDecls).toEqual(["declare void @scr_trap(ptr) cold noreturn"]);
+
+      const objRes = await compile(entry, {
+        outDir: dir,
+        outPath: objPath,
+        outputKind: "obj",
+        keepExports: true,
+      });
+      expect(
+        objRes.ok,
+        objRes.ok ? "" : objRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+      ).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
