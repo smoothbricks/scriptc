@@ -5358,6 +5358,8 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     if (errorMetadata) return errorMetadata;
     const brandedPrimitive = mapBrandedPrimitiveIntersection(widened, ctx);
     if (brandedPrimitive) return brandedPrimitive;
+    const brandedBytes = mapBrandedBytesIntersection(widened, ctx);
+    if (brandedBytes) return brandedBytes;
   }
   // REFINED handle intersections — @types/node's idioms: `ServerResponse<
   // IncomingMessage> & { req: IncomingMessage }` (RequestListener's
@@ -12197,32 +12199,8 @@ export function stripPhantomBrand(type: ts.Type, checker: ts.TypeChecker): ts.Ty
   return nonBrand[0]!;
 }
 
-function mapBrandedPrimitiveIntersection(widened: ts.Type, ctx: TypeMapperCtx): IrType | null {
-  if (!widened.isIntersectionType()) return null;
-  const { checker, resolveTypeParam, resolveTypeParamTs } = ctx;
-  const primitivePart = (part: ts.Type): IrType | null => {
-    const base = checker.getBaseTypeOfLiteralType(part);
-    if (base.flags & ts.TypeFlags.Number) return F64;
-    if (base.flags & ts.TypeFlags.String) return STRING;
-    if (base.flags & (ts.TypeFlags.Boolean | ts.TypeFlags.BooleanLiteral)) return BOOL;
-    if (base.flags & (ts.TypeFlags.ESSymbol | ts.TypeFlags.UniqueESSymbol)) return SYMBOL_T;
-    if (base.flags & (ts.TypeFlags.BigInt | ts.TypeFlags.BigIntLiteral)) return BIGINT_T;
-    if (base.flags & ts.TypeFlags.TypeParameter) {
-      const bound = resolveTypeParam?.(base) ?? null;
-      if (
-        bound &&
-        (bound.kind === "f64" ||
-          bound.kind === "bigint" ||
-          bound.kind === "string" ||
-          bound.kind === "bool" ||
-          bound.kind === "symbol")
-      ) {
-        contextResolutions++;
-        return bound;
-      }
-    }
-    return null;
-  };
+function isPhantomMarkerPart(part: ts.Type, ctx: TypeMapperCtx): boolean {
+  const { checker, resolveTypeParamTs } = ctx;
   const markerValue = (value: ts.Type, seen = new Set<ts.Type>()): boolean => {
     if (
       value.flags &
@@ -12239,8 +12217,7 @@ function mapBrandedPrimitiveIntersection(widened: ts.Type, ctx: TypeMapperCtx): 
     ) {
       return true;
     }
-    if (value.isUnionType())
-      return ts.constituentTypes(value).every((part) => markerValue(part, seen));
+    if (value.isUnionType()) return ts.constituentTypes(value).every((p) => markerValue(p, seen));
     if (value.flags & ts.TypeFlags.TypeParameter) {
       const bound = resolveTypeParamTs?.(value) ?? null;
       if (bound) {
@@ -12278,6 +12255,51 @@ function mapBrandedPrimitiveIntersection(widened: ts.Type, ctx: TypeMapperCtx): 
     seen.delete(value);
     return marker;
   };
+  const partSym = part.getSymbol();
+  const props = checker.getPropertiesOfType(part);
+  if (
+    (part.flags & ts.TypeFlags.Object) === 0 ||
+    checker.getCallSignatures(part).length > 0 ||
+    checker.getConstructSignatures(part).length > 0 ||
+    checker.getIndexInfosOfType(part).length > 0 ||
+    (partSym !== undefined && (partSym.flags & ts.SymbolFlags.Class) !== 0) ||
+    props.some(
+      (prop) =>
+        (prop.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)) !== 0 ||
+        !markerValue(checker.getTypeOfSymbol(prop)),
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function mapBrandedPrimitiveIntersection(widened: ts.Type, ctx: TypeMapperCtx): IrType | null {
+  if (!widened.isIntersectionType()) return null;
+  const { checker, resolveTypeParam } = ctx;
+  const primitivePart = (part: ts.Type): IrType | null => {
+    const base = checker.getBaseTypeOfLiteralType(part);
+    if (base.flags & ts.TypeFlags.Number) return F64;
+    if (base.flags & ts.TypeFlags.String) return STRING;
+    if (base.flags & (ts.TypeFlags.Boolean | ts.TypeFlags.BooleanLiteral)) return BOOL;
+    if (base.flags & (ts.TypeFlags.ESSymbol | ts.TypeFlags.UniqueESSymbol)) return SYMBOL_T;
+    if (base.flags & (ts.TypeFlags.BigInt | ts.TypeFlags.BigIntLiteral)) return BIGINT_T;
+    if (base.flags & ts.TypeFlags.TypeParameter) {
+      const bound = resolveTypeParam?.(base) ?? null;
+      if (
+        bound &&
+        (bound.kind === "f64" ||
+          bound.kind === "bigint" ||
+          bound.kind === "string" ||
+          bound.kind === "bool" ||
+          bound.kind === "symbol")
+      ) {
+        contextResolutions++;
+        return bound;
+      }
+    }
+    return null;
+  };
   let primitive: IrType | null = null;
   let markerParts = 0;
   for (const part of ts.constituentTypes(widened)) {
@@ -12287,25 +12309,73 @@ function mapBrandedPrimitiveIntersection(widened: ts.Type, ctx: TypeMapperCtx): 
       primitive = mappedPrimitive;
       continue;
     }
-    const partSym = part.getSymbol();
-    const props = checker.getPropertiesOfType(part);
-    if (
-      (part.flags & ts.TypeFlags.Object) === 0 ||
-      checker.getCallSignatures(part).length > 0 ||
-      checker.getConstructSignatures(part).length > 0 ||
-      checker.getIndexInfosOfType(part).length > 0 ||
-      (partSym !== undefined && (partSym.flags & ts.SymbolFlags.Class) !== 0) ||
-      props.some(
-        (prop) =>
-          (prop.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)) !== 0 ||
-          !markerValue(checker.getTypeOfSymbol(prop)),
-      )
-    ) {
-      return null;
-    }
+    if (!isPhantomMarkerPart(part, ctx)) return null;
     markerParts++;
   }
   return primitive && markerParts > 0 ? primitive : null;
+}
+
+/** Branded TypedArray / byte-view intersections such as
+ * `Uint8Array & { readonly __hts_posix_brand: { readonly MmapShared: true } }`:
+ * pure compile-time marker objects erase so the view rides the underlying
+ * `bytesOf(elem)` representation directly without falling through to `DYN`.
+ * Runtime-bearing intersections (extra data fields, runtime symbol keys,
+ * callables, classes) remain unmapped here. */
+function mapBrandedBytesIntersection(widened: ts.Type, ctx: TypeMapperCtx): IrType | null {
+  if (!widened.isIntersectionType()) return null;
+  const { resolveTypeParam } = ctx;
+  const bytesPart = (part: ts.Type): IrType | null => {
+    if (part.flags & ts.TypeFlags.TypeParameter) {
+      const bound = resolveTypeParam?.(part) ?? null;
+      if (bound && bound.kind === "bytes") {
+        contextResolutions++;
+        return bound;
+      }
+      return null;
+    }
+    const psym = part.getSymbol();
+    if (psym === undefined) return null;
+    if (psym.declarations.some(isReadonlyUint8ArrayDeclaration)) return bytesOf("u8");
+    const psymName = ts.symbolName(psym);
+    const provenance = provenanceOf(psym, ctx);
+    if (provenance.stdlibInterface) {
+      if (psymName === "Uint8Array") return bytesOf("u8");
+      if (psymName === "Uint32Array") return bytesOf("u32");
+      if (psymName === "Uint8ClampedArray") return bytesOf("u8c");
+      if (psymName === "Int8Array") return bytesOf("i8");
+      if (psymName === "Uint16Array") return bytesOf("u16");
+      if (psymName === "Int16Array") return bytesOf("i16");
+      if (psymName === "Int32Array") return bytesOf("i32");
+      if (psymName === "Float16Array") return bytesOf("f16");
+      if (psymName === "Float32Array") return bytesOf("f32");
+      if (psymName === "Float64Array") return bytesOf("f64");
+      if (psymName === "DataView") return bytesOf("u8");
+    }
+    if (
+      psymName === "Buffer" &&
+      psym.declarations.some(
+        (d) =>
+          (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+          ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
+      )
+    ) {
+      return bytesOf("u8");
+    }
+    return null;
+  };
+  let bytes: IrType | null = null;
+  let markerParts = 0;
+  for (const part of ts.constituentTypes(widened)) {
+    const mappedBytes = bytesPart(part);
+    if (mappedBytes) {
+      if (bytes && !typeEquals(bytes, mappedBytes)) return null;
+      bytes = mappedBytes;
+      continue;
+    }
+    if (!isPhantomMarkerPart(part, ctx)) return null;
+    markerParts++;
+  }
+  return bytes && markerParts > 0 ? bytes : null;
 }
 
 /** The T of `NoInfer<T>`: the checker keeps the marker as a substitution

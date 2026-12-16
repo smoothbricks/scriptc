@@ -1068,4 +1068,48 @@ void scr_fs_rename_async(ScrStr *oldpath, ScrStr *newpath,
                          ScrClosure *cb /*moves*/, ScrFsRenameFn fn);
 void scr_fs_rename_thunk0(ScrClosure *cb, ScrError *err);
 
+/* First-class @nothrow POSIX OS intrinsics (@scriptc/experimental).
+ * Every numeric intrinsic returns < 0 (-errno) on failure and never throws;
+ * scr_posix_mmap_shared returns a 0-length external view on failure. */
+double scr_posix_sigusr1(void);
+double scr_posix_close(double fd);
+double scr_posix_dup(double fd);
+double scr_posix_set_cloexec(double fd, double cloexec);
+double scr_posix_get_cloexec(double fd);
+double scr_posix_set_nonblock(double fd, double nonblock);
+double scr_posix_read(double fd, ScrBytes *dst, double offset, double length);
+double scr_posix_write(double fd, ScrBytes *src, double offset, double length);
+double scr_posix_pipe_cloexec(ScrBytes *out_fds2);
+double scr_posix_open_file(ScrStr *path, double flags, double mode);
+double scr_posix_unlink(ScrStr *path);
+double scr_posix_chmod(ScrStr *path, double mode);
+double scr_posix_geteuid(void);
+double scr_posix_getegid(void);
+double scr_posix_getpid(void);
+double scr_posix_socketpair_unix(ScrBytes *out_fds2);
+double scr_posix_bind_unix_listener(ScrStr *path, double mode_octal, double backlog);
+double scr_posix_connect_unix(ScrStr *path, double nonblock);
+double scr_posix_accept_unix(double listener, ScrBytes *out_meta3);
+double scr_posix_peer_cred_unix(double fd, ScrBytes *out_uid_pid2);
+double scr_posix_sendmsg_unix(double fd, ScrBytes *buf, double offset, double length,
+                              ScrBytes *anc_fds, double anc_count);
+double scr_posix_recvmsg_unix(double fd, ScrBytes *dst, double offset, double max_len,
+                              ScrBytes *out_anc_fds, double max_anc_fds,
+                              ScrBytes *out_anc_count1);
+double scr_posix_peek_unix(double fd);
+double scr_posix_shutdown_unix(double fd, double how);
+double scr_posix_poll_fd(double fd, double events_mask, double timeout_ms);
+double scr_posix_shm_create_anon(double byte_length);
+ScrBytes *scr_posix_mmap_shared(double fd, double byte_length);
+double scr_posix_munmap_shared(ScrBytes *view);
+double scr_posix_spawn_inheriting(ScrStr *program, ScrBytes *argv_nul, double argv_count,
+                                  ScrBytes *env_nul, double env_count, ScrBytes *inherit_fds,
+                                  double inherit_count, double stdio_mode,
+                                  ScrBytes *out_pid_in_out_err4);
+double scr_posix_waitpid_nonblock(double pid, ScrBytes *out_status2);
+double scr_posix_wait_pid_exit(double pid, double timeout_ms, ScrBytes *out_status2);
+double scr_posix_kill(double pid, double sig);
+double scr_posix_exec_replace(ScrStr *program, ScrBytes *argv_nul, double argv_count,
+                              ScrBytes *inherit_fds, double inherit_count);
+
 #endif /* SCR_LIB_H */

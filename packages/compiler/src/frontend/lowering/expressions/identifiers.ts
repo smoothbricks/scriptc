@@ -1020,6 +1020,34 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
     if (expConst === "FLOCK_UN") return { kind: "numLit", value: 8, type: F64, loc };
     if (expConst === "FLOCK_OK") return { kind: "numLit", value: 0, type: F64, loc };
     if (expConst === "FLOCK_WOULDBLOCK") return { kind: "numLit", value: 1, type: F64, loc };
+    if (expConst === "POSIX_O_RDONLY") return { kind: "numLit", value: 0, type: F64, loc };
+    if (expConst === "POSIX_O_WRONLY") return { kind: "numLit", value: 1, type: F64, loc };
+    if (expConst === "POSIX_O_RDWR") return { kind: "numLit", value: 2, type: F64, loc };
+    if (expConst === "POSIX_O_CREAT") return { kind: "numLit", value: 4, type: F64, loc };
+    if (expConst === "POSIX_O_EXCL") return { kind: "numLit", value: 8, type: F64, loc };
+    if (expConst === "POSIX_O_TRUNC") return { kind: "numLit", value: 16, type: F64, loc };
+    if (expConst === "POSIX_O_APPEND") return { kind: "numLit", value: 32, type: F64, loc };
+    if (expConst === "POSIX_O_CLOEXEC") return { kind: "numLit", value: 64, type: F64, loc };
+    if (expConst === "POSIX_O_NONBLOCK") return { kind: "numLit", value: 128, type: F64, loc };
+    if (expConst === "POSIX_SHUT_RD") return { kind: "numLit", value: 0, type: F64, loc };
+    if (expConst === "POSIX_SHUT_WR") return { kind: "numLit", value: 1, type: F64, loc };
+    if (expConst === "POSIX_SHUT_RDWR") return { kind: "numLit", value: 2, type: F64, loc };
+    if (expConst === "POSIX_POLLIN") return { kind: "numLit", value: 1, type: F64, loc };
+    if (expConst === "POSIX_POLLOUT") return { kind: "numLit", value: 2, type: F64, loc };
+    if (expConst === "POSIX_POLLERR") return { kind: "numLit", value: 4, type: F64, loc };
+    if (expConst === "POSIX_POLLHUP") return { kind: "numLit", value: 8, type: F64, loc };
+    if (expConst === "POSIX_STDIO_INHERIT") return { kind: "numLit", value: 0, type: F64, loc };
+    if (expConst === "POSIX_STDIO_NULL") return { kind: "numLit", value: 1, type: F64, loc };
+    if (expConst === "POSIX_STDIO_PIPE") return { kind: "numLit", value: 2, type: F64, loc };
+    if (expConst === "POSIX_SIGTERM") return { kind: "numLit", value: 15, type: F64, loc };
+    if (expConst === "POSIX_SIGKILL") return { kind: "numLit", value: 9, type: F64, loc };
+    if (expConst === "POSIX_SIGINT") return { kind: "numLit", value: 2, type: F64, loc };
+    if (expConst === "POSIX_SIGHUP") return { kind: "numLit", value: 1, type: F64, loc };
+    if (expConst === "POSIX_SIGUSR1")
+      return { kind: "libCall", fn: "posix.sigusr1", args: [], type: F64, loc };
+    if (expConst === "POSIX_STDIN_FD") return { kind: "numLit", value: 0, type: F64, loc };
+    if (expConst === "POSIX_STDOUT_FD") return { kind: "numLit", value: 1, type: F64, loc };
+    if (expConst === "POSIX_STDERR_FD") return { kind: "numLit", value: 2, type: F64, loc };
   }
   {
     const bi = lowerer.builtinImportOf(expr);

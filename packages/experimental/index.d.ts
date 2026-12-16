@@ -1,3 +1,5 @@
+import type { Int32, NoThrow } from "@scriptc/types";
+
 /** An allocation context for ProgramLifetime instances (@scriptc/types).
  * In scriptc builds, instances created while `run` executes belong to the
  * region and are freed together once the region is released and nothing
@@ -355,3 +357,237 @@ export declare function updateExternalBytesView(
   ptr: number | bigint,
   byteLength: number,
 ): void;
+
+/** Structural phantom brand shared across packages for aspect-typed POSIX
+ * OS handles and paths. Erased at compile time to zero runtime overhead. */
+export interface PosixBrand<Tags extends string> {
+  readonly __hts_posix_brand: { readonly [K in Tags]: true };
+}
+
+/** Branded open POSIX file descriptor (`Int32` at runtime). */
+export type PosixFd = Int32 & PosixBrand<"PosixFd">;
+/** Branded connected Unix domain stream socket descriptor. */
+export type UnixSocketFd = Int32 & PosixBrand<"PosixFd" | "UnixSocketFd">;
+/** Branded bound/listening Unix domain socket descriptor. */
+export type UnixListenerFd = Int32 & PosixBrand<"PosixFd" | "UnixListenerFd">;
+/** Branded anonymous shared-memory file descriptor. */
+export type SharedMemFd = Int32 & PosixBrand<"PosixFd" | "SharedMemFd">;
+/** Branded advisory-lock file descriptor. */
+export type LockFd = Int32 & PosixBrand<"PosixFd" | "LockFd">;
+/** Branded Linux pidfd descriptor. */
+export type PidFd = Int32 & PosixBrand<"PosixFd" | "PidFd">;
+/** Branded spawned child process ID. */
+export type ChildPid = Int32 & PosixBrand<"ChildPid">;
+/** Branded POSIX signal number. */
+export type PosixSignal = Int32 & PosixBrand<"PosixSignal">;
+/** Branded absolute NUL-free POSIX filesystem path. */
+export type PosixAbsPath = string & PosixBrand<"AbsPath" | "NoNul">;
+/** Branded `MAP_SHARED` `Uint8Array` view created by `posixMmapShared`. */
+export type MmapSharedView = Uint8Array & PosixBrand<"MmapShared">;
+
+/** Portable `posixOpenFile` access mode: read-only (`O_RDONLY`). */
+export declare const POSIX_O_RDONLY: 0;
+/** Portable `posixOpenFile` access mode: write-only (`O_WRONLY`). */
+export declare const POSIX_O_WRONLY: 1;
+/** Portable `posixOpenFile` access mode: read-write (`O_RDWR`). */
+export declare const POSIX_O_RDWR: 2;
+/** Portable `posixOpenFile` flag: create file if missing (`O_CREAT`). */
+export declare const POSIX_O_CREAT: 4;
+/** Portable `posixOpenFile` flag: fail if file exists with `POSIX_O_CREAT` (`O_EXCL`). */
+export declare const POSIX_O_EXCL: 8;
+/** Portable `posixOpenFile` flag: truncate existing file (`O_TRUNC`). */
+export declare const POSIX_O_TRUNC: 16;
+/** Portable `posixOpenFile` flag: append writes (`O_APPEND`). */
+export declare const POSIX_O_APPEND: 32;
+/** Portable `posixOpenFile` flag: close on exec (`O_CLOEXEC`). */
+export declare const POSIX_O_CLOEXEC: 64;
+/** Portable `posixOpenFile` flag: non-blocking I/O (`O_NONBLOCK`). */
+export declare const POSIX_O_NONBLOCK: 128;
+
+/** Portable `posixShutdownUnix` mode: shut down reads (`SHUT_RD`). */
+export declare const POSIX_SHUT_RD: 0;
+/** Portable `posixShutdownUnix` mode: shut down writes (`SHUT_WR`). */
+export declare const POSIX_SHUT_WR: 1;
+/** Portable `posixShutdownUnix` mode: shut down reads and writes (`SHUT_RDWR`). */
+export declare const POSIX_SHUT_RDWR: 2;
+
+/** Portable `posixPollFd` event bit: readable (`POLLIN`). */
+export declare const POSIX_POLLIN: 1;
+/** Portable `posixPollFd` event bit: writable (`POLLOUT`). */
+export declare const POSIX_POLLOUT: 2;
+/** Portable `posixPollFd` event bit: error condition (`POLLERR`). */
+export declare const POSIX_POLLERR: 4;
+/** Portable `posixPollFd` event bit: hangup (`POLLHUP`). */
+export declare const POSIX_POLLHUP: 8;
+
+/** `posixSpawnInheriting` stdio mode: inherit parent stdio descriptors (`0`). */
+export declare const POSIX_STDIO_INHERIT: 0;
+/** `posixSpawnInheriting` stdio mode: redirect stdin/stdout/stderr to `/dev/null` (`1`). */
+export declare const POSIX_STDIO_NULL: 1;
+/** `posixSpawnInheriting` stdio mode: connect stdin/stdout/stderr to non-blocking CLOEXEC pipes (`2`). */
+export declare const POSIX_STDIO_PIPE: 2;
+
+/** POSIX `SIGTERM` signal (`15`). */
+export declare const POSIX_SIGTERM: PosixSignal;
+/** POSIX `SIGKILL` signal (`9`). */
+export declare const POSIX_SIGKILL: PosixSignal;
+/** POSIX `SIGINT` signal (`2`). */
+export declare const POSIX_SIGINT: PosixSignal;
+/** POSIX `SIGHUP` signal (`1`). */
+export declare const POSIX_SIGHUP: PosixSignal;
+/** Target OS `SIGUSR1` signal (`10` on Linux, `30` on Darwin). */
+export declare const POSIX_SIGUSR1: PosixSignal;
+
+/** Standard input file descriptor (`0`). */
+export declare const POSIX_STDIN_FD: PosixFd;
+/** Standard output file descriptor (`1`). */
+export declare const POSIX_STDOUT_FD: PosixFd;
+/** Standard error file descriptor (`2`). */
+export declare const POSIX_STDERR_FD: PosixFd;
+
+/** Zero-cost compile-time brand admission for `PosixFd`. */
+export declare function posixFd(fd: Int32): PosixFd;
+/** Zero-cost compile-time brand admission for `UnixSocketFd`. */
+export declare function unixSocketFd(fd: Int32): UnixSocketFd;
+/** Zero-cost compile-time brand admission for `UnixListenerFd`. */
+export declare function unixListenerFd(fd: Int32): UnixListenerFd;
+/** Zero-cost compile-time brand admission for `SharedMemFd`. */
+export declare function sharedMemFd(fd: Int32): SharedMemFd;
+/** Zero-cost compile-time brand admission for `LockFd`. */
+export declare function lockFd(fd: Int32): LockFd;
+/** Zero-cost compile-time brand admission for `PidFd`. */
+export declare function pidFd(fd: Int32): PidFd;
+/** Zero-cost compile-time brand admission for `ChildPid`. */
+export declare function childPid(pid: Int32): ChildPid;
+/** Zero-cost compile-time brand admission for `PosixSignal`. */
+export declare function posixSignal(sig: Int32): PosixSignal;
+/** Zero-cost compile-time brand admission for `PosixAbsPath`. */
+export declare function posixAbsPath(path: string): PosixAbsPath;
+
+/** Closes `fd`. Returns `0` on success or `-errno` on failure. */
+export declare function posixClose(fd: PosixFd): NoThrow<Int32>;
+/** Duplicates `fd` with `FD_CLOEXEC` (`fcntl(F_DUPFD_CLOEXEC)`). Returns the new fd or `-errno`. */
+export declare function posixDup(fd: PosixFd): NoThrow<Int32>;
+/** Sets (`cloexec !== 0`) or clears (`cloexec === 0`) `FD_CLOEXEC` on `fd`. Returns `0` or `-errno`. */
+export declare function posixSetCloexec(fd: PosixFd, cloexec: Int32): NoThrow<Int32>;
+/** Returns `1` if `FD_CLOEXEC` is set on `fd`, `0` if clear, or `-errno`. */
+export declare function posixGetCloexec(fd: PosixFd): NoThrow<Int32>;
+/** Sets (`nonblock !== 0`) or clears (`nonblock === 0`) `O_NONBLOCK` on `fd`. Returns `0` or `-errno`. */
+export declare function posixSetNonblock(fd: PosixFd, nonblock: Int32): NoThrow<Int32>;
+/** Reads up to `length` bytes from `fd` into `dst[offset..offset+length)`. Returns bytes read, `0` on EOF, or `-errno`. */
+export declare function posixRead(
+  fd: PosixFd,
+  dst: Uint8Array,
+  offset: Int32,
+  length: Int32,
+): NoThrow<Int32>;
+/** Writes up to `length` bytes from `src[offset..offset+length)` to `fd`. Returns bytes written or `-errno`. */
+export declare function posixWrite(
+  fd: PosixFd,
+  src: Uint8Array,
+  offset: Int32,
+  length: Int32,
+): NoThrow<Int32>;
+/** Creates an `O_CLOEXEC | O_NONBLOCK` pipe pair, writing `[readFd, writeFd]` into `outFds2`. Returns `0` or `-errno`. */
+export declare function posixPipeCloexec(outFds2: Int32Array): NoThrow<Int32>;
+/** Opens `path` using portable `POSIX_O_*` `flags` and `mode`. Returns the new fd or `-errno`. */
+export declare function posixOpenFile(
+  path: PosixAbsPath,
+  flags: Int32,
+  mode: Int32,
+): NoThrow<Int32>;
+/** Unlinks `path`. Returns `0` or `-errno`. */
+export declare function posixUnlink(path: PosixAbsPath): NoThrow<Int32>;
+/** Changes permissions of `path` to `mode`. Returns `0` or `-errno`. */
+export declare function posixChmod(path: PosixAbsPath, mode: Int32): NoThrow<Int32>;
+/** Returns effective user ID (`geteuid(2)`), or `-ENOSYS` on non-POSIX targets. */
+export declare function posixGeteuid(): NoThrow<Int32>;
+/** Returns effective group ID (`getegid(2)`), or `-ENOSYS` on non-POSIX targets. */
+export declare function posixGetegid(): NoThrow<Int32>;
+/** Returns current process ID (`getpid(2)`), or `-ENOSYS` on non-POSIX targets. */
+export declare function posixGetpid(): NoThrow<Int32>;
+
+/** Creates an `AF_UNIX` `SOCK_STREAM` `CLOEXEC | NONBLOCK` socket pair into `outFds2`. Returns `0` or `-errno`. */
+export declare function posixSocketpairUnix(outFds2: Int32Array): NoThrow<Int32>;
+/** Binds and listens on an `AF_UNIX` `SOCK_STREAM` `CLOEXEC | NONBLOCK` socket at `path`. If `modeOctal > 0`, applies `chmod`. Returns listener fd or `-errno`. */
+export declare function posixBindUnixListener(
+  path: PosixAbsPath,
+  modeOctal: Int32,
+  backlog: Int32,
+): NoThrow<Int32>;
+/** Connects an `AF_UNIX` `SOCK_STREAM` `CLOEXEC` (and optionally `NONBLOCK`) socket to `path`. Returns socket fd or `-errno`. */
+export declare function posixConnectUnix(path: PosixAbsPath, nonblock: Int32): NoThrow<Int32>;
+/** Accepts a client from `listener` (`CLOEXEC | NONBLOCK`), populating `outMeta3` with `[clientFd, peerUid, peerPid]`. Returns `0` or `-errno`. */
+export declare function posixAcceptUnix(
+  listener: UnixListenerFd,
+  outMeta3: Int32Array,
+): NoThrow<Int32>;
+/** Reads peer credentials `[uid, pid]` for connected Unix socket `fd` into `outUidPid2`. Returns `0` or `-errno`. */
+export declare function posixPeerCredUnix(fd: UnixSocketFd, outUidPid2: Int32Array): NoThrow<Int32>;
+/** Sends `buf[offset..offset+length)` with up to 64 `SCM_RIGHTS` FDs from `ancFds[0..ancCount)` over `fd` (`MSG_NOSIGNAL | MSG_DONTWAIT`). Returns bytes sent or `-errno`. */
+export declare function posixSendmsgUnix(
+  fd: UnixSocketFd,
+  buf: Uint8Array,
+  offset: Int32,
+  length: Int32,
+  ancFds: Int32Array,
+  ancCount: Int32,
+): NoThrow<Int32>;
+/** Receives up to `maxLen` bytes into `dst[offset..offset+maxLen)` and up to `maxAncFds` `SCM_RIGHTS` `CLOEXEC` FDs into `outAncFds`, storing received FD count in `outAncCount1[0]`. Returns bytes received or `-errno`. */
+export declare function posixRecvmsgUnix(
+  fd: UnixSocketFd,
+  dst: Uint8Array,
+  offset: Int32,
+  maxLen: Int32,
+  outAncFds: Int32Array,
+  maxAncFds: Int32,
+  outAncCount1: Int32Array,
+): NoThrow<Int32>;
+/** Non-blocking 1-byte `MSG_PEEK` on `fd`. Returns `1` if readable, `0` on EOF, `-EAGAIN` if idle, or `-errno`. */
+export declare function posixPeekUnix(fd: UnixSocketFd): NoThrow<Int32>;
+/** Shuts down `fd` using portable `POSIX_SHUT_*` mode `how`. Returns `0` or `-errno`. */
+export declare function posixShutdownUnix(fd: UnixSocketFd, how: Int32): NoThrow<Int32>;
+/** Polls `fd` for portable `POSIX_POLL*` `eventsMask` up to `timeoutMs` (retrying `EINTR` with remaining monotonic deadline). Returns portable revents bitmask, `0` on timeout, or `-errno`. */
+export declare function posixPollFd(
+  fd: PosixFd,
+  eventsMask: Int32,
+  timeoutMs: Int32,
+): NoThrow<Int32>;
+
+/** Creates an anonymous `CLOEXEC` shared-memory object sized to `byteLength` bytes (`memfd_create` on Linux, unlinked temp file on Darwin). Returns fd or `-errno`. */
+export declare function posixShmCreateAnon(byteLength: Int32): NoThrow<Int32>;
+/** Maps `byteLength` bytes of `fd` with `PROT_READ | PROT_WRITE, MAP_SHARED` as an external `MmapSharedView`. Returns a 0-length view on failure. */
+export declare function posixMmapShared(fd: SharedMemFd, byteLength: Int32): MmapSharedView;
+/** Unmaps an `MmapSharedView` and detaches its backing pointer/length to zero. Returns `0` or `-errno`. */
+export declare function posixMunmapShared(view: MmapSharedView): NoThrow<Int32>;
+
+/** Spawns `program` with NUL-separated `argvNul`/`envNul` (`envCount < 0` inherits parent `environ`), explicitly clearing `FD_CLOEXEC` only on `inheritFds[0..inheritCount)`, configuring stdio per `POSIX_STDIO_*`, and writing `[pid, stdinWriteFd, stdoutReadFd, stderrReadFd]` into `outPidInOutErr4`. Returns `0` or `-errno`. */
+export declare function posixSpawnInheriting(
+  program: PosixAbsPath,
+  argvNul: Uint8Array,
+  argvCount: Int32,
+  envNul: Uint8Array,
+  envCount: Int32,
+  inheritFds: Int32Array,
+  inheritCount: Int32,
+  stdioMode: Int32,
+  outPidInOutErr4: Int32Array,
+): NoThrow<Int32>;
+/** Non-blocking `waitpid(WNOHANG)` on `pid`. Returns `0` if running, `1` if exited (`outStatus2=[code, 0]`), `2` if signaled (`outStatus2=[-1, sig]`), or `-errno`. */
+export declare function posixWaitpidNonblock(pid: ChildPid, outStatus2: Int32Array): NoThrow<Int32>;
+/** Event-driven wait for `pid` to exit up to `timeoutMs` (`pidfd_open`+`poll` on Linux, `kqueue EVFILT_PROC` on Darwin). Returns `0` on timeout, `1` if exited (`outStatus2=[code, 0]`), `2` if signaled (`outStatus2=[-1, sig]`), or `-errno`. */
+export declare function posixWaitPidExit(
+  pid: ChildPid,
+  timeoutMs: Int32,
+  outStatus2: Int32Array,
+): NoThrow<Int32>;
+/** Sends `sig` to `pid` (`kill(2)`). Returns `0` or `-errno`. */
+export declare function posixKill(pid: ChildPid, sig: PosixSignal): NoThrow<Int32>;
+/** Clears `FD_CLOEXEC` on `inheritFds[0..inheritCount)` and replaces the current process image via `execv(program, argv)`. Returns `-errno` only if `execv` fails. */
+export declare function posixExecReplace(
+  program: PosixAbsPath,
+  argvNul: Uint8Array,
+  argvCount: Int32,
+  inheritFds: Int32Array,
+  inheritCount: Int32,
+): NoThrow<Int32>;

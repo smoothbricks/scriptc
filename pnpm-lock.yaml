@@ -253,6 +253,9 @@ importers:
       '@scriptc/threads':
         specifier: workspace:*
         version: link:../threads
+      '@scriptc/types':
+        specifier: workspace:*
+        version: link:../types
 
   packages/fs-dir: {}
 

@@ -14,6 +14,7 @@
 // compiles: every chunk runs on the calling thread, in chunk order, so a
 // program prints the same either way.
 
+import { constants as osConstants } from "node:os";
 import { publish } from "@scriptc/threads";
 
 export function comptimeHoleU32(tagLo, tagHi) {
@@ -114,6 +115,186 @@ export function updateExternalBytesView(_view, _ptr, _byteLength) {
   throw new Error(
     "updateExternalBytesView needs a scriptc build: raw memory addresses are unavailable",
   );
+}
+
+export const POSIX_O_RDONLY = 0;
+export const POSIX_O_WRONLY = 1;
+export const POSIX_O_RDWR = 2;
+export const POSIX_O_CREAT = 4;
+export const POSIX_O_EXCL = 8;
+export const POSIX_O_TRUNC = 16;
+export const POSIX_O_APPEND = 32;
+export const POSIX_O_CLOEXEC = 64;
+export const POSIX_O_NONBLOCK = 128;
+
+export const POSIX_SHUT_RD = 0;
+export const POSIX_SHUT_WR = 1;
+export const POSIX_SHUT_RDWR = 2;
+
+export const POSIX_POLLIN = 1;
+export const POSIX_POLLOUT = 2;
+export const POSIX_POLLERR = 4;
+export const POSIX_POLLHUP = 8;
+
+export const POSIX_STDIO_INHERIT = 0;
+export const POSIX_STDIO_NULL = 1;
+export const POSIX_STDIO_PIPE = 2;
+
+export const POSIX_SIGTERM = 15;
+export const POSIX_SIGKILL = 9;
+export const POSIX_SIGINT = 2;
+export const POSIX_SIGHUP = 1;
+export const POSIX_SIGUSR1 = osConstants.signals.SIGUSR1 ?? 10;
+
+export const POSIX_STDIN_FD = 0;
+export const POSIX_STDOUT_FD = 1;
+export const POSIX_STDERR_FD = 2;
+
+export function posixFd(fd) {
+  return fd;
+}
+export function unixSocketFd(fd) {
+  return fd;
+}
+export function unixListenerFd(fd) {
+  return fd;
+}
+export function sharedMemFd(fd) {
+  return fd;
+}
+export function lockFd(fd) {
+  return fd;
+}
+export function pidFd(fd) {
+  return fd;
+}
+export function childPid(pid) {
+  return pid;
+}
+export function posixSignal(sig) {
+  return sig;
+}
+export function posixAbsPath(path) {
+  return path;
+}
+
+function noPosixIntrinsic(name) {
+  throw new Error(`${name} needs a scriptc build: raw POSIX syscalls are unavailable`);
+}
+
+export function posixClose(_fd) {
+  return noPosixIntrinsic("posixClose");
+}
+export function posixDup(_fd) {
+  return noPosixIntrinsic("posixDup");
+}
+export function posixSetCloexec(_fd, _cloexec) {
+  return noPosixIntrinsic("posixSetCloexec");
+}
+export function posixGetCloexec(_fd) {
+  return noPosixIntrinsic("posixGetCloexec");
+}
+export function posixSetNonblock(_fd, _nonblock) {
+  return noPosixIntrinsic("posixSetNonblock");
+}
+export function posixRead(_fd, _dst, _offset, _length) {
+  return noPosixIntrinsic("posixRead");
+}
+export function posixWrite(_fd, _src, _offset, _length) {
+  return noPosixIntrinsic("posixWrite");
+}
+export function posixPipeCloexec(_outFds2) {
+  return noPosixIntrinsic("posixPipeCloexec");
+}
+export function posixOpenFile(_path, _flags, _mode) {
+  return noPosixIntrinsic("posixOpenFile");
+}
+export function posixUnlink(_path) {
+  return noPosixIntrinsic("posixUnlink");
+}
+export function posixChmod(_path, _mode) {
+  return noPosixIntrinsic("posixChmod");
+}
+export function posixGeteuid() {
+  return noPosixIntrinsic("posixGeteuid");
+}
+export function posixGetegid() {
+  return noPosixIntrinsic("posixGetegid");
+}
+export function posixGetpid() {
+  return noPosixIntrinsic("posixGetpid");
+}
+export function posixSocketpairUnix(_outFds2) {
+  return noPosixIntrinsic("posixSocketpairUnix");
+}
+export function posixBindUnixListener(_path, _modeOctal, _backlog) {
+  return noPosixIntrinsic("posixBindUnixListener");
+}
+export function posixConnectUnix(_path, _nonblock) {
+  return noPosixIntrinsic("posixConnectUnix");
+}
+export function posixAcceptUnix(_listener, _outMeta3) {
+  return noPosixIntrinsic("posixAcceptUnix");
+}
+export function posixPeerCredUnix(_fd, _outUidPid2) {
+  return noPosixIntrinsic("posixPeerCredUnix");
+}
+export function posixSendmsgUnix(_fd, _buf, _offset, _length, _ancFds, _ancCount) {
+  return noPosixIntrinsic("posixSendmsgUnix");
+}
+export function posixRecvmsgUnix(
+  _fd,
+  _dst,
+  _offset,
+  _maxLen,
+  _outAncFds,
+  _maxAncFds,
+  _outAncCount1,
+) {
+  return noPosixIntrinsic("posixRecvmsgUnix");
+}
+export function posixPeekUnix(_fd) {
+  return noPosixIntrinsic("posixPeekUnix");
+}
+export function posixShutdownUnix(_fd, _how) {
+  return noPosixIntrinsic("posixShutdownUnix");
+}
+export function posixPollFd(_fd, _eventsMask, _timeoutMs) {
+  return noPosixIntrinsic("posixPollFd");
+}
+export function posixShmCreateAnon(_byteLength) {
+  return noPosixIntrinsic("posixShmCreateAnon");
+}
+export function posixMmapShared(_fd, _byteLength) {
+  return noPosixIntrinsic("posixMmapShared");
+}
+export function posixMunmapShared(_view) {
+  return noPosixIntrinsic("posixMunmapShared");
+}
+export function posixSpawnInheriting(
+  _program,
+  _argvNul,
+  _argvCount,
+  _envNul,
+  _envCount,
+  _inheritFds,
+  _inheritCount,
+  _stdioMode,
+  _outPidInOutErr4,
+) {
+  return noPosixIntrinsic("posixSpawnInheriting");
+}
+export function posixWaitpidNonblock(_pid, _outStatus2) {
+  return noPosixIntrinsic("posixWaitpidNonblock");
+}
+export function posixWaitPidExit(_pid, _timeoutMs, _outStatus2) {
+  return noPosixIntrinsic("posixWaitPidExit");
+}
+export function posixKill(_pid, _sig) {
+  return noPosixIntrinsic("posixKill");
+}
+export function posixExecReplace(_program, _argvNul, _argvCount, _inheritFds, _inheritCount) {
+  return noPosixIntrinsic("posixExecReplace");
 }
 
 export class LifetimeRegion {
