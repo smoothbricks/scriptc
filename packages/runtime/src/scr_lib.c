@@ -20077,6 +20077,12 @@ double scr_posix_verify_shared_mem_fd(double raw_fd_d) {
   } while (rc < 0 && errno == EINTR);
   if (rc != 0) return -(double)errno;
   if (!S_ISREG(st.st_mode) || st.st_size <= 0) return -(double)EINVAL;
+  int fl;
+  do {
+    fl = fcntl(fd, F_GETFL);
+  } while (fl < 0 && errno == EINTR);
+  if (fl < 0) return -(double)errno;
+  if ((fl & O_ACCMODE) != O_RDWR) return -(double)EACCES;
   return (double)fd;
 }
 
@@ -20371,10 +20377,11 @@ double scr_posix_accept_unix(double listener_d, ScrBytes *out_peer_uid_pid2) {
   }
 #endif
   scr_posix_set_nosigpipe(cfd);
-  uint32_t uid = UINT32_MAX, pid = UINT32_MAX;
-  if (scr_posix_peer_cred_fd(cfd, &uid, &pid) != 0) {
-    uid = UINT32_MAX;
-    pid = UINT32_MAX;
+  uint32_t uid = 0, pid = 0;
+  int cred_rc = scr_posix_peer_cred_fd(cfd, &uid, &pid);
+  if (cred_rc != 0) {
+    close(cfd);
+    return cred_rc < 0 ? (double)cred_rc : -(double)EIO;
   }
   uint32_t peer[2] = { uid, pid };
   scr_bytes_write(out_peer_uid_pid2, 0, peer, sizeof peer);
