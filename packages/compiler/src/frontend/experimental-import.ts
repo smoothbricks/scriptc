@@ -61,23 +61,25 @@ export type ExperimentalMember =
   | "POSIX_STDIO_INHERIT"
   | "POSIX_STDIO_NULL"
   | "POSIX_STDIO_PIPE"
-  | "POSIX_SIGTERM"
-  | "POSIX_SIGKILL"
-  | "POSIX_SIGINT"
   | "POSIX_SIGHUP"
+  | "POSIX_SIGINT"
+  | "POSIX_SIGQUIT"
+  | "POSIX_SIGKILL"
+  | "POSIX_SIGPIPE"
+  | "POSIX_SIGALRM"
+  | "POSIX_SIGTERM"
   | "POSIX_SIGUSR1"
   | "POSIX_STDIN_FD"
   | "POSIX_STDOUT_FD"
   | "POSIX_STDERR_FD"
-  | "posixFd"
-  | "unixSocketFd"
-  | "unixListenerFd"
-  | "sharedMemFd"
-  | "lockFd"
-  | "pidFd"
-  | "childPid"
-  | "posixSignal"
+  | "posixIsOk"
+  | "posixIsErr"
   | "posixAbsPath"
+  | "posixVerifyFd"
+  | "posixVerifyUnixSocketFd"
+  | "posixVerifyUnixListenerFd"
+  | "posixVerifySharedMemFd"
+  | "posixVerifyLockFd"
   | "posixClose"
   | "posixDup"
   | "posixSetCloexec"
@@ -168,23 +170,25 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "POSIX_STDIO_INHERIT",
       "POSIX_STDIO_NULL",
       "POSIX_STDIO_PIPE",
-      "POSIX_SIGTERM",
-      "POSIX_SIGKILL",
-      "POSIX_SIGINT",
       "POSIX_SIGHUP",
+      "POSIX_SIGINT",
+      "POSIX_SIGQUIT",
+      "POSIX_SIGKILL",
+      "POSIX_SIGPIPE",
+      "POSIX_SIGALRM",
+      "POSIX_SIGTERM",
       "POSIX_SIGUSR1",
       "POSIX_STDIN_FD",
       "POSIX_STDOUT_FD",
       "POSIX_STDERR_FD",
-      "posixFd",
-      "unixSocketFd",
-      "unixListenerFd",
-      "sharedMemFd",
-      "lockFd",
-      "pidFd",
-      "childPid",
-      "posixSignal",
+      "posixIsOk",
+      "posixIsErr",
       "posixAbsPath",
+      "posixVerifyFd",
+      "posixVerifyUnixSocketFd",
+      "posixVerifyUnixListenerFd",
+      "posixVerifySharedMemFd",
+      "posixVerifyLockFd",
       "posixClose",
       "posixDup",
       "posixSetCloexec",

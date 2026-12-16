@@ -1,4 +1,4 @@
-import { BYTES_U8, F64, STRING, bytesOf } from "../ir.js";
+import { BOOL, BYTES_U8, F64, STRING, bytesOf } from "../ir.js";
 import { defineLibFnSignatures } from "./shared.js";
 
 const BYTES_I32 = bytesOf("i32");
@@ -8,6 +8,12 @@ const BYTES_I32 = bytesOf("i32");
  * 0-length external view for posix.mmapShared). */
 export const posixSignatures = defineLibFnSignatures({
   "posix.sigusr1": { argTypes: [], result: F64 },
+  "posix.isAbsPath": { argTypes: [STRING], result: BOOL },
+  "posix.verifyFd": { argTypes: [F64], result: F64 },
+  "posix.verifyUnixSocketFd": { argTypes: [F64], result: F64 },
+  "posix.verifyUnixListenerFd": { argTypes: [F64], result: F64 },
+  "posix.verifySharedMemFd": { argTypes: [F64], result: F64 },
+  "posix.verifyLockFd": { argTypes: [F64], result: F64 },
   "posix.close": { argTypes: [F64], result: F64 },
   "posix.dup": { argTypes: [F64], result: F64 },
   "posix.setCloexec": { argTypes: [F64, F64], result: F64 },
