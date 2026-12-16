@@ -446,4 +446,13 @@ console.log(readBox(b) + makeView(0, 0).byteLength);
       await rm(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("@scriptc/experimental JS entrypoint contains zero node:* imports so browser bundles succeed", async () => {
+    const expJsPath = join(EXPERIMENTAL_PKG, "index.js");
+    const src = await readFile(expJsPath, "utf8");
+    expect(src).not.toMatch(/\bfrom\s+["']node:/);
+    expect(src).not.toMatch(/\brequire\(\s*["']node:/);
+    const mod = await import(expJsPath);
+    expect(mod.POSIX_SIGUSR1).toBe(process.platform === "darwin" ? 30 : 10);
+  });
 });
