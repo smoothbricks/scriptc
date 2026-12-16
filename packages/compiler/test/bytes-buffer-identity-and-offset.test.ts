@@ -277,9 +277,30 @@ try {
 const extSub2 = extRoot.subarray(2, 8);
 const extRebasedNewChildOk =
   extRoot.byteLength === 16 && extSub2.byteLength === 6 && extSub2.byteOffset === 2;
-updateExternalBytesView(extRoot, 0, 0);
+
+// Verify JS evaluation order when RHS rebases the LHS view's external root:
+// extSub2.buffer is captured BEFORE RHS calls updateExternalBytesView(extRoot, ...),
+// so it must still equal extRoot.buffer!
+function rebaseAndReturnRoot(r: Uint8Array): Uint8Array {
+  updateExternalBytesView(r, 0x3000, 32);
+  return r;
+}
+const rhsRebasePreservedOrder = extSub2.buffer === rebaseAndReturnRoot(extRoot).buffer;
 const extSub2LenAfter: number = extSub2.byteLength;
 const extSecondRebaseDetached = extSub2LenAfter === 0;
+
+// Verify detaching > 16 derived views in one rebase (zero heap alloc path).
+const manyViews: Uint8Array[] = [];
+for (let i = 0; i < 24; i++) {
+  manyViews.push(extRoot.subarray(i, i + 4));
+}
+updateExternalBytesView(extRoot, 0, 0);
+let manyAllDetached = true;
+for (let i = 0; i < manyViews.length; i++) {
+  if (manyViews[i]!.byteLength !== 0 || manyViews[i]!.byteOffset !== 0) {
+    manyAllDetached = false;
+  }
+}
 
 console.log(
   JSON.stringify({
@@ -311,7 +332,9 @@ console.log(
     extDetachedAfter,
     extDvThrewAfterRebase,
     extRebasedNewChildOk,
+    rhsRebasePreservedOrder,
     extSecondRebaseDetached,
+    manyAllDetached,
   }),
 );
 `,
@@ -358,7 +381,9 @@ console.log(
           extDetachedAfter: true,
           extDvThrewAfterRebase: true,
           extRebasedNewChildOk: true,
+          rhsRebasePreservedOrder: true,
           extSecondRebaseDetached: true,
+          manyAllDetached: true,
         });
       } finally {
         await rm(dir, { recursive: true, force: true });

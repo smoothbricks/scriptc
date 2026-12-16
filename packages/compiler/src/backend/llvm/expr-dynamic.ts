@@ -947,6 +947,13 @@ export function emitDynamicExpr(
       // Peephole: `a.buffer === b.buffer` / `a.buffer !== b.buffer` over two
       // statically typed `bytes` views compares backing owners directly with
       // zero ArrayBuffer/SharedArrayBuffer handle allocation or refcount traffic.
+      // Only fire when the RHS receiver cannot invoke arbitrary code that might
+      // rebase/detach `e.left.receiver` after JS would have evaluated `e.left`.
+      const isPureBytesReceiver = (recv: IrExpr): boolean => {
+        let cur: IrExpr = recv;
+        while (cur.kind === "fieldGet") cur = cur.obj;
+        return cur.kind === "varRef";
+      };
       if (
         e.left.kind === "bytesIntrinsic" &&
         e.left.method === "buffer" &&
@@ -955,7 +962,8 @@ export function emitDynamicExpr(
         e.right.kind === "bytesIntrinsic" &&
         e.right.method === "buffer" &&
         e.right.args.length === 0 &&
-        e.right.receiver.type.kind === "bytes"
+        e.right.receiver.type.kind === "bytes" &&
+        isPureBytesReceiver(e.right.receiver)
       ) {
         const inputs = emitBorrowedInputs(host, [e.left.receiver, e.right.receiver]);
         host.declare(

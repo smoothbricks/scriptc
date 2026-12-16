@@ -647,42 +647,46 @@ ScrBytes *scr_ffi_borrow_view(uint8_t *data, size_t len, uint32_t family, uint64
 }
 
 static void scr_borrow_detach_matching(uint32_t family, uint64_t owner, const ScrBytes *skip_view) {
-  ScrBytes *stack_rel[16];
-  ScrBytes **rel = stack_rel;
-  size_t rel_len = 0;
-  size_t rel_cap = sizeof stack_rel / sizeof stack_rel[0];
+  for (;;) {
+    ScrBytes *single_root = NULL;
+    size_t single_count = 0;
+    bool more_roots = false;
 
-  size_t i = 0;
-  while (i < scr_borrows_len) {
-    ScrBorrow *entry = &scr_borrows[i];
-    if (entry->family != family || entry->owner != owner || entry->view == skip_view) {
-      i++;
-      continue;
-    }
-    ScrBytes *v = entry->view;
-    ScrBytes *old_backing = v->backing;
-    v->len = 0;
-    v->data = &scr_borrow_detached_byte;
-    v->backing = NULL;
-    v->shared = NULL;
-    v->external = true;
-    *entry = scr_borrows[--scr_borrows_len];
-    if (old_backing != NULL) {
-      if (rel_len == rel_cap) {
-        size_t next_cap = rel_cap * 2;
-        ScrBytes **grown = rel == stack_rel ? malloc(next_cap * sizeof *grown)
-                                            : realloc(rel, next_cap * sizeof *grown);
-        if (!grown) scr_bytes_oom();
-        if (rel == stack_rel) memcpy(grown, stack_rel, rel_len * sizeof *grown);
-        rel = grown;
-        rel_cap = next_cap;
+    size_t i = 0;
+    while (i < scr_borrows_len) {
+      ScrBorrow *entry = &scr_borrows[i];
+      if (entry->family != family || entry->owner != owner || entry->view == skip_view) {
+        i++;
+        continue;
       }
-      rel[rel_len++] = old_backing;
+      ScrBytes *v = entry->view;
+      ScrBytes *old_backing = v->backing;
+      if (old_backing != NULL) {
+        if (single_root == NULL) {
+          single_root = old_backing;
+        } else if (old_backing != single_root) {
+          /* Leave entries belonging to another root for the next pass so
+           * detachment never heap-allocates regardless of derived view count. */
+          more_roots = true;
+          i++;
+          continue;
+        }
+        single_count++;
+        /* Unregister from the JS mutable-buffer owner view list while
+         * v->backing still names the original owner. */
+        if (scr_js_buffer_ops != NULL) scr_js_buffer_ops->disposed(v);
+      }
+      v->len = 0;
+      v->data = &scr_borrow_detached_byte;
+      v->backing = NULL;
+      v->shared = NULL;
+      v->external = true;
+      *entry = scr_borrows[--scr_borrows_len];
     }
+    scr_borrow_drop_empty();
+    for (size_t j = 0; j < single_count; j++) scr_bytes_release(single_root);
+    if (!more_roots) break;
   }
-  scr_borrow_drop_empty();
-  for (size_t j = 0; j < rel_len; j++) scr_bytes_release(rel[j]);
-  if (rel != stack_rel) free(rel);
 }
 
 void scr_ffi_borrow_detach(uint32_t family, uint64_t owner) {
