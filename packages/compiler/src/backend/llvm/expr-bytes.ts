@@ -2253,11 +2253,31 @@ export function emitBytesIntrinsic(
       );
     case "buffer":
       return call("scr_array_buffer_from_bytes", "ptr (ptr)", `ptr ${r.name}`, true, false);
-    case "byteOffset":
+    case "byteOffset": {
       // As byteLength: a DataView's getter throws on a detached buffer.
       if (host.mod.bytesViewsRegistry === true)
         return call("scr_js_bytes_byte_offset", "double (ptr)", `ptr ${r.name}`, false, true);
-      return call("scr_bytes_byte_offset", "double (ptr)", `ptr ${r.name}`, false, false);
+      host.declare(
+        `declare ${host.sizeType} @scr_bytes_byte_offset_sz(ptr) nounwind willreturn memory(read)`,
+      );
+      const count = B.tmp();
+      B.line(`${count} = call ${host.sizeType} @scr_bytes_byte_offset_sz(ptr ${r.name})`);
+      const out = B.tmp();
+      B.line(`${out} = ${sizeToDouble(host.sizeType)} ${host.sizeType} ${count} to double`);
+      let uint32: string;
+      if (host.sizeType === "i32") {
+        uint32 = count;
+      } else {
+        uint32 = B.tmp();
+        B.line(`${uint32} = trunc i64 ${count} to i32`);
+      }
+      return {
+        name: out,
+        type: F64,
+        uint32,
+        integer: { name: count, type: host.sizeType, signed: false, range: BYTES_LENGTH_RANGE },
+      };
+    }
     case "dataViewNew":
       // new DataView(x.buffer, byteOffset?, byteLength?) — the has_len
       // flag keeps an omitted length distinct from every numeric value.
