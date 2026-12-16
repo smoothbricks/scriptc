@@ -520,6 +520,234 @@ localizeElfPromotedSymbols(StringRef Path,
   return {};
 }
 
+// When split codegen promotes an internal `thread_local` global to hidden
+// visibility, another partition can still reference it in IR (e.g. inside an
+// unreachable branch or a load eliminated during SelectionDAG/MachineDCE),
+// causing AsmPrinter to emit `.hidden <sym>` with zero TLS relocations. That
+// creates an unreferenced `SHN_UNDEF` `STT_NOTYPE` symbol which GNU `ld.bfd -r`
+// rejects against the defining partition's `STT_TLS` `.tbss`/`.tdata` symbol.
+// For any such unreferenced `SHN_UNDEF` `STT_NOTYPE` promoted symbol that is
+// defined as `STT_TLS` in another partition, align its ELF symbol type to
+// `STT_TLS` in place. Symbols referenced by any relocation are left untouched
+// so genuine TLS/non-TLS relocation mismatches still fail loudly.
+std::optional<std::string>
+alignElfUnreferencedPromotedTlsDeclarations(ArrayRef<std::string> PartPaths,
+                                            const StringSet<> &PromotedSymbols) {
+  if (PromotedSymbols.empty() || PartPaths.size() < 2)
+    return std::nullopt;
+
+  struct ElfPartView {
+    std::vector<uint8_t> Data;
+    uint64_t ShOff = 0;
+    uint32_t ShNum = 0;
+    uint32_t SymtabIdx = 0;
+    uint64_t SymOff = 0;
+    uint64_t SymCount = 0;
+    uint64_t StrOff = 0;
+    uint64_t StrBytes = 0;
+    bool Valid = false;
+  };
+
+  constexpr size_t SymSize = 24;
+  constexpr size_t ShdrSize = 64;
+  auto parseElf64Part = [&](StringRef Path) -> ElfPartView {
+    ElfPartView View;
+    ErrorOr<std::unique_ptr<MemoryBuffer>> BufOrErr =
+        MemoryBuffer::getFile(Path);
+    if (!BufOrErr)
+      return View;
+    StringRef Raw = (*BufOrErr)->getBuffer();
+    if (Raw.size() < 64 || std::memcmp(Raw.data(), "\x7f" "ELF", 4) != 0)
+      return View;
+    const auto *B = reinterpret_cast<const uint8_t *>(Raw.data());
+    if (B[ELF::EI_CLASS] != ELF::ELFCLASS64 ||
+        B[ELF::EI_DATA] != ELF::ELFDATA2LSB)
+      return View;
+    uint64_t ShOff = read64le(B + 40);
+    uint16_t ShEntSize = read16le(B + 58);
+    uint32_t ShNum = read16le(B + 60);
+    if (ShEntSize != ShdrSize || ShOff == 0 || ShOff > Raw.size())
+      return View;
+    if (ShNum == 0) {
+      if (ShOff + ShdrSize > Raw.size())
+        return View;
+      uint64_t Ext = read64le(B + ShOff + 32);
+      if (Ext == 0 || Ext > UINT32_MAX)
+        return View;
+      ShNum = static_cast<uint32_t>(Ext);
+    }
+    if (uint64_t(ShNum) * ShdrSize > Raw.size() - ShOff)
+      return View;
+
+    uint32_t SymtabIdx = UINT32_MAX;
+    for (uint32_t I = 0; I < ShNum; ++I) {
+      if (read32le(B + ShOff + uint64_t(I) * ShdrSize + 4) ==
+          ELF::SHT_SYMTAB) {
+        SymtabIdx = I;
+        break;
+      }
+    }
+    if (SymtabIdx == UINT32_MAX)
+      return View;
+    const uint8_t *SymSh = B + ShOff + uint64_t(SymtabIdx) * ShdrSize;
+    uint64_t SymOff = read64le(SymSh + 24);
+    uint64_t SymBytes = read64le(SymSh + 32);
+    uint32_t StrIdx = read32le(SymSh + 40);
+    uint64_t SymEnt = read64le(SymSh + 56);
+    if (SymEnt != SymSize || SymOff > Raw.size() ||
+        SymBytes > Raw.size() - SymOff || SymBytes % SymSize != 0 ||
+        StrIdx >= ShNum)
+      return View;
+    const uint8_t *StrSh = B + ShOff + uint64_t(StrIdx) * ShdrSize;
+    uint64_t StrOff = read64le(StrSh + 24);
+    uint64_t StrBytes = read64le(StrSh + 32);
+    if (StrOff > Raw.size() || StrBytes > Raw.size() - StrOff)
+      return View;
+
+    View.Data.assign(B, B + Raw.size());
+    View.ShOff = ShOff;
+    View.ShNum = ShNum;
+    View.SymtabIdx = SymtabIdx;
+    View.SymOff = SymOff;
+    View.SymCount = SymBytes / SymSize;
+    View.StrOff = StrOff;
+    View.StrBytes = StrBytes;
+    View.Valid = true;
+    return View;
+  };
+
+  auto symbolName = [&](const ElfPartView &V, uint32_t NameOff) -> StringRef {
+    if (NameOff >= V.StrBytes)
+      return {};
+    const char *Start =
+        reinterpret_cast<const char *>(V.Data.data() + V.StrOff + NameOff);
+    size_t MaxLen = static_cast<size_t>(V.StrBytes - NameOff);
+    return StringRef(Start, strnlen(Start, MaxLen));
+  };
+
+  std::vector<ElfPartView> Views;
+  Views.reserve(PartPaths.size());
+  StringSet<> PromotedTlsDefs;
+  for (const std::string &Path : PartPaths) {
+    Views.push_back(parseElf64Part(Path));
+    const ElfPartView &V = Views.back();
+    if (!V.Valid)
+      continue;
+    for (uint64_t I = 1; I < V.SymCount; ++I) {
+      const uint8_t *Sym = V.Data.data() + V.SymOff + I * SymSize;
+      uint8_t Info = Sym[4];
+      uint16_t Shndx = read16le(Sym + 6);
+      if (Shndx == ELF::SHN_UNDEF || (Info & 0x0f) != ELF::STT_TLS)
+        continue;
+      StringRef Name = symbolName(V, read32le(Sym));
+      if (!Name.empty() && PromotedSymbols.contains(Name))
+        PromotedTlsDefs.insert(Name);
+    }
+  }
+  if (PromotedTlsDefs.empty())
+    return std::nullopt;
+
+  for (size_t P = 0; P < Views.size(); ++P) {
+    ElfPartView &V = Views[P];
+    if (!V.Valid)
+      continue;
+    SmallVector<uint64_t, 8> Candidates;
+    for (uint64_t I = 1; I < V.SymCount; ++I) {
+      const uint8_t *Sym = V.Data.data() + V.SymOff + I * SymSize;
+      uint8_t Info = Sym[4];
+      uint16_t Shndx = read16le(Sym + 6);
+      if (Shndx != ELF::SHN_UNDEF || (Info & 0x0f) != ELF::STT_NOTYPE)
+        continue;
+      StringRef Name = symbolName(V, read32le(Sym));
+      if (!Name.empty() && PromotedTlsDefs.contains(Name))
+        Candidates.push_back(I);
+    }
+    if (Candidates.empty())
+      continue;
+
+    std::vector<bool> Referenced(static_cast<size_t>(V.SymCount), false);
+    for (uint32_t S = 0; S < V.ShNum; ++S) {
+      const uint8_t *Sh = V.Data.data() + V.ShOff + uint64_t(S) * ShdrSize;
+      uint32_t Type = read32le(Sh + 4);
+      uint32_t Link = read32le(Sh + 40);
+      if (Link != V.SymtabIdx)
+        continue;
+      if (Type == ELF::SHT_RELA || Type == ELF::SHT_REL) {
+        size_t EntSize = Type == ELF::SHT_RELA ? 24 : 16;
+        uint64_t Off = read64le(Sh + 24);
+        uint64_t Bytes = read64le(Sh + 32);
+        if (Off <= V.Data.size() && Bytes <= V.Data.size() - Off &&
+            Bytes % EntSize == 0) {
+          for (uint64_t Pos = 0; Pos < Bytes; Pos += EntSize) {
+            uint32_t SymIdx = static_cast<uint32_t>(
+                read64le(V.Data.data() + Off + Pos + 8) >> 32);
+            if (SymIdx < V.SymCount)
+              Referenced[SymIdx] = true;
+          }
+        }
+      } else if (Type == ELF::SHT_GROUP) {
+        uint32_t SigSym = read32le(Sh + 44);
+        if (SigSym < V.SymCount)
+          Referenced[SigSym] = true;
+      } else if (Type == ELF::SHT_LLVM_ADDRSIG) {
+        uint64_t Off = read64le(Sh + 24);
+        uint64_t Bytes = read64le(Sh + 32);
+        if (Off <= V.Data.size() && Bytes <= V.Data.size() - Off) {
+          const uint8_t *Cur = V.Data.data() + Off;
+          const uint8_t *End = Cur + Bytes;
+          while (Cur < End) {
+            unsigned N = 0;
+            const char *Err = nullptr;
+            uint64_t SymIdx = decodeULEB128(Cur, &N, End, &Err);
+            if (Err != nullptr || N == 0)
+              break;
+            if (SymIdx < V.SymCount)
+              Referenced[static_cast<size_t>(SymIdx)] = true;
+            Cur += N;
+          }
+        }
+      } else if (Type == ELF::SHT_LLVM_CALL_GRAPH_PROFILE) {
+        uint64_t ShEnt = read64le(Sh + 56);
+        uint64_t Off = read64le(Sh + 24);
+        uint64_t Bytes = read64le(Sh + 32);
+        if (ShEnt == 16 && Off <= V.Data.size() &&
+            Bytes <= V.Data.size() - Off && Bytes % 16 == 0) {
+          for (uint64_t Pos = 0; Pos < Bytes; Pos += 16) {
+            uint32_t FromSym = read32le(V.Data.data() + Off + Pos);
+            uint32_t ToSym = read32le(V.Data.data() + Off + Pos + 4);
+            if (FromSym < V.SymCount)
+              Referenced[FromSym] = true;
+            if (ToSym < V.SymCount)
+              Referenced[ToSym] = true;
+          }
+        }
+      }
+    }
+
+    bool Modified = false;
+    for (uint64_t Idx : Candidates) {
+      if (Referenced[static_cast<size_t>(Idx)])
+        continue;
+      uint8_t &Info = V.Data[V.SymOff + Idx * SymSize + 4];
+      Info = static_cast<uint8_t>((Info & 0xf0) | ELF::STT_TLS);
+      Modified = true;
+    }
+    if (Modified) {
+      std::error_code EC;
+      raw_fd_ostream Out(PartPaths[P], EC, sys::fs::OF_None);
+      if (EC)
+        return "failed to update promoted TLS symbol type in " + PartPaths[P] +
+               ": " + EC.message();
+      Out.write(reinterpret_cast<const char *>(V.Data.data()), V.Data.size());
+      Out.close();
+      if (Out.has_error())
+        return "failed to update promoted TLS symbol type in " + PartPaths[P] +
+               ": " + Out.error().message();
+    }
+  }
+  return std::nullopt;
+}
+
 } // namespace
 
 bool canMergeRelocatableObjects(const Triple &TargetTriple) {
@@ -533,6 +761,13 @@ mergeRelocatableObjects(const Triple &TargetTriple,
   SmallVector<std::string, 4> Linkers = findRelocatableLinkers(TargetTriple);
   if (Linkers.empty())
     return "no relocatable linker available for target " + TargetTriple.str();
+
+  if (TargetTriple.isOSBinFormatELF()) {
+    if (std::optional<std::string> Error =
+            alignElfUnreferencedPromotedTlsDeclarations(PartPaths,
+                                                        PromotedSymbols))
+      return Error;
+  }
 
   std::string LastError;
   for (size_t Idx = 0; Idx < Linkers.size(); ++Idx) {
