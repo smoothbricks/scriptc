@@ -76,7 +76,7 @@ import {
 import { noLoweringDiag } from "../../diagnostics/diagnostic.js";
 import { lowerBuiltinCall } from "./builtin-calls.js";
 import { threadsImportOf } from "../threads-import.js";
-import { experimentalImportOf } from "../experimental-import.js";
+import { experimentalImportOf, type ExperimentalMember } from "../experimental-import.js";
 import { lowerCallbackArg } from "./callback-arg.js";
 import { nodeApiCalleeOf } from "../node-api-import.js";
 import {
@@ -132,6 +132,7 @@ import {
 import {
   BYTES_ELEMENT_NAME,
   BYTES_U8,
+  bytesOf,
   BIGINT_T,
   BOOL,
   CAUGHT,
@@ -2292,6 +2293,10 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
         type: F64,
         loc,
       };
+    }
+    if (expMember !== null) {
+      const posixLowered = lowerExperimentalPosixCall(lowerer, expMember, expr, loc);
+      if (posixLowered !== null) return posixLowered;
     }
     if (expMember === "probeEnabled") {
       if (
@@ -17655,4 +17660,127 @@ function lowerReboundRequireCall(lowerer: Lowerer, expr: ts.CallExpression): IrE
     type: DYN,
     loc,
   };
+}
+
+const BYTES_I32: IrType = bytesOf("i32");
+
+const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
+  ExperimentalMember,
+  { readonly fn: IrLibFn; readonly argTypes: readonly IrType[]; readonly result: IrType }
+> = new Map([
+  ["posixClose", { fn: "posix.close", argTypes: [F64], result: F64 }],
+  ["posixDup", { fn: "posix.dup", argTypes: [F64], result: F64 }],
+  ["posixSetCloexec", { fn: "posix.setCloexec", argTypes: [F64, F64], result: F64 }],
+  ["posixGetCloexec", { fn: "posix.getCloexec", argTypes: [F64], result: F64 }],
+  ["posixSetNonblock", { fn: "posix.setNonblock", argTypes: [F64, F64], result: F64 }],
+  ["posixRead", { fn: "posix.read", argTypes: [F64, BYTES_U8, F64, F64], result: F64 }],
+  ["posixWrite", { fn: "posix.write", argTypes: [F64, BYTES_U8, F64, F64], result: F64 }],
+  ["posixPipeCloexec", { fn: "posix.pipeCloexec", argTypes: [BYTES_I32], result: F64 }],
+  ["posixOpenFile", { fn: "posix.openFile", argTypes: [STRING, F64, F64], result: F64 }],
+  ["posixUnlink", { fn: "posix.unlink", argTypes: [STRING], result: F64 }],
+  ["posixChmod", { fn: "posix.chmod", argTypes: [STRING, F64], result: F64 }],
+  ["posixGeteuid", { fn: "posix.geteuid", argTypes: [], result: F64 }],
+  ["posixGetegid", { fn: "posix.getegid", argTypes: [], result: F64 }],
+  ["posixGetpid", { fn: "posix.getpid", argTypes: [], result: F64 }],
+  ["posixSocketpairUnix", { fn: "posix.socketpairUnix", argTypes: [BYTES_I32], result: F64 }],
+  [
+    "posixBindUnixListener",
+    { fn: "posix.bindUnixListener", argTypes: [STRING, F64, F64], result: F64 },
+  ],
+  ["posixConnectUnix", { fn: "posix.connectUnix", argTypes: [STRING, F64], result: F64 }],
+  ["posixAcceptUnix", { fn: "posix.acceptUnix", argTypes: [F64, BYTES_I32], result: F64 }],
+  ["posixPeerCredUnix", { fn: "posix.peerCredUnix", argTypes: [F64, BYTES_I32], result: F64 }],
+  [
+    "posixSendmsgUnix",
+    { fn: "posix.sendmsgUnix", argTypes: [F64, BYTES_U8, F64, F64, BYTES_I32, F64], result: F64 },
+  ],
+  [
+    "posixRecvmsgUnix",
+    {
+      fn: "posix.recvmsgUnix",
+      argTypes: [F64, BYTES_U8, F64, F64, BYTES_I32, F64, BYTES_I32],
+      result: F64,
+    },
+  ],
+  ["posixPeekUnix", { fn: "posix.peekUnix", argTypes: [F64], result: F64 }],
+  ["posixShutdownUnix", { fn: "posix.shutdownUnix", argTypes: [F64, F64], result: F64 }],
+  ["posixPollFd", { fn: "posix.pollFd", argTypes: [F64, F64, F64], result: F64 }],
+  ["posixShmCreateAnon", { fn: "posix.shmCreateAnon", argTypes: [F64], result: F64 }],
+  ["posixMmapShared", { fn: "posix.mmapShared", argTypes: [F64, F64], result: BYTES_U8 }],
+  ["posixMunmapShared", { fn: "posix.munmapShared", argTypes: [BYTES_U8], result: F64 }],
+  [
+    "posixSpawnInheriting",
+    {
+      fn: "posix.spawnInheriting",
+      argTypes: [STRING, BYTES_U8, F64, BYTES_U8, F64, BYTES_I32, F64, F64, BYTES_I32],
+      result: F64,
+    },
+  ],
+  [
+    "posixWaitpidNonblock",
+    { fn: "posix.waitpidNonblock", argTypes: [F64, BYTES_I32], result: F64 },
+  ],
+  ["posixWaitPidExit", { fn: "posix.waitPidExit", argTypes: [F64, F64, BYTES_I32], result: F64 }],
+  ["posixKill", { fn: "posix.kill", argTypes: [F64, F64], result: F64 }],
+  [
+    "posixExecReplace",
+    { fn: "posix.execReplace", argTypes: [STRING, BYTES_U8, F64, BYTES_I32, F64], result: F64 },
+  ],
+]);
+
+function lowerExperimentalPosixCall(
+  lowerer: Lowerer,
+  expMember: ExperimentalMember,
+  expr: ts.CallExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (
+    expMember === "posixFd" ||
+    expMember === "unixSocketFd" ||
+    expMember === "unixListenerFd" ||
+    expMember === "sharedMemFd" ||
+    expMember === "lockFd" ||
+    expMember === "pidFd" ||
+    expMember === "childPid" ||
+    expMember === "posixSignal"
+  ) {
+    const nodes = expr.arguments.nodes;
+    if (nodes.length !== 1 || ts.isSpreadElement(nodes[0]!))
+      lowerer.noLowering(`${expMember} requires 1 numeric argument`, expr);
+    const arg = lowerer.lowerExprExpecting(nodes[0]!, F64);
+    if (arg.type.kind !== "f64") lowerer.noLowering(`${expMember} argument must be a number`, expr);
+    return arg;
+  }
+  if (expMember === "posixAbsPath") {
+    const nodes = expr.arguments.nodes;
+    if (nodes.length !== 1 || ts.isSpreadElement(nodes[0]!))
+      lowerer.noLowering(`posixAbsPath requires 1 string argument`, expr);
+    const arg = lowerer.lowerExprExpecting(nodes[0]!, STRING);
+    if (arg.type.kind !== "string")
+      lowerer.noLowering(`posixAbsPath argument must be a string`, expr);
+    return arg;
+  }
+  const spec = EXPERIMENTAL_POSIX_CALLS.get(expMember);
+  if (spec === undefined) return null;
+  const nodes = expr.arguments.nodes;
+  if (nodes.length !== spec.argTypes.length || nodes.some((n) => ts.isSpreadElement(n)))
+    lowerer.noLowering(`${expMember} requires ${spec.argTypes.length} arguments`, expr);
+  const args: IrExpr[] = [];
+  for (let i = 0; i < spec.argTypes.length; i++) {
+    const expected = spec.argTypes[i]!;
+    const lowered = lowerer.lowerExprExpecting(nodes[i]!, expected);
+    if (expected.kind === "f64" && lowered.type.kind !== "f64")
+      lowerer.noLowering(`${expMember} argument ${i + 1} must be a number`, expr);
+    else if (expected.kind === "string" && lowered.type.kind !== "string")
+      lowerer.noLowering(`${expMember} argument ${i + 1} must be a string`, expr);
+    else if (
+      expected.kind === "bytes" &&
+      (lowered.type.kind !== "bytes" || lowered.type.elem !== expected.elem)
+    ) {
+      const label = expected.elem === "i32" ? "Int32Array" : "Uint8Array";
+      lowerer.noLowering(`${expMember} argument ${i + 1} must be a ${label}`, expr);
+    }
+    args.push(lowered);
+  }
+  return { kind: "libCall", fn: spec.fn, args, type: spec.result, loc };
 }

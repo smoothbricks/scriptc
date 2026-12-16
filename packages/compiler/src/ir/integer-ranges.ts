@@ -1177,6 +1177,11 @@ export function analyzeIntegerRangeFacts(
         else if (e.fn === "math.imul") range = SIGNED;
         else if (e.fn === "math.clz32") range = { min: 0, max: 32 };
         else if (e.fn === "fs.flockSync") range = { min: 0, max: 1 };
+        else if (e.fn === "posix.sigusr1") range = { min: 1, max: 64 };
+        else if (e.fn === "posix.getCloexec") range = { min: -4096, max: 1 };
+        else if (e.fn === "posix.geteuid" || e.fn === "posix.getegid" || e.fn === "posix.getpid")
+          range = SIGNED;
+        else if (e.fn.startsWith("posix.") && e.type.kind === "f64") range = SIGNED;
         else if (
           (e.fn === "math.min" || e.fn === "math.max") &&
           args.length > 0 &&

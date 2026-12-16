@@ -55,7 +55,8 @@
   ],
   "dependencies": {
     "@scriptc/compiler": "workspace:*",
-    "@scriptc/threads": "workspace:*"
+    "@scriptc/threads": "workspace:*",
+    "@scriptc/types": "workspace:*"
   },
   "engines": {
     "node": ">=24.0.0"

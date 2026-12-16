@@ -33,6 +33,7 @@ import { moduleNeverThrow } from "./builtin-never-throw/module.js";
 import { netNeverThrow } from "./builtin-never-throw/net.js";
 import { nodeIslandNeverThrow } from "./builtin-never-throw/nodeIsland.js";
 import { perfNeverThrow } from "./builtin-never-throw/perf.js";
+import { posixNeverThrow } from "./builtin-never-throw/posix.js";
 import { processNeverThrow } from "./builtin-never-throw/process.js";
 import { promiseNeverThrow } from "./builtin-never-throw/promise.js";
 import { punycodeNeverThrow } from "./builtin-never-throw/punycode.js";
@@ -108,6 +109,7 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...netNeverThrow,
   ...nodeIslandNeverThrow,
   ...perfNeverThrow,
+  ...posixNeverThrow,
   ...processNeverThrow,
   ...promiseNeverThrow,
   ...punycodeNeverThrow,
