@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
@@ -899,6 +899,59 @@ describe("recursive union collection keys", () => {
       expect(badMapRes.ok).toBe(false);
       if (!badMapRes.ok) {
         expect(badMapRes.diagnostics.some((d) => d.code === "SC2009")).toBe(true);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("erases phantom marker objects on TypedArray intersections to native bytes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scriptc-branded-bytes-"));
+    try {
+      const entry = join(dir, "branded-bytes.ts");
+      const irPath = join(dir, "branded-bytes.ir.json");
+      writeFileSync(
+        entry,
+        [
+          "interface PosixBrand<Tags extends string> {",
+          "  readonly __hts_posix_brand: { readonly [K in Tags]: true };",
+          "}",
+          "type MmapSharedView = Uint8Array & PosixBrand<'MmapShared'>;",
+          "type BrandedI32 = Int32Array & PosixBrand<'RingWords'>;",
+          "export function touch(view: MmapSharedView, words: BrandedI32): number {",
+          "  const dv = new DataView(view.buffer, view.byteOffset, view.byteLength);",
+          "  dv.setUint32(0, 0x11223344, true);",
+          "  const sub = view.subarray(0, 4);",
+          "  words[0] = sub[0]! + view.byteLength;",
+          "  return words[0]!;",
+          "}",
+          "const raw = new Uint8Array(16) as MmapSharedView;",
+          "const i32 = new Int32Array(4) as BrandedI32;",
+          "console.log(touch(raw, i32));",
+        ].join("\n"),
+      );
+      const res = await compile(entry, {
+        outDir: dir,
+        outPath: irPath,
+        outputKind: "ir",
+        tier: "static-only",
+        keepExports: true,
+      });
+      expect(
+        res.ok,
+        res.ok ? "" : res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+      ).toBe(true);
+      if (res.ok) {
+        const ir = JSON.parse(readFileSync(irPath, "utf8")) as {
+          functions: Array<{
+            name: string;
+            params: Array<{ type: { kind: string; elem?: string } }>;
+          }>;
+        };
+        const touchFn = ir.functions.find((f) => f.name.endsWith("touch"));
+        expect(touchFn).toBeDefined();
+        expect(touchFn!.params[0]!.type).toEqual({ kind: "bytes", elem: "u8" });
+        expect(touchFn!.params[1]!.type).toEqual({ kind: "bytes", elem: "i32" });
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

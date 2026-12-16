@@ -2021,6 +2021,7 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
       return emitTlsLibCall(host, e);
     case "urlpattern":
     case "websocket":
+    case "posix":
       return host.emitGenericLibCall(e);
     case "http2":
       return emitHttp2LibCall(host, e);

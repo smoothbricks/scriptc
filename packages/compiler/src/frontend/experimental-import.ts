@@ -41,7 +41,185 @@ export type ExperimentalMember =
   | "wasmMemoryGrow"
   | "wasmLinearMemoryView"
   | "externalBytesView"
-  | "updateExternalBytesView";
+  | "updateExternalBytesView"
+  | "POSIX_O_RDONLY"
+  | "POSIX_O_WRONLY"
+  | "POSIX_O_RDWR"
+  | "POSIX_O_CREAT"
+  | "POSIX_O_EXCL"
+  | "POSIX_O_TRUNC"
+  | "POSIX_O_APPEND"
+  | "POSIX_O_CLOEXEC"
+  | "POSIX_O_NONBLOCK"
+  | "POSIX_SHUT_RD"
+  | "POSIX_SHUT_WR"
+  | "POSIX_SHUT_RDWR"
+  | "POSIX_POLLIN"
+  | "POSIX_POLLOUT"
+  | "POSIX_POLLERR"
+  | "POSIX_POLLHUP"
+  | "POSIX_STDIO_INHERIT"
+  | "POSIX_STDIO_NULL"
+  | "POSIX_STDIO_PIPE"
+  | "POSIX_SIGTERM"
+  | "POSIX_SIGKILL"
+  | "POSIX_SIGINT"
+  | "POSIX_SIGHUP"
+  | "POSIX_SIGUSR1"
+  | "POSIX_STDIN_FD"
+  | "POSIX_STDOUT_FD"
+  | "POSIX_STDERR_FD"
+  | "posixFd"
+  | "unixSocketFd"
+  | "unixListenerFd"
+  | "sharedMemFd"
+  | "lockFd"
+  | "pidFd"
+  | "childPid"
+  | "posixSignal"
+  | "posixAbsPath"
+  | "posixClose"
+  | "posixDup"
+  | "posixSetCloexec"
+  | "posixGetCloexec"
+  | "posixSetNonblock"
+  | "posixRead"
+  | "posixWrite"
+  | "posixPipeCloexec"
+  | "posixOpenFile"
+  | "posixUnlink"
+  | "posixChmod"
+  | "posixGeteuid"
+  | "posixGetegid"
+  | "posixGetpid"
+  | "posixSocketpairUnix"
+  | "posixBindUnixListener"
+  | "posixConnectUnix"
+  | "posixAcceptUnix"
+  | "posixPeerCredUnix"
+  | "posixSendmsgUnix"
+  | "posixRecvmsgUnix"
+  | "posixPeekUnix"
+  | "posixShutdownUnix"
+  | "posixPollFd"
+  | "posixShmCreateAnon"
+  | "posixMmapShared"
+  | "posixMunmapShared"
+  | "posixSpawnInheriting"
+  | "posixWaitpidNonblock"
+  | "posixWaitPidExit"
+  | "posixKill"
+  | "posixExecReplace";
+
+const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
+  string,
+  ExperimentalMember
+>(
+  (
+    [
+      "LifetimeRegion",
+      "InternTable",
+      "ThreadSlots",
+      "parallelInto",
+      "parallelReduce",
+      "parallelFor",
+      "comptimeHoleU32",
+      "popcnt32",
+      "ctz32",
+      "popcnt64",
+      "ctz64",
+      "probeEnabled",
+      "probeFire",
+      "descriptorWatchOpen",
+      "descriptorWatchArm",
+      "descriptorWatchDisarm",
+      "descriptorWatchClose",
+      "copyFdRange",
+      "preadSync",
+      "flockSync",
+      "FLOCK_SH",
+      "FLOCK_EX",
+      "FLOCK_NB",
+      "FLOCK_UN",
+      "FLOCK_OK",
+      "FLOCK_WOULDBLOCK",
+      "pointerSize",
+      "wasmMemorySize",
+      "wasmMemoryGrow",
+      "wasmLinearMemoryView",
+      "externalBytesView",
+      "updateExternalBytesView",
+      "POSIX_O_RDONLY",
+      "POSIX_O_WRONLY",
+      "POSIX_O_RDWR",
+      "POSIX_O_CREAT",
+      "POSIX_O_EXCL",
+      "POSIX_O_TRUNC",
+      "POSIX_O_APPEND",
+      "POSIX_O_CLOEXEC",
+      "POSIX_O_NONBLOCK",
+      "POSIX_SHUT_RD",
+      "POSIX_SHUT_WR",
+      "POSIX_SHUT_RDWR",
+      "POSIX_POLLIN",
+      "POSIX_POLLOUT",
+      "POSIX_POLLERR",
+      "POSIX_POLLHUP",
+      "POSIX_STDIO_INHERIT",
+      "POSIX_STDIO_NULL",
+      "POSIX_STDIO_PIPE",
+      "POSIX_SIGTERM",
+      "POSIX_SIGKILL",
+      "POSIX_SIGINT",
+      "POSIX_SIGHUP",
+      "POSIX_SIGUSR1",
+      "POSIX_STDIN_FD",
+      "POSIX_STDOUT_FD",
+      "POSIX_STDERR_FD",
+      "posixFd",
+      "unixSocketFd",
+      "unixListenerFd",
+      "sharedMemFd",
+      "lockFd",
+      "pidFd",
+      "childPid",
+      "posixSignal",
+      "posixAbsPath",
+      "posixClose",
+      "posixDup",
+      "posixSetCloexec",
+      "posixGetCloexec",
+      "posixSetNonblock",
+      "posixRead",
+      "posixWrite",
+      "posixPipeCloexec",
+      "posixOpenFile",
+      "posixUnlink",
+      "posixChmod",
+      "posixGeteuid",
+      "posixGetegid",
+      "posixGetpid",
+      "posixSocketpairUnix",
+      "posixBindUnixListener",
+      "posixConnectUnix",
+      "posixAcceptUnix",
+      "posixPeerCredUnix",
+      "posixSendmsgUnix",
+      "posixRecvmsgUnix",
+      "posixPeekUnix",
+      "posixShutdownUnix",
+      "posixPollFd",
+      "posixShmCreateAnon",
+      "posixMmapShared",
+      "posixMunmapShared",
+      "posixSpawnInheriting",
+      "posixWaitpidNonblock",
+      "posixWaitPidExit",
+      "posixKill",
+      "posixExecReplace",
+    ] satisfies readonly ExperimentalMember[]
+  ).map((member) => [member, member]),
+);
 
 /** The @scriptc/experimental export an identifier is a named-import binding of. */
 export function experimentalImportOf(
@@ -60,40 +238,7 @@ export function experimentalImportOf(
   )
     return null;
   const member = decl.propertyName?.text ?? decl.name.text;
-  return member === "LifetimeRegion" ||
-    member === "InternTable" ||
-    member === "ThreadSlots" ||
-    member === "parallelInto" ||
-    member === "parallelReduce" ||
-    member === "parallelFor" ||
-    member === "comptimeHoleU32" ||
-    member === "popcnt32" ||
-    member === "ctz32" ||
-    member === "popcnt64" ||
-    member === "ctz64" ||
-    member === "probeEnabled" ||
-    member === "probeFire" ||
-    member === "descriptorWatchOpen" ||
-    member === "descriptorWatchArm" ||
-    member === "descriptorWatchDisarm" ||
-    member === "descriptorWatchClose" ||
-    member === "copyFdRange" ||
-    member === "preadSync" ||
-    member === "flockSync" ||
-    member === "FLOCK_SH" ||
-    member === "FLOCK_EX" ||
-    member === "FLOCK_NB" ||
-    member === "FLOCK_UN" ||
-    member === "FLOCK_OK" ||
-    member === "FLOCK_WOULDBLOCK" ||
-    member === "pointerSize" ||
-    member === "wasmMemorySize" ||
-    member === "wasmMemoryGrow" ||
-    member === "wasmLinearMemoryView" ||
-    member === "externalBytesView" ||
-    member === "updateExternalBytesView"
-    ? member
-    : null;
+  return EXPERIMENTAL_MEMBERS.get(member) ?? null;
 }
 
 /** Whether `sf` is the package's own declaration file: its directory's

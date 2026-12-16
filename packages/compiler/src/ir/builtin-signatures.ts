@@ -63,6 +63,7 @@ import { osSignatures } from "./builtin-signatures/os.js";
 import { passthroughSignatures } from "./builtin-signatures/passthrough.js";
 import { pathSignatures } from "./builtin-signatures/path.js";
 import { perfSignatures } from "./builtin-signatures/perf.js";
+import { posixSignatures } from "./builtin-signatures/posix.js";
 import { procStreamSignatures } from "./builtin-signatures/procStream.js";
 import { processSignatures } from "./builtin-signatures/process.js";
 import { promiseSignatures } from "./builtin-signatures/promise.js";
@@ -190,6 +191,7 @@ function buildLibFnSignatures() {
     ...passthroughSignatures,
     ...pathSignatures,
     ...perfSignatures,
+    ...posixSignatures,
     ...procStreamSignatures,
     ...processSignatures,
     ...promiseSignatures,
