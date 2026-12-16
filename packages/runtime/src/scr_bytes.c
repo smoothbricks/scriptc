@@ -470,7 +470,16 @@ static ScrBytes *scr_bytes_alloc(ScrBytesElem elem, size_t len) {
   return scr_bytes_own(data, len, elem, len * width);
 }
 
+/* Maximum byte length of any ScrBytes view (2^48 = 256 TiB), matching the
+ * compiler's BYTES_LENGTH_RANGE ([0, 2^48] in integer-loop-facts.ts) so every
+ * length, byteLength, and byteOffset stays well below 2^53 - 1 and sums with
+ * Int32 offsets remain exact integers. */
+#define SCR_BYTES_MAX_BYTE_LEN ((uint64_t)1ULL << 48)
+
 ScrBytes *scr_bytes_from_external(void *data, size_t length) {
+  if ((uint64_t)length > SCR_BYTES_MAX_BYTE_LEN) {
+    scr_trap("scriptc: external bytes view length exceeds 2^48\n");
+  }
   ScrBytes *b = scr_bytes_alloc(SCR_BYTES_U8, 0);
   if (!b) return NULL;
   /* Keep the owned empty allocation for NULL/zero-length views: existing
@@ -487,11 +496,9 @@ ScrBytes *scr_bytes_from_external(void *data, size_t length) {
 
 static uint8_t scr_external_empty_byte;
 
-#define SCR_BYTES_MAX_SAFE_LEN ((uint64_t)9007199254740991ULL)
-
 ScrBytes *scr_bytes_from_ptr(uint64_t addr, size_t length) {
-  if ((uint64_t)length > SCR_BYTES_MAX_SAFE_LEN) {
-    scr_trap("scriptc: externalBytesView length exceeds 2^53 - 1\n");
+  if ((uint64_t)length > SCR_BYTES_MAX_BYTE_LEN) {
+    scr_trap("scriptc: externalBytesView length exceeds 2^48\n");
   }
 #if !defined(__wasm__)
   if (addr == 0 && length > 0) {
@@ -529,8 +536,8 @@ void scr_bytes_update_external(ScrBytes *view, uint64_t addr, size_t length) {
       view->borrowed) {
     scr_trap("scriptc: updateExternalBytesView requires an external Uint8Array root\n");
   }
-  if ((uint64_t)length > SCR_BYTES_MAX_SAFE_LEN) {
-    scr_trap("scriptc: updateExternalBytesView length exceeds 2^53 - 1\n");
+  if ((uint64_t)length > SCR_BYTES_MAX_BYTE_LEN) {
+    scr_trap("scriptc: updateExternalBytesView length exceeds 2^48\n");
   }
 #if !defined(__wasm__)
   if (addr == 0 && length > 0) {
@@ -613,8 +620,8 @@ static void scr_borrow_derive(ScrBytes *view, const ScrBytes *owner) {
 
 ScrBytes *scr_ffi_borrow_view(uint8_t *data, size_t len, uint32_t family, uint64_t owner) {
   if (!data) return NULL;
-  if ((uint64_t)len > SCR_BYTES_MAX_SAFE_LEN) {
-    scr_trap("scriptc: borrowed bytes view length exceeds 2^53 - 1\n");
+  if ((uint64_t)len > SCR_BYTES_MAX_BYTE_LEN) {
+    scr_trap("scriptc: borrowed bytes view length exceeds 2^48\n");
   }
   ScrBytes *view = scr_bytes_from_external(data, len);
   if (!view) return NULL;
@@ -1774,7 +1781,16 @@ bool scr_bytes_same_buffer(const ScrBytes *a, const ScrBytes *b) {
 }
 
 size_t scr_bytes_byte_offset_sz(const ScrBytes *b) {
-  return b->backing ? (size_t)(b->data - b->backing->data) : 0;
+  if (!b || !b->backing) return 0;
+  const ScrBytes *root = b->backing;
+  uintptr_t p = (uintptr_t)b->data;
+  uintptr_t base = (uintptr_t)root->data;
+  size_t elem_size = scr_bytes_elem_size(root->elem);
+  size_t root_bytes = root->len <= SIZE_MAX / elem_size ? root->len * elem_size : SIZE_MAX;
+  if (p < base) return 0;
+  size_t delta = (size_t)(p - base);
+  if (delta > root_bytes) return 0;
+  return delta;
 }
 
 double scr_bytes_byte_offset(const ScrBytes *b) {

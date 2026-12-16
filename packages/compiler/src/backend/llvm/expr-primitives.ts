@@ -867,8 +867,18 @@ export function emitOperatorExpr(
             checkMaskIdentity(e.left, l, e.right) ?? checkMaskIdentity(e.right, r, e.left);
           if (maskedId !== null) return maskedId;
         }
-        const left = host.emitToUint32(l.name, e.left, l.uint32);
-        let right = host.emitToUint32(r.name, e.right, r.uint32);
+        const toBitwiseU32 = (v: LlValue, expr: IrExpr): string => {
+          if (v.uint32 !== undefined) return v.uint32;
+          if (v.integer !== undefined) {
+            if (v.integer.type === "i32") return v.integer.name;
+            const low = B.tmp();
+            B.line(`${low} = trunc i64 ${v.integer.name} to i32`);
+            return low;
+          }
+          return host.emitToUint32(v.name, expr, v.uint32);
+        };
+        const left = toBitwiseU32(l, e.left);
+        let right = toBitwiseU32(r, e.right);
         if (e.op === "<<" || e.op === ">>" || e.op === ">>>") {
           const shift = B.tmp();
           B.line(`${shift} = and i32 ${right}, 31`);
