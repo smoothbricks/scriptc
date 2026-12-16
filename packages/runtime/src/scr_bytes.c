@@ -499,7 +499,7 @@ static uint8_t scr_external_empty_byte;
 #define SCR_BORROW_FAMILY_MMAP UINT32_MAX
 #define SCR_BORROW_FAMILY_EXTERNAL (UINT32_MAX - 1u)
 
-static void scr_borrow_add(ScrBytes *view, uint32_t family, uint64_t owner);
+static bool scr_borrow_add(ScrBytes *view, uint32_t family, uint64_t owner);
 static bool scr_borrow_is_external_root(const ScrBytes *view);
 static void scr_borrow_detach_external_derived(const ScrBytes *root);
 
@@ -541,7 +541,10 @@ static ScrBytes *scr_bytes_alloc_external_root(uint64_t addr, size_t length) {
 ScrBytes *scr_bytes_from_ptr(uint64_t addr, size_t length) {
   ScrBytes *b = scr_bytes_alloc_external_root(addr, length);
   if (!b) return NULL;
-  scr_borrow_add(b, SCR_BORROW_FAMILY_EXTERNAL, (uint64_t)(uintptr_t)b);
+  if (!scr_borrow_add(b, SCR_BORROW_FAMILY_EXTERNAL, (uint64_t)(uintptr_t)b)) {
+    scr_bytes_release(b);
+    return NULL;
+  }
   return b;
 }
 
@@ -557,13 +560,18 @@ void scr_bytes_update_external(ScrBytes *view, uint64_t addr, size_t length) {
   if (addr == 0 && length > 0) {
     scr_trap("scriptc: updateExternalBytesView requires a non-null pointer for non-zero length\n");
   }
-#endif
-  scr_borrow_detach_external_derived(view);
-#if !defined(__wasm__)
-  view->data = (addr == 0) ? &scr_external_empty_byte : (uint8_t *)(uintptr_t)addr;
+  uint8_t *new_data = (addr == 0) ? &scr_external_empty_byte : (uint8_t *)(uintptr_t)addr;
 #else
-  view->data = (uint8_t *)(uintptr_t)addr;
+  uint8_t *new_data = (uint8_t *)(uintptr_t)addr;
 #endif
+  /* Repointing to a new base or shrinking may invalidate derived subarrays/DataViews.
+   * Pure in-place monotonic extension at the same base (e.g. wasm32 linear memory
+   * growth `[0, old_len) -> [0, new_len)`) keeps every existing derived slice strictly
+   * inside `[new_data, new_data + length)` valid and must not detach live views. */
+  if (new_data != view->data || length < view->len) {
+    scr_borrow_detach_external_derived(view);
+  }
+  view->data = new_data;
   view->len = length;
 }
 
@@ -593,16 +601,18 @@ static SCR_TL size_t scr_borrows_cap;
  * NULL pointer is undefined behavior, and never the lent memory. */
 static uint8_t scr_borrow_detached_byte;
 
-static void scr_borrow_add(ScrBytes *view, uint32_t family, uint64_t owner) {
+static bool scr_borrow_add(ScrBytes *view, uint32_t family, uint64_t owner) {
   if (scr_borrows_len == scr_borrows_cap) {
+    if (scr_borrows_cap > SIZE_MAX / 2 / sizeof *scr_borrows) SCR_OOM_RET(false);
     size_t cap = scr_borrows_cap ? scr_borrows_cap * 2 : 8;
     ScrBorrow *grown = realloc(scr_borrows, cap * sizeof *grown);
-    if (!grown) scr_bytes_oom();
+    if (!grown) SCR_OOM_RET(false);
     scr_borrows = grown;
     scr_borrows_cap = cap;
   }
   scr_borrows[scr_borrows_len++] = (ScrBorrow){.view = view, .owner = owner, .family = family};
   view->borrowed = true;
+  return true;
 }
 
 /* The registry's storage goes when its last view does, so a program that
@@ -627,12 +637,12 @@ static void scr_borrow_forget(const ScrBytes *view) {
 
 /* A view over a borrowed owner joins the owner's borrow. An owner already
  * detached is length 0, so the view over it is empty and needs no entry. */
-static void scr_borrow_derive(ScrBytes *view, const ScrBytes *owner) {
+static bool scr_borrow_derive(ScrBytes *view, const ScrBytes *owner) {
   for (size_t i = 0; i < scr_borrows_len; i++) {
     if (scr_borrows[i].view != owner) continue;
-    scr_borrow_add(view, scr_borrows[i].family, scr_borrows[i].owner);
-    return;
+    return scr_borrow_add(view, scr_borrows[i].family, scr_borrows[i].owner);
   }
+  return true;
 }
 
 ScrBytes *scr_ffi_borrow_view(uint8_t *data, size_t len, uint32_t family, uint64_t owner) {
@@ -642,7 +652,10 @@ ScrBytes *scr_ffi_borrow_view(uint8_t *data, size_t len, uint32_t family, uint64
   }
   ScrBytes *view = scr_bytes_from_external(data, len);
   if (!view) return NULL;
-  scr_borrow_add(view, family, owner);
+  if (!scr_borrow_add(view, family, owner)) {
+    scr_bytes_release(view);
+    return NULL;
+  }
   return view;
 }
 
@@ -713,7 +726,10 @@ ScrBytes *scr_bytes_mmap_view(void *data, size_t len) {
   if (!data || len == 0) return scr_bytes_alloc_external_root(0, 0);
   ScrBytes *view = scr_bytes_alloc_external_root((uint64_t)(uintptr_t)data, len);
   if (!view) return NULL;
-  scr_borrow_add(view, SCR_BORROW_FAMILY_MMAP, (uint64_t)(uintptr_t)data);
+  if (!scr_borrow_add(view, SCR_BORROW_FAMILY_MMAP, (uint64_t)(uintptr_t)data)) {
+    scr_bytes_release(view);
+    return NULL;
+  }
   return view;
 }
 
@@ -1549,7 +1565,11 @@ ScrBytes *scr_bytes_subarray(ScrBytes *b, double start, double end) {
   v->properties = NULL;
   v->properties_traced = false;
   v->borrowed = false;
-  if (owner->borrowed) scr_borrow_derive(v, owner);
+  if (owner->borrowed && !scr_borrow_derive(v, owner)) {
+    scr_bytes_release(v->backing);
+    free(v);
+    return NULL;
+  }
   scr_bytes_set_held(v, 0);
 #ifdef SCR_RC_AUDIT
   scr_live_bytes++;
@@ -1976,7 +1996,11 @@ static ScrBytes *scr_bytes_view_alloc(ScrBytes *owner, ScrBytesElem elem,
   v->properties = NULL;
   v->properties_traced = false;
   v->borrowed = false;
-  if (owner->borrowed) scr_borrow_derive(v, owner);
+  if (owner->borrowed && !scr_borrow_derive(v, owner)) {
+    scr_bytes_release(v->backing);
+    free(v);
+    return NULL;
+  }
   scr_bytes_set_held(v, 0);
 #ifdef SCR_RC_AUDIT
   scr_live_bytes++;
