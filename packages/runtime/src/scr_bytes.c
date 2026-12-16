@@ -646,19 +646,47 @@ ScrBytes *scr_ffi_borrow_view(uint8_t *data, size_t len, uint32_t family, uint64
   return view;
 }
 
-void scr_ffi_borrow_detach(uint32_t family, uint64_t owner) {
+static void scr_borrow_detach_matching(uint32_t family, uint64_t owner, const ScrBytes *skip_view) {
+  ScrBytes *stack_rel[16];
+  ScrBytes **rel = stack_rel;
+  size_t rel_len = 0;
+  size_t rel_cap = sizeof stack_rel / sizeof stack_rel[0];
+
   size_t i = 0;
   while (i < scr_borrows_len) {
     ScrBorrow *entry = &scr_borrows[i];
-    if (entry->family != family || entry->owner != owner) {
+    if (entry->family != family || entry->owner != owner || entry->view == skip_view) {
       i++;
       continue;
     }
-    entry->view->len = 0;
-    entry->view->data = &scr_borrow_detached_byte;
+    ScrBytes *v = entry->view;
+    ScrBytes *old_backing = v->backing;
+    v->len = 0;
+    v->data = &scr_borrow_detached_byte;
+    v->backing = NULL;
+    v->shared = NULL;
+    v->external = true;
     *entry = scr_borrows[--scr_borrows_len];
+    if (old_backing != NULL) {
+      if (rel_len == rel_cap) {
+        size_t next_cap = rel_cap * 2;
+        ScrBytes **grown = rel == stack_rel ? malloc(next_cap * sizeof *grown)
+                                            : realloc(rel, next_cap * sizeof *grown);
+        if (!grown) scr_bytes_oom();
+        if (rel == stack_rel) memcpy(grown, stack_rel, rel_len * sizeof *grown);
+        rel = grown;
+        rel_cap = next_cap;
+      }
+      rel[rel_len++] = old_backing;
+    }
   }
   scr_borrow_drop_empty();
+  for (size_t j = 0; j < rel_len; j++) scr_bytes_release(rel[j]);
+  if (rel != stack_rel) free(rel);
+}
+
+void scr_ffi_borrow_detach(uint32_t family, uint64_t owner) {
+  scr_borrow_detach_matching(family, owner, NULL);
 }
 
 static bool scr_borrow_is_external_root(const ScrBytes *view) {
@@ -674,20 +702,7 @@ static bool scr_borrow_is_external_root(const ScrBytes *view) {
 }
 
 static void scr_borrow_detach_external_derived(const ScrBytes *root) {
-  uint64_t owner = (uint64_t)(uintptr_t)root;
-  size_t i = 0;
-  while (i < scr_borrows_len) {
-    ScrBorrow *entry = &scr_borrows[i];
-    if (entry->family != SCR_BORROW_FAMILY_EXTERNAL || entry->owner != owner ||
-        entry->view == root) {
-      i++;
-      continue;
-    }
-    entry->view->len = 0;
-    entry->view->data = &scr_borrow_detached_byte;
-    *entry = scr_borrows[--scr_borrows_len];
-  }
-  scr_borrow_drop_empty();
+  scr_borrow_detach_matching(SCR_BORROW_FAMILY_EXTERNAL, (uint64_t)(uintptr_t)root, root);
 }
 
 ScrBytes *scr_bytes_mmap_view(void *data, size_t len) {
@@ -1825,7 +1840,7 @@ bool scr_bytes_same_buffer(const ScrBytes *a, const ScrBytes *b) {
 }
 
 size_t scr_bytes_byte_offset_sz(const ScrBytes *b) {
-  if (!b || !b->backing || b->data == &scr_borrow_detached_byte) return 0;
+  if (!b || !b->backing) return 0;
   const ScrBytes *root = b->backing;
   uintptr_t p = (uintptr_t)b->data;
   uintptr_t base = (uintptr_t)root->data;
