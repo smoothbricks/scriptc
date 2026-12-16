@@ -10355,10 +10355,21 @@ export class LlEmitter {
     const B = this.B;
     const val = this.emitExpr(expr);
     const integer = exactInteger(this, val, expr);
-    if (integer !== null && integer.range.min >= 0) {
-      if (integer.type === "i64") return integer.name;
+    if (integer !== null) {
+      if (integer.type === "i64" && integer.range.min >= 0) return integer.name;
+      if (integer.type === "i32") {
+        const z = B.tmp();
+        B.line(`${z} = zext i32 ${integer.name} to i64`);
+        return z;
+      }
+      if (integer.range.min >= -2147483648 && integer.range.max <= 4294967295) {
+        const m = B.tmp();
+        B.line(`${m} = and i64 ${integer.name}, 4294967295`);
+        return m;
+      }
+    } else if (val.uint32 !== undefined) {
       const z = B.tmp();
-      B.line(`${z} = zext i32 ${integer.name} to i64`);
+      B.line(`${z} = zext i32 ${val.uint32} to i64`);
       return z;
     }
     const addr = B.tmp();

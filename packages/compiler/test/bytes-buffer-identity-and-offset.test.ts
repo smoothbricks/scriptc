@@ -55,6 +55,10 @@ export function externalFromWideOffset(a: DataView): Uint8Array {
   return externalBytesView(0x1_0000_0000 + a.byteOffset, a.byteLength + 1);
 }
 
+export function externalFromSignedI32(ptr: Int32): Uint8Array {
+  return externalBytesView(ptr, 4);
+}
+
 const ab = new ArrayBuffer(64);
 const v1 = new DataView(ab, 8, 32);
 const v2 = new DataView(ab, 4, 32);
@@ -63,7 +67,8 @@ console.log(
   same(v1, v2, process.argv.length | 0, 2) +
     diffCheck(u8, v2) +
     bareOffsetI32(v1) +
-    externalFromWideOffset(v1).byteLength,
+    externalFromWideOffset(v1).byteLength +
+    externalFromSignedI32(process.argv.length | 0).byteLength,
 );
 `,
       );
@@ -89,14 +94,22 @@ console.log(
       const rawWide = rawLl.match(
         /define internal ptr @sc_(?:b)?f_externalFromWideOffset\([\s\S]*?\n\}/,
       )?.[0];
+      const rawSignedI32 = rawLl.match(
+        /define internal ptr @sc_(?:b)?f_externalFromSignedI32(?:\.i32)?\([\s\S]*?\n\}/,
+      )?.[0];
       expect(rawSame).toBeDefined();
       expect(rawDiff).toBeDefined();
       expect(rawBare).toBeDefined();
       expect(rawWide).toBeDefined();
+      expect(rawSignedI32).toBeDefined();
 
       // emitPtrArgU64 / emitSizeArg must pass full i64 sums (never zext i32 truncation).
       expect(rawWide).toContain("call ptr @scr_bytes_from_ptr(i64 ");
       expect(rawWide).not.toContain("zext i32");
+
+      // Signed Int32 pointer must zero-extend i32 -> i64 (never fptoui double poison on bit 31).
+      expect(rawSignedI32).toContain("zext i32");
+      expect(rawSignedI32).not.toContain("fptoui double");
 
       // Pre-opt IR must already avoid scr_array_buffer_from_bytes, fptosi, and fadd double.
       expect(rawSame).toContain("@scr_bytes_same_buffer(");
