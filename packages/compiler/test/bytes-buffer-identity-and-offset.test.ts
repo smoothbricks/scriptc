@@ -8,24 +8,27 @@ import { compile } from "../src/index.js";
 
 const execFileAsync = promisify(execFile);
 const TYPES_PKG = resolve(import.meta.dirname, "../../types");
+const EXPERIMENTAL_PKG = resolve(import.meta.dirname, "../../experimental");
 
-async function linkTypesPackage(dir: string): Promise<void> {
+async function linkWorkspacePackages(dir: string): Promise<void> {
   const scopeDir = join(dir, "node_modules", "@scriptc");
   await mkdir(scopeDir, { recursive: true });
   await symlink(TYPES_PKG, join(scopeDir, "types"), "dir");
+  await symlink(EXPERIMENTAL_PKG, join(scopeDir, "experimental"), "dir");
 }
 
 describe("zero-alloc bytes buffer identity and exact-integer byteOffset", () => {
   test("emits zero scr_array_buffer_from_bytes and zero FP ops for buffer identity and byteOffset arithmetic", async () => {
     const dir = await mkdtemp(join(tmpdir(), "scriptc-bytes-bufid-ll-"));
     try {
-      await linkTypesPackage(dir);
+      await linkWorkspacePackages(dir);
       const entry = join(dir, "kernel.ts");
       const rawLlPath = join(dir, "kernel.ll");
       const optLlPath = join(dir, "kernel.opt.ll");
       await writeFile(
         entry,
-        `import type { CheckFree, Int32, NoThrow } from "@scriptc/types";
+        `import { externalBytesView } from "@scriptc/experimental";
+import type { CheckFree, Int32, NoThrow } from "@scriptc/types";
 
 export function same(
   a: DataView,
@@ -48,11 +51,20 @@ export function bareOffsetI32(a: DataView): CheckFree<NoThrow<Int32>> {
   return a.byteOffset | 0;
 }
 
+export function externalFromWideOffset(a: DataView): Uint8Array {
+  return externalBytesView(0x1_0000_0000 + a.byteOffset, a.byteLength + 1);
+}
+
 const ab = new ArrayBuffer(64);
 const v1 = new DataView(ab, 8, 32);
 const v2 = new DataView(ab, 4, 32);
 const u8 = new Uint8Array(ab, 12, 16);
-console.log(same(v1, v2, process.argv.length | 0, 2) + diffCheck(u8, v2) + bareOffsetI32(v1));
+console.log(
+  same(v1, v2, process.argv.length | 0, 2) +
+    diffCheck(u8, v2) +
+    bareOffsetI32(v1) +
+    externalFromWideOffset(v1).byteLength,
+);
 `,
       );
       const res = await compile(entry, {
@@ -71,8 +83,20 @@ console.log(same(v1, v2, process.argv.length | 0, 2) + diffCheck(u8, v2) + bareO
       const rawDiff = rawLl.match(
         /define internal i32 @sc_(?:b)?f_diffCheck\.i32\([\s\S]*?\n\}/,
       )?.[0];
+      const rawBare = rawLl.match(
+        /define internal i32 @sc_(?:b)?f_bareOffsetI32\.i32\([\s\S]*?\n\}/,
+      )?.[0];
+      const rawWide = rawLl.match(
+        /define internal ptr @sc_(?:b)?f_externalFromWideOffset\([\s\S]*?\n\}/,
+      )?.[0];
       expect(rawSame).toBeDefined();
       expect(rawDiff).toBeDefined();
+      expect(rawBare).toBeDefined();
+      expect(rawWide).toBeDefined();
+
+      // emitPtrArgU64 / emitSizeArg must pass full i64 sums (never zext i32 truncation).
+      expect(rawWide).toContain("call ptr @scr_bytes_from_ptr(i64 ");
+      expect(rawWide).not.toContain("zext i32");
 
       // Pre-opt IR must already avoid scr_array_buffer_from_bytes, fptosi, and fadd double.
       expect(rawSame).toContain("@scr_bytes_same_buffer(");
@@ -145,12 +169,13 @@ console.log(same(v1, v2, process.argv.length | 0, 2) + diffCheck(u8, v2) + bareO
     async () => {
       const dir = await mkdtemp(join(tmpdir(), "scriptc-bytes-bufid-exe-"));
       try {
-        await linkTypesPackage(dir);
+        await linkWorkspacePackages(dir);
         const entry = join(dir, "main.ts");
         const outExe = join(dir, "main");
         await writeFile(
           entry,
-          `import type { CheckFree, Int32, NoThrow } from "@scriptc/types";
+          `import { externalBytesView, updateExternalBytesView } from "@scriptc/experimental";
+import type { CheckFree, Int32, NoThrow } from "@scriptc/types";
 
 function overlapDir(
   dst: DataView,
@@ -199,6 +224,36 @@ const dv16Float = dv16.byteOffset + 0.5;
 const u8SubStr = String(u8Sub.byteOffset);
 const sabDvOffset = sabDv.byteOffset;
 
+// Verify updateExternalBytesView detaches existing subarray & DataView derived views.
+const extRoot = externalBytesView(0x1000, 32);
+const extSub = extRoot.subarray(4, 16);
+const extDv = new DataView(extRoot.buffer, 8, 16);
+const extBeforeOk =
+  extSub.byteLength === 12 &&
+  extSub.byteOffset === 4 &&
+  extDv.byteLength === 16 &&
+  extDv.byteOffset === 8;
+updateExternalBytesView(extRoot, 0x2000, 16);
+const extSubLenAfter: number = extSub.byteLength;
+const extDvLenAfter: number = extDv.byteLength;
+const extDetachedAfter =
+  extSubLenAfter === 0 &&
+  extSub.byteOffset === 0 &&
+  extDvLenAfter === 0 &&
+  extDv.byteOffset === 0;
+let extDvThrewAfterRebase = false;
+try {
+  extDv.getUint32(0, true);
+} catch {
+  extDvThrewAfterRebase = true;
+}
+const extSub2 = extRoot.subarray(2, 8);
+const extRebasedNewChildOk =
+  extRoot.byteLength === 16 && extSub2.byteLength === 6 && extSub2.byteOffset === 2;
+updateExternalBytesView(extRoot, 0, 0);
+const extSub2LenAfter: number = extSub2.byteLength;
+const extSecondRebaseDetached = extSub2LenAfter === 0;
+
 console.log(
   JSON.stringify({
     sameSelfEq: overlapDir(dv4, dv4, 2, 2),
@@ -225,6 +280,11 @@ console.log(
     dv16Float,
     u8SubStr,
     sabDvOffset,
+    extBeforeOk,
+    extDetachedAfter,
+    extDvThrewAfterRebase,
+    extRebasedNewChildOk,
+    extSecondRebaseDetached,
   }),
 );
 `,
@@ -267,6 +327,11 @@ console.log(
           dv16Float: 16.5,
           u8SubStr: "12",
           sabDvOffset: 16,
+          extBeforeOk: true,
+          extDetachedAfter: true,
+          extDvThrewAfterRebase: true,
+          extRebasedNewChildOk: true,
+          extSecondRebaseDetached: true,
         });
       } finally {
         await rm(dir, { recursive: true, force: true });
