@@ -496,7 +496,14 @@ ScrBytes *scr_bytes_from_external(void *data, size_t length) {
 
 static uint8_t scr_external_empty_byte;
 
-ScrBytes *scr_bytes_from_ptr(uint64_t addr, size_t length) {
+#define SCR_BORROW_FAMILY_MMAP UINT32_MAX
+#define SCR_BORROW_FAMILY_EXTERNAL (UINT32_MAX - 1u)
+
+static void scr_borrow_add(ScrBytes *view, uint32_t family, uint64_t owner);
+static bool scr_borrow_is_external_root(const ScrBytes *view);
+static void scr_borrow_detach_external_derived(const ScrBytes *root);
+
+static ScrBytes *scr_bytes_alloc_external_root(uint64_t addr, size_t length) {
   if ((uint64_t)length > SCR_BYTES_MAX_BYTE_LEN) {
     scr_trap("scriptc: externalBytesView length exceeds 2^48\n");
   }
@@ -531,9 +538,16 @@ ScrBytes *scr_bytes_from_ptr(uint64_t addr, size_t length) {
   return b;
 }
 
+ScrBytes *scr_bytes_from_ptr(uint64_t addr, size_t length) {
+  ScrBytes *b = scr_bytes_alloc_external_root(addr, length);
+  if (!b) return NULL;
+  scr_borrow_add(b, SCR_BORROW_FAMILY_EXTERNAL, (uint64_t)(uintptr_t)b);
+  return b;
+}
+
 void scr_bytes_update_external(ScrBytes *view, uint64_t addr, size_t length) {
   if (!view || !view->external || view->backing != NULL || view->elem != SCR_BYTES_U8 ||
-      view->borrowed) {
+      !scr_borrow_is_external_root(view)) {
     scr_trap("scriptc: updateExternalBytesView requires an external Uint8Array root\n");
   }
   if ((uint64_t)length > SCR_BYTES_MAX_BYTE_LEN) {
@@ -543,6 +557,9 @@ void scr_bytes_update_external(ScrBytes *view, uint64_t addr, size_t length) {
   if (addr == 0 && length > 0) {
     scr_trap("scriptc: updateExternalBytesView requires a non-null pointer for non-zero length\n");
   }
+#endif
+  scr_borrow_detach_external_derived(view);
+#if !defined(__wasm__)
   view->data = (addr == 0) ? &scr_external_empty_byte : (uint8_t *)(uintptr_t)addr;
 #else
   view->data = (uint8_t *)(uintptr_t)addr;
@@ -644,11 +661,38 @@ void scr_ffi_borrow_detach(uint32_t family, uint64_t owner) {
   scr_borrow_drop_empty();
 }
 
-#define SCR_BORROW_FAMILY_MMAP UINT32_MAX
+static bool scr_borrow_is_external_root(const ScrBytes *view) {
+  if (!view || !view->borrowed) return false;
+  uint64_t owner = (uint64_t)(uintptr_t)view;
+  for (size_t i = 0; i < scr_borrows_len; i++) {
+    if (scr_borrows[i].view == view && scr_borrows[i].family == SCR_BORROW_FAMILY_EXTERNAL &&
+        scr_borrows[i].owner == owner) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void scr_borrow_detach_external_derived(const ScrBytes *root) {
+  uint64_t owner = (uint64_t)(uintptr_t)root;
+  size_t i = 0;
+  while (i < scr_borrows_len) {
+    ScrBorrow *entry = &scr_borrows[i];
+    if (entry->family != SCR_BORROW_FAMILY_EXTERNAL || entry->owner != owner ||
+        entry->view == root) {
+      i++;
+      continue;
+    }
+    entry->view->len = 0;
+    entry->view->data = &scr_borrow_detached_byte;
+    *entry = scr_borrows[--scr_borrows_len];
+  }
+  scr_borrow_drop_empty();
+}
 
 ScrBytes *scr_bytes_mmap_view(void *data, size_t len) {
-  if (!data || len == 0) return scr_bytes_from_ptr(0, 0);
-  ScrBytes *view = scr_bytes_from_ptr((uint64_t)(uintptr_t)data, len);
+  if (!data || len == 0) return scr_bytes_alloc_external_root(0, 0);
+  ScrBytes *view = scr_bytes_alloc_external_root((uint64_t)(uintptr_t)data, len);
   if (!view) return NULL;
   scr_borrow_add(view, SCR_BORROW_FAMILY_MMAP, (uint64_t)(uintptr_t)data);
   return view;

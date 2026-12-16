@@ -10307,9 +10307,11 @@ export class LlEmitter {
     if (expr.type.kind === "bigint") return emitUInt64(this, expr);
     const B = this.B;
     const val = this.emitExpr(expr);
-    if (val.uint32 !== undefined) {
+    const integer = exactInteger(this, val, expr);
+    if (integer !== null && integer.range.min >= 0) {
+      if (integer.type === "i64") return integer.name;
       const z = B.tmp();
-      B.line(`${z} = zext i32 ${val.uint32} to i64`);
+      B.line(`${z} = zext i32 ${integer.name} to i64`);
       return z;
     }
     const addr = B.tmp();
@@ -10323,9 +10325,11 @@ export class LlEmitter {
     if (this.sizeType === "i32") {
       return this.emitToUint32(val.name, expr, val.uint32);
     }
-    if (val.uint32 !== undefined) {
+    const integer = exactInteger(this, val, expr);
+    if (integer !== null && integer.range.min >= 0 && integer.range.max <= 9007199254740991) {
+      if (integer.type === "i64") return integer.name;
       const z = B.tmp();
-      B.line(`${z} = zext i32 ${val.uint32} to i64`);
+      B.line(`${z} = zext i32 ${integer.name} to i64`);
       return z;
     }
     // Validate non-negative safe-integer bounds before `fptoui double to i64`
