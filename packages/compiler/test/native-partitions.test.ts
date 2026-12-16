@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createRequire } from "node:module";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -16,6 +16,7 @@ const target = nativeCodegenTarget();
 const helperSpec = target === null ? null : nativeHelperForTarget(target);
 const helper = (() => {
   if (helperSpec === null || process.platform === "win32") return null;
+  if (process.env["SCRIPTC_LLVM_CODEGEN"]) return process.env["SCRIPTC_LLVM_CODEGEN"];
   try {
     const packageJson = createRequire(import.meta.url).resolve(
       `${helperSpec.packageName}/package.json`,
@@ -1862,5 +1863,322 @@ describe.runIf(helper !== null)("LLVM program partitions", () => {
     expect(dwarfdump.stdout).toContain("DW_TAG_LLVM_annotation");
     expect(dwarfdump.stdout).toContain("probe_annotation");
     expect(dwarfdump.stdout).toContain("preserved_on_macho");
+  });
+
+  test("Linux ELF multi-partition single-object codegen preserves valid .rela.eh_frame and STT_SECTION indices", async () => {
+    const hasElfLinker =
+      (await execFileAsync("ld.bfd", ["--version"]).then(
+        () => true,
+        () => false,
+      )) ||
+      (await execFileAsync("ld.lld", ["--version"]).then(
+        () => true,
+        () => false,
+      ));
+    if (!hasElfLinker) return;
+
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-elf-eh-frame-"));
+    dirs.push(dir);
+
+    // 200 uwtable functions + 60 internal globals + .data.rel.ro function table +
+    // internal personality routine with invoke/landingpad so splitForCodegen
+    // promotes cross-partition locals and emits .eh_frame, .rela.eh_frame,
+    // .gcc_except_table, and .rela.data.rel.ro.
+    const lines = [
+      'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"',
+      'target triple = "x86_64-unknown-linux-gnu"',
+      "define internal i32 @eh_internal_personality(i32 %v, i32 %a, i64 %ec, ptr %eo, ptr %ctx) noinline uwtable {",
+      "entry:",
+      "  ret i32 0",
+      "}",
+    ];
+    for (let i = 0; i < 60; i++) {
+      lines.push(`@g_${i} = internal global i64 ${i}, align 8`);
+    }
+    for (let i = 0; i < 200; i++) {
+      const linkage = i % 2 === 0 ? "internal " : "";
+      const prev = (i - 1 + 200) % 200;
+      const g = i % 60;
+      const personality = i % 25 === 0 ? " personality ptr @eh_internal_personality" : "";
+      lines.push(`define ${linkage}i64 @f_${i}(i64 %x) noinline uwtable${personality} {`);
+      lines.push("entry:");
+      lines.push(`  %v = load i64, ptr @g_${g}, align 8`);
+      if (i > 0 && i % 25 === 0) {
+        lines.push(`  %c = invoke i64 @f_${prev}(i64 %x) to label %ok unwind label %lpad`);
+        lines.push("ok:");
+        lines.push("  %r = add i64 %c, %v");
+        lines.push("  ret i64 %r");
+        lines.push("lpad:");
+        lines.push("  %lp = landingpad { ptr, i32 } catch ptr null");
+        lines.push("  ret i64 0");
+      } else if (i > 0) {
+        lines.push(`  %c = call i64 @f_${prev}(i64 %x)`);
+        lines.push("  %r = add i64 %c, %v");
+        lines.push("  ret i64 %r");
+      } else {
+        lines.push("  %r = add i64 %x, %v");
+        lines.push("  ret i64 %r");
+      }
+      lines.push("}");
+    }
+    const ptrs = Array.from({ length: 100 }, (_, i) => `ptr @f_${i * 2}`).join(", ");
+    lines.push(`@fn_table = internal constant [100 x ptr] [${ptrs}], align 8`);
+    lines.push(
+      "define i32 @main() uwtable {",
+      "entry:",
+      "  %p = load ptr, ptr @fn_table, align 8",
+      "  %r1 = call i64 %p(i64 1)",
+      "  %r2 = call i64 @f_199(i64 %r1)",
+      "  %z = sub i64 %r2, %r2",
+      "  %ret = trunc i64 %z to i32",
+      "  ret i32 %ret",
+      "}",
+      "",
+    );
+
+    const [elfObj] = await emit(dir, lines.join("\n"), {
+      outputs: 1,
+      optLevel: "3",
+      codegenThreads: 4,
+      disableLlvmPasses: true,
+      triple: "x86_64-unknown-linux-gnu",
+      name: "eh-multi",
+    });
+
+    const bytes = await readFile(elfObj!);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    expect(view.getUint32(0, false)).toBe(0x7f454c46); // \x7fELF
+    expect(bytes[4]).toBe(2); // ELFCLASS64
+    expect(bytes[5]).toBe(1); // ELFDATA2LSB
+    expect(view.getUint16(16, true)).toBe(1); // ET_REL
+
+    const shoff = Number(view.getBigUint64(40, true));
+    const shentsize = view.getUint16(58, true);
+    let shnum = view.getUint16(60, true);
+    let shstrndx = view.getUint16(62, true);
+    expect(shentsize).toBe(64);
+    if (shnum === 0) shnum = Number(view.getBigUint64(shoff + 32, true));
+    if (shstrndx === 0xffff) shstrndx = view.getUint32(shoff + 40, true);
+
+    const readCString = (off: number, limit: number): string => {
+      let end = off;
+      while (end < limit && bytes[end] !== 0) end++;
+      return bytes.subarray(off, end).toString("utf8");
+    };
+
+    const shstrOff = Number(view.getBigUint64(shoff + shstrndx * 64 + 24, true));
+    const shstrSize = Number(view.getBigUint64(shoff + shstrndx * 64 + 32, true));
+
+    interface ElfShdr {
+      index: number;
+      name: string;
+      type: number;
+      offset: number;
+      size: number;
+      link: number;
+      info: number;
+    }
+    const sections: ElfShdr[] = [];
+    for (let i = 0; i < shnum; i++) {
+      const at = shoff + i * 64;
+      const nameOff = view.getUint32(at, true);
+      sections.push({
+        index: i,
+        name: readCString(shstrOff + nameOff, shstrOff + shstrSize),
+        type: view.getUint32(at + 4, true),
+        offset: Number(view.getBigUint64(at + 24, true)),
+        size: Number(view.getBigUint64(at + 32, true)),
+        link: view.getUint32(at + 40, true),
+        info: view.getUint32(at + 44, true),
+      });
+    }
+
+    const symtab = sections.find((s) => s.type === 2); // SHT_SYMTAB
+    const ehFrame = sections.find((s) => s.name === ".eh_frame");
+    const relaEhFrame = sections.find((s) => s.name === ".rela.eh_frame");
+    expect(symtab).toBeDefined();
+    expect(ehFrame).toBeDefined();
+    expect(relaEhFrame).toBeDefined();
+    expect(relaEhFrame!.size / 24).toBeGreaterThanOrEqual(200);
+
+    const strtab = sections[symtab!.link]!;
+    const shndxSec = sections.find((s) => s.type === 18 && s.link === symtab!.index);
+    const symCount = symtab!.size / 24;
+    const firstNonLocal = symtab!.info;
+    expect(firstNonLocal).toBeGreaterThan(1);
+    expect(firstNonLocal).toBeLessThan(symCount);
+
+    const symbolsByName = new Map<string, { bind: number; vis: number; shndx: number }>();
+    let sectionSymCount = 0;
+    for (let i = 0; i < symCount; i++) {
+      const at = symtab!.offset + i * 24;
+      const nameOff = view.getUint32(at, true);
+      const info = bytes[at + 4]!;
+      const other = bytes[at + 5]!;
+      const bind = info >> 4;
+      const type = info & 0x0f;
+      let shndx = view.getUint16(at + 6, true);
+      if (shndx === 0xffff) {
+        expect(shndxSec).toBeDefined();
+        shndx = view.getUint32(shndxSec!.offset + i * 4, true);
+      }
+      // Every STB_LOCAL symbol must strictly precede symtab sh_info.
+      if (i < firstNonLocal) {
+        expect(bind).toBe(0);
+      } else {
+        expect(bind).not.toBe(0);
+      }
+      // Every STT_SECTION symbol must have a valid non-SHN_UNDEF section index.
+      if (type === 3) {
+        sectionSymCount++;
+        expect(shndx).toBeGreaterThan(0);
+        expect(shndx).toBeLessThan(shnum);
+      }
+      if (nameOff > 0) {
+        const name = readCString(strtab.offset + nameOff, strtab.offset + strtab.size);
+        symbolsByName.set(name, { bind, vis: other & 0x03, shndx });
+      }
+    }
+    expect(sectionSymCount).toBeGreaterThan(0);
+
+    // Every relocation in .rela.eh_frame and all other SHT_RELA/SHT_REL sections
+    // must reference an in-range symbol.
+    for (const sec of sections) {
+      if ((sec.type !== 4 && sec.type !== 9) || sec.link !== symtab!.index) continue;
+      const entSize = sec.type === 4 ? 24 : 16;
+      expect(sec.size % entSize).toBe(0);
+      for (let pos = 0; pos < sec.size; pos += entSize) {
+        const rInfo = view.getBigUint64(sec.offset + pos + 8, true);
+        const symIdx = Number(rInfo >> 32n);
+        expect(symIdx).toBeLessThan(symCount);
+      }
+    }
+
+    // Promoted internal definitions must be demoted back to STB_LOCAL + STV_DEFAULT.
+    for (const localName of [
+      "f_0",
+      "f_50",
+      "f_100",
+      "f_150",
+      "g_0",
+      "g_30",
+      "eh_internal_personality",
+    ]) {
+      const sym = symbolsByName.get(localName);
+      expect(sym, localName).toBeDefined();
+      expect(sym!.bind, localName).toBe(0);
+      expect(sym!.vis, localName).toBe(0);
+    }
+    for (const globalName of ["main", "f_1", "f_199"]) {
+      const sym = symbolsByName.get(globalName);
+      expect(sym, globalName).toBeDefined();
+      expect(sym!.bind, globalName).toBe(1);
+    }
+
+    // On Linux x64, link the merged ELF object into an actual executable with
+    // both ld.lld and ld.bfd (when installed) and run it.
+    if (process.platform === "linux" && process.arch === "x64") {
+      const cc = process.env["CC"] ?? "clang";
+      for (const linker of ["lld", "bfd"] as const) {
+        const hasLinker = await execFileAsync(`ld.${linker}`, ["--version"]).then(
+          () => true,
+          () => false,
+        );
+        if (!hasLinker) continue;
+        const exe = join(dir, `eh-multi-${linker}`);
+        await execFileAsync(cc, [`-fuse-ld=${linker}`, elfObj!, "-o", exe]);
+        await execFileAsync(exe, []);
+      }
+    }
+  });
+
+  test("Linux ELF single-object merge rejects corrupt STT_SECTION SHN_UNDEF linker output and falls back cleanly", async () => {
+    if (process.platform !== "linux" || (process.arch !== "x64" && process.arch !== "arm64"))
+      return;
+    const realBfd = await execFileAsync("sh", ["-c", "command -v ld.bfd"], {
+      encoding: "utf8",
+    }).then(
+      ({ stdout }) => stdout.trim(),
+      () => "",
+    );
+    if (realBfd === "") return;
+
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-elf-corrupt-ld-"));
+    dirs.push(dir);
+    const binOnlyCorrupt = join(dir, "bin-corrupt");
+    const binWithFallback = join(dir, "bin-fallback");
+    await mkdir(binOnlyCorrupt, { recursive: true });
+    await mkdir(binWithFallback, { recursive: true });
+
+    // A wrapper simulating the LLD 21.x `-r` bug: runs real ld.bfd -r and then
+    // zeroes st_shndx on the first STT_SECTION symbol in .symtab.
+    const corruptScript = [
+      "#!/bin/sh",
+      "set -eu",
+      `"${realBfd}" "$@"`,
+      'out=""',
+      'prev=""',
+      'for arg in "$@"; do',
+      '  if [ "$prev" = "-o" ]; then out="$arg"; break; fi',
+      '  prev="$arg"',
+      "done",
+      `"${process.execPath}" -e '`,
+      'const fs = require("node:fs");',
+      "const buf = fs.readFileSync(process.argv[1]);",
+      "const v = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);",
+      "const shoff = Number(v.getBigUint64(40, true));",
+      "const shnum = v.getUint16(60, true) || Number(v.getBigUint64(shoff + 32, true));",
+      "for (let i = 0; i < shnum; i++) {",
+      "  const at = shoff + i * 64;",
+      "  if (v.getUint32(at + 4, true) !== 2) continue;",
+      "  const symOff = Number(v.getBigUint64(at + 24, true));",
+      "  const symBytes = Number(v.getBigUint64(at + 32, true));",
+      "  for (let s = 1; s < symBytes / 24; s++) {",
+      "    if ((buf[symOff + s * 24 + 4] & 0x0f) === 3) {",
+      "      v.setUint16(symOff + s * 24 + 6, 0, true);",
+      "      break;",
+      "    }",
+      "  }",
+      "}",
+      "fs.writeFileSync(process.argv[1], buf);",
+      '\' "$out"',
+      "",
+    ].join("\n");
+
+    const corruptBfd1 = join(binOnlyCorrupt, "ld.bfd");
+    const corruptBfd2 = join(binWithFallback, "ld.bfd");
+    await writeFile(corruptBfd1, corruptScript);
+    await writeFile(corruptBfd2, corruptScript);
+    await chmod(corruptBfd1, 0o755);
+    await chmod(corruptBfd2, 0o755);
+    await symlink(realBfd, join(binWithFallback, "ld"));
+
+    // 1. With only the corrupt linker on PATH, emit must fail loudly instead of
+    // silently writing an ELF object with SHN_UNDEF STT_SECTION symbols.
+    let failedMessage = "";
+    try {
+      await emit(dir, program(), {
+        outputs: 1,
+        optLevel: "2",
+        codegenThreads: 4,
+        env: { ...process.env, PATH: binOnlyCorrupt },
+        name: "corrupt-only",
+      });
+    } catch (error) {
+      failedMessage = String((error as { stderr?: string }).stderr ?? error);
+    }
+    expect(failedMessage).toContain("object_merge_failed");
+    expect(failedMessage).toContain("invalid STT_SECTION symbol");
+
+    // 2. With a healthy fallback `ld` also on PATH, emit rejects the corrupt
+    // `ld.bfd` output, retries with `ld`, and produces a runnable executable.
+    const [recoveredObj] = await emit(dir, program(), {
+      outputs: 1,
+      optLevel: "2",
+      codegenThreads: 4,
+      env: { ...process.env, PATH: binWithFallback },
+      name: "corrupt-fallback",
+    });
+    expect(await exitCode(dir, [recoveredObj!], "corrupt-fallback-exe")).toBe(expectedExit());
   });
 });
