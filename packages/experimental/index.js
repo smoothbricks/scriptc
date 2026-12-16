@@ -242,7 +242,7 @@ export function posixBindUnixListener(_path, _modeOctal, _backlog) {
 export function posixConnectUnix(_path, _nonblock) {
   return noPosixIntrinsic("posixConnectUnix");
 }
-export function posixAcceptUnix(_listener, _outMeta3) {
+export function posixAcceptUnix(_listener, _outPeerUidPid2) {
   return noPosixIntrinsic("posixAcceptUnix");
 }
 export function posixPeerCredUnix(_fd, _outUidPid2) {
