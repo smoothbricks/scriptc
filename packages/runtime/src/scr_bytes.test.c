@@ -420,12 +420,35 @@ void scr_bytes_test_external_ptr_views(void) {
   scr_bytes_release(dv);
   scr_bytes_release(sub);
 
-  /* Repoint in place to a second external buffer of different length. */
+  /* Repoint in place to a second external buffer of different length:
+   * derived views from `first` are detached. */
+  ScrBytes *old_sub = scr_bytes_subarray(view, 0, 4);
+  ScrBytes *old_dv = scr_dataview_new(view, 0, true, 4);
+  assert(old_sub->len == 4 && old_dv->len == 4);
+  scr_bytes_update_external(view, (uint64_t)(uintptr_t)second, 12);
+  assert(old_sub->len == 0 && old_dv->len == 0);
+  scr_bytes_release(old_dv);
+  scr_bytes_release(old_sub);
+  assert(view->external && view->data == second && view->len == 12);
+
+  /* Monotonic in-place growth at the same base preserves existing derived views
+   * (wasm32 linear memory growth semantics). */
+  ScrBytes *grow_sub = scr_bytes_subarray(view, 2, 6);
+  ScrBytes *grow_dv = scr_dataview_new(view, 4, true, 8);
+  assert(grow_sub->len == 4 && grow_dv->len == 8);
   scr_bytes_update_external(view, (uint64_t)(uintptr_t)second, sizeof second);
   assert(view->external && view->data == second && view->len == sizeof second);
+  assert(grow_sub->len == 4 && grow_sub->data == second + 2 && scr_bytes_get(grow_sub, 0) == 0x82);
+  assert(grow_dv->len == 8 && grow_dv->data == second + 4);
   assert(scr_bytes_get(view, 0) == 0x80 && scr_bytes_get(view, 23) == 0x97);
   scr_bytes_set(view, 23, 0x42);
   assert(second[23] == 0x42);
+
+  /* Shrinking in place at the same base detaches derived views. */
+  scr_bytes_update_external(view, (uint64_t)(uintptr_t)second, 8);
+  assert(grow_sub->len == 0 && grow_dv->len == 0);
+  scr_bytes_release(grow_dv);
+  scr_bytes_release(grow_sub);
 
   /* Zero-length external view (even with addr 0) is valid and never dereferences. */
   ScrBytes *empty = scr_bytes_from_ptr(0, 0);

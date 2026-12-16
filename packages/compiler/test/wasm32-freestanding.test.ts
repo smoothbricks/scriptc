@@ -1735,4 +1735,90 @@ export function runHealthy(x: number): number {
       await rm(dir, { recursive: true, force: true });
     }
   }, 60_000);
+
+  test("wasm32 monotonic updateExternalBytesView preserves derived subarrays and externalBytesView OOM is catchable", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-wasm32-extview-"));
+    try {
+      const entry = join(dir, "extview.ts");
+      const outWasm = join(dir, "extview.wasm");
+      await linkExperimental(dir);
+      await writeFile(
+        entry,
+        `
+import {
+  externalBytesView,
+  updateExternalBytesView,
+  wasmLinearMemoryView,
+  wasmMemoryGrow,
+  wasmMemorySize,
+} from "@scriptc/experimental";
+
+const linear = wasmLinearMemoryView();
+
+function byteLen(b: Uint8Array): number {
+  return b.byteLength;
+}
+
+export function testMonotonicGrow(ptr: number): number {
+  const beforeLen = linear.byteLength;
+  const sub = linear.subarray(ptr, ptr + 8);
+  sub[0] = 0x41;
+  sub[7] = 0x5a;
+  if (wasmMemoryGrow(1) < 0) return -1;
+  const afterLen = wasmMemorySize() * 65536;
+  updateExternalBytesView(linear, 0, afterLen);
+  if (byteLen(linear) !== afterLen || afterLen <= beforeLen) return -2;
+  // Derived subarray must stay live across monotonic same-base growth.
+  if (byteLen(sub) !== 8) return -3;
+  if (sub[0] !== 0x41 || sub[7] !== 0x5a) return -4;
+  sub[1] = 0x42;
+  if (linear[ptr + 1] !== 0x42) return -5;
+  // Shrinking detaches derived subarrays.
+  updateExternalBytesView(linear, 0, beforeLen);
+  if (byteLen(sub) !== 0) return -6;
+  updateExternalBytesView(linear, 0, afterLen);
+  return 1;
+}
+
+export function testExternalViewsOom(count: number): number {
+  const views: Uint8Array[] = [];
+  try {
+    for (let i = 0; i < count; i++) {
+      views.push(externalBytesView(0n, 0));
+    }
+    return 0;
+  } catch (e) {
+    if (!(e instanceof RangeError)) return -10;
+    return 42;
+  }
+}
+`,
+      );
+
+      const res = await compile(entry, {
+        target: "wasm32",
+        outputKind: "wasm",
+        outDir: dir,
+        outPath: outWasm,
+        wasmImportMemory: true,
+      });
+      expect(res.ok, res.ok ? "" : res.diagnostics.map((d) => d.message).join("\n")).toBe(true);
+
+      const mod = new WebAssembly.Module(new Uint8Array(await readFile(outWasm)));
+      const mem = new WebAssembly.Memory({ initial: 4, maximum: 8 });
+      const inst = new WebAssembly.Instance(mod, { env: { memory: mem } });
+      const { testMonotonicGrow, testExternalViewsOom } = inst.exports as {
+        testMonotonicGrow: (ptr: number) => number;
+        testExternalViewsOom: (count: number) => number;
+      };
+
+      expect(testMonotonicGrow(1024)).toBe(1);
+      // Exhaust all remaining pages so externalBytesView(0n, 0) hits borrow-table/heap OOM cleanly.
+      const remaining = 8 - mem.buffer.byteLength / 65536;
+      if (remaining > 0) mem.grow(remaining);
+      expect(testExternalViewsOom(100_000)).toBe(42);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
