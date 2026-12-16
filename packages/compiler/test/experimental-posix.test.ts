@@ -534,6 +534,7 @@ posixClose(fFd);
 const chmodRc = posixChmod(filePath, 0o640);
 const rFd = posixOpenFile(filePath, POSIX_O_RDONLY | POSIX_O_CLOEXEC, 0);
 if (!posixIsOk(rFd)) throw new Error("reopen failed: " + rFd);
+const rdonlyFileAsShmRc = posixVerifySharedMemFd(rFd);
 const readBuf = new Uint8Array(32);
 const readN = posixRead(rFd, readBuf, 4, payload.length);
 const readText = new TextDecoder().decode(readBuf.subarray(4, 4 + readN));
@@ -811,6 +812,7 @@ console.log(
       fileAsLockOk,
       zeroByteFileAsShmNeg,
       nonEmptyFileAsShmOk,
+      rdonlyFileAsShmRc,
       fileAsSockNeg,
       fileAsListenerNeg,
       streamAsListenerNeg,
@@ -911,6 +913,7 @@ console.log(
             fileAsLockOk: true,
             zeroByteFileAsShmNeg: true,
             nonEmptyFileAsShmOk: true,
+            rdonlyFileAsShmRc: -osConstants.errno.EACCES,
             fileAsSockNeg: true,
             fileAsListenerNeg: true,
             streamAsListenerNeg: true,
