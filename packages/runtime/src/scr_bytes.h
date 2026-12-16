@@ -232,10 +232,13 @@ void scr_ffi_borrow_detach(uint32_t family, uint64_t owner);
  * Derived views (subarray, DataView, TypedArray over .buffer) join the
  * mapping's borrow family and are detached together before munmap(). +1. */
 ScrBytes *scr_bytes_mmap_view(void *data, size_t len);
-/* Validates an mmap root view and detaches it along with every derived view.
- * Returns 1 when a live mapping was detached (*addr_out and *len_out populated),
+/* Validates an mmap root view without detaching it yet.
+ * Returns 1 when a live mapping is registered (*addr_out and *len_out populated),
  * 0 when already detached/empty, or -1 if `view` is not a valid mmap root. */
-int scr_bytes_mmap_detach(ScrBytes *view, void **addr_out, size_t *len_out);
+int scr_bytes_mmap_lookup(const ScrBytes *view, void **addr_out, size_t *len_out);
+/* Detaches the mmap root view and every derived view registered under `addr`
+ * after munmap() has succeeded. */
+void scr_bytes_mmap_commit_detach(void *addr);
 ScrDyn *scr_ffi_memory_module(ScrDyn *catalog);
 ScrDyn *scr_ffi_argument(ScrDyn *value, ScrStr *type);
 

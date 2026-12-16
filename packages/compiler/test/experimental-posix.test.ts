@@ -152,6 +152,7 @@ export function rejectedBrands(
   const rawStr = "/tmp/foo";
   const rawBuf = new Uint8Array(16);
   const emptyI32 = new Int32Array(4);
+  const emptyU32 = new Uint32Array(2);
   const maybePath = posixAbsPath(rawStr);
   const maybeFd = posixVerifyFd(rawNum);
   const maybeSock = posixVerifyUnixSocketFd(rawNum);
@@ -164,9 +165,11 @@ export function rejectedBrands(
   // @ts-expect-error UnixListenerFd is not UnixSocketFd
   posixSendmsgUnix(listener, rawBuf, 0, 1, emptyI32, 0);
   // @ts-expect-error PosixFd is not UnixListenerFd
-  posixAcceptUnix(fd, emptyI32);
+  posixAcceptUnix(fd, emptyU32);
   // @ts-expect-error UnixSocketFd is not UnixListenerFd
-  posixAcceptUnix(sock, emptyI32);
+  posixAcceptUnix(sock, emptyU32);
+  // @ts-expect-error Int32Array is not Uint32Array for unsigned peer credentials
+  posixAcceptUnix(listener, emptyI32);
   // @ts-expect-error raw string is not PosixAbsPath
   posixOpenFile(rawStr, POSIX_O_RDONLY, 0);
   // @ts-expect-error unnarrowed PosixAbsPath | undefined is not PosixAbsPath
@@ -189,7 +192,7 @@ export function rejectedBrands(
     posixSendmsgUnix(maybeSock, rawBuf, 0, 1, emptyI32, 0);
   }
   if (posixIsOk(maybeListener)) {
-    const accepted = posixAcceptUnix(maybeListener, emptyI32);
+    const accepted = posixAcceptUnix(maybeListener, emptyU32);
     if (posixIsOk(accepted)) posixClose(accepted);
   }
   const shm = posixShmCreateAnon(4096);
@@ -472,6 +475,15 @@ if (mode === "child-stdio-pipe") {
   process.exit(0);
 }
 
+if (mode === "child-unconnected-sock") {
+  const rawSock = Number(process.argv[3]!) | 0;
+  const sockRes = posixVerifyUnixSocketFd(rawSock);
+  const fdRes = posixVerifyFd(rawSock);
+  if (posixIsOk(fdRes)) posixClose(fdRes);
+  console.log(JSON.stringify({ unconnectedSockRc: sockRes }));
+  process.exit(0);
+}
+
 // ── Parent test driver ────────────────────────────────────────────────
 const workDir = process.argv[3]!;
 const selfPath = mustAbs(process.execPath);
@@ -492,8 +504,9 @@ const fFd = posixOpenFile(
 );
 if (!posixIsOk(fFd)) throw new Error("openFile failed: " + fFd);
 const cloexecInitial = posixGetCloexec(fFd);
-// Verify file FD admission: LockFd succeeds, UnixSocketFd & UnixListenerFd reject!
+// Verify file FD admission: LockFd succeeds, 0-byte file rejects SharedMemFd, UnixSocketFd & UnixListenerFd reject!
 const fileAsLockOk = posixIsOk(posixVerifyLockFd(fFd));
+const zeroByteFileAsShmNeg = !posixIsOk(posixVerifySharedMemFd(fFd));
 const fileAsSockNeg = !posixIsOk(posixVerifyUnixSocketFd(fFd));
 const fileAsListenerNeg = !posixIsOk(posixVerifyUnixListenerFd(fFd));
 
@@ -507,11 +520,12 @@ const cloexecRestored = posixGetCloexec(dupFd);
 const nonblockRc = posixSetNonblock(dupFd, 1);
 const payload = new TextEncoder().encode("HELLO_POSIX_WORLD");
 const wrote = posixWrite(fFd, payload, 0, payload.length);
+const nonEmptyFileAsShmOk = posixIsOk(posixVerifySharedMemFd(fFd));
 
-// posixExecReplace failure must return -ENOENT AND rollback FD_CLOEXEC on dupFd!
+// posixExecReplace failure with duplicate FDs [dupFd, dupFd] must return -ENOENT AND rollback FD_CLOEXEC to 1!
 const missingBin = mustAbs("/nonexistent/scriptc-posix-missing-bin");
-const badExecInherit = new Int32Array([dupFd]);
-const badExecRc = posixExecReplace(missingBin, packNul(["missing"]), 1, badExecInherit, 1);
+const badExecInherit = new Int32Array([dupFd, dupFd]);
+const badExecRc = posixExecReplace(missingBin, packNul(["missing"]), 1, badExecInherit, 2);
 const cloexecAfterFailedExec = posixGetCloexec(dupFd);
 
 posixClose(dupFd);
@@ -564,12 +578,15 @@ const streamAsShmNeg = !posixIsOk(posixVerifySharedMemFd(parentSock));
 
 const shmFd = posixShmCreateAnon(4096);
 if (!posixIsOk(shmFd)) throw new Error("shmCreateAnon failed: " + shmFd);
+// Requesting a mapping larger than backing st_size must fail safely with a 0-length view (never SIGBUS).
+const oversizeView = posixMmapShared(shmFd, 8192);
+const oversizeMmapZeroLen = oversizeView.byteLength === 0;
 const shmView = posixMmapShared(shmFd, 4096);
 const shmDv = new DataView(shmView.buffer, shmView.byteOffset, shmView.byteLength);
 const shmSub = shmView.subarray(8, 12);
 shmDv.setUint32(0, 0x12345678, true);
 
-// Nonexistent binary spawn must return -ENOENT cleanly
+// Nonexistent binary spawn must return -ENOENT cleanly, and closed inheritFd must fail fast with -EBADF
 const badSpawnStdio = new Int32Array(3);
 const emptyBytes = new Uint8Array(0);
 const emptyI32 = new Int32Array(0);
@@ -581,6 +598,21 @@ const badSpawnRc = posixSpawnInheriting(
   -1,
   emptyI32,
   0,
+  POSIX_STDIO_NULL,
+  badSpawnStdio,
+);
+const tempClosedDup = posixDup(shmFd);
+if (!posixIsOk(tempClosedDup)) throw new Error("dup for closed test failed: " + tempClosedDup);
+const closedFdNum: number = tempClosedDup;
+posixClose(tempClosedDup);
+const closedInheritSpawnRc = posixSpawnInheriting(
+  selfPath,
+  packNul([process.execPath, "child-stdio-pipe"]),
+  2,
+  emptyBytes,
+  -1,
+  new Int32Array([closedFdNum]),
+  1,
   POSIX_STDIO_NULL,
   badSpawnStdio,
 );
@@ -642,13 +674,13 @@ const client = posixConnectUnix(sockPath, 1);
 if (!posixIsOk(client)) throw new Error("connectUnix failed: " + client);
 
 const acceptPoll = posixPollFd(listener, POSIX_POLLIN, 5000);
-const peerMeta = new Int32Array(2);
+const peerMeta = new Uint32Array(2);
 const accepted = posixAcceptUnix(listener, peerMeta);
 if (!posixIsOk(accepted)) throw new Error("acceptUnix failed: " + accepted);
 const acceptUidOk = peerMeta[0] === uid;
 const acceptPidOk = peerMeta[1] === pid;
 
-const cred = new Int32Array(2);
+const cred = new Uint32Array(2);
 const credRc = posixPeerCredUnix(client, cred);
 const credUidOk = credRc === 0 && cred[0] === uid;
 const credPidOk = credRc === 0 && cred[1] === pid;
@@ -777,13 +809,17 @@ console.log(
       absValidOk,
       badVerifyFdNeg,
       fileAsLockOk,
+      zeroByteFileAsShmNeg,
+      nonEmptyFileAsShmOk,
       fileAsSockNeg,
       fileAsListenerNeg,
       streamAsListenerNeg,
       streamAsShmNeg,
+      oversizeMmapZeroLen,
       listenerVerifyOk,
       listenerAsSockNeg,
       badSpawnNeg: !posixIsOk(badSpawnRc),
+      closedInheritSpawnRc,
       badExecNeg: badExecRc < 0,
       cloexecAfterFailedExec,
     },
@@ -873,13 +909,17 @@ console.log(
             absValidOk: true,
             badVerifyFdNeg: true,
             fileAsLockOk: true,
+            zeroByteFileAsShmNeg: true,
+            nonEmptyFileAsShmOk: true,
             fileAsSockNeg: true,
             fileAsListenerNeg: true,
             streamAsListenerNeg: true,
             streamAsShmNeg: true,
+            oversizeMmapZeroLen: true,
             listenerVerifyOk: true,
             listenerAsSockNeg: true,
             badSpawnNeg: true,
+            closedInheritSpawnRc: -osConstants.errno.EBADF,
             badExecNeg: true,
             cloexecAfterFailedExec: 1,
           },
@@ -943,6 +983,33 @@ console.log(
             childStdout: "STDOUT:CUSTOM_ENV_OK",
             childStderr: "STDERR:OK",
           },
+        });
+
+        // Also verify posixVerifyUnixSocketFd rejects a non-listening, unconnected AF_UNIX SOCK_STREAM socket with -ENOTCONN.
+        const helperC = join(dir, "unconnected_sock.c");
+        const helperBin = join(dir, "unconnected_sock");
+        await writeFile(
+          helperC,
+          `#include <stdio.h>
+#include <sys/socket.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  if (argc < 3) return 2;
+  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) return 3;
+  char fd_str[32];
+  snprintf(fd_str, sizeof fd_str, "%d", fd);
+  char *next_argv[] = { argv[1], argv[2], fd_str, NULL };
+  execv(argv[1], next_argv);
+  return 4;
+}
+`,
+        );
+        await execFileAsync("clang", [helperC, "-o", helperBin]);
+        const unconn = await execFileAsync(helperBin, [outExe, "child-unconnected-sock"]);
+        expect(unconn.stderr).toBe("");
+        expect(JSON.parse(unconn.stdout.trim())).toEqual({
+          unconnectedSockRc: -osConstants.errno.ENOTCONN,
         });
       } finally {
         await rm(dir, { recursive: true, force: true });

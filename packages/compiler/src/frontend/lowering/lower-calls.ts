@@ -17663,6 +17663,7 @@ function lowerReboundRequireCall(lowerer: Lowerer, expr: ts.CallExpression): IrE
 }
 
 const BYTES_I32: IrType = bytesOf("i32");
+const BYTES_U32: IrType = bytesOf("u32");
 
 const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
   ExperimentalMember,
@@ -17693,8 +17694,8 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
     { fn: "posix.bindUnixListener", argTypes: [STRING, F64, F64], result: F64 },
   ],
   ["posixConnectUnix", { fn: "posix.connectUnix", argTypes: [STRING, F64], result: F64 }],
-  ["posixAcceptUnix", { fn: "posix.acceptUnix", argTypes: [F64, BYTES_I32], result: F64 }],
-  ["posixPeerCredUnix", { fn: "posix.peerCredUnix", argTypes: [F64, BYTES_I32], result: F64 }],
+  ["posixAcceptUnix", { fn: "posix.acceptUnix", argTypes: [F64, BYTES_U32], result: F64 }],
+  ["posixPeerCredUnix", { fn: "posix.peerCredUnix", argTypes: [F64, BYTES_U32], result: F64 }],
   [
     "posixSendmsgUnix",
     { fn: "posix.sendmsgUnix", argTypes: [F64, BYTES_U8, F64, F64, BYTES_I32, F64], result: F64 },

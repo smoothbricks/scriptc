@@ -647,7 +647,7 @@ ScrBytes *scr_bytes_mmap_view(void *data, size_t len) {
   return view;
 }
 
-int scr_bytes_mmap_detach(ScrBytes *view, void **addr_out, size_t *len_out) {
+int scr_bytes_mmap_lookup(const ScrBytes *view, void **addr_out, size_t *len_out) {
   if (!view || !view->external || view->backing != NULL || view->elem != SCR_BYTES_U8) {
     return -1;
   }
@@ -665,8 +665,11 @@ int scr_bytes_mmap_detach(ScrBytes *view, void **addr_out, size_t *len_out) {
   if (!found) return -1;
   *addr_out = (void *)view->data;
   *len_out = view->len;
-  scr_ffi_borrow_detach(SCR_BORROW_FAMILY_MMAP, owner);
   return 1;
+}
+
+void scr_bytes_mmap_commit_detach(void *addr) {
+  scr_ffi_borrow_detach(SCR_BORROW_FAMILY_MMAP, (uint64_t)(uintptr_t)addr);
 }
 
 ScrBytes *scr_bytes_new(ScrBytesElem elem, double n) {

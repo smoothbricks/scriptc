@@ -2,6 +2,7 @@ import { BOOL, BYTES_U8, F64, STRING, bytesOf } from "../ir.js";
 import { defineLibFnSignatures } from "./shared.js";
 
 const BYTES_I32 = bytesOf("i32");
+const BYTES_U32 = bytesOf("u32");
 
 /** The raw POSIX syscall builtin call slots (@scriptc/experimental).
  * Every builtin here is @nothrow: errors return negative -errno (or a
@@ -31,8 +32,8 @@ export const posixSignatures = defineLibFnSignatures({
   "posix.socketpairUnix": { argTypes: [BYTES_I32], result: F64 },
   "posix.bindUnixListener": { argTypes: [STRING, F64, F64], result: F64 },
   "posix.connectUnix": { argTypes: [STRING, F64], result: F64 },
-  "posix.acceptUnix": { argTypes: [F64, BYTES_I32], result: F64 },
-  "posix.peerCredUnix": { argTypes: [F64, BYTES_I32], result: F64 },
+  "posix.acceptUnix": { argTypes: [F64, BYTES_U32], result: F64 },
+  "posix.peerCredUnix": { argTypes: [F64, BYTES_U32], result: F64 },
   "posix.sendmsgUnix": { argTypes: [F64, BYTES_U8, F64, F64, BYTES_I32, F64], result: F64 },
   "posix.recvmsgUnix": {
     argTypes: [F64, BYTES_U8, F64, F64, BYTES_I32, F64, BYTES_I32],
