@@ -12199,7 +12199,19 @@ export function stripPhantomBrand(type: ts.Type, checker: ts.TypeChecker): ts.Ty
   return nonBrand[0]!;
 }
 
-function isPhantomMarkerPart(part: ts.Type, ctx: TypeMapperCtx): boolean {
+function isPhantomBrandPropName(prop: ts.Symbol, checker: ts.TypeChecker): boolean {
+  const name = ts.symbolName(prop);
+  if (name.startsWith("__@")) {
+    return symbolBrandKey(prop, checker)?.runtime === false;
+  }
+  return name.startsWith("__hts_") || name.startsWith("~") || name === "__brand";
+}
+
+function isPhantomMarkerPart(
+  part: ts.Type,
+  ctx: TypeMapperCtx,
+  requirePhantomBrandKey: boolean,
+): boolean {
   const { checker, resolveTypeParamTs } = ctx;
   const markerValue = (value: ts.Type, seen = new Set<ts.Type>()): boolean => {
     if (
@@ -12263,9 +12275,11 @@ function isPhantomMarkerPart(part: ts.Type, ctx: TypeMapperCtx): boolean {
     checker.getConstructSignatures(part).length > 0 ||
     checker.getIndexInfosOfType(part).length > 0 ||
     (partSym !== undefined && (partSym.flags & ts.SymbolFlags.Class) !== 0) ||
+    (requirePhantomBrandKey && props.length === 0) ||
     props.some(
       (prop) =>
         (prop.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)) !== 0 ||
+        (requirePhantomBrandKey && !isPhantomBrandPropName(prop, checker)) ||
         !markerValue(checker.getTypeOfSymbol(prop)),
     )
   ) {
@@ -12309,7 +12323,7 @@ function mapBrandedPrimitiveIntersection(widened: ts.Type, ctx: TypeMapperCtx): 
       primitive = mappedPrimitive;
       continue;
     }
-    if (!isPhantomMarkerPart(part, ctx)) return null;
+    if (!isPhantomMarkerPart(part, ctx, false)) return null;
     markerParts++;
   }
   return primitive && markerParts > 0 ? primitive : null;
@@ -12372,7 +12386,7 @@ function mapBrandedBytesIntersection(widened: ts.Type, ctx: TypeMapperCtx): IrTy
       bytes = mappedBytes;
       continue;
     }
-    if (!isPhantomMarkerPart(part, ctx)) return null;
+    if (!isPhantomMarkerPart(part, ctx, true)) return null;
     markerParts++;
   }
   return bytes && markerParts > 0 ? bytes : null;

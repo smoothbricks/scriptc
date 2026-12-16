@@ -637,6 +637,38 @@ void scr_ffi_borrow_detach(uint32_t family, uint64_t owner) {
   scr_borrow_drop_empty();
 }
 
+#define SCR_BORROW_FAMILY_MMAP UINT32_MAX
+
+ScrBytes *scr_bytes_mmap_view(void *data, size_t len) {
+  if (!data || len == 0) return scr_bytes_from_ptr(0, 0);
+  ScrBytes *view = scr_bytes_from_ptr((uint64_t)(uintptr_t)data, len);
+  if (!view) return NULL;
+  scr_borrow_add(view, SCR_BORROW_FAMILY_MMAP, (uint64_t)(uintptr_t)data);
+  return view;
+}
+
+int scr_bytes_mmap_detach(ScrBytes *view, void **addr_out, size_t *len_out) {
+  if (!view || !view->external || view->backing != NULL || view->elem != SCR_BYTES_U8) {
+    return -1;
+  }
+  if (view->len == 0) return 0;
+  if (!view->borrowed) return -1;
+  uint64_t owner = (uint64_t)(uintptr_t)view->data;
+  bool found = false;
+  for (size_t i = 0; i < scr_borrows_len; i++) {
+    if (scr_borrows[i].view == view && scr_borrows[i].family == SCR_BORROW_FAMILY_MMAP &&
+        scr_borrows[i].owner == owner) {
+      found = true;
+      break;
+    }
+  }
+  if (!found) return -1;
+  *addr_out = (void *)view->data;
+  *len_out = view->len;
+  scr_ffi_borrow_detach(SCR_BORROW_FAMILY_MMAP, owner);
+  return 1;
+}
+
 ScrBytes *scr_bytes_new(ScrBytesElem elem, double n) {
   /* ToIndex: NaN → 0, truncate toward zero; a negative or > 2^53-1 result
    * throws Node's RangeError ("Invalid typed array length: -1"). A

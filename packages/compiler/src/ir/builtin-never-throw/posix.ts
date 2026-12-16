@@ -4,6 +4,12 @@ import type { IrLibFn } from "../builtin-signatures.js";
  * negative -errno (or a 0-length external view for posix.mmapShared). */
 export const posixNeverThrow: readonly IrLibFn[] = [
   "posix.sigusr1",
+  "posix.isAbsPath",
+  "posix.verifyFd",
+  "posix.verifyUnixSocketFd",
+  "posix.verifyUnixListenerFd",
+  "posix.verifySharedMemFd",
+  "posix.verifyLockFd",
   "posix.close",
   "posix.dup",
   "posix.setCloexec",

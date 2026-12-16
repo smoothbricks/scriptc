@@ -156,8 +156,9 @@ const PURE_NON_REENTRANT_EXPR_KINDS: ReadonlySet<IrExpr["kind"]> = new Set<IrExp
   "promiseWithResolvers",
 ]);
 
-/** Fast cached check for whether any function in `mod` directly invokes
- * `experimental.updateExternalBytesView`. */
+/** Fast cached check for whether any function in `mod` directly mutates
+ * external byte-view headers (`experimental.updateExternalBytesView` or
+ * `posix.munmapShared`, which detaches the mmap root and derived views). */
 export function hasExternalBytesViewMutation(mod: IrModule): boolean {
   const cached = externalMutationCache.get(mod);
   if (cached !== undefined) return cached;
@@ -165,7 +166,10 @@ export function hasExternalBytesViewMutation(mod: IrModule): boolean {
   for (const fn of mod.functions) {
     everyStmtList(fn.body, {
       expr: (e) => {
-        if (e.kind === "intrinsic" && e.name === "experimental.updateExternalBytesView") {
+        if (
+          (e.kind === "intrinsic" && e.name === "experimental.updateExternalBytesView") ||
+          (e.kind === "libCall" && e.fn === "posix.munmapShared")
+        ) {
           found = true;
           return false;
         }

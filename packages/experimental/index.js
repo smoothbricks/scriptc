@@ -140,46 +140,55 @@ export const POSIX_STDIO_INHERIT = 0;
 export const POSIX_STDIO_NULL = 1;
 export const POSIX_STDIO_PIPE = 2;
 
-export const POSIX_SIGTERM = 15;
-export const POSIX_SIGKILL = 9;
-export const POSIX_SIGINT = 2;
 export const POSIX_SIGHUP = 1;
+export const POSIX_SIGINT = 2;
+export const POSIX_SIGQUIT = 3;
+export const POSIX_SIGKILL = 9;
+export const POSIX_SIGPIPE = 13;
+export const POSIX_SIGALRM = 14;
+export const POSIX_SIGTERM = 15;
 export const POSIX_SIGUSR1 = osConstants.signals.SIGUSR1 ?? 10;
 
 export const POSIX_STDIN_FD = 0;
 export const POSIX_STDOUT_FD = 1;
 export const POSIX_STDERR_FD = 2;
 
-export function posixFd(fd) {
-  return fd;
+export function posixIsOk(result) {
+  return result >= 0;
 }
-export function unixSocketFd(fd) {
-  return fd;
-}
-export function unixListenerFd(fd) {
-  return fd;
-}
-export function sharedMemFd(fd) {
-  return fd;
-}
-export function lockFd(fd) {
-  return fd;
-}
-export function pidFd(fd) {
-  return fd;
-}
-export function childPid(pid) {
-  return pid;
-}
-export function posixSignal(sig) {
-  return sig;
+export function posixIsErr(result) {
+  return result < 0;
 }
 export function posixAbsPath(path) {
+  if (
+    typeof path !== "string" ||
+    path.length === 0 ||
+    path.charCodeAt(0) !== 47 ||
+    path.includes("\0")
+  ) {
+    return undefined;
+  }
   return path;
 }
 
 function noPosixIntrinsic(name) {
   throw new Error(`${name} needs a scriptc build: raw POSIX syscalls are unavailable`);
+}
+
+export function posixVerifyFd(_rawFd) {
+  return noPosixIntrinsic("posixVerifyFd");
+}
+export function posixVerifyUnixSocketFd(_rawFd) {
+  return noPosixIntrinsic("posixVerifyUnixSocketFd");
+}
+export function posixVerifyUnixListenerFd(_rawFd) {
+  return noPosixIntrinsic("posixVerifyUnixListenerFd");
+}
+export function posixVerifySharedMemFd(_rawFd) {
+  return noPosixIntrinsic("posixVerifySharedMemFd");
+}
+export function posixVerifyLockFd(_rawFd) {
+  return noPosixIntrinsic("posixVerifyLockFd");
 }
 
 export function posixClose(_fd) {

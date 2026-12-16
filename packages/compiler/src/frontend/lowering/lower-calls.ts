@@ -17732,6 +17732,11 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
   ExperimentalMember,
   { readonly fn: IrLibFn; readonly argTypes: readonly IrType[]; readonly result: IrType }
 > = new Map([
+  ["posixVerifyFd", { fn: "posix.verifyFd", argTypes: [F64], result: F64 }],
+  ["posixVerifyUnixSocketFd", { fn: "posix.verifyUnixSocketFd", argTypes: [F64], result: F64 }],
+  ["posixVerifyUnixListenerFd", { fn: "posix.verifyUnixListenerFd", argTypes: [F64], result: F64 }],
+  ["posixVerifySharedMemFd", { fn: "posix.verifySharedMemFd", argTypes: [F64], result: F64 }],
+  ["posixVerifyLockFd", { fn: "posix.verifyLockFd", argTypes: [F64], result: F64 }],
   ["posixClose", { fn: "posix.close", argTypes: [F64], result: F64 }],
   ["posixDup", { fn: "posix.dup", argTypes: [F64], result: F64 }],
   ["posixSetCloexec", { fn: "posix.setCloexec", argTypes: [F64, F64], result: F64 }],
@@ -17798,22 +17803,20 @@ function lowerExperimentalPosixCall(
   expr: ts.CallExpression,
   loc: SrcLoc,
 ): IrExpr | null {
-  if (
-    expMember === "posixFd" ||
-    expMember === "unixSocketFd" ||
-    expMember === "unixListenerFd" ||
-    expMember === "sharedMemFd" ||
-    expMember === "lockFd" ||
-    expMember === "pidFd" ||
-    expMember === "childPid" ||
-    expMember === "posixSignal"
-  ) {
+  if (expMember === "posixIsOk" || expMember === "posixIsErr") {
     const nodes = expr.arguments.nodes;
     if (nodes.length !== 1 || ts.isSpreadElement(nodes[0]!))
       lowerer.noLowering(`${expMember} requires 1 numeric argument`, expr);
     const arg = lowerer.lowerExprExpecting(nodes[0]!, F64);
     if (arg.type.kind !== "f64") lowerer.noLowering(`${expMember} argument must be a number`, expr);
-    return arg;
+    return {
+      kind: "bin",
+      op: expMember === "posixIsOk" ? ">=" : "<",
+      left: arg,
+      right: { kind: "numLit", value: 0, type: F64, loc },
+      type: BOOL,
+      loc,
+    };
   }
   if (expMember === "posixAbsPath") {
     const nodes = expr.arguments.nodes;
@@ -17822,7 +17825,43 @@ function lowerExperimentalPosixCall(
     const arg = lowerer.lowerExprExpecting(nodes[0]!, STRING);
     if (arg.type.kind !== "string")
       lowerer.noLowering(`posixAbsPath argument must be a string`, expr);
-    return arg;
+    const resultType = lowerer.mapTypeOf(lowerer.typeOf(expr));
+    if (resultType?.kind !== "union")
+      lowerer.noLowering(`posixAbsPath return type must be PosixAbsPath | undefined`, expr);
+    const strTag = lowerer.armTag(resultType.unionId, STRING);
+    const undefTag = lowerer.armTag(resultType.unionId, UNDEFINED_T);
+    if (strTag < 0 || undefTag < 0)
+      lowerer.noLowering(`posixAbsPath return type must be PosixAbsPath | undefined`, expr);
+    const tmp = lowerer.declareHiddenLocal("%posixAbsPath", STRING);
+    const ref = varRef(tmp.id, STRING, loc);
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "varDecl", localId: tmp.id, init: arg, loc }],
+      result: {
+        kind: "ternary",
+        cond: { kind: "libCall", fn: "posix.isAbsPath", args: [ref], type: BOOL, loc },
+        then: {
+          kind: "unionWrap",
+          unionId: resultType.unionId,
+          tag: strTag,
+          value: ref,
+          type: resultType,
+          loc,
+        },
+        else_: {
+          kind: "unionWrap",
+          unionId: resultType.unionId,
+          tag: undefTag,
+          value: { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+          type: resultType,
+          loc,
+        },
+        type: resultType,
+        loc,
+      },
+      type: resultType,
+      loc,
+    };
   }
   const spec = EXPERIMENTAL_POSIX_CALLS.get(expMember);
   if (spec === undefined) return null;

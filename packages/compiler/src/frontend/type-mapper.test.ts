@@ -905,7 +905,7 @@ describe("recursive union collection keys", () => {
     }
   });
 
-  test("erases phantom marker objects on TypedArray intersections to native bytes", async () => {
+  test("erases only phantom brand keys on TypedArray intersections and refuses ordinary runtime literal fields", async () => {
     const dir = mkdtempSync(join(tmpdir(), "scriptc-branded-bytes-"));
     try {
       const entry = join(dir, "branded-bytes.ts");
@@ -913,21 +913,24 @@ describe("recursive union collection keys", () => {
       writeFileSync(
         entry,
         [
+          "declare const SYM_BRAND: unique symbol;",
           "interface PosixBrand<Tags extends string> {",
           "  readonly __hts_posix_brand: { readonly [K in Tags]: true };",
           "}",
           "type MmapSharedView = Uint8Array & PosixBrand<'MmapShared'>;",
+          "type SymBrandedView = Uint8Array & { readonly [SYM_BRAND]: { readonly MmapShared: true } };",
           "type BrandedI32 = Int32Array & PosixBrand<'RingWords'>;",
-          "export function touch(view: MmapSharedView, words: BrandedI32): number {",
+          "export function touch(view: MmapSharedView, sym: SymBrandedView, words: BrandedI32): number {",
           "  const dv = new DataView(view.buffer, view.byteOffset, view.byteLength);",
           "  dv.setUint32(0, 0x11223344, true);",
           "  const sub = view.subarray(0, 4);",
-          "  words[0] = sub[0]! + view.byteLength;",
+          "  words[0] = sub[0]! + view.byteLength + sym.byteLength;",
           "  return words[0]!;",
           "}",
           "const raw = new Uint8Array(16) as MmapSharedView;",
+          "const sym = new Uint8Array(8) as SymBrandedView;",
           "const i32 = new Int32Array(4) as BrandedI32;",
-          "console.log(touch(raw, i32));",
+          "console.log(touch(raw, sym, i32));",
         ].join("\n"),
       );
       const res = await compile(entry, {
@@ -951,8 +954,47 @@ describe("recursive union collection keys", () => {
         const touchFn = ir.functions.find((f) => f.name.endsWith("touch"));
         expect(touchFn).toBeDefined();
         expect(touchFn!.params[0]!.type).toEqual({ kind: "bytes", elem: "u8" });
-        expect(touchFn!.params[1]!.type).toEqual({ kind: "bytes", elem: "i32" });
+        expect(touchFn!.params[1]!.type).toEqual({ kind: "bytes", elem: "u8" });
+        expect(touchFn!.params[2]!.type).toEqual({ kind: "bytes", elem: "i32" });
       }
+
+      // Ordinary runtime literal properties (e.g. `{ readonly version: 1 }`)
+      // and mixed brand+data objects must NOT silently erase to plain BYTES_U8.
+      const badLiteralEntry = join(dir, "bad-literal-bytes.ts");
+      writeFileSync(
+        badLiteralEntry,
+        [
+          "type VersionedBytes = Uint8Array & { readonly version: 1 };",
+          "export function readVersioned(v: VersionedBytes): number { return v.byteLength; }",
+          "console.log(readVersioned(Object.assign(new Uint8Array(4), { version: 1 as const })));",
+        ].join("\n"),
+      );
+      const badLitRes = await compile(badLiteralEntry, {
+        outDir: dir,
+        outPath: join(dir, "bad-literal-bytes.ir.json"),
+        outputKind: "ir",
+        tier: "static-only",
+        keepExports: true,
+      });
+      expect(badLitRes.ok).toBe(false);
+
+      const badMixedEntry = join(dir, "bad-mixed-bytes.ts");
+      writeFileSync(
+        badMixedEntry,
+        [
+          "type MixedBytes = Uint8Array & { readonly __hts_posix_brand: { readonly MmapShared: true }; readonly version: 1 };",
+          "export function readMixed(v: MixedBytes): number { return v.byteLength; }",
+          "console.log(readMixed);",
+        ].join("\n"),
+      );
+      const badMixRes = await compile(badMixedEntry, {
+        outDir: dir,
+        outPath: join(dir, "bad-mixed-bytes.ir.json"),
+        outputKind: "ir",
+        tier: "static-only",
+        keepExports: true,
+      });
+      expect(badMixRes.ok).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

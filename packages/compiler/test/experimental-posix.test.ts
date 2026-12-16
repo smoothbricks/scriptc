@@ -22,9 +22,12 @@ import {
   POSIX_SHUT_RD,
   POSIX_SHUT_RDWR,
   POSIX_SHUT_WR,
+  POSIX_SIGALRM,
   POSIX_SIGHUP,
   POSIX_SIGINT,
   POSIX_SIGKILL,
+  POSIX_SIGPIPE,
+  POSIX_SIGQUIT,
   POSIX_SIGTERM,
   POSIX_SIGUSR1,
   POSIX_STDERR_FD,
@@ -33,16 +36,11 @@ import {
   POSIX_STDIO_NULL,
   POSIX_STDIO_PIPE,
   POSIX_STDOUT_FD,
-  childPid,
-  lockFd,
-  pidFd,
   posixAbsPath,
   posixClose,
-  posixFd,
-  posixSignal,
-  sharedMemFd,
-  unixListenerFd,
-  unixSocketFd,
+  posixIsErr,
+  posixIsOk,
+  posixVerifyFd,
 } from "../../experimental/index.js";
 import { compile } from "../src/index.js";
 
@@ -59,7 +57,7 @@ async function linkWorkspacePackages(dir: string): Promise<void> {
 }
 
 describe("experimental aspect-branded POSIX OS intrinsics", () => {
-  test("Node.js module exports portable constants, identity brand helpers, and throwing stubs", () => {
+  test("Node.js module exports portable constants, validated path/guard helpers, and throwing stubs", () => {
     expect([
       POSIX_O_RDONLY,
       POSIX_O_WRONLY,
@@ -74,23 +72,29 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
     expect([POSIX_SHUT_RD, POSIX_SHUT_WR, POSIX_SHUT_RDWR]).toEqual([0, 1, 2]);
     expect([POSIX_POLLIN, POSIX_POLLOUT, POSIX_POLLERR, POSIX_POLLHUP]).toEqual([1, 2, 4, 8]);
     expect([POSIX_STDIO_INHERIT, POSIX_STDIO_NULL, POSIX_STDIO_PIPE]).toEqual([0, 1, 2]);
-    expect([POSIX_SIGHUP, POSIX_SIGINT, POSIX_SIGKILL, POSIX_SIGTERM]).toEqual([1, 2, 9, 15]);
+    expect([
+      POSIX_SIGHUP,
+      POSIX_SIGINT,
+      POSIX_SIGQUIT,
+      POSIX_SIGKILL,
+      POSIX_SIGPIPE,
+      POSIX_SIGALRM,
+      POSIX_SIGTERM,
+    ]).toEqual([1, 2, 3, 9, 13, 14, 15]);
     expect(POSIX_SIGUSR1).toBe(osConstants.signals.SIGUSR1 ?? 10);
     expect([POSIX_STDIN_FD, POSIX_STDOUT_FD, POSIX_STDERR_FD]).toEqual([0, 1, 2]);
 
-    expect(posixFd(3)).toBe(3);
-    expect(unixSocketFd(4)).toBe(4);
-    expect(unixListenerFd(5)).toBe(5);
-    expect(sharedMemFd(6)).toBe(6);
-    expect(lockFd(7)).toBe(7);
-    expect(pidFd(8)).toBe(8);
-    expect(childPid(9)).toBe(9);
-    expect(posixSignal(15)).toBe(15);
+    expect(posixIsOk(POSIX_STDIN_FD)).toBe(true);
+    expect(posixIsErr(POSIX_STDIN_FD)).toBe(false);
     expect(posixAbsPath("/tmp/x")).toBe("/tmp/x");
-    expect(() => posixClose(posixFd(3))).toThrow(/scriptc build/);
+    expect(posixAbsPath("")).toBeUndefined();
+    expect(posixAbsPath("rel/path")).toBeUndefined();
+    expect(posixAbsPath("/a\0b")).toBeUndefined();
+    expect(() => posixVerifyFd(3)).toThrow(/scriptc build/);
+    expect(() => posixClose(POSIX_STDIN_FD)).toThrow(/scriptc build/);
   });
 
-  test("enforces phantom aspect branding and subtyping at type-check time with zero DYN fallback", async () => {
+  test("enforces sound phantom aspect branding, narrowing, and subtyping with zero DYN fallback", async () => {
     const dir = await mkdtemp(join(tmpdir(), "scriptc-posix-types-"));
     try {
       await linkWorkspacePackages(dir);
@@ -101,20 +105,22 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
   POSIX_O_RDONLY,
   POSIX_POLLIN,
   POSIX_SIGTERM,
-  childPid,
   posixAbsPath,
   posixAcceptUnix,
   posixClose,
-  posixFd,
+  posixIsErr,
+  posixIsOk,
   posixKill,
   posixMmapShared,
   posixMunmapShared,
   posixOpenFile,
   posixPollFd,
   posixSendmsgUnix,
-  sharedMemFd,
-  unixListenerFd,
-  unixSocketFd,
+  posixShmCreateAnon,
+  posixVerifyFd,
+  posixVerifyUnixListenerFd,
+  posixVerifyUnixSocketFd,
+  type ChildPid,
   type MmapSharedView,
   type PosixFd,
   type UnixListenerFd,
@@ -136,17 +142,25 @@ export function validSubtyping(
   return dv.byteLength + sub.length + rc1 + rc2 + rc3 + rc4;
 }
 
-export function rejectedBrands(): void {
+export function rejectedBrands(
+  fd: PosixFd,
+  listener: UnixListenerFd,
+  sock: UnixSocketFd,
+  child: ChildPid,
+): void {
   const rawNum = 3;
   const rawStr = "/tmp/foo";
   const rawBuf = new Uint8Array(16);
   const emptyI32 = new Int32Array(4);
-  const fd = posixFd(3);
-  const listener = unixListenerFd(4);
-  const sock = unixSocketFd(5);
+  const maybePath = posixAbsPath(rawStr);
+  const maybeFd = posixVerifyFd(rawNum);
+  const maybeSock = posixVerifyUnixSocketFd(rawNum);
+  const maybeListener = posixVerifyUnixListenerFd(rawNum);
 
   // @ts-expect-error raw number is not PosixFd
   posixClose(rawNum);
+  // @ts-expect-error unnarrowed PosixFd | PosixErrno is not PosixFd
+  posixClose(maybeFd);
   // @ts-expect-error UnixListenerFd is not UnixSocketFd
   posixSendmsgUnix(listener, rawBuf, 0, 1, emptyI32, 0);
   // @ts-expect-error PosixFd is not UnixListenerFd
@@ -155,19 +169,35 @@ export function rejectedBrands(): void {
   posixAcceptUnix(sock, emptyI32);
   // @ts-expect-error raw string is not PosixAbsPath
   posixOpenFile(rawStr, POSIX_O_RDONLY, 0);
+  // @ts-expect-error unnarrowed PosixAbsPath | undefined is not PosixAbsPath
+  posixOpenFile(maybePath, POSIX_O_RDONLY, 0);
   // @ts-expect-error raw Uint8Array is not MmapSharedView
   posixMunmapShared(rawBuf);
   // @ts-expect-error raw number is not ChildPid
   posixKill(rawNum, POSIX_SIGTERM);
   // @ts-expect-error raw number is not PosixSignal
-  posixKill(childPid(1), rawNum);
+  posixKill(child, rawNum);
   // @ts-expect-error PosixFd is not SharedMemFd
   posixMmapShared(fd, 4096);
 
-  // Valid calls with admitted brands
-  posixOpenFile(posixAbsPath(rawStr), POSIX_O_RDONLY, 0);
-  const v = posixMmapShared(sharedMemFd(6), 4096);
-  posixMunmapShared(v);
+  // Valid calls after narrowing
+  if (maybePath !== undefined) {
+    const opened = posixOpenFile(maybePath, POSIX_O_RDONLY, 0);
+    if (posixIsOk(opened)) posixClose(opened);
+  }
+  if (!posixIsErr(maybeSock)) {
+    posixSendmsgUnix(maybeSock, rawBuf, 0, 1, emptyI32, 0);
+  }
+  if (posixIsOk(maybeListener)) {
+    const accepted = posixAcceptUnix(maybeListener, emptyI32);
+    if (posixIsOk(accepted)) posixClose(accepted);
+  }
+  const shm = posixShmCreateAnon(4096);
+  if (posixIsOk(shm)) {
+    const v = posixMmapShared(shm, 4096);
+    posixMunmapShared(v);
+    posixClose(shm);
+  }
 }
 `,
       );
@@ -194,11 +224,12 @@ export function rejectedBrands(): void {
         `import {
   POSIX_POLLIN,
   posixClose,
+  posixIsOk,
   posixMmapShared,
   posixMunmapShared,
   posixPollFd,
-  sharedMemFd,
-  unixSocketFd,
+  posixShmCreateAnon,
+  posixVerifyUnixSocketFd,
   type MmapSharedView,
   type PosixFd,
   type UnixSocketFd,
@@ -213,8 +244,12 @@ export function inspectView(view: MmapSharedView, sock: UnixSocketFd): number {
   const c = posixClose(sock);
   return (view[0] ?? 0) + view.byteLength + dv.byteLength + sub.length + a + b + c;
 }
-const v = posixMmapShared(sharedMemFd(99), 4096);
-console.log(inspectView(v, unixSocketFd(99)));
+const shm = posixShmCreateAnon(4096);
+const sock = posixVerifyUnixSocketFd(99);
+if (posixIsOk(shm) && posixIsOk(sock)) {
+  const v = posixMmapShared(shm, 4096);
+  console.log(inspectView(v, sock));
+}
 `,
       );
       const res = await compile(validEntry, {
@@ -246,7 +281,7 @@ console.log(inspectView(v, unixSocketFd(99)));
   });
 
   test.skipIf(process.platform === "win32")(
-    "compiled native binary exercises FD control, Unix sockets + SCM_RIGHTS + MAP_SHARED, spawn, event-driven wait, kill, and execReplace",
+    "compiled native binary exercises sound admission, failure contracts, mmap derived-view detachment, SCM_RIGHTS, spawn, wait, kill, and execReplace",
     async () => {
       const dir = await mkdtemp(join(tmpdir(), "scriptc-posix-exe-"));
       try {
@@ -270,7 +305,6 @@ console.log(inspectView(v, unixSocketFd(99)));
   POSIX_STDIO_INHERIT,
   POSIX_STDIO_NULL,
   POSIX_STDIO_PIPE,
-  childPid,
   posixAbsPath,
   posixAcceptUnix,
   posixBindUnixListener,
@@ -279,11 +313,11 @@ console.log(inspectView(v, unixSocketFd(99)));
   posixConnectUnix,
   posixDup,
   posixExecReplace,
-  posixFd,
   posixGetCloexec,
   posixGetegid,
   posixGeteuid,
   posixGetpid,
+  posixIsOk,
   posixKill,
   posixMmapShared,
   posixMunmapShared,
@@ -302,14 +336,21 @@ console.log(inspectView(v, unixSocketFd(99)));
   posixSocketpairUnix,
   posixSpawnInheriting,
   posixUnlink,
+  posixVerifyFd,
+  posixVerifyLockFd,
+  posixVerifySharedMemFd,
+  posixVerifyUnixListenerFd,
+  posixVerifyUnixSocketFd,
   posixWaitPidExit,
   posixWaitpidNonblock,
   posixWrite,
-  sharedMemFd,
-  unixListenerFd,
-  unixSocketFd,
 } from "@scriptc/experimental";
-import type { Int32 } from "@scriptc/types";
+
+function mustAbs(p: string) {
+  const abs = posixAbsPath(p);
+  if (abs === undefined) throw new Error("invalid abs path: " + p);
+  return abs;
+}
 
 function packNul(items: readonly string[]): Uint8Array {
   const enc = new TextEncoder();
@@ -333,27 +374,29 @@ function packNul(items: readonly string[]): Uint8Array {
 const mode = process.argv[2] ?? "parent";
 
 if (mode === "child-shm-scm") {
-  const sock = unixSocketFd(Number(process.argv[3]!) | 0);
-  const pollRc = posixPollFd(sock, POSIX_POLLIN, 5000);
+  const sockRes = posixVerifyUnixSocketFd(Number(process.argv[3]!) | 0);
+  if (!posixIsOk(sockRes)) process.exit(9);
+  const pollRc = posixPollFd(sockRes, POSIX_POLLIN, 5000);
   if ((pollRc & POSIX_POLLIN) === 0) process.exit(10);
 
   const rxBuf = new Uint8Array(16);
   const rxFds = new Int32Array(4);
   const rxCnt = new Int32Array(1);
-  const n = posixRecvmsgUnix(sock, rxBuf, 0, rxBuf.length, rxFds, 4, rxCnt);
+  const n = posixRecvmsgUnix(sockRes, rxBuf, 0, rxBuf.length, rxFds, 4, rxCnt);
   if (n !== 4 || rxCnt[0] !== 1) process.exit(11);
   if (rxBuf[0] !== 0x50 || rxBuf[1] !== 0x49 || rxBuf[2] !== 0x4e || rxBuf[3] !== 0x47)
     process.exit(12);
 
-  const shmFd = sharedMemFd(rxFds[0]!);
+  const shmFd = posixVerifySharedMemFd(rxFds[0]!);
+  if (!posixIsOk(shmFd)) process.exit(13);
   // Received SCM_RIGHTS fd must have CLOEXEC set!
-  if (posixGetCloexec(shmFd) !== 1) process.exit(13);
+  if (posixGetCloexec(shmFd) !== 1) process.exit(14);
 
   const view = posixMmapShared(shmFd, 4096);
-  if (view.byteLength !== 4096) process.exit(14);
+  if (view.byteLength !== 4096) process.exit(15);
   const dv = new DataView(view.buffer, view.byteOffset, view.byteLength);
   const parentMagic = dv.getUint32(0, true);
-  if (parentMagic !== 0x12345678) process.exit(15);
+  if (parentMagic !== 0x12345678) process.exit(16);
 
   // Write response payload into MAP_SHARED region (both DataView + subarray + indexing).
   dv.setUint32(4, 0xdeadbeef, true);
@@ -364,44 +407,58 @@ if (mode === "child-shm-scm") {
   slice[3] = 0x00;
 
   const unmapRc = posixMunmapShared(view);
-  if (unmapRc !== 0) process.exit(16);
+  if (unmapRc !== 0) process.exit(17);
+  // Derived views must be detached immediately on unmap (no UAF).
+  const viewLenAfter: number = view.byteLength;
+  const sliceLenAfter: number = slice.byteLength;
+  const dvLenAfter: number = dv.byteLength;
+  if (viewLenAfter !== 0 || sliceLenAfter !== 0 || dvLenAfter !== 0) process.exit(18);
+  if (slice[0] !== undefined) process.exit(19);
+  let dvThrew = false;
+  try {
+    dv.getUint32(0, true);
+  } catch {
+    dvThrew = true;
+  }
+  if (!dvThrew) process.exit(20);
   // Idempotent double-unmap must succeed and not crash.
-  if (posixMunmapShared(view) !== 0) process.exit(17);
+  if (posixMunmapShared(view) !== 0) process.exit(21);
 
   posixClose(shmFd);
   const ack = new Uint8Array([0x50, 0x4f, 0x4e, 0x47]);
   const emptyFds = new Int32Array(0);
-  const sent = posixSendmsgUnix(sock, ack, 0, 4, emptyFds, 0);
-  if (sent !== 4) process.exit(18);
-  posixClose(sock);
+  const sent = posixSendmsgUnix(sockRes, ack, 0, 4, emptyFds, 0);
+  if (sent !== 4) process.exit(22);
+  posixClose(sockRes);
   process.exit(42);
 }
 
 if (mode === "child-wait-signal") {
-  const readyFd = posixFd(Number(process.argv[3]!) | 0);
+  const readyFd = posixVerifyFd(Number(process.argv[3]!) | 0);
+  if (!posixIsOk(readyFd)) process.exit(80);
   const b = new Uint8Array([0x52]);
   posixWrite(readyFd, b, 0, 1);
   posixClose(readyFd);
   // Block on a pipe read until signaled (zero spin loop).
   const p = new Int32Array(2);
   posixPipeCloexec(p);
-  const rfd = posixFd(p[0]!);
-  posixPollFd(rfd, POSIX_POLLIN, 10000);
+  const rfd = posixVerifyFd(p[0]!);
+  if (posixIsOk(rfd)) posixPollFd(rfd, POSIX_POLLIN, 10000);
   process.exit(99);
 }
 
 if (mode === "child-exec-pre") {
-  const pipeWriteFd = posixFd(Number(process.argv[3]!) | 0);
-  const selfPath = posixAbsPath(process.execPath);
-  const argvBytes = packNul([process.execPath, "child-exec-post", String(pipeWriteFd)]);
-  const inherit = new Int32Array([pipeWriteFd]);
+  const rawPipeW = Number(process.argv[3]!) | 0;
+  const selfPath = mustAbs(process.execPath);
+  const argvBytes = packNul([process.execPath, "child-exec-post", String(rawPipeW)]);
+  const inherit = new Int32Array([rawPipeW]);
   const rc = posixExecReplace(selfPath, argvBytes, 3, inherit, 1);
-  // Only reached if execv failed.
   process.exit(rc < 0 ? 77 : 78);
 }
 
 if (mode === "child-exec-post") {
-  const pipeWriteFd = posixFd(Number(process.argv[3]!) | 0);
+  const pipeWriteFd = posixVerifyFd(Number(process.argv[3]!) | 0);
+  if (!posixIsOk(pipeWriteFd)) process.exit(81);
   const msg = new TextEncoder().encode("EXEC_REPLACED_OK:" + posixGetpid());
   posixWrite(pipeWriteFd, msg, 0, msg.length);
   posixClose(pipeWriteFd);
@@ -417,21 +474,31 @@ if (mode === "child-stdio-pipe") {
 
 // ── Parent test driver ────────────────────────────────────────────────
 const workDir = process.argv[3]!;
-const selfPath = posixAbsPath(process.execPath);
+const selfPath = mustAbs(process.execPath);
+
+// 0. Path validation & failure contracts
+const absEmptyUndef = posixAbsPath("") === undefined;
+const absRelUndef = posixAbsPath("rel/path") === undefined;
+const absNulUndef = posixAbsPath("/a\0b") === undefined;
+const absValidOk = posixAbsPath("/tmp/ok") === "/tmp/ok";
+const badVerifyFdNeg = !posixIsOk(posixVerifyFd(999999));
 
 // 1. FD control, file ops, pipe, poll, process identity
-const filePath = posixAbsPath(workDir + "/file.bin");
-const fFdNum: Int32 = posixOpenFile(
+const filePath = mustAbs(workDir + "/file.bin");
+const fFd = posixOpenFile(
   filePath,
   POSIX_O_RDWR | POSIX_O_CREAT | POSIX_O_EXCL | POSIX_O_CLOEXEC,
   0o600,
 );
-if (fFdNum < 0) throw new Error("openFile failed: " + fFdNum);
-const fFd = posixFd(fFdNum);
+if (!posixIsOk(fFd)) throw new Error("openFile failed: " + fFd);
 const cloexecInitial = posixGetCloexec(fFd);
-const dupNum = posixDup(fFd);
-if (dupNum < 0) throw new Error("dup failed: " + dupNum);
-const dupFd = posixFd(dupNum);
+// Verify file FD admission: LockFd succeeds, UnixSocketFd & UnixListenerFd reject!
+const fileAsLockOk = posixIsOk(posixVerifyLockFd(fFd));
+const fileAsSockNeg = !posixIsOk(posixVerifyUnixSocketFd(fFd));
+const fileAsListenerNeg = !posixIsOk(posixVerifyUnixListenerFd(fFd));
+
+const dupFd = posixDup(fFd);
+if (!posixIsOk(dupFd)) throw new Error("dup failed: " + dupFd);
 const dupCloexec = posixGetCloexec(dupFd);
 const setClearRc = posixSetCloexec(dupFd, 0);
 const cloexecCleared = posixGetCloexec(dupFd);
@@ -440,20 +507,25 @@ const cloexecRestored = posixGetCloexec(dupFd);
 const nonblockRc = posixSetNonblock(dupFd, 1);
 const payload = new TextEncoder().encode("HELLO_POSIX_WORLD");
 const wrote = posixWrite(fFd, payload, 0, payload.length);
+
+// posixExecReplace failure must return -ENOENT AND rollback FD_CLOEXEC on dupFd!
+const missingBin = mustAbs("/nonexistent/scriptc-posix-missing-bin");
+const badExecInherit = new Int32Array([dupFd]);
+const badExecRc = posixExecReplace(missingBin, packNul(["missing"]), 1, badExecInherit, 1);
+const cloexecAfterFailedExec = posixGetCloexec(dupFd);
+
 posixClose(dupFd);
 posixClose(fFd);
 
 const chmodRc = posixChmod(filePath, 0o640);
-const rFdNum = posixOpenFile(filePath, POSIX_O_RDONLY | POSIX_O_CLOEXEC, 0);
-const rFd = posixFd(rFdNum);
+const rFd = posixOpenFile(filePath, POSIX_O_RDONLY | POSIX_O_CLOEXEC, 0);
+if (!posixIsOk(rFd)) throw new Error("reopen failed: " + rFd);
 const readBuf = new Uint8Array(32);
 const readN = posixRead(rFd, readBuf, 4, payload.length);
 const readText = new TextDecoder().decode(readBuf.subarray(4, 4 + readN));
+const badReadBoundsRc = posixRead(rFd, readBuf, 30, 10);
 posixClose(rFd);
 
-// Negative error checks (must return < 0 without throwing)
-const badCloseRc = posixClose(posixFd(999999));
-const badReadBoundsRc = posixRead(posixFd(0), readBuf, 30, 10);
 const exclAgainRc = posixOpenFile(
   filePath,
   POSIX_O_WRONLY | POSIX_O_CREAT | POSIX_O_EXCL | POSIX_O_TRUNC,
@@ -463,8 +535,9 @@ const unlinkRc = posixUnlink(filePath);
 
 const pipeFds = new Int32Array(2);
 const pipeRc = posixPipeCloexec(pipeFds);
-const pipeR = posixFd(pipeFds[0]!);
-const pipeW = posixFd(pipeFds[1]!);
+const pipeR = posixVerifyFd(pipeFds[0]!);
+const pipeW = posixVerifyFd(pipeFds[1]!);
+if (!posixIsOk(pipeR) || !posixIsOk(pipeW)) throw new Error("verify pipe fds failed");
 const pipePollOut = posixPollFd(pipeW, POSIX_POLLOUT, 100);
 const pipeMsg = new Uint8Array([1, 2, 3, 4]);
 posixWrite(pipeW, pipeMsg, 0, 4);
@@ -478,25 +551,44 @@ const uid = posixGeteuid();
 const gid = posixGetegid();
 const pid = posixGetpid();
 
-// 2. socketpair + shmCreateAnon + mmapShared + SCM_RIGHTS + spawnInheriting + waitPidExit
+// 2. socketpair + shmCreateAnon + mmapShared + derived view detachment + SCM_RIGHTS + spawnInheriting
 const spFds = new Int32Array(2);
 const spRc = posixSocketpairUnix(spFds);
 if (spRc !== 0) throw new Error("socketpair failed: " + spRc);
-const parentSock = unixSocketFd(spFds[0]!);
-const childSock = unixSocketFd(spFds[1]!);
+const parentSock = posixVerifyUnixSocketFd(spFds[0]!);
+const childSock = posixVerifyUnixSocketFd(spFds[1]!);
+if (!posixIsOk(parentSock) || !posixIsOk(childSock)) throw new Error("verify socketpair failed");
+// A connected stream socket must NOT pass UnixListenerFd or SharedMemFd verification!
+const streamAsListenerNeg = !posixIsOk(posixVerifyUnixListenerFd(parentSock));
+const streamAsShmNeg = !posixIsOk(posixVerifySharedMemFd(parentSock));
 
-const shmFdNum = posixShmCreateAnon(4096);
-if (shmFdNum < 0) throw new Error("shmCreateAnon failed: " + shmFdNum);
-const shmFd = sharedMemFd(shmFdNum);
+const shmFd = posixShmCreateAnon(4096);
+if (!posixIsOk(shmFd)) throw new Error("shmCreateAnon failed: " + shmFd);
 const shmView = posixMmapShared(shmFd, 4096);
 const shmDv = new DataView(shmView.buffer, shmView.byteOffset, shmView.byteLength);
+const shmSub = shmView.subarray(8, 12);
 shmDv.setUint32(0, 0x12345678, true);
 
-const spawnOut = new Int32Array(4);
-const childArgv = packNul([process.execPath, "child-shm-scm", String(childSock)]);
+// Nonexistent binary spawn must return -ENOENT cleanly
+const badSpawnStdio = new Int32Array(3);
 const emptyBytes = new Uint8Array(0);
+const emptyI32 = new Int32Array(0);
+const badSpawnRc = posixSpawnInheriting(
+  missingBin,
+  packNul(["missing"]),
+  1,
+  emptyBytes,
+  -1,
+  emptyI32,
+  0,
+  POSIX_STDIO_NULL,
+  badSpawnStdio,
+);
+
+const spawnStdio = new Int32Array(3);
+const childArgv = packNul([process.execPath, "child-shm-scm", String(childSock)]);
 const inheritList = new Int32Array([childSock]);
-const spawnRc = posixSpawnInheriting(
+const shmChild = posixSpawnInheriting(
   selfPath,
   childArgv,
   3,
@@ -505,11 +597,10 @@ const spawnRc = posixSpawnInheriting(
   inheritList,
   1,
   POSIX_STDIO_INHERIT,
-  spawnOut,
+  spawnStdio,
 );
-if (spawnRc !== 0) throw new Error("spawn shm child failed: " + spawnRc);
+if (!posixIsOk(shmChild)) throw new Error("spawn shm child failed: " + shmChild);
 posixClose(childSock);
-const shmChild = childPid(spawnOut[0]!);
 
 const ping = new Uint8Array([0x50, 0x49, 0x4e, 0x47]);
 const ancSend = new Int32Array([shmFd]);
@@ -526,27 +617,36 @@ const ackText = new TextDecoder().decode(ackBuf.subarray(0, ackN));
 const shmWaitStatus = new Int32Array(2);
 const shmWaitRc = posixWaitPidExit(shmChild, 5000, shmWaitStatus);
 const childMagic = shmDv.getUint32(4, true);
-const childTag = new TextDecoder().decode(shmView.subarray(8, 11));
+const childTag = new TextDecoder().decode(shmSub.subarray(0, 3));
 const parentUnmapRc = posixMunmapShared(shmView);
+const parentViewsDetached =
+  shmView.byteLength === 0 && shmSub.byteLength === 0 && shmDv.byteLength === 0;
+let parentDvThrewAfterUnmap = false;
+try {
+  shmDv.getUint32(4, true);
+} catch {
+  parentDvThrewAfterUnmap = true;
+}
 posixClose(shmFd);
 posixClose(parentSock);
 
-// 3. Unix listener + connect + accept (peerUid/peerPid) + peerCred + peek + shutdown
-const sockPath = posixAbsPath(workDir + "/srv.sock");
-const listenerNum = posixBindUnixListener(sockPath, 0o600, 16);
-if (listenerNum < 0) throw new Error("bindUnixListener failed: " + listenerNum);
-const listener = unixListenerFd(listenerNum);
-const clientNum = posixConnectUnix(sockPath, 1);
-if (clientNum < 0) throw new Error("connectUnix failed: " + clientNum);
-const client = unixSocketFd(clientNum);
+// 3. Unix listener + connect + accept (direct UnixSocketFd + peerUid/peerPid) + peerCred + peek + shutdown
+const sockPath = mustAbs(workDir + "/srv.sock");
+const listener = posixBindUnixListener(sockPath, 0o600, 16);
+if (!posixIsOk(listener)) throw new Error("bindUnixListener failed: " + listener);
+// Listener passes UnixListenerFd verification and rejects UnixSocketFd verification!
+const listenerVerifyOk = posixIsOk(posixVerifyUnixListenerFd(listener));
+const listenerAsSockNeg = !posixIsOk(posixVerifyUnixSocketFd(listener));
+
+const client = posixConnectUnix(sockPath, 1);
+if (!posixIsOk(client)) throw new Error("connectUnix failed: " + client);
 
 const acceptPoll = posixPollFd(listener, POSIX_POLLIN, 5000);
-const meta = new Int32Array(3);
-const acceptRc = posixAcceptUnix(listener, meta);
-if (acceptRc !== 0) throw new Error("acceptUnix failed: " + acceptRc);
-const accepted = unixSocketFd(meta[0]!);
-const acceptUidOk = meta[1] === uid;
-const acceptPidOk = meta[2] === pid;
+const peerMeta = new Int32Array(2);
+const accepted = posixAcceptUnix(listener, peerMeta);
+if (!posixIsOk(accepted)) throw new Error("acceptUnix failed: " + accepted);
+const acceptUidOk = peerMeta[0] === uid;
+const acceptPidOk = peerMeta[1] === pid;
 
 const cred = new Int32Array(2);
 const credRc = posixPeerCredUnix(client, cred);
@@ -572,10 +672,10 @@ posixUnlink(sockPath);
 // 4. Signal delivery + posixWaitpidNonblock + posixWaitPidExit + posixKill(POSIX_SIGUSR1)
 const readyPipe = new Int32Array(2);
 posixPipeCloexec(readyPipe);
-const sigOut = new Int32Array(4);
+const sigStdio = new Int32Array(3);
 const sigArgv = packNul([process.execPath, "child-wait-signal", String(readyPipe[1]!)]);
 const sigInherit = new Int32Array([readyPipe[1]!]);
-const sigSpawnRc = posixSpawnInheriting(
+const sigChild = posixSpawnInheriting(
   selfPath,
   sigArgv,
   3,
@@ -584,12 +684,13 @@ const sigSpawnRc = posixSpawnInheriting(
   sigInherit,
   1,
   POSIX_STDIO_NULL,
-  sigOut,
+  sigStdio,
 );
-if (sigSpawnRc !== 0) throw new Error("spawn sig child failed: " + sigSpawnRc);
-posixClose(posixFd(readyPipe[1]!));
-const sigChild = childPid(sigOut[0]!);
-const readyR = posixFd(readyPipe[0]!);
+if (!posixIsOk(sigChild)) throw new Error("spawn sig child failed: " + sigChild);
+const readyW = posixVerifyFd(readyPipe[1]!);
+if (posixIsOk(readyW)) posixClose(readyW);
+const readyR = posixVerifyFd(readyPipe[0]!);
+if (!posixIsOk(readyR)) throw new Error("verify readyR failed");
 posixPollFd(readyR, POSIX_POLLIN, 5000);
 const readyByte = new Uint8Array(1);
 posixRead(readyR, readyByte, 0, 1);
@@ -604,10 +705,10 @@ const sigMatched = sigWaitRc === 2 && sigStatus[0] === -1 && sigStatus[1] === PO
 // 5. posixExecReplace in a spawned child with inherited FD
 const execPipe = new Int32Array(2);
 posixPipeCloexec(execPipe);
-const execOut = new Int32Array(4);
+const execStdio = new Int32Array(3);
 const execArgv = packNul([process.execPath, "child-exec-pre", String(execPipe[1]!)]);
 const execInherit = new Int32Array([execPipe[1]!]);
-const execSpawnRc = posixSpawnInheriting(
+const execChild = posixSpawnInheriting(
   selfPath,
   execArgv,
   3,
@@ -616,12 +717,13 @@ const execSpawnRc = posixSpawnInheriting(
   execInherit,
   1,
   POSIX_STDIO_NULL,
-  execOut,
+  execStdio,
 );
-if (execSpawnRc !== 0) throw new Error("spawn exec child failed: " + execSpawnRc);
-posixClose(posixFd(execPipe[1]!));
-const execChild = childPid(execOut[0]!);
-const execR = posixFd(execPipe[0]!);
+if (!posixIsOk(execChild)) throw new Error("spawn exec child failed: " + execChild);
+const execW = posixVerifyFd(execPipe[1]!);
+if (posixIsOk(execW)) posixClose(execW);
+const execR = posixVerifyFd(execPipe[0]!);
+if (!posixIsOk(execR)) throw new Error("verify execR failed");
 posixPollFd(execR, POSIX_POLLIN, 5000);
 const execBuf = new Uint8Array(64);
 const execN = posixRead(execR, execBuf, 0, execBuf.length);
@@ -629,14 +731,13 @@ posixClose(execR);
 const execStatus = new Int32Array(2);
 const execWaitRc = posixWaitPidExit(execChild, 5000, execStatus);
 const execMsg = new TextDecoder().decode(execBuf.subarray(0, execN));
-const execPidMatch = execMsg === "EXEC_REPLACED_OK:" + execOut[0];
+const execPidMatch = execMsg === "EXEC_REPLACED_OK:" + execChild;
 
 // 6. POSIX_STDIO_PIPE + custom envNul
-const pipeStdioOut = new Int32Array(4);
+const pipeStdio = new Int32Array(3);
 const pipeStdioArgv = packNul([process.execPath, "child-stdio-pipe"]);
 const pipeStdioEnv = packNul(["POSIX_TEST_KEY=CUSTOM_ENV_OK"]);
-const emptyI32 = new Int32Array(0);
-const pipeStdioRc = posixSpawnInheriting(
+const stdioChild = posixSpawnInheriting(
   selfPath,
   pipeStdioArgv,
   2,
@@ -645,13 +746,14 @@ const pipeStdioRc = posixSpawnInheriting(
   emptyI32,
   0,
   POSIX_STDIO_PIPE,
-  pipeStdioOut,
+  pipeStdio,
 );
-if (pipeStdioRc !== 0) throw new Error("spawn stdio pipe failed: " + pipeStdioRc);
-const stdioChild = childPid(pipeStdioOut[0]!);
-const childInW = posixFd(pipeStdioOut[1]!);
-const childOutR = posixFd(pipeStdioOut[2]!);
-const childErrR = posixFd(pipeStdioOut[3]!);
+if (!posixIsOk(stdioChild)) throw new Error("spawn stdio pipe failed: " + stdioChild);
+const childInW = posixVerifyFd(pipeStdio[0]!);
+const childOutR = posixVerifyFd(pipeStdio[1]!);
+const childErrR = posixVerifyFd(pipeStdio[2]!);
+if (!posixIsOk(childInW) || !posixIsOk(childOutR) || !posixIsOk(childErrR))
+  throw new Error("verify stdio pipes failed");
 posixClose(childInW);
 const stdioStatus = new Int32Array(2);
 const stdioWaitRc = posixWaitPidExit(stdioChild, 5000, stdioStatus);
@@ -668,6 +770,23 @@ const childStderr = new TextDecoder().decode(errChunk.subarray(0, errLen));
 
 console.log(
   JSON.stringify({
+    validation: {
+      absEmptyUndef,
+      absRelUndef,
+      absNulUndef,
+      absValidOk,
+      badVerifyFdNeg,
+      fileAsLockOk,
+      fileAsSockNeg,
+      fileAsListenerNeg,
+      streamAsListenerNeg,
+      streamAsShmNeg,
+      listenerVerifyOk,
+      listenerAsSockNeg,
+      badSpawnNeg: !posixIsOk(badSpawnRc),
+      badExecNeg: badExecRc < 0,
+      cloexecAfterFailedExec,
+    },
     fdOps: {
       cloexecInitial,
       dupCloexec,
@@ -679,9 +798,8 @@ console.log(
       wrote,
       chmodRc,
       readText,
-      badCloseNeg: badCloseRc < 0,
       badReadBoundsNeg: badReadBoundsRc < 0,
-      exclAgainNeg: exclAgainRc < 0,
+      exclAgainNeg: !posixIsOk(exclAgainRc),
       unlinkRc,
       pipeRc,
       pipePollOutHasOut: (pipePollOut & POSIX_POLLOUT) !== 0,
@@ -698,6 +816,8 @@ console.log(
       childMagicHex: childMagic.toString(16),
       childTag,
       parentUnmapRc,
+      parentViewsDetached,
+      parentDvThrewAfterUnmap,
     },
     unixSrv: {
       acceptPollHasIn: (acceptPoll & POSIX_POLLIN) !== 0,
@@ -746,6 +866,23 @@ console.log(
         expect(stderr).toBe("");
         const parsed = JSON.parse(stdout.trim());
         expect(parsed).toEqual({
+          validation: {
+            absEmptyUndef: true,
+            absRelUndef: true,
+            absNulUndef: true,
+            absValidOk: true,
+            badVerifyFdNeg: true,
+            fileAsLockOk: true,
+            fileAsSockNeg: true,
+            fileAsListenerNeg: true,
+            streamAsListenerNeg: true,
+            streamAsShmNeg: true,
+            listenerVerifyOk: true,
+            listenerAsSockNeg: true,
+            badSpawnNeg: true,
+            badExecNeg: true,
+            cloexecAfterFailedExec: 1,
+          },
           fdOps: {
             cloexecInitial: 1,
             dupCloexec: 1,
@@ -757,7 +894,6 @@ console.log(
             wrote: 17,
             chmodRc: 0,
             readText: "HELLO_POSIX_WORLD",
-            badCloseNeg: true,
             badReadBoundsNeg: true,
             exclAgainNeg: true,
             unlinkRc: 0,
@@ -776,6 +912,8 @@ console.log(
             childMagicHex: "deadbeef",
             childTag: "OK!",
             parentUnmapRc: 0,
+            parentViewsDetached: true,
+            parentDvThrewAfterUnmap: true,
           },
           unixSrv: {
             acceptPollHasIn: true,
