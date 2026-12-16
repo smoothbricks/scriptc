@@ -1766,8 +1766,19 @@ void scr_bytes_set_from_dyn(ScrBytes *dst, const ScrDyn *src, double offset) {
 
 /* ── DataView (the ONE view kind — see the header contract) ────────────── */
 
+bool scr_bytes_same_buffer(const ScrBytes *a, const ScrBytes *b) {
+  if (!a || !b) return a == b;
+  const ScrBytes *ra = a->backing ? a->backing : a;
+  const ScrBytes *rb = b->backing ? b->backing : b;
+  return ra == rb && (a->shared != NULL) == (b->shared != NULL);
+}
+
+size_t scr_bytes_byte_offset_sz(const ScrBytes *b) {
+  return b->backing ? (size_t)(b->data - b->backing->data) : 0;
+}
+
 double scr_bytes_byte_offset(const ScrBytes *b) {
-  return b->backing ? (double)(size_t)(b->data - b->backing->data) : 0;
+  return (double)scr_bytes_byte_offset_sz(b);
 }
 
 #ifdef SCR_JS_OBJECT_MODEL

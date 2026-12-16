@@ -386,6 +386,12 @@ double scr_bytes_byte_len(const ScrBytes *b); /* len * elem size */
 /* `.byteOffset`: 0 for owners (scriptc typed arrays always own their
  * whole storage — SEMANTICS.md notes the divergence from Node's Buffer
  * pooling), the view's offset into its owner's storage for a DataView. */
+/* Zero-allocation buffer identity: matches scr_dyn_strict_eq(
+ * scr_array_buffer_from_bytes(a), scr_array_buffer_from_bytes(b)) without
+ * allocating or refcounting ArrayBuffer/SharedArrayBuffer handles. */
+bool scr_bytes_same_buffer(const ScrBytes *a, const ScrBytes *b);
+/* Byte offset within the backing ArrayBuffer as an exact size_t (0 for owners). */
+size_t scr_bytes_byte_offset_sz(const ScrBytes *b);
 double scr_bytes_byte_offset(const ScrBytes *b);
 
 /* Whether the program can move, shrink or detach an owner's storage (a

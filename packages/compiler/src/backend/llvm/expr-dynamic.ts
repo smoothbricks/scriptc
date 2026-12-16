@@ -944,6 +944,32 @@ export function emitDynamicExpr(
       return { name: neg, type: e.type };
     }
     case "dynScalarEq": {
+      // Peephole: `a.buffer === b.buffer` / `a.buffer !== b.buffer` over two
+      // statically typed `bytes` views compares backing owners directly with
+      // zero ArrayBuffer/SharedArrayBuffer handle allocation or refcount traffic.
+      if (
+        e.left.kind === "bytesIntrinsic" &&
+        e.left.method === "buffer" &&
+        e.left.args.length === 0 &&
+        e.left.receiver.type.kind === "bytes" &&
+        e.right.kind === "bytesIntrinsic" &&
+        e.right.method === "buffer" &&
+        e.right.args.length === 0 &&
+        e.right.receiver.type.kind === "bytes"
+      ) {
+        const inputs = emitBorrowedInputs(host, [e.left.receiver, e.right.receiver]);
+        host.declare(
+          `declare zeroext i1 @scr_bytes_same_buffer(ptr, ptr) nounwind willreturn memory(read)`,
+        );
+        const eq = B.tmp();
+        B.line(
+          `${eq} = call zeroext i1 @scr_bytes_same_buffer(ptr ${inputs[0]!.name}, ptr ${inputs[1]!.name})`,
+        );
+        if (!e.negated) return { name: eq, type: e.type };
+        const neg = B.tmp();
+        B.line(`${neg} = xor i1 ${eq}, true`);
+        return { name: neg, type: e.type };
+      }
       // dyn vs scalar strict equality: kind test + payload compare.
       // Operands emit in SOURCE order; the dyn side is found by type.
       // Both borrowed, no allocation.

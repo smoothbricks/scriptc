@@ -1,0 +1,262 @@
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { describe, expect, test } from "vitest";
+import { compile } from "../src/index.js";
+
+const execFileAsync = promisify(execFile);
+const TYPES_PKG = resolve(import.meta.dirname, "../../types");
+
+async function linkTypesPackage(dir: string): Promise<void> {
+  const scopeDir = join(dir, "node_modules", "@scriptc");
+  await mkdir(scopeDir, { recursive: true });
+  await symlink(TYPES_PKG, join(scopeDir, "types"), "dir");
+}
+
+describe("zero-alloc bytes buffer identity and exact-integer byteOffset", () => {
+  test("emits zero scr_array_buffer_from_bytes and zero FP ops for buffer identity and byteOffset arithmetic", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-bytes-bufid-ll-"));
+    try {
+      await linkTypesPackage(dir);
+      const entry = join(dir, "kernel.ts");
+      const rawLlPath = join(dir, "kernel.ll");
+      const optLlPath = join(dir, "kernel.opt.ll");
+      await writeFile(
+        entry,
+        `import type { CheckFree, Int32, NoThrow } from "@scriptc/types";
+
+export function same(
+  a: DataView,
+  b: DataView,
+  dOff: Int32,
+  sOff: Int32,
+): CheckFree<NoThrow<Int32>> {
+  const sameBuf: boolean = a.buffer === b.buffer;
+  if (!sameBuf) return 0;
+  const dAbs: Int32 = (a.byteOffset + dOff) | 0;
+  const sAbs: Int32 = (b.byteOffset + sOff) | 0;
+  return dAbs > sAbs ? 1 : 0;
+}
+
+export function diffCheck(a: Uint8Array, b: DataView): CheckFree<NoThrow<Int32>> {
+  return a.buffer !== b.buffer ? 1 : 0;
+}
+
+const ab = new ArrayBuffer(64);
+const v1 = new DataView(ab, 8, 32);
+const v2 = new DataView(ab, 4, 32);
+const u8 = new Uint8Array(ab, 12, 16);
+console.log(same(v1, v2, process.argv.length | 0, 2) + diffCheck(u8, v2));
+`,
+      );
+      const res = await compile(entry, {
+        outDir: dir,
+        outPath: rawLlPath,
+        outputKind: "llvm",
+        keepExports: true,
+      });
+      expect(
+        res.ok,
+        res.ok ? "" : res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+      ).toBe(true);
+
+      const rawLl = await readFile(rawLlPath, "utf8");
+      const rawSame = rawLl.match(/define internal i32 @sc_(?:b)?f_same\.i32\([\s\S]*?\n\}/)?.[0];
+      const rawDiff = rawLl.match(
+        /define internal i32 @sc_(?:b)?f_diffCheck\.i32\([\s\S]*?\n\}/,
+      )?.[0];
+      expect(rawSame).toBeDefined();
+      expect(rawDiff).toBeDefined();
+
+      // Pre-opt IR must already avoid scr_array_buffer_from_bytes, fptosi, and fadd double.
+      expect(rawSame).toContain("@scr_bytes_same_buffer(");
+      expect(rawSame).toContain("@scr_bytes_byte_offset_sz(");
+      expect(rawSame).not.toContain("@scr_array_buffer_from_bytes(");
+      expect(rawSame).not.toContain("fptosi");
+      expect(rawSame).not.toContain("fadd double");
+
+      expect(rawDiff).toContain("@scr_bytes_same_buffer(");
+      expect(rawDiff).not.toContain("@scr_array_buffer_from_bytes(");
+
+      // Run LLVM -O2 over standalone non-inlined functions and verify zero FP instructions remain.
+      const keepStandalone = rawLl
+        .replace(
+          /define internal i32 @sc_(b)?f_same\.i32\(/,
+          "define dso_local i32 @sc_$1f_same.i32(",
+        )
+        .replace(
+          /define internal i32 @sc_(b)?f_diffCheck\.i32\(/,
+          "define dso_local i32 @sc_$1f_diffCheck.i32(",
+        );
+      await writeFile(rawLlPath, keepStandalone);
+      await execFileAsync("clang", [
+        "-x",
+        "ir",
+        "-O2",
+        "-S",
+        "-emit-llvm",
+        rawLlPath,
+        "-o",
+        optLlPath,
+      ]);
+      const optLl = await readFile(optLlPath, "utf8");
+      const optSame = optLl.match(
+        /define dso_local [^\n]+ @sc_(?:b)?f_same\.i32\([\s\S]*?\n\}/,
+      )?.[0];
+      const optDiff = optLl.match(
+        /define dso_local [^\n]+ @sc_(?:b)?f_diffCheck\.i32\([\s\S]*?\n\}/,
+      )?.[0];
+      expect(optSame).toBeDefined();
+      expect(optDiff).toBeDefined();
+
+      expect(optSame).toContain("@scr_bytes_same_buffer(");
+      expect(optSame).toContain("@scr_bytes_byte_offset_sz(");
+      expect(optSame).not.toContain("@scr_array_buffer_from_bytes");
+      expect(optSame).not.toMatch(/\b(?:fptosi|sitofp|uitofp)\b/);
+      expect(optSame).not.toContain("fadd double");
+
+      expect(optDiff).toContain("@scr_bytes_same_buffer(");
+      expect(optDiff).not.toContain("@scr_array_buffer_from_bytes");
+      expect(optDiff).not.toMatch(/\b(?:fptosi|sitofp|uitofp)\b/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "native compiled binary matches JS semantics across ArrayBuffer, DataView, TypedArray.subarray, empty, and SharedArrayBuffer views",
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), "scriptc-bytes-bufid-exe-"));
+      try {
+        await linkTypesPackage(dir);
+        const entry = join(dir, "main.ts");
+        const outExe = join(dir, "main");
+        await writeFile(
+          entry,
+          `import type { CheckFree, Int32, NoThrow } from "@scriptc/types";
+
+function overlapDir(
+  dst: DataView,
+  src: DataView,
+  dOff: Int32,
+  sOff: Int32,
+): CheckFree<NoThrow<Int32>> {
+  const sameBuf: boolean = dst.buffer === src.buffer;
+  if (!sameBuf) return -1;
+  const dAbs: Int32 = (dst.byteOffset + dOff) | 0;
+  const sAbs: Int32 = (src.byteOffset + sOff) | 0;
+  if (dAbs > sAbs) return 1;
+  if (dAbs < sAbs) return 2;
+  return 0;
+}
+
+function sameBufMixed(a: Uint8Array, b: DataView): CheckFree<NoThrow<Int32>> {
+  return a.buffer === b.buffer ? 1 : 0;
+}
+
+function diffBufMixed(a: Uint8Array, b: DataView): CheckFree<NoThrow<Int32>> {
+  return a.buffer !== b.buffer ? 1 : 0;
+}
+
+const ab1 = new ArrayBuffer(64);
+const ab2 = new ArrayBuffer(64);
+const dv0 = new DataView(ab1, 0, 32);
+const dv4 = new DataView(ab1, 4, 32);
+const dv16 = new DataView(ab1, 16, 32);
+const dvOther = new DataView(ab2, 4, 32);
+
+const u8Root = new Uint8Array(ab1);
+const u8Sub = u8Root.subarray(12, 28);
+const u8Other = new Uint8Array(ab2);
+const empty1 = new Uint8Array(0);
+const empty2 = new Uint8Array(0);
+
+const sab1 = new SharedArrayBuffer(64);
+const sab2 = new SharedArrayBuffer(64);
+const sabU8 = new Uint8Array(sab1, 8, 24);
+const sabDv = new DataView(sab1, 16, 24);
+const sabDvOther = new DataView(sab2, 16, 24);
+
+// Also verify byteOffset produces exact JS number in floating-point / string contexts.
+const dv16Float = dv16.byteOffset + 0.5;
+const u8SubStr = String(u8Sub.byteOffset);
+const sabDvOffset = sabDv.byteOffset;
+
+console.log(
+  JSON.stringify({
+    sameSelfEq: overlapDir(dv4, dv4, 2, 2),
+    sameSelfGt: overlapDir(dv4, dv4, 5, 2),
+    sameSelfLt: overlapDir(dv4, dv4, 1, 2),
+    dv16VsDv4Gt: overlapDir(dv16, dv4, 0, 8), // 16 > 12 -> 1
+    dv16VsDv4Eq: overlapDir(dv16, dv4, 0, 12), // 16 == 16 -> 0
+    dv0VsDv16Lt: overlapDir(dv0, dv16, 10, 0), // 10 < 16 -> 2
+    disjointAb: overlapDir(dv4, dvOther, 0, 0), // -1
+    subVsDvSame: sameBufMixed(u8Sub, dv16), // 1
+    subVsDvDiffFlag: diffBufMixed(u8Sub, dv16), // 0
+    subVsRootSame: u8Sub.buffer === u8Root.buffer,
+    subVsOtherDiff: sameBufMixed(u8Sub, dvOther), // 0
+    subVsOtherDiffFlag: diffBufMixed(u8Sub, dvOther), // 1
+    rootVsOtherSame: u8Root.buffer === u8Other.buffer,
+    emptySelfSame: empty1.buffer === empty1.buffer,
+    emptyDisjointSame: empty1.buffer === empty2.buffer,
+    emptyDisjointNeq: empty1.buffer !== empty2.buffer,
+    sabSame: sameBufMixed(sabU8, sabDv), // 1
+    sabSameNeq: diffBufMixed(sabU8, sabDv), // 0
+    sabDisjoint: sameBufMixed(sabU8, sabDvOther), // 0
+    sabDisjointNeq: diffBufMixed(sabU8, sabDvOther), // 1
+    sabOverlapGt: overlapDir(sabDv, new DataView(sab1, 4, 24), 0, 8), // 16 > 12 -> 1
+    dv16Float,
+    u8SubStr,
+    sabDvOffset,
+  }),
+);
+`,
+        );
+
+        const res = await compile(entry, {
+          outDir: dir,
+          outPath: outExe,
+          tier: "static-only",
+        });
+        expect(
+          res.ok,
+          res.ok ? "" : res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+        ).toBe(true);
+
+        const { stdout, stderr } = await execFileAsync(outExe, []);
+        expect(stderr).toBe("");
+        expect(JSON.parse(stdout.trim())).toEqual({
+          sameSelfEq: 0,
+          sameSelfGt: 1,
+          sameSelfLt: 2,
+          dv16VsDv4Gt: 1,
+          dv16VsDv4Eq: 0,
+          dv0VsDv16Lt: 2,
+          disjointAb: -1,
+          subVsDvSame: 1,
+          subVsDvDiffFlag: 0,
+          subVsRootSame: true,
+          subVsOtherDiff: 0,
+          subVsOtherDiffFlag: 1,
+          rootVsOtherSame: false,
+          emptySelfSame: true,
+          emptyDisjointSame: false,
+          emptyDisjointNeq: true,
+          sabSame: 1,
+          sabSameNeq: 0,
+          sabDisjoint: 0,
+          sabDisjointNeq: 1,
+          sabOverlapGt: 1,
+          dv16Float: 16.5,
+          u8SubStr: "12",
+          sabDvOffset: 16,
+        });
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+});
