@@ -10364,9 +10364,9 @@ export class LlEmitter {
     B.line(`${inRange} = and i1 ${geZero}, ${leMax}`);
     B.condBr(inRange, okLabel, badLabel);
     B.startBlock(badLabel);
-    this.declare(`declare void @scr_trap(ptr) noreturn`);
+    this.declare(`declare void @scr_trap(ptr)`);
     B.line(
-      `call void @scr_trap(ptr ${this.cstr("scriptc: external bytes view length out of range\\n")})`,
+      `call void @scr_trap(ptr ${this.cstr("scriptc: external bytes view length out of range\n")})`,
     );
     B.terminate("unreachable");
     B.startBlock(okLabel);
