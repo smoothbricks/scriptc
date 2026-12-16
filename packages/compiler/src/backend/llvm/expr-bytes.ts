@@ -2264,17 +2264,12 @@ export function emitBytesIntrinsic(
       B.line(`${count} = call ${host.sizeType} @scr_bytes_byte_offset_sz(ptr ${r.name})`);
       const out = B.tmp();
       B.line(`${out} = ${sizeToDouble(host.sizeType)} ${host.sizeType} ${count} to double`);
-      let uint32: string;
-      if (host.sizeType === "i32") {
-        uint32 = count;
-      } else {
-        uint32 = B.tmp();
-        B.line(`${uint32} = trunc i64 ${count} to i32`);
-      }
+      // Do NOT set `uint32` here: offsets >= 2^32 would be truncated by
+      // 64-bit pointer/size consumers (`emitPtrArgU64` / `emitSizeArg`).
+      // Carry the full exact integer in `integer` instead.
       return {
         name: out,
         type: F64,
-        uint32,
         integer: { name: count, type: host.sizeType, signed: false, range: BYTES_LENGTH_RANGE },
       };
     }

@@ -44,11 +44,15 @@ export function diffCheck(a: Uint8Array, b: DataView): CheckFree<NoThrow<Int32>>
   return a.buffer !== b.buffer ? 1 : 0;
 }
 
+export function bareOffsetI32(a: DataView): CheckFree<NoThrow<Int32>> {
+  return a.byteOffset | 0;
+}
+
 const ab = new ArrayBuffer(64);
 const v1 = new DataView(ab, 8, 32);
 const v2 = new DataView(ab, 4, 32);
 const u8 = new Uint8Array(ab, 12, 16);
-console.log(same(v1, v2, process.argv.length | 0, 2) + diffCheck(u8, v2));
+console.log(same(v1, v2, process.argv.length | 0, 2) + diffCheck(u8, v2) + bareOffsetI32(v1));
 `,
       );
       const res = await compile(entry, {
@@ -89,6 +93,10 @@ console.log(same(v1, v2, process.argv.length | 0, 2) + diffCheck(u8, v2));
         .replace(
           /define internal i32 @sc_(b)?f_diffCheck\.i32\(/,
           "define dso_local i32 @sc_$1f_diffCheck.i32(",
+        )
+        .replace(
+          /define internal i32 @sc_(b)?f_bareOffsetI32\.i32\(/,
+          "define dso_local i32 @sc_$1f_bareOffsetI32.i32(",
         );
       await writeFile(rawLlPath, keepStandalone);
       await execFileAsync("clang", [
@@ -108,8 +116,12 @@ console.log(same(v1, v2, process.argv.length | 0, 2) + diffCheck(u8, v2));
       const optDiff = optLl.match(
         /define dso_local [^\n]+ @sc_(?:b)?f_diffCheck\.i32\([\s\S]*?\n\}/,
       )?.[0];
+      const optBare = optLl.match(
+        /define dso_local [^\n]+ @sc_(?:b)?f_bareOffsetI32\.i32\([\s\S]*?\n\}/,
+      )?.[0];
       expect(optSame).toBeDefined();
       expect(optDiff).toBeDefined();
+      expect(optBare).toBeDefined();
 
       expect(optSame).toContain("@scr_bytes_same_buffer(");
       expect(optSame).toContain("@scr_bytes_byte_offset_sz(");
@@ -120,6 +132,9 @@ console.log(same(v1, v2, process.argv.length | 0, 2) + diffCheck(u8, v2));
       expect(optDiff).toContain("@scr_bytes_same_buffer(");
       expect(optDiff).not.toContain("@scr_array_buffer_from_bytes");
       expect(optDiff).not.toMatch(/\b(?:fptosi|sitofp|uitofp)\b/);
+
+      expect(optBare).toContain("@scr_bytes_byte_offset_sz(");
+      expect(optBare).not.toMatch(/\b(?:fptosi|sitofp|uitofp)\b/);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
