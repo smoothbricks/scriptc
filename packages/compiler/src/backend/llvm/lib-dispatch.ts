@@ -2053,7 +2053,34 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
     case "weakRef":
     case "ffi":
     case "sharedArrayBuffer":
-    case "arrayBuffer":
+    case "arrayBuffer": {
+      // Peephole: `x.buffer instanceof SharedArrayBuffer` / `x.buffer instanceof ArrayBuffer`
+      // over a statically typed `bytes` view reads `ScrBytes::shared` directly without
+      // allocating or refcounting an ArrayBuffer/SharedArrayBuffer handle.
+      const arg0 = e.args[0];
+      if (
+        (e.fn === "sharedArrayBuffer.is" || e.fn === "arrayBuffer.is") &&
+        arg0 !== undefined &&
+        arg0.kind === "bytesIntrinsic" &&
+        arg0.method === "buffer" &&
+        arg0.args.length === 0 &&
+        arg0.receiver.type.kind === "bytes"
+      ) {
+        const recv = emitBorrowedInput(host, arg0.receiver);
+        host.declare(
+          `declare zeroext i1 @scr_bytes_is_shared(ptr) nounwind willreturn memory(read)`,
+        );
+        const isShared = host.B.tmp();
+        host.B.line(`${isShared} = call zeroext i1 @scr_bytes_is_shared(ptr ${recv.name})`);
+        if (e.fn === "sharedArrayBuffer.is") {
+          return { name: isShared, type: e.type };
+        }
+        const isAb = host.B.tmp();
+        host.B.line(`${isAb} = xor i1 ${isShared}, true`);
+        return { name: isAb, type: e.type };
+      }
+      return host.emitGenericLibCall(e);
+    }
     case "util":
     case "bigint":
     case "crypto":
