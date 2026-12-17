@@ -23,7 +23,12 @@ import { DYN_KIND } from "./dyn.js";
 import { liveRefView } from "./expr-stream-bridges.js";
 import { arrElemInit, arrOps, typedRefConstructor, traceArg, vAdapters } from "./shapes.js";
 import { INT32_ABI_SUFFIX, SCALAR_UNION_RESULT } from "./int32-abi.js";
-import { boxRecordUnion } from "./record-union-abi.js";
+import {
+  boxRecordUnion,
+  emitUnboxedRecordUnionValue,
+  isFreshRecordUnionExpr,
+  unboxRecordUnion,
+} from "./record-union-abi.js";
 import { boxUInt64, emitUInt64 } from "./uint64-values.js";
 import { dispatchesCall, INTEGER_DISPATCH_SUFFIX } from "./integer-clones.js";
 import {
@@ -256,6 +261,22 @@ export function emitCallExpr(
         if (abi?.uint64Params?.[index]) {
           return { name: emitUInt64(host, a), type: a.type };
         }
+        const ruParam = abi?.recordUnionParams?.[index];
+        if (ruParam !== undefined && ruParam !== null) {
+          if (
+            isFreshRecordUnionExpr(
+              a,
+              ruParam,
+              host.recordsById,
+              host.recordUnionProducers,
+              host.unboxedRecordUnionLocals,
+            )
+          ) {
+            return { name: emitUnboxedRecordUnionValue(host, a, ruParam), type: a.type };
+          }
+          const boxed = isRefCounted(a.type) ? host.emitReadReceiver(a) : host.emitExpr(a);
+          return { name: unboxRecordUnion(host, boxed.name, ruParam), type: a.type };
+        }
         // A fresh instance of a frame class that the parameter keeps in the
         // callee's frame (frame-escapes.ts) is built in the caller's frame;
         // the call's statement frame releases its reference fields.
@@ -331,6 +352,7 @@ export function emitCallExpr(
         if (
           !borrowed?.has(index) &&
           !abi?.uint64Params?.[index] &&
+          abi?.recordUnionParams?.[index] == null &&
           callee.params[index]?.byRef === undefined
         )
           host.toFrame(a);
@@ -343,7 +365,9 @@ export function emitCallExpr(
               ? `i32 ${host.int32Argument(a, e.args[i]!)}`
               : abi?.uint64Params?.[i]
                 ? `i64 ${a.name}`
-                : `${host.llType(callee.params[i]!.type)} ${a.name}`,
+                : abi?.recordUnionParams?.[i] != null
+                  ? `${abi.recordUnionParams[i]!.llType} ${a.name}`
+                  : `${host.llType(callee.params[i]!.type)} ${a.name}`,
         )
         .join(", ");
       if (awaitEntry === "direct") {
@@ -2020,7 +2044,24 @@ export function emitBorrowedResultCall(host: LlvmEmitterContext, e: ExprOf<"call
   const args = e.args.map((arg, i) =>
     abi?.uint64Params?.[i]
       ? { name: emitUInt64(host, arg), type: arg.type }
-      : isRefCounted(arg.type)
+      : abi?.recordUnionParams?.[i] != null
+        ? isFreshRecordUnionExpr(
+            arg,
+            abi.recordUnionParams[i]!,
+            host.recordsById,
+            host.recordUnionProducers,
+            host.unboxedRecordUnionLocals,
+          )
+          ? { name: emitUnboxedRecordUnionValue(host, arg, abi.recordUnionParams[i]!), type: arg.type }
+          : {
+              name: unboxRecordUnion(
+                host,
+                (isRefCounted(arg.type) ? host.emitReadReceiver(arg) : host.emitExpr(arg)).name,
+                abi.recordUnionParams[i]!,
+              ),
+              type: arg.type,
+            }
+        : isRefCounted(arg.type)
         ? host.emitReadReceiver(arg)
         : host.emitExpr(arg),
   );
@@ -2030,7 +2071,9 @@ export function emitBorrowedResultCall(host: LlvmEmitterContext, e: ExprOf<"call
         ? `i32 ${host.int32Argument(a, e.args[i]!)}`
         : abi?.uint64Params?.[i]
           ? `i64 ${a.name}`
-          : `${host.llType(callee.params[i]!.type)} ${a.name}`,
+          : abi?.recordUnionParams?.[i] != null
+            ? `${abi.recordUnionParams[i]!.llType} ${a.name}`
+            : `${host.llType(callee.params[i]!.type)} ${a.name}`,
     )
     .join(", ");
   const t = host.B.tmp();

@@ -27,6 +27,9 @@ export interface Int32Abi {
   /** Unboxed flat LLVM register struct layout for a small discriminated-record
    * union return value (record-union-abi.ts). */
   recordUnion?: RecordUnionLayout;
+  /** Unboxed flat LLVM register struct layouts for scalar-only discriminated-record
+   * union parameters (record-union-abi.ts). */
+  recordUnionParams?: readonly (RecordUnionLayout | null)[];
 }
 
 /** The register pair of a scalar union result: the union tag and the

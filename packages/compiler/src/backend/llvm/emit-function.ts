@@ -867,6 +867,13 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   emitter.currentUInt64Result = int32Abi?.uint64Result === true;
   emitter.currentRecordUnionLayout = int32Abi?.recordUnion ?? null;
   emitter.currentUnionResult = int32Abi?.union === true;
+  const unboxedRecordUnionParamsMap = new Map<string, RecordUnionLayout>();
+  if (int32Abi?.recordUnionParams !== undefined) {
+    for (let i = 0; i < fn.params.length; i++) {
+      const l = int32Abi.recordUnionParams[i];
+      if (l !== null && l !== undefined) unboxedRecordUnionParamsMap.set(fn.params[i]!.localId, l);
+    }
+  }
   const unboxedRecordUnions =
     emitter.debug === null && emitter.recordUnionLayouts.size > 0
       ? findUnboxedRecordUnionLocals(
@@ -875,6 +882,11 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
           emitter.recordsById,
           emitter.recordUnionProducers,
           emitter.currentRecordUnionLayout,
+          unboxedRecordUnionParamsMap.size > 0 ? unboxedRecordUnionParamsMap : undefined,
+          emitter.recordUnionParamConsumers.size > 0 ? emitter.recordUnionParamConsumers : undefined,
+          unboxedRecordUnionParamsMap.size > 0 && int32Abi?.recordUnion !== undefined
+            ? new Set(unboxedRecordUnionParamsMap.keys())
+            : undefined,
         )
       : { locals: new Map<string, RecordUnionLayout>(), written: new Set<string>() };
   emitter.unboxedRecordUnionLocals = unboxedRecordUnions.locals;
@@ -1231,6 +1243,11 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       emitter.boxSet(box, p.type, `%p_${mangleLocal(p.localId)}`);
       B.line(`store ptr ${box}, ptr ${slot}`);
       fnScope.push({ slot, type: p.type, boxed: true });
+      continue;
+    }
+    const ruParam = int32Abi?.recordUnionParams?.[index];
+    if (ruParam !== undefined && ruParam !== null) {
+      B.line(`store ${ruParam.llType} %p_${mangleLocal(p.localId)}.ru, ptr ${slot}`);
       continue;
     }
     if (emitter.uint64Locals.has(p.localId)) {
@@ -1724,7 +1741,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         ? `i32 %p_${mangleLocal(p.localId)}${INT32_ABI_SUFFIX}`
         : int32Abi?.uint64Params?.[index]
           ? `i64 %p_${mangleLocal(p.localId)}.u64`
-          : `${emitter.llType(p.type)}${readOnlyBytes.has(index) ? " readonly" : ""} %p_${mangleLocal(p.localId)}`,
+          : int32Abi?.recordUnionParams?.[index] != null
+            ? `${int32Abi.recordUnionParams[index]!.llType} %p_${mangleLocal(p.localId)}.ru`
+            : `${emitter.llType(p.type)}${readOnlyBytes.has(index) ? " readonly" : ""} %p_${mangleLocal(p.localId)}`,
   );
   // The i32 entry widens its i32 parameters once; the proof makes the
   // double exact, so readers of the incoming number see the same value.
@@ -1887,7 +1906,10 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
             ? `i64 %a${index}`
             : `${emitter.llType(p.type)} %a${index}`,
     );
-    const internalBoxesUnion = int32Abi?.recordUnion !== undefined || int32Abi?.union === true;
+    const internalBoxesUnion =
+      int32Abi?.recordUnion !== undefined ||
+      int32Abi?.union === true ||
+      int32Abi?.recordUnionParams?.some((l) => l !== null) === true;
     if (internalBoxesUnion) {
       // Exported boundaries keep the boxed `ptr` ABI, so forward through the
       // boxed entry rather than the scalarized union wrapper.
@@ -1916,19 +1938,41 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         }
       };
       const hasBoxedBigInts = extParamIsI64.includes(true);
-      if (wasmUncaughtCheck) {
-        lines.push(`  %r = call ptr @${symbol}(${boxedArgs.join(", ")})`);
+      const boxedRet = emitter.llType(fn.returnType);
+      const emitBoxedRet = (): string[] => {
+        if (extRet === "void") return ["  ret void"];
+        if (extRetIsI32 && boxedRet === "double") {
+          return ["  %r.i = fptosi double %r to i32", "  ret i32 %r.i"];
+        }
+        if (extRetIsI64 && boxedRet === "ptr") {
+          emitter.declare(`declare i64 @scr_bigint_to_u64(ptr)`);
+          emitter.declare(`declare void @scr_bigint_release(ptr)`);
+          return [
+            "  %r.u64 = call i64 @scr_bigint_to_u64(ptr %r)",
+            "  call void @scr_bigint_release(ptr %r)",
+            "  ret i64 %r.u64",
+          ];
+        }
+        return [`  ret ${extRet} %r`];
+      };
+      if (extRet === "void") {
+        lines.push(`  call void @${symbol}(${boxedArgs.join(", ")})`);
         if (hasBoxedBigInts) releaseBoxedBigInts();
-        lines.push(...wasmUncaughtTrap("exc.ok"), `  ret ptr %r`);
-      } else if (hasBoxedBigInts) {
-        lines.push(`  %r = call ptr @${symbol}(${boxedArgs.join(", ")})`);
-        releaseBoxedBigInts();
-        lines.push(`  ret ptr %r`);
+        if (wasmUncaughtCheck) lines.push(...wasmUncaughtTrap("exc.ok"));
+        lines.push("  ret void");
+      } else if (wasmUncaughtCheck) {
+        lines.push(`  %r = call ${boxedRet} @${symbol}(${boxedArgs.join(", ")})`);
+        if (hasBoxedBigInts) releaseBoxedBigInts();
+        lines.push(...wasmUncaughtTrap("exc.ok"), ...emitBoxedRet());
+      } else if (hasBoxedBigInts || extRet !== boxedRet) {
+        lines.push(`  %r = call ${boxedRet} @${symbol}(${boxedArgs.join(", ")})`);
+        if (hasBoxedBigInts) releaseBoxedBigInts();
+        lines.push(...emitBoxedRet());
       } else {
-        lines.push(`  %r = tail call ptr @${symbol}(${boxedArgs.join(", ")})`, `  ret ptr %r`);
+        lines.push(`  %r = tail call ${boxedRet} @${symbol}(${boxedArgs.join(", ")})`, `  ret ${extRet} %r`);
       }
       entry = (sym) =>
-        `\ndefine ptr @${sym}(${extParams.join(", ")}) ${FN_ATTRS}${wasmExportAttr(fn.name)} {\nentry:\n${lines.join("\n")}\n}`;
+        `\ndefine ${extRet} @${sym}(${extParams.join(", ")}) ${FN_ATTRS}${wasmExportAttr(fn.name)} {\nentry:\n${lines.join("\n")}\n}`;
     } else {
       const targetSym = `${symbol}${int32Abi ? INT32_ABI_SUFFIX : ""}`;
       const { lines, block } = lend(
