@@ -17680,6 +17680,7 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
   ["posixAdoptChildPid", { fn: "posix.adoptChildPid", argTypes: [F64], result: F64 }],
   ["posixClose", { fn: "posix.close", argTypes: [F64], result: F64 }],
   ["posixDup", { fn: "posix.dup", argTypes: [F64], result: F64 }],
+  ["posixDup2", { fn: "posix.dup2", argTypes: [F64, F64], result: F64 }],
   ["posixSetCloexec", { fn: "posix.setCloexec", argTypes: [F64, F64], result: F64 }],
   ["posixGetCloexec", { fn: "posix.getCloexec", argTypes: [F64], result: F64 }],
   ["posixSetNonblock", { fn: "posix.setNonblock", argTypes: [F64, F64], result: F64 }],
@@ -17710,6 +17711,7 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
     "posixGetsocknameTcp",
     { fn: "posix.getsocknameTcp", argTypes: [F64, BYTES_U8, BYTES_I32], result: F64 },
   ],
+  ["posixGetsocknameUnix", { fn: "posix.getsocknameUnix", argTypes: [F64, BYTES_U8], result: F64 }],
   ["posixEventfdCreate", { fn: "posix.eventfdCreate", argTypes: [], result: F64 }],
   ["posixPidfdOpen", { fn: "posix.pidfdOpen", argTypes: [F64], result: F64 }],
   [

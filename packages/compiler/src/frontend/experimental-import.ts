@@ -89,6 +89,7 @@ export type ExperimentalMember =
   | "posixAdoptChildPid"
   | "posixClose"
   | "posixDup"
+  | "posixDup2"
   | "posixSetCloexec"
   | "posixGetCloexec"
   | "posixSetNonblock"
@@ -107,6 +108,7 @@ export type ExperimentalMember =
   | "posixSendtoUnixDgram"
   | "posixBindTcpListener"
   | "posixGetsocknameTcp"
+  | "posixGetsocknameUnix"
   | "posixEventfdCreate"
   | "posixPidfdOpen"
   | "posixBindUnixListener"
@@ -221,6 +223,7 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "posixAdoptChildPid",
       "posixClose",
       "posixDup",
+      "posixDup2",
       "posixSetCloexec",
       "posixGetCloexec",
       "posixSetNonblock",
@@ -239,6 +242,7 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "posixSendtoUnixDgram",
       "posixBindTcpListener",
       "posixGetsocknameTcp",
+      "posixGetsocknameUnix",
       "posixEventfdCreate",
       "posixPidfdOpen",
       "posixBindUnixListener",

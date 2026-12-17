@@ -489,6 +489,8 @@ export declare function posixAdoptChildPid(rawPid: Int32): NoThrow<ChildPid | Po
 export declare function posixClose(fd: PosixFd): NoThrow<Int32>;
 /** Duplicates `fd` with `FD_CLOEXEC` (`fcntl(F_DUPFD_CLOEXEC)`). Returns the new `PosixFd` or `-errno`. */
 export declare function posixDup(fd: PosixFd): NoThrow<PosixFd | PosixErrno>;
+/** Duplicates `oldFd` onto `targetFd` (`dup2(2)`) with `FD_CLOEXEC` cleared so `targetFd` is inheritable across `execve`. When `oldFd === targetFd`, verifies `targetFd` is open and explicitly clears `FD_CLOEXEC`. Returns `targetFd` (`PosixFd`) or `-errno`. */
+export declare function posixDup2(oldFd: PosixFd, targetFd: Int32): NoThrow<PosixFd | PosixErrno>;
 /** Sets (`cloexec !== 0`) or clears (`cloexec === 0`) `FD_CLOEXEC` on `fd`. Returns `0` or `-errno`. */
 export declare function posixSetCloexec(fd: PosixFd, cloexec: Int32): NoThrow<Int32>;
 /** Returns `1` if `FD_CLOEXEC` is set on `fd`, `0` if clear, or `-errno`. */
@@ -552,6 +554,11 @@ export declare function posixGetsocknameTcp(
   fd: TcpListenerFd,
   outAddrBuf: Uint8Array,
   outPort1: Int32Array,
+): NoThrow<Int32>;
+/** Reads the local bound `AF_UNIX` address of `fd` via `getsockname(2)`, writing pathname bytes (excluding trailing NUL) or exact Linux abstract namespace bytes (preserving leading `\0`) into `outPath`. Returns `0` for unnamed sockets, byte length written on success, `-ERANGE` if `outPath` is too small, or `-errno`. */
+export declare function posixGetsocknameUnix(
+  fd: UnixListenerFd | UnixSocketFd | UnixDgramFd,
+  outPath: Uint8Array,
 ): NoThrow<Int32>;
 /** Creates a Linux `eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)` descriptor. Returns `EventFd` or `-ENOSYS` on non-Linux targets. */
 export declare function posixEventfdCreate(): NoThrow<EventFd | PosixErrno>;

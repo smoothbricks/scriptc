@@ -211,6 +211,9 @@ export function posixClose(_fd) {
 export function posixDup(_fd) {
   return noPosixIntrinsic("posixDup");
 }
+export function posixDup2(_oldFd, _targetFd) {
+  return noPosixIntrinsic("posixDup2");
+}
 export function posixSetCloexec(_fd, _cloexec) {
   return noPosixIntrinsic("posixSetCloexec");
 }
@@ -264,6 +267,9 @@ export function posixBindTcpListener(_host, _port, _backlog) {
 }
 export function posixGetsocknameTcp(_fd, _outAddrBuf, _outPort1) {
   return noPosixIntrinsic("posixGetsocknameTcp");
+}
+export function posixGetsocknameUnix(_fd, _outPath) {
+  return noPosixIntrinsic("posixGetsocknameUnix");
 }
 export function posixEventfdCreate() {
   return noPosixIntrinsic("posixEventfdCreate");
