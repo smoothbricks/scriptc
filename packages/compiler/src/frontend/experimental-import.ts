@@ -125,6 +125,9 @@ export type ExperimentalMember =
   | "posixSpawnInheriting"
   | "posixWaitpidNonblock"
   | "posixWaitPidExit"
+  | "posixWaitPidRusage"
+  | "posixHostAvailableMemoryBytes"
+  | "posixProcTreeRssBytes"
   | "posixWaitFdOrPidExit"
   | "posixSignalLatchInstall"
   | "posixSignalLatchPoll"
@@ -254,6 +257,9 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "posixSpawnInheriting",
       "posixWaitpidNonblock",
       "posixWaitPidExit",
+      "posixWaitPidRusage",
+      "posixHostAvailableMemoryBytes",
+      "posixProcTreeRssBytes",
       "posixWaitFdOrPidExit",
       "posixSignalLatchInstall",
       "posixSignalLatchPoll",

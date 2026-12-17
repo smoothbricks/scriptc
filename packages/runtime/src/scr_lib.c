@@ -19419,6 +19419,16 @@ double scr_posix_waitpid_nonblock(double pid, ScrBytes *out_status2) {
 double scr_posix_wait_pid_exit(double pid, double timeout_ms, ScrBytes *out_status2) {
   (void)pid; (void)timeout_ms; (void)out_status2; return -(double)ENOSYS;
 }
+double scr_posix_wait_pid_rusage(double pid, double timeout_ms, ScrBytes *out_status2,
+                                 ScrBytes *out_rusage5) {
+  (void)pid; (void)timeout_ms; (void)out_status2; (void)out_rusage5; return -(double)ENOSYS;
+}
+double scr_posix_host_available_memory_bytes(void) {
+  return 0.0;
+}
+double scr_posix_proc_tree_rss_bytes(double root_pid) {
+  (void)root_pid; return 0.0;
+}
 double scr_posix_wait_fd_or_pid_exit(double fd, double pid, double timeout_ms) {
   (void)fd; (void)pid; (void)timeout_ms; return -(double)ENOSYS;
 }
@@ -19494,6 +19504,10 @@ static bool scr_posix_i32_ok(const ScrBytes *b, size_t min_elems) {
 
 static bool scr_posix_u32_ok(const ScrBytes *b, size_t min_elems) {
   return b != NULL && b->elem == SCR_BYTES_U32 && b->len >= min_elems;
+}
+
+static bool scr_posix_f64_ok(const ScrBytes *b, size_t min_elems) {
+  return b != NULL && b->elem == SCR_BYTES_F64 && b->len >= min_elems;
 }
 
 static bool scr_posix_path_valid(const ScrStr *path) {
@@ -21346,22 +21360,61 @@ double scr_posix_waitpid_nonblock(double pid_d, ScrBytes *out_status2) {
   return scr_posix_decode_wait_status(st, out_status2);
 }
 
-double scr_posix_wait_pid_exit(double pid_d, double timeout_ms_d, ScrBytes *out_status2) {
+static pid_t scr_posix_wait_reap(pid_t pid, int flags, int *st_out, struct rusage *ru_out,
+                                 bool want_rusage) {
+  pid_t rc;
+  do {
+    if (want_rusage) rc = wait4(pid, st_out, flags, ru_out);
+    else rc = waitpid(pid, st_out, flags);
+  } while (rc < 0 && errno == EINTR);
+  return rc;
+}
+
+static double scr_posix_finish_wait(int st, const struct rusage *ru, ScrBytes *out_status2,
+                                    ScrBytes *out_rusage5) {
+  double ret = scr_posix_decode_wait_status(st, out_status2);
+  if (out_rusage5 != NULL && (ret == 1.0 || ret == 2.0)) {
+    double metrics[5];
+#if defined(__APPLE__)
+    /* Darwin reports ru_maxrss in bytes. */
+    metrics[0] = (double)ru->ru_maxrss;
+#else
+    /* Linux and BSDs report ru_maxrss in KiB; normalize to canonical bytes. */
+    metrics[0] = (double)ru->ru_maxrss * 1024.0;
+#endif
+    metrics[1] = (double)ru->ru_utime.tv_sec * 1000000.0 + (double)ru->ru_utime.tv_usec;
+    metrics[2] = (double)ru->ru_stime.tv_sec * 1000000.0 + (double)ru->ru_stime.tv_usec;
+    metrics[3] = (double)ru->ru_inblock;
+    metrics[4] = (double)ru->ru_oublock;
+    scr_bytes_write(out_rusage5, 0, metrics, sizeof metrics);
+  }
+  return ret;
+}
+
+static double scr_posix_wait_pid_impl(double pid_d, double timeout_ms_d, ScrBytes *out_status2,
+                                      ScrBytes *out_rusage5) {
   int32_t pid = 0, timeout_ms = 0;
   if (!scr_posix_int32_arg(pid_d, &pid) || pid <= 0) return -(double)EINVAL;
   if (!scr_posix_int32_arg(timeout_ms_d, &timeout_ms)) return -(double)EINVAL;
   if (!scr_posix_i32_ok(out_status2, 2)) return -(double)EINVAL;
+  const bool want_rusage = out_rusage5 != NULL;
+  if (want_rusage && !scr_posix_f64_ok(out_rusage5, 5)) return -(double)EINVAL;
 
   int st = 0;
-  pid_t rc;
-  do {
-    rc = waitpid((pid_t)pid, &st, WNOHANG);
-  } while (rc < 0 && errno == EINTR);
+  struct rusage ru;
+  memset(&ru, 0, sizeof ru);
+  if (timeout_ms < 0) {
+    pid_t rc = scr_posix_wait_reap((pid_t)pid, 0, &st, &ru, want_rusage);
+    if (rc < 0) return -(double)errno;
+    return scr_posix_finish_wait(st, &ru, out_status2, out_rusage5);
+  }
+
+  pid_t rc = scr_posix_wait_reap((pid_t)pid, WNOHANG, &st, &ru, want_rusage);
   if (rc < 0) return -(double)errno;
-  if (rc > 0) return scr_posix_decode_wait_status(st, out_status2);
+  if (rc > 0) return scr_posix_finish_wait(st, &ru, out_status2, out_rusage5);
   if (timeout_ms == 0) return 0.0;
 
-  int64_t deadline = timeout_ms > 0 ? scr_posix_monotonic_ms() + (int64_t)timeout_ms : 0;
+  int64_t deadline = scr_posix_monotonic_ms() + (int64_t)timeout_ms;
 
 #if defined(__linux__)
   int pfd;
@@ -21371,12 +21424,10 @@ double scr_posix_wait_pid_exit(double pid_d, double timeout_ms_d, ScrBytes *out_
   if (pfd < 0) {
     int err = errno;
     if (err == ESRCH) {
-      /* Child already exiting/exited before pidfd_open: blocking waitpid reaps
+      /* Child already exiting/exited before pidfd_open: blocking reap collects
        * our already-exiting child immediately or returns ECHILD if not ours. */
-      do {
-        rc = waitpid((pid_t)pid, &st, 0);
-      } while (rc < 0 && errno == EINTR);
-      if (rc > 0) return scr_posix_decode_wait_status(st, out_status2);
+      rc = scr_posix_wait_reap((pid_t)pid, 0, &st, &ru, want_rusage);
+      if (rc > 0) return scr_posix_finish_wait(st, &ru, out_status2, out_rusage5);
     }
     return -(double)err;
   }
@@ -21388,17 +21439,15 @@ double scr_posix_wait_pid_exit(double pid_d, double timeout_ms_d, ScrBytes *out_
   bool first = true;
   for (;;) {
     int wait_ms = -1;
-    if (timeout_ms > 0) {
-      int64_t rem = deadline - scr_posix_monotonic_ms();
-      if (rem <= 0) {
-        if (!first) {
-          close(pfd);
-          return 0.0;
-        }
-        wait_ms = 0;
-      } else {
-        wait_ms = rem > INT_MAX ? INT_MAX : (int)rem;
+    int64_t rem = deadline - scr_posix_monotonic_ms();
+    if (rem <= 0) {
+      if (!first) {
+        close(pfd);
+        return 0.0;
       }
+      wait_ms = 0;
+    } else {
+      wait_ms = rem > INT_MAX ? INT_MAX : (int)rem;
     }
     first = false;
     prc = poll(&p, 1, wait_ms);
@@ -21409,11 +21458,9 @@ double scr_posix_wait_pid_exit(double pid_d, double timeout_ms_d, ScrBytes *out_
   close(pfd);
   if (prc < 0) return -(double)perr;
   if (prc == 0) return 0.0;
-  do {
-    rc = waitpid((pid_t)pid, &st, 0);
-  } while (rc < 0 && errno == EINTR);
+  rc = scr_posix_wait_reap((pid_t)pid, 0, &st, &ru, want_rusage);
   if (rc < 0) return -(double)errno;
-  return scr_posix_decode_wait_status(st, out_status2);
+  return scr_posix_finish_wait(st, &ru, out_status2, out_rusage5);
 #elif defined(__APPLE__)
   int kq = kqueue();
   if (kq < 0) return -(double)errno;
@@ -21429,19 +21476,15 @@ double scr_posix_wait_pid_exit(double pid_d, double timeout_ms_d, ScrBytes *out_
     close(kq);
     if (err == ESRCH) {
       /* On macOS, a child already inside kernel exit1() makes EVFILT_PROC fail
-       * with ESRCH before SZOMB is visible to waitpid(WNOHANG). Blocking
-       * waitpid(pid, &st, 0) reaps our already-exiting child immediately, and
-       * returns ECHILD immediately if pid is not our child. */
-      do {
-        rc = waitpid((pid_t)pid, &st, 0);
-      } while (rc < 0 && errno == EINTR);
-      if (rc > 0) return scr_posix_decode_wait_status(st, out_status2);
+       * with ESRCH before SZOMB is visible to waitpid(WNOHANG). Blocking reap
+       * collects our already-exiting child immediately, and returns ECHILD
+       * immediately if pid is not our child. */
+      rc = scr_posix_wait_reap((pid_t)pid, 0, &st, &ru, want_rusage);
+      if (rc > 0) return scr_posix_finish_wait(st, &ru, out_status2, out_rusage5);
     }
     return -(double)err;
   }
-  do {
-    rc = waitpid((pid_t)pid, &st, WNOHANG);
-  } while (rc < 0 && errno == EINTR);
+  rc = scr_posix_wait_reap((pid_t)pid, WNOHANG, &st, &ru, want_rusage);
   if (rc < 0) {
     int err = errno;
     close(kq);
@@ -21449,24 +21492,20 @@ double scr_posix_wait_pid_exit(double pid_d, double timeout_ms_d, ScrBytes *out_
   }
   if (rc > 0) {
     close(kq);
-    return scr_posix_decode_wait_status(st, out_status2);
+    return scr_posix_finish_wait(st, &ru, out_status2, out_rusage5);
   }
   struct kevent ev;
   int krc;
   for (;;) {
     struct timespec ts;
-    struct timespec *ts_ptr = NULL;
-    if (timeout_ms > 0) {
-      int64_t rem = deadline - scr_posix_monotonic_ms();
-      if (rem <= 0) {
-        close(kq);
-        return 0.0;
-      }
-      ts.tv_sec = (time_t)(rem / 1000);
-      ts.tv_nsec = (long)((rem % 1000) * 1000000);
-      ts_ptr = &ts;
+    int64_t rem = deadline - scr_posix_monotonic_ms();
+    if (rem <= 0) {
+      close(kq);
+      return 0.0;
     }
-    krc = kevent(kq, NULL, 0, &ev, 1, ts_ptr);
+    ts.tv_sec = (time_t)(rem / 1000);
+    ts.tv_nsec = (long)((rem % 1000) * 1000000);
+    krc = kevent(kq, NULL, 0, &ev, 1, &ts);
     if (krc < 0 && errno == EINTR) continue;
     break;
   }
@@ -21474,14 +21513,214 @@ double scr_posix_wait_pid_exit(double pid_d, double timeout_ms_d, ScrBytes *out_
   close(kq);
   if (krc < 0) return -(double)kerr;
   if (krc == 0) return 0.0;
-  do {
-    rc = waitpid((pid_t)pid, &st, 0);
-  } while (rc < 0 && errno == EINTR);
+  rc = scr_posix_wait_reap((pid_t)pid, 0, &st, &ru, want_rusage);
   if (rc < 0) return -(double)errno;
-  return scr_posix_decode_wait_status(st, out_status2);
+  return scr_posix_finish_wait(st, &ru, out_status2, out_rusage5);
 #else
   (void)deadline;
   return -(double)ENOSYS;
+#endif
+}
+
+double scr_posix_wait_pid_exit(double pid_d, double timeout_ms_d, ScrBytes *out_status2) {
+  return scr_posix_wait_pid_impl(pid_d, timeout_ms_d, out_status2, NULL);
+}
+
+double scr_posix_wait_pid_rusage(double pid_d, double timeout_ms_d, ScrBytes *out_status2,
+                                 ScrBytes *out_rusage5) {
+  if (!scr_posix_f64_ok(out_rusage5, 5)) return -(double)EINVAL;
+  return scr_posix_wait_pid_impl(pid_d, timeout_ms_d, out_status2, out_rusage5);
+}
+
+double scr_posix_host_available_memory_bytes(void) {
+#if defined(__APPLE__)
+  mach_port_t host = mach_host_self();
+  vm_statistics64_data_t vm;
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  kern_return_t kr = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count);
+  mach_port_deallocate(mach_task_self(), host);
+  if (kr != KERN_SUCCESS) return 0.0;
+  /* XNU <mach/vm_statistics.h>: speculative_count is already accounted for in
+   * free_count, so free_count + inactive_count + purgeable_count matches
+   * vm_stat's (free + speculative + inactive + purgeable) without double-counting. */
+  uint64_t avail_pages =
+      (uint64_t)vm.free_count + (uint64_t)vm.inactive_count + (uint64_t)vm.purgeable_count;
+  return (double)avail_pages * (double)vm_page_size;
+#elif defined(__linux__)
+  uint64_t avail = scr_uv_meminfo("MemAvailable:");
+  if (avail == 0) {
+    struct sysinfo info;
+    if (sysinfo(&info) == 0) avail = (uint64_t)info.freeram * info.mem_unit;
+  }
+  char buf[1024];
+  if (scr_uv_slurp("/proc/self/cgroup", buf, sizeof buf)) {
+    uint64_t constrained = scr_uv_cgroup_constrained(buf);
+    if (constrained > 0) {
+      uint64_t total = scr_uv_meminfo("MemTotal:");
+      if (total == 0) {
+        struct sysinfo info;
+        if (sysinfo(&info) == 0) total = (uint64_t)info.totalram * info.mem_unit;
+      }
+      if (total == 0 || constrained <= total) {
+        char path[4097];
+        uint64_t current = 0;
+        if (strncmp(buf, "0::/", 4) != 0) {
+          int n = 0;
+          const char *p = scr_uv_cgroup1_memory(buf, &n);
+          if (p != NULL) {
+            snprintf(path, sizeof path, "/sys/fs/cgroup/memory/%.*s/memory.usage_in_bytes", n, p);
+            current = scr_uv_read_uint64(path);
+          }
+          if (current == 0) current = scr_uv_read_uint64("/sys/fs/cgroup/memory/memory.usage_in_bytes");
+        } else {
+          snprintf(path, sizeof path, "/sys/fs/cgroup/%.*s/memory.current",
+                   (int)strcspn(buf + 4, "\n"), buf + 4);
+          current = scr_uv_read_uint64(path);
+        }
+        uint64_t cg_avail = constrained < current ? 0 : (constrained - current);
+        if (avail == 0 || cg_avail < avail) avail = cg_avail;
+      }
+    }
+  }
+  return (double)avail;
+#else
+  return 0.0;
+#endif
+}
+
+#define SCR_POSIX_PROC_TREE_MAX_PIDS 1024
+
+#if defined(__APPLE__) || defined(__linux__)
+static void scr_posix_pid_queue_push(pid_t *queue, size_t *q_len, pid_t pid) {
+  if (pid <= 0 || *q_len >= SCR_POSIX_PROC_TREE_MAX_PIDS) return;
+  for (size_t i = 0; i < *q_len; i++) {
+    if (queue[i] == pid) return;
+  }
+  queue[(*q_len)++] = pid;
+}
+
+static uint64_t scr_posix_add_u64_sat(uint64_t a, uint64_t b) {
+  return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+}
+#endif
+
+#if defined(__linux__)
+static uint64_t scr_posix_linux_proc_vmrss_bytes(pid_t pid) {
+  char path[64];
+  snprintf(path, sizeof path, "/proc/%d/status", (int)pid);
+  char buf[4096];
+  if (!scr_uv_slurp(path, buf, sizeof buf)) return 0;
+  const char *p = buf;
+  while (*p != '\0') {
+    if (strncmp(p, "VmRSS:", 6) == 0) {
+      uint64_t kb = 0;
+      if (sscanf(p + 6, "%" SCNu64, &kb) == 1) {
+        return kb > UINT64_MAX / 1024ULL ? UINT64_MAX : kb * 1024ULL;
+      }
+      return 0;
+    }
+    const char *nl = strchr(p, '\n');
+    if (nl == NULL) break;
+    p = nl + 1;
+  }
+  return 0;
+}
+
+static void scr_posix_linux_enqueue_children(pid_t pid, pid_t *queue, size_t *q_len) {
+  char task_path[64];
+  snprintf(task_path, sizeof task_path, "/proc/%d/task", (int)pid);
+  DIR *dir = opendir(task_path);
+  if (dir == NULL) return;
+  struct dirent *ent;
+  while (*q_len < SCR_POSIX_PROC_TREE_MAX_PIDS && (ent = readdir(dir)) != NULL) {
+    if (!isdigit((unsigned char)ent->d_name[0])) continue;
+    char child_path[128];
+    int n = snprintf(child_path, sizeof child_path, "/proc/%d/task/%s/children",
+                     (int)pid, ent->d_name);
+    if (n < 0 || (size_t)n >= sizeof child_path) continue;
+    int fd = open(child_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) continue;
+    char buf[1024];
+    int64_t acc = 0;
+    bool in_num = false;
+    bool overflow = false;
+    for (;;) {
+      ssize_t got;
+      do {
+        got = read(fd, buf, sizeof buf);
+      } while (got < 0 && errno == EINTR);
+      if (got <= 0) break;
+      for (ssize_t i = 0; i < got; i++) {
+        unsigned char c = (unsigned char)buf[i];
+        if (c >= '0' && c <= '9') {
+          if (!in_num) {
+            acc = 0;
+            in_num = true;
+            overflow = false;
+          }
+          if (!overflow) {
+            acc = acc * 10 + (int64_t)(c - '0');
+            if (acc > INT32_MAX) overflow = true;
+          }
+        } else if (in_num) {
+          if (!overflow && acc > 0) scr_posix_pid_queue_push(queue, q_len, (pid_t)acc);
+          in_num = false;
+          if (*q_len >= SCR_POSIX_PROC_TREE_MAX_PIDS) break;
+        }
+      }
+      if (*q_len >= SCR_POSIX_PROC_TREE_MAX_PIDS) break;
+    }
+    if (in_num && !overflow && acc > 0 && *q_len < SCR_POSIX_PROC_TREE_MAX_PIDS) {
+      scr_posix_pid_queue_push(queue, q_len, (pid_t)acc);
+    }
+    close(fd);
+  }
+  closedir(dir);
+}
+#endif
+
+double scr_posix_proc_tree_rss_bytes(double root_pid_d) {
+  int32_t root_pid = 0;
+  if (!scr_posix_int32_arg(root_pid_d, &root_pid) || root_pid <= 0) return 0.0;
+#if defined(__APPLE__) || defined(__linux__)
+  pid_t queue[SCR_POSIX_PROC_TREE_MAX_PIDS];
+  size_t q_head = 0, q_len = 0;
+  queue[q_len++] = (pid_t)root_pid;
+  uint64_t total_bytes = 0;
+#if defined(__APPLE__)
+  pid_t kids[SCR_POSIX_PROC_TREE_MAX_PIDS];
+#endif
+  while (q_head < q_len) {
+    pid_t pid = queue[q_head++];
+#if defined(__APPLE__)
+    struct rusage_info_v4 ri;
+    memset(&ri, 0, sizeof ri);
+    uint64_t rss = 0;
+    if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0 && ri.ri_phys_footprint > 0) {
+      rss = ri.ri_phys_footprint;
+    } else {
+      struct proc_taskinfo ti;
+      if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, (int)sizeof ti) == (int)sizeof ti) {
+        rss = ti.pti_resident_size;
+      }
+    }
+    total_bytes = scr_posix_add_u64_sat(total_bytes, rss);
+    /* proc_listchildpids returns the number of pid_t entries written (not bytes). */
+    int n_kids = proc_listchildpids(pid, kids, (int)sizeof kids);
+    if (n_kids > 0) {
+      if (n_kids > SCR_POSIX_PROC_TREE_MAX_PIDS) n_kids = SCR_POSIX_PROC_TREE_MAX_PIDS;
+      for (int i = 0; i < n_kids; i++) {
+        scr_posix_pid_queue_push(queue, &q_len, kids[i]);
+      }
+    }
+#elif defined(__linux__)
+    total_bytes = scr_posix_add_u64_sat(total_bytes, scr_posix_linux_proc_vmrss_bytes(pid));
+    scr_posix_linux_enqueue_children(pid, queue, &q_len);
+#endif
+  }
+  return (double)total_bytes;
+#else
+  return 0.0;
 #endif
 }
 
