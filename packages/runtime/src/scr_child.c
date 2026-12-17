@@ -28,6 +28,34 @@
 #include "scr_child_flow.h"
 #endif
 
+/* Re-entrancy guard against synchronous subprocess calls inside active event-loop
+ * reactor callbacks (SCRIPTC_TRAP_REACTOR_SYNC_SUBPROCESS=1|throw|abort).
+ * Zero overhead when outside reactor callbacks (single TLS branch). */
+static bool scr_child_trap_if_in_reactor(const char *op, const ScrStr *cmd) {
+  if (scr_in_reactor_callback <= 0) return false;
+  const char *mode = scr_getenv("SCRIPTC_TRAP_REACTOR_SYNC_SUBPROCESS");
+  if (mode == NULL || mode[0] == '\0' ||
+      strcmp(mode, "0") == 0 || strcmp(mode, "off") == 0 || strcmp(mode, "false") == 0) {
+    return false;
+  }
+  const char *cmd_str = (cmd != NULL && cmd->len > 0) ? cmd->data : "<unknown>";
+  if (strcmp(mode, "abort") == 0 || strcmp(mode, "fatal") == 0) {
+    fprintf(stderr,
+            "scriptc: synchronous subprocess %s(%s) blocked inside event-loop reactor callback (depth=%d)\n",
+            op, cmd_str, scr_in_reactor_callback);
+    abort();
+  }
+  char msg[256];
+  int len = snprintf(msg, sizeof msg,
+                     "synchronous subprocess %s(%s) disallowed inside event-loop reactor callback",
+                     op, cmd_str);
+  if (len < 0) len = 0;
+  if ((size_t)len >= sizeof msg) len = (int)(sizeof msg - 1);
+  scr_throw_error_msg_code(SCR_ERR_ERROR, msg, (size_t)len,
+                           "ERR_SCRIPTC_REACTOR_SYNC_SUBPROCESS");
+  return true;
+}
+
 /* The Node island build (scr_child.h, "a child process a Node island
  * made"): an entry point hands a handle whose `island` member is set to the
  * island's table before it reads a native field. Every other build, and the
@@ -1729,6 +1757,7 @@ static ScrSpawnRes *scr_win_enobufs_res(const ScrWinSyncRes *w, ScrStr *cmd, Scr
 static ScrSpawnRes *scr_spawn_sync_core(ScrStr *cmd, ScrArr *args, double timeout_ms,
                                         int killsig, int in_mode, int out_mode,
                                         int err_mode, ScrArr *env_pairs) {
+  if (scr_child_trap_if_in_reactor("spawnSync", cmd)) return NULL;
   ScrWinSyncRes w;
   scr_win_run_sync(cmd, args, NULL, NULL, in_mode, out_mode, err_mode, NULL, env_pairs,
                    timeout_ms, false, &w);
@@ -1918,6 +1947,7 @@ static ScrStr *scr_exec_run(ScrStr *cmd, ScrArr *args, bool shell,
                             ScrArr *env_pairs, double timeout_ms,
                             int stdout_mode, int stderr_mode, bool async_shape,
                             bool buffers, const ScrStr *encoding, ScrStr **stderr_out) {
+  if (!async_shape && scr_child_trap_if_in_reactor(shell ? "execSync" : "execFileSync", cmd)) return NULL;
   /* stdio "inherit"'s stdin rides bit 4 of stdout_mode (scr_runtime.h). */
   bool stdin_inherit = (stdout_mode & 4) != 0;
   stdout_mode &= 3;
@@ -4240,6 +4270,7 @@ static ScrSpawnRes *scr_spawn_sync_core_ext(ScrStr *cmd, ScrArr *args, double ti
                                             int err_mode, ScrArr *env_pairs,
                                             ScrStr *cwd, ScrStr *input, bool has_input,
                                             bool shell, ScrStr *encoding) {
+  if (scr_child_trap_if_in_reactor("spawnSync", cmd)) return NULL;
   ScrWinSyncRes w;
   /* `shell`: the command runs through cmd.exe /d /s /c, Node's Windows
    * shape. The compiler emits the form with an EMPTY args list only (a
@@ -4796,6 +4827,7 @@ static int scr_spawn_command(pid_t *pid, const char *file, const posix_spawn_fil
 static ScrSpawnRes *scr_spawn_sync_core(ScrStr *cmd, ScrArr *args, double timeout_ms,
                                          int killsig, int in_mode, int out_mode,
                                          int err_mode, ScrArr *env_pairs) {
+  if (scr_child_trap_if_in_reactor("spawnSync", cmd)) return NULL;
   double max_buffer = scr_child_max_take();
   if (out_mode == 2 || err_mode == 2) {
     /* Inherited output fds: flush the parent's buffers first so earlier
@@ -5206,6 +5238,7 @@ static bool scr_exec_capture_over(const ScrExecOpts *o, double max_buffer, ScrCa
 }
 
 ScrStr *scr_exec_sync_core(ScrStr *cmd, ScrArr *args, const ScrExecOpts *o) {
+  if (!o->async_shape && scr_child_trap_if_in_reactor(o->shell ? "execSync" : "execFileSync", cmd)) return NULL;
   double max_buffer = scr_child_max_take();
   int outfd[2] = {-1, -1}, errfd[2] = {-1, -1}, infd[2] = {-1, -1};
   bool cap_out = o->stdout_mode == 1;
@@ -8605,6 +8638,7 @@ static ScrSpawnRes *scr_spawn_sync_core_ext(ScrStr *cmd, ScrArr *args, double ti
                                             int err_mode, ScrArr *env_pairs,
                                             ScrStr *cwd, ScrStr *input, bool has_input,
                                             bool shell, ScrStr *encoding) {
+  if (scr_child_trap_if_in_reactor("spawnSync", cmd)) return NULL;
   double max_buffer = scr_child_max_take();
   bool use_cwd = cwd != NULL && cwd->len > 0;
   char *input_owned = NULL;
