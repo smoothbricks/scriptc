@@ -3,6 +3,7 @@ import { defineLibFnSignatures } from "./shared.js";
 
 const BYTES_I32 = bytesOf("i32");
 const BYTES_U32 = bytesOf("u32");
+const BYTES_F64 = bytesOf("f64");
 
 /** The raw POSIX syscall builtin call slots (@scriptc/experimental).
  * Every builtin here is @nothrow: errors return negative -errno (or a
@@ -62,6 +63,9 @@ export const posixSignatures = defineLibFnSignatures({
   },
   "posix.waitpidNonblock": { argTypes: [F64, BYTES_I32], result: F64 },
   "posix.waitPidExit": { argTypes: [F64, F64, BYTES_I32], result: F64 },
+  "posix.waitPidRusage": { argTypes: [F64, F64, BYTES_I32, BYTES_F64], result: F64 },
+  "posix.hostAvailableMemoryBytes": { argTypes: [], result: F64 },
+  "posix.procTreeRssBytes": { argTypes: [F64], result: F64 },
   "posix.waitFdOrPidExit": { argTypes: [F64, F64, F64], result: F64 },
   "posix.signalLatchInstall": { argTypes: [], result: F64 },
   "posix.signalLatchPoll": { argTypes: [F64], result: F64 },

@@ -17728,6 +17728,7 @@ function lowerFsDirCall(
 
 const BYTES_I32: IrType = bytesOf("i32");
 const BYTES_U32: IrType = bytesOf("u32");
+const BYTES_F64: IrType = bytesOf("f64");
 
 const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
   ExperimentalMember,
@@ -17817,6 +17818,15 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
     { fn: "posix.waitpidNonblock", argTypes: [F64, BYTES_I32], result: F64 },
   ],
   ["posixWaitPidExit", { fn: "posix.waitPidExit", argTypes: [F64, F64, BYTES_I32], result: F64 }],
+  [
+    "posixWaitPidRusage",
+    { fn: "posix.waitPidRusage", argTypes: [F64, F64, BYTES_I32, BYTES_F64], result: F64 },
+  ],
+  [
+    "posixHostAvailableMemoryBytes",
+    { fn: "posix.hostAvailableMemoryBytes", argTypes: [], result: F64 },
+  ],
+  ["posixProcTreeRssBytes", { fn: "posix.procTreeRssBytes", argTypes: [F64], result: F64 }],
   ["posixWaitFdOrPidExit", { fn: "posix.waitFdOrPidExit", argTypes: [F64, F64, F64], result: F64 }],
   ["posixSignalLatchInstall", { fn: "posix.signalLatchInstall", argTypes: [], result: F64 }],
   ["posixSignalLatchPoll", { fn: "posix.signalLatchPoll", argTypes: [F64], result: F64 }],

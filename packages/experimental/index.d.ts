@@ -657,6 +657,17 @@ export declare function posixWaitPidExit(
   timeoutMs: Int32,
   outStatus2: Int32Array,
 ): NoThrow<Int32>;
+/** Event-driven wait for `pid` to exit up to `timeoutMs` (`timeoutMs < 0` blocks indefinitely via `wait4(2)`, `0` polls `WNOHANG`), reaping with kernel `struct rusage`. Returns `0` on timeout/still running, `1` if exited (`outStatus2=[code, 0]`), `2` if signaled (`outStatus2=[-1, sig]`), or `-errno`. On reap (`rc === 1 || rc === 2`), writes 5 `Float64` metrics into `outRusage5`: `[0] maxRssBytes` (canonical bytes on both Darwin and Linux), `[1] userCpuUsec`, `[2] systemCpuUsec`, `[3] inBlock`, `[4] outBlock`. */
+export declare function posixWaitPidRusage(
+  pid: ChildPid,
+  timeoutMs: Int32,
+  outStatus2: Int32Array,
+  outRusage5: Float64Array,
+): NoThrow<Int32>;
+/** Returns host reclaimable available memory in bytes via direct kernel queries (`host_statistics64` free+inactive+purgeable on Darwin; `/proc/meminfo` `MemAvailable` capped by cgroup headroom on Linux), or `0` on unsupported platforms. */
+export declare function posixHostAvailableMemoryBytes(): NoThrow<number>;
+/** Returns total live RSS / physical footprint in bytes for `rootPid` and all descendants (bounded BFS up to 1024 PIDs; `libproc` `proc_listchildpids` + `proc_pid_rusage` on Darwin; `/proc/<pid>/task/<tid>/children` + `/proc/<pid>/status` `VmRSS` on Linux), or `0` if invalid/gone/unsupported. */
+export declare function posixProcTreeRssBytes(rootPid: Int32): NoThrow<number>;
 /** Event-driven combined wait until `fd` is readable/HUP/ERR/NVAL, direct child `pid` exits (without reaping), or `timeoutMs` elapses. Returns bitmask (`1` = fd ready, `2` = child exited, `3` = both, `0` = timeout) or `-errno`. */
 export declare function posixWaitFdOrPidExit(
   fd: PosixFd,
