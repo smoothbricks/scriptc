@@ -35,8 +35,19 @@
  * 4 KiB page per object region, and the smallest chunks (a result record, a
  * short builder) keep the inline chunk or a small malloc. */
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
+#include "scr_thp.h"
+#include <stdatomic.h>
 #define SCR_ARENA_MAPPED 1
 #define SCR_ARENA_HUGE ((size_t)2 << 20)
+static _Atomic(int) scr_arena_thp_state; /* 0 undecided, 1 allowed, 2 off */
+
+static bool scr_arena_thp_madvise_allowed(void) {
+  int s = atomic_load_explicit(&scr_arena_thp_state, memory_order_relaxed);
+  if (s != 0) return s == 1;
+  bool ok = scr_thp_madvise_allowed_env(scr_getenv("SCRIPTC_THP"));
+  atomic_store_explicit(&scr_arena_thp_state, ok ? 1 : 2, memory_order_relaxed);
+  return ok;
+}
 #endif
 
 /* A chunk's objects run from scr_arena_chunk_start to its end. */
@@ -213,7 +224,7 @@ static ScrArenaChunk *scr_arena_chunk(size_t want) {
       char *a = (char *)(((uintptr_t)p + SCR_ARENA_HUGE - 1) & ~(uintptr_t)(SCR_ARENA_HUGE - 1));
       if (a > p) (void)munmap(p, (size_t)(a - p));
       (void)munmap(a + span, (size_t)(p + span + SCR_ARENA_HUGE - (a + span)));
-      (void)madvise(a, span, MADV_HUGEPAGE);
+      if (scr_arena_thp_madvise_allowed()) (void)madvise(a, span, MADV_HUGEPAGE);
       ScrArenaChunk *c = (ScrArenaChunk *)a;
       c->size = span;
       c->windowed = false;

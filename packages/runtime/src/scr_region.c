@@ -39,6 +39,7 @@
 
 #include "scr_runtime.h"
 #include "scr_dyn_ops.h"
+#include "scr_thp.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -356,6 +357,18 @@ static void scr_rgn_chunk_unmap(ScrRgnChunk *c) {
 /* Whether the region's next chunk uses huge pages. */
 static bool scr_rgn_huge(const ScrRegion *r) { return r->id != 0 && r->nchunks + 1 >= SCR_RGN_HUGE_AFTER; }
 
+#if defined(__linux__) && SCR_RGN_MMAP && defined(MADV_HUGEPAGE)
+static _Atomic(int) scr_rgn_thp_state; /* 0 undecided, 1 allowed, 2 off */
+
+static bool scr_rgn_thp_madvise_allowed(void) {
+  int s = atomic_load_explicit(&scr_rgn_thp_state, memory_order_relaxed);
+  if (s != 0) return s == 1;
+  bool ok = scr_thp_madvise_allowed_env(scr_getenv("SCRIPTC_THP"));
+  atomic_store_explicit(&scr_rgn_thp_state, ok ? 1 : 2, memory_order_relaxed);
+  return ok;
+}
+#endif
+
 /* A chunk for `r`'s next one, with its page policy. */
 static ScrRgnChunk *scr_rgn_chunk_reserve(const ScrRegion *r) {
   ScrRgnChunk *c = scr_rgn_chunk_map();
@@ -365,7 +378,12 @@ static ScrRgnChunk *scr_rgn_chunk_reserve(const ScrRegion *r) {
 #else
   c->touched = (char *)c + SCR_RGN_CHUNK; /* allocated zeroed */
 #endif
-#if SCR_RGN_MMAP && defined(MADV_HUGEPAGE)
+#if defined(__linux__) && SCR_RGN_MMAP && defined(MADV_HUGEPAGE)
+  if (scr_rgn_huge(r) && scr_rgn_thp_madvise_allowed()) {
+    (void)madvise(c, SCR_RGN_CHUNK, MADV_HUGEPAGE);
+    c->huge = true;
+  }
+#elif SCR_RGN_MMAP && defined(MADV_HUGEPAGE)
   if (scr_rgn_huge(r)) {
     (void)madvise(c, SCR_RGN_CHUNK, MADV_HUGEPAGE);
     c->huge = true;
