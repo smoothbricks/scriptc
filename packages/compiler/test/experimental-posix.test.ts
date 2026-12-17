@@ -1468,6 +1468,44 @@ if (mode === "child-signal-latch") {
   process.kill(selfPid, "SIGHUP");
   const closedPeerMask = posixSignalLatchPoll(1);
 
+  // Linux non-eventfd anon_inode (pidfd with O_NONBLOCK) must be rejected with -EINVAL.
+  let installPidfdRejectedRc = 0;
+  const selfExePath = posixAbsPath(process.execPath);
+  if (selfExePath) {
+    const pChildPipe = new Int32Array(2);
+    if (posixPipeCloexec(pChildPipe) === 0) {
+      const pChildArgv = packNul([process.execPath, "child-wait-eof", String(pChildPipe[0]!)]);
+      const pChildInherit = new Int32Array([pChildPipe[0]!]);
+      const pChildStdio = new Int32Array(3);
+      const pChild = posixSpawnInheriting(
+        selfExePath,
+        pChildArgv,
+        3,
+        new Uint8Array(0),
+        -1,
+        pChildInherit,
+        1,
+        POSIX_STDIO_NULL,
+        pChildStdio,
+      );
+      const pChildR = posixVerifyFd(pChildPipe[0]!);
+      const pChildW = posixVerifyFd(pChildPipe[1]!);
+      if (posixIsOk(pChildR)) posixClose(pChildR);
+      if (posixIsOk(pChild)) {
+        const pidfd = posixPidfdOpen(pChild);
+        if (posixIsOk(pidfd)) {
+          posixSetNonblock(pidfd, 1);
+          installPidfdRejectedRc = posixSignalLatchInstall(pidfd);
+          posixClose(pidfd);
+        }
+        if (posixIsOk(pChildW)) posixClose(pChildW);
+        posixWaitPidExit(pChild, 5000, new Int32Array(2));
+      } else if (posixIsOk(pChildW)) {
+        posixClose(pChildW);
+      }
+    }
+  }
+
   // Linux eventfd wake test (8-byte counter write in signal handler).
   let efdWakeOk = false;
   let efdMask = 0;
@@ -1506,6 +1544,7 @@ if (mode === "child-signal-latch") {
       maskClear,
       maskAfterClear,
       closedPeerMask,
+      installPidfdRejectedRc,
       efdWakeOk,
       efdMask,
       efdAfterClear,
@@ -2578,6 +2617,7 @@ int main(int argc, char **argv) {
           maskClear: POSIX_SIG_LATCH_TERM | POSIX_SIG_LATCH_HUP,
           maskAfterClear: 0,
           closedPeerMask: POSIX_SIG_LATCH_HUP,
+          installPidfdRejectedRc: isLinux ? -E.EINVAL : 0,
           efdWakeOk: isLinux,
           efdMask: isLinux ? POSIX_SIG_LATCH_INT : 0,
           efdAfterClear: 0,

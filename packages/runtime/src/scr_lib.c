@@ -22074,6 +22074,52 @@ static void scr_posix_sig_drain_handlers(void) {
   }
 }
 
+#if defined(__linux__)
+static bool scr_posix_linux_is_eventfd(int fd) {
+  int proc_fd;
+  do {
+    proc_fd = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  } while (proc_fd < 0 && errno == EINTR);
+  if (proc_fd < 0) return false;
+
+  struct statfs proc_sfs;
+  struct stat proc_st;
+  if (fstatfs(proc_fd, &proc_sfs) != 0 || (unsigned long)proc_sfs.f_type != 0x9fa0UL ||
+      fstat(proc_fd, &proc_st) != 0) {
+    close(proc_fd);
+    return false;
+  }
+
+  int fd_dir;
+  do {
+    fd_dir = openat(proc_fd, "self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  } while (fd_dir < 0 && errno == EINTR);
+  close(proc_fd);
+  if (fd_dir < 0) return false;
+
+  struct statfs fd_sfs;
+  struct stat fd_st;
+  if (fstatfs(fd_dir, &fd_sfs) != 0 || (unsigned long)fd_sfs.f_type != 0x9fa0UL ||
+      fstat(fd_dir, &fd_st) != 0 || fd_st.st_dev != proc_st.st_dev) {
+    close(fd_dir);
+    return false;
+  }
+
+  char fd_name[32];
+  int n = snprintf(fd_name, sizeof fd_name, "%d", fd);
+  if (n <= 0 || (size_t)n >= sizeof fd_name) {
+    close(fd_dir);
+    return false;
+  }
+
+  char target[32];
+  ssize_t r = readlinkat(fd_dir, fd_name, target, sizeof target);
+  close(fd_dir);
+  static const char expected[] = "anon_inode:[eventfd]";
+  return r == (ssize_t)(sizeof expected - 1) && memcmp(target, expected, sizeof expected - 1) == 0;
+}
+#endif
+
 double scr_posix_signal_latch_install(double wake_write_fd_d) {
   int32_t wfd = -1;
   if (!scr_posix_int32_arg(wake_write_fd_d, &wfd) || wfd < -1) return -(double)EINVAL;
@@ -22081,31 +22127,48 @@ double scr_posix_signal_latch_install(double wake_write_fd_d) {
   int dup_fd = -1;
   int64_t packed = -1;
   if (wfd >= 0) {
+    do {
+      dup_fd = fcntl(wfd, F_DUPFD_CLOEXEC, 0);
+    } while (dup_fd < 0 && errno == EINTR);
+    if (dup_fd < 0) return -(double)errno;
+
     int fl;
     do {
-      fl = fcntl(wfd, F_GETFL);
+      fl = fcntl(dup_fd, F_GETFL);
     } while (fl < 0 && errno == EINTR);
-    if (fl < 0) return -(double)errno;
-    if ((fl & O_ACCMODE) == O_RDONLY) return -(double)EBADF;
-    if ((fl & O_NONBLOCK) == 0) return -(double)EINVAL;
+    if (fl < 0) {
+      int err = errno;
+      close(dup_fd);
+      return -(double)err;
+    }
+    if ((fl & O_ACCMODE) == O_RDONLY) {
+      close(dup_fd);
+      return -(double)EBADF;
+    }
+    if ((fl & O_NONBLOCK) == 0) {
+      close(dup_fd);
+      return -(double)EINVAL;
+    }
     struct stat st;
-    if (fstat(wfd, &st) != 0) return -(double)errno;
+    if (fstat(dup_fd, &st) != 0) {
+      int err = errno;
+      close(dup_fd);
+      return -(double)err;
+    }
 
     int mode = 0;
     if (S_ISSOCK(st.st_mode)) {
       mode = SCR_SIG_WAKE_SOCK;
     }
 #if defined(__linux__)
-    else if ((st.st_mode & S_IFMT) == 0) {
+    else if ((st.st_mode & S_IFMT) == 0 && scr_posix_linux_is_eventfd(dup_fd)) {
       mode = SCR_SIG_WAKE_EFD;
     }
 #endif
-    if (mode == 0) return -(double)EINVAL;
-
-    do {
-      dup_fd = fcntl(wfd, F_DUPFD_CLOEXEC, 0);
-    } while (dup_fd < 0 && errno == EINTR);
-    if (dup_fd < 0) return -(double)errno;
+    if (mode == 0) {
+      close(dup_fd);
+      return -(double)EINVAL;
+    }
     if (mode == SCR_SIG_WAKE_SOCK) {
 #ifdef SO_NOSIGPIPE
       int one = 1;
