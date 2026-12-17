@@ -367,3 +367,50 @@ console.log(
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("scalar-only discriminated union parameters pass unboxed in registers across internal calls", async () => {
+  const src = `
+type Iv = { readonly $: "Top" } | { readonly $: "Range"; readonly lo: number; readonly hi: number };
+
+function mkRange(lo: number, hi: number): Iv {
+  if (lo <= hi) return { $: "Range", lo, hi };
+  return { $: "Top" };
+}
+
+function ivContains(iv: Iv, x: number): boolean {
+  if (iv.$ === "Top") return true;
+  return iv.lo <= x && x <= iv.hi;
+}
+
+function ivJoin(a: Iv, b: Iv): Iv {
+  if (a.$ === "Top" || b.$ === "Top") return { $: "Top" };
+  const lo = a.lo < b.lo ? a.lo : b.lo;
+  const hi = a.hi > b.hi ? a.hi : b.hi;
+  return { $: "Range", lo, hi };
+}
+
+export function runIv(n: number): number {
+  let acc = 0;
+  for (let i = 0; i < n; i++) {
+    const a = mkRange(i, i + 10);
+    const b = mkRange(i + 5, i + 20);
+    const j = ivJoin(a, b);
+    if (ivContains(j, i + 15)) acc += 1;
+  }
+  return acc;
+}
+
+console.log(runIv(100));
+`;
+  const llvm = await llvmFor(src);
+  const ivContains = findFn(llvm, /^define internal i1 @sc_b?f_ivContains\.i32\([^\n]*\{[^]*?^}/m);
+  const ivJoin = findFn(llvm, /^define internal \{ i32, i64, i64 \} @sc_b?f_ivJoin\.i32\([^\n]*\{[^]*?^}/m);
+  const runIv = findFn(llvm, /^define internal double @sc_b?f_runIv\.i32\([^\n]*\{[^]*?^}/m);
+
+  // Parameters receive the flat register struct directly instead of boxed ptr.
+  expect(ivContains).toContain("({ i32, i64, i64 } %p_");
+  expect(ivJoin).toContain("({ i32, i64, i64 } %p_");
+  expect(ivContains).not.toMatch(/@sc_rnew_|@scr_alloc|@sc_srelease\.|@sc_stag\./);
+  expect(ivJoin).not.toMatch(/@sc_rnew_|@scr_alloc|@sc_srelease\.|@sc_stag\./);
+  expect(runIv).not.toMatch(/@sc_rnew_|@scr_alloc|@scr_arena_|@sc_srelease\.|@sc_stag\./);
+});

@@ -64,7 +64,9 @@ export interface RecordUnionFieldLoc {
   readonly type: IrType;
   /** `u64`: a bigint field that is a UInt64 (IrContracts.uint64Fields), held
    * as its 64 bits. */
-  readonly kind: "f64" | "u64" | "bool" | "ptr";
+  readonly kind: "f64" | "u64" | "bool" | "ptr" | "constStr";
+  /** For `constStr`: the arm's unique string-literal discriminant (elided from the struct; derived from tag). */
+  readonly constStr?: string;
   /** Struct element index in the LLVM aggregate (for `f64`/`u64`/`ptr`), or bit
    * index (0..31) inside the packed `i32` boolean word (for `bool`). */
   readonly slot: number;
@@ -130,12 +132,25 @@ export function buildRecordUnionLayout(
   // so `unionDisc` reads a single fixed slot with no tag switch when all arms
   // are records.
   const discField = def.discriminant?.field;
+  const constStrDiscByTag = new Map<number, string>();
+  if (def.discriminant !== undefined) {
+    for (const c of def.discriminant.cases) {
+      if (c.values.length === 1 && typeof c.values[0] === "string") {
+        constStrDiscByTag.set(c.tag, c.values[0]);
+      }
+    }
+  }
 
   interface ArmSpec {
     tag: number;
     shapeId: string | null;
     unit: "undefined" | "null" | null;
-    orderedFields: readonly { name: string; type: IrType; kind: RecordUnionFieldLoc["kind"] }[];
+    orderedFields: readonly {
+      name: string;
+      type: IrType;
+      kind: RecordUnionFieldLoc["kind"];
+      constStr?: string;
+    }[];
   }
   const specs: ArmSpec[] = [];
 
@@ -165,7 +180,7 @@ export function buildRecordUnionLayout(
     }
     recordArmCount++;
 
-    const ordered: { name: string; type: IrType; kind: RecordUnionFieldLoc["kind"] }[] = [];
+    const ordered: { name: string; type: IrType; kind: RecordUnionFieldLoc["kind"]; constStr?: string }[] = [];
     let bools = 0;
     let scalar64 = 0;
     let ptrs = 0;
@@ -193,6 +208,18 @@ export function buildRecordUnionLayout(
       ) {
         scalar64++;
         ordered.push({ name: field.name, type: field.type, kind: "u64" });
+      } else if (
+        field.type.kind === "string" &&
+        discField !== undefined &&
+        field.name === discField &&
+        constStrDiscByTag.has(tag)
+      ) {
+        ordered.push({
+          name: field.name,
+          type: field.type,
+          kind: "constStr",
+          constStr: constStrDiscByTag.get(tag)!,
+        });
       } else if (
         isRefCounted(field.type) &&
         !inlineUnions.record(field.type) &&
@@ -249,12 +276,20 @@ export function buildRecordUnionLayout(
     const ptrFields: RecordUnionFieldLoc[] = [];
     for (const f of spec.orderedFields) {
       const slot =
-        f.kind === "bool"
-          ? nextBool++
-          : f.kind === "f64" || f.kind === "u64"
-            ? scalar64Base + nextScalar64++
-            : ptrBase + nextPtr++;
-      const loc: RecordUnionFieldLoc = { name: f.name, type: f.type, kind: f.kind, slot };
+        f.kind === "constStr"
+          ? -1
+          : f.kind === "bool"
+            ? nextBool++
+            : f.kind === "f64" || f.kind === "u64"
+              ? scalar64Base + nextScalar64++
+              : ptrBase + nextPtr++;
+      const loc: RecordUnionFieldLoc = {
+        name: f.name,
+        type: f.type,
+        kind: f.kind,
+        slot,
+        ...(f.constStr !== undefined ? { constStr: f.constStr } : {}),
+      };
       fields.push(loc);
       fieldByName.set(f.name, loc);
       if (f.kind === "ptr") ptrFields.push(loc);
@@ -287,12 +322,14 @@ export function buildRecordUnionLayout(
 
 /** Whether `expr` constructs a fresh unboxed value of `layout` (zero prior
  * aliases anywhere in the program). */
-function isFreshRecordUnionExpr(
+export function isFreshRecordUnionExpr(
   expr: IrExpr,
   layout: RecordUnionLayout,
   recordsById: ReadonlyMap<string, IrRecordShape>,
   producers: ReadonlyMap<string, RecordUnionLayout>,
   unboxedLocals: ReadonlyMap<string, RecordUnionLayout>,
+  unboxedParams?: ReadonlyMap<string, RecordUnionLayout>,
+  freshReturnableParams?: ReadonlySet<string>,
 ): boolean {
   if (expr.type.kind !== "union" || expr.type.unionId !== layout.unionId) return false;
   switch (expr.kind) {
@@ -312,20 +349,33 @@ function isFreshRecordUnionExpr(
         return false;
       }
       const shape = recordsById.get(arm.shapeId);
-      return (
-        completeRecordLiteral(expr.value, shape) &&
-        distinctNames(expr.value.fields.map((f) => f.name))
-      );
+      if (
+        !completeRecordLiteral(expr.value, shape) ||
+        !distinctNames(expr.value.fields.map((f) => f.name))
+      ) {
+        return false;
+      }
+      for (const f of expr.value.fields) {
+        const loc = arm.fieldByName.get(f.name);
+        if (loc?.kind === "constStr") {
+          if (f.value.kind !== "strLit" || f.value.value !== loc.constStr) return false;
+        }
+      }
+      return true;
     }
     case "ternary":
       return (
-        isFreshRecordUnionExpr(expr.then, layout, recordsById, producers, unboxedLocals) &&
-        isFreshRecordUnionExpr(expr.else_, layout, recordsById, producers, unboxedLocals)
+        isFreshRecordUnionExpr(expr.then, layout, recordsById, producers, unboxedLocals, unboxedParams, freshReturnableParams) &&
+        isFreshRecordUnionExpr(expr.else_, layout, recordsById, producers, unboxedLocals, unboxedParams, freshReturnableParams)
       );
     case "call":
       return producers.get(expr.callee)?.unionId === layout.unionId;
     case "varRef":
-      return unboxedLocals.get(expr.localId)?.unionId === layout.unionId;
+      return (
+        unboxedLocals.get(expr.localId)?.unionId === layout.unionId &&
+        (unboxedParams?.has(expr.localId) !== true ||
+          freshReturnableParams?.has(expr.localId) === true)
+      );
     default:
       return false;
   }
@@ -425,6 +475,9 @@ export function findUnboxedRecordUnionLocals(
   recordsById: ReadonlyMap<string, IrRecordShape>,
   producers: ReadonlyMap<string, RecordUnionLayout>,
   currentReturnLayout: RecordUnionLayout | null,
+  unboxedParams?: ReadonlyMap<string, RecordUnionLayout>,
+  paramConsumers?: ReadonlyMap<string, readonly (RecordUnionLayout | null)[]>,
+  freshReturnableParams?: ReadonlySet<string>,
 ): UnboxedRecordUnionLocalAnalysis {
   const locals = new Map<string, RecordUnionLayout>();
   const written = new Set<string>();
@@ -438,6 +491,13 @@ export function findUnboxedRecordUnionLocals(
   const caseScoped = switchCaseLocals(fn);
 
   for (const local of fn.locals) {
+    const paramLayout = unboxedParams?.get(local.id);
+    if (paramLayout !== undefined) {
+      if (!local.boxed && !local.tdz && !captured.has(local.id)) {
+        locals.set(local.id, paramLayout);
+      }
+      continue;
+    }
     if (
       local.boxed ||
       local.tdz ||
@@ -457,6 +517,7 @@ export function findUnboxedRecordUnionLocals(
   const declarations = new Map<string, number>();
   const sources = new Map<string, IrExpr[]>();
   const copyTargets = new Map<string, string[]>();
+  const returnedLocals = new Set<string>();
   const invalid = new Set<string>();
 
   const reject = (id: string): void => {
@@ -508,6 +569,26 @@ export function findUnboxedRecordUnionLocals(
             }
             return true;
           }
+        }
+        break;
+      }
+      case "call": {
+        const consumerParams = paramConsumers?.get(node.callee);
+        if (consumerParams !== undefined) {
+          for (let i = 0; i < node.args.length; i++) {
+            const arg = node.args[i]!;
+            const expected = consumerParams[i];
+            if (
+              expected !== undefined &&
+              expected !== null &&
+              arg.kind === "varRef" &&
+              locals.get(arg.localId)?.unionId === expected.unionId
+            ) {
+              continue;
+            }
+            visitExpr(arg);
+          }
+          return true;
         }
         break;
       }
@@ -572,8 +653,11 @@ export function findUnboxedRecordUnionLocals(
         if (
           currentReturnLayout !== null &&
           node.value?.kind === "varRef" &&
-          locals.get(node.value.localId)?.unionId === currentReturnLayout.unionId
+          locals.get(node.value.localId)?.unionId === currentReturnLayout.unionId &&
+          (unboxedParams?.has(node.value.localId) !== true ||
+            freshReturnableParams?.has(node.value.localId) === true)
         ) {
+          returnedLocals.add(node.value.localId);
           return true;
         }
         if (node.value !== null) visitExpr(node.value);
@@ -594,8 +678,37 @@ export function findUnboxedRecordUnionLocals(
 
   for (const s of fn.body) visitStmt(s, false);
 
+  // Any unboxed param copied into a local that reaches return must stay boxed
+  // to preserve JS reference identity (e.g. `function identity(r) { return r; }`).
+  if (unboxedParams !== undefined && returnedLocals.size > 0) {
+    const identitySensitiveParams = new Set<string>();
+    for (const pId of unboxedParams.keys()) {
+      if (!freshReturnableParams?.has(pId)) identitySensitiveParams.add(pId);
+    }
+    if (identitySensitiveParams.size > 0) {
+      const paramDerived = new Set<string>(identitySensitiveParams);
+      for (let dirty = true; dirty;) {
+        dirty = false;
+        for (const id of [...paramDerived]) {
+          for (const t of copyTargets.get(id) ?? []) {
+            if (!paramDerived.has(t)) {
+              paramDerived.add(t);
+              dirty = true;
+            }
+          }
+        }
+      }
+      for (const rId of returnedLocals) {
+        if (paramDerived.has(rId)) {
+          for (const pId of identitySensitiveParams) invalid.add(pId);
+        }
+      }
+    }
+  }
+
   for (const id of [...locals.keys()]) {
-    if (invalid.has(id) || declarations.get(id) !== 1 || !sources.has(id)) {
+    const isUnboxedParam = unboxedParams?.has(id) === true;
+    if (invalid.has(id) || (!isUnboxedParam && (declarations.get(id) !== 1 || !sources.has(id)))) {
       locals.delete(id);
     }
   }
@@ -651,6 +764,7 @@ export function attachRecordUnionAbis(
   publishedTypes: PublishedTypes | null,
   isTreeType: (type: IrType) => boolean,
   borrowedReturns: ReadonlySet<string>,
+  boxedUnions?: ReadonlySet<string>,
 ): Map<string, RecordUnionLayout> {
   const layouts = new Map<string, RecordUnionLayout>();
   const recordLinkShapes = new Set<string>();
@@ -660,6 +774,7 @@ export function attachRecordUnionAbis(
   }
   const uint64Fields = new Set(mod.contracts?.uint64Fields ?? []);
   for (const def of unionsById.values()) {
+    if (boxedUnions?.has(def.id)) continue;
     const layout = buildRecordUnionLayout(
       def,
       recordsById,
@@ -675,21 +790,48 @@ export function attachRecordUnionAbis(
 
   const candidates: { fn: IrFunction; layout: RecordUnionLayout }[] = [];
   const producers = new Map<string, RecordUnionLayout>();
+  const paramConsumers = new Map<string, (RecordUnionLayout | null)[]>();
+  const paramFns: IrFunction[] = [];
 
   for (const fn of mod.functions) {
     if (
       fn.async ||
       fn.generator ||
       fn.captures !== undefined ||
-      fn.classCaptures !== undefined ||
-      borrowedReturns.has(fn.name)
+      fn.classCaptures !== undefined
     ) {
       continue;
     }
     // Only unbox when there is at least one direct call in the module.
     if (!int32Slots.called.has(fn.name)) continue;
-    if (fn.returnType.kind !== "union") continue;
     const existing = int32Abis.get(fn.name);
+
+    // Candidate scalar-only discriminated-record union parameters.
+    const localById = new Map(fn.locals.map((l) => [l.id, l]));
+    let hasParamCand = false;
+    const paramLayouts: (RecordUnionLayout | null)[] = fn.params.map((p, index) => {
+      if (
+        p.byRef !== undefined ||
+        p.type.kind !== "union" ||
+        existing?.params[index] ||
+        existing?.uint64Params?.[index]
+      ) {
+        return null;
+      }
+      const loc = localById.get(p.localId);
+      if (!loc || loc.boxed || loc.tdz) return null;
+      const layout = layouts.get(p.type.unionId);
+      if (!layout || layout.hasPtrs) return null;
+      hasParamCand = true;
+      return layout;
+    });
+    if (hasParamCand) {
+      paramConsumers.set(fn.name, paramLayouts);
+      paramFns.push(fn);
+    }
+
+    if (borrowedReturns.has(fn.name)) continue;
+    if (fn.returnType.kind !== "union") continue;
     if (existing?.union || existing?.result || existing?.uint64Result) continue;
     const layout = layouts.get(fn.returnType.unionId);
     if (!layout) continue;
@@ -698,34 +840,110 @@ export function attachRecordUnionAbis(
     producers.set(fn.name, layout);
   }
 
-  // Greatest fixpoint: every return in an eligible producer must build a fresh
-  // value (literal, unit, ternary, forwarded producer call, or unboxed local).
+  const activeParamMap = (fn: IrFunction): Map<string, RecordUnionLayout> | undefined => {
+    const slots = paramConsumers.get(fn.name);
+    if (!slots) return undefined;
+    const m = new Map<string, RecordUnionLayout>();
+    for (let i = 0; i < fn.params.length; i++) {
+      const l = slots[i];
+      if (l !== null && l !== undefined) m.set(fn.params[i]!.localId, l);
+    }
+    return m.size > 0 ? m : undefined;
+  };
+
+  // Track which internal-only functions (not exported, not referenced as values)
+  // receive exclusively fresh literal/unit/producer arguments at each param slot,
+  // so returning that parameter cannot break JS `===` object identity.
+  const exposedFns = new Set<string>(mod.exportedFunctions ?? []);
+  const callsByCallee = new Map<string, ExprOf<"call">[]>();
+  const scanExprCalls = (e: IrExpr): boolean => {
+    if (e.kind === "closure") exposedFns.add(e.fnName);
+    else if (e.kind === "call") {
+      let list = callsByCallee.get(e.callee);
+      if (!list) callsByCallee.set(e.callee, (list = []));
+      list.push(e);
+    }
+    return everyExprChild(e, scanExprCalls, (s) => everyStmtChild(s, scanExprCalls, scanStmtCalls));
+  };
+  const scanStmtCalls = (s: IrStmt): boolean => everyStmtChild(s, scanExprCalls, scanStmtCalls);
+  for (const f of mod.functions) {
+    everyStmtList(f.body, { expr: scanExprCalls, stmt: scanStmtCalls });
+  }
+  const freshReturnableByFn = new Map<string, Set<string>>();
+  for (const fn of paramFns) {
+    if (exposedFns.has(fn.name)) continue;
+    const calls = callsByCallee.get(fn.name);
+    if (!calls || calls.length === 0) continue;
+    const slots = paramConsumers.get(fn.name);
+    if (!slots) continue;
+    const okParams = new Set<string>();
+    for (let i = 0; i < fn.params.length; i++) {
+      const layout = slots[i];
+      if (layout === null || layout === undefined) continue;
+      const allFreshArgs = calls.every((c) => {
+        const arg = c.args[i];
+        if (!arg) return false;
+        return isFreshRecordUnionExpr(arg, layout, recordsById, producers, new Map());
+      });
+      if (allFreshArgs) okParams.add(fn.params[i]!.localId);
+    }
+    if (okParams.size > 0) freshReturnableByFn.set(fn.name, okParams);
+  }
+
+  // Joint greatest fixpoint over unboxed returns AND unboxed scalar-only params.
+  const involvedFns = new Map<string, IrFunction>();
+  for (const { fn } of candidates) involvedFns.set(fn.name, fn);
+  for (const fn of paramFns) involvedFns.set(fn.name, fn);
+
   for (let changed = true; changed;) {
     changed = false;
-    for (const { fn, layout } of candidates) {
-      if (!producers.has(fn.name)) continue;
+    for (const fn of involvedFns.values()) {
+      const retLayout = producers.get(fn.name) ?? null;
+      const paramMap = activeParamMap(fn);
+      if (retLayout === null && paramMap === undefined) continue;
+      const freshRet = freshReturnableByFn.get(fn.name);
       const { locals: freshLocals } = findUnboxedRecordUnionLocals(
         fn,
         layouts,
         recordsById,
         producers,
-        layout,
+        retLayout,
+        paramMap,
+        paramConsumers,
+        freshRet,
       );
-      let returns = 0;
-      const allFresh = everyStmtList(fn.body, {
-        expr: () => true,
-        stmt: (s) => {
-          if (s.kind !== "return") return true;
-          returns++;
-          return (
-            s.value !== null &&
-            isFreshRecordUnionExpr(s.value, layout, recordsById, producers, freshLocals)
-          );
-        },
-      });
-      if (!allFresh || returns === 0) {
-        producers.delete(fn.name);
-        changed = true;
+      if (paramMap !== undefined) {
+        const slots = paramConsumers.get(fn.name)!;
+        let anyLeft = false;
+        for (let i = 0; i < fn.params.length; i++) {
+          if (slots[i] !== null) {
+            if (!freshLocals.has(fn.params[i]!.localId)) {
+              slots[i] = null;
+              changed = true;
+            } else {
+              anyLeft = true;
+            }
+          }
+        }
+        if (!anyLeft) paramConsumers.delete(fn.name);
+      }
+      if (retLayout !== null) {
+        let returns = 0;
+        const allFresh = everyStmtList(fn.body, {
+          expr: () => true,
+          stmt: (s) => {
+            if (s.kind !== "return") return true;
+            returns++;
+            return (
+              s.value !== null &&
+              isFreshRecordUnionExpr(s.value, retLayout, recordsById, producers, freshLocals, paramMap, freshRet)
+            );
+          },
+        });
+        if (!allFresh || returns === 0) {
+          producers.delete(fn.name);
+          changed = true;
+        }
       }
     }
   }
@@ -742,6 +960,21 @@ export function attachRecordUnionAbis(
         result: false,
         union: false,
         recordUnion: layout,
+      });
+    }
+  }
+  for (const [fnName, slots] of paramConsumers) {
+    if (!slots.some((l) => l !== null)) continue;
+    const existing = int32Abis.get(fnName);
+    if (existing !== undefined) {
+      existing.recordUnionParams = slots;
+    } else {
+      const fn = fnByName.get(fnName)!;
+      int32Abis.set(fnName, {
+        params: fn.params.map(() => false),
+        result: false,
+        union: false,
+        recordUnionParams: slots,
       });
     }
   }
@@ -783,8 +1016,9 @@ export function emitUnboxedRecordUnionValue(
       const evaluated = new Map<string, LlValue>();
       const words = new Map<string, string>();
       for (const field of expr.value.fields) {
-        if (arm.fieldByName.get(field.name)?.kind === "u64")
-          words.set(field.name, emitUInt64(host, field.value));
+        const locKind = arm.fieldByName.get(field.name)?.kind;
+        if (locKind === "constStr") continue;
+        if (locKind === "u64") words.set(field.name, emitUInt64(host, field.value));
         else evaluated.set(field.name, host.emitExpr(field.value));
       }
       // All fields succeeded: transfer ownership of refcounted fields into the
@@ -1034,6 +1268,9 @@ export function boxRecordUnion(
           B.line(`${word} = extractvalue ${layout.llType} ${structVal}, ${f.slot}`);
           B.line(`${big} = call ptr @scr_bigint_from_mag64(i64 ${word}, i1 zeroext false)`);
           host.storeField(ptr, type, big, inline);
+        } else if (f.kind === "constStr") {
+          const sym = host.internLiteral(f.constStr!);
+          host.storeField(ptr, type, host.retainFrame(sym, f.type), inline);
         } else {
           const p = B.tmp();
           B.line(`${p} = extractvalue ${layout.llType} ${structVal}, ${f.slot}`);
@@ -1057,6 +1294,98 @@ export function boxRecordUnion(
   return out;
 }
 
+/** Unbox a heap-boxed scalar-only discriminated-record union `ptr` into its
+ * flat LLVM register struct `layout.llType` (zero allocation, zero RC). */
+export function unboxRecordUnion(
+  host: LlvmEmitterContext,
+  boxedPtr: string,
+  layout: RecordUnionLayout,
+): string {
+  if (layout.hasPtrs) {
+    throw new InternalCompilerError(
+      `llvm emitter bug: unboxRecordUnion called on pointer-bearing union ${layout.unionId}`,
+    );
+  }
+  const B = host.B;
+  const tag = host.unionTag(boxedPtr, layout.unionId);
+  const join = B.newLabel("uru.unbox.j");
+  const none = B.newLabel("uru.unbox.none");
+  const labels = layout.arms.map(() => B.newLabel("uru.unbox.a"));
+  B.terminate(
+    `switch i32 ${tag}, label %${none} [ ${layout.arms
+      .map((arm, i) => `i32 ${arm.tag}, label %${labels[i]}`)
+      .join(" ")} ]`,
+  );
+  const incoming: string[] = [];
+  for (let i = 0; i < layout.arms.length; i++) {
+    const arm = layout.arms[i]!;
+    B.startBlock(labels[i]!);
+    let agg = B.tmp();
+    B.line(`${agg} = insertvalue ${layout.llType} zeroinitializer, i32 ${arm.tag}, 0`);
+    if (arm.unit === null) {
+      const shapeId = arm.shapeId!;
+      const rec = host.unionPeek(boxedPtr, layout.unionId);
+      if (layout.hasBools) {
+        let maskVal: string | null = null;
+        for (const f of arm.fields) {
+          if (f.kind !== "bool") continue;
+          const { ptr, type, inline } = host.recordFieldPtr(rec, shapeId, f.name);
+          const bv = host.loadRecordField(ptr, type, inline);
+          const z = B.tmp();
+          B.line(`${z} = zext i1 ${bv} to i32`);
+          let shifted = z;
+          if (f.slot > 0) {
+            shifted = B.tmp();
+            B.line(`${shifted} = shl i32 ${z}, ${f.slot}`);
+          }
+          if (maskVal === null) {
+            maskVal = shifted;
+          } else {
+            const combined = B.tmp();
+            B.line(`${combined} = or i32 ${maskVal}, ${shifted}`);
+            maskVal = combined;
+          }
+        }
+        if (maskVal !== null) {
+          const next = B.tmp();
+          B.line(`${next} = insertvalue ${layout.llType} ${agg}, i32 ${maskVal}, ${layout.boolsIndex}`);
+          agg = next;
+        }
+      }
+      for (const f of arm.fields) {
+        if (f.kind === "f64") {
+          const { ptr, type, inline } = host.recordFieldPtr(rec, shapeId, f.name);
+          const dv = host.loadRecordField(ptr, type, inline);
+          const bits = B.tmp();
+          B.line(`${bits} = bitcast double ${dv} to i64`);
+          const next = B.tmp();
+          B.line(`${next} = insertvalue ${layout.llType} ${agg}, i64 ${bits}, ${f.slot}`);
+          agg = next;
+        } else if (f.kind === "u64") {
+          const { ptr, type, inline } = host.recordFieldPtr(rec, shapeId, f.name);
+          const bp = host.loadRecordField(ptr, type, inline);
+          host.declare(`declare i64 @scr_bigint_to_u64(ptr)`);
+          const word = B.tmp();
+          B.line(`${word} = call i64 @scr_bigint_to_u64(ptr ${bp})`);
+          const next = B.tmp();
+          B.line(`${next} = insertvalue ${layout.llType} ${agg}, i64 ${word}, ${f.slot}`);
+          agg = next;
+        }
+      }
+    }
+    incoming.push(`[ ${agg}, %${B.currentLabel()} ]`);
+    B.br(join);
+  }
+  B.startBlock(none);
+  host.needBadTag();
+  B.line("call void @sc_bad_tag()");
+  B.terminate("unreachable");
+  B.startBlock(join);
+  const out = B.tmp();
+  B.line(`${out} = phi ${layout.llType} ${incoming.join(", ")}`);
+  return out;
+}
+
 /** Extract a single field from an unboxed local slot (`ptr` to `alloca layout.llType`). */
 function loadFieldFromSlot(
   host: LlvmEmitterContext,
@@ -1066,6 +1395,12 @@ function loadFieldFromSlot(
   borrow: boolean,
 ): LlValue {
   const B = host.B;
+  if (loc.kind === "constStr") {
+    const sym = host.internLiteral(loc.constStr!);
+    return borrow
+      ? { name: sym, type: loc.type }
+      : host.own({ name: host.retainFrame(sym, loc.type), type: loc.type });
+  }
   if (loc.kind === "f64") {
     const p = B.tmp();
     const bits = B.tmp();
@@ -1110,6 +1445,10 @@ function extractFieldFromValue(
   loc: RecordUnionFieldLoc,
 ): LlValue {
   const B = host.B;
+  if (loc.kind === "constStr") {
+    const sym = host.internLiteral(loc.constStr!);
+    return host.own({ name: host.retainFrame(sym, loc.type), type: loc.type });
+  }
   if (loc.kind === "f64") {
     const bits = B.tmp();
     const d = B.tmp();
@@ -1153,7 +1492,7 @@ export function emitUnboxedUnionDisc(
     let shared: RecordUnionFieldLoc | null = null;
     for (const arm of layout.arms) {
       const f = arm.fieldByName.get(e.field);
-      if (!f) return null;
+      if (!f || f.kind === "constStr") return null;
       if (shared === null) shared = f;
       else if (shared.kind !== f.kind || shared.slot !== f.slot) return null;
     }
