@@ -80,6 +80,7 @@ export type ExperimentalMember =
   | "posixVerifyFd"
   | "posixVerifyUnixSocketFd"
   | "posixVerifyUnixListenerFd"
+  | "posixVerifyUnixDgramFd"
   | "posixVerifySharedMemFd"
   | "posixVerifyLockFd"
   | "posixVerifyTcpListenerFd"
@@ -201,6 +202,7 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "posixVerifyFd",
       "posixVerifyUnixSocketFd",
       "posixVerifyUnixListenerFd",
+      "posixVerifyUnixDgramFd",
       "posixVerifySharedMemFd",
       "posixVerifyLockFd",
       "posixVerifyTcpListenerFd",

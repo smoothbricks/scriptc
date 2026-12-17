@@ -17736,6 +17736,7 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
   ["posixVerifyFd", { fn: "posix.verifyFd", argTypes: [F64], result: F64 }],
   ["posixVerifyUnixSocketFd", { fn: "posix.verifyUnixSocketFd", argTypes: [F64], result: F64 }],
   ["posixVerifyUnixListenerFd", { fn: "posix.verifyUnixListenerFd", argTypes: [F64], result: F64 }],
+  ["posixVerifyUnixDgramFd", { fn: "posix.verifyUnixDgramFd", argTypes: [F64], result: F64 }],
   ["posixVerifySharedMemFd", { fn: "posix.verifySharedMemFd", argTypes: [F64], result: F64 }],
   ["posixVerifyLockFd", { fn: "posix.verifyLockFd", argTypes: [F64], result: F64 }],
   ["posixVerifyTcpListenerFd", { fn: "posix.verifyTcpListenerFd", argTypes: [F64], result: F64 }],

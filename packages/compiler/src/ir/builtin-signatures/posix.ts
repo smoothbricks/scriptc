@@ -13,6 +13,7 @@ export const posixSignatures = defineLibFnSignatures({
   "posix.verifyFd": { argTypes: [F64], result: F64 },
   "posix.verifyUnixSocketFd": { argTypes: [F64], result: F64 },
   "posix.verifyUnixListenerFd": { argTypes: [F64], result: F64 },
+  "posix.verifyUnixDgramFd": { argTypes: [F64], result: F64 },
   "posix.verifySharedMemFd": { argTypes: [F64], result: F64 },
   "posix.verifyLockFd": { argTypes: [F64], result: F64 },
   "posix.verifyTcpListenerFd": { argTypes: [F64], result: F64 },
