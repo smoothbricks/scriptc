@@ -19634,6 +19634,9 @@ double scr_posix_verify_tcp_listener_fd(double raw_fd) { (void)raw_fd; return -(
 double scr_posix_adopt_child_pid(double raw_pid) { (void)raw_pid; return -(double)ENOSYS; }
 double scr_posix_close(double fd) { (void)fd; return -(double)ENOSYS; }
 double scr_posix_dup(double fd) { (void)fd; return -(double)ENOSYS; }
+double scr_posix_dup2(double old_fd, double target_fd) {
+  (void)old_fd; (void)target_fd; return -(double)ENOSYS;
+}
 double scr_posix_set_cloexec(double fd, double cloexec) {
   (void)fd; (void)cloexec; return -(double)ENOSYS;
 }
@@ -19672,6 +19675,9 @@ double scr_posix_bind_tcp_listener(ScrStr *host, double port, double backlog) {
 }
 double scr_posix_getsockname_tcp(double fd, ScrBytes *out_addr_buf, ScrBytes *out_port1) {
   (void)fd; (void)out_addr_buf; (void)out_port1; return -(double)ENOSYS;
+}
+double scr_posix_getsockname_unix(double fd, ScrBytes *out_path) {
+  (void)fd; (void)out_path; return -(double)ENOSYS;
 }
 double scr_posix_eventfd_create(void) { return -(double)ENOSYS; }
 double scr_posix_pidfd_open(double pid) { (void)pid; return -(double)ENOSYS; }
@@ -20537,6 +20543,33 @@ double scr_posix_dup(double fd_d) {
   return dup_fd >= 0 ? (double)dup_fd : -(double)errno;
 }
 
+double scr_posix_dup2(double old_fd_d, double target_fd_d) {
+  int old_fd = -1, target_fd = -1;
+  if (!scr_posix_fd_arg(old_fd_d, &old_fd)) return -(double)EBADF;
+  if (!scr_posix_fd_arg(target_fd_d, &target_fd)) return -(double)EBADF;
+  if (old_fd == target_fd) {
+    int flags;
+    do {
+      flags = fcntl(target_fd, F_GETFD);
+    } while (flags < 0 && errno == EINTR);
+    if (flags < 0) return -(double)errno;
+    if ((flags & FD_CLOEXEC) != 0) {
+      int rc;
+      do {
+        rc = fcntl(target_fd, F_SETFD, flags & ~FD_CLOEXEC);
+      } while (rc < 0 && errno == EINTR);
+      if (rc < 0) return -(double)errno;
+    }
+    return (double)target_fd;
+  }
+  if (target_fd == 1 || target_fd == 2) scr_stdout_settle();
+  int rc;
+  do {
+    rc = dup2(old_fd, target_fd);
+  } while (rc < 0 && errno == EINTR);
+  return rc >= 0 ? (double)rc : -(double)errno;
+}
+
 double scr_posix_set_cloexec(double fd_d, double cloexec_d) {
   int fd = -1;
   int32_t cloexec = 0;
@@ -20893,6 +20926,48 @@ double scr_posix_getsockname_tcp(double fd_d, ScrBytes *out_addr_buf, ScrBytes *
   if (out_addr_buf->len < len) return -(double)ERANGE;
   if (len > 0) scr_bytes_write(out_addr_buf, 0, text, len);
   scr_bytes_write(out_port1, 0, &port, sizeof port);
+  return (double)len;
+}
+
+double scr_posix_getsockname_unix(double fd_d, ScrBytes *out_path) {
+  int fd = -1;
+  if (!scr_posix_fd_arg(fd_d, &fd)) return -(double)EBADF;
+  if (!out_path || out_path->elem != SCR_BYTES_U8) return -(double)EINVAL;
+
+  union {
+    struct sockaddr_storage ss;
+    struct sockaddr_un un;
+    char bytes[sizeof(struct sockaddr_storage) > sizeof(struct sockaddr_un) + 1
+                   ? sizeof(struct sockaddr_storage)
+                   : sizeof(struct sockaddr_un) + 1];
+  } addr;
+  socklen_t salen = (socklen_t)sizeof addr;
+  memset(&addr, 0, sizeof addr);
+  if (getsockname(fd, (struct sockaddr *)&addr, &salen) != 0) return -(double)errno;
+  if ((size_t)salen < offsetof(struct sockaddr_storage, ss_family) + sizeof addr.ss.ss_family)
+    return -(double)EINVAL;
+  if (addr.ss.ss_family != AF_UNIX) return -(double)EINVAL;
+
+  size_t hdr = offsetof(struct sockaddr_un, sun_path);
+  if ((size_t)salen <= hdr) return 0.0;
+  if ((size_t)salen > sizeof addr) return -(double)ENAMETOOLONG;
+  size_t avail = (size_t)salen - hdr;
+  const char *path = addr.bytes + hdr;
+
+  size_t len = 0;
+  if (path[0] == '\0') {
+#if defined(__linux__)
+    len = avail;
+#else
+    len = 0;
+#endif
+  } else {
+    const void *nul = memchr(path, '\0', avail);
+    len = nul ? (size_t)((const char *)nul - path) : avail;
+  }
+
+  if (out_path->len < len) return -(double)ERANGE;
+  if (len > 0) scr_bytes_write(out_path, 0, path, len);
   return (double)len;
 }
 

@@ -45,10 +45,12 @@ import {
   posixArgvRaw,
   posixBindTcpListener,
   posixClose,
+  posixDup2,
   posixEventfdCreate,
   posixFtruncate,
   posixGetenv,
   posixGetsocknameTcp,
+  posixGetsocknameUnix,
   posixGetpid,
   posixHostAvailableMemoryBytes,
   posixIsErr,
@@ -119,6 +121,7 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
     expect(posixAbsPath("/a\0b")).toBeUndefined();
     expect(() => posixVerifyFd(3)).toThrow(/scriptc build/);
     expect(() => posixClose(POSIX_STDIN_FD)).toThrow(/scriptc build/);
+    expect(() => posixDup2(POSIX_STDIN_FD, 3)).toThrow(/scriptc build/);
     expect(() => posixBindTcpListener("127.0.0.1", 0, 16)).toThrow(/scriptc build/);
     expect(() => posixVerifyTcpListenerFd(3)).toThrow(/scriptc build/);
     expect(() => posixVerifyUnixDgramFd(3)).toThrow(/scriptc build/);
@@ -126,6 +129,9 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
     expect(() =>
       posixGetsocknameTcp(POSIX_STDIN_FD as never, new Uint8Array(64), new Int32Array(1)),
     ).toThrow(/scriptc build/);
+    expect(() => posixGetsocknameUnix(POSIX_STDIN_FD as never, new Uint8Array(64))).toThrow(
+      /scriptc build/,
+    );
     expect(() => posixEventfdCreate()).toThrow(/scriptc build/);
     expect(() => posixPidfdOpen(1 as never)).toThrow(/scriptc build/);
     expect(() => posixSocketpairUnixDgram(new Int32Array(2))).toThrow(/scriptc build/);
@@ -172,10 +178,12 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
   posixArgvRaw,
   posixBindTcpListener,
   posixClose,
+  posixDup2,
   posixEventfdCreate,
   posixFtruncate,
   posixGetenv,
   posixGetsocknameTcp,
+  posixGetsocknameUnix,
   posixHostAvailableMemoryBytes,
   posixIsErr,
   posixIsOk,
@@ -250,6 +258,10 @@ export function validSubtyping(
     posixPollFds(port1, port1, port1, 0, 0) +
     posixSignalLatchInstall() +
     posixSignalLatchPoll(0) +
+    posixGetsocknameUnix(listener, addrBuf) +
+    posixGetsocknameUnix(sock, addrBuf) +
+    posixGetsocknameUnix(dgramFd, addrBuf) +
+    posixDup2(genericFd, 10) +
     POSIX_POLLNVAL +
     POSIX_SIG_LATCH_HUP +
     POSIX_SIG_LATCH_INT +
@@ -357,6 +369,24 @@ export function rejectedBrands(
   posixSendmsgUnix(dgramFd, rawBuf, 0, 1, emptyI32, 0);
   // @ts-expect-error raw number is not PosixFd
   posixFtruncate(rawNum, 0);
+  // @ts-expect-error raw number is not UnixListenerFd | UnixSocketFd | UnixDgramFd
+  posixGetsocknameUnix(rawNum, rawBuf);
+  // @ts-expect-error generic PosixFd is not a Unix socket descriptor
+  posixGetsocknameUnix(fd, rawBuf);
+  // @ts-expect-error TcpListenerFd is not a Unix socket descriptor
+  posixGetsocknameUnix(tcpListener, rawBuf);
+  // @ts-expect-error EventFd is not a Unix socket descriptor
+  posixGetsocknameUnix(eventFd, rawBuf);
+  // @ts-expect-error unnarrowed UnixListenerFd | PosixErrno is not UnixListenerFd
+  posixGetsocknameUnix(maybeListener, rawBuf);
+  // @ts-expect-error raw number is not PosixFd
+  posixDup2(rawNum, 5);
+  // @ts-expect-error unnarrowed PosixFd | PosixErrno is not PosixFd
+  posixDup2(maybeFd, 5);
+  const maybeDup2 = posixDup2(fd, 5);
+  // @ts-expect-error unnarrowed PosixFd | PosixErrno return from posixDup2 is not PosixFd
+  posixClose(maybeDup2);
+  if (posixIsOk(maybeDup2)) posixClose(maybeDup2);
   // @ts-expect-error raw number is not PosixFd
   posixWaitFdOrPidExit(rawNum, child, 0);
   // @ts-expect-error raw number is not ChildPid
@@ -1366,12 +1396,15 @@ int main(int argc, char **argv) {
   posixBindTcpListener,
   posixBindUnixListener,
   posixClose,
+  posixDup2,
   posixEventfdCreate,
+  posixExecReplace,
   posixFtruncate,
   posixGetCloexec,
   posixGetenv,
   posixGetpid,
   posixGetsocknameTcp,
+  posixGetsocknameUnix,
   posixIsOk,
   posixKill,
   posixOpenFile,
@@ -1381,6 +1414,7 @@ int main(int argc, char **argv) {
   posixPipeCloexec,
   posixRead,
   posixSendtoUnixDgram,
+  posixSetCloexec,
   posixSignalLatchInstall,
   posixSignalLatchPoll,
   posixSocketpairUnix,
@@ -1391,6 +1425,7 @@ int main(int argc, char **argv) {
   posixVerifyLockFd,
   posixVerifyTcpListenerFd,
   posixVerifyUnixDgramFd,
+  posixVerifyUnixSocketFd,
   posixWaitFdOrPidExit,
   posixWaitPidExit,
   posixWaitpidNonblock,
@@ -1527,6 +1562,60 @@ if (mode === "child-signal-latch") {
       intAfterClear,
     }),
   );
+  process.exit(0);
+}
+
+if (mode === "child-dup2-exec") {
+  const selfExecPath = posixAbsPath(process.execPath);
+  if (!selfExecPath) process.exit(31);
+  const p = new Int32Array(2);
+  if (posixPipeCloexec(p) !== 0) process.exit(32);
+  const rfd = posixVerifyFd(p[0]!);
+  const wfd = posixVerifyFd(p[1]!);
+  if (!posixIsOk(rfd) || !posixIsOk(wfd)) process.exit(33);
+  const payload = new TextEncoder().encode("DUP2_OK");
+  if (posixWrite(wfd, payload, 0, payload.length) !== payload.length) process.exit(34);
+  posixClose(wfd);
+  const slot = 49;
+  const dupTarget = posixDup2(rfd, slot);
+  if (!posixIsOk(dupTarget) || dupTarget !== slot) process.exit(35);
+  posixClose(rfd);
+  // Set FD_CLOEXEC back on slot, then prove oldFd === targetFd clears FD_CLOEXEC too!
+  if (posixSetCloexec(dupTarget, 1) !== 0) process.exit(36);
+  if (posixGetCloexec(dupTarget) !== 1) process.exit(37);
+  const dupSame = posixDup2(dupTarget, slot);
+  if (!posixIsOk(dupSame) || dupSame !== slot) process.exit(38);
+  if (posixGetCloexec(dupSame) !== 0) process.exit(39);
+  const nextArgv = packNul([process.execPath, "child-dup2-read", String(slot)]);
+  const rc = posixExecReplace(selfExecPath, nextArgv, 3, new Int32Array(0), 0);
+  console.error("execReplace failed: " + rc);
+  process.exit(40);
+}
+
+if (mode === "child-dup2-read") {
+  const slot = parseInt(process.argv[3] ?? "-1", 10);
+  const inherited = posixVerifyFd(slot);
+  if (!posixIsOk(inherited)) process.exit(41);
+  const cloexecAfterExec = posixGetCloexec(inherited);
+  const rx = new Uint8Array(16);
+  const n = posixRead(inherited, rx, 0, rx.length);
+  posixClose(inherited);
+  const text = n > 0 ? new TextDecoder().decode(rx.subarray(0, n)) : "";
+  console.log(JSON.stringify({ slot, cloexecAfterExec, text }));
+  process.exit(0);
+}
+
+if (mode === "child-getsockname-abs") {
+  const rawFd = parseInt(process.argv[3] ?? "-1", 10);
+  const dgram = posixVerifyUnixDgramFd(rawFd);
+  if (!posixIsOk(dgram)) process.exit(45);
+  const smallRc = posixGetsocknameUnix(dgram, new Uint8Array(4));
+  const buf = new Uint8Array(64);
+  const len = posixGetsocknameUnix(dgram, buf);
+  const bytes: number[] = [];
+  for (let i = 0; i < len; i++) bytes.push(buf[i]!);
+  posixClose(dgram);
+  console.log(JSON.stringify({ smallRc, len, bytes }));
   process.exit(0);
 }
 
@@ -1988,6 +2077,78 @@ const waitAfterReapRc = posixWaitFdOrPidExit(wDataR, wChild, 0);
 posixClose(wDataR);
 posixClose(wDataW);
 
+// 11. posixGetsocknameUnix + posixDup2 (filesystem path, unnamed socketpair, ERANGE, non-Unix EINVAL, EBADF, dup2 CLOEXEC)
+const uNamePathStr = workDir + "/gsn-unix.sock";
+const uNamePath = posixAbsPath(uNamePathStr);
+if (!uNamePath) throw new Error("uNamePath invalid");
+const uNameListener = posixBindUnixListener(uNamePath, 0o600, 8);
+if (!posixIsOk(uNameListener)) throw new Error("bind gsn-unix failed: " + uNameListener);
+const uPathBuf = new Uint8Array(256);
+const uBoundLen = posixGetsocknameUnix(uNameListener, uPathBuf);
+const uBoundPath = uBoundLen > 0 ? dec.decode(uPathBuf.subarray(0, uBoundLen)) : "";
+const uSmallBufRc = posixGetsocknameUnix(uNameListener, new Uint8Array(3));
+
+const uUnnamedStream = new Int32Array(2);
+if (posixSocketpairUnix(uUnnamedStream) !== 0) throw new Error("unnamed stream pair failed");
+const uS0 = posixVerifyUnixSocketFd(uUnnamedStream[0]!);
+const uS1 = posixVerifyUnixSocketFd(uUnnamedStream[1]!);
+if (!posixIsOk(uS0) || !posixIsOk(uS1)) throw new Error("verify unnamed stream failed");
+const uUnnamedStreamLen = posixGetsocknameUnix(uS0, uPathBuf);
+posixClose(uS0);
+posixClose(uS1);
+
+const uUnnamedDgram = new Int32Array(2);
+if (posixSocketpairUnixDgram(uUnnamedDgram) !== 0) throw new Error("unnamed dgram pair failed");
+const uD0 = posixVerifyUnixDgramFd(uUnnamedDgram[0]!);
+const uD1 = posixVerifyUnixDgramFd(uUnnamedDgram[1]!);
+if (!posixIsOk(uD0) || !posixIsOk(uD1)) throw new Error("verify unnamed dgram failed");
+const uUnnamedDgramLen = posixGetsocknameUnix(uD0, new Uint8Array(0));
+posixClose(uD0);
+posixClose(uD1);
+
+// Replace uNameListener slot with a TCP listener via posixDup2 to test non-AF_UNIX (-EINVAL) and closed (-EBADF) with zero casts.
+const tmpTcp = posixBindTcpListener("127.0.0.1", 0, 8);
+if (!posixIsOk(tmpTcp)) throw new Error("tmpTcp bind failed: " + tmpTcp);
+const dup2TcpOverUnix = posixDup2(tmpTcp, uNameListener);
+posixClose(tmpTcp);
+const uNonUnixRc = posixGetsocknameUnix(uNameListener, uPathBuf);
+posixClose(uNameListener);
+posixUnlink(uNamePath);
+const uClosedRc = posixGetsocknameUnix(uNameListener, uPathBuf);
+
+// posixDup2: oldFd != targetFd, oldFd === targetFd (clears FD_CLOEXEC!), invalid oldFd, negative targetFd.
+const d2Pipe = new Int32Array(2);
+if (posixPipeCloexec(d2Pipe) !== 0) throw new Error("d2Pipe failed");
+const d2R = posixVerifyFd(d2Pipe[0]!);
+const d2W = posixVerifyFd(d2Pipe[1]!);
+if (!posixIsOk(d2R) || !posixIsOk(d2W)) throw new Error("d2Pipe verify failed");
+const d2OrigCloexec = posixGetCloexec(d2R);
+const d2Slot = 47;
+const d2Res = posixDup2(d2R, d2Slot);
+let d2DiffOk = false;
+let d2SameClearsCloexec = false;
+let d2NegTargetRc = 0;
+let d2ClosedOldDiffRc = 0;
+let d2ClosedOldSameRc = 0;
+if (posixIsOk(d2Res)) {
+  const cloexecAfterDiff = posixGetCloexec(d2Res);
+  posixWrite(d2W, enc.encode("HI"), 0, 2);
+  const b2 = new Uint8Array(4);
+  const n2 = posixRead(d2Res, b2, 0, 4);
+  d2DiffOk = d2Res === d2Slot && cloexecAfterDiff === 0 && n2 === 2 && dec.decode(b2.subarray(0, 2)) === "HI";
+  posixSetCloexec(d2Res, 1);
+  const cloexecSet = posixGetCloexec(d2Res);
+  const d2SameRes = posixDup2(d2Res, d2Res);
+  const cloexecAfterSame = posixIsOk(d2SameRes) ? posixGetCloexec(d2SameRes) : -1;
+  d2SameClearsCloexec = cloexecSet === 1 && d2SameRes === d2Slot && cloexecAfterSame === 0;
+  d2NegTargetRc = posixDup2(d2Res, -1);
+  posixClose(d2Res);
+  d2ClosedOldDiffRc = posixDup2(d2Res, 48);
+  d2ClosedOldSameRc = posixDup2(d2Res, d2Res);
+}
+posixClose(d2R);
+posixClose(d2W);
+
 console.log(
   JSON.stringify({
     tcp: {
@@ -2109,6 +2270,22 @@ console.log(
       waitZombieBothRc,
       wReapOk: wReapRc === 1 && wReapSt[0] === 0 && wReapSt[1] === 0,
       waitAfterReapRc,
+    },
+    getsocknameUnixDup2: {
+      uBoundLen,
+      uBoundPathMatches: uBoundPath === uNamePathStr,
+      uSmallBufRc,
+      uUnnamedStreamLen,
+      uUnnamedDgramLen,
+      dup2TcpOverUnixOk: dup2TcpOverUnix === uNameListener,
+      uNonUnixRc,
+      uClosedRc,
+      d2OrigCloexec,
+      d2DiffOk,
+      d2SameClearsCloexec,
+      d2NegTargetRc,
+      d2ClosedOldDiffRc,
+      d2ClosedOldSameRc,
     },
   }),
 );
@@ -2588,6 +2765,82 @@ int main(int argc, char **argv) {
           intMask: POSIX_SIG_LATCH_INT,
           intAfterClear: 0,
         });
+
+        expect(parsed.getsocknameUnixDup2).toEqual({
+          uBoundLen: join(dir, "gsn-unix.sock").length,
+          uBoundPathMatches: true,
+          uSmallBufRc: -E.ERANGE,
+          uUnnamedStreamLen: 0,
+          uUnnamedDgramLen: 0,
+          dup2TcpOverUnixOk: true,
+          uNonUnixRc: -E.EINVAL,
+          uClosedRc: -E.EBADF,
+          d2OrigCloexec: 1,
+          d2DiffOk: true,
+          d2SameClearsCloexec: true,
+          d2NegTargetRc: -E.EBADF,
+          d2ClosedOldDiffRc: -E.EBADF,
+          d2ClosedOldSameRc: -E.EBADF,
+        });
+
+        // Verify posixDup2 (including oldFd === targetFd clearing FD_CLOEXEC) survives execv!
+        const dup2ExecRes = await execFileAsync(outExe, ["child-dup2-exec"]);
+        expect(dup2ExecRes.stderr).toBe("");
+        expect(JSON.parse(dup2ExecRes.stdout.trim())).toEqual({
+          slot: 49,
+          cloexecAfterExec: 0,
+          text: "DUP2_OK",
+        });
+
+        // On Linux, verify posixGetsocknameUnix preserves exact length & embedded NULs for abstract sockets.
+        if (isLinux) {
+          const absSockC = join(dir, "abs_unix_sock.c");
+          const absSockBin = join(dir, "abs_unix_sock");
+          await writeFile(
+            absSockC,
+            `#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  if (argc < 2) return 2;
+  int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+  if (fd < 0) return 3;
+  struct sockaddr_un addr;
+  memset(&addr, 0, sizeof addr);
+  addr.sun_family = AF_UNIX;
+  char name[32];
+  int nlen = snprintf(name + 1, sizeof name - 1, "w3b-%d", (int)getpid());
+  if (nlen <= 0 || nlen + 5 >= (int)sizeof name) return 4;
+  name[0] = '\\0';
+  name[1 + nlen] = '\\0';
+  memcpy(name + 2 + nlen, "abs", 3);
+  size_t total = (size_t)(1 + nlen + 1 + 3);
+  memcpy(addr.sun_path, name, total);
+  if (bind(fd, (struct sockaddr *)&addr,
+           (socklen_t)(offsetof(struct sockaddr_un, sun_path) + total)) != 0)
+    return 5;
+  char fd_str[32];
+  snprintf(fd_str, sizeof fd_str, "%d", fd);
+  char *next_argv[] = { argv[1], (char *)"child-getsockname-abs", fd_str, NULL };
+  execv(argv[1], next_argv);
+  return 6;
+}
+`,
+          );
+          await execFileAsync("clang", [absSockC, "-o", absSockBin]);
+          const absRes = await execFileAsync(absSockBin, [outExe]);
+          expect(absRes.stderr).toBe("");
+          const absParsed = JSON.parse(absRes.stdout.trim());
+          expect(absParsed.smallRc).toBe(-E.ERANGE);
+          expect(absParsed.len).toBeGreaterThan(6);
+          expect(absParsed.bytes[0]).toBe(0);
+          // Embedded NUL before trailing "abs" must be preserved verbatim!
+          expect(absParsed.bytes.slice(-4)).toEqual([0, 97, 98, 115]);
+          expect(absParsed.bytes.length).toBe(absParsed.len);
+        }
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
