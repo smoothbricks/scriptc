@@ -12,6 +12,7 @@ export const posixNeverThrow: readonly IrLibFn[] = [
   "posix.verifySharedMemFd",
   "posix.verifyLockFd",
   "posix.verifyTcpListenerFd",
+  "posix.adoptChildPid",
   "posix.close",
   "posix.dup",
   "posix.setCloexec",

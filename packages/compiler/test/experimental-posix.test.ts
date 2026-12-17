@@ -37,6 +37,7 @@ import {
   POSIX_STDIO_PIPE,
   POSIX_STDOUT_FD,
   posixAbsPath,
+  posixAdoptChildPid,
   posixArgvRaw,
   posixBindTcpListener,
   posixClose,
@@ -106,6 +107,7 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
     expect(() => posixBindTcpListener("127.0.0.1", 0, 16)).toThrow(/scriptc build/);
     expect(() => posixVerifyTcpListenerFd(3)).toThrow(/scriptc build/);
     expect(() => posixVerifyUnixDgramFd(3)).toThrow(/scriptc build/);
+    expect(() => posixAdoptChildPid(1)).toThrow(/scriptc build/);
     expect(() =>
       posixGetsocknameTcp(POSIX_STDIN_FD as never, new Uint8Array(64), new Int32Array(1)),
     ).toThrow(/scriptc build/);
@@ -135,6 +137,7 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
   flockSync,
   posixAbsPath,
   posixAcceptUnix,
+  posixAdoptChildPid,
   posixArgvRaw,
   posixBindTcpListener,
   posixClose,
@@ -161,6 +164,7 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
   posixVerifyUnixDgramFd,
   posixVerifyUnixListenerFd,
   posixVerifyUnixSocketFd,
+  posixWaitpidNonblock,
   posixWrite,
   type ChildPid,
   type EventFd,
@@ -233,6 +237,7 @@ export function rejectedBrands(
   const maybeEvent = posixEventfdCreate();
   const maybePidFd = posixPidfdOpen(child);
   const maybeLock = posixVerifyLockFd(rawNum);
+  const maybeAdoptedChild = posixAdoptChildPid(rawNum);
 
   // @ts-expect-error raw number is not PosixFd
   posixClose(rawNum);
@@ -276,6 +281,10 @@ export function rejectedBrands(
   posixClose(maybeDgram);
   // @ts-expect-error raw number is not ChildPid
   posixPidfdOpen(rawNum);
+  // @ts-expect-error unnarrowed ChildPid | PosixErrno is not ChildPid
+  posixKill(maybeAdoptedChild, POSIX_SIGTERM);
+  // @ts-expect-error unnarrowed ChildPid | PosixErrno is not ChildPid
+  posixPidfdOpen(maybeAdoptedChild);
   // @ts-expect-error PidFd is not ChildPid
   posixPidfdOpen(pidFd);
   // @ts-expect-error TcpListenerFd is not UnixListenerFd
@@ -312,6 +321,11 @@ export function rejectedBrands(
   }
   if (posixIsOk(maybePidFd)) {
     posixClose(maybePidFd);
+  }
+  if (posixIsOk(maybeAdoptedChild)) {
+    const adoptedChild: ChildPid = maybeAdoptedChild;
+    posixKill(adoptedChild, POSIX_SIGTERM);
+    posixWaitpidNonblock(adoptedChild, emptyI32);
   }
   if (posixIsOk(maybeDgram)) {
     const admittedDgram: UnixDgramFd = maybeDgram;
@@ -1196,9 +1210,11 @@ int main(int argc, char **argv) {
   POSIX_O_RDWR,
   POSIX_O_TRUNC,
   POSIX_POLLIN,
+  POSIX_SIGTERM,
   POSIX_STDIO_NULL,
   flockSync,
   posixAbsPath,
+  posixAdoptChildPid,
   posixArgvRaw,
   posixBindTcpListener,
   posixBindUnixListener,
@@ -1207,8 +1223,10 @@ int main(int argc, char **argv) {
   posixFtruncate,
   posixGetCloexec,
   posixGetenv,
+  posixGetpid,
   posixGetsocknameTcp,
   posixIsOk,
+  posixKill,
   posixOpenFile,
   posixPidfdOpen,
   posixPollFd,
@@ -1224,7 +1242,9 @@ int main(int argc, char **argv) {
   posixVerifyTcpListenerFd,
   posixVerifyUnixDgramFd,
   posixWaitPidExit,
+  posixWaitpidNonblock,
   posixWrite,
+  type ChildPid,
   type UnixDgramFd,
 } from "@scriptc/experimental";
 
@@ -1272,6 +1292,11 @@ if (mode === "child-wait-eof") {
   posixRead(pipeR, tmp, 0, tmp.length);
   posixClose(pipeR);
   process.exit(0);
+}
+
+if (mode === "child-exit-code") {
+  const code = parseInt(process.argv[3] ?? "0", 10);
+  process.exit(code);
 }
 
 if (mode === "child-unlisted-tcp") {
@@ -1565,6 +1590,97 @@ const envBuf = new Uint8Array(envProbeLen > 0 ? envProbeLen : 1);
 const envReadLen = posixGetenv("W3B_ENV_TEST", envBuf);
 const envValue = envReadLen > 0 ? dec.decode(envBuf.subarray(0, envReadLen)) : "";
 
+// 9. posixAdoptChildPid: running child, exited zombie child (WNOWAIT), and invalid/non-child rejections
+const adoptRunPipe = new Int32Array(2);
+if (posixPipeCloexec(adoptRunPipe) !== 0) throw new Error("adoptRunPipe failed");
+const adoptRunArgv = packNul([process.execPath, "child-wait-eof", String(adoptRunPipe[0]!)]);
+const adoptRunInherit = new Int32Array([adoptRunPipe[0]!]);
+const adoptRunStdio = new Int32Array(3);
+const adoptRunRawChild = posixSpawnInheriting(
+  selfPath,
+  adoptRunArgv,
+  3,
+  emptyU8,
+  -1,
+  adoptRunInherit,
+  1,
+  POSIX_STDIO_NULL,
+  adoptRunStdio,
+);
+if (!posixIsOk(adoptRunRawChild)) throw new Error("spawn adopt-run failed: " + adoptRunRawChild);
+const adoptRunR = posixVerifyFd(adoptRunPipe[0]!);
+const adoptRunW = posixVerifyFd(adoptRunPipe[1]!);
+if (posixIsOk(adoptRunR)) posixClose(adoptRunR);
+if (!posixIsOk(adoptRunW)) throw new Error("adoptRunW invalid");
+
+const adoptedRunningRes = posixAdoptChildPid(adoptRunRawChild);
+let adoptRunningOk = false;
+if (posixIsOk(adoptedRunningRes)) {
+  const adoptedRunning: ChildPid = adoptedRunningRes;
+  const runWaitSt = new Int32Array(2);
+  const stillRunningRc = posixWaitpidNonblock(adoptedRunning, runWaitSt);
+  const killAdoptedRc = posixKill(adoptedRunning, POSIX_SIGTERM);
+  const reapedRunningRc = posixWaitPidExit(adoptedRunning, 5000, runWaitSt);
+  adoptRunningOk =
+    adoptedRunning === adoptRunRawChild &&
+    stillRunningRc === 0 &&
+    killAdoptedRc === 0 &&
+    reapedRunningRc === 2 &&
+    runWaitSt[1] === POSIX_SIGTERM;
+} else {
+  posixKill(adoptRunRawChild, POSIX_SIGTERM);
+  posixWaitPidExit(adoptRunRawChild, 5000, new Int32Array(2));
+}
+posixClose(adoptRunW);
+
+// Spawn a short-lived child with an inherited write pipe so parent can detect its exit without reaping.
+const zombieExitPipe = new Int32Array(2);
+if (posixPipeCloexec(zombieExitPipe) !== 0) throw new Error("zombieExitPipe failed");
+const zombieArgv = packNul([process.execPath, "child-exit-code", "37"]);
+const zombieInherit = new Int32Array([zombieExitPipe[1]!]);
+const zombieStdio = new Int32Array(3);
+const zombieRawChild = posixSpawnInheriting(
+  selfPath,
+  zombieArgv,
+  3,
+  emptyU8,
+  -1,
+  zombieInherit,
+  1,
+  POSIX_STDIO_NULL,
+  zombieStdio,
+);
+if (!posixIsOk(zombieRawChild)) throw new Error("spawn zombie child failed: " + zombieRawChild);
+const zombieW = posixVerifyFd(zombieExitPipe[1]!);
+const zombieR = posixVerifyFd(zombieExitPipe[0]!);
+if (posixIsOk(zombieW)) posixClose(zombieW);
+if (!posixIsOk(zombieR)) throw new Error("zombieR invalid");
+// Wait until the child closes its inherited write end upon exit (becomes an unreaped zombie).
+posixPollFd(zombieR, POSIX_POLLIN, 5000);
+posixClose(zombieR);
+const adoptedZombieRes = posixAdoptChildPid(zombieRawChild);
+let adoptZombieOk = false;
+let adoptReapedRc = 0;
+if (posixIsOk(adoptedZombieRes)) {
+  const adoptedZombie: ChildPid = adoptedZombieRes;
+  const zombieSt = new Int32Array(2);
+  // Child must still be waitable because waitid used WNOWAIT.
+  const zombieReapRc = posixWaitPidExit(adoptedZombie, 5000, zombieSt);
+  adoptZombieOk =
+    adoptedZombie === zombieRawChild &&
+    zombieReapRc === 1 &&
+    zombieSt[0] === 37 &&
+    zombieSt[1] === 0;
+  adoptReapedRc = posixAdoptChildPid(zombieRawChild);
+} else {
+  posixWaitPidExit(zombieRawChild, 5000, new Int32Array(2));
+}
+
+const adoptZeroRc = posixAdoptChildPid(0);
+const adoptNegRc = posixAdoptChildPid(-1);
+const adoptSelfRc = posixAdoptChildPid(posixGetpid());
+const adoptInitRc = posixAdoptChildPid(1);
+
 console.log(
   JSON.stringify({
     tcp: {
@@ -1651,6 +1767,15 @@ console.log(
       envSmallRc,
       envReadLen,
       envValue,
+    },
+    adoptChildPid: {
+      adoptRunningOk,
+      adoptZombieOk,
+      adoptReapedRc,
+      adoptZeroRc,
+      adoptNegRc,
+      adoptSelfRc,
+      adoptInitRc,
     },
   }),
 );
@@ -1780,6 +1905,16 @@ console.log(
           envSmallRc: -E.ERANGE,
           envReadLen: 10,
           envValue: "alpha=beta",
+        });
+
+        expect(parsed.adoptChildPid).toEqual({
+          adoptRunningOk: true,
+          adoptZombieOk: true,
+          adoptReapedRc: -E.ECHILD,
+          adoptZeroRc: -E.EINVAL,
+          adoptNegRc: -E.EINVAL,
+          adoptSelfRc: -E.ECHILD,
+          adoptInitRc: -E.ECHILD,
         });
 
         // Verify posixVerifyTcpListenerFd rejects a bound-but-not-listening AF_INET SOCK_STREAM socket with -EINVAL.

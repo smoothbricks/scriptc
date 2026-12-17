@@ -1080,6 +1080,7 @@ double scr_posix_verify_unix_dgram_fd(double raw_fd);
 double scr_posix_verify_shared_mem_fd(double raw_fd);
 double scr_posix_verify_lock_fd(double raw_fd);
 double scr_posix_verify_tcp_listener_fd(double raw_fd);
+double scr_posix_adopt_child_pid(double raw_pid);
 double scr_posix_close(double fd);
 double scr_posix_dup(double fd);
 double scr_posix_set_cloexec(double fd, double cloexec);

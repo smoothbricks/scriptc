@@ -487,6 +487,8 @@ export declare function posixVerifySharedMemFd(rawFd: Int32): NoThrow<SharedMemF
 export declare function posixVerifyLockFd(rawFd: Int32): NoThrow<LockFd | PosixErrno>;
 /** Kernel-verified admission for a listening TCP socket descriptor (`getsockname` `AF_INET`/`AF_INET6`, `SO_TYPE === SOCK_STREAM`, `SO_ACCEPTCONN !== 0`). Returns `TcpListenerFd` or `-EBADF`/`-ENOTSOCK`/`-EINVAL`. */
 export declare function posixVerifyTcpListenerFd(rawFd: Int32): NoThrow<TcpListenerFd | PosixErrno>;
+/** Kernel-verified admission for a live or unreaped direct child process ID via `waitid(P_PID, rawPid, &si, WEXITED | WNOHANG | WNOWAIT)`. Returns `ChildPid` without reaping the child, `-EINVAL` if `rawPid <= 0`, or `-ECHILD`/`-errno`. */
+export declare function posixAdoptChildPid(rawPid: Int32): NoThrow<ChildPid | PosixErrno>;
 
 /** Closes `fd`. Returns `0` on success or `-errno` on failure. */
 export declare function posixClose(fd: PosixFd): NoThrow<Int32>;

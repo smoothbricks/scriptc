@@ -19629,6 +19629,7 @@ double scr_posix_verify_unix_dgram_fd(double raw_fd) { (void)raw_fd; return -(do
 double scr_posix_verify_shared_mem_fd(double raw_fd) { (void)raw_fd; return -(double)ENOSYS; }
 double scr_posix_verify_lock_fd(double raw_fd) { (void)raw_fd; return -(double)ENOSYS; }
 double scr_posix_verify_tcp_listener_fd(double raw_fd) { (void)raw_fd; return -(double)ENOSYS; }
+double scr_posix_adopt_child_pid(double raw_pid) { (void)raw_pid; return -(double)ENOSYS; }
 double scr_posix_close(double fd) { (void)fd; return -(double)ENOSYS; }
 double scr_posix_dup(double fd) { (void)fd; return -(double)ENOSYS; }
 double scr_posix_set_cloexec(double fd, double cloexec) {
@@ -20175,6 +20176,20 @@ double scr_posix_verify_tcp_listener_fd(double raw_fd_d) {
   if (errno != ENOTCONN) return -(double)errno;
 #endif
   return (double)fd;
+}
+
+double scr_posix_adopt_child_pid(double raw_pid_d) {
+  int32_t pid = 0;
+  if (!scr_posix_int32_arg(raw_pid_d, &pid) || pid <= 0) return -(double)EINVAL;
+  siginfo_t si;
+  int rc;
+  do {
+    memset(&si, 0, sizeof si);
+    rc = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
+  } while (rc < 0 && errno == EINTR);
+  if (rc != 0) return -(double)errno;
+  if (si.si_pid != 0 && si.si_pid != (pid_t)pid) return -(double)ECHILD;
+  return (double)pid;
 }
 
 double scr_posix_close(double fd_d) {

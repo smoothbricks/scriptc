@@ -84,6 +84,7 @@ export type ExperimentalMember =
   | "posixVerifySharedMemFd"
   | "posixVerifyLockFd"
   | "posixVerifyTcpListenerFd"
+  | "posixAdoptChildPid"
   | "posixClose"
   | "posixDup"
   | "posixSetCloexec"
@@ -206,6 +207,7 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "posixVerifySharedMemFd",
       "posixVerifyLockFd",
       "posixVerifyTcpListenerFd",
+      "posixAdoptChildPid",
       "posixClose",
       "posixDup",
       "posixSetCloexec",
