@@ -8637,7 +8637,7 @@ export class LlEmitter {
         // rediscovered by a name match. Each LLVM definition needs its own
         // distinct subprogram. Their synthetic calls have no source line.
         text = text.replace(
-          /^define ([^\n]*?)@("[^"]+"|[^\s(]+)(\([^\n]*?) \{(.*\n[\s\S]*?^\})/gm,
+          /^define ([^\n]*?)@("[^"]+"|[^\s(]+)(\([^\n]*?) \{([ \t]*(?:;[^\n]*)?\n[\s\S]*?^\})/gm,
           (definition: string, lead: string, symbol: string, signature: string, body: string) => {
             if (signature.includes(" !dbg ")) return definition;
             const scope = locations.function(fn, symbol);

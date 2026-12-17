@@ -404,7 +404,10 @@ console.log(runIv(100));
 `;
   const llvm = await llvmFor(src);
   const ivContains = findFn(llvm, /^define internal i1 @sc_b?f_ivContains\.i32\([^\n]*\{[^]*?^}/m);
-  const ivJoin = findFn(llvm, /^define internal \{ i32, i64, i64 \} @sc_b?f_ivJoin\.i32\([^\n]*\{[^]*?^}/m);
+  const ivJoin = findFn(
+    llvm,
+    /^define internal \{ i32, i64, i64 \} @sc_b?f_ivJoin\.i32\([^\n]*\{[^]*?^}/m,
+  );
   const runIv = findFn(llvm, /^define internal double @sc_b?f_runIv\.i32\([^\n]*\{[^]*?^}/m);
 
   // Parameters receive the flat register struct directly instead of boxed ptr.
@@ -434,4 +437,99 @@ test("evicted producer revokes fresh-return passthrough so JS === object identit
   // unbox its parameter and return a fresh re-boxed copy.
   expect(llvm).not.toMatch(/define internal \{ i32, i64, i64 \} @sc_b?f_pick\.i32/);
   expect(llvm).toMatch(/define internal ptr @sc_b?f_pick\(/);
+});
+
+test("sourceOrigins and requireProofs attach !dbg before trailing brace on unboxed struct-param defines", async () => {
+  const src = `
+type Iv = { readonly $: "Top" } | { readonly $: "Range"; readonly lo: number; readonly hi: number };
+
+function mkRange(lo: number, hi: number): Iv {
+  if (lo <= hi) return { $: "Range", lo, hi };
+  return { $: "Top" };
+}
+
+function ivLabel(prefix: string, iv: Iv): string {
+  if (iv.$ === "Top") return prefix + ":top";
+  return prefix + ":" + String(iv.lo) + ".." + String(iv.hi);
+}
+
+export function runLabel(n: number): string {
+  const a = mkRange(n, n + 5);
+  return ivLabel("iv", a);
+}
+
+console.log(runLabel(3));
+`;
+
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-record-union-origins-"));
+  try {
+    const entry = join(dir, "main.ts");
+    const irOut = join(dir, "main.ir.json");
+    const binOut = join(dir, "main");
+    await writeFile(entry, src);
+
+    const irRes = await compile(entry, {
+      outDir: dir,
+      outPath: irOut,
+      outputKind: "ir",
+      requireProofs: true,
+    });
+    expect(irRes.ok, irRes.ok ? "" : irRes.diagnostics.map((d) => d.message).join("\n")).toBe(true);
+    const mod = deserializeModule(await readFile(irOut, "utf8"));
+    expect(validateModule(mod)).toEqual([]);
+
+    const llvm = emitLlvmModule(mod, {
+      sourceOrigins: true,
+      requireProofs: true,
+      artifactOrigins: "linked",
+      positionSources: new Map([[entry, src]]),
+    });
+
+    // Confirm ivLabel.i32 takes an unboxed struct parameter after a leading ptr parameter.
+    const unboxedHeader = llvm
+      .split("\n")
+      .find((line) => /^define internal ptr @sc_b?f_ivLabel\.i32\(/.test(line));
+    expect(unboxedHeader).toBeDefined();
+    expect(unboxedHeader).toContain(", { i32, i64, i64 } %p_");
+    expect(unboxedHeader).toMatch(/\)[^\n]* !dbg !\d+ \{/);
+
+    // Confirm the boxed adapter wrapper emitted beside it gets its own !dbg before the trailing `{`.
+    const wrapperHeader = llvm
+      .split("\n")
+      .find((line) => /^define internal ptr @sc_b?f_ivLabel\(/.test(line));
+    expect(wrapperHeader).toBeDefined();
+    expect(wrapperHeader).toMatch(/\)[^\n]* !dbg !\d+ \{/);
+
+    // No `define` header anywhere may have `!dbg` spliced inside its parameter list `(...)`.
+    for (const line of llvm.split("\n")) {
+      if (!line.startsWith("define ")) continue;
+      const open = line.indexOf("(", line.indexOf("@"));
+      expect(open).toBeGreaterThan(0);
+      let depth = 0;
+      let close = -1;
+      for (let i = open; i < line.length; i++) {
+        if (line[i] === "(") depth++;
+        else if (line[i] === ")" && --depth === 0) {
+          close = i;
+          break;
+        }
+      }
+      expect(close).toBeGreaterThan(open);
+      expect(line.slice(open, close + 1)).not.toContain("!dbg");
+    }
+
+    // End-to-end native compile with requireProofs exercises LLVM parsing and codegen on the emitted IR.
+    const exeRes = await compile(entry, {
+      outDir: dir,
+      outPath: binOut,
+      outputKind: "exe",
+      requireProofs: true,
+    });
+    expect(exeRes.ok, exeRes.ok ? "" : exeRes.diagnostics.map((d) => d.message).join("\n")).toBe(
+      true,
+    );
+    expect(execFileSync(binOut, { encoding: "utf8" }).trim()).toBe("iv:3..8");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
