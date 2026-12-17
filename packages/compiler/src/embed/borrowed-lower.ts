@@ -47,8 +47,6 @@ import type {
 } from "../contracts/facts.js";
 import type { Ts7ReportedProjectData } from "../frontend/ts7/session.js";
 
-declare const SCRIPTC_EMBED_RUNTIME_DIGEST: string | undefined;
-
 declare function scriptcEmbedQueryLen(method: string, payload: Uint8Array, len: number): number;
 declare function scriptcEmbedQueryCopy(dst: Uint8Array, len: number): number;
 declare function scriptcEmbedResolveModule(
@@ -69,6 +67,7 @@ declare function scriptcEmbedFork(): number;
 declare function scriptcEmbedExit(code: number): void;
 declare function scriptcEmbedWait(pid: number): number;
 declare function scriptcEmbedExited(): number;
+declare function scriptcEmbedRuntimeDigestCopy(dst: Uint8Array, cap: number): number;
 
 interface EmbedLowerRequest {
   readonly entryPath: string;
@@ -115,8 +114,14 @@ interface EmbedLowerMeta {
   readonly timings?: EmbedLowerTimings;
 }
 
-const RUNTIME_SRC_DIGEST: string =
-  typeof SCRIPTC_EMBED_RUNTIME_DIGEST === "string" ? SCRIPTC_EMBED_RUNTIME_DIGEST : "";
+let cachedRuntimeSrcDigest: string | null = null;
+function getRuntimeSrcDigest(): string {
+  if (cachedRuntimeSrcDigest !== null) return cachedRuntimeSrcDigest;
+  const buf = new Uint8Array(128);
+  const n = scriptcEmbedRuntimeDigestCopy(buf, buf.length);
+  cachedRuntimeSrcDigest = n > 0 ? Buffer.from(buf.buffer, buf.byteOffset, n).toString("utf8") : "";
+  return cachedRuntimeSrcDigest;
+}
 
 // Mirrors libraryRuntimeBuild unit order and flags 1-for-1.
 function collectSupportClosurePlan(
@@ -217,7 +222,9 @@ interface BorrowExprRange {
 }
 
 type ExtendedFunctionFacts = FunctionFacts & {
-  readonly exprRange?: (site: SourceBytes) => { readonly min: number; readonly max: number } | undefined;
+  readonly exprRange?: (
+    site: SourceBytes,
+  ) => { readonly min: number; readonly max: number } | undefined;
 };
 
 interface BorrowFunctionEntry {
@@ -297,9 +304,7 @@ function decodeBorrowedModuleFacts(r: FactsReader): ModuleFacts {
           valid = false;
         }
       }
-      requirements = valid
-        ? { established, facts: entryFacts }
-        : { established: false, facts: [] };
+      requirements = valid ? { established, facts: entryFacts } : { established: false, facts: [] };
     }
     const disjointCount = r.u32();
     const disjointParams: (readonly [number, number])[] = [];
@@ -415,16 +420,17 @@ function decodeBorrowedModuleFacts(r: FactsReader): ModuleFacts {
   }
   return {
     function(site: FunctionSite): FunctionFacts | undefined {
-      const pick = (candidates: readonly BorrowFunctionEntry[]): BorrowFunctionEntry | undefined => {
+      const pick = (
+        candidates: readonly BorrowFunctionEntry[],
+      ): BorrowFunctionEntry | undefined => {
         if (candidates.length <= 1) return candidates[0];
         const named = candidates.filter((fn) => site.names.includes(fn.name));
         return named.length === 1 ? named[0] : undefined;
       };
       const exact = pick(functions.filter((fn) => sameSpan(fn.span, site)));
       if (exact !== undefined || site.method) return exact?.facts;
-      return pick(
-        functions.filter((fn) => fn.span.line === site.line && fn.span.col === site.col),
-      )?.facts;
+      return pick(functions.filter((fn) => fn.span.line === site.line && fn.span.col === site.col))
+        ?.facts;
     },
   };
 }
@@ -703,19 +709,14 @@ export function scriptcEmbedLowerBorrowed(
           req.emitWorkers !== undefined && Number.isFinite(req.emitWorkers) && req.emitWorkers > 1
             ? Math.floor(req.emitWorkers)
             : 1;
-        const isWasm =
-          target.platform === "wasi" || target.platform === "wasm32";
+        const isWasm = target.platform === "wasi" || target.platform === "wasm32";
         const wasmFreestanding =
           req.wasmFreestanding === true ||
-          (req.wasmFreestanding === undefined &&
-            target.platform === "wasm32" &&
-            req.keepExports);
+          (req.wasmFreestanding === undefined && target.platform === "wasm32" && req.keepExports);
         const loweredEntry = lowered.module.entry;
         if (
           wasmFreestanding &&
-          lowered.module.functions.some(
-            (f) => f.name === loweredEntry && f.async === true,
-          )
+          lowered.module.functions.some((f) => f.name === loweredEntry && f.async === true)
         ) {
           return setEmbedDiagnostics([
             {
@@ -787,9 +788,7 @@ export function scriptcEmbedLowerBorrowed(
         }
         const featuresForMeta =
           runtimeFeaturesOut.runtimeFeatures ??
-          (wasmFreestanding
-            ? moduleRuntimeFeatures(lowered.module)
-            : undefined);
+          (wasmFreestanding ? moduleRuntimeFeatures(lowered.module) : undefined);
         const jsObjectModel =
           featuresForMeta !== undefined &&
           (featuresForMeta.bigintBytes || featuresForMeta.mutableBuffers);
@@ -804,7 +803,7 @@ export function scriptcEmbedLowerBorrowed(
             jsObjectModel,
             supportSources,
             supportFlags,
-            runtimeDigest: RUNTIME_SRC_DIGEST,
+            runtimeDigest: getRuntimeSrcDigest(),
             diagnostics: EMPTY_DIAGS,
             error: "",
             timings: {

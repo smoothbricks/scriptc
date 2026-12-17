@@ -174,11 +174,14 @@
       ];
 
       # 1. Native LLVM 23.1.3 codegen helper + QuickJS-ng comptime evaluator.
+      # comptime/build.mjs compiles only scr_ieee754.{c,h} from packages/runtime/src,
+      # so edits to other runtime C units never invalidate llvmHelper.
       llvmHelperSrc = lib.fileset.toSource {
         root = ./.;
         fileset = lib.fileset.unions [
           ./native/llvm-codegen
-          ./packages/runtime/src
+          ./packages/runtime/src/scr_ieee754.c
+          ./packages/runtime/src/scr_ieee754.h
           ./packages/runtime/vendor/quickjs-ng
         ];
       };
@@ -450,7 +453,17 @@
         fileset = embedOverlayFileset;
       };
 
-      scriptcSrc = lib.fileset.toSource {
+      runtimeFileset = lib.fileset.unions [
+        ./packages/runtime/src
+        ./packages/runtime/vendor
+      ];
+
+      runtimeFullSrc = lib.fileset.toSource {
+        root = ./.;
+        fileset = runtimeFileset;
+      };
+
+      scriptcCompilerSrc = lib.fileset.toSource {
         root = ./.;
         fileset =
           lib.fileset.difference (lib.fileset.unions [
@@ -464,7 +477,10 @@
             ./tsconfig.base.json
             ./packages
           ])
-          embedOverlayFileset;
+          (lib.fileset.unions [
+            embedOverlayFileset
+            runtimeFileset
+          ]);
       };
 
       pnpmDeps = pkgs.fetchPnpmDeps {
@@ -482,10 +498,11 @@
         else if pkgName == "runtime-darwin-x64" then "macos-x64"
         else lib.removePrefix "runtime-" pkgName;
 
-      scriptcJs = pkgs.stdenvNoCC.mkDerivation {
-        pname = "scriptc-js";
+      # 3a. Compiler JS build independent of packages/runtime/{src,vendor} and runtimePacks.
+      scriptcCompilerJs = pkgs.stdenvNoCC.mkDerivation {
+        pname = "scriptc-compiler-js";
         version = scriptcVersion;
-        src = scriptcSrc;
+        src = scriptcCompilerSrc;
 
         inherit pnpmDeps;
         pnpmWorkspaces = ["./packages/*"];
@@ -524,7 +541,7 @@
           runHook preInstall
 
           local dest="$out/libexec/scriptc"
-          mkdir -p "$dest/packages" "$dest/scripts" "$out/bin"
+          mkdir -p "$dest/packages" "$dest/scripts"
 
           cp package.json pnpm-workspace.yaml LICENSE tsconfig.base.json "$dest/"
           cp -R node_modules "$dest/node_modules"
@@ -547,19 +564,115 @@
             cp -R "packages/$pkg" "$dest/packages/$pkg"
           done
 
-          # Wire the Nix-built LLVM helper and runtime packs into their workspace packages.
+          # Wire the Nix-built LLVM helper into its workspace package.
           rm -rf "$dest/packages/${meta.llvmPkg}/bin"
           ln -s "${llvmHelper}/bin" "$dest/packages/${meta.llvmPkg}/bin"
 
+          # Remove pnpm workspace symlinks pointing to non-bundled optional platform packages.
+          find "$dest" -type l ! -exec test -e {} \; -delete
+
+          runHook postInstall
+        '';
+      };
+
+      # 3b. Fast wrapper layering live packages/runtime/{src,vendor} and host runtimePacks
+      #     onto scriptcCompilerJs without rebuilding TypeScript.
+      scriptcJs = pkgs.stdenvNoCC.mkDerivation {
+        pname = "scriptc-js";
+        version = scriptcVersion;
+        dontUnpack = true;
+        dontConfigure = true;
+        dontBuild = true;
+
+        installPhase = ''
+          runHook preInstall
+
+          local src="${scriptcCompilerJs}/libexec/scriptc"
+          local dest="$out/libexec/scriptc"
+          mkdir -p "$dest/packages" "$dest/scripts" "$out/bin"
+
+          cp "$src/package.json" "$src/pnpm-workspace.yaml" "$src/LICENSE" "$src/tsconfig.base.json" "$dest/"
+          cp -R "$src/scripts/." "$dest/scripts/"
+
+          # Symlink node_modules while overlaying pnpm's @scriptc workspace links to this tree.
+          mkdir -p "$dest/node_modules/.pnpm/node_modules/@scriptc"
+          for entry in "$src/node_modules"/* "$src/node_modules"/.[!.]*; do
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
+            base="$(basename "$entry")"
+            if [ "$base" != ".pnpm" ]; then
+              ln -s "$entry" "$dest/node_modules/$base"
+            fi
+          done
+          for entry in "$src/node_modules/.pnpm"/*; do
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
+            base="$(basename "$entry")"
+            if [ "$base" != "node_modules" ]; then
+              ln -s "$entry" "$dest/node_modules/.pnpm/$base"
+            fi
+          done
+          if [ -d "$src/node_modules/.pnpm/node_modules" ]; then
+            for entry in "$src/node_modules/.pnpm/node_modules"/*; do
+              [ -e "$entry" ] || [ -L "$entry" ] || continue
+              base="$(basename "$entry")"
+              if [ "$base" != "@scriptc" ]; then
+                ln -s "$entry" "$dest/node_modules/.pnpm/node_modules/$base"
+              fi
+            done
+          fi
+          if [ -d "$src/node_modules/.pnpm/node_modules/@scriptc" ]; then
+            for entry in "$src/node_modules/.pnpm/node_modules/@scriptc"/*; do
+              [ -e "$entry" ] || [ -L "$entry" ] || continue
+              base="$(basename "$entry")"
+              ln -s "$entry" "$dest/node_modules/.pnpm/node_modules/@scriptc/$base"
+            done
+          fi
+          ln -sfn "../../../../packages/runtime" "$dest/node_modules/.pnpm/node_modules/@scriptc/runtime"
           ${lib.concatMapStringsSep "\n" (pkgName: ''
-              rm -rf "$dest/packages/${pkgName}/artifacts" "$dest/packages/${pkgName}/runtime-pack.json"
+              ln -sfn "../../../../packages/${pkgName}" "$dest/node_modules/.pnpm/node_modules/@scriptc/${pkgName}"
+            '')
+            hostRuntimePackNames}
+
+          # Keep real JS entry trees under $dest so Node resolves packages/compiler/node_modules
+          # inside $dest (seeing overlaid runtime + runtimePacks) without --preserve-symlinks.
+          cp -R "$src/packages/cli" "$dest/packages/cli"
+          mkdir -p "$dest/packages/compiler"
+          for entry in "$src/packages/compiler"/*; do
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
+            base="$(basename "$entry")"
+            case "$base" in
+              dist|node_modules|package.json|LICENSE|surface-manifest.json|tsconfig.json)
+                cp -R "$entry" "$dest/packages/compiler/$base"
+                ;;
+              *)
+                ln -s "$entry" "$dest/packages/compiler/$base"
+                ;;
+            esac
+          done
+          for pkg in experimental node threads types ${meta.llvmPkg}; do
+            ln -s "$src/packages/$pkg" "$dest/packages/$pkg"
+          done
+
+          # Overlay live packages/runtime/{src,vendor}.
+          mkdir -p "$dest/packages/runtime"
+          cp "$src/packages/runtime/package.json" "$dest/packages/runtime/package.json"
+          ln -s "${runtimeFullSrc}/packages/runtime/src" "$dest/packages/runtime/src"
+          ln -s "${runtimeFullSrc}/packages/runtime/vendor" "$dest/packages/runtime/vendor"
+
+          # Overlay live host runtimePacks (copy package.json so require.resolve realpath stays in $dest).
+          ${lib.concatMapStringsSep "\n" (pkgName: ''
+              mkdir -p "$dest/packages/${pkgName}"
+              cp "$src/packages/${pkgName}/package.json" "$dest/packages/${pkgName}/package.json"
+              for entry in "$src/packages/${pkgName}"/*; do
+                [ -e "$entry" ] || [ -L "$entry" ] || continue
+                base="$(basename "$entry")"
+                if [ "$base" != "package.json" ] && [ "$base" != "artifacts" ] && [ "$base" != "runtime-pack.json" ]; then
+                  ln -s "$entry" "$dest/packages/${pkgName}/$base"
+                fi
+              done
               ln -s "${runtimePacks.${pkgName}}/artifacts" "$dest/packages/${pkgName}/artifacts"
               ln -s "${runtimePacks.${pkgName}}/runtime-pack.json" "$dest/packages/${pkgName}/runtime-pack.json"
             '')
             hostRuntimePackNames}
-
-          # Remove pnpm workspace symlinks pointing to non-bundled optional platform packages.
-          find "$dest" -type l ! -exec test -e {} \; -delete
 
           # Wrap Node-hosted scriptc with pinned Node 24 and Nix LLVM 23.1.3 toolchain on PATH.
           cat > "$out/bin/scriptc-js" <<EOF
@@ -613,10 +726,7 @@
 
       forkedSeedMetaSrc = lib.fileset.toSource {
         root = ./.;
-        fileset = lib.fileset.unions [
-          ./packages/${meta.llvmPkg}/package.json
-          ./packages/${meta.runtimePkg}/package.json
-        ];
+        fileset = ./packages/${meta.llvmPkg}/package.json;
       };
 
       scriptcSeed =
@@ -662,10 +772,9 @@
               cp "${forkedSeedMetaSrc}/packages/${meta.llvmPkg}/package.json" "$dest/lib/llvm/package.json"
               ln -s "${llvmHelper}/bin" "$dest/lib/llvm/bin"
 
-              cp "${forkedSeedMetaSrc}/packages/${meta.runtimePkg}/package.json" "$dest/lib/${meta.runtimePkg}/package.json"
-              ln -s "${runtimePack}/artifacts" "$dest/lib/${meta.runtimePkg}/artifacts"
-              ln -s "${runtimePack}/runtime-pack.json" "$dest/lib/${meta.runtimePkg}/runtime-pack.json"
-              ln -s "${runtimeSourcesOnly}" "$dest/lib/runtime-sources"
+              # Wire the static Stage-0 runtime tarball so scriptcSeed (used solely for --emit=obj)
+              # never depends on live packages/runtime/src or runtimePack.
+              tar -xzf "${scriptcSeedRuntimeTarball}" --strip-components=1 -C "$dest/lib/${meta.runtimePkg}"
 
               chmod 755 "$dest/bin/scriptc"
               if [ -f "$dest/lib/tsc-ts/lib/tsc-ts" ]; then
@@ -683,7 +792,7 @@
                 manifest.llvm_package = "../lib/llvm";
                 manifest.runtime_pack = "../lib/" + runtimePkg;
                 manifest.runtime_packs = [{ target: manifest.target, path: "../lib/" + runtimePkg }];
-                manifest.runtime_sources = "../lib/runtime-sources";
+                delete manifest.runtime_sources;
                 manifest.linker = "clang";
                 manifest.linker_args = [];
                 fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
@@ -780,7 +889,67 @@
         then "${scriptcSeed}/bin/scriptc-seed"
         else "${scriptcNative}/bin/scriptc-native";
 
-      # 4. Self-hosted native scriptc binary, compiled once in Nix across all host platforms.
+      # 4a. Self-hosted native scriptc program + FFI object files (independent of runtimePack
+      #     and packages/runtime/src so runtime C edits never re-lower or re-codegen cli.ts).
+      scriptcNativeObj = clangStdenv.mkDerivation {
+        pname = "scriptc-native-obj";
+        version = scriptcVersion;
+        dontUnpack = true;
+        dontConfigure = true;
+        dontStrip = true;
+        hardeningDisable = ["all"];
+
+        nativeBuildInputs = [
+          node
+          llvmPackages.clang
+          llvmPackages.llvm
+          llvmPackages.lld
+          llvmPackages.bintools
+          zigPkg
+        ];
+
+        buildInputs = darwinBuildInputs;
+
+        buildPhase = ''
+          runHook preBuild
+
+          export HOME="$TMPDIR/home"
+          export SCRIPTC_CACHE_DIR="$TMPDIR/scriptc-cache"
+          mkdir -p "$HOME" "$SCRIPTC_CACHE_DIR" "$TMPDIR/obj-out"
+
+          cores="$NIX_BUILD_CORES"
+          if [ -z "$cores" ] || [ "$cores" -lt 1 ] 2>/dev/null; then
+            cores="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
+          fi
+
+          export PATH="${llvmPackages.clang}/bin:${llvmPackages.llvm}/bin:${llvmPackages.lld}/bin:${llvmPackages.bintools}/bin:${zigPkg}/bin:$PATH"
+          export SCRIPTC_CC="${llvmPackages.clang}/bin/clang"
+          export SCRIPTC_LINKER="${llvmPackages.clang}/bin/clang"
+          export SCRIPTC_NATIVE_HOST_LIBC=1
+          export SCRIPTC_NATIVE_PROFILE_USE=""
+          export SCRIPTC_NATIVE_PROFILE_STRICT=0
+          export SCRIPTC_BOOTSTRAP_COMPILER="${scriptcSeed}/bin/scriptc-seed"
+          export SCRIPTC_EMIT_WORKERS="$cores"
+          export SCRIPTC_CODEGEN_THREADS="$cores"
+          export SCRIPTC_TIMING=1
+          (
+            cd "${scriptcCompilerJs}/libexec/scriptc"
+            "${node}/bin/node" --max-old-space-size=8192 --import tsx \
+              scripts/build-native-cli.mts --emit-obj-only "$TMPDIR/obj-out"
+          )
+
+          runHook postBuild
+        '';
+
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out"
+          cp -a "$TMPDIR/obj-out/." "$out/"
+          runHook postInstall
+        '';
+      };
+
+      # 4b. Fast link & staging of self-hosted native scriptc binary against the live runtimePack.
       scriptcNative = clangStdenv.mkDerivation {
         pname = "scriptc-native";
         version = scriptcVersion;
@@ -805,31 +974,21 @@
 
           export HOME="$TMPDIR/home"
           export SCRIPTC_CACHE_DIR="$TMPDIR/scriptc-cache"
-          mkdir -p "$HOME" "$SCRIPTC_CACHE_DIR"
-
-          work="$TMPDIR/work"
-          cp -a "${scriptcJs}/libexec/scriptc" "$work"
-          chmod -R u+w "$work"
-
-          cores="$NIX_BUILD_CORES"
-          if [ -z "$cores" ] || [ "$cores" -lt 1 ] 2>/dev/null; then
-            cores="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
-          fi
+          mkdir -p "$HOME" "$SCRIPTC_CACHE_DIR" "$TMPDIR/dist"
 
           export PATH="${llvmPackages.clang}/bin:${llvmPackages.llvm}/bin:${llvmPackages.lld}/bin:${llvmPackages.bintools}/bin:${zigPkg}/bin:$PATH"
           export SCRIPTC_CC="${llvmPackages.clang}/bin/clang"
           export SCRIPTC_LINKER="${llvmPackages.clang}/bin/clang"
+          export SCRIPTC_NM="${llvmPackages.llvm}/bin/llvm-nm"
           export SCRIPTC_NATIVE_HOST_LIBC=1
           export SCRIPTC_NATIVE_PROFILE_USE=""
           export SCRIPTC_NATIVE_PROFILE_STRICT=0
-          export SCRIPTC_BOOTSTRAP_COMPILER="${scriptcSeed}/bin/scriptc-seed"
-          export SCRIPTC_EMIT_WORKERS="$cores"
-          export SCRIPTC_CODEGEN_THREADS="$cores"
+          export SCRIPTC_RUNTIME_PACK="${runtimePack}"
           export SCRIPTC_TIMING=1
-          mkdir -p "$TMPDIR/dist"
           (
-            cd "$work"
-            "${node}/bin/node" --max-old-space-size=8192 --import tsx               scripts/build-native-cli.mts "$TMPDIR/dist"
+            cd "${scriptcJs}/libexec/scriptc"
+            "${node}/bin/node" --max-old-space-size=8192 --import tsx \
+              scripts/build-native-cli.mts --link-obj-dir "${scriptcNativeObj}" "$TMPDIR/dist"
           )
 
           runHook postBuild
@@ -841,7 +1000,8 @@
           local dest="$out/libexec/scriptc-native"
           mkdir -p "$dest" "$out/bin"
           cp -a "$TMPDIR/dist/." "$dest/"
-          # Drop the ~1.5 GB intermediate LLVM IR left beside the compiled CLI binary.
+          chmod -R u+w "$dest"
+          # Drop any intermediate LLVM IR left beside the compiled CLI binary.
           rm -f "$dest/bin/cli.ll"
           # Deduplicate the LLVM helper & wire the single host runtime pack into manifest.
           rm -rf "$dest/lib/llvm/bin"
@@ -895,10 +1055,10 @@
         '';
       };
 
-      # 5. Precompiled embeddable borrowed-lowering static library (libscriptc_embed.a),
-      #    compiled with self-hosted scriptc-native (zero Node.js compiler bootstrap).
-      scriptcEmbed = clangStdenv.mkDerivation {
-        pname = "scriptc-embed";
+      # 5a. Precompiled embeddable borrowed-lowering object file (scriptc_embed.o),
+      #     independent of runtimePack and packages/runtime/src.
+      scriptcEmbedObj = clangStdenv.mkDerivation {
+        pname = "scriptc-embed-obj";
         version = scriptcVersion;
         dontUnpack = true;
         dontConfigure = true;
@@ -916,10 +1076,10 @@
 
           export HOME="$TMPDIR/home"
           export SCRIPTC_CACHE_DIR="$TMPDIR/scriptc-cache"
-          mkdir -p "$HOME" "$SCRIPTC_CACHE_DIR"
+          mkdir -p "$HOME" "$SCRIPTC_CACHE_DIR" "$TMPDIR/embed-obj-out"
 
           work="$TMPDIR/work"
-          cp -a "${scriptcJs}/libexec/scriptc" "$work"
+          cp -a "${scriptcCompilerJs}/libexec/scriptc" "$work"
           chmod -R u+w "$work"
           cp -a "${embedOverlaySrc}/scripts/build-embed-archive.mjs" "$work/scripts/build-embed-archive.mjs"
           mkdir -p "$work/packages/compiler/src"
@@ -934,17 +1094,55 @@
           export SCRIPTC_EMIT_WORKERS="$cores"
           export SCRIPTC_CODEGEN_THREADS="$cores"
           export SCRIPTC_TIMING=1
-          mkdir -p "$TMPDIR/embed-out"
           (
             cd "$work"
             "${node}/bin/node" scripts/build-embed-archive.mjs \
+              --emit-obj-only \
               --compiler "${embedCompiler}" \
-              --runtime-pack "${runtimePack}" \
-              --runtime-src "$work/packages/runtime/src" \
-              --ar "${llvmPackages.llvm}/bin/llvm-ar" \
-              --nm "${llvmPackages.llvm}/bin/llvm-nm" \
-              --out-dir "$TMPDIR/embed-out"
+              --out-dir "$TMPDIR/embed-obj-out"
           )
+
+          runHook postBuild
+        '';
+
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out"
+          cp -a "$TMPDIR/embed-obj-out/." "$out/"
+          runHook postInstall
+        '';
+      };
+
+      # 5b. Fast archive assembly of libscriptc_embed.a against the live runtimePack + runtimeDigest.
+      scriptcEmbed = clangStdenv.mkDerivation {
+        pname = "scriptc-embed";
+        version = scriptcVersion;
+        dontUnpack = true;
+        dontConfigure = true;
+        dontStrip = true;
+        hardeningDisable = ["all"];
+
+        nativeBuildInputs = [
+          node
+          llvmPackages.clang
+          llvmPackages.llvm
+          llvmPackages.bintools
+        ];
+
+        buildInputs = darwinBuildInputs;
+
+        buildPhase = ''
+          runHook preBuild
+
+          mkdir -p "$TMPDIR/embed-out"
+          "${node}/bin/node" "${embedOverlaySrc}/scripts/build-embed-archive.mjs" \
+            --archive-obj "${scriptcEmbedObj}/scriptc_embed.o" \
+            --runtime-pack "${runtimePack}" \
+            --runtime-src "${runtimeSourcesOnly}" \
+            --cc "${llvmPackages.clang}/bin/clang" \
+            --ar "${llvmPackages.llvm}/bin/llvm-ar" \
+            --nm "${llvmPackages.llvm}/bin/llvm-nm" \
+            --out-dir "$TMPDIR/embed-out"
 
           runHook postBuild
         '';
@@ -1107,9 +1305,13 @@
     in ({
         inherit scriptc;
         default = scriptc;
+        scriptc-compiler-js = scriptcCompilerJs;
         scriptc-js = scriptcJs;
         scriptc-seed = scriptcSeed;
+        scriptc-native-obj = scriptcNativeObj;
         scriptc-native = scriptcNative;
+        scriptc-embed-obj = scriptcEmbedObj;
+        scriptc-embed = scriptcEmbed;
         scriptc-linux-musl = scriptcLinuxMusl;
         scriptc-cross = scriptcCross;
         embed = scriptcEmbed;

@@ -60,6 +60,12 @@
       "symbol": "scriptc_embed_exited",
       "params": [],
       "returns": "i32"
+    },
+    {
+      "name": "scriptcEmbedRuntimeDigestCopy",
+      "symbol": "scriptc_embed_runtime_digest_copy",
+      "params": ["mutable-bytes", "i32"],
+      "returns": "i32"
     }
   ]
 }

@@ -15,6 +15,16 @@ import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { compile } from "../packages/compiler/src/index.js";
 import { NATIVE_TARGETS, nativeCodegenTarget } from "../packages/compiler/src/backend/targets.js";
+import {
+  executableLinkInputs,
+  systemLibraryLinkerArgs,
+} from "../packages/compiler/src/backend/link-plan-core.js";
+import { inputsWithoutLld, lldLinkerArgs } from "../packages/compiler/src/backend/lld.js";
+import {
+  parseRuntimePackManifest,
+  type RuntimePackManifest,
+} from "../packages/compiler/src/backend/runtime-pack-core.js";
+import type { NativeLinkInfo } from "../packages/compiler/src/backend/native-link-info-core.js";
 import { tsgoExecutable } from "../packages/compiler/src/frontend/ts7/rpc-api.js";
 import { PACK_VERIFIED_FILE } from "../packages/compiler/src/backend/runtime-pack-native.js";
 import { prebuiltLibDiagnosticsText } from "../packages/compiler/src/frontend/ts7/lib-diagnostics.js";
@@ -27,10 +37,33 @@ import { stageNativeCliAssets } from "./native-cli-assets.mjs";
 import type { NativeToolchainManifest } from "../packages/compiler/src/native/toolchain.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const output = resolve(process.argv[2] ?? join(root, ".scriptc/native-cli"));
-// --platform-packages builds an npm platform package's distribution, which
-// depends on the helper and runtime pack packages instead of bundling them.
-const platformPackages = process.argv.includes("--platform-packages");
+const rawArgs = process.argv.slice(2);
+let emitObjOnlyDir: string | undefined;
+let linkObjDir: string | undefined;
+let platformPackages = false;
+const positionalArgs: string[] = [];
+for (let i = 0; i < rawArgs.length; i += 1) {
+  const arg = rawArgs[i]!;
+  if (arg === "--platform-packages") {
+    platformPackages = true;
+  } else if (arg === "--emit-obj-only") {
+    const dir = rawArgs[i + 1];
+    if (!dir) throw new Error("--emit-obj-only requires an output directory");
+    emitObjOnlyDir = resolve(dir);
+    i += 1;
+  } else if (arg === "--link-obj-dir") {
+    const dir = rawArgs[i + 1];
+    if (!dir) throw new Error("--link-obj-dir requires an object directory");
+    linkObjDir = resolve(dir);
+    i += 1;
+  } else {
+    positionalArgs.push(arg);
+  }
+}
+if (emitObjOnlyDir !== undefined && linkObjDir !== undefined) {
+  throw new Error("--emit-obj-only and --link-obj-dir are mutually exclusive");
+}
+const output = resolve(positionalArgs[0] ?? join(root, ".scriptc/native-cli"));
 const optimization = process.env["SCRIPTC_NATIVE_OPTIMIZATION"] === "dev" ? "dev" : "release";
 const sanitize = process.env["SCRIPTC_SAN"] === "1";
 // The TS-to-IR lowering is the same work on every platform of one host
@@ -165,7 +198,11 @@ if (
 const bin = join(output, "bin");
 const lib = join(output, "lib");
 const seed = join(dirname(output), ".scriptc", basename(output) + "-seed");
-for (const dir of [bin, lib, seed]) mkdirSync(dir, { recursive: true });
+if (emitObjOnlyDir !== undefined) {
+  mkdirSync(emitObjOnlyDir, { recursive: true });
+} else {
+  for (const dir of [bin, lib, seed]) mkdirSync(dir, { recursive: true });
+}
 if (loweredOut !== undefined) {
   // Lower only. The FFI function list decides what the frontend emits; the
   // object paths the platform build fills in are not needed to lower.
@@ -240,23 +277,6 @@ const cFlags = [
   target.linkerTargetTriple,
 ];
 const nativeSources = join(root, "packages/compiler/native");
-const functions: unknown[] = [];
-const libraries: string[] = [];
-for (const name of ["ts7-process", "codegen-process", "host"]) {
-  const object = join(seed, name + target.outputSuffixes.obj);
-  execFileSync(
-    compiler,
-    [...compilerArgs, ...cFlags, "-c", join(nativeSources, name + ".c"), "-o", object],
-    { stdio: "inherit" },
-  );
-  const manifest = JSON.parse(readFileSync(join(nativeSources, name + ".ffi.json"), "utf8")) as {
-    functions: unknown[];
-  };
-  functions.push(...manifest.functions);
-  libraries.push(object);
-}
-const ffi = join(seed, "compiler.ffi.json");
-writeFileSync(ffi, JSON.stringify({ ffi_format: 6, functions, libraries }, null, 2) + "\n");
 const executable = join(bin, "scriptc" + target.outputSuffixes.exe);
 const strip = process.env["SCRIPTC_NATIVE_KEEP_SYMBOLS"] !== "1";
 const bootstrapCompiler = process.env["SCRIPTC_BOOTSTRAP_COMPILER"]?.trim();
@@ -269,59 +289,245 @@ let match:
       unknownPartitions?: number;
     }
   | undefined;
-if (bootstrapCompiler !== undefined && bootstrapCompiler !== "") {
-  const args = [
-    "build",
-    join(root, "packages/compiler/src/native/cli.ts"),
+
+if (emitObjOnlyDir !== undefined) {
+  const functions: unknown[] = [];
+  const libraries: string[] = [];
+  const ffiObjectNames: string[] = [];
+  for (const name of ["ts7-process", "codegen-process", "host"]) {
+    const objName = name + target.outputSuffixes.obj;
+    const object = join(emitObjOnlyDir, objName);
+    execFileSync(
+      compiler,
+      [...compilerArgs, ...cFlags, "-c", join(nativeSources, name + ".c"), "-o", object],
+      { stdio: "inherit" },
+    );
+    const manifest = JSON.parse(readFileSync(join(nativeSources, name + ".ffi.json"), "utf8")) as {
+      functions: unknown[];
+    };
+    functions.push(...manifest.functions);
+    libraries.push(object);
+    ffiObjectNames.push(objName);
+  }
+  const ffi = join(emitObjOnlyDir, "compiler.ffi.json");
+  writeFileSync(ffi, JSON.stringify({ ffi_format: 6, functions, libraries }, null, 2) + "\n");
+  const programObjName = "cli" + target.outputSuffixes.obj;
+  const programObjPath = join(emitObjOnlyDir, programObjName);
+  let linkInfo: NativeLinkInfo;
+  if (bootstrapCompiler !== undefined && bootstrapCompiler !== "") {
+    const args = [
+      "build",
+      join(root, "packages/compiler/src/native/cli.ts"),
+      "-o",
+      programObjPath,
+      "--emit=obj",
+      "--print=native-link-info",
+      "--optimization",
+      optimization,
+      "--ffi",
+      ffi,
+      "--no-dynamic-tier-warning",
+      "--no-copy-warning",
+      "--no-key-order-warning",
+      ...(profileUse !== undefined ? ["--profile-use", profileUse] : []),
+    ];
+    const rawLinkInfo = execFileSync(bootstrapCompiler, args, {
+      encoding: "utf8",
+      stdio: ["inherit", "pipe", "inherit"],
+      maxBuffer: 64 * 1024 * 1024,
+      env: process.env,
+    });
+    linkInfo = JSON.parse(rawLinkInfo) as NativeLinkInfo;
+  } else {
+    const result = await compile(join(root, "packages/compiler/src/native/cli.ts"), {
+      outDir: emitObjOnlyDir,
+      outPath: programObjPath,
+      outputKind: "obj",
+      nativeLinkInfo: true,
+      backend: "llvm",
+      optimization,
+      ffiProfilePath: ffi,
+      sanitize,
+      ...(profileGenerate === undefined ? {} : { profileGenerate }),
+      ...(profileUse === undefined ? {} : { profileUse }),
+      ...(functionLayout === undefined ? {} : { functionLayout }),
+      ...(loweredIn === undefined
+        ? {}
+        : { fromLowered: loweredIn, fromLoweredAccept: ["options", "inputs"] as const }),
+      hugeText: false,
+      emitIr: process.env["SCRIPTC_NATIVE_EMIT_IR"] === "1",
+    });
+    if (!result.ok)
+      throw new Error(
+        result.diagnostics
+          .map(
+            (item) =>
+              `${item.loc ? `${item.loc.file}:${item.loc.start}: ` : ""}${item.code}: ${item.message}`,
+          )
+          .join("\n"),
+      );
+    if (!("artifact" in result) || result.artifact.nativeLinkInfo === undefined) {
+      throw new Error("build-native-cli: --emit-obj-only did not produce nativeLinkInfo");
+    }
+    linkInfo = result.artifact.nativeLinkInfo;
+  }
+  if (linkInfo.schema !== "scriptc.native-link-info.v1") {
+    throw new Error(`build-native-cli: unexpected native-link-info schema: ${linkInfo.schema}`);
+  }
+  rmSync(join(emitObjOnlyDir, "cli.ll"), { force: true });
+  writeFileSync(
+    join(emitObjOnlyDir, "native-link-info.json"),
+    JSON.stringify(linkInfo, null, 2) + "\n",
+  );
+  writeFileSync(
+    join(emitObjOnlyDir, "obj-manifest.json"),
+    JSON.stringify(
+      {
+        target: target.name,
+        optimization,
+        programObject: programObjName,
+        ffiObjects: ffiObjectNames,
+      },
+      null,
+      2,
+    ) + "\n",
+  );
+  console.log(programObjPath);
+  process.exit(0);
+} else if (linkObjDir !== undefined) {
+  const objManifest = JSON.parse(readFileSync(join(linkObjDir, "obj-manifest.json"), "utf8")) as {
+    target: string;
+    optimization: "dev" | "release";
+    programObject: string;
+    ffiObjects: string[];
+  };
+  if (objManifest.target !== target.name) {
+    throw new Error(
+      `build-native-cli: object dir target ${objManifest.target} does not match host target ${target.name}`,
+    );
+  }
+  const linkInfo = JSON.parse(
+    readFileSync(join(linkObjDir, "native-link-info.json"), "utf8"),
+  ) as NativeLinkInfo;
+  const programObject = join(linkObjDir, objManifest.programObject);
+  const ffiObjects = objManifest.ffiObjects.map((name) => join(linkObjDir, name));
+  const livePackRoot = resolve(
+    process.env["SCRIPTC_RUNTIME_PACK"] ??
+      join(root, "packages", target.runtimePackPackage.replace("@scriptc/", "")),
+  );
+  const liveManifest = parseRuntimePackManifest(
+    JSON.parse(readFileSync(join(livePackRoot, "runtime-pack.json"), "utf8")),
+  );
+  const { runtimeObjects, runtimeArchives } = resolveLiveRuntimePackInputs(
+    livePackRoot,
+    liveManifest,
+    linkInfo,
+    programObject,
+    ffiObjects,
+  );
+  const plan = executableLinkInputs({
+    target,
+    programObject,
+    ffiLibraries: ffiObjects,
+    ffiSystemLibraries: [],
+    ffiFrameworks: linkInfo.link.frameworks,
+    runtimeObjects,
+    runtimeArchives,
+    runtimeSystemLibraries: linkInfo.link.system_libraries,
+    optimization: objManifest.optimization,
+    strip,
+  });
+  const explicitLinker = process.env["SCRIPTC_LINKER"];
+  const linkerDriver = explicitLinker ?? compiler;
+  const linkerBaseArgs = explicitLinker === undefined ? [...compilerArgs] : [];
+  const lld = lldLinkerArgs(target.platform, linkerDriver, process.env);
+  const buildLinkArgs = (withLld: boolean): string[] => [
+    ...linkerBaseArgs,
+    ...(withLld ? lld : []),
+    ...plan.driverFlags,
+    ...(withLld ? plan.inputs : inputsWithoutLld(target, plan.inputs)),
+    ...systemLibraryLinkerArgs(target, plan.systemLibraries),
     "-o",
     executable,
-    "--optimization",
-    optimization,
-    ...(strip ? ["--strip"] : []),
-    "--ffi",
-    ffi,
-    "--no-dynamic-tier-warning",
-    "--no-copy-warning",
-    "--no-key-order-warning",
-    ...(profileUse !== undefined ? ["--profile-use", profileUse] : []),
   ];
-  execFileSync(bootstrapCompiler, args, { stdio: "inherit", env: process.env });
+  try {
+    execFileSync(linkerDriver, buildLinkArgs(lld.length !== 0), { stdio: "inherit" });
+  } catch (error) {
+    if (lld.length === 0) throw error;
+    execFileSync(linkerDriver, buildLinkArgs(false), { stdio: "inherit" });
+  }
 } else {
-  const result = await compile(join(root, "packages/compiler/src/native/cli.ts"), {
-    outDir: seed,
-    outPath: executable,
-    backend: "llvm",
-    optimization,
-    strip,
-    ffiProfilePath: ffi,
-    sanitize,
-    ...(profileGenerate === undefined ? {} : { profileGenerate }),
-    ...(profileUse === undefined ? {} : { profileUse }),
-    ...(functionLayout === undefined ? {} : { functionLayout }),
-    // Built from a lowering another job did: only paths, the FFI manifest's
-    // object names and the host environment differ, and this job's checkout is
-    // the same commit the lowering job read.
-    ...(loweredIn === undefined
-      ? {}
-      : { fromLowered: loweredIn, fromLoweredAccept: ["options", "inputs"] as const }),
-    // Most of the compiler's runs are short (an unchanged rebuild takes tens of
-    // milliseconds), and a run maps every 2 MiB text window it touches whole. Text
-    // on 4 KiB pages keeps an unchanged rebuild at about a third of the peak RSS,
-    // and builds of tsc-ts take the same time. Executables the compiler builds
-    // keep huge text.
-    hugeText: false,
-    emitIr: process.env["SCRIPTC_NATIVE_EMIT_IR"] === "1",
-  });
-  if (!result.ok)
-    throw new Error(
-      result.diagnostics
-        .map(
-          (item) =>
-            `${item.loc ? `${item.loc.file}:${item.loc.start}: ` : ""}${item.code}: ${item.message}`,
-        )
-        .join("\n"),
+  const functions: unknown[] = [];
+  const libraries: string[] = [];
+  for (const name of ["ts7-process", "codegen-process", "host"]) {
+    const object = join(seed, name + target.outputSuffixes.obj);
+    execFileSync(
+      compiler,
+      [...compilerArgs, ...cFlags, "-c", join(nativeSources, name + ".c"), "-o", object],
+      { stdio: "inherit" },
     );
-  match = useProfile && "artifact" in result ? result.artifact.profileMatch : undefined;
+    const manifest = JSON.parse(readFileSync(join(nativeSources, name + ".ffi.json"), "utf8")) as {
+      functions: unknown[];
+    };
+    functions.push(...manifest.functions);
+    libraries.push(object);
+  }
+  const ffi = join(seed, "compiler.ffi.json");
+  writeFileSync(ffi, JSON.stringify({ ffi_format: 6, functions, libraries }, null, 2) + "\n");
+  if (bootstrapCompiler !== undefined && bootstrapCompiler !== "") {
+    const args = [
+      "build",
+      join(root, "packages/compiler/src/native/cli.ts"),
+      "-o",
+      executable,
+      "--optimization",
+      optimization,
+      ...(strip ? ["--strip"] : []),
+      "--ffi",
+      ffi,
+      "--no-dynamic-tier-warning",
+      "--no-copy-warning",
+      "--no-key-order-warning",
+      ...(profileUse !== undefined ? ["--profile-use", profileUse] : []),
+    ];
+    execFileSync(bootstrapCompiler, args, { stdio: "inherit", env: process.env });
+  } else {
+    const result = await compile(join(root, "packages/compiler/src/native/cli.ts"), {
+      outDir: seed,
+      outPath: executable,
+      backend: "llvm",
+      optimization,
+      strip,
+      ffiProfilePath: ffi,
+      sanitize,
+      ...(profileGenerate === undefined ? {} : { profileGenerate }),
+      ...(profileUse === undefined ? {} : { profileUse }),
+      ...(functionLayout === undefined ? {} : { functionLayout }),
+      // Built from a lowering another job did: only paths, the FFI manifest's
+      // object names and the host environment differ, and this job's checkout is
+      // the same commit the lowering job read.
+      ...(loweredIn === undefined
+        ? {}
+        : { fromLowered: loweredIn, fromLoweredAccept: ["options", "inputs"] as const }),
+      // Most of the compiler's runs are short (an unchanged rebuild takes tens of
+      // milliseconds), and a run maps every 2 MiB text window it touches whole. Text
+      // on 4 KiB pages keeps an unchanged rebuild at about a third of the peak RSS,
+      // and builds of tsc-ts take the same time. Executables the compiler builds
+      // keep huge text.
+      hugeText: false,
+      emitIr: process.env["SCRIPTC_NATIVE_EMIT_IR"] === "1",
+    });
+    if (!result.ok)
+      throw new Error(
+        result.diagnostics
+          .map(
+            (item) =>
+              `${item.loc ? `${item.loc.file}:${item.loc.start}: ` : ""}${item.code}: ${item.message}`,
+          )
+          .join("\n"),
+      );
+    match = useProfile && "artifact" in result ? result.artifact.profileMatch : undefined;
+  }
 }
 
 if (match !== undefined) {
@@ -458,4 +664,145 @@ function recordPrebuiltLibDiagnostics(compiler: string): string[] | null {
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
+}
+
+function listNmSymbols(nmBin: string, flags: string[], objPath: string): string[] {
+  const out = execFileSync(nmBin, [...flags, objPath], {
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  const syms: string[] = [];
+  for (const rawLine of out.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.endsWith(":")) continue;
+    const parts = line.split(/\s+/);
+    const sym = parts[0];
+    const kind = parts[1];
+    if (!sym || kind === "w" || kind === "v") continue;
+    syms.push(sym);
+  }
+  return syms;
+}
+
+/** Remaps Stage-0 native-link-info runtime objects/archives onto the live
+ * runtimePack and closes any newly split/added scr_* symbols transitively
+ * against the live pack so runtime C edits only relink (~2s). */
+function resolveLiveRuntimePackInputs(
+  livePackRoot: string,
+  liveManifest: RuntimePackManifest,
+  linkInfo: NativeLinkInfo,
+  programObject: string,
+  ffiObjects: readonly string[],
+): { runtimeObjects: string[]; runtimeArchives: string[] } {
+  const flavorKey = linkInfo.runtime_pack.flavor === "dev" ? "dev" : "release";
+  const flavor = liveManifest.flavors[flavorKey];
+  if (flavor === undefined) {
+    throw new Error(`build-native-cli: live runtime pack missing flavor ${flavorKey}`);
+  }
+  const unitsByObjBasename = new Map<string, (typeof flavor.runtime_units)[number]>();
+  for (const unit of flavor.runtime_units) {
+    const base = unit.source.replace(/\.c$/, ".o");
+    unitsByObjBasename.set(base, unit);
+  }
+  const selectedObjects: string[] = [];
+  const selectedObjectSet = new Set<string>();
+  const addObject = (absPath: string): void => {
+    if (!selectedObjectSet.has(absPath)) {
+      selectedObjectSet.add(absPath);
+      selectedObjects.push(absPath);
+    }
+  };
+  for (const obj of linkInfo.runtime_pack.objects) {
+    const exact = join(livePackRoot, obj.path);
+    if (existsSync(exact)) {
+      addObject(exact);
+      continue;
+    }
+    const unit = unitsByObjBasename.get(basename(obj.path));
+    const fallbackVariant =
+      unit?.variants.find((v) => !v.defines.includes("SCR_WORKERS") && v.id === "default") ??
+      unit?.variants.find((v) => !v.defines.includes("SCR_WORKERS"));
+    if (fallbackVariant === undefined) {
+      throw new Error(`build-native-cli: live runtime pack missing object ${obj.path}`);
+    }
+    addObject(join(livePackRoot, fallbackVariant.path));
+  }
+  const selectedArchives: string[] = [];
+  const selectedArchiveSet = new Set<string>();
+  const addArchive = (absPath: string): void => {
+    if (!selectedArchiveSet.has(absPath)) {
+      selectedArchiveSet.add(absPath);
+      selectedArchives.push(absPath);
+    }
+  };
+  for (const arch of linkInfo.runtime_pack.archives) {
+    const exact = join(livePackRoot, arch.path);
+    if (!existsSync(exact)) {
+      throw new Error(`build-native-cli: live runtime pack missing archive ${arch.path}`);
+    }
+    addArchive(exact);
+  }
+
+  // Transitive undefined-symbol safety closure against the live runtime pack.
+  const nmBin = process.env["SCRIPTC_NM"] ?? "llvm-nm";
+  const defined = new Set<string>();
+  for (const path of [...selectedObjects, ...selectedArchives, programObject, ...ffiObjects]) {
+    for (const sym of listNmSymbols(nmBin, ["-P", "-g", "--defined-only"], path)) {
+      defined.add(sym);
+    }
+  }
+  const neededQueue: string[] = [];
+  const queued = new Set<string>();
+  const enqueueUndefinedFrom = (objPath: string): void => {
+    for (const sym of listNmSymbols(nmBin, ["-P", "-u"], objPath)) {
+      const bare = sym.startsWith("_") ? sym.slice(1) : sym;
+      if (!bare.startsWith("scr_") && !bare.startsWith("lre_")) continue;
+      if (defined.has(sym) || queued.has(sym)) continue;
+      queued.add(sym);
+      neededQueue.push(sym);
+    }
+  };
+  for (const path of [programObject, ...ffiObjects, ...selectedObjects]) {
+    enqueueUndefinedFrom(path);
+  }
+  if (neededQueue.length > 0) {
+    const providerBySym = new Map<string, { kind: "obj" | "arch"; path: string }>();
+    for (const unit of flavor.runtime_units) {
+      const variant =
+        unit.variants.find((v) => !v.defines.includes("SCR_WORKERS") && v.id === "default") ??
+        unit.variants.find((v) => !v.defines.includes("SCR_WORKERS"));
+      if (!variant) continue;
+      const absPath = join(livePackRoot, variant.path);
+      if (selectedObjectSet.has(absPath) || !existsSync(absPath)) continue;
+      for (const sym of listNmSymbols(nmBin, ["-P", "-g", "--defined-only"], absPath)) {
+        if (!providerBySym.has(sym)) providerBySym.set(sym, { kind: "obj", path: absPath });
+      }
+    }
+    for (const arch of liveManifest.archives) {
+      const absPath = join(livePackRoot, arch.path);
+      if (selectedArchiveSet.has(absPath) || !existsSync(absPath)) continue;
+      for (const sym of listNmSymbols(nmBin, ["-P", "-g", "--defined-only"], absPath)) {
+        if (!providerBySym.has(sym)) providerBySym.set(sym, { kind: "arch", path: absPath });
+      }
+    }
+    while (neededQueue.length > 0) {
+      const sym = neededQueue.shift()!;
+      if (defined.has(sym)) continue;
+      const provider = providerBySym.get(sym);
+      if (!provider) continue;
+      if (provider.kind === "obj") {
+        addObject(provider.path);
+        for (const s of listNmSymbols(nmBin, ["-P", "-g", "--defined-only"], provider.path)) {
+          defined.add(s);
+        }
+        enqueueUndefinedFrom(provider.path);
+      } else {
+        addArchive(provider.path);
+        for (const s of listNmSymbols(nmBin, ["-P", "-g", "--defined-only"], provider.path)) {
+          defined.add(s);
+        }
+      }
+    }
+  }
+  return { runtimeObjects: selectedObjects, runtimeArchives: selectedArchives };
 }
