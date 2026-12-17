@@ -168,6 +168,7 @@ static WCHAR *scr_win_wide_utf8(const char *text, size_t length) {
 #endif
 #if defined(__linux__)
 #include <sched.h> /* sched_getaffinity, CPU_COUNT (os.availableParallelism) */
+#include <sys/eventfd.h> /* eventfd (scr_posix_eventfd_create) */
 #include <sys/prctl.h> /* PR_SET_NAME (process.title) */
 #include <sys/sendfile.h> /* sendfile (copyFileSync) */
 #include <sys/syscall.h> /* SYS_statx (fs stats) */
@@ -19184,6 +19185,7 @@ double scr_posix_verify_unix_socket_fd(double raw_fd) { (void)raw_fd; return -(d
 double scr_posix_verify_unix_listener_fd(double raw_fd) { (void)raw_fd; return -(double)ENOSYS; }
 double scr_posix_verify_shared_mem_fd(double raw_fd) { (void)raw_fd; return -(double)ENOSYS; }
 double scr_posix_verify_lock_fd(double raw_fd) { (void)raw_fd; return -(double)ENOSYS; }
+double scr_posix_verify_tcp_listener_fd(double raw_fd) { (void)raw_fd; return -(double)ENOSYS; }
 double scr_posix_close(double fd) { (void)fd; return -(double)ENOSYS; }
 double scr_posix_dup(double fd) { (void)fd; return -(double)ENOSYS; }
 double scr_posix_set_cloexec(double fd, double cloexec) {
@@ -19205,10 +19207,28 @@ double scr_posix_open_file(ScrStr *path, double flags, double mode) {
 }
 double scr_posix_unlink(ScrStr *path) { (void)path; return -(double)ENOSYS; }
 double scr_posix_chmod(ScrStr *path, double mode) { (void)path; (void)mode; return -(double)ENOSYS; }
+double scr_posix_ftruncate(double fd, double length) {
+  (void)fd; (void)length; return -(double)ENOSYS;
+}
 double scr_posix_geteuid(void) { return -(double)ENOSYS; }
 double scr_posix_getegid(void) { return -(double)ENOSYS; }
 double scr_posix_getpid(void) { return -(double)ENOSYS; }
 double scr_posix_socketpair_unix(ScrBytes *out_fds2) { (void)out_fds2; return -(double)ENOSYS; }
+double scr_posix_socketpair_unix_dgram(ScrBytes *out_fds2) {
+  (void)out_fds2; return -(double)ENOSYS;
+}
+double scr_posix_sendto_unix_dgram(ScrStr *target, ScrBytes *payload, double offset,
+                                   double length) {
+  (void)target; (void)payload; (void)offset; (void)length; return -(double)ENOSYS;
+}
+double scr_posix_bind_tcp_listener(ScrStr *host, double port, double backlog) {
+  (void)host; (void)port; (void)backlog; return -(double)ENOSYS;
+}
+double scr_posix_getsockname_tcp(double fd, ScrBytes *out_addr_buf, ScrBytes *out_port1) {
+  (void)fd; (void)out_addr_buf; (void)out_port1; return -(double)ENOSYS;
+}
+double scr_posix_eventfd_create(void) { return -(double)ENOSYS; }
+double scr_posix_pidfd_open(double pid) { (void)pid; return -(double)ENOSYS; }
 double scr_posix_bind_unix_listener(ScrStr *path, double mode_octal, double backlog) {
   (void)path; (void)mode_octal; (void)backlog; return -(double)ENOSYS;
 }
@@ -19262,6 +19282,12 @@ double scr_posix_exec_replace(ScrStr *program, ScrBytes *argv_nul, double argv_c
                               ScrBytes *inherit_fds, double inherit_count) {
   (void)program; (void)argv_nul; (void)argv_count; (void)inherit_fds; (void)inherit_count;
   return -(double)ENOSYS;
+}
+double scr_posix_argv_raw(ScrBytes *dst, ScrBytes *out_argc1) {
+  (void)dst; (void)out_argc1; return -(double)ENOSYS;
+}
+double scr_posix_getenv(ScrStr *name, ScrBytes *dst) {
+  (void)name; (void)dst; return -(double)ENOSYS;
 }
 
 #else /* POSIX (Linux / Darwin / BSD) */
@@ -19657,6 +19683,35 @@ double scr_posix_verify_lock_fd(double raw_fd_d) {
   return (double)fd;
 }
 
+double scr_posix_verify_tcp_listener_fd(double raw_fd_d) {
+  int fd = -1;
+  if (!scr_posix_fd_arg(raw_fd_d, &fd)) return -(double)EBADF;
+  struct sockaddr_storage sa;
+  socklen_t salen = (socklen_t)sizeof sa;
+  memset(&sa, 0, sizeof sa);
+  if (getsockname(fd, (struct sockaddr *)&sa, &salen) != 0) return -(double)errno;
+  if (salen < (socklen_t)sizeof(sa_family_t) ||
+      (sa.ss_family != AF_INET && sa.ss_family != AF_INET6)) {
+    return -(double)EINVAL;
+  }
+  int stype = 0;
+  socklen_t stlen = (socklen_t)sizeof stype;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &stlen) != 0) return -(double)errno;
+  if (stype != SOCK_STREAM) return -(double)EINVAL;
+#ifdef SO_ACCEPTCONN
+  int acceptconn = 0;
+  socklen_t aclen = (socklen_t)sizeof acceptconn;
+  if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &acceptconn, &aclen) != 0) return -(double)errno;
+  if (acceptconn == 0) return -(double)EINVAL;
+#else
+  struct sockaddr_storage peer;
+  socklen_t peerlen = (socklen_t)sizeof peer;
+  if (getpeername(fd, (struct sockaddr *)&peer, &peerlen) == 0) return -(double)EINVAL;
+  if (errno != ENOTCONN) return -(double)errno;
+#endif
+  return (double)fd;
+}
+
 double scr_posix_close(double fd_d) {
   int fd = -1;
   if (!scr_posix_fd_arg(fd_d, &fd)) return -(double)EBADF;
@@ -19793,6 +19848,18 @@ double scr_posix_chmod(ScrStr *path, double mode_d) {
   return rc == 0 ? 0.0 : -(double)errno;
 }
 
+double scr_posix_ftruncate(double fd_d, double length_d) {
+  int fd = -1;
+  int32_t length = 0;
+  if (!scr_posix_fd_arg(fd_d, &fd)) return -(double)EBADF;
+  if (!scr_posix_int32_arg(length_d, &length) || length < 0) return -(double)EINVAL;
+  int rc;
+  do {
+    rc = ftruncate(fd, (off_t)length);
+  } while (rc < 0 && errno == EINTR);
+  return rc == 0 ? 0.0 : -(double)errno;
+}
+
 double scr_posix_geteuid(void) { return (double)(uint32_t)geteuid(); }
 double scr_posix_getegid(void) { return (double)(uint32_t)getegid(); }
 double scr_posix_getpid(void) { return (double)getpid(); }
@@ -19820,6 +19887,229 @@ double scr_posix_socketpair_unix(ScrBytes *out_fds2) {
   int32_t out[2] = { (int32_t)fds[0], (int32_t)fds[1] };
   scr_bytes_write(out_fds2, 0, out, sizeof out);
   return 0.0;
+}
+
+double scr_posix_socketpair_unix_dgram(ScrBytes *out_fds2) {
+  if (!scr_posix_i32_ok(out_fds2, 2)) return -(double)EINVAL;
+  int fds[2] = { -1, -1 };
+#if defined(__linux__) && defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)
+  if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, fds) != 0)
+    return -(double)errno;
+#else
+  if (socketpair(AF_UNIX, SOCK_DGRAM, 0, fds) != 0) return -(double)errno;
+  int rc = scr_posix_set_cloexec_raw(fds[0], true);
+  if (rc == 0) rc = scr_posix_set_cloexec_raw(fds[1], true);
+  if (rc == 0) rc = scr_posix_set_nonblock_raw(fds[0], true);
+  if (rc == 0) rc = scr_posix_set_nonblock_raw(fds[1], true);
+  if (rc != 0) {
+    close(fds[0]);
+    close(fds[1]);
+    return (double)rc;
+  }
+#endif
+  scr_posix_set_nosigpipe(fds[0]);
+  scr_posix_set_nosigpipe(fds[1]);
+  int32_t out[2] = { (int32_t)fds[0], (int32_t)fds[1] };
+  scr_bytes_write(out_fds2, 0, out, sizeof out);
+  return 0.0;
+}
+
+double scr_posix_sendto_unix_dgram(ScrStr *target, ScrBytes *payload, double offset_d,
+                                   double length_d) {
+  size_t off = 0, len = 0;
+  if (!scr_posix_path_valid(target)) return -(double)EINVAL;
+  if (!scr_posix_u8_slice_ok(payload, offset_d, length_d, &off, &len)) return -(double)EINVAL;
+
+  struct sockaddr_un addr;
+  memset(&addr, 0, sizeof addr);
+  addr.sun_family = AF_UNIX;
+  socklen_t addr_len = 0;
+  if (target->data[0] == '@') {
+#if defined(__linux__)
+    if (target->len < 2) return -(double)EINVAL;
+    if (target->len > sizeof addr.sun_path) return -(double)ENAMETOOLONG;
+    addr.sun_path[0] = '\0';
+    memcpy(addr.sun_path + 1, target->data + 1, target->len - 1);
+    addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + target->len);
+#else
+#ifdef ENOTSUP
+    return -(double)ENOTSUP;
+#else
+    return -(double)EINVAL;
+#endif
+#endif
+  } else {
+    if (target->len >= sizeof addr.sun_path) return -(double)ENAMETOOLONG;
+    memcpy(addr.sun_path, target->data, target->len);
+    addr.sun_path[target->len] = '\0';
+    addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + target->len + 1);
+  }
+
+#if defined(__linux__) && defined(SOCK_CLOEXEC)
+  int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return -(double)errno;
+#else
+  int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+  if (fd < 0) return -(double)errno;
+  int c_rc = scr_posix_set_cloexec_raw(fd, true);
+  if (c_rc != 0) {
+    close(fd);
+    return (double)c_rc;
+  }
+#endif
+  scr_posix_set_nosigpipe(fd);
+
+  uint8_t *bounce = (payload->shared && len > 0) ? malloc(len) : NULL;
+  if (payload->shared && len > 0 && !bounce) {
+    close(fd);
+    return -(double)ENOMEM;
+  }
+  if (bounce) scr_bytes_read(payload, off, bounce, len);
+  const void *data_ptr =
+      len > 0 ? (const void *)(bounce ? bounce : payload->data + off) : (const void *)"";
+
+  int send_flags = MSG_DONTWAIT;
+#ifdef MSG_NOSIGNAL
+  send_flags |= MSG_NOSIGNAL;
+#endif
+  ssize_t n;
+  do {
+    n = sendto(fd, data_ptr, len, send_flags, (const struct sockaddr *)&addr, addr_len);
+  } while (n < 0 && errno == EINTR);
+  int err = errno;
+  free(bounce);
+  close(fd);
+  return n >= 0 ? (double)n : -(double)err;
+}
+
+double scr_posix_bind_tcp_listener(ScrStr *host, double port_d, double backlog_d) {
+  int32_t port = 0, backlog = 0;
+  if (!scr_posix_path_valid(host)) return -(double)EINVAL;
+  if (!scr_posix_int32_arg(port_d, &port) || port < 0 || port > 65535) return -(double)EINVAL;
+  if (!scr_posix_int32_arg(backlog_d, &backlog) || backlog <= 0) return -(double)EINVAL;
+
+  struct sockaddr_storage addr;
+  socklen_t addr_len = 0;
+  int family = 0;
+  memset(&addr, 0, sizeof addr);
+
+  struct sockaddr_in *sin = (struct sockaddr_in *)&addr;
+  struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&addr;
+  if (inet_pton(AF_INET, host->data, &sin->sin_addr) == 1) {
+    family = AF_INET;
+    sin->sin_family = AF_INET;
+    sin->sin_port = htons((uint16_t)port);
+    addr_len = (socklen_t)sizeof(struct sockaddr_in);
+  } else if (inet_pton(AF_INET6, host->data, &sin6->sin6_addr) == 1) {
+    family = AF_INET6;
+    sin6->sin6_family = AF_INET6;
+    sin6->sin6_port = htons((uint16_t)port);
+    addr_len = (socklen_t)sizeof(struct sockaddr_in6);
+  } else {
+    return -(double)EINVAL;
+  }
+
+#if defined(__linux__) && defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)
+  int fd = socket(family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  if (fd < 0) return -(double)errno;
+#else
+  int fd = socket(family, SOCK_STREAM, 0);
+  if (fd < 0) return -(double)errno;
+  int f_rc = scr_posix_set_cloexec_raw(fd, true);
+  if (f_rc == 0) f_rc = scr_posix_set_nonblock_raw(fd, true);
+  if (f_rc != 0) {
+    close(fd);
+    return (double)f_rc;
+  }
+#endif
+  scr_posix_set_nosigpipe(fd);
+
+  int one = 1;
+  if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, (socklen_t)sizeof one) != 0) {
+    int err = errno;
+    close(fd);
+    return -(double)err;
+  }
+#ifdef IPV6_V6ONLY
+  if (family == AF_INET6) {
+    if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, (socklen_t)sizeof one) != 0) {
+      int err = errno;
+      close(fd);
+      return -(double)err;
+    }
+  }
+#endif
+  if (bind(fd, (const struct sockaddr *)&addr, addr_len) != 0) {
+    int err = errno;
+    close(fd);
+    return -(double)err;
+  }
+  if (listen(fd, (int)backlog) != 0) {
+    int err = errno;
+    close(fd);
+    return -(double)err;
+  }
+  return (double)fd;
+}
+
+double scr_posix_getsockname_tcp(double fd_d, ScrBytes *out_addr_buf, ScrBytes *out_port1) {
+  int fd = -1;
+  if (!scr_posix_fd_arg(fd_d, &fd)) return -(double)EBADF;
+  if (!out_addr_buf || out_addr_buf->elem != SCR_BYTES_U8) return -(double)EINVAL;
+  if (!out_port1 || out_port1->elem != SCR_BYTES_I32) return -(double)EINVAL;
+  if (out_port1->len < 1) return -(double)ERANGE;
+
+  struct sockaddr_storage sa;
+  socklen_t salen = (socklen_t)sizeof sa;
+  memset(&sa, 0, sizeof sa);
+  if (getsockname(fd, (struct sockaddr *)&sa, &salen) != 0) return -(double)errno;
+
+  char text[INET6_ADDRSTRLEN];
+  int32_t port = 0;
+  if (sa.ss_family == AF_INET) {
+    if (salen < (socklen_t)sizeof(struct sockaddr_in)) return -(double)EINVAL;
+    const struct sockaddr_in *sin = (const struct sockaddr_in *)&sa;
+    if (!inet_ntop(AF_INET, &sin->sin_addr, text, (socklen_t)sizeof text)) return -(double)errno;
+    port = (int32_t)ntohs(sin->sin_port);
+  } else if (sa.ss_family == AF_INET6) {
+    if (salen < (socklen_t)sizeof(struct sockaddr_in6)) return -(double)EINVAL;
+    const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)&sa;
+    if (!inet_ntop(AF_INET6, &sin6->sin6_addr, text, (socklen_t)sizeof text))
+      return -(double)errno;
+    port = (int32_t)ntohs(sin6->sin6_port);
+  } else {
+    return -(double)EINVAL;
+  }
+
+  size_t len = strlen(text);
+  if (out_addr_buf->len < len) return -(double)ERANGE;
+  if (len > 0) scr_bytes_write(out_addr_buf, 0, text, len);
+  scr_bytes_write(out_port1, 0, &port, sizeof port);
+  return (double)len;
+}
+
+double scr_posix_eventfd_create(void) {
+#if defined(__linux__)
+  int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  return fd >= 0 ? (double)fd : -(double)errno;
+#else
+  return -(double)ENOSYS;
+#endif
+}
+
+double scr_posix_pidfd_open(double pid_d) {
+#if defined(__linux__)
+  int32_t pid = 0;
+  if (!scr_posix_int32_arg(pid_d, &pid) || pid <= 0) return -(double)EINVAL;
+  int fd;
+  do {
+    fd = (int)syscall(SYS_pidfd_open, (pid_t)pid, 0u);
+  } while (fd < 0 && errno == EINTR);
+  return fd >= 0 ? (double)fd : -(double)errno;
+#else
+  (void)pid_d;
+  return -(double)ENOSYS;
+#endif
 }
 
 double scr_posix_bind_unix_listener(ScrStr *path, double mode_octal_d, double backlog_d) {
@@ -20704,6 +20994,87 @@ restore_and_fail:
   free(argv_vec);
   free(argv_copy);
   return (double)rc;
+}
+
+double scr_posix_argv_raw(ScrBytes *dst, ScrBytes *out_argc1) {
+  if (!dst || dst->elem != SCR_BYTES_U8) return -(double)EINVAL;
+  if (!scr_posix_i32_ok(out_argc1, 1)) return -(double)EINVAL;
+
+  SCR_TITLE_LOCK();
+  int argc = scr_lib_argv != NULL ? scr_lib_argc : scr_title_argc;
+  char **argv = scr_lib_argv != NULL ? scr_lib_argv : scr_title_argv;
+  if (argc < 0 || argv == NULL) argc = 0;
+
+  size_t total = 0;
+  for (int i = 0; i < argc; i++) {
+    const char *s = argv[i] != NULL ? argv[i] : "";
+    size_t n = strlen(s) + 1;
+    if (total > (size_t)INT32_MAX - n) {
+      SCR_TITLE_UNLOCK();
+      return -(double)ERANGE;
+    }
+    total += n;
+  }
+
+  int32_t out_argc = (int32_t)argc;
+  scr_bytes_write(out_argc1, 0, &out_argc, sizeof out_argc);
+
+  if (dst->len == 0) {
+    SCR_TITLE_UNLOCK();
+    return (double)total;
+  }
+  if (dst->len < total) {
+    SCR_TITLE_UNLOCK();
+    return -(double)ERANGE;
+  }
+  size_t pos = 0;
+  for (int i = 0; i < argc; i++) {
+    const char *s = argv[i] != NULL ? argv[i] : "";
+    size_t n = strlen(s) + 1;
+    scr_bytes_write(dst, pos, s, n);
+    pos += n;
+  }
+  SCR_TITLE_UNLOCK();
+  return (double)total;
+}
+
+double scr_posix_getenv(ScrStr *name, ScrBytes *dst) {
+  if (!scr_posix_path_valid(name)) return -(double)EINVAL;
+  if (!dst || dst->elem != SCR_BYTES_U8) return -(double)EINVAL;
+#ifdef SCR_WORKERS
+  scr_context_env_process_lock();
+#endif
+  const char *val = getenv(name->data);
+  if (val == NULL) {
+#ifdef SCR_WORKERS
+    scr_context_env_process_unlock();
+#endif
+    return -(double)ENOENT;
+  }
+  size_t vlen = strlen(val);
+  if (vlen > (size_t)INT32_MAX) {
+#ifdef SCR_WORKERS
+    scr_context_env_process_unlock();
+#endif
+    return -(double)ERANGE;
+  }
+  if (dst->len == 0) {
+#ifdef SCR_WORKERS
+    scr_context_env_process_unlock();
+#endif
+    return (double)vlen;
+  }
+  if (dst->len < vlen) {
+#ifdef SCR_WORKERS
+    scr_context_env_process_unlock();
+#endif
+    return -(double)ERANGE;
+  }
+  if (vlen > 0) scr_bytes_write(dst, 0, val, vlen);
+#ifdef SCR_WORKERS
+  scr_context_env_process_unlock();
+#endif
+  return (double)vlen;
 }
 
 #endif /* !_WIN32 && !__wasi__ */
