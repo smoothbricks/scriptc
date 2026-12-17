@@ -20405,41 +20405,15 @@ static int scr_posix_verify_linux_direct_child(int32_t pid) {
 #elif defined(__APPLE__)
 static int scr_posix_verify_darwin_direct_child(int32_t pid) {
   pid_t self_pid = getpid();
-  int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PPID, (int)self_pid };
-  for (int attempt = 0; attempt < 4; attempt++) {
-    size_t bytes = 0;
-    if (sysctl(mib, 4, NULL, &bytes, NULL, 0) != 0 || bytes == 0) return -ECHILD;
-    size_t extra = 4 * sizeof(struct kinfo_proc);
-    if (bytes > SIZE_MAX - extra) return -ENOMEM;
-    size_t cap = bytes + extra;
-    struct kinfo_proc *procs = (struct kinfo_proc *)malloc(cap);
-    if (!procs) return -ENOMEM;
-    size_t actual = cap;
-    int rc = sysctl(mib, 4, procs, &actual, NULL, 0);
-    if (rc != 0) {
-      int err = errno;
-      free(procs);
-      if (err == ENOMEM) continue;
-      return -ECHILD;
-    }
-    if (actual > cap) actual = cap;
-    size_t count = actual / sizeof(struct kinfo_proc);
-    bool found = false;
-    bool ok = false;
-    for (size_t i = 0; i < count; i++) {
-      if (procs[i].kp_proc.p_pid == (pid_t)pid) {
-        found = true;
-        ok = procs[i].kp_eproc.e_ppid == self_pid &&
-             (procs[i].kp_proc.p_oppid == 0 || procs[i].kp_proc.p_oppid == self_pid) &&
-             ((procs[i].kp_proc.p_flag & P_TRACED) == 0 ||
-              procs[i].kp_proc.p_oppid == self_pid);
-        break;
-      }
-    }
-    free(procs);
-    return (found && ok) ? 0 : -ECHILD;
-  }
-  return -ECHILD;
+  int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
+  struct kinfo_proc kp;
+  memset(&kp, 0, sizeof kp);
+  size_t len = sizeof kp;
+  if (sysctl(mib, 4, &kp, &len, NULL, 0) != 0 || len != sizeof kp) return -ECHILD;
+  if (kp.kp_proc.p_pid != (pid_t)pid || kp.kp_eproc.e_ppid != self_pid) return -ECHILD;
+  if (kp.kp_proc.p_oppid != 0 && kp.kp_proc.p_oppid != self_pid) return -ECHILD;
+  if ((kp.kp_proc.p_flag & P_TRACED) != 0 && kp.kp_proc.p_oppid != self_pid) return -ECHILD;
+  return 0;
 }
 #endif
 
