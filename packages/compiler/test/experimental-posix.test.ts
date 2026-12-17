@@ -3203,4 +3203,250 @@ console.log(
       await rm(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("composes a frozen read-only fd and core-dump refusal in STS from thin syscall intrinsics", async () => {
+    if (process.platform === "win32") return;
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-posix-freeze-"));
+    try {
+      await linkWorkspacePackages(dir);
+      const entry = join(dir, "main.ts");
+      const outExe = join(dir, "freeze_probe");
+      await writeFile(
+        entry,
+        `import * as os from "node:os";
+import {
+  type PosixAbsPath,
+  type PosixErrno,
+  type PosixFd,
+  POSIX_F_SEAL_GROW,
+  POSIX_F_SEAL_SEAL,
+  POSIX_F_SEAL_SHRINK,
+  POSIX_F_SEAL_WRITE,
+  POSIX_MFD_ALLOW_SEALING,
+  POSIX_MFD_CLOEXEC,
+  POSIX_O_ACCMODE,
+  POSIX_O_APPEND,
+  POSIX_O_CLOEXEC,
+  POSIX_O_CREAT,
+  POSIX_O_EXCL,
+  POSIX_O_NONBLOCK,
+  POSIX_O_RDONLY,
+  POSIX_O_RDWR,
+  POSIX_O_WRONLY,
+  POSIX_RLIMIT_CORE,
+  posixAbsPath,
+  posixClose,
+  posixFcntlAddSeals,
+  posixFcntlGetfl,
+  posixFcntlGetSeals,
+  posixFtruncate,
+  posixGetrlimit,
+  posixIsOk,
+  posixMemfdCreate,
+  posixOpenFile,
+  posixPipeCloexec,
+  posixRead,
+  posixSetDumpable,
+  posixSetNonblock,
+  posixSetrlimit,
+  posixUnlink,
+  posixVerifyFd,
+  posixWrite,
+} from "@scriptc/experimental";
+
+const ALL_SEALS = POSIX_F_SEAL_SEAL | POSIX_F_SEAL_SHRINK | POSIX_F_SEAL_GROW | POSIX_F_SEAL_WRITE;
+
+function writeAll(fd: PosixFd, src: Uint8Array, offset: number, length: number): number {
+  let done = 0;
+  while (done < length) {
+    const n = posixWrite(fd, src, offset + done, length - done);
+    if (n < 0) return n;
+    if (n === 0) return -5;
+    done += n;
+  }
+  return 0;
+}
+
+// Linux: sealed memfd reopened O_RDONLY through /proc; the reopened fd must report every seal,
+// which a file that is not this memfd cannot. Elsewhere: unlinked O_EXCL temp file reopened O_RDONLY.
+function freezeReadonly(src: Uint8Array, offset: number, length: number, tempDir: PosixAbsPath): PosixFd | PosixErrno {
+  if (offset < 0 || length < 0 || offset > src.length || length > src.length - offset) return -22 as PosixErrno;
+  if (process.platform === "linux") {
+    const mfd = posixMemfdCreate("frozen-artifact", POSIX_MFD_CLOEXEC | POSIX_MFD_ALLOW_SEALING);
+    if (!posixIsOk(mfd)) return mfd;
+    const w = writeAll(mfd, src, offset, length);
+    if (w < 0) { posixClose(mfd); return w as PosixErrno; }
+    const s = posixFcntlAddSeals(mfd, ALL_SEALS);
+    if (s < 0) { posixClose(mfd); return s as PosixErrno; }
+    const procPath = posixAbsPath("/proc/self/fd/" + String(mfd));
+    if (procPath === undefined) { posixClose(mfd); return -22 as PosixErrno; }
+    const ro = posixOpenFile(procPath, POSIX_O_RDONLY | POSIX_O_CLOEXEC, 0);
+    posixClose(mfd);
+    if (!posixIsOk(ro)) return ro;
+    if (posixFcntlGetSeals(ro) !== ALL_SEALS || (posixFcntlGetfl(ro) & POSIX_O_ACCMODE) !== POSIX_O_RDONLY) {
+      posixClose(ro);
+      return -5 as PosixErrno;
+    }
+    return ro;
+  }
+  const rnd = crypto.getRandomValues(new Uint8Array(16));
+  let name = "frozen-";
+  for (let i = 0; i < rnd.length; i++) name += (rnd[i]! + 256).toString(16).slice(1);
+  const tmpPath = posixAbsPath(String(tempDir) + "/" + name);
+  if (tmpPath === undefined) return -22 as PosixErrno;
+  const wfd = posixOpenFile(tmpPath, POSIX_O_WRONLY | POSIX_O_CREAT | POSIX_O_EXCL | POSIX_O_CLOEXEC, 384);
+  if (!posixIsOk(wfd)) return wfd;
+  const w = writeAll(wfd, src, offset, length);
+  posixClose(wfd);
+  if (w < 0) { posixUnlink(tmpPath); return w as PosixErrno; }
+  const ro = posixOpenFile(tmpPath, POSIX_O_RDONLY | POSIX_O_CLOEXEC, 0);
+  posixUnlink(tmpPath);
+  return ro;
+}
+
+// RLIMIT_CORE {0,0}; an already-zero limit counts as refused. Linux also clears PR_SET_DUMPABLE.
+function refuseCoreDumps(): number {
+  const rc = posixSetrlimit(POSIX_RLIMIT_CORE, 0, 0);
+  if (rc < 0) {
+    const cur = new Float64Array(2);
+    if (posixGetrlimit(POSIX_RLIMIT_CORE, cur) < 0 || cur[0] !== 0 || cur[1] !== 0) return rc;
+  }
+  if (process.platform === "linux") return posixSetDumpable(0);
+  return 0;
+}
+
+const tmp = posixAbsPath(os.tmpdir());
+if (tmp === undefined) process.exit(90);
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const payload = enc.encode("xxHELLO-FROZENyy");
+
+const frozen = freezeReadonly(payload, 2, 12, tmp);
+if (!posixIsOk(frozen)) process.exit(91);
+const frozenFlags = posixFcntlGetfl(frozen);
+const rx = new Uint8Array(64);
+let got = 0;
+for (;;) {
+  const n = posixRead(frozen, rx, got, 64 - got);
+  if (n <= 0) break;
+  got += n;
+}
+const frozenText = dec.decode(rx.subarray(0, got));
+const writeFrozenRc = posixWrite(frozen, payload, 0, 1);
+let seals = 0;
+let sealWriteRc = 0;
+let sealTruncRc = 0;
+if (process.platform === "linux") {
+  seals = posixFcntlGetSeals(frozen);
+  const rwPath = posixAbsPath("/proc/self/fd/" + String(frozen));
+  if (rwPath === undefined) process.exit(92);
+  const rw = posixOpenFile(rwPath, POSIX_O_RDWR, 0);
+  if (posixIsOk(rw)) {
+    sealWriteRc = posixWrite(rw, payload, 0, 1);
+    sealTruncRc = posixFtruncate(rw, 1);
+    posixClose(rw);
+  }
+}
+posixClose(frozen);
+
+const empty = freezeReadonly(payload, 0, 0, tmp);
+let emptyRead = -999;
+if (posixIsOk(empty)) { emptyRead = posixRead(empty, rx, 0, 8); posixClose(empty); }
+const overRc = freezeReadonly(payload, 10, 10, tmp);
+
+const badMemfdFlags = posixMemfdCreate("x", 9);
+const emptyNameFd = posixMemfdCreate("", POSIX_MFD_CLOEXEC);
+let emptyNameRc = 0;
+if (posixIsOk(emptyNameFd)) posixClose(emptyNameFd);
+else emptyNameRc = emptyNameFd;
+const longNameRc = posixMemfdCreate("n".repeat(250), POSIX_MFD_CLOEXEC);
+const badSeals = process.platform === "linux" ? posixFcntlAddSeals(frozen, 99) : -22;
+
+const pfds = new Int32Array(2);
+const pipeRc = posixPipeCloexec(pfds);
+const pr = posixVerifyFd(pfds[0]!);
+const pw = posixVerifyFd(pfds[1]!);
+if (pipeRc !== 0 || !posixIsOk(pr) || !posixIsOk(pw)) process.exit(93);
+const pipeReadFlags = posixFcntlGetfl(pr);
+const pipeWriteFlags = posixFcntlGetfl(pw);
+posixSetNonblock(pr, 0);
+const pipeReadBlockingFlags = posixFcntlGetfl(pr);
+posixClose(pr);
+posixClose(pw);
+const closedRc = posixFcntlGetfl(pr);
+const appendPath = posixAbsPath(String(tmp) + "/scriptc-getfl-" + String(process.pid));
+if (appendPath === undefined) process.exit(94);
+const af = posixOpenFile(appendPath, POSIX_O_RDWR | POSIX_O_APPEND | POSIX_O_CREAT, 384);
+let appendFlags = -999;
+if (posixIsOk(af)) { appendFlags = posixFcntlGetfl(af); posixClose(af); }
+posixUnlink(appendPath);
+
+const badResource = posixSetrlimit(99, 0, 0);
+const core1 = refuseCoreDumps();
+const core2 = refuseCoreDumps();
+const after = new Float64Array(2);
+after[0] = 7;
+after[1] = 7;
+const getRc = posixGetrlimit(POSIX_RLIMIT_CORE, after);
+const shortGetRc = posixGetrlimit(POSIX_RLIMIT_CORE, new Float64Array(1));
+
+console.log(JSON.stringify({
+  frozenText, frozenAcc: frozenFlags & POSIX_O_ACCMODE, writeFrozenRc, seals, allSeals: ALL_SEALS,
+  sealWriteRc, sealTruncRc, emptyRead, overRc, badMemfdFlags, badSeals, emptyNameRc, longNameRc, shortGetRc,
+  pipeReadFlags, pipeWriteFlags, pipeReadBlockingFlags, nonblock: POSIX_O_NONBLOCK, closedRc, appendFlags,
+  badResource, core1, core2, getRc, coreAfter: [after[0], after[1]],
+}));
+`,
+      );
+
+      const result = await compile(entry, {
+        outDir: dir,
+        outPath: outExe,
+        tier: "static-only",
+      });
+      expect(
+        result.ok,
+        result.ok ? "" : result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+      ).toBe(true);
+
+      const run = await execFileAsync(outExe, []);
+      expect(run.stderr).toBe("");
+      const data = JSON.parse(run.stdout.trim());
+      const E = osConstants.errno;
+
+      expect(data.frozenText).toBe("HELLO-FROZEN");
+      expect(data.frozenAcc).toBe(0);
+      expect(data.writeFrozenRc).toBe(-E.EBADF);
+      if (process.platform === "linux") {
+        expect(data.seals).toBe(data.allSeals);
+        expect(data.sealWriteRc).toBe(-E.EPERM);
+        expect(data.sealTruncRc).toBe(-E.EPERM);
+        expect(data.badMemfdFlags).toBe(-E.EINVAL);
+        expect(data.badSeals).toBe(-E.EINVAL);
+        expect(data.emptyNameRc).toBe(0);
+        expect(data.longNameRc).toBe(-E.EINVAL);
+      } else {
+        expect(data.badMemfdFlags).toBe(-E.ENOSYS);
+      }
+      expect(data.emptyRead).toBe(0);
+      expect(data.overRc).toBe(-E.EINVAL);
+      // FreeBSD pipes are bidirectional (both ends report O_RDWR); Linux and Darwin are unidirectional.
+      const pipeAcc = (flags: number) => flags & 3;
+      expect([0, 2]).toContain(pipeAcc(data.pipeReadFlags));
+      expect([1, 2]).toContain(pipeAcc(data.pipeWriteFlags));
+      expect(data.pipeReadFlags & data.nonblock).toBe(data.nonblock);
+      expect(data.pipeWriteFlags & data.nonblock).toBe(data.nonblock);
+      expect(data.pipeReadBlockingFlags & data.nonblock).toBe(0);
+      expect(data.closedRc).toBe(-E.EBADF);
+      expect(data.appendFlags).toBe(2 | 32);
+      expect(data.badResource).toBe(-E.EINVAL);
+      expect(data.core1).toBe(0);
+      expect(data.core2).toBe(0);
+      expect(data.getRc).toBe(0);
+      expect(data.shortGetRc).toBe(-E.EINVAL);
+      expect(data.coreAfter).toEqual([0, 0]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

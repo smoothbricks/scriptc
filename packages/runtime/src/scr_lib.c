@@ -19456,6 +19456,27 @@ double scr_posix_argv_raw(ScrBytes *dst, ScrBytes *out_argc1) {
 double scr_posix_getenv(ScrStr *name, ScrBytes *dst) {
   (void)name; (void)dst; return -(double)ENOSYS;
 }
+double scr_posix_fcntl_getfl(double fd) {
+  (void)fd; return -(double)ENOSYS;
+}
+double scr_posix_memfd_create(ScrStr *name, double flags) {
+  (void)name; (void)flags; return -(double)ENOSYS;
+}
+double scr_posix_fcntl_add_seals(double fd, double seals) {
+  (void)fd; (void)seals; return -(double)ENOSYS;
+}
+double scr_posix_fcntl_get_seals(double fd) {
+  (void)fd; return -(double)ENOSYS;
+}
+double scr_posix_set_dumpable(double dumpable) {
+  (void)dumpable; return -(double)ENOSYS;
+}
+double scr_posix_setrlimit(double resource, double cur, double max) {
+  (void)resource; (void)cur; (void)max; return -(double)ENOSYS;
+}
+double scr_posix_getrlimit(double resource, ScrBytes *out2) {
+  (void)resource; (void)out2; return -(double)ENOSYS;
+}
 
 #else /* POSIX (Linux / Darwin / BSD) */
 
@@ -19464,6 +19485,24 @@ double scr_posix_getenv(ScrStr *name, ScrBytes *dst) {
 #if defined(__linux__)
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 0x0001U
+#endif
+#ifndef MFD_ALLOW_SEALING
+#define MFD_ALLOW_SEALING 0x0002U
+#endif
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS 1033
+#endif
+#ifndef F_SEAL_SEAL
+#define F_SEAL_SEAL 0x0001
+#endif
+#ifndef F_SEAL_SHRINK
+#define F_SEAL_SHRINK 0x0002
+#endif
+#ifndef F_SEAL_GROW
+#define F_SEAL_GROW 0x0004
+#endif
+#ifndef F_SEAL_WRITE
+#define F_SEAL_WRITE 0x0008
 #endif
 #ifndef SYS_pidfd_open
 #define SYS_pidfd_open 434
@@ -22279,6 +22318,186 @@ double scr_posix_getenv(ScrStr *name, ScrBytes *dst) {
   scr_context_env_process_unlock();
 #endif
   return (double)vlen;
+}
+
+double scr_posix_fcntl_getfl(double fd_d) {
+  int fd = -1;
+  if (!scr_posix_fd_arg(fd_d, &fd)) return -(double)EBADF;
+  int flags;
+  do {
+    flags = fcntl(fd, F_GETFL);
+  } while (flags < 0 && errno == EINTR);
+  if (flags < 0) return -(double)errno;
+
+  int32_t out = 0;
+#ifdef O_PATH
+  if ((flags & O_PATH) != 0) {
+    out |= 3; /* POSIX_O_ACCMODE sentinel: neither RDONLY, WRONLY, nor RDWR */
+  } else
+#endif
+  {
+    int acc = flags & O_ACCMODE;
+    if (acc == O_RDONLY) out |= 0;
+    else if (acc == O_WRONLY) out |= 1;
+    else if (acc == O_RDWR) out |= 2;
+    else out |= 3;
+  }
+  if ((flags & O_APPEND) != 0) out |= 32;
+  if ((flags & O_NONBLOCK) != 0) out |= 128;
+  return (double)out;
+}
+
+#ifndef F_GET_SEALS
+#define F_GET_SEALS 1034
+#endif
+
+/* Portable POSIX_F_SEAL_* bits (SEAL=1, SHRINK=2, GROW=4, WRITE=8) <-> Linux F_SEAL_*. */
+#if defined(__linux__)
+static int scr_posix_seals_to_os(int portable) {
+  int os = 0;
+  if (portable & 1) os |= F_SEAL_SEAL;
+  if (portable & 2) os |= F_SEAL_SHRINK;
+  if (portable & 4) os |= F_SEAL_GROW;
+  if (portable & 8) os |= F_SEAL_WRITE;
+  return os;
+}
+static int scr_posix_seals_from_os(int os) {
+  int portable = 0;
+  if (os & F_SEAL_SEAL) portable |= 1;
+  if (os & F_SEAL_SHRINK) portable |= 2;
+  if (os & F_SEAL_GROW) portable |= 4;
+  if (os & F_SEAL_WRITE) portable |= 8;
+  return portable;
+}
+#endif
+
+/* memfd_create(2). Portable flags: POSIX_MFD_CLOEXEC=1, POSIX_MFD_ALLOW_SEALING=2. Linux only. */
+double scr_posix_memfd_create(ScrStr *name, double flags_d) {
+#if defined(__linux__) && defined(SYS_memfd_create)
+  int32_t flags = 0;
+  if (!scr_posix_int32_arg(flags_d, &flags) || flags < 0 || flags > 3) return -(double)EINVAL;
+  /* Linux accepts an empty name; it refuses embedded NUL and names over 249 bytes with EINVAL. */
+  if (name == NULL || memchr(name->data, 0, name->len) != NULL) return -(double)EINVAL;
+  char buf[250];
+  if (name->len >= sizeof buf) return -(double)EINVAL;
+  memcpy(buf, name->data, name->len);
+  buf[name->len] = '\0';
+  unsigned int os_flags = 0;
+  if (flags & 1) os_flags |= MFD_CLOEXEC;
+  if (flags & 2) os_flags |= MFD_ALLOW_SEALING;
+  int fd = (int)syscall(SYS_memfd_create, buf, os_flags);
+  if (fd < 0) return -(double)errno;
+  return (double)fd;
+#else
+  (void)name; (void)flags_d;
+  return -(double)ENOSYS;
+#endif
+}
+
+/* fcntl(F_ADD_SEALS) with portable POSIX_F_SEAL_* bits. Linux only. */
+double scr_posix_fcntl_add_seals(double fd_d, double seals_d) {
+#if defined(__linux__)
+  int fd = -1;
+  if (!scr_posix_fd_arg(fd_d, &fd)) return -(double)EBADF;
+  int32_t seals = 0;
+  if (!scr_posix_int32_arg(seals_d, &seals) || seals < 0 || seals > 15) return -(double)EINVAL;
+  int rc;
+  do {
+    rc = fcntl(fd, F_ADD_SEALS, scr_posix_seals_to_os(seals));
+  } while (rc < 0 && errno == EINTR);
+  if (rc < 0) return -(double)errno;
+  return 0.0;
+#else
+  (void)fd_d; (void)seals_d;
+  return -(double)ENOSYS;
+#endif
+}
+
+/* fcntl(F_GET_SEALS), mapped to portable POSIX_F_SEAL_* bits. Linux only. */
+double scr_posix_fcntl_get_seals(double fd_d) {
+#if defined(__linux__)
+  int fd = -1;
+  if (!scr_posix_fd_arg(fd_d, &fd)) return -(double)EBADF;
+  int rc;
+  do {
+    rc = fcntl(fd, F_GET_SEALS);
+  } while (rc < 0 && errno == EINTR);
+  if (rc < 0) return -(double)errno;
+  return (double)scr_posix_seals_from_os(rc);
+#else
+  (void)fd_d;
+  return -(double)ENOSYS;
+#endif
+}
+
+/* prctl(PR_SET_DUMPABLE, 0|1). Linux only. */
+double scr_posix_set_dumpable(double dumpable_d) {
+#if defined(__linux__)
+  int32_t dumpable = 0;
+  if (!scr_posix_int32_arg(dumpable_d, &dumpable) || (dumpable != 0 && dumpable != 1)) {
+    return -(double)EINVAL;
+  }
+  if (prctl(PR_SET_DUMPABLE, (unsigned long)dumpable, 0, 0, 0) != 0) return -(double)errno;
+  return 0.0;
+#else
+  (void)dumpable_d;
+  return -(double)ENOSYS;
+#endif
+}
+
+/* Portable resources: POSIX_RLIMIT_CORE=4, POSIX_RLIMIT_NOFILE=7. Limit -1 means RLIM_INFINITY. */
+static bool scr_posix_rlimit_resource(double resource_d, int *out) {
+  int32_t r = 0;
+  if (!scr_posix_int32_arg(resource_d, &r)) return false;
+  if (r == 4) {
+    *out = RLIMIT_CORE;
+    return true;
+  }
+  if (r == 7) {
+    *out = RLIMIT_NOFILE;
+    return true;
+  }
+  return false;
+}
+
+static bool scr_posix_rlim_arg(double v, rlim_t *out) {
+  if (v == -1.0) {
+    *out = RLIM_INFINITY;
+    return true;
+  }
+  if (!isfinite(v) || v < 0.0 || v > 9007199254740991.0 || v != floor(v)) return false;
+  *out = (rlim_t)v;
+  return true;
+}
+
+static double scr_posix_rlim_out(rlim_t v) {
+  if (v == RLIM_INFINITY) return -1.0;
+  if ((uint64_t)v > 9007199254740991ULL) return 9007199254740991.0;
+  return (double)v;
+}
+
+/* setrlimit(2). Returns 0 or -errno. */
+double scr_posix_setrlimit(double resource_d, double cur_d, double max_d) {
+  int resource = 0;
+  if (!scr_posix_rlimit_resource(resource_d, &resource)) return -(double)EINVAL;
+  struct rlimit rl;
+  if (!scr_posix_rlim_arg(cur_d, &rl.rlim_cur) || !scr_posix_rlim_arg(max_d, &rl.rlim_max)) {
+    return -(double)EINVAL;
+  }
+  if (setrlimit(resource, &rl) != 0) return -(double)errno;
+  return 0.0;
+}
+
+/* getrlimit(2) into out2 = [cur, max] (-1 = RLIM_INFINITY). Returns 0 or -errno. */
+double scr_posix_getrlimit(double resource_d, ScrBytes *out2) {
+  int resource = 0;
+  if (!scr_posix_rlimit_resource(resource_d, &resource)) return -(double)EINVAL;
+  if (!scr_posix_f64_ok(out2, 2)) return -(double)EINVAL;
+  struct rlimit rl;
+  if (getrlimit(resource, &rl) != 0) return -(double)errno;
+  double vals[2] = {scr_posix_rlim_out(rl.rlim_cur), scr_posix_rlim_out(rl.rlim_max)};
+  scr_bytes_write(out2, 0, vals, sizeof vals);
+  return 0.0;
 }
 
 #endif /* !_WIN32 && !__wasi__ */

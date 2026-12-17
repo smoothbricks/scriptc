@@ -1022,6 +1022,7 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
     if (expConst === "POSIX_O_RDONLY") return { kind: "numLit", value: 0, type: F64, loc };
     if (expConst === "POSIX_O_WRONLY") return { kind: "numLit", value: 1, type: F64, loc };
     if (expConst === "POSIX_O_RDWR") return { kind: "numLit", value: 2, type: F64, loc };
+    if (expConst === "POSIX_O_ACCMODE") return { kind: "numLit", value: 3, type: F64, loc };
     if (expConst === "POSIX_O_CREAT") return { kind: "numLit", value: 4, type: F64, loc };
     if (expConst === "POSIX_O_EXCL") return { kind: "numLit", value: 8, type: F64, loc };
     if (expConst === "POSIX_O_TRUNC") return { kind: "numLit", value: 16, type: F64, loc };
@@ -1037,6 +1038,14 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
     if (expConst === "POSIX_POLLHUP") return { kind: "numLit", value: 8, type: F64, loc };
     if (expConst === "POSIX_POLLNVAL") return { kind: "numLit", value: 16, type: F64, loc };
     if (expConst === "POSIX_SIG_LATCH_HUP") return { kind: "numLit", value: 1, type: F64, loc };
+    if (expConst === "POSIX_MFD_CLOEXEC") return { kind: "numLit", value: 1, type: F64, loc };
+    if (expConst === "POSIX_MFD_ALLOW_SEALING") return { kind: "numLit", value: 2, type: F64, loc };
+    if (expConst === "POSIX_F_SEAL_SEAL") return { kind: "numLit", value: 1, type: F64, loc };
+    if (expConst === "POSIX_F_SEAL_SHRINK") return { kind: "numLit", value: 2, type: F64, loc };
+    if (expConst === "POSIX_F_SEAL_GROW") return { kind: "numLit", value: 4, type: F64, loc };
+    if (expConst === "POSIX_F_SEAL_WRITE") return { kind: "numLit", value: 8, type: F64, loc };
+    if (expConst === "POSIX_RLIMIT_CORE") return { kind: "numLit", value: 4, type: F64, loc };
+    if (expConst === "POSIX_RLIMIT_NOFILE") return { kind: "numLit", value: 7, type: F64, loc };
     if (expConst === "POSIX_SIG_LATCH_INT") return { kind: "numLit", value: 2, type: F64, loc };
     if (expConst === "POSIX_SIG_LATCH_TERM") return { kind: "numLit", value: 4, type: F64, loc };
     if (expConst === "POSIX_STDIO_INHERIT") return { kind: "numLit", value: 0, type: F64, loc };

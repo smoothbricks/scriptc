@@ -1106,5 +1106,12 @@ double scr_posix_exec_replace(ScrStr *program, ScrBytes *argv_nul, double argv_c
                               ScrBytes *inherit_fds, double inherit_count);
 double scr_posix_argv_raw(ScrBytes *dst, ScrBytes *out_argc1);
 double scr_posix_getenv(ScrStr *name, ScrBytes *dst);
+double scr_posix_fcntl_getfl(double fd);
+double scr_posix_memfd_create(ScrStr *name, double flags);
+double scr_posix_fcntl_add_seals(double fd, double seals);
+double scr_posix_fcntl_get_seals(double fd);
+double scr_posix_set_dumpable(double dumpable);
+double scr_posix_setrlimit(double resource, double cur, double max);
+double scr_posix_getrlimit(double resource, ScrBytes *out2);
 
 #endif /* SCR_LIB_H */

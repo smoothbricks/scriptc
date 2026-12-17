@@ -379,12 +379,14 @@ export type PosixAbsPath = string & PosixBrand<"AbsPath" | "NoNul">;
 /** Branded `MAP_SHARED` `Uint8Array` view created by `posixMmapShared`. */
 export type MmapSharedView = Uint8Array & PosixBrand<"MmapShared">;
 
-/** Portable `posixOpenFile` access mode: read-only (`O_RDONLY`). */
+/** Portable `posixOpenFile` / `posixFcntlGetfl` access mode: read-only (`O_RDONLY`). */
 export declare const POSIX_O_RDONLY: 0;
-/** Portable `posixOpenFile` access mode: write-only (`O_WRONLY`). */
+/** Portable `posixOpenFile` / `posixFcntlGetfl` access mode: write-only (`O_WRONLY`). */
 export declare const POSIX_O_WRONLY: 1;
-/** Portable `posixOpenFile` access mode: read-write (`O_RDWR`). */
+/** Portable `posixOpenFile` / `posixFcntlGetfl` access mode: read-write (`O_RDWR`). */
 export declare const POSIX_O_RDWR: 2;
+/** Portable `posixFcntlGetfl` access mode mask (`O_ACCMODE`, bits `0..1`). */
+export declare const POSIX_O_ACCMODE: 3;
 /** Portable `posixOpenFile` flag: create file if missing (`O_CREAT`). */
 export declare const POSIX_O_CREAT: 4;
 /** Portable `posixOpenFile` flag: fail if file exists with `POSIX_O_CREAT` (`O_EXCL`). */
@@ -418,6 +420,22 @@ export declare const POSIX_POLLNVAL: 16;
 
 /** Portable `posixSignalLatchPoll` bit: `SIGHUP` received (`1`). */
 export declare const POSIX_SIG_LATCH_HUP: 1;
+/** Portable `posixMemfdCreate` flag: `MFD_CLOEXEC`. */
+export declare const POSIX_MFD_CLOEXEC: 1;
+/** Portable `posixMemfdCreate` flag: `MFD_ALLOW_SEALING`. */
+export declare const POSIX_MFD_ALLOW_SEALING: 2;
+/** Portable `posixFcntlAddSeals` bit: `F_SEAL_SEAL`. */
+export declare const POSIX_F_SEAL_SEAL: 1;
+/** Portable `posixFcntlAddSeals` bit: `F_SEAL_SHRINK`. */
+export declare const POSIX_F_SEAL_SHRINK: 2;
+/** Portable `posixFcntlAddSeals` bit: `F_SEAL_GROW`. */
+export declare const POSIX_F_SEAL_GROW: 4;
+/** Portable `posixFcntlAddSeals` bit: `F_SEAL_WRITE`. */
+export declare const POSIX_F_SEAL_WRITE: 8;
+/** Portable `posixSetrlimit`/`posixGetrlimit` resource: `RLIMIT_CORE`. */
+export declare const POSIX_RLIMIT_CORE: 4;
+/** Portable `posixSetrlimit`/`posixGetrlimit` resource: `RLIMIT_NOFILE`. */
+export declare const POSIX_RLIMIT_NOFILE: 7;
 /** Portable `posixSignalLatchPoll` bit: `SIGINT` received (`2`). */
 export declare const POSIX_SIG_LATCH_INT: 2;
 /** Portable `posixSignalLatchPoll` bit: `SIGTERM` received (`4`). */
@@ -497,6 +515,20 @@ export declare function posixSetCloexec(fd: PosixFd, cloexec: Int32): NoThrow<In
 export declare function posixGetCloexec(fd: PosixFd): NoThrow<Int32>;
 /** Sets (`nonblock !== 0`) or clears (`nonblock === 0`) `O_NONBLOCK` on `fd`. Returns `0` or `-errno`. */
 export declare function posixSetNonblock(fd: PosixFd, nonblock: Int32): NoThrow<Int32>;
+/** Reads open file status flags via `fcntl(F_GETFL)`, mapped to portable `POSIX_O_*` bits (`POSIX_O_ACCMODE`, `POSIX_O_APPEND`, `POSIX_O_NONBLOCK`). Returns flags `>= 0` or `-errno`. */
+export declare function posixFcntlGetfl(fd: PosixFd): NoThrow<Int32>;
+/** `memfd_create(2)` with portable `POSIX_MFD_*` flags. Returns the new `PosixFd` or `-errno` (`-ENOSYS` off Linux). */
+export declare function posixMemfdCreate(name: string, flags: Int32): NoThrow<PosixFd | PosixErrno>;
+/** `fcntl(F_ADD_SEALS)` with portable `POSIX_F_SEAL_*` bits. Returns `0` or `-errno` (`-ENOSYS` off Linux). */
+export declare function posixFcntlAddSeals(fd: PosixFd, seals: Int32): NoThrow<Int32>;
+/** `fcntl(F_GET_SEALS)` mapped to portable `POSIX_F_SEAL_*` bits. Returns seals `>= 0` or `-errno` (`-ENOSYS` off Linux). */
+export declare function posixFcntlGetSeals(fd: PosixFd): NoThrow<Int32>;
+/** `prctl(PR_SET_DUMPABLE, dumpable)` (`0` or `1`). Returns `0` or `-errno` (`-ENOSYS` off Linux). */
+export declare function posixSetDumpable(dumpable: Int32): NoThrow<Int32>;
+/** `setrlimit(2)` for a portable `POSIX_RLIMIT_*` resource; a limit of `-1` means `RLIM_INFINITY`. Returns `0` or `-errno`. */
+export declare function posixSetrlimit(resource: Int32, cur: number, max: number): NoThrow<Int32>;
+/** `getrlimit(2)` for a portable `POSIX_RLIMIT_*` resource into `out2 = [cur, max]` (`-1` = `RLIM_INFINITY`). Returns `0` or `-errno`. */
+export declare function posixGetrlimit(resource: Int32, out2: Float64Array): NoThrow<Int32>;
 /** Reads up to `length` bytes from `fd` into `dst[offset..offset+length)`. Returns bytes read, `0` on EOF, or `-errno`. */
 export declare function posixRead(
   fd: PosixFd,
