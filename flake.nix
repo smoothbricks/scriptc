@@ -111,11 +111,16 @@
     # (includes --keep-exports, --export-init, --ffi, --define, and parallel partitioned --emit=obj).
     # On platforms with a pinned forked seed, both scriptcNative and scriptcEmbed compile directly
     # with scriptcSeed in parallel (eliminating serialization of scriptcEmbed behind scriptcNative).
-    scriptcForkedSeedVersion = "0.5.2-dd034dfbf0";
     scriptcForkedSeedRelease = {
       x86_64-linux = {
+        version = "0.5.2-dd034dfbf0";
         url = "https://github.com/smoothbricks/scriptc/releases/download/seed-0.5.2-dd034dfbf0/scriptc-fork-seed-0.5.2-dd034dfbf0-linux-x64-gnu.tar.xz";
         hash = "sha256-AiLrDtOfZ1fiGF74/v7EKNKc/DOQtSoe1YkzT2KxkWE=";
+      };
+      aarch64-darwin = {
+        version = "0.5.2-885ed92a25";
+        url = "https://github.com/smoothbricks/scriptc/releases/download/seed-0.5.2-885ed92a25/scriptc-fork-seed-0.5.2-885ed92a25-darwin-arm64.tar.xz";
+        hash = "sha256-rorQr8qQ6H3lXRttJjUi4J2Vcx7EnJvJN5cY2lazYlE=";
       };
     };
     zigLinuxRelease = {
@@ -617,10 +622,15 @@
       scriptcSeed =
         if hasForkedSeed
         then
+          let
+            forkedSeedSpec = scriptcForkedSeedRelease.${system};
+          in
           pkgs.stdenvNoCC.mkDerivation {
             pname = "scriptc-seed";
-            version = scriptcForkedSeedVersion;
-            src = pkgs.fetchurl scriptcForkedSeedRelease.${system};
+            version = forkedSeedSpec.version;
+            src = pkgs.fetchurl {
+              inherit (forkedSeedSpec) url hash;
+            };
             sourceRoot = "scriptc-seed";
 
             nativeBuildInputs =
