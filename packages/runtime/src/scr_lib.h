@@ -1042,6 +1042,7 @@ bool scr_posix_is_abs_path(ScrStr *path);
 double scr_posix_verify_fd(double raw_fd);
 double scr_posix_verify_unix_socket_fd(double raw_fd);
 double scr_posix_verify_unix_listener_fd(double raw_fd);
+double scr_posix_verify_unix_dgram_fd(double raw_fd);
 double scr_posix_verify_shared_mem_fd(double raw_fd);
 double scr_posix_verify_lock_fd(double raw_fd);
 double scr_posix_verify_tcp_listener_fd(double raw_fd);

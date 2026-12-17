@@ -19316,6 +19316,7 @@ double scr_posix_sigusr1(void) { return 10.0; }
 double scr_posix_verify_fd(double raw_fd) { (void)raw_fd; return -(double)ENOSYS; }
 double scr_posix_verify_unix_socket_fd(double raw_fd) { (void)raw_fd; return -(double)ENOSYS; }
 double scr_posix_verify_unix_listener_fd(double raw_fd) { (void)raw_fd; return -(double)ENOSYS; }
+double scr_posix_verify_unix_dgram_fd(double raw_fd) { (void)raw_fd; return -(double)ENOSYS; }
 double scr_posix_verify_shared_mem_fd(double raw_fd) { (void)raw_fd; return -(double)ENOSYS; }
 double scr_posix_verify_lock_fd(double raw_fd) { (void)raw_fd; return -(double)ENOSYS; }
 double scr_posix_verify_tcp_listener_fd(double raw_fd) { (void)raw_fd; return -(double)ENOSYS; }
@@ -19780,6 +19781,28 @@ double scr_posix_verify_unix_listener_fd(double raw_fd_d) {
   socklen_t aclen = (socklen_t)sizeof acceptconn;
   if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &acceptconn, &aclen) != 0) return -(double)errno;
   if (acceptconn == 0) return -(double)EINVAL;
+#endif
+  return (double)fd;
+}
+
+double scr_posix_verify_unix_dgram_fd(double raw_fd_d) {
+  int fd = -1;
+  if (!scr_posix_fd_arg(raw_fd_d, &fd)) return -(double)EBADF;
+  struct sockaddr_storage sa;
+  socklen_t salen = (socklen_t)sizeof sa;
+  memset(&sa, 0, sizeof sa);
+  if (getsockname(fd, (struct sockaddr *)&sa, &salen) != 0) return -(double)errno;
+  if (salen < (socklen_t)sizeof(sa_family_t) || sa.ss_family != AF_UNIX) return -(double)EINVAL;
+  int stype = 0;
+  socklen_t stlen = (socklen_t)sizeof stype;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &stlen) != 0) return -(double)errno;
+  if (stype != SOCK_DGRAM) return -(double)EINVAL;
+#ifdef SO_ACCEPTCONN
+  int acceptconn = 0;
+  socklen_t aclen = (socklen_t)sizeof acceptconn;
+  if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &acceptconn, &aclen) == 0 && acceptconn != 0) {
+    return -(double)EINVAL;
+  }
 #endif
   return (double)fd;
 }
@@ -21134,8 +21157,10 @@ double scr_posix_argv_raw(ScrBytes *dst, ScrBytes *out_argc1) {
   if (!scr_posix_i32_ok(out_argc1, 1)) return -(double)EINVAL;
 
   SCR_TITLE_LOCK();
-  int argc = scr_lib_argv != NULL ? scr_lib_argc : scr_title_argc;
-  char **argv = scr_lib_argv != NULL ? scr_lib_argv : scr_title_argv;
+  /* Always read the unmodified OS main(argc, argv) table captured by
+   * scr_title_init before --scriptc-fork or runtime-flag filtering. */
+  int argc = scr_title_argv != NULL ? scr_title_argc : 0;
+  char **argv = scr_title_argv;
   if (argc < 0 || argv == NULL) argc = 0;
 
   size_t total = 0;

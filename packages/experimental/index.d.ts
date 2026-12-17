@@ -465,6 +465,8 @@ export declare function posixVerifyUnixSocketFd(rawFd: Int32): NoThrow<UnixSocke
 export declare function posixVerifyUnixListenerFd(
   rawFd: Int32,
 ): NoThrow<UnixListenerFd | PosixErrno>;
+/** Kernel-verified admission for an `AF_UNIX` `SOCK_DGRAM` socket descriptor (`getsockname` `AF_UNIX`, `SO_TYPE === SOCK_DGRAM`, `SO_ACCEPTCONN === 0`). Returns `UnixDgramFd` or `-EBADF`/`-ENOTSOCK`/`-EINVAL`. */
+export declare function posixVerifyUnixDgramFd(rawFd: Int32): NoThrow<UnixDgramFd | PosixErrno>;
 /** Kernel-verified admission for a writable, mappable regular/memfd shared-memory descriptor with non-zero backing extent (`S_ISREG`, `st_size > 0`, `O_RDWR`). Returns `SharedMemFd` or `-EACCES`/`-EINVAL`/`-EBADF`. */
 export declare function posixVerifySharedMemFd(rawFd: Int32): NoThrow<SharedMemFd | PosixErrno>;
 /** Kernel-verified admission for a regular advisory-lock file descriptor (`S_ISREG`). Returns `LockFd` or `-EINVAL`/`-EBADF`. */
