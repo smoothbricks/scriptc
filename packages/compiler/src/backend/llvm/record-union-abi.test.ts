@@ -414,3 +414,24 @@ console.log(runIv(100));
   expect(ivJoin).not.toMatch(/@sc_rnew_|@scr_alloc|@sc_srelease\.|@sc_stag\./);
   expect(runIv).not.toMatch(/@sc_rnew_|@scr_alloc|@scr_arena_|@sc_srelease\.|@sc_stag\./);
 });
+
+test("evicted producer revokes fresh-return passthrough so JS === object identity holds", async () => {
+  const src = `
+    type Iv = { readonly $: "Top" } | { readonly $: "Range"; readonly lo: number; readonly hi: number };
+    const GLOBAL_IV: Iv = { $: "Range", lo: 1, hi: 9 };
+    function getGlobal(): Iv {
+      return GLOBAL_IV;
+    }
+    function pick(cond: boolean, a: Iv, b: Iv): Iv {
+      if (cond) return a;
+      return b;
+    }
+    const res = pick(true, getGlobal(), { $: "Top" });
+    console.log(res === GLOBAL_IV ? "same" : "diff");
+  `;
+  const llvm = await llvmFor(src);
+  // getGlobal returns a shared global, so pick(true, getGlobal(), ...) MUST NOT
+  // unbox its parameter and return a fresh re-boxed copy.
+  expect(llvm).not.toMatch(/define internal \{ i32, i64, i64 \} @sc_b?f_pick\.i32/);
+  expect(llvm).toMatch(/define internal ptr @sc_b?f_pick\(/);
+});

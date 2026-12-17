@@ -869,26 +869,29 @@ export function attachRecordUnionAbis(
   for (const f of mod.functions) {
     everyStmtList(f.body, { expr: scanExprCalls, stmt: scanStmtCalls });
   }
-  const freshReturnableByFn = new Map<string, Set<string>>();
-  for (const fn of paramFns) {
-    if (exposedFns.has(fn.name)) continue;
-    const calls = callsByCallee.get(fn.name);
-    if (!calls || calls.length === 0) continue;
-    const slots = paramConsumers.get(fn.name);
-    if (!slots) continue;
-    const okParams = new Set<string>();
-    for (let i = 0; i < fn.params.length; i++) {
-      const layout = slots[i];
-      if (layout === null || layout === undefined) continue;
-      const allFreshArgs = calls.every((c) => {
-        const arg = c.args[i];
-        if (!arg) return false;
-        return isFreshRecordUnionExpr(arg, layout, recordsById, producers, new Map());
-      });
-      if (allFreshArgs) okParams.add(fn.params[i]!.localId);
+  const computeFreshReturnableByFn = (): Map<string, Set<string>> => {
+    const out = new Map<string, Set<string>>();
+    for (const fn of paramFns) {
+      if (exposedFns.has(fn.name)) continue;
+      const calls = callsByCallee.get(fn.name);
+      if (!calls || calls.length === 0) continue;
+      const slots = paramConsumers.get(fn.name);
+      if (!slots) continue;
+      const okParams = new Set<string>();
+      for (let i = 0; i < fn.params.length; i++) {
+        const layout = slots[i];
+        if (layout === null || layout === undefined) continue;
+        const allFreshArgs = calls.every((c) => {
+          const arg = c.args[i];
+          if (!arg) return false;
+          return isFreshRecordUnionExpr(arg, layout, recordsById, producers, new Map());
+        });
+        if (allFreshArgs) okParams.add(fn.params[i]!.localId);
+      }
+      if (okParams.size > 0) out.set(fn.name, okParams);
     }
-    if (okParams.size > 0) freshReturnableByFn.set(fn.name, okParams);
-  }
+    return out;
+  };
 
   // Joint greatest fixpoint over unboxed returns AND unboxed scalar-only params.
   const involvedFns = new Map<string, IrFunction>();
@@ -897,6 +900,10 @@ export function attachRecordUnionAbis(
 
   for (let changed = true; changed;) {
     changed = false;
+    // Recompute fresh-returnable params monotonically from the current `producers`
+    // set each iteration so evicting a producer immediately revokes fresh-return
+    // eligibility on downstream passthrough helpers (preserving JS `===` identity).
+    const freshReturnableByFn = computeFreshReturnableByFn();
     for (const fn of involvedFns.values()) {
       const retLayout = producers.get(fn.name) ?? null;
       const paramMap = activeParamMap(fn);
