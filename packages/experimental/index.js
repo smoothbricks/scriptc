@@ -340,7 +340,7 @@ export function posixWaitPidExit(_pid, _timeoutMs, _outStatus2) {
 export function posixWaitFdOrPidExit(_fd, _pid, _timeoutMs) {
   return noPosixIntrinsic("posixWaitFdOrPidExit");
 }
-export function posixSignalLatchInstall(_wakeWriteFd) {
+export function posixSignalLatchInstall() {
   return noPosixIntrinsic("posixSignalLatchInstall");
 }
 export function posixSignalLatchPoll(_clear) {

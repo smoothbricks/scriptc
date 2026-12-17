@@ -1087,7 +1087,7 @@ double scr_posix_spawn_inheriting(ScrStr *program, ScrBytes *argv_nul, double ar
 double scr_posix_waitpid_nonblock(double pid, ScrBytes *out_status2);
 double scr_posix_wait_pid_exit(double pid, double timeout_ms, ScrBytes *out_status2);
 double scr_posix_wait_fd_or_pid_exit(double fd, double pid, double timeout_ms);
-double scr_posix_signal_latch_install(double wake_write_fd);
+double scr_posix_signal_latch_install(void);
 double scr_posix_signal_latch_poll(double clear);
 double scr_posix_kill(double pid, double sig);
 double scr_posix_exec_replace(ScrStr *program, ScrBytes *argv_nul, double argv_count,

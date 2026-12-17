@@ -17728,7 +17728,7 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
   ],
   ["posixWaitPidExit", { fn: "posix.waitPidExit", argTypes: [F64, F64, BYTES_I32], result: F64 }],
   ["posixWaitFdOrPidExit", { fn: "posix.waitFdOrPidExit", argTypes: [F64, F64, F64], result: F64 }],
-  ["posixSignalLatchInstall", { fn: "posix.signalLatchInstall", argTypes: [F64], result: F64 }],
+  ["posixSignalLatchInstall", { fn: "posix.signalLatchInstall", argTypes: [], result: F64 }],
   ["posixSignalLatchPoll", { fn: "posix.signalLatchPoll", argTypes: [F64], result: F64 }],
   ["posixKill", { fn: "posix.kill", argTypes: [F64, F64], result: F64 }],
   [

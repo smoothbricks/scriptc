@@ -19288,8 +19288,8 @@ double scr_posix_wait_pid_exit(double pid, double timeout_ms, ScrBytes *out_stat
 double scr_posix_wait_fd_or_pid_exit(double fd, double pid, double timeout_ms) {
   (void)fd; (void)pid; (void)timeout_ms; return -(double)ENOSYS;
 }
-double scr_posix_signal_latch_install(double wake_write_fd) {
-  (void)wake_write_fd; return -(double)ENOSYS;
+double scr_posix_signal_latch_install(void) {
+  return -(double)ENOSYS;
 }
 double scr_posix_signal_latch_poll(double clear) {
   (void)clear; return -(double)ENOSYS;
@@ -21587,15 +21587,7 @@ double scr_posix_wait_fd_or_pid_exit(double fd_d, double pid_d, double timeout_m
 #endif
 }
 
-#define SCR_SIG_WAKE_SOCK 1
-#define SCR_SIG_WAKE_EFD  2
-
 static _Atomic int scr_posix_sig_latch_mask = 0;
-static _Atomic int64_t scr_posix_sig_latch_wake = -1;
-#if defined(__linux__)
-static _Atomic int32_t scr_posix_sig_owner_tid = 0;
-#endif
-static _Atomic int scr_posix_sig_handler_active = 0;
 static _Atomic int scr_posix_sig_install_lock = 0;
 
 static void scr_posix_signal_latch_handler(int sig) {
@@ -21603,179 +21595,10 @@ static void scr_posix_signal_latch_handler(int sig) {
   if (sig == SIGHUP) bit = 1;
   else if (sig == SIGINT) bit = 2;
   else if (sig == SIGTERM) bit = 4;
-  if (bit == 0) return;
-  atomic_fetch_or_explicit(&scr_posix_sig_latch_mask, bit, memory_order_release);
-  atomic_fetch_add_explicit(&scr_posix_sig_handler_active, 1, memory_order_seq_cst);
-  int64_t packed = atomic_load_explicit(&scr_posix_sig_latch_wake, memory_order_seq_cst);
-  if (packed >= 0) {
-    int saved_errno = errno;
-#if defined(__linux__)
-    int32_t cur_tid = (int32_t)syscall(SYS_gettid);
-    int32_t target_tid = atomic_load_explicit(&scr_posix_sig_owner_tid, memory_order_acquire);
-    if (target_tid > 0 && cur_tid != target_tid) {
-      /* On Linux, another thread may have unshared its FD table (CLONE_FILES).
-       * Never write to packed's FD number from a non-owner thread; forward the
-       * signal to the installing thread so the write runs against its FD table. */
-      (void)syscall(SYS_tgkill, (long)getpid(), (long)target_tid, (long)sig);
-      errno = saved_errno;
-      atomic_fetch_sub_explicit(&scr_posix_sig_handler_active, 1, memory_order_release);
-      return;
-    }
-#endif
-    int wfd = (int)(packed >> 2);
-    int mode = (int)(packed & 3);
-    if (mode == SCR_SIG_WAKE_EFD) {
-      uint64_t one = 1;
-      ssize_t ignored = write(wfd, &one, sizeof one);
-      (void)ignored;
-    } else if (mode == SCR_SIG_WAKE_SOCK) {
-      uint8_t byte = 1;
-#ifdef MSG_NOSIGNAL
-      ssize_t ignored = send(wfd, &byte, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
-#else
-      ssize_t ignored = send(wfd, &byte, 1, MSG_DONTWAIT);
-#endif
-      (void)ignored;
-    }
-    errno = saved_errno;
-  }
-  atomic_fetch_sub_explicit(&scr_posix_sig_handler_active, 1, memory_order_release);
+  if (bit != 0) atomic_fetch_or_explicit(&scr_posix_sig_latch_mask, bit, memory_order_release);
 }
 
-static void scr_posix_sig_drain_handlers(void) {
-  while (atomic_load_explicit(&scr_posix_sig_handler_active, memory_order_seq_cst) != 0) {
-    sched_yield();
-  }
-}
-
-#if defined(__linux__)
-static bool scr_posix_linux_is_eventfd(int fd) {
-  int proc_fd;
-  do {
-    proc_fd = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  } while (proc_fd < 0 && errno == EINTR);
-  if (proc_fd < 0) return false;
-
-  struct statfs proc_sfs;
-  struct stat proc_st;
-  if (fstatfs(proc_fd, &proc_sfs) != 0 || (unsigned long)proc_sfs.f_type != 0x9fa0UL ||
-      fstat(proc_fd, &proc_st) != 0) {
-    close(proc_fd);
-    return false;
-  }
-
-  int fd_dir;
-  do {
-    fd_dir = openat(proc_fd, "thread-self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  } while (fd_dir < 0 && errno == EINTR);
-  close(proc_fd);
-  if (fd_dir < 0) return false;
-
-  struct statfs fd_sfs;
-  struct stat fd_st;
-  if (fstatfs(fd_dir, &fd_sfs) != 0 || (unsigned long)fd_sfs.f_type != 0x9fa0UL ||
-      fstat(fd_dir, &fd_st) != 0 || fd_st.st_dev != proc_st.st_dev) {
-    close(fd_dir);
-    return false;
-  }
-
-  char fd_name[32];
-  int n = snprintf(fd_name, sizeof fd_name, "%d", fd);
-  if (n <= 0 || (size_t)n >= sizeof fd_name) {
-    close(fd_dir);
-    return false;
-  }
-
-  char target[32];
-  ssize_t r = readlinkat(fd_dir, fd_name, target, sizeof target);
-  close(fd_dir);
-  static const char expected[] = "anon_inode:[eventfd]";
-  return r == (ssize_t)(sizeof expected - 1) && memcmp(target, expected, sizeof expected - 1) == 0;
-}
-#endif
-
-double scr_posix_signal_latch_install(double wake_write_fd_d) {
-  int32_t wfd = -1;
-  if (!scr_posix_int32_arg(wake_write_fd_d, &wfd) || wfd < -1) return -(double)EINVAL;
-
-  int dup_fd = -1;
-  int64_t packed = -1;
-  if (wfd >= 0) {
-    /* Pre-check before F_DUPFD_CLOEXEC so rejecting a regular file never calls
-     * close() on a duplicate (which would release process-owned fcntl locks).
-     * All authoritative checks are repeated on dup_fd below. */
-    int pre_fl;
-    do {
-      pre_fl = fcntl(wfd, F_GETFL);
-    } while (pre_fl < 0 && errno == EINTR);
-    if (pre_fl < 0) return -(double)errno;
-    if ((pre_fl & O_ACCMODE) == O_RDONLY) return -(double)EBADF;
-    struct stat pre_st;
-    if (fstat(wfd, &pre_st) != 0) return -(double)errno;
-    bool pre_ok = S_ISSOCK(pre_st.st_mode);
-#if defined(__linux__)
-    if ((pre_st.st_mode & S_IFMT) == 0) pre_ok = true;
-#endif
-    if (!pre_ok) return -(double)EINVAL;
-
-    do {
-      dup_fd = fcntl(wfd, F_DUPFD_CLOEXEC, 0);
-    } while (dup_fd < 0 && errno == EINTR);
-    if (dup_fd < 0) return -(double)errno;
-
-    int fl;
-    do {
-      fl = fcntl(dup_fd, F_GETFL);
-    } while (fl < 0 && errno == EINTR);
-    if (fl < 0) {
-      int err = errno;
-      close(dup_fd);
-      return -(double)err;
-    }
-    if ((fl & O_ACCMODE) == O_RDONLY) {
-      close(dup_fd);
-      return -(double)EBADF;
-    }
-    if ((fl & O_NONBLOCK) == 0) {
-      close(dup_fd);
-      return -(double)EINVAL;
-    }
-    struct stat st;
-    if (fstat(dup_fd, &st) != 0) {
-      int err = errno;
-      close(dup_fd);
-      return -(double)err;
-    }
-
-    int mode = 0;
-    if (S_ISSOCK(st.st_mode)) {
-      mode = SCR_SIG_WAKE_SOCK;
-    }
-#if defined(__linux__)
-    else if ((st.st_mode & S_IFMT) == 0 && scr_posix_linux_is_eventfd(dup_fd)) {
-      mode = SCR_SIG_WAKE_EFD;
-    }
-#endif
-    if (mode == 0) {
-      close(dup_fd);
-      return -(double)EINVAL;
-    }
-    if (mode == SCR_SIG_WAKE_SOCK) {
-#ifdef SO_NOSIGPIPE
-      int one = 1;
-      if (setsockopt(dup_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof one) != 0) {
-        int err = errno;
-        close(dup_fd);
-        return -(double)err;
-      }
-#elif !defined(MSG_NOSIGNAL)
-      close(dup_fd);
-      return -(double)ENOSYS;
-#endif
-    }
-    packed = ((int64_t)dup_fd << 2) | (int64_t)mode;
-  }
-
+double scr_posix_signal_latch_install(void) {
   sigset_t block_set, old_set;
   sigemptyset(&block_set);
   sigaddset(&block_set, SIGHUP);
@@ -21785,18 +21608,6 @@ double scr_posix_signal_latch_install(double wake_write_fd_d) {
   while (atomic_exchange_explicit(&scr_posix_sig_install_lock, 1, memory_order_acquire) != 0) {
     sched_yield();
   }
-
-  /* Two-phase publish: quiesce any handlers using prev_packed before updating
-   * owner_tid and publishing the new wake descriptor (zero tearing). */
-  int64_t prev_packed =
-      atomic_exchange_explicit(&scr_posix_sig_latch_wake, -1, memory_order_seq_cst);
-  if (prev_packed >= 0) scr_posix_sig_drain_handlers();
-#if defined(__linux__)
-  int32_t new_owner_tid = packed >= 0 ? (int32_t)syscall(SYS_gettid) : 0;
-  int32_t prev_owner_tid =
-      atomic_exchange_explicit(&scr_posix_sig_owner_tid, new_owner_tid, memory_order_seq_cst);
-#endif
-  atomic_store_explicit(&scr_posix_sig_latch_wake, packed, memory_order_seq_cst);
 
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
@@ -21816,25 +21627,9 @@ double scr_posix_signal_latch_install(double wake_write_fd_d) {
     (void)sigaction(SIGHUP, &old_hup, NULL);
   }
 
-  if (install_err != 0) {
-    atomic_store_explicit(&scr_posix_sig_latch_wake, -1, memory_order_seq_cst);
-    scr_posix_sig_drain_handlers();
-#if defined(__linux__)
-    atomic_store_explicit(&scr_posix_sig_owner_tid, prev_owner_tid, memory_order_seq_cst);
-#endif
-    atomic_store_explicit(&scr_posix_sig_latch_wake, prev_packed, memory_order_seq_cst);
-    if (dup_fd >= 0) close(dup_fd);
-    atomic_store_explicit(&scr_posix_sig_install_lock, 0, memory_order_release);
-    if (masked) (void)pthread_sigmask(SIG_SETMASK, &old_set, NULL);
-    return -(double)install_err;
-  }
-
-  if (prev_packed >= 0) {
-    close((int)(prev_packed >> 2));
-  }
   atomic_store_explicit(&scr_posix_sig_install_lock, 0, memory_order_release);
   if (masked) (void)pthread_sigmask(SIG_SETMASK, &old_set, NULL);
-  return 0.0;
+  return install_err == 0 ? 0.0 : -(double)install_err;
 }
 
 double scr_posix_signal_latch_poll(double clear_d) {

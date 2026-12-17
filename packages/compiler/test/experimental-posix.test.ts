@@ -133,7 +133,7 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
       posixPollFds(new Int32Array(1), new Int32Array(1), new Int32Array(1), 1, 0),
     ).toThrow(/scriptc build/);
     expect(() => posixWaitFdOrPidExit(POSIX_STDIN_FD, 1 as never, 0)).toThrow(/scriptc build/);
-    expect(() => posixSignalLatchInstall(-1)).toThrow(/scriptc build/);
+    expect(() => posixSignalLatchInstall()).toThrow(/scriptc build/);
     expect(() => posixSignalLatchPoll(0)).toThrow(/scriptc build/);
   });
 
@@ -235,9 +235,7 @@ export function validSubtyping(
   const rc11 = flockSync(genericFd, FLOCK_EX | FLOCK_NB) + flockSync(lockFd, FLOCK_UN);
   const rc12 =
     posixPollFds(port1, port1, port1, 0, 0) +
-    posixSignalLatchInstall(eventFd) +
-    posixSignalLatchInstall(genericFd) +
-    posixSignalLatchInstall(-1) +
+    posixSignalLatchInstall() +
     posixSignalLatchPoll(0) +
     POSIX_POLLNVAL +
     POSIX_SIG_LATCH_HUP +
@@ -352,12 +350,6 @@ export function rejectedBrands(
   posixWaitFdOrPidExit(fd, rawNum, 0);
   // @ts-expect-error unnarrowed ChildPid | PosixErrno is not ChildPid
   posixWaitFdOrPidExit(fd, maybeAdoptedChild, 0);
-  // @ts-expect-error raw number (other than -1) is not PosixFd | -1
-  posixSignalLatchInstall(rawNum);
-  // @ts-expect-error 0 is not PosixFd | -1
-  posixSignalLatchInstall(0);
-  // @ts-expect-error unnarrowed PosixFd | PosixErrno is not PosixFd | -1
-  posixSignalLatchInstall(maybeFd);
 
   // Valid calls after narrowing
   if (maybePath !== undefined) {
@@ -1303,7 +1295,6 @@ int main(int argc, char **argv) {
   posixPipeCloexec,
   posixRead,
   posixSendtoUnixDgram,
-  posixSetNonblock,
   posixSignalLatchInstall,
   posixSignalLatchPoll,
   posixSocketpairUnix,
@@ -1427,130 +1418,27 @@ if (mode === "child-adopt-parentage") {
 }
 
 if (mode === "child-signal-latch") {
-  // Raw pipes are NOT SIGPIPE-safe in embedded SCR_LIB hosts and must be rejected.
-  const p = new Int32Array(2);
-  if (posixPipeCloexec(p) !== 0) process.exit(21);
-  const pipeR = posixVerifyFd(p[0]!);
-  const pipeW = posixVerifyFd(p[1]!);
-  if (!posixIsOk(pipeR) || !posixIsOk(pipeW)) process.exit(22);
-  const installReadOnlyRc = posixSignalLatchInstall(pipeR);
-  const installPipeRejectedRc = posixSignalLatchInstall(pipeW);
-  posixClose(pipeR);
-  posixClose(pipeW);
-
-  // Use a SIGPIPE-safe non-blocking AF_UNIX SOCK_DGRAM socketpair for wake notifications.
-  const dg = new Int32Array(2);
-  if (posixSocketpairUnixDgram(dg) !== 0) process.exit(23);
-  const dgR = posixVerifyUnixDgramFd(dg[0]!);
-  const dgW = posixVerifyUnixDgramFd(dg[1]!);
-  if (!posixIsOk(dgR) || !posixIsOk(dgW)) process.exit(24);
-
-  posixSetNonblock(dgW, 0);
-  const installBlockingRc = posixSignalLatchInstall(dgW);
-  posixSetNonblock(dgW, 1);
-
-  const installSockRc = posixSignalLatchInstall(dgW);
-  // Closing caller's original wake FD must NOT break the internally dup'd wake FD.
-  posixClose(dgW);
+  const installRc = posixSignalLatchInstall();
   const initialPoll = posixSignalLatchPoll(0);
   const selfPid = posixGetpid();
   process.kill(selfPid, "SIGTERM");
   process.kill(selfPid, "SIGHUP");
-  const wakePoll = posixPollFd(dgR, POSIX_POLLIN, 5000);
-  const drainBuf = new Uint8Array(16);
-  const drained = posixRead(dgR, drainBuf, 0, drainBuf.length);
   const maskPeek = posixSignalLatchPoll(0);
   const maskClear = posixSignalLatchPoll(1);
   const maskAfterClear = posixSignalLatchPoll(0);
-
-  // Closing the peer socket and delivering a signal must NOT terminate the process with SIGPIPE.
-  posixClose(dgR);
-  process.kill(selfPid, "SIGHUP");
-  const closedPeerMask = posixSignalLatchPoll(1);
-
-  // Linux non-eventfd anon_inode (pidfd with O_NONBLOCK) must be rejected with -EINVAL.
-  let installPidfdRejectedRc = 0;
-  const selfExePath = posixAbsPath(process.execPath);
-  if (selfExePath) {
-    const pChildPipe = new Int32Array(2);
-    if (posixPipeCloexec(pChildPipe) === 0) {
-      const pChildArgv = packNul([process.execPath, "child-wait-eof", String(pChildPipe[0]!)]);
-      const pChildInherit = new Int32Array([pChildPipe[0]!]);
-      const pChildStdio = new Int32Array(3);
-      const pChild = posixSpawnInheriting(
-        selfExePath,
-        pChildArgv,
-        3,
-        new Uint8Array(0),
-        -1,
-        pChildInherit,
-        1,
-        POSIX_STDIO_NULL,
-        pChildStdio,
-      );
-      const pChildR = posixVerifyFd(pChildPipe[0]!);
-      const pChildW = posixVerifyFd(pChildPipe[1]!);
-      if (posixIsOk(pChildR)) posixClose(pChildR);
-      if (posixIsOk(pChild)) {
-        const pidfd = posixPidfdOpen(pChild);
-        if (posixIsOk(pidfd)) {
-          posixSetNonblock(pidfd, 1);
-          installPidfdRejectedRc = posixSignalLatchInstall(pidfd);
-          posixClose(pidfd);
-        }
-        if (posixIsOk(pChildW)) posixClose(pChildW);
-        posixWaitPidExit(pChild, 5000, new Int32Array(2));
-      } else if (posixIsOk(pChildW)) {
-        posixClose(pChildW);
-      }
-    }
-  }
-
-  // Linux eventfd wake test (8-byte counter write in signal handler).
-  let efdWakeOk = false;
-  let efdMask = 0;
-  let efdAfterClear = 0;
-  const efd = posixEventfdCreate();
-  if (posixIsOk(efd)) {
-    const installEfdRc = posixSignalLatchInstall(efd);
-    process.kill(selfPid, "SIGINT");
-    const efdPoll = posixPollFd(efd, POSIX_POLLIN, 5000);
-    const efdBuf = new Uint8Array(8);
-    const efdRead = posixRead(efd, efdBuf, 0, 8);
-    const efdDv = new DataView(efdBuf.buffer, efdBuf.byteOffset, efdBuf.byteLength);
-    const efdCount = efdDv.getUint32(0, true);
-    efdMask = posixSignalLatchPoll(1);
-    efdAfterClear = posixSignalLatchPoll(0);
-    efdWakeOk = installEfdRc === 0 && (efdPoll & POSIX_POLLIN) !== 0 && efdRead === 8 && efdCount >= 1;
-    posixClose(efd);
-  }
-
-  // Wake fd disabled (-1): drains active handlers, closes internal dup, still latches atomic mask.
-  const installDisabledRc = posixSignalLatchInstall(-1);
-  process.kill(selfPid, "SIGTERM");
-  const disabledMask = posixSignalLatchPoll(1);
-  const disabledAfterClear = posixSignalLatchPoll(0);
+  process.kill(selfPid, "SIGINT");
+  const intMask = posixSignalLatchPoll(1);
+  const intAfterClear = posixSignalLatchPoll(0);
 
   console.log(
     JSON.stringify({
-      installReadOnlyRc,
-      installPipeRejectedRc,
-      installBlockingRc,
-      installSockRc,
+      installRc,
       initialPoll,
-      wakeReadable: (wakePoll & POSIX_POLLIN) !== 0,
-      drainedPos: drained >= 1,
       maskPeek,
       maskClear,
       maskAfterClear,
-      closedPeerMask,
-      installPidfdRejectedRc,
-      efdWakeOk,
-      efdMask,
-      efdAfterClear,
-      installDisabledRc,
-      disabledMask,
-      disabledAfterClear,
+      intMask,
+      intAfterClear,
     }),
   );
   process.exit(0);
@@ -2606,24 +2494,13 @@ int main(int argc, char **argv) {
         const sigLatchRes = await execFileAsync(outExe, ["child-signal-latch"]);
         expect(sigLatchRes.stderr).toBe("");
         expect(JSON.parse(sigLatchRes.stdout.trim())).toEqual({
-          installReadOnlyRc: -E.EBADF,
-          installPipeRejectedRc: -E.EINVAL,
-          installBlockingRc: -E.EINVAL,
-          installSockRc: 0,
+          installRc: 0,
           initialPoll: 0,
-          wakeReadable: true,
-          drainedPos: true,
           maskPeek: POSIX_SIG_LATCH_TERM | POSIX_SIG_LATCH_HUP,
           maskClear: POSIX_SIG_LATCH_TERM | POSIX_SIG_LATCH_HUP,
           maskAfterClear: 0,
-          closedPeerMask: POSIX_SIG_LATCH_HUP,
-          installPidfdRejectedRc: isLinux ? -E.EINVAL : 0,
-          efdWakeOk: isLinux,
-          efdMask: isLinux ? POSIX_SIG_LATCH_INT : 0,
-          efdAfterClear: 0,
-          installDisabledRc: 0,
-          disabledMask: POSIX_SIG_LATCH_TERM,
-          disabledAfterClear: 0,
+          intMask: POSIX_SIG_LATCH_INT,
+          intAfterClear: 0,
         });
       } finally {
         await rm(dir, { recursive: true, force: true });

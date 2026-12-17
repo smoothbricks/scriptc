@@ -649,8 +649,8 @@ export declare function posixWaitFdOrPidExit(
   pid: ChildPid,
   timeoutMs: Int32,
 ): NoThrow<Int32>;
-/** Installs async-signal-safe `SA_RESTART` latch handlers for `SIGHUP`, `SIGINT`, and `SIGTERM` with optional `SIGPIPE`-safe non-blocking wake descriptor (socket such as `UnixDgramFd`/`UnixSocketFd` or Linux `EventFd`, internally duplicated with `FD_CLOEXEC`, or `-1` to disable wake writes). Rejects pipes/files/blocking descriptors with `-EINVAL`. Returns `0` or `-errno`. */
-export declare function posixSignalLatchInstall(wakeWriteFd: PosixFd | -1): NoThrow<Int32>;
+/** Installs async-signal-safe `SA_RESTART` atomic latch handlers for `SIGHUP`, `SIGINT`, and `SIGTERM`. Returns `0` or `-errno`. */
+export declare function posixSignalLatchInstall(): NoThrow<Int32>;
 /** Reads the latched `POSIX_SIG_LATCH_*` signal bitmask (`0..7`), atomically clearing it when `clear !== 0`. Returns bitmask or `-errno`. */
 export declare function posixSignalLatchPoll(clear: Int32): NoThrow<Int32>;
 /** Sends `sig` to `pid` (`kill(2)`). Returns `0` or `-errno`. */
