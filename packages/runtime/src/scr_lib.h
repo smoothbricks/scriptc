@@ -1078,6 +1078,7 @@ double scr_posix_verify_unix_socket_fd(double raw_fd);
 double scr_posix_verify_unix_listener_fd(double raw_fd);
 double scr_posix_verify_shared_mem_fd(double raw_fd);
 double scr_posix_verify_lock_fd(double raw_fd);
+double scr_posix_verify_tcp_listener_fd(double raw_fd);
 double scr_posix_close(double fd);
 double scr_posix_dup(double fd);
 double scr_posix_set_cloexec(double fd, double cloexec);
@@ -1089,10 +1090,17 @@ double scr_posix_pipe_cloexec(ScrBytes *out_fds2);
 double scr_posix_open_file(ScrStr *path, double flags, double mode);
 double scr_posix_unlink(ScrStr *path);
 double scr_posix_chmod(ScrStr *path, double mode);
+double scr_posix_ftruncate(double fd, double length);
 double scr_posix_geteuid(void);
 double scr_posix_getegid(void);
 double scr_posix_getpid(void);
 double scr_posix_socketpair_unix(ScrBytes *out_fds2);
+double scr_posix_socketpair_unix_dgram(ScrBytes *out_fds2);
+double scr_posix_sendto_unix_dgram(ScrStr *target, ScrBytes *payload, double offset, double length);
+double scr_posix_bind_tcp_listener(ScrStr *host, double port, double backlog);
+double scr_posix_getsockname_tcp(double fd, ScrBytes *out_addr_buf, ScrBytes *out_port1);
+double scr_posix_eventfd_create(void);
+double scr_posix_pidfd_open(double pid);
 double scr_posix_bind_unix_listener(ScrStr *path, double mode_octal, double backlog);
 double scr_posix_connect_unix(ScrStr *path, double nonblock);
 double scr_posix_accept_unix(double listener, ScrBytes *out_peer_uid_pid2);
@@ -1117,5 +1125,7 @@ double scr_posix_wait_pid_exit(double pid, double timeout_ms, ScrBytes *out_stat
 double scr_posix_kill(double pid, double sig);
 double scr_posix_exec_replace(ScrStr *program, ScrBytes *argv_nul, double argv_count,
                               ScrBytes *inherit_fds, double inherit_count);
+double scr_posix_argv_raw(ScrBytes *dst, ScrBytes *out_argc1);
+double scr_posix_getenv(ScrStr *name, ScrBytes *dst);
 
 #endif /* SCR_LIB_H */

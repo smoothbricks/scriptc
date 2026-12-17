@@ -146,7 +146,8 @@ export const POSIX_SIGKILL = 9;
 export const POSIX_SIGPIPE = 13;
 export const POSIX_SIGALRM = 14;
 export const POSIX_SIGTERM = 15;
-export const POSIX_SIGUSR1 = typeof process !== "undefined" && process.platform === "darwin" ? 30 : 10;
+export const POSIX_SIGUSR1 =
+  typeof process !== "undefined" && process.platform === "darwin" ? 30 : 10;
 
 export const POSIX_STDIN_FD = 0;
 export const POSIX_STDOUT_FD = 1;
@@ -189,6 +190,9 @@ export function posixVerifySharedMemFd(_rawFd) {
 export function posixVerifyLockFd(_rawFd) {
   return noPosixIntrinsic("posixVerifyLockFd");
 }
+export function posixVerifyTcpListenerFd(_rawFd) {
+  return noPosixIntrinsic("posixVerifyTcpListenerFd");
+}
 
 export function posixClose(_fd) {
   return noPosixIntrinsic("posixClose");
@@ -223,6 +227,9 @@ export function posixUnlink(_path) {
 export function posixChmod(_path, _mode) {
   return noPosixIntrinsic("posixChmod");
 }
+export function posixFtruncate(_fd, _length) {
+  return noPosixIntrinsic("posixFtruncate");
+}
 export function posixGeteuid() {
   return noPosixIntrinsic("posixGeteuid");
 }
@@ -234,6 +241,24 @@ export function posixGetpid() {
 }
 export function posixSocketpairUnix(_outFds2) {
   return noPosixIntrinsic("posixSocketpairUnix");
+}
+export function posixSocketpairUnixDgram(_outFds2) {
+  return noPosixIntrinsic("posixSocketpairUnixDgram");
+}
+export function posixSendtoUnixDgram(_target, _payload, _offset, _length) {
+  return noPosixIntrinsic("posixSendtoUnixDgram");
+}
+export function posixBindTcpListener(_host, _port, _backlog) {
+  return noPosixIntrinsic("posixBindTcpListener");
+}
+export function posixGetsocknameTcp(_fd, _outAddrBuf, _outPort1) {
+  return noPosixIntrinsic("posixGetsocknameTcp");
+}
+export function posixEventfdCreate() {
+  return noPosixIntrinsic("posixEventfdCreate");
+}
+export function posixPidfdOpen(_pid) {
+  return noPosixIntrinsic("posixPidfdOpen");
 }
 export function posixBindUnixListener(_path, _modeOctal, _backlog) {
   return noPosixIntrinsic("posixBindUnixListener");
@@ -303,6 +328,12 @@ export function posixKill(_pid, _sig) {
 }
 export function posixExecReplace(_program, _argvNul, _argvCount, _inheritFds, _inheritCount) {
   return noPosixIntrinsic("posixExecReplace");
+}
+export function posixArgvRaw(_dst, _outArgc1) {
+  return noPosixIntrinsic("posixArgvRaw");
+}
+export function posixGetenv(_name, _dst) {
+  return noPosixIntrinsic("posixGetenv");
 }
 
 export class LifetimeRegion {

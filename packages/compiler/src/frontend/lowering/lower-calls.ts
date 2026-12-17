@@ -17738,6 +17738,7 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
   ["posixVerifyUnixListenerFd", { fn: "posix.verifyUnixListenerFd", argTypes: [F64], result: F64 }],
   ["posixVerifySharedMemFd", { fn: "posix.verifySharedMemFd", argTypes: [F64], result: F64 }],
   ["posixVerifyLockFd", { fn: "posix.verifyLockFd", argTypes: [F64], result: F64 }],
+  ["posixVerifyTcpListenerFd", { fn: "posix.verifyTcpListenerFd", argTypes: [F64], result: F64 }],
   ["posixClose", { fn: "posix.close", argTypes: [F64], result: F64 }],
   ["posixDup", { fn: "posix.dup", argTypes: [F64], result: F64 }],
   ["posixSetCloexec", { fn: "posix.setCloexec", argTypes: [F64, F64], result: F64 }],
@@ -17749,10 +17750,29 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
   ["posixOpenFile", { fn: "posix.openFile", argTypes: [STRING, F64, F64], result: F64 }],
   ["posixUnlink", { fn: "posix.unlink", argTypes: [STRING], result: F64 }],
   ["posixChmod", { fn: "posix.chmod", argTypes: [STRING, F64], result: F64 }],
+  ["posixFtruncate", { fn: "posix.ftruncate", argTypes: [F64, F64], result: F64 }],
   ["posixGeteuid", { fn: "posix.geteuid", argTypes: [], result: F64 }],
   ["posixGetegid", { fn: "posix.getegid", argTypes: [], result: F64 }],
   ["posixGetpid", { fn: "posix.getpid", argTypes: [], result: F64 }],
   ["posixSocketpairUnix", { fn: "posix.socketpairUnix", argTypes: [BYTES_I32], result: F64 }],
+  [
+    "posixSocketpairUnixDgram",
+    { fn: "posix.socketpairUnixDgram", argTypes: [BYTES_I32], result: F64 },
+  ],
+  [
+    "posixSendtoUnixDgram",
+    { fn: "posix.sendtoUnixDgram", argTypes: [STRING, BYTES_U8, F64, F64], result: F64 },
+  ],
+  [
+    "posixBindTcpListener",
+    { fn: "posix.bindTcpListener", argTypes: [STRING, F64, F64], result: F64 },
+  ],
+  [
+    "posixGetsocknameTcp",
+    { fn: "posix.getsocknameTcp", argTypes: [F64, BYTES_U8, BYTES_I32], result: F64 },
+  ],
+  ["posixEventfdCreate", { fn: "posix.eventfdCreate", argTypes: [], result: F64 }],
+  ["posixPidfdOpen", { fn: "posix.pidfdOpen", argTypes: [F64], result: F64 }],
   [
     "posixBindUnixListener",
     { fn: "posix.bindUnixListener", argTypes: [STRING, F64, F64], result: F64 },
@@ -17796,6 +17816,8 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
     "posixExecReplace",
     { fn: "posix.execReplace", argTypes: [STRING, BYTES_U8, F64, BYTES_I32, F64], result: F64 },
   ],
+  ["posixArgvRaw", { fn: "posix.argvRaw", argTypes: [BYTES_U8, BYTES_I32], result: F64 }],
+  ["posixGetenv", { fn: "posix.getenv", argTypes: [STRING, BYTES_U8], result: F64 }],
 ]);
 
 function lowerExperimentalPosixCall(

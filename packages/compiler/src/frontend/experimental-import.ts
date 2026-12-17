@@ -82,6 +82,7 @@ export type ExperimentalMember =
   | "posixVerifyUnixListenerFd"
   | "posixVerifySharedMemFd"
   | "posixVerifyLockFd"
+  | "posixVerifyTcpListenerFd"
   | "posixClose"
   | "posixDup"
   | "posixSetCloexec"
@@ -93,10 +94,17 @@ export type ExperimentalMember =
   | "posixOpenFile"
   | "posixUnlink"
   | "posixChmod"
+  | "posixFtruncate"
   | "posixGeteuid"
   | "posixGetegid"
   | "posixGetpid"
   | "posixSocketpairUnix"
+  | "posixSocketpairUnixDgram"
+  | "posixSendtoUnixDgram"
+  | "posixBindTcpListener"
+  | "posixGetsocknameTcp"
+  | "posixEventfdCreate"
+  | "posixPidfdOpen"
   | "posixBindUnixListener"
   | "posixConnectUnix"
   | "posixAcceptUnix"
@@ -113,7 +121,9 @@ export type ExperimentalMember =
   | "posixWaitpidNonblock"
   | "posixWaitPidExit"
   | "posixKill"
-  | "posixExecReplace";
+  | "posixExecReplace"
+  | "posixArgvRaw"
+  | "posixGetenv";
 
 const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
   string,
@@ -193,6 +203,7 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "posixVerifyUnixListenerFd",
       "posixVerifySharedMemFd",
       "posixVerifyLockFd",
+      "posixVerifyTcpListenerFd",
       "posixClose",
       "posixDup",
       "posixSetCloexec",
@@ -204,10 +215,17 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "posixOpenFile",
       "posixUnlink",
       "posixChmod",
+      "posixFtruncate",
       "posixGeteuid",
       "posixGetegid",
       "posixGetpid",
       "posixSocketpairUnix",
+      "posixSocketpairUnixDgram",
+      "posixSendtoUnixDgram",
+      "posixBindTcpListener",
+      "posixGetsocknameTcp",
+      "posixEventfdCreate",
+      "posixPidfdOpen",
       "posixBindUnixListener",
       "posixConnectUnix",
       "posixAcceptUnix",
@@ -225,6 +243,8 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "posixWaitPidExit",
       "posixKill",
       "posixExecReplace",
+      "posixArgvRaw",
+      "posixGetenv",
     ] satisfies readonly ExperimentalMember[]
   ).map((member) => [member, member]),
 );

@@ -372,6 +372,12 @@ export type PosixFd = Int32 & PosixBrand<"PosixFd">;
 export type UnixSocketFd = Int32 & PosixBrand<"PosixFd" | "UnixSocketFd">;
 /** Branded bound/listening Unix domain socket descriptor. */
 export type UnixListenerFd = Int32 & PosixBrand<"PosixFd" | "UnixListenerFd">;
+/** Branded Unix domain datagram socket descriptor (`AF_UNIX` `SOCK_DGRAM`). */
+export type UnixDgramFd = Int32 & PosixBrand<"PosixFd" | "UnixDgramFd">;
+/** Branded bound/listening TCP socket descriptor (`AF_INET` or `AF_INET6` `SOCK_STREAM`). */
+export type TcpListenerFd = Int32 & PosixBrand<"PosixFd" | "TcpListenerFd">;
+/** Branded Linux `eventfd(2)` counter descriptor. */
+export type EventFd = Int32 & PosixBrand<"PosixFd" | "EventFd">;
 /** Branded mappable regular/memfd shared-memory file descriptor with non-zero backing extent. */
 export type SharedMemFd = Int32 & PosixBrand<"PosixFd" | "SharedMemFd">;
 /** Branded advisory-lock file descriptor. */
@@ -477,6 +483,8 @@ export declare function posixVerifyUnixListenerFd(
 export declare function posixVerifySharedMemFd(rawFd: Int32): NoThrow<SharedMemFd | PosixErrno>;
 /** Kernel-verified admission for a regular advisory-lock file descriptor (`S_ISREG`). Returns `LockFd` or `-EINVAL`/`-EBADF`. */
 export declare function posixVerifyLockFd(rawFd: Int32): NoThrow<LockFd | PosixErrno>;
+/** Kernel-verified admission for a listening TCP socket descriptor (`getsockname` `AF_INET`/`AF_INET6`, `SO_TYPE === SOCK_STREAM`, `SO_ACCEPTCONN !== 0`). Returns `TcpListenerFd` or `-EBADF`/`-ENOTSOCK`/`-EINVAL`. */
+export declare function posixVerifyTcpListenerFd(rawFd: Int32): NoThrow<TcpListenerFd | PosixErrno>;
 
 /** Closes `fd`. Returns `0` on success or `-errno` on failure. */
 export declare function posixClose(fd: PosixFd): NoThrow<Int32>;
@@ -514,6 +522,8 @@ export declare function posixOpenFile(
 export declare function posixUnlink(path: PosixAbsPath): NoThrow<Int32>;
 /** Changes permissions of `path` to `mode`. Returns `0` or `-errno`. */
 export declare function posixChmod(path: PosixAbsPath, mode: Int32): NoThrow<Int32>;
+/** Truncates or extends the file referenced by `fd` to `length` bytes (`ftruncate(2)`). Rejects negative `length` with `-EINVAL`. Returns `0` or `-errno`. */
+export declare function posixFtruncate(fd: PosixFd, length: Int32): NoThrow<Int32>;
 /** Returns effective user ID (`geteuid(2)` as unsigned uint32 `0..0xffffffff`), or `-ENOSYS` on non-POSIX targets. */
 export declare function posixGeteuid(): NoThrow<number>;
 /** Returns effective group ID (`getegid(2)` as unsigned uint32 `0..0xffffffff`), or `-ENOSYS` on non-POSIX targets. */
@@ -523,6 +533,31 @@ export declare function posixGetpid(): NoThrow<Int32>;
 
 /** Creates an `AF_UNIX` `SOCK_STREAM` `CLOEXEC | NONBLOCK` socket pair into `outFds2`. Returns `0` or `-errno`. */
 export declare function posixSocketpairUnix(outFds2: Int32Array): NoThrow<Int32>;
+/** Creates an `AF_UNIX` `SOCK_DGRAM` `CLOEXEC | NONBLOCK` socket pair into `outFds2`. Returns `0` or `-errno`. */
+export declare function posixSocketpairUnixDgram(outFds2: Int32Array): NoThrow<Int32>;
+/** Sends a single `AF_UNIX` `SOCK_DGRAM` datagram (`MSG_NOSIGNAL | MSG_DONTWAIT`, `SO_NOSIGPIPE` on Darwin) to `target` (filesystem path or Linux `@abstract` namespace) via a short-lived `CLOEXEC` socket. Returns bytes sent or `-errno`. */
+export declare function posixSendtoUnixDgram(
+  target: string,
+  payload: Uint8Array,
+  offset: Int32,
+  length: Int32,
+): NoThrow<Int32>;
+/** Binds and listens on a TCP `SOCK_STREAM` `CLOEXEC | NONBLOCK` socket on literal IPv4 or IPv6 `host` and `port` (`0..65535`) with `SO_REUSEADDR = 1` (and `IPV6_V6ONLY = 1` for `AF_INET6`). Returns `TcpListenerFd` or `-errno`. */
+export declare function posixBindTcpListener(
+  host: string,
+  port: Int32,
+  backlog: Int32,
+): NoThrow<TcpListenerFd | PosixErrno>;
+/** Reads the local bound IP address and host-order port of `fd` via `getsockname(2)`, writing ASCII `inet_ntop` bytes into `outAddrBuf` and port into `outPort1[0]`. Returns address byte length, `-ERANGE` if buffers are too small, or `-errno`. */
+export declare function posixGetsocknameTcp(
+  fd: TcpListenerFd,
+  outAddrBuf: Uint8Array,
+  outPort1: Int32Array,
+): NoThrow<Int32>;
+/** Creates a Linux `eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)` descriptor. Returns `EventFd` or `-ENOSYS` on non-Linux targets. */
+export declare function posixEventfdCreate(): NoThrow<EventFd | PosixErrno>;
+/** Opens a Linux process descriptor via `pidfd_open(pid, 0)`. Returns `PidFd` or `-ENOSYS` on non-Linux targets. */
+export declare function posixPidfdOpen(pid: ChildPid): NoThrow<PidFd | PosixErrno>;
 /** Binds and listens on an `AF_UNIX` `SOCK_STREAM` `CLOEXEC | NONBLOCK` socket at `path`. If `modeOctal > 0`, applies `chmod`. Returns `UnixListenerFd` or `-errno`. */
 export declare function posixBindUnixListener(
   path: PosixAbsPath,
@@ -611,3 +646,7 @@ export declare function posixExecReplace(
   inheritFds: Int32Array,
   inheritCount: Int32,
 ): NoThrow<Int32>;
+/** Writes exact NUL-terminated raw OS `argv` bytes (`argv[0]\0...argv[argc-1]\0`) into `dst` and sets `outArgc1[0] = argc`. When `dst.length === 0`, probes required byte length `>= 0` while still writing `outArgc1[0]`. Returns total bytes written, `-ERANGE` if `0 < dst.length < required`, or `-errno`. */
+export declare function posixArgvRaw(dst: Uint8Array, outArgc1: Int32Array): NoThrow<Int32>;
+/** Looks up environment variable `name` via `getenv(3)` (rejecting empty or NUL-containing `name` with `-EINVAL`). Returns `-ENOENT` if unset, exact byte length when `dst.length === 0`, `-ERANGE` if `dst.length < valLen`, or copies value bytes into `dst` and returns `valLen`. */
+export declare function posixGetenv(name: string, dst: Uint8Array): NoThrow<Int32>;
