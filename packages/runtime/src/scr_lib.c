@@ -20132,7 +20132,31 @@ double scr_posix_verify_unix_socket_fd(double raw_fd_d) {
   struct sockaddr_storage peer;
   socklen_t peerlen = (socklen_t)sizeof peer;
   memset(&peer, 0, sizeof peer);
-  if (getpeername(fd, (struct sockaddr *)&peer, &peerlen) != 0) return -(double)errno;
+  if (getpeername(fd, (struct sockaddr *)&peer, &peerlen) != 0) {
+    int gperr = errno;
+#if defined(__APPLE__)
+    /* On Darwin, once the peer of a connected AF_UNIX SOCK_STREAM socket
+     * (socketpair or accepted/connected stream) closes, getpeername() fails
+     * with EINVAL (or ENOTCONN while disconnecting) instead of succeeding as
+     * on Linux. Inspect kernel socket state via proc_pidfdinfo so a
+     * peer-closed stream socket is still admitted (letting the caller observe
+     * EOF on recvmsg), while a never-connected socket(AF_UNIX, SOCK_STREAM, 0)
+     * has soi_state == 0 and is still rejected with -ENOTCONN. */
+    if (gperr == EINVAL || gperr == ENOTCONN) {
+      struct socket_fdinfo si;
+      memset(&si, 0, sizeof si);
+      int n = proc_pidfdinfo(getpid(), fd, PROC_PIDFDSOCKETINFO, &si, (int)sizeof si);
+      if (n == (int)sizeof si && si.psi.soi_family == AF_UNIX &&
+          si.psi.soi_type == SOCK_STREAM && (si.psi.soi_options & SO_ACCEPTCONN) == 0 &&
+          (si.psi.soi_state & (SOI_S_ISCONNECTED | SOI_S_ISDISCONNECTING |
+                               SOI_S_ISDISCONNECTED | SOI_S_CANTSENDMORE |
+                               SOI_S_CANTRCVMORE)) != 0) {
+        return (double)fd;
+      }
+    }
+#endif
+    return -(double)gperr;
+  }
   if (peerlen < (socklen_t)sizeof(sa_family_t) || peer.ss_family != AF_UNIX) return -(double)EINVAL;
   return (double)fd;
 }
