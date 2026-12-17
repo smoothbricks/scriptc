@@ -19887,10 +19887,12 @@ typedef struct {
   bool have_tgid;
   bool have_pid;
   bool have_ppid;
-  bool duplicate;
+  bool have_nspid;
+  bool invalid;
   int32_t tgid;
   int32_t pid;
   int32_t ppid;
+  int32_t nspid;
 } ScrProcStatusIds;
 
 static bool scr_posix_parse_proc_status_id(const char *line, const char *prefix,
@@ -19911,73 +19913,76 @@ static bool scr_posix_parse_proc_status_id(const char *line, const char *prefix,
   return true;
 }
 
-static void scr_posix_consume_proc_status_line(const char *line, ScrProcStatusIds *ids) {
+static void scr_posix_consume_proc_status_line(const char *line, ScrProcStatusIds *ids,
+                                               bool check_nspid) {
   int32_t val = 0;
-  if (scr_posix_parse_proc_status_id(line, "Tgid:", 5, &val)) {
-    if (ids->have_tgid) ids->duplicate = true;
+  if (strncmp(line, "Tgid:", 5) == 0) {
+    if (ids->have_tgid || !scr_posix_parse_proc_status_id(line, "Tgid:", 5, &val)) {
+      ids->invalid = true;
+      return;
+    }
     ids->have_tgid = true;
     ids->tgid = val;
-  } else if (scr_posix_parse_proc_status_id(line, "Pid:", 4, &val)) {
-    if (ids->have_pid) ids->duplicate = true;
+  } else if (strncmp(line, "Pid:", 4) == 0) {
+    if (ids->have_pid || !scr_posix_parse_proc_status_id(line, "Pid:", 4, &val)) {
+      ids->invalid = true;
+      return;
+    }
     ids->have_pid = true;
     ids->pid = val;
-  } else if (scr_posix_parse_proc_status_id(line, "PPid:", 5, &val)) {
-    if (ids->have_ppid) ids->duplicate = true;
+  } else if (strncmp(line, "PPid:", 5) == 0) {
+    if (ids->have_ppid || !scr_posix_parse_proc_status_id(line, "PPid:", 5, &val)) {
+      ids->invalid = true;
+      return;
+    }
     ids->have_ppid = true;
     ids->ppid = val;
+  } else if (check_nspid && strncmp(line, "NSpid:", 6) == 0) {
+    if (ids->have_nspid || !scr_posix_parse_proc_status_id(line, "NSpid:", 6, &val)) {
+      ids->invalid = true;
+      return;
+    }
+    ids->have_nspid = true;
+    ids->nspid = val;
   }
 }
 
-static int scr_posix_verify_linux_direct_child(int32_t pid) {
-  char path[64];
-  int n = snprintf(path, sizeof path, "/proc/%d/status", (int)pid);
-  if (n <= 0 || (size_t)n >= sizeof path) return -EINVAL;
-  int fd;
-  do {
-    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-  } while (fd < 0 && errno == EINTR);
-  if (fd < 0) return (errno == ENOENT || errno == ESRCH) ? -ECHILD : -errno;
+static bool scr_posix_proc_status_done(const ScrProcStatusIds *ids, bool check_nspid) {
+  if (ids->invalid) return true;
+  if (check_nspid) return ids->have_pid && ids->have_nspid;
+  return ids->have_tgid && ids->have_pid && ids->have_ppid;
+}
 
-  struct statfs sfs;
-  if (fstatfs(fd, &sfs) != 0 || (unsigned long)sfs.f_type != 0x9fa0UL) {
-    close(fd);
-    return -ECHILD;
-  }
-
-  ScrProcStatusIds ids;
-  memset(&ids, 0, sizeof ids);
+static int scr_posix_read_proc_status(int fd, bool check_nspid, ScrProcStatusIds *ids) {
+  memset(ids, 0, sizeof *ids);
   char buf[1024];
   char line[128];
   size_t line_len = 0;
   bool line_overflow = false;
-  int read_err = 0;
 
   for (;;) {
     ssize_t r;
     do {
       r = read(fd, buf, sizeof buf);
     } while (r < 0 && errno == EINTR);
-    if (r < 0) {
-      read_err = errno;
-      break;
-    }
+    if (r < 0) return (errno == ENOENT || errno == ESRCH) ? -ECHILD : -errno;
     if (r == 0) {
       if (line_len > 0 && !line_overflow) {
         line[line_len] = '\0';
-        scr_posix_consume_proc_status_line(line, &ids);
+        scr_posix_consume_proc_status_line(line, ids, check_nspid);
       }
-      break;
+      return 0;
     }
     for (ssize_t i = 0; i < r; i++) {
       char ch = buf[i];
       if (ch == '\n') {
         if (!line_overflow) {
           line[line_len] = '\0';
-          scr_posix_consume_proc_status_line(line, &ids);
+          scr_posix_consume_proc_status_line(line, ids, check_nspid);
         }
         line_len = 0;
         line_overflow = false;
-        if (ids.duplicate || (ids.have_tgid && ids.have_pid && ids.have_ppid)) break;
+        if (scr_posix_proc_status_done(ids, check_nspid)) return 0;
       } else if (ch == '\0') {
         line_overflow = true;
       } else if (!line_overflow) {
@@ -19988,13 +19993,94 @@ static int scr_posix_verify_linux_direct_child(int32_t pid) {
         }
       }
     }
-    if (ids.duplicate || (ids.have_tgid && ids.have_pid && ids.have_ppid)) break;
+  }
+}
+
+static int scr_posix_open_proc_status_at(int proc_fd, dev_t proc_dev, const char *rel_path) {
+  int fd;
+  do {
+    fd = openat(proc_fd, rel_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  } while (fd < 0 && errno == EINTR);
+  if (fd < 0) return (errno == ENOENT || errno == ESRCH) ? -ECHILD : -errno;
+
+  struct statfs sfs;
+  struct stat st;
+  if (fstatfs(fd, &sfs) != 0 || (unsigned long)sfs.f_type != 0x9fa0UL ||
+      fstat(fd, &st) != 0 || st.st_dev != proc_dev) {
+    close(fd);
+    return -ECHILD;
+  }
+  return fd;
+}
+
+static int scr_posix_verify_linux_direct_child(int32_t pid) {
+  int proc_fd;
+  do {
+    proc_fd = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  } while (proc_fd < 0 && errno == EINTR);
+  if (proc_fd < 0) return (errno == ENOENT || errno == ESRCH) ? -ECHILD : -errno;
+
+  struct statfs proc_sfs;
+  struct stat proc_st;
+  if (fstatfs(proc_fd, &proc_sfs) != 0 || (unsigned long)proc_sfs.f_type != 0x9fa0UL ||
+      fstat(proc_fd, &proc_st) != 0) {
+    close(proc_fd);
+    return -ECHILD;
   }
 
-  close(fd);
-  if (read_err != 0) return (read_err == ENOENT || read_err == ESRCH) ? -ECHILD : -read_err;
-  if (ids.duplicate || !ids.have_tgid || !ids.have_pid || !ids.have_ppid) return -ECHILD;
-  if (ids.tgid != pid || ids.pid != pid || ids.ppid != (int32_t)getpid()) return -ECHILD;
+  int32_t self_pid = (int32_t)getpid();
+  char expected_self[32];
+  int expected_len = snprintf(expected_self, sizeof expected_self, "%d", (int)self_pid);
+  if (expected_len <= 0 || (size_t)expected_len >= sizeof expected_self) {
+    close(proc_fd);
+    return -ECHILD;
+  }
+  char self_link[32];
+  ssize_t link_n = readlinkat(proc_fd, "self", self_link, sizeof self_link);
+  if (link_n != (ssize_t)expected_len ||
+      memcmp(self_link, expected_self, (size_t)expected_len) != 0) {
+    close(proc_fd);
+    return -ECHILD;
+  }
+
+  int self_fd = scr_posix_open_proc_status_at(proc_fd, proc_st.st_dev, "self/status");
+  if (self_fd < 0) {
+    close(proc_fd);
+    return self_fd;
+  }
+  ScrProcStatusIds self_ids;
+  int rc = scr_posix_read_proc_status(self_fd, true, &self_ids);
+  close(self_fd);
+  if (rc != 0) {
+    close(proc_fd);
+    return rc;
+  }
+  if (self_ids.invalid || !self_ids.have_pid || !self_ids.have_nspid ||
+      self_ids.pid != self_pid || self_ids.nspid != self_pid) {
+    close(proc_fd);
+    return -ECHILD;
+  }
+
+  char child_rel[64];
+  int n = snprintf(child_rel, sizeof child_rel, "%d/status", (int)pid);
+  if (n <= 0 || (size_t)n >= sizeof child_rel) {
+    close(proc_fd);
+    return -EINVAL;
+  }
+  int child_fd = scr_posix_open_proc_status_at(proc_fd, proc_st.st_dev, child_rel);
+  close(proc_fd);
+  if (child_fd < 0) return child_fd;
+
+  ScrProcStatusIds child_ids;
+  rc = scr_posix_read_proc_status(child_fd, false, &child_ids);
+  close(child_fd);
+  if (rc != 0) return rc;
+  if (child_ids.invalid || !child_ids.have_tgid || !child_ids.have_pid || !child_ids.have_ppid) {
+    return -ECHILD;
+  }
+  if (child_ids.tgid != pid || child_ids.pid != pid || child_ids.ppid != self_pid) {
+    return -ECHILD;
+  }
   return 0;
 }
 #endif
@@ -20010,9 +20096,9 @@ double scr_posix_adopt_child_pid(double raw_pid_d) {
 #elif defined(__APPLE__)
   struct proc_bsdinfo info;
   memset(&info, 0, sizeof info);
-  int ret = proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, &info, (int)sizeof info);
+  int ret = proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 1, &info, (int)sizeof info);
   if (ret != (int)sizeof info || info.pbi_pid != (uint32_t)pid ||
-      info.pbi_ppid != (uint32_t)getpid()) {
+      info.pbi_ppid != (uint32_t)getpid() || (info.pbi_flags & PROC_FLAG_TRACED) != 0) {
     return -(double)ECHILD;
   }
 #else
