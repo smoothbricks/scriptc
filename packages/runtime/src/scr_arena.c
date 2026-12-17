@@ -44,7 +44,7 @@ static _Atomic(int) scr_arena_thp_state; /* 0 undecided, 1 allowed, 2 off */
 static bool scr_arena_thp_madvise_allowed(void) {
   int s = atomic_load_explicit(&scr_arena_thp_state, memory_order_relaxed);
   if (s != 0) return s == 1;
-  bool ok = scr_thp_madvise_allowed_env(scr_getenv("SCRIPTC_THP"));
+  bool ok = scr_thp_madvise_allowed();
   atomic_store_explicit(&scr_arena_thp_state, ok ? 1 : 2, memory_order_relaxed);
   return ok;
 }

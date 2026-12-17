@@ -56,14 +56,17 @@ test.each([
       "-o",
       binary,
     ]);
+    const testEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ASAN_OPTIONS: "halt_on_error=1",
+      TSAN_OPTIONS: "halt_on_error=1",
+      UBSAN_OPTIONS: "halt_on_error=1",
+    };
+    delete testEnv.GLIBC_TUNABLES;
+    delete testEnv.SCRIPTC_THP;
+    Object.assign(testEnv, extraEnv);
     const result = await exec(binary, [], {
-      env: {
-        ...process.env,
-        ASAN_OPTIONS: "halt_on_error=1",
-        TSAN_OPTIONS: "halt_on_error=1",
-        UBSAN_OPTIONS: "halt_on_error=1",
-        ...extraEnv,
-      },
+      env: testEnv,
     });
     expect(result.stdout).toBe(`allocator checks passed: ${mode}\n`);
     // A grow whose new run cannot be mapped reports it and recovers; the

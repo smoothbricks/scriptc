@@ -3571,12 +3571,11 @@ static bool scr_text_huge_pages_done;
 __attribute__((constructor)) static void scr_text_huge_pages(void) {
   if (scr_text_huge_pages_done) return;
   scr_text_huge_pages_done = true;
-  if (!scr_thp_madvise_allowed_env(getenv("SCRIPTC_THP"))) return;
   uintptr_t range[2] = {0, 0};
   (void)dl_iterate_phdr(scr_text_segment, range);
   uintptr_t lo = (range[0] + SCR_TEXT_HUGE_PAGE - 1) & ~(SCR_TEXT_HUGE_PAGE - 1);
   uintptr_t hi = range[1] & ~(SCR_TEXT_HUGE_PAGE - 1);
-  if (hi > lo) (void)madvise((void *)lo, hi - lo, MADV_HUGEPAGE);
+  if (hi > lo && scr_thp_madvise_allowed()) (void)madvise((void *)lo, hi - lo, MADV_HUGEPAGE);
 }
 __attribute__((section(".preinit_array"), used)) static void (*const scr_text_huge_pages_entry)(void) =
     scr_text_huge_pages;

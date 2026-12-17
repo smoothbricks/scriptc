@@ -53,7 +53,7 @@ static int scr_text_segment(struct dl_phdr_info *info, size_t size, void *data) 
 /* Whether anonymous memory advised MADV_HUGEPAGE gets huge pages without
  * synchronous direct compaction stalls. */
 static bool scr_text_thp_allowed(void) {
-  return scr_thp_madvise_allowed_env(getenv("SCRIPTC_THP"));
+  return scr_thp_madvise_allowed();
 }
 
 __attribute__((constructor)) static void scr_text_large_pages(void) {

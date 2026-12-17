@@ -12,7 +12,10 @@
  *
  * Therefore, by default, the runtime only issues MADV_HUGEPAGE when THP is
  * enabled ([always] or [madvise]) AND defrag is non-stalling ([defer] or
- * [never]). SCRIPTC_THP overrides this policy:
+ * [never]). Process-wide SCRIPTC_THP (read directly from /proc/self/environ,
+ * so it works in .preinit_array before glibc initializes __environ, never
+ * touches getenv()/env locks, and is unaffected by worker-local environments)
+ * overrides this policy:
  *   - "0" / "off" / "never": never issue MADV_HUGEPAGE.
  *   - "1" / "on" / "always" / "force": issue MADV_HUGEPAGE whenever kernel THP
  *     is enabled ([always] or [madvise]), even if defrag compacts synchronously.
@@ -57,18 +60,24 @@ static inline bool scr_thp_defrag_sync_stall(char defrag) {
   return defrag != 'd' && defrag != 'n';
 }
 
-/* Pure policy decision given parsed kernel modes and SCRIPTC_THP value. */
+/* Parses SCRIPTC_THP override: -1 (explicit off), +1 (explicit force), 0 (auto). */
+static inline int scr_thp_parse_env(const char *env) {
+  if (!env || env[0] == '\0') return 0;
+  if (strcmp(env, "0") == 0 || strcmp(env, "off") == 0 || strcmp(env, "never") == 0)
+    return -1;
+  if (strcmp(env, "1") == 0 || strcmp(env, "on") == 0 || strcmp(env, "always") == 0 ||
+      strcmp(env, "force") == 0)
+    return 1;
+  return 0;
+}
+
+/* Single authoritative pure policy decision given parsed kernel modes and
+ * SCRIPTC_THP value. */
 static inline bool scr_thp_madvise_allowed_from(char enabled, char defrag, const char *env) {
-  if (env && env[0] != '\0') {
-    if (strcmp(env, "0") == 0 || strcmp(env, "off") == 0 || strcmp(env, "never") == 0)
-      return false;
-  }
+  int ov = scr_thp_parse_env(env);
+  if (ov < 0) return false;
   if (enabled != 'a' && enabled != 'm') return false;
-  if (env && env[0] != '\0') {
-    if (strcmp(env, "1") == 0 || strcmp(env, "on") == 0 || strcmp(env, "always") == 0 ||
-        strcmp(env, "force") == 0)
-      return true;
-  }
+  if (ov > 0) return true;
   return !scr_thp_defrag_sync_stall(defrag);
 }
 
@@ -77,26 +86,92 @@ static inline bool scr_thp_madvise_allowed_from(char enabled, char defrag, const
 #include <fcntl.h>
 #include <unistd.h>
 
-/* Reads a short sysfs attribute without heap allocation or FD leaks. */
+#ifdef O_CLOEXEC
+#define SCR_THP_OPEN_FLAGS (O_RDONLY | O_CLOEXEC)
+#else
+#define SCR_THP_OPEN_FLAGS O_RDONLY
+#endif
+
+/* Reads a short sysfs attribute without heap allocation or env locks. */
 static inline bool scr_thp_read_sysfs(const char *path, char *buf, size_t cap) {
   if (!buf || cap < 2) return false;
   int fd;
   do {
-    fd = open(path, O_RDONLY | O_CLOEXEC);
+    fd = open(path, SCR_THP_OPEN_FLAGS);
   } while (fd < 0 && errno == EINTR);
   if (fd < 0) return false;
   size_t total = 0;
+  bool err = false;
   while (total < cap - 1) {
     ssize_t n;
     do {
       n = read(fd, buf + total, cap - 1 - total);
     } while (n < 0 && errno == EINTR);
-    if (n <= 0) break;
+    if (n < 0) {
+      err = true;
+      break;
+    }
+    if (n == 0) break;
     total += (size_t)n;
   }
   close(fd);
+  if (err || total == 0) return false;
   buf[total] = '\0';
-  return total > 0;
+  return true;
+}
+
+/* Streams /proc/self/environ (kernel-initial process environment) looking for
+ * exact prefix (e.g. "SCRIPTC_THP="). Zero heap allocation, zero env locks,
+ * safe in .preinit_array before glibc initializes __environ, and immune to
+ * worker-local environments or concurrent setenv(). */
+static inline bool scr_thp_read_proc_env(const char *prefix, size_t plen, char *out, size_t cap) {
+  if (!prefix || plen == 0 || !out || cap < 2) return false;
+  int fd;
+  do {
+    fd = open("/proc/self/environ", SCR_THP_OPEN_FLAGS);
+  } while (fd < 0 && errno == EINTR);
+  if (fd < 0) return false;
+
+  char buf[1024];
+  size_t match = 0; /* 0..plen = matched prefix bytes, plen+1 = entry mismatch/overflow */
+  size_t vlen = 0;
+  bool found = false;
+  for (;;) {
+    ssize_t n;
+    do {
+      n = read(fd, buf, sizeof buf);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+      found = false;
+      goto done;
+    }
+    if (n == 0) break;
+    for (ssize_t i = 0; i < n; i++) {
+      char ch = buf[i];
+      if (ch == '\0') {
+        if (match == plen) {
+          out[vlen] = '\0';
+          found = true;
+          goto done;
+        }
+        match = 0;
+        vlen = 0;
+      } else if (match < plen) {
+        if (ch == prefix[match]) match++;
+        else match = plen + 1;
+      } else if (match == plen) {
+        if (vlen + 1 < cap) out[vlen++] = ch;
+        else match = plen + 1; /* longer than any known token; do not truncate */
+      }
+    }
+  }
+  if (match == plen) {
+    out[vlen] = '\0';
+    found = true;
+  }
+done:
+  close(fd);
+  return found;
 }
 
 static inline char scr_thp_enabled_mode(void) {
@@ -114,18 +189,20 @@ static inline char scr_thp_defrag_mode(void) {
 }
 
 static inline bool scr_thp_madvise_allowed_env(const char *env) {
-  if (env && env[0] != '\0') {
-    if (strcmp(env, "0") == 0 || strcmp(env, "off") == 0 || strcmp(env, "never") == 0)
-      return false;
-  }
+  int ov = scr_thp_parse_env(env);
+  if (ov < 0) return scr_thp_madvise_allowed_from(0, 0, env);
   char enabled = scr_thp_enabled_mode();
-  if (enabled != 'a' && enabled != 'm') return false;
-  if (env && env[0] != '\0') {
-    if (strcmp(env, "1") == 0 || strcmp(env, "on") == 0 || strcmp(env, "always") == 0 ||
-        strcmp(env, "force") == 0)
-      return true;
-  }
-  return !scr_thp_defrag_sync_stall(scr_thp_defrag_mode());
+  char defrag = (ov == 0 && (enabled == 'a' || enabled == 'm')) ? scr_thp_defrag_mode() : 0;
+  return scr_thp_madvise_allowed_from(enabled, defrag, env);
+}
+
+static inline bool scr_thp_madvise_allowed(void) {
+  char env_buf[16];
+  const char *env =
+      scr_thp_read_proc_env("SCRIPTC_THP=", sizeof "SCRIPTC_THP=" - 1, env_buf, sizeof env_buf)
+          ? env_buf
+          : NULL;
+  return scr_thp_madvise_allowed_env(env);
 }
 #endif /* __linux__ */
 
