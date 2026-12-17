@@ -196,6 +196,9 @@ export function posixVerifyLockFd(_rawFd) {
 export function posixVerifyTcpListenerFd(_rawFd) {
   return noPosixIntrinsic("posixVerifyTcpListenerFd");
 }
+export function posixAdoptChildPid(_rawPid) {
+  return noPosixIntrinsic("posixAdoptChildPid");
+}
 
 export function posixClose(_fd) {
   return noPosixIntrinsic("posixClose");

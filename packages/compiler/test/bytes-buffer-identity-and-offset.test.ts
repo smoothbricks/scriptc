@@ -564,4 +564,129 @@ console.log(
     },
     30_000,
   );
+
+  test("NoThrow accepts closure-called helpers using instanceof ArrayBuffer / SharedArrayBuffer / Uint8Array while still rejecting genuine and Symbol.hasInstance recursion with SC7001", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-instanceof-nothrow-"));
+    try {
+      await linkWorkspacePackages(dir);
+
+      // 1. Closure invoking a helper that executes built-in instanceof ArrayBuffer / SharedArrayBuffer / Uint8Array
+      // must compile cleanly with zero SC7001 (no false Symbol.hasInstance reentry cycle).
+      const okEntry = join(dir, "ok.ts");
+      const okExe = join(dir, "ok");
+      await writeFile(
+        okEntry,
+        `import type { CheckFree, NoThrow } from "@scriptc/types";
+
+export function isNonSharedU8Backing(view: Uint8Array): CheckFree<NoThrow<boolean>> {
+  return view.buffer instanceof ArrayBuffer && !(view.buffer instanceof SharedArrayBuffer);
+}
+
+export function isSharedOrView(view: Uint8Array): NoThrow<boolean> {
+  return view.buffer instanceof SharedArrayBuffer || ArrayBuffer.isView(view);
+}
+
+function invoke(view: Uint8Array, cb: (v: Uint8Array) => boolean): boolean {
+  return cb(view);
+}
+
+export function checkThroughClosure(view: Uint8Array): NoThrow<number> {
+  const fns: Array<(v: Uint8Array) => boolean> = [
+    (v: Uint8Array) => isNonSharedU8Backing(v),
+    (v: Uint8Array) => isSharedOrView(v),
+  ];
+  const a = invoke(view, (v: Uint8Array) => isNonSharedU8Backing(v)) ? 1 : 0;
+  const b = fns[0]!(view) ? 2 : 0;
+  const c = fns[1]!(view) ? 4 : 0;
+  return a + b + c;
+}
+
+const abView = new Uint8Array(new ArrayBuffer(8));
+const sabView = new Uint8Array(new SharedArrayBuffer(8));
+console.log(
+  JSON.stringify({
+    ab: checkThroughClosure(abView),
+    sab: checkThroughClosure(sabView),
+  }),
+);
+`,
+      );
+
+      const okRes = await compile(okEntry, {
+        outDir: dir,
+        outPath: okExe,
+        tier: "static-only",
+        keepExports: true,
+      });
+      expect(
+        okRes.ok,
+        okRes.ok ? "" : okRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+      ).toBe(true);
+      if (process.platform !== "win32") {
+        const { stdout, stderr } = await execFileAsync(okExe, []);
+        expect(stderr).toBe("");
+        expect(JSON.parse(stdout.trim())).toEqual({ ab: 7, sab: 4 });
+      }
+
+      // 2. Genuine closure recursion must still fail NoThrow with SC7001.
+      const recEntry = join(dir, "rec.ts");
+      await writeFile(
+        recEntry,
+        `import type { NoThrow } from "@scriptc/types";
+
+let selfFn: (n: number) => number = (n: number) => n;
+
+export function recurseViaClosure(n: number): NoThrow<number> {
+  if (n <= 0) return 0;
+  return selfFn(n - 1) + 1;
+}
+
+selfFn = (n: number) => recurseViaClosure(n);
+console.log(recurseViaClosure(3));
+`,
+      );
+      const recRes = await compile(recEntry, {
+        outDir: dir,
+        outPath: join(dir, "rec.ll"),
+        outputKind: "llvm",
+        keepExports: true,
+      });
+      expect(recRes.ok).toBe(false);
+      if (!recRes.ok) {
+        expect(recRes.diagnostics.some((d) => d.code === "SC7001")).toBe(true);
+      }
+
+      // 3. User-defined [Symbol.hasInstance] recursion must still fail NoThrow with SC7001.
+      const hasInstEntry = join(dir, "has-instance.ts");
+      await writeFile(
+        hasInstEntry,
+        `import type { NoThrow } from "@scriptc/types";
+
+class CustomMatcher {
+  static [Symbol.hasInstance](v: unknown): boolean {
+    return checkCustom(v);
+  }
+}
+
+export function checkCustom(v: unknown): NoThrow<boolean> {
+  return v instanceof CustomMatcher;
+}
+
+console.log(checkCustom({}));
+`,
+      );
+      const hasInstRes = await compile(hasInstEntry, {
+        outDir: dir,
+        outPath: join(dir, "has-instance.ll"),
+        outputKind: "llvm",
+        keepExports: true,
+      });
+      expect(hasInstRes.ok).toBe(false);
+      if (!hasInstRes.ok) {
+        expect(hasInstRes.diagnostics.some((d) => d.code === "SC7001")).toBe(true);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

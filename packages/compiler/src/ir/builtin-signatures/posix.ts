@@ -17,6 +17,7 @@ export const posixSignatures = defineLibFnSignatures({
   "posix.verifySharedMemFd": { argTypes: [F64], result: F64 },
   "posix.verifyLockFd": { argTypes: [F64], result: F64 },
   "posix.verifyTcpListenerFd": { argTypes: [F64], result: F64 },
+  "posix.adoptChildPid": { argTypes: [F64], result: F64 },
   "posix.close": { argTypes: [F64], result: F64 },
   "posix.dup": { argTypes: [F64], result: F64 },
   "posix.setCloexec": { argTypes: [F64, F64], result: F64 },

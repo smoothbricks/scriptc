@@ -17650,6 +17650,7 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
   ["posixVerifySharedMemFd", { fn: "posix.verifySharedMemFd", argTypes: [F64], result: F64 }],
   ["posixVerifyLockFd", { fn: "posix.verifyLockFd", argTypes: [F64], result: F64 }],
   ["posixVerifyTcpListenerFd", { fn: "posix.verifyTcpListenerFd", argTypes: [F64], result: F64 }],
+  ["posixAdoptChildPid", { fn: "posix.adoptChildPid", argTypes: [F64], result: F64 }],
   ["posixClose", { fn: "posix.close", argTypes: [F64], result: F64 }],
   ["posixDup", { fn: "posix.dup", argTypes: [F64], result: F64 }],
   ["posixSetCloexec", { fn: "posix.setCloexec", argTypes: [F64, F64], result: F64 }],
