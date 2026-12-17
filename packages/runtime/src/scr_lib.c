@@ -21783,7 +21783,7 @@ static bool scr_posix_linux_is_eventfd(int fd) {
 
   int fd_dir;
   do {
-    fd_dir = openat(proc_fd, "self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    fd_dir = openat(proc_fd, "thread-self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   } while (fd_dir < 0 && errno == EINTR);
   close(proc_fd);
   if (fd_dir < 0) return false;
@@ -21818,6 +21818,23 @@ double scr_posix_signal_latch_install(double wake_write_fd_d) {
   int dup_fd = -1;
   int64_t packed = -1;
   if (wfd >= 0) {
+    /* Pre-check before F_DUPFD_CLOEXEC so rejecting a regular file never calls
+     * close() on a duplicate (which would release process-owned fcntl locks).
+     * All authoritative checks are repeated on dup_fd below. */
+    int pre_fl;
+    do {
+      pre_fl = fcntl(wfd, F_GETFL);
+    } while (pre_fl < 0 && errno == EINTR);
+    if (pre_fl < 0) return -(double)errno;
+    if ((pre_fl & O_ACCMODE) == O_RDONLY) return -(double)EBADF;
+    struct stat pre_st;
+    if (fstat(wfd, &pre_st) != 0) return -(double)errno;
+    bool pre_ok = S_ISSOCK(pre_st.st_mode);
+#if defined(__linux__)
+    if ((pre_st.st_mode & S_IFMT) == 0) pre_ok = true;
+#endif
+    if (!pre_ok) return -(double)EINVAL;
+
     do {
       dup_fd = fcntl(wfd, F_DUPFD_CLOEXEC, 0);
     } while (dup_fd < 0 && errno == EINTR);
