@@ -47,6 +47,7 @@ export type ExperimentalMember =
   | "POSIX_O_RDONLY"
   | "POSIX_O_WRONLY"
   | "POSIX_O_RDWR"
+  | "POSIX_O_ACCMODE"
   | "POSIX_O_CREAT"
   | "POSIX_O_EXCL"
   | "POSIX_O_TRUNC"
@@ -62,6 +63,14 @@ export type ExperimentalMember =
   | "POSIX_POLLHUP"
   | "POSIX_POLLNVAL"
   | "POSIX_SIG_LATCH_HUP"
+  | "POSIX_MFD_CLOEXEC"
+  | "POSIX_MFD_ALLOW_SEALING"
+  | "POSIX_F_SEAL_SEAL"
+  | "POSIX_F_SEAL_SHRINK"
+  | "POSIX_F_SEAL_GROW"
+  | "POSIX_F_SEAL_WRITE"
+  | "POSIX_RLIMIT_CORE"
+  | "POSIX_RLIMIT_NOFILE"
   | "POSIX_SIG_LATCH_INT"
   | "POSIX_SIG_LATCH_TERM"
   | "POSIX_STDIO_INHERIT"
@@ -95,6 +104,13 @@ export type ExperimentalMember =
   | "posixSetCloexec"
   | "posixGetCloexec"
   | "posixSetNonblock"
+  | "posixFcntlGetfl"
+  | "posixMemfdCreate"
+  | "posixFcntlAddSeals"
+  | "posixFcntlGetSeals"
+  | "posixSetDumpable"
+  | "posixSetrlimit"
+  | "posixGetrlimit"
   | "posixRead"
   | "posixWrite"
   | "posixPipeCloexec"
@@ -183,6 +199,7 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "POSIX_O_RDONLY",
       "POSIX_O_WRONLY",
       "POSIX_O_RDWR",
+      "POSIX_O_ACCMODE",
       "POSIX_O_CREAT",
       "POSIX_O_EXCL",
       "POSIX_O_TRUNC",
@@ -198,6 +215,14 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "POSIX_POLLHUP",
       "POSIX_POLLNVAL",
       "POSIX_SIG_LATCH_HUP",
+      "POSIX_MFD_CLOEXEC",
+      "POSIX_MFD_ALLOW_SEALING",
+      "POSIX_F_SEAL_SEAL",
+      "POSIX_F_SEAL_SHRINK",
+      "POSIX_F_SEAL_GROW",
+      "POSIX_F_SEAL_WRITE",
+      "POSIX_RLIMIT_CORE",
+      "POSIX_RLIMIT_NOFILE",
       "POSIX_SIG_LATCH_INT",
       "POSIX_SIG_LATCH_TERM",
       "POSIX_STDIO_INHERIT",
@@ -231,6 +256,13 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "posixSetCloexec",
       "posixGetCloexec",
       "posixSetNonblock",
+      "posixFcntlGetfl",
+      "posixMemfdCreate",
+      "posixFcntlAddSeals",
+      "posixFcntlGetSeals",
+      "posixSetDumpable",
+      "posixSetrlimit",
+      "posixGetrlimit",
       "posixRead",
       "posixWrite",
       "posixPipeCloexec",

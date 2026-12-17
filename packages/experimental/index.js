@@ -119,6 +119,7 @@ export function updateExternalBytesView(_view, _ptr, _byteLength) {
 export const POSIX_O_RDONLY = 0;
 export const POSIX_O_WRONLY = 1;
 export const POSIX_O_RDWR = 2;
+export const POSIX_O_ACCMODE = 3;
 export const POSIX_O_CREAT = 4;
 export const POSIX_O_EXCL = 8;
 export const POSIX_O_TRUNC = 16;
@@ -137,6 +138,14 @@ export const POSIX_POLLHUP = 8;
 export const POSIX_POLLNVAL = 16;
 
 export const POSIX_SIG_LATCH_HUP = 1;
+export const POSIX_MFD_CLOEXEC = 1;
+export const POSIX_MFD_ALLOW_SEALING = 2;
+export const POSIX_F_SEAL_SEAL = 1;
+export const POSIX_F_SEAL_SHRINK = 2;
+export const POSIX_F_SEAL_GROW = 4;
+export const POSIX_F_SEAL_WRITE = 8;
+export const POSIX_RLIMIT_CORE = 4;
+export const POSIX_RLIMIT_NOFILE = 7;
 export const POSIX_SIG_LATCH_INT = 2;
 export const POSIX_SIG_LATCH_TERM = 4;
 
@@ -372,6 +381,27 @@ export function posixArgvRaw(_dst, _outArgc1) {
 }
 export function posixGetenv(_name, _dst) {
   return noPosixIntrinsic("posixGetenv");
+}
+export function posixFcntlGetfl(_fd) {
+  return noPosixIntrinsic("posixFcntlGetfl");
+}
+export function posixMemfdCreate(_name, _flags) {
+  return noPosixIntrinsic("posixMemfdCreate");
+}
+export function posixFcntlAddSeals(_fd, _seals) {
+  return noPosixIntrinsic("posixFcntlAddSeals");
+}
+export function posixFcntlGetSeals(_fd) {
+  return noPosixIntrinsic("posixFcntlGetSeals");
+}
+export function posixSetDumpable(_dumpable) {
+  return noPosixIntrinsic("posixSetDumpable");
+}
+export function posixSetrlimit(_resource, _cur, _max) {
+  return noPosixIntrinsic("posixSetrlimit");
+}
+export function posixGetrlimit(_resource, _out2) {
+  return noPosixIntrinsic("posixGetrlimit");
 }
 
 export class LifetimeRegion {

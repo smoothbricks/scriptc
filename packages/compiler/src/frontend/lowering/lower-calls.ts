@@ -17839,6 +17839,13 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
   ],
   ["posixArgvRaw", { fn: "posix.argvRaw", argTypes: [BYTES_U8, BYTES_I32], result: F64 }],
   ["posixGetenv", { fn: "posix.getenv", argTypes: [STRING, BYTES_U8], result: F64 }],
+  ["posixFcntlGetfl", { fn: "posix.fcntlGetfl", argTypes: [F64], result: F64 }],
+  ["posixMemfdCreate", { fn: "posix.memfdCreate", argTypes: [STRING, F64], result: F64 }],
+  ["posixFcntlAddSeals", { fn: "posix.fcntlAddSeals", argTypes: [F64, F64], result: F64 }],
+  ["posixFcntlGetSeals", { fn: "posix.fcntlGetSeals", argTypes: [F64], result: F64 }],
+  ["posixSetDumpable", { fn: "posix.setDumpable", argTypes: [F64], result: F64 }],
+  ["posixSetrlimit", { fn: "posix.setrlimit", argTypes: [F64, F64, F64], result: F64 }],
+  ["posixGetrlimit", { fn: "posix.getrlimit", argTypes: [F64, BYTES_F64], result: F64 }],
 ]);
 
 function lowerExperimentalPosixCall(
@@ -17924,7 +17931,8 @@ function lowerExperimentalPosixCall(
       expected.kind === "bytes" &&
       (lowered.type.kind !== "bytes" || lowered.type.elem !== expected.elem)
     ) {
-      const label = expected.elem === "i32" ? "Int32Array" : "Uint8Array";
+      const label =
+        expected.elem === "i32" ? "Int32Array" : expected.elem === "f64" ? "Float64Array" : "Uint8Array";
       lowerer.noLowering(`${expMember} argument ${i + 1} must be a ${label}`, expr);
     }
     args.push(lowered);

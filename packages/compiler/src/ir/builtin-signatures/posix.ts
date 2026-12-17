@@ -75,4 +75,11 @@ export const posixSignatures = defineLibFnSignatures({
   "posix.execReplace": { argTypes: [STRING, BYTES_U8, F64, BYTES_I32, F64], result: F64 },
   "posix.argvRaw": { argTypes: [BYTES_U8, BYTES_I32], result: F64 },
   "posix.getenv": { argTypes: [STRING, BYTES_U8], result: F64 },
+  "posix.fcntlGetfl": { argTypes: [F64], result: F64 },
+  "posix.memfdCreate": { argTypes: [STRING, F64], result: F64 },
+  "posix.fcntlAddSeals": { argTypes: [F64, F64], result: F64 },
+  "posix.fcntlGetSeals": { argTypes: [F64], result: F64 },
+  "posix.setDumpable": { argTypes: [F64], result: F64 },
+  "posix.setrlimit": { argTypes: [F64, F64, F64], result: F64 },
+  "posix.getrlimit": { argTypes: [F64, BYTES_F64], result: F64 },
 });

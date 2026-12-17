@@ -63,4 +63,11 @@ export const posixNeverThrow: readonly IrLibFn[] = [
   "posix.execReplace",
   "posix.argvRaw",
   "posix.getenv",
+  "posix.fcntlGetfl",
+  "posix.memfdCreate",
+  "posix.fcntlAddSeals",
+  "posix.fcntlGetSeals",
+  "posix.setDumpable",
+  "posix.setrlimit",
+  "posix.getrlimit",
 ];
