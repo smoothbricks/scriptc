@@ -21633,7 +21633,43 @@ static void scr_posix_sig_drain_handlers(void) {
 }
 
 #if defined(__linux__)
-static bool scr_posix_linux_is_eventfd(int fd) {
+static bool scr_posix_linux_verify_fd_table_entry(int proc_fd, dev_t proc_dev, const char *dir_rel,
+                                                  const char *fd_name, const struct stat *dup_st,
+                                                  bool require_eventfd) {
+  int fd_dir;
+  do {
+    fd_dir = openat(proc_fd, dir_rel, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  } while (fd_dir < 0 && errno == EINTR);
+  if (fd_dir < 0) return false;
+
+  struct statfs fd_sfs;
+  struct stat fd_st;
+  if (fstatfs(fd_dir, &fd_sfs) != 0 || (unsigned long)fd_sfs.f_type != 0x9fa0UL ||
+      fstat(fd_dir, &fd_st) != 0 || fd_st.st_dev != proc_dev) {
+    close(fd_dir);
+    return false;
+  }
+
+  if (require_eventfd) {
+    char target[32];
+    ssize_t r = readlinkat(fd_dir, fd_name, target, sizeof target);
+    static const char expected[] = "anon_inode:[eventfd]";
+    if (r != (ssize_t)(sizeof expected - 1) ||
+        memcmp(target, expected, sizeof expected - 1) != 0) {
+      close(fd_dir);
+      return false;
+    }
+  }
+
+  struct stat probe_st;
+  int st_rc = fstatat(fd_dir, fd_name, &probe_st, 0);
+  close(fd_dir);
+  if (st_rc != 0) return false;
+  return probe_st.st_dev == dup_st->st_dev && probe_st.st_ino == dup_st->st_ino;
+}
+
+static bool scr_posix_linux_verify_shared_wake_fd(int fd, const struct stat *dup_st,
+                                                  bool require_eventfd) {
   int proc_fd;
   do {
     proc_fd = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -21648,33 +21684,20 @@ static bool scr_posix_linux_is_eventfd(int fd) {
     return false;
   }
 
-  int fd_dir;
-  do {
-    fd_dir = openat(proc_fd, "thread-self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  } while (fd_dir < 0 && errno == EINTR);
-  close(proc_fd);
-  if (fd_dir < 0) return false;
-
-  struct statfs fd_sfs;
-  struct stat fd_st;
-  if (fstatfs(fd_dir, &fd_sfs) != 0 || (unsigned long)fd_sfs.f_type != 0x9fa0UL ||
-      fstat(fd_dir, &fd_st) != 0 || fd_st.st_dev != proc_st.st_dev) {
-    close(fd_dir);
-    return false;
-  }
-
   char fd_name[32];
   int n = snprintf(fd_name, sizeof fd_name, "%d", fd);
   if (n <= 0 || (size_t)n >= sizeof fd_name) {
-    close(fd_dir);
+    close(proc_fd);
     return false;
   }
 
-  char target[32];
-  ssize_t r = readlinkat(fd_dir, fd_name, target, sizeof target);
-  close(fd_dir);
-  static const char expected[] = "anon_inode:[eventfd]";
-  return r == (ssize_t)(sizeof expected - 1) && memcmp(target, expected, sizeof expected - 1) == 0;
+  bool ok =
+      scr_posix_linux_verify_fd_table_entry(proc_fd, proc_st.st_dev, "thread-self/fd", fd_name,
+                                            dup_st, require_eventfd) &&
+      scr_posix_linux_verify_fd_table_entry(proc_fd, proc_st.st_dev, "self/fd", fd_name, dup_st,
+                                            require_eventfd);
+  close(proc_fd);
+  return ok;
 }
 #endif
 
@@ -21733,10 +21756,15 @@ double scr_posix_signal_latch_install(double wake_write_fd_d) {
 
     int mode = 0;
     if (S_ISSOCK(st.st_mode)) {
+#if defined(__linux__)
+      if (scr_posix_linux_verify_shared_wake_fd(dup_fd, &st, false)) mode = SCR_SIG_WAKE_SOCK;
+#else
       mode = SCR_SIG_WAKE_SOCK;
+#endif
     }
 #if defined(__linux__)
-    else if ((st.st_mode & S_IFMT) == 0 && scr_posix_linux_is_eventfd(dup_fd)) {
+    else if ((st.st_mode & S_IFMT) == 0 &&
+             scr_posix_linux_verify_shared_wake_fd(dup_fd, &st, true)) {
       mode = SCR_SIG_WAKE_EFD;
     }
 #endif
