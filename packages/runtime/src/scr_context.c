@@ -25,6 +25,8 @@ static const ScrDynConsumerOps scr_dyn_consumer_ops_none = {
 const ScrDynConsumerOps *scr_dyn_consumer_ops = &scr_dyn_consumer_ops_none;
 
 
+SCR_TL int scr_in_reactor_callback = 0;
+
 #ifdef SCR_WORKERS
 #include <pthread.h>
 #include <stdlib.h>

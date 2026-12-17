@@ -398,6 +398,11 @@ struct ScrArr *scr_context_env_pairs(void);
 
 /* Also used by ordinary event-loop builds, where this always returns true. */
 bool scr_context_is_main(void);
+/* Nesting depth of active event-loop reactor callbacks on this thread.
+ * Maintained by scr_async.c around microtasks, ticks, timers, immediates,
+ * and I/O dispatch stations so synchronous subprocess entry points can
+ * detect and trap reactor-thread stalls (SCRIPTC_TRAP_REACTOR_SYNC_SUBPROCESS). */
+extern SCR_TL int scr_in_reactor_callback;
 
 /* Whether the calling thread frees what the program still holds when its
  * script ends: module globals, the final cycle collection, collector
