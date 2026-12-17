@@ -363,7 +363,7 @@ static _Atomic(int) scr_rgn_thp_state; /* 0 undecided, 1 allowed, 2 off */
 static bool scr_rgn_thp_madvise_allowed(void) {
   int s = atomic_load_explicit(&scr_rgn_thp_state, memory_order_relaxed);
   if (s != 0) return s == 1;
-  bool ok = scr_thp_madvise_allowed_env(scr_getenv("SCRIPTC_THP"));
+  bool ok = scr_thp_madvise_allowed();
   atomic_store_explicit(&scr_rgn_thp_state, ok ? 1 : 2, memory_order_relaxed);
   return ok;
 }
@@ -441,9 +441,9 @@ static void scr_rgn_ahead(ScrRegion *r, ScrRgnChunk *c, char *from) {
     if (lo < (char *)c + SCR_RGN_CHUNK) scr_rgn_prefault(c, lo, lo + SCR_RGN_AHEAD);
   }
   if (!r->spare && after >= SCR_RGN_CHUNK / 2 && before < SCR_RGN_CHUNK / 2) {
-    bool huge = scr_rgn_huge(r);
     r->spare = scr_rgn_chunk_reserve(r);
-    scr_rgn_prefault(r->spare, (char *)r->spare, (char *)r->spare + (huge ? SCR_RGN_CHUNK : SCR_RGN_AHEAD));
+    scr_rgn_prefault(r->spare, (char *)r->spare,
+                     (char *)r->spare + (r->spare->huge ? SCR_RGN_CHUNK : SCR_RGN_AHEAD));
   }
 }
 

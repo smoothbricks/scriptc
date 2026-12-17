@@ -26,7 +26,7 @@ static void fail(const char *what) {
 }
 
 static bool thp_allowed(void) {
-  return scr_thp_madvise_allowed_env(getenv("SCRIPTC_THP"));
+  return scr_thp_madvise_allowed();
 }
 
 /* Whether the mapping holding `p` is backed by a file (an inode), and its

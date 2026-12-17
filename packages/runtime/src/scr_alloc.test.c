@@ -296,7 +296,7 @@ static void check_chunk_growth(void) {
   FILE *thp = fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r");
   if (thp) { /* a kernel without THP refuses both advices */
     fclose(thp);
-    bool huge_allowed = scr_thp_madvise_allowed_env(getenv("SCRIPTC_THP"));
+    bool huge_allowed = scr_thp_madvise_allowed();
     char flags[256];
     vm_flags(first, flags, sizeof flags);
     assert(strstr(flags, " nh") && !strstr(flags, " hg"));
@@ -347,13 +347,15 @@ static void check_heap_huge_pages(void) {
   }
   uintptr_t top = (uintptr_t)sbrk(0);
   char enabled = scr_thp_enabled_mode();
-  bool huge_allowed = scr_thp_madvise_allowed_env(getenv("SCRIPTC_THP"));
+  bool huge_allowed = scr_thp_madvise_allowed();
+  const char *tunables = getenv("GLIBC_TUNABLES");
+  bool glibc_hugetlb = tunables && strstr(tunables, "glibc.malloc.hugetlb");
   /* Only where glibc's heap served them (a sanitizer may replace malloc). */
   if (top - start >= ((size_t)48 << 20) && enabled == 'm') {
     char flags[256];
     vm_flags(block[N - 1], flags, sizeof flags);
     if (huge_allowed) assert(strstr(flags, " hg"));
-    else assert(!strstr(flags, " hg"));
+    else if (!glibc_hugetlb) assert(!strstr(flags, " hg"));
   }
   for (size_t i = 0; i < N; i++) {
     assert(block[i][0] == (unsigned char)i);
@@ -428,7 +430,7 @@ static void check_thread_heap_huge_pages(void) {
   assert(pthread_create(&t, NULL, thread_heap_allocate, NULL) == 0);
   assert(pthread_join(t, NULL) == 0);
   char enabled = scr_thp_enabled_mode();
-  bool huge_allowed = scr_thp_madvise_allowed_env(getenv("SCRIPTC_THP"));
+  bool huge_allowed = scr_thp_madvise_allowed();
   FILE *f = fopen("/proc/sys/vm/overcommit_memory", "r");
   int overcommit = f ? fgetc(f) : '0';
   if (f) fclose(f);
@@ -444,7 +446,8 @@ static void check_thread_heap_huge_pages(void) {
   /* With glibc's memory tagging tunable set the heap is left alone: under
    * arm64 MTE, reading its chunk headers through block pointers faults. */
   const char *tunables = getenv("GLIBC_TUNABLES");
-  if ((tunables && strstr(tunables, "glibc.mem.tagging=3")) || !huge_allowed)
+  bool glibc_hugetlb = tunables && strstr(tunables, "glibc.malloc.hugetlb");
+  if ((tunables && strstr(tunables, "glibc.mem.tagging=3")) || (!huge_allowed && !glibc_hugetlb))
     assert(!strstr(heap_flags, " hg"));
   else if (glibc_malloc && enabled == 'm' && !tunables && overcommit != '2')
     assert(strstr(heap_flags, " hg"));
