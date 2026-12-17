@@ -60,6 +60,10 @@ export type ExperimentalMember =
   | "POSIX_POLLOUT"
   | "POSIX_POLLERR"
   | "POSIX_POLLHUP"
+  | "POSIX_POLLNVAL"
+  | "POSIX_SIG_LATCH_HUP"
+  | "POSIX_SIG_LATCH_INT"
+  | "POSIX_SIG_LATCH_TERM"
   | "POSIX_STDIO_INHERIT"
   | "POSIX_STDIO_NULL"
   | "POSIX_STDIO_PIPE"
@@ -116,12 +120,16 @@ export type ExperimentalMember =
   | "posixPeekUnix"
   | "posixShutdownUnix"
   | "posixPollFd"
+  | "posixPollFds"
   | "posixShmCreateAnon"
   | "posixMmapShared"
   | "posixMunmapShared"
   | "posixSpawnInheriting"
   | "posixWaitpidNonblock"
   | "posixWaitPidExit"
+  | "posixWaitFdOrPidExit"
+  | "posixSignalLatchInstall"
+  | "posixSignalLatchPoll"
   | "posixKill"
   | "posixExecReplace"
   | "posixArgvRaw"
@@ -183,6 +191,10 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "POSIX_POLLOUT",
       "POSIX_POLLERR",
       "POSIX_POLLHUP",
+      "POSIX_POLLNVAL",
+      "POSIX_SIG_LATCH_HUP",
+      "POSIX_SIG_LATCH_INT",
+      "POSIX_SIG_LATCH_TERM",
       "POSIX_STDIO_INHERIT",
       "POSIX_STDIO_NULL",
       "POSIX_STDIO_PIPE",
@@ -239,12 +251,16 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "posixPeekUnix",
       "posixShutdownUnix",
       "posixPollFd",
+      "posixPollFds",
       "posixShmCreateAnon",
       "posixMmapShared",
       "posixMunmapShared",
       "posixSpawnInheriting",
       "posixWaitpidNonblock",
       "posixWaitPidExit",
+      "posixWaitFdOrPidExit",
+      "posixSignalLatchInstall",
+      "posixSignalLatchPoll",
       "posixKill",
       "posixExecReplace",
       "posixArgvRaw",

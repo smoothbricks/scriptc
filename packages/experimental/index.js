@@ -134,6 +134,11 @@ export const POSIX_POLLIN = 1;
 export const POSIX_POLLOUT = 2;
 export const POSIX_POLLERR = 4;
 export const POSIX_POLLHUP = 8;
+export const POSIX_POLLNVAL = 16;
+
+export const POSIX_SIG_LATCH_HUP = 1;
+export const POSIX_SIG_LATCH_INT = 2;
+export const POSIX_SIG_LATCH_TERM = 4;
 
 export const POSIX_STDIO_INHERIT = 0;
 export const POSIX_STDIO_NULL = 1;
@@ -301,6 +306,9 @@ export function posixShutdownUnix(_fd, _how) {
 export function posixPollFd(_fd, _eventsMask, _timeoutMs) {
   return noPosixIntrinsic("posixPollFd");
 }
+export function posixPollFds(_fds, _events, _outRevents, _count, _timeoutMs) {
+  return noPosixIntrinsic("posixPollFds");
+}
 export function posixShmCreateAnon(_byteLength) {
   return noPosixIntrinsic("posixShmCreateAnon");
 }
@@ -328,6 +336,15 @@ export function posixWaitpidNonblock(_pid, _outStatus2) {
 }
 export function posixWaitPidExit(_pid, _timeoutMs, _outStatus2) {
   return noPosixIntrinsic("posixWaitPidExit");
+}
+export function posixWaitFdOrPidExit(_fd, _pid, _timeoutMs) {
+  return noPosixIntrinsic("posixWaitFdOrPidExit");
+}
+export function posixSignalLatchInstall(_wakeWriteFd) {
+  return noPosixIntrinsic("posixSignalLatchInstall");
+}
+export function posixSignalLatchPoll(_clear) {
+  return noPosixIntrinsic("posixSignalLatchPoll");
 }
 export function posixKill(_pid, _sig) {
   return noPosixIntrinsic("posixKill");

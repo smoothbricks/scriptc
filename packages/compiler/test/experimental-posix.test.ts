@@ -18,10 +18,14 @@ import {
   POSIX_POLLERR,
   POSIX_POLLHUP,
   POSIX_POLLIN,
+  POSIX_POLLNVAL,
   POSIX_POLLOUT,
   POSIX_SHUT_RD,
   POSIX_SHUT_RDWR,
   POSIX_SHUT_WR,
+  POSIX_SIG_LATCH_HUP,
+  POSIX_SIG_LATCH_INT,
+  POSIX_SIG_LATCH_TERM,
   POSIX_SIGALRM,
   POSIX_SIGHUP,
   POSIX_SIGINT,
@@ -48,11 +52,15 @@ import {
   posixIsErr,
   posixIsOk,
   posixPidfdOpen,
+  posixPollFds,
   posixSendtoUnixDgram,
+  posixSignalLatchInstall,
+  posixSignalLatchPoll,
   posixSocketpairUnixDgram,
   posixVerifyFd,
   posixVerifyTcpListenerFd,
   posixVerifyUnixDgramFd,
+  posixWaitFdOrPidExit,
 } from "../../experimental/index.js";
 import { compile } from "../src/index.js";
 
@@ -82,7 +90,10 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
       POSIX_O_NONBLOCK,
     ]).toEqual([0, 1, 2, 4, 8, 16, 32, 64, 128]);
     expect([POSIX_SHUT_RD, POSIX_SHUT_WR, POSIX_SHUT_RDWR]).toEqual([0, 1, 2]);
-    expect([POSIX_POLLIN, POSIX_POLLOUT, POSIX_POLLERR, POSIX_POLLHUP]).toEqual([1, 2, 4, 8]);
+    expect([POSIX_POLLIN, POSIX_POLLOUT, POSIX_POLLERR, POSIX_POLLHUP, POSIX_POLLNVAL]).toEqual([
+      1, 2, 4, 8, 16,
+    ]);
+    expect([POSIX_SIG_LATCH_HUP, POSIX_SIG_LATCH_INT, POSIX_SIG_LATCH_TERM]).toEqual([1, 2, 4]);
     expect([POSIX_STDIO_INHERIT, POSIX_STDIO_NULL, POSIX_STDIO_PIPE]).toEqual([0, 1, 2]);
     expect([
       POSIX_SIGHUP,
@@ -118,6 +129,12 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
     expect(() => posixArgvRaw(new Uint8Array(0), new Int32Array(1))).toThrow(/scriptc build/);
     expect(() => posixGetenv("PATH", new Uint8Array(0))).toThrow(/scriptc build/);
     expect(() => posixFtruncate(POSIX_STDIN_FD, 0)).toThrow(/scriptc build/);
+    expect(() =>
+      posixPollFds(new Int32Array(1), new Int32Array(1), new Int32Array(1), 1, 0),
+    ).toThrow(/scriptc build/);
+    expect(() => posixWaitFdOrPidExit(POSIX_STDIN_FD, 1 as never, 0)).toThrow(/scriptc build/);
+    expect(() => posixSignalLatchInstall(-1)).toThrow(/scriptc build/);
+    expect(() => posixSignalLatchPoll(0)).toThrow(/scriptc build/);
   });
 
   test("enforces sound phantom aspect branding, narrowing, and subtyping with zero DYN fallback", async () => {
@@ -133,6 +150,10 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
   FLOCK_UN,
   POSIX_O_RDONLY,
   POSIX_POLLIN,
+  POSIX_POLLNVAL,
+  POSIX_SIG_LATCH_HUP,
+  POSIX_SIG_LATCH_INT,
+  POSIX_SIG_LATCH_TERM,
   POSIX_SIGTERM,
   flockSync,
   posixAbsPath,
@@ -153,10 +174,13 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
   posixOpenFile,
   posixPidfdOpen,
   posixPollFd,
+  posixPollFds,
   posixRead,
   posixSendmsgUnix,
   posixSendtoUnixDgram,
   posixShmCreateAnon,
+  posixSignalLatchInstall,
+  posixSignalLatchPoll,
   posixSocketpairUnixDgram,
   posixVerifyFd,
   posixVerifyLockFd,
@@ -164,6 +188,7 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
   posixVerifyUnixDgramFd,
   posixVerifyUnixListenerFd,
   posixVerifyUnixSocketFd,
+  posixWaitFdOrPidExit,
   posixWaitpidNonblock,
   posixWrite,
   type ChildPid,
@@ -208,8 +233,34 @@ export function validSubtyping(
   const rc9 = posixPollFd(pidFd, POSIX_POLLIN, 0);
   const rc10 = posixFtruncate(genericFd, 0) + posixFtruncate(lockFd, 0);
   const rc11 = flockSync(genericFd, FLOCK_EX | FLOCK_NB) + flockSync(lockFd, FLOCK_UN);
-  const rc12 = posixClose(tcpAsFd) + posixClose(eventAsFd) + posixClose(dgramAsFd) + posixClose(pidAsFd);
-  return dv.byteLength + sub.length + rc1 + rc2 + rc3 + rc4 + rc5 + rc6 + rc7 + rc8 + rc9 + rc10 + rc11 + rc12;
+  const rc12 =
+    posixPollFds(port1, port1, port1, 0, 0) +
+    posixSignalLatchInstall(eventFd) +
+    posixSignalLatchInstall(genericFd) +
+    posixSignalLatchInstall(-1) +
+    posixSignalLatchPoll(0) +
+    POSIX_POLLNVAL +
+    POSIX_SIG_LATCH_HUP +
+    POSIX_SIG_LATCH_INT +
+    POSIX_SIG_LATCH_TERM;
+  const rc13 = posixClose(tcpAsFd) + posixClose(eventAsFd) + posixClose(dgramAsFd) + posixClose(pidAsFd);
+  return (
+    dv.byteLength +
+    sub.length +
+    rc1 +
+    rc2 +
+    rc3 +
+    rc4 +
+    rc5 +
+    rc6 +
+    rc7 +
+    rc8 +
+    rc9 +
+    rc10 +
+    rc11 +
+    rc12 +
+    rc13
+  );
 }
 
 export function rejectedBrands(
@@ -295,6 +346,18 @@ export function rejectedBrands(
   posixSendmsgUnix(dgramFd, rawBuf, 0, 1, emptyI32, 0);
   // @ts-expect-error raw number is not PosixFd
   posixFtruncate(rawNum, 0);
+  // @ts-expect-error raw number is not PosixFd
+  posixWaitFdOrPidExit(rawNum, child, 0);
+  // @ts-expect-error raw number is not ChildPid
+  posixWaitFdOrPidExit(fd, rawNum, 0);
+  // @ts-expect-error unnarrowed ChildPid | PosixErrno is not ChildPid
+  posixWaitFdOrPidExit(fd, maybeAdoptedChild, 0);
+  // @ts-expect-error raw number (other than -1) is not PosixFd | -1
+  posixSignalLatchInstall(rawNum);
+  // @ts-expect-error 0 is not PosixFd | -1
+  posixSignalLatchInstall(0);
+  // @ts-expect-error unnarrowed PosixFd | PosixErrno is not PosixFd | -1
+  posixSignalLatchInstall(maybeFd);
 
   // Valid calls after narrowing
   if (maybePath !== undefined) {
@@ -326,6 +389,7 @@ export function rejectedBrands(
     const adoptedChild: ChildPid = maybeAdoptedChild;
     posixKill(adoptedChild, POSIX_SIGTERM);
     posixWaitpidNonblock(adoptedChild, emptyI32);
+    posixWaitFdOrPidExit(fd, adoptedChild, 0);
   }
   if (posixIsOk(maybeDgram)) {
     const admittedDgram: UnixDgramFd = maybeDgram;
@@ -1210,6 +1274,11 @@ int main(int argc, char **argv) {
   POSIX_O_RDWR,
   POSIX_O_TRUNC,
   POSIX_POLLIN,
+  POSIX_POLLNVAL,
+  POSIX_POLLOUT,
+  POSIX_SIG_LATCH_HUP,
+  POSIX_SIG_LATCH_INT,
+  POSIX_SIG_LATCH_TERM,
   POSIX_SIGTERM,
   POSIX_STDIO_NULL,
   flockSync,
@@ -1230,9 +1299,13 @@ int main(int argc, char **argv) {
   posixOpenFile,
   posixPidfdOpen,
   posixPollFd,
+  posixPollFds,
   posixPipeCloexec,
   posixRead,
   posixSendtoUnixDgram,
+  posixSetNonblock,
+  posixSignalLatchInstall,
+  posixSignalLatchPoll,
   posixSocketpairUnix,
   posixSocketpairUnixDgram,
   posixSpawnInheriting,
@@ -1241,6 +1314,7 @@ int main(int argc, char **argv) {
   posixVerifyLockFd,
   posixVerifyTcpListenerFd,
   posixVerifyUnixDgramFd,
+  posixWaitFdOrPidExit,
   posixWaitPidExit,
   posixWaitpidNonblock,
   posixWrite,
@@ -1347,6 +1421,80 @@ if (mode === "child-adopt-parentage") {
       adoptGrandchildRc: adoptGrandchildRes,
       tracedGrandchild,
       tracedTid,
+    }),
+  );
+  process.exit(0);
+}
+
+if (mode === "child-signal-latch") {
+  const p = new Int32Array(2);
+  if (posixPipeCloexec(p) !== 0) process.exit(21);
+  const rfd = posixVerifyFd(p[0]!);
+  const wfd = posixVerifyFd(p[1]!);
+  if (!posixIsOk(rfd) || !posixIsOk(wfd)) process.exit(22);
+
+  // Validation errors: read-only pipe end (-EBADF), blocking fd (-EINVAL).
+  const installReadOnlyRc = posixSignalLatchInstall(rfd);
+  posixSetNonblock(wfd, 0);
+  const installBlockingRc = posixSignalLatchInstall(wfd);
+  posixSetNonblock(wfd, 1);
+
+  const installPipeRc = posixSignalLatchInstall(wfd);
+  const initialPoll = posixSignalLatchPoll(0);
+  const selfPid = posixGetpid();
+  process.kill(selfPid, "SIGTERM");
+  process.kill(selfPid, "SIGHUP");
+  const wakePoll = posixPollFd(rfd, POSIX_POLLIN, 5000);
+  const drainBuf = new Uint8Array(16);
+  const drained = posixRead(rfd, drainBuf, 0, drainBuf.length);
+  const maskPeek = posixSignalLatchPoll(0);
+  const maskClear = posixSignalLatchPoll(1);
+  const maskAfterClear = posixSignalLatchPoll(0);
+
+  // Linux eventfd wake test (8-byte counter write in signal handler).
+  let efdWakeOk = false;
+  let efdMask = 0;
+  let efdAfterClear = 0;
+  const efd = posixEventfdCreate();
+  if (posixIsOk(efd)) {
+    const installEfdRc = posixSignalLatchInstall(efd);
+    process.kill(selfPid, "SIGINT");
+    const efdPoll = posixPollFd(efd, POSIX_POLLIN, 5000);
+    const efdBuf = new Uint8Array(8);
+    const efdRead = posixRead(efd, efdBuf, 0, 8);
+    const efdDv = new DataView(efdBuf.buffer, efdBuf.byteOffset, efdBuf.byteLength);
+    const efdCount = efdDv.getUint32(0, true);
+    efdMask = posixSignalLatchPoll(1);
+    efdAfterClear = posixSignalLatchPoll(0);
+    efdWakeOk = installEfdRc === 0 && (efdPoll & POSIX_POLLIN) !== 0 && efdRead === 8 && efdCount >= 1;
+    posixClose(efd);
+  }
+
+  // Wake fd disabled (-1): still latches atomic mask cleanly without writing to closed pipe.
+  const installDisabledRc = posixSignalLatchInstall(-1);
+  posixClose(rfd);
+  posixClose(wfd);
+  process.kill(selfPid, "SIGTERM");
+  const disabledMask = posixSignalLatchPoll(1);
+  const disabledAfterClear = posixSignalLatchPoll(0);
+
+  console.log(
+    JSON.stringify({
+      installReadOnlyRc,
+      installBlockingRc,
+      installPipeRc,
+      initialPoll,
+      wakeReadable: (wakePoll & POSIX_POLLIN) !== 0,
+      drainedPos: drained >= 1,
+      maskPeek,
+      maskClear,
+      maskAfterClear,
+      efdWakeOk,
+      efdMask,
+      efdAfterClear,
+      installDisabledRc,
+      disabledMask,
+      disabledAfterClear,
     }),
   );
   process.exit(0);
@@ -1702,6 +1850,103 @@ const adoptNegRc = posixAdoptChildPid(-1);
 const adoptSelfRc = posixAdoptChildPid(posixGetpid());
 const adoptInitRc = posixAdoptChildPid(1);
 
+// 9. posixPollFds (multi-fd poll: idle/one/both/-1 slot/POLLNVAL/validation)
+const pfPipe1 = new Int32Array(2);
+const pfPipe2 = new Int32Array(2);
+if (posixPipeCloexec(pfPipe1) !== 0 || posixPipeCloexec(pfPipe2) !== 0)
+  throw new Error("pollFds pipes failed");
+const pfR1 = posixVerifyFd(pfPipe1[0]!);
+const pfW1 = posixVerifyFd(pfPipe1[1]!);
+const pfR2 = posixVerifyFd(pfPipe2[0]!);
+const pfW2 = posixVerifyFd(pfPipe2[1]!);
+if (!posixIsOk(pfR1) || !posixIsOk(pfW1) || !posixIsOk(pfR2) || !posixIsOk(pfW2))
+  throw new Error("pollFds verify failed");
+
+const pfFds = new Int32Array([pfR1, pfR2]);
+const pfEvs = new Int32Array([POSIX_POLLIN, POSIX_POLLIN]);
+const pfOut = new Int32Array([99, 99]);
+const pollNoneRc = posixPollFds(pfFds, pfEvs, pfOut, 2, 0);
+const pollNoneOut = [pfOut[0]!, pfOut[1]!];
+
+posixWrite(pfW1, new Uint8Array([0x41]), 0, 1);
+pfOut[0] = 77;
+pfOut[1] = 77;
+const pollOneRc = posixPollFds(pfFds, pfEvs, pfOut, 2, 0);
+const pollOneOut = [pfOut[0]!, pfOut[1]!];
+
+posixWrite(pfW2, new Uint8Array([0x42]), 0, 1);
+const pollBothRc = posixPollFds(pfFds, pfEvs, pfOut, 2, 0);
+const pollBothOut = [pfOut[0]!, pfOut[1]!];
+
+// Negative fd slot (-1) is ignored; closed fd reports POSIX_POLLNVAL.
+posixClose(pfR2);
+posixClose(pfW2);
+const pfMixedFds = new Int32Array([-1, pfR2, pfW1]);
+const pfMixedEvs = new Int32Array([POSIX_POLLIN, POSIX_POLLIN, POSIX_POLLOUT]);
+const pfMixedOut = new Int32Array([55, 55, 55]);
+const pollMixedRc = posixPollFds(pfMixedFds, pfMixedEvs, pfMixedOut, 3, 0);
+const pollMixedOut = [pfMixedOut[0]!, pfMixedOut[1]!, pfMixedOut[2]!];
+
+const pollNegCountRc = posixPollFds(pfFds, pfEvs, pfOut, -1, 0);
+const pollHugeCountRc = posixPollFds(pfFds, pfEvs, pfOut, 1025, 0);
+const pollShortBufRc = posixPollFds(pfFds, pfEvs, new Int32Array(1), 2, 0);
+const pollBadEvRc = posixPollFds(pfFds, new Int32Array([0x100, 0]), pfOut, 2, 0);
+const pollZeroCountRc = posixPollFds(new Int32Array(0), new Int32Array(0), new Int32Array(0), 0, 0);
+posixClose(pfR1);
+posixClose(pfW1);
+
+// 10. posixWaitFdOrPidExit (fd ready, idle timeout=0, child exit while fd stays open, zombie 2 & 3, post-reap ECHILD)
+const wCtrlPipe = new Int32Array(2);
+const wDataPipe = new Int32Array(2);
+if (posixPipeCloexec(wCtrlPipe) !== 0 || posixPipeCloexec(wDataPipe) !== 0)
+  throw new Error("waitFdOrPid pipes failed");
+const wChildArgv = packNul([process.execPath, "child-wait-eof", String(wCtrlPipe[0]!)]);
+const wInherit = new Int32Array([wCtrlPipe[0]!]);
+const wStdio = new Int32Array(3);
+const wChild = posixSpawnInheriting(
+  selfPath,
+  wChildArgv,
+  3,
+  emptyU8,
+  -1,
+  wInherit,
+  1,
+  POSIX_STDIO_NULL,
+  wStdio,
+);
+if (!posixIsOk(wChild)) throw new Error("waitFdOrPid spawn failed: " + wChild);
+const wCtrlR = posixVerifyFd(wCtrlPipe[0]!);
+const wCtrlW = posixVerifyFd(wCtrlPipe[1]!);
+const wDataR = posixVerifyFd(wDataPipe[0]!);
+const wDataW = posixVerifyFd(wDataPipe[1]!);
+if (posixIsOk(wCtrlR)) posixClose(wCtrlR);
+if (!posixIsOk(wCtrlW) || !posixIsOk(wDataR) || !posixIsOk(wDataW))
+  throw new Error("waitFdOrPid verify failed");
+
+// Neither ready at timeout 0 -> 0.
+const waitIdleZeroRc = posixWaitFdOrPidExit(wDataR, wChild, 0);
+
+// Write to wDataW -> fd ready wakes immediately with bit 1 while child stays running.
+posixWrite(wDataW, new Uint8Array([0x5a]), 0, 1);
+const waitFdReadyRc = posixWaitFdOrPidExit(wDataR, wChild, 5000);
+posixRead(wDataR, new Uint8Array(4), 0, 4);
+
+// Close wCtrlW so child exits while parent keeps wDataW open (so wDataR stays idle!) -> bit 2 immediately.
+posixClose(wCtrlW);
+const waitChildExitRc = posixWaitFdOrPidExit(wDataR, wChild, 5000);
+
+// Child is now an unreaped zombie (not reaped by posixWaitFdOrPidExit): idle fd -> 2, ready fd -> 3.
+const waitZombieIdleRc = posixWaitFdOrPidExit(wDataR, wChild, 5000);
+posixWrite(wDataW, new Uint8Array([0x5b]), 0, 1);
+const waitZombieBothRc = posixWaitFdOrPidExit(wDataR, wChild, 5000);
+
+// Reap child to prove posixWaitFdOrPidExit did not reap it.
+const wReapSt = new Int32Array(2);
+const wReapRc = posixWaitPidExit(wChild, 5000, wReapSt);
+const waitAfterReapRc = posixWaitFdOrPidExit(wDataR, wChild, 0);
+posixClose(wDataR);
+posixClose(wDataW);
+
 console.log(
   JSON.stringify({
     tcp: {
@@ -1797,6 +2042,30 @@ console.log(
       adoptNegRc,
       adoptSelfRc,
       adoptInitRc,
+    },
+    pollFds: {
+      pollNoneRc,
+      pollNoneOut,
+      pollOneRc,
+      pollOneOut,
+      pollBothRc,
+      pollBothOut,
+      pollMixedRc,
+      pollMixedOut,
+      pollNegCountRc,
+      pollHugeCountRc,
+      pollShortBufRc,
+      pollBadEvRc,
+      pollZeroCountRc,
+    },
+    waitFdOrPid: {
+      waitIdleZeroRc,
+      waitFdReadyRc,
+      waitChildExitRc,
+      waitZombieIdleRc,
+      waitZombieBothRc,
+      wReapOk: wReapRc === 1 && wReapSt[0] === 0 && wReapSt[1] === 0,
+      waitAfterReapRc,
     },
   }),
 );
@@ -2235,6 +2504,53 @@ int main(int argc, char **argv) {
           expect(adoptParsed.tracedGrandchild).toBe(1);
           expect(adoptParsed.tracedTid).toBe(1);
         }
+
+        expect(parsed.pollFds).toEqual({
+          pollNoneRc: 0,
+          pollNoneOut: [0, 0],
+          pollOneRc: 1,
+          pollOneOut: [POSIX_POLLIN, 0],
+          pollBothRc: 2,
+          pollBothOut: [POSIX_POLLIN, POSIX_POLLIN],
+          pollMixedRc: 2,
+          pollMixedOut: [0, POSIX_POLLNVAL, POSIX_POLLOUT],
+          pollNegCountRc: -E.EINVAL,
+          pollHugeCountRc: -E.EINVAL,
+          pollShortBufRc: -E.EINVAL,
+          pollBadEvRc: -E.EINVAL,
+          pollZeroCountRc: 0,
+        });
+
+        expect(parsed.waitFdOrPid).toEqual({
+          waitIdleZeroRc: 0,
+          waitFdReadyRc: 1,
+          waitChildExitRc: 2,
+          waitZombieIdleRc: 2,
+          waitZombieBothRc: 3,
+          wReapOk: true,
+          waitAfterReapRc: -E.ECHILD,
+        });
+
+        // Verify posixSignalLatchInstall + posixSignalLatchPoll in an isolated child process.
+        const sigLatchRes = await execFileAsync(outExe, ["child-signal-latch"]);
+        expect(sigLatchRes.stderr).toBe("");
+        expect(JSON.parse(sigLatchRes.stdout.trim())).toEqual({
+          installReadOnlyRc: -E.EBADF,
+          installBlockingRc: -E.EINVAL,
+          installPipeRc: 0,
+          initialPoll: 0,
+          wakeReadable: true,
+          drainedPos: true,
+          maskPeek: POSIX_SIG_LATCH_TERM | POSIX_SIG_LATCH_HUP,
+          maskClear: POSIX_SIG_LATCH_TERM | POSIX_SIG_LATCH_HUP,
+          maskAfterClear: 0,
+          efdWakeOk: isLinux,
+          efdMask: isLinux ? POSIX_SIG_LATCH_INT : 0,
+          efdAfterClear: 0,
+          installDisabledRc: 0,
+          disabledMask: POSIX_SIG_LATCH_TERM,
+          disabledAfterClear: 0,
+        });
       } finally {
         await rm(dir, { recursive: true, force: true });
       }

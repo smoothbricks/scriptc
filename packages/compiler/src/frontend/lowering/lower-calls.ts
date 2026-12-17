@@ -17797,6 +17797,10 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
   ["posixPeekUnix", { fn: "posix.peekUnix", argTypes: [F64], result: F64 }],
   ["posixShutdownUnix", { fn: "posix.shutdownUnix", argTypes: [F64, F64], result: F64 }],
   ["posixPollFd", { fn: "posix.pollFd", argTypes: [F64, F64, F64], result: F64 }],
+  [
+    "posixPollFds",
+    { fn: "posix.pollFds", argTypes: [BYTES_I32, BYTES_I32, BYTES_I32, F64, F64], result: F64 },
+  ],
   ["posixShmCreateAnon", { fn: "posix.shmCreateAnon", argTypes: [F64], result: F64 }],
   ["posixMmapShared", { fn: "posix.mmapShared", argTypes: [F64, F64], result: BYTES_U8 }],
   ["posixMunmapShared", { fn: "posix.munmapShared", argTypes: [BYTES_U8], result: F64 }],
@@ -17813,6 +17817,9 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
     { fn: "posix.waitpidNonblock", argTypes: [F64, BYTES_I32], result: F64 },
   ],
   ["posixWaitPidExit", { fn: "posix.waitPidExit", argTypes: [F64, F64, BYTES_I32], result: F64 }],
+  ["posixWaitFdOrPidExit", { fn: "posix.waitFdOrPidExit", argTypes: [F64, F64, F64], result: F64 }],
+  ["posixSignalLatchInstall", { fn: "posix.signalLatchInstall", argTypes: [F64], result: F64 }],
+  ["posixSignalLatchPoll", { fn: "posix.signalLatchPoll", argTypes: [F64], result: F64 }],
   ["posixKill", { fn: "posix.kill", argTypes: [F64, F64], result: F64 }],
   [
     "posixExecReplace",
