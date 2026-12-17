@@ -16,13 +16,15 @@ const exec = promisify(execFile);
 // thread-heap huge-page policy off.
 test.each([
   ["size-class", ["-fsanitize=undefined"], {}],
+  ["size-class", ["-fsanitize=undefined"], { SCRIPTC_THP: "1" }],
+  ["size-class", ["-fsanitize=undefined"], { SCRIPTC_THP: "0" }],
   ["system", ["-fsanitize=address,undefined"], {}],
   ["size-class workers", ["-fsanitize=undefined", "-DSCR_WORKERS", "-pthread"], {}],
   ["size-class workers", ["-fsanitize=thread", "-DSCR_WORKERS", "-pthread"], {}],
   [
     "size-class workers",
     ["-fsanitize=undefined", "-DSCR_WORKERS", "-pthread"],
-    { GLIBC_TUNABLES: "glibc.mem.tagging=3" },
+    { GLIBC_TUNABLES: "glibc.mem.tagging=3", SCRIPTC_THP: "1" },
   ],
   // Slices of two chunks, which the checks outgrow.
   ["size-class", ["-fsanitize=undefined", "-DSCR_SA_SLICE_SHIFT=23"], {}],
