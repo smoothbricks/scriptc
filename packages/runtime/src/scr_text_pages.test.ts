@@ -60,15 +60,30 @@ for (const lane of lanes) {
           "-o",
           bin,
         ]);
-        const mode = await readFile("/sys/kernel/mm/transparent_hugepage/enabled", "utf8").catch(
+        const enabled = await readFile("/sys/kernel/mm/transparent_hugepage/enabled", "utf8").catch(
           () => "",
         );
-        const allowed = mode.includes("[always]") || mode.includes("[madvise]");
-        const result = await exec(bin, [], {
-          env: { ...process.env, UBSAN_OPTIONS: "halt_on_error=1" },
-        });
-        expect(result.stdout).toBe(`text page checks passed: ${allowed ? "moved" : "kept"}\n`);
-        expect(result.stderr).toBe("");
+        const defrag = await readFile("/sys/kernel/mm/transparent_hugepage/defrag", "utf8").catch(
+          () => "",
+        );
+        const kernelThp = enabled.includes("[always]") || enabled.includes("[madvise]");
+        const defragSafe = defrag.includes("[defer]") || defrag.includes("[never]");
+        const autoAllowed = kernelThp && defragSafe;
+
+        const baseEnv = { ...process.env, UBSAN_OPTIONS: "halt_on_error=1" };
+        delete baseEnv.SCRIPTC_THP;
+
+        const autoRes = await exec(bin, [], { env: baseEnv });
+        expect(autoRes.stdout).toBe(`text page checks passed: ${autoAllowed ? "moved" : "kept"}\n`);
+        expect(autoRes.stderr).toBe("");
+
+        const offRes = await exec(bin, [], { env: { ...baseEnv, SCRIPTC_THP: "0" } });
+        expect(offRes.stdout).toBe("text page checks passed: kept\n");
+        expect(offRes.stderr).toBe("");
+
+        const forceRes = await exec(bin, [], { env: { ...baseEnv, SCRIPTC_THP: "1" } });
+        expect(forceRes.stdout).toBe(`text page checks passed: ${kernelThp ? "moved" : "kept"}\n`);
+        expect(forceRes.stderr).toBe("");
       } finally {
         await rm(dir, { recursive: true, force: true });
       }

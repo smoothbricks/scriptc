@@ -18,10 +18,11 @@
  * anonymous code. The copy takes about 3 ms for 10 MiB of code, so the unit
  * links only into programs built with --large-pages. */
 #include "scr_runtime.h"
+#include "scr_thp.h"
 
 #if defined(__linux__) && !defined(SCR_LIB)
 #include <link.h>
-#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 
@@ -49,15 +50,10 @@ static int scr_text_segment(struct dl_phdr_info *info, size_t size, void *data) 
   return 0;
 }
 
-/* Whether anonymous memory advised MADV_HUGEPAGE gets huge pages. */
+/* Whether anonymous memory advised MADV_HUGEPAGE gets huge pages without
+ * synchronous direct compaction stalls. */
 static bool scr_text_thp_allowed(void) {
-  FILE *f = fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r");
-  if (!f) return false;
-  char buf[96] = {0};
-  size_t n = fread(buf, 1, sizeof buf - 1, f);
-  fclose(f);
-  buf[n] = 0;
-  return strstr(buf, "[always]") != NULL || strstr(buf, "[madvise]") != NULL;
+  return scr_thp_madvise_allowed_env(getenv("SCRIPTC_THP"));
 }
 
 __attribute__((constructor)) static void scr_text_large_pages(void) {

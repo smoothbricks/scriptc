@@ -3,6 +3,7 @@
  * ASan (every call must reach the system allocator), and as a worker
  * executable's allocator (per-thread arenas, also under ThreadSanitizer). */
 #include "scr_runtime.h"
+#include "scr_thp.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -295,11 +296,16 @@ static void check_chunk_growth(void) {
   FILE *thp = fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r");
   if (thp) { /* a kernel without THP refuses both advices */
     fclose(thp);
+    bool huge_allowed = scr_thp_madvise_allowed_env(getenv("SCRIPTC_THP"));
     char flags[256];
     vm_flags(first, flags, sizeof flags);
     assert(strstr(flags, " nh") && !strstr(flags, " hg"));
     vm_flags(huge, flags, sizeof flags);
-    assert(strstr(flags, " hg") && !strstr(flags, " nh"));
+    if (huge_allowed) {
+      assert(strstr(flags, " hg") && !strstr(flags, " nh"));
+    } else {
+      assert(strstr(flags, " nh") && !strstr(flags, " hg"));
+    }
   }
   /* Core dumps hold the carved blocks, where the kernel would write a core
    * at all, but not the untouched rest of a chunk or of the window
@@ -340,18 +346,14 @@ static void check_heap_huge_pages(void) {
     block[i][0] = (unsigned char)i;
   }
   uintptr_t top = (uintptr_t)sbrk(0);
-  char mode[96] = {0};
-  FILE *thp = fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r");
-  if (thp) {
-    size_t n = fread(mode, 1, sizeof mode - 1, thp);
-    mode[n] = '\0';
-    fclose(thp);
-  }
+  char enabled = scr_thp_enabled_mode();
+  bool huge_allowed = scr_thp_madvise_allowed_env(getenv("SCRIPTC_THP"));
   /* Only where glibc's heap served them (a sanitizer may replace malloc). */
-  if (top - start >= ((size_t)48 << 20) && strstr(mode, "[madvise]")) {
+  if (top - start >= ((size_t)48 << 20) && enabled == 'm') {
     char flags[256];
     vm_flags(block[N - 1], flags, sizeof flags);
-    assert(strstr(flags, " hg"));
+    if (huge_allowed) assert(strstr(flags, " hg"));
+    else assert(!strstr(flags, " hg"));
   }
   for (size_t i = 0; i < N; i++) {
     assert(block[i][0] == (unsigned char)i);
@@ -425,13 +427,8 @@ static void check_thread_heap_huge_pages(void) {
   pthread_t t;
   assert(pthread_create(&t, NULL, thread_heap_allocate, NULL) == 0);
   assert(pthread_join(t, NULL) == 0);
-  char mode[96] = {0};
-  FILE *thp = fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r");
-  if (thp) {
-    size_t n = fread(mode, 1, sizeof mode - 1, thp);
-    mode[n] = '\0';
-    fclose(thp);
-  }
+  char enabled = scr_thp_enabled_mode();
+  bool huge_allowed = scr_thp_madvise_allowed_env(getenv("SCRIPTC_THP"));
   FILE *f = fopen("/proc/sys/vm/overcommit_memory", "r");
   int overcommit = f ? fgetc(f) : '0';
   if (f) fclose(f);
@@ -447,8 +444,9 @@ static void check_thread_heap_huge_pages(void) {
   /* With glibc's memory tagging tunable set the heap is left alone: under
    * arm64 MTE, reading its chunk headers through block pointers faults. */
   const char *tunables = getenv("GLIBC_TUNABLES");
-  if (tunables && strstr(tunables, "glibc.mem.tagging=3")) assert(!strstr(heap_flags, " hg"));
-  else if (glibc_malloc && strstr(mode, "[madvise]") && !tunables && overcommit != '2')
+  if ((tunables && strstr(tunables, "glibc.mem.tagging=3")) || !huge_allowed)
+    assert(!strstr(heap_flags, " hg"));
+  else if (glibc_malloc && enabled == 'm' && !tunables && overcommit != '2')
     assert(strstr(heap_flags, " hg"));
 }
 #endif
@@ -1976,6 +1974,60 @@ static void check_scratch_handoff(void) {
 }
 #endif
 
+/* Pure table-driven checks for Linux THP enabled/defrag sysfs parsing and
+ * SCRIPTC_THP override semantics (scr_thp.h). */
+static void check_thp_policy(void) {
+  assert(scr_thp_parse_enabled("[always] madvise never\n") == 'a');
+  assert(scr_thp_parse_enabled("always [madvise] never\n") == 'm');
+  assert(scr_thp_parse_enabled("always madvise [never]\n") == 'n');
+  assert(scr_thp_parse_enabled("") == 0);
+  assert(scr_thp_parse_enabled("garbage") == 0);
+  assert(scr_thp_parse_enabled(NULL) == 0);
+
+  assert(scr_thp_parse_defrag("[always] defer defer+madvise madvise never\n") == 'a');
+  assert(scr_thp_parse_defrag("always [defer] defer+madvise madvise never\n") == 'd');
+  assert(scr_thp_parse_defrag("always defer [defer+madvise] madvise never\n") == 'D');
+  assert(scr_thp_parse_defrag("always defer defer+madvise [madvise] never\n") == 'm');
+  assert(scr_thp_parse_defrag("always defer defer+madvise madvise [never]\n") == 'n');
+  assert(scr_thp_parse_defrag("") == 0);
+  assert(scr_thp_parse_defrag("unknown") == 0);
+  assert(scr_thp_parse_defrag(NULL) == 0);
+
+  /* Only [defer] and [never] avoid synchronous direct compaction on MADV_HUGEPAGE. */
+  assert(scr_thp_defrag_sync_stall('a'));
+  assert(scr_thp_defrag_sync_stall('m'));
+  assert(scr_thp_defrag_sync_stall('D'));
+  assert(scr_thp_defrag_sync_stall(0));
+  assert(!scr_thp_defrag_sync_stall('d'));
+  assert(!scr_thp_defrag_sync_stall('n'));
+
+  /* Default (auto / unset): require enabled in {'a','m'} AND defrag in {'d','n'}. */
+  assert(!scr_thp_madvise_allowed_from('m', 'm', NULL));
+  assert(!scr_thp_madvise_allowed_from('m', 'a', NULL));
+  assert(!scr_thp_madvise_allowed_from('m', 'D', NULL));
+  assert(!scr_thp_madvise_allowed_from('m', 0, NULL));
+  assert(scr_thp_madvise_allowed_from('m', 'd', NULL));
+  assert(scr_thp_madvise_allowed_from('m', 'n', NULL));
+  assert(scr_thp_madvise_allowed_from('a', 'd', ""));
+  assert(scr_thp_madvise_allowed_from('a', 'n', "auto"));
+  assert(!scr_thp_madvise_allowed_from('a', 'm', "auto"));
+  assert(!scr_thp_madvise_allowed_from('n', 'd', NULL));
+  assert(!scr_thp_madvise_allowed_from('n', 'n', NULL));
+  assert(!scr_thp_madvise_allowed_from(0, 'n', NULL));
+
+  /* Explicit SCRIPTC_THP overrides. */
+  assert(!scr_thp_madvise_allowed_from('m', 'd', "0"));
+  assert(!scr_thp_madvise_allowed_from('a', 'n', "off"));
+  assert(!scr_thp_madvise_allowed_from('a', 'd', "never"));
+  assert(scr_thp_madvise_allowed_from('m', 'm', "1"));
+  assert(scr_thp_madvise_allowed_from('m', 'D', "on"));
+  assert(scr_thp_madvise_allowed_from('a', 'a', "always"));
+  assert(scr_thp_madvise_allowed_from('m', 0, "force"));
+  /* Never issue MADV_HUGEPAGE when kernel THP itself is disabled/absent. */
+  assert(!scr_thp_madvise_allowed_from('n', 'n', "1"));
+  assert(!scr_thp_madvise_allowed_from(0, 'd', "force"));
+}
+
 int main(int argc, char **argv) {
 #if SCR_SMALL_ALLOC && !defined(SCR_SA_WINDOW_TEST_CHUNKS)
   if (argc > 1 && strcmp(argv[1], "scratch-handoff") == 0) {
@@ -1994,6 +2046,7 @@ int main(int argc, char **argv) {
 #endif
   (void)argc;
   (void)argv;
+  check_thp_policy();
 #if SCR_SMALL_ALLOC && defined(SCR_SA_TEST)
   /* The checks below are about the window's allocator, so they start with
    * the window reserved. */

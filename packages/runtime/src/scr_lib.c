@@ -18,6 +18,7 @@
 #include "scr_runtime.h"
 #include "scr_system_errors.h"
 #include "scr_dir_private.h"
+#include "scr_thp.h"
 
 #include <ctype.h>
 #include <stdatomic.h>
@@ -3534,6 +3535,7 @@ static bool scr_text_huge_pages_done;
 __attribute__((constructor)) static void scr_text_huge_pages(void) {
   if (scr_text_huge_pages_done) return;
   scr_text_huge_pages_done = true;
+  if (!scr_thp_madvise_allowed_env(getenv("SCRIPTC_THP"))) return;
   uintptr_t range[2] = {0, 0};
   (void)dl_iterate_phdr(scr_text_segment, range);
   uintptr_t lo = (range[0] + SCR_TEXT_HUGE_PAGE - 1) & ~(SCR_TEXT_HUGE_PAGE - 1);

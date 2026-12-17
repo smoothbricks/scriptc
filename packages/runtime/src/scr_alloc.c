@@ -83,6 +83,21 @@ static void scr_sa_thread_large_note(void);
 #define SCR_SA_THP 1
 #define SCR_SA_HUGE_PAGE ((size_t)2 << 20)
 #define SCR_SA_HUGE_AFTER ((size_t)8 << 20)
+#include "scr_thp.h"
+#include <stdatomic.h>
+
+/* Cached process-wide decision on whether MADV_HUGEPAGE is safe to issue
+ * (THP enabled and defrag non-stalling, or overridden via SCRIPTC_THP).
+ * 0 = undecided, 1 = allowed, 2 = off. */
+static _Atomic(int) scr_sa_thp_madv_state;
+
+static bool scr_sa_thp_madvise_allowed(void) {
+  int s = atomic_load_explicit(&scr_sa_thp_madv_state, memory_order_relaxed);
+  if (s != 0) return s == 1;
+  bool ok = scr_thp_madvise_allowed_env(scr_getenv("SCRIPTC_THP"));
+  atomic_store_explicit(&scr_sa_thp_madv_state, ok ? 1 : 2, memory_order_relaxed);
+  return ok;
+}
 #endif
 
 #if defined(SCR_SA_THP) && defined(__GLIBC__)
@@ -91,15 +106,7 @@ static void scr_sa_thread_large_note(void);
 /* The system's THP mode: 'a' (always), 'm' (madvise), 'n' (never), or 0
  * when the kernel has no THP setting to read. */
 static char scr_sa_thp_mode(void) {
-  FILE *f = fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r");
-  if (!f) return 0;
-  char buf[96] = {0};
-  size_t n = fread(buf, 1, sizeof buf - 1, f);
-  fclose(f);
-  buf[n] = 0;
-  if (strstr(buf, "[always]")) return 'a';
-  if (strstr(buf, "[madvise]")) return 'm';
-  return strstr(buf, "[never]") ? 'n' : 0;
+  return scr_thp_enabled_mode();
 }
 #endif
 
@@ -461,8 +468,9 @@ static void scr_sa_prefault(char *lo, char *hi) {
     bool heap_off = atomic_load_explicit(&scr_sa_pf_heap_off, memory_order_relaxed) == 1;
     long page = sysconf(_SC_PAGESIZE);
     char thp = scr_sa_thp_mode();
+    bool heap_huge = thp == 'm' && scr_sa_thp_madvise_allowed();
     pthread_condattr_t ca;
-    if (!heap_off && thp != 'm' && page > 0 && pthread_condattr_init(&ca) == 0) {
+    if (!heap_off && !heap_huge && page > 0 && pthread_condattr_init(&ca) == 0) {
       if (pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) == 0) {
         pthread_cond_destroy(&scr_sa_pf_cond);
         pthread_cond_init(&scr_sa_pf_cond, &ca);
@@ -709,8 +717,9 @@ static void scr_sa_thread_heap_note(void *p, size_t n) {
      * to have different addresses. */
     void *(*volatile used)(size_t) = malloc, *(*volatile own)(size_t) = __libc_malloc;
     bool glibc_malloc = used == own;
-    mode = glibc_malloc && scr_sa_thp_mode() == 'm' && !(tunables && strstr(tunables, "glibc.malloc.hugetlb")) &&
-                   overcommit != '2' && !scr_sa_mem_tagging(tunables)
+    mode = glibc_malloc && scr_sa_thp_mode() == 'm' && scr_sa_thp_madvise_allowed() &&
+                   !(tunables && strstr(tunables, "glibc.malloc.hugetlb")) && overcommit != '2' &&
+                   !scr_sa_mem_tagging(tunables)
                ? 1
                : 2;
     if (atomic_compare_exchange_strong(&scr_sa_thread_heaps, &undecided, mode) && mode == 1 &&
@@ -749,7 +758,7 @@ static void scr_sa_large_note(void *p, size_t n) {
     uintptr_t lo = atomic_load_explicit(&scr_sa_heap_lo, memory_order_acquire);
     if (!lo) {
       long page = sysconf(_SC_PAGESIZE);
-      if (page <= 0 || scr_sa_thp_mode() != 'm') {
+      if (page <= 0 || scr_sa_thp_mode() != 'm' || !scr_sa_thp_madvise_allowed()) {
         atomic_store_explicit(&scr_sa_heap_state, 2, memory_order_relaxed);
         return;
       }
@@ -1507,7 +1516,7 @@ static void scr_sa_take_ahead(unsigned c, ScrSaCarve *k) {
   char *chunk = scr_sa_class_chunk_take(c);
   if (!chunk) return;
   k->next = chunk;
-  if (k->chunks + 1 > SCR_SA_HUGE_AFTER / SCR_SA_CHUNK) {
+  if (k->chunks + 1 > SCR_SA_HUGE_AFTER / SCR_SA_CHUNK && scr_sa_thp_madvise_allowed()) {
     (void)madvise(chunk, SCR_SA_CHUNK, MADV_HUGEPAGE);
     scr_sa_prefault_ahead(c, chunk, chunk + SCR_SA_HUGE_PAGE);
   } else if ((size_t)k->chunks * SCR_SA_CHUNK >= SCR_SA_PF_START) {
@@ -1519,7 +1528,7 @@ static void scr_sa_take_ahead(unsigned c, ScrSaCarve *k) {
 static char *scr_sa_extend(unsigned c, ScrSaCarve *k, char *lim, char *end) {
   (void)c;
 #ifdef SCR_SA_THP
-  bool huge = k->chunks > SCR_SA_HUGE_AFTER / SCR_SA_CHUNK;
+  bool huge = k->chunks > SCR_SA_HUGE_AFTER / SCR_SA_CHUNK && scr_sa_thp_madvise_allowed();
 #ifdef SCR_SA_PREFAULT
   if (scr_sa_pf_on()) {
     if (!huge) {
@@ -1568,7 +1577,7 @@ static void scr_sa_open(unsigned c, ScrSaCarve *k, char *chunk, bool ahead) {
   k->start = chunk;
   k->chunks++;
 #ifdef SCR_SA_THP
-  if (!ahead && k->chunks > SCR_SA_HUGE_AFTER / SCR_SA_CHUNK) {
+  if (!ahead && k->chunks > SCR_SA_HUGE_AFTER / SCR_SA_CHUNK && scr_sa_thp_madvise_allowed()) {
     (void)madvise(chunk, SCR_SA_CHUNK, MADV_HUGEPAGE);
 #ifdef SCR_SA_PREFAULT
     if (scr_sa_pf_on()) scr_sa_prefault_ahead(c, chunk, chunk + SCR_SA_HUGE_PAGE);
@@ -3609,7 +3618,8 @@ static char *scr_plr_take(size_t size) {
       return NULL;
     }
 #ifdef SCR_SA_THP
-    huge = scr_plr_window_chunks >= SCR_SA_HUGE_AFTER / SCR_SA_CHUNK;
+    huge = scr_plr_window_chunks >= SCR_SA_HUGE_AFTER / SCR_SA_CHUNK &&
+           scr_sa_thp_madvise_allowed();
 #endif
     scr_plr_window_chunks += n;
     scr_plr_cur = fresh;

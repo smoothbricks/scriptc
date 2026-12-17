@@ -3,6 +3,7 @@
  * and keeps the file-mapped code otherwise. The code stays the same either
  * way. Eight MiB of padding in the text segment give the move several
  * aligned 2 MiB pages to take. */
+#include "scr_thp.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -25,13 +26,7 @@ static void fail(const char *what) {
 }
 
 static bool thp_allowed(void) {
-  FILE *f = fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r");
-  if (!f) return false;
-  char buf[96] = {0};
-  size_t n = fread(buf, 1, sizeof buf - 1, f);
-  fclose(f);
-  buf[n] = 0;
-  return strstr(buf, "[always]") != NULL || strstr(buf, "[madvise]") != NULL;
+  return scr_thp_madvise_allowed_env(getenv("SCRIPTC_THP"));
 }
 
 /* Whether the mapping holding `p` is backed by a file (an inode), and its
