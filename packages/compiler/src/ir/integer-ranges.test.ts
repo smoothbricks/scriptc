@@ -1893,3 +1893,33 @@ test("tracks exact integer ranges through Math.abs, Math.floor, and Math.ceil", 
   expect(ranges.get(floorExpr)).toEqual({ min: 0, max: 50 });
   expect(ranges.get(ceilExpr)).toEqual({ min: 0, max: 50 });
 });
+
+test("does not narrow 64-bit byte-count posix intrinsics to signed i32", () => {
+  const hostAvail: IrExpr = {
+    loc,
+    kind: "libCall",
+    fn: "posix.hostAvailableMemoryBytes",
+    args: [],
+    type: F64,
+  };
+  const procRss: IrExpr = {
+    loc,
+    kind: "libCall",
+    fn: "posix.procTreeRssBytes",
+    args: [num(1)],
+    type: F64,
+  };
+  const dup2Call: IrExpr = {
+    loc,
+    kind: "libCall",
+    fn: "posix.dup2",
+    args: [num(3), num(4)],
+    type: F64,
+  };
+  const ranges = analyzeIntegerRanges(
+    fn([observe(hostAvail), observe(procRss), observe(dup2Call)]),
+  );
+  expect(ranges.get(hostAvail)).toBeNull();
+  expect(ranges.get(procRss)).toBeNull();
+  expect(ranges.get(dup2Call)).toEqual({ min: -2147483648, max: 2147483647 });
+});
