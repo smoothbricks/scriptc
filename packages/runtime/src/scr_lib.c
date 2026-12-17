@@ -186,6 +186,7 @@ static WCHAR *scr_win_wide_utf8(const char *text, size_t length) {
 #include <sys/event.h> /* kqueue / EVFILT_PROC */
 #include <sys/sysctl.h> /* sysctlbyname (os.availableParallelism) */
 #include <copyfile.h> /* fcopyfile (copyFileSync) */
+#include <libproc.h> /* proc_pidfdinfo (PROC_PIDFDSOCKETINFO for SO_ACCEPTCONN) */
 #endif
 
 #define scr_sys_mkdir(p, m) mkdir((p), (m))
@@ -19605,6 +19606,42 @@ double scr_posix_verify_fd(double raw_fd_d) {
   return flags >= 0 ? (double)fd : -(double)errno;
 }
 
+/* Query whether a socket fd is currently in the listening state (SO_ACCEPTCONN).
+ * Returns 0 on success (*out_listening = 0 or 1), or -errno on error.
+ * On macOS, getsockopt(SOL_SOCKET, SO_ACCEPTCONN) returns ENOPROTOOPT on
+ * AF_UNIX and TCP sockets; proc_pidfdinfo(PROC_PIDFDSOCKETINFO) exposes the
+ * kernel's soi_options & SO_ACCEPTCONN flag on all socket families (and works
+ * inside macOS Seatbelt sandboxes). */
+static int scr_posix_socket_is_listening(int fd, int *out_listening) {
+#ifdef SO_ACCEPTCONN
+  int acceptconn = 0;
+  socklen_t aclen = (socklen_t)sizeof acceptconn;
+  if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &acceptconn, &aclen) == 0) {
+    *out_listening = acceptconn != 0 ? 1 : 0;
+    return 0;
+  }
+  int err = errno;
+#if defined(__APPLE__)
+  if (err == ENOPROTOOPT) {
+    struct socket_fdinfo si;
+    memset(&si, 0, sizeof si);
+    int ret = proc_pidfdinfo(getpid(), fd, PROC_PIDFDSOCKETINFO, &si, (int)sizeof si);
+    if (ret >= (int)sizeof si) {
+      *out_listening = (si.psi.soi_options & SO_ACCEPTCONN) != 0 ? 1 : 0;
+      return 0;
+    }
+    int perr = errno;
+    return -(perr != 0 ? perr : EOPNOTSUPP);
+  }
+#endif
+  return -err;
+#else
+  (void)fd;
+  *out_listening = -1;
+  return -ENOSYS;
+#endif
+}
+
 double scr_posix_verify_unix_socket_fd(double raw_fd_d) {
   int fd = -1;
   if (!scr_posix_fd_arg(raw_fd_d, &fd)) return -(double)EBADF;
@@ -19617,13 +19654,10 @@ double scr_posix_verify_unix_socket_fd(double raw_fd_d) {
   socklen_t stlen = (socklen_t)sizeof stype;
   if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &stlen) != 0) return -(double)errno;
   if (stype != SOCK_STREAM) return -(double)EINVAL;
-#ifdef SO_ACCEPTCONN
-  int acceptconn = 0;
-  socklen_t aclen = (socklen_t)sizeof acceptconn;
-  if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &acceptconn, &aclen) == 0 && acceptconn != 0) {
+  int listening = 0;
+  if (scr_posix_socket_is_listening(fd, &listening) == 0 && listening != 0) {
     return -(double)EINVAL;
   }
-#endif
   struct sockaddr_storage peer;
   socklen_t peerlen = (socklen_t)sizeof peer;
   memset(&peer, 0, sizeof peer);
@@ -19645,10 +19679,10 @@ double scr_posix_verify_unix_listener_fd(double raw_fd_d) {
   if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &stlen) != 0) return -(double)errno;
   if (stype != SOCK_STREAM) return -(double)EINVAL;
 #ifdef SO_ACCEPTCONN
-  int acceptconn = 0;
-  socklen_t aclen = (socklen_t)sizeof acceptconn;
-  if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &acceptconn, &aclen) != 0) return -(double)errno;
-  if (acceptconn == 0) return -(double)EINVAL;
+  int listening = 0;
+  int lrc = scr_posix_socket_is_listening(fd, &listening);
+  if (lrc != 0) return (double)lrc;
+  if (listening == 0) return -(double)EINVAL;
 #endif
   return (double)fd;
 }
@@ -19665,13 +19699,10 @@ double scr_posix_verify_unix_dgram_fd(double raw_fd_d) {
   socklen_t stlen = (socklen_t)sizeof stype;
   if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &stlen) != 0) return -(double)errno;
   if (stype != SOCK_DGRAM) return -(double)EINVAL;
-#ifdef SO_ACCEPTCONN
-  int acceptconn = 0;
-  socklen_t aclen = (socklen_t)sizeof acceptconn;
-  if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &acceptconn, &aclen) == 0 && acceptconn != 0) {
+  int listening = 0;
+  if (scr_posix_socket_is_listening(fd, &listening) == 0 && listening != 0) {
     return -(double)EINVAL;
   }
-#endif
   return (double)fd;
 }
 
@@ -19723,10 +19754,10 @@ double scr_posix_verify_tcp_listener_fd(double raw_fd_d) {
   if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &stlen) != 0) return -(double)errno;
   if (stype != SOCK_STREAM) return -(double)EINVAL;
 #ifdef SO_ACCEPTCONN
-  int acceptconn = 0;
-  socklen_t aclen = (socklen_t)sizeof acceptconn;
-  if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &acceptconn, &aclen) != 0) return -(double)errno;
-  if (acceptconn == 0) return -(double)EINVAL;
+  int listening = 0;
+  int lrc = scr_posix_socket_is_listening(fd, &listening);
+  if (lrc != 0) return (double)lrc;
+  if (listening == 0) return -(double)EINVAL;
 #else
   struct sockaddr_storage peer;
   socklen_t peerlen = (socklen_t)sizeof peer;
@@ -21088,8 +21119,10 @@ double scr_posix_wait_pid_exit(double pid_d, double timeout_ms_d, ScrBytes *out_
   if (pfd < 0) {
     int err = errno;
     if (err == ESRCH) {
+      /* Child already exiting/exited before pidfd_open: blocking waitpid reaps
+       * our already-exiting child immediately or returns ECHILD if not ours. */
       do {
-        rc = waitpid((pid_t)pid, &st, WNOHANG);
+        rc = waitpid((pid_t)pid, &st, 0);
       } while (rc < 0 && errno == EINTR);
       if (rc > 0) return scr_posix_decode_wait_status(st, out_status2);
     }
@@ -21143,8 +21176,12 @@ double scr_posix_wait_pid_exit(double pid_d, double timeout_ms_d, ScrBytes *out_
     int err = errno;
     close(kq);
     if (err == ESRCH) {
+      /* On macOS, a child already inside kernel exit1() makes EVFILT_PROC fail
+       * with ESRCH before SZOMB is visible to waitpid(WNOHANG). Blocking
+       * waitpid(pid, &st, 0) reaps our already-exiting child immediately, and
+       * returns ECHILD immediately if pid is not our child. */
       do {
-        rc = waitpid((pid_t)pid, &st, WNOHANG);
+        rc = waitpid((pid_t)pid, &st, 0);
       } while (rc < 0 && errno == EINTR);
       if (rc > 0) return scr_posix_decode_wait_status(st, out_status2);
     }
