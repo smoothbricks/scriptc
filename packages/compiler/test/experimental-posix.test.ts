@@ -731,6 +731,51 @@ if (mode === "child-unconnected-sock") {
   process.exit(0);
 }
 
+if (mode === "child-peer-closed-sock") {
+  const rawSock = Number(process.argv[3]!) | 0;
+  const sockRes = posixVerifyUnixSocketFd(rawSock);
+  let recvRc = -999;
+  if (posixIsOk(sockRes)) {
+    const rxBuf = new Uint8Array(16);
+    const ancFds = new Int32Array(4);
+    const ancCnt = new Int32Array(1);
+    recvRc = posixRecvmsgUnix(sockRes, rxBuf, 0, 16, ancFds, 4, ancCnt);
+    posixClose(sockRes);
+  } else {
+    const fdRes = posixVerifyFd(rawSock);
+    if (posixIsOk(fdRes)) posixClose(fdRes);
+  }
+  // Also exercise an in-process socketpair whose peer closes before posixVerifyUnixSocketFd.
+  const localPair = new Int32Array(2);
+  let localVerifyOk = false;
+  let localRecvRc = -999;
+  if (posixSocketpairUnix(localPair) === 0) {
+    const p1 = posixVerifyFd(localPair[1]!);
+    if (posixIsOk(p1)) posixClose(p1);
+    const p0 = posixVerifyUnixSocketFd(localPair[0]!);
+    localVerifyOk = posixIsOk(p0);
+    if (posixIsOk(p0)) {
+      const rxBuf = new Uint8Array(16);
+      const ancFds = new Int32Array(4);
+      const ancCnt = new Int32Array(1);
+      localRecvRc = posixRecvmsgUnix(p0, rxBuf, 0, 16, ancFds, 4, ancCnt);
+      posixClose(p0);
+    } else {
+      const f0 = posixVerifyFd(localPair[0]!);
+      if (posixIsOk(f0)) posixClose(f0);
+    }
+  }
+  console.log(
+    JSON.stringify({
+      inheritedVerifyOk: posixIsOk(sockRes),
+      inheritedRecvRc: recvRc,
+      localVerifyOk,
+      localRecvRc,
+    }),
+  );
+  process.exit(0);
+}
+
 // ── Parent test driver ────────────────────────────────────────────────
 const workDir = process.argv[3]!;
 const selfPath = mustAbs(process.execPath);
@@ -1235,18 +1280,28 @@ console.log(
           },
         });
 
-        // Also verify posixVerifyUnixSocketFd rejects a non-listening, unconnected AF_UNIX SOCK_STREAM socket with -ENOTCONN.
+        // Also verify posixVerifyUnixSocketFd rejects a non-listening, unconnected AF_UNIX SOCK_STREAM socket
+        // with -ENOTCONN, while admitting a peer-closed AF_UNIX socketpair() fd so recvmsg observes 0 EOF.
         const helperC = join(dir, "unconnected_sock.c");
         const helperBin = join(dir, "unconnected_sock");
         await writeFile(
           helperC,
           `#include <stdio.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
 int main(int argc, char **argv) {
   if (argc < 3) return 2;
-  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (fd < 0) return 3;
+  int fd = -1;
+  if (strcmp(argv[2], "child-peer-closed-sock") == 0) {
+    int sp[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) return 5;
+    close(sp[1]);
+    fd = sp[0];
+  } else {
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return 3;
+  }
   char fd_str[32];
   snprintf(fd_str, sizeof fd_str, "%d", fd);
   char *next_argv[] = { argv[1], argv[2], fd_str, NULL };
@@ -1260,6 +1315,15 @@ int main(int argc, char **argv) {
         expect(unconn.stderr).toBe("");
         expect(JSON.parse(unconn.stdout.trim())).toEqual({
           unconnectedSockRc: -osConstants.errno.ENOTCONN,
+        });
+
+        const peerClosed = await execFileAsync(helperBin, [outExe, "child-peer-closed-sock"]);
+        expect(peerClosed.stderr).toBe("");
+        expect(JSON.parse(peerClosed.stdout.trim())).toEqual({
+          inheritedVerifyOk: true,
+          inheritedRecvRc: 0,
+          localVerifyOk: true,
+          localRecvRc: 0,
         });
       } finally {
         await rm(dir, { recursive: true, force: true });
