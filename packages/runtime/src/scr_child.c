@@ -38,17 +38,18 @@ static bool scr_child_trap_if_in_reactor(const char *op, const ScrStr *cmd) {
       strcmp(mode, "0") == 0 || strcmp(mode, "off") == 0 || strcmp(mode, "false") == 0) {
     return false;
   }
-  const char *cmd_str = (cmd != NULL && cmd->len > 0) ? cmd->data : "<unknown>";
+  const char *cmd_data = (cmd != NULL && cmd->len > 0) ? cmd->data : "<unknown>";
+  int cmd_len = (cmd != NULL && cmd->len > 0) ? (cmd->len > 128 ? 128 : (int)cmd->len) : 9;
   if (strcmp(mode, "abort") == 0 || strcmp(mode, "fatal") == 0) {
     fprintf(stderr,
-            "scriptc: synchronous subprocess %s(%s) blocked inside event-loop reactor callback (depth=%d)\n",
-            op, cmd_str, scr_in_reactor_callback);
+            "scriptc: synchronous subprocess %s(%.*s) blocked inside event-loop reactor callback (depth=%d)\n",
+            op, cmd_len, cmd_data, scr_in_reactor_callback);
     abort();
   }
   char msg[256];
   int len = snprintf(msg, sizeof msg,
-                     "synchronous subprocess %s(%s) disallowed inside event-loop reactor callback",
-                     op, cmd_str);
+                     "synchronous subprocess %s(%.*s) disallowed inside event-loop reactor callback",
+                     op, cmd_len, cmd_data);
   if (len < 0) len = 0;
   if ((size_t)len >= sizeof msg) len = (int)(sizeof msg - 1);
   scr_throw_error_msg_code(SCR_ERR_ERROR, msg, (size_t)len,
