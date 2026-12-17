@@ -1035,6 +1035,10 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
     if (expConst === "POSIX_POLLOUT") return { kind: "numLit", value: 2, type: F64, loc };
     if (expConst === "POSIX_POLLERR") return { kind: "numLit", value: 4, type: F64, loc };
     if (expConst === "POSIX_POLLHUP") return { kind: "numLit", value: 8, type: F64, loc };
+    if (expConst === "POSIX_POLLNVAL") return { kind: "numLit", value: 16, type: F64, loc };
+    if (expConst === "POSIX_SIG_LATCH_HUP") return { kind: "numLit", value: 1, type: F64, loc };
+    if (expConst === "POSIX_SIG_LATCH_INT") return { kind: "numLit", value: 2, type: F64, loc };
+    if (expConst === "POSIX_SIG_LATCH_TERM") return { kind: "numLit", value: 4, type: F64, loc };
     if (expConst === "POSIX_STDIO_INHERIT") return { kind: "numLit", value: 0, type: F64, loc };
     if (expConst === "POSIX_STDIO_NULL") return { kind: "numLit", value: 1, type: F64, loc };
     if (expConst === "POSIX_STDIO_PIPE") return { kind: "numLit", value: 2, type: F64, loc };

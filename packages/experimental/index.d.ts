@@ -411,8 +411,17 @@ export declare const POSIX_POLLIN: 1;
 export declare const POSIX_POLLOUT: 2;
 /** Portable `posixPollFd` event bit: error condition (`POLLERR`). */
 export declare const POSIX_POLLERR: 4;
-/** Portable `posixPollFd` event bit: hangup (`POLLHUP`). */
+/** Portable `posixPollFd`/`posixPollFds` event bit: hangup (`POLLHUP`). */
 export declare const POSIX_POLLHUP: 8;
+/** Portable `posixPollFds` revent bit: invalid descriptor (`POLLNVAL`). */
+export declare const POSIX_POLLNVAL: 16;
+
+/** Portable `posixSignalLatchPoll` bit: `SIGHUP` received (`1`). */
+export declare const POSIX_SIG_LATCH_HUP: 1;
+/** Portable `posixSignalLatchPoll` bit: `SIGINT` received (`2`). */
+export declare const POSIX_SIG_LATCH_INT: 2;
+/** Portable `posixSignalLatchPoll` bit: `SIGTERM` received (`4`). */
+export declare const POSIX_SIG_LATCH_TERM: 4;
 
 /** `posixSpawnInheriting` stdio mode: inherit parent stdio descriptors (`0`). */
 export declare const POSIX_STDIO_INHERIT: 0;
@@ -598,6 +607,14 @@ export declare function posixPollFd(
   eventsMask: Int32,
   timeoutMs: Int32,
 ): NoThrow<Int32>;
+/** Polls `count` descriptors in `fds[0..count)` (`0..1024`) for portable `POSIX_POLL*` bitmasks in `events[0..count)`, writing portable `POSIX_POLL*` revents into `outRevents[0..count)` (retrying `EINTR` against remaining monotonic deadline). Returns ready descriptor count (`>= 0`), `0` on timeout, or `-errno`. */
+export declare function posixPollFds(
+  fds: Int32Array,
+  events: Int32Array,
+  outRevents: Int32Array,
+  count: Int32,
+  timeoutMs: Int32,
+): NoThrow<Int32>;
 
 /** Creates an anonymous `CLOEXEC` shared-memory object sized to `byteLength` bytes (`memfd_create` on Linux, unlinked temp file on Darwin). Returns `SharedMemFd` or `-errno`. */
 export declare function posixShmCreateAnon(byteLength: Int32): NoThrow<SharedMemFd | PosixErrno>;
@@ -626,6 +643,16 @@ export declare function posixWaitPidExit(
   timeoutMs: Int32,
   outStatus2: Int32Array,
 ): NoThrow<Int32>;
+/** Event-driven combined wait until `fd` is readable/HUP/ERR/NVAL, direct child `pid` exits (without reaping), or `timeoutMs` elapses. Returns bitmask (`1` = fd ready, `2` = child exited, `3` = both, `0` = timeout) or `-errno`. */
+export declare function posixWaitFdOrPidExit(
+  fd: PosixFd,
+  pid: ChildPid,
+  timeoutMs: Int32,
+): NoThrow<Int32>;
+/** Installs async-signal-safe `SA_RESTART` latch handlers for `SIGHUP`, `SIGINT`, and `SIGTERM` with optional non-blocking wake write descriptor (`PosixFd`, or `-1` to disable wake writes). Returns `0` or `-errno`. */
+export declare function posixSignalLatchInstall(wakeWriteFd: PosixFd | -1): NoThrow<Int32>;
+/** Reads the latched `POSIX_SIG_LATCH_*` signal bitmask (`0..7`), atomically clearing it when `clear !== 0`. Returns bitmask or `-errno`. */
+export declare function posixSignalLatchPoll(clear: Int32): NoThrow<Int32>;
 /** Sends `sig` to `pid` (`kill(2)`). Returns `0` or `-errno`. */
 export declare function posixKill(pid: ChildPid, sig: PosixSignal): NoThrow<Int32>;
 /** Clears `FD_CLOEXEC` on `inheritFds[0..inheritCount)` and replaces the current process image via `execv(program, argv)`. Restores original `FD_CLOEXEC` flags and returns `-errno` if `execv` fails. */

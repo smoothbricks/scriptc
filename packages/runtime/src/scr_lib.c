@@ -20,8 +20,8 @@
 #include "scr_dir_private.h"
 
 #include <ctype.h>
-#ifdef SCR_WORKERS
 #include <stdatomic.h>
+#ifdef SCR_WORKERS
 static atomic_uint scr_process_mask;
 static void scr_process_mask_init(void);
 #endif
@@ -19261,6 +19261,11 @@ double scr_posix_shutdown_unix(double fd, double how) { (void)fd; (void)how; ret
 double scr_posix_poll_fd(double fd, double events_mask, double timeout_ms) {
   (void)fd; (void)events_mask; (void)timeout_ms; return -(double)ENOSYS;
 }
+double scr_posix_poll_fds(ScrBytes *fds, ScrBytes *events, ScrBytes *out_revents, double count,
+                          double timeout_ms) {
+  (void)fds; (void)events; (void)out_revents; (void)count; (void)timeout_ms;
+  return -(double)ENOSYS;
+}
 double scr_posix_shm_create_anon(double byte_length) { (void)byte_length; return -(double)ENOSYS; }
 ScrBytes *scr_posix_mmap_shared(double fd, double byte_length) {
   (void)fd; (void)byte_length; return scr_bytes_from_ptr(0, 0);
@@ -19279,6 +19284,15 @@ double scr_posix_waitpid_nonblock(double pid, ScrBytes *out_status2) {
 }
 double scr_posix_wait_pid_exit(double pid, double timeout_ms, ScrBytes *out_status2) {
   (void)pid; (void)timeout_ms; (void)out_status2; return -(double)ENOSYS;
+}
+double scr_posix_wait_fd_or_pid_exit(double fd, double pid, double timeout_ms) {
+  (void)fd; (void)pid; (void)timeout_ms; return -(double)ENOSYS;
+}
+double scr_posix_signal_latch_install(double wake_write_fd) {
+  (void)wake_write_fd; return -(double)ENOSYS;
+}
+double scr_posix_signal_latch_poll(double clear) {
+  (void)clear; return -(double)ENOSYS;
 }
 double scr_posix_kill(double pid, double sig) { (void)pid; (void)sig; return -(double)ENOSYS; }
 double scr_posix_exec_replace(ScrStr *program, ScrBytes *argv_nul, double argv_count,
@@ -20803,6 +20817,68 @@ double scr_posix_poll_fd(double fd_d, double events_mask_d, double timeout_ms_d)
   }
 }
 
+#define SCR_POSIX_MAX_POLL_FDS 1024
+
+double scr_posix_poll_fds(ScrBytes *fds, ScrBytes *events, ScrBytes *out_revents, double count_d,
+                          double timeout_ms_d) {
+  int32_t count = 0, timeout_ms = 0;
+  if (!scr_posix_int32_arg(count_d, &count) || count < 0 || count > SCR_POSIX_MAX_POLL_FDS)
+    return -(double)EINVAL;
+  if (!scr_posix_int32_arg(timeout_ms_d, &timeout_ms)) return -(double)EINVAL;
+  if (!scr_posix_i32_ok(fds, (size_t)count) || !scr_posix_i32_ok(events, (size_t)count) ||
+      !scr_posix_i32_ok(out_revents, (size_t)count)) {
+    return -(double)EINVAL;
+  }
+
+  struct pollfd pfds[SCR_POSIX_MAX_POLL_FDS];
+  const int32_t *fds_ptr = (const int32_t *)fds->data;
+  const int32_t *ev_ptr = (const int32_t *)events->data;
+  for (int32_t i = 0; i < count; i++) {
+    int32_t mask = ev_ptr[i];
+    if (mask < 0 || (mask & ~0x1f) != 0) return -(double)EINVAL;
+    short os_events = 0;
+    if (mask & 1) os_events |= POLLIN;
+    if (mask & 2) os_events |= POLLOUT;
+    if (mask & 4) os_events |= POLLERR;
+    if (mask & 8) os_events |= POLLHUP;
+    pfds[i].fd = (int)fds_ptr[i];
+    pfds[i].events = os_events;
+    pfds[i].revents = 0;
+  }
+
+  int32_t *out_ptr = (int32_t *)out_revents->data;
+  if (count > 0) memset(out_ptr, 0, (size_t)count * sizeof(int32_t));
+
+  int64_t deadline = timeout_ms > 0 ? scr_posix_monotonic_ms() + (int64_t)timeout_ms : 0;
+  int wait_ms = timeout_ms < 0 ? -1 : (int)timeout_ms;
+  for (;;) {
+    int rc = poll(count > 0 ? pfds : NULL, (nfds_t)count, wait_ms);
+    if (rc < 0 && errno == EINTR) {
+      if (timeout_ms > 0) {
+        int64_t rem = deadline - scr_posix_monotonic_ms();
+        if (rem <= 0) return 0.0;
+        wait_ms = rem > INT_MAX ? INT_MAX : (int)rem;
+      }
+      continue;
+    }
+    if (rc < 0) return -(double)errno;
+    if (rc == 0) return 0.0;
+    int ready = 0;
+    for (int32_t i = 0; i < count; i++) {
+      int out = 0;
+      short rev = pfds[i].revents;
+      if (rev & POLLIN) out |= 1;
+      if (rev & POLLOUT) out |= 2;
+      if (rev & POLLERR) out |= 4;
+      if (rev & POLLHUP) out |= 8;
+      if (rev & POLLNVAL) out |= 16;
+      out_ptr[i] = out;
+      if (out != 0) ready++;
+    }
+    return (double)ready;
+  }
+}
+
 double scr_posix_shm_create_anon(double byte_length_d) {
   int32_t byte_length = 0;
   if (!scr_posix_int32_arg(byte_length_d, &byte_length) || byte_length <= 0)
@@ -21231,6 +21307,302 @@ double scr_posix_wait_pid_exit(double pid_d, double timeout_ms_d, ScrBytes *out_
   (void)deadline;
   return -(double)ENOSYS;
 #endif
+}
+
+static int scr_posix_probe_fd_ready(int fd) {
+  struct pollfd p;
+  p.fd = fd;
+  p.events = POLLIN;
+  p.revents = 0;
+  int rc;
+  do {
+    rc = poll(&p, 1, 0);
+  } while (rc < 0 && errno == EINTR);
+  if (rc < 0) return -errno;
+  return (p.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 ? 1 : 0;
+}
+
+double scr_posix_wait_fd_or_pid_exit(double fd_d, double pid_d, double timeout_ms_d) {
+  int fd = -1;
+  int32_t pid = 0, timeout_ms = 0;
+  if (!scr_posix_fd_arg(fd_d, &fd)) return -(double)EINVAL;
+  if (!scr_posix_int32_arg(pid_d, &pid) || pid <= 0) return -(double)EINVAL;
+  if (!scr_posix_int32_arg(timeout_ms_d, &timeout_ms)) return -(double)EINVAL;
+
+  siginfo_t si;
+  int wrc;
+  do {
+    memset(&si, 0, sizeof si);
+    wrc = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
+  } while (wrc < 0 && errno == EINTR);
+  if (wrc < 0) return -(double)errno;
+  if (si.si_pid == (pid_t)pid) {
+    int fd_ready = scr_posix_probe_fd_ready(fd);
+    if (fd_ready < 0) return (double)fd_ready;
+    return (double)(2 | fd_ready);
+  }
+  int initial_fd_ready = scr_posix_probe_fd_ready(fd);
+  if (initial_fd_ready < 0) return (double)initial_fd_ready;
+  if (initial_fd_ready > 0) return 1.0;
+  if (timeout_ms == 0) return 0.0;
+
+  int64_t deadline = timeout_ms > 0 ? scr_posix_monotonic_ms() + (int64_t)timeout_ms : 0;
+
+#if defined(__linux__)
+  int pfd;
+  do {
+    pfd = (int)syscall(SYS_pidfd_open, (pid_t)pid, 0u);
+  } while (pfd < 0 && errno == EINTR);
+  if (pfd < 0) {
+    int err = errno;
+    if (err == ESRCH) {
+      do {
+        memset(&si, 0, sizeof si);
+        wrc = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
+      } while (wrc < 0 && errno == EINTR);
+      if ((wrc == 0 && si.si_pid == (pid_t)pid) || (wrc < 0 && errno == ECHILD)) {
+        int fd_ready = scr_posix_probe_fd_ready(fd);
+        if (fd_ready < 0) return (double)fd_ready;
+        return (double)(2 | fd_ready);
+      }
+    }
+    return -(double)err;
+  }
+  struct pollfd pfds[2];
+  pfds[0].fd = fd;
+  pfds[0].events = POLLIN;
+  pfds[0].revents = 0;
+  pfds[1].fd = pfd;
+  pfds[1].events = POLLIN;
+  pfds[1].revents = 0;
+  int prc;
+  bool first = true;
+  for (;;) {
+    int wait_ms = -1;
+    if (timeout_ms > 0) {
+      int64_t rem = deadline - scr_posix_monotonic_ms();
+      if (rem <= 0) {
+        if (!first) {
+          close(pfd);
+          return 0.0;
+        }
+        wait_ms = 0;
+      } else {
+        wait_ms = rem > INT_MAX ? INT_MAX : (int)rem;
+      }
+    }
+    first = false;
+    prc = poll(pfds, 2, wait_ms);
+    if (prc < 0 && errno == EINTR) continue;
+    break;
+  }
+  int perr = errno;
+  close(pfd);
+  if (prc < 0) return -(double)perr;
+  if (prc == 0) return 0.0;
+  int res = 0;
+  if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) res |= 1;
+  if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) res |= 2;
+  return (double)res;
+#elif defined(__APPLE__)
+  int kq = kqueue();
+  if (kq < 0) return -(double)errno;
+  (void)scr_posix_set_cloexec_raw(kq, true);
+  struct kevent chg[2];
+  struct kevent rec[2];
+  EV_SET(&chg[0], (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ENABLE | EV_RECEIPT, 0, 0, NULL);
+  EV_SET(&chg[1], (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ENABLE | EV_ONESHOT | EV_RECEIPT,
+         NOTE_EXIT, 0, NULL);
+  int reg;
+  do {
+    reg = kevent(kq, chg, 2, rec, 2, NULL);
+  } while (reg < 0 && errno == EINTR);
+  if (reg < 0) {
+    int err = errno;
+    close(kq);
+    return -(double)err;
+  }
+  int fd_reg_err = 0;
+  int proc_reg_err = 0;
+  for (int i = 0; i < reg; i++) {
+    if (rec[i].filter == EVFILT_READ && (rec[i].flags & EV_ERROR) != 0)
+      fd_reg_err = (int)rec[i].data;
+    else if (rec[i].filter == EVFILT_PROC && (rec[i].flags & EV_ERROR) != 0)
+      proc_reg_err = (int)rec[i].data;
+  }
+  if (proc_reg_err == ESRCH) {
+    close(kq);
+    int fd_ready = scr_posix_probe_fd_ready(fd);
+    if (fd_ready < 0) return (double)fd_ready;
+    return (double)(2 | fd_ready);
+  }
+  if (proc_reg_err != 0) {
+    close(kq);
+    return -(double)proc_reg_err;
+  }
+  if (fd_reg_err == EBADF) {
+    close(kq);
+    do {
+      memset(&si, 0, sizeof si);
+      wrc = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
+    } while (wrc < 0 && errno == EINTR);
+    int exited = (wrc == 0 && si.si_pid == (pid_t)pid) || (wrc < 0 && errno == ECHILD) ? 2 : 0;
+    return (double)(1 | exited);
+  }
+  if (fd_reg_err != 0) {
+    close(kq);
+    return -(double)fd_reg_err;
+  }
+
+  do {
+    memset(&si, 0, sizeof si);
+    wrc = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
+  } while (wrc < 0 && errno == EINTR);
+  if ((wrc == 0 && si.si_pid == (pid_t)pid) || (wrc < 0 && errno == ECHILD)) {
+    close(kq);
+    int fd_ready = scr_posix_probe_fd_ready(fd);
+    if (fd_ready < 0) return (double)fd_ready;
+    return (double)(2 | fd_ready);
+  }
+  if (wrc < 0) {
+    int err = errno;
+    close(kq);
+    return -(double)err;
+  }
+
+  struct kevent evs[2];
+  int krc;
+  bool first = true;
+  for (;;) {
+    struct timespec ts;
+    struct timespec *ts_ptr = NULL;
+    if (timeout_ms > 0) {
+      int64_t rem = deadline - scr_posix_monotonic_ms();
+      if (rem <= 0) {
+        if (!first) {
+          close(kq);
+          return 0.0;
+        }
+        ts.tv_sec = 0;
+        ts.tv_nsec = 0;
+      } else {
+        ts.tv_sec = (time_t)(rem / 1000);
+        ts.tv_nsec = (long)((rem % 1000) * 1000000);
+      }
+      ts_ptr = &ts;
+    }
+    first = false;
+    krc = kevent(kq, NULL, 0, evs, 2, ts_ptr);
+    if (krc < 0 && errno == EINTR) continue;
+    break;
+  }
+  int kerr = errno;
+  close(kq);
+  if (krc < 0) return -(double)kerr;
+  if (krc == 0) return 0.0;
+  int res = 0;
+  for (int i = 0; i < krc; i++) {
+    if (evs[i].filter == EVFILT_READ) res |= 1;
+    else if (evs[i].filter == EVFILT_PROC) res |= 2;
+  }
+  if ((res & 2) != 0 && (res & 1) == 0) {
+    int fd_ready = scr_posix_probe_fd_ready(fd);
+    if (fd_ready > 0) res |= 1;
+  }
+  return (double)res;
+#else
+  (void)deadline;
+  return -(double)ENOSYS;
+#endif
+}
+
+static _Atomic int scr_posix_sig_latch_mask = 0;
+static _Atomic int64_t scr_posix_sig_latch_wake = -1;
+
+static void scr_posix_signal_latch_handler(int sig) {
+  int bit = 0;
+  if (sig == SIGHUP) bit = 1;
+  else if (sig == SIGINT) bit = 2;
+  else if (sig == SIGTERM) bit = 4;
+  if (bit == 0) return;
+  atomic_fetch_or_explicit(&scr_posix_sig_latch_mask, bit, memory_order_release);
+  int64_t packed = atomic_load_explicit(&scr_posix_sig_latch_wake, memory_order_acquire);
+  if (packed >= 0) {
+    int saved_errno = errno;
+    int wfd = (int)(packed >> 1);
+    if ((packed & 1) != 0) {
+      uint64_t one = 1;
+      ssize_t ignored = write(wfd, &one, sizeof one);
+      (void)ignored;
+    } else {
+      uint8_t byte = 1;
+      ssize_t ignored = write(wfd, &byte, 1);
+      (void)ignored;
+    }
+    errno = saved_errno;
+  }
+}
+
+double scr_posix_signal_latch_install(double wake_write_fd_d) {
+  int32_t wfd = -1;
+  if (!scr_posix_int32_arg(wake_write_fd_d, &wfd) || wfd < -1) return -(double)EINVAL;
+  int64_t packed = -1;
+  if (wfd >= 0) {
+    int fl;
+    do {
+      fl = fcntl(wfd, F_GETFL);
+    } while (fl < 0 && errno == EINTR);
+    if (fl < 0) return -(double)errno;
+    if ((fl & O_ACCMODE) == O_RDONLY) return -(double)EBADF;
+    if ((fl & O_NONBLOCK) == 0) return -(double)EINVAL;
+    struct stat st;
+    if (fstat(wfd, &st) != 0) return -(double)errno;
+    int is_u64 = 0;
+#if defined(__linux__)
+    if ((st.st_mode & S_IFMT) == 0) is_u64 = 1;
+#endif
+    packed = ((int64_t)wfd << 1) | (int64_t)is_u64;
+  }
+
+  int64_t prev_packed =
+      atomic_exchange_explicit(&scr_posix_sig_latch_wake, packed, memory_order_acq_rel);
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = scr_posix_signal_latch_handler;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_RESTART;
+  struct sigaction old_hup, old_int;
+  if (sigaction(SIGHUP, &sa, &old_hup) != 0) {
+    int err = errno;
+    atomic_store_explicit(&scr_posix_sig_latch_wake, prev_packed, memory_order_release);
+    return -(double)err;
+  }
+  if (sigaction(SIGINT, &sa, &old_int) != 0) {
+    int err = errno;
+    (void)sigaction(SIGHUP, &old_hup, NULL);
+    atomic_store_explicit(&scr_posix_sig_latch_wake, prev_packed, memory_order_release);
+    return -(double)err;
+  }
+  if (sigaction(SIGTERM, &sa, NULL) != 0) {
+    int err = errno;
+    (void)sigaction(SIGINT, &old_int, NULL);
+    (void)sigaction(SIGHUP, &old_hup, NULL);
+    atomic_store_explicit(&scr_posix_sig_latch_wake, prev_packed, memory_order_release);
+    return -(double)err;
+  }
+  return 0.0;
+}
+
+double scr_posix_signal_latch_poll(double clear_d) {
+  int32_t clear = 0;
+  if (!scr_posix_int32_arg(clear_d, &clear)) return -(double)EINVAL;
+  int mask;
+  if (clear != 0) {
+    mask = atomic_exchange_explicit(&scr_posix_sig_latch_mask, 0, memory_order_acq_rel);
+  } else {
+    mask = atomic_load_explicit(&scr_posix_sig_latch_mask, memory_order_acquire);
+  }
+  return (double)mask;
 }
 
 double scr_posix_kill(double pid_d, double sig_d) {
