@@ -94,7 +94,7 @@ static _Atomic(int) scr_sa_thp_madv_state;
 static bool scr_sa_thp_madvise_allowed(void) {
   int s = atomic_load_explicit(&scr_sa_thp_madv_state, memory_order_relaxed);
   if (s != 0) return s == 1;
-  bool ok = scr_thp_madvise_allowed_env(scr_getenv("SCRIPTC_THP"));
+  bool ok = scr_thp_madvise_allowed();
   atomic_store_explicit(&scr_sa_thp_madv_state, ok ? 1 : 2, memory_order_relaxed);
   return ok;
 }
@@ -104,9 +104,15 @@ static bool scr_sa_thp_madvise_allowed(void) {
 #include <stdio.h>
 #include <string.h>
 /* The system's THP mode: 'a' (always), 'm' (madvise), 'n' (never), or 0
- * when the kernel has no THP setting to read. */
+ * when the kernel has no THP setting to read. Cached process-wide. */
+static _Atomic(int) scr_sa_thp_enabled_state;
+
 static char scr_sa_thp_mode(void) {
-  return scr_thp_enabled_mode();
+  int s = atomic_load_explicit(&scr_sa_thp_enabled_state, memory_order_relaxed);
+  if (s != 0) return s == -1 ? 0 : (char)s;
+  char mode = scr_thp_enabled_mode();
+  atomic_store_explicit(&scr_sa_thp_enabled_state, mode ? (int)mode : -1, memory_order_relaxed);
+  return mode;
 }
 #endif
 
@@ -450,6 +456,10 @@ static void scr_sa_pf_fork_child(void) {
  * ring is full: the owner then faults those pages itself. */
 static void scr_sa_prefault(char *lo, char *hi) {
   if (hi <= lo || !scr_sa_pf_on()) return;
+#ifdef SCR_SA_PF_HEAP
+  /* Resolve process-wide THP policy before taking scr_sa_pf_lock. */
+  bool pf_heap_huge = scr_sa_thp_mode() == 'm' && scr_sa_thp_madvise_allowed();
+#endif
   pthread_mutex_lock(&scr_sa_pf_lock);
   if (!scr_sa_pf_started) {
     scr_sa_pf_started = true;
@@ -463,14 +473,12 @@ static void scr_sa_prefault(char *lo, char *hi) {
     scr_sa_pf_atfork = true;
 #ifdef SCR_SA_PF_HEAP
     /* Nobody waits on the condition yet: give it the monotonic clock for
-     * the helper's polls (no polls without it). scr_sa_pf_on read the
-     * variable before this lock: no environment read happens here. */
+     * the helper's polls (no polls without it). scr_sa_pf_on and the THP
+     * policy were resolved before this lock: no I/O or env reads happen here. */
     bool heap_off = atomic_load_explicit(&scr_sa_pf_heap_off, memory_order_relaxed) == 1;
     long page = sysconf(_SC_PAGESIZE);
-    char thp = scr_sa_thp_mode();
-    bool heap_huge = thp == 'm' && scr_sa_thp_madvise_allowed();
     pthread_condattr_t ca;
-    if (!heap_off && !heap_huge && page > 0 && pthread_condattr_init(&ca) == 0) {
+    if (!heap_off && !pf_heap_huge && page > 0 && pthread_condattr_init(&ca) == 0) {
       if (pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) == 0) {
         pthread_cond_destroy(&scr_sa_pf_cond);
         pthread_cond_init(&scr_sa_pf_cond, &ca);
@@ -3609,6 +3617,10 @@ static char *scr_plr_take(size_t size) {
   char *fresh = NULL; /* window chunks taken here, advised after the lock */
   size_t n = 0;
   bool huge = false;
+#ifdef SCR_SA_THP
+  /* Resolve process-wide THP policy before taking scr_plr_lock. */
+  bool thp_madv_ok = scr_sa_thp_madvise_allowed();
+#endif
   scr_sa_spin_take(&scr_plr_lock);
   if ((size_t)(scr_plr_end - scr_plr_cur) < size) {
     n = (size + SCR_SA_CHUNK - 1) >> SCR_SA_CHUNK_SHIFT;
@@ -3618,8 +3630,7 @@ static char *scr_plr_take(size_t size) {
       return NULL;
     }
 #ifdef SCR_SA_THP
-    huge = scr_plr_window_chunks >= SCR_SA_HUGE_AFTER / SCR_SA_CHUNK &&
-           scr_sa_thp_madvise_allowed();
+    huge = scr_plr_window_chunks >= SCR_SA_HUGE_AFTER / SCR_SA_CHUNK && thp_madv_ok;
 #endif
     scr_plr_window_chunks += n;
     scr_plr_cur = fresh;
