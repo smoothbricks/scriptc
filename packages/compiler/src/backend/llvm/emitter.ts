@@ -188,6 +188,7 @@ import {
   boxRecordUnion,
   emitReleaseUnboxedRecordUnion,
   recordUnionUnboxRequested,
+  unboxRecordUnion,
   type RecordUnionLayout,
 } from "./record-union-abi.js";
 import { type Int32Local } from "./int32-locals.js";
@@ -2625,6 +2626,7 @@ export class LlEmitter {
   readonly recordUnionLayouts = new Map<string, RecordUnionLayout>();
   /** Functions whose `.i32` entry returns an unboxed discriminated-record union struct. */
   readonly recordUnionProducers = new Map<string, RecordUnionLayout>();
+  readonly recordUnionParamConsumers = new Map<string, readonly (RecordUnionLayout | null)[]>();
   /** Pure number functions with speculative integer clones. */
   readonly integerClones: IntegerClones;
   /** The records integer clones read (64-bit layouts). */
@@ -3938,10 +3940,14 @@ export class LlEmitter {
         this.publishedTypes,
         (t) => this.isTreeValue(t),
         this.borrowedReturns,
+        options.boxedUnions,
       );
       for (const [id, layout] of layouts) this.recordUnionLayouts.set(id, layout);
       for (const [name, abi] of int32AbisMap) {
         if (abi.recordUnion !== undefined) this.recordUnionProducers.set(name, abi.recordUnion);
+        if (abi.recordUnionParams !== undefined) {
+          this.recordUnionParamConsumers.set(name, abi.recordUnionParams);
+        }
       }
     }
     // Group arenas: off with lifetime regions, which own their classes'
@@ -8947,9 +8953,97 @@ export class LlEmitter {
    * enters here. A pending exception passes through to its caller. */
   emitInt32AbiWrapper(fn: IrFunction, symbol: string, abi: Int32Abi): string {
     const borrowed = this.callLifetimes.borrowed.get(fn.name);
+    const hasRecordUnionParams = abi.recordUnionParams?.some((l) => l !== null) === true;
     const lines: string[] = [];
     const params: string[] = [];
     const args: string[] = [];
+    const ret = this.llType(fn.returnType);
+    if (hasRecordUnionParams) {
+      const B = new BlockBuilder();
+      this.B = B;
+      const savedUnion = this.currentUnionResult;
+      const savedRecordUnion = this.currentRecordUnionLayout;
+      const savedInt32 = this.currentInt32Result;
+      const savedUInt64 = this.currentUInt64Result;
+      const savedTry = this.tryStack;
+      const savedScopes = this.scopes;
+      const savedFrames = this.frames;
+      this.currentUnionResult = false;
+      this.currentRecordUnionLayout = null;
+      this.currentInt32Result = false;
+      this.currentUInt64Result = false;
+      this.tryStack = [];
+      this.scopes = [];
+      this.frames = [];
+      try {
+        fn.params.forEach((param, index) => {
+          const type = param.byRef !== undefined ? "ptr" : this.llType(param.type);
+          params.push(`${type} %p${index}`);
+          const ruLayout = abi.recordUnionParams?.[index];
+          if (ruLayout !== undefined && ruLayout !== null) {
+            const unboxed = unboxRecordUnion(this, `%p${index}`, ruLayout);
+            if (!borrowed?.has(index) && isRefCounted(param.type)) {
+              this.releaseFrame(`%p${index}`, param.type);
+            }
+            args.push(`${ruLayout.llType} ${unboxed}`);
+          } else if (abi.params[index]) {
+            const a = B.tmp();
+            B.line(`${a} = fptosi double %p${index} to i32`);
+            args.push(`i32 ${a}`);
+          } else if (abi.uint64Params?.[index]) {
+            this.declare(`declare i64 @scr_bigint_to_u64(ptr)`);
+            const a = B.tmp();
+            B.line(`${a} = call i64 @scr_bigint_to_u64(ptr %p${index})`);
+            if (!borrowed?.has(index)) {
+              this.declare(`declare void @scr_bigint_release(ptr)`);
+              B.line(`call void @scr_bigint_release(ptr %p${index})`);
+            }
+            args.push(`i64 ${a}`);
+          } else {
+            args.push(`${type} %p${index}`);
+          }
+        });
+        const entry = `@${symbol}${INT32_ABI_SUFFIX}(${args.join(", ")})`;
+        if (abi.union) {
+          const pair = B.tmp();
+          B.line(`${pair} = call ${SCALAR_UNION_RESULT} ${entry}`);
+          B.terminate(`ret ptr ${this.boxScalarUnion(pair, fn.returnType)}`);
+        } else if (abi.recordUnion !== undefined) {
+          const agg = B.tmp();
+          B.line(`${agg} = call ${abi.recordUnion.llType} ${entry}`);
+          B.terminate(`ret ptr ${boxRecordUnion(this, agg, abi.recordUnion)}`);
+        } else if (ret === "void") {
+          B.line(`call void ${entry}`);
+          B.terminate("ret void");
+        } else if (abi.result) {
+          const r = B.tmp();
+          const d = B.tmp();
+          B.line(`${r} = call i32 ${entry}`);
+          B.line(`${d} = sitofp i32 ${r} to double`);
+          B.terminate(`ret double ${d}`);
+        } else if (abi.uint64Result) {
+          this.declare(`declare ptr @scr_bigint_from_mag64(i64, i1 zeroext)`);
+          const r = B.tmp();
+          const b = B.tmp();
+          B.line(`${r} = call i64 ${entry}`);
+          B.line(`${b} = call ptr @scr_bigint_from_mag64(i64 ${r}, i1 zeroext false)`);
+          B.terminate(`ret ptr ${b}`);
+        } else {
+          const r = B.tmp();
+          B.line(`${r} = call ${ret} ${entry}`);
+          B.terminate(`ret ${ret} ${r}`);
+        }
+      } finally {
+        this.currentUnionResult = savedUnion;
+        this.currentRecordUnionLayout = savedRecordUnion;
+        this.currentInt32Result = savedInt32;
+        this.currentUInt64Result = savedUInt64;
+        this.tryStack = savedTry;
+        this.scopes = savedScopes;
+        this.frames = savedFrames;
+      }
+      return `define internal ${ret} @${symbol}(${params.join(", ")}) ${FN_ATTRS} {\n${B.render()}\n}`;
+    }
     fn.params.forEach((param, index) => {
       const type = param.byRef !== undefined ? "ptr" : this.llType(param.type);
       params.push(`${type} %p${index}`);
@@ -8966,7 +9060,6 @@ export class LlEmitter {
         args.push(`i64 %a${index}`);
       } else args.push(`${type} %p${index}`);
     });
-    const ret = this.llType(fn.returnType);
     const entry = `@${symbol}${INT32_ABI_SUFFIX}(${args.join(", ")})`;
     if (abi.union) {
       // Box the register pair for every caller of the ordinary ABI.
