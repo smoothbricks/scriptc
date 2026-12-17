@@ -63,7 +63,7 @@ export const posixSignatures = defineLibFnSignatures({
   "posix.waitpidNonblock": { argTypes: [F64, BYTES_I32], result: F64 },
   "posix.waitPidExit": { argTypes: [F64, F64, BYTES_I32], result: F64 },
   "posix.waitFdOrPidExit": { argTypes: [F64, F64, F64], result: F64 },
-  "posix.signalLatchInstall": { argTypes: [F64], result: F64 },
+  "posix.signalLatchInstall": { argTypes: [], result: F64 },
   "posix.signalLatchPoll": { argTypes: [F64], result: F64 },
   "posix.kill": { argTypes: [F64, F64], result: F64 },
   "posix.execReplace": { argTypes: [STRING, BYTES_U8, F64, BYTES_I32, F64], result: F64 },
