@@ -183,7 +183,6 @@ static WCHAR *scr_win_wide_utf8(const char *text, size_t length) {
 #define AT_EMPTY_PATH 0x1000
 #endif
 #elif defined(__APPLE__)
-#include <libproc.h> /* proc_pidinfo (scr_posix_adopt_child_pid) */
 #include <sys/event.h> /* kqueue / EVFILT_PROC */
 #include <sys/sysctl.h> /* sysctlbyname (os.availableParallelism) */
 #include <copyfile.h> /* fcopyfile (copyFileSync) */
@@ -19922,10 +19921,21 @@ static int scr_posix_verify_linux_direct_child(int32_t pid) {
     close(proc_fd);
     return rc;
   }
-  if (self_ids.invalid || !self_ids.have_pid || !self_ids.have_nspid ||
-      self_ids.pid != self_pid || self_ids.nspid != self_pid) {
+  if (self_ids.invalid || !self_ids.have_pid || self_ids.pid != self_pid) {
     close(proc_fd);
     return -ECHILD;
+  }
+  if (self_ids.have_nspid) {
+    if (self_ids.nspid != self_pid) {
+      close(proc_fd);
+      return -ECHILD;
+    }
+  } else {
+    struct stat ns_st;
+    if (fstatat(proc_fd, "self/ns/pid", &ns_st, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT) {
+      close(proc_fd);
+      return -ECHILD;
+    }
   }
 
   char child_rel[64];
@@ -19950,6 +19960,45 @@ static int scr_posix_verify_linux_direct_child(int32_t pid) {
   }
   return 0;
 }
+#elif defined(__APPLE__)
+static int scr_posix_verify_darwin_direct_child(int32_t pid) {
+  pid_t self_pid = getpid();
+  int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PPID, (int)self_pid };
+  for (int attempt = 0; attempt < 4; attempt++) {
+    size_t bytes = 0;
+    if (sysctl(mib, 4, NULL, &bytes, NULL, 0) != 0 || bytes == 0) return -ECHILD;
+    size_t extra = 4 * sizeof(struct kinfo_proc);
+    if (bytes > SIZE_MAX - extra) return -ENOMEM;
+    size_t cap = bytes + extra;
+    struct kinfo_proc *procs = (struct kinfo_proc *)malloc(cap);
+    if (!procs) return -ENOMEM;
+    size_t actual = cap;
+    int rc = sysctl(mib, 4, procs, &actual, NULL, 0);
+    if (rc != 0) {
+      int err = errno;
+      free(procs);
+      if (err == ENOMEM) continue;
+      return -ECHILD;
+    }
+    if (actual > cap) actual = cap;
+    size_t count = actual / sizeof(struct kinfo_proc);
+    bool found = false;
+    bool ok = false;
+    for (size_t i = 0; i < count; i++) {
+      if (procs[i].kp_proc.p_pid == (pid_t)pid) {
+        found = true;
+        ok = procs[i].kp_eproc.e_ppid == self_pid &&
+             (procs[i].kp_proc.p_oppid == 0 || procs[i].kp_proc.p_oppid == self_pid) &&
+             ((procs[i].kp_proc.p_flag & P_TRACED) == 0 ||
+              procs[i].kp_proc.p_oppid == self_pid);
+        break;
+      }
+    }
+    free(procs);
+    return (found && ok) ? 0 : -ECHILD;
+  }
+  return -ECHILD;
+}
 #endif
 
 double scr_posix_adopt_child_pid(double raw_pid_d) {
@@ -19961,13 +20010,8 @@ double scr_posix_adopt_child_pid(double raw_pid_d) {
   rc = scr_posix_verify_linux_direct_child(pid);
   if (rc != 0) return (double)rc;
 #elif defined(__APPLE__)
-  struct proc_bsdinfo info;
-  memset(&info, 0, sizeof info);
-  int ret = proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 1, &info, (int)sizeof info);
-  if (ret != (int)sizeof info || info.pbi_pid != (uint32_t)pid ||
-      info.pbi_ppid != (uint32_t)getpid() || (info.pbi_flags & PROC_FLAG_TRACED) != 0) {
-    return -(double)ECHILD;
-  }
+  rc = scr_posix_verify_darwin_direct_child(pid);
+  if (rc != 0) return (double)rc;
 #else
   return -(double)ENOSYS;
 #endif
