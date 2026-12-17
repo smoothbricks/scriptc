@@ -886,6 +886,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "posix.verifySharedMemFd": "scr_posix_verify_shared_mem_fd",
   "posix.verifyLockFd": "scr_posix_verify_lock_fd",
   "posix.verifyTcpListenerFd": "scr_posix_verify_tcp_listener_fd",
+  "posix.adoptChildPid": "scr_posix_adopt_child_pid",
   "posix.close": "scr_posix_close",
   "posix.dup": "scr_posix_dup",
   "posix.setCloexec": "scr_posix_set_cloexec",

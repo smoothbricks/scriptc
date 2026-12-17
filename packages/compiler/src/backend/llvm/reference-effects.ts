@@ -152,6 +152,10 @@ function expressionPreservesEdges(
         e.fn === "dyn.typedRefKeyIs" ||
         e.fn === "dyn.typedRefIs" ||
         e.fn === "dyn.typedRefBrandIs" ||
+        e.fn === "arrayBuffer.is" ||
+        e.fn === "sharedArrayBuffer.is" ||
+        e.fn === "arrayBuffer.isView" ||
+        e.fn === "dyn.dataViewIs" ||
         e.fn === "dyn.classHash" ||
         e.fn === "dyn.classCase" ||
         e.fn === "dyn.classValueHash" ||

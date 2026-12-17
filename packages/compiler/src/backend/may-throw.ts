@@ -15,6 +15,7 @@ import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
 import { eachNodeOfKinds, type IrNodeIndex } from "../ir/node-index.js";
 import { hasRetainedFfiCallback } from "./ffi-callbacks.js";
 import { verifiedBytesBounds } from "./llvm/bytes-bounds.js";
+import { preservesDynTest } from "./llvm/checked-value-lifetimes.js";
 import { computePublishedTypes, writesPublished } from "./publication.js";
 import {
   analyzeIntegerRanges,
@@ -992,8 +993,24 @@ export function computeMayThrow(
       }
       return true;
     };
-    const walkExpr = (node: IrExpr): boolean =>
-      visit(node) && everyExprChild(node, walkExpr, walkStmt);
+    const walkExpr = (node: IrExpr): boolean => {
+      if (!visit(node)) return false;
+      // Match lib-dispatch.ts's zero-alloc peephole: `<bytes>.buffer instanceof
+      // ArrayBuffer / SharedArrayBuffer` compiles directly to `@scr_bytes_is_shared`
+      // on the receiver without allocating an ArrayBuffer handle.
+      if (
+        node.kind === "libCall" &&
+        (node.fn === "sharedArrayBuffer.is" || node.fn === "arrayBuffer.is") &&
+        node.args.length === 1 &&
+        node.args[0]!.kind === "bytesIntrinsic" &&
+        node.args[0]!.method === "buffer" &&
+        node.args[0]!.args.length === 0 &&
+        node.args[0]!.receiver.type.kind === "bytes"
+      ) {
+        return walkExpr(node.args[0]!.receiver);
+      }
+      return everyExprChild(node, walkExpr, walkStmt);
+    };
     // Unreachable statements cannot throw, such as the frontend's trap after
     // a body that returns from both its try and its catch.
     const dead = unreachableStatements(fn.body);
@@ -1554,7 +1571,22 @@ export function boundedNode(rec: IrExpr | IrStmt): boolean {
   switch (rec.kind) {
     case "arrIntrinsic":
       return !UNBOUNDED_ARR_METHODS.has(rec.method);
+    case "dynTest":
+      // Pure tag/brand checks over runtime values never invoke user code or
+      // Symbol.hasInstance (e.g. `x instanceof Uint8Array`, `x instanceof Buffer`).
+      return preservesDynTest(rec.test);
     case "libCall":
+      // Built-in pure tag predicates read the runtime handle/bytes tag directly
+      // (or peephole to `@scr_bytes_is_shared` on `<bytes>.buffer`) and never
+      // invoke user code or `Symbol.hasInstance`.
+      if (
+        rec.fn === "arrayBuffer.is" ||
+        rec.fn === "sharedArrayBuffer.is" ||
+        rec.fn === "arrayBuffer.isView" ||
+        rec.fn === "dyn.dataViewIs"
+      ) {
+        return true;
+      }
       // A compiler-resolved Node error with literal arguments: it only throws.
       if (rec.fn === "error.new" || rec.fn === "error.nodeThrow") return true;
       // `new Error(message, options)` stays bounded while its message cannot
