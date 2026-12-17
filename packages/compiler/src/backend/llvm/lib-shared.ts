@@ -868,6 +868,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "posix.verifyFd": "scr_posix_verify_fd",
   "posix.verifyUnixSocketFd": "scr_posix_verify_unix_socket_fd",
   "posix.verifyUnixListenerFd": "scr_posix_verify_unix_listener_fd",
+  "posix.verifyUnixDgramFd": "scr_posix_verify_unix_dgram_fd",
   "posix.verifySharedMemFd": "scr_posix_verify_shared_mem_fd",
   "posix.verifyLockFd": "scr_posix_verify_lock_fd",
   "posix.verifyTcpListenerFd": "scr_posix_verify_tcp_listener_fd",

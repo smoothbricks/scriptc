@@ -184,6 +184,9 @@ export function posixVerifyUnixSocketFd(_rawFd) {
 export function posixVerifyUnixListenerFd(_rawFd) {
   return noPosixIntrinsic("posixVerifyUnixListenerFd");
 }
+export function posixVerifyUnixDgramFd(_rawFd) {
+  return noPosixIntrinsic("posixVerifyUnixDgramFd");
+}
 export function posixVerifySharedMemFd(_rawFd) {
   return noPosixIntrinsic("posixVerifySharedMemFd");
 }

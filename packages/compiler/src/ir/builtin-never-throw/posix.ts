@@ -8,6 +8,7 @@ export const posixNeverThrow: readonly IrLibFn[] = [
   "posix.verifyFd",
   "posix.verifyUnixSocketFd",
   "posix.verifyUnixListenerFd",
+  "posix.verifyUnixDgramFd",
   "posix.verifySharedMemFd",
   "posix.verifyLockFd",
   "posix.verifyTcpListenerFd",

@@ -51,6 +51,7 @@ import {
   posixSocketpairUnixDgram,
   posixVerifyFd,
   posixVerifyTcpListenerFd,
+  posixVerifyUnixDgramFd,
 } from "../../experimental/index.js";
 import { compile } from "../src/index.js";
 
@@ -104,6 +105,7 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
     expect(() => posixClose(POSIX_STDIN_FD)).toThrow(/scriptc build/);
     expect(() => posixBindTcpListener("127.0.0.1", 0, 16)).toThrow(/scriptc build/);
     expect(() => posixVerifyTcpListenerFd(3)).toThrow(/scriptc build/);
+    expect(() => posixVerifyUnixDgramFd(3)).toThrow(/scriptc build/);
     expect(() =>
       posixGetsocknameTcp(POSIX_STDIN_FD as never, new Uint8Array(64), new Int32Array(1)),
     ).toThrow(/scriptc build/);
@@ -156,6 +158,7 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
   posixVerifyFd,
   posixVerifyLockFd,
   posixVerifyTcpListenerFd,
+  posixVerifyUnixDgramFd,
   posixVerifyUnixListenerFd,
   posixVerifyUnixSocketFd,
   posixWrite,
@@ -225,6 +228,7 @@ export function rejectedBrands(
   const maybeSock = posixVerifyUnixSocketFd(rawNum);
   const maybeListener = posixVerifyUnixListenerFd(rawNum);
   const maybeTcp = posixVerifyTcpListenerFd(rawNum);
+  const maybeDgram = posixVerifyUnixDgramFd(rawNum);
   const maybeBoundTcp = posixBindTcpListener("127.0.0.1", 0, 16);
   const maybeEvent = posixEventfdCreate();
   const maybePidFd = posixPidfdOpen(child);
@@ -268,6 +272,8 @@ export function rejectedBrands(
   posixClose(maybeEvent);
   // @ts-expect-error unnarrowed PidFd | PosixErrno is not PosixFd
   posixClose(maybePidFd);
+  // @ts-expect-error unnarrowed UnixDgramFd | PosixErrno is not PosixFd
+  posixClose(maybeDgram);
   // @ts-expect-error raw number is not ChildPid
   posixPidfdOpen(rawNum);
   // @ts-expect-error PidFd is not ChildPid
@@ -306,6 +312,10 @@ export function rejectedBrands(
   }
   if (posixIsOk(maybePidFd)) {
     posixClose(maybePidFd);
+  }
+  if (posixIsOk(maybeDgram)) {
+    const admittedDgram: UnixDgramFd = maybeDgram;
+    posixClose(admittedDgram);
   }
   if (posixIsOk(maybeLock)) {
     flockSync(maybeLock, FLOCK_EX | FLOCK_NB);
@@ -356,6 +366,7 @@ export function rejectedBrands(
   posixMunmapShared,
   posixPollFd,
   posixShmCreateAnon,
+  posixVerifyUnixDgramFd,
   posixVerifyUnixSocketFd,
   type EventFd,
   type MmapSharedView,
@@ -389,9 +400,10 @@ const shm = posixShmCreateAnon(4096);
 const sock = posixVerifyUnixSocketFd(99);
 const tcp = posixBindTcpListener("127.0.0.1", 0, 16);
 const efd = posixEventfdCreate();
-if (posixIsOk(shm) && posixIsOk(sock) && posixIsOk(tcp) && posixIsOk(efd)) {
+const dgram = posixVerifyUnixDgramFd(99);
+if (posixIsOk(shm) && posixIsOk(sock) && posixIsOk(tcp) && posixIsOk(efd) && posixIsOk(dgram)) {
   const v = posixMmapShared(shm, 4096);
-  console.log(inspectView(v, sock, tcp, efd, efd as unknown as UnixDgramFd));
+  console.log(inspectView(v, sock, tcp, efd, dgram));
 }
 `,
       );
@@ -1203,14 +1215,17 @@ int main(int argc, char **argv) {
   posixPipeCloexec,
   posixRead,
   posixSendtoUnixDgram,
+  posixSocketpairUnix,
   posixSocketpairUnixDgram,
   posixSpawnInheriting,
   posixUnlink,
   posixVerifyFd,
   posixVerifyLockFd,
   posixVerifyTcpListenerFd,
+  posixVerifyUnixDgramFd,
   posixWaitPidExit,
   posixWrite,
+  type UnixDgramFd,
 } from "@scriptc/experimental";
 
 function packNul(items: string[]): Uint8Array {
@@ -1273,6 +1288,21 @@ if (mode === "child-dgram-send") {
   const fsSent = posixSendtoUnixDgram(fsTarget, payload, 2, 7);
   const absSent = absTarget.length > 0 ? posixSendtoUnixDgram(absTarget, payload, 2, 7) : 0;
   console.log(JSON.stringify({ fsSent, absSent }));
+  process.exit(0);
+}
+
+if (mode === "child-raw-argv") {
+  const forkArgc1 = new Int32Array(1);
+  const forkNeed = posixArgvRaw(new Uint8Array(0), forkArgc1);
+  const forkBuf = new Uint8Array(forkNeed > 0 ? forkNeed : 1);
+  const forkWritten = posixArgvRaw(forkBuf, forkArgc1);
+  console.log(
+    JSON.stringify({
+      processArgvTail: process.argv.slice(2),
+      rawArgc: forkArgc1[0],
+      rawTail: splitNul(forkBuf, forkWritten).slice(1),
+    }),
+  );
   process.exit(0);
 }
 
@@ -1455,13 +1485,15 @@ if (posixIsOk(pfd)) {
   posixWaitPidExit(childPid, 5000, childStatus);
 }
 
-// 5. posixSocketpairUnixDgram ping-pong + error
+// 5. posixSocketpairUnixDgram + posixVerifyUnixDgramFd ping-pong + error rejections
 const dgFds = new Int32Array(2);
 const dgPairRc = posixSocketpairUnixDgram(dgFds);
 const dgBadBufRc = posixSocketpairUnixDgram(new Int32Array(1));
-const dg0 = posixVerifyFd(dgFds[0]!);
-const dg1 = posixVerifyFd(dgFds[1]!);
-if (!posixIsOk(dg0) || !posixIsOk(dg1)) throw new Error("dgram pair verify failed");
+const dg0Res = posixVerifyUnixDgramFd(dgFds[0]!);
+const dg1Res = posixVerifyUnixDgramFd(dgFds[1]!);
+if (!posixIsOk(dg0Res) || !posixIsOk(dg1Res)) throw new Error("dgram pair verify failed");
+const dg0: UnixDgramFd = dg0Res;
+const dg1: UnixDgramFd = dg1Res;
 const dg0Cloexec = posixGetCloexec(dg0);
 const dg1Cloexec = posixGetCloexec(dg1);
 const dgBuf = new Uint8Array(32);
@@ -1478,6 +1510,24 @@ const dgR0 = posixRead(dg0, dgBuf, 0, dgBuf.length);
 const dgMsg0 = dgR0 > 0 ? dec.decode(dgBuf.subarray(0, dgR0)) : "";
 posixClose(dg0);
 posixClose(dg1);
+const dgVerifyClosedRc = posixVerifyUnixDgramFd(dg0);
+const dgVerifyNegRc = posixVerifyUnixDgramFd(-1);
+
+const streamFds = new Int32Array(2);
+if (posixSocketpairUnix(streamFds) !== 0) throw new Error("stream socketpair failed");
+const dgVerifyStreamRc = posixVerifyUnixDgramFd(streamFds[0]!);
+const s0 = posixVerifyFd(streamFds[0]!);
+const s1 = posixVerifyFd(streamFds[1]!);
+if (posixIsOk(s0)) posixClose(s0);
+if (posixIsOk(s1)) posixClose(s1);
+
+const checkPipe = new Int32Array(2);
+if (posixPipeCloexec(checkPipe) !== 0) throw new Error("check pipe failed");
+const dgVerifyPipeRc = posixVerifyUnixDgramFd(checkPipe[0]!);
+const cp0 = posixVerifyFd(checkPipe[0]!);
+const cp1 = posixVerifyFd(checkPipe[1]!);
+if (posixIsOk(cp0)) posixClose(cp0);
+if (posixIsOk(cp1)) posixClose(cp1);
 
 // 6. posixSendtoUnixDgram error contracts
 const dummyPayload = enc.encode("READY=1");
@@ -1570,6 +1620,10 @@ console.log(
       dgMsg1,
       dgW1,
       dgMsg0,
+      dgVerifyClosedRc,
+      dgVerifyNegRc,
+      dgVerifyStreamRc,
+      dgVerifyPipeRc,
     },
     sendtoErrors: {
       sendtoEmptyTargetRc,
@@ -1688,6 +1742,10 @@ console.log(
           dgMsg1: "PING_DGRAM",
           dgW1: 10,
           dgMsg0: "PONG_DGRAM",
+          dgVerifyClosedRc: -E.EBADF,
+          dgVerifyNegRc: -E.EBADF,
+          dgVerifyStreamRc: -E.EINVAL,
+          dgVerifyPipeRc: -E.ENOTSOCK,
         });
 
         expect(parsed.sendtoErrors).toEqual({
@@ -1853,6 +1911,19 @@ int main(int argc, char **argv) {
         expect(JSON.parse(lines[1]!)).toEqual({
           fsRecv: "READY=1",
           absRecv: isLinux ? "READY=1" : "",
+        });
+
+        // Verify posixArgvRaw returns unmodified raw OS argv even when --scriptc-fork=... is filtered from process.argv.
+        const forkArgvRes = await execFileAsync(outExe, [
+          "--scriptc-fork=1,2,3",
+          "child-raw-argv",
+          "keep-me",
+        ]);
+        expect(forkArgvRes.stderr).toBe("");
+        expect(JSON.parse(forkArgvRes.stdout.trim())).toEqual({
+          processArgvTail: ["child-raw-argv", "keep-me"],
+          rawArgc: 4,
+          rawTail: ["--scriptc-fork=1,2,3", "child-raw-argv", "keep-me"],
         });
       } finally {
         await rm(dir, { recursive: true, force: true });
