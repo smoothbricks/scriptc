@@ -1331,6 +1331,27 @@ if (mode === "child-raw-argv") {
   process.exit(0);
 }
 
+if (mode === "child-adopt-parentage") {
+  const leaderPid = parseInt(process.argv[3] ?? "-1", 10);
+  const workerTid = parseInt(process.argv[4] ?? "-1", 10);
+  const grandchildPid = parseInt(process.argv[5] ?? "-1", 10);
+  const tracedGrandchild = parseInt(process.argv[6] ?? "0", 10);
+  const tracedTid = parseInt(process.argv[7] ?? "0", 10);
+  const adoptLeaderRes = posixAdoptChildPid(leaderPid);
+  const adoptTidRes = posixAdoptChildPid(workerTid);
+  const adoptGrandchildRes = posixAdoptChildPid(grandchildPid);
+  console.log(
+    JSON.stringify({
+      adoptLeaderOk: adoptLeaderRes === leaderPid,
+      adoptTidRc: adoptTidRes,
+      adoptGrandchildRc: adoptGrandchildRes,
+      tracedGrandchild,
+      tracedTid,
+    }),
+  );
+  process.exit(0);
+}
+
 const workDir = process.argv[3] ?? "";
 const dec = new TextDecoder();
 const enc = new TextEncoder();
@@ -2060,6 +2081,160 @@ int main(int argc, char **argv) {
           rawArgc: 4,
           rawTail: ["--scriptc-fork=1,2,3", "child-raw-argv", "keep-me"],
         });
+
+        // On Linux, verify posixAdoptChildPid rejects non-leader thread TIDs and ptrace-traced non-child processes
+        // even when waitid(P_PID, ..., WEXITED | WNOHANG | WNOWAIT) succeeds on them.
+        if (isLinux) {
+          const adoptHarnessC = join(dir, "adopt_parentage.c");
+          const adoptHarnessBin = join(dir, "adopt_parentage");
+          await writeFile(
+            adoptHarnessC,
+            `#define _GNU_SOURCE
+#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ptrace.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+typedef struct {
+  int ctrl_r;
+  int tid_w;
+} WorkerArgs;
+
+static void *worker_main(void *arg) {
+  WorkerArgs *a = (WorkerArgs *)arg;
+  pid_t tid = (pid_t)syscall(SYS_gettid);
+  if (write(a->tid_w, &tid, sizeof tid) != (ssize_t)sizeof tid) _exit(91);
+  char b = 0;
+  while (read(a->ctrl_r, &b, 1) < 0 && errno == EINTR) {}
+  return NULL;
+}
+
+static int try_ptrace_and_verify_waitid(pid_t target, int wait_flags) {
+  if (ptrace(PTRACE_ATTACH, target, NULL, NULL) != 0) return 0;
+  int st = 0;
+  while (waitpid(target, &st, wait_flags) < 0 && errno == EINTR) {}
+  if (ptrace(PTRACE_CONT, target, NULL, NULL) != 0) return 0;
+  siginfo_t si;
+  int rc;
+  do {
+    memset(&si, 0, sizeof si);
+    rc = waitid(P_PID, (id_t)target, &si, WEXITED | WNOHANG | WNOWAIT);
+  } while (rc < 0 && errno == EINTR);
+  return rc == 0 ? 1 : -1;
+}
+
+int main(int argc, char **argv) {
+  if (argc < 2) return 2;
+  const char *exe = argv[1];
+  int done_pipe[2];
+  if (pipe(done_pipe) != 0) return 3;
+
+  pid_t runner = fork();
+  if (runner < 0) return 4;
+  if (runner == 0) {
+    close(done_pipe[0]);
+    int ctrl_pipe[2];
+    int info_pipe[2];
+    if (pipe(ctrl_pipe) != 0 || pipe(info_pipe) != 0) _exit(5);
+
+    pid_t child = fork();
+    if (child < 0) _exit(6);
+    if (child == 0) {
+      close(ctrl_pipe[1]);
+      close(info_pipe[0]);
+
+      pid_t grandchild = fork();
+      if (grandchild < 0) _exit(7);
+      if (grandchild == 0) {
+        close(info_pipe[1]);
+        char b = 0;
+        while (read(ctrl_pipe[0], &b, 1) < 0 && errno == EINTR) {}
+        _exit(0);
+      }
+
+      int tid_pipe[2];
+      if (pipe(tid_pipe) != 0) _exit(8);
+      WorkerArgs wargs = { .ctrl_r = ctrl_pipe[0], .tid_w = tid_pipe[1] };
+      pthread_t thr;
+      if (pthread_create(&thr, NULL, worker_main, &wargs) != 0) _exit(9);
+      pid_t worker_tid = -1;
+      if (read(tid_pipe[0], &worker_tid, sizeof worker_tid) != (ssize_t)sizeof worker_tid)
+        _exit(10);
+      close(tid_pipe[0]);
+      close(tid_pipe[1]);
+
+      pid_t pair[2] = { worker_tid, grandchild };
+      if (write(info_pipe[1], pair, sizeof pair) != (ssize_t)sizeof pair) _exit(11);
+      close(info_pipe[1]);
+
+      char b = 0;
+      while (read(ctrl_pipe[0], &b, 1) < 0 && errno == EINTR) {}
+      pthread_join(thr, NULL);
+      int gst = 0;
+      while (waitpid(grandchild, &gst, 0) < 0 && errno == EINTR) {}
+      _exit(0);
+    }
+
+    close(done_pipe[1]);
+    close(ctrl_pipe[0]);
+    close(info_pipe[1]);
+    pid_t pair[2] = { -1, -1 };
+    if (read(info_pipe[0], pair, sizeof pair) != (ssize_t)sizeof pair) _exit(12);
+    close(info_pipe[0]);
+
+    int traced_gc = try_ptrace_and_verify_waitid(pair[1], 0);
+    int traced_tid = try_ptrace_and_verify_waitid(pair[0], __WALL);
+    if (traced_gc < 0 || traced_tid < 0) _exit(13);
+
+    char child_s[32], tid_s[32], gc_s[32], tgc_s[16], ttid_s[16];
+    snprintf(child_s, sizeof child_s, "%d", (int)child);
+    snprintf(tid_s, sizeof tid_s, "%d", (int)pair[0]);
+    snprintf(gc_s, sizeof gc_s, "%d", (int)pair[1]);
+    snprintf(tgc_s, sizeof tgc_s, "%d", traced_gc);
+    snprintf(ttid_s, sizeof ttid_s, "%d", traced_tid);
+    char *next_argv[] = {
+      (char *)exe,
+      (char *)"child-adopt-parentage",
+      child_s,
+      tid_s,
+      gc_s,
+      tgc_s,
+      ttid_s,
+      NULL
+    };
+    execv(exe, next_argv);
+    _exit(14);
+  }
+
+  close(done_pipe[1]);
+  int rst = 0;
+  while (waitpid(runner, &rst, 0) < 0 && errno == EINTR) {}
+  char drain = 0;
+  while (read(done_pipe[0], &drain, 1) < 0 && errno == EINTR) {}
+  close(done_pipe[0]);
+  if (!WIFEXITED(rst) || WEXITSTATUS(rst) != 0) return 15;
+  return 0;
+}
+`,
+          );
+          await execFileAsync("clang", [adoptHarnessC, "-pthread", "-o", adoptHarnessBin]);
+          const adoptRes = await execFileAsync(adoptHarnessBin, [outExe]);
+          expect(adoptRes.stderr).toBe("");
+          const adoptParsed = JSON.parse(adoptRes.stdout.trim());
+          expect(adoptParsed.adoptLeaderOk).toBe(true);
+          expect(adoptParsed.adoptTidRc).toBe(-E.ECHILD);
+          expect(adoptParsed.adoptGrandchildRc).toBe(-E.ECHILD);
+          // On standard Linux (ptrace_scope <= 1), ptrace attached and waitid succeeded on both targets,
+          // proving /proc/<pid>/status independently blocked both bypasses.
+          expect(adoptParsed.tracedGrandchild).toBe(1);
+          expect(adoptParsed.tracedTid).toBe(1);
+        }
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
