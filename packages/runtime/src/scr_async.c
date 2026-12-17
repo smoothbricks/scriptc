@@ -2915,6 +2915,7 @@ static void scr_ntick_run(ScrNtick *t) {
   void (*raw)(void) = t->raw;
   ScrAsyncIds *async_ids = t->async_ids;
   scr_mem_free(t);
+  scr_in_reactor_callback++;
   if (cb) {
     ScrAsyncExecState async_prev = scr_async_fire_begin(async_ids);
     if (error_cb) error_cb(cb, NULL);
@@ -2924,6 +2925,7 @@ static void scr_ntick_run(ScrNtick *t) {
   } else {
     raw();
   }
+  scr_in_reactor_callback--;
 }
 
 static void scr_immediates_teardown(void);
@@ -6969,7 +6971,13 @@ static void scr_fiber_wake_scope_leave(ScrPromise *wake, ScrAsyncPromScope scope
   scr_promise_release(wake);
 }
 
+static void scr_resume_fiber_inner(ScrFiber *f);
 static void scr_resume_fiber(ScrFiber *f) {
+  scr_in_reactor_callback++;
+  scr_resume_fiber_inner(f);
+  scr_in_reactor_callback--;
+}
+static void scr_resume_fiber_inner(ScrFiber *f) {
   if (f->gen_job != NULL) {
     ScrGen *g = f->gen_job;
     scr_mem_free(f);
@@ -7676,7 +7684,9 @@ void scr_loop_hosted_run(uint32_t kind, uint32_t token) {
     j->refreshed = false;
     unsigned long firing = scr_hosted_firing;
     scr_hosted_firing = j->id;
+    scr_in_reactor_callback++;
     ((void (*)(ScrClosure *))cb->fn)(cb);
+    scr_in_reactor_callback--;
     scr_hosted_firing = firing;
     j = &scr_hjobs[token - 1];
     j->firing = false;
@@ -7711,7 +7721,9 @@ void scr_loop_hosted_run(uint32_t kind, uint32_t token) {
     scr_hjob_free(token);
     unsigned long firing = scr_hosted_firing;
     scr_hosted_firing = id;
+    scr_in_reactor_callback++;
     ((void (*)(ScrClosure *))cb->fn)(cb);
+    scr_in_reactor_callback--;
     scr_hosted_firing = firing;
     scr_closure_release(cb);
     break;
@@ -8345,27 +8357,38 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
      * invoking the next ready callback. */
     SCR_PASS_PHASE(SCR_PASS_IO);
     if (scr_fs_renames_pending()) {
+      scr_in_reactor_callback++;
       bool dispatched = scr_fs_renames_dispatch();
+      scr_in_reactor_callback--;
       if (scr_exc_pending()) return false;
       if (dispatched) continue;
     }
     if (scr_crypto_bytes_pending()) {
+      scr_in_reactor_callback++;
       bool dispatched = scr_crypto_bytes_dispatch();
+      scr_in_reactor_callback--;
       if (scr_exc_pending()) return false;
       if (dispatched) continue;
     }
     if (scr_loop_deferred_pending()) {
+      scr_in_reactor_callback++;
       bool dispatched = scr_loop_deferred_dispatch();
+      scr_in_reactor_callback--;
       if (scr_exc_pending()) return false;
       if (dispatched) continue;
     }
     /* Foreign native callbacks are macrotasks. Deliver one, then restart at
      * the microtask checkpoint before considering the next queued post. */
-    if (scr_ffi_dispatch_fn != NULL && scr_ffi_dispatch_fn()) {
-      if (scr_exc_pending()) return false;
-      if (SCR_PASS_HANDED_OVER()) return rejection_failed;
-      if (scr_ready_len > 0 || scr_nt_head != NULL || scr_nunhandled > 0 || scr_rjh_pending())
-        continue;
+    if (scr_ffi_dispatch_fn != NULL) {
+      scr_in_reactor_callback++;
+      bool ffi_ran = scr_ffi_dispatch_fn();
+      scr_in_reactor_callback--;
+      if (ffi_ran) {
+        if (scr_exc_pending()) return false;
+        if (SCR_PASS_HANDED_OVER()) return rejection_failed;
+        if (scr_ready_len > 0 || scr_nt_head != NULL || scr_nunhandled > 0 || scr_rjh_pending())
+          continue;
+      }
     }
     if (scr_napi_dispatch_fn != NULL && scr_napi_dispatch_fn()) {
       if (scr_exc_pending()) return false;
@@ -8379,7 +8402,9 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
      * Listeners may enqueue microtasks or more ticks — restart the turn
      * so those drain first. */
     if (scr_stream_dispatch_fn != NULL) {
+      scr_in_reactor_callback++;
       scr_stream_dispatch_fn();
+      scr_in_reactor_callback--;
       if (scr_exc_pending()) return false; /* uncaught throw in a listener */
       if (SCR_PASS_HANDED_OVER()) return rejection_failed;
       if (scr_ready_len > 0 || scr_nt_head != NULL) continue;
@@ -8399,7 +8424,9 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
       continue;
     }
 #endif
+    scr_in_reactor_callback++;
     scr_workers_dispatch();
+    scr_in_reactor_callback--;
     if (scr_exc_pending()) return false;
     if (SCR_PASS_HANDED_OVER()) return rejection_failed;
     if (scr_ready_len > 0 || scr_nt_head != NULL) continue;
@@ -8412,7 +8439,9 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
      * deliver one arrived chunk / the EOF events. Both may enqueue
      * microtasks — restart the turn so those drain first. */
     if (scr_events_dispatch_fn != NULL) {
+      scr_in_reactor_callback++;
       scr_events_dispatch_fn();
+      scr_in_reactor_callback--;
       if (scr_exc_pending()) return false; /* uncaught throw in a listener */
       if (SCR_PASS_HANDED_OVER()) return rejection_failed;
       if (scr_ready_len > 0 || scr_nt_head != NULL) continue;
@@ -8422,7 +8451,9 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
      * fire now (macrotasks, like the events hook). Callbacks may enqueue
      * microtasks — restart the turn so those drain first. */
     if (scr_net_dispatch_fn != NULL) {
+      scr_in_reactor_callback++;
       scr_net_dispatch_fn();
+      scr_in_reactor_callback--;
       if (scr_exc_pending()) return false; /* uncaught throw in a listener */
       if (SCR_PASS_HANDED_OVER()) return rejection_failed;
       if (scr_ready_len > 0 || scr_nt_head != NULL) continue;
@@ -8431,7 +8462,9 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
      * the deferred listening/connect/error/close emits (plus pending
      * dns.lookup callbacks) fire now — the net hook's exact station. */
     if (scr_dgram_dispatch_fn != NULL) {
+      scr_in_reactor_callback++;
       scr_dgram_dispatch_fn();
+      scr_in_reactor_callback--;
       if (scr_exc_pending()) return false; /* uncaught throw in a listener */
       if (SCR_PASS_HANDED_OVER()) return rejection_failed;
       if (scr_ready_len > 0 || scr_nt_head != NULL) continue;
@@ -8440,7 +8473,9 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
      * the unit's event backend fire their FSWatcher listeners now — the
      * net hook's exact station. */
     if (scr_watch_dispatch_fn != NULL) {
+      scr_in_reactor_callback++;
       scr_watch_dispatch_fn();
+      scr_in_reactor_callback--;
       if (scr_exc_pending()) return false; /* uncaught throw in a listener */
       if (SCR_PASS_HANDED_OVER()) return rejection_failed;
       if (scr_ready_len > 0 || scr_nt_head != NULL) continue;
@@ -8475,7 +8510,9 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
           scr_workers_pending()
           ;
       if (held) {
+        scr_in_reactor_callback++;
         scr_loop_children->poll();
+        scr_in_reactor_callback--;
         if (scr_exc_pending()) return false; /* uncaught throw in a listener */
         if (SCR_PASS_HANDED_OVER()) return rejection_failed;
         if (scr_ready_len > 0 || scr_nt_head != NULL) continue;
@@ -8885,7 +8922,9 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
       }
       double started = t.id != 0 && t.repeat_ms > 0 ? scr_now_ms() : 0;
       ScrAsyncExecState async_prev = scr_async_fire_begin(t.async_ids);
+      scr_in_reactor_callback++;
       ((void (*)(ScrClosure *))t.cb->fn)(t.cb);
+      scr_in_reactor_callback--;
       /* The after hook runs before the destruction decision: it can refresh
        * the still-firing timer, and the entry then keeps the ids it re-arms
        * with instead of having them freed underneath it. */
@@ -8980,7 +9019,9 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
         ScrAsyncIds *async_ids = scr_immediates[i].async_ids; /* one-shot */
         scr_immediates[i].async_ids = NULL;
         ScrAsyncExecState async_prev = scr_async_fire_begin(async_ids);
+        scr_in_reactor_callback++;
         ((void (*)(ScrClosure *))cb->fn)(cb);
+        scr_in_reactor_callback--;
         scr_async_fire_end(async_ids, async_prev, true);
         scr_immediate_firing = 0;
         scr_closure_release(cb);
