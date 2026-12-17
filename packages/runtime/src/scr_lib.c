@@ -157,6 +157,7 @@ static WCHAR *scr_win_wide_utf8(const char *text, size_t length) {
 #endif
 #include <sys/socket.h>
 #include <sys/utsname.h>
+#include <sched.h> /* sched_yield, Linux sched_getaffinity */
 #include <termios.h>
 #include <unistd.h>
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
@@ -167,7 +168,6 @@ static WCHAR *scr_win_wide_utf8(const char *text, size_t length) {
 #include <sys/sysinfo.h>
 #endif
 #if defined(__linux__)
-#include <sched.h> /* sched_getaffinity, CPU_COUNT (os.availableParallelism) */
 #include <sys/eventfd.h> /* eventfd (scr_posix_eventfd_create) */
 #include <sys/prctl.h> /* PR_SET_NAME (process.title) */
 #include <sys/sendfile.h> /* sendfile (copyFileSync) */
@@ -20982,6 +20982,48 @@ double scr_posix_poll_fds(ScrBytes *fds, ScrBytes *events, ScrBytes *out_revents
   int32_t *out_ptr = (int32_t *)out_revents->data;
   if (count > 0) memset(out_ptr, 0, (size_t)count * sizeof(int32_t));
 
+#if defined(__APPLE__)
+  /* On macOS, poll(2) can block instead of returning POLLNVAL immediately when a
+   * closed descriptor has neither POLLIN nor POLLOUT set in events. Probe such
+   * slots via fcntl(F_GETFD) first and run a 0-timeout poll for the rest. */
+  bool darwin_has_nval = false;
+  for (int32_t i = 0; i < count; i++) {
+    if (pfds[i].fd >= 0 && (pfds[i].events & (POLLIN | POLLOUT)) == 0) {
+      int fflags;
+      do {
+        fflags = fcntl(pfds[i].fd, F_GETFD);
+      } while (fflags < 0 && errno == EINTR);
+      if (fflags < 0 && errno == EBADF) {
+        out_ptr[i] = 16;
+        pfds[i].fd = -1;
+        darwin_has_nval = true;
+      }
+    }
+  }
+  if (darwin_has_nval) {
+    int nrc;
+    do {
+      nrc = poll(count > 0 ? pfds : NULL, (nfds_t)count, 0);
+    } while (nrc < 0 && errno == EINTR);
+    if (nrc < 0) return -(double)errno;
+    int ready = 0;
+    for (int32_t i = 0; i < count; i++) {
+      int out = out_ptr[i];
+      if (nrc > 0 && pfds[i].fd >= 0) {
+        short rev = pfds[i].revents;
+        if (rev & POLLIN) out |= 1;
+        if (rev & POLLOUT) out |= 2;
+        if (rev & POLLERR) out |= 4;
+        if (rev & POLLHUP) out |= 8;
+        if (rev & POLLNVAL) out |= 16;
+      }
+      out_ptr[i] = out;
+      if (out != 0) ready++;
+    }
+    return (double)ready;
+  }
+#endif
+
   int64_t deadline = timeout_ms > 0 ? scr_posix_monotonic_ms() + (int64_t)timeout_ms : 0;
   int wait_ms = timeout_ms < 0 ? -1 : (int)timeout_ms;
   for (;;) {
@@ -21442,6 +21484,27 @@ double scr_posix_wait_pid_exit(double pid_d, double timeout_ms_d, ScrBytes *out_
 #endif
 }
 
+static bool scr_posix_waitid_is_exited(const siginfo_t *si, int32_t pid) {
+  return si->si_pid == (pid_t)pid &&
+         (si->si_code == CLD_EXITED || si->si_code == CLD_KILLED || si->si_code == CLD_DUMPED);
+}
+
+#if defined(__APPLE__)
+static int scr_posix_darwin_settle_exiting_child(int32_t pid) {
+  for (;;) {
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    int wrc = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT);
+    if (wrc < 0) {
+      if (errno == EINTR) continue;
+      if (errno == ECHILD) return 0;
+      return -errno;
+    }
+    if (scr_posix_waitid_is_exited(&si, pid)) return 0;
+  }
+}
+#endif
+
 static int scr_posix_probe_fd_ready(int fd) {
   struct pollfd p;
   p.fd = fd;
@@ -21469,7 +21532,7 @@ double scr_posix_wait_fd_or_pid_exit(double fd_d, double pid_d, double timeout_m
     wrc = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
   } while (wrc < 0 && errno == EINTR);
   if (wrc < 0) return -(double)errno;
-  if (si.si_pid == (pid_t)pid) {
+  if (scr_posix_waitid_is_exited(&si, pid)) {
     int fd_ready = scr_posix_probe_fd_ready(fd);
     if (fd_ready < 0) return (double)fd_ready;
     return (double)(2 | fd_ready);
@@ -21493,7 +21556,7 @@ double scr_posix_wait_fd_or_pid_exit(double fd_d, double pid_d, double timeout_m
         memset(&si, 0, sizeof si);
         wrc = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
       } while (wrc < 0 && errno == EINTR);
-      if ((wrc == 0 && si.si_pid == (pid_t)pid) || (wrc < 0 && errno == ECHILD)) {
+      if ((wrc == 0 && scr_posix_waitid_is_exited(&si, pid)) || (wrc < 0 && errno == ECHILD)) {
         int fd_ready = scr_posix_probe_fd_ready(fd);
         if (fd_ready < 0) return (double)fd_ready;
         return (double)(2 | fd_ready);
@@ -21565,6 +21628,8 @@ double scr_posix_wait_fd_or_pid_exit(double fd_d, double pid_d, double timeout_m
   }
   if (proc_reg_err == ESRCH) {
     close(kq);
+    int settle = scr_posix_darwin_settle_exiting_child(pid);
+    if (settle < 0) return (double)settle;
     int fd_ready = scr_posix_probe_fd_ready(fd);
     if (fd_ready < 0) return (double)fd_ready;
     return (double)(2 | fd_ready);
@@ -21579,7 +21644,8 @@ double scr_posix_wait_fd_or_pid_exit(double fd_d, double pid_d, double timeout_m
       memset(&si, 0, sizeof si);
       wrc = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
     } while (wrc < 0 && errno == EINTR);
-    int exited = (wrc == 0 && si.si_pid == (pid_t)pid) || (wrc < 0 && errno == ECHILD) ? 2 : 0;
+    int exited =
+        (wrc == 0 && scr_posix_waitid_is_exited(&si, pid)) || (wrc < 0 && errno == ECHILD) ? 2 : 0;
     return (double)(1 | exited);
   }
   if (fd_reg_err != 0) {
@@ -21591,7 +21657,7 @@ double scr_posix_wait_fd_or_pid_exit(double fd_d, double pid_d, double timeout_m
     memset(&si, 0, sizeof si);
     wrc = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
   } while (wrc < 0 && errno == EINTR);
-  if ((wrc == 0 && si.si_pid == (pid_t)pid) || (wrc < 0 && errno == ECHILD)) {
+  if ((wrc == 0 && scr_posix_waitid_is_exited(&si, pid)) || (wrc < 0 && errno == ECHILD)) {
     close(kq);
     int fd_ready = scr_posix_probe_fd_ready(fd);
     if (fd_ready < 0) return (double)fd_ready;
@@ -21638,9 +21704,14 @@ double scr_posix_wait_fd_or_pid_exit(double fd_d, double pid_d, double timeout_m
     if (evs[i].filter == EVFILT_READ) res |= 1;
     else if (evs[i].filter == EVFILT_PROC) res |= 2;
   }
-  if ((res & 2) != 0 && (res & 1) == 0) {
-    int fd_ready = scr_posix_probe_fd_ready(fd);
-    if (fd_ready > 0) res |= 1;
+  if ((res & 2) != 0) {
+    int settle = scr_posix_darwin_settle_exiting_child(pid);
+    if (settle < 0) return (double)settle;
+    if ((res & 1) == 0) {
+      int fd_ready = scr_posix_probe_fd_ready(fd);
+      if (fd_ready < 0) return (double)fd_ready;
+      if (fd_ready > 0) res |= 1;
+    }
   }
   return (double)res;
 #else
@@ -21649,8 +21720,13 @@ double scr_posix_wait_fd_or_pid_exit(double fd_d, double pid_d, double timeout_m
 #endif
 }
 
+#define SCR_SIG_WAKE_SOCK 1
+#define SCR_SIG_WAKE_EFD  2
+
 static _Atomic int scr_posix_sig_latch_mask = 0;
 static _Atomic int64_t scr_posix_sig_latch_wake = -1;
+static _Atomic int scr_posix_sig_handler_active = 0;
+static _Atomic int scr_posix_sig_install_lock = 0;
 
 static void scr_posix_signal_latch_handler(int sig) {
   int bit = 0;
@@ -21659,26 +21735,41 @@ static void scr_posix_signal_latch_handler(int sig) {
   else if (sig == SIGTERM) bit = 4;
   if (bit == 0) return;
   atomic_fetch_or_explicit(&scr_posix_sig_latch_mask, bit, memory_order_release);
-  int64_t packed = atomic_load_explicit(&scr_posix_sig_latch_wake, memory_order_acquire);
+  atomic_fetch_add_explicit(&scr_posix_sig_handler_active, 1, memory_order_seq_cst);
+  int64_t packed = atomic_load_explicit(&scr_posix_sig_latch_wake, memory_order_seq_cst);
   if (packed >= 0) {
     int saved_errno = errno;
-    int wfd = (int)(packed >> 1);
-    if ((packed & 1) != 0) {
+    int wfd = (int)(packed >> 2);
+    int mode = (int)(packed & 3);
+    if (mode == SCR_SIG_WAKE_EFD) {
       uint64_t one = 1;
       ssize_t ignored = write(wfd, &one, sizeof one);
       (void)ignored;
-    } else {
+    } else if (mode == SCR_SIG_WAKE_SOCK) {
       uint8_t byte = 1;
-      ssize_t ignored = write(wfd, &byte, 1);
+#ifdef MSG_NOSIGNAL
+      ssize_t ignored = send(wfd, &byte, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+#else
+      ssize_t ignored = send(wfd, &byte, 1, MSG_DONTWAIT);
+#endif
       (void)ignored;
     }
     errno = saved_errno;
+  }
+  atomic_fetch_sub_explicit(&scr_posix_sig_handler_active, 1, memory_order_release);
+}
+
+static void scr_posix_sig_drain_handlers(void) {
+  while (atomic_load_explicit(&scr_posix_sig_handler_active, memory_order_seq_cst) != 0) {
+    sched_yield();
   }
 }
 
 double scr_posix_signal_latch_install(double wake_write_fd_d) {
   int32_t wfd = -1;
   if (!scr_posix_int32_arg(wake_write_fd_d, &wfd) || wfd < -1) return -(double)EINVAL;
+
+  int dup_fd = -1;
   int64_t packed = -1;
   if (wfd >= 0) {
     int fl;
@@ -21690,39 +21781,83 @@ double scr_posix_signal_latch_install(double wake_write_fd_d) {
     if ((fl & O_NONBLOCK) == 0) return -(double)EINVAL;
     struct stat st;
     if (fstat(wfd, &st) != 0) return -(double)errno;
-    int is_u64 = 0;
+
+    int mode = 0;
+    if (S_ISSOCK(st.st_mode)) {
+      mode = SCR_SIG_WAKE_SOCK;
+    }
 #if defined(__linux__)
-    if ((st.st_mode & S_IFMT) == 0) is_u64 = 1;
+    else if ((st.st_mode & S_IFMT) == 0) {
+      mode = SCR_SIG_WAKE_EFD;
+    }
 #endif
-    packed = ((int64_t)wfd << 1) | (int64_t)is_u64;
+    if (mode == 0) return -(double)EINVAL;
+
+    do {
+      dup_fd = fcntl(wfd, F_DUPFD_CLOEXEC, 0);
+    } while (dup_fd < 0 && errno == EINTR);
+    if (dup_fd < 0) return -(double)errno;
+    if (mode == SCR_SIG_WAKE_SOCK) {
+#ifdef SO_NOSIGPIPE
+      int one = 1;
+      if (setsockopt(dup_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof one) != 0) {
+        int err = errno;
+        close(dup_fd);
+        return -(double)err;
+      }
+#elif !defined(MSG_NOSIGNAL)
+      close(dup_fd);
+      return -(double)ENOSYS;
+#endif
+    }
+    packed = ((int64_t)dup_fd << 2) | (int64_t)mode;
+  }
+
+  sigset_t block_set, old_set;
+  sigemptyset(&block_set);
+  sigaddset(&block_set, SIGHUP);
+  sigaddset(&block_set, SIGINT);
+  sigaddset(&block_set, SIGTERM);
+  bool masked = pthread_sigmask(SIG_BLOCK, &block_set, &old_set) == 0;
+  while (atomic_exchange_explicit(&scr_posix_sig_install_lock, 1, memory_order_acquire) != 0) {
+    sched_yield();
   }
 
   int64_t prev_packed =
-      atomic_exchange_explicit(&scr_posix_sig_latch_wake, packed, memory_order_acq_rel);
+      atomic_exchange_explicit(&scr_posix_sig_latch_wake, packed, memory_order_seq_cst);
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
   sa.sa_handler = scr_posix_signal_latch_handler;
   sigemptyset(&sa.sa_mask);
   sa.sa_flags = SA_RESTART;
   struct sigaction old_hup, old_int;
+  int install_err = 0;
   if (sigaction(SIGHUP, &sa, &old_hup) != 0) {
-    int err = errno;
-    atomic_store_explicit(&scr_posix_sig_latch_wake, prev_packed, memory_order_release);
-    return -(double)err;
-  }
-  if (sigaction(SIGINT, &sa, &old_int) != 0) {
-    int err = errno;
+    install_err = errno;
+  } else if (sigaction(SIGINT, &sa, &old_int) != 0) {
+    install_err = errno;
     (void)sigaction(SIGHUP, &old_hup, NULL);
-    atomic_store_explicit(&scr_posix_sig_latch_wake, prev_packed, memory_order_release);
-    return -(double)err;
-  }
-  if (sigaction(SIGTERM, &sa, NULL) != 0) {
-    int err = errno;
+  } else if (sigaction(SIGTERM, &sa, NULL) != 0) {
+    install_err = errno;
     (void)sigaction(SIGINT, &old_int, NULL);
     (void)sigaction(SIGHUP, &old_hup, NULL);
-    atomic_store_explicit(&scr_posix_sig_latch_wake, prev_packed, memory_order_release);
-    return -(double)err;
   }
+
+  if (install_err != 0) {
+    atomic_store_explicit(&scr_posix_sig_latch_wake, prev_packed, memory_order_seq_cst);
+    scr_posix_sig_drain_handlers();
+    if (dup_fd >= 0) close(dup_fd);
+    atomic_store_explicit(&scr_posix_sig_install_lock, 0, memory_order_release);
+    if (masked) (void)pthread_sigmask(SIG_SETMASK, &old_set, NULL);
+    return -(double)install_err;
+  }
+
+  if (prev_packed >= 0) {
+    scr_posix_sig_drain_handlers();
+    close((int)(prev_packed >> 2));
+  }
+  atomic_store_explicit(&scr_posix_sig_install_lock, 0, memory_order_release);
+  if (masked) (void)pthread_sigmask(SIG_SETMASK, &old_set, NULL);
   return 0.0;
 }
 
