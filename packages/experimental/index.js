@@ -337,6 +337,15 @@ export function posixWaitpidNonblock(_pid, _outStatus2) {
 export function posixWaitPidExit(_pid, _timeoutMs, _outStatus2) {
   return noPosixIntrinsic("posixWaitPidExit");
 }
+export function posixWaitPidRusage(_pid, _timeoutMs, _outStatus2, _outRusage5) {
+  return noPosixIntrinsic("posixWaitPidRusage");
+}
+export function posixHostAvailableMemoryBytes() {
+  return noPosixIntrinsic("posixHostAvailableMemoryBytes");
+}
+export function posixProcTreeRssBytes(_rootPid) {
+  return noPosixIntrinsic("posixProcTreeRssBytes");
+}
 export function posixWaitFdOrPidExit(_fd, _pid, _timeoutMs) {
   return noPosixIntrinsic("posixWaitFdOrPidExit");
 }

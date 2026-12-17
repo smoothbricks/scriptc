@@ -49,10 +49,13 @@ import {
   posixFtruncate,
   posixGetenv,
   posixGetsocknameTcp,
+  posixGetpid,
+  posixHostAvailableMemoryBytes,
   posixIsErr,
   posixIsOk,
   posixPidfdOpen,
   posixPollFds,
+  posixProcTreeRssBytes,
   posixSendtoUnixDgram,
   posixSignalLatchInstall,
   posixSignalLatchPoll,
@@ -61,6 +64,7 @@ import {
   posixVerifyTcpListenerFd,
   posixVerifyUnixDgramFd,
   posixWaitFdOrPidExit,
+  posixWaitPidRusage,
 } from "../../experimental/index.js";
 import { compile } from "../src/index.js";
 
@@ -135,6 +139,12 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
     expect(() => posixWaitFdOrPidExit(POSIX_STDIN_FD, 1 as never, 0)).toThrow(/scriptc build/);
     expect(() => posixSignalLatchInstall()).toThrow(/scriptc build/);
     expect(() => posixSignalLatchPoll(0)).toThrow(/scriptc build/);
+    expect(() => posixHostAvailableMemoryBytes()).toThrow(/scriptc build/);
+    expect(() => posixProcTreeRssBytes(1)).toThrow(/scriptc build/);
+    expect(() => posixWaitPidRusage(1 as never, 0, new Int32Array(2), new Float64Array(5))).toThrow(
+      /scriptc build/,
+    );
+    expect(() => posixGetpid()).toThrow(/scriptc build/);
   });
 
   test("enforces sound phantom aspect branding, narrowing, and subtyping with zero DYN fallback", async () => {
@@ -166,6 +176,7 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
   posixFtruncate,
   posixGetenv,
   posixGetsocknameTcp,
+  posixHostAvailableMemoryBytes,
   posixIsErr,
   posixIsOk,
   posixKill,
@@ -175,6 +186,7 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
   posixPidfdOpen,
   posixPollFd,
   posixPollFds,
+  posixProcTreeRssBytes,
   posixRead,
   posixSendmsgUnix,
   posixSendtoUnixDgram,
@@ -189,6 +201,7 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
   posixVerifyUnixListenerFd,
   posixVerifyUnixSocketFd,
   posixWaitFdOrPidExit,
+  posixWaitPidRusage,
   posixWaitpidNonblock,
   posixWrite,
   type ChildPid,
@@ -396,6 +409,15 @@ export function rejectedBrands(
   posixSendtoUnixDgram("/tmp/x", rawBuf, 0, 1);
   posixArgvRaw(rawBuf, emptyI32);
   posixGetenv("PATH", rawBuf);
+  const availMem = posixHostAvailableMemoryBytes();
+  const procRss = posixProcTreeRssBytes(rawNum);
+  const ru5 = new Float64Array(5);
+  // @ts-expect-error raw number is not ChildPid
+  posixWaitPidRusage(rawNum, 0, emptyI32, ru5);
+  // @ts-expect-error Int32Array is not Float64Array
+  posixWaitPidRusage(child, 0, emptyI32, emptyI32);
+  posixWaitPidRusage(child, 0, emptyI32, ru5);
+  void (availMem + procRss);
   const shm = posixShmCreateAnon(4096);
   if (posixIsOk(shm)) {
     const v = posixMmapShared(shm, 4096);
@@ -2508,4 +2530,235 @@ int main(int argc, char **argv) {
     },
     30_000,
   );
+
+  test("compiles and exercises posixHostAvailableMemoryBytes, posixProcTreeRssBytes, and posixWaitPidRusage in a native binary", async () => {
+    if (process.platform === "win32") return;
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-posix-mem-rusage-"));
+    try {
+      await linkWorkspacePackages(dir);
+      const entry = join(dir, "main.ts");
+      const outExe = join(dir, "mem_rusage_probe");
+      await writeFile(
+        entry,
+        `import * as os from "node:os";
+import {
+  POSIX_POLLIN,
+  POSIX_STDIO_PIPE,
+  POSIX_STDIN_FD,
+  POSIX_STDOUT_FD,
+  posixAbsPath,
+  posixClose,
+  posixGetpid,
+  posixHostAvailableMemoryBytes,
+  posixIsOk,
+  posixPollFd,
+  posixProcTreeRssBytes,
+  posixRead,
+  posixSpawnInheriting,
+  posixVerifyFd,
+  posixWaitPidRusage,
+  posixWrite,
+} from "@scriptc/experimental";
+
+function encNul(items: readonly string[]): Uint8Array {
+  const enc = new TextEncoder();
+  const parts = items.map((s) => enc.encode(s));
+  let total = 0;
+  for (let i = 0; i < parts.length; i++) total += parts[i]!.length + 1;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (let i = 0; i < parts.length; i++) {
+    out.set(parts[i]!, off);
+    off += parts[i]!.length + 1;
+  }
+  return out;
+}
+
+const mode = process.argv[2] ?? "parent";
+
+if (mode === "child-hold") {
+  // Touch 4 MiB so live RSS & kernel ru_maxrss are clearly positive, signal parent on stdout, then wait for stdin EOF.
+  const slab = new Uint8Array(4 * 1024 * 1024);
+  for (let i = 0; i < slab.length; i += 4096) slab[i] = (i & 255);
+  const ready = new Uint8Array(1);
+  ready[0] = 82; // 'R'
+  posixWrite(POSIX_STDOUT_FD, ready, 0, 1);
+  const rx = new Uint8Array(16);
+  for (;;) {
+    const pr = posixPollFd(POSIX_STDIN_FD, POSIX_POLLIN, 5000);
+    if (pr <= 0) break;
+    const n = posixRead(POSIX_STDIN_FD, rx, 0, 16);
+    if (n <= 0) break;
+  }
+  process.exit(slab[0] === 0 ? 0 : 1);
+}
+
+if (mode === "child-quick") {
+  const slab = new Uint8Array(6 * 1024 * 1024);
+  let sum = 0;
+  for (let i = 0; i < slab.length; i += 4096) {
+    slab[i] = ((i >>> 12) & 255) | 1;
+    sum += slab[i]!;
+  }
+  process.exit(sum > 0 ? 0 : 1);
+}
+
+const selfPath = posixAbsPath(process.execPath);
+if (selfPath === undefined) process.exit(90);
+
+const hostAvail = posixHostAvailableMemoryBytes();
+const osFree = os.freemem();
+const selfRss = posixProcTreeRssBytes(posixGetpid());
+const zeroPidRss = posixProcTreeRssBytes(0);
+const negPidRss = posixProcTreeRssBytes(-5);
+const missingPidRss = posixProcTreeRssBytes(99999999);
+
+const emptyI32 = new Int32Array(0);
+const emptyU8 = new Uint8Array(0);
+const stdio1 = new Int32Array(3);
+const child1 = posixSpawnInheriting(
+  selfPath,
+  encNul([process.execPath, "child-hold"]),
+  2,
+  emptyU8,
+  -1,
+  emptyI32,
+  0,
+  POSIX_STDIO_PIPE,
+  stdio1,
+);
+if (!posixIsOk(child1)) process.exit(91);
+
+const inFd = posixVerifyFd(stdio1[0]!);
+const outFd = posixVerifyFd(stdio1[1]!);
+const errFd = posixVerifyFd(stdio1[2]!);
+if (!posixIsOk(inFd) || !posixIsOk(outFd) || !posixIsOk(errFd)) process.exit(93);
+
+// Wait event-driven via poll for child-hold readiness byte on stdout pipe (zero sleeps/spins!).
+const readyBuf = new Uint8Array(1);
+let gotReady = 0;
+if (posixPollFd(outFd, POSIX_POLLIN, 5000) > 0) {
+  const n = posixRead(outFd, readyBuf, 0, 1);
+  if (n === 1 && readyBuf[0] === 82) gotReady = 1;
+}
+
+const childLiveRss = posixProcTreeRssBytes(child1);
+const selfPlusChildRss = posixProcTreeRssBytes(posixGetpid());
+const st1 = new Int32Array(2);
+const shortRu = new Float64Array(4);
+const badBufRc = posixWaitPidRusage(child1, 0, st1, shortRu);
+const ru1 = new Float64Array(5);
+const runningPollRc = posixWaitPidRusage(child1, 0, st1, ru1);
+
+// Close child's stdin -> triggers clean exit(0), then reap with event-driven timeout.
+posixClose(inFd);
+posixClose(outFd);
+posixClose(errFd);
+const reap1Rc = posixWaitPidRusage(child1, 5000, st1, ru1);
+const reap1AgainRc = posixWaitPidRusage(child1, 0, st1, ru1);
+
+// Spawn a second child and reap with blocking wait4 (timeoutMs = -1).
+const stdio2 = new Int32Array(3);
+const child2 = posixSpawnInheriting(
+  selfPath,
+  encNul([process.execPath, "child-quick"]),
+  2,
+  emptyU8,
+  -1,
+  emptyI32,
+  0,
+  POSIX_STDIO_PIPE,
+  stdio2,
+);
+if (!posixIsOk(child2)) process.exit(92);
+const in2 = posixVerifyFd(stdio2[0]!);
+const out2 = posixVerifyFd(stdio2[1]!);
+const err2 = posixVerifyFd(stdio2[2]!);
+if (posixIsOk(in2)) posixClose(in2);
+if (posixIsOk(out2)) posixClose(out2);
+if (posixIsOk(err2)) posixClose(err2);
+const st2 = new Int32Array(2);
+const ru2 = new Float64Array(5);
+const reap2Rc = posixWaitPidRusage(child2, -1, st2, ru2);
+
+console.log(
+  JSON.stringify({
+    hostAvail,
+    osFree,
+    selfRss,
+    selfPlusChildRss,
+    zeroPidRss,
+    negPidRss,
+    missingPidRss,
+    gotReady,
+    childLiveRss,
+    badBufRc,
+    runningPollRc,
+    reap1Rc,
+    st1: [st1[0], st1[1]],
+    ru1: [ru1[0], ru1[1], ru1[2], ru1[3], ru1[4]],
+    reap1AgainRc,
+    reap2Rc,
+    st2: [st2[0], st2[1]],
+    ru2: [ru2[0], ru2[1], ru2[2], ru2[3], ru2[4]],
+  }),
+);
+`,
+      );
+
+      const result = await compile(entry, {
+        outDir: dir,
+        outPath: outExe,
+        tier: "static-only",
+      });
+      expect(
+        result.ok,
+        result.ok ? "" : result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+      ).toBe(true);
+
+      const run = await execFileAsync(outExe, []);
+      expect(run.stderr).toBe("");
+      const data = JSON.parse(run.stdout.trim());
+
+      const E = osConstants.errno;
+      // 1. Host reclaimable available memory
+      if (process.platform === "darwin") {
+        expect(data.hostAvail).toBeGreaterThan(512 * 1024 * 1024);
+        expect(data.hostAvail).toBeGreaterThanOrEqual(data.osFree);
+      } else {
+        expect(data.hostAvail).toBeGreaterThan(0);
+      }
+
+      // 2. Live process-tree RSS (self, child, and parent+child tree sum)
+      expect(data.selfRss).toBeGreaterThan(1024 * 1024);
+      expect(data.zeroPidRss).toBe(0);
+      expect(data.negPidRss).toBe(0);
+      expect(data.missingPidRss).toBe(0);
+      expect(data.gotReady).toBe(1);
+      expect(data.childLiveRss).toBeGreaterThan(4 * 1024 * 1024);
+      expect(data.selfPlusChildRss).toBeGreaterThan(data.selfRss);
+
+      // 3. wait4 kernel rusage reap (both timeout=5000 and blocking timeout=-1)
+      expect(data.badBufRc).toBe(-E.EINVAL);
+      expect(data.runningPollRc).toBe(0);
+      expect(data.reap1Rc).toBe(1);
+      expect(data.st1).toEqual([0, 0]);
+      expect(data.ru1[0]).toBeGreaterThanOrEqual(4 * 1024 * 1024);
+      expect(data.ru1[1]).toBeGreaterThanOrEqual(0);
+      expect(data.ru1[2]).toBeGreaterThanOrEqual(0);
+      expect(data.ru1[3]).toBeGreaterThanOrEqual(0);
+      expect(data.ru1[4]).toBeGreaterThanOrEqual(0);
+      expect(data.reap1AgainRc).toBe(-E.ECHILD);
+
+      expect(data.reap2Rc).toBe(1);
+      expect(data.st2).toEqual([0, 0]);
+      expect(data.ru2[0]).toBeGreaterThanOrEqual(6 * 1024 * 1024);
+      expect(data.ru2[1]).toBeGreaterThanOrEqual(0);
+      expect(data.ru2[2]).toBeGreaterThanOrEqual(0);
+      expect(data.ru2[3]).toBeGreaterThanOrEqual(0);
+      expect(data.ru2[4]).toBeGreaterThanOrEqual(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
