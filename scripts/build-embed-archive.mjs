@@ -24,12 +24,18 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
+const BOOLEAN_FLAGS = new Set(["emit-obj-only"]);
+
 function parseArgs(argv) {
   const out = {};
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg?.startsWith("--")) {
       const key = arg.slice(2);
+      if (BOOLEAN_FLAGS.has(key)) {
+        out[key] = true;
+        continue;
+      }
       const val = argv[i + 1];
       if (val === undefined) throw new Error(`missing value for ${arg}`);
       out[key] = val;
@@ -45,7 +51,11 @@ function computeRuntimeSrcDigest(rtSrcDir) {
     .filter((f) => f.endsWith(".c") || f.endsWith(".h"))
     .sort();
   for (const name of files) {
-    hash.update(name).update("\0").update(readFileSync(join(rtSrcDir, name))).update("\0");
+    hash
+      .update(name)
+      .update("\0")
+      .update(readFileSync(join(rtSrcDir, name)))
+      .update("\0");
   }
   return hash.digest("hex");
 }
@@ -87,29 +97,58 @@ function stripLeadingUnderscore(sym) {
   return sym.startsWith("_") ? sym.slice(1) : sym;
 }
 
+function compileRuntimeDigestObject(ccBin, stage, runtimeDigest, target) {
+  if (!/^[0-9a-f]{64}$/.test(runtimeDigest)) {
+    throw new Error(`build-embed-archive: invalid runtime digest: ${runtimeDigest}`);
+  }
+  const cPath = join(stage, "runtime_digest.c");
+  const objPath = join(stage, "runtime_digest.o");
+  writeFileSync(
+    cPath,
+    `#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+static const char SCRIPTC_EMBED_RUNTIME_DIGEST_BYTES[] = "${runtimeDigest}";
+
+int32_t scriptc_embed_runtime_digest_copy(uint8_t *dst_ptr, size_t dst_size, int32_t cap) {
+  size_t len = sizeof(SCRIPTC_EMBED_RUNTIME_DIGEST_BYTES) - 1;
+  if (!dst_ptr || cap <= 0) return 0;
+  size_t limit = (size_t)cap < dst_size ? (size_t)cap : dst_size;
+  if (len > limit) len = limit;
+  memcpy(dst_ptr, SCRIPTC_EMBED_RUNTIME_DIGEST_BYTES, len);
+  return (int32_t)len;
+}
+`,
+  );
+  const ccArgs = ["-std=c11", "-O2", "-fno-sanitize=undefined", "-Wall", "-Wextra", "-Werror"];
+  if (target) ccArgs.push("-target", target);
+  ccArgs.push("-c", cPath, "-o", objPath);
+  execFileSync(ccBin, ccArgs, { stdio: "inherit" });
+  return objPath;
+}
+
 function main() {
   const args = parseArgs(process.argv.slice(2));
+  const emitObjOnly = args["emit-obj-only"] === true;
+  const archiveObjArg = args["archive-obj"];
   const compilerBin = resolve(args["compiler"] ?? "scriptc");
-  const packRoot = resolve(args["runtime-pack"] ?? "");
+  const packRoot = args["runtime-pack"] ? resolve(args["runtime-pack"]) : "";
   const rtSrcDir = resolve(args["runtime-src"] ?? join(ROOT, "packages/runtime/src"));
   const outDir = resolve(args["out-dir"] ?? join(ROOT, ".scriptc/embed"));
   const arBin = args["ar"] ?? "ar";
   const nmBin = args["nm"] ?? "nm";
+  const ccBin = args["cc"] ?? process.env["SCRIPTC_CC"] ?? process.env["CC"] ?? "clang";
   const target = args["target"];
-
-  if (!existsSync(join(packRoot, "runtime-pack.json"))) {
-    throw new Error(`build-embed-archive: missing runtime-pack.json in ${packRoot}`);
-  }
 
   const embedDir = join(ROOT, "packages/compiler/src/embed");
   const entryTs = join(embedDir, "borrowed-lower.ts");
   const ffiJson = join(embedDir, "borrowed-lower.ffi.json");
   const headerH = join(embedDir, "scriptc_embed.h");
-  const runtimeDigest = computeRuntimeSrcDigest(rtSrcDir);
 
-  const stage = mkdtempSync(join(tmpdir(), "scriptc-embed-"));
-  try {
-    const embedObj = join(stage, "scriptc_embed.o");
+  if (emitObjOnly) {
+    mkdirSync(outDir, { recursive: true });
+    const embedObjOut = join(outDir, "scriptc_embed.o");
     const buildArgs = [
       "build",
       entryTs,
@@ -120,25 +159,76 @@ function main() {
       "scriptc_embed_init",
       "--ffi",
       ffiJson,
-      "--define",
-      `SCRIPTC_EMBED_RUNTIME_DIGEST=${JSON.stringify(runtimeDigest)}`,
       "--no-dynamic-tier-warning",
       "--no-copy-warning",
       "--no-key-order-warning",
       "--emit=obj",
       "-o",
-      embedObj,
+      embedObjOut,
     ];
     if (target) buildArgs.push("--target", target);
-
     execFileSync(compilerBin, buildArgs, {
       stdio: "inherit",
       cwd: ROOT,
       env: process.env,
     });
+    const objStat = statSync(embedObjOut);
+    console.log(
+      `build-embed-archive: emitted ${embedObjOut} (${(objStat.size / (1024 * 1024)).toFixed(1)} MB)`,
+    );
+    return;
+  }
+
+  if (!packRoot || !existsSync(join(packRoot, "runtime-pack.json"))) {
+    throw new Error(`build-embed-archive: missing runtime-pack.json in ${packRoot}`);
+  }
+
+  const runtimeDigest = computeRuntimeSrcDigest(rtSrcDir);
+
+  const stage = mkdtempSync(join(tmpdir(), "scriptc-embed-"));
+  try {
+    let embedObj;
+    if (archiveObjArg) {
+      embedObj = resolve(archiveObjArg);
+      if (!existsSync(embedObj)) {
+        throw new Error(`build-embed-archive: missing --archive-obj ${embedObj}`);
+      }
+    } else {
+      embedObj = join(stage, "scriptc_embed.o");
+      const buildArgs = [
+        "build",
+        entryTs,
+        "--optimization",
+        "release",
+        "--keep-exports",
+        "--export-init",
+        "scriptc_embed_init",
+        "--ffi",
+        ffiJson,
+        "--no-dynamic-tier-warning",
+        "--no-copy-warning",
+        "--no-key-order-warning",
+        "--emit=obj",
+        "-o",
+        embedObj,
+      ];
+      if (target) buildArgs.push("--target", target);
+
+      execFileSync(compilerBin, buildArgs, {
+        stdio: "inherit",
+        cwd: ROOT,
+        env: process.env,
+      });
+    }
 
     // Compute exact transitive closure of workers-flavor (-DSCR_WORKERS) runtime & vendor objects.
     const manifest = JSON.parse(readFileSync(join(packRoot, "runtime-pack.json"), "utf8"));
+    const runtimeDigestObj = compileRuntimeDigestObject(
+      ccBin,
+      stage,
+      runtimeDigest,
+      target ? manifest?.target?.llvm_triple : undefined,
+    );
     const runtimeUnits = manifest?.flavors?.release?.runtime_units;
     if (!Array.isArray(runtimeUnits) || runtimeUnits.length === 0) {
       throw new Error(`build-embed-archive: missing flavors.release.runtime_units in ${packRoot}`);
@@ -211,7 +301,10 @@ function main() {
       "scr_bytes_from_ptr",
       "scr_bytes_release",
     ];
-    const initialUndef = listUndefinedSymbols(nmBin, embedObj);
+    const initialUndef = [
+      ...listUndefinedSymbols(nmBin, embedObj),
+      ...listUndefinedSymbols(nmBin, runtimeDigestObj),
+    ];
     for (const sym of embedderHelpers) {
       if (symToObj.has(sym)) initialUndef.push(sym);
       else if (symToObj.has("_" + sym)) initialUndef.push("_" + sym);
@@ -246,8 +339,12 @@ function main() {
 
     const archiveMembersDir = join(stage, "archive-members");
     mkdirSync(archiveMembersDir, { recursive: true });
-    const memberPaths = [join(archiveMembersDir, "00_scriptc_embed.o")];
+    const memberPaths = [
+      join(archiveMembersDir, "00_scriptc_embed.o"),
+      join(archiveMembersDir, "01_runtime_digest.o"),
+    ];
     copyFileSync(embedObj, memberPaths[0]);
+    copyFileSync(runtimeDigestObj, memberPaths[1]);
     for (const [outName, srcPath] of [...needed.entries()].sort(([a], [b]) => a.localeCompare(b))) {
       for (const def of listDefinedGlobalSymbols(nmBin, srcPath)) {
         if (stripLeadingUnderscore(def) === "main") {

@@ -26,6 +26,8 @@ import {
  * hosts install it with LLVM. */
 function stripExecutable(path: string, platform: string): void {
   if (platform === "win32") return;
+  chmodSync(dirname(path), 0o755);
+  chmodSync(path, 0o755);
   const result = spawnSync("llvm-strip", [path], { stdio: "inherit" });
   if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
     console.warn(`llvm-strip is not on PATH; ${basename(path)} keeps its symbols`);
@@ -49,6 +51,7 @@ function normalizeLineEndings(directory: string): void {
     if (!entry.isFile()) continue;
     const bytes = readFileSync(path);
     if (bytes.subarray(0, 8000).includes(0) || !bytes.includes("\r\n")) continue;
+    chmodSync(path, 0o644);
     writeFileSync(path, bytes.toString("latin1").replaceAll("\r\n", "\n"), "latin1");
   }
 }
