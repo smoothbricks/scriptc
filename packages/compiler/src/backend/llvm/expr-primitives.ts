@@ -254,7 +254,9 @@ export function emitLiteralExpr(
       }
       if (host.int32Locals.has(e.localId)) {
         const bits = B.tmp();
-        B.line(`${bits} = load i32, ptr ${host.binding(e.localId).slot}`);
+        B.line(
+          `${bits} = load i32, ptr ${host.int32LocalSlot(e.localId, host.binding(e.localId).slot)}`,
+        );
         return host.int32LocalValue(e.localId, bits, e.type);
       }
       if (host.floatLocals.has(e.localId)) return host.floatLocalValue(e.localId, e.type);
@@ -986,11 +988,12 @@ export function emitOperatorExpr(
         const info = host.int32Locals.get(e.localId)!;
         const old = B.tmp();
         const next = B.tmp();
-        B.line(`${old} = load i32, ptr ${b.slot}`);
+        const slot = host.int32LocalSlot(e.localId, b.slot);
+        B.line(`${old} = load i32, ptr ${slot}`);
         B.line(
           `${next} = ${e.op === "+" ? "add" : "sub"} ${info.signed ? "nsw" : "nuw"} i32 ${old}, 1`,
         );
-        B.line(`store i32 ${next}, ptr ${b.slot}`);
+        B.line(`store i32 ${next}, ptr ${slot}`);
         return host.int32LocalValue(e.localId, e.prefix ? next : old, e.type);
       }
       if (b.kind === "boxed") {
