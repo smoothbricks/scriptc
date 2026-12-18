@@ -3703,6 +3703,8 @@ async function emitSemanticLibraryHit(
   await publishEarlyLibraryCache(cacheRoot, cacheOptions, {
     llvmPath,
     native: hit.native,
+    warnings: hit.warnings,
+    warningTexts: hit.warningTexts,
     frontend: hit.frontend,
     semantic: { mod, sources: hit.sourceTexts },
     ...(irPath !== undefined ? { irPath } : {}),
@@ -3718,6 +3720,8 @@ async function emitSemanticLibraryHit(
     backend: profile.emission,
     ...(irPath !== undefined ? { irPath } : {}),
     ...(sidecarPath !== undefined ? { sidecarPath } : {}),
+    warnings: hit.warnings,
+    warningTexts: hit.warningTexts,
   };
 }
 
@@ -3919,6 +3923,8 @@ async function compileLibraryTracked(
       backend: earlyHit.native.backend,
       ...(earlyHit.irPath !== undefined ? { irPath: earlyHit.irPath } : {}),
       ...(earlyHit.sidecarPath !== undefined ? { sidecarPath: earlyHit.sidecarPath } : {}),
+      warnings: earlyHit.warnings,
+      warningTexts: earlyHit.warningTexts,
     };
   }
   timing("early-cache-miss");
@@ -3957,7 +3963,8 @@ async function compileLibraryTracked(
     configuredTargetArch(),
   );
   if (!prepared.ok) return prepared;
-  const { mod, sourceTexts, sidecarJson } = prepared;
+  const { mod, sourceTexts, sidecarJson, warnings } = prepared;
+  const warningTexts = warningSourceTexts(warnings, Object.fromEntries(sourceTexts));
   const fail = (diagnostics: ScrDiagnostic[]): CompileLibraryResult => ({
     ok: false,
     diagnostics: decorateLibraryRefusals(diagnostics, profile),
@@ -4031,6 +4038,8 @@ async function compileLibraryTracked(
   const earlyPublish: EarlyLibraryCachePublish = {
     llvmPath,
     native: nativeFeatures,
+    warnings,
+    warningTexts,
     frontend: frontendInputs.snapshot(),
     semantic: { mod, sources: sourceTexts },
     ...(irPath !== undefined ? { irPath } : {}),
@@ -4047,5 +4056,7 @@ async function compileLibraryTracked(
     backend: profile.emission,
     ...(irPath !== undefined ? { irPath } : {}),
     ...(sidecarPath !== undefined ? { sidecarPath } : {}),
+    warnings,
+    warningTexts,
   };
 }
