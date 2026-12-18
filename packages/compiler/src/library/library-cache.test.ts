@@ -131,7 +131,7 @@ test("semantic library cache builds again when a performance warning names lines
   const source = await readFile(f.source, "utf8");
   const loc = { file: f.source, start: 0, end: 6 };
   const tracker = new FrontendInputTracker();
-  tracker.run(() => trackedReadSource(f.source));
+  tracker.runSynchronous(() => trackedReadSource(f.source));
   await publishEarlyLibraryCache(f.root, f.options, {
     llvmPath: f.llvmPath,
     // SC6101's text names each function's file:line, which moving its
@@ -169,7 +169,7 @@ test("semantic library cache builds again when a performance warning names lines
 test("early library cache keeps only warning texts that differ from disk", async () => {
   const f = await fixture();
   const tracker = new FrontendInputTracker();
-  tracker.run(() => trackedReadSource(f.source));
+  tracker.runSynchronous(() => trackedReadSource(f.source));
   // A file the frontend rewrote (its JSX): the warning points into the
   // rewritten text, which a hit cannot read back from disk.
   const rewritten = join(dirname(f.source), "view.tsx");

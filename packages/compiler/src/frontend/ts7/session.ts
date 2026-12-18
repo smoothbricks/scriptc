@@ -383,7 +383,7 @@ export class Ts7Session {
       // that already exited dropped the snapshot with its whole state, so
       // teardown over a crashed server is not a compile failure — whatever
       // shape the failure takes (end of stream, broken pipe, closed client).
-      if (this.rpc.serverExited()) return;
+      if (this.transport.serverExited?.() === true) return;
       throw error;
     }
   }

@@ -159,5 +159,6 @@ export function rpcQueryTransport(rpc: Ts7RpcClient): QueryTransport {
     close: () => rpc.close(),
     registerCallback: (name, callback) => rpc.registerCallback(name, callback),
     hasServerTiming: true,
+    serverExited: () => rpc.serverExited(),
   };
 }
