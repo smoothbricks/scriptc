@@ -184,10 +184,23 @@ export function findLoopInt32Locals(
     if (s.kind === "varDecl" || s.kind === "assign" || s.kind === "forOf") header.add(s.localId);
     return true;
   };
-  const stepped = loop as IrStmt & { kind: "for" };
-  if (stepped.init) everyStmtChild(stepped.init, headerExpr, headerStmt);
-  if (stepped.cond) everyExprChild(stepped.cond, headerExpr, headerStmt);
-  if (stepped.update) everyStmtChild(stepped.update, headerExpr, headerStmt);
+  if (loop.kind === "for") {
+    if (loop.init) {
+      headerStmt(loop.init);
+      everyStmtChild(loop.init, headerExpr, headerStmt);
+    }
+    if (loop.cond) {
+      headerExpr(loop.cond);
+      everyExprChild(loop.cond, headerExpr, headerStmt);
+    }
+    if (loop.update) {
+      headerStmt(loop.update);
+      everyStmtChild(loop.update, headerExpr, headerStmt);
+    }
+  } else {
+    headerExpr(loop.cond);
+    everyExprChild(loop.cond, headerExpr, headerStmt);
+  }
   // A binding the function reaches outside this loop (its value is read or
   // written elsewhere) still needs the double the rest of the function uses.
   const outside = new Set<string>();
