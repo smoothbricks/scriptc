@@ -631,6 +631,8 @@ export interface PreparedLibrary {
   mod: IrModule;
   sourceTexts: Map<string, string>;
   sidecarJson: string | null;
+  /** The warnings an executable build reports, which never fail a build. */
+  warnings: ScrDiagnostic[];
 }
 
 export function prepareLibrary(
@@ -656,6 +658,7 @@ export function prepareLibrary(
   let sourceTexts: Map<string, string>;
   let entryInfo: Map<string, EntryExport>;
   let contractFacts: ContractFacts | null;
+  let frontendWarnings: ScrDiagnostic[];
   try {
     // Every library refusal leaves through the ask-5 teaching decoration:
     // profile text attaches by code, manifest id, or fence coverage as the
@@ -765,6 +768,7 @@ export function prepareLibrary(
     if (lowered.module === null) return fail(lowered.diagnostics);
     entryInfo = fe.entryExports(profile.exports.map((e) => e.export));
     sourceTexts = fe.sourceTexts();
+    frontendWarnings = fe.warnings ?? [];
   } finally {
     fe.dispose();
     frontendDisposed();
@@ -852,11 +856,13 @@ export function prepareLibrary(
   if (fenced.length > 0) return fail(fenced);
   mod.lib = resolved.lib;
   if (profile.instancePerThread) mod.threadInstances = true;
+  let contractWarnings: ScrDiagnostic[] = [];
   if (lowered.contracts || proofs !== undefined) {
     const checked = checkContracts(mod, lowered.contracts, sourceTexts, proofs);
     timing("contracts");
     if (checked.diagnostics.length > 0) return fail(checked.diagnostics);
     if (checked.contracts) mod.contracts = checked.contracts;
+    contractWarnings = checked.warnings;
   }
   if (buildPlatform === "wasi") {
     // A library has host-callback imports and named exports, and the
@@ -960,7 +966,18 @@ export function prepareLibrary(
   if (validation.length > 0) return fail(validation.map((v) => iceDiag(v.message, v.loc)));
   timing("ir-validate");
 
-  return { ok: true, mod, sourceTexts, sidecarJson };
+  return {
+    ok: true,
+    mod,
+    sourceTexts,
+    sidecarJson,
+    warnings: [
+      ...frontendWarnings,
+      ...(lowered.divergences ?? []),
+      ...(lowered.performance ?? []),
+      ...contractWarnings,
+    ],
+  };
 }
 
 /** Every non-null host-loop entry, in profile order. */
