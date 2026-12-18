@@ -12261,7 +12261,13 @@ function mapBrandedPrimitiveIntersection(widened: ts.Type, ctx: TypeMapperCtx): 
       primitive = mappedPrimitive;
       continue;
     }
-    if (!isPhantomMarkerPart(part, ctx, false)) return null;
+    if (
+      (part.flags & ts.TypeFlags.Object) === 0 ||
+      checker.getCallSignatures(part).length > 0 ||
+      checker.getConstructSignatures(part).length > 0
+    ) {
+      return null;
+    }
     markerParts++;
   }
   return primitive && markerParts > 0 ? primitive : null;
