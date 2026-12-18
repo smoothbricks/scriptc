@@ -22,6 +22,8 @@ export interface QueryTransport {
     | undefined;
   /** Whether the transport answers server-side timing (`getServerTiming`). */
   readonly hasServerTiming?: boolean | undefined;
+  /** Whether an underlying RPC server process has already exited. */
+  readonly serverExited?: (() => boolean) | undefined;
 }
 
 /** Wrap a synchronous borrowed-program query callback as a `QueryTransport`. */

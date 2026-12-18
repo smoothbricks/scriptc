@@ -926,7 +926,7 @@
           export SCRIPTC_CODEGEN_THREADS="$cores"
           export SCRIPTC_TIMING=1
           (
-            cd "${scriptcCompilerJs}/libexec/scriptc"
+            cd "${if hasForkedSeed then scriptcCompilerJs else scriptcJs}/libexec/scriptc"
             "${node}/bin/node" --max-old-space-size=12288 --import tsx \
               scripts/build-native-cli.mts --emit-obj-only "$TMPDIR/obj-out"
           )
