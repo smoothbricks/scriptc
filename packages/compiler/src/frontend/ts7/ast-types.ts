@@ -55,3 +55,96 @@ export type EntityNameOrEntityNameExpression = EntityName | EntityNameExpression
 export interface JsxTagNamePropertyAccess extends PropertyAccessExpression {
   readonly expression: Identifier | ThisExpression | JsxTagNamePropertyAccess;
 }
+
+import type {
+  ArrowFunction,
+  BindingPattern,
+  CallExpression,
+  ClassDeclaration,
+  ClassExpression,
+  ConstructorDeclaration,
+  ConstructorTypeNode,
+  ElementAccessExpression,
+  EnumDeclaration,
+  ExportAssignment,
+  ExportDeclaration,
+  ExportSpecifier,
+  Expression,
+  FunctionDeclaration,
+  FunctionExpression,
+  GetAccessorDeclaration,
+  ImportClause,
+  ImportDeclaration,
+  ImportEqualsDeclaration,
+  ImportSpecifier,
+  IndexSignatureDeclaration,
+  InterfaceDeclaration,
+  MethodDeclaration,
+  MethodSignatureDeclaration,
+  ModuleDeclaration,
+  NamedExports,
+  NamedImports,
+  NamespaceExport,
+  NamespaceImport,
+  NonNullExpression,
+  ParameterDeclaration,
+  PropertyDeclaration,
+  PropertySignatureDeclaration,
+  SetAccessorDeclaration,
+  TypeAliasDeclaration,
+  TypeParameterDeclaration,
+  VariableStatement,
+} from "./ast-types.generated.js";
+
+export type CanHaveDecorators =
+  | ParameterDeclaration
+  | PropertyDeclaration
+  | MethodDeclaration
+  | GetAccessorDeclaration
+  | SetAccessorDeclaration
+  | ClassExpression
+  | ClassDeclaration;
+
+export type CanHaveModifiers =
+  | TypeParameterDeclaration
+  | ParameterDeclaration
+  | PropertySignatureDeclaration
+  | PropertyDeclaration
+  | MethodSignatureDeclaration
+  | MethodDeclaration
+  | ConstructorDeclaration
+  | GetAccessorDeclaration
+  | SetAccessorDeclaration
+  | IndexSignatureDeclaration
+  | ConstructorTypeNode
+  | FunctionExpression
+  | ArrowFunction
+  | ClassExpression
+  | VariableStatement
+  | FunctionDeclaration
+  | ClassDeclaration
+  | InterfaceDeclaration
+  | TypeAliasDeclaration
+  | EnumDeclaration
+  | ModuleDeclaration
+  | ImportEqualsDeclaration
+  | ImportDeclaration
+  | (AstNode & { readonly kind: SyntaxKind.JSImportDeclaration })
+  | ExportAssignment
+  | ExportDeclaration;
+
+export type AutoAccessorPropertyDeclaration = PropertyDeclaration;
+export type CallChain = CallExpression;
+export type ElementAccessChain = ElementAccessExpression;
+export type EmptyBindingPattern = BindingPattern;
+export type NonNullChain = NonNullExpression;
+export type PropertyAccessChain = PropertyAccessExpression;
+export type OptionalChain = PropertyAccessChain | ElementAccessChain | CallChain | NonNullChain;
+export type ParameterPropertyDeclaration = ParameterDeclaration;
+export type TypeOnlyImportDeclaration =
+  | ImportClause
+  | ImportEqualsDeclaration
+  | NamespaceImport
+  | ImportSpecifier;
+export type TypeOnlyExportDeclaration = ExportSpecifier | ExportDeclaration | NamespaceExport;
+export type TypeOnlyAliasDeclaration = TypeOnlyImportDeclaration | TypeOnlyExportDeclaration;

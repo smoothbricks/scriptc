@@ -1,8 +1,8 @@
-// Generated from typescript@7.1.0-beta by scripts/generate-ts7-ast-schema.mjs.
+// Generated from typescript@7.1.2 by scripts/generate-ts7-ast-schema.mjs.
 // TypeScript is Copyright Microsoft Corporation, licensed under Apache-2.0.
 // Regenerate when changing the TypeScript pin; do not edit by hand.
 
-import type { AbstractKeyword, AccessExpression, AccessorDeclaration, AccessorKeyword, AdditiveOperator, AdditiveOperatorOrHigher, AnyImportSyntax, ArrayBindingElement, ArrayBindingPattern, ArrayDestructuringAssignment, ArrayLiteralExpression, ArrayTypeNode, ArrowFunction, AsExpression, AssertKeyword, AssertionExpression, AssertsKeyword, AssignmentOperator, AssignmentOperatorOrHigher, AssignmentOperatorToken, AsteriskToken, AsyncKeyword, AwaitExpression, AwaitKeyword, BigIntLiteral, BinaryExpression, BinaryOperator, BinaryOperatorToken, BindingElement, BindingName, BindingPattern, BitwiseOperator, BitwiseOperatorOrHigher, Block, BlockOrExpression, BooleanLiteral, BreakOrContinueStatement, BreakStatement, CallExpression, CallLikeExpression, CallOrNewExpression, CallSignatureDeclaration, CaseBlock, CaseClause, CaseKeyword, CatchClause, ClassDeclaration, ClassExpression, ClassLikeDeclaration, ClassStaticBlockDeclaration, ColonToken, CompoundAssignmentOperator, ComputedPropertyName, ConciseBody, ConditionalExpression, ConditionalTypeNode, ConstKeyword, ConstructSignatureDeclaration, ConstructorDeclaration, ConstructorTypeNode, ContinueStatement, DebuggerStatement, DeclarationName, DeclareKeyword, Decorator, DefaultClause, DefaultKeyword, DeleteExpression, DestructuringAssignment, DoStatement, DotDotDotToken, DotToken, ElementAccessExpression, EmptyStatement, EndOfFile, EntityName, EnumDeclaration, EnumMember, EqualityOperator, EqualityOperatorOrHigher, EqualsGreaterThanToken, EqualsToken, ExclamationToken, ExponentiationOperator, ExportAssignment, ExportDeclaration, ExportKeyword, ExportSpecifier, Expression, ExpressionStatement, ExpressionWithTypeArguments, ExternalModuleReference, FalseLiteral, ForInStatement, ForInitializer, ForOfStatement, ForStatement, FunctionBody, FunctionDeclaration, FunctionExpression, FunctionLikeDeclaration, FunctionTypeNode, GetAccessorDeclaration, HeritageClause, HeritageClauseElement, Identifier, IfStatement, ImportAttribute, ImportAttributeName, ImportAttributes, ImportClause, ImportClauseOrBindingPattern, ImportDeclaration, ImportEqualsDeclaration, ImportExpression, ImportPhaseModifierSyntaxKind, ImportSpecifier, ImportTypeNode, InKeyword, IndexSignatureDeclaration, IndexedAccessTypeNode, InferTypeNode, InterfaceDeclaration, IntersectionTypeNode, JSDoc, JSDocAllType, JSDocAugmentsTag, JSDocCallbackTag, JSDocComment, JSDocDeprecatedTag, JSDocFullName, JSDocImplementsTag, JSDocImportTag, JSDocLink, JSDocLinkCode, JSDocLinkPlain, JSDocNameReference, JSDocNonNullableType, JSDocNullableType, JSDocOptionalType, JSDocOverloadTag, JSDocOverrideTag, JSDocParameterTag, JSDocPrivateTag, JSDocPropertyTag, JSDocProtectedTag, JSDocPublicTag, JSDocReadonlyTag, JSDocReturnTag, JSDocSatisfiesTag, JSDocSeeTag, JSDocSignature, JSDocTemplateTag, JSDocText, JSDocThisTag, JSDocThrowsTag, JSDocTypeExpression, JSDocTypeLiteral, JSDocTypeTag, JSDocTypedefTag, JSDocUnknownTag, JSDocVariadicType, JsxAttribute, JsxAttributeLike, JsxAttributeName, JsxAttributeValue, JsxAttributes, JsxChild, JsxClosingElement, JsxClosingFragment, JsxElement, JsxExpression, JsxFragment, JsxNamespacedName, JsxOpeningElement, JsxOpeningFragment, JsxOpeningLikeElement, JsxSelfClosingElement, JsxSpreadAttribute, JsxTagNameExpression, JsxText, JsxTokenSyntaxKind, KeywordExpression, KeywordExpressionSyntaxKind, KeywordTypeNode, KeywordTypeSyntaxKind, LabeledStatement, LeftHandSideExpression, LiteralExpression, LiteralLikeNode, LiteralToken, LiteralTypeNode, LogicalOperator, LogicalOperatorOrHigher, LogicalOrCoalescingAssignmentOperator, MappedTypeNode, MemberName, MetaProperty, MethodDeclaration, MethodSignatureDeclaration, MinusToken, MissingDeclaration, Modifier, ModifierLike, ModifierSyntaxKind, ModuleBlock, ModuleBody, ModuleDeclaration, ModuleExportName, ModuleName, ModuleReference, MultiplicativeOperator, MultiplicativeOperatorOrHigher, NamedExportBindings, NamedExports, NamedImportBindings, NamedImports, NamedImportsOrExports, NamedTupleMember, NamespaceExport, NamespaceExportDeclaration, NamespaceImport, NewExpression, NoSubstitutionTemplateLiteral, Node, NonNullExpression, NotEmittedStatement, NotEmittedTypeElement, NullLiteral, NumericLiteral, NumericOrStringLikeLiteral, ObjectBindingPattern, ObjectDestructuringAssignment, ObjectLiteralElementLike, ObjectLiteralExpression, ObjectLiteralLikeNode, ObjectTypeDeclaration, OmittedExpression, OptionalTypeNode, OutKeyword, OverrideKeyword, ParameterDeclaration, ParenthesizedExpression, ParenthesizedTypeNode, PartiallyEmittedExpression, PlusToken, PostfixUnaryExpression, PostfixUnaryOperator, PrefixUnaryExpression, PrefixUnaryOperator, PrivateIdentifier, PrivateKeyword, PropertyAccessExpression, PropertyAssignment, PropertyDeclaration, PropertyName, PropertyNameLiteral, PropertySignatureDeclaration, ProtectedKeyword, PseudoLiteralSyntaxKind, PseudoLiteralToken, PublicKeyword, QualifiedName, QuestionDotToken, QuestionToken, ReadonlyKeyword, RegularExpressionLiteral, RelationalOperator, RelationalOperatorOrHigher, RestTypeNode, ReturnStatement, SatisfiesExpression, SemicolonClassElement, SetAccessorDeclaration, ShiftOperator, ShiftOperatorOrHigher, ShorthandPropertyAssignment, SignatureDeclaration, SourceFile, SpreadAssignment, SpreadElement, Statement, StaticKeyword, StringLiteral, StringLiteralLikeNode, SuperExpression, SwitchStatement, SyntaxList, SyntheticExpression, SyntheticReferenceExpression, TaggedTemplateExpression, TemplateExpression, TemplateHead, TemplateLiteral, TemplateLiteralLikeNode, TemplateLiteralToken, TemplateLiteralTypeNode, TemplateLiteralTypeSpan, TemplateMiddle, TemplateMiddleOrTail, TemplateSpan, TemplateTail, ThisExpression, ThisTypeNode, ThrowStatement, Token, TriviaSyntaxKind, TrueLiteral, TryStatement, TupleTypeNode, TypeAliasDeclaration, TypeAssertion, TypeLiteralNode, TypeNode, TypeOfExpression, TypeOperatorNode, TypeParameterDeclaration, TypePredicateNode, TypePredicateParameterName, TypeQueryNode, TypeReferenceNode, UnaryExpressionBase, UnionOrIntersectionTypeNode, UnionTypeNode, VariableDeclaration, VariableDeclarationList, VariableOrParameterDeclaration, VariableOrPropertyDeclaration, VariableStatement, VoidExpression, WhileStatement, WithStatement, YieldExpression } from "./ast-types.js";
+import type { AbstractKeyword, AccessExpression, AccessorDeclaration, AccessorKeyword, AdditiveOperator, AdditiveOperatorOrHigher, AnyImportSyntax, ArrayBindingElement, ArrayBindingPattern, ArrayDestructuringAssignment, ArrayLiteralExpression, ArrayTypeNode, ArrowFunction, AsExpression, AssertKeyword, AssertionExpression, AssertsKeyword, AssignmentOperator, AssignmentOperatorOrHigher, AssignmentOperatorToken, AsteriskToken, AsyncKeyword, AutoAccessorPropertyDeclaration, AwaitExpression, AwaitKeyword, BigIntLiteral, BinaryExpression, BinaryOperator, BinaryOperatorToken, BindingElement, BindingName, BindingPattern, BitwiseOperator, BitwiseOperatorOrHigher, Block, BlockOrExpression, BooleanLiteral, BreakOrContinueStatement, BreakStatement, CallChain, CallExpression, CallLikeExpression, CallOrNewExpression, CallSignatureDeclaration, CanHaveDecorators, CanHaveModifiers, CaseBlock, CaseClause, CaseKeyword, CaseOrDefaultClause, CatchClause, ClassDeclaration, ClassElement, ClassExpression, ClassLikeDeclaration, ClassStaticBlockDeclaration, ColonToken, CompoundAssignmentOperator, ComputedPropertyName, ConciseBody, ConditionalExpression, ConditionalTypeNode, ConstKeyword, ConstructSignatureDeclaration, ConstructorDeclaration, ConstructorTypeNode, ContinueStatement, DebuggerStatement, Declaration, DeclarationName, DeclareKeyword, Decorator, DefaultClause, DefaultKeyword, DeleteExpression, DestructuringAssignment, DoStatement, DotDotDotToken, DotToken, ElementAccessChain, ElementAccessExpression, EmptyBindingPattern, EmptyStatement, EndOfFile, EntityName, EnumDeclaration, EnumMember, EqualityOperator, EqualityOperatorOrHigher, EqualsGreaterThanToken, EqualsToken, ExclamationToken, ExponentiationOperator, ExportAssignment, ExportDeclaration, ExportKeyword, ExportSpecifier, Expression, ExpressionStatement, ExpressionWithTypeArguments, ExternalModuleReference, FalseLiteral, ForInStatement, ForInitializer, ForOfStatement, ForStatement, FunctionBody, FunctionDeclaration, FunctionExpression, FunctionLikeDeclaration, FunctionTypeNode, GetAccessorDeclaration, HeritageClause, HeritageClauseElement, Identifier, IfStatement, ImportAttribute, ImportAttributeName, ImportAttributes, ImportClause, ImportClauseOrBindingPattern, ImportDeclaration, ImportEqualsDeclaration, ImportExpression, ImportPhaseModifierSyntaxKind, ImportSpecifier, ImportTypeNode, InKeyword, IndexSignatureDeclaration, IndexedAccessTypeNode, InferTypeNode, InterfaceDeclaration, IntersectionTypeNode, JSDoc, JSDocAllType, JSDocAugmentsTag, JSDocCallbackTag, JSDocComment, JSDocDeprecatedTag, JSDocFullName, JSDocImplementsTag, JSDocImportTag, JSDocLink, JSDocLinkCode, JSDocLinkPlain, JSDocNameReference, JSDocNonNullableType, JSDocNullableType, JSDocOptionalType, JSDocOverloadTag, JSDocOverrideTag, JSDocParameterTag, JSDocPrivateTag, JSDocPropertyTag, JSDocProtectedTag, JSDocPublicTag, JSDocReadonlyTag, JSDocReturnTag, JSDocSatisfiesTag, JSDocSeeTag, JSDocSignature, JSDocTemplateTag, JSDocText, JSDocThisTag, JSDocThrowsTag, JSDocTypeExpression, JSDocTypeLiteral, JSDocTypeTag, JSDocTypedefTag, JSDocUnknownTag, JSDocVariadicType, JsxAttribute, JsxAttributeLike, JsxAttributeName, JsxAttributeValue, JsxAttributes, JsxChild, JsxClosingElement, JsxClosingFragment, JsxElement, JsxExpression, JsxFragment, JsxNamespacedName, JsxOpeningElement, JsxOpeningFragment, JsxOpeningLikeElement, JsxSelfClosingElement, JsxSpreadAttribute, JsxTagNameExpression, JsxText, JsxTokenSyntaxKind, KeywordExpression, KeywordExpressionSyntaxKind, KeywordTypeNode, KeywordTypeSyntaxKind, LabeledStatement, LeftHandSideExpression, LiteralExpression, LiteralLikeNode, LiteralToken, LiteralTypeNode, LogicalOperator, LogicalOperatorOrHigher, LogicalOrCoalescingAssignmentOperator, MappedTypeNode, MemberName, MetaProperty, MethodDeclaration, MethodSignatureDeclaration, MinusToken, MissingDeclaration, Modifier, ModifierLike, ModifierSyntaxKind, ModuleBlock, ModuleBody, ModuleDeclaration, ModuleExportName, ModuleName, ModuleReference, MultiplicativeOperator, MultiplicativeOperatorOrHigher, NamedExportBindings, NamedExports, NamedImportBindings, NamedImports, NamedImportsOrExports, NamedTupleMember, NamespaceExport, NamespaceExportDeclaration, NamespaceImport, NewExpression, NoSubstitutionTemplateLiteral, Node, NonNullChain, NonNullExpression, NotEmittedStatement, NotEmittedTypeElement, NullLiteral, NumericLiteral, NumericOrStringLikeLiteral, ObjectBindingPattern, ObjectDestructuringAssignment, ObjectLiteralElementLike, ObjectLiteralExpression, ObjectLiteralLikeNode, ObjectTypeDeclaration, OmittedExpression, OptionalChain, OptionalTypeNode, OutKeyword, OverrideKeyword, ParameterDeclaration, ParameterPropertyDeclaration, ParenthesizedExpression, ParenthesizedTypeNode, PartiallyEmittedExpression, PlusToken, PostfixUnaryExpression, PostfixUnaryOperator, PrefixUnaryExpression, PrefixUnaryOperator, PrivateIdentifier, PrivateKeyword, PropertyAccessChain, PropertyAccessExpression, PropertyAssignment, PropertyDeclaration, PropertyName, PropertyNameLiteral, PropertySignatureDeclaration, ProtectedKeyword, PseudoLiteralSyntaxKind, PseudoLiteralToken, PublicKeyword, QualifiedName, QuestionDotToken, QuestionToken, ReadonlyKeyword, RegularExpressionLiteral, RelationalOperator, RelationalOperatorOrHigher, RestTypeNode, ReturnStatement, SatisfiesExpression, SemicolonClassElement, SetAccessorDeclaration, ShiftOperator, ShiftOperatorOrHigher, ShorthandPropertyAssignment, SignatureDeclaration, SourceFile, SpreadAssignment, SpreadElement, Statement, StaticKeyword, StringLiteral, StringLiteralLikeNode, SuperExpression, SwitchStatement, SyntaxList, SyntheticExpression, SyntheticReferenceExpression, TaggedTemplateExpression, TemplateExpression, TemplateHead, TemplateLiteral, TemplateLiteralLikeNode, TemplateLiteralToken, TemplateLiteralTypeNode, TemplateLiteralTypeSpan, TemplateMiddle, TemplateMiddleOrTail, TemplateSpan, TemplateTail, ThisExpression, ThisTypeNode, ThrowStatement, Token, TriviaSyntaxKind, TrueLiteral, TryStatement, TupleTypeNode, TypeAliasDeclaration, TypeAssertion, TypeElement, TypeLiteralNode, TypeNode, TypeOfExpression, TypeOnlyAliasDeclaration, TypeOnlyExportDeclaration, TypeOnlyImportDeclaration, TypeOperatorNode, TypeParameterDeclaration, TypePredicateNode, TypePredicateParameterName, TypeQueryNode, TypeReferenceNode, UnaryExpressionBase, UnionOrIntersectionTypeNode, UnionTypeNode, VariableDeclaration, VariableDeclarationList, VariableOrParameterDeclaration, VariableOrPropertyDeclaration, VariableStatement, VoidExpression, WhileStatement, WithStatement, YieldExpression } from "./ast-types.js";
 import { SyntaxKind, NodeFlags, ModifierFlags, ScriptKind, OuterExpressionKinds } from "./enums.js";
 import { getSourceFileOfNode } from "./node-functions.js";
 
@@ -89,6 +89,16 @@ export function isSwitchStatement(node: Node | undefined): node is SwitchStateme
 export function isCaseBlock(node: Node | undefined): node is CaseBlock {
     if (node === undefined) return false;
     return node.kind === SyntaxKind.CaseBlock;
+}
+
+export function isCaseClause(node: Node | undefined): node is CaseClause {
+    if (node === undefined) return false;
+    return node.kind === SyntaxKind.CaseClause;
+}
+
+export function isDefaultClause(node: Node | undefined): node is DefaultClause {
+    if (node === undefined) return false;
+    return node.kind === SyntaxKind.DefaultClause;
 }
 
 export function isThrowStatement(node: Node | undefined): node is ThrowStatement {
@@ -968,16 +978,6 @@ export function isForOfStatement(node: Node | undefined): node is ForOfStatement
     return node.kind === SyntaxKind.ForOfStatement;
 }
 
-export function isCaseClause(node: Node | undefined): node is CaseClause {
-    if (node === undefined) return false;
-    return node.kind === SyntaxKind.CaseClause;
-}
-
-export function isDefaultClause(node: Node | undefined): node is DefaultClause {
-    if (node === undefined) return false;
-    return node.kind === SyntaxKind.DefaultClause;
-}
-
 export function isObjectBindingPattern(node: Node | undefined): node is ObjectBindingPattern {
     if (node === undefined) return false;
     return node.kind === SyntaxKind.ObjectBindingPattern;
@@ -1032,7 +1032,7 @@ export function isPropertyName(node: Node | undefined): node is PropertyName {
 
 export function isModuleBody(node: Node | undefined): node is ModuleBody {
     if (node === undefined) return false;
-    return node.kind === SyntaxKind.ModuleBlock || node.kind === SyntaxKind.ModuleDeclaration;
+    return node.kind === SyntaxKind.ModuleBlock || node.kind === SyntaxKind.ModuleDeclaration || node.kind === SyntaxKind.Identifier;
 }
 
 export function isJSDocFullName(node: Node | undefined): node is JSDocFullName {
@@ -1096,6 +1096,11 @@ export function isJsxAttributeValue(node: Node | undefined): node is JsxAttribut
     if (node === undefined) return false;
     const kind = node.kind;
     return kind === SyntaxKind.StringLiteral || kind === SyntaxKind.JsxExpression || kind === SyntaxKind.JsxElement || kind === SyntaxKind.JsxSelfClosingElement || kind === SyntaxKind.JsxFragment;
+}
+
+export function isCaseOrDefaultClause(node: Node | undefined): node is CaseOrDefaultClause {
+    if (node === undefined) return false;
+    return node.kind === SyntaxKind.CaseClause || node.kind === SyntaxKind.DefaultClause;
 }
 
 export function isClassLikeDeclaration(node: Node | undefined): node is ClassLikeDeclaration {
@@ -1307,6 +1312,7 @@ export function isFunctionBody(node: Node | undefined): node is FunctionBody {
 }
 
 export function isTriviaKind(kind: SyntaxKind): kind is TriviaSyntaxKind {
+    if (kind === undefined) return false;
     return kind === SyntaxKind.SingleLineCommentTrivia
         || kind === SyntaxKind.MultiLineCommentTrivia
         || kind === SyntaxKind.NewLineTrivia
@@ -1315,12 +1321,14 @@ export function isTriviaKind(kind: SyntaxKind): kind is TriviaSyntaxKind {
 }
 
 export function isPseudoLiteralKind(kind: SyntaxKind): kind is PseudoLiteralSyntaxKind {
+    if (kind === undefined) return false;
     return kind === SyntaxKind.TemplateHead
         || kind === SyntaxKind.TemplateMiddle
         || kind === SyntaxKind.TemplateTail;
 }
 
 export function isModifierKind(kind: SyntaxKind): kind is ModifierSyntaxKind {
+    if (kind === undefined) return false;
     return kind === SyntaxKind.AbstractKeyword
         || kind === SyntaxKind.AccessorKeyword
         || kind === SyntaxKind.AsyncKeyword
@@ -1339,6 +1347,7 @@ export function isModifierKind(kind: SyntaxKind): kind is ModifierSyntaxKind {
 }
 
 export function isKeywordTypeKind(kind: SyntaxKind): kind is KeywordTypeSyntaxKind {
+    if (kind === undefined) return false;
     return kind === SyntaxKind.AnyKeyword
         || kind === SyntaxKind.BigIntKeyword
         || kind === SyntaxKind.BooleanKeyword
@@ -1354,6 +1363,7 @@ export function isKeywordTypeKind(kind: SyntaxKind): kind is KeywordTypeSyntaxKi
 }
 
 export function isKeywordExpressionKind(kind: SyntaxKind): kind is KeywordExpressionSyntaxKind {
+    if (kind === undefined) return false;
     return kind === SyntaxKind.NullKeyword
         || kind === SyntaxKind.TrueKeyword
         || kind === SyntaxKind.FalseKeyword
@@ -1363,6 +1373,7 @@ export function isKeywordExpressionKind(kind: SyntaxKind): kind is KeywordExpres
 }
 
 export function isJsxTokenKind(kind: SyntaxKind): kind is JsxTokenSyntaxKind {
+    if (kind === undefined) return false;
     return kind === SyntaxKind.LessThanSlashToken
         || kind === SyntaxKind.EndOfFile
         || kind === SyntaxKind.ConflictMarkerTrivia
@@ -1373,17 +1384,20 @@ export function isJsxTokenKind(kind: SyntaxKind): kind is JsxTokenSyntaxKind {
 }
 
 export function isImportPhaseModifierKind(kind: SyntaxKind): kind is ImportPhaseModifierSyntaxKind {
+    if (kind === undefined) return false;
     return kind === SyntaxKind.TypeKeyword
         || kind === SyntaxKind.DeferKeyword
         || kind === SyntaxKind.SourceKeyword;
 }
 
 export function isPostfixUnaryOperator(kind: SyntaxKind): kind is PostfixUnaryOperator {
+    if (kind === undefined) return false;
     return kind === SyntaxKind.PlusPlusToken
         || kind === SyntaxKind.MinusMinusToken;
 }
 
 export function isPrefixUnaryOperator(kind: SyntaxKind): kind is PrefixUnaryOperator {
+    if (kind === undefined) return false;
     return kind === SyntaxKind.PlusToken
         || kind === SyntaxKind.MinusToken
         || kind === SyntaxKind.TildeToken
@@ -1393,52 +1407,62 @@ export function isPrefixUnaryOperator(kind: SyntaxKind): kind is PrefixUnaryOper
 }
 
 export function isAssignmentOperator(kind: SyntaxKind): kind is AssignmentOperator {
+    if (kind === undefined) return false;
     return kind === SyntaxKind.EqualsToken
         || isCompoundAssignmentOperator(kind);
 }
 
 export function isBinaryOperator(kind: SyntaxKind): kind is BinaryOperator {
+    if (kind === undefined) return false;
     return isAssignmentOperatorOrHigher(kind)
         || kind === SyntaxKind.CommaToken;
 }
 
 export function isExponentiationOperator(kind: SyntaxKind): kind is ExponentiationOperator {
+    if (kind === undefined) return false;
     return kind === SyntaxKind.AsteriskAsteriskToken;
 }
 
 export function isMultiplicativeOperator(kind: SyntaxKind): kind is MultiplicativeOperator {
+    if (kind === undefined) return false;
     return kind === SyntaxKind.AsteriskToken
         || kind === SyntaxKind.SlashToken
         || kind === SyntaxKind.PercentToken;
 }
 
 export function isMultiplicativeOperatorOrHigher(kind: SyntaxKind): kind is MultiplicativeOperatorOrHigher {
+    if (kind === undefined) return false;
     return isExponentiationOperator(kind)
         || isMultiplicativeOperator(kind);
 }
 
 export function isAdditiveOperator(kind: SyntaxKind): kind is AdditiveOperator {
+    if (kind === undefined) return false;
     return kind === SyntaxKind.PlusToken
         || kind === SyntaxKind.MinusToken;
 }
 
 export function isAdditiveOperatorOrHigher(kind: SyntaxKind): kind is AdditiveOperatorOrHigher {
+    if (kind === undefined) return false;
     return isMultiplicativeOperatorOrHigher(kind)
         || isAdditiveOperator(kind);
 }
 
 export function isShiftOperator(kind: SyntaxKind): kind is ShiftOperator {
+    if (kind === undefined) return false;
     return kind === SyntaxKind.LessThanLessThanToken
         || kind === SyntaxKind.GreaterThanGreaterThanToken
         || kind === SyntaxKind.GreaterThanGreaterThanGreaterThanToken;
 }
 
 export function isShiftOperatorOrHigher(kind: SyntaxKind): kind is ShiftOperatorOrHigher {
+    if (kind === undefined) return false;
     return isAdditiveOperatorOrHigher(kind)
         || isShiftOperator(kind);
 }
 
 export function isRelationalOperator(kind: SyntaxKind): kind is RelationalOperator {
+    if (kind === undefined) return false;
     return kind === SyntaxKind.LessThanToken
         || kind === SyntaxKind.LessThanEqualsToken
         || kind === SyntaxKind.GreaterThanToken
@@ -1448,11 +1472,13 @@ export function isRelationalOperator(kind: SyntaxKind): kind is RelationalOperat
 }
 
 export function isRelationalOperatorOrHigher(kind: SyntaxKind): kind is RelationalOperatorOrHigher {
+    if (kind === undefined) return false;
     return isShiftOperatorOrHigher(kind)
         || isRelationalOperator(kind);
 }
 
 export function isEqualityOperator(kind: SyntaxKind): kind is EqualityOperator {
+    if (kind === undefined) return false;
     return kind === SyntaxKind.EqualsEqualsToken
         || kind === SyntaxKind.EqualsEqualsEqualsToken
         || kind === SyntaxKind.ExclamationEqualsEqualsToken
@@ -1460,32 +1486,38 @@ export function isEqualityOperator(kind: SyntaxKind): kind is EqualityOperator {
 }
 
 export function isEqualityOperatorOrHigher(kind: SyntaxKind): kind is EqualityOperatorOrHigher {
+    if (kind === undefined) return false;
     return isRelationalOperatorOrHigher(kind)
         || isEqualityOperator(kind);
 }
 
 export function isBitwiseOperator(kind: SyntaxKind): kind is BitwiseOperator {
+    if (kind === undefined) return false;
     return kind === SyntaxKind.AmpersandToken
         || kind === SyntaxKind.BarToken
         || kind === SyntaxKind.CaretToken;
 }
 
 export function isBitwiseOperatorOrHigher(kind: SyntaxKind): kind is BitwiseOperatorOrHigher {
+    if (kind === undefined) return false;
     return isEqualityOperatorOrHigher(kind)
         || isBitwiseOperator(kind);
 }
 
 export function isLogicalOperator(kind: SyntaxKind): kind is LogicalOperator {
+    if (kind === undefined) return false;
     return kind === SyntaxKind.AmpersandAmpersandToken
         || kind === SyntaxKind.BarBarToken;
 }
 
 export function isLogicalOperatorOrHigher(kind: SyntaxKind): kind is LogicalOperatorOrHigher {
+    if (kind === undefined) return false;
     return isBitwiseOperatorOrHigher(kind)
         || isLogicalOperator(kind);
 }
 
 export function isCompoundAssignmentOperator(kind: SyntaxKind): kind is CompoundAssignmentOperator {
+    if (kind === undefined) return false;
     return kind === SyntaxKind.PlusEqualsToken
         || kind === SyntaxKind.MinusEqualsToken
         || kind === SyntaxKind.AsteriskAsteriskEqualsToken
@@ -1504,34 +1536,41 @@ export function isCompoundAssignmentOperator(kind: SyntaxKind): kind is Compound
 }
 
 export function isAssignmentOperatorOrHigher(kind: SyntaxKind): kind is AssignmentOperatorOrHigher {
+    if (kind === undefined) return false;
     return kind === SyntaxKind.QuestionQuestionToken
         || isLogicalOperatorOrHigher(kind)
         || isAssignmentOperator(kind);
 }
 
 export function isLogicalOrCoalescingAssignmentOperator(kind: SyntaxKind): kind is LogicalOrCoalescingAssignmentOperator {
+    if (kind === undefined) return false;
     return kind === SyntaxKind.AmpersandAmpersandEqualsToken
         || kind === SyntaxKind.BarBarEqualsToken
         || kind === SyntaxKind.QuestionQuestionEqualsToken;
 }
 
 export function isLiteralKind(kind: SyntaxKind): boolean {
+    if (kind === undefined) return false;
     return kind >= SyntaxKind.FirstLiteralToken && kind <= SyntaxKind.LastLiteralToken;
 }
 
 export function isPunctuationKind(kind: SyntaxKind): boolean {
+    if (kind === undefined) return false;
     return kind >= SyntaxKind.FirstPunctuation && kind <= SyntaxKind.LastPunctuation;
 }
 
 export function isKeywordKind(kind: SyntaxKind): boolean {
+    if (kind === undefined) return false;
     return kind >= SyntaxKind.FirstKeyword && kind <= SyntaxKind.LastKeyword;
 }
 
 export function isTokenKind(kind: SyntaxKind): boolean {
+    if (kind === undefined) return false;
     return kind >= SyntaxKind.FirstToken && kind <= SyntaxKind.LastToken;
 }
 
 export function isJSDocNodeKind(kind: SyntaxKind): boolean {
+    if (kind === undefined) return false;
     return kind >= SyntaxKind.FirstJSDocNode && kind <= SyntaxKind.LastJSDocNode;
 }
 
@@ -1729,7 +1768,63 @@ export function isImportExpression(node: Node | undefined): node is ImportExpres
     if (node === undefined) return false;
     return node.kind === SyntaxKind.ImportKeyword;
 }
-type JSDocNamespaceDeclaration = ModuleDeclaration;
+export type JSDocNamespaceDeclaration = ModuleDeclaration;
+export type AncestorCallbackResult = boolean | "quit";
+
+export function canHaveDecorators(node: Node): node is CanHaveDecorators {
+    switch (node.kind) {
+        case SyntaxKind.Parameter:
+        case SyntaxKind.PropertyDeclaration:
+        case SyntaxKind.MethodDeclaration:
+        case SyntaxKind.GetAccessor:
+        case SyntaxKind.SetAccessor:
+        case SyntaxKind.ClassExpression:
+        case SyntaxKind.ClassDeclaration:
+            return true;
+        default:
+            return false;
+    }
+}
+
+export function canHaveModifiers(node: Node): node is CanHaveModifiers {
+    switch (node.kind) {
+        case SyntaxKind.TypeParameter:
+        case SyntaxKind.Parameter:
+        case SyntaxKind.PropertySignature:
+        case SyntaxKind.PropertyDeclaration:
+        case SyntaxKind.MethodSignature:
+        case SyntaxKind.MethodDeclaration:
+        case SyntaxKind.Constructor:
+        case SyntaxKind.GetAccessor:
+        case SyntaxKind.SetAccessor:
+        case SyntaxKind.IndexSignature:
+        case SyntaxKind.ConstructorType:
+        case SyntaxKind.FunctionExpression:
+        case SyntaxKind.ArrowFunction:
+        case SyntaxKind.ClassExpression:
+        case SyntaxKind.VariableStatement:
+        case SyntaxKind.FunctionDeclaration:
+        case SyntaxKind.ClassDeclaration:
+        case SyntaxKind.InterfaceDeclaration:
+        case SyntaxKind.TypeAliasDeclaration:
+        case SyntaxKind.EnumDeclaration:
+        case SyntaxKind.ModuleDeclaration:
+        case SyntaxKind.ImportEqualsDeclaration:
+        case SyntaxKind.ImportDeclaration:
+        case SyntaxKind.JSImportDeclaration:
+        case SyntaxKind.ExportAssignment:
+        case SyntaxKind.ExportDeclaration:
+            return true;
+        default:
+            return false;
+    }
+}
+
+export function isAutoAccessorPropertyDeclaration(node: Node | undefined): node is AutoAccessorPropertyDeclaration {
+    if (node === undefined) return false;
+    return node.kind === SyntaxKind.PropertyDeclaration &&
+        !!(node.modifierFlags & ModifierFlags.Accessor);
+}
 
 export function isTypeNode(node: Node | undefined): node is TypeNode {
     if (node === undefined) return false;
@@ -1737,6 +1832,7 @@ export function isTypeNode(node: Node | undefined): node is TypeNode {
 }
 
 function isTypeNodeKind(kind: SyntaxKind): boolean {
+    if (kind === undefined) return false;
     return kind >= SyntaxKind.FirstTypeNode && kind <= SyntaxKind.LastTypeNode
         || kind === SyntaxKind.AnyKeyword
         || kind === SyntaxKind.UnknownKeyword
@@ -1750,7 +1846,6 @@ function isTypeNodeKind(kind: SyntaxKind): boolean {
         || kind === SyntaxKind.UndefinedKeyword
         || kind === SyntaxKind.NeverKeyword
         || kind === SyntaxKind.IntrinsicKeyword
-        || kind === SyntaxKind.ExpressionWithTypeArguments
         || kind === SyntaxKind.JSDocAllType
         || kind === SyntaxKind.JSDocNullableType
         || kind === SyntaxKind.JSDocNonNullableType
@@ -1864,7 +1959,7 @@ function isPartOfPossiblyValidTypeOrAbstractComputedPropertyName(node: Node | un
     if (!isComputedPropertyName(node)) {
         return false;
     }
-    if (hasModifierFlags(node.parent!) && node.parent!.modifierFlags & ModifierFlags.Abstract) {
+    if (node.parent!.modifiers?.nodes.some((modifier: Node) => modifier.kind === SyntaxKind.AbstractKeyword)) {
         return true;
     }
     const containerKind = node.parent!.parent!.kind;
@@ -1876,7 +1971,7 @@ function isShorthandPropertyNameUseSite(useSite: Node | undefined): boolean {
     return isIdentifier(useSite) && isShorthandPropertyAssignment(useSite.parent!) && useSite.parent!.name === useSite;
 }
 
-function findAncestor(node: Node | undefined, callback: (node: Node) => boolean | "quit"): Node | undefined {
+export function findAncestor(node: Node | undefined, callback: (node: Node) => AncestorCallbackResult): Node | undefined {
     while (node) {
         const result = callback(node);
         if (result === "quit") {
@@ -1887,10 +1982,6 @@ function findAncestor(node: Node | undefined, callback: (node: Node) => boolean 
         }
         node = node.parent!;
     }
-}
-
-function hasModifierFlags(node: Node): boolean {
-    return "modifierFlags" in node;
 }
 
 function isExpressionNode(node: Node | undefined): boolean {
@@ -1968,7 +2059,7 @@ function isImportCall(node: Node | undefined): boolean {
         && node.expression.keywordToken === SyntaxKind.ImportKeyword;
 }
 
-function isJSDocLinkLike(node: Node | undefined): boolean {
+export function isJSDocLinkLike(node: Node | undefined): node is JSDocLink | JSDocLinkCode | JSDocLinkPlain {
     if (node === undefined) return false;
     return isJSDocLink(node) || isJSDocLinkCode(node) || isJSDocLinkPlain(node);
 }
@@ -2032,9 +2123,7 @@ function isInExpressionContext(node: Node | undefined): boolean {
 function isPartOfTypeExpressionWithTypeArguments(node: Node | undefined): boolean {
     if (node === undefined) return false;
     const parent = node.parent!;
-    return isHeritageClause(parent) && (!isClassLikeDeclaration(parent.parent!) || parent.token === SyntaxKind.ImplementsKeyword) ||
-        isJSDocImplementsTag(parent) ||
-        isJSDocAugmentsTag(parent);
+    return isHeritageClause(parent) && (!isClassLikeDeclaration(parent.parent!) || parent.token === SyntaxKind.ImplementsKeyword);
 }
 
 function isForStatementExpression(node: Node | undefined, parent: Node): boolean {
@@ -2057,14 +2146,10 @@ function isJSXTagName(node: Node | undefined): boolean {
         case SyntaxKind.JsxOpeningElement:
         case SyntaxKind.JsxSelfClosingElement:
         case SyntaxKind.JsxClosingElement:
-            return hasTagName(parent) && parent.tagName === node;
+            return parent.tagName === node;
         default:
             return false;
     }
-}
-
-function hasTagName(node: Node): boolean {
-    return "tagName" in node;
 }
 
 export function isBlockOrExpression(node: Node | undefined): node is BlockOrExpression {
@@ -2082,6 +2167,7 @@ export function skipPartiallyEmittedExpressions(node: Node): Node {
 }
 
 function isLeftHandSideExpressionKind(kind: SyntaxKind): boolean {
+    if (kind === undefined) return false;
     switch (kind) {
         case SyntaxKind.PropertyAccessExpression:
         case SyntaxKind.ElementAccessExpression:
@@ -2113,7 +2199,6 @@ function isLeftHandSideExpressionKind(kind: SyntaxKind): boolean {
         case SyntaxKind.ExpressionWithTypeArguments:
         case SyntaxKind.MetaProperty:
         case SyntaxKind.ImportKeyword: // technically this is only an Expression if it's in a CallExpression
-        case SyntaxKind.MissingDeclaration:
             return true;
         default:
             return false;
@@ -2126,6 +2211,7 @@ export function isUnaryExpression(node: Node | undefined): node is UnaryExpressi
 }
 
 function isUnaryExpressionKind(kind: SyntaxKind): boolean {
+    if (kind === undefined) return false;
     switch (kind) {
         case SyntaxKind.PrefixUnaryExpression:
         case SyntaxKind.PostfixUnaryExpression:
@@ -2252,14 +2338,319 @@ export function isJsxTagNameExpression(node: Node | undefined): node is JsxTagNa
         || kind === SyntaxKind.JsxNamespacedName;
 }
 
+export function isCallChain(node: Node | undefined): node is CallChain {
+    if (node === undefined) return false;
+    return isCallExpression(node) && !!(node.flags & NodeFlags.OptionalChain);
+}
+
+export function isClassElement(node: Node | undefined): node is ClassElement {
+    if (node === undefined) return false;
+    switch (node.kind) {
+        case SyntaxKind.Constructor:
+        case SyntaxKind.PropertyDeclaration:
+        case SyntaxKind.MethodDeclaration:
+        case SyntaxKind.GetAccessor:
+        case SyntaxKind.SetAccessor:
+        case SyntaxKind.IndexSignature:
+        case SyntaxKind.ClassStaticBlockDeclaration:
+        case SyntaxKind.SemicolonClassElement:
+            return true;
+        default:
+            return false;
+    }
+}
+
+export function isConstTypeReference(node: Node | undefined): boolean {
+    if (node === undefined) return false;
+    return isTypeReferenceNode(node) && isIdentifier(node.typeName) &&
+        node.typeName.text === "const" && !node.typeArguments;
+}
+
+export function isDeclarationStatement(node: Node | undefined): node is Statement & Declaration {
+    if (node === undefined) return false;
+    switch (node.kind) {
+        case SyntaxKind.FunctionDeclaration:
+        case SyntaxKind.MissingDeclaration:
+        case SyntaxKind.ClassDeclaration:
+        case SyntaxKind.InterfaceDeclaration:
+        case SyntaxKind.TypeAliasDeclaration:
+        case SyntaxKind.JSTypeAliasDeclaration:
+        case SyntaxKind.EnumDeclaration:
+        case SyntaxKind.ModuleDeclaration:
+        case SyntaxKind.ImportDeclaration:
+        case SyntaxKind.JSImportDeclaration:
+        case SyntaxKind.ImportEqualsDeclaration:
+        case SyntaxKind.ExportDeclaration:
+        case SyntaxKind.ExportAssignment:
+        case SyntaxKind.NamespaceExportDeclaration:
+            return true;
+        default:
+            return false;
+    }
+}
+
+export function isElementAccessChain(node: Node | undefined): node is ElementAccessChain {
+    if (node === undefined) return false;
+    return isElementAccessExpression(node) && !!(node.flags & NodeFlags.OptionalChain);
+}
+
+export function isEmptyBindingElement(node: BindingElement | ArrayBindingElement | undefined): boolean {
+    if (node === undefined) return false;
+    return isOmittedExpression(node) || !node.name ||
+        isBindingPattern(node.name) && node.name.elements.nodes.every(isEmptyBindingElement);
+}
+
+export function isEmptyBindingPattern(node: BindingName | undefined): node is EmptyBindingPattern {
+    if (node === undefined) return false;
+    return isBindingPattern(node) && node.elements.nodes.every(isEmptyBindingElement);
+}
+
+export function isFunctionLike(node: Node | undefined): node is SignatureDeclaration | JSDocSignature {
+    return !!node && (isSignatureDeclaration(node) || isJSDocSignature(node));
+}
+
+export function isFunctionOrConstructorTypeNode(node: Node | undefined): node is FunctionTypeNode | ConstructorTypeNode {
+    if (node === undefined) return false;
+    return isFunctionTypeNode(node) || isConstructorTypeNode(node);
+}
+
+export function isImportOrExportSpecifier(node: Node | undefined): node is ImportSpecifier | ExportSpecifier {
+    if (node === undefined) return false;
+    return isImportSpecifier(node) || isExportSpecifier(node);
+}
+
+export function isIterationStatement(node: Node | undefined, lookInLabeledStatements: boolean): node is DoStatement | WhileStatement | ForStatement | ForInStatement | ForOfStatement | LabeledStatement {
+    if (node === undefined) return false;
+    switch (node.kind) {
+        case SyntaxKind.ForStatement:
+        case SyntaxKind.ForInStatement:
+        case SyntaxKind.ForOfStatement:
+        case SyntaxKind.DoStatement:
+        case SyntaxKind.WhileStatement:
+            return true;
+        case SyntaxKind.LabeledStatement:
+            return lookInLabeledStatements && isIterationStatement(node.statement, /*lookInLabeledStatements*/ true);
+        default:
+            return false;
+    }
+}
+
+export function isJsxCallLike(node: Node | undefined): node is JsxOpeningElement | JsxSelfClosingElement | JsxOpeningFragment {
+    if (node === undefined) return false;
+    return isJsxOpeningElement(node) || isJsxSelfClosingElement(node) || isJsxOpeningFragment(node);
+}
+
+export function isNonNullChain(node: Node | undefined): node is NonNullChain {
+    if (node === undefined) return false;
+    return isNonNullExpression(node) && !!(node.flags & NodeFlags.OptionalChain);
+}
+
+export function isNullishCoalesce(node: Node | undefined): boolean {
+    if (node === undefined) return false;
+    return isBinaryExpression(node) && node.operatorToken.kind === SyntaxKind.QuestionQuestionToken;
+}
+
+export function isObjectLiteralElement(node: Node | undefined): node is ObjectLiteralElementLike | JsxAttributeLike {
+    if (node === undefined) return false;
+    return isObjectLiteralElementLike(node) || isJsxAttributeLike(node);
+}
+
+export function isOptionalChain(node: Node | undefined): node is OptionalChain {
+    if (node === undefined) return false;
+    return !!(node.flags & NodeFlags.OptionalChain) &&
+        (isAccessExpression(node) || isCallExpression(node) || isNonNullExpression(node));
+}
+
+export function isParameterPropertyDeclaration(node: Node | undefined, parent: Node): node is ParameterPropertyDeclaration {
+    if (node === undefined) return false;
+    return isParameterDeclaration(node) && !!(node.modifierFlags & ModifierFlags.ParameterPropertyModifier) &&
+        isConstructorDeclaration(parent);
+}
+
+export function isPropertyAccessChain(node: Node | undefined): node is PropertyAccessChain {
+    if (node === undefined) return false;
+    return isPropertyAccessExpression(node) && !!(node.flags & NodeFlags.OptionalChain);
+}
+
+export function isPropertyAccessOrQualifiedName(node: Node | undefined): node is PropertyAccessExpression | QualifiedName {
+    if (node === undefined) return false;
+    return isPropertyAccessExpression(node) || isQualifiedName(node);
+}
+
+export function isRestParameter(node: ParameterDeclaration | JSDocParameterTag | undefined): boolean {
+    if (node === undefined) return false;
+    if (isParameterDeclaration(node)) {
+        return node.dotDotDotToken !== undefined || node.type?.kind === SyntaxKind.JSDocVariadicType;
+    }
+    const type = node.typeExpression;
+    return type?.kind === SyntaxKind.JSDocVariadicType ||
+        type?.kind === SyntaxKind.JSDocTypeExpression && type.type?.kind === SyntaxKind.JSDocVariadicType;
+}
+
+export function isStringLiteralOrJsxExpression(node: Node | undefined): node is StringLiteral | JsxExpression {
+    if (node === undefined) return false;
+    return isStringLiteral(node) || isJsxExpression(node);
+}
+
+export function isStringTextContainingNode(node: Node | undefined): node is StringLiteral | TemplateLiteralToken {
+    if (node === undefined) return false;
+    return isStringLiteral(node) || isTemplateLiteralToken(node);
+}
+
+export function isTypeElement(node: Node | undefined): node is TypeElement {
+    if (node === undefined) return false;
+    switch (node.kind) {
+        case SyntaxKind.ConstructSignature:
+        case SyntaxKind.CallSignature:
+        case SyntaxKind.PropertySignature:
+        case SyntaxKind.MethodSignature:
+        case SyntaxKind.IndexSignature:
+        case SyntaxKind.GetAccessor:
+        case SyntaxKind.SetAccessor:
+        case SyntaxKind.NotEmittedTypeElement:
+            return true;
+        default:
+            return false;
+    }
+}
+
+export function isClassOrTypeElement(node: Node | undefined): node is ClassElement | TypeElement {
+    if (node === undefined) return false;
+    return isClassElement(node) || isTypeElement(node);
+}
+
+export function isTypeOnlyImportDeclaration(node: Node | undefined): node is TypeOnlyImportDeclaration {
+    if (node === undefined) return false;
+    switch (node.kind) {
+        case SyntaxKind.ImportSpecifier: {
+            const specifier = node;
+            const clause = specifier.parent!?.parent!;
+            return specifier.isTypeOnly || !!clause && isImportClause(clause) && clause.phaseModifier === SyntaxKind.TypeKeyword;
+        }
+        case SyntaxKind.NamespaceImport:
+            return !!node.parent! && isImportClause(node.parent!) && node.parent!.phaseModifier === SyntaxKind.TypeKeyword;
+        case SyntaxKind.ImportClause:
+            return node.phaseModifier === SyntaxKind.TypeKeyword;
+        case SyntaxKind.ImportEqualsDeclaration:
+            return node.isTypeOnly;
+        default:
+            return false;
+    }
+}
+
+export function isTypeOnlyExportDeclaration(node: Node | undefined): node is TypeOnlyExportDeclaration {
+    if (node === undefined) return false;
+    switch (node.kind) {
+        case SyntaxKind.ExportSpecifier: {
+            const specifier = node;
+            const declaration = specifier.parent!?.parent!;
+            return specifier.isTypeOnly || !!declaration && isExportDeclaration(declaration) && declaration.isTypeOnly;
+        }
+        case SyntaxKind.ExportDeclaration: {
+            const declaration = node;
+            return declaration.isTypeOnly && !!declaration.moduleSpecifier && !declaration.exportClause;
+        }
+        case SyntaxKind.NamespaceExport:
+            return !!node.parent! && isExportDeclaration(node.parent!) && node.parent!.isTypeOnly;
+        default:
+            return false;
+    }
+}
+
+export function isTypeOnlyImportOrExportDeclaration(node: Node | undefined): node is TypeOnlyAliasDeclaration {
+    if (node === undefined) return false;
+    return isTypeOnlyImportDeclaration(node) || isTypeOnlyExportDeclaration(node);
+}
+
+export function isPartOfTypeOnlyImportOrExportDeclaration(node: Node | undefined): boolean {
+    if (node === undefined) return false;
+    return findAncestor(node, isTypeOnlyImportOrExportDeclaration) !== undefined;
+}
+
+export function isPartOfTypeNode(node: Node | undefined): boolean {
+    if (node === undefined) return false;
+    function isTypeExpression(node: Node) {
+        return !!node.parent! && (isJSDocImplementsTag(node.parent!) || isJSDocAugmentsTag(node.parent!) ||
+            isPartOfTypeExpressionWithTypeArguments(node));
+    }
+    if (node.kind >= SyntaxKind.FirstTypeNode && node.kind <= SyntaxKind.LastTypeNode)
+        return true;
+    switch (node.kind) {
+        case SyntaxKind.AnyKeyword:
+        case SyntaxKind.UnknownKeyword:
+        case SyntaxKind.NumberKeyword:
+        case SyntaxKind.BigIntKeyword:
+        case SyntaxKind.StringKeyword:
+        case SyntaxKind.BooleanKeyword:
+        case SyntaxKind.SymbolKeyword:
+        case SyntaxKind.ObjectKeyword:
+        case SyntaxKind.UndefinedKeyword:
+        case SyntaxKind.NullKeyword:
+        case SyntaxKind.NeverKeyword:
+            return true;
+        case SyntaxKind.VoidKeyword:
+            return node.parent!?.kind !== SyntaxKind.VoidExpression;
+        case SyntaxKind.ExpressionWithTypeArguments:
+            return isTypeExpression(node);
+        case SyntaxKind.TypeParameter:
+            return node.parent!?.kind === SyntaxKind.MappedType || node.parent!?.kind === SyntaxKind.InferType;
+        case SyntaxKind.Identifier:
+        case SyntaxKind.QualifiedName:
+        case SyntaxKind.PropertyAccessExpression:
+        case SyntaxKind.ThisKeyword: {
+            if (node.kind === SyntaxKind.Identifier && node.parent! && (isQualifiedName(node.parent!) && node.parent!.right === node ||
+                isPropertyAccessExpression(node.parent!) && node.parent!.name === node)) {
+                node = node.parent!;
+            }
+            const parent = node.parent!;
+            if (!parent || parent.kind === SyntaxKind.TypeQuery)
+                return false;
+            if (isImportTypeNode(parent))
+                return !parent.isTypeOf;
+            if (parent.kind >= SyntaxKind.FirstTypeNode && parent.kind <= SyntaxKind.LastTypeNode)
+                return true;
+            switch (parent.kind) {
+                case SyntaxKind.ExpressionWithTypeArguments:
+                    return isTypeExpression(parent);
+                case SyntaxKind.TypeParameter:
+                    return parent.constraint === node;
+                case SyntaxKind.JSDocTemplateTag:
+                    return parent.constraint === node;
+                case SyntaxKind.PropertyDeclaration:
+                case SyntaxKind.PropertySignature:
+                case SyntaxKind.Parameter:
+                case SyntaxKind.VariableDeclaration:
+                case SyntaxKind.FunctionDeclaration:
+                case SyntaxKind.FunctionExpression:
+                case SyntaxKind.ArrowFunction:
+                case SyntaxKind.Constructor:
+                case SyntaxKind.MethodDeclaration:
+                case SyntaxKind.MethodSignature:
+                case SyntaxKind.GetAccessor:
+                case SyntaxKind.SetAccessor:
+                case SyntaxKind.CallSignature:
+                case SyntaxKind.ConstructSignature:
+                case SyntaxKind.IndexSignature:
+                case SyntaxKind.TypeAssertionExpression:
+                    return parent.type === node;
+                case SyntaxKind.CallExpression:
+                case SyntaxKind.NewExpression:
+                case SyntaxKind.TaggedTemplateExpression:
+                    return !!parent.typeArguments?.nodes.includes(node as TypeNode);
+            }
+        }
+    }
+    return false;
+}
+
 function hasExpression(node: Node): boolean {
-    return "expression" in node;
+    return !!node.expression;
 }
 
 function hasInitializer(node: Node): boolean {
-    return "initializer" in node;
+    return !!node.initializer;
 }
 
 function hasObjectAssignmentInitializer(node: Node): boolean {
-    return "objectAssignmentInitializer" in node;
+    return !!node.objectAssignmentInitializer;
 }

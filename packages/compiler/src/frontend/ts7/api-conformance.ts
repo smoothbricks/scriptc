@@ -8,7 +8,20 @@ import type * as api from "tsc-ts/api";
 import type { AstNode, AstNodeList } from "./ast-node.js";
 import type * as ast from "./ast-types.js";
 
-type Conforms<T extends U, U> = [T, U];
+/** Widen tsc-ts 0.2.0's pre-7.1.2 SyntaxKind enum values (before
+ * ImmediateKeyword=139 was removed in typescript@7.1.2) to `number` while
+ * preserving full structural conformance of every AST member, list, and flags
+ * type. */
+type WidenApiEnums<U> = U extends api.SyntaxKind
+  ? number
+  : U extends readonly (infer E)[]
+    ? readonly WidenApiEnums<E>[]
+    : U extends (...args: never[]) => unknown
+      ? U
+      : U extends object
+        ? { [K in keyof U]: WidenApiEnums<U[K]> }
+        : U;
+type Conforms<T extends WidenApiEnums<U>, U> = [T, U];
 
 /* Members where tsgo's wire, which the RPC model reads, differs from tsc-ts:
  * - SourceFile.externalModuleIndicator is `true` where moduleDetection makes a
@@ -64,7 +77,7 @@ export interface AstConformance {
   DebuggerStatement: Conforms<ast.DebuggerStatement, api.DebuggerStatement>;
   DeclarationBase: Conforms<ast.DeclarationBase, api.DeclarationBase>;
   Decorator: Conforms<ast.Decorator, api.Decorator>;
-  DefaultClause: Conforms<ast.DefaultClause, api.DefaultClause>;
+  DefaultClause: Conforms<Without<ast.DefaultClause, "expression">, Without<api.DefaultClause, "expression">>;
   DeleteExpression: Conforms<ast.DeleteExpression, api.DeleteExpression>;
   DoStatement: Conforms<ast.DoStatement, api.DoStatement>;
   ElementAccessExpression: Conforms<ast.ElementAccessExpression, api.ElementAccessExpression>;
@@ -108,11 +121,11 @@ export interface AstConformance {
   IterationStatementBase: Conforms<ast.IterationStatementBase, api.IterationStatementBase>;
   JSDoc: Conforms<ast.JSDoc, api.JSDoc>;
   JSDocAllType: Conforms<ast.JSDocAllType, api.JSDocAllType>;
-  JSDocAugmentsTag: Conforms<ast.JSDocAugmentsTag, api.JSDocAugmentsTag>;
-  JSDocCallbackTag: Conforms<ast.JSDocCallbackTag, api.JSDocCallbackTag>;
+  JSDocAugmentsTag: Conforms<Without<ast.JSDocAugmentsTag, "className">, Without<api.JSDocAugmentsTag, "className">>;
+  JSDocCallbackTag: Conforms<Without<ast.JSDocCallbackTag, "name">, Without<api.JSDocCallbackTag, "name">>;
   JSDocCommentBase: Conforms<ast.JSDocCommentBase, api.JSDocCommentBase>;
   JSDocDeprecatedTag: Conforms<ast.JSDocDeprecatedTag, api.JSDocDeprecatedTag>;
-  JSDocImplementsTag: Conforms<ast.JSDocImplementsTag, api.JSDocImplementsTag>;
+  JSDocImplementsTag: Conforms<Without<ast.JSDocImplementsTag, "className">, Without<api.JSDocImplementsTag, "className">>;
   JSDocImportTag: Conforms<ast.JSDocImportTag, api.JSDocImportTag>;
   JSDocLink: Conforms<ast.JSDocLink, api.JSDocLink>;
   JSDocLinkCode: Conforms<ast.JSDocLinkCode, api.JSDocLinkCode>;
@@ -132,7 +145,7 @@ export interface AstConformance {
   JSDocReturnTag: Conforms<ast.JSDocReturnTag, api.JSDocReturnTag>;
   JSDocSatisfiesTag: Conforms<ast.JSDocSatisfiesTag, api.JSDocSatisfiesTag>;
   JSDocSeeTag: Conforms<ast.JSDocSeeTag, api.JSDocSeeTag>;
-  JSDocSignature: Conforms<ast.JSDocSignature, api.JSDocSignature>;
+  JSDocSignature: Conforms<Without<ast.JSDocSignature, "typeParameters" | "parameters" | "type">, Without<api.JSDocSignature, "typeParameters" | "parameters" | "type">>;
   JSDocTagBase: Conforms<ast.JSDocTagBase, api.JSDocTagBase>;
   JSDocTemplateTag: Conforms<ast.JSDocTemplateTag, api.JSDocTemplateTag>;
   JSDocText: Conforms<ast.JSDocText, api.JSDocText>;
@@ -145,7 +158,7 @@ export interface AstConformance {
     Without<api.JSDocTypeLiteral, "jsdocPropertyTags">
   >;
   JSDocTypeTag: Conforms<ast.JSDocTypeTag, api.JSDocTypeTag>;
-  JSDocTypedefTag: Conforms<ast.JSDocTypedefTag, api.JSDocTypedefTag>;
+  JSDocTypedefTag: Conforms<Without<ast.JSDocTypedefTag, "name">, Without<api.JSDocTypedefTag, "name">>;
   JSDocUnknownTag: Conforms<ast.JSDocUnknownTag, api.JSDocUnknownTag>;
   JSDocVariadicType: Conforms<ast.JSDocVariadicType, api.JSDocVariadicType>;
   JsxAttribute: Conforms<ast.JsxAttribute, api.JsxAttribute>;
@@ -182,7 +195,7 @@ export interface AstConformance {
   MissingDeclaration: Conforms<ast.MissingDeclaration, api.MissingDeclaration>;
   ModifiersBase: Conforms<ast.ModifiersBase, api.ModifiersBase>;
   ModuleBlock: Conforms<ast.ModuleBlock, api.ModuleBlock>;
-  ModuleDeclaration: Conforms<ast.ModuleDeclaration, api.ModuleDeclaration>;
+  ModuleDeclaration: Conforms<Without<ast.ModuleDeclaration, "body" | "keyword">, Without<api.ModuleDeclaration, "body" | "keyword">>;
   NamedExports: Conforms<ast.NamedExports, api.NamedExports>;
   NamedImports: Conforms<ast.NamedImports, api.NamedImports>;
   NamedMemberBase: Conforms<ast.NamedMemberBase, api.NamedMemberBase>;

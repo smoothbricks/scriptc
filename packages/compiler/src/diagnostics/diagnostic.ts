@@ -195,6 +195,22 @@ export interface ScrDiagnostic {
    * renderer reports the column and shows the lines without the spans, as
    * the file is written. */
   inserted?: readonly (readonly [start: number, length: number])[];
+  /** Structured causal frames connecting a contract refusal to its exposure
+   * boundary, intermediate field ownership edges, and dynamic write site. */
+  causes?: readonly ScrDiagnosticCause[];
+}
+
+export type ScrDiagnosticCauseRole =
+  | "contract"
+  | "dynamic-store"
+  | "dynamic-exposure"
+  | "field-edge";
+
+export interface ScrDiagnosticCause {
+  readonly role: ScrDiagnosticCauseRole;
+  readonly loc: SrcLoc;
+  readonly symbol?: string;
+  readonly detail: string;
 }
 
 /** Where a type failure sits (localized-failure design §3.6): a

@@ -1120,7 +1120,6 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                                                     facts,
                                                     nodes,
                                                   ),
-                                                  facts,
                                                   nodes,
                                                 ),
                                                 nodes,

@@ -1,5 +1,7 @@
 #include "target.h"
 
+#include "llvm/InitializePasses.h"
+#include "llvm/PassRegistry.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/CodeGen.h"
 #include "llvm/Target/TargetMachine.h"
@@ -63,6 +65,17 @@ static bool registerTargets() {
   // Runtime units may contain inline assembly (runtime-unit emission).
   LLVMInitializeWebAssemblyAsmParser();
 #endif
+  PassRegistry &Registry = *PassRegistry::getPassRegistry();
+  initializeCore(Registry);
+  initializeScalarOpts(Registry);
+  initializeVectorization(Registry);
+  initializeInstCombine(Registry);
+  initializeIPO(Registry);
+  initializeTransformUtils(Registry);
+  initializeAnalysis(Registry);
+  initializeCodeGen(Registry);
+  initializeGlobalISel(Registry);
+  initializeTarget(Registry);
   return true;
 }
 

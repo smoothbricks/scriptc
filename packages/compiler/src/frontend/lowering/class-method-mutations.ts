@@ -517,7 +517,7 @@ export function collectClassMethodMutations(
       if (
         (ts.isForOfStatement(node) || ts.isForInStatement(node)) &&
         !ts.isVariableDeclarationList(node.initializer) &&
-        node.initializer.kind !== ts.SyntaxKind.MissingDeclaration
+        (node.initializer as ts.Node).kind !== ts.SyntaxKind.MissingDeclaration
       )
         markTarget(node.initializer, node);
       if (ts.isPropertyAccessExpression(node) && isErrorPrototypeValue(lowerer, node))

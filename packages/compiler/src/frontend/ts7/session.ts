@@ -32,6 +32,7 @@ export interface Ts7ProjectCompilerOptions extends Ts7CompilerOptionsData {
 }
 
 export interface Ts7ReportedProjectData extends Ts7ProjectData {
+  handle?: number;
   compilerOptions: Ts7ProjectCompilerOptions;
 }
 
@@ -55,6 +56,7 @@ interface Ts7InitializeReply {
  * the root files and options, and a project need not have a config file. */
 interface Ts71ProjectData {
   id: string;
+  handle?: number;
   configFileName?: string;
   parsedCommandLine: { fileNames: string[]; options: Ts7ProjectCompilerOptions };
 }
@@ -84,6 +86,7 @@ function options70<T extends { jsx?: number | undefined }>(options: T): T {
 function project71(data: Ts71ProjectData): Ts7ReportedProjectData {
   return {
     id: data.id,
+    ...(data.handle !== undefined ? { handle: data.handle } : {}),
     configFileName: data.configFileName ?? data.id,
     compilerOptions: data.parsedCommandLine.options,
     rootFiles: data.parsedCommandLine.fileNames,
@@ -129,7 +132,7 @@ export interface Ts7Update {
 
 interface ProgramQuery {
   snapshot?: number;
-  project?: string;
+  project?: string | number;
   file?: SemanticDocument;
   files?: SemanticDocument[];
 }
@@ -480,6 +483,7 @@ export class Ts7SessionSnapshot {
 
 export class Ts7SessionProject {
   readonly id: string;
+  readonly handle: string | number;
   readonly configFileName: string;
   readonly compilerOptions: Ts7ProjectCompilerOptions;
   readonly rootFiles: string[];
@@ -488,12 +492,15 @@ export class Ts7SessionProject {
 
   constructor(data: Ts7ReportedProjectData, snapshot: Ts7SessionSnapshot, session: Ts7Session) {
     this.id = data.id;
+    this.handle = data.handle ?? data.id;
     this.configFileName = data.configFileName;
     this.compilerOptions = data.compilerOptions;
     this.rootFiles = data.rootFiles;
     this.program = new Ts7SessionProgram(this, snapshot, session);
-    const context = snapshot.semantic.addProject(this.id, (path) =>
-      this.program.getSourceFile(path),
+    const context = snapshot.semantic.addProject(
+      this.id,
+      (path) => this.program.getSourceFile(path),
+      this.handle,
     );
     this.checker = new SemanticChecker(context);
   }
@@ -523,7 +530,7 @@ export class Ts7SessionProgram {
     this.ensureActive();
     return {
       snapshot: this.snapshot.id,
-      project: this.project.id,
+      project: this.project.handle,
       ...(file === undefined ? {} : { file }),
     };
   }

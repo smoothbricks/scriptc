@@ -724,9 +724,17 @@ export class AstNode {
   appendChildIndices(indices: number[]): void {
     const file = this.file;
     const wire = file.wire;
+    const swapped = wire.swappedJsDocTagChildren(this.index);
     for (let index = wire.firstChild(this.index); index !== 0; index = wire.next(index)) {
       if (wire.parent(index) !== this.index)
         throw new AstDecodeError("sibling belongs to another parent");
+      if (swapped !== null) {
+        if (index === swapped[0]) {
+          indices.push(swapped[1], swapped[0]);
+          continue;
+        }
+        if (index === swapped[1]) continue;
+      }
       const kind = wire.kind(index);
       if (kind === KIND_NODE_LIST) {
         for (const node of file.list(index).nodes) indices.push(node.index);
@@ -741,8 +749,9 @@ export class AstNode {
     visitList?: (nodes: AstNodeList) => T,
   ): T | undefined {
     const wire = this.file.wire;
+    const swapped = wire.swappedJsDocTagChildren(this.index);
     const tree = wire.preorder();
-    if (tree === null) return this.forEachLinkedChild(visitNode, visitList);
+    if (tree === null || swapped !== null) return this.forEachLinkedChild(visitNode, visitList);
     // In the checked preorder tree, the first child follows its parent and
     // each later child starts where the previous child's subtree ends.
     const kinds = tree.kinds;
@@ -767,11 +776,22 @@ export class AstNode {
     visitList?: (nodes: AstNodeList) => T,
   ): T | undefined {
     const wire = this.file.wire;
+    const swapped = wire.swappedJsDocTagChildren(this.index);
     // Walk the immutable sibling links directly. Repeated semantic scans
     // should not allocate and free a temporary child-index array per node.
     for (let index = wire.firstChild(this.index); index !== 0; index = wire.next(index)) {
       if (wire.parent(index) !== this.index)
         throw new AstDecodeError("sibling belongs to another parent");
+      if (swapped !== null) {
+        if (index === swapped[0]) {
+          const first = visitNode(this.file.node(swapped[1]));
+          if (first) return first;
+          const second = visitNode(this.file.node(swapped[0]));
+          if (second) return second;
+          continue;
+        }
+        if (index === swapped[1]) continue;
+      }
       const kind = wire.kind(index);
       if (kind === KIND_NODE_LIST) {
         const result = this.visitChildList(index, visitNode, visitList);
@@ -1015,10 +1035,10 @@ export class AstNode {
   }
 
   // BEGIN GENERATED CHILD GETTERS
-  // Generated from typescript@7.1.0-beta; run scripts/generate-ts7-ast-schema.mjs.
+  // Generated from typescript@7.1.2; run scripts/generate-ts7-ast-schema.mjs.
   get argument(): AstNode | undefined {
     switch (this.kind) {
-      case 207:
+      case 206:
         return this.childNodeAt(0);
       default:
         return undefined;
@@ -1026,7 +1046,7 @@ export class AstNode {
   }
   get argumentExpression(): AstNode | undefined {
     switch (this.kind) {
-      case 214:
+      case 213:
         return this.childNodeAt(2);
       default:
         return undefined;
@@ -1034,9 +1054,9 @@ export class AstNode {
   }
   get arguments(): AstNodeList | undefined {
     switch (this.kind) {
-      case 216:
-        return this.childListAt(2);
       case 215:
+        return this.childListAt(2);
+      case 214:
         return this.childListAt(3);
       default:
         return undefined;
@@ -1044,7 +1064,7 @@ export class AstNode {
   }
   get assertsModifier(): AstNode | undefined {
     switch (this.kind) {
-      case 184:
+      case 183:
         return this.childNodeAt(0);
       default:
         return undefined;
@@ -1052,11 +1072,11 @@ export class AstNode {
   }
   get asteriskToken(): AstNode | undefined {
     switch (this.kind) {
-      case 231:
+      case 230:
         return this.childNodeAt(0);
-      case 176:
-      case 220:
-      case 264:
+      case 175:
+      case 219:
+      case 263:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1064,18 +1084,18 @@ export class AstNode {
   }
   get attributes(): AstNode | AstNodeList | undefined {
     switch (this.kind) {
-      case 302:
+      case 301:
         return this.childAt(0);
-      case 207:
+      case 206:
         return this.childAt(1);
-      case 269:
+      case 268:
+      case 286:
       case 287:
-      case 288:
         return this.childAt(2);
-      case 274:
-      case 280:
-      case 344:
-      case 347:
+      case 273:
+      case 279:
+      case 343:
+      case 346:
         return this.childAt(3);
       default:
         return undefined;
@@ -1083,8 +1103,8 @@ export class AstNode {
   }
   get awaitModifier(): AstNode | undefined {
     switch (this.kind) {
+      case 250:
       case 251:
-      case 252:
         return this.childNodeAt(0);
       default:
         return undefined;
@@ -1092,7 +1112,7 @@ export class AstNode {
   }
   get block(): AstNode | undefined {
     switch (this.kind) {
-      case 301:
+      case 300:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1100,7 +1120,7 @@ export class AstNode {
   }
   get caseBlock(): AstNode | undefined {
     switch (this.kind) {
-      case 257:
+      case 256:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1108,7 +1128,7 @@ export class AstNode {
   }
   get catchClause(): AstNode | undefined {
     switch (this.kind) {
-      case 260:
+      case 259:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1116,7 +1136,7 @@ export class AstNode {
   }
   get checkType(): AstNode | undefined {
     switch (this.kind) {
-      case 196:
+      case 195:
         return this.childNodeAt(0);
       default:
         return undefined;
@@ -1124,10 +1144,10 @@ export class AstNode {
   }
   get children(): AstNode | AstNodeList | undefined {
     switch (this.kind) {
-      case 345:
+      case 344:
         return this.childAt(0);
-      case 286:
-      case 290:
+      case 285:
+      case 289:
         return this.childAt(1);
       default:
         return undefined;
@@ -1135,8 +1155,8 @@ export class AstNode {
   }
   get className(): AstNode | undefined {
     switch (this.kind) {
+      case 323:
       case 324:
-      case 325:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1144,7 +1164,7 @@ export class AstNode {
   }
   get clauses(): AstNodeList | undefined {
     switch (this.kind) {
-      case 271:
+      case 270:
         return this.childListAt(0);
       default:
         return undefined;
@@ -1152,7 +1172,7 @@ export class AstNode {
   }
   get closingElement(): AstNode | undefined {
     switch (this.kind) {
-      case 286:
+      case 285:
         return this.childNodeAt(2);
       default:
         return undefined;
@@ -1160,7 +1180,7 @@ export class AstNode {
   }
   get closingFragment(): AstNode | undefined {
     switch (this.kind) {
-      case 290:
+      case 289:
         return this.childNodeAt(2);
       default:
         return undefined;
@@ -1168,7 +1188,7 @@ export class AstNode {
   }
   get colonToken(): AstNode | undefined {
     switch (this.kind) {
-      case 229:
+      case 228:
         return this.childNodeAt(3);
       default:
         return undefined;
@@ -1176,33 +1196,33 @@ export class AstNode {
   }
   get comment(): AstNodeList | undefined {
     switch (this.kind) {
-      case 316:
+      case 315:
         return this.childListAt(0);
-      case 323:
+      case 322:
+      case 325:
       case 326:
       case 327:
       case 328:
       case 329:
       case 330:
-      case 331:
         return this.childListAt(1);
+      case 323:
       case 324:
-      case 325:
-      case 333:
-      case 335:
-      case 336:
-      case 337:
-      case 340:
-      case 342:
-      case 343:
-        return this.childListAt(2);
       case 332:
       case 334:
-      case 338:
+      case 335:
+      case 336:
       case 339:
       case 341:
+      case 342:
+        return this.childListAt(2);
+      case 331:
+      case 333:
+      case 337:
+      case 338:
+      case 340:
         return this.childListAt(3);
-      case 344:
+      case 343:
         return this.childListAt(4);
       default:
         return undefined;
@@ -1210,9 +1230,9 @@ export class AstNode {
   }
   get condition(): AstNode | undefined {
     switch (this.kind) {
-      case 229:
+      case 228:
         return this.childNodeAt(0);
-      case 250:
+      case 249:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1220,9 +1240,9 @@ export class AstNode {
   }
   get constraint(): AstNode | undefined {
     switch (this.kind) {
-      case 338:
+      case 337:
         return this.childNodeAt(1);
-      case 170:
+      case 169:
         return this.childNodeAt(2);
       default:
         return undefined;
@@ -1230,7 +1250,7 @@ export class AstNode {
   }
   get declarationList(): AstNode | undefined {
     switch (this.kind) {
-      case 245:
+      case 244:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1238,7 +1258,7 @@ export class AstNode {
   }
   get declarations(): AstNodeList | undefined {
     switch (this.kind) {
-      case 263:
+      case 262:
         return this.childListAt(0);
       default:
         return undefined;
@@ -1246,7 +1266,7 @@ export class AstNode {
   }
   get defaultType(): AstNode | undefined {
     switch (this.kind) {
-      case 170:
+      case 169:
         return this.childNodeAt(4);
       default:
         return undefined;
@@ -1254,11 +1274,11 @@ export class AstNode {
   }
   get dotDotDotToken(): AstNode | undefined {
     switch (this.kind) {
-      case 204:
-      case 210:
-      case 296:
+      case 203:
+      case 209:
+      case 295:
         return this.childNodeAt(0);
-      case 171:
+      case 170:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1266,7 +1286,7 @@ export class AstNode {
   }
   get elementType(): AstNode | undefined {
     switch (this.kind) {
-      case 190:
+      case 189:
         return this.childNodeAt(0);
       default:
         return undefined;
@@ -1274,12 +1294,12 @@ export class AstNode {
   }
   get elements(): AstNodeList | undefined {
     switch (this.kind) {
-      case 191:
+      case 190:
+      case 207:
       case 208:
-      case 209:
-      case 211:
-      case 277:
-      case 281:
+      case 210:
+      case 276:
+      case 280:
         return this.childListAt(0);
       default:
         return undefined;
@@ -1287,7 +1307,7 @@ export class AstNode {
   }
   get elseStatement(): AstNode | undefined {
     switch (this.kind) {
-      case 247:
+      case 246:
         return this.childNodeAt(2);
       default:
         return undefined;
@@ -1295,7 +1315,7 @@ export class AstNode {
   }
   get endOfFileToken(): AstNode | undefined {
     switch (this.kind) {
-      case 308:
+      case 307:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1303,7 +1323,7 @@ export class AstNode {
   }
   get equalsGreaterThanToken(): AstNode | undefined {
     switch (this.kind) {
-      case 221:
+      case 220:
         return this.childNodeAt(4);
       default:
         return undefined;
@@ -1311,7 +1331,7 @@ export class AstNode {
   }
   get equalsToken(): AstNode | undefined {
     switch (this.kind) {
-      case 305:
+      case 304:
         return this.childNodeAt(4);
       default:
         return undefined;
@@ -1319,7 +1339,7 @@ export class AstNode {
   }
   get exclamationToken(): AstNode | undefined {
     switch (this.kind) {
-      case 262:
+      case 261:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1327,7 +1347,7 @@ export class AstNode {
   }
   get exportClause(): AstNode | undefined {
     switch (this.kind) {
-      case 280:
+      case 279:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1335,7 +1355,7 @@ export class AstNode {
   }
   get exprName(): AstNode | undefined {
     switch (this.kind) {
-      case 188:
+      case 187:
         return this.childNodeAt(0);
       default:
         return undefined;
@@ -1343,48 +1363,47 @@ export class AstNode {
   }
   get expression(): AstNode | undefined {
     switch (this.kind) {
-      case 169:
-      case 172:
+      case 168:
+      case 171:
+      case 212:
       case 213:
       case 214:
       case 215:
-      case 216:
-      case 219:
+      case 218:
+      case 221:
       case 222:
       case 223:
       case 224:
-      case 225:
-      case 232:
+      case 231:
+      case 234:
       case 235:
       case 236:
-      case 237:
+      case 239:
       case 240:
-      case 241:
+      case 245:
       case 246:
-      case 247:
-      case 249:
+      case 248:
+      case 254:
       case 255:
       case 256:
-      case 257:
-      case 259:
-      case 285:
-      case 295:
-      case 298:
-      case 299:
-      case 306:
+      case 258:
+      case 284:
+      case 294:
+      case 297:
+      case 305:
+      case 348:
       case 349:
-      case 350:
         return this.childNodeAt(0);
-      case 218:
-      case 231:
-      case 248:
-      case 296:
+      case 217:
+      case 230:
+      case 247:
+      case 295:
         return this.childNodeAt(1);
+      case 250:
       case 251:
-      case 252:
-      case 279:
+      case 278:
         return this.childNodeAt(2);
-      case 170:
+      case 169:
         return this.childNodeAt(3);
       default:
         return undefined;
@@ -1392,7 +1411,7 @@ export class AstNode {
   }
   get extendsType(): AstNode | undefined {
     switch (this.kind) {
-      case 196:
+      case 195:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1400,7 +1419,7 @@ export class AstNode {
   }
   get falseType(): AstNode | undefined {
     switch (this.kind) {
-      case 196:
+      case 195:
         return this.childNodeAt(3);
       default:
         return undefined;
@@ -1408,7 +1427,7 @@ export class AstNode {
   }
   get finallyBlock(): AstNode | undefined {
     switch (this.kind) {
-      case 260:
+      case 259:
         return this.childNodeAt(2);
       default:
         return undefined;
@@ -1416,8 +1435,8 @@ export class AstNode {
   }
   get head(): AstNode | undefined {
     switch (this.kind) {
-      case 205:
-      case 230:
+      case 204:
+      case 229:
         return this.childNodeAt(0);
       default:
         return undefined;
@@ -1425,9 +1444,9 @@ export class AstNode {
   }
   get heritageClauses(): AstNodeList | undefined {
     switch (this.kind) {
-      case 233:
+      case 232:
+      case 264:
       case 265:
-      case 266:
         return this.childListAt(3);
       default:
         return undefined;
@@ -1435,9 +1454,9 @@ export class AstNode {
   }
   get importClause(): AstNode | undefined {
     switch (this.kind) {
-      case 274:
-      case 344:
-      case 347:
+      case 273:
+      case 343:
+      case 346:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1445,7 +1464,7 @@ export class AstNode {
   }
   get incrementor(): AstNode | undefined {
     switch (this.kind) {
-      case 250:
+      case 249:
         return this.childNodeAt(2);
       default:
         return undefined;
@@ -1453,7 +1472,7 @@ export class AstNode {
   }
   get indexType(): AstNode | undefined {
     switch (this.kind) {
-      case 201:
+      case 200:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1461,7 +1480,7 @@ export class AstNode {
   }
   get jsdocPropertyTags(): AstNode | undefined {
     switch (this.kind) {
-      case 318:
+      case 317:
         return this.childNodeAt(0);
       default:
         return undefined;
@@ -1469,9 +1488,9 @@ export class AstNode {
   }
   get label(): AstNode | undefined {
     switch (this.kind) {
+      case 252:
       case 253:
-      case 254:
-      case 258:
+      case 257:
         return this.childNodeAt(0);
       default:
         return undefined;
@@ -1479,10 +1498,10 @@ export class AstNode {
   }
   get literal(): AstNode | undefined {
     switch (this.kind) {
-      case 203:
+      case 202:
         return this.childNodeAt(0);
-      case 206:
-      case 241:
+      case 205:
+      case 240:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1490,15 +1509,15 @@ export class AstNode {
   }
   get members(): AstNodeList | undefined {
     switch (this.kind) {
-      case 189:
+      case 188:
         return this.childListAt(0);
-      case 268:
+      case 267:
         return this.childListAt(2);
-      case 233:
+      case 232:
+      case 264:
       case 265:
-      case 266:
         return this.childListAt(4);
-      case 202:
+      case 201:
         return this.childListAt(5);
       default:
         return undefined;
@@ -1506,7 +1525,7 @@ export class AstNode {
   }
   get moduleReference(): AstNode | undefined {
     switch (this.kind) {
-      case 273:
+      case 272:
         return this.childNodeAt(2);
       default:
         return undefined;
@@ -1514,10 +1533,10 @@ export class AstNode {
   }
   get moduleSpecifier(): AstNode | undefined {
     switch (this.kind) {
-      case 274:
-      case 280:
-      case 344:
-      case 347:
+      case 273:
+      case 279:
+      case 343:
+      case 346:
         return this.childNodeAt(2);
       default:
         return undefined;
@@ -1525,51 +1544,51 @@ export class AstNode {
   }
   get name(): AstNode | undefined {
     switch (this.kind) {
-      case 238:
-      case 262:
+      case 237:
+      case 261:
+      case 274:
       case 275:
-      case 276:
-      case 282:
-      case 293:
-      case 303:
-      case 307:
-      case 310:
+      case 281:
+      case 292:
+      case 302:
+      case 306:
+      case 309:
+      case 319:
       case 320:
       case 321:
-      case 322:
         return this.childNodeAt(0);
-      case 170:
+      case 169:
+      case 172:
       case 173:
       case 174:
-      case 175:
+      case 178:
       case 179:
-      case 180:
-      case 204:
-      case 233:
+      case 203:
+      case 232:
+      case 264:
       case 265:
       case 266:
       case 267:
       case 268:
-      case 269:
+      case 271:
       case 272:
-      case 273:
-      case 278:
-      case 283:
-      case 297:
+      case 277:
+      case 282:
+      case 296:
+      case 303:
       case 304:
-      case 305:
-      case 334:
-      case 341:
-      case 346:
+      case 333:
+      case 340:
+      case 345:
         return this.childNodeAt(1);
-      case 171:
-      case 176:
-      case 210:
-      case 213:
-      case 220:
-      case 264:
-      case 332:
-      case 339:
+      case 170:
+      case 175:
+      case 209:
+      case 212:
+      case 219:
+      case 263:
+      case 331:
+      case 338:
         return this.childNodeAt(2);
       default:
         return undefined;
@@ -1577,7 +1596,7 @@ export class AstNode {
   }
   get nameExpression(): AstNode | undefined {
     switch (this.kind) {
-      case 340:
+      case 339:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1585,7 +1604,7 @@ export class AstNode {
   }
   get nameType(): AstNode | undefined {
     switch (this.kind) {
-      case 202:
+      case 201:
         return this.childNodeAt(2);
       default:
         return undefined;
@@ -1593,7 +1612,7 @@ export class AstNode {
   }
   get namedBindings(): AstNode | undefined {
     switch (this.kind) {
-      case 275:
+      case 274:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1601,7 +1620,7 @@ export class AstNode {
   }
   get namespace(): AstNode | undefined {
     switch (this.kind) {
-      case 297:
+      case 296:
         return this.childNodeAt(0);
       default:
         return undefined;
@@ -1609,7 +1628,7 @@ export class AstNode {
   }
   get objectAssignmentInitializer(): AstNode | undefined {
     switch (this.kind) {
-      case 305:
+      case 304:
         return this.childNodeAt(5);
       default:
         return undefined;
@@ -1617,7 +1636,7 @@ export class AstNode {
   }
   get objectType(): AstNode | undefined {
     switch (this.kind) {
-      case 201:
+      case 200:
         return this.childNodeAt(0);
       default:
         return undefined;
@@ -1625,7 +1644,7 @@ export class AstNode {
   }
   get openingElement(): AstNode | undefined {
     switch (this.kind) {
-      case 286:
+      case 285:
         return this.childNodeAt(0);
       default:
         return undefined;
@@ -1633,7 +1652,7 @@ export class AstNode {
   }
   get openingFragment(): AstNode | undefined {
     switch (this.kind) {
-      case 290:
+      case 289:
         return this.childNodeAt(0);
       default:
         return undefined;
@@ -1641,7 +1660,7 @@ export class AstNode {
   }
   get operatorToken(): AstNode | undefined {
     switch (this.kind) {
-      case 228:
+      case 227:
         return this.childNodeAt(3);
       default:
         return undefined;
@@ -1649,7 +1668,7 @@ export class AstNode {
   }
   get parameterName(): AstNode | undefined {
     switch (this.kind) {
-      case 184:
+      case 183:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1657,24 +1676,24 @@ export class AstNode {
   }
   get parameters(): AstNodeList | undefined {
     switch (this.kind) {
+      case 180:
       case 181:
       case 182:
-      case 183:
-      case 186:
-      case 319:
+      case 185:
+      case 318:
         return this.childListAt(1);
-      case 178:
-      case 187:
-      case 221:
-        return this.childListAt(2);
-      case 179:
-      case 180:
-        return this.childListAt(3);
-      case 175:
+      case 177:
+      case 186:
       case 220:
-      case 264:
+        return this.childListAt(2);
+      case 178:
+      case 179:
+        return this.childListAt(3);
+      case 174:
+      case 219:
+      case 263:
         return this.childListAt(4);
-      case 176:
+      case 175:
         return this.childListAt(5);
       default:
         return undefined;
@@ -1682,13 +1701,13 @@ export class AstNode {
   }
   get postfixToken(): AstNode | undefined {
     switch (this.kind) {
+      case 172:
       case 173:
       case 174:
-      case 175:
+      case 303:
       case 304:
-      case 305:
         return this.childNodeAt(2);
-      case 176:
+      case 175:
         return this.childNodeAt(3);
       default:
         return undefined;
@@ -1696,8 +1715,8 @@ export class AstNode {
   }
   get properties(): AstNodeList | undefined {
     switch (this.kind) {
-      case 212:
-      case 294:
+      case 211:
+      case 293:
         return this.childListAt(0);
       default:
         return undefined;
@@ -1705,10 +1724,10 @@ export class AstNode {
   }
   get propertyName(): AstNode | undefined {
     switch (this.kind) {
-      case 278:
-      case 283:
+      case 277:
+      case 282:
         return this.childNodeAt(0);
-      case 210:
+      case 209:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1716,7 +1735,7 @@ export class AstNode {
   }
   get qualifier(): AstNode | undefined {
     switch (this.kind) {
-      case 207:
+      case 206:
         return this.childNodeAt(2);
       default:
         return undefined;
@@ -1724,10 +1743,10 @@ export class AstNode {
   }
   get questionDotToken(): AstNode | undefined {
     switch (this.kind) {
+      case 212:
       case 213:
       case 214:
-      case 215:
-      case 217:
+      case 216:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1735,7 +1754,7 @@ export class AstNode {
   }
   get readonlyToken(): AstNode | undefined {
     switch (this.kind) {
-      case 202:
+      case 201:
         return this.childNodeAt(0);
       default:
         return undefined;
@@ -1743,9 +1762,9 @@ export class AstNode {
   }
   get right(): AstNode | undefined {
     switch (this.kind) {
-      case 168:
+      case 167:
         return this.childNodeAt(1);
-      case 228:
+      case 227:
         return this.childNodeAt(4);
       default:
         return undefined;
@@ -1753,15 +1772,15 @@ export class AstNode {
   }
   get statement(): AstNode | undefined {
     switch (this.kind) {
-      case 248:
+      case 247:
         return this.childNodeAt(0);
-      case 249:
-      case 256:
-      case 258:
+      case 248:
+      case 255:
+      case 257:
         return this.childNodeAt(1);
+      case 249:
       case 250:
       case 251:
-      case 252:
         return this.childNodeAt(3);
       default:
         return undefined;
@@ -1769,12 +1788,12 @@ export class AstNode {
   }
   get statements(): AstNodeList | undefined {
     switch (this.kind) {
-      case 243:
-      case 270:
-      case 308:
-        return this.childListAt(0);
+      case 242:
+      case 269:
       case 298:
-      case 299:
+      case 307:
+        return this.childListAt(0);
+      case 297:
         return this.childListAt(1);
       default:
         return undefined;
@@ -1782,7 +1801,7 @@ export class AstNode {
   }
   get tag(): AstNode | undefined {
     switch (this.kind) {
-      case 217:
+      case 216:
         return this.childNodeAt(0);
       default:
         return undefined;
@@ -1790,9 +1809,10 @@ export class AstNode {
   }
   get tagName(): AstNode | undefined {
     switch (this.kind) {
+      case 286:
       case 287:
       case 288:
-      case 289:
+      case 322:
       case 323:
       case 324:
       case 325:
@@ -1814,7 +1834,6 @@ export class AstNode {
       case 341:
       case 342:
       case 343:
-      case 344:
         return this.childNodeAt(0);
       default:
         return undefined;
@@ -1822,7 +1841,7 @@ export class AstNode {
   }
   get tags(): AstNodeList | undefined {
     switch (this.kind) {
-      case 316:
+      case 315:
         return this.childListAt(1);
       default:
         return undefined;
@@ -1830,7 +1849,7 @@ export class AstNode {
   }
   get template(): AstNode | undefined {
     switch (this.kind) {
-      case 217:
+      case 216:
         return this.childNodeAt(3);
       default:
         return undefined;
@@ -1838,8 +1857,8 @@ export class AstNode {
   }
   get templateSpans(): AstNodeList | undefined {
     switch (this.kind) {
-      case 205:
-      case 230:
+      case 204:
+      case 229:
         return this.childListAt(1);
       default:
         return undefined;
@@ -1847,7 +1866,7 @@ export class AstNode {
   }
   get thenStatement(): AstNode | undefined {
     switch (this.kind) {
-      case 247:
+      case 246:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1855,7 +1874,7 @@ export class AstNode {
   }
   get thisArg(): AstNode | undefined {
     switch (this.kind) {
-      case 350:
+      case 349:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1863,7 +1882,7 @@ export class AstNode {
   }
   get trueType(): AstNode | undefined {
     switch (this.kind) {
-      case 196:
+      case 195:
         return this.childNodeAt(2);
       default:
         return undefined;
@@ -1871,7 +1890,7 @@ export class AstNode {
   }
   get tryBlock(): AstNode | undefined {
     switch (this.kind) {
-      case 260:
+      case 259:
         return this.childNodeAt(0);
       default:
         return undefined;
@@ -1879,7 +1898,7 @@ export class AstNode {
   }
   get tupleNameSource(): AstNode | undefined {
     switch (this.kind) {
-      case 239:
+      case 238:
         return this.childNodeAt(0);
       default:
         return undefined;
@@ -1887,52 +1906,52 @@ export class AstNode {
   }
   get type(): AstNode | undefined {
     switch (this.kind) {
+      case 191:
       case 192:
-      case 193:
-      case 198:
-      case 200:
-      case 206:
-      case 218:
-      case 309:
+      case 197:
+      case 199:
+      case 205:
+      case 217:
+      case 308:
+      case 311:
       case 312:
       case 313:
       case 314:
-      case 315:
         return this.childNodeAt(0);
-      case 236:
-      case 240:
-      case 279:
+      case 235:
+      case 239:
+      case 278:
         return this.childNodeAt(1);
+      case 180:
       case 181:
       case 182:
       case 183:
-      case 184:
-      case 186:
-      case 228:
-      case 262:
-      case 319:
+      case 185:
+      case 227:
+      case 261:
+      case 318:
         return this.childNodeAt(2);
+      case 172:
       case 173:
-      case 174:
-      case 178:
-      case 187:
-      case 204:
-      case 221:
-      case 267:
-      case 304:
-      case 305:
-      case 346:
-        return this.childNodeAt(3);
-      case 171:
-      case 179:
-      case 180:
-      case 202:
-        return this.childNodeAt(4);
-      case 175:
+      case 177:
+      case 186:
+      case 203:
       case 220:
-      case 264:
+      case 266:
+      case 303:
+      case 304:
+      case 345:
+        return this.childNodeAt(3);
+      case 170:
+      case 178:
+      case 179:
+      case 201:
+        return this.childNodeAt(4);
+      case 174:
+      case 219:
+      case 263:
         return this.childNodeAt(5);
-      case 176:
+      case 175:
         return this.childNodeAt(6);
       default:
         return undefined;
@@ -1940,17 +1959,17 @@ export class AstNode {
   }
   get typeArguments(): AstNodeList | undefined {
     switch (this.kind) {
-      case 185:
-      case 188:
-      case 216:
-      case 235:
-      case 287:
-      case 288:
-        return this.childListAt(1);
+      case 184:
+      case 187:
       case 215:
-      case 217:
+      case 234:
+      case 286:
+      case 287:
+        return this.childListAt(1);
+      case 214:
+      case 216:
         return this.childListAt(2);
-      case 207:
+      case 206:
         return this.childListAt(3);
       default:
         return undefined;
@@ -1958,17 +1977,17 @@ export class AstNode {
   }
   get typeExpression(): AstNode | undefined {
     switch (this.kind) {
+      case 331:
       case 332:
-      case 333:
+      case 334:
       case 335:
       case 336:
-      case 337:
-      case 339:
-      case 342:
-      case 343:
-        return this.childNodeAt(1);
-      case 334:
+      case 338:
       case 341:
+      case 342:
+        return this.childNodeAt(1);
+      case 333:
+      case 340:
         return this.childNodeAt(2);
       default:
         return undefined;
@@ -1976,7 +1995,7 @@ export class AstNode {
   }
   get typeName(): AstNode | undefined {
     switch (this.kind) {
-      case 185:
+      case 184:
         return this.childNodeAt(0);
       default:
         return undefined;
@@ -1984,9 +2003,9 @@ export class AstNode {
   }
   get typeParameter(): AstNode | undefined {
     switch (this.kind) {
-      case 197:
+      case 196:
         return this.childNodeAt(0);
-      case 202:
+      case 201:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -1994,29 +2013,29 @@ export class AstNode {
   }
   get typeParameters(): AstNodeList | undefined {
     switch (this.kind) {
-      case 181:
-      case 182:
-      case 186:
-      case 319:
-        return this.childListAt(0);
-      case 178:
-      case 187:
-      case 221:
-        return this.childListAt(1);
-      case 179:
       case 180:
-      case 233:
+      case 181:
+      case 185:
+      case 318:
+        return this.childListAt(0);
+      case 177:
+      case 186:
+      case 220:
+        return this.childListAt(1);
+      case 178:
+      case 179:
+      case 232:
+      case 264:
       case 265:
       case 266:
-      case 267:
-      case 338:
-      case 346:
+      case 337:
+      case 345:
         return this.childListAt(2);
-      case 175:
-      case 220:
-      case 264:
+      case 174:
+      case 219:
+      case 263:
         return this.childListAt(3);
-      case 176:
+      case 175:
         return this.childListAt(4);
       default:
         return undefined;
@@ -2024,9 +2043,9 @@ export class AstNode {
   }
   get types(): AstNodeList | undefined {
     switch (this.kind) {
+      case 193:
       case 194:
-      case 195:
-      case 300:
+      case 299:
         return this.childListAt(0);
       default:
         return undefined;
@@ -2034,7 +2053,7 @@ export class AstNode {
   }
   get value(): AstNode | undefined {
     switch (this.kind) {
-      case 303:
+      case 302:
         return this.childNodeAt(1);
       default:
         return undefined;
@@ -2042,7 +2061,7 @@ export class AstNode {
   }
   get variableDeclaration(): AstNode | undefined {
     switch (this.kind) {
-      case 301:
+      case 300:
         return this.childNodeAt(0);
       default:
         return undefined;
@@ -2050,7 +2069,7 @@ export class AstNode {
   }
   get whenFalse(): AstNode | undefined {
     switch (this.kind) {
-      case 229:
+      case 228:
         return this.childNodeAt(4);
       default:
         return undefined;
@@ -2058,7 +2077,7 @@ export class AstNode {
   }
   get whenTrue(): AstNode | undefined {
     switch (this.kind) {
-      case 229:
+      case 228:
         return this.childNodeAt(2);
       default:
         return undefined;
@@ -2066,20 +2085,20 @@ export class AstNode {
   }
   private bodySlot(): number {
     switch (this.kind) {
-      case 177:
-        return 1;
-      case 269:
-        return 3;
-      case 178:
-        return 4;
-      case 179:
-      case 180:
-      case 221:
-        return 5;
-      case 220:
-      case 264:
-        return 6;
       case 176:
+        return 1;
+      case 268:
+        return 3;
+      case 177:
+        return 4;
+      case 178:
+      case 179:
+      case 220:
+        return 5;
+      case 219:
+      case 263:
+        return 6;
+      case 175:
         return 7;
       default:
         return -1;
@@ -2087,21 +2106,21 @@ export class AstNode {
   }
   private initializerSlot(): number {
     switch (this.kind) {
-      case 250:
+      case 249:
         return 0;
+      case 250:
       case 251:
-      case 252:
-      case 293:
-      case 307:
+      case 292:
+      case 306:
         return 1;
-      case 210:
-      case 262:
+      case 209:
+      case 261:
         return 3;
+      case 172:
       case 173:
-      case 174:
-      case 304:
+      case 303:
         return 4;
-      case 171:
+      case 170:
         return 5;
       default:
         return -1;
@@ -2109,9 +2128,9 @@ export class AstNode {
   }
   private leftSlot(): number {
     switch (this.kind) {
-      case 168:
+      case 167:
         return 0;
-      case 228:
+      case 227:
         return 1;
       default:
         return -1;
@@ -2119,8 +2138,9 @@ export class AstNode {
   }
   private modifiersSlot(): number {
     switch (this.kind) {
+      case 169:
       case 170:
-      case 171:
+      case 172:
       case 173:
       case 174:
       case 175:
@@ -2128,30 +2148,29 @@ export class AstNode {
       case 177:
       case 178:
       case 179:
-      case 180:
-      case 183:
-      case 187:
+      case 182:
+      case 186:
+      case 219:
       case 220:
-      case 221:
-      case 228:
-      case 233:
-      case 245:
+      case 227:
+      case 232:
+      case 244:
+      case 263:
       case 264:
       case 265:
       case 266:
       case 267:
       case 268:
-      case 269:
+      case 271:
       case 272:
       case 273:
-      case 274:
+      case 278:
       case 279:
-      case 280:
-      case 284:
+      case 283:
+      case 303:
       case 304:
-      case 305:
+      case 345:
       case 346:
-      case 347:
         return 0;
       default:
         return -1;
@@ -2159,8 +2178,8 @@ export class AstNode {
   }
   private operandSlot(): number {
     switch (this.kind) {
+      case 225:
       case 226:
-      case 227:
         return 0;
       default:
         return -1;
@@ -2168,12 +2187,12 @@ export class AstNode {
   }
   private questionTokenSlot(): number {
     switch (this.kind) {
-      case 229:
+      case 228:
         return 1;
-      case 204:
+      case 203:
         return 2;
-      case 171:
-      case 202:
+      case 170:
+      case 201:
         return 3;
       default:
         return -1;
