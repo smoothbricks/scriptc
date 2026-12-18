@@ -17,7 +17,7 @@ import {
   NODE_OFFSET_DATA,
 } from "./ast-schema.generated.js";
 import { nodeAtSpan, walkPreorder } from "./ast.js";
-import { ts7Executable } from "./rpc-api.js";
+import { tsgoExecutable } from "./rpc-api.js";
 import { Ts7RpcClient } from "./rpc-client.js";
 import { spawnTs7Wire } from "./rpc-process.js";
 import {
@@ -134,7 +134,7 @@ beforeAll(() => {
       files: [...Object.keys(cases), "model.ts"],
     }),
   );
-  const client = new Ts7RpcClient(spawnTs7Wire(ts7Executable(), ["--api", "--cwd", directory]));
+  const client = new Ts7RpcClient(spawnTs7Wire(tsgoExecutable(), ["--api", "--cwd", directory]));
   try {
     client.requestText("initialize", "null");
     const snapshot = JSON.parse(
@@ -142,14 +142,14 @@ beforeAll(() => {
         "createSnapshot",
         JSON.stringify({ openProjects: [config], ensurePrograms: true }),
       ),
-    ) as { snapshot: string; projects: { id: string }[] };
+    ) as { snapshot: number; projects: { id: string; handle?: number }[] };
     for (const name of [...Object.keys(cases), "model.ts"]) {
       const bytes = client.requestBytes(
         "getSourceFile",
         Buffer.from(
           JSON.stringify({
             snapshot: snapshot.snapshot,
-            project: snapshot.projects[0]!.id,
+            project: snapshot.projects[0]!.handle ?? snapshot.projects[0]!.id,
             file: join(directory, name),
           }),
         ),

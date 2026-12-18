@@ -1,4 +1,4 @@
-// Generated from typescript@7.1.0-beta by scripts/generate-ts7-ast-schema.mjs.
+// Generated from typescript@7.1.2 by scripts/generate-ts7-ast-schema.mjs.
 // TypeScript is Copyright Microsoft Corporation, licensed under Apache-2.0.
 // Regenerate when changing the TypeScript pin; do not edit by hand.
 
@@ -15,7 +15,7 @@ export type PseudoLiteralSyntaxKind = SyntaxKind.TemplateHead | SyntaxKind.Templ
 
 export type PunctuationSyntaxKind = SyntaxKind.OpenBraceToken | SyntaxKind.CloseBraceToken | SyntaxKind.OpenParenToken | SyntaxKind.CloseParenToken | SyntaxKind.OpenBracketToken | SyntaxKind.CloseBracketToken | SyntaxKind.DotToken | SyntaxKind.DotDotDotToken | SyntaxKind.SemicolonToken | SyntaxKind.CommaToken | SyntaxKind.QuestionDotToken | SyntaxKind.LessThanToken | SyntaxKind.LessThanSlashToken | SyntaxKind.GreaterThanToken | SyntaxKind.LessThanEqualsToken | SyntaxKind.GreaterThanEqualsToken | SyntaxKind.EqualsEqualsToken | SyntaxKind.ExclamationEqualsToken | SyntaxKind.EqualsEqualsEqualsToken | SyntaxKind.ExclamationEqualsEqualsToken | SyntaxKind.EqualsGreaterThanToken | SyntaxKind.PlusToken | SyntaxKind.MinusToken | SyntaxKind.AsteriskToken | SyntaxKind.AsteriskAsteriskToken | SyntaxKind.SlashToken | SyntaxKind.PercentToken | SyntaxKind.PlusPlusToken | SyntaxKind.MinusMinusToken | SyntaxKind.LessThanLessThanToken | SyntaxKind.GreaterThanGreaterThanToken | SyntaxKind.GreaterThanGreaterThanGreaterThanToken | SyntaxKind.AmpersandToken | SyntaxKind.BarToken | SyntaxKind.CaretToken | SyntaxKind.ExclamationToken | SyntaxKind.TildeToken | SyntaxKind.AmpersandAmpersandToken | SyntaxKind.BarBarToken | SyntaxKind.QuestionToken | SyntaxKind.ColonToken | SyntaxKind.AtToken | SyntaxKind.QuestionQuestionToken | SyntaxKind.BacktickToken | SyntaxKind.HashToken | SyntaxKind.EqualsToken | SyntaxKind.PlusEqualsToken | SyntaxKind.MinusEqualsToken | SyntaxKind.AsteriskEqualsToken | SyntaxKind.AsteriskAsteriskEqualsToken | SyntaxKind.SlashEqualsToken | SyntaxKind.PercentEqualsToken | SyntaxKind.LessThanLessThanEqualsToken | SyntaxKind.GreaterThanGreaterThanEqualsToken | SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken | SyntaxKind.AmpersandEqualsToken | SyntaxKind.BarEqualsToken | SyntaxKind.BarBarEqualsToken | SyntaxKind.AmpersandAmpersandEqualsToken | SyntaxKind.QuestionQuestionEqualsToken | SyntaxKind.CaretEqualsToken;
 
-export type KeywordSyntaxKind = SyntaxKind.BreakKeyword | SyntaxKind.CaseKeyword | SyntaxKind.CatchKeyword | SyntaxKind.ClassKeyword | SyntaxKind.ConstKeyword | SyntaxKind.ContinueKeyword | SyntaxKind.DebuggerKeyword | SyntaxKind.DefaultKeyword | SyntaxKind.DeleteKeyword | SyntaxKind.DoKeyword | SyntaxKind.ElseKeyword | SyntaxKind.EnumKeyword | SyntaxKind.ExportKeyword | SyntaxKind.ExtendsKeyword | SyntaxKind.FalseKeyword | SyntaxKind.FinallyKeyword | SyntaxKind.ForKeyword | SyntaxKind.FunctionKeyword | SyntaxKind.IfKeyword | SyntaxKind.ImportKeyword | SyntaxKind.InKeyword | SyntaxKind.InstanceOfKeyword | SyntaxKind.NewKeyword | SyntaxKind.NullKeyword | SyntaxKind.ReturnKeyword | SyntaxKind.SuperKeyword | SyntaxKind.SwitchKeyword | SyntaxKind.ThisKeyword | SyntaxKind.ThrowKeyword | SyntaxKind.TrueKeyword | SyntaxKind.TryKeyword | SyntaxKind.TypeOfKeyword | SyntaxKind.VarKeyword | SyntaxKind.VoidKeyword | SyntaxKind.WhileKeyword | SyntaxKind.WithKeyword | SyntaxKind.ImplementsKeyword | SyntaxKind.InterfaceKeyword | SyntaxKind.LetKeyword | SyntaxKind.PackageKeyword | SyntaxKind.PrivateKeyword | SyntaxKind.ProtectedKeyword | SyntaxKind.PublicKeyword | SyntaxKind.StaticKeyword | SyntaxKind.YieldKeyword | SyntaxKind.AbstractKeyword | SyntaxKind.AccessorKeyword | SyntaxKind.AsKeyword | SyntaxKind.AssertsKeyword | SyntaxKind.AssertKeyword | SyntaxKind.AnyKeyword | SyntaxKind.AsyncKeyword | SyntaxKind.AwaitKeyword | SyntaxKind.BooleanKeyword | SyntaxKind.ConstructorKeyword | SyntaxKind.DeclareKeyword | SyntaxKind.GetKeyword | SyntaxKind.ImmediateKeyword | SyntaxKind.InferKeyword | SyntaxKind.IntrinsicKeyword | SyntaxKind.IsKeyword | SyntaxKind.KeyOfKeyword | SyntaxKind.ModuleKeyword | SyntaxKind.NamespaceKeyword | SyntaxKind.NeverKeyword | SyntaxKind.OutKeyword | SyntaxKind.ReadonlyKeyword | SyntaxKind.RequireKeyword | SyntaxKind.NumberKeyword | SyntaxKind.ObjectKeyword | SyntaxKind.SatisfiesKeyword | SyntaxKind.SetKeyword | SyntaxKind.StringKeyword | SyntaxKind.SymbolKeyword | SyntaxKind.TypeKeyword | SyntaxKind.UndefinedKeyword | SyntaxKind.UniqueKeyword | SyntaxKind.UnknownKeyword | SyntaxKind.UsingKeyword | SyntaxKind.FromKeyword | SyntaxKind.GlobalKeyword | SyntaxKind.BigIntKeyword | SyntaxKind.OverrideKeyword | SyntaxKind.OfKeyword | SyntaxKind.DeferKeyword | SyntaxKind.SourceKeyword;
+export type KeywordSyntaxKind = SyntaxKind.BreakKeyword | SyntaxKind.CaseKeyword | SyntaxKind.CatchKeyword | SyntaxKind.ClassKeyword | SyntaxKind.ConstKeyword | SyntaxKind.ContinueKeyword | SyntaxKind.DebuggerKeyword | SyntaxKind.DefaultKeyword | SyntaxKind.DeleteKeyword | SyntaxKind.DoKeyword | SyntaxKind.ElseKeyword | SyntaxKind.EnumKeyword | SyntaxKind.ExportKeyword | SyntaxKind.ExtendsKeyword | SyntaxKind.FalseKeyword | SyntaxKind.FinallyKeyword | SyntaxKind.ForKeyword | SyntaxKind.FunctionKeyword | SyntaxKind.IfKeyword | SyntaxKind.ImportKeyword | SyntaxKind.InKeyword | SyntaxKind.InstanceOfKeyword | SyntaxKind.NewKeyword | SyntaxKind.NullKeyword | SyntaxKind.ReturnKeyword | SyntaxKind.SuperKeyword | SyntaxKind.SwitchKeyword | SyntaxKind.ThisKeyword | SyntaxKind.ThrowKeyword | SyntaxKind.TrueKeyword | SyntaxKind.TryKeyword | SyntaxKind.TypeOfKeyword | SyntaxKind.VarKeyword | SyntaxKind.VoidKeyword | SyntaxKind.WhileKeyword | SyntaxKind.WithKeyword | SyntaxKind.ImplementsKeyword | SyntaxKind.InterfaceKeyword | SyntaxKind.LetKeyword | SyntaxKind.PackageKeyword | SyntaxKind.PrivateKeyword | SyntaxKind.ProtectedKeyword | SyntaxKind.PublicKeyword | SyntaxKind.StaticKeyword | SyntaxKind.YieldKeyword | SyntaxKind.AbstractKeyword | SyntaxKind.AccessorKeyword | SyntaxKind.AsKeyword | SyntaxKind.AssertsKeyword | SyntaxKind.AssertKeyword | SyntaxKind.AnyKeyword | SyntaxKind.AsyncKeyword | SyntaxKind.AwaitKeyword | SyntaxKind.BooleanKeyword | SyntaxKind.ConstructorKeyword | SyntaxKind.DeclareKeyword | SyntaxKind.GetKeyword | SyntaxKind.InferKeyword | SyntaxKind.IntrinsicKeyword | SyntaxKind.IsKeyword | SyntaxKind.KeyOfKeyword | SyntaxKind.ModuleKeyword | SyntaxKind.NamespaceKeyword | SyntaxKind.NeverKeyword | SyntaxKind.OutKeyword | SyntaxKind.ReadonlyKeyword | SyntaxKind.RequireKeyword | SyntaxKind.NumberKeyword | SyntaxKind.ObjectKeyword | SyntaxKind.SatisfiesKeyword | SyntaxKind.SetKeyword | SyntaxKind.StringKeyword | SyntaxKind.SymbolKeyword | SyntaxKind.TypeKeyword | SyntaxKind.UndefinedKeyword | SyntaxKind.UniqueKeyword | SyntaxKind.UnknownKeyword | SyntaxKind.UsingKeyword | SyntaxKind.FromKeyword | SyntaxKind.GlobalKeyword | SyntaxKind.BigIntKeyword | SyntaxKind.OverrideKeyword | SyntaxKind.OfKeyword | SyntaxKind.DeferKeyword | SyntaxKind.SourceKeyword;
 
 export type ModifierSyntaxKind = SyntaxKind.AbstractKeyword | SyntaxKind.AccessorKeyword | SyntaxKind.AsyncKeyword | SyntaxKind.ConstKeyword | SyntaxKind.DeclareKeyword | SyntaxKind.DefaultKeyword | SyntaxKind.ExportKeyword | SyntaxKind.InKeyword | SyntaxKind.PrivateKeyword | SyntaxKind.ProtectedKeyword | SyntaxKind.PublicKeyword | SyntaxKind.ReadonlyKeyword | SyntaxKind.OutKeyword | SyntaxKind.OverrideKeyword | SyntaxKind.StaticKeyword;
 
@@ -23,7 +23,7 @@ export type KeywordTypeSyntaxKind = SyntaxKind.AnyKeyword | SyntaxKind.BigIntKey
 
 export type KeywordExpressionSyntaxKind = SyntaxKind.NullKeyword | SyntaxKind.TrueKeyword | SyntaxKind.FalseKeyword | SyntaxKind.ThisKeyword | SyntaxKind.SuperKeyword | SyntaxKind.ImportKeyword;
 
-export type TokenSyntaxKind = SyntaxKind.Unknown | SyntaxKind.EndOfFile | SyntaxKind.SingleLineCommentTrivia | SyntaxKind.MultiLineCommentTrivia | SyntaxKind.NewLineTrivia | SyntaxKind.WhitespaceTrivia | SyntaxKind.ConflictMarkerTrivia | SyntaxKind.NonTextFileMarkerTrivia | SyntaxKind.NumericLiteral | SyntaxKind.BigIntLiteral | SyntaxKind.StringLiteral | SyntaxKind.JsxText | SyntaxKind.JsxTextAllWhiteSpaces | SyntaxKind.RegularExpressionLiteral | SyntaxKind.NoSubstitutionTemplateLiteral | SyntaxKind.TemplateHead | SyntaxKind.TemplateMiddle | SyntaxKind.TemplateTail | SyntaxKind.OpenBraceToken | SyntaxKind.CloseBraceToken | SyntaxKind.OpenParenToken | SyntaxKind.CloseParenToken | SyntaxKind.OpenBracketToken | SyntaxKind.CloseBracketToken | SyntaxKind.DotToken | SyntaxKind.DotDotDotToken | SyntaxKind.SemicolonToken | SyntaxKind.CommaToken | SyntaxKind.QuestionDotToken | SyntaxKind.LessThanToken | SyntaxKind.LessThanSlashToken | SyntaxKind.GreaterThanToken | SyntaxKind.LessThanEqualsToken | SyntaxKind.GreaterThanEqualsToken | SyntaxKind.EqualsEqualsToken | SyntaxKind.ExclamationEqualsToken | SyntaxKind.EqualsEqualsEqualsToken | SyntaxKind.ExclamationEqualsEqualsToken | SyntaxKind.EqualsGreaterThanToken | SyntaxKind.PlusToken | SyntaxKind.MinusToken | SyntaxKind.AsteriskToken | SyntaxKind.AsteriskAsteriskToken | SyntaxKind.SlashToken | SyntaxKind.PercentToken | SyntaxKind.PlusPlusToken | SyntaxKind.MinusMinusToken | SyntaxKind.LessThanLessThanToken | SyntaxKind.GreaterThanGreaterThanToken | SyntaxKind.GreaterThanGreaterThanGreaterThanToken | SyntaxKind.AmpersandToken | SyntaxKind.BarToken | SyntaxKind.CaretToken | SyntaxKind.ExclamationToken | SyntaxKind.TildeToken | SyntaxKind.AmpersandAmpersandToken | SyntaxKind.BarBarToken | SyntaxKind.QuestionToken | SyntaxKind.ColonToken | SyntaxKind.AtToken | SyntaxKind.QuestionQuestionToken | SyntaxKind.BacktickToken | SyntaxKind.HashToken | SyntaxKind.EqualsToken | SyntaxKind.PlusEqualsToken | SyntaxKind.MinusEqualsToken | SyntaxKind.AsteriskEqualsToken | SyntaxKind.AsteriskAsteriskEqualsToken | SyntaxKind.SlashEqualsToken | SyntaxKind.PercentEqualsToken | SyntaxKind.LessThanLessThanEqualsToken | SyntaxKind.GreaterThanGreaterThanEqualsToken | SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken | SyntaxKind.AmpersandEqualsToken | SyntaxKind.BarEqualsToken | SyntaxKind.BarBarEqualsToken | SyntaxKind.AmpersandAmpersandEqualsToken | SyntaxKind.QuestionQuestionEqualsToken | SyntaxKind.CaretEqualsToken | SyntaxKind.Identifier | SyntaxKind.PrivateIdentifier | SyntaxKind.JSDocCommentTextToken | SyntaxKind.BreakKeyword | SyntaxKind.CaseKeyword | SyntaxKind.CatchKeyword | SyntaxKind.ClassKeyword | SyntaxKind.ConstKeyword | SyntaxKind.ContinueKeyword | SyntaxKind.DebuggerKeyword | SyntaxKind.DefaultKeyword | SyntaxKind.DeleteKeyword | SyntaxKind.DoKeyword | SyntaxKind.ElseKeyword | SyntaxKind.EnumKeyword | SyntaxKind.ExportKeyword | SyntaxKind.ExtendsKeyword | SyntaxKind.FalseKeyword | SyntaxKind.FinallyKeyword | SyntaxKind.ForKeyword | SyntaxKind.FunctionKeyword | SyntaxKind.IfKeyword | SyntaxKind.ImportKeyword | SyntaxKind.InKeyword | SyntaxKind.InstanceOfKeyword | SyntaxKind.NewKeyword | SyntaxKind.NullKeyword | SyntaxKind.ReturnKeyword | SyntaxKind.SuperKeyword | SyntaxKind.SwitchKeyword | SyntaxKind.ThisKeyword | SyntaxKind.ThrowKeyword | SyntaxKind.TrueKeyword | SyntaxKind.TryKeyword | SyntaxKind.TypeOfKeyword | SyntaxKind.VarKeyword | SyntaxKind.VoidKeyword | SyntaxKind.WhileKeyword | SyntaxKind.WithKeyword | SyntaxKind.ImplementsKeyword | SyntaxKind.InterfaceKeyword | SyntaxKind.LetKeyword | SyntaxKind.PackageKeyword | SyntaxKind.PrivateKeyword | SyntaxKind.ProtectedKeyword | SyntaxKind.PublicKeyword | SyntaxKind.StaticKeyword | SyntaxKind.YieldKeyword | SyntaxKind.AbstractKeyword | SyntaxKind.AccessorKeyword | SyntaxKind.AsKeyword | SyntaxKind.AssertsKeyword | SyntaxKind.AssertKeyword | SyntaxKind.AnyKeyword | SyntaxKind.AsyncKeyword | SyntaxKind.AwaitKeyword | SyntaxKind.BooleanKeyword | SyntaxKind.ConstructorKeyword | SyntaxKind.DeclareKeyword | SyntaxKind.GetKeyword | SyntaxKind.ImmediateKeyword | SyntaxKind.InferKeyword | SyntaxKind.IntrinsicKeyword | SyntaxKind.IsKeyword | SyntaxKind.KeyOfKeyword | SyntaxKind.ModuleKeyword | SyntaxKind.NamespaceKeyword | SyntaxKind.NeverKeyword | SyntaxKind.OutKeyword | SyntaxKind.ReadonlyKeyword | SyntaxKind.RequireKeyword | SyntaxKind.NumberKeyword | SyntaxKind.ObjectKeyword | SyntaxKind.SatisfiesKeyword | SyntaxKind.SetKeyword | SyntaxKind.StringKeyword | SyntaxKind.SymbolKeyword | SyntaxKind.TypeKeyword | SyntaxKind.UndefinedKeyword | SyntaxKind.UniqueKeyword | SyntaxKind.UnknownKeyword | SyntaxKind.UsingKeyword | SyntaxKind.FromKeyword | SyntaxKind.GlobalKeyword | SyntaxKind.BigIntKeyword | SyntaxKind.OverrideKeyword | SyntaxKind.OfKeyword | SyntaxKind.DeferKeyword | SyntaxKind.SourceKeyword;
+export type TokenSyntaxKind = SyntaxKind.Unknown | SyntaxKind.EndOfFile | SyntaxKind.SingleLineCommentTrivia | SyntaxKind.MultiLineCommentTrivia | SyntaxKind.NewLineTrivia | SyntaxKind.WhitespaceTrivia | SyntaxKind.ConflictMarkerTrivia | SyntaxKind.NonTextFileMarkerTrivia | SyntaxKind.NumericLiteral | SyntaxKind.BigIntLiteral | SyntaxKind.StringLiteral | SyntaxKind.JsxText | SyntaxKind.JsxTextAllWhiteSpaces | SyntaxKind.RegularExpressionLiteral | SyntaxKind.NoSubstitutionTemplateLiteral | SyntaxKind.TemplateHead | SyntaxKind.TemplateMiddle | SyntaxKind.TemplateTail | SyntaxKind.OpenBraceToken | SyntaxKind.CloseBraceToken | SyntaxKind.OpenParenToken | SyntaxKind.CloseParenToken | SyntaxKind.OpenBracketToken | SyntaxKind.CloseBracketToken | SyntaxKind.DotToken | SyntaxKind.DotDotDotToken | SyntaxKind.SemicolonToken | SyntaxKind.CommaToken | SyntaxKind.QuestionDotToken | SyntaxKind.LessThanToken | SyntaxKind.LessThanSlashToken | SyntaxKind.GreaterThanToken | SyntaxKind.LessThanEqualsToken | SyntaxKind.GreaterThanEqualsToken | SyntaxKind.EqualsEqualsToken | SyntaxKind.ExclamationEqualsToken | SyntaxKind.EqualsEqualsEqualsToken | SyntaxKind.ExclamationEqualsEqualsToken | SyntaxKind.EqualsGreaterThanToken | SyntaxKind.PlusToken | SyntaxKind.MinusToken | SyntaxKind.AsteriskToken | SyntaxKind.AsteriskAsteriskToken | SyntaxKind.SlashToken | SyntaxKind.PercentToken | SyntaxKind.PlusPlusToken | SyntaxKind.MinusMinusToken | SyntaxKind.LessThanLessThanToken | SyntaxKind.GreaterThanGreaterThanToken | SyntaxKind.GreaterThanGreaterThanGreaterThanToken | SyntaxKind.AmpersandToken | SyntaxKind.BarToken | SyntaxKind.CaretToken | SyntaxKind.ExclamationToken | SyntaxKind.TildeToken | SyntaxKind.AmpersandAmpersandToken | SyntaxKind.BarBarToken | SyntaxKind.QuestionToken | SyntaxKind.ColonToken | SyntaxKind.AtToken | SyntaxKind.QuestionQuestionToken | SyntaxKind.BacktickToken | SyntaxKind.HashToken | SyntaxKind.EqualsToken | SyntaxKind.PlusEqualsToken | SyntaxKind.MinusEqualsToken | SyntaxKind.AsteriskEqualsToken | SyntaxKind.AsteriskAsteriskEqualsToken | SyntaxKind.SlashEqualsToken | SyntaxKind.PercentEqualsToken | SyntaxKind.LessThanLessThanEqualsToken | SyntaxKind.GreaterThanGreaterThanEqualsToken | SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken | SyntaxKind.AmpersandEqualsToken | SyntaxKind.BarEqualsToken | SyntaxKind.BarBarEqualsToken | SyntaxKind.AmpersandAmpersandEqualsToken | SyntaxKind.QuestionQuestionEqualsToken | SyntaxKind.CaretEqualsToken | SyntaxKind.Identifier | SyntaxKind.PrivateIdentifier | SyntaxKind.JSDocCommentTextToken | SyntaxKind.BreakKeyword | SyntaxKind.CaseKeyword | SyntaxKind.CatchKeyword | SyntaxKind.ClassKeyword | SyntaxKind.ConstKeyword | SyntaxKind.ContinueKeyword | SyntaxKind.DebuggerKeyword | SyntaxKind.DefaultKeyword | SyntaxKind.DeleteKeyword | SyntaxKind.DoKeyword | SyntaxKind.ElseKeyword | SyntaxKind.EnumKeyword | SyntaxKind.ExportKeyword | SyntaxKind.ExtendsKeyword | SyntaxKind.FalseKeyword | SyntaxKind.FinallyKeyword | SyntaxKind.ForKeyword | SyntaxKind.FunctionKeyword | SyntaxKind.IfKeyword | SyntaxKind.ImportKeyword | SyntaxKind.InKeyword | SyntaxKind.InstanceOfKeyword | SyntaxKind.NewKeyword | SyntaxKind.NullKeyword | SyntaxKind.ReturnKeyword | SyntaxKind.SuperKeyword | SyntaxKind.SwitchKeyword | SyntaxKind.ThisKeyword | SyntaxKind.ThrowKeyword | SyntaxKind.TrueKeyword | SyntaxKind.TryKeyword | SyntaxKind.TypeOfKeyword | SyntaxKind.VarKeyword | SyntaxKind.VoidKeyword | SyntaxKind.WhileKeyword | SyntaxKind.WithKeyword | SyntaxKind.ImplementsKeyword | SyntaxKind.InterfaceKeyword | SyntaxKind.LetKeyword | SyntaxKind.PackageKeyword | SyntaxKind.PrivateKeyword | SyntaxKind.ProtectedKeyword | SyntaxKind.PublicKeyword | SyntaxKind.StaticKeyword | SyntaxKind.YieldKeyword | SyntaxKind.AbstractKeyword | SyntaxKind.AccessorKeyword | SyntaxKind.AsKeyword | SyntaxKind.AssertsKeyword | SyntaxKind.AssertKeyword | SyntaxKind.AnyKeyword | SyntaxKind.AsyncKeyword | SyntaxKind.AwaitKeyword | SyntaxKind.BooleanKeyword | SyntaxKind.ConstructorKeyword | SyntaxKind.DeclareKeyword | SyntaxKind.GetKeyword | SyntaxKind.InferKeyword | SyntaxKind.IntrinsicKeyword | SyntaxKind.IsKeyword | SyntaxKind.KeyOfKeyword | SyntaxKind.ModuleKeyword | SyntaxKind.NamespaceKeyword | SyntaxKind.NeverKeyword | SyntaxKind.OutKeyword | SyntaxKind.ReadonlyKeyword | SyntaxKind.RequireKeyword | SyntaxKind.NumberKeyword | SyntaxKind.ObjectKeyword | SyntaxKind.SatisfiesKeyword | SyntaxKind.SetKeyword | SyntaxKind.StringKeyword | SyntaxKind.SymbolKeyword | SyntaxKind.TypeKeyword | SyntaxKind.UndefinedKeyword | SyntaxKind.UniqueKeyword | SyntaxKind.UnknownKeyword | SyntaxKind.UsingKeyword | SyntaxKind.FromKeyword | SyntaxKind.GlobalKeyword | SyntaxKind.BigIntKeyword | SyntaxKind.OverrideKeyword | SyntaxKind.OfKeyword | SyntaxKind.DeferKeyword | SyntaxKind.SourceKeyword;
 
 export type JsxTokenSyntaxKind = SyntaxKind.LessThanSlashToken | SyntaxKind.EndOfFile | SyntaxKind.ConflictMarkerTrivia | SyntaxKind.JsxText | SyntaxKind.JsxTextAllWhiteSpaces | SyntaxKind.OpenBraceToken | SyntaxKind.LessThanToken;
 
@@ -77,7 +77,7 @@ export type LogicalOrCoalescingAssignmentOperator = SyntaxKind.AmpersandAmpersan
 
 export interface NodeBase extends Node {
   readonly flags: NodeFlags;
-  readonly kind: TokenSyntaxKind | SyntaxKind.Identifier | SyntaxKind.PrivateIdentifier | SyntaxKind.QualifiedName | SyntaxKind.ComputedPropertyName | SyntaxKind.Decorator | SyntaxKind.EmptyStatement | SyntaxKind.IfStatement | SyntaxKind.DoStatement | SyntaxKind.WhileStatement | SyntaxKind.ForStatement | SyntaxKind.BreakStatement | SyntaxKind.ContinueStatement | SyntaxKind.ReturnStatement | SyntaxKind.WithStatement | SyntaxKind.SwitchStatement | SyntaxKind.CaseBlock | SyntaxKind.ThrowStatement | SyntaxKind.TryStatement | SyntaxKind.CatchClause | SyntaxKind.DebuggerStatement | SyntaxKind.LabeledStatement | SyntaxKind.ExpressionStatement | SyntaxKind.Block | SyntaxKind.VariableStatement | SyntaxKind.VariableDeclaration | SyntaxKind.VariableDeclarationList | SyntaxKind.Parameter | SyntaxKind.BindingElement | SyntaxKind.MissingDeclaration | SyntaxKind.FunctionDeclaration | SyntaxKind.ClassDeclaration | SyntaxKind.ClassExpression | SyntaxKind.HeritageClause | SyntaxKind.InterfaceDeclaration | SyntaxKind.TypeAliasDeclaration | SyntaxKind.EnumMember | SyntaxKind.EnumDeclaration | SyntaxKind.ModuleBlock | SyntaxKind.NotEmittedStatement | SyntaxKind.NotEmittedTypeElement | SyntaxKind.ImportDeclaration | SyntaxKind.ExternalModuleReference | SyntaxKind.NamespaceImport | SyntaxKind.NamedImports | SyntaxKind.ExportAssignment | SyntaxKind.NamespaceExportDeclaration | SyntaxKind.NamespaceExport | SyntaxKind.NamedExports | SyntaxKind.ExportSpecifier | SyntaxKind.CallSignature | SyntaxKind.ConstructSignature | SyntaxKind.Constructor | SyntaxKind.GetAccessor | SyntaxKind.SetAccessor | SyntaxKind.IndexSignature | SyntaxKind.MethodSignature | SyntaxKind.MethodDeclaration | SyntaxKind.PropertySignature | SyntaxKind.PropertyDeclaration | SyntaxKind.SemicolonClassElement | SyntaxKind.ClassStaticBlockDeclaration | SyntaxKind.OmittedExpression | KeywordExpressionSyntaxKind | SyntaxKind.StringLiteral | SyntaxKind.NumericLiteral | SyntaxKind.BigIntLiteral | SyntaxKind.RegularExpressionLiteral | SyntaxKind.NoSubstitutionTemplateLiteral | SyntaxKind.BinaryExpression | SyntaxKind.PrefixUnaryExpression | SyntaxKind.PostfixUnaryExpression | SyntaxKind.YieldExpression | SyntaxKind.ArrowFunction | SyntaxKind.FunctionExpression | SyntaxKind.AsExpression | SyntaxKind.SatisfiesExpression | SyntaxKind.ConditionalExpression | SyntaxKind.PropertyAccessExpression | SyntaxKind.ElementAccessExpression | SyntaxKind.CallExpression | SyntaxKind.NewExpression | SyntaxKind.MetaProperty | SyntaxKind.NonNullExpression | SyntaxKind.SpreadElement | SyntaxKind.TemplateExpression | SyntaxKind.TemplateSpan | SyntaxKind.TaggedTemplateExpression | SyntaxKind.ParenthesizedExpression | SyntaxKind.ArrayLiteralExpression | SyntaxKind.ObjectLiteralExpression | SyntaxKind.SpreadAssignment | SyntaxKind.PropertyAssignment | SyntaxKind.ShorthandPropertyAssignment | SyntaxKind.DeleteExpression | SyntaxKind.TypeOfExpression | SyntaxKind.VoidExpression | SyntaxKind.AwaitExpression | SyntaxKind.TypeAssertionExpression | KeywordTypeSyntaxKind | SyntaxKind.UnionType | SyntaxKind.IntersectionType | SyntaxKind.ConditionalType | SyntaxKind.TypeOperator | SyntaxKind.InferType | SyntaxKind.ArrayType | SyntaxKind.IndexedAccessType | SyntaxKind.TypeReference | SyntaxKind.ExpressionWithTypeArguments | SyntaxKind.LiteralType | SyntaxKind.ThisType | SyntaxKind.TypePredicate | SyntaxKind.ImportAttribute | SyntaxKind.ImportAttributes | SyntaxKind.TypeQuery | SyntaxKind.MappedType | SyntaxKind.TypeLiteral | SyntaxKind.TupleType | SyntaxKind.NamedTupleMember | SyntaxKind.OptionalType | SyntaxKind.RestType | SyntaxKind.ParenthesizedType | SyntaxKind.FunctionType | SyntaxKind.ConstructorType | SyntaxKind.TemplateHead | SyntaxKind.TemplateMiddle | SyntaxKind.TemplateTail | SyntaxKind.TemplateLiteralType | SyntaxKind.TemplateLiteralTypeSpan | SyntaxKind.SyntheticExpression | SyntaxKind.PartiallyEmittedExpression | SyntaxKind.JsxElement | SyntaxKind.JsxAttributes | SyntaxKind.JsxNamespacedName | SyntaxKind.JsxOpeningElement | SyntaxKind.JsxSelfClosingElement | SyntaxKind.JsxFragment | SyntaxKind.JsxOpeningFragment | SyntaxKind.JsxClosingFragment | SyntaxKind.JsxAttribute | SyntaxKind.JsxSpreadAttribute | SyntaxKind.JsxClosingElement | SyntaxKind.JsxExpression | SyntaxKind.JsxText | SyntaxKind.SyntaxList | SyntaxKind.JSDoc | SyntaxKind.JSDocTypeExpression | SyntaxKind.JSDocNonNullableType | SyntaxKind.JSDocNullableType | SyntaxKind.JSDocAllType | SyntaxKind.JSDocVariadicType | SyntaxKind.JSDocOptionalType | SyntaxKind.JSDocTypeTag | SyntaxKind.JSDocUnknownTag | SyntaxKind.JSDocTemplateTag | SyntaxKind.JSDocReturnTag | SyntaxKind.JSDocPublicTag | SyntaxKind.JSDocPrivateTag | SyntaxKind.JSDocProtectedTag | SyntaxKind.JSDocReadonlyTag | SyntaxKind.JSDocOverrideTag | SyntaxKind.JSDocDeprecatedTag | SyntaxKind.JSDocSeeTag | SyntaxKind.JSDocImplementsTag | SyntaxKind.JSDocAugmentsTag | SyntaxKind.JSDocSatisfiesTag | SyntaxKind.JSDocThrowsTag | SyntaxKind.JSDocThisTag | SyntaxKind.JSDocImportTag | SyntaxKind.JSDocCallbackTag | SyntaxKind.JSDocOverloadTag | SyntaxKind.JSDocTypedefTag | SyntaxKind.JSDocSignature | SyntaxKind.JSDocNameReference | SyntaxKind.ModuleDeclaration | SyntaxKind.ImportEqualsDeclaration | SyntaxKind.ExportDeclaration | SyntaxKind.ImportType | SyntaxKind.ImportClause | SyntaxKind.ImportSpecifier | SyntaxKind.JSDocText | SyntaxKind.JSDocLink | SyntaxKind.JSDocLinkPlain | SyntaxKind.JSDocLinkCode | SyntaxKind.TypeParameter | SyntaxKind.SyntheticReferenceExpression | SyntaxKind.JSDocTypeLiteral | SyntaxKind.ForInStatement | SyntaxKind.ForOfStatement | SyntaxKind.CaseClause | SyntaxKind.DefaultClause | SyntaxKind.ObjectBindingPattern | SyntaxKind.ArrayBindingPattern | SyntaxKind.JSDocParameterTag | SyntaxKind.JSDocPropertyTag;
+  readonly kind: TokenSyntaxKind | SyntaxKind.Identifier | SyntaxKind.PrivateIdentifier | SyntaxKind.QualifiedName | SyntaxKind.ComputedPropertyName | SyntaxKind.Decorator | SyntaxKind.EmptyStatement | SyntaxKind.IfStatement | SyntaxKind.DoStatement | SyntaxKind.WhileStatement | SyntaxKind.ForStatement | SyntaxKind.BreakStatement | SyntaxKind.ContinueStatement | SyntaxKind.ReturnStatement | SyntaxKind.WithStatement | SyntaxKind.SwitchStatement | SyntaxKind.CaseBlock | SyntaxKind.CaseClause | SyntaxKind.DefaultClause | SyntaxKind.ThrowStatement | SyntaxKind.TryStatement | SyntaxKind.CatchClause | SyntaxKind.DebuggerStatement | SyntaxKind.LabeledStatement | SyntaxKind.ExpressionStatement | SyntaxKind.Block | SyntaxKind.VariableStatement | SyntaxKind.VariableDeclaration | SyntaxKind.VariableDeclarationList | SyntaxKind.Parameter | SyntaxKind.BindingElement | SyntaxKind.MissingDeclaration | SyntaxKind.FunctionDeclaration | SyntaxKind.ClassDeclaration | SyntaxKind.ClassExpression | SyntaxKind.HeritageClause | SyntaxKind.InterfaceDeclaration | SyntaxKind.TypeAliasDeclaration | SyntaxKind.EnumMember | SyntaxKind.EnumDeclaration | SyntaxKind.ModuleBlock | SyntaxKind.NotEmittedStatement | SyntaxKind.NotEmittedTypeElement | SyntaxKind.ImportDeclaration | SyntaxKind.ExternalModuleReference | SyntaxKind.NamespaceImport | SyntaxKind.NamedImports | SyntaxKind.ExportAssignment | SyntaxKind.NamespaceExportDeclaration | SyntaxKind.NamespaceExport | SyntaxKind.NamedExports | SyntaxKind.ExportSpecifier | SyntaxKind.CallSignature | SyntaxKind.ConstructSignature | SyntaxKind.Constructor | SyntaxKind.GetAccessor | SyntaxKind.SetAccessor | SyntaxKind.IndexSignature | SyntaxKind.MethodSignature | SyntaxKind.MethodDeclaration | SyntaxKind.PropertySignature | SyntaxKind.PropertyDeclaration | SyntaxKind.SemicolonClassElement | SyntaxKind.ClassStaticBlockDeclaration | SyntaxKind.OmittedExpression | KeywordExpressionSyntaxKind | SyntaxKind.StringLiteral | SyntaxKind.NumericLiteral | SyntaxKind.BigIntLiteral | SyntaxKind.RegularExpressionLiteral | SyntaxKind.NoSubstitutionTemplateLiteral | SyntaxKind.BinaryExpression | SyntaxKind.PrefixUnaryExpression | SyntaxKind.PostfixUnaryExpression | SyntaxKind.YieldExpression | SyntaxKind.ArrowFunction | SyntaxKind.FunctionExpression | SyntaxKind.AsExpression | SyntaxKind.SatisfiesExpression | SyntaxKind.ConditionalExpression | SyntaxKind.PropertyAccessExpression | SyntaxKind.ElementAccessExpression | SyntaxKind.CallExpression | SyntaxKind.NewExpression | SyntaxKind.MetaProperty | SyntaxKind.NonNullExpression | SyntaxKind.SpreadElement | SyntaxKind.TemplateExpression | SyntaxKind.TemplateSpan | SyntaxKind.TaggedTemplateExpression | SyntaxKind.ParenthesizedExpression | SyntaxKind.ArrayLiteralExpression | SyntaxKind.ObjectLiteralExpression | SyntaxKind.SpreadAssignment | SyntaxKind.PropertyAssignment | SyntaxKind.ShorthandPropertyAssignment | SyntaxKind.DeleteExpression | SyntaxKind.TypeOfExpression | SyntaxKind.VoidExpression | SyntaxKind.AwaitExpression | SyntaxKind.TypeAssertionExpression | KeywordTypeSyntaxKind | SyntaxKind.UnionType | SyntaxKind.IntersectionType | SyntaxKind.ConditionalType | SyntaxKind.TypeOperator | SyntaxKind.InferType | SyntaxKind.ArrayType | SyntaxKind.IndexedAccessType | SyntaxKind.TypeReference | SyntaxKind.ExpressionWithTypeArguments | SyntaxKind.LiteralType | SyntaxKind.ThisType | SyntaxKind.TypePredicate | SyntaxKind.ImportAttribute | SyntaxKind.ImportAttributes | SyntaxKind.TypeQuery | SyntaxKind.MappedType | SyntaxKind.TypeLiteral | SyntaxKind.TupleType | SyntaxKind.NamedTupleMember | SyntaxKind.OptionalType | SyntaxKind.RestType | SyntaxKind.ParenthesizedType | SyntaxKind.FunctionType | SyntaxKind.ConstructorType | SyntaxKind.TemplateHead | SyntaxKind.TemplateMiddle | SyntaxKind.TemplateTail | SyntaxKind.TemplateLiteralType | SyntaxKind.TemplateLiteralTypeSpan | SyntaxKind.SyntheticExpression | SyntaxKind.PartiallyEmittedExpression | SyntaxKind.JsxElement | SyntaxKind.JsxAttributes | SyntaxKind.JsxNamespacedName | SyntaxKind.JsxOpeningElement | SyntaxKind.JsxSelfClosingElement | SyntaxKind.JsxFragment | SyntaxKind.JsxOpeningFragment | SyntaxKind.JsxClosingFragment | SyntaxKind.JsxAttribute | SyntaxKind.JsxSpreadAttribute | SyntaxKind.JsxClosingElement | SyntaxKind.JsxExpression | SyntaxKind.JsxText | SyntaxKind.SyntaxList | SyntaxKind.JSDoc | SyntaxKind.JSDocTypeExpression | SyntaxKind.JSDocNonNullableType | SyntaxKind.JSDocNullableType | SyntaxKind.JSDocAllType | SyntaxKind.JSDocVariadicType | SyntaxKind.JSDocOptionalType | SyntaxKind.JSDocTypeTag | SyntaxKind.JSDocUnknownTag | SyntaxKind.JSDocTemplateTag | SyntaxKind.JSDocReturnTag | SyntaxKind.JSDocPublicTag | SyntaxKind.JSDocPrivateTag | SyntaxKind.JSDocProtectedTag | SyntaxKind.JSDocReadonlyTag | SyntaxKind.JSDocOverrideTag | SyntaxKind.JSDocDeprecatedTag | SyntaxKind.JSDocSeeTag | SyntaxKind.JSDocImplementsTag | SyntaxKind.JSDocAugmentsTag | SyntaxKind.JSDocSatisfiesTag | SyntaxKind.JSDocThrowsTag | SyntaxKind.JSDocThisTag | SyntaxKind.JSDocImportTag | SyntaxKind.JSDocCallbackTag | SyntaxKind.JSDocOverloadTag | SyntaxKind.JSDocTypedefTag | SyntaxKind.JSDocSignature | SyntaxKind.JSDocNameReference | SyntaxKind.ModuleDeclaration | SyntaxKind.ImportEqualsDeclaration | SyntaxKind.ExportDeclaration | SyntaxKind.ImportType | SyntaxKind.ImportClause | SyntaxKind.ImportSpecifier | SyntaxKind.JSDocText | SyntaxKind.JSDocLink | SyntaxKind.JSDocLinkPlain | SyntaxKind.JSDocLinkCode | SyntaxKind.TypeParameter | SyntaxKind.SyntheticReferenceExpression | SyntaxKind.JSDocTypeLiteral | SyntaxKind.ForInStatement | SyntaxKind.ForOfStatement | SyntaxKind.ObjectBindingPattern | SyntaxKind.ArrayBindingPattern | SyntaxKind.JSDocParameterTag | SyntaxKind.JSDocPropertyTag;
 }
 
 export interface StatementBase extends Node {
@@ -151,7 +151,7 @@ export interface FunctionLikeBase extends Node {
   readonly typeParameters: NodeArray<TypeParameterDeclaration> | undefined;
   readonly parameters: NodeArray<ParameterDeclaration>;
   readonly type: TypeNode | undefined;
-  readonly kind: SyntaxKind.FunctionDeclaration | SyntaxKind.CallSignature | SyntaxKind.ConstructSignature | SyntaxKind.Constructor | SyntaxKind.GetAccessor | SyntaxKind.SetAccessor | SyntaxKind.IndexSignature | SyntaxKind.MethodSignature | SyntaxKind.MethodDeclaration | SyntaxKind.ArrowFunction | SyntaxKind.FunctionExpression | SyntaxKind.FunctionType | SyntaxKind.ConstructorType | SyntaxKind.JSDocSignature;
+  readonly kind: SyntaxKind.FunctionDeclaration | SyntaxKind.CallSignature | SyntaxKind.ConstructSignature | SyntaxKind.Constructor | SyntaxKind.GetAccessor | SyntaxKind.SetAccessor | SyntaxKind.IndexSignature | SyntaxKind.MethodSignature | SyntaxKind.MethodDeclaration | SyntaxKind.ArrowFunction | SyntaxKind.FunctionExpression | SyntaxKind.FunctionType | SyntaxKind.ConstructorType;
 }
 
 export interface BodyBase extends Node {
@@ -231,6 +231,11 @@ export interface JSDocTagBase extends Node {
   readonly tagName: Identifier;
   readonly comment: NodeArray<JSDocComment> | undefined;
   readonly kind: SyntaxKind.JSDocTypeTag | SyntaxKind.JSDocUnknownTag | SyntaxKind.JSDocTemplateTag | SyntaxKind.JSDocReturnTag | SyntaxKind.JSDocPublicTag | SyntaxKind.JSDocPrivateTag | SyntaxKind.JSDocProtectedTag | SyntaxKind.JSDocReadonlyTag | SyntaxKind.JSDocOverrideTag | SyntaxKind.JSDocDeprecatedTag | SyntaxKind.JSDocSeeTag | SyntaxKind.JSDocImplementsTag | SyntaxKind.JSDocAugmentsTag | SyntaxKind.JSDocSatisfiesTag | SyntaxKind.JSDocThrowsTag | SyntaxKind.JSDocThisTag | SyntaxKind.JSDocImportTag | SyntaxKind.JSDocCallbackTag | SyntaxKind.JSDocOverloadTag | SyntaxKind.JSDocTypedefTag | SyntaxKind.JSDocParameterTag | SyntaxKind.JSDocPropertyTag;
+}
+
+export interface CaseOrDefaultClauseBase extends Node {
+  readonly statements: NodeArray<Statement>;
+  readonly kind: SyntaxKind.CaseClause | SyntaxKind.DefaultClause;
 }
 
 export interface JSDocCommentBase extends Node {
@@ -347,6 +352,19 @@ export interface CaseBlock extends Node {
   readonly flags: NodeFlags;
   readonly kind: SyntaxKind.CaseBlock;
   readonly clauses: NodeArray<CaseOrDefaultClause>;
+}
+
+export interface CaseClause extends Node {
+  readonly flags: NodeFlags;
+  readonly statements: NodeArray<Statement>;
+  readonly kind: SyntaxKind.CaseClause;
+  readonly expression: Expression;
+}
+
+export interface DefaultClause extends Node {
+  readonly flags: NodeFlags;
+  readonly statements: NodeArray<Statement>;
+  readonly kind: SyntaxKind.DefaultClause;
 }
 
 export interface ThrowStatement extends Node {
@@ -578,7 +596,7 @@ export interface ExportAssignment extends Node {
   readonly modifierFlags: ModifierFlags;
   readonly kind: SyntaxKind.ExportAssignment;
   readonly isExportEquals: boolean;
-  readonly type: TypeNode;
+  readonly type: TypeNode | undefined;
   readonly expression: Expression;
 }
 
@@ -672,7 +690,7 @@ export interface IndexSignatureDeclaration extends Node {
   readonly modifierFlags: ModifierFlags;
   readonly typeParameters: NodeArray<TypeParameterDeclaration> | undefined;
   readonly parameters: NodeArray<ParameterDeclaration>;
-  readonly type: TypeNode;
+  readonly type: TypeNode | undefined;
   readonly kind: SyntaxKind.IndexSignature;
 }
 
@@ -709,8 +727,8 @@ export interface PropertySignatureDeclaration extends Node {
   readonly name: PropertyName;
   readonly postfixToken: QuestionToken | ExclamationToken | undefined;
   readonly kind: SyntaxKind.PropertySignature;
-  readonly type: TypeNode;
-  readonly initializer: Expression;
+  readonly type: TypeNode | undefined;
+  readonly initializer: Expression | undefined;
 }
 
 export interface PropertyDeclaration extends Node {
@@ -936,7 +954,7 @@ export interface TaggedTemplateExpression extends Node {
   readonly flags: NodeFlags;
   readonly kind: SyntaxKind.TaggedTemplateExpression;
   readonly tag: Expression;
-  readonly questionDotToken: QuestionDotToken;
+  readonly questionDotToken: QuestionDotToken | undefined;
   readonly typeArguments: NodeArray<TypeNode> | undefined;
   readonly template: TemplateLiteral;
 }
@@ -974,7 +992,7 @@ export interface PropertyAssignment extends Node {
   readonly name: PropertyName;
   readonly postfixToken: QuestionToken | ExclamationToken | undefined;
   readonly kind: SyntaxKind.PropertyAssignment;
-  readonly type: TypeNode;
+  readonly type: TypeNode | undefined;
   readonly initializer: Expression;
 }
 
@@ -985,7 +1003,7 @@ export interface ShorthandPropertyAssignment extends Node {
   readonly name: PropertyName;
   readonly postfixToken: QuestionToken | ExclamationToken | undefined;
   readonly kind: SyntaxKind.ShorthandPropertyAssignment;
-  readonly type: TypeNode;
+  readonly type: TypeNode | undefined;
   readonly equalsToken: EqualsToken | undefined;
   readonly objectAssignmentInitializer: Expression | undefined;
 }
@@ -1184,7 +1202,7 @@ export interface FunctionTypeNode extends Node {
   readonly modifierFlags: ModifierFlags;
   readonly typeParameters: NodeArray<TypeParameterDeclaration> | undefined;
   readonly parameters: NodeArray<ParameterDeclaration>;
-  readonly type: TypeNode | undefined;
+  readonly type: TypeNode;
   readonly kind: SyntaxKind.FunctionType;
 }
 
@@ -1194,7 +1212,7 @@ export interface ConstructorTypeNode extends Node {
   readonly modifierFlags: ModifierFlags;
   readonly typeParameters: NodeArray<TypeParameterDeclaration> | undefined;
   readonly parameters: NodeArray<ParameterDeclaration>;
-  readonly type: TypeNode | undefined;
+  readonly type: TypeNode;
   readonly kind: SyntaxKind.ConstructorType;
 }
 
@@ -1408,7 +1426,7 @@ export interface JSDocTemplateTag extends Node {
   readonly tagName: Identifier;
   readonly comment: NodeArray<JSDocComment> | undefined;
   readonly kind: SyntaxKind.JSDocTemplateTag;
-  readonly constraint: Node;
+  readonly constraint: Node | undefined;
   readonly typeParameters: NodeArray<TypeParameterDeclaration>;
 }
 
@@ -1467,7 +1485,7 @@ export interface JSDocSeeTag extends Node {
   readonly tagName: Identifier;
   readonly comment: NodeArray<JSDocComment> | undefined;
   readonly kind: SyntaxKind.JSDocSeeTag;
-  readonly nameExpression: TypeNode;
+  readonly nameExpression: TypeNode | undefined;
 }
 
 export interface JSDocImplementsTag extends Node {
@@ -1475,7 +1493,7 @@ export interface JSDocImplementsTag extends Node {
   readonly tagName: Identifier;
   readonly comment: NodeArray<JSDocComment> | undefined;
   readonly kind: SyntaxKind.JSDocImplementsTag;
-  readonly className: ExpressionWithTypeArguments;
+  readonly className: TypeReferenceNode;
 }
 
 export interface JSDocAugmentsTag extends Node {
@@ -1483,7 +1501,7 @@ export interface JSDocAugmentsTag extends Node {
   readonly tagName: Identifier;
   readonly comment: NodeArray<JSDocComment> | undefined;
   readonly kind: SyntaxKind.JSDocAugmentsTag;
-  readonly className: ExpressionWithTypeArguments;
+  readonly className: TypeReferenceNode;
 }
 
 export interface JSDocSatisfiesTag extends Node {
@@ -1542,16 +1560,16 @@ export interface JSDocTypedefTag extends Node {
   readonly tagName: Identifier;
   readonly comment: NodeArray<JSDocComment> | undefined;
   readonly kind: SyntaxKind.JSDocTypedefTag;
-  readonly typeExpression: Node | undefined;
+  readonly typeExpression: JSDocTypeExpression | JSDocTypeLiteral | undefined;
   readonly name: JSDocFullName | undefined;
 }
 
 export interface JSDocSignature extends Node {
   readonly flags: NodeFlags;
-  readonly typeParameters: NodeArray<TypeParameterDeclaration> | undefined;
-  readonly parameters: NodeArray<ParameterDeclaration>;
-  readonly type: TypeNode | undefined;
   readonly kind: SyntaxKind.JSDocSignature;
+  readonly typeParameters: NodeArray<JSDocTemplateTag> | undefined;
+  readonly parameters: NodeArray<JSDocParameterTag | JSDocThisTag>;
+  readonly type: JSDocReturnTag | undefined;
 }
 
 export interface JSDocNameReference extends Node {
@@ -1693,11 +1711,11 @@ export type ModuleExportName = Identifier | StringLiteral;
 
 export type PropertyName = Identifier | StringLiteral | NoSubstitutionTemplateLiteral | NumericLiteral | ComputedPropertyName | PrivateIdentifier | BigIntLiteral;
 
-export type ModuleBody = ModuleBlock | ModuleDeclaration;
+export type ModuleBody = ModuleBlock | ModuleDeclaration | Identifier;
 
 export type JSDocFullName = Identifier | ModuleDeclaration;
 
-export type ForInitializer = Expression | MissingDeclaration | VariableDeclarationList;
+export type ForInitializer = Expression | VariableDeclarationList;
 
 export type ModuleReference = Identifier | QualifiedName | ExternalModuleReference;
 
@@ -1722,6 +1740,8 @@ export type JsxAttributeName = Identifier | JsxNamespacedName;
 export type JsxAttributeValue = StringLiteral | JsxExpression | JsxElement | JsxSelfClosingElement | JsxFragment;
 
 export type JsxTagNameExpression = Identifier | ThisExpression | JsxTagNamePropertyAccess | JsxNamespacedName;
+
+export type CaseOrDefaultClause = CaseClause | DefaultClause;
 
 export type ClassLikeDeclaration = ClassDeclaration | ClassExpression;
 
@@ -1835,20 +1855,6 @@ export interface ForOfStatement extends Node {
   readonly statement: Statement;
 }
 
-export interface CaseClause extends Node {
-  readonly flags: NodeFlags;
-  readonly kind: SyntaxKind.CaseClause;
-  readonly expression: Expression;
-  readonly statements: NodeArray<Statement>;
-}
-
-export interface DefaultClause extends Node {
-  readonly flags: NodeFlags;
-  readonly kind: SyntaxKind.DefaultClause;
-  readonly expression: undefined;
-  readonly statements: NodeArray<Statement>;
-}
-
 export interface ObjectBindingPattern extends Node {
   readonly flags: NodeFlags;
   readonly kind: SyntaxKind.ObjectBindingPattern;
@@ -1884,8 +1890,6 @@ export interface JSDocPropertyTag extends Node {
 }
 
 export type ForInOrOfStatement = ForInStatement | ForOfStatement;
-
-export type CaseOrDefaultClause = CaseClause | DefaultClause;
 
 export type BindingPattern = ObjectBindingPattern | ArrayBindingPattern;
 

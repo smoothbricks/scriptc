@@ -12,7 +12,7 @@ test("owned enums exactly match the pinned SDK, including duplicate reverse name
   for (const [name, value] of Object.entries(generated)) {
     if (typeof value === "function") continue;
     const basename = name[0]!.toLowerCase() + name.slice(1);
-    const upstream = require(join(packageRoot, "dist/enums", `${basename}.js`)) as Record<
+    const upstream = require(join(packageRoot, "enums", `${basename}.js`)) as Record<
       string,
       unknown
     >;

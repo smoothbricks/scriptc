@@ -25,7 +25,7 @@ test("all owned guards match the pinned kind and flag predicates", () => {
     Object.keys(guards)
       .filter((name) => name.startsWith("is"))
       .sort(),
-  ).toEqual(signatures.map((entry) => entry.name).sort());
+  ).toEqual([...new Set(signatures.map((entry) => entry.name))].sort());
   for (const entry of signatures) {
     const oracle = upstream[entry.name]!;
     const actual = owned[entry.name]!;
@@ -36,6 +36,11 @@ test("all owned guards match the pinned kind and flag predicates", () => {
           ? {
               kind,
               expression,
+              typeName: { kind: SyntaxKind.Identifier, text: "T" },
+              elements: Object.assign([], { nodes: [] }),
+              operatorToken: { kind: SyntaxKind.PlusToken },
+              name: { kind: SyntaxKind.Identifier, text: "x" },
+              tagName: { kind: SyntaxKind.Identifier, text: "div" },
               // Some guards walk two levels up; a source file above a source
               // file ends every walk without a property name in sight.
               parent: { kind: SyntaxKind.SourceFile, parent: { kind: SyntaxKind.SourceFile } },

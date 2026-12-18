@@ -30,7 +30,13 @@ import { LIB_RUNTIME_SOURCES } from "../backend/native/runtime-sources.js";
 import { blake3 } from "../blake3.js";
 import { declaresRuntimeSymbol } from "../executable/prepare.js";
 import { moduleLibAsyncSurface } from "../library/ir-policy.js";
-import { libAsyncSurfaceDiag } from "../diagnostics/diagnostic.js";
+import { SourceLocations } from "../backend/source-locations.js";
+import {
+  libAsyncSurfaceDiag,
+  type ScrDiagnostic,
+  type ScrDiagnosticCauseRole,
+} from "../diagnostics/diagnostic.js";
+import type { IrWrittenSource, SrcLoc } from "../ir/ir.js";
 import { moduleRuntimeFeatures, type RuntimeFeatures } from "../ir/runtime-features.js";
 import type {
   AccessSite,
@@ -87,9 +93,27 @@ interface EmbedLowerRequest {
   readonly emitWorkers?: number;
 }
 
-interface EmbedLowerDiag {
+export interface EmbedLowerDiagCause {
+  readonly role: ScrDiagnosticCauseRole;
+  readonly file?: string;
+  readonly line?: number;
+  readonly column?: number;
+  readonly endLine?: number;
+  readonly endColumn?: number;
+  readonly symbol?: string;
+  readonly detail: string;
+}
+
+export interface EmbedLowerDiag {
   readonly code: string;
   readonly message: string;
+  readonly file?: string;
+  readonly line?: number;
+  readonly column?: number;
+  readonly endLine?: number;
+  readonly endColumn?: number;
+  readonly hint?: string;
+  readonly causes?: readonly EmbedLowerDiagCause[];
 }
 
 interface EmbedLowerTimings {
@@ -496,6 +520,117 @@ function setEmbedError(message: string): Int32 {
   );
 }
 
+function resolveEmbedLoc(
+  positions: SourceLocations | null,
+  loc: SrcLoc,
+): {
+  readonly file?: string;
+  readonly line?: number;
+  readonly column?: number;
+  readonly endLine?: number;
+  readonly endColumn?: number;
+} {
+  if (!loc.file) return {};
+  if (positions === null) return { file: loc.file };
+  const span = positions.span(loc);
+  const startPos = positions.position({ file: span.file, start: span.start, end: span.start });
+  if (startPos === null) return { file: span.file };
+  const endOffset = span.end >= span.start ? span.end : span.start;
+  const endPos = positions.position({ file: span.file, start: endOffset, end: endOffset });
+  return {
+    file: startPos.file,
+    line: startPos.line,
+    column: startPos.column,
+    ...(endPos !== null ? { endLine: endPos.line, endColumn: endPos.column } : {}),
+  };
+}
+
+function normalizeEmbedCause(cause: EmbedLowerDiagCause): EmbedLowerDiagCause {
+  const line = cause.line;
+  const col = cause.column;
+  const rawEndLine = cause.endLine;
+  const rawEndCol = cause.endColumn;
+  const endLine =
+    line !== undefined && rawEndLine !== undefined ? Math.max(line, rawEndLine) : rawEndLine;
+  const endColumn =
+    col !== undefined && rawEndCol !== undefined && endLine === line
+      ? Math.max(col, rawEndCol)
+      : rawEndCol;
+  return {
+    role: cause.role,
+    ...(cause.file !== undefined ? { file: cause.file } : {}),
+    ...(line !== undefined ? { line } : {}),
+    ...(col !== undefined ? { column: col } : {}),
+    ...(endLine !== undefined ? { endLine } : {}),
+    ...(endColumn !== undefined ? { endColumn } : {}),
+    ...(cause.symbol !== undefined ? { symbol: cause.symbol } : {}),
+    detail: cause.detail,
+  };
+}
+
+function normalizeEmbedDiag(diag: EmbedLowerDiag): EmbedLowerDiag {
+  const line = diag.line;
+  const col = diag.column;
+  const rawEndLine = diag.endLine;
+  const rawEndCol = diag.endColumn;
+  const endLine =
+    line !== undefined && rawEndLine !== undefined ? Math.max(line, rawEndLine) : rawEndLine;
+  const endColumn =
+    col !== undefined && rawEndCol !== undefined && endLine === line
+      ? Math.max(col, rawEndCol)
+      : rawEndCol;
+  const causes =
+    diag.causes !== undefined && diag.causes.length > 0
+      ? diag.causes.map(normalizeEmbedCause)
+      : undefined;
+  return {
+    code: diag.code,
+    message: diag.message,
+    ...(diag.file !== undefined ? { file: diag.file } : {}),
+    ...(line !== undefined ? { line } : {}),
+    ...(col !== undefined ? { column: col } : {}),
+    ...(endLine !== undefined ? { endLine } : {}),
+    ...(endColumn !== undefined ? { endColumn } : {}),
+    ...(diag.hint !== undefined ? { hint: diag.hint } : {}),
+    ...(causes !== undefined ? { causes } : {}),
+  };
+}
+
+function setEmbedScrDiagnostics(
+  diagnostics: readonly ScrDiagnostic[],
+  sources?: ReadonlyMap<string, string>,
+  load?: (file: string) => string | undefined,
+  written?: readonly IrWrittenSource[],
+): Int32 {
+  const positions =
+    sources !== undefined || load !== undefined
+      ? new SourceLocations(sources ?? new Map(), load, written ?? [])
+      : null;
+  return setEmbedDiagnostics(
+    diagnostics.map((d) => {
+      const span = resolveEmbedLoc(positions, d.loc);
+      const causes =
+        d.causes !== undefined && d.causes.length > 0
+          ? d.causes.map((cause) =>
+              normalizeEmbedCause({
+                role: cause.role,
+                ...resolveEmbedLoc(positions, cause.loc),
+                ...(cause.symbol !== undefined ? { symbol: cause.symbol } : {}),
+                detail: cause.detail,
+              }),
+            )
+          : undefined;
+      return normalizeEmbedDiag({
+        code: d.code,
+        message: d.message,
+        ...span,
+        ...(d.hint !== undefined ? { hint: d.hint } : {}),
+        ...(causes !== undefined ? { causes } : {}),
+      });
+    }),
+  );
+}
+
 function setEmbedDiagnostics(diagnostics: readonly EmbedLowerDiag[]): Int32 {
   return storeMeta(
     {
@@ -554,9 +689,7 @@ export function scriptcEmbedLowerBorrowed(
     if (req.ffiProfilePath !== "") {
       const loaded = loadFfiProfile(req.ffiProfilePath);
       if (!loaded.ok) {
-        return setEmbedDiagnostics(
-          loaded.diagnostics.map((d) => ({ code: d.code, message: d.message })),
-        );
+        return setEmbedScrDiagnostics(loaded.diagnostics);
       }
       ffiFuncs = loaded.profile.functions;
     }
@@ -660,9 +793,7 @@ export function scriptcEmbedLowerBorrowed(
       try {
         const tLower0 = Date.now();
         if (fe.preflight.length > 0) {
-          return setEmbedDiagnostics(
-            fe.preflight.map((d) => ({ code: d.code, message: d.message })),
-          );
+          return setEmbedScrDiagnostics(fe.preflight, undefined, (f) => program.getSourceFile(f)?.text);
         }
         const lowered = fe.lower(
           {
@@ -679,9 +810,7 @@ export function scriptcEmbedLowerBorrowed(
         );
         const tVal0 = Date.now();
         if (lowered.module === null) {
-          return setEmbedDiagnostics(
-            lowered.diagnostics.map((d) => ({ code: d.code, message: d.message })),
-          );
+          return setEmbedScrDiagnostics(lowered.diagnostics, fe.sourceTexts(), (f) => program.getSourceFile(f)?.text);
         }
         const validation = validateModule(lowered.module);
         if (validation.length > 0) {
@@ -698,9 +827,7 @@ export function scriptcEmbedLowerBorrowed(
             requireProofs: proofsRequired,
           });
           if (checked.diagnostics.length > 0) {
-            return setEmbedDiagnostics(
-              checked.diagnostics.map((d) => ({ code: d.code, message: d.message })),
-            );
+            return setEmbedScrDiagnostics(checked.diagnostics, sourceTexts, (f) => program.getSourceFile(f)?.text, lowered.module.writtenSources);
           }
           if (checked.contracts) lowered.module.contracts = checked.contracts;
         }

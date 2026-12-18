@@ -247,6 +247,28 @@ export function generateAstViews(root, packageRoot, version, check) {
       // AstNode reports none at a root, so the walks upstream takes through
       // parent keep their assumption.
       body = body.replace(/\.parent\b/g, ".parent!");
+      body = body
+        .replace(
+          "node.parent!.modifiers?.some(modifier =>",
+          "node.parent!.modifiers?.nodes.some((modifier: Node) =>",
+        )
+        .replaceAll(".elements.every(", ".elements.nodes.every(")
+        .replace(
+          "type?.kind === SyntaxKind.JSDocTypeExpression && type.type.kind ===",
+          "type?.kind === SyntaxKind.JSDocTypeExpression && type.type?.kind ===",
+        )
+        .replace("function isTypeExpression(node)", "function isTypeExpression(node: Node)")
+        .replace(
+          "parent.typeArguments?.includes(node)",
+          "parent.typeArguments?.nodes.includes(node as TypeNode)",
+        );
+      if (name === "isPartOfTypeNode") {
+        body = body.replace(
+          "        // falls through\n        case SyntaxKind.QualifiedName:",
+          "            node = (isQualifiedName(node.parent!) && node.parent!.right === node || isPropertyAccessExpression(node.parent!) && node.parent!.name === node) ? node.parent! : node;\n            return isPartOfTypeNodeTarget(node);\n        case SyntaxKind.QualifiedName:",
+        );
+        // Simpler: rewrite Identifier + QualifiedName/PropertyAccessExpression/ThisKeyword without fallthrough:
+      }
       if (name === "isJSDocTypeAssertion")
         body = body
           .replace("expression.kind !==", "expression === undefined || expression.kind !==")
@@ -262,11 +284,29 @@ export function generateAstViews(root, packageRoot, version, check) {
           "        // falls through\n        case SyntaxKind.NumericLiteral:",
           "            return isInExpressionContext(node);\n        case SyntaxKind.NumericLiteral:",
         );
+      if (name === "isPartOfTypeNode")
+        body = fn.body
+          .getText(source)
+          .replace(/\.parent\b/g, ".parent!")
+          .replace("function isTypeExpression(node)", "function isTypeExpression(node: Node)")
+          .replace(
+            "parent.typeArguments?.includes(node)",
+            "parent.typeArguments?.nodes.includes(node as TypeNode)",
+          )
+          .replace(
+            `        case SyntaxKind.Identifier:\n            if (node.parent! && (isQualifiedName(node.parent!) && node.parent!.right === node ||\n                isPropertyAccessExpression(node.parent!) && node.parent!.name === node)) {\n                node = node.parent!;\n            }\n        // falls through\n        case SyntaxKind.QualifiedName:\n        case SyntaxKind.PropertyAccessExpression:\n        case SyntaxKind.ThisKeyword: {`,
+            `        case SyntaxKind.Identifier:\n        case SyntaxKind.QualifiedName:\n        case SyntaxKind.PropertyAccessExpression:\n        case SyntaxKind.ThisKeyword: {\n            if (node.kind === SyntaxKind.Identifier && node.parent! && (isQualifiedName(node.parent!) && node.parent!.right === node ||\n                isPropertyAccessExpression(node.parent!) && node.parent!.name === node)) {\n                node = node.parent!;\n            }`,
+          );
       // The client's guards accept a missing node, which a walk over optional
       // children produces, instead of reading through it.
-      const nodeParameter = head.match(/\((\w+): Node(?!\s*\|)/);
-      if (nodeParameter && name.startsWith("is")) {
-        head = head.replace(`${nodeParameter[1]}: Node`, `${nodeParameter[1]}: Node | undefined`);
+      const nodeParameter = head.match(
+        /^\s*(?:export\s+)?function\s+is\w+(?:<[^>]+>)?\((\w+):\s*(?!number\b|SyntaxKind\b|boolean\b|string\b)([^,)=]+?)(?=[,)])/,
+      );
+      if (nodeParameter && !nodeParameter[2].includes("undefined")) {
+        head = head.replace(
+          `${nodeParameter[1]}: ${nodeParameter[2]}`,
+          `${nodeParameter[1]}: ${nodeParameter[2]} | undefined`,
+        );
         body = body.replace("{", `{\n    if (${nodeParameter[1]} === undefined) return false;`);
       }
       guards.push("", head + " " + body);
@@ -298,7 +338,7 @@ export function generateAstViews(root, packageRoot, version, check) {
   write("ast-guards.generated.ts", content);
 
   const { tokenToString } = require(join(packageRoot, "dist/ast/scanner.js"));
-  const { SyntaxKind } = require(join(packageRoot, "dist/enums/syntaxKind.js"));
+  const { SyntaxKind } = require(join(packageRoot, "enums/syntaxKind.js"));
   const tokens = [
     ...header,
     "",

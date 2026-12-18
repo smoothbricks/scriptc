@@ -490,7 +490,7 @@
         pnpm = pnpm;
         fetcherVersion = 4;
         pnpmWorkspaces = ["./packages/*"];
-        hash = "sha256-s/N07xNBFWYFmRLGhZnmHv0wLYN0Nc+3mbDvEA4JmZU=";
+        hash = "sha256-tH8OCUeoyGFcJQnZ1EjXLbfLWughMmUcHA/QxB8uOqs=";
       };
 
       runtimePackTargetName = pkgName:

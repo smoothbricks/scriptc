@@ -1,4 +1,4 @@
-// Generated from typescript@7.1.0-beta by scripts/generate-ts7-ast-schema.mjs.
+// Generated from typescript@7.1.2 by scripts/generate-ts7-ast-schema.mjs.
 // TypeScript is Copyright Microsoft Corporation, licensed under Apache-2.0.
 // Regenerate when changing the TypeScript pin; do not edit by hand.
 
@@ -124,34 +124,34 @@ export function tokenToString(kind: SyntaxKind): string | undefined {
     case 136: return "constructor";
     case 137: return "declare";
     case 138: return "get";
-    case 140: return "infer";
-    case 141: return "intrinsic";
-    case 142: return "is";
-    case 143: return "keyof";
-    case 144: return "module";
-    case 145: return "namespace";
-    case 146: return "never";
-    case 147: return "out";
-    case 148: return "readonly";
-    case 149: return "require";
-    case 150: return "number";
-    case 151: return "object";
-    case 152: return "satisfies";
-    case 153: return "set";
-    case 154: return "string";
-    case 155: return "symbol";
-    case 156: return "type";
-    case 157: return "undefined";
-    case 158: return "unique";
-    case 159: return "unknown";
-    case 160: return "using";
-    case 161: return "from";
-    case 162: return "global";
-    case 163: return "bigint";
-    case 164: return "override";
-    case 165: return "of";
-    case 166: return "defer";
-    case 167: return "source";
+    case 139: return "infer";
+    case 140: return "intrinsic";
+    case 141: return "is";
+    case 142: return "keyof";
+    case 143: return "module";
+    case 144: return "namespace";
+    case 145: return "never";
+    case 146: return "out";
+    case 147: return "readonly";
+    case 148: return "require";
+    case 149: return "number";
+    case 150: return "object";
+    case 151: return "satisfies";
+    case 152: return "set";
+    case 153: return "string";
+    case 154: return "symbol";
+    case 155: return "type";
+    case 156: return "undefined";
+    case 157: return "unique";
+    case 158: return "unknown";
+    case 159: return "using";
+    case 160: return "from";
+    case 161: return "global";
+    case 162: return "bigint";
+    case 163: return "override";
+    case 164: return "of";
+    case 165: return "defer";
+    case 166: return "source";
     default: return undefined;
   }
 }

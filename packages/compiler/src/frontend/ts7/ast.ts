@@ -136,6 +136,16 @@ export function walkPreorder(
   const ends = tree.ends;
   const start = root.index;
   const stop = ends[start]!;
+  for (let i = start; i < stop; i++) {
+    const k = nodeKinds[i]!;
+    if (
+      (k === AstKind.JSDocParameterTag || k === AstKind.JSDocPropertyTag) &&
+      file.wire.swappedJsDocTagChildren(i) !== null
+    ) {
+      walkLinkedPreorder(root, cb, kinds);
+      return;
+    }
+  }
   // The subtree ends of the visited nodes that contain the current index.
   const open: number[] = [];
   let index = start;

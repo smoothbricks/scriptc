@@ -15,9 +15,9 @@ const version = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8
 if (version !== pinned)
   throw new Error(`Installed TypeScript ${version} differs from pin ${pinned}`);
 const protocol = require(join(packageRoot, "dist/api/node/protocol.js"));
-const { SyntaxKind } = require(join(packageRoot, "dist/enums/syntaxKind.js"));
-const { NodeFlags } = require(join(packageRoot, "dist/enums/nodeFlags.js"));
-const { ModifierFlags } = require(join(packageRoot, "dist/enums/modifierFlags.js"));
+const { SyntaxKind } = require(join(packageRoot, "enums/syntaxKind.js"));
+const { NodeFlags } = require(join(packageRoot, "enums/nodeFlags.js"));
+const { ModifierFlags } = require(join(packageRoot, "enums/modifierFlags.js"));
 /* Symbol, type and signature responses are the client's own shape: numeric
  * ids and project handles, which a TypeScript 7.1 server's references
  * (semantic-model.ts Ts71SymbolTable) are converted into. Those declarations
@@ -65,7 +65,7 @@ const enumLines = [
 for (const name of enumNames) {
   const basename = name[0].toLowerCase() + name.slice(1);
   const declaration = readFileSync(
-    join(packageRoot, "dist/enums", `${basename}.enum.d.ts`),
+    join(packageRoot, "enums", `${basename}.d.ts`),
     "utf8",
   );
   const match = declaration.match(new RegExp(`export declare enum ${name} \\{[\\s\\S]*?\\n\\}`));
@@ -81,7 +81,7 @@ for (const name of enumNames) {
       "JsxEmit",
     ].includes(name)
   ) {
-    const values = require(join(packageRoot, "dist/enums", `${basename}.js`))[name];
+    const values = require(join(packageRoot, "enums", `${basename}.js`))[name];
     enumLines.push(
       "",
       `/** Numeric lookup with the SDK's aliases and undefined for unknown values. */`,
@@ -182,7 +182,7 @@ for (const name of [
   "TypePredicateKind",
 ]) {
   const basename = name[0].toLowerCase() + name.slice(1);
-  const values = require(join(packageRoot, "dist/enums", `${basename}.js`))[name];
+  const values = require(join(packageRoot, "enums", `${basename}.js`))[name];
   semanticLines.push("", `export const Semantic${name} = {`);
   for (const [key, value] of Object.entries(values)) {
     if (typeof value === "number") semanticLines.push(`  ${key}: ${value},`);

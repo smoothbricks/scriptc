@@ -123,36 +123,57 @@ function astWords(bytes: Uint8Array, offset: number, count: number): Uint32Array
   return words;
 }
 
-/** TypeScript 7.0's encoding, which this reader accepts beside
- * PROTOCOL_VERSION (TypeScript 7.1's). Its header is 44 bytes: the section
- * offsets end at the node table offset. Its node kinds count no SourceKeyword
- * (167), so each kind from there up is one lower; the reader returns 7.1's
- * kinds. A module declaration's children have no `attributes` slot, which
- * puts `body` in slot 2 instead of slot 3. An import clause has no `source`
- * phase. */
+/** Older binary AST wire encodings accepted beside PROTOCOL_VERSION (10,
+ * TypeScript 7.1.2):
+ * - PROTOCOL_VERSION_7_1_BETA (9, TypeScript 7.1.0-beta / tsc-ts 0.2.0): same
+ *   64-byte header and node data masks as 7.1.2, with vestigial
+ *   ImmediateKeyword at 139 shifting every kind >= 139 up by 1 on the wire.
+ * - PROTOCOL_VERSION_7_0 (5, TypeScript 7.0.2): 44-byte header, ImmediateKeyword
+ *   at 139 (+1 for 139..165), no SourceKeyword (166 in 7.1.2), so kinds >= 167
+ *   match 7.1.2 (+1 - 1 = 0), and ModuleDeclaration lacks the attributes slot. */
 export const PROTOCOL_VERSION_7_0 = 5;
+export const PROTOCOL_VERSION_7_1_BETA = 9;
 const HEADER_SIZE_7_0 = 44;
-/** SourceKeyword in TypeScript 7.1's kinds. */
-const SOURCE_KEYWORD = 167;
+/** First SyntaxKind after deleted ImmediateKeyword (139) in TypeScript 7.1.2. */
+const INFER_KEYWORD_7_1_2 = 139;
+/** Last SyntaxKind before SourceKeyword (166) in TypeScript 7.1.2. */
+const SATISFIES_KEYWORD_7_1_2 = 165;
 
-/** A TypeScript 7.1 SyntaxKind as TypeScript 7.0 numbers it. */
+/** A TypeScript 7.1.2 SyntaxKind as TypeScript 7.0 numbers it. */
 export function syntaxKind70(kind: number): number {
-  return kind >= SOURCE_KEYWORD + 1 ? kind - 1 : kind;
+  return kind >= INFER_KEYWORD_7_1_2 && kind <= SATISFIES_KEYWORD_7_1_2 ? kind + 1 : kind;
 }
 
-/** The node table of a protocol 5 response in TypeScript 7.1's terms: each
- * kind from SourceKeyword up one higher, and each module declaration's child
- * mask with the attributes slot added ahead of body. */
-function wordsAs71(words: Uint32Array, count: number): Uint32Array {
+/** A TypeScript 7.1.2 SyntaxKind as TypeScript 7.1.0-beta (protocol 9) numbers it. */
+export function syntaxKind71Beta(kind: number): number {
+  return kind >= INFER_KEYWORD_7_1_2 ? kind + 1 : kind;
+}
+
+function wordsAs712From70(words: Uint32Array, count: number): Uint32Array {
   const result = new Uint32Array(words);
   for (let index = 1; index < count; index++) {
     const word = index * NODE_WORDS;
     let kind = result[word + WORD_KIND]!;
     if (kind === KIND_NODE_LIST) continue;
-    if (kind >= SOURCE_KEYWORD) result[word + WORD_KIND] = ++kind;
+    if (kind >= INFER_KEYWORD_7_1_2 + 1 && kind <= SATISFIES_KEYWORD_7_1_2 + 1) {
+      result[word + WORD_KIND] = --kind;
+    }
     const data = result[word + WORD_DATA]!;
     if (kind === AstKind.ModuleDeclaration && data >>> 30 === 0)
       result[word + WORD_DATA] = ((data & ~0xff) | (data & 3) | ((data & 4) << 1)) >>> 0;
+  }
+  return result;
+}
+
+function wordsAs712From71Beta(words: Uint32Array, count: number): Uint32Array {
+  const result = new Uint32Array(words);
+  for (let index = 1; index < count; index++) {
+    const word = index * NODE_WORDS;
+    const kind = result[word + WORD_KIND]!;
+    if (kind === KIND_NODE_LIST) continue;
+    if (kind >= INFER_KEYWORD_7_1_2 + 1) {
+      result[word + WORD_KIND] = kind - 1;
+    }
   }
   return result;
 }
@@ -192,10 +213,14 @@ export class AstWireFile {
     astBounds(bytes, 0, HEADER_SIZE);
     const metadata = astU32(bytes, HEADER_OFFSET_METADATA);
     const protocol = metadata >>> 24;
-    if (protocol !== PROTOCOL_VERSION && protocol !== PROTOCOL_VERSION_7_0)
+    if (
+      protocol !== PROTOCOL_VERSION &&
+      protocol !== PROTOCOL_VERSION_7_1_BETA &&
+      protocol !== PROTOCOL_VERSION_7_0
+    )
       throw new AstDecodeError(`unsupported protocol version ${protocol}`);
     this.protocol = protocol;
-    const headerSize = protocol === PROTOCOL_VERSION ? HEADER_SIZE : HEADER_SIZE_7_0;
+    const headerSize = protocol === PROTOCOL_VERSION_7_0 ? HEADER_SIZE_7_0 : HEADER_SIZE;
     astBounds(bytes, 0, headerSize);
     const stringOffsets = astU32(bytes, HEADER_OFFSET_STRING_TABLE_OFFSETS);
     this.strings = astU32(bytes, HEADER_OFFSET_STRING_TABLE);
@@ -218,7 +243,7 @@ export class AstWireFile {
     this.nodeCount = (bytes.length - this.nodes) / NODE_LEN;
     this.stringCount = (this.strings - stringOffsets) / 8;
     const words = astWords(bytes, this.nodes, this.nodeCount * NODE_WORDS);
-    this.words = protocol === PROTOCOL_VERSION_7_0 ? wordsAs71(words, this.nodeCount) : words;
+    this.words = protocol === PROTOCOL_VERSION_7_0 ? wordsAs712From70(words, this.nodeCount) : protocol === PROTOCOL_VERSION_7_1_BETA ? wordsAs712From71Beta(words, this.nodeCount) : words;
     this.stringWords = astWords(bytes, stringOffsets, this.stringCount * 2);
     this.stringCache = new Array<string | undefined>(this.stringCount).fill(undefined);
     if (this.nodeCount < 2) throw new AstDecodeError("missing root");
@@ -241,17 +266,26 @@ export class AstWireFile {
     }
   }
 
-  /** `kind` (TypeScript 7.1's) as this response's protocol numbers it, the
+  /** `kind` (TypeScript 7.1.2's) as this response's protocol numbers it, the
    * kind a node handle names. */
   kindOnWire(kind: number): number {
-    return this.protocol === PROTOCOL_VERSION_7_0 ? syntaxKind70(kind) : kind;
+    if (this.protocol === PROTOCOL_VERSION_7_0) return syntaxKind70(kind);
+    if (this.protocol === PROTOCOL_VERSION_7_1_BETA) return syntaxKind71Beta(kind);
+    return kind;
   }
 
   /** A kind as this response's protocol numbers it (a node handle's) in
-   * TypeScript 7.1's numbering. */
+   * TypeScript 7.1.2's numbering. */
   kindFromWire(kind: number): number {
-    if (this.protocol !== PROTOCOL_VERSION_7_0 || kind < SOURCE_KEYWORD) return kind;
-    return kind + 1;
+    if (this.protocol === PROTOCOL_VERSION_7_0) {
+      return kind >= INFER_KEYWORD_7_1_2 + 1 && kind <= SATISFIES_KEYWORD_7_1_2 + 1
+        ? kind - 1
+        : kind;
+    }
+    if (this.protocol === PROTOCOL_VERSION_7_1_BETA) {
+      return kind >= INFER_KEYWORD_7_1_2 + 1 ? kind - 1 : kind;
+    }
+    return kind;
   }
 
   /** The first word of node `index`. `index >>> 0 === index` accepts exactly
@@ -454,10 +488,35 @@ export class AstWireFile {
   /** The semantic walk flattens lists and omits attached JSDoc trees.
    * Validate the same list links as list(), without materializing nodes
    * that a selective syntax scan will never inspect. */
+  /** When a JSDoc @param or @property tag writes `{Type} name` (`!isNameFirst`)
+   * with both children present, TypeScript 7.1.2 visits `typeExpression`
+   * ahead of `name`, whereas the wire node table stores `name` (slot 1)
+   * ahead of `typeExpression` (slot 2). */
+  swappedJsDocTagChildren(index: number): readonly [number, number] | null {
+    const kind = this.kind(index);
+    if (
+      (kind !== AstKind.JSDocParameterTag && kind !== AstKind.JSDocPropertyTag) ||
+      (this.data(index) & (1 << 25)) !== 0
+    ) {
+      return null;
+    }
+    const nameIdx = this.namedChild(index, "name");
+    const typeIdx = this.namedChild(index, "typeExpression");
+    return nameIdx !== 0 && typeIdx !== 0 ? [nameIdx, typeIdx] : null;
+  }
+
   appendChildIndices(index: number, output: number[]): void {
+    const swapped = this.swappedJsDocTagChildren(index);
     for (let child = this.firstChild(index); child !== 0; child = this.next(child)) {
       if (this.parent(child) !== index)
         throw new AstDecodeError("sibling belongs to another parent");
+      if (swapped !== null) {
+        if (child === swapped[0]) {
+          output.push(swapped[1], swapped[0]);
+          continue;
+        }
+        if (child === swapped[1]) continue;
+      }
       const kind = this.kind(child);
       if (kind === KIND_NODE_LIST) {
         const count = this.data(child);

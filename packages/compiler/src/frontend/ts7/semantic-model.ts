@@ -36,7 +36,7 @@ export type SemanticDocument = string | { uri: string };
  * keeps generic response decoding independent of structural object spread. */
 export interface SemanticQuery {
   snapshot?: number | undefined;
-  project?: string | undefined;
+  project?: string | number | undefined;
   objectId?: number | undefined;
   location?: string | undefined;
   locations?: string[] | undefined;
@@ -68,7 +68,7 @@ export interface Ts71SymbolReference {
   kind: number;
   file?: Ts71SourceFileDescriptor;
   snapshot?: number;
-  project?: string;
+  project?: string | number;
   id: number;
 }
 
@@ -218,7 +218,7 @@ export class Ts71SymbolTable {
     const local =
       reference.kind === 0
         ? this.allocate(this.fileSymbols, file?.nodeId ?? "", reference.id)
-        : this.allocate(this.projectSymbols, reference.project ?? "", reference.id);
+        : this.allocate(this.projectSymbols, String(reference.project ?? ""), reference.id);
     this.references[local] = reference;
     return local;
   }
@@ -339,10 +339,14 @@ export class SemanticSnapshot {
     this.references = ts71 ? new Ts71SymbolTable() : undefined;
   }
 
-  addProject(id: string, sourceFile: (path: string) => AstNode | undefined): SemanticProject {
+  addProject(
+    id: string,
+    sourceFile: (path: string) => AstNode | undefined,
+    wireProject: string | number = id,
+  ): SemanticProject {
     this.ensureActive();
     if (this.projects.has(id)) throw new Error(`Duplicate TypeScript project ${id}`);
-    const project = new SemanticProject(id, this, new SemanticProgram(sourceFile));
+    const project = new SemanticProject(id, this, new SemanticProgram(sourceFile), wireProject);
     this.projects.set(id, project);
     return project;
   }
@@ -396,6 +400,7 @@ export class SemanticProject {
     readonly id: string,
     readonly snapshot: SemanticSnapshot,
     readonly program: SemanticProgram,
+    readonly wireProject: string | number = id,
   ) {}
 
   ensureActive(): void {
@@ -416,7 +421,7 @@ export class SemanticProject {
   private encode(method: string, query: SemanticQuery): string {
     this.ensureActive();
     query.snapshot = this.snapshot.id;
-    query.project = this.id;
+    query.project = this.wireProject;
     const references = this.snapshot.references;
     if (references !== undefined) {
       if (typeof query.symbol === "number") query.symbol = references.reference(query.symbol);

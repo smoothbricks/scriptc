@@ -27,7 +27,7 @@
  *
  * Verified facts land on the IR as `contracts` (IrContracts). */
 import type { DiagnosticCode } from "../diagnostics/codes.js";
-import type { ScrDiagnostic } from "../diagnostics/diagnostic.js";
+import type { ScrDiagnostic, ScrDiagnosticCause } from "../diagnostics/diagnostic.js";
 import { findBytesHeaderMutators } from "../ir/bytes-header-mutators.js";
 import type {
   IrClassDef,
@@ -311,11 +311,23 @@ class ContractChecker {
     return raw.length > max ? `${raw.slice(0, max - 3)}...` : raw;
   }
 
-  report(code: DiagnosticCode, loc: SrcLoc, message: string, hint: string): void {
+  report(
+    code: DiagnosticCode,
+    loc: SrcLoc,
+    message: string,
+    hint: string,
+    causes?: readonly ScrDiagnosticCause[],
+  ): void {
     const key = `${code}\0${contractLocKey(loc)}\0${message}`;
     if (this.reported.has(key)) return;
     this.reported.add(key);
-    this.diagnostics.push({ code, loc, message, hint });
+    this.diagnostics.push({
+      code,
+      loc,
+      message,
+      hint,
+      ...(causes !== undefined && causes.length > 0 ? { causes } : {}),
+    });
   }
 
   /** The implementations a virtual call can run, or null when a
@@ -1103,12 +1115,19 @@ class Int32Contracts {
     this.c.record("int32Elements", [...this.elements.int32Slots]);
   }
 
-  private refuse(note: ContractNote, why: string, hint: string, at?: SrcLoc): void {
+  private refuse(
+    note: ContractNote,
+    why: string,
+    hint: string,
+    at?: SrcLoc,
+    causes?: readonly ScrDiagnosticCause[],
+  ): void {
     this.c.report(
       "SC7003",
       at ?? note.loc,
       `the Int32 contract on '${note.name}' cannot be checked: ${why}`,
       hint,
+      causes,
     );
   }
 
@@ -1879,6 +1898,11 @@ class Int32Contracts {
     if (this.fields.size > 0)
       for (const write of dynamicStoreWrites(c.mod, this.slots))
         push(dynamicWrites, write.family, write);
+    const pendingDynamicRefusals: {
+      note: ContractNote;
+      write: DynamicStoreWrite;
+      hint: string;
+    }[] = [];
     for (const fn of c.mod.functions) {
       const numeric = withInitializerBindings(fn, bindings.get(fn.name) ?? []);
       // A `charCodeAt` whose index is proven inside the string reads a code unit, not NaN (string-index-bounds.ts).
@@ -1927,12 +1951,7 @@ class Int32Contracts {
               const shown = c.text(write.loc);
               hint = `make the int32 conversion explicit, for example '${int32Rewrite(shown)}', so Node computes the same value`;
             }
-            this.refuse(
-              note,
-              "a store to the field through a dynamic value is not checked: its value is not provably an int32",
-              hint,
-              write.loc,
-            );
+            pendingDynamicRefusals.push({ note, write, hint });
           }
         }
       // Scalar Int32 slots accept exactly what the backend's int32 storage
@@ -2052,6 +2071,122 @@ class Int32Contracts {
               checkArgs(impl, e.args, 0, e.loc);
         },
       });
+    }
+    if (pendingDynamicRefusals.length > 0) {
+      type DynCascadeGroup = {
+        readonly ownerClass: string;
+        readonly notes: ContractNote[];
+        readonly seenNotes: Set<string>;
+        readonly write: DynamicStoreWrite;
+        readonly firstHint: string;
+      };
+      const groups = new Map<string, DynCascadeGroup>();
+      for (const item of pendingDynamicRefusals) {
+        const dot = item.note.name.indexOf(".");
+        const ownerClass = dot >= 0 ? item.note.name.slice(0, dot) : item.note.name;
+        const exp = item.write.exposure;
+        const expKey =
+          exp !== undefined
+            ? `${contractLocKey(exp.rootExprLoc)}\0${exp.boundaryKind}\0${exp.fieldPath.join("->")}`
+            : "";
+        const groupKey = `${ownerClass}\0${expKey}\0${contractLocKey(item.write.loc)}\0${item.write.op}\0${item.write.values === null ? "all" : "val"}`;
+        let grp = groups.get(groupKey);
+        if (grp === undefined) {
+          grp = {
+            ownerClass,
+            notes: [item.note],
+            seenNotes: new Set([item.note.name]),
+            write: item.write,
+            firstHint: item.hint,
+          };
+          groups.set(groupKey, grp);
+        } else if (!grp.seenNotes.has(item.note.name)) {
+          grp.seenNotes.add(item.note.name);
+          grp.notes.push(item.note);
+        }
+      }
+      for (const grp of groups.values()) {
+        const primary = grp.notes[0]!;
+        const extraCount = grp.notes.length - 1;
+        const exp = grp.write.exposure;
+        const causes: ScrDiagnosticCause[] = [
+          {
+            role: "contract",
+            loc: primary.loc,
+            symbol: primary.name,
+            detail:
+              extraCount > 0
+                ? `Int32 contract on '${primary.name}' (+${extraCount} other Int32 ${extraCount === 1 ? "field" : "fields"} on '${grp.ownerClass}')`
+                : `Int32 contract on '${primary.name}'`,
+          },
+        ];
+        if (exp !== undefined) {
+          const chainSuffix = exp.fieldPath.length > 0 ? ` -> ${exp.fieldPath.join(" -> ")}` : "";
+          causes.push({
+            role: "dynamic-exposure",
+            loc: exp.rootExprLoc,
+            symbol: c.displayName(exp.rootFn),
+            detail: `${exp.boundaryKind} in '${c.displayName(exp.rootFn)}' exposes ${exp.rootType}${chainSuffix}`,
+          });
+          for (const edge of exp.edges) {
+            causes.push({
+              role: "field-edge",
+              loc: edge.loc ?? exp.rootExprLoc,
+              symbol: `${edge.owner}.${edge.field}`,
+              detail: `${edge.owner}.${edge.field} -> ${edge.target}`,
+            });
+          }
+        }
+        const storeFnName = c.displayName(grp.write.callerFn ?? grp.write.fn);
+        causes.push({
+          role: "dynamic-store",
+          loc: grp.write.loc,
+          symbol: storeFnName,
+          detail: `${grp.write.op} in '${storeFnName}'`,
+        });
+
+        if (grp.write.values !== null && extraCount === 0) {
+          this.refuse(
+            primary,
+            "a store to the field through a dynamic value is not checked: its value is not provably an int32",
+            grp.firstHint,
+            grp.write.loc,
+            causes,
+          );
+          continue;
+        }
+
+        const cascadePrefix =
+          extraCount > 0
+            ? `(+${extraCount} other Int32 ${extraCount === 1 ? "field" : "fields"} on '${grp.ownerClass}') `
+            : "";
+        const chainText =
+          exp !== undefined
+            ? ` (exposed at ${c.where(exp.rootExprLoc)} in '${c.displayName(exp.rootFn)}' via ${exp.boundaryKind}: ${exp.rootType}${exp.fieldPath.length > 0 ? " -> " + exp.fieldPath.join(" -> ") : ""}; dynamic store ${grp.write.op} at ${c.where(grp.write.loc)} in '${storeFnName}')`
+            : ` (dynamic store ${grp.write.op} at ${c.where(grp.write.loc)} in '${storeFnName}')`;
+        let actionableHint = grp.firstHint;
+        if (grp.write.values === null && exp !== undefined) {
+          if (exp.boundaryKind === "recordLit:mixed-dyn-field") {
+            actionableHint = `pass the typed value outside the object literal at ${c.where(exp.rootExprLoc)} that mixes it with dynamic/open-bag peer fields, or narrow the peer fields`;
+          } else if (
+            exp.boundaryKind === "dynObjLit" ||
+            exp.boundaryKind === "libCall:dyn.assign"
+          ) {
+            actionableHint = `replace the dynamic object literal or conditional spread at ${c.where(exp.rootExprLoc)} with static property initialization, or keep '${grp.ownerClass}' outside it`;
+          } else if (exp.edges.some((edge) => edge.field === "Map.value" || edge.field === "Map.key")) {
+            actionableHint = `keep 'Map' instances holding '${grp.ownerClass}' out of dynamic boundaries at ${c.where(exp.rootExprLoc)}, or replace Map with a statically typed container`;
+          } else {
+            actionableHint = `keep '${grp.ownerClass}' out of the dynamic '${exp.boundaryKind}' boundary at ${c.where(exp.rootExprLoc)}, or narrow the dynamic store (${grp.write.op}) at ${c.where(grp.write.loc)}`;
+          }
+        }
+        this.refuse(
+          primary,
+          `${cascadePrefix}a store to the field through a dynamic value is not checked: its value is not provably an int32${chainText}`,
+          actionableHint,
+          exp?.rootExprLoc ?? grp.write.loc,
+          causes,
+        );
+      }
     }
     this.elements.checkWrites((fn, value) => {
       const proven = (e: IrExpr): boolean =>
