@@ -918,6 +918,7 @@
           export SCRIPTC_NATIVE_HOST_LIBC=1
           export SCRIPTC_NATIVE_PROFILE_USE=""
           export SCRIPTC_NATIVE_PROFILE_STRICT=0
+          export SCRIPTC_CHECKER="tsgo"
           ${lib.optionalString hasForkedSeed ''
           export SCRIPTC_BOOTSTRAP_COMPILER="${scriptcSeed}/bin/scriptc-seed"
           ''}

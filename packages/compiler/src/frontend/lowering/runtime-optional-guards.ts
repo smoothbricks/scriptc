@@ -164,7 +164,7 @@ export function presentAtUse(use: ts.Expression, bindings: PresenceBindings): bo
       }
     }
     if (isStatementList(parent) && !ts.isFunctionDeclaration(child)) {
-      const statements = (parent as { statements: ts.NodeArray<ts.Statement> }).statements.nodes;
+      const statements = (parent as { statements?: ts.NodeArray<ts.Statement> }).statements?.nodes ?? [];
       const index = statements.indexOf(child as ts.Statement);
       for (let i = index - 1; i >= 0; i--) {
         if (statementProvesPresence(statements[i]!, bindings)) return true;

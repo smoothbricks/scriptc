@@ -161,6 +161,8 @@ function wordsAs712From70(words: Uint32Array, count: number): Uint32Array {
     const data = result[word + WORD_DATA]!;
     if (kind === AstKind.ModuleDeclaration && data >>> 30 === 0)
       result[word + WORD_DATA] = ((data & ~0xff) | (data & 3) | ((data & 4) << 1)) >>> 0;
+    if (kind === AstKind.DefaultClause && data >>> 30 === 0)
+      result[word + WORD_DATA] = ((data & ~0xff) | ((data & 2) >>> 1)) >>> 0;
   }
   return result;
 }
@@ -171,8 +173,13 @@ function wordsAs712From71Beta(words: Uint32Array, count: number): Uint32Array {
     const word = index * NODE_WORDS;
     const kind = result[word + WORD_KIND]!;
     if (kind === KIND_NODE_LIST) continue;
-    if (kind >= INFER_KEYWORD_7_1_2 + 1) {
-      result[word + WORD_KIND] = kind - 1;
+    let mapped = kind;
+    if (mapped >= INFER_KEYWORD_7_1_2 + 1) {
+      result[word + WORD_KIND] = --mapped;
+    }
+    const data = result[word + WORD_DATA]!;
+    if (mapped === AstKind.DefaultClause && data >>> 30 === 0) {
+      result[word + WORD_DATA] = ((data & ~0xff) | ((data & 2) >>> 1)) >>> 0;
     }
   }
   return result;
