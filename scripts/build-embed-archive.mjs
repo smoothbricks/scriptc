@@ -238,6 +238,7 @@ function main() {
     const workersObjects = [];
     for (const unit of runtimeUnits) {
       if (!unit || !Array.isArray(unit.variants)) continue;
+      let jsOmWorkers = null;
       let exactWorkers = null;
       let fallbackWorkers = null;
       let defaultPath = null;
@@ -246,13 +247,17 @@ function main() {
         const when = variant.when && typeof variant.when === "object" ? variant.when : null;
         if (when !== null && when.workers === true) {
           if (fallbackWorkers === null) fallbackWorkers = variant.path;
+          const isJsOm =
+            when.jsObjectModel === true &&
+            Object.entries(when).every(([k, v]) => k === "workers" || k === "jsObjectModel" || v === false);
+          if (isJsOm && jsOmWorkers === null) jsOmWorkers = variant.path;
           const isExact = Object.entries(when).every(([k, v]) => k === "workers" || v === false);
           if (isExact && exactWorkers === null) exactWorkers = variant.path;
         } else if (variant.id === "default" && defaultPath === null) {
           defaultPath = variant.path;
         }
       }
-      const chosen = exactWorkers ?? fallbackWorkers ?? defaultPath;
+      const chosen = jsOmWorkers ?? exactWorkers ?? fallbackWorkers ?? defaultPath;
       if (chosen === null || !chosen.endsWith(".o")) continue;
       const full = join(packRoot, chosen);
       if (existsSync(full)) {
