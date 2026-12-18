@@ -630,7 +630,7 @@
             [ -e "$entry" ] || [ -L "$entry" ] || continue
             base="$(basename "$entry")"
             case "$base" in
-              dist|node_modules|package.json|LICENSE|surface-manifest.json|tsconfig.json)
+              dist|src|node_modules|package.json|LICENSE|surface-manifest.json|tsconfig.json)
                 cp -R "$entry" "$dest/packages/compiler/$base"
                 ;;
               *)
