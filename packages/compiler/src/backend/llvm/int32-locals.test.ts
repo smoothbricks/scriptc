@@ -116,3 +116,28 @@ test("a local whose writes the ranges do not prove does not qualify", () => {
   expect(found.locals.has("y")).toBe(false);
   expect(found.locals.has("v")).toBe(true);
 });
+
+test("while loops do not cast to for and still find loop-private int32 locals", () => {
+  const { fn, loop } = kernel();
+  const whileLoop: IrStmt & { kind: "while" } = {
+    kind: "while",
+    cond: loop.cond!,
+    body: [...loop.body, loop.update!],
+    loc,
+  };
+  const whileFn: IrFunction = {
+    ...fn,
+    body: [loop.init!, whileLoop],
+  };
+  const read = (whileLoop.body[0] as IrStmt & { kind: "varDecl" }).init!;
+  const ranges = analyzeIntegerRangeFacts(whileFn, {}, undefined, new Set([read])).ranges;
+  const found = findLoopInt32Locals(
+    whileLoop,
+    whileFn.body,
+    new Map(whileFn.locals.map((l) => [l.id, l])),
+    ranges,
+    new Set(),
+  );
+  expect([...found.locals.keys()].sort()).toEqual(["at", "v", "y"]);
+  expect(found.locals.has("i")).toBe(false);
+});
