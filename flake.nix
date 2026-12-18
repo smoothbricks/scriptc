@@ -111,18 +111,8 @@
     # (includes --keep-exports, --export-init, --ffi, --define, and parallel partitioned --emit=obj).
     # On platforms with a pinned forked seed, both scriptcNative and scriptcEmbed compile directly
     # with scriptcSeed in parallel (eliminating serialization of scriptcEmbed behind scriptcNative).
-    scriptcForkedSeedRelease = {
-      x86_64-linux = {
-        version = "0.5.2-dd034dfbf0";
-        url = "https://github.com/smoothbricks/scriptc/releases/download/seed-0.5.2-dd034dfbf0/scriptc-fork-seed-0.5.2-dd034dfbf0-linux-x64-gnu.tar.xz";
-        hash = "sha256-AiLrDtOfZ1fiGF74/v7EKNKc/DOQtSoe1YkzT2KxkWE=";
-      };
-      aarch64-darwin = {
-        version = "0.5.2-885ed92a25";
-        url = "https://github.com/smoothbricks/scriptc/releases/download/seed-0.5.2-885ed92a25/scriptc-fork-seed-0.5.2-885ed92a25-darwin-arm64.tar.xz";
-        hash = "sha256-rorQr8qQ6H3lXRttJjUi4J2Vcx7EnJvJN5cY2lazYlE=";
-      };
-    };
+    # Cleared after RUNTIME_ABI_VERSION bumped 54 -> 55 (76dba03053); re-pin once ABI-v55 seeds are published.
+    scriptcForkedSeedRelease = {};
     zigLinuxRelease = {
       x86_64-linux = {
         url = "https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz";
@@ -928,13 +918,15 @@
           export SCRIPTC_NATIVE_HOST_LIBC=1
           export SCRIPTC_NATIVE_PROFILE_USE=""
           export SCRIPTC_NATIVE_PROFILE_STRICT=0
+          ${lib.optionalString hasForkedSeed ''
           export SCRIPTC_BOOTSTRAP_COMPILER="${scriptcSeed}/bin/scriptc-seed"
+          ''}
           export SCRIPTC_EMIT_WORKERS="$cores"
           export SCRIPTC_CODEGEN_THREADS="$cores"
           export SCRIPTC_TIMING=1
           (
             cd "${scriptcCompilerJs}/libexec/scriptc"
-            "${node}/bin/node" --max-old-space-size=8192 --import tsx \
+            "${node}/bin/node" --max-old-space-size=12288 --import tsx \
               scripts/build-native-cli.mts --emit-obj-only "$TMPDIR/obj-out"
           )
 
