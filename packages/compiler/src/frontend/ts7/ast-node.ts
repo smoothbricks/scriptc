@@ -457,10 +457,14 @@ export class AstFile {
   }
 
   resolveHandle(parsed: AstNodeHandle): AstNode {
-    if (parsed.path !== this.root.path)
+    if (parsed.sourceFileId !== undefined && this.wire.sourceFileId !== "") {
+      if (parsed.sourceFileId !== this.wire.sourceFileId)
+        throw new AstDecodeError("node handle belongs to another source file");
+    } else if (parsed.path !== this.root.path) {
       throw new AstDecodeError("node handle belongs to another source file");
+    }
     const node = this.node(parsed.index);
-    if (node.kind !== this.wire.kindFromWire(parsed.kind))
+    if (parsed.kind >= 0 && node.kind !== this.wire.kindFromWire(parsed.kind))
       throw new AstDecodeError("node handle kind does not match the response");
     return node;
   }
@@ -641,6 +645,8 @@ export class AstNode {
   }
 
   get id(): string {
+    const sfId = this.file.wire.sourceFileId;
+    if (sfId !== "") return `${this.index}.#${sfId}`;
     return `${this.index}.${this.file.wire.kindOnWire(this.kind)}.${this.file.root.path}`;
   }
   get parent(): AstNode | undefined {

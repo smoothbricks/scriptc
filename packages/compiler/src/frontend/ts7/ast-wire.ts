@@ -15,6 +15,7 @@ import {
   HEADER_OFFSET_METADATA,
   HEADER_OFFSET_NODES,
   HEADER_OFFSET_PARSE_OPTIONS,
+  HEADER_OFFSET_SOURCE_FILE_ID,
   HEADER_OFFSET_STRING_TABLE,
   HEADER_OFFSET_STRING_TABLE_OFFSETS,
   HEADER_OFFSET_STRUCTURED_DATA,
@@ -54,6 +55,7 @@ export interface AstNodeHandle {
   index: number;
   kind: number;
   path: string;
+  sourceFileId?: string | undefined;
 }
 
 function handleNumber(text: string): number {
@@ -68,16 +70,56 @@ function handleNumber(text: string): number {
   return value;
 }
 
+function u64ToDecimal(lo: number, hi: number): string {
+  const l = lo >>> 0;
+  const h = hi >>> 0;
+  if (h === 0) return String(l);
+  // Exact 64-bit decimal conversion without BigInt so native self-hosting stays static.
+  let high = h;
+  let low = l;
+  let out = "";
+  while (high > 0 || low > 0) {
+    const remHi = high % 10;
+    high = Math.floor(high / 10);
+    const combined = remHi * 4294967296 + low;
+    const digit = combined % 10;
+    low = Math.floor(combined / 10);
+    out = String(digit) + out;
+  }
+  return out === "" ? "0" : out;
+}
+
 export function parseAstNodeHandle(handle: string): AstNodeHandle {
   const first = handle.indexOf(".");
-  const second = first < 0 ? -1 : handle.indexOf(".", first + 1);
-  if (first < 0 || second < 0 || second === handle.length - 1)
+  if (first < 0 || first === handle.length - 1)
     throw new AstDecodeError("invalid node handle");
   const index = handleNumber(handle.slice(0, first));
   if (index === 0) throw new AstDecodeError("node handle refers to the nil sentinel");
+  // TypeScript 7.1.2 (protocol 10) request handle: "index.#sourceFileId"
+  if (handle.charCodeAt(first + 1) === 35 /* '#' */) {
+    const sfId = handle.slice(first + 2);
+    if (sfId.length === 0) throw new AstDecodeError("invalid node handle");
+    return { index, kind: -1, path: "", sourceFileId: sfId };
+  }
+  const second = handle.indexOf(".", first + 1);
+  if (second < 0 || second === handle.length - 1)
+    throw new AstDecodeError("invalid node handle");
+  const kind = handleNumber(handle.slice(first + 1, second));
+  // TypeScript 7.1.2 (protocol 10) response handle: "index.kind.#sourceFileId.path"
+  if (handle.charCodeAt(second + 1) === 35 /* '#' */) {
+    const third = handle.indexOf(".", second + 2);
+    if (third < 0 || third === handle.length - 1)
+      throw new AstDecodeError("invalid node handle");
+    return {
+      index,
+      kind,
+      sourceFileId: handle.slice(second + 2, third),
+      path: handle.slice(third + 1),
+    };
+  }
   return {
     index,
-    kind: handleNumber(handle.slice(first + 1, second)),
+    kind,
     path: handle.slice(second + 1),
   };
 }
@@ -201,6 +243,8 @@ export class AstWireFile {
   readonly stringCount: number;
   readonly contentHash: string;
   readonly parseOptionsKey: string;
+  /** The source file's 64-bit node ID on protocol 10 (TypeScript 7.1.2), or "" on older protocols. */
+  readonly sourceFileId: string;
   /** The response's protocol: PROTOCOL_VERSION or PROTOCOL_VERSION_7_0. */
   readonly protocol: number;
   private readonly strings: number;
@@ -262,6 +306,10 @@ export class AstWireFile {
       hexWord(astU32(bytes, HEADER_OFFSET_HASH_LO1)) +
       hexWord(astU32(bytes, HEADER_OFFSET_HASH_LO0));
     this.parseOptionsKey = String(astU32(bytes, HEADER_OFFSET_PARSE_OPTIONS));
+    this.sourceFileId =
+      protocol === PROTOCOL_VERSION
+        ? u64ToDecimal(astU32(bytes, HEADER_OFFSET_SOURCE_FILE_ID), astU32(bytes, HEADER_OFFSET_SOURCE_FILE_ID + 4))
+        : "";
     // Each string has a start/end pair; identifiers can reuse slices of
     // source text, so pairs overlap and are not globally monotone. Handles
     // address words (0, 2, 4...), not pair ordinals.
