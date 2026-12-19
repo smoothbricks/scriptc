@@ -239,7 +239,7 @@ export class Ts71SymbolTable {
   }
 
   /** `data` in TypeScript 7.0's shape, with local ids. */
-  symbolData(data: Ts71SymbolData, project: string): SymbolResponse {
+  symbolData(data: Ts71SymbolData, project: string, wireProject = project): SymbolResponse {
     const result: SymbolResponse = {
       id: this.fromReference(data.reference),
       project,
@@ -249,9 +249,9 @@ export class Ts71SymbolTable {
     };
     if (data.declarations !== undefined) result.declarations = data.declarations;
     if (data.valueDeclaration !== undefined) result.valueDeclaration = data.valueDeclaration;
-    if (data.parent !== undefined) result.parent = this.fromCompact(data.parent, project);
+    if (data.parent !== undefined) result.parent = this.fromCompact(data.parent, wireProject);
     if (data.exportSymbol !== undefined)
-      result.exportSymbol = this.fromCompact(data.exportSymbol, project);
+      result.exportSymbol = this.fromCompact(data.exportSymbol, wireProject);
     return result;
   }
 
@@ -476,7 +476,7 @@ export class SemanticProject {
     )
       throw new Error("panic: a type has the tuple flag and no tuple data");
     this.tupleTypes.set(data.id, data.isTupleType === true);
-    return this.type(references.typeData(data, this.id));
+    return this.type(references.typeData(data, String(this.wireProject)));
   }
 
   /** Whether a type a TypeScript 7.1 server reported is a tuple type. */
@@ -495,7 +495,7 @@ export class SemanticProject {
   symbol71(data: Ts71SymbolData): SemanticSymbol {
     const references = this.snapshot.references;
     if (references === undefined) throw new Error("TypeScript 7.1 symbol from a 7.0 server");
-    const symbol = this.symbol(references.symbolData(data, this.id));
+    const symbol = this.symbol(references.symbolData(data, this.id, String(this.wireProject)));
     const id = data.reference?.id;
     if (typeof id === "number") this.snapshot.rememberSymbol(id, symbol);
     return symbol;
@@ -505,7 +505,7 @@ export class SemanticProject {
    * number (getWellKnownSymbols): a symbol of this project's snapshot. */
   snapshotSymbolId(id: number): number {
     const references = this.snapshot.references;
-    return references === undefined ? id : references.fromCompact({ id }, this.id);
+    return references === undefined ? id : references.fromCompact({ id }, String(this.wireProject));
   }
 
   /** A reply of one type, or undefined for null. */
@@ -571,7 +571,7 @@ export class SemanticProject {
     const references = this.snapshot.references;
     if (references !== undefined) {
       const build71 = (data: Ts71SignatureData): SemanticSignature =>
-        this.signature(references.signatureData(data, this.id));
+        this.signature(references.signatureData(data, String(this.wireProject)));
       return decodeSemanticObject(bytes, cached, build71) ?? undefined;
     }
     const build = (data: SignatureResponse): SemanticSignature => this.signature(data);
@@ -585,7 +585,7 @@ export class SemanticProject {
     const references = this.snapshot.references;
     if (references !== undefined) {
       const build71 = (data: Ts71SignatureData): SemanticSignature =>
-        this.signature(references.signatureData(data, this.id));
+        this.signature(references.signatureData(data, String(this.wireProject)));
       return (decodeSemanticObjects(bytes, cached, build71) ?? []).map((item) => item ?? undefined);
     }
     const build = (data: SignatureResponse): SemanticSignature => this.signature(data);
