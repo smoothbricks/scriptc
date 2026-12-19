@@ -17829,6 +17829,7 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
     { fn: "posix.hostAvailableMemoryBytes", argTypes: [], result: F64 },
   ],
   ["posixProcTreeRssBytes", { fn: "posix.procTreeRssBytes", argTypes: [F64], result: F64 }],
+  ["posixProcessTableRaw", { fn: "posix.processTableRaw", argTypes: [BYTES_U8], result: F64 }],
   ["posixWaitFdOrPidExit", { fn: "posix.waitFdOrPidExit", argTypes: [F64, F64, F64], result: F64 }],
   ["posixSignalLatchInstall", { fn: "posix.signalLatchInstall", argTypes: [], result: F64 }],
   ["posixSignalLatchPoll", { fn: "posix.signalLatchPoll", argTypes: [F64], result: F64 }],

@@ -19744,6 +19744,9 @@ double scr_posix_host_available_memory_bytes(void) {
 double scr_posix_proc_tree_rss_bytes(double root_pid) {
   (void)root_pid; return 0.0;
 }
+double scr_posix_process_table_raw(ScrBytes *dst) {
+  (void)dst; return -(double)ENOSYS;
+}
 double scr_posix_wait_fd_or_pid_exit(double fd, double pid, double timeout_ms) {
   (void)fd; (void)pid; (void)timeout_ms; return -(double)ENOSYS;
 }
@@ -22169,6 +22172,207 @@ double scr_posix_proc_tree_rss_bytes(double root_pid_d) {
 #else
   return 0.0;
 #endif
+}
+
+static bool scr_posix_ptab_append_row(
+    ScrBytes *dst,
+    size_t *total_out,
+    bool *overflow_out,
+    int32_t pid,
+    int32_t ppid,
+    int32_t pgid,
+    char state,
+    uint64_t cpu_ns,
+    const char *comm,
+    size_t comm_len) {
+  if (*overflow_out) return false;
+  char line[512];
+  int hdr = snprintf(line, sizeof line, "%d\t%d\t%d\t%c\t%" PRIu64 "\t",
+                     pid, ppid, pgid, state ? state : '?', cpu_ns);
+  if (hdr <= 0 || (size_t)hdr >= sizeof line - 2) return false;
+  size_t pos = (size_t)hdr;
+  size_t max_comm = sizeof line - 2 - pos;
+  if (comm_len > max_comm) comm_len = max_comm;
+  for (size_t i = 0; i < comm_len; i++) {
+    unsigned char ch = (unsigned char)comm[i];
+    if (ch == 0) break;
+    line[pos++] = (ch == '\t' || ch == '\n' || ch == '\r') ? ' ' : (char)ch;
+  }
+  line[pos++] = '\n';
+  if (*total_out > (size_t)INT32_MAX - pos) {
+    *overflow_out = true;
+    return false;
+  }
+  if (dst->len > 0 && *total_out + pos <= dst->len) {
+    scr_bytes_write(dst, *total_out, line, pos);
+  }
+  *total_out += pos;
+  return true;
+}
+
+#if defined(__APPLE__)
+static char scr_posix_darwin_proc_state(uint32_t pbi_status) {
+  switch (pbi_status) {
+    case SZOMB: return 'Z';
+    case SSTOP: return 'T';
+    case SRUN: return 'R';
+    case SIDL: return 'I';
+    case SSLEEP: return 'S';
+    default: return 'S';
+  }
+}
+#elif defined(__linux__)
+static bool scr_posix_linux_is_digits(const char *s) {
+  if (!s || !s[0]) return false;
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    if (*p < '0' || *p > '9') return false;
+  }
+  return true;
+}
+
+static bool scr_posix_linux_parse_stat_row(
+    const char *buf,
+    size_t len,
+    uint64_t ns_per_tick,
+    int32_t *ppid_out,
+    int32_t *pgid_out,
+    char *state_out,
+    uint64_t *cpu_ns_out,
+    const char **comm_out,
+    size_t *comm_len_out) {
+  const char *open_p = memchr(buf, '(', len);
+  if (!open_p) return false;
+  const char *close_p = NULL;
+  for (size_t i = len; i > (size_t)(open_p - buf); i--) {
+    if (buf[i - 1] == ')') { close_p = buf + (i - 1); break; }
+  }
+  if (!close_p || close_p <= open_p) return false;
+  const char *p = close_p + 1;
+  const char *end = buf + len;
+  while (p < end && (*p == ' ' || *p == '\t')) p++;
+  if (p >= end) return false;
+  char state = *p++;
+  int64_t fields[12];
+  for (int fi = 0; fi < 12; fi++) {
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    if (p >= end) return false;
+    bool neg = false;
+    if (*p == '-') { neg = true; p++; }
+    if (p >= end || *p < '0' || *p > '9') return false;
+    uint64_t v = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+      v = v * 10 + (uint64_t)(*p - '0');
+      p++;
+    }
+    fields[fi] = neg ? -(int64_t)v : (int64_t)v;
+  }
+  *state_out = state;
+  *ppid_out = (int32_t)fields[0];
+  *pgid_out = (int32_t)fields[1];
+  uint64_t utime = fields[10] > 0 ? (uint64_t)fields[10] : 0;
+  uint64_t stime = fields[11] > 0 ? (uint64_t)fields[11] : 0;
+  *cpu_ns_out = (utime + stime) * ns_per_tick;
+  *comm_out = open_p + 1;
+  *comm_len_out = (size_t)(close_p - (open_p + 1));
+  return true;
+}
+#endif
+
+double scr_posix_process_table_raw(ScrBytes *dst) {
+  if (!dst || dst->elem != SCR_BYTES_U8) return -(double)EINVAL;
+  size_t total = 0;
+  bool overflow = false;
+#if defined(__APPLE__)
+  int n_bytes = proc_listallpids(NULL, 0);
+  if (n_bytes <= 0) return -(double)(errno ? errno : EIO);
+  size_t cap = (size_t)n_bytes / sizeof(pid_t) + 64;
+  pid_t *pids = (pid_t *)malloc(cap * sizeof(pid_t));
+  if (!pids) return -(double)ENOMEM;
+  int count = proc_listallpids(pids, (int)(cap * sizeof(pid_t)));
+  if (count < 0) {
+    int err = errno ? errno : EIO;
+    free(pids);
+    return -(double)err;
+  }
+  if ((size_t)count > cap) count = (int)cap;
+  mach_timebase_info_data_t tb = { 1, 1 };
+  mach_timebase_info(&tb);
+  for (int i = 0; i < count; i++) {
+    pid_t pid = pids[i];
+    if (pid <= 0) continue;
+    struct proc_taskallinfo all;
+    memset(&all, 0, sizeof all);
+    int r = proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0, &all, (int)sizeof all);
+    if (r == (int)sizeof all) {
+      uint64_t ticks = all.ptinfo.pti_total_user + all.ptinfo.pti_total_system;
+      uint64_t cpu_ns = (tb.denom > 0)
+          ? (uint64_t)(((__uint128_t)ticks * (uint64_t)tb.numer) / (uint64_t)tb.denom)
+          : ticks;
+      const char *comm = all.pbsd.pbi_name[0] ? all.pbsd.pbi_name : all.pbsd.pbi_comm;
+      size_t comm_max = all.pbsd.pbi_name[0] ? sizeof all.pbsd.pbi_name : sizeof all.pbsd.pbi_comm;
+      size_t comm_len = strnlen(comm, comm_max);
+      scr_posix_ptab_append_row(
+          dst, &total, &overflow,
+          (int32_t)pid, (int32_t)all.pbsd.pbi_ppid, (int32_t)all.pbsd.pbi_pgid,
+          scr_posix_darwin_proc_state(all.pbsd.pbi_status), cpu_ns, comm, comm_len);
+    } else {
+      struct proc_bsdinfo bsd;
+      memset(&bsd, 0, sizeof bsd);
+      if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, (int)sizeof bsd) == (int)sizeof bsd) {
+        const char *comm = bsd.pbi_name[0] ? bsd.pbi_name : bsd.pbi_comm;
+        size_t comm_max = bsd.pbi_name[0] ? sizeof bsd.pbi_name : sizeof bsd.pbi_comm;
+        size_t comm_len = strnlen(comm, comm_max);
+        scr_posix_ptab_append_row(
+            dst, &total, &overflow,
+            (int32_t)pid, (int32_t)bsd.pbi_ppid, (int32_t)bsd.pbi_pgid,
+            scr_posix_darwin_proc_state(bsd.pbi_status), 0, comm, comm_len);
+      }
+    }
+    if (overflow) break;
+  }
+  free(pids);
+#elif defined(__linux__)
+  DIR *dir = opendir("/proc");
+  if (!dir) return -(double)(errno ? errno : EIO);
+  long clk = sysconf(_SC_CLK_TCK);
+  uint64_t ns_per_tick = (clk > 0) ? (1000000000ULL / (uint64_t)clk) : 10000000ULL;
+  struct dirent *ent;
+  while ((ent = readdir(dir)) != NULL) {
+    if (!scr_posix_linux_is_digits(ent->d_name)) continue;
+    char path[64];
+    int n = snprintf(path, sizeof path, "/proc/%s/stat", ent->d_name);
+    if (n <= 0 || (size_t)n >= sizeof path) continue;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) continue;
+    char buf[1024];
+    ssize_t nr = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (nr <= 0) continue;
+    buf[nr] = '\0';
+    int32_t ppid = 0, pgid = 0;
+    char state = '?';
+    uint64_t cpu_ns = 0;
+    const char *comm = NULL;
+    size_t comm_len = 0;
+    if (!scr_posix_linux_parse_stat_row(
+            buf, (size_t)nr, ns_per_tick,
+            &ppid, &pgid, &state, &cpu_ns, &comm, &comm_len)) {
+      continue;
+    }
+    int32_t pid = (int32_t)strtol(ent->d_name, NULL, 10);
+    scr_posix_ptab_append_row(
+        dst, &total, &overflow,
+        pid, ppid, pgid, state, cpu_ns, comm, comm_len);
+    if (overflow) break;
+  }
+  closedir(dir);
+#else
+  return -(double)ENOSYS;
+#endif
+  if (overflow) return -(double)ERANGE;
+  if (dst->len == 0) return (double)total;
+  if (total > dst->len) return -(double)ERANGE;
+  return (double)total;
 }
 
 static bool scr_posix_waitid_is_exited(const siginfo_t *si, int32_t pid) {

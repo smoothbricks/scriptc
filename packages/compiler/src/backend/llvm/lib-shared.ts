@@ -939,6 +939,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "posix.waitPidRusage": "scr_posix_wait_pid_rusage",
   "posix.hostAvailableMemoryBytes": "scr_posix_host_available_memory_bytes",
   "posix.procTreeRssBytes": "scr_posix_proc_tree_rss_bytes",
+  "posix.processTableRaw": "scr_posix_process_table_raw",
   "posix.waitFdOrPidExit": "scr_posix_wait_fd_or_pid_exit",
   "posix.signalLatchInstall": "scr_posix_signal_latch_install",
   "posix.signalLatchPoll": "scr_posix_signal_latch_poll",

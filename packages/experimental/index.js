@@ -361,6 +361,9 @@ export function posixHostAvailableMemoryBytes() {
 export function posixProcTreeRssBytes(_rootPid) {
   return noPosixIntrinsic("posixProcTreeRssBytes");
 }
+export function posixProcessTableRaw(_dst) {
+  return noPosixIntrinsic("posixProcessTableRaw");
+}
 export function posixWaitFdOrPidExit(_fd, _pid, _timeoutMs) {
   return noPosixIntrinsic("posixWaitFdOrPidExit");
 }

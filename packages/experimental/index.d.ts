@@ -707,6 +707,8 @@ export declare function posixWaitPidRusage(
 export declare function posixHostAvailableMemoryBytes(): NoThrow<number>;
 /** Returns total live RSS / physical footprint in bytes for `rootPid` and all descendants (bounded BFS up to 1024 PIDs; `libproc` `proc_listchildpids` + `proc_pid_rusage` on Darwin; `/proc/<pid>/task/<tid>/children` + `/proc/<pid>/status` `VmRSS` on Linux), or `0` if invalid/gone/unsupported. */
 export declare function posixProcTreeRssBytes(rootPid: Int32): NoThrow<number>;
+/** Snapshots the host process table directly from the kernel (`libproc` on Darwin, `/proc/<pid>/stat` on Linux — zero subprocesses) into `dst` as newline-delimited TSV rows `<pid>\t<ppid>\t<pgid>\t<state>\t<cpu_ns>\t<comm>\n`. When `dst.length === 0`, returns required byte length `>= 0`; returns bytes written on success, `-ERANGE` if `0 < dst.length < required`, or `-errno`. */
+export declare function posixProcessTableRaw(dst: Uint8Array): NoThrow<Int32>;
 /** Event-driven combined wait until `fd` is readable/HUP/ERR/NVAL, direct child `pid` exits (without reaping), or `timeoutMs` elapses. Returns bitmask (`1` = fd ready, `2` = child exited, `3` = both, `0` = timeout) or `-errno`. */
 export declare function posixWaitFdOrPidExit(
   fd: PosixFd,
