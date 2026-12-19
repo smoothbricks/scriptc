@@ -120,10 +120,16 @@ export function emitBytesIndex(
   // The exact integer, or a wide view that always equals the double (such
   // as `i + 1` of a speculated counter). A caller that already computed the
   // wide form for the same value passes it instead of converting twice.
-  const exact =
-    wideExact !== undefined
-      ? wideExact
-      : alwaysExactInteger(host, value, exactInteger(host, value, expr));
+  const integer = wideExact !== undefined ? null : exactInteger(host, value, expr);
+  // Use one address representation for proven nonnegative indices. Mixing sign
+  // and zero extensions can hide adjacent addresses from the target combiner.
+  if (inBounds && integer?.type === "i32" && integer.range.min >= 0) {
+    if (host.sizeType === "i32") return integer.name;
+    const wide = B.tmp();
+    B.line(`${wide} = zext i32 ${integer.name} to i64`);
+    return wide;
+  }
+  const exact = wideExact !== undefined ? wideExact : alwaysExactInteger(host, value, integer);
   if (inBounds && exact !== null) {
     if (host.sizeType === "i64") return exact;
     const narrow = B.tmp();
@@ -566,9 +572,19 @@ function emitScopedBytesGet(
   // (whose integer view the NaN phi would hide) and skip the dead block. The
   // wide index is computed once and handed to the load, so one conversion
   // serves the decision and the access.
-  const wide = inBounds
-    ? alwaysExactInteger(host, index, exactInteger(host, index, expr))
-    : undefined;
+  let wide: string | null | undefined = undefined;
+  if (inBounds) {
+    const integer = exactInteger(host, index, expr);
+    if (host.sizeType === "i64" && integer?.type === "i32" && integer.range.min >= 0) {
+      const z = B.tmp();
+      B.line(`${z} = zext i32 ${integer.name} to i64`);
+      wide = z;
+    } else if (host.sizeType === "i32" && integer?.type === "i32" && integer.range.min >= 0) {
+      wide = undefined;
+    } else {
+      wide = alwaysExactInteger(host, index, integer);
+    }
+  }
   if (!invalidNaN)
     return emitBytesLoad(host, elem, receiver, index, expr, inBounds, undefined, owned, wide);
   if (inBounds && (wide != null || host.currentCheckFree)) {
