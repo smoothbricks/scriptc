@@ -1,5 +1,6 @@
 import { expect, test } from "vitest";
 import {
+  canonicalizeTargetCpu,
   darwinArm64Cpu,
   hostTargetCpu,
   isTargetCpuOption,
@@ -66,7 +67,7 @@ test("the option accepts x86-64 levels, ARM64 CPUs, and native", () => {
 test("ARM64 CPU names validate target architecture and host brand detection", () => {
   expect(darwinArm64Cpu("Apple M1")).toBe("apple-m1");
   expect(darwinArm64Cpu("Apple M2 Pro")).toBe("apple-m2");
-  expect(darwinArm64Cpu("Apple M3 Max")).toBe("apple-m3");
+  expect(darwinArm64Cpu("Apple M3 Max")).toBe("apple-m2");
   expect(darwinArm64Cpu("Apple M4 Ultra")).toBe("apple-m4");
   expect(darwinArm64Cpu("Apple M5 Max")).toBe("apple-m5");
   expect(darwinArm64Cpu("Intel Core i9")).toBeNull();
@@ -99,4 +100,37 @@ test("a wasm32-wasi build may require SIMD128, as a target feature of the generi
     "--target-cpu=simd128 requires a wasm32-wasi target",
   );
   expect(targetCpuTargetRefusal("x86-64-v3", "wasi", "wasm32")).not.toBeNull();
+});
+
+test("ISA equivalence canonicalization collapses apple-m3 to apple-m2 and keeps distinct classes separate", () => {
+  expect(canonicalizeTargetCpu(undefined)).toBeUndefined();
+  expect(canonicalizeTargetCpu("baseline")).toBe("baseline");
+  expect(canonicalizeTargetCpu("apple-m3")).toBe("apple-m2");
+
+  for (const cpu of [
+    "apple-m1",
+    "apple-m2",
+    "apple-m4",
+    "apple-m5",
+    "x86-64-v2",
+    "x86-64-v3",
+    "x86-64-v4",
+    "neoverse-n1",
+    "neoverse-n2",
+    "neoverse-v1",
+    "neoverse-v2",
+    "simd128",
+  ] as const) {
+    expect(canonicalizeTargetCpu(cpu)).toBe(cpu);
+  }
+
+  expect(darwinArm64Cpu("Apple M1 Max")).toBe("apple-m1");
+  expect(darwinArm64Cpu("Apple M2 Max")).toBe("apple-m2");
+  expect(darwinArm64Cpu("Apple M3 Max")).toBe("apple-m2");
+  expect(darwinArm64Cpu("Apple M4 Max")).toBe("apple-m4");
+  expect(darwinArm64Cpu("Apple M5 Max")).toBe("apple-m5");
+
+  expect(targetCpuKeyParts("apple-m3")).toEqual(["target-cpu-apple-m2"]);
+  expect(targetCpuAttribute("apple-m3")).toBe(' "target-cpu"="apple-m2"');
+  expect(targetCpuField("apple-m3")).toEqual({ targetCpu: "apple-m2" });
 });

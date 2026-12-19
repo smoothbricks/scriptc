@@ -93,6 +93,16 @@ export function isTargetCpuOption(value: unknown): value is TargetCpu | "native"
   return typeof value === "string" && TARGET_CPU_OPTIONS.includes(value);
 }
 
+/** Collapses ISA-identical target CPUs to their lowest canonical class so
+ * equivalent hardware shares builds and cache entries. Under pinned LLVM
+ * 23.1.3, `apple-m2` and `apple-m3` share the exact same ISA feature set
+ * (`+BF16 +BTI +FRINT +I8MM`), while `apple-m1`, `apple-m2`, `apple-m4`,
+ * `apple-m5`, `x86-64-v2..v4`, and `neoverse-n1..v2` remain distinct. */
+export function canonicalizeTargetCpu(cpu: TargetCpu | undefined): TargetCpu | undefined {
+  if (cpu === "apple-m3") return "apple-m2";
+  return cpu;
+}
+
 /** The CPU features each level adds to the one below it, as Linux names
  * them in /proc/cpuinfo (`pni` is SSE3, `abm` includes LZCNT). */
 const LEVEL_FLAGS: readonly [X86TargetCpu, readonly string[]][] = [
@@ -148,8 +158,7 @@ export function darwinArm64Cpu(brandString: string): Arm64TargetCpu | null {
     const gen = Number(m[1]);
     if (gen >= 5) return "apple-m5";
     if (gen === 4) return "apple-m4";
-    if (gen === 3) return "apple-m3";
-    if (gen === 2) return "apple-m2";
+    if (gen === 3 || gen === 2) return "apple-m2";
     if (gen === 1) return "apple-m1";
   }
   const a = /\bApple\s+A(\d+)\b/i.exec(brandString);
@@ -230,7 +239,8 @@ export function hostTargetCpu(
 /** Cache-key parts for a target CPU; empty for the baseline so existing
  * keys are unchanged. */
 export function targetCpuKeyParts(cpu: TargetCpu | undefined): string[] {
-  return cpu === undefined || cpu === "baseline" ? [] : [`target-cpu-${cpu}`];
+  const canonical = canonicalizeTargetCpu(cpu);
+  return canonical === undefined || canonical === "baseline" ? [] : [`target-cpu-${canonical}`];
 }
 
 /** The function attribute that makes LLVM generate code for the CPU, or
@@ -238,13 +248,17 @@ export function targetCpuKeyParts(cpu: TargetCpu | undefined): string[] {
  * generic CPU: LLVM unites the features of a module's functions and records
  * them in the object's target features section, which the linker reads. */
 export function targetCpuAttribute(cpu: TargetCpu | undefined): string {
-  if (cpu === undefined || cpu === "baseline") return "";
-  return isWasmTargetCpu(cpu) ? ` "target-features"="+${cpu}"` : ` "target-cpu"="${cpu}"`;
+  const canonical = canonicalizeTargetCpu(cpu);
+  if (canonical === undefined || canonical === "baseline") return "";
+  return isWasmTargetCpu(canonical)
+    ? ` "target-features"="+${canonical}"`
+    : ` "target-cpu"="${canonical}"`;
 }
 
 /** The options field for a CPU: omitted for the baseline. */
 export function targetCpuField(cpu: TargetCpu | undefined): { targetCpu?: TargetCpu } {
-  return cpu === undefined || cpu === "baseline" ? {} : { targetCpu: cpu };
+  const canonical = canonicalizeTargetCpu(cpu);
+  return canonical === undefined || canonical === "baseline" ? {} : { targetCpu: canonical };
 }
 
 /** Cache-key parts for a dispatching build: the tiers it carries. */
