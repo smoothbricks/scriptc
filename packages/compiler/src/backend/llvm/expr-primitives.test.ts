@@ -978,3 +978,77 @@ export function signedAbsInt(x: Int32): Int32 {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("32-bit sizeType keeps proven nonnegative in-bounds reads branchless without checkFree", () => {
+  const buf: IrExpr = { kind: "varRef", localId: "buf", type: BYTES_U8, loc };
+  const rawIdx: IrExpr = { kind: "varRef", localId: "raw", type: F64, loc };
+  const idxRef: IrExpr = { kind: "varRef", localId: "idx", type: F64, loc };
+  const masked: IrExpr = {
+    kind: "bin",
+    op: "&",
+    left: rawIdx,
+    right: { kind: "numLit", value: 7, type: F64, loc },
+    type: F64,
+    loc,
+  };
+  const len: IrExpr = {
+    kind: "bytesIntrinsic",
+    method: "length",
+    receiver: buf,
+    args: [],
+    type: F64,
+    loc,
+  };
+  const read: IrExpr = {
+    kind: "bytesIntrinsic",
+    method: "get",
+    receiver: buf,
+    args: [idxRef],
+    type: F64,
+    invalidNaN: true,
+    loc,
+  };
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "__main",
+    functions: [
+      { name: "__main", params: [], returnType: VOID, locals: [], body: [], loc },
+      {
+        name: "readI32NonNeg",
+        params: [
+          { name: "buf", localId: "buf", type: BYTES_U8 },
+          { name: "raw", localId: "raw", type: F64 },
+        ],
+        returnType: F64,
+        locals: [
+          { id: "buf", name: "buf", type: BYTES_U8, mutable: false },
+          { id: "raw", name: "raw", type: F64, mutable: false },
+          { id: "idx", name: "idx", type: F64, mutable: false },
+        ],
+        loc,
+        body: [
+          { kind: "varDecl", localId: "idx", init: masked, loc },
+          {
+            kind: "if",
+            cond: { kind: "bin", op: "<", left: idxRef, right: len, type: BOOL, loc },
+            then: [{ kind: "return", value: read, loc }],
+            else_: [{ kind: "return", value: { kind: "numLit", value: 0, type: F64, loc }, loc }],
+            loc,
+          },
+        ],
+      },
+    ],
+  };
+  const llvm = emitLlvmModule(mod, { pointerBits: 32 });
+  const body = /^define internal [^\n]*@sc_[bf]+_readI32NonNeg(?:\.i32)?\([^]*?^}/m.exec(llvm)![0];
+  expect(body).not.toContain("bytes.read.invalid");
+  expect(body).not.toContain("0x7FF8000000000000");
+  const idxLoad =
+    /(%\w+) = load i32, ptr %sc_l_idx\n\s+%\w+ = sitofp i32 \1 to double\n\s+%\w+ = getelementptr inbounds i8, ptr %\w+, i32 \1\b/.exec(
+      body,
+    );
+  expect(idxLoad).not.toBeNull();
+  expect(body).not.toContain(`zext i32 ${idxLoad![1]} to i64`);
+  expect(body).not.toContain(`sext i32 ${idxLoad![1]} to i64`);
+});

@@ -114,9 +114,11 @@ export function emitBytesIndex(
   skipInvalid?: string,
   inBounds = false,
   wideExact?: string | null,
+  exactNonNegI32?: string,
 ): string {
   const B = host.B;
   const index = value.name;
+  if (inBounds && exactNonNegI32 !== undefined && host.sizeType === "i32") return exactNonNegI32;
   // The exact integer, or a wide view that always equals the double (such
   // as `i + 1` of a speculated counter). A caller that already computed the
   // wide form for the same value passes it instead of converting twice.
@@ -573,22 +575,47 @@ function emitScopedBytesGet(
   // wide index is computed once and handed to the load, so one conversion
   // serves the decision and the access.
   let wide: string | null | undefined = undefined;
+  let exactNonNegI32: string | undefined = undefined;
   if (inBounds) {
     const integer = exactInteger(host, index, expr);
-    if (host.sizeType === "i64" && integer?.type === "i32" && integer.range.min >= 0) {
-      const z = B.tmp();
-      B.line(`${z} = zext i32 ${integer.name} to i64`);
-      wide = z;
-    } else if (host.sizeType === "i32" && integer?.type === "i32" && integer.range.min >= 0) {
-      wide = undefined;
+    if (integer?.type === "i32" && integer.range.min >= 0) {
+      if (host.sizeType === "i64") {
+        const z = B.tmp();
+        B.line(`${z} = zext i32 ${integer.name} to i64`);
+        wide = z;
+      } else {
+        exactNonNegI32 = integer.name;
+      }
     } else {
       wide = alwaysExactInteger(host, index, integer);
     }
   }
   if (!invalidNaN)
-    return emitBytesLoad(host, elem, receiver, index, expr, inBounds, undefined, owned, wide);
-  if (inBounds && (wide != null || host.currentCheckFree)) {
-    const loaded = emitBytesLoad(host, elem, receiver, index, expr, true, undefined, owned, wide);
+    return emitBytesLoad(
+      host,
+      elem,
+      receiver,
+      index,
+      expr,
+      inBounds,
+      undefined,
+      owned,
+      wide,
+      exactNonNegI32,
+    );
+  if (inBounds && (wide != null || exactNonNegI32 !== undefined || host.currentCheckFree)) {
+    const loaded = emitBytesLoad(
+      host,
+      elem,
+      receiver,
+      index,
+      expr,
+      true,
+      undefined,
+      owned,
+      wide,
+      exactNonNegI32,
+    );
     if (loaded.uint32 === undefined) return { ...loaded, ordered: "true" };
     const signed = elem === "i8" || elem === "i16" || elem === "i32";
     const integer = B.tmp();
@@ -599,7 +626,18 @@ function emitScopedBytesGet(
   // storage and reads as NaN — ToNumber of Node's undefined.
   const invalid = B.newLabel("bytes.read.invalid");
   const done = B.newLabel("bytes.read.done");
-  const loaded = emitBytesLoad(host, elem, receiver, index, expr, inBounds, invalid, owned, wide);
+  const loaded = emitBytesLoad(
+    host,
+    elem,
+    receiver,
+    index,
+    expr,
+    inBounds,
+    invalid,
+    owned,
+    wide,
+    exactNonNegI32,
+  );
   const ok = B.newLabel("bytes.read.ok");
   B.br(ok);
   B.startBlock(ok);
@@ -670,16 +708,35 @@ function emitBytesLoad(
   invalid: string | undefined,
   owned: boolean,
   wideExact?: string | null,
+  exactNonNegI32?: string,
 ): LlValue {
   // `owned`: an enclosing version guard proved the view thread-owned.
   if (host.mod.workers && !owned && !plainSharedElement(host, elem, expr)) {
-    const idx = emitBytesIndex(host, receiver, index, expr, invalid, inBounds, wideExact);
+    const idx = emitBytesIndex(
+      host,
+      receiver,
+      index,
+      expr,
+      invalid,
+      inBounds,
+      wideExact,
+      exactNonNegI32,
+    );
     return emitSharedOrLocalLoad(host, elem, receiver, idx);
   }
   // The header is immutable, so the data pointer loads beside the length,
   // ahead of the bounds branch: an unconditional load LICM can hoist.
   const data = host.emitBytesData(receiver);
-  const idx = emitBytesIndex(host, receiver, index, expr, invalid, inBounds, wideExact);
+  const idx = emitBytesIndex(
+    host,
+    receiver,
+    index,
+    expr,
+    invalid,
+    inBounds,
+    wideExact,
+    exactNonNegI32,
+  );
   return emitBytesLoadAt(host, elem, data, idx);
 }
 
