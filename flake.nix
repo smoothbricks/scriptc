@@ -1016,14 +1016,14 @@
             const tsMap = {
               "linux-x64-gnu": "@typescript/typescript-linux-x64/package.json",
               "linux-arm64-gnu": "@typescript/typescript-linux-arm64/package.json",
-              "darwin-arm64": "@typescript/typescript-darwin-arm64/package.json",
-              "darwin-x64": "@typescript/typescript-darwin-x64/package.json",
+              "macos-arm64": "@typescript/typescript-darwin-arm64/package.json",
+              "macos-x64": "@typescript/typescript-darwin-x64/package.json",
             };
             const tscTsMap = {
               "linux-x64-gnu": "@tsc-ts/linux-x64-gnu/package.json",
               "linux-arm64-gnu": "@tsc-ts/linux-arm64-gnu/package.json",
-              "darwin-arm64": "@tsc-ts/darwin-arm64/package.json",
-              "darwin-x64": "@tsc-ts/darwin-x64/package.json",
+              "macos-arm64": "@tsc-ts/darwin-arm64/package.json",
+              "macos-x64": "@tsc-ts/darwin-x64/package.json",
             };
             const tsDir = path.dirname(req.resolve(tsMap[targetName]));
             const tscTsDir = path.dirname(req.resolve(tscTsMap[targetName]));
