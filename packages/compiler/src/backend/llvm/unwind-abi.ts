@@ -495,13 +495,12 @@ export function bridgePlainUnwindCalls(
     }
   }
   for (const name of invoked) if (!raisers.has(name) && testsFlag.has(name)) violations.add(name);
-  // Every mention of a raising function outside its `define` line, other
-  // than as the callee of a call or invoke, found with indexOf.
-  for (let p = 0; p < partChunks.length; p++) {
+  if (violations.size > 0) throw new UnwindAbiViolation(violations);
+  const scanPartViolations = (p: number, outViolations: Set<string>): void => {
     const chunks = partChunks[p]!;
     for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
       const chunk = chunks[cIdx]!;
-      for (let at = chunk.indexOf("@"); at >= 0;) {
+      for (let at = chunk.indexOf("@"); at >= 0; ) {
         let end = at + 1;
         while (end < chunk.length && isNameCode(chunk.charCodeAt(end))) end++;
         const next = chunk.indexOf("@", end);
@@ -517,13 +516,12 @@ export function bridgePlainUnwindCalls(
             !line.startsWith("define ") &&
             !(/(?:call|invoke) [^@]*$/.test(line) && chunk.charAt(end) === "(")
           )
-            violations.add(flatText(name));
+            outViolations.add(flatText(name));
         }
         at = next;
       }
     }
-  }
-  if (violations.size > 0) throw new UnwindAbiViolation(violations);
+  };
   let personality = false;
   let resumes = false;
   const rewritePart = (
@@ -674,6 +672,8 @@ export function bridgePlainUnwindCalls(
   let out: TextPart[];
   const useWorkers = fork !== undefined && workers !== undefined && workers >= 2 && parts.length >= 64;
   if (!useWorkers) {
+    for (let p = 0; p < partChunks.length; p++) scanPartViolations(p, violations);
+    if (violations.size > 0) throw new UnwindAbiViolation(violations);
     const counterRef = { n: 0 };
     const flags = { personality: false, resumes: false };
     out = parts.map((part, p) => rewritePart(part, p, "", counterRef, flags));
@@ -716,9 +716,11 @@ export function bridgePlainUnwindCalls(
           let code = 1;
           try {
             const flags = { personality: false, resumes: false };
+            const localViolations = new Set<string>();
             const changedIdx: number[] = [];
             const changedTexts: string[] = [];
             for (let p = start; p < end; p++) {
+              scanPartViolations(p, localViolations);
               const counterRef = { n: 0 };
               const next = rewritePart(parts[p]!, p, `p${p}_`, counterRef, flags);
               if (next !== parts[p]!) {
@@ -730,6 +732,7 @@ export function bridgePlainUnwindCalls(
               personality: flags.personality,
               resumes: flags.resumes,
               indices: changedIdx,
+              violations: [...localViolations],
             });
             writeFileSync(join(dir, `${w}.json`), meta);
             if (changedTexts.length > 0)
@@ -752,7 +755,9 @@ export function bridgePlainUnwindCalls(
               personality: boolean;
               resumes: boolean;
               indices: number[];
+              violations: string[];
             };
+            for (const v of meta.violations) violations.add(v);
             if (meta.personality) personality = true;
             if (meta.resumes) resumes = true;
             if (meta.indices.length > 0) {
@@ -775,6 +780,7 @@ export function bridgePlainUnwindCalls(
           const { start, end } = ranges[w]!;
           const flags = { personality: false, resumes: false };
           for (let p = start; p < end; p++) {
+            scanPartViolations(p, violations);
             const counterRef = { n: 0 };
             out[p] = rewritePart(parts[p]!, p, `p${p}_`, counterRef, flags);
           }
@@ -785,6 +791,7 @@ export function bridgePlainUnwindCalls(
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+    if (violations.size > 0) throw new UnwindAbiViolation(violations);
   }
   // The declarations go at the front of the module, as part of its first part.
   let prefix = "";

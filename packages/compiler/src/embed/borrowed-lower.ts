@@ -5,6 +5,8 @@
  * Metadata is returned as compact UTF-8 JSON (`scriptcEmbedCopyMeta`), and
  * emitted LLVM IR parts are streamed directly into caller-owned memory
  * (`scriptcEmbedCopyLlvmAt`) with zero intermediate concatenation copies. */
+import { createHash } from "node:crypto";
+import { statSync } from "node:fs";
 import { SHARE_ENV } from "node:worker_threads";
 import type { Int32 } from "@scriptc/types";
 import { borrowTs7Program } from "../frontend/ts7/program-host.js";
@@ -22,6 +24,8 @@ import { FrontendServices } from "../frontend/services.js";
 import { validateModule } from "../ir/validate.js";
 import { checkContracts, keepsColumnLists } from "../contracts/check.js";
 import { emitLlvmModuleParts, lowRegionTarget } from "../backend/llvm/emitter.js";
+import { directoryUnitStore, unitReuseEnabled } from "../frontend/lowering/unit-reuse.js";
+import { IR_VERSION } from "../ir/serialize.js";
 import { initBodySymbols } from "../backend/llvm/emit-module.js";
 import { setDeclarationRoot } from "../frontend/dts-paths.js";
 import { loadFfiProfile } from "../ffi/ffi-manifest.js";
@@ -817,11 +821,41 @@ export function scriptcEmbedLowerBorrowed(
             initialStreamMode = "general";
           }
         }
+        let unitStore = null;
+        const unitDir = process.env["SCRIPTC_UNIT_STORE_DIR"];
+        if (unitDir && unitReuseEnabled() && process.env["SCRIPTC_NO_CACHE"] !== "1") {
+          let execId = "unknown";
+          try {
+            const st = statSync(process.execPath);
+            execId = `${process.execPath}:${st.size}:${Math.trunc(st.mtimeMs)}`;
+          } catch {
+            // ignore
+          }
+          const unitKey = createHash("sha256")
+            .update(
+              JSON.stringify({
+                schema: 1,
+                irVersion: IR_VERSION,
+                entry: req.entryPath,
+                keepExports: req.keepExports === true,
+                threadInstances: req.threadInstances === true,
+                initialStreamMode: initialStreamMode ?? null,
+                targetPlatform: target.platform,
+                ffi: ffiFuncs ?? null,
+                define: req.define ?? null,
+                proofsRequired: provenFacts !== undefined,
+                compiler: execId,
+              }),
+            )
+            .digest("hex");
+          unitStore = directoryUnitStore(unitDir, unitKey, true);
+        }
         const lowered = fe.lower(
           {
             ...(req.keepExports ? { keepExports: true } : {}),
             ...(req.threadInstances === true ? { threadInstances: true } : {}),
             ...(initialStreamMode !== undefined ? { initialStreamMode } : {}),
+            ...(unitStore !== null ? { unitStore } : {}),
             targetPlatform: target.platform,
             ...(ffiFuncs !== undefined ? { ffiImports: ffiFuncs } : {}),
             ...(req.define !== undefined && Object.keys(req.define).length > 0
