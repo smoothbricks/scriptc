@@ -159,12 +159,12 @@ static WCHAR *scr_win_wide_utf8(const char *text, size_t length) {
 #include <sys/socket.h>
 #include <sys/utsname.h>
 #include <sched.h> /* sched_yield, Linux sched_getaffinity */
+#include <inttypes.h> /* PRIu64/SCNu64 for the fixed-width formats every POSIX host prints and scans */
 #include <termios.h>
 #include <unistd.h>
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
 #include <net/if_dl.h>
 #elif defined(__linux__)
-#include <inttypes.h>
 #include <netpacket/packet.h>
 #include <sys/sysinfo.h>
 #endif
