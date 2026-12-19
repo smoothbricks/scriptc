@@ -11,21 +11,39 @@ export const FUNCTION_ENTRY_ALIGNMENT = 64;
  * attribute group and the personality). A definition that already names an
  * alignment keeps it, so aligning text that is already aligned is a no-op. */
 export function alignFunctionText(text: string): string {
-  if (!text.includes("define ")) return text;
-  return text.replace(/^define .*$/gm, (line) => {
-    const open = line.indexOf("(", line.indexOf("@"));
-    if (open < 0) return line;
-    let depth = 0;
-    for (let i = open; i < line.length; i++) {
-      if (line[i] === "(") depth++;
-      else if (line[i] === ")" && --depth === 0) {
-        const rest = line.slice(i + 1);
-        if (/^ align \d+/.test(rest)) return line;
-        return `${line.slice(0, i + 1)} align ${FUNCTION_ENTRY_ALIGNMENT}${rest}`;
+  let pos = text.startsWith("define ") ? 0 : text.indexOf("\ndefine ");
+  if (pos < 0) return text;
+  const pieces: string[] = [];
+  let cursor = 0;
+  let changed = false;
+  while (pos >= 0) {
+    const lineStart = pos === 0 && text.startsWith("define ") ? 0 : pos + 1;
+    const nl = text.indexOf("\n", lineStart);
+    const lineEnd = nl < 0 ? text.length : nl;
+    const at = text.indexOf("@", lineStart);
+    const open = at >= 0 && at < lineEnd ? text.indexOf("(", at) : -1;
+    if (open >= 0 && open < lineEnd) {
+      let depth = 0;
+      for (let i = open; i < lineEnd; i++) {
+        const c = text.charCodeAt(i);
+        if (c === 40 /* ( */) depth++;
+        else if (c === 41 /* ) */ && --depth === 0) {
+          const rest = text.slice(i + 1, lineEnd);
+          if (!/^ align \d+/.test(rest)) {
+            pieces.push(text.slice(cursor, i + 1), ` align ${FUNCTION_ENTRY_ALIGNMENT}`);
+            cursor = i + 1;
+            changed = true;
+          }
+          break;
+        }
       }
     }
-    return line;
-  });
+    if (nl < 0) break;
+    pos = text.indexOf("\ndefine ", nl);
+  }
+  if (!changed) return text;
+  pieces.push(text.slice(cursor));
+  return pieces.join("");
 }
 
 /** Adds the entry alignment to every function definition in `parts`. A file

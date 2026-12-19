@@ -42,7 +42,7 @@ export function lowerWorkerMetadata(
   // (the process object's builtin loader lists worker_threads members, and a
   // namespace value lists them for its getter): listing a member is not the
   // program reading it, so it does not decide the fact.
-  if (value !== null && !synthetic) lowerer.workerThreads = true;
+  if (value !== null && !synthetic && member !== "SHARE_ENV") lowerer.workerThreads = true;
   return value;
 }
 

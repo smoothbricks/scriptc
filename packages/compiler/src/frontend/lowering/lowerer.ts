@@ -1470,6 +1470,9 @@ export interface LowerOptions {
   recordSource?: ReadonlyMap<string, UnitRecord> | null | undefined;
   /** Sharded build: receives the records this build makes. */
   recordSink?: Map<string, UnitRecord> | null | undefined;
+  /** Optional initial stream representation hint to avoid wasted stream-flags
+   * re-lowering passes when the caller knows the program uses general streams. */
+  initialStreamMode?: "general" | "dyn" | undefined;
   /** Coverage only: lower the unreached remainder (default true).
    * `--coverage=reached` sets false; the report then has no unreached group,
    * and the aggregates cover the reached statements only. */
@@ -1630,6 +1633,70 @@ export interface DegradedType {
    * written (generator-arrays.ts). */
   generatorArray?: { loc: SrcLoc; type: string };
 }
+
+
+const KINDS_VAR_DECL = new Set<ts.SyntaxKind>([ts.SyntaxKind.VariableDeclaration]);
+const KINDS_FOR_IN = new Set<ts.SyntaxKind>([ts.SyntaxKind.ForInStatement]);
+const KINDS_CALL_OR_NEW = new Set<ts.SyntaxKind>([ts.SyntaxKind.CallExpression, ts.SyntaxKind.NewExpression]);
+const KINDS_IDENTIFIER = new Set<ts.SyntaxKind>([ts.SyntaxKind.Identifier]);
+const KINDS_OP_WIDEN = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.Identifier,
+  ts.SyntaxKind.BinaryExpression,
+  ts.SyntaxKind.PrefixUnaryExpression,
+  ts.SyntaxKind.PostfixUnaryExpression,
+]);
+const KINDS_METHOD_OR_ACCESSOR = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.MethodDeclaration,
+  ts.SyntaxKind.GetAccessor,
+  ts.SyntaxKind.SetAccessor,
+]);
+const KINDS_CLASS_DECL = new Set<ts.SyntaxKind>([ts.SyntaxKind.ClassDeclaration]);
+const KINDS_LAMBDA_OR_FN = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.ArrowFunction,
+  ts.SyntaxKind.FunctionExpression,
+  ts.SyntaxKind.FunctionDeclaration,
+]);
+const KINDS_BINARY = new Set<ts.SyntaxKind>([ts.SyntaxKind.BinaryExpression]);
+const KINDS_DATE_JSON = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.BinaryExpression,
+  ts.SyntaxKind.VariableDeclaration,
+]);
+const KINDS_CONVERSIONS = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.AsExpression,
+  ts.SyntaxKind.TypeAssertionExpression,
+  ts.SyntaxKind.VariableDeclaration,
+  ts.SyntaxKind.PropertyDeclaration,
+  ts.SyntaxKind.Parameter,
+  ts.SyntaxKind.BindingElement,
+  ts.SyntaxKind.BinaryExpression,
+  ts.SyntaxKind.ReturnStatement,
+  ts.SyntaxKind.YieldExpression,
+  ts.SyntaxKind.CallExpression,
+  ts.SyntaxKind.NewExpression,
+  ts.SyntaxKind.PropertyAssignment,
+  ts.SyntaxKind.ArrayLiteralExpression,
+  ts.SyntaxKind.ArrowFunction,
+]);
+const KINDS_FLOW_CONVERSIONS = new Set<ts.SyntaxKind>([
+  ...KINDS_CONVERSIONS,
+  ts.SyntaxKind.ThrowStatement,
+  ts.SyntaxKind.ShorthandPropertyAssignment,
+]);
+const KINDS_SCAN_SITES = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.VariableDeclaration,
+  ts.SyntaxKind.Parameter,
+  ts.SyntaxKind.BinaryExpression,
+  ts.SyntaxKind.CallExpression,
+  ts.SyntaxKind.NewExpression,
+  ts.SyntaxKind.ArrayLiteralExpression,
+  ts.SyntaxKind.DeleteExpression,
+  ts.SyntaxKind.ForOfStatement,
+  ts.SyntaxKind.ForInStatement,
+  ts.SyntaxKind.ArrayBindingPattern,
+  ts.SyntaxKind.PrefixUnaryExpression,
+  ts.SyntaxKind.PostfixUnaryExpression,
+  ts.SyntaxKind.PropertyAccessExpression,
+]);
 
 /** The Lowerer's pass configuration (see lowerToIr). */
 export interface LowererMode {
@@ -2269,7 +2336,11 @@ function lowerToIrWithIslands(
       workerModules,
       externalTypes,
       externalTypeSpecifiersByFile,
-      abortOnStreamFlags: abortReplacedPasses,
+      ...(options.initialStreamMode === "general" || options.initialStreamMode === "dyn"
+        ? { generalNodeStreams: true }
+        : {}),
+      ...(options.initialStreamMode === "dyn" ? { dynNodeStreams: true } : {}),
+      abortOnStreamFlags: abortReplacedPasses && options.initialStreamMode !== "dyn",
       tierMode,
       requireProofs,
       ...(provenFacts !== undefined ? { provenFacts } : {}),
@@ -2329,7 +2400,11 @@ function lowerToIrWithIslands(
             typeClaims,
             ffiBindingSymbols: ffiValidation.symbolsByName,
             ffiErrorSymbols: ffiValidation.errorSymbols,
-            abortOnStreamFlags: abortReplacedPasses,
+            ...(options.initialStreamMode === "general" || options.initialStreamMode === "dyn"
+              ? { generalNodeStreams: true }
+              : {}),
+            ...(options.initialStreamMode === "dyn" ? { dynNodeStreams: true } : {}),
+            abortOnStreamFlags: abortReplacedPasses && options.initialStreamMode !== "dyn",
           });
   }
   for (const d of extraModuleCycleDiags) pushDownEmit.pushDiag(d);
@@ -2385,7 +2460,10 @@ function lowerToIrWithIslands(
   // whole-slot comparison runs after it for those programs (it would
   // otherwise pay for a result the stream pass throws away).
   const pushDownRequest = pushDownEmit.requestedStreamMode();
-  const generalNodeStreams = pushDownRequest !== null;
+  const initGeneralStreams =
+    options.initialStreamMode === "general" || options.initialStreamMode === "dyn";
+  const initDynStreams = options.initialStreamMode === "dyn";
+  const generalNodeStreams = initGeneralStreams || pushDownRequest !== null;
   // SCRIPTC_CHECK_STREAM_MODE reads this off the push-down pass, which that
   // mode lowers to its end; the pass itself may be released by then.
   const pushDownMetUntypedStreamFlow = pushDownEmit.requiresDynNodeStreams;
@@ -2545,7 +2623,7 @@ function lowerToIrWithIslands(
   // Checked-dynamic stream slots (dyn-streams.ts) are a further per-program
   // decision under the general representation: only a program that moves an
   // untyped value into a stream slot lowers again with them.
-  let dynNodeStreams = pushDownRequest !== null && pushDownRequest.dyn;
+  let dynNodeStreams = initDynStreams || (pushDownRequest !== null && pushDownRequest.dyn);
   const streamPass = (dyn: boolean): Lowerer => {
     // The stream pass always replaces the pass the comparison kept, and the
     // whole-slot flag and class values are the only things it reads from
@@ -2626,7 +2704,7 @@ function lowerToIrWithIslands(
     timing(phase, { reachable: reachable.size });
     return general;
   };
-  if (generalNodeStreams) {
+  if (pushDownRequest !== null) {
     const general = streamPass(dynNodeStreams);
     if (!dynNodeStreams && general.requestedStreamMode() !== null) {
       dynNodeStreams = true;
@@ -12516,7 +12594,7 @@ export class Lowerer {
         const global = this.globalOf(node.name);
         if (global && !typeEquals(global.type, widened)) global.type = widened;
         return undefined;
-      });
+      }, KINDS_VAR_DECL);
     }
   }
 
@@ -12572,7 +12650,7 @@ export class Lowerer {
         }
         if (widened !== declared) this.runtimeOptionalBindingTypes.set(symbol, widened);
         return undefined;
-      });
+      }, KINDS_DATE_JSON);
     }
   }
 
@@ -12830,7 +12908,7 @@ export class Lowerer {
           widened.add(symbol);
         }
         return undefined;
-      });
+      }, KINDS_FOR_IN);
     }
     // The propagation below also carries a return the call-argument scan
     // widened (analyzeJsCallArgumentParameters) into the functions that
@@ -13087,7 +13165,7 @@ export class Lowerer {
             this.jsWidenedReturnDecls.add(owner);
         }
         return undefined;
-      });
+      }, KINDS_CALL_OR_NEW);
     }
   }
 
@@ -13346,15 +13424,16 @@ export class Lowerer {
       // too; collect the bindings before the walk so an assignment written
       // before the test (or in a function the test reaches) is covered.
       const truthinessBindings = new Set<ts.Symbol>();
-      ts.walkPreorder(sf, (node) => {
-        if (ts.isIdentifier(node) && this.opinionAt(node, 1345)) {
-          if (voidTruthinessHeldCall(node, this.program) !== null) {
-            const symbol = this.resolveValueSymbol(node);
-            if (symbol !== null) truthinessBindings.add(symbol);
+      if (this.admittedOpinions.length > 0)
+        ts.walkPreorder(sf, (node) => {
+          if (ts.isIdentifier(node) && this.opinionAt(node, 1345)) {
+            if (voidTruthinessHeldCall(node, this.program) !== null) {
+              const symbol = this.resolveValueSymbol(node);
+              if (symbol !== null) truthinessBindings.add(symbol);
+            }
           }
-        }
-        return undefined;
-      });
+          return undefined;
+        }, KINDS_IDENTIFIER);
       ts.walkPreorder(sf, (node) => {
         if (
           ts.isParameter(node) &&
@@ -13748,7 +13827,7 @@ export class Lowerer {
           for (const operand of operatorOperandNodes(node)) widenOperand(operand);
         }
         return undefined;
-      });
+      }, KINDS_OP_WIDEN);
     }
   }
 
@@ -13864,7 +13943,7 @@ export class Lowerer {
           const symbol = symbolOf(node.name);
           if (symbol) functionDeclBySymbol.set(symbol, node);
         }
-      });
+      }, KINDS_METHOD_OR_ACCESSOR);
     }
     for (const info of this.classes.values()) {
       for (const { mName, member } of this.classMethodMembers(info, true)) {
@@ -14328,7 +14407,7 @@ export class Lowerer {
           )
             genericClassMethods.push(member);
         return undefined;
-      });
+      }, KINDS_CLASS_DECL);
     }
     const genericMayBeOptional = (node: ts.Expression): boolean => {
       if (explicitlyNonNull(node)) return false;
@@ -15114,7 +15193,7 @@ export class Lowerer {
           const symbol = symbolOf(node.name);
           if (symbol && nestedFunctionDeclaration(symbol) === node) tsLambdas.push(node);
         }
-      });
+      }, KINDS_LAMBDA_OR_FN);
     }
     /** The primitive result union of a lambda's returns (see
      * optionalPrimitiveResultType), as declared functions record it. */
@@ -15744,27 +15823,41 @@ export class Lowerer {
       // The values' types in one batch: these bodies' reachability is not
       // known yet.
       const typed: ts.Node[] = [];
+      const convNodes: ts.Node[] = [];
       for (const sf of sourceFiles)
-        ts.walkPreorder(sf, (node) => {
-          panicSafe(() => conversions(node, (value) => typed.push(typedNode(value))), undefined);
-          return undefined;
-        });
+        ts.walkPreorder(
+          sf,
+          (node) => {
+            let matched = false;
+            const ok = panicSafe(
+              () => (
+                conversions(node, (value) => {
+                  matched = true;
+                  typed.push(typedNode(value));
+                }),
+                true
+              ),
+              false,
+            );
+            if (matched || !ok) convNodes.push(node);
+            return undefined;
+          },
+          KINDS_CONVERSIONS,
+        );
       this.checker.prefetchClassCollection(typed, []);
-      for (const sf of sourceFiles)
-        ts.walkPreorder(sf, (node) => {
-          // A checker panic hides this conversion's target: any array.
-          const judged = panicSafe(
-            () => (
-              conversions(node, (value, target) => {
-                if (dynamicValue(value)) convert(target());
-              }),
-              true
-            ),
-            false,
-          );
-          if (!judged) keys.add("*");
-          return undefined;
-        });
+      for (const node of convNodes) {
+        // A checker panic hides this conversion's target: any array.
+        const judged = panicSafe(
+          () => (
+            conversions(node, (value, target) => {
+              if (dynamicValue(value)) convert(target());
+            }),
+            true
+          ),
+          false,
+        );
+        if (!judged) keys.add("*");
+      }
       return keys;
     };
     // Element ABIs of the native arrays a value converted to a dynamic type
@@ -15892,11 +15985,15 @@ export class Lowerer {
           flow(node.body as ts.Expression, contextualOrNull(node.body as ts.Expression));
       };
       for (const sf of sourceFiles)
-        ts.walkPreorder(sf, (node) => {
-          // A checker panic hides this conversion: any array.
-          if (!panicSafe(() => (visit(node), true), false)) keys.add("*");
-          return undefined;
-        });
+        ts.walkPreorder(
+          sf,
+          (node) => {
+            // A checker panic hides this conversion: any array.
+            if (!panicSafe(() => (visit(node), true), false)) keys.add("*");
+            return undefined;
+          },
+          KINDS_FLOW_CONVERSIONS,
+        );
       return keys;
     };
     // A receiver typed `any`, `unknown` or an array of either can be a live
@@ -15993,7 +16090,7 @@ export class Lowerer {
                 add(node.left, null);
             }
             return undefined;
-          });
+          }, KINDS_BINARY);
         assignments = found;
       }
       return assignments.get(symbol);
@@ -16279,7 +16376,7 @@ export class Lowerer {
         // its receiver's (widenedType).
         const receiver = widenedReceiver(node);
         if (receiver !== null) values.push(receiver);
-      });
+      }, KINDS_SCAN_SITES);
       this.checker.prefetchCollectionTypes(values);
       scanSites.set(sf, nodes);
       return nodes;
@@ -17506,7 +17603,7 @@ export class Lowerer {
             : this.globalsBySymbol.get(symbol);
           if (global) this.runtimeOptionalGlobals.add(global);
         }
-      });
+      }, KINDS_VAR_DECL);
     }
 
     for (const symbol of optionalSymbols) this.runtimeOptionalAssignedSymbols.add(symbol);
@@ -19011,8 +19108,11 @@ export class Lowerer {
       ]),
     ]);
     const rootWaveStarted = performance.now();
+    const slowInits: { file: string; ms: number; stmts: number }[] = [];
+    const rwTiming = process.env["SCRIPTC_TIMING"] === "1";
     parts.forEach((fp, index) => {
       this.settleStreamRequest();
+      const tf0 = rwTiming ? performance.now() : 0;
       const priority = [2, index] as const;
       const owner = demandOwner(priority);
       initFunctions.push(
@@ -19024,7 +19124,15 @@ export class Lowerer {
           ),
         ),
       );
+      if (rwTiming) {
+        const ms = performance.now() - tf0;
+        if (ms >= 200) slowInits.push({ file: fp.sf.fileName, ms: Math.round(ms), stmts: fp.topStmts.length });
+      }
     });
+    if (rwTiming && slowInits.length > 0) {
+      slowInits.sort((a, b) => b.ms - a.ms);
+      console.error("scriptc root-wave-top " + JSON.stringify(slowInits.slice(0, 15)));
+    }
     this.emitPhase("root-wave", rootWaveStarted);
     // LIBRARY mode's extra reachability roots (LowerOptions.libRoots): the
     // profile-mapped exports are called from outside the graph, so they

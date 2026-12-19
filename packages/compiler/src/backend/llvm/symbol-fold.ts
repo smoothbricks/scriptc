@@ -37,6 +37,10 @@
  * shapes are not special-cased: their bodies fold only when they are
  * instruction-identical, which is exactly when sharing is sound.
  */
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ForkPrimitives } from "./emitter.js";
 import { type TextPart, isFileTextPart, releaseTextParts, textOfPart } from "../../text-parts.js";
 
 type EntityKind = "function" | "global" | "type";
@@ -76,16 +80,17 @@ const FNV_OFFSET = 0x811c9dc5;
 const FNV_PRIME = 0x01000193;
 
 /** Whether `code` may continue an LLVM symbol name. */
+const IS_NAME_CODE = new Uint8Array(128);
+for (let c = 48; c <= 57; c++) IS_NAME_CODE[c] = 1;
+for (let c = 65; c <= 90; c++) IS_NAME_CODE[c] = 1;
+for (let c = 97; c <= 122; c++) IS_NAME_CODE[c] = 1;
+IS_NAME_CODE[45] = 1; // -
+IS_NAME_CODE[36] = 1; // $
+IS_NAME_CODE[46] = 1; // .
+IS_NAME_CODE[95] = 1; // _
+
 function isNameCode(code: number): boolean {
-  return (
-    (code >= 48 && code <= 57) ||
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122) ||
-    code === 45 ||
-    code === 36 ||
-    code === 46 ||
-    code === 95
-  );
+  return code < 128 && IS_NAME_CODE[code] === 1;
 }
 
 /**
@@ -170,29 +175,40 @@ function stripComment(text: string): string {
  * its sigil, so definitions that differ only in the names they use hash the
  * same. */
 function feedNormalized(hash: number, text: string, from: number, to: number): number {
-  const feed = (code: number): number => Math.imul(hash ^ code, FNV_PRIME) >>> 0;
+  let h = hash >>> 0;
   for (let i = from; i < to; i++) {
-    if (text.charCodeAt(i) === 59 /* ; */) {
-      i = Math.min(to, commentEnd(text, i)) - 1;
+    const code = text.charCodeAt(i);
+    if (code === 59 /* ; */) {
+      const nl = text.indexOf("\n", i + 1);
+      i = (nl < 0 || nl > to ? to : nl) - 1;
       continue;
     }
-    if (isStringQuote(text, i)) {
-      const end = Math.min(to, stringEnd(text, i));
-      for (; i < end; i++) hash = feed(text.charCodeAt(i));
+    if (code === 34 /* " */) {
+      const close = text.indexOf('"', i + 1);
+      const nl = text.indexOf("\n", i + 1);
+      let end = close >= 0 && (nl < 0 || close < nl) ? close + 1 : nl < 0 ? text.length : nl;
+      if (end > to) end = to;
+      for (; i < end; i++) h = Math.imul(h ^ text.charCodeAt(i), FNV_PRIME) >>> 0;
       i--;
       continue;
     }
-    const code = text.charCodeAt(i);
-    if ((code === 64 || code === 37) && i + 1 < to && isNameCode(text.charCodeAt(i + 1))) {
-      hash = feed(code);
-      let end = i + 2;
-      while (end < to && isNameCode(text.charCodeAt(end))) end++;
-      i = end - 1;
-      continue;
+    if ((code === 64 || code === 37) && i + 1 < to) {
+      const nc = text.charCodeAt(i + 1);
+      if (nc < 128 && IS_NAME_CODE[nc] === 1) {
+        h = Math.imul(h ^ code, FNV_PRIME) >>> 0;
+        let end = i + 2;
+        while (end < to) {
+          const ec = text.charCodeAt(end);
+          if (ec >= 128 || IS_NAME_CODE[ec] === 0) break;
+          end++;
+        }
+        i = end - 1;
+        continue;
+      }
     }
-    hash = feed(code);
+    h = Math.imul(h ^ code, FNV_PRIME) >>> 0;
   }
-  return hash;
+  return h;
 }
 
 /** A function definition's coarse key: its header without its own name and
@@ -207,65 +223,51 @@ function coarseKey(text: string, entity: Entity): number {
   return feedNormalized(hash, text, entity.headerEnd, entity.end);
 }
 
-const FOLDABLE_LINKAGES = ["internal", "private"];
-const OTHER_LINKAGES = [
-  "external",
-  "available_externally",
-  "weak",
-  "weak_odr",
-  "linkonce",
-  "linkonce_odr",
-  "common",
-  "appending",
-  "extern_weak",
-];
+const RE_FOLDABLE_LINKAGE = /\b(?:internal|private)\b/;
+const RE_OTHER_LINKAGE =
+  /\b(?:external|available_externally|weak|weak_odr|linkonce|linkonce_odr|common|appending|extern_weak)\b/;
+const RE_GLOBAL_EXCLUDED =
+  /\b(?:external|available_externally|weak|weak_odr|linkonce|linkonce_odr|common|appending|extern_weak|section|comdat|thread_local|alias|ifunc)\b/;
+const RE_SECTION_ATTR = /\bsection\s+"/;
+const RE_INTERNAL = /\binternal\b/;
+const RE_EXTERNAL = /\bexternal\b/;
+const RE_CONSTANT = /\bconstant\b/;
+const RE_CYCLE_TYPE_NAME = /^sc_rtrace_[A-Za-z0-9]+\.cyctype$/;
 
-/** The functions a generic instantiation's lowering produces: the instance
- * body and every closure lifted from it (both carry the frontend's `%` name
- * marker), and the record shape helpers such bodies allocate, release, trace,
- * clone and describe. Class and runtime helpers have their own identities and
- * stay specialized: folding them is neither what this tier targets nor safe to
- * assume equal from their text alone. */
 function genericName(name: string): boolean {
-  return /_x25_/.test(name) || /^sc_r(?:new|retain|release|trace|gcfree|clone)_/.test(name);
+  if (name.includes("_x25_")) return true;
+  if (!name.startsWith("sc_r")) return false;
+  return (
+    name.startsWith("sc_rnew_") ||
+    name.startsWith("sc_rretain_") ||
+    name.startsWith("sc_rrelease_") ||
+    name.startsWith("sc_rtrace_") ||
+    name.startsWith("sc_rgcfree_") ||
+    name.startsWith("sc_rclone_")
+  );
 }
 
-/** Whether a function definition's header allows it to join a fold class. */
 function functionFoldable(header: string, name: string): boolean {
   if (!genericName(name)) return false;
   const paren = header.indexOf("(");
   const prefix = paren < 0 ? header : header.slice(0, paren);
-  if (!FOLDABLE_LINKAGES.some((linkage) => new RegExp(`\\b${linkage}\\b`).test(prefix)))
-    return false;
-  if (OTHER_LINKAGES.some((linkage) => new RegExp(`\\b${linkage}\\b`).test(prefix))) return false;
-  // The start-up section and the profile layout place symbols by name, and a
-  // fallback body is an alternative version of another function.
-  return !/\bsection\s+"/.test(header) && !header.includes('"scriptc-fallback"');
+  if (!RE_FOLDABLE_LINKAGE.test(prefix)) return false;
+  if (RE_OTHER_LINKAGE.test(prefix)) return false;
+  return !RE_SECTION_ATTR.test(header) && !header.includes('"scriptc-fallback"');
 }
 
-/** The emitted cycle-collector descriptor of one record shape
- * (`@sc_rtrace_<shape>.cyctype`, scr_rc.h ScrCycType). The runtime fills its id
- * word at registration and reads its kind word only to judge the shape's
- * collection statistics; scr_rc.h records that two types sharing a kind are
- * merely judged together, so a descriptor differing only in that word can
- * serve both. */
 function cycleTypeName(name: string): boolean {
-  return /^sc_rtrace_[A-Za-z0-9]+\.cyctype$/.test(name);
+  return name.startsWith("sc_rtrace_") && name.endsWith(".cyctype") && RE_CYCLE_TYPE_NAME.test(name);
 }
 
-/** Whether a global definition's text allows it to join a fold class: an
- * immutable, module-local constant whose address nothing compares, or an
- * emitted cycle-collector descriptor (whose id word its shape's allocation
- * path reads, and which folding keeps one of). */
 function globalFoldable(definition: string, name: string): boolean {
   const at = definition.indexOf("=");
   if (at < 0) return false;
   const rest = definition.slice(at + 1);
-  if (cycleTypeName(name)) return /\binternal\b/.test(rest) && !/\bexternal\b/.test(rest);
-  if (!FOLDABLE_LINKAGES.some((linkage) => new RegExp(`\\b${linkage}\\b`).test(rest))) return false;
-  if (!/\bconstant\b/.test(rest)) return false;
-  for (const excluded of [...OTHER_LINKAGES, "section", "comdat", "thread_local", "alias", "ifunc"])
-    if (new RegExp(`\\b${excluded}\\b`).test(rest)) return false;
+  if (cycleTypeName(name)) return RE_INTERNAL.test(rest) && !RE_EXTERNAL.test(rest);
+  if (!RE_FOLDABLE_LINKAGE.test(rest)) return false;
+  if (!RE_CONSTANT.test(rest)) return false;
+  if (RE_GLOBAL_EXCLUDED.test(rest)) return false;
   return true;
 }
 
@@ -305,43 +307,62 @@ function bracketDepth(text: string): number {
 }
 
 /** Finds every definition in the module text. */
-function scanDefinitions(text: string): Entity[] {
+function scanDefinitions(text: string, computeKeys = true): Entity[] {
   const out: Entity[] = [];
+  const len = text.length;
   let lineStart = 0;
-  let inFunction = false;
-  let current: Entity | undefined;
-  while (lineStart < text.length) {
-    const nl = text.indexOf("\n", lineStart);
-    const lineEnd = nl < 0 ? text.length : nl;
-    const next = nl < 0 ? text.length + 1 : nl + 1;
-    const line = text.slice(lineStart, lineEnd);
-    if (inFunction) {
-      if (line === "}") {
-        const entity: Entity = { ...current!, end: next };
-        entity.key = coarseKey(text, entity);
-        out.push(entity);
-        inFunction = false;
-        current = undefined;
-      }
-      lineStart = next;
+  while (lineStart < len) {
+    const ch = text.charCodeAt(lineStart);
+    if (ch !== 100 /* d */ && ch !== 64 /* @ */ && ch !== 37 /* % */) {
+      const nl = text.indexOf("\n", lineStart);
+      if (nl < 0) break;
+      lineStart = nl + 1;
       continue;
     }
-    if (line.startsWith("define ")) {
+    const nl = text.indexOf("\n", lineStart);
+    const lineEnd = nl < 0 ? len : nl;
+    const next = nl < 0 ? len + 1 : nl + 1;
+    const line = text.slice(lineStart, lineEnd);
+    if (ch === 100 && line.startsWith("define ")) {
       const at = line.indexOf("@");
       if (at >= 0) {
         const end = nameEndIn(line, at + 1);
-        current = {
-          kind: "function",
-          name: line.slice(at + 1, end),
-          start: lineStart,
-          end: next,
-          nameStart: lineStart + at + 1,
-          nameEnd: lineStart + end,
-          headerEnd: lineEnd,
-          foldable: functionFoldable(line, line.slice(at + 1, end)),
-          key: 0,
-        };
-        inFunction = true;
+        const name = line.slice(at + 1, end);
+        const foldable = functionFoldable(line, name);
+        let bodyPos = next;
+        let closeEnd = -1;
+        while (bodyPos < len) {
+          if (text.charCodeAt(bodyPos) === 125 /* } */ && (bodyPos + 1 === len || text.charCodeAt(bodyPos + 1) === 10)) {
+            closeEnd = bodyPos + 1 === len ? len + 1 : bodyPos + 2;
+            break;
+          }
+          const found = text.indexOf("\n}", bodyPos);
+          if (found < 0) break;
+          const afterBrace = found + 2;
+          if (afterBrace === len || text.charCodeAt(afterBrace) === 10) {
+            closeEnd = afterBrace === len ? len + 1 : afterBrace + 1;
+            break;
+          }
+          bodyPos = afterBrace;
+        }
+        if (closeEnd >= 0) {
+          const entity: Entity = {
+            kind: "function",
+            name,
+            start: lineStart,
+            end: closeEnd,
+            nameStart: lineStart + at + 1,
+            nameEnd: lineStart + end,
+            headerEnd: lineEnd,
+            foldable,
+            key: 0,
+          };
+          if (foldable && computeKeys) entity.key = coarseKey(text, entity);
+          out.push(entity);
+          lineStart = closeEnd;
+          continue;
+        }
+        break;
       }
       lineStart = next;
       continue;
@@ -784,9 +805,105 @@ export function foldSymbolIdenticalBodies(
   addressObserved?: ReadonlySet<string>,
   descriptorTraces?: ReadonlyMap<string, string>,
 ): string {
-  if (debug) return source;
-  const entities = scanDefinitions(source);
-  if (entities.length === 0) return source;
+  const parts = foldSymbolIdenticalBodiesPartsInternal(
+    source,
+    debug,
+    identity,
+    addressObserved,
+    descriptorTraces,
+  );
+  return parts === null ? source : parts.join("");
+}
+
+function foldSymbolIdenticalBodiesPartsInternal(
+  source: string,
+  debug = false,
+  identity?: ReadonlyMap<string, string>,
+  addressObserved?: ReadonlySet<string>,
+  descriptorTraces?: ReadonlyMap<string, string>,
+  fork?: ForkPrimitives,
+  workers?: number,
+): string[] | null {
+  if (debug) return null;
+  const parallelKeys = fork !== undefined && workers !== undefined && workers >= 2;
+  const entities = scanDefinitions(source, !parallelKeys);
+  if (entities.length === 0) return null;
+  if (parallelKeys) {
+    const foldableFns: Entity[] = [];
+    for (const entity of entities) {
+      if (entity.kind === "function" && entity.foldable && !addressObserved?.has(keyOf(entity))) {
+        foldableFns.push(entity);
+      }
+    }
+    const kwCount = Math.min(workers!, 32, Math.floor(foldableFns.length / 16));
+    let keysDone = false;
+    if (kwCount >= 2 && foldableFns.length >= 256) {
+      let totalChars = 0;
+      for (const e of foldableFns) totalChars += e.end - e.start;
+      const target = Math.ceil(totalChars / kwCount);
+      const ranges: { start: number; end: number }[] = [];
+      let rStart = 0;
+      let acc = 0;
+      for (let i = 0; i < foldableFns.length; i++) {
+        acc += foldableFns[i]!.end - foldableFns[i]!.start;
+        if (acc >= target && ranges.length + 1 < kwCount) {
+          ranges.push({ start: rStart, end: i + 1 });
+          rStart = i + 1;
+          acc = 0;
+        }
+      }
+      if (rStart < foldableFns.length) ranges.push({ start: rStart, end: foldableFns.length });
+      if (ranges.length >= 2) {
+        const kDir = mkdtempSync(join(tmpdir(), "scriptc-symkey-"));
+        try {
+          const pids: number[] = [];
+          let failed = false;
+          for (let w = 0; w < ranges.length; w++) {
+            const r = ranges[w]!;
+            const outFile = join(kDir, `k${w}.bin`);
+            const pid = fork!.fork();
+            if (pid < 0) {
+              failed = true;
+              break;
+            }
+            if (pid === 0) {
+              try {
+                const local = new Uint32Array(r.end - r.start);
+                for (let idx = r.start; idx < r.end; idx++) {
+                  local[idx - r.start] = coarseKey(source, foldableFns[idx]!);
+                }
+                writeFileSync(outFile, new Uint8Array(local.buffer, local.byteOffset, local.byteLength));
+                fork!.exit(0);
+              } catch {
+                fork!.exit(1);
+              }
+            }
+            pids.push(pid);
+          }
+          let allOk = !failed;
+          for (const pid of pids) {
+            if (fork!.wait(pid) !== 0) allOk = false;
+          }
+          if (allOk) {
+            for (let w = 0; w < ranges.length; w++) {
+              const r = ranges[w]!;
+              const raw = readFileSync(join(kDir, `k${w}.bin`));
+              const view = new Uint32Array(raw.buffer, raw.byteOffset, raw.byteLength >>> 2);
+              for (let idx = r.start; idx < r.end; idx++) {
+                foldableFns[idx]!.key = view[idx - r.start]!;
+              }
+            }
+            keysDone = true;
+          }
+        } finally {
+          rmSync(kDir, { recursive: true, force: true });
+        }
+      }
+    }
+    if (!keysDone) {
+      for (const e of foldableFns) e.key = coarseKey(source, e);
+    }
+  }
   const table = new Map<string, Entity>();
   for (const entity of entities) {
     const key = keyOf(entity);
@@ -884,22 +1001,115 @@ export function foldSymbolIdenticalBodies(
     const keep = members[0]!.startsWith("%") ? earliest(members) : members[0]!;
     for (const member of members) if (member !== keep) renamed.set(member, keep);
   }
-  if (renamed.size === 0) return source;
+  if (renamed.size === 0) return null;
   // Each renamed symbol's definitions are redundant; the kept name is the
   // class's sorted minimum and is never renamed.
   const dropped: { start: number; end: number }[] = [];
   for (const entity of entities)
     if (renamed.has(keyOf(entity))) dropped.push({ start: entity.start, end: entity.end });
   dropped.sort((a, b) => a.start - b.start);
-  let out = "";
+  const keptSpans: { start: number; end: number }[] = [];
   let at = 0;
   for (const range of dropped) {
     if (range.start < at) continue;
-    out += renameSymbols(source.slice(at, range.start), renamed);
+    if (range.start > at) keptSpans.push({ start: at, end: range.start });
     at = range.end;
   }
-  out += renameSymbols(source.slice(at), renamed);
-  return out;
+  if (at < source.length) keptSpans.push({ start: at, end: source.length });
+  const useWorkers =
+    fork !== undefined && workers !== undefined && workers >= 2 && source.length >= 4 * 1024 * 1024;
+  if (!useWorkers) {
+    const outParts: string[] = [];
+    for (const span of keptSpans)
+      outParts.push(renameSymbols(source.slice(span.start, span.end), renamed));
+    return outParts;
+  }
+  const workSpans: { start: number; end: number }[] = [];
+  const targetChunk = Math.max(256 * 1024, Math.ceil(source.length / Math.min(workers, 32)));
+  for (const span of keptSpans) {
+    let pos = span.start;
+    while (span.end - pos > targetChunk * 1.5) {
+      const nl = source.indexOf("\n", pos + targetChunk);
+      if (nl < 0 || nl >= span.end) break;
+      workSpans.push({ start: pos, end: nl + 1 });
+      pos = nl + 1;
+    }
+    if (pos < span.end) workSpans.push({ start: pos, end: span.end });
+  }
+  const wCount = Math.min(workers, 32, workSpans.length);
+  if (wCount < 2) {
+    const outParts: string[] = [];
+    for (const span of workSpans)
+      outParts.push(renameSymbols(source.slice(span.start, span.end), renamed));
+    return outParts;
+  }
+  let totalBytes = 0;
+  for (const span of workSpans) totalBytes += span.end - span.start;
+  const ranges: { start: number; end: number }[] = [];
+  let rStart = 0;
+  let acc = 0;
+  for (let w = 0; w < wCount && rStart < workSpans.length; w++) {
+    const target = Math.ceil(((w + 1) * totalBytes) / wCount);
+    let rEnd = rStart + 1;
+    acc += workSpans[rStart]!.end - workSpans[rStart]!.start;
+    while (rEnd < workSpans.length && acc < target && workSpans.length - rEnd >= wCount - 1 - w) {
+      acc += workSpans[rEnd]!.end - workSpans[rEnd]!.start;
+      rEnd++;
+    }
+    if (w === wCount - 1) rEnd = workSpans.length;
+    ranges.push({ start: rStart, end: rEnd });
+    rStart = rEnd;
+  }
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-symfold-"));
+  const outParts: string[] = new Array(ranges.length);
+  try {
+    const pids: number[] = [];
+    for (let w = 0; w < ranges.length; w++) {
+      const { start, end } = ranges[w]!;
+      const pid = fork.fork();
+      if (pid === 0) {
+        let code = 1;
+        try {
+          const pieces: string[] = [];
+          for (let i = start; i < end; i++) {
+            const span = workSpans[i]!;
+            pieces.push(renameSymbols(source.slice(span.start, span.end), renamed));
+          }
+          writeFileSync(join(dir, `${w}.ll`), pieces.join(""));
+          code = 0;
+        } catch {
+          // Parent falls back for this range.
+        }
+        fork.exit(code);
+      }
+      pids.push(pid);
+    }
+    for (let w = 0; w < ranges.length; w++) {
+      const pid = pids[w]!;
+      const status = pid > 0 ? fork.wait(pid) : -1;
+      let ok = false;
+      if (status === 0) {
+        try {
+          outParts[w] = readFileSync(join(dir, `${w}.ll`), "utf8");
+          ok = true;
+        } catch {
+          ok = false;
+        }
+      }
+      if (!ok) {
+        const { start, end } = ranges[w]!;
+        const pieces: string[] = [];
+        for (let i = start; i < end; i++) {
+          const span = workSpans[i]!;
+          pieces.push(renameSymbols(source.slice(span.start, span.end), renamed));
+        }
+        outParts[w] = pieces.join("");
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  return outParts;
 }
 
 /** The fold over a module's parts: the parts unchanged when nothing folds, or
@@ -910,6 +1120,8 @@ export function foldSymbolIdenticalBodyParts(
   identity?: ReadonlyMap<string, string>,
   addressObserved?: ReadonlySet<string>,
   descriptorTraces?: ReadonlyMap<string, string>,
+  fork?: ForkPrimitives,
+  workers?: number,
 ): TextPart[] {
   if (debug) return [...parts];
   // Measure without decoding: a spilled build's parts are file ranges.
@@ -923,17 +1135,16 @@ export function foldSymbolIdenticalBodyParts(
           : part.byteLength) + 1;
   if (length > MAX_FOLD_CHARS) return [...parts];
   const source = parts.map(textOfPart).join("\n");
-  const folded = foldSymbolIdenticalBodies(
+  const folded = foldSymbolIdenticalBodiesPartsInternal(
     source,
     false,
     identity,
     addressObserved,
     descriptorTraces,
+    fork,
+    workers,
   );
-  if (folded === source) return [...parts];
-  // The folded text replaces the parts, so no later step names their temporary
-  // files: release them now (a long-lived API worker would otherwise keep one
-  // spilled directory per folded build until the process exits).
+  if (folded === null) return [...parts];
   releaseTextParts(parts);
-  return [folded];
+  return folded;
 }

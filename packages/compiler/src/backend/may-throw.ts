@@ -178,7 +178,10 @@ export function computeMayThrow(
    * entry (and may therefore throw the stack-overflow RangeError). */
   stackChecks?: Set<string>;
 } {
-  const terminations = mod.workers === true ? workerTerminationPolls(mod, options.nodes) : null;
+  const terminations =
+    (mod.workerThreads ?? mod.workers === true) === true
+      ? workerTerminationPolls(mod, options.nodes)
+      : null;
   const stackGraph =
     options.stackChecks === undefined || options.stackChecks === false
       ? null

@@ -23,6 +23,10 @@
  * partition: their addresses are observable, and the canonical body would
  * otherwise see a different function. */
 import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ForkPrimitives } from "./emitter.js";
 import {
   bytesOfText,
   isFileTextPart,
@@ -79,8 +83,112 @@ function closingBrace(text: string, open: number): number {
   return -1;
 }
 const TYPE = /^%([.$A-Za-z0-9_-]+) = type /;
-const SYMBOL = /@([.$A-Za-z0-9_-]+)/g;
-const TYPE_REF = /%([.$A-Za-z0-9_-]+)/g;
+const IS_SYM_CHAR = new Uint8Array(128);
+for (let c = 48; c <= 57; c++) IS_SYM_CHAR[c] = 1; // 0-9
+for (let c = 65; c <= 90; c++) IS_SYM_CHAR[c] = 1; // A-Z
+for (let c = 97; c <= 122; c++) IS_SYM_CHAR[c] = 1; // a-z
+IS_SYM_CHAR[46] = 1; // .
+IS_SYM_CHAR[36] = 1; // $
+IS_SYM_CHAR[95] = 1; // _
+IS_SYM_CHAR[45] = 1; // -
+
+function symEnd(text: string, start: number): number {
+  let i = start;
+  const n = text.length;
+  while (i < n) {
+    const c = text.charCodeAt(i);
+    if (c >= 128 || IS_SYM_CHAR[c] === 0) break;
+    i++;
+  }
+  return i;
+}
+
+function rewriteSigilMap(
+  text: string,
+  sigil: number,
+  prefix: string,
+  prefixOut: string,
+  map: ReadonlyMap<string, string>,
+): string {
+  if (map.size === 0) return text;
+  const n = text.length;
+  const pLen = prefix.length;
+  let pieces: string[] | null = null;
+  let last = 0;
+  let i = 0;
+  while (i < n) {
+    const c = text.charCodeAt(i);
+    if (c === 59 /* ; */) {
+      const nl = text.indexOf("\n", i + 1);
+      i = nl < 0 ? n : nl + 1;
+      continue;
+    }
+    if (c === 34 /* " */) {
+      i++;
+      while (i < n) {
+        const q = text.charCodeAt(i);
+        if (q === 92 /* \ */) {
+          i += 2;
+          continue;
+        }
+        i++;
+        if (q === 34) break;
+      }
+      continue;
+    }
+    if (c === sigil) {
+      const nameStart = i + 1;
+      if (pLen === 0 || text.startsWith(prefix, nameStart)) {
+        const keyStart = nameStart + pLen;
+        const end = symEnd(text, keyStart);
+        if (end > keyStart) {
+          const key = text.slice(keyStart, end);
+          const target = map.get(key);
+          if (target !== undefined) {
+            if (pieces === null) pieces = [];
+            if (i > last) pieces.push(text.slice(last, i));
+            pieces.push(prefixOut, target);
+            last = end;
+            i = end;
+            continue;
+          }
+        }
+        i = end;
+        continue;
+      }
+    }
+    i++;
+  }
+  if (pieces === null) return text;
+  if (last < n) pieces.push(text.slice(last));
+  return pieces.join("");
+}
+
+function dropTypeLines(text: string, droppedIds: ReadonlySet<string>): string {
+  const n = text.length;
+  let pieces: string[] | null = null;
+  let last = 0;
+  let pos = 0;
+  while (pos < n) {
+    const nl = text.indexOf("\n", pos);
+    const lineEnd = nl < 0 ? n : nl;
+    if (text.startsWith("%sc_rs_", pos)) {
+      const idEnd = symEnd(text, pos + 7);
+      if (idEnd > pos + 7 && text.startsWith(" = type ", idEnd)) {
+        const id = text.slice(pos + 7, idEnd);
+        if (droppedIds.has(id)) {
+          if (pieces === null) pieces = [];
+          if (pos > last) pieces.push(text.slice(last, pos));
+          last = lineEnd;
+        }
+      }
+    }
+    pos = nl < 0 ? n : nl + 1;
+  }
+  if (pieces === null) return text;
+  if (last < n) pieces.push(text.slice(last));
+  return pieces.join("");
+}
 
 function digest(text: string): string {
   return createHash("sha256").update(text).digest("hex");
@@ -133,50 +241,10 @@ function maskedHeader(header: string): string {
   return masked;
 }
 
-/** Marks the string constants and comments of `text`. Both may contain a
- * symbol or a type name as program data, and a rewrite must never change it;
- * `null` when the text has neither. */
-function dataMask(text: string): Uint8Array | null {
-  if (!text.includes('"') && !text.includes(";")) return null;
-  const mask = new Uint8Array(text.length);
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (c === ";") {
-      const nl = text.indexOf("\n", i);
-      const end = nl < 0 ? text.length : nl;
-      mask.fill(1, i, end);
-      i = end - 1;
-    } else if (c === '"') {
-      let end = i + 1;
-      while (end < text.length && text[end] !== '"') end += text[end] === "\\" ? 2 : 1;
-      end = Math.min(end + 1, text.length);
-      mask.fill(1, i, end);
-      i = end - 1;
-    }
-  }
-  return mask;
-}
-
-/** `text` with `rewrite` applied to each match of `pattern` in code. A match
- * inside a string constant or a comment stays as written: it is data. */
-function replaceInCode(
-  text: string,
-  pattern: RegExp,
-  rewrite: (whole: string, name: string) => string,
-): string {
-  const mask = dataMask(text);
-  if (mask === null) return text.replace(pattern, rewrite);
-  return text.replace(pattern, (whole: string, name: string, offset: number) =>
-    mask[offset] === 1 ? whole : rewrite(whole, name),
-  );
-}
-
 /** `text` with named types replaced by their canonical name. */
 function canonicalTypes(text: string, canonical: ReadonlyMap<string, string>): string {
-  return replaceInCode(text, TYPE_REF, (whole, name: string) => {
-    const target = canonical.get(name);
-    return target === undefined ? whole : `%${target}`;
-  });
+  if (canonical.size === 0 || !text.includes("%")) return text;
+  return rewriteSigilMap(text, 37 /* % */, "", "%", canonical);
 }
 
 /** The parameter names of a define header, in order. */
@@ -248,13 +316,11 @@ function wrapper(header: string, ret: string, canonical: string): string {
  * shape with a different header path keeps its own helper. Works part by part:
  * a spilled module's parts are file-backed, and joining them would both lose
  * their release references and exceed the engine's string limit. */
-export function canonicalizeShapeText(parts: readonly TextPart[]): TextPart[] {
-  // The emission's parts are arbitrary chunks: a function's text can span
-  // several. Reassemble one chunk per definition. A chunk stays a list of its
-  // parts and is joined once, when a boundary closes it: the emitter splits a
-  // metadata table over hundreds of thousands of parts, and copying a growing
-  // buffer for each would be quadratic. Release the chunks' temporary files
-  // once the text has been copied.
+export function canonicalizeShapeText(
+  parts: readonly TextPart[],
+  fork?: ForkPrimitives,
+  workers?: number,
+): TextPart[] {
   const texts: string[] = [];
   let pieces: string[] = [];
   const emitChunk = (): void => {
@@ -264,20 +330,17 @@ export function canonicalizeShapeText(parts: readonly TextPart[]): TextPart[] {
     pieces = [];
   };
   for (let index = 0; index < parts.length; index++) {
-    let text = textOfPart(parts[index]!);
-    // Parts are joined with a newline, so a part that starts a definition
-    // closes the chunk the parts before it built.
+    const text = textOfPart(parts[index]!);
     if (pieces.length !== 0 && text.startsWith("define ")) emitChunk();
+    let pos = 0;
     for (;;) {
-      const boundary = text.indexOf("\ndefine ");
+      const boundary = text.indexOf("\ndefine ", pos);
       if (boundary < 0) break;
-      pieces.push(text.slice(0, boundary));
-      // A boundary at the very start of a part leaves the leading newline
-      // alone: the chunk before it is empty.
+      pieces.push(text.slice(pos, boundary));
       emitChunk();
-      text = text.slice(boundary + 1);
+      pos = boundary + 1;
     }
-    pieces.push(text);
+    pieces.push(pos === 0 ? text : text.slice(pos));
   }
   emitChunk();
   if (process.env["SCRIPTC_CANON_TRACE"] !== undefined) {
@@ -290,7 +353,7 @@ export function canonicalizeShapeText(parts: readonly TextPart[]): TextPart[] {
     );
   }
   releaseTextParts(parts);
-  const retain = /^define internal ptr @(sc_rretain_[.$A-Za-z0-9_-]+)\(ptr %o\)/gm;
+
   interface Def {
     part: number;
     symbol: string;
@@ -299,23 +362,40 @@ export function canonicalizeShapeText(parts: readonly TextPart[]): TextPart[] {
     text: string;
   }
   const found: Def[] = [];
+  const RETAIN_PREFIX = "define internal ptr @sc_rretain_";
   for (let index = 0; index < texts.length; index++) {
     const text = texts[index]!;
-    for (const match of text.matchAll(retain)) {
-      const lineEnd = text.indexOf("\n", match.index);
-      const bodyStart = text.indexOf("{", match.index);
-      // A definition's body opens on its own header line; anything else is
-      // string data.
-      if (bodyStart < 0 || (lineEnd >= 0 && bodyStart > lineEnd)) continue;
+    if (!text.includes("sc_rretain_")) continue;
+    let pos = 0;
+    while (pos < text.length) {
+      const at = text.indexOf(RETAIN_PREFIX, pos);
+      if (at < 0) break;
+      if (at > 0 && text.charCodeAt(at - 1) !== 10) {
+        pos = at + RETAIN_PREFIX.length;
+        continue;
+      }
+      const symStart = at + 21; // after "define internal ptr @"
+      const symStop = symEnd(text, symStart);
+      if (!text.startsWith("(ptr %o)", symStop)) {
+        pos = symStop;
+        continue;
+      }
+      const lineEnd = text.indexOf("\n", symStop);
+      const bodyStart = text.indexOf("{", symStop);
+      if (bodyStart < 0 || (lineEnd >= 0 && bodyStart > lineEnd)) {
+        pos = lineEnd < 0 ? text.length : lineEnd + 1;
+        continue;
+      }
       const bodyEnd = closingBrace(text, bodyStart);
-      if (bodyEnd < 0) continue;
+      if (bodyEnd < 0) break;
       found.push({
         part: index,
-        symbol: match[1]!,
-        start: match.index,
+        symbol: text.slice(symStart, symStop),
+        start: at,
         end: bodyEnd,
-        text: text.slice(match.index, bodyEnd),
+        text: text.slice(at, bodyEnd),
       });
+      pos = bodyEnd;
     }
   }
   const kept = new Map<string, string>();
@@ -333,23 +413,39 @@ export function canonicalizeShapeText(parts: readonly TextPart[]): TextPart[] {
     if (list === undefined) removals.set(def.part, [{ start: def.start, end: def.end }]);
     else list.push({ start: def.start, end: def.end });
   }
-  // One struct type per lowered layout. Only the module's type lines are
-  // examined; parts are never joined.
-  const typeLine = /^%sc_rs_([.$A-Za-z0-9_-]+) = type ([^\n]*)$/gm;
+
   interface Entry {
     id: string;
     rest: string;
   }
   const entries: Entry[] = [];
-  for (const text of texts)
-    for (const match of text.matchAll(typeLine)) entries.push({ id: match[1]!, rest: match[2]! });
+  for (const text of texts) {
+    if (!text.includes("%sc_rs_")) continue;
+    let pos = 0;
+    while (pos < text.length) {
+      const nl = text.indexOf("\n", pos);
+      const lineEnd = nl < 0 ? text.length : nl;
+      if (text.startsWith("%sc_rs_", pos)) {
+        const idEnd = symEnd(text, pos + 7);
+        if (idEnd > pos + 7 && text.startsWith(" = type ", idEnd)) {
+          entries.push({
+            id: text.slice(pos + 7, idEnd),
+            rest: text.slice(idEnd + 8, lineEnd),
+          });
+        }
+      }
+      pos = nl < 0 ? text.length : nl + 1;
+    }
+  }
   const canonical = new Map<string, string>();
   const droppedIds = new Set<string>();
-  const canonicalRest = (rest: string): string =>
-    rest.split(" ; ")[0]!.replace(/%sc_rs_([.$A-Za-z0-9_-]+)/g, (whole, name: string) => {
-      const target = canonical.get(name);
-      return target === undefined ? whole : `%sc_rs_${target}`;
-    });
+  const canonicalRest = (rest: string): string => {
+    const comment = rest.indexOf(" ; ");
+    const base = comment < 0 ? rest : rest.slice(0, comment);
+    return base.includes("%sc_rs_")
+      ? rewriteSigilMap(base, 37 /* % */, "sc_rs_", "%sc_rs_", canonical)
+      : base;
+  };
   for (let round = 0; round < 4; round++) {
     let changed = false;
     const keyOf = new Map<string, string>();
@@ -371,40 +467,121 @@ export function canonicalizeShapeText(parts: readonly TextPart[]): TextPart[] {
     }
     if (!changed) break;
   }
-  const out: TextPart[] = [];
-  for (let index = 0; index < texts.length; index++) {
+
+  if (removals.size === 0 && renamed.size === 0 && droppedIds.size === 0 && canonical.size === 0) {
+    return texts;
+  }
+
+  const rewriteOne = (index: number): string => {
     let text = texts[index]!;
     const ranges = removals.get(index);
-    if (ranges !== undefined)
-      for (const range of [...ranges].sort((a, b) => b.start - a.start))
-        text = text.slice(0, range.start) + text.slice(range.end);
-    const renameRetains = renamed.size !== 0 && text.includes("@sc_rretain_");
-    const dropTypes = droppedIds.size !== 0 && text.includes("%sc_rs_");
-    const renameTypes = canonical.size !== 0 && text.includes("%sc_rs_");
-    if (!dropTypes && !renameRetains && !renameTypes) {
-      out.push(text);
-      continue;
+    if (ranges !== undefined) {
+      const sortedRanges = ranges.length > 1 ? [...ranges].sort((a, b) => a.start - b.start) : ranges;
+      const keptPieces: string[] = [];
+      let cursor = 0;
+      for (const range of sortedRanges) {
+        if (range.start > cursor) keptPieces.push(text.slice(cursor, range.start));
+        cursor = Math.max(cursor, range.end);
+      }
+      if (cursor < text.length) keptPieces.push(text.slice(cursor));
+      text = keptPieces.join("");
     }
+    const renameRetains = renamed.size !== 0 && text.includes("@sc_rretain_");
+    const hasRs = (droppedIds.size !== 0 || canonical.size !== 0) && text.includes("%sc_rs_");
+    if (!hasRs && !renameRetains) return text;
     let next = text;
-    if (dropTypes)
-      next = next.replace(typeLine, (line, id: string) => (droppedIds.has(id) ? "" : line));
-    if (renameRetains)
-      next = replaceInCode(next, /@(sc_rretain_[.$A-Za-z0-9_-]+)/g, (whole, name: string) => {
-        const target = renamed.get(name);
-        return target === undefined ? whole : `@${target}`;
-      });
-    if (renameTypes)
-      next = replaceInCode(next, /%sc_rs_([.$A-Za-z0-9_-]+)/g, (whole, id: string) => {
-        const target = canonical.get(id);
-        return target === undefined ? whole : `%sc_rs_${target}`;
-      });
-    out.push(next.replace(/\n{3,}/g, "\n\n"));
+    if (hasRs && droppedIds.size !== 0) next = dropTypeLines(next, droppedIds);
+    if (renameRetains) next = rewriteSigilMap(next, 64 /* @ */, "", "@", renamed);
+    if (hasRs && canonical.size !== 0) next = rewriteSigilMap(next, 37 /* % */, "sc_rs_", "%sc_rs_", canonical);
+    return next.includes("\n\n\n") ? next.replace(/\n{3,}/g, "\n\n") : next;
+  };
+
+  let totalChars = 0;
+  for (let i = 0; i < texts.length; i++) totalChars += texts[i]!.length;
+  const maxW = Math.min(workers ?? 1, 32, texts.length);
+  if (fork !== undefined && maxW >= 2 && totalChars >= 512 * 1024) {
+    const ranges: { start: number; end: number }[] = [];
+    const target = Math.ceil(totalChars / maxW);
+    let curStart = 0;
+    let curBytes = 0;
+    for (let i = 0; i < texts.length; i++) {
+      curBytes += texts[i]!.length;
+      if (curBytes >= target && ranges.length + 1 < maxW) {
+        ranges.push({ start: curStart, end: i + 1 });
+        curStart = i + 1;
+        curBytes = 0;
+      }
+    }
+    if (curStart < texts.length) ranges.push({ start: curStart, end: texts.length });
+    if (ranges.length >= 2) {
+      const dir = mkdtempSync(join(tmpdir(), "scriptc-canon-"));
+      try {
+        const pids: number[] = [];
+        let forkFailed = false;
+        for (let w = 0; w < ranges.length; w++) {
+          const r = ranges[w]!;
+          const outFile = join(dir, `w${w}.bin`);
+          const pid = fork.fork();
+          if (pid < 0) {
+            forkFailed = true;
+            break;
+          }
+          if (pid === 0) {
+            try {
+              const chunks: Uint8Array[] = [];
+              const lenBuf = Buffer.allocUnsafe(4);
+              for (let idx = r.start; idx < r.end; idx++) {
+                const rewritten = rewriteOne(idx);
+                const bytes = Buffer.from(rewritten, "utf8");
+                lenBuf.writeUInt32LE(bytes.length, 0);
+                chunks.push(Buffer.from(lenBuf), bytes);
+              }
+              writeFileSync(outFile, Buffer.concat(chunks));
+              fork.exit(0);
+            } catch {
+              fork.exit(1);
+            }
+          }
+          pids.push(pid);
+        }
+        let allOk = !forkFailed;
+        for (const pid of pids) {
+          if (fork.wait(pid) !== 0) allOk = false;
+        }
+        if (allOk) {
+          const out: TextPart[] = new Array(texts.length);
+          for (let w = 0; w < ranges.length; w++) {
+            const r = ranges[w]!;
+            const buf = readFileSync(join(dir, `w${w}.bin`));
+            let off = 0;
+            for (let idx = r.start; idx < r.end; idx++) {
+              const len = buf.readUInt32LE(off);
+              off += 4;
+              out[idx] = buf.toString("utf8", off, off + len);
+              off += len;
+            }
+          }
+          return out;
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  }
+
+  const out: TextPart[] = new Array(texts.length);
+  for (let index = 0; index < texts.length; index++) {
+    out[index] = rewriteOne(index);
   }
   return out;
 }
 
 /** The parts with duplicate function bodies replaced by wrappers. */
-export function foldIdenticalBodies(rawParts: readonly TextPart[]): TextPart[] {
+export function foldIdenticalBodies(
+  rawParts: readonly TextPart[],
+  fork?: ForkPrimitives,
+  workers?: number,
+): TextPart[] {
   // Measure without decoding: above the bound the build streams its parts, and
   // the fold would put the whole module back on the heap.
   let length = 0;
@@ -418,11 +595,12 @@ export function foldIdenticalBodies(rawParts: readonly TextPart[]): TextPart[] {
   if (length > MAX_FOLD_CHARS) return [...rawParts];
   // One shared retain and one struct type per lowered layout first, so the
   // bodies of monomorphized instances become textually equal.
-  const parts = canonicalizeShapeText(rawParts);
+  const parts = canonicalizeShapeText(rawParts, fork, workers);
   // Named types next: structurally identical definitions are interchangeable.
   const typeTexts = new Map<string, string>();
   for (const part of parts) {
     const text = textOfPart(part);
+    if (text.length === 0 || text.charCodeAt(0) !== 37 /* % */) continue;
     const match = TYPE.exec(text);
     if (match === null) continue;
     const name = match[1]!;
@@ -478,9 +656,180 @@ export function foldIdenticalBodies(rawParts: readonly TextPart[]): TextPart[] {
         .map((d) => JSON.stringify(d.text.slice(0, 40)))
         .join("|")}\n`,
     );
-  // The step of a body before function references are substituted.
+  // Coarse masked-skeleton hash for a single def: writes [opaque(0|1), h1, h2].
+  // Two defs can only be equivalent after @ref class substitution if they have
+  // the exact same skeleton once internal @ref names are masked to "@#".
+  const coarseOf = (def: (typeof defs)[number], out: Uint32Array, base: number): void => {
+    const nl = def.text.indexOf("\n");
+    const step =
+      canonicalTypes(def.masked, canonicalType) +
+      "\n" +
+      canonicalTypes(def.text.slice(nl + 1, def.end), canonicalType);
+    const n = step.length;
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    let i = 0;
+    while (i < n) {
+      const c = step.charCodeAt(i);
+      if (c === 59 /* ; */) {
+        const nl2 = step.indexOf("\n", i + 1);
+        const stop = nl2 < 0 ? n : nl2 + 1;
+        for (let k = i; k < stop; k++) {
+          const ch = step.charCodeAt(k);
+          h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+          h2 = Math.imul(h2 ^ ch, 0x85ebca6b) >>> 0;
+        }
+        i = stop;
+        continue;
+      }
+      if (c === 34 /* " */) {
+        h1 = Math.imul(h1 ^ 34, 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ 34, 0x85ebca6b) >>> 0;
+        i++;
+        while (i < n) {
+          const q = step.charCodeAt(i);
+          h1 = Math.imul(h1 ^ q, 0x01000193) >>> 0;
+          h2 = Math.imul(h2 ^ q, 0x85ebca6b) >>> 0;
+          if (q === 92 /* \ */ && i + 1 < n) {
+            const q2 = step.charCodeAt(i + 1);
+            h1 = Math.imul(h1 ^ q2, 0x01000193) >>> 0;
+            h2 = Math.imul(h2 ^ q2, 0x85ebca6b) >>> 0;
+            i += 2;
+            continue;
+          }
+          i++;
+          if (q === 34) break;
+        }
+        continue;
+      }
+      if (c === 64 /* @ */) {
+        const end = symEnd(step, i + 1);
+        if (end > i + 1) {
+          const name = step.slice(i + 1, end);
+          if (bySymbol.has(name)) {
+            if (name === def.symbol || step.charCodeAt(end) !== 40 /* ( */) {
+              out[base] = 1;
+              out[base + 1] = 0;
+              out[base + 2] = 0;
+              return;
+            }
+            h1 = Math.imul(h1 ^ 64, 0x01000193) >>> 0;
+            h1 = Math.imul(h1 ^ 35, 0x01000193) >>> 0;
+            h2 = Math.imul(h2 ^ 64, 0x85ebca6b) >>> 0;
+            h2 = Math.imul(h2 ^ 35, 0x85ebca6b) >>> 0;
+            i = end;
+            continue;
+          }
+        }
+        for (let k = i; k < end; k++) {
+          const ch = step.charCodeAt(k);
+          h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+          h2 = Math.imul(h2 ^ ch, 0x85ebca6b) >>> 0;
+        }
+        i = end;
+        continue;
+      }
+      h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ c, 0x85ebca6b) >>> 0;
+      i++;
+    }
+    out[base] = 0;
+    out[base + 1] = h1;
+    out[base + 2] = h2;
+  };
+
+  let coarseBuf: Uint32Array | null = null;
+  const maxCoarseW = Math.min(workers ?? 1, 32, Math.floor(defs.length / 16));
+  if (fork !== undefined && maxCoarseW >= 2 && defs.length >= 256) {
+    const dir = mkdtempSync(join(tmpdir(), "scriptc-dedupe-hash-"));
+    try {
+      const ranges: { start: number; end: number }[] = [];
+      let totalChars = 0;
+      for (const def of defs) totalChars += def.end;
+      const target = Math.ceil(totalChars / maxCoarseW);
+      let rStart = 0;
+      let acc = 0;
+      for (let i = 0; i < defs.length; i++) {
+        acc += defs[i]!.end;
+        if (acc >= target && ranges.length + 1 < maxCoarseW) {
+          ranges.push({ start: rStart, end: i + 1 });
+          rStart = i + 1;
+          acc = 0;
+        }
+      }
+      if (rStart < defs.length) ranges.push({ start: rStart, end: defs.length });
+      if (ranges.length >= 2) {
+        const pids: number[] = [];
+        let failed = false;
+        for (let w = 0; w < ranges.length; w++) {
+          const r = ranges[w]!;
+          const outFile = join(dir, `h${w}.bin`);
+          const pid = fork.fork();
+          if (pid < 0) {
+            failed = true;
+            break;
+          }
+          if (pid === 0) {
+            try {
+              const local = new Uint32Array((r.end - r.start) * 3);
+              for (let idx = r.start; idx < r.end; idx++) {
+                coarseOf(defs[idx]!, local, (idx - r.start) * 3);
+              }
+              writeFileSync(outFile, new Uint8Array(local.buffer, local.byteOffset, local.byteLength));
+              fork.exit(0);
+            } catch {
+              fork.exit(1);
+            }
+          }
+          pids.push(pid);
+        }
+        let allOk = !failed;
+        for (const pid of pids) {
+          if (fork.wait(pid) !== 0) allOk = false;
+        }
+        if (allOk) {
+          const merged = new Uint32Array(defs.length * 3);
+          for (let w = 0; w < ranges.length; w++) {
+            const r = ranges[w]!;
+            const raw = readFileSync(join(dir, `h${w}.bin`));
+            const view = new Uint32Array(raw.buffer, raw.byteOffset, raw.byteLength >>> 2);
+            merged.set(view, r.start * 3);
+          }
+          coarseBuf = merged;
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // Count coarse buckets so singletons skip steps/canonicalTypes/SHA-256 entirely.
+  const classOf = new Map<string, string>();
+  const candidateDefs: typeof defs = [];
+  if (coarseBuf !== null) {
+    const bucketCount = new Map<number, number>();
+    for (let idx = 0; idx < defs.length; idx++) {
+      if (coarseBuf[idx * 3] !== 0) continue;
+      const key = coarseBuf[idx * 3 + 1]! * 4294967296 + coarseBuf[idx * 3 + 2]!;
+      bucketCount.set(key, (bucketCount.get(key) ?? 0) + 1);
+    }
+    for (let idx = 0; idx < defs.length; idx++) {
+      if (coarseBuf[idx * 3] !== 0) continue;
+      const def = defs[idx]!;
+      const key = coarseBuf[idx * 3 + 1]! * 4294967296 + coarseBuf[idx * 3 + 2]!;
+      if (bucketCount.get(key) === 1) {
+        classOf.set(def.symbol, `u:${def.symbol}`);
+      } else {
+        candidateDefs.push(def);
+      }
+    }
+  } else {
+    for (const def of defs) candidateDefs.push(def);
+  }
+
+  // The step of a body before function references are substituted (candidates only).
   const steps = new Map<string, string>();
-  for (const def of defs) {
+  for (const def of candidateDefs) {
     const nl = def.text.indexOf("\n");
     steps.set(
       def.symbol,
@@ -492,26 +841,64 @@ export function foldIdenticalBodies(rawParts: readonly TextPart[]): TextPart[] {
   // A definition that names itself, or whose body uses any internal function
   // as a value instead of calling it, has an address it can observe: it stays
   // out of the partition, and references to it stay by name in other keys.
+  interface RefOccurrence {
+    start: number;
+    end: number;
+    name: string;
+  }
   const calleesOf = new Map<string, Set<string>>();
-  for (const def of defs) {
+  const refsBySymbol = new Map<string, RefOccurrence[]>();
+  for (const def of candidateDefs) {
     const step = steps.get(def.symbol)!;
-    const mask = dataMask(step);
+    const n = step.length;
     const callees = new Set<string>();
     let observable = false;
-    for (const match of step.matchAll(SYMBOL)) {
-      if (mask !== null && mask[match.index] === 1) continue;
-      const name = match[1]!;
-      if (!bySymbol.has(name)) continue;
-      const called = step[match.index + match[0].length] === "(";
-      if (name === def.symbol || !called) {
-        observable = true;
-        break;
+    let refs: RefOccurrence[] | null = null;
+    let i = 0;
+    while (i < n) {
+      const c = step.charCodeAt(i);
+      if (c === 59 /* ; */) {
+        const nl = step.indexOf("\n", i + 1);
+        i = nl < 0 ? n : nl + 1;
+        continue;
       }
-      callees.add(name);
+      if (c === 34 /* " */) {
+        i++;
+        while (i < n) {
+          const q = step.charCodeAt(i);
+          if (q === 92 /* \ */) {
+            i += 2;
+            continue;
+          }
+          i++;
+          if (q === 34) break;
+        }
+        continue;
+      }
+      if (c === 64 /* @ */) {
+        const end = symEnd(step, i + 1);
+        if (end > i + 1) {
+          const name = step.slice(i + 1, end);
+          if (bySymbol.has(name)) {
+            if (name === def.symbol || step.charCodeAt(end) !== 40 /* ( */) {
+              observable = true;
+              break;
+            }
+            callees.add(name);
+            if (refs === null) refs = [];
+            refs.push({ start: i, end, name });
+          }
+        }
+        i = end;
+        continue;
+      }
+      i++;
     }
-    if (!observable) calleesOf.set(def.symbol, callees);
+    if (!observable) {
+      calleesOf.set(def.symbol, callees);
+      if (refs !== null) refsBySymbol.set(def.symbol, refs);
+    }
   }
-  const classOf = new Map<string, string>();
   const entered = new Set<string>();
   const pending = [...calleesOf.keys()];
   while (pending.length !== 0) {
@@ -524,11 +911,27 @@ export function foldIdenticalBodies(rawParts: readonly TextPart[]): TextPart[] {
     }
     pending.pop();
     if (classOf.has(symbol)) continue;
-    const key = replaceInCode(steps.get(symbol)!, SYMBOL, (whole, name: string) => {
-      const callee = classOf.get(name);
-      return callee === undefined ? whole : `@#${callee}`;
-    });
-    classOf.set(symbol, digest(key));
+    const step = steps.get(symbol)!;
+    const rawRefs = refsBySymbol.get(symbol);
+    if (rawRefs === undefined) {
+      classOf.set(symbol, digest(step));
+      continue;
+    }
+    const h = createHash("sha256");
+    let last = 0;
+    for (const ref of rawRefs) {
+      if (ref.start > last) h.update(step.slice(last, ref.start));
+      const callee = classOf.get(ref.name);
+      if (callee === undefined) {
+        h.update(step.slice(ref.start, ref.end));
+      } else {
+        h.update("@#");
+        h.update(callee);
+      }
+      last = ref.end;
+    }
+    if (last < step.length) h.update(step.slice(last));
+    classOf.set(symbol, h.digest("hex"));
   }
 
   // Fold each equivalence class into its first member.

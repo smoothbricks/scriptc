@@ -914,7 +914,7 @@ class ContractChecker {
         `'${note.name}' is declared NoThrow but may throw: ${steps.join(" → ")}`,
         ownStackGuard
           ? "remove the recursion or remove NoThrow; a recursive function's stack guard throws on entry, outside any try/catch"
-          : this.mod.workers === true
+          : (this.mod.workerThreads ?? this.mod.workers === true) === true
             ? "remove the throwing operation from the path (or the recursion), or remove NoThrow; in worker programs try/catch does not discharge the contract, since a termination request unwinds through catch"
             : "remove the throwing operation from the path (or the recursion), catch it with try/catch, or remove NoThrow",
       );
@@ -1913,7 +1913,7 @@ class Int32Contracts {
         c.factsIndex !== null
           ? c.factsIndex.provenBytesGetsFor(
               numeric,
-              !c.mod.workers && fnFacts?.checkFree === true,
+              (c.mod.workerThreads ?? c.mod.workers === true) !== true && fnFacts?.checkFree === true,
               undefined,
               fnFacts,
             )
@@ -2682,7 +2682,7 @@ class ImmutableContracts {
           this.c.factsIndex !== null
             ? this.c.factsIndex.provenBytesGetsFor(
                 fn,
-                !this.c.mod.workers && fnFacts?.checkFree === true,
+                (this.c.mod.workerThreads ?? this.c.mod.workers === true) !== true && fnFacts?.checkFree === true,
                 undefined,
                 fnFacts,
               )

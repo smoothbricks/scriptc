@@ -1719,7 +1719,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       //   is one block, polled once as it leaves.
       const pollBlock = workerPollBlock(emitter);
       const enclosed =
-        emitter.mod.workers === true &&
+        (emitter.mod.workerThreads ?? emitter.mod.workers === true) === true &&
         emitter.jumpTargets.some((target) => target.kind === "loop");
       const bounded = enclosed && boundedLoopRuns(emitter, s) <= pollBlock * pollBlock;
       const innermost = enclosed && !containsLoop(s.body);

@@ -35,9 +35,13 @@ import {
 
 /** A node table read as a preorder tree (AstWireFile.preorder): each
  * node's kind, with PREORDER_LIST for lists, and the end of its subtree. */
+export const PREORDER_KIND_WORDS = 12;
+
 export interface AstPreorder {
   readonly kinds: Uint16Array;
   readonly ends: Uint32Array;
+  readonly presentKinds: Uint32Array;
+  readonly hasSwappedJsDocTags: boolean;
 }
 
 /** The kind AstPreorder records for a list (KIND_NODE_LIST on the wire). */
@@ -498,6 +502,7 @@ export class AstWireFile {
     const words = this.words;
     const kinds = new Uint16Array(count);
     const ends = new Uint32Array(count);
+    const presentKinds = new Uint32Array(PREORDER_KIND_WORDS);
     // The nodes whose subtrees contain the current index, innermost last,
     // with the number of children each has so far.
     const open: number[] = [1];
@@ -505,6 +510,12 @@ export class AstWireFile {
     const rootKind = words[NODE_WORDS + WORD_KIND]!;
     if (rootKind >= PREORDER_LIST) return null;
     kinds[1] = rootKind;
+    if (rootKind < PREORDER_KIND_WORDS * 32) {
+      presentKinds[rootKind >>> 5]! |= 1 << (rootKind & 31);
+    }
+    let hasSwappedJsDocTags =
+      (rootKind === AstKind.JSDocParameterTag || rootKind === AstKind.JSDocPropertyTag) &&
+      this.swappedJsDocTagChildren(1) !== null;
     for (let index = 2; index <= count; index++) {
       const word = index * NODE_WORDS;
       const parent = index < count ? words[word + WORD_PARENT]! : 0;
@@ -532,12 +543,22 @@ export class AstWireFile {
       } else {
         if (kind >= PREORDER_LIST) return null;
         kinds[index] = kind;
+        if (kind < PREORDER_KIND_WORDS * 32) {
+          presentKinds[kind >>> 5]! |= 1 << (kind & 31);
+        }
+        if (
+          !hasSwappedJsDocTags &&
+          (kind === AstKind.JSDocParameterTag || kind === AstKind.JSDocPropertyTag) &&
+          this.swappedJsDocTagChildren(index) !== null
+        ) {
+          hasSwappedJsDocTags = true;
+        }
       }
       children[children.length - 1] = children[children.length - 1]! + 1;
       open.push(index);
       children.push(0);
     }
-    return { kinds, ends };
+    return { kinds, ends, presentKinds, hasSwappedJsDocTags };
   }
 
   /** The semantic walk flattens lists and omits attached JSDoc trees.

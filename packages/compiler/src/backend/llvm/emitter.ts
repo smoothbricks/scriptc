@@ -1399,9 +1399,11 @@ export function emitLlvmModule(input: IrModule, options: LlvmTargetOptions = {})
  * that joining them makes: a large program's text is 150 MB. */
 export function emitLlvmModuleParts(input: IrModule, options: LlvmTargetOptions = {}): string[] {
   const parts = emitModuleText(input, options);
-  const out = parts.flatMap((part, index) =>
-    index === 0 ? [textOfPart(part)] : ["\n", textOfPart(part)],
-  );
+  const out: string[] = [];
+  for (let index = 0; index < parts.length; index++) {
+    if (index > 0) out.push("\n");
+    out.push(textOfPart(parts[index]!));
+  }
   releaseTextParts(parts);
   return out;
 }
@@ -4121,8 +4123,18 @@ export class LlEmitter {
     return text;
   }
   emitParts(): TextPart[] {
+    const timing = process.env["SCRIPTC_TIMING"] === "1";
     const parts = emitParts(this);
-    const bridged = this.unwindAbi.size > 0 ? bridgePlainUnwindCalls(parts) : parts;
+    const tBridge0 = timing ? performance.now() : 0;
+    const bridged =
+      this.unwindAbi.size > 0
+        ? bridgePlainUnwindCalls(
+            parts,
+            this.targetOptions.forkPrimitives,
+            this.targetOptions.functionWorkers,
+          )
+        : parts;
+    const tBridge1 = timing ? performance.now() : 0;
     // The CPU-copy passes read whole functions across a part, so a build that
     // copies code (`--cpu-dispatch`) decodes its text as it always did. A
     // large module keeps its function texts in a temporary file only when no
@@ -4179,14 +4191,31 @@ export class LlEmitter {
     // one from scr_weak_traces, so the proof compares it by descriptor.
     const descriptorTraces = new Map<string, string>();
     for (const trace of this.weakTraces) descriptorTraces.set(trace.type, trace.trace);
+    const tSym0 = timing ? performance.now() : 0;
     const folded = foldSymbolIdenticalBodyParts(
       all,
       this.debug !== null,
       serializedIdentity,
       addressObserved,
       descriptorTraces,
+      this.targetOptions.forkPrimitives,
+      this.targetOptions.functionWorkers,
     );
-    return alignFunctionEntries(folded);
+    const tAlign0 = timing ? performance.now() : 0;
+    const aligned = alignFunctionEntries(folded);
+    if (timing) {
+      const tAlign1 = performance.now();
+      console.error(
+        "scriptc emit-post-2 " +
+          JSON.stringify({
+            bridge_unwind_ms: Math.round(tBridge1 - tBridge0),
+            sym_fold_prep_ms: Math.round(tSym0 - tBridge1),
+            sym_fold_ms: Math.round(tAlign0 - tSym0),
+            align_ms: Math.round(tAlign1 - tAlign0),
+          }),
+      );
+    }
+    return aligned;
   }
 
   /** The entry point and JavaScript name of each named function the
@@ -6671,7 +6700,8 @@ export class LlEmitter {
    * a terminate request itself (a separate poll would only add work). */
   workerLoopPolls(loop: Extract<IrStmt, { kind: "while" | "doWhile" | "for" | "forOf" }>): boolean {
     return (
-      this.mod.workers === true && !loopTestsEveryIteration(loop, (e) => this.callTestsPending(e))
+      (this.mod.workerThreads ?? this.mod.workers === true) === true &&
+      !loopTestsEveryIteration(loop, (e) => this.callTestsPending(e))
     );
   }
 
