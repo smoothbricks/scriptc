@@ -93,8 +93,8 @@ export interface Ts71CompactReference {
 export interface Ts71SymbolData {
   reference: Ts71SymbolReference;
   name: string;
-  flags: number;
-  checkFlags: number;
+  flags?: number;
+  checkFlags?: number;
   declarations?: string[];
   valueDeclaration?: string;
   parent?: Ts71CompactReference;
@@ -105,7 +105,7 @@ export interface Ts71SymbolData {
  * references. */
 export interface Ts71TypeData {
   id: number;
-  flags: number;
+  flags?: number;
   objectFlags?: number;
   value?: string | number | boolean | null;
   freshType?: number;
@@ -136,7 +136,7 @@ export interface Ts71TypeData {
 /** A signature as TypeScript 7.1 reports it. */
 export interface Ts71SignatureData {
   id: number;
-  flags: number;
+  flags?: number;
   declaration?: string;
   typeParameters?: number[];
   parameters?: Ts71CompactReference[];
@@ -244,8 +244,8 @@ export class Ts71SymbolTable {
       id: this.fromReference(data.reference),
       project,
       name: data.name,
-      flags: data.flags,
-      checkFlags: data.checkFlags,
+      flags: data.flags ?? 0,
+      checkFlags: data.checkFlags ?? 0,
     };
     if (data.declarations !== undefined) result.declarations = data.declarations;
     if (data.valueDeclaration !== undefined) result.valueDeclaration = data.valueDeclaration;
@@ -256,7 +256,7 @@ export class Ts71SymbolTable {
   }
 
   typeData(data: Ts71TypeData, project: string): TypeResponse {
-    const result: TypeResponse = { id: data.id, flags: data.flags };
+    const result: TypeResponse = { id: data.id, flags: data.flags ?? 0 };
     if (data.objectFlags !== undefined) result.objectFlags = data.objectFlags;
     if (data.value !== undefined) result.value = data.value;
     if (data.freshType !== undefined) result.freshType = data.freshType;
@@ -287,7 +287,7 @@ export class Ts71SymbolTable {
   }
 
   signatureData(data: Ts71SignatureData, project: string): SignatureResponse {
-    const result: SignatureResponse = { id: data.id, flags: data.flags };
+    const result: SignatureResponse = { id: data.id, flags: data.flags ?? 0 };
     if (data.declaration !== undefined) result.declaration = data.declaration;
     if (data.typeParameters !== undefined) result.typeParameters = data.typeParameters;
     if (data.parameters !== undefined)
@@ -470,7 +470,7 @@ export class SemanticProject {
     const references = this.snapshot.references;
     if (references === undefined) throw new Error("TypeScript 7.1 type from a 7.0 server");
     if (
-      (data.flags & TypeFlags.Object) !== 0 &&
+      ((data.flags ?? 0) & TypeFlags.Object) !== 0 &&
       ((data.objectFlags ?? 0) & ObjectFlags.Tuple) !== 0 &&
       data.fixedLength === undefined
     )
