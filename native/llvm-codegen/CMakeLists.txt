@@ -316,8 +316,13 @@ if(SCRIPTC_STATIC_LINUX_BUILD)
     "[/\\]|\\.(so(\\.[0-9.]+)?|dylib|dll)$|^(lib)?([zZ]3|z|zstd)([.].*)?$")
   list(APPEND SCRIPTC_LLVM_SYSTEM_LIBS z zstd)
 else()
+  set(SCRIPTC_LLVM_OPTIONAL_COMPONENTS)
+  if(TARGET LLVMDTLTO)
+    list(APPEND SCRIPTC_LLVM_OPTIONAL_COMPONENTS DTLTO)
+  endif()
   llvm_map_components_to_libnames(SCRIPTC_LLVM_LIBS
     ${SCRIPTC_LLVM_TARGET_LIBS}
+    ${SCRIPTC_LLVM_OPTIONAL_COMPONENTS}
     AllTargetsCodeGens
     AllTargetsAsmParsers
     AllTargetsDescs
