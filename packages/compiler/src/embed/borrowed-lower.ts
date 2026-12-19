@@ -795,10 +795,33 @@ export function scriptcEmbedLowerBorrowed(
         if (fe.preflight.length > 0) {
           return setEmbedScrDiagnostics(fe.preflight, undefined, (f) => program.getSourceFile(f)?.text);
         }
+        let initialStreamMode: "general" | "dyn" | undefined;
+        for (const text of fe.sourceTexts().values()) {
+          if (
+            text.includes("node:net") ||
+            text.includes("node:tls") ||
+            text.includes("node:http") ||
+            text.includes("node:https")
+          ) {
+            initialStreamMode = "dyn";
+            break;
+          }
+          if (
+            initialStreamMode === undefined &&
+            (text.includes("node:stream") ||
+              text.includes("node:readline") ||
+              text.includes("node:zlib") ||
+              text.includes("createReadStream") ||
+              text.includes("createWriteStream"))
+          ) {
+            initialStreamMode = "general";
+          }
+        }
         const lowered = fe.lower(
           {
             ...(req.keepExports ? { keepExports: true } : {}),
             ...(req.threadInstances === true ? { threadInstances: true } : {}),
+            ...(initialStreamMode !== undefined ? { initialStreamMode } : {}),
             targetPlatform: target.platform,
             ...(ffiFuncs !== undefined ? { ffiImports: ffiFuncs } : {}),
             ...(req.define !== undefined && Object.keys(req.define).length > 0
@@ -854,7 +877,20 @@ export function scriptcEmbedLowerBorrowed(
           ]);
         }
         const runtimeFeaturesOut: { runtimeFeatures?: RuntimeFeatures } = {};
+        const timingOn = process.env["SCRIPTC_TIMING"] === "1";
+        let lastTimingMark = timingOn ? Date.now() : 0;
+        const emitTiming = timingOn
+          ? (phase: string, detail?: Record<string, unknown>) => {
+              const now = Date.now();
+              const delta = now - lastTimingMark;
+              lastTimingMark = now;
+              console.error(
+                `scriptc emit ${JSON.stringify({ phase, phase_ms: delta, ...(detail ?? {}) })}`,
+              );
+            }
+          : undefined;
         const parts = emitLlvmModuleParts(lowered.module, {
+          ...(emitTiming !== undefined ? { timing: emitTiming } : {}),
           targetTriple: target.llvmTriple,
           pointerBits: target.pointerBits,
           wasi: isWasm,

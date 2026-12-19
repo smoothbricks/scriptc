@@ -84,10 +84,14 @@ export function jsonValueEnd(bytes: Uint8Array, start: number): number {
     const byte = bytes[index]!;
     if (byte === QUOTE) {
       index++;
-      while (index < bytes.length && bytes[index] !== QUOTE)
-        index += bytes[index] === BACKSLASH ? 2 : 1;
-      if (index >= bytes.length) malformedReply();
-      index++;
+      for (;;) {
+        const nextQuote = bytes.indexOf(QUOTE, index);
+        if (nextQuote < 0) malformedReply();
+        let bs = nextQuote - 1;
+        while (bs >= index && bytes[bs] === BACKSLASH) bs--;
+        index = nextQuote + 1;
+        if (((nextQuote - 1 - bs) & 1) === 0) break;
+      }
       if (depth === 0) return index;
       continue;
     }

@@ -950,7 +950,15 @@ export function limitInlineReleases(
     first: number,
   ): number => {
     let fn = first;
+    const hasPrefix = part.includes(prefix);
     let define = part.startsWith("define ") ? 0 : part.indexOf("\ndefine ");
+    if (!hasPrefix) {
+      while (define >= 0) {
+        fn++;
+        define = part.indexOf("\ndefine ", define + 1);
+      }
+      return fn;
+    }
     for (let at = part.indexOf(prefix); at >= 0; at = part.indexOf(prefix, at + prefix.length)) {
       const family = calls.findIndex((call) => part.startsWith(call, at + head.length));
       if (family < 0) continue;
@@ -1017,13 +1025,14 @@ export function limitInlineReleases(
       from,
     );
     if (cuts.length === 0) return part;
-    let out = "";
+    const pieces: string[] = [];
     let next = 0;
     for (const cut of cuts) {
-      out += text.slice(next, cut.at) + runtimes[cut.family]!;
+      pieces.push(text.slice(next, cut.at), runtimes[cut.family]!);
       next = cut.at + head.length + calls[cut.family]!.length;
     }
-    out += text.slice(next);
+    pieces.push(text.slice(next));
+    const out = pieces.join("");
     return typeof part === "string" ? out : bytesOfText(out);
   });
 }

@@ -4,6 +4,10 @@ import type { IrExpr, IrModule, IrStmt } from "../../ir/ir.js";
 import { eachStringField } from "../../ir/fields.generated.js";
 import { eachNodeOfKinds, type IrNodeIndex } from "../../ir/node-index.js";
 import { InternalCompilerError } from "../../errors.js";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ForkPrimitives } from "./emitter.js";
 import { flatText, bytesOfPart, bytesOfText, type TextPart, textOfPart } from "../../text-parts.js";
 
 /** The kinds of every recorded node, for eachNodeOfKinds over whole bodies. */
@@ -422,14 +426,41 @@ function dummyValue(type: string): string {
  * pending and the call's dummy result: the pending-flag contract those
  * call sites were emitted for, whichever lowering emitted them. Calls of
  * these functions that emitDirectCall lowered are invokes already. */
-export function bridgePlainUnwindCalls(parts: TextPart[]): TextPart[] {
+export function bridgePlainUnwindCalls(
+  parts: TextPart[],
+  fork?: ForkPrimitives,
+  workers?: number,
+): TextPart[] {
   const raisers = new Set<string>();
-  const splitOf = (part: TextPart): string[] => splitFunctions(textOfPart(part));
-  for (const part of parts)
-    for (const chunk of splitOf(part)) {
-      const m = DEFINE_NAME.exec(chunk);
-      if (m !== null && UNWINDS.test(chunk)) raisers.add(flatText(m[1]!));
+  const invoked = new Set<string>();
+  const testsFlag = new Set<string>();
+  const fnChunks: { name: string; chunk: string }[] = [];
+  let hasPersonalityDecl = false;
+  let hasResumeDecl = false;
+  // Split each part once and collect raisers, invokes, and pending-flag tests in a single pass.
+  const partChunks: string[][] = new Array(parts.length);
+  for (let p = 0; p < parts.length; p++) {
+    const chunks = splitFunctions(textOfPart(parts[p]!));
+    partChunks[p] = chunks;
+    for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+      const chunk = chunks[cIdx]!;
+      if (!hasPersonalityDecl && chunk.includes("@__gcc_personality_v0(...)"))
+        hasPersonalityDecl = true;
+      if (!hasResumeDecl && chunk.includes(UNWIND_RESUME_DECLARATION))
+        hasResumeDecl = true;
+      const m = chunk.startsWith("define ") ? DEFINE_NAME.exec(chunk) : null;
+      if (m !== null) {
+        const name = flatText(m[1]!);
+        fnChunks.push({ name, chunk });
+        if (chunk.includes("call void @scr_unwind_r") && UNWINDS.test(chunk)) raisers.add(name);
+        if (testsPendingFlag(chunk)) testsFlag.add(name);
+      }
+      if (chunk.includes(" invoke ")) {
+        for (const c of chunk.matchAll(/ invoke [^@\n]*@([\w.$%-]+)\(/g))
+          invoked.add(flatText(c[1]!));
+      }
     }
+  }
   if (raisers.size === 0) return parts;
   // An invoke's callee must raise or never test the pending flag: one that
   // returned with the flag pending would pass the exception by its invoking
@@ -440,36 +471,36 @@ export function bridgePlainUnwindCalls(parts: TextPart[]): TextPart[] {
   // could be called without a landing pad. Functions that break either rule
   // go back to the pending-flag ABI (UnwindAbiViolation).
   const violations = new Set<string>();
-  const invoked = new Set<string>();
-  const testsFlag = new Set<string>();
-  for (const part of parts)
-    for (const chunk of splitOf(part)) {
-      const m = DEFINE_NAME.exec(chunk);
-      if (m !== null && testsPendingFlag(chunk)) testsFlag.add(flatText(m[1]!));
-      for (const c of chunk.matchAll(/ invoke [^@\n]*@([\w.$%-]+)\(/g))
-        invoked.add(flatText(c[1]!));
-    }
   const resumers = new Set<string>();
-  for (let grew = true; grew;) {
+  // Only functions that are invoked, not yet raisers, and do not test the flag can become resumers.
+  const candidates = fnChunks.filter(
+    (entry) => !raisers.has(entry.name) && invoked.has(entry.name) && !testsFlag.has(entry.name) && entry.chunk.includes(" call "),
+  );
+  for (let grew = true; grew && candidates.length > 0;) {
     grew = false;
-    for (const part of parts)
-      for (const chunk of splitOf(part)) {
-        const m = DEFINE_NAME.exec(chunk);
-        const name = m?.[1];
-        if (name === undefined || raisers.has(name) || !invoked.has(name)) continue;
-        if (![...chunk.matchAll(/ call [^@\n]*@([\w.$%-]+)\(/g)].some((c) => raisers.has(c[1]!)))
-          continue;
-        if (testsFlag.has(name)) continue;
-        raisers.add(flatText(name));
-        resumers.add(flatText(name));
-        grew = true;
+    for (let i = 0; i < candidates.length; i++) {
+      const entry = candidates[i]!;
+      if (raisers.has(entry.name)) continue;
+      let callsRaiser = false;
+      for (const c of entry.chunk.matchAll(/ call [^@\n]*@([\w.$%-]+)\(/g)) {
+        if (raisers.has(c[1]!)) {
+          callsRaiser = true;
+          break;
+        }
       }
+      if (!callsRaiser) continue;
+      raisers.add(entry.name);
+      resumers.add(entry.name);
+      grew = true;
+    }
   }
   for (const name of invoked) if (!raisers.has(name) && testsFlag.has(name)) violations.add(name);
   // Every mention of a raising function outside its `define` line, other
   // than as the callee of a call or invoke, found with indexOf.
-  for (const part of parts)
-    for (const chunk of splitOf(part))
+  for (let p = 0; p < partChunks.length; p++) {
+    const chunks = partChunks[p]!;
+    for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+      const chunk = chunks[cIdx]!;
       for (let at = chunk.indexOf("@"); at >= 0;) {
         let end = at + 1;
         while (end < chunk.length && isNameCode(chunk.charCodeAt(end))) end++;
@@ -478,7 +509,7 @@ export function bridgePlainUnwindCalls(parts: TextPart[]): TextPart[] {
           at = next;
           continue;
         }
-        const name = flatText(chunk.slice(at + 1, end));
+        const name = chunk.slice(at + 1, end);
         if (raisers.has(name)) {
           const start = chunk.lastIndexOf("\n", at) + 1;
           const line = chunk.slice(start, at);
@@ -486,16 +517,23 @@ export function bridgePlainUnwindCalls(parts: TextPart[]): TextPart[] {
             !line.startsWith("define ") &&
             !(/(?:call|invoke) [^@]*$/.test(line) && chunk.charAt(end) === "(")
           )
-            violations.add(name);
+            violations.add(flatText(name));
         }
         at = next;
       }
+    }
+  }
   if (violations.size > 0) throw new UnwindAbiViolation(violations);
   let personality = false;
   let resumes = false;
-  let counter = 0;
-  const out: TextPart[] = parts.map((part) => {
-    const chunks = splitOf(part);
+  const rewritePart = (
+    part: TextPart,
+    p: number,
+    idPrefix: string,
+    counterRef: { n: number },
+    flags: { personality: boolean; resumes: boolean },
+  ): TextPart => {
+    const chunks = partChunks[p]!;
     const rewritten = chunks.map((chunk) => {
       if (!DEFINE_NAME.test(chunk) || !chunk.includes("call ")) return chunk;
       // A function without a plain call of a raising function only marks
@@ -554,7 +592,7 @@ export function bridgePlainUnwindCalls(parts: TextPart[]): TextPart[] {
           meta === null ? tail.replace(/;.*$/, "") : tail.slice(0, meta.index)
         ).trimEnd();
         const dbg = meta === null ? "" : tail.slice(meta.index).replace(/\s;.*$/, "");
-        const n = counter++;
+        const n = `${idPrefix}${counterRef.n++}`;
         if (block === "") {
           result.splice(1, 0, "entry.ub:");
           block = "entry.ub";
@@ -576,7 +614,7 @@ export function bridgePlainUnwindCalls(parts: TextPart[]): TextPart[] {
             `${indent}call void @scr_unwind_resume(ptr %ub.e.${n})`,
             `${indent}unreachable`,
           );
-          resumes = true;
+          flags.resumes = true;
           result.push(`${ok}:`);
         } else if (m[2] !== undefined) {
           const type = (m[3] ?? "").replace(RETURN_ATTRIBUTES, "").trim();
@@ -608,7 +646,7 @@ export function bridgePlainUnwindCalls(parts: TextPart[]): TextPart[] {
       }
       if (!changed) return chunk;
       if (moved.size === 0) return result.join("\n");
-      personality = true;
+      flags.personality = true;
       const header = result[0]!;
       const brace = header.lastIndexOf(" {");
       if (!header.includes("personality") && brace >= 0) {
@@ -632,12 +670,127 @@ export function bridgePlainUnwindCalls(parts: TextPart[]): TextPart[] {
     if (rewritten.every((chunk, i) => chunk === chunks[i])) return part;
     const text = rewritten.join("\n");
     return typeof part === "string" ? text : bytesOfText(text);
-  });
+  };
+  let out: TextPart[];
+  const useWorkers = fork !== undefined && workers !== undefined && workers >= 2 && parts.length >= 64;
+  if (!useWorkers) {
+    const counterRef = { n: 0 };
+    const flags = { personality: false, resumes: false };
+    out = parts.map((part, p) => rewritePart(part, p, "", counterRef, flags));
+    personality = flags.personality;
+    resumes = flags.resumes;
+  } else {
+    const wCount = Math.min(workers, 32, parts.length);
+    let totalWeight = 0;
+    const weights = new Int32Array(parts.length);
+    for (let i = 0; i < parts.length; i++) {
+      let w = 1;
+      const chunks = partChunks[i]!;
+      for (let j = 0; j < chunks.length; j++) w += chunks[j]!.length;
+      weights[i] = w;
+      totalWeight += w;
+    }
+    const ranges: { start: number; end: number }[] = [];
+    let rStart = 0;
+    let acc = 0;
+    for (let w = 0; w < wCount && rStart < parts.length; w++) {
+      const target = Math.ceil(((w + 1) * totalWeight) / wCount);
+      let rEnd = rStart + 1;
+      acc += weights[rStart]!;
+      while (rEnd < parts.length && acc < target && parts.length - rEnd >= wCount - 1 - w) {
+        acc += weights[rEnd]!;
+        rEnd++;
+      }
+      if (w === wCount - 1) rEnd = parts.length;
+      ranges.push({ start: rStart, end: rEnd });
+      rStart = rEnd;
+    }
+    out = [...parts];
+    const dir = mkdtempSync(join(tmpdir(), "scriptc-unwind-"));
+    try {
+      const pids: number[] = [];
+      for (let w = 0; w < ranges.length; w++) {
+        const { start, end } = ranges[w]!;
+        const pid = fork.fork();
+        if (pid === 0) {
+          let code = 1;
+          try {
+            const flags = { personality: false, resumes: false };
+            const changedIdx: number[] = [];
+            const changedTexts: string[] = [];
+            for (let p = start; p < end; p++) {
+              const counterRef = { n: 0 };
+              const next = rewritePart(parts[p]!, p, `p${p}_`, counterRef, flags);
+              if (next !== parts[p]!) {
+                changedIdx.push(p);
+                changedTexts.push(textOfPart(next));
+              }
+            }
+            const meta = JSON.stringify({
+              personality: flags.personality,
+              resumes: flags.resumes,
+              indices: changedIdx,
+            });
+            writeFileSync(join(dir, `${w}.json`), meta);
+            if (changedTexts.length > 0)
+              writeFileSync(join(dir, `${w}.ll`), changedTexts.join("\0"));
+            code = 0;
+          } catch {
+            // Parent falls back for this range.
+          }
+          fork.exit(code);
+        }
+        pids.push(pid);
+      }
+      for (let w = 0; w < ranges.length; w++) {
+        const pid = pids[w]!;
+        const status = pid > 0 ? fork.wait(pid) : -1;
+        let ok = false;
+        if (status === 0) {
+          try {
+            const meta = JSON.parse(readFileSync(join(dir, `${w}.json`), "utf8")) as {
+              personality: boolean;
+              resumes: boolean;
+              indices: number[];
+            };
+            if (meta.personality) personality = true;
+            if (meta.resumes) resumes = true;
+            if (meta.indices.length > 0) {
+              const texts = readFileSync(join(dir, `${w}.ll`), "utf8").split("\0");
+              if (texts.length === meta.indices.length) {
+                for (let k = 0; k < meta.indices.length; k++) {
+                  const p = meta.indices[k]!;
+                  out[p] = typeof parts[p]! === "string" ? texts[k]! : bytesOfText(texts[k]!);
+                }
+                ok = true;
+              }
+            } else {
+              ok = true;
+            }
+          } catch {
+            ok = false;
+          }
+        }
+        if (!ok) {
+          const { start, end } = ranges[w]!;
+          const flags = { personality: false, resumes: false };
+          for (let p = start; p < end; p++) {
+            const counterRef = { n: 0 };
+            out[p] = rewritePart(parts[p]!, p, `p${p}_`, counterRef, flags);
+          }
+          if (flags.personality) personality = true;
+          if (flags.resumes) resumes = true;
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
   // The declarations go at the front of the module, as part of its first part.
   let prefix = "";
-  if (personality && !out.some((part) => textOfPart(part).includes("@__gcc_personality_v0(...)")))
+  if (personality && !hasPersonalityDecl)
     prefix += "declare i32 @__gcc_personality_v0(...)\n";
-  if (resumes && !out.some((part) => textOfPart(part).includes(UNWIND_RESUME_DECLARATION)))
+  if (resumes && !hasResumeDecl)
     prefix += `${UNWIND_RESUME_DECLARATION}\n`;
   if (prefix !== "") {
     const first = out[0];

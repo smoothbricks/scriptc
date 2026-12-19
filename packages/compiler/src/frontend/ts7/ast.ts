@@ -49,7 +49,7 @@ import {
 import type { Ts7DiagnosticData as Diagnostic } from "./session-schema.generated.js";
 import { ModifierFlags, SyntaxKind } from "./enums.js";
 import { AstKind, KIND_NODE_LIST } from "./ast-schema.generated.js";
-import { PREORDER_LIST } from "./ast-wire.js";
+import { PREORDER_KIND_WORDS, PREORDER_LIST } from "./ast-wire.js";
 import { tokenStartOfNode } from "./node-functions.js";
 
 /* ---- everything 7 kept under the same name ---- */
@@ -121,6 +121,26 @@ export function forEachChild<T>(
  * over attached JSDoc trees and skipped subtrees by their end index. A table
  * that is not a checked preorder tree (AstWireFile.preorder) is walked
  * through its links instead. */
+let gOpenStack = new Int32Array(2048);
+let gOpenTop = 0;
+const kindMaskCache = new WeakMap<ReadonlySet<SyntaxKind>, Uint32Array | null>();
+
+function kindMaskOf(kinds: ReadonlySet<SyntaxKind>): Uint32Array | null {
+  const cached = kindMaskCache.get(kinds);
+  if (cached !== undefined) return cached;
+  const maxKind = PREORDER_KIND_WORDS * 32;
+  const mask = new Uint32Array(PREORDER_KIND_WORDS);
+  for (const k of kinds) {
+    if (k < 0 || k >= maxKind) {
+      kindMaskCache.set(kinds, null);
+      return null;
+    }
+    mask[k >>> 5]! |= 1 << (k & 31);
+  }
+  kindMaskCache.set(kinds, mask);
+  return mask;
+}
+
 export function walkPreorder(
   root: Node,
   cb: (node: Node, depth: number) => void | "skip" | "stop",
@@ -136,43 +156,70 @@ export function walkPreorder(
   const ends = tree.ends;
   const start = root.index;
   const stop = ends[start]!;
-  for (let i = start; i < stop; i++) {
-    const k = nodeKinds[i]!;
-    if (
-      (k === AstKind.JSDocParameterTag || k === AstKind.JSDocPropertyTag) &&
-      file.wire.swappedJsDocTagChildren(i) !== null
-    ) {
-      walkLinkedPreorder(root, cb, kinds);
-      return;
+  if (tree.hasSwappedJsDocTags) {
+    for (let i = start; i < stop; i++) {
+      const k = nodeKinds[i]!;
+      if (
+        (k === AstKind.JSDocParameterTag || k === AstKind.JSDocPropertyTag) &&
+        file.wire.swappedJsDocTagChildren(i) !== null
+      ) {
+        walkLinkedPreorder(root, cb, kinds);
+        return;
+      }
     }
   }
-  // The subtree ends of the visited nodes that contain the current index.
-  const open: number[] = [];
+  const mask = kinds === undefined ? null : kindMaskOf(kinds);
+  if (mask !== null && start === 1) {
+    const present = tree.presentKinds;
+    let any = 0;
+    for (let w = 0; w < PREORDER_KIND_WORDS; w++) any |= present[w]! & mask[w]!;
+    if (any === 0) return;
+  }
+  // Re-entrant flat Int32Array stack for subtree ends (zero per-call heap alloc).
+  const openBase = gOpenTop;
+  let openTop = openBase;
   let index = start;
-  while (index < stop) {
-    const kind = nodeKinds[index]!;
-    if (kind === PREORDER_LIST) {
+  try {
+    while (index < stop) {
+      const kind = nodeKinds[index]!;
+      if (kind === PREORDER_LIST) {
+        index++;
+        continue;
+      }
+      if (
+        kind === AstKind.JSDoc &&
+        index !== start &&
+        nodeKinds[file.wire.parent(index)] !== PREORDER_LIST
+      ) {
+        index = ends[index]!;
+        continue;
+      }
+      while (openTop > openBase && gOpenStack[openTop - 1]! <= index) openTop--;
+      const matches =
+        kinds === undefined
+          ? true
+          : mask !== null
+            ? kind < PREORDER_KIND_WORDS * 32 && (mask[kind >>> 5]! & (1 << (kind & 31))) !== 0
+            : kinds.has(kind);
+      if (matches) {
+        gOpenTop = openTop;
+        const verdict = cb(file.node(index), openTop - openBase);
+        if (verdict === "stop") return;
+        if (verdict === "skip") {
+          index = ends[index]!;
+          continue;
+        }
+      }
+      if (openTop >= gOpenStack.length) {
+        const grown = new Int32Array(gOpenStack.length * 2);
+        grown.set(gOpenStack);
+        gOpenStack = grown;
+      }
+      gOpenStack[openTop++] = ends[index]!;
       index++;
-      continue;
     }
-    if (
-      kind === AstKind.JSDoc &&
-      index !== start &&
-      nodeKinds[file.wire.parent(index)] !== PREORDER_LIST
-    ) {
-      index = ends[index]!;
-      continue;
-    }
-    while (open.length > 0 && open[open.length - 1]! <= index) open.pop();
-    const node = kinds === undefined || kinds.has(kind) ? file.node(index) : undefined;
-    const verdict = node === undefined ? undefined : cb(node, open.length);
-    if (verdict === "stop") return;
-    if (verdict === "skip") {
-      index = ends[index]!;
-      continue;
-    }
-    open.push(ends[index]!);
-    index++;
+  } finally {
+    gOpenTop = openBase;
   }
 }
 

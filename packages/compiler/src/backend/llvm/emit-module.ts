@@ -239,6 +239,10 @@ function emitFunctionsOnWorkers(emitter: LlEmitter, workers: number): string[] |
     if (pid > 0) running.set(pid, range);
   };
   const fnDefs: string[] = [];
+  const tWorkers0 = Date.now();
+  let tReadMs = 0;
+  let tMergeMs = 0;
+  let tRenameMs = 0;
   // Ended ranges by index, with what their workers wrote (null when a worker
   // failed), waiting to merge in function order.
   const ended = new Map<number, { result: ChunkResult; texts: string[] } | null>();
@@ -249,7 +253,9 @@ function emitFunctionsOnWorkers(emitter: LlEmitter, workers: number): string[] |
     const status = pid > 0 ? fork.wait(pid) : -1;
     running.delete(pid);
     if (pids.length < count) start(pids.length);
+    const tr0 = Date.now();
     ended.set(range, status === 0 ? readRange(dir, range) : null);
+    tReadMs += Date.now() - tr0;
   };
   try {
     for (let range = 0; range < Math.min(workers, count); range++) start(range);
@@ -270,12 +276,16 @@ function emitFunctionsOnWorkers(emitter: LlEmitter, workers: number): string[] |
       ended.delete(range);
       const slice = rangeFunctions(range);
       if (merged !== null && merged.texts.length === slice.length) {
+        const tm0 = Date.now();
         const rename = emitter.mergeChunk(merged.result);
+        const tm1 = Date.now();
+        tMergeMs += tm1 - tm0;
         slice.forEach((fn, index) => {
           const def = rename(merged.texts[index]!);
           emitter.fnDefText.set(fn.name, def);
           fnDefs.push(def);
         });
+        tRenameMs += Date.now() - tm1;
       } else
         for (const fn of slice) {
           const def = emitter.emitFunction(fn);
@@ -286,6 +296,11 @@ function emitFunctionsOnWorkers(emitter: LlEmitter, workers: number): string[] |
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+  if (process.env["SCRIPTC_TIMING"] === "1") {
+    console.error(
+      `scriptc emit-workers ${JSON.stringify({ total_ms: Date.now() - tWorkers0, read_ms: tReadMs, merge_ms: tMergeMs, rename_ms: tRenameMs, ranges: count, fns: functions.length })}`,
+    );
   }
   return fnDefs;
 }
@@ -736,12 +751,20 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   }
   const store = texts;
   const spillText = store === null ? undefined : (text: string): TextPart => store.add(text);
+  const tPost0 = Date.now();
   emitter.selectStacklessAsync(
     fnDefs,
     spillText,
     fnDefsScannedAtEmit ? recordOwnedRefsInText : undefined,
   );
+  const tPost1 = Date.now();
   const siteNames = nameSitesByOwner(emitter, fnDefs, spillText);
+  const tPost2 = Date.now();
+  if (process.env["SCRIPTC_TIMING"] === "1") {
+    console.error(
+      `scriptc emit-post ${JSON.stringify({ stackless_ms: tPost1 - tPost0, site_names_ms: tPost2 - tPost1 })}`,
+    );
+  }
   if (store !== null) store.finish();
   const errorViews: string[] = [];
   for (const property of ERROR_READER_PROPERTIES) {
@@ -2495,9 +2518,18 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       `}`,
     );
   }
+  const tTail0 = Date.now();
   for (const line of emitter.fieldAliasMetadata()) out.push(line);
+  const tTail1 = Date.now();
   for (const line of loopUnrollMetadata(out)) out.push(line);
+  const tTail2 = Date.now();
   if (emitter.locations !== null) out.push(emitter.locations.render());
+  const tTail3 = Date.now();
+  if (process.env["SCRIPTC_TIMING"] === "1") {
+    console.error(
+      `scriptc emit-tail ${JSON.stringify({ since_site_names_ms: tTail0 - tPost2, field_alias_ms: tTail1 - tTail0, loop_unroll_ms: tTail2 - tTail1, locations_render_ms: tTail3 - tTail2, out_parts: out.length })}`,
+    );
+  }
   // The definitions written after the listed ones (the inline RC helpers, the
   // entry wrapper, worker and runtime glue) meet the start-up section here:
   // the ones the layout's start-up tier names go in it, and the marker's
@@ -4114,15 +4146,24 @@ export function initBodySymbols(mod: IrModule, exportInit: string): string[] {
 }
 
 export function emitParts(emitter: LlEmitter): TextPart[] {
-  const parts: TextPart[] = [
-    ...limitInlineReleases(
-      emitter.targetOptions.noBodyFold
-        ? emitter.emitModuleParts()
-        : foldIdenticalBodies(emitter.emitModuleParts()),
-      emitter.shapeHost.rcMode,
-    ),
-    ...emitter.disposeObserverGates(),
-  ];
+  const timing = process.env["SCRIPTC_TIMING"] === "1";
+  const rawParts = emitter.emitModuleParts();
+  const tFold0 = timing ? performance.now() : 0;
+  const deduped = emitter.targetOptions.noBodyFold ? rawParts : foldIdenticalBodies(rawParts, emitter.targetOptions.forkPrimitives, emitter.targetOptions.functionWorkers);
+  const tLimit0 = timing ? performance.now() : 0;
+  const limited = limitInlineReleases(deduped, emitter.shapeHost.rcMode);
+  const tTls0 = timing ? performance.now() : 0;
+  const parts: TextPart[] = [...limited, ...emitter.disposeObserverGates()];
+  if (timing) {
+    console.error(
+      "scriptc emit-post-1 " +
+        JSON.stringify({
+          dedupe_ms: Math.round(tLimit0 - tFold0),
+          limit_rc_ms: Math.round(tTls0 - tLimit0),
+          parts: parts.length,
+        }),
+    );
+  }
   if (!emitter.executableTls) return parts;
   // A worker executable's thread-locals all live in the executable's own
   // TLS block: the program's internal ones, and the runtime's external
@@ -4142,7 +4183,11 @@ export function emitParts(emitter: LlEmitter): TextPart[] {
         /^(@[-$._A-Za-z0-9]+ = external )thread_local global /gm,
         "$1thread_local(localexec) global ",
       );
-  return parts.map((part) =>
-    typeof part === "string" ? localexec(part) : bytesOfText(localexec(textOfPart(part))),
-  );
+  return parts.map((part) => {
+    const text = textOfPart(part);
+    if (!text.includes("thread_local global ")) return part;
+    const next = localexec(text);
+    if (next === text) return part;
+    return typeof part === "string" ? next : bytesOfText(next);
+  });
 }
