@@ -1124,7 +1124,7 @@
           export SCRIPTC_NATIVE_HOST_LIBC=1
           export SCRIPTC_NATIVE_PROFILE_USE=""
           export SCRIPTC_NATIVE_PROFILE_STRICT=0
-          export SCRIPTC_CHECKER="tsgo"
+          unset SCRIPTC_CHECKER
           export SCRIPTC_BOOTSTRAP_COMPILER="${stage2Compiler}"
           export SCRIPTC_EMIT_WORKERS="$cores"
           export SCRIPTC_CODEGEN_THREADS="$cores"
