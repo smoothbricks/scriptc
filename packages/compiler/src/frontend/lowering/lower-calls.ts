@@ -17769,9 +17769,16 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
   ["posixProcTreeCpuNs", { fn: "posix.procTreeCpuNs", argTypes: [F64], result: F64 }],
   [
     "posixActionTreeSnapshot",
-    { fn: "posix.actionTreeSnapshot", argTypes: [F64, BYTES_I32, BYTES_F64, BYTES_U8], result: F64 },
+    {
+      fn: "posix.actionTreeSnapshot",
+      argTypes: [F64, BYTES_I32, BYTES_F64, BYTES_U8],
+      result: F64,
+    },
   ],
-  ["posixProcTreeMetrics", { fn: "posix.procTreeMetrics", argTypes: [F64, BYTES_F64], result: F64 }],
+  [
+    "posixProcTreeMetrics",
+    { fn: "posix.procTreeMetrics", argTypes: [F64, BYTES_F64], result: F64 },
+  ],
   ["posixWaitFdOrPidExit", { fn: "posix.waitFdOrPidExit", argTypes: [F64, F64, F64], result: F64 }],
   ["posixSignalLatchInstall", { fn: "posix.signalLatchInstall", argTypes: [], result: F64 }],
   ["posixSignalLatchPoll", { fn: "posix.signalLatchPoll", argTypes: [F64], result: F64 }],
@@ -17789,6 +17796,35 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
   ["posixSetDumpable", { fn: "posix.setDumpable", argTypes: [F64], result: F64 }],
   ["posixSetrlimit", { fn: "posix.setrlimit", argTypes: [F64, F64, F64], result: F64 }],
   ["posixGetrlimit", { fn: "posix.getrlimit", argTypes: [F64, BYTES_F64], result: F64 }],
+  ["posixMlockRaw", { fn: "posix.mlockRaw", argTypes: [BYTES_U8], result: F64 }],
+  ["posixMunlockRaw", { fn: "posix.munlockRaw", argTypes: [BYTES_U8], result: F64 }],
+  [
+    "posixMadviseDontDumpRaw",
+    { fn: "posix.madviseDontDumpRaw", argTypes: [BYTES_U8], result: F64 },
+  ],
+  [
+    "posixExplicitBzero",
+    { fn: "posix.explicitBzero", argTypes: [BYTES_U8, F64, F64], result: VOID },
+  ],
+  [
+    "posixGetentropyRaw",
+    { fn: "posix.getentropyRaw", argTypes: [BYTES_U8, F64, F64], result: F64 },
+  ],
+  ["posixMonotonicNs", { fn: "posix.monotonicNs", argTypes: [], result: BIGINT_T }],
+  [
+    "pwriteSync",
+    { fn: "posix.pwriteSync", argTypes: [F64, BYTES_U8, F64, F64, BIGINT_T], result: F64 },
+  ],
+  ["posixFsyncRaw", { fn: "posix.fsyncRaw", argTypes: [F64, F64], result: F64 }],
+  [
+    "posixRenameNoReplaceRaw",
+    { fn: "posix.renameNoReplaceRaw", argTypes: [STRING, STRING], result: F64 },
+  ],
+  ["posixCloneFileRaw", { fn: "posix.cloneFileRaw", argTypes: [STRING, STRING], result: F64 }],
+  ["posixOpenatRaw", { fn: "posix.openatRaw", argTypes: [F64, STRING, F64, F64], result: F64 }],
+  ["posixUnlinkatRaw", { fn: "posix.unlinkatRaw", argTypes: [F64, STRING, F64], result: F64 }],
+  ["posixMkdiratRaw", { fn: "posix.mkdiratRaw", argTypes: [F64, STRING, F64], result: F64 }],
+  ["posixOpenptRaw", { fn: "posix.openptRaw", argTypes: [], result: BIGINT_T }],
 ]);
 
 function lowerExperimentalPosixCall(
@@ -17870,12 +17906,18 @@ function lowerExperimentalPosixCall(
       lowerer.noLowering(`${expMember} argument ${i + 1} must be a number`, expr);
     else if (expected.kind === "string" && lowered.type.kind !== "string")
       lowerer.noLowering(`${expMember} argument ${i + 1} must be a string`, expr);
+    else if (expected.kind === "bigint" && lowered.type.kind !== "bigint")
+      lowerer.noLowering(`${expMember} argument ${i + 1} must be a bigint`, expr);
     else if (
       expected.kind === "bytes" &&
       (lowered.type.kind !== "bytes" || lowered.type.elem !== expected.elem)
     ) {
       const label =
-        expected.elem === "i32" ? "Int32Array" : expected.elem === "f64" ? "Float64Array" : "Uint8Array";
+        expected.elem === "i32"
+          ? "Int32Array"
+          : expected.elem === "f64"
+            ? "Float64Array"
+            : "Uint8Array";
       lowerer.noLowering(`${expMember} argument ${i + 1} must be a ${label}`, expr);
     }
     args.push(lowered);

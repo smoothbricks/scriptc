@@ -1029,6 +1029,9 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
     if (expConst === "POSIX_O_APPEND") return { kind: "numLit", value: 32, type: F64, loc };
     if (expConst === "POSIX_O_CLOEXEC") return { kind: "numLit", value: 64, type: F64, loc };
     if (expConst === "POSIX_O_NONBLOCK") return { kind: "numLit", value: 128, type: F64, loc };
+    if (expConst === "POSIX_O_NOFOLLOW") return { kind: "numLit", value: 256, type: F64, loc };
+    if (expConst === "POSIX_O_DIRECTORY") return { kind: "numLit", value: 512, type: F64, loc };
+    if (expConst === "POSIX_AT_REMOVEDIR") return { kind: "numLit", value: 1, type: F64, loc };
     if (expConst === "POSIX_SHUT_RD") return { kind: "numLit", value: 0, type: F64, loc };
     if (expConst === "POSIX_SHUT_WR") return { kind: "numLit", value: 1, type: F64, loc };
     if (expConst === "POSIX_SHUT_RDWR") return { kind: "numLit", value: 2, type: F64, loc };

@@ -126,6 +126,9 @@ export const POSIX_O_TRUNC = 16;
 export const POSIX_O_APPEND = 32;
 export const POSIX_O_CLOEXEC = 64;
 export const POSIX_O_NONBLOCK = 128;
+export const POSIX_O_NOFOLLOW = 256;
+export const POSIX_O_DIRECTORY = 512;
+export const POSIX_AT_REMOVEDIR = 1;
 
 export const POSIX_SHUT_RD = 0;
 export const POSIX_SHUT_WR = 1;
@@ -414,6 +417,48 @@ export function posixSetrlimit(_resource, _cur, _max) {
 }
 export function posixGetrlimit(_resource, _out2) {
   return noPosixIntrinsic("posixGetrlimit");
+}
+export function posixMlockRaw(_buf) {
+  return noPosixIntrinsic("posixMlockRaw");
+}
+export function posixMunlockRaw(_buf) {
+  return noPosixIntrinsic("posixMunlockRaw");
+}
+export function posixMadviseDontDumpRaw(_buf) {
+  return noPosixIntrinsic("posixMadviseDontDumpRaw");
+}
+export function posixExplicitBzero(_buf, _offset, _length) {
+  return noPosixIntrinsic("posixExplicitBzero");
+}
+export function posixGetentropyRaw(_dst, _offset, _length) {
+  return noPosixIntrinsic("posixGetentropyRaw");
+}
+export function posixMonotonicNs() {
+  return noPosixIntrinsic("posixMonotonicNs");
+}
+export function pwriteSync(_fd, _src, _offset, _length, _position) {
+  return noPosixIntrinsic("pwriteSync");
+}
+export function posixFsyncRaw(_fd, _fullSync) {
+  return noPosixIntrinsic("posixFsyncRaw");
+}
+export function posixRenameNoReplaceRaw(_oldPath, _newPath) {
+  return noPosixIntrinsic("posixRenameNoReplaceRaw");
+}
+export function posixCloneFileRaw(_srcPath, _dstPath) {
+  return noPosixIntrinsic("posixCloneFileRaw");
+}
+export function posixOpenatRaw(_dirFd, _relPath, _flags, _mode) {
+  return noPosixIntrinsic("posixOpenatRaw");
+}
+export function posixUnlinkatRaw(_dirFd, _relPath, _flags) {
+  return noPosixIntrinsic("posixUnlinkatRaw");
+}
+export function posixMkdiratRaw(_dirFd, _relPath, _mode) {
+  return noPosixIntrinsic("posixMkdiratRaw");
+}
+export function posixOpenptRaw() {
+  return noPosixIntrinsic("posixOpenptRaw");
 }
 
 export class LifetimeRegion {

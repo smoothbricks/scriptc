@@ -52,6 +52,9 @@ export type ExperimentalMember =
   | "POSIX_O_APPEND"
   | "POSIX_O_CLOEXEC"
   | "POSIX_O_NONBLOCK"
+  | "POSIX_O_NOFOLLOW"
+  | "POSIX_O_DIRECTORY"
+  | "POSIX_AT_REMOVEDIR"
   | "POSIX_SHUT_RD"
   | "POSIX_SHUT_WR"
   | "POSIX_SHUT_RDWR"
@@ -156,7 +159,21 @@ export type ExperimentalMember =
   | "posixKill"
   | "posixExecReplace"
   | "posixArgvRaw"
-  | "posixGetenv";
+  | "posixGetenv"
+  | "posixMlockRaw"
+  | "posixMunlockRaw"
+  | "posixMadviseDontDumpRaw"
+  | "posixExplicitBzero"
+  | "posixGetentropyRaw"
+  | "posixMonotonicNs"
+  | "pwriteSync"
+  | "posixFsyncRaw"
+  | "posixRenameNoReplaceRaw"
+  | "posixCloneFileRaw"
+  | "posixOpenatRaw"
+  | "posixUnlinkatRaw"
+  | "posixMkdiratRaw"
+  | "posixOpenptRaw";
 
 const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
   string,
@@ -206,6 +223,9 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "POSIX_O_APPEND",
       "POSIX_O_CLOEXEC",
       "POSIX_O_NONBLOCK",
+      "POSIX_O_NOFOLLOW",
+      "POSIX_O_DIRECTORY",
+      "POSIX_AT_REMOVEDIR",
       "POSIX_SHUT_RD",
       "POSIX_SHUT_WR",
       "POSIX_SHUT_RDWR",
@@ -311,6 +331,20 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "posixExecReplace",
       "posixArgvRaw",
       "posixGetenv",
+      "posixMlockRaw",
+      "posixMunlockRaw",
+      "posixMadviseDontDumpRaw",
+      "posixExplicitBzero",
+      "posixGetentropyRaw",
+      "posixMonotonicNs",
+      "pwriteSync",
+      "posixFsyncRaw",
+      "posixRenameNoReplaceRaw",
+      "posixCloneFileRaw",
+      "posixOpenatRaw",
+      "posixUnlinkatRaw",
+      "posixMkdiratRaw",
+      "posixOpenptRaw",
     ] satisfies readonly ExperimentalMember[]
   ).map((member) => [member, member]),
 );

@@ -1,4 +1,4 @@
-import { BOOL, BYTES_U8, F64, STRING, bytesOf } from "../ir.js";
+import { BIGINT_T, BOOL, BYTES_U8, F64, STRING, VOID, bytesOf } from "../ir.js";
 import { defineLibFnSignatures } from "./shared.js";
 
 const BYTES_I32 = bytesOf("i32");
@@ -86,4 +86,18 @@ export const posixSignatures = defineLibFnSignatures({
   "posix.setDumpable": { argTypes: [F64], result: F64 },
   "posix.setrlimit": { argTypes: [F64, F64, F64], result: F64 },
   "posix.getrlimit": { argTypes: [F64, BYTES_F64], result: F64 },
+  "posix.mlockRaw": { argTypes: [BYTES_U8], result: F64 },
+  "posix.munlockRaw": { argTypes: [BYTES_U8], result: F64 },
+  "posix.madviseDontDumpRaw": { argTypes: [BYTES_U8], result: F64 },
+  "posix.explicitBzero": { argTypes: [BYTES_U8, F64, F64], result: VOID },
+  "posix.getentropyRaw": { argTypes: [BYTES_U8, F64, F64], result: F64 },
+  "posix.monotonicNs": { argTypes: [], result: BIGINT_T },
+  "posix.pwriteSync": { argTypes: [F64, BYTES_U8, F64, F64, BIGINT_T], result: F64 },
+  "posix.fsyncRaw": { argTypes: [F64, F64], result: F64 },
+  "posix.renameNoReplaceRaw": { argTypes: [STRING, STRING], result: F64 },
+  "posix.cloneFileRaw": { argTypes: [STRING, STRING], result: F64 },
+  "posix.openatRaw": { argTypes: [F64, STRING, F64, F64], result: F64 },
+  "posix.unlinkatRaw": { argTypes: [F64, STRING, F64], result: F64 },
+  "posix.mkdiratRaw": { argTypes: [F64, STRING, F64], result: F64 },
+  "posix.openptRaw": { argTypes: [], result: BIGINT_T },
 });

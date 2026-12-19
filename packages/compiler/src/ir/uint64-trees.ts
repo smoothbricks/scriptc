@@ -201,6 +201,8 @@ function modeOf(e: IrExpr, leaf: UInt64Leaf, below64: UInt64ShiftCount): UInt64M
         ? "exact"
         : null;
     case "bigint.fromF64":
+    case "posix.monotonicNs":
+    case "posix.openptRaw":
       return leaf(e);
     case "bigint.asUintN":
       return narrowedBits(e) !== null && uint64Mode(second!) !== null ? "exact" : null;

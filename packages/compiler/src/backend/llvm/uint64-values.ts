@@ -598,6 +598,10 @@ export function findUInt64Locals(
             for (let i = 0; i < e.args.length; i++) walkExpr(e.args[i]!, depth, i === 1);
             return;
           }
+          if (e.fn === "posix.pwriteSync" && e.args.length === 5) {
+            for (let i = 0; i < e.args.length; i++) walkExpr(e.args[i]!, depth, i === 4);
+            return;
+          }
           for (const arg of e.args) walkExpr(arg, depth, false);
           return;
         }
@@ -708,7 +712,9 @@ function uint64ExternalLeaf(host: LlvmEmitterContext, e: IrExpr): UInt64Mode | n
     case "libCall":
       return e.fn === "bigint.fromF64" && e.args.length === 1
         ? conversionMode(host, e.args[0]!)
-        : null;
+        : e.fn === "posix.monotonicNs" || e.fn === "posix.openptRaw"
+          ? "exact"
+          : null;
     default:
       return null;
   }
@@ -1183,6 +1189,14 @@ export function emitUInt64(host: LlvmEmitterContext, e: IrExpr): string {
       if (e.fn === "bigint.dataViewGet" || e.fn === "bigint.bufferRead") {
         const direct = emitBytesReadU64(host, e);
         if (direct !== null) return direct;
+      }
+      if (e.fn === "posix.monotonicNs" || e.fn === "posix.openptRaw") {
+        const sym =
+          e.fn === "posix.monotonicNs" ? "scr_posix_monotonic_ns" : "scr_posix_openpt_raw";
+        host.declare(`declare i64 @${sym}()`);
+        const t = B.tmp();
+        B.line(`${t} = call i64 @${sym}()`);
+        return t;
       }
       if (e.fn === "bigint.fromF64" && e.args.length === 1) {
         const arg = e.args[0]!;

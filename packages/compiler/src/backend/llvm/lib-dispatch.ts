@@ -3,7 +3,7 @@ import { mangleClassStruct } from "../mangle.js";
 import { mangleRecordNew } from "../mangle.js";
 import { bigintLiteralValue } from "../../ir/uint64-trees.js";
 import { emitBigIntWrap } from "./bigint-wrap.js";
-import { emitUInt64LibCall } from "./uint64-values.js";
+import { boxUInt64, emitUInt64, emitUInt64LibCall } from "./uint64-values.js";
 import { emitBorrowedInput, emitBorrowedInputs } from "./borrowed-inputs.js";
 import { borrowsIteratorInputs, borrowsJsonInputs } from "./checked-value-lifetimes.js";
 import { emitTlsLibCall } from "./lib-tls.js";
@@ -1703,6 +1703,27 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
     // statics instead of a parse at every evaluation.
     const sym = host.internBigIntLiteral(e.args[0].value);
     if (sym) return host.own({ name: host.retainFrame(sym, e.type), type: e.type });
+  }
+  if (e.fn === "posix.monotonicNs" || e.fn === "posix.openptRaw") {
+    const sym = LIB_FN_SYMS[e.fn]!;
+    host.declare(`declare i64 @${sym}()`);
+    const t = host.B.tmp();
+    host.B.line(`${t} = call i64 @${sym}()`);
+    return boxUInt64(host, t, e.type);
+  }
+  if (e.fn === "posix.pwriteSync") {
+    const sym = LIB_FN_SYMS[e.fn]!;
+    const fd = host.emitExpr(e.args[0]!).name;
+    const src = emitBorrowedInput(host, e.args[1]!).name;
+    const off = host.emitExpr(e.args[2]!).name;
+    const len = host.emitExpr(e.args[3]!).name;
+    const pos = emitUInt64(host, e.args[4]!);
+    host.declare(`declare double @${sym}(double, ptr, double, double, i64)`);
+    const t = host.B.tmp();
+    host.B.line(
+      `${t} = call double @${sym}(double ${fd}, ptr ${src}, double ${off}, double ${len}, i64 ${pos})`,
+    );
+    return { name: t, type: e.type };
   }
   if (e.fn.startsWith("bigint.")) {
     const u64 = emitUInt64LibCall(host, e);

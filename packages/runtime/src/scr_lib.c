@@ -171,8 +171,25 @@ static WCHAR *scr_win_wide_utf8(const char *text, size_t length) {
 #if defined(__linux__)
 #include <sys/eventfd.h> /* eventfd (scr_posix_eventfd_create) */
 #include <sys/prctl.h> /* PR_SET_NAME (process.title) */
+#include <sys/random.h> /* getentropy */
 #include <sys/sendfile.h> /* sendfile (copyFileSync) */
 #include <sys/syscall.h> /* SYS_statx (fs stats) */
+#ifndef FICLONE
+#define FICLONE _IOW(0x94, 9, int)
+#endif
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE 1
+#endif
+#ifndef CLOSE_RANGE_CLOEXEC
+#define CLOSE_RANGE_CLOEXEC 4U
+#endif
+#ifndef SYS_renameat2
+#if defined(__aarch64__)
+#define SYS_renameat2 276
+#else
+#define SYS_renameat2 316
+#endif
+#endif
 #ifndef SYS_statx
 #if defined(__x86_64__)
 #define SYS_statx 332
@@ -184,7 +201,9 @@ static WCHAR *scr_win_wide_utf8(const char *text, size_t length) {
 #define AT_EMPTY_PATH 0x1000
 #endif
 #elif defined(__APPLE__)
+#include <sys/clonefile.h> /* clonefile */
 #include <sys/event.h> /* kqueue / EVFILT_PROC */
+#include <sys/random.h> /* getentropy */
 #include <sys/sysctl.h> /* sysctlbyname (os.availableParallelism) */
 #include <copyfile.h> /* fcopyfile (copyFileSync) */
 #include <libproc.h> /* proc_pidfdinfo (PROC_PIDFDSOCKETINFO for SO_ACCEPTCONN) */
@@ -19489,6 +19508,20 @@ double scr_posix_setrlimit(double resource, double cur, double max) {
 double scr_posix_getrlimit(double resource, ScrBytes *out2) {
   (void)resource; (void)out2; return -(double)ENOSYS;
 }
+double scr_posix_mlock_raw(ScrBytes *b) { (void)b; return -(double)ENOSYS; }
+double scr_posix_munlock_raw(ScrBytes *b) { (void)b; return -(double)ENOSYS; }
+double scr_posix_madvise_dont_dump_raw(ScrBytes *b) { (void)b; return -(double)ENOSYS; }
+void scr_posix_explicit_bzero(ScrBytes *b, double o, double l) { (void)b; (void)o; (void)l; }
+double scr_posix_getentropy_raw(ScrBytes *d, double o, double l) { (void)d; (void)o; (void)l; return -(double)ENOSYS; }
+uint64_t scr_posix_monotonic_ns(void) { return 0; }
+double scr_posix_pwrite_sync(double f, ScrBytes *s, double o, double l, uint64_t p) { (void)f; (void)s; (void)o; (void)l; (void)p; return -(double)ENOSYS; }
+double scr_posix_fsync_raw(double f, double u) { (void)f; (void)u; return -(double)ENOSYS; }
+double scr_posix_rename_noreplace_raw(ScrStr *a, ScrStr *b) { (void)a; (void)b; return -(double)ENOSYS; }
+double scr_posix_clone_file_raw(ScrStr *a, ScrStr *b) { (void)a; (void)b; return -(double)ENOSYS; }
+double scr_posix_openat_raw(double d, ScrStr *r, double f, double m) { (void)d; (void)r; (void)f; (void)m; return -(double)ENOSYS; }
+double scr_posix_unlinkat_raw(double d, ScrStr *r, double f) { (void)d; (void)r; (void)f; return -(double)ENOSYS; }
+double scr_posix_mkdirat_raw(double d, ScrStr *r, double m) { (void)d; (void)r; (void)m; return -(double)ENOSYS; }
+uint64_t scr_posix_openpt_raw(void) { return (1ULL << 63) | (uint32_t)ENOSYS; }
 
 #else /* POSIX (Linux / Darwin / BSD) */
 
@@ -20390,28 +20423,20 @@ double scr_posix_pipe_cloexec(ScrBytes *out_fds2) {
   return 0.0;
 }
 
+static int scr_posix_open_flags(int32_t pf, int *out) {
+  if (pf < 0 || (pf & ~0x3ff) != 0 || (pf & 3) == 3) return -EINVAL;
+  static const int acc[3] = { O_RDONLY, O_WRONLY, O_RDWR }, bits[8] = { O_CREAT, O_EXCL, O_TRUNC, O_APPEND, O_CLOEXEC, O_NONBLOCK, O_NOFOLLOW, O_DIRECTORY };
+  int os = acc[pf & 3];
+  for (int i = 0; i < 8; i++) if (pf & (4 << i)) os |= bits[i];
+  *out = os;
+  return 0;
+}
 double scr_posix_open_file(ScrStr *path, double flags_d, double mode_d) {
-  int32_t pf = 0, mode = 0;
+  int32_t pf = 0, mode = 0; int os_flags = 0, fd;
   if (!scr_posix_path_valid(path)) return -(double)EINVAL;
-  if (!scr_posix_int32_arg(flags_d, &pf) || pf < 0 || (pf & ~0xff) != 0) return -(double)EINVAL;
+  if (!scr_posix_int32_arg(flags_d, &pf) || scr_posix_open_flags(pf, &os_flags) != 0) return -(double)EINVAL;
   if (!scr_posix_int32_arg(mode_d, &mode) || mode < 0) return -(double)EINVAL;
-  int os_flags = 0;
-  switch (pf & 3) {
-    case 0: os_flags = O_RDONLY; break;
-    case 1: os_flags = O_WRONLY; break;
-    case 2: os_flags = O_RDWR; break;
-    default: return -(double)EINVAL;
-  }
-  if (pf & 4) os_flags |= O_CREAT;
-  if (pf & 8) os_flags |= O_EXCL;
-  if (pf & 16) os_flags |= O_TRUNC;
-  if (pf & 32) os_flags |= O_APPEND;
-  if (pf & 64) os_flags |= O_CLOEXEC;
-  if (pf & 128) os_flags |= O_NONBLOCK;
-  int fd;
-  do {
-    fd = open(path->data, os_flags, (mode_t)(mode & 07777));
-  } while (fd < 0 && errno == EINTR);
+  do { fd = open(path->data, os_flags, (mode_t)(mode & 07777)); } while (fd < 0 && errno == EINTR);
   return fd >= 0 ? (double)fd : -(double)errno;
 }
 
@@ -21422,6 +21447,25 @@ double scr_posix_spawn_inheriting(ScrStr *program, ScrBytes *argv_nul, double ar
         _exit(127);
       }
     }
+#if defined(__linux__) && defined(SYS_close_range)
+    if (syscall(SYS_close_range, 3u, ~0u, CLOSE_RANGE_CLOEXEC) != 0 && errno == ENOSYS) {
+#ifdef SYS_getdents64
+      int dfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      if (dfd >= 0) {
+        char buf[1024];
+        for (long n; (n = syscall(SYS_getdents64, dfd, buf, sizeof buf)) > 0;)
+          for (long off = 0; off < n;) {
+            unsigned short rl; memcpy(&rl, buf + off + 16, 2);
+            const char *nm = buf + off + 19; int fd = 0;
+            for (; *nm >= '0' && *nm <= '9'; nm++) fd = fd * 10 + (*nm - '0');
+            if (!*nm && fd >= 3 && fd != dfd) { int fl = fcntl(fd, F_GETFD); if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC); }
+            off += rl;
+          }
+        close(dfd);
+      }
+#endif
+    }
+#endif
     for (int32_t i = 0; i < inherit_count; i++) {
       int fl = fcntl(inherit_arr[i], F_GETFD);
       if (fl < 0 || fcntl(inherit_arr[i], F_SETFD, fl & ~FD_CLOEXEC) < 0) {
@@ -23076,6 +23120,122 @@ double scr_posix_getrlimit(double resource_d, ScrBytes *out2) {
   double vals[2] = {scr_posix_rlim_out(rl.rlim_cur), scr_posix_rlim_out(rl.rlim_max)};
   scr_bytes_write(out2, 0, vals, sizeof vals);
   return 0.0;
+}
+
+double scr_posix_mlock_raw(ScrBytes *b) { return (!b || b->elem != SCR_BYTES_U8) ? -(double)EINVAL : !b->len ? 0.0 : mlock(b->data, b->len) ? -(double)errno : 0.0; }
+double scr_posix_munlock_raw(ScrBytes *b) { return (!b || b->elem != SCR_BYTES_U8) ? -(double)EINVAL : !b->len ? 0.0 : munlock(b->data, b->len) ? -(double)errno : 0.0; }
+double scr_posix_madvise_dont_dump_raw(ScrBytes *b) {
+  if (!b || b->elem != SCR_BYTES_U8) return -(double)EINVAL;
+#ifdef MADV_DONTDUMP
+  return !b->len ? 0.0 : madvise(b->data, b->len, MADV_DONTDUMP) ? -(double)errno : 0.0;
+#else
+  return 0.0;
+#endif
+}
+void scr_posix_explicit_bzero(ScrBytes *b, double off_d, double len_d) {
+  if (!b || b->elem != SCR_BYTES_U8 || !isfinite(off_d) || !isfinite(len_d) || len_d <= 0) return;
+  size_t off = (size_t)(off_d < 0 ? 0 : off_d > (double)b->len ? (double)b->len : off_d);
+  size_t rem = b->len - off, len = len_d >= (double)rem ? rem : (size_t)len_d;
+  if (!len) return;
+  volatile uint8_t *p = b->data + off;
+  for (size_t i = 0; i < len; i++) p[i] = 0;
+  __asm__ __volatile__("" : : "r"(b->data + off) : "memory");
+}
+double scr_posix_getentropy_raw(ScrBytes *dst, double off_d, double len_d) {
+  size_t off = 0, len = 0, done = 0;
+  if (!scr_posix_u8_slice_ok(dst, off_d, len_d, &off, &len)) return -(double)EINVAL;
+  for (uint8_t tmp[256]; done < len; ) {
+    size_t c = len - done > 256 ? 256 : len - done;
+    if (getentropy(dst->shared ? tmp : dst->data + off + done, c) != 0) return -(double)errno;
+    if (dst->shared) scr_bytes_write(dst, off + done, tmp, c);
+    done += c;
+  }
+  return (double)done;
+}
+uint64_t scr_posix_monotonic_ns(void) {
+  struct timespec ts;
+  return clock_gettime(CLOCK_MONOTONIC, &ts) == 0 ? (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec : 0ULL;
+}
+double scr_posix_pwrite_sync(double fd_d, ScrBytes *src, double off_d, double len_d, uint64_t pos) {
+  int fd = -1; size_t off = 0, len = 0; ssize_t n;
+  if (!scr_posix_fd_arg(fd_d, &fd)) return -(double)EBADF;
+  if (!scr_posix_u8_slice_ok(src, off_d, len_d, &off, &len) || pos > (uint64_t)INT64_MAX) return -(double)EINVAL;
+  if (!len) return 0.0;
+  uint8_t *bounce = src->shared ? malloc(len) : NULL;
+  if (src->shared && !bounce) return -(double)ENOMEM;
+  if (bounce) scr_bytes_read(src, off, bounce, len);
+  do { n = pwrite(fd, bounce ? bounce : src->data + off, len, (off_t)pos); } while (n < 0 && errno == EINTR);
+  int err = errno; free(bounce);
+  return n >= 0 ? (double)n : -(double)err;
+}
+double scr_posix_fsync_raw(double fd_d, double full_d) {
+  int fd = -1, full = 0, rc = 0;
+  if (!scr_posix_fd_arg(fd_d, &fd)) return -(double)EBADF;
+  if (!scr_posix_int32_arg(full_d, &full)) return -(double)EINVAL;
+#if defined(__APPLE__)
+  do { rc = full ? fcntl(fd, F_FULLFSYNC) : fsync(fd); } while (rc < 0 && errno == EINTR);
+#elif defined(__linux__)
+  do { rc = full ? fsync(fd) : fdatasync(fd); } while (rc < 0 && errno == EINTR);
+#else
+  do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
+#endif
+  return rc == 0 ? 0.0 : -(double)errno;
+}
+double scr_posix_rename_noreplace_raw(ScrStr *a, ScrStr *b) {
+  if (!scr_posix_path_valid(a) || !scr_posix_path_valid(b)) return -(double)EINVAL;
+#if defined(__linux__) && defined(SYS_renameat2)
+  return syscall(SYS_renameat2, AT_FDCWD, a->data, AT_FDCWD, b->data, RENAME_NOREPLACE) == 0 ? 0.0 : -(double)errno;
+#elif defined(__APPLE__)
+  return renamex_np(a->data, b->data, RENAME_EXCL) == 0 ? 0.0 : -(double)errno;
+#else
+  return -(double)ENOSYS;
+#endif
+}
+double scr_posix_clone_file_raw(ScrStr *a, ScrStr *b) {
+  if (!scr_posix_path_valid(a) || !scr_posix_path_valid(b)) return -(double)EINVAL;
+#if defined(__APPLE__)
+  return clonefile(a->data, b->data, 0) == 0 ? 0.0 : -(double)errno;
+#elif defined(__linux__)
+  int in, out; struct stat st;
+  do { in = open(a->data, O_RDONLY | O_CLOEXEC); } while (in < 0 && errno == EINTR);
+  if (in < 0) return -(double)errno;
+  if (fstat(in, &st) != 0) { int e = errno; close(in); return -(double)e; }
+  do { out = open(b->data, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, st.st_mode & 07777); } while (out < 0 && errno == EINTR);
+  if (out < 0) { int e = errno; close(in); return -(double)e; }
+  int rc = ioctl(out, FICLONE, in), e = errno; close(out); close(in);
+  if (rc != 0) { unlink(b->data); return -(double)e; }
+  return 0.0;
+#else
+  return -(double)ENOSYS;
+#endif
+}
+double scr_posix_openat_raw(double dir_d, ScrStr *rel, double flags_d, double mode_d) {
+  int dfd = -1, os_flags = 0, fd; int32_t pf = 0, mode = 0;
+  if (!scr_posix_fd_arg(dir_d, &dfd)) return -(double)EBADF;
+  if (!scr_posix_path_valid(rel) || !scr_posix_int32_arg(flags_d, &pf) || scr_posix_open_flags(pf, &os_flags) != 0 || !scr_posix_int32_arg(mode_d, &mode) || mode < 0) return -(double)EINVAL;
+  do { fd = openat(dfd, rel->data, os_flags, (mode_t)(mode & 07777)); } while (fd < 0 && errno == EINTR);
+  return fd >= 0 ? (double)fd : -(double)errno;
+}
+double scr_posix_unlinkat_raw(double dir_d, ScrStr *rel, double flags_d) {
+  int dfd = -1; int32_t pf = 0;
+  if (!scr_posix_fd_arg(dir_d, &dfd)) return -(double)EBADF;
+  if (!scr_posix_path_valid(rel) || !scr_posix_int32_arg(flags_d, &pf) || (pf != 0 && pf != 1)) return -(double)EINVAL;
+  return unlinkat(dfd, rel->data, pf ? AT_REMOVEDIR : 0) == 0 ? 0.0 : -(double)errno;
+}
+double scr_posix_mkdirat_raw(double dir_d, ScrStr *rel, double mode_d) {
+  int dfd = -1; int32_t mode = 0;
+  if (!scr_posix_fd_arg(dir_d, &dfd)) return -(double)EBADF;
+  if (!scr_posix_path_valid(rel) || !scr_posix_int32_arg(mode_d, &mode) || mode < 0) return -(double)EINVAL;
+  return mkdirat(dfd, rel->data, (mode_t)(mode & 07777)) == 0 ? 0.0 : -(double)errno;
+}
+uint64_t scr_posix_openpt_raw(void) {
+  int m = posix_openpt(O_RDWR | O_NOCTTY), s = -1, pr = 0, rc; char name[128];
+  if (m < 0) return (1ULL << 63) | (uint32_t)(errno ? errno : EIO);
+  if ((rc = scr_posix_set_cloexec_raw(m, true)) < 0 || grantpt(m) != 0 || unlockpt(m) != 0 || (pr = ptsname_r(m, name, sizeof name)) != 0 || (s = open(name, O_RDWR | O_NOCTTY | O_CLOEXEC)) < 0) {
+    int err = rc < 0 ? -rc : pr > 0 ? pr : errno ? errno : EIO;
+    close(m); return (1ULL << 63) | (uint32_t)err;
+  }
+  return ((uint64_t)(uint32_t)m << 32) | (uint32_t)s;
 }
 
 #endif /* !_WIN32 && !__wasi__ */
