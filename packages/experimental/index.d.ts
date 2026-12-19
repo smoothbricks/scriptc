@@ -1,4 +1,4 @@
-import type { Int32, NoThrow } from "@scriptc/types";
+import type { CheckFree, Int32, NoThrow, UInt64 } from "@scriptc/types";
 
 /** An allocation context for ProgramLifetime instances (@scriptc/types).
  * In scriptc builds, instances created while `run` executes belong to the
@@ -413,6 +413,10 @@ export declare const POSIX_O_APPEND: 32;
 export declare const POSIX_O_CLOEXEC: 64;
 /** Portable `posixOpenFile` flag: non-blocking I/O (`O_NONBLOCK`). */
 export declare const POSIX_O_NONBLOCK: 128;
+/** Portable `posixOpenatRaw` flags: `O_NOFOLLOW`, `O_DIRECTORY`; `posixUnlinkatRaw` flag: `AT_REMOVEDIR`. */
+export declare const POSIX_O_NOFOLLOW: 256;
+export declare const POSIX_O_DIRECTORY: 512;
+export declare const POSIX_AT_REMOVEDIR: 1;
 
 /** Portable `posixShutdownUnix` mode: shut down reads (`SHUT_RD`). */
 export declare const POSIX_SHUT_RD: 0;
@@ -744,3 +748,40 @@ export declare function posixExecReplace(
 export declare function posixArgvRaw(dst: Uint8Array, outArgc1: Int32Array): NoThrow<Int32>;
 /** Looks up environment variable `name` via `getenv(3)` (rejecting empty or NUL-containing `name` with `-EINVAL`). Returns `-ENOENT` if unset, exact byte length when `dst.length === 0`, `-ERANGE` if `dst.length < valLen`, or copies value bytes into `dst` and returns `valLen`. */
 export declare function posixGetenv(name: string, dst: Uint8Array): NoThrow<Int32>;
+export declare function posixMlockRaw(buf: Uint8Array): NoThrow<Int32>;
+export declare function posixMunlockRaw(buf: Uint8Array): NoThrow<Int32>;
+export declare function posixMadviseDontDumpRaw(buf: Uint8Array): NoThrow<Int32>;
+export declare function posixExplicitBzero(
+  buf: Uint8Array,
+  offset: Int32,
+  length: Int32,
+): CheckFree<NoThrow<void>>;
+export declare function posixGetentropyRaw(
+  dst: Uint8Array,
+  offset: Int32,
+  length: Int32,
+): NoThrow<Int32>;
+export declare function posixMonotonicNs(): CheckFree<NoThrow<UInt64>>;
+export declare function pwriteSync(
+  fd: Int32,
+  src: Uint8Array,
+  offset: Int32,
+  length: Int32,
+  position: UInt64,
+): NoThrow<Int32>;
+export declare function posixFsyncRaw(fd: Int32, fullSync: Int32): NoThrow<Int32>;
+export declare function posixRenameNoReplaceRaw(oldPath: string, newPath: string): NoThrow<Int32>;
+export declare function posixCloneFileRaw(srcPath: string, dstPath: string): NoThrow<Int32>;
+export declare function posixOpenatRaw(
+  dirFd: Int32,
+  relPath: string,
+  flags: Int32,
+  mode: Int32,
+): NoThrow<Int32>;
+export declare function posixUnlinkatRaw(
+  dirFd: Int32,
+  relPath: string,
+  flags: Int32,
+): NoThrow<Int32>;
+export declare function posixMkdiratRaw(dirFd: Int32, relPath: string, mode: Int32): NoThrow<Int32>;
+export declare function posixOpenptRaw(): NoThrow<UInt64>;

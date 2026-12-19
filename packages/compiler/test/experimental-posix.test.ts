@@ -154,7 +154,9 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
     expect(() => posixProcessTableRaw(new Uint8Array(0))).toThrow(/scriptc build/);
     expect(() => posixProcTreeCpuNs(1)).toThrow(/scriptc build/);
     expect(() => posixProcTreeMetrics(1, new Float64Array(3))).toThrow(/scriptc build/);
-    expect(() => posixActionTreeSnapshot(1, new Int32Array(6), new Float64Array(1), new Uint8Array(0))).toThrow(/scriptc build/);
+    expect(() =>
+      posixActionTreeSnapshot(1, new Int32Array(6), new Float64Array(1), new Uint8Array(0)),
+    ).toThrow(/scriptc build/);
     expect(() => posixWaitPidRusage(1 as never, 0, new Int32Array(2), new Float64Array(5))).toThrow(
       /scriptc build/,
     );
@@ -3536,6 +3538,210 @@ console.log(JSON.stringify({
       expect(data.getRc).toBe(0);
       expect(data.shortGetRc).toBe(-E.EINVAL);
       expect(data.coreAfter).toEqual([0, 0]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("raw derust syscall leaves: mlock, explicitBzero, getentropy, monotonicNs, pwriteSync, fsync, renameNoReplace, cloneFile, *at, openpt", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-derust-syscalls-"));
+    try {
+      const entry = join(dir, "main.ts");
+      const outExe = join(dir, "main");
+      const outLl = join(dir, "main.ll");
+      await linkWorkspacePackages(dir);
+      await writeFile(
+        entry,
+        `import type { UInt64 } from "@scriptc/types";
+import {
+  POSIX_AT_REMOVEDIR,
+  POSIX_O_CLOEXEC,
+  POSIX_O_CREAT,
+  POSIX_O_DIRECTORY,
+  POSIX_O_NOFOLLOW,
+  POSIX_O_RDONLY,
+  POSIX_O_RDWR,
+  POSIX_O_TRUNC,
+  POSIX_O_WRONLY,
+  posixClose,
+  posixCloneFileRaw,
+  posixExplicitBzero,
+  posixFsyncRaw,
+  posixGetentropyRaw,
+  posixMadviseDontDumpRaw,
+  posixMkdiratRaw,
+  posixMlockRaw,
+  posixMonotonicNs,
+  posixMunlockRaw,
+  posixOpenatRaw,
+  posixOpenFile,
+  posixOpenptRaw,
+  posixRenameNoReplaceRaw,
+  posixUnlink,
+  posixUnlinkatRaw,
+  posixVerifyFd,
+  posixAbsPath,
+  posixIsOk,
+  preadSync,
+  pwriteSync,
+} from "@scriptc/experimental";
+
+function unboxedClockDelta(): UInt64 {
+  const t0: UInt64 = posixMonotonicNs();
+  const t1: UInt64 = posixMonotonicNs();
+  return BigInt.asUintN(64, t1 - t0);
+}
+
+const base = ${JSON.stringify(dir)};
+const mem = new Uint8Array(64);
+const empty = new Uint8Array(0);
+const mlockEmptyRc = posixMlockRaw(empty);
+const mlockRc = posixMlockRaw(mem);
+const madvRc = posixMadviseDontDumpRaw(mem);
+const munlockRc = mlockRc === 0 ? posixMunlockRaw(mem) : 0;
+
+const sec = new Uint8Array(12);
+sec.fill(0x5a);
+posixExplicitBzero(sec, 2, 6);
+posixExplicitBzero(sec, -5, 1);
+posixExplicitBzero(sec, 100, 10);
+
+const rnd = new Uint8Array(300);
+const entRc = posixGetentropyRaw(rnd, 0, 300);
+const entZeroRc = posixGetentropyRaw(rnd, 0, 0);
+const entBadRc = posixGetentropyRaw(rnd, 290, 20);
+let anyNonZero = 0;
+for (let i = 0; i < 300; i++) if (rnd[i] !== 0) anyNonZero = 1;
+
+const dt = unboxedClockDelta();
+const t0: UInt64 = posixMonotonicNs();
+
+const fileA = posixAbsPath(base + "/a.bin");
+const fileB = posixAbsPath(base + "/b.bin");
+const fileC = posixAbsPath(base + "/c.bin");
+const dirP = posixAbsPath(base);
+if (!fileA || !fileB || !fileC || !dirP) process.exit(80);
+const fda = posixOpenFile(fileA, POSIX_O_RDWR | POSIX_O_CREAT | POSIX_O_TRUNC | POSIX_O_CLOEXEC, 384);
+if (!posixIsOk(fda)) process.exit(81);
+const msg = new Uint8Array([1, 2, 3, 4, 5]);
+const pwRc = pwriteSync(fda, msg, 0, 5, 16n);
+const pwZeroRc = pwriteSync(fda, msg, 0, 0, 0n);
+const prBuf = new Uint8Array(5);
+const prRc = preadSync(fda, prBuf, 0, 5, 16);
+const fs0 = posixFsyncRaw(fda, 0);
+const fs1 = posixFsyncRaw(fda, 1);
+const fsBad = posixFsyncRaw(-1, 0);
+posixClose(fda);
+
+const cloneRc = posixCloneFileRaw(fileA, fileC);
+if (cloneRc !== 0) {
+  const fc = posixOpenFile(fileC, POSIX_O_WRONLY | POSIX_O_CREAT | POSIX_O_TRUNC | POSIX_O_CLOEXEC, 384);
+  if (posixIsOk(fc)) posixClose(fc);
+}
+const renOk = posixRenameNoReplaceRaw(fileA, fileB);
+const renExist = posixRenameNoReplaceRaw(fileB, fileC);
+const dfd = posixOpenFile(dirP, POSIX_O_RDONLY | POSIX_O_DIRECTORY | POSIX_O_CLOEXEC, 0);
+let mkRc = -999, oaRc = -999, dirFd = -999, unFileRc = -999, unDirRc = -999, nfRc = -999;
+if (posixIsOk(dfd)) {
+  mkRc = posixMkdiratRaw(dfd, "sub", 448);
+  dirFd = posixOpenatRaw(dfd, "sub", POSIX_O_RDONLY | POSIX_O_DIRECTORY | POSIX_O_NOFOLLOW | POSIX_O_CLOEXEC, 0);
+  if (dirFd >= 0) {
+    const f = posixOpenatRaw(dirFd, "x.txt", POSIX_O_WRONLY | POSIX_O_CREAT | POSIX_O_NOFOLLOW | POSIX_O_CLOEXEC, 384);
+    oaRc = f >= 0 ? 0 : f;
+    const fv = posixVerifyFd(f);
+    if (posixIsOk(fv)) posixClose(fv);
+    nfRc = posixOpenatRaw(dirFd, "x.txt", POSIX_O_RDONLY | POSIX_O_DIRECTORY | POSIX_O_CLOEXEC, 0);
+    unFileRc = posixUnlinkatRaw(dirFd, "x.txt", 0);
+    const dv = posixVerifyFd(dirFd);
+    if (posixIsOk(dv)) posixClose(dv);
+  }
+  unDirRc = posixUnlinkatRaw(dfd, "sub", POSIX_AT_REMOVEDIR);
+  posixClose(dfd);
+}
+posixUnlink(fileB);
+posixUnlink(fileC);
+
+const pty: UInt64 = posixOpenptRaw();
+const ptyErr = BigInt.asUintN(64, pty >> 63n);
+let ptyOk = 0;
+if (ptyErr === 0n) {
+  const m = Number(BigInt.asUintN(32, pty >> 32n));
+  const s = Number(BigInt.asUintN(32, pty));
+  const mv = posixVerifyFd(m);
+  const sv = posixVerifyFd(s);
+  if (posixIsOk(mv) && posixIsOk(sv)) {
+    ptyOk = 1;
+    posixClose(mv);
+    posixClose(sv);
+  }
+}
+
+console.log(JSON.stringify({
+  mlockEmptyRc, mlockRc, madvRc, munlockRc,
+  sec: Array.from(sec),
+  entRc, entZeroRc, entBadRc, anyNonZero,
+  clockPos: t0 > 0n ? 1 : 0,
+  dtOk: dt >= 0n ? 1 : 0,
+  pwRc, pwZeroRc, prRc, prBuf: Array.from(prBuf),
+  fs0, fs1, fsBad,
+  cloneRc, renOk, renExist,
+  mkRc, oaRc, nfRc, unFileRc, unDirRc,
+  ptyErr: Number(ptyErr), ptyOk,
+}));
+`,
+      );
+      const llRes = await compile(entry, {
+        outDir: dir,
+        outPath: outLl,
+        outputKind: "llvm",
+        tier: "static-only",
+      });
+      expect(
+        llRes.ok,
+        llRes.ok ? "" : llRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+      ).toBe(true);
+      const ll = await readFile(outLl, "utf8");
+      const deltaFn = /define [^\n]*@sc_b?f_unboxedClockDelta[^\n]*\{[\s\S]*?^\}/m.exec(ll);
+      expect(deltaFn?.[0] ?? "").not.toContain("@scr_bigint_from_mag64");
+
+      const res = await compile(entry, { outDir: dir, outPath: outExe, tier: "static-only" });
+      expect(
+        res.ok,
+        res.ok ? "" : res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+      ).toBe(true);
+      const run = await execFileAsync(outExe, []);
+      expect(run.stderr).toBe("");
+      const data = JSON.parse(run.stdout.trim());
+      const E = osConstants.errno;
+
+      expect(data.mlockEmptyRc).toBe(0);
+      expect([0, -E.EPERM, -E.ENOMEM]).toContain(data.mlockRc);
+      expect(data.madvRc).toBe(0);
+      expect(data.munlockRc).toBe(0);
+      expect(data.sec).toEqual([0, 0x5a, 0, 0, 0, 0, 0, 0, 0x5a, 0x5a, 0x5a, 0x5a]);
+      expect(data.entRc).toBe(300);
+      expect(data.entZeroRc).toBe(0);
+      expect(data.entBadRc).toBe(-E.EINVAL);
+      expect(data.anyNonZero).toBe(1);
+      expect(data.clockPos).toBe(1);
+      expect(data.dtOk).toBe(1);
+      expect(data.pwRc).toBe(5);
+      expect(data.pwZeroRc).toBe(0);
+      expect(data.prRc).toBe(5);
+      expect(data.prBuf).toEqual([1, 2, 3, 4, 5]);
+      expect(data.fs0).toBe(0);
+      expect(data.fs1).toBe(0);
+      expect(data.fsBad).toBe(-E.EBADF);
+      expect([0, -E.EXDEV, -E.EOPNOTSUPP, -E.ENOTSUP, -E.EINVAL]).toContain(data.cloneRc);
+      expect(data.renOk).toBe(0);
+      expect(data.renExist).toBe(-E.EEXIST);
+      expect(data.mkRc).toBe(0);
+      expect(data.oaRc).toBe(0);
+      expect(data.nfRc).toBe(-E.ENOTDIR);
+      expect(data.unFileRc).toBe(0);
+      expect(data.unDirRc).toBe(0);
+      expect(data.ptyErr).toBe(0);
+      expect(data.ptyOk).toBe(1);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

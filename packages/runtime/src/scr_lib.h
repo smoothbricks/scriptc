@@ -1151,5 +1151,19 @@ double scr_posix_fcntl_get_seals(double fd);
 double scr_posix_set_dumpable(double dumpable);
 double scr_posix_setrlimit(double resource, double cur, double max);
 double scr_posix_getrlimit(double resource, ScrBytes *out2);
+double scr_posix_mlock_raw(ScrBytes *buf);
+double scr_posix_munlock_raw(ScrBytes *buf);
+double scr_posix_madvise_dont_dump_raw(ScrBytes *buf);
+void scr_posix_explicit_bzero(ScrBytes *buf, double offset, double length);
+double scr_posix_getentropy_raw(ScrBytes *dst, double offset, double length);
+uint64_t scr_posix_monotonic_ns(void);
+double scr_posix_pwrite_sync(double fd, ScrBytes *src, double offset, double length, uint64_t pos);
+double scr_posix_fsync_raw(double fd, double full_sync);
+double scr_posix_rename_noreplace_raw(ScrStr *old_path, ScrStr *new_path);
+double scr_posix_clone_file_raw(ScrStr *src_path, ScrStr *dst_path);
+double scr_posix_openat_raw(double dir_fd, ScrStr *rel_path, double flags, double mode);
+double scr_posix_unlinkat_raw(double dir_fd, ScrStr *rel_path, double flags);
+double scr_posix_mkdirat_raw(double dir_fd, ScrStr *rel_path, double mode);
+uint64_t scr_posix_openpt_raw(void);
 
 #endif /* SCR_LIB_H */
