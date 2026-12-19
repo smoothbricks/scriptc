@@ -1104,6 +1104,76 @@ export function readTwo(buf: Uint32Array, i: Int32, j: Int32): number {
   }
 });
 
+test("zero-extends proven nonnegative byte indices and preserves signed comparison for unchecked indices", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-nonneg-byte-idx-"));
+  try {
+    await linkScriptcTypes(dir);
+    const entry = join(dir, "main.ts");
+    const source = `import type { Int32 } from "@scriptc/types";
+
+/** @checkfree */
+export function readTwoNonNeg(buf: Uint32Array, i: Int32, j: Int32): number {
+  const a = buf[i]!;
+  const b = buf[j]!;
+  return (a + b) | 0;
+}
+`;
+    await writeFile(entry, source);
+    const iAccess = spanOf(source, "buf[i]");
+    const iRef = {
+      startByte: iAccess.startByte + 4,
+      endByte: iAccess.startByte + 5,
+    };
+    const fnFacts: FunctionFacts = {
+      checkFree: true,
+      requirements: null,
+      disjointParams: [],
+      inBounds: (site) =>
+        site.kind === "typedArrayGet" &&
+        site.width === 4 &&
+        site.receiver.includes("buf") &&
+        site.startByte === iAccess.startByte &&
+        site.endByte === iAccess.endByte,
+      exprRange: (site) =>
+        site.startByte === iRef.startByte && site.endByte === iRef.endByte
+          ? { min: 0, max: 1024 }
+          : undefined,
+      nonZero: () => false,
+      stepLocal: () => false,
+      byteSearch: () => undefined,
+      exportInto: false,
+    };
+    const facts: ProvenFacts = {
+      identity: new Uint8Array([1]),
+      module: () => ({
+        function: (site) => (site.names.includes("readTwoNonNeg") ? fnFacts : null),
+      }),
+    };
+    const llPath = join(dir, "out.ll");
+    const res = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+      keepExports: true,
+      facts,
+    });
+    expect(
+      res.ok,
+      res.ok ? "" : res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+    ).toBe(true);
+    const body = extractFn(await readFile(llPath, "utf8"), "readTwoNonNeg");
+    expect(
+      body.match(/br i1 %\w+, label %bytes\.index\.valid\d*, label %bytes\.index\.invalid/g),
+    ).toHaveLength(1);
+    expect(body).toMatch(
+      /(%\w+) = zext i32 %\w+ to i64\n\s+%\w+ = getelementptr inbounds i32, ptr %\w+, i64 \1\b/,
+    );
+    expect(body).toMatch(/(%\w+) = sext i32 %\w+ to i64[\s\S]*?icmp ult i64 \1,/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("facts proven on other text (1-byte edit) and missing facts under --require-proofs fail closed with SC7005", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-facts-failclosed-"));
   try {
