@@ -21764,10 +21764,19 @@ double scr_posix_spawn_inheriting(ScrStr *program, ScrBytes *argv_nul, double ar
         char buf[1024];
         for (long n; (n = syscall(SYS_getdents64, dfd, buf, sizeof buf)) > 0;)
           for (long off = 0; off < n;) {
+            if (n - off < 20) break;
             unsigned short rl; memcpy(&rl, buf + off + 16, 2);
+            if (rl < 20 || rl > n - off) break;
             const char *nm = buf + off + 19; int fd = 0;
-            for (; *nm >= '0' && *nm <= '9'; nm++) fd = fd * 10 + (*nm - '0');
-            if (!*nm && fd >= 3 && fd != dfd) { int fl = fcntl(fd, F_GETFD); if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC); }
+            size_t max_name = (size_t)rl - 19, k = 0;
+            for (; k < max_name && nm[k] >= '0' && nm[k] <= '9'; k++) {
+              if (fd > (INT_MAX - (nm[k] - '0')) / 10) { fd = -1; break; }
+              fd = fd * 10 + (nm[k] - '0');
+            }
+            if (fd >= 3 && fd != dfd && k < max_name && nm[k] == '\0') {
+              int fl = fcntl(fd, F_GETFD);
+              if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+            }
             off += rl;
           }
         close(dfd);
@@ -23446,6 +23455,15 @@ void scr_posix_explicit_bzero(ScrBytes *b, double off_d, double len_d) {
   size_t off = (size_t)(off_d < 0 ? 0 : off_d > (double)b->len ? (double)b->len : off_d);
   size_t rem = b->len - off, len = len_d >= (double)rem ? rem : (size_t)len_d;
   if (!len) return;
+  if (b->shared) {
+    static const uint8_t zeros[256] = {0};
+    for (size_t done = 0; done < len;) {
+      size_t c = len - done > sizeof zeros ? sizeof zeros : len - done;
+      scr_bytes_write(b, off + done, zeros, c);
+      done += c;
+    }
+    return;
+  }
   volatile uint8_t *p = b->data + off;
   for (size_t i = 0; i < len; i++) p[i] = 0;
   __asm__ __volatile__("" : : "r"(b->data + off) : "memory");
@@ -23509,7 +23527,7 @@ double scr_posix_clone_file_raw(ScrStr *a, ScrStr *b) {
   do { in = open(a->data, O_RDONLY | O_CLOEXEC); } while (in < 0 && errno == EINTR);
   if (in < 0) return -(double)errno;
   if (fstat(in, &st) != 0) { int e = errno; close(in); return -(double)e; }
-  do { out = open(b->data, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, st.st_mode & 07777); } while (out < 0 && errno == EINTR);
+  do { out = open(b->data, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, st.st_mode & 0777); } while (out < 0 && errno == EINTR);
   if (out < 0) { int e = errno; close(in); return -(double)e; }
   int rc = ioctl(out, FICLONE, in), e = errno; close(out); close(in);
   if (rc != 0) { unlink(b->data); return -(double)e; }
@@ -23540,7 +23558,11 @@ double scr_posix_mkdirat_raw(double dir_d, ScrStr *rel, double mode_d) {
 uint64_t scr_posix_openpt_raw(void) {
   int m = posix_openpt(O_RDWR | O_NOCTTY), s = -1, pr = 0, rc; char name[128];
   if (m < 0) return (1ULL << 63) | (uint32_t)(errno ? errno : EIO);
-  if ((rc = scr_posix_set_cloexec_raw(m, true)) < 0 || grantpt(m) != 0 || unlockpt(m) != 0 || (pr = ptsname_r(m, name, sizeof name)) != 0 || (s = open(name, O_RDWR | O_NOCTTY | O_CLOEXEC)) < 0) {
+  if ((rc = scr_posix_set_cloexec_raw(m, true)) == 0 && grantpt(m) == 0 && unlockpt(m) == 0 &&
+      (pr = ptsname_r(m, name, sizeof name)) == 0) {
+    do { s = open(name, O_RDWR | O_NOCTTY | O_CLOEXEC); } while (s < 0 && errno == EINTR);
+  }
+  if (s < 0) {
     int err = rc < 0 ? -rc : pr > 0 ? pr : errno ? errno : EIO;
     close(m); return (1ULL << 63) | (uint32_t)err;
   }
