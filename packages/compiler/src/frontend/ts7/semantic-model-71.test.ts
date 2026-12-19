@@ -193,3 +193,51 @@ test("a TypeScript 7.1 type with the tuple flag and no tuple data reads as a che
   // One such type fails its whole reply, as the panic of a server that cannot serialize it does.
   expect(() => checker.getTypeAtPosition("/main.ts", [1, 0])).toThrow(/^panic: /);
 });
+
+test("TypeScript 7.1 compact snapshot references match numeric wireProject handles and cache symbols", () => {
+  const requests: { method: string; query: Record<string, unknown> }[] = [];
+  const snapshot = new SemanticSnapshot(
+    1,
+    {
+      text: (method, payload) => {
+        const query = JSON.parse(payload) as Record<string, unknown>;
+        requests.push({ method, query });
+        if (method === "getTypeAtPosition")
+          return JSON.stringify({ id: 20, flags: TypeFlags.Object, objectFlags: 1, symbol: { id: 42 } });
+        if (method === "getSymbolOfType")
+          return JSON.stringify({
+            reference: { kind: 1, snapshot: 1, project: 1, id: 42 },
+            name: "__type",
+            flags: 2048,
+            checkFlags: 0,
+          });
+        if (method === "getWellKnownSymbols")
+          return JSON.stringify({ unknown: 5, undefined: 6, arguments: 7 });
+        if (method === "getSymbolAtPosition")
+          return JSON.stringify({
+            reference: { kind: 1, snapshot: 1, project: 1, id: 6 },
+            name: "undefined",
+            flags: 3,
+            checkFlags: 0,
+          });
+        throw new Error(`unexpected ${method}`);
+      },
+      binary(method, payload) {
+        return Buffer.from(this.text(method, payload), "utf8");
+      },
+    },
+    true,
+  );
+  // Real TypeScript 7.1 projects have a canonical string id and a numeric wire handle.
+  const project = snapshot.addProject("/borrowed/tsconfig.json", () => undefined, 1);
+  const checker = new SemanticChecker(project);
+
+  const type = checker.getTypeAtPosition("/main.ts", 0)!;
+  const first = type.getSymbol()!;
+  const second = type.getSymbol()!;
+  expect(second).toBe(first);
+  expect(requests.filter((r) => r.method === "getSymbolOfType")).toHaveLength(1);
+
+  const undef = checker.getSymbolAtPosition("/main.ts", 0)!;
+  expect(checker.isUndefinedSymbol(undef)).toBe(true);
+});
