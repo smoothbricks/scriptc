@@ -79,6 +79,9 @@ export interface UnitStore {
   readFile(name: string): Uint8Array | null;
   /** Writes a file entry and returns its name. */
   writeFile(bytes: Uint8Array): string;
+  /** When true, record units even on the first build into an empty cache so the
+   * second build reuses them immediately instead of waiting until the third. */
+  readonly eager?: boolean;
 }
 
 /** What reuse asks the lowerer. */
@@ -102,7 +105,7 @@ export interface UnitReuseHooks {
 /** A unit store in `directory`: the program entry for `key` under
  * `program/`, file entries by content digest under `files/`. Failing reads
  * are misses and failing writes leave the store as it was. */
-export function directoryUnitStore(directory: string, key: string): UnitStore {
+export function directoryUnitStore(directory: string, key: string, eager = false): UnitStore {
   const read = (path: string): Uint8Array | null => {
     try {
       return readFileSync(path);
@@ -132,6 +135,7 @@ export function directoryUnitStore(directory: string, key: string): UnitStore {
       if (read(path) === null) write(path, bytes);
       return name;
     },
+    ...(eager ? { eager: true } : {}),
   };
 }
 
@@ -885,7 +889,7 @@ export class UnitReuse {
     // build can apply them. The first build into a cache writes only the
     // declaration tables: it lowers as a build without reuse does and leaves
     // recording to the build after it.
-    this.records = previous !== null;
+    this.records = previous !== null || store.eager === true;
     this.changed =
       this.previous === null ? new Set() : changedNames(this.previous, tables, nodes, aliases);
     this.stats.changedNames = this.changed.size;
@@ -1059,6 +1063,9 @@ export class UnitReuse {
     }
     this.store.writeProgram(encodeProgramEntry(this.program, this.tables));
     this.stats.finishMs = performance.now() - started;
+    if (process.env["SCRIPTC_TIMING"] === "1") {
+      console.error(`scriptc unit-reuse ${JSON.stringify(this.stats)}`);
+    }
   }
 }
 
