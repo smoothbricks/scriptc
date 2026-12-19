@@ -57,6 +57,8 @@ import {
   posixIsOk,
   posixPidfdOpen,
   posixPollFds,
+  posixActionTreeSnapshot,
+  posixProcTreeCpuNs,
   posixProcTreeRssBytes,
   posixProcessTableRaw,
   posixSendtoUnixDgram,
@@ -149,6 +151,8 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
     expect(() => posixHostAvailableMemoryBytes()).toThrow(/scriptc build/);
     expect(() => posixProcTreeRssBytes(1)).toThrow(/scriptc build/);
     expect(() => posixProcessTableRaw(new Uint8Array(0))).toThrow(/scriptc build/);
+    expect(() => posixProcTreeCpuNs(1)).toThrow(/scriptc build/);
+    expect(() => posixActionTreeSnapshot(1, new Int32Array(6), new Float64Array(1), new Uint8Array(0))).toThrow(/scriptc build/);
     expect(() => posixWaitPidRusage(1 as never, 0, new Int32Array(2), new Float64Array(5))).toThrow(
       /scriptc build/,
     );
@@ -2996,6 +3000,8 @@ import {
   posixHostAvailableMemoryBytes,
   posixIsOk,
   posixPollFd,
+  posixActionTreeSnapshot,
+  posixProcTreeCpuNs,
   posixProcTreeRssBytes,
   posixProcessTableRaw,
   posixRead,
@@ -3089,6 +3095,28 @@ if (posixPollFd(outFd, POSIX_POLLIN, 5000) > 0) {
 
 const childLiveRss = posixProcTreeRssBytes(child1);
 const selfPlusChildRss = posixProcTreeRssBytes(posixGetpid());
+const treeCpuNs = posixProcTreeCpuNs(posixGetpid());
+const badTreeSnapRc = posixActionTreeSnapshot(0, new Int32Array(6), new Float64Array(1), new Uint8Array(0));
+const treeMeta = new Int32Array(6 * 16);
+const treeCpu = new Float64Array(16);
+const treeComm = new Uint8Array(1024);
+const treeCount = posixActionTreeSnapshot(posixGetpid(), treeMeta, treeCpu, treeComm);
+let treeFoundSelf = false;
+let treeFoundChild = false;
+let treeSelfCommLen = 0;
+const treeRowsToScan = treeCount > 16 ? 16 : treeCount;
+for (let i = 0; i < treeRowsToScan; i += 1) {
+  const pid = treeMeta[i * 6]!;
+  if (pid === posixGetpid()) {
+    treeFoundSelf = true;
+    treeSelfCommLen = treeMeta[i * 6 + 5]!;
+  }
+  if (pid === child1) treeFoundChild = true;
+}
+const treeNoCommMeta = new Int32Array(6 * 16);
+const treeNoCommCpu = new Float64Array(16);
+const treeNoCommCount = posixActionTreeSnapshot(posixGetpid(), treeNoCommMeta, treeNoCommCpu, new Uint8Array(0));
+const treeNoCommLen0 = treeNoCommCount > 0 ? treeNoCommMeta[5]! : -1;
 const ptabProbe = posixProcessTableRaw(new Uint8Array(0));
 const ptabTiny = posixProcessTableRaw(new Uint8Array(1));
 const ptabCap = ptabProbe > 0 ? ptabProbe + 4096 : 65536;
@@ -3155,6 +3183,14 @@ console.log(
     missingPidRss,
     gotReady,
     childLiveRss,
+    treeCpuNs,
+    badTreeSnapRc,
+    treeCount,
+    treeFoundSelf,
+    treeFoundChild,
+    treeSelfCommLen,
+    treeNoCommCount,
+    treeNoCommLen0,
     ptabProbe,
     ptabTiny,
     ptabBytes,
@@ -3205,6 +3241,15 @@ console.log(
       expect(data.ptabBytes).toBeGreaterThan(0);
       expect(data.ptabFoundSelf).toBe(true);
       expect(data.ptabFoundChild).toBe(true);
+      // 2c. Root-scoped O(k_tree) scalar CPU sum & binary snapshot (zero TSV/UTF-8 overhead)
+      expect(data.treeCpuNs).toBeGreaterThanOrEqual(0);
+      expect(data.badTreeSnapRc).toBe(-E.EINVAL);
+      expect(data.treeCount).toBeGreaterThanOrEqual(2);
+      expect(data.treeFoundSelf).toBe(true);
+      expect(data.treeFoundChild).toBe(true);
+      expect(data.treeSelfCommLen).toBeGreaterThan(0);
+      expect(data.treeNoCommCount).toBeGreaterThanOrEqual(2);
+      expect(data.treeNoCommLen0).toBe(0);
       expect(data.zeroPidRss).toBe(0);
       expect(data.negPidRss).toBe(0);
       expect(data.missingPidRss).toBe(0);

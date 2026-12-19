@@ -57,6 +57,8 @@ export const posixNeverThrow: readonly IrLibFn[] = [
   "posix.hostAvailableMemoryBytes",
   "posix.procTreeRssBytes",
   "posix.processTableRaw",
+  "posix.procTreeCpuNs",
+  "posix.actionTreeSnapshot",
   "posix.waitFdOrPidExit",
   "posix.signalLatchInstall",
   "posix.signalLatchPoll",

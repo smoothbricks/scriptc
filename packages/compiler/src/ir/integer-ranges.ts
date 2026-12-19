@@ -1195,7 +1195,11 @@ export function analyzeIntegerRangeFacts(
         else if (e.fn === "posix.geteuid" || e.fn === "posix.getegid")
           range = { min: -4096, max: 4294967295 };
         else if (e.fn === "posix.getpid") range = SIGNED;
-        else if (e.fn === "posix.hostAvailableMemoryBytes" || e.fn === "posix.procTreeRssBytes")
+        else if (
+          e.fn === "posix.hostAvailableMemoryBytes" ||
+          e.fn === "posix.procTreeRssBytes" ||
+          e.fn === "posix.procTreeCpuNs"
+        )
           range = null;
         else if (e.fn.startsWith("posix.") && e.type.kind === "f64") range = SIGNED;
         else if (

@@ -709,6 +709,15 @@ export declare function posixHostAvailableMemoryBytes(): NoThrow<number>;
 export declare function posixProcTreeRssBytes(rootPid: Int32): NoThrow<number>;
 /** Snapshots the host process table directly from the kernel (`libproc` on Darwin, `/proc/<pid>/stat` on Linux — zero subprocesses) into `dst` as newline-delimited TSV rows `<pid>\t<ppid>\t<pgid>\t<state>\t<cpu_ns>\t<comm>\n`. When `dst.length === 0`, returns required byte length `>= 0`; returns bytes written on success, `-ERANGE` if `0 < dst.length < required`, or `-errno`. */
 export declare function posixProcessTableRaw(dst: Uint8Array): NoThrow<Int32>;
+/** Sums CPU time (user + system, nanoseconds) across `rootPid`, its process group, and descendants directly via kernel syscalls (`libproc` on Darwin, `/proc/<pid>/task/*/children`+`/proc/<pid>/stat` on Linux — zero allocations, zero subprocesses). Returns `0` if invalid or exited. */
+export declare function posixProcTreeCpuNs(rootPid: Int32): NoThrow<number>;
+/** Snapshots `rootPid`, its process group, and descendants directly into caller-owned binary typed arrays (`O(k_tree)` syscalls, zero TSV/UTF-8 overhead). Writes 6 `Int32` fields per row into `outMetaI32` (`[pid, ppid, pgid, stateCharCode, commOffset, commLen]`), nanosecond CPU time into `outCpuNsF64[i]`, and UTF-8 command bytes into `outCommU8` (pass an empty `Uint8Array(0)` to skip copying command names). Returns total matching process count `>= 0` (filling up to `min(floor(outMetaI32.length / 6), outCpuNsF64.length)` rows), or `-errno`. */
+export declare function posixActionTreeSnapshot(
+  rootPid: Int32,
+  outMetaI32: Int32Array,
+  outCpuNsF64: Float64Array,
+  outCommU8: Uint8Array,
+): NoThrow<Int32>;
 /** Event-driven combined wait until `fd` is readable/HUP/ERR/NVAL, direct child `pid` exits (without reaping), or `timeoutMs` elapses. Returns bitmask (`1` = fd ready, `2` = child exited, `3` = both, `0` = timeout) or `-errno`. */
 export declare function posixWaitFdOrPidExit(
   fd: PosixFd,
