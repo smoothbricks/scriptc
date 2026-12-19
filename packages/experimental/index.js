@@ -364,6 +364,12 @@ export function posixProcTreeRssBytes(_rootPid) {
 export function posixProcessTableRaw(_dst) {
   return noPosixIntrinsic("posixProcessTableRaw");
 }
+export function posixProcTreeCpuNs(_rootPid) {
+  return noPosixIntrinsic("posixProcTreeCpuNs");
+}
+export function posixActionTreeSnapshot(_rootPid, _outMetaI32, _outCpuNsF64, _outCommU8) {
+  return noPosixIntrinsic("posixActionTreeSnapshot");
+}
 export function posixWaitFdOrPidExit(_fd, _pid, _timeoutMs) {
   return noPosixIntrinsic("posixWaitFdOrPidExit");
 }

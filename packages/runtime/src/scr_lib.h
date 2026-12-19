@@ -1099,6 +1099,8 @@ double scr_posix_wait_pid_rusage(double pid, double timeout_ms, ScrBytes *out_st
 double scr_posix_host_available_memory_bytes(void);
 double scr_posix_proc_tree_rss_bytes(double root_pid);
 double scr_posix_process_table_raw(ScrBytes *dst);
+double scr_posix_proc_tree_cpu_ns(double root_pid);
+double scr_posix_action_tree_snapshot(double root_pid, ScrBytes *out_meta_i32, ScrBytes *out_cpu_ns_f64, ScrBytes *out_comm_u8);
 double scr_posix_wait_fd_or_pid_exit(double fd, double pid, double timeout_ms);
 double scr_posix_signal_latch_install(void);
 double scr_posix_signal_latch_poll(double clear);
