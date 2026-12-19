@@ -942,6 +942,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "posix.processTableRaw": "scr_posix_process_table_raw",
   "posix.procTreeCpuNs": "scr_posix_proc_tree_cpu_ns",
   "posix.actionTreeSnapshot": "scr_posix_action_tree_snapshot",
+  "posix.procTreeMetrics": "scr_posix_proc_tree_metrics",
   "posix.waitFdOrPidExit": "scr_posix_wait_fd_or_pid_exit",
   "posix.signalLatchInstall": "scr_posix_signal_latch_install",
   "posix.signalLatchPoll": "scr_posix_signal_latch_poll",

@@ -370,6 +370,9 @@ export function posixProcTreeCpuNs(_rootPid) {
 export function posixActionTreeSnapshot(_rootPid, _outMetaI32, _outCpuNsF64, _outCommU8) {
   return noPosixIntrinsic("posixActionTreeSnapshot");
 }
+export function posixProcTreeMetrics(_rootPid, _out3F64) {
+  return noPosixIntrinsic("posixProcTreeMetrics");
+}
 export function posixWaitFdOrPidExit(_fd, _pid, _timeoutMs) {
   return noPosixIntrinsic("posixWaitFdOrPidExit");
 }

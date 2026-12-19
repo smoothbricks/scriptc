@@ -718,6 +718,8 @@ export declare function posixActionTreeSnapshot(
   outCpuNsF64: Float64Array,
   outCommU8: Uint8Array,
 ): NoThrow<Int32>;
+/** Single-pass `O(k_tree)` kernel sample of `rootPid`, its process group, and descendants: writes `[rssBytes, cpuNs, diskIoBytes]` into `out3F64` (length >= 3) and returns the sampled PID count `>= 0` (or `-errno`). Uses 1 `proc_pid_rusage` syscall per PID on Darwin and `/proc/<pid>/statm`+`stat` on Linux. */
+export declare function posixProcTreeMetrics(rootPid: Int32, out3F64: Float64Array): NoThrow<Int32>;
 /** Event-driven combined wait until `fd` is readable/HUP/ERR/NVAL, direct child `pid` exits (without reaping), or `timeoutMs` elapses. Returns bitmask (`1` = fd ready, `2` = child exited, `3` = both, `0` = timeout) or `-errno`. */
 export declare function posixWaitFdOrPidExit(
   fd: PosixFd,

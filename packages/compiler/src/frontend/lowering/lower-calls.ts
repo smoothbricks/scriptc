@@ -17835,6 +17835,7 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
     "posixActionTreeSnapshot",
     { fn: "posix.actionTreeSnapshot", argTypes: [F64, BYTES_I32, BYTES_F64, BYTES_U8], result: F64 },
   ],
+  ["posixProcTreeMetrics", { fn: "posix.procTreeMetrics", argTypes: [F64, BYTES_F64], result: F64 }],
   ["posixWaitFdOrPidExit", { fn: "posix.waitFdOrPidExit", argTypes: [F64, F64, F64], result: F64 }],
   ["posixSignalLatchInstall", { fn: "posix.signalLatchInstall", argTypes: [], result: F64 }],
   ["posixSignalLatchPoll", { fn: "posix.signalLatchPoll", argTypes: [F64], result: F64 }],
