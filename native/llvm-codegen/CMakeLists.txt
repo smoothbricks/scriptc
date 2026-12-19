@@ -318,6 +318,10 @@ if(SCRIPTC_STATIC_LINUX_BUILD)
 else()
   llvm_map_components_to_libnames(SCRIPTC_LLVM_LIBS
     ${SCRIPTC_LLVM_TARGET_LIBS}
+    AllTargetsCodeGens
+    AllTargetsAsmParsers
+    AllTargetsDescs
+    AllTargetsInfos
     BitReader
     BitWriter
     CodeGen
@@ -326,6 +330,7 @@ else()
     IRReader
     LTO
     Linker
+    Option
     Passes
     ProfileData
     Support
@@ -334,6 +339,24 @@ else()
   )
   list(REMOVE_DUPLICATES SCRIPTC_LLVM_LIBS)
 endif()
+
+# llvm_map_components_to_libnames returns LLVM's component archives even when
+# LLVM_LINK_LLVM_DYLIB is true, while lld's imported targets name the monolithic
+# shared LLVM target. Linking both gives LLVM's AnalysisKey objects a different
+# address in the helper and in libLLVM, so a pass registered by one copy cannot
+# be found by the other. The component archives already satisfy lld's symbols.
+foreach(SCRIPTC_LLD_TARGET IN LISTS SCRIPTC_LLD_LIBS)
+  if(TARGET "${SCRIPTC_LLD_TARGET}")
+    get_target_property(SCRIPTC_LLD_INTERFACE "${SCRIPTC_LLD_TARGET}" INTERFACE_LINK_LIBRARIES)
+    if(SCRIPTC_LLD_INTERFACE)
+      list(REMOVE_ITEM SCRIPTC_LLD_INTERFACE LLVM)
+      set_target_properties("${SCRIPTC_LLD_TARGET}" PROPERTIES
+        INTERFACE_LINK_LIBRARIES "${SCRIPTC_LLD_INTERFACE}"
+      )
+    endif()
+  endif()
+endforeach()
+
 target_link_libraries(scriptc-llvm-codegen PRIVATE
   ${SCRIPTC_LLD_LIBS} ${SCRIPTC_LLVM_LIBS} ${SCRIPTC_LLVM_SYSTEM_LIBS})
 
