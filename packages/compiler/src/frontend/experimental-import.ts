@@ -146,6 +146,7 @@ export type ExperimentalMember =
   | "posixWaitPidRusage"
   | "posixHostAvailableMemoryBytes"
   | "posixProcTreeRssBytes"
+  | "posixProcessTableRaw"
   | "posixWaitFdOrPidExit"
   | "posixSignalLatchInstall"
   | "posixSignalLatchPoll"
@@ -296,6 +297,7 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "posixWaitPidRusage",
       "posixHostAvailableMemoryBytes",
       "posixProcTreeRssBytes",
+      "posixProcessTableRaw",
       "posixWaitFdOrPidExit",
       "posixSignalLatchInstall",
       "posixSignalLatchPoll",

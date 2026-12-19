@@ -58,6 +58,7 @@ import {
   posixPidfdOpen,
   posixPollFds,
   posixProcTreeRssBytes,
+  posixProcessTableRaw,
   posixSendtoUnixDgram,
   posixSignalLatchInstall,
   posixSignalLatchPoll,
@@ -147,6 +148,7 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
     expect(() => posixSignalLatchPoll(0)).toThrow(/scriptc build/);
     expect(() => posixHostAvailableMemoryBytes()).toThrow(/scriptc build/);
     expect(() => posixProcTreeRssBytes(1)).toThrow(/scriptc build/);
+    expect(() => posixProcessTableRaw(new Uint8Array(0))).toThrow(/scriptc build/);
     expect(() => posixWaitPidRusage(1 as never, 0, new Int32Array(2), new Float64Array(5))).toThrow(
       /scriptc build/,
     );
@@ -2995,6 +2997,7 @@ import {
   posixIsOk,
   posixPollFd,
   posixProcTreeRssBytes,
+  posixProcessTableRaw,
   posixRead,
   posixSpawnInheriting,
   posixVerifyFd,
@@ -3086,6 +3089,24 @@ if (posixPollFd(outFd, POSIX_POLLIN, 5000) > 0) {
 
 const childLiveRss = posixProcTreeRssBytes(child1);
 const selfPlusChildRss = posixProcTreeRssBytes(posixGetpid());
+const ptabProbe = posixProcessTableRaw(new Uint8Array(0));
+const ptabTiny = posixProcessTableRaw(new Uint8Array(1));
+const ptabCap = ptabProbe > 0 ? ptabProbe + 4096 : 65536;
+const ptabBuf = new Uint8Array(ptabCap);
+const ptabBytes = posixProcessTableRaw(ptabBuf);
+const ptabText = ptabBytes > 0 ? new TextDecoder().decode(ptabBuf.subarray(0, ptabBytes)) : "";
+const myPid = posixGetpid();
+const ptabLines = ptabText.split("\\n");
+let ptabFoundSelf = false;
+let ptabFoundChild = false;
+for (let i = 0; i < ptabLines.length; i += 1) {
+  const cols = ptabLines[i]!.split("\\t");
+  if (cols.length >= 6) {
+    const pid = Number.parseInt(cols[0]!, 10);
+    if (pid === myPid) ptabFoundSelf = true;
+    if (pid === child1) ptabFoundChild = true;
+  }
+}
 const st1 = new Int32Array(2);
 const shortRu = new Float64Array(4);
 const badBufRc = posixWaitPidRusage(child1, 0, st1, shortRu);
@@ -3134,6 +3155,11 @@ console.log(
     missingPidRss,
     gotReady,
     childLiveRss,
+    ptabProbe,
+    ptabTiny,
+    ptabBytes,
+    ptabFoundSelf,
+    ptabFoundChild,
     badBufRc,
     runningPollRc,
     reap1Rc,
@@ -3173,6 +3199,12 @@ console.log(
 
       // 2. Live process-tree RSS (self, child, and parent+child tree sum)
       expect(data.selfRss).toBeGreaterThan(1024 * 1024);
+      // 2b. Live kernel process-table snapshot (zero subprocesses)
+      expect(data.ptabProbe).toBeGreaterThan(0);
+      expect(data.ptabTiny).toBe(-E.ERANGE);
+      expect(data.ptabBytes).toBeGreaterThan(0);
+      expect(data.ptabFoundSelf).toBe(true);
+      expect(data.ptabFoundChild).toBe(true);
       expect(data.zeroPidRss).toBe(0);
       expect(data.negPidRss).toBe(0);
       expect(data.missingPidRss).toBe(0);
