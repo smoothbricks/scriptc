@@ -23136,7 +23136,15 @@ double scr_posix_munlock_raw(ScrBytes *b) { return (!b || b->elem != SCR_BYTES_U
 double scr_posix_madvise_dont_dump_raw(ScrBytes *b) {
   if (!b || b->elem != SCR_BYTES_U8) return -(double)EINVAL;
 #ifdef MADV_DONTDUMP
-  return !b->len ? 0.0 : madvise(b->data, b->len, MADV_DONTDUMP) ? -(double)errno : 0.0;
+  if (!b->len) return 0.0;
+  long pg_l = sysconf(_SC_PAGESIZE);
+  uintptr_t pg = pg_l > 0 ? (uintptr_t)pg_l : 4096u;
+  if ((pg & (pg - 1u)) != 0) return -(double)EINVAL;
+  uintptr_t mask = pg - 1u, addr = (uintptr_t)b->data, raw_end = addr + b->len;
+  if (raw_end < addr) return -(double)EINVAL;
+  uintptr_t start = addr & ~mask, end = (raw_end + mask) & ~mask;
+  if (end < raw_end) return -(double)EINVAL;
+  return madvise((void *)start, (size_t)(end - start), MADV_DONTDUMP) ? -(double)errno : 0.0;
 #else
   return 0.0;
 #endif

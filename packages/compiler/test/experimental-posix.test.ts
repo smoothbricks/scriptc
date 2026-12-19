@@ -3571,12 +3571,15 @@ import {
   posixMadviseDontDumpRaw,
   posixMkdiratRaw,
   posixMlockRaw,
+  posixMmapShared,
   posixMonotonicNs,
   posixMunlockRaw,
+  posixMunmapShared,
   posixOpenatRaw,
   posixOpenFile,
   posixOpenptRaw,
   posixRenameNoReplaceRaw,
+  posixShmCreateAnon,
   posixUnlink,
   posixUnlinkatRaw,
   posixVerifyFd,
@@ -3598,6 +3601,17 @@ const empty = new Uint8Array(0);
 const mlockEmptyRc = posixMlockRaw(empty);
 const mlockRc = posixMlockRaw(mem);
 const madvRc = posixMadviseDontDumpRaw(mem);
+const madvEmptyRc = posixMadviseDontDumpRaw(empty);
+let madvMmapRc = -999;
+const shm = posixShmCreateAnon(4096);
+if (posixIsOk(shm)) {
+  const mapped = posixMmapShared(shm, 4096);
+  if (mapped.length === 4096) {
+    madvMmapRc = posixMadviseDontDumpRaw(mapped);
+    posixMunmapShared(mapped);
+  }
+  posixClose(shm);
+}
 const munlockRc = mlockRc === 0 ? posixMunlockRaw(mem) : 0;
 
 const sec = new Uint8Array(12);
@@ -3677,7 +3691,7 @@ if (ptyErr === 0n) {
 }
 
 console.log(JSON.stringify({
-  mlockEmptyRc, mlockRc, madvRc, munlockRc,
+  mlockEmptyRc, mlockRc, madvRc, madvEmptyRc, madvMmapRc, munlockRc,
   sec: Array.from(sec),
   entRc, entZeroRc, entBadRc, anyNonZero,
   clockPos: t0 > 0n ? 1 : 0,
@@ -3717,6 +3731,8 @@ console.log(JSON.stringify({
       expect(data.mlockEmptyRc).toBe(0);
       expect([0, -E.EPERM, -E.ENOMEM]).toContain(data.mlockRc);
       expect(data.madvRc).toBe(0);
+      expect(data.madvEmptyRc).toBe(0);
+      expect(data.madvMmapRc).toBe(0);
       expect(data.munlockRc).toBe(0);
       expect(data.sec).toEqual([0, 0x5a, 0, 0, 0, 0, 0, 0, 0x5a, 0x5a, 0x5a, 0x5a]);
       expect(data.entRc).toBe(300);
