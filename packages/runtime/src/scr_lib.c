@@ -19444,6 +19444,9 @@ double scr_posix_proc_tree_cpu_ns(double root_pid) {
 double scr_posix_action_tree_snapshot(double root_pid, ScrBytes *out_meta_i32, ScrBytes *out_cpu_ns_f64, ScrBytes *out_comm_u8) {
   (void)root_pid; (void)out_meta_i32; (void)out_cpu_ns_f64; (void)out_comm_u8; return -(double)ENOSYS;
 }
+double scr_posix_proc_tree_metrics(double root_pid, ScrBytes *out3_f64) {
+  (void)root_pid; (void)out3_f64; return -(double)ENOSYS;
+}
 double scr_posix_wait_fd_or_pid_exit(double fd, double pid, double timeout_ms) {
   (void)fd; (void)pid; (void)timeout_ms; return -(double)ENOSYS;
 }
@@ -21751,41 +21754,109 @@ static uint64_t scr_posix_add_u64_sat(uint64_t a, uint64_t b) {
 }
 #endif
 
-#if defined(__linux__)
-static uint64_t scr_posix_linux_proc_vmrss_bytes(pid_t pid) {
-  char path[64];
-  snprintf(path, sizeof path, "/proc/%d/status", (int)pid);
-  char buf[4096];
-  if (!scr_uv_slurp(path, buf, sizeof buf)) return 0;
-  const char *p = buf;
-  while (*p != '\0') {
-    if (strncmp(p, "VmRSS:", 6) == 0) {
-      uint64_t kb = 0;
-      if (sscanf(p + 6, "%" SCNu64, &kb) == 1) {
-        return kb > UINT64_MAX / 1024ULL ? UINT64_MAX : kb * 1024ULL;
-      }
-      return 0;
-    }
-    const char *nl = strchr(p, '\n');
-    if (nl == NULL) break;
-    p = nl + 1;
+static size_t scr_posix_fmt_u64(char *out, uint64_t v) {
+  char rev[24];
+  size_t n = 0;
+  do {
+    rev[n++] = (char)('0' + (v % 10));
+    v /= 10;
+  } while (v != 0);
+  for (size_t i = 0; i < n; i++) out[i] = rev[n - 1 - i];
+  return n;
+}
+
+static size_t scr_posix_fmt_i32(char *out, int32_t v) {
+  if (v < 0) {
+    out[0] = '-';
+    return 1 + scr_posix_fmt_u64(out + 1, (uint64_t)(-(int64_t)v));
   }
-  return 0;
+  return scr_posix_fmt_u64(out, (uint64_t)v);
+}
+
+#if defined(__APPLE__)
+static void scr_posix_darwin_timebase(uint64_t *numer_out, uint64_t *denom_out) {
+  static uint64_t cached_numer = 0;
+  static uint64_t cached_denom = 0;
+  if (cached_denom == 0) {
+    mach_timebase_info_data_t tb = { 1, 1 };
+    mach_timebase_info(&tb);
+    cached_numer = tb.numer ? (uint64_t)tb.numer : 1ULL;
+    cached_denom = tb.denom ? (uint64_t)tb.denom : 1ULL;
+  }
+  *numer_out = cached_numer;
+  *denom_out = cached_denom;
+}
+#elif defined(__linux__)
+static uint64_t scr_posix_linux_ns_per_tick(void) {
+  static uint64_t cached = 0;
+  if (cached == 0) {
+    long clk = sysconf(_SC_CLK_TCK);
+    cached = (clk > 0) ? (1000000000ULL / (uint64_t)clk) : 10000000ULL;
+  }
+  return cached;
+}
+
+static uint64_t scr_posix_linux_page_size(void) {
+  static uint64_t cached = 0;
+  if (cached == 0) {
+    long ps = sysconf(_SC_PAGESIZE);
+    cached = (ps > 0) ? (uint64_t)ps : 4096ULL;
+  }
+  return cached;
+}
+
+/* Format "/proc/<pid>/<suffix>" without snprintf overhead. */
+static size_t scr_posix_linux_proc_path(char *out, pid_t pid, const char *suffix) {
+  memcpy(out, "/proc/", 6);
+  size_t pos = 6 + scr_posix_fmt_i32(out + 6, (int32_t)pid);
+  out[pos++] = '/';
+  size_t slen = strlen(suffix);
+  memcpy(out + pos, suffix, slen + 1);
+  return pos + slen;
+}
+
+/* Read resident pages from /proc/<pid>/statm (~30 bytes) instead of /proc/<pid>/status (~1.5 KB). */
+static uint64_t scr_posix_linux_proc_vmrss_bytes(pid_t pid) {
+  char path[48];
+  scr_posix_linux_proc_path(path, pid, "statm");
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return 0;
+  char buf[96];
+  ssize_t nr = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (nr <= 0) return 0;
+  const char *p = buf;
+  const char *end = buf + nr;
+  /* Field 0: total program size (pages). Skip it. */
+  while (p < end && (*p >= '0' && *p <= '9')) p++;
+  while (p < end && (*p == ' ' || *p == '\t')) p++;
+  if (p >= end || *p < '0' || *p > '9') return 0;
+  /* Field 1: resident set size (pages). */
+  uint64_t rss_pages = 0;
+  while (p < end && *p >= '0' && *p <= '9') {
+    rss_pages = rss_pages * 10 + (uint64_t)(*p - '0');
+    p++;
+  }
+  uint64_t page_size = scr_posix_linux_page_size();
+  return rss_pages > UINT64_MAX / page_size ? UINT64_MAX : rss_pages * page_size;
 }
 
 static void scr_posix_linux_enqueue_children(pid_t pid, pid_t *queue, size_t *q_len) {
-  char task_path[64];
-  snprintf(task_path, sizeof task_path, "/proc/%d/task", (int)pid);
+  char task_path[48];
+  scr_posix_linux_proc_path(task_path, pid, "task");
   DIR *dir = opendir(task_path);
   if (dir == NULL) return;
+  int dfd = dirfd(dir);
   struct dirent *ent;
   while (*q_len < SCR_POSIX_PROC_TREE_MAX_PIDS && (ent = readdir(dir)) != NULL) {
-    if (!isdigit((unsigned char)ent->d_name[0])) continue;
-    char child_path[128];
-    int n = snprintf(child_path, sizeof child_path, "/proc/%d/task/%s/children",
-                     (int)pid, ent->d_name);
-    if (n < 0 || (size_t)n >= sizeof child_path) continue;
-    int fd = open(child_path, O_RDONLY | O_CLOEXEC);
+    if (ent->d_type != DT_DIR && ent->d_type != DT_UNKNOWN) continue;
+    if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+    char rel[48];
+    size_t nlen = strlen(ent->d_name);
+    if (nlen + 10 > sizeof rel) continue;
+    memcpy(rel, ent->d_name, nlen);
+    memcpy(rel + nlen, "/children", 10);
+    int fd = openat(dfd, rel, O_RDONLY | O_CLOEXEC);
     if (fd < 0) continue;
     char buf[1024];
     int64_t acc = 0;
@@ -21884,10 +21955,17 @@ static bool scr_posix_ptab_append_row(
     size_t comm_len) {
   if (*overflow_out) return false;
   char line[512];
-  int hdr = snprintf(line, sizeof line, "%d\t%d\t%d\t%c\t%" PRIu64 "\t",
-                     pid, ppid, pgid, state ? state : '?', cpu_ns);
-  if (hdr <= 0 || (size_t)hdr >= sizeof line - 2) return false;
-  size_t pos = (size_t)hdr;
+  size_t pos = 0;
+  pos += scr_posix_fmt_i32(line + pos, pid);
+  line[pos++] = '\t';
+  pos += scr_posix_fmt_i32(line + pos, ppid);
+  line[pos++] = '\t';
+  pos += scr_posix_fmt_i32(line + pos, pgid);
+  line[pos++] = '\t';
+  line[pos++] = state ? state : '?';
+  line[pos++] = '\t';
+  pos += scr_posix_fmt_u64(line + pos, cpu_ns);
+  line[pos++] = '\t';
   size_t max_comm = sizeof line - 2 - pos;
   if (comm_len > max_comm) comm_len = max_comm;
   for (size_t i = 0; i < comm_len; i++) {
@@ -22031,15 +22109,18 @@ double scr_posix_process_table_raw(ScrBytes *dst) {
 #elif defined(__linux__)
   DIR *dir = opendir("/proc");
   if (!dir) return -(double)(errno ? errno : EIO);
-  long clk = sysconf(_SC_CLK_TCK);
-  uint64_t ns_per_tick = (clk > 0) ? (1000000000ULL / (uint64_t)clk) : 10000000ULL;
+  int dfd = dirfd(dir);
+  uint64_t ns_per_tick = scr_posix_linux_ns_per_tick();
   struct dirent *ent;
   while ((ent = readdir(dir)) != NULL) {
+    if (ent->d_type != DT_DIR && ent->d_type != DT_UNKNOWN) continue;
     if (!scr_posix_linux_is_digits(ent->d_name)) continue;
-    char path[64];
-    int n = snprintf(path, sizeof path, "/proc/%s/stat", ent->d_name);
-    if (n <= 0 || (size_t)n >= sizeof path) continue;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    char rel[32];
+    size_t nlen = strlen(ent->d_name);
+    if (nlen + 6 > sizeof rel) continue;
+    memcpy(rel, ent->d_name, nlen);
+    memcpy(rel + nlen, "/stat", 6);
+    int fd = openat(dfd, rel, O_RDONLY | O_CLOEXEC);
     if (fd < 0) continue;
     char buf[1024];
     ssize_t nr = read(fd, buf, sizeof buf - 1);
@@ -22179,8 +22260,8 @@ double scr_posix_action_tree_snapshot(
   if (!out_cpu_ns_f64 || out_cpu_ns_f64->elem != SCR_BYTES_F64) return -(double)EINVAL;
   if (!out_comm_u8 || out_comm_u8->elem != SCR_BYTES_U8) return -(double)EINVAL;
 #if defined(__APPLE__) || defined(__linux__)
-  size_t meta_rows = (out_meta_i32->len / sizeof(int32_t)) / 6;
-  size_t cpu_rows = out_cpu_ns_f64->len / sizeof(double);
+  size_t meta_rows = out_meta_i32->len / 6;
+  size_t cpu_rows = out_cpu_ns_f64->len;
   size_t max_rows = meta_rows < cpu_rows ? meta_rows : cpu_rows;
   size_t comm_pos = 0;
   pid_t queue[SCR_POSIX_PROC_TREE_MAX_PIDS];
@@ -22283,6 +22364,77 @@ double scr_posix_action_tree_snapshot(
   }
 #endif
   return (double)found;
+#else
+  return -(double)ENOSYS;
+#endif
+}
+
+double scr_posix_proc_tree_metrics(double root_pid_d, ScrBytes *out3_f64) {
+  int32_t root_pid = 0;
+  if (!scr_posix_int32_arg(root_pid_d, &root_pid) || root_pid <= 0) return -(double)EINVAL;
+  if (!scr_posix_f64_ok(out3_f64, 3)) {
+    return -(double)EINVAL;
+  }
+#if defined(__APPLE__) || defined(__linux__)
+  pid_t queue[SCR_POSIX_PROC_TREE_MAX_PIDS];
+  size_t count = scr_posix_collect_action_tree_pids(root_pid, queue);
+  uint64_t total_rss = 0;
+  uint64_t total_cpu_ns = 0;
+  uint64_t total_io = 0;
+#if defined(__APPLE__)
+  uint64_t tb_num = 1, tb_den = 1;
+  scr_posix_darwin_timebase(&tb_num, &tb_den);
+  for (size_t i = 0; i < count; i++) {
+    pid_t pid = queue[i];
+    struct rusage_info_v4 ri;
+    memset(&ri, 0, sizeof ri);
+    if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0) {
+      total_rss = scr_posix_add_u64_sat(total_rss, ri.ri_phys_footprint);
+      uint64_t ticks = ri.ri_user_time + ri.ri_system_time;
+      uint64_t cpu_ns = (uint64_t)(((__uint128_t)ticks * tb_num) / tb_den);
+      total_cpu_ns = scr_posix_add_u64_sat(total_cpu_ns, cpu_ns);
+      total_io = scr_posix_add_u64_sat(total_io, ri.ri_diskio_bytesread + ri.ri_diskio_byteswritten);
+    } else {
+      struct proc_taskinfo ti;
+      if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, (int)sizeof ti) == (int)sizeof ti) {
+        total_rss = scr_posix_add_u64_sat(total_rss, ti.pti_resident_size);
+        uint64_t ticks = ti.pti_total_user + ti.pti_total_system;
+        uint64_t cpu_ns = (uint64_t)(((__uint128_t)ticks * tb_num) / tb_den);
+        total_cpu_ns = scr_posix_add_u64_sat(total_cpu_ns, cpu_ns);
+      }
+    }
+  }
+#elif defined(__linux__)
+  uint64_t ns_per_tick = scr_posix_linux_ns_per_tick();
+  for (size_t i = 0; i < count; i++) {
+    pid_t pid = queue[i];
+    total_rss = scr_posix_add_u64_sat(total_rss, scr_posix_linux_proc_vmrss_bytes(pid));
+    char path[48];
+    scr_posix_linux_proc_path(path, pid, "stat");
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+      char buf[1024];
+      ssize_t nr = read(fd, buf, sizeof buf - 1);
+      close(fd);
+      if (nr > 0) {
+        buf[nr] = '\0';
+        int32_t ppid = 0, pgid = 0;
+        char state = '?';
+        uint64_t cpu_ns = 0;
+        const char *comm = NULL;
+        size_t comm_len = 0;
+        if (scr_posix_linux_parse_stat_row(
+                buf, (size_t)nr, ns_per_tick,
+                &ppid, &pgid, &state, &cpu_ns, &comm, &comm_len)) {
+          total_cpu_ns = scr_posix_add_u64_sat(total_cpu_ns, cpu_ns);
+        }
+      }
+    }
+  }
+#endif
+  double out[3] = { (double)total_rss, (double)total_cpu_ns, (double)total_io };
+  scr_bytes_write(out3_f64, 0, out, sizeof out);
+  return (double)count;
 #else
   return -(double)ENOSYS;
 #endif

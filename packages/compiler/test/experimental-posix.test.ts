@@ -59,6 +59,7 @@ import {
   posixPollFds,
   posixActionTreeSnapshot,
   posixProcTreeCpuNs,
+  posixProcTreeMetrics,
   posixProcTreeRssBytes,
   posixProcessTableRaw,
   posixSendtoUnixDgram,
@@ -152,6 +153,7 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
     expect(() => posixProcTreeRssBytes(1)).toThrow(/scriptc build/);
     expect(() => posixProcessTableRaw(new Uint8Array(0))).toThrow(/scriptc build/);
     expect(() => posixProcTreeCpuNs(1)).toThrow(/scriptc build/);
+    expect(() => posixProcTreeMetrics(1, new Float64Array(3))).toThrow(/scriptc build/);
     expect(() => posixActionTreeSnapshot(1, new Int32Array(6), new Float64Array(1), new Uint8Array(0))).toThrow(/scriptc build/);
     expect(() => posixWaitPidRusage(1 as never, 0, new Int32Array(2), new Float64Array(5))).toThrow(
       /scriptc build/,
@@ -3002,6 +3004,7 @@ import {
   posixPollFd,
   posixActionTreeSnapshot,
   posixProcTreeCpuNs,
+  posixProcTreeMetrics,
   posixProcTreeRssBytes,
   posixProcessTableRaw,
   posixRead,
@@ -3096,6 +3099,9 @@ if (posixPollFd(outFd, POSIX_POLLIN, 5000) > 0) {
 const childLiveRss = posixProcTreeRssBytes(child1);
 const selfPlusChildRss = posixProcTreeRssBytes(posixGetpid());
 const treeCpuNs = posixProcTreeCpuNs(posixGetpid());
+const treeMetricsBuf = new Float64Array(3);
+const treeMetricsCount = posixProcTreeMetrics(posixGetpid(), treeMetricsBuf);
+const badTreeMetricsRc = posixProcTreeMetrics(posixGetpid(), new Float64Array(2));
 const badTreeSnapRc = posixActionTreeSnapshot(0, new Int32Array(6), new Float64Array(1), new Uint8Array(0));
 const treeMeta = new Int32Array(6 * 16);
 const treeCpu = new Float64Array(16);
@@ -3184,6 +3190,10 @@ console.log(
     gotReady,
     childLiveRss,
     treeCpuNs,
+    treeMetricsCount,
+    treeMetricsRss: treeMetricsBuf[0],
+    treeMetricsCpuNs: treeMetricsBuf[1],
+    badTreeMetricsRc,
     badTreeSnapRc,
     treeCount,
     treeFoundSelf,
@@ -3243,6 +3253,10 @@ console.log(
       expect(data.ptabFoundChild).toBe(true);
       // 2c. Root-scoped O(k_tree) scalar CPU sum & binary snapshot (zero TSV/UTF-8 overhead)
       expect(data.treeCpuNs).toBeGreaterThanOrEqual(0);
+      expect(data.treeMetricsCount).toBeGreaterThanOrEqual(2);
+      expect(data.treeMetricsRss).toBeGreaterThan(1024 * 1024);
+      expect(data.treeMetricsCpuNs).toBeGreaterThanOrEqual(0);
+      expect(data.badTreeMetricsRc).toBe(-E.EINVAL);
       expect(data.badTreeSnapRc).toBe(-E.EINVAL);
       expect(data.treeCount).toBeGreaterThanOrEqual(2);
       expect(data.treeFoundSelf).toBe(true);
