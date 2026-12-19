@@ -1025,8 +1025,9 @@
               "macos-arm64": "@tsc-ts/darwin-arm64/package.json",
               "macos-x64": "@tsc-ts/darwin-x64/package.json",
             };
-            const tsDir = path.dirname(req.resolve(tsMap[targetName]));
-            const tscTsDir = path.dirname(req.resolve(tscTsMap[targetName]));
+            // A platform package is an optional dependency of the package that runs it, so it resolves from there.
+            const tsDir = path.dirname(createRequire(req.resolve("typescript/package.json")).resolve(tsMap[targetName]));
+            const tscTsDir = path.dirname(createRequire(req.resolve("tsc-ts/package.json")).resolve(tscTsMap[targetName]));
             fs.symlinkSync(tsDir, path.join(destLib, "typescript"));
             fs.symlinkSync(tscTsDir, path.join(destLib, "tsc-ts"));
           ' "$compiler_pkg" "$dest/lib" "${runtimePackTargetName meta.runtimePkg}"
