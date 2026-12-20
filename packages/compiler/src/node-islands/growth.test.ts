@@ -3,9 +3,12 @@
 // passing through an island. A package reached only through an island leaves
 // the compiled graph with it, so the fences and refusals in its modules are
 // not a decision the reloaded round can make.
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "vitest";
 import type { IslandModule, IslandPackage } from "./boundary.js";
-import { stillCompiled, type IslandGrowthContext } from "./growth.js";
+import { growIslandSet, stillCompiled, type IslandGrowthContext } from "./growth.js";
 import type { NodeIslandPolicy } from "./policy.js";
 import type { NodeIslandScan, PackageEdge, ScannedModule } from "./scan.js";
 
@@ -163,4 +166,45 @@ test("@types declarations answer for the package they type", () => {
   };
   const compiled = stillCompiled(context(scan), new Map([["a", island("a")]]), new Map());
   expect(compiled(`${dir}/index.d.ts`)).toBe(false);
+});
+
+test("growIslandSet never auto-islands scriptc-owned packages on SC2013", () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "scriptc-growth-owned-")));
+  try {
+    const entry = join(dir, "main.ts");
+    writeFileSync(entry, "");
+    const owned = ["@scriptc/experimental", "@scriptc/threads", "@scriptc/node", "@scriptc/types"];
+    for (const name of owned) {
+      const pkgDir = join(dir, "node_modules", name);
+      mkdirSync(pkgDir, { recursive: true });
+      writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name, main: "index.js" }));
+      writeFileSync(join(pkgDir, "index.js"), "export const x = 1;\n");
+    }
+    const ctx: IslandGrowthContext = {
+      entry,
+      policy: {
+        mode: "auto",
+        modeSource: "cli",
+        forcedNode: new Map(),
+        forcedNative: new Map(),
+        packageMarks: new Map(),
+        unloaded: new Set(),
+        userModules: [],
+        node: null,
+        strictUserJs: false,
+      },
+      scan: { modules: [user("main.ts")], edges: [], refusals: [] },
+      npm: [],
+      npmImportSites: new Map(),
+    };
+    const diagnostics = owned.map((name) => ({
+      code: "SC2013" as const,
+      severity: "error" as const,
+      message: `cannot compile npm package '${name}' statically: its implementation is not part of the compiled module graph`,
+      loc: { file: entry, start: 0, end: 0 },
+    }));
+    expect(growIslandSet(ctx, new Map(), { diagnostics })).toBeNull();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

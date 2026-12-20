@@ -349,24 +349,44 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
   ).map((member) => [member, member]),
 );
 
-/** The @scriptc/experimental export an identifier is a named-import binding of. */
+/** The @scriptc/experimental export an identifier resolves to, including
+ * through `export { ... }` / `import { ... }` re-export alias chains. */
 export function experimentalImportOf(
   program: ts.Program,
   ident: ts.Identifier,
 ): ExperimentalMember | null {
   const checker = program.getTypeChecker();
-  const symbol = checker.getSymbolAtLocation(ident);
-  const decl = symbol ? symbol.declarations[0] : undefined;
-  if (decl === undefined || !ts.isImportSpecifier(decl)) return null;
-  const importDecl = decl.parent?.parent?.parent;
-  if (
-    !ts.isImportDeclaration(importDecl) ||
-    !ts.isStringLiteral(importDecl.moduleSpecifier) ||
-    importDecl.moduleSpecifier.text !== EXPERIMENTAL_MODULE
-  )
-    return null;
-  const member = decl.propertyName?.text ?? decl.name.text;
-  return EXPERIMENTAL_MEMBERS.get(member) ?? null;
+  let symbol = checker.getSymbolAtLocation(ident);
+  const seen = new Set<ts.Symbol>();
+  while (symbol !== undefined && !seen.has(symbol)) {
+    seen.add(symbol);
+    const decl = symbol.declarations[0];
+    if (decl !== undefined && ts.isImportSpecifier(decl)) {
+      const importDecl = decl.parent?.parent?.parent;
+      if (
+        ts.isImportDeclaration(importDecl) &&
+        ts.isStringLiteral(importDecl.moduleSpecifier) &&
+        importDecl.moduleSpecifier.text === EXPERIMENTAL_MODULE
+      ) {
+        const member = decl.propertyName?.text ?? decl.name.text;
+        return EXPERIMENTAL_MEMBERS.get(member) ?? null;
+      }
+    } else if (decl !== undefined && ts.isExportSpecifier(decl)) {
+      const exportDecl = decl.parent?.parent;
+      if (
+        ts.isExportDeclaration(exportDecl) &&
+        exportDecl.moduleSpecifier !== undefined &&
+        ts.isStringLiteral(exportDecl.moduleSpecifier) &&
+        exportDecl.moduleSpecifier.text === EXPERIMENTAL_MODULE
+      ) {
+        const member = decl.propertyName?.text ?? decl.name.text;
+        return EXPERIMENTAL_MEMBERS.get(member) ?? null;
+      }
+    }
+    if ((symbol.flags & ts.SymbolFlags.Alias) === 0) break;
+    symbol = checker.getImmediateAliasedSymbol(symbol);
+  }
+  return null;
 }
 
 /** Whether `sf` is the package's own declaration file: its directory's

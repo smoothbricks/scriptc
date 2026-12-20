@@ -24,7 +24,7 @@ import { fileWritesBinding } from "../binding-writes.js";
 import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import { isJsSourceFile, isNodeEsmFile, locOf } from "../program.js";
 import { extendsElementOf } from "../heritage-elements.js";
-import { isRelativeSpecifier } from "../workspace-registry.js";
+import { isRelativeSpecifier, packageNameOfSpecifier } from "../workspace-registry.js";
 import type { NodeApiMember } from "../node-api-import.js";
 import { PoisonError, newFnCtx, type Lowerer } from "./lowerer.js";
 import { exactClassCrossing } from "./exact-class.js";
@@ -66,6 +66,7 @@ import {
   isForeignType,
   isIslandDeclared,
   isIslandSubclassDecl,
+  isScriptcOwnedPackage,
   markIslandSubclass,
   islandOwnerOfFile,
   type NodeIslandSet,
@@ -352,6 +353,7 @@ export function islandModuleFile(
   } else {
     // No island set owns any file: every answer below is null.
     if (islands.packages.size === 0 && islands.modules.size === 0) return null;
+    if (isScriptcOwnedPackage(packageNameOfSpecifier(spec))) return null;
     // The runtime resolution first: the file Node loads is the island.
     const js = resolveBareModule(fromFile, spec, "js-only", kind);
     if (js === null) {

@@ -32,7 +32,7 @@
 import type { ScrDiagnostic } from "../diagnostics/diagnostic.js";
 import type { SrcLoc } from "../ir/ir.js";
 import { resolveBareModule } from "../frontend/resolve.js";
-import type { IslandModule, IslandPackage } from "./boundary.js";
+import { isScriptcOwnedPackage, type IslandModule, type IslandPackage } from "./boundary.js";
 import { classifyDiagnostic, isIslandReasonCode } from "./classify.js";
 import { growEsmImporters } from "./graph-islands.js";
 import { packageDirOf, packageVersionOf } from "./origin.js";
@@ -156,7 +156,7 @@ function growFromPreflight(
     if (m === null) continue;
     const spec = m[1]!;
     const name = spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : spec.split("/")[0]!;
-    if (!compiled.has(name) || grown.has(name)) continue;
+    if (!compiled.has(name) || grown.has(name) || isScriptcOwnedPackage(name)) continue;
     if (ctx.policy.forcedNative.has(name) || ctx.policy.unloaded.has(name)) continue;
     const site = ctx.npmImportSites.get(name);
     const jsEntry = site === undefined ? null : resolveBareModule(site.file, spec, "js-only");
@@ -187,7 +187,12 @@ function growFromLowering(
     const named = d.code === "SC2013" ? /npm package '([^']+)'/.exec(d.message) : null;
     if (named !== null) {
       const name = named[1]!;
-      if (grown.has(name) || ctx.policy.forcedNative.has(name) || ctx.policy.unloaded.has(name))
+      if (
+        isScriptcOwnedPackage(name) ||
+        grown.has(name) ||
+        ctx.policy.forcedNative.has(name) ||
+        ctx.policy.unloaded.has(name)
+      )
         continue;
       const js =
         resolveBareModule(d.loc.file, name, "js-only") ??
@@ -205,7 +210,13 @@ function growFromLowering(
     }
     if (!isIslandReasonCode(d.code)) continue;
     const at = packageDirOf(d.loc.file);
-    if (at === null || !compiled.has(at.name) || grown.has(at.name)) continue;
+    if (
+      at === null ||
+      isScriptcOwnedPackage(at.name) ||
+      !compiled.has(at.name) ||
+      grown.has(at.name)
+    )
+      continue;
     if (ctx.policy.forcedNative.has(at.name) || ctx.policy.unloaded.has(at.name)) continue;
     const reason = classifyDiagnostic(d, "refusal");
     grown.set(at.name, {
@@ -242,7 +253,12 @@ function growFromUncompiledRequires(
     if (named === null) continue;
     const spec = named[1]!;
     const name = spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : spec.split("/")[0]!;
-    if (grown.has(name) || ctx.policy.forcedNative.has(name) || ctx.policy.unloaded.has(name))
+    if (
+      isScriptcOwnedPackage(name) ||
+      grown.has(name) ||
+      ctx.policy.forcedNative.has(name) ||
+      ctx.policy.unloaded.has(name)
+    )
       continue;
     const js =
       resolveBareModule(d.loc.file, spec, "js-only", "require") ??
@@ -286,7 +302,13 @@ function growFromFences(
   const fenced = new Map<string, boolean>();
   for (const d of fences) {
     const at = packageDirOf(d.loc.file);
-    if (at === null || !compiled.has(at.name) || known.has(at.name)) continue;
+    if (
+      at === null ||
+      isScriptcOwnedPackage(at.name) ||
+      !compiled.has(at.name) ||
+      known.has(at.name)
+    )
+      continue;
     if (ctx.policy.forcedNative.has(at.name) || ctx.policy.unloaded.has(at.name)) continue;
     const reason = classifyDiagnostic(d, "fence");
     const runtime =
@@ -307,7 +329,12 @@ function growFromFences(
     const runtimeFence =
       mode === "sure" ? fenced.get(island.package) : (fenced.get(island.package) ?? false);
     if (runtimeFence === undefined || island.path === null) continue;
-    if (!compiled.has(island.package) || known.has(island.package)) continue;
+    if (
+      isScriptcOwnedPackage(island.package) ||
+      !compiled.has(island.package) ||
+      known.has(island.package)
+    )
+      continue;
     if (ctx.policy.forcedNative.has(island.package) || ctx.policy.unloaded.has(island.package))
       continue;
     // With the sure rule, only fences that surely fire count: a gap fence
