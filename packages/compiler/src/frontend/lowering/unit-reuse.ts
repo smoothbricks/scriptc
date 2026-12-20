@@ -100,6 +100,11 @@ export interface UnitReuseHooks {
    * the program digest so adding or removing such a write invalidates cached
    * units whose folded conditions depend on it. */
   computedEnvironmentWrite?(): boolean;
+  /** The active Node island set and any island module/snapshot globals already
+   * allocated before unit lowering. Hashed into the program digest so builds
+   * or retry rounds with different islands or `%g.island.*` IDs never replay
+   * incompatible units (which would otherwise reference undeclared globals). */
+  nodeIslandsKey?(): string;
 }
 
 /** A unit store in `directory`: the program entry for `key` under
@@ -914,6 +919,9 @@ export class UnitReuse {
     );
     if (hooks.computedEnvironmentWrite !== undefined) {
       digest.update(`computedEnvWrite=${hooks.computedEnvironmentWrite() ? "1" : "0"}\n`);
+    }
+    if (hooks.nodeIslandsKey !== undefined) {
+      digest.update(`nodeIslands=${hooks.nodeIslandsKey()}\n`);
     }
     for (const sf of files) {
       const file = fileTable(sf, hooks, previous?.tables.get(sf.fileName));

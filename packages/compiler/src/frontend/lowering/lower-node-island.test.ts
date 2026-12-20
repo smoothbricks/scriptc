@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, test } from "vitest";
 import { DYN_HANDLE_KINDS } from "../../ir/ir.js";
-import { type IslandModule, nodeIslandSet } from "../../node-islands/boundary.js";
+import { type IslandModule, type IslandPackage, nodeIslandSet } from "../../node-islands/boundary.js";
 import { ISLAND_EXPORTED_HANDLE_TAGS, islandModuleFile } from "./lower-node-island.js";
 
 // A workspace member exported as TypeScript source, with one file for the
@@ -83,6 +83,28 @@ describe("islandModuleFile: a source-only workspace package", () => {
   test("an import of a file no island owns stays native", () => {
     expect(islandModuleFile(islandModules(requireFile), from, spec, "import")).toBeNull();
   });
+});
+
+describe("islandModuleFile: scriptc-owned packages", () => {
+  for (const name of [
+    "@scriptc/experimental",
+    "@scriptc/threads",
+    "@scriptc/node",
+    "@scriptc/types",
+  ]) {
+    test(`${name} is never treated as a Node island module`, () => {
+      const dir = join(root, "node_modules", name);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "package.json"), JSON.stringify({ name, main: "index.js" }));
+      writeFileSync(join(dir, "index.js"), "export const x = 1;\n");
+      writeFileSync(join(dir, "index.d.ts"), "export declare const x: number;\n");
+      const pkg: IslandPackage = { name, version: "0.0.0", dir, class: "packaging", reason: "test" };
+      const islands = nodeIslandSet(new Map([[name, pkg]]), new Map());
+      expect(islandModuleFile(islands, from, name, "import")).toBeNull();
+      expect(islandModuleFile(islands, from, name, "require")).toBeNull();
+      expect(islandModuleFile(islands, from, `${name}/index.js`, "import")).toBeNull();
+    });
+  }
 });
 
 // The runtime decides which native values the island export table holds:

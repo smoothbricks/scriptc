@@ -6629,6 +6629,23 @@ export class Lowerer {
   }
   /** The program's Node island packages (scope-B NI-4), or null. */
   readonly nodeIslands: NodeIslandSet | null = activeNodeIslands();
+  private nodeIslandsReuseKey(): string {
+    if (this.nodeIslands === null && this.islandModules.size === 0) return "none";
+    const packages =
+      this.nodeIslands === null
+        ? []
+        : [...this.nodeIslands.packages.values()].map((p) => `${p.name}\0${p.dir}`).sort();
+    const modules = this.nodeIslands === null ? [] : [...this.nodeIslands.modules.keys()].sort();
+    const globals = [...this.islandModules.entries()]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([path, binding]) => {
+        const snapshots = [...binding.snapshots.entries()]
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([name, g]) => `${name}=${g.id}`);
+        return `${path}=${binding.global.id}[${snapshots.join(",")}]`;
+      });
+    return JSON.stringify({ packages, modules, globals });
+  }
   /** Island module loads, by the importing file and specifier: the module
    * global holding what the import form sees (lower-node-island.ts). */
   readonly islandModules = new Map<string, IslandModuleBinding>();
@@ -19193,6 +19210,7 @@ export class Lowerer {
               ...(this.define !== undefined
                 ? { computedEnvironmentWrite: () => changesEnvironmentByComputedName(this) }
                 : {}),
+              nodeIslandsKey: () => this.nodeIslandsReuseKey(),
             },
           );
     const recorded =

@@ -1,9 +1,11 @@
-import { cp, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, expect, test } from "vitest";
 import { compile } from "../src/index.js";
+import { UnitReuse, directoryUnitStore } from "../src/frontend/lowering/unit-reuse.js";
+import type * as ts from "../src/frontend/ts7/adapter.js";
 
 const VARIABLES = [
   "SCRIPTC_CACHE_DIR",
@@ -720,3 +722,123 @@ test.each([
   },
   300_000,
 );
+
+test("UnitReuse invalidates cached units when nodeIslandsKey changes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-unit-reuse-islands-"));
+  try {
+    const store = directoryUnitStore(join(dir, "units"), "k", true);
+    const fakeProgram = { getSourceFiles: () => [] } as unknown as ts.Program;
+    const hooks = (nodeIslandsKey: string) => ({
+      facts: () => "",
+      exportsOf: () => null,
+      isLocal: () => true,
+      nodeIslandsKey: () => nodeIslandsKey,
+    });
+    const fakeFile = {
+      fileName: join(dir, "raw_port.ts"),
+      text: "export function rawExplicitBzero(): void {}\n",
+      statements: { nodes: [] },
+      isDeclarationFile: false,
+    } as unknown as ts.SourceFile;
+    const fakeNode = { pos: 0, end: 10, kind: 0 } as unknown as ts.Node;
+    const key24 = '{"packages":["@scriptc/experimental\\u0000/x"],"modules":[],"globals":["/x=%g.island.24[]"]}';
+    const key25 = '{"packages":["@scriptc/experimental\\u0000/x"],"modules":[],"globals":["/x=%g.island.25[]"]}';
+
+    const first = UnitReuse.open(store, fakeProgram, [fakeFile], hooks(key24));
+    first.note(
+      "rawExplicitBzero",
+      fakeFile.fileName,
+      {
+        name: "rawExplicitBzero",
+        fn: null,
+        poisoned: false,
+        events: [],
+        tables: {},
+        reads: {},
+      },
+      false,
+      [],
+    );
+    first.finish();
+
+    const same = UnitReuse.open(store, fakeProgram, [fakeFile], hooks(key24));
+    expect(same.candidate("rawExplicitBzero", fakeFile.fileName, fakeNode, [])).not.toBeNull();
+
+    const noIslands = UnitReuse.open(store, fakeProgram, [fakeFile], hooks("none"));
+    expect(noIslands.candidate("rawExplicitBzero", fakeFile.fileName, fakeNode, [])).toBeNull();
+
+    const shiftedGlobal = UnitReuse.open(store, fakeProgram, [fakeFile], hooks(key25));
+    expect(shiftedGlobal.candidate("rawExplicitBzero", fakeFile.fileName, fakeNode, [])).toBeNull();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("@scriptc/experimental @inline wrapper lowers with zero %g.island globals under --node-islands=auto", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-exp-auto-island-"));
+  try {
+    const expPkg = fileURLToPath(new URL("../../experimental", import.meta.url));
+    await mkdir(join(dir, "node_modules", "@scriptc"), { recursive: true });
+    await symlink(expPkg, join(dir, "node_modules", "@scriptc", "experimental"));
+    await writeFile(
+      join(dir, "package.json"),
+      JSON.stringify({ name: "exp-auto-repro", type: "module", private: true }),
+    );
+    await writeFile(
+      join(dir, "raw_port.ts"),
+      [
+        'import { POSIX_O_CLOEXEC, POSIX_O_RDONLY, posixExplicitBzero } from "@scriptc/experimental";',
+        "export { POSIX_O_CLOEXEC, POSIX_O_RDONLY };",
+        "/** @inline */",
+        "export function rawExplicitBzero(buf: Uint8Array, offset: number, length: number): void {",
+        "  posixExplicitBzero(buf, offset, length);",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    await writeFile(
+      join(dir, "wrappers.ts"),
+      [
+        'import { POSIX_O_CLOEXEC, POSIX_O_RDONLY, rawExplicitBzero } from "./raw_port.js";',
+        "export function clearFlags(): number {",
+        "  return POSIX_O_RDONLY | POSIX_O_CLOEXEC;",
+        "}",
+        "export function clearBuf(buf: Uint8Array, offset: number, length: number): void {",
+        "  rawExplicitBzero(buf, offset, length);",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    await writeFile(
+      join(dir, "main.ts"),
+      [
+        'import { clearBuf, clearFlags } from "./wrappers.js";',
+        "const buf = new Uint8Array(8);",
+        "clearBuf(buf, 0, 8);",
+        "console.log(clearFlags(), buf[0]);",
+        "",
+      ].join("\n"),
+    );
+    process.env["SCRIPTC_CACHE_DIR"] = join(dir, "cache");
+    process.env["SCRIPTC_INCR_LOWERING"] = "1";
+    for (const nodeIslands of [{ mode: "auto" as const }, undefined]) {
+      const outPath = join(dir, nodeIslands ? "auto.ir.json" : "default.ir.json");
+      const result = await compile(join(dir, "main.ts"), {
+        outDir: join(dir, "out"),
+        outPath,
+        outputKind: "ir",
+        ...(nodeIslands !== undefined ? { nodeIslands } : {}),
+      });
+      expect(
+        result.ok,
+        result.ok ? "" : result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+      ).toBe(true);
+      const ir = await readFile(outPath, "utf8");
+      expect(ir).toContain("posix.explicitBzero");
+      expect(ir).not.toContain("%g.island.");
+      expect(ir).not.toContain("nodeIsland.");
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 300_000);

@@ -1,6 +1,6 @@
 import { isIslandPromisifyCall, noteIslandSubclass } from "./lower-node-island.js";
 import { declInitializerIsReceiverFree, recordBindingIsRewritten } from "./receiver-reads.js";
-import { isIslandSubclassDecl } from "../../node-islands/boundary.js";
+import { isIslandSubclassDecl, isScriptcOwnedPackage } from "../../node-islands/boundary.js";
 import { globalValuesInstall, installsGlobalValues } from "./global-values.js";
 import { programCreatesWrappers, wrapperConstructorInstalls } from "./primitive-wrappers.js";
 import type { TypeFailureSlot } from "../../diagnostics/diagnostic.js";
@@ -40,7 +40,7 @@ import {
 } from "../npm.js";
 import { isNpmStaticPackage } from "../npm-static.js";
 import { isJsSourceFileName } from "../tsc-codes.js";
-import { isRelativeSpecifier } from "../workspace-registry.js";
+import { isRelativeSpecifier, packageNameOfSpecifier } from "../workspace-registry.js";
 import { isPathSpecifier, isSourcePackagePath, resolveNodeRuntimeModule } from "../resolve.js";
 import {
   assignmentChainValueOf,
@@ -776,7 +776,8 @@ export function collectNpmImports(lowerer: Lowerer, parts: FileParts[]): void {
           ts.isExportDeclaration(stmt) &&
           !stmt.isTypeOnly &&
           stmt.moduleSpecifier !== undefined &&
-          ts.isStringLiteral(stmt.moduleSpecifier)
+          ts.isStringLiteral(stmt.moduleSpecifier) &&
+          !isScriptcOwnedPackage(packageNameOfSpecifier(stmt.moduleSpecifier.text))
         )
           collectIslandImport(lowerer, fp.sf, stmt, stmt.moduleSpecifier.text);
         continue;
@@ -809,14 +810,21 @@ export function collectNpmImports(lowerer: Lowerer, parts: FileParts[]): void {
       // A relative import of a program module the pre-scan put in a Node
       // island (DESIGN.md note 1 §3.2): the island loads at this module's
       // position and its bindings are island values.
-      if (lowerer.nodeIslands !== null && collectIslandImport(lowerer, fp.sf, stmt, spec)) continue;
+      const scriptcOwned = isScriptcOwnedPackage(packageNameOfSpecifier(spec));
+      if (
+        !scriptcOwned &&
+        lowerer.nodeIslands !== null &&
+        collectIslandImport(lowerer, fp.sf, stmt, spec)
+      )
+        continue;
       const projectDep = isRelativeSpecifier(spec)
         ? null
         : lowerer.facts.importedModule(fp.sf, spec);
       if (projectDep !== null) {
         // A Node island package that tsconfig `paths` maps to its installed
         // directory resolves to its declarations: it loads in Node.
-        if (projectDep.isDeclarationFile) collectIslandImport(lowerer, fp.sf, stmt, spec);
+        if (!scriptcOwned && projectDep.isDeclarationFile)
+          collectIslandImport(lowerer, fp.sf, stmt, spec);
         continue;
       }
       const npm = resolveNpmImport(fp.sf.fileName, spec);

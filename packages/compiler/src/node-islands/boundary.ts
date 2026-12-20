@@ -17,8 +17,25 @@
  * is foreign (the dyn representation holds null and undefined). */
 import * as ts from "../frontend/ts7/adapter.js";
 import { trackedRealpath } from "../frontend/input-tracker.js";
+import { CONTRACT_TYPES_MODULE } from "../frontend/contract-types.js";
+import { EXPERIMENTAL_MODULE } from "../frontend/experimental-import.js";
+import { NODE_API_MODULE } from "../frontend/node-api-import.js";
+import { THREADS_MODULE } from "../frontend/threads-import.js";
 import { isRelativeSpecifier, packageNameOfSpecifier } from "../frontend/workspace-registry.js";
 import { packageDirOf } from "./origin.js";
+
+const SCRIPTC_OWNED_PACKAGES: ReadonlySet<string> = new Set([
+  CONTRACT_TYPES_MODULE,
+  THREADS_MODULE,
+  EXPERIMENTAL_MODULE,
+  NODE_API_MODULE,
+]);
+
+/** Whether `name` is one of scriptc's own packages whose declarations and
+ * exports are handled by the compiler rather than loaded in a Node island. */
+export function isScriptcOwnedPackage(name: string): boolean {
+  return SCRIPTC_OWNED_PACKAGES.has(name);
+}
 
 /** One package the build runs in a Node island. */
 export interface IslandPackage {
