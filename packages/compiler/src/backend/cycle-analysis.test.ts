@@ -1075,3 +1075,25 @@ test("a unit traced only through weak keys is told apart from one on a cycle of 
   cyclic.weakKeys = ["record:listener"];
   expect(weakOnly(cyclic)).toEqual(["object:Cell"]);
 });
+
+test("explainCycle handles self-intrinsic and multi-hop intrinsic nodes without non-null assertion on Map<Node, Node | null>", () => {
+  const mod = module();
+  mod.classes = [
+    { name: "Dyn", loc, fields: [{ name: "v", type: { kind: "dyn" } }] },
+    { name: "Outer", loc, fields: [{ name: "dyn", type: { kind: "object", className: "Dyn" } }] },
+  ];
+  expect(explainCycle(mod, "object:Dyn")).toEqual({
+    kind: "intrinsic",
+    steps: [],
+    owner: "object:Dyn",
+    field: "v",
+    holds: "dyn",
+  });
+  expect(explainCycle(mod, "object:Outer")).toEqual({
+    kind: "intrinsic",
+    steps: [{ from: "object:Outer", label: { kind: "field", field: "dyn", mutable: false } }],
+    owner: "object:Dyn",
+    field: "v",
+    holds: "dyn",
+  });
+});
