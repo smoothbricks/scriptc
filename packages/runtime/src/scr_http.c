@@ -11141,22 +11141,50 @@ static bool scr_http_no_proxy_matches(const ScrStr *list, const ScrStr *host, do
       if (plen == 1 && pat[0] == '*') return true;
       size_t hlen = plen;
       bool port_ok = true;
-      size_t colon = SIZE_MAX;
-      for (size_t i = 0; i < plen; i++)
-        if (pat[i] == ':') colon = i;
-      if (colon != SIZE_MAX && colon + 1 < plen) {
-        bool digits = true;
-        double want = 0;
-        for (size_t i = colon + 1; i < plen; i++) {
-          if (pat[i] < '0' || pat[i] > '9') {
-            digits = false;
-            break;
+      if (pat[0] == '[') {
+        size_t close = 1;
+        while (close < plen && pat[close] != ']') close++;
+        if (close < plen) {
+          hlen = close + 1;
+          if (close + 1 < plen && pat[close + 1] == ':' && close + 2 < plen) {
+            bool digits = true;
+            double want = 0;
+            for (size_t i = close + 2; i < plen; i++) {
+              if (pat[i] < '0' || pat[i] > '9') {
+                digits = false;
+                break;
+              }
+              want = want * 10 + (pat[i] - '0');
+            }
+            if (digits) port_ok = want == port;
+            else port_ok = false;
+          } else if (close + 1 < plen) {
+            port_ok = false;
           }
-          want = want * 10 + (pat[i] - '0');
         }
-        if (digits) {
-          hlen = colon;
-          port_ok = want == port;
+      } else {
+        size_t colons = 0;
+        size_t colon = SIZE_MAX;
+        for (size_t i = 0; i < plen; i++) {
+          if (pat[i] == ':') {
+            colon = i;
+            colons++;
+          }
+        }
+        if (colons == 1 && colon + 1 < plen) {
+          bool digits = true;
+          double want = 0;
+          for (size_t i = colon + 1; i < plen; i++) {
+            if (pat[i] < '0' || pat[i] > '9') {
+              digits = false;
+              break;
+            }
+            want = want * 10 + (pat[i] - '0');
+          }
+          if (digits) {
+            hlen = colon;
+            port_ok = want == port;
+          }
         }
       }
       if (port_ok) {
@@ -11173,9 +11201,22 @@ static bool scr_http_no_proxy_matches(const ScrStr *list, const ScrStr *host, do
           if (host->len > suffix_len &&
               scr_http_ci_at(host->data + host->len - suffix_len, suffix, suffix_len))
             return true;
-        } else if (host->len == hlen && scr_http_ci_at(host->data, pat, hlen)) {
-          /* a bare host names exactly that host */
-          return true;
+        } else {
+          /* a bare host names exactly that host (strip optional brackets for IPv6 literals) */
+          const char *cmp_pat = pat;
+          size_t cmp_pat_len = hlen;
+          const char *cmp_host = host->data;
+          size_t cmp_host_len = host->len;
+          if (cmp_pat_len >= 2 && cmp_pat[0] == '[' && cmp_pat[cmp_pat_len - 1] == ']') {
+            cmp_pat++;
+            cmp_pat_len -= 2;
+          }
+          if (cmp_host_len >= 2 && cmp_host[0] == '[' && cmp_host[cmp_host_len - 1] == ']') {
+            cmp_host++;
+            cmp_host_len -= 2;
+          }
+          if (cmp_host_len == cmp_pat_len && scr_http_ci_at(cmp_host, cmp_pat, cmp_host_len))
+            return true;
         }
       }
     }

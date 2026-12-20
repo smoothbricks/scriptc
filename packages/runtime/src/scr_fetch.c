@@ -6575,41 +6575,69 @@ static bool sf_no_proxy_match(const char *list, const ScrStr *host,
     if (len == 0) continue;
     size_t host_len = len;
     long entry_port = -1;
+    bool entry_ipv6 = false;
     if (start[0] == '[') {
       size_t close = 1;
       while (close < len && start[close] != ']') close++;
-      if (close < len && close + 1 < len && start[close + 1] == ':') {
+      if (close < len) {
+        entry_ipv6 = true;
         host_len = close + 1;
-        entry_port = strtol(start + close + 2, NULL, 10);
-      }
-    } else {
-      for (size_t i = 0; i < len; i++) {
-        if (start[i] == ':') {
-          host_len = i;
-          entry_port = strtol(start + i + 1, NULL, 10);
-          break;
+        if (close + 1 < len && start[close + 1] == ':') {
+          entry_port = strtol(start + close + 2, NULL, 10);
         }
       }
+    } else {
+      size_t colons = 0;
+      size_t first_colon = 0;
+      for (size_t i = 0; i < len; i++) {
+        if (start[i] == ':') {
+          if (colons == 0) first_colon = i;
+          colons++;
+        }
+      }
+      if (colons == 1) {
+        host_len = first_colon;
+        entry_port = strtol(start + first_colon + 1, NULL, 10);
+      } else if (colons > 1) {
+        entry_ipv6 = true;
+      }
     }
-    if (host_len >= 2 && start[0] == '*' && start[1] == '.') {
-      start += 2;
-      host_len -= 2;
-    } else if (host_len > 0 && start[0] == '.') {
-      start++;
-      host_len--;
+    if (!entry_ipv6) {
+      if (host_len >= 2 && start[0] == '*' && start[1] == '.') {
+        start += 2;
+        host_len -= 2;
+      } else if (host_len > 0 && start[0] == '.') {
+        start++;
+        host_len--;
+      }
     }
     if (host_len == 0 || (entry_port >= 0 && entry_port != port)) {
       continue;
     }
-    size_t offset = host->len >= host_len ? host->len - host_len : 0;
+    const char *cmp_entry = start;
+    size_t cmp_entry_len = host_len;
+    const char *cmp_host = host->data;
+    size_t cmp_host_len = host->len;
+    if (entry_ipv6) {
+      if (cmp_entry_len >= 2 && cmp_entry[0] == '[' && cmp_entry[cmp_entry_len - 1] == ']') {
+        cmp_entry++;
+        cmp_entry_len -= 2;
+      }
+      if (cmp_host_len >= 2 && cmp_host[0] == '[' && cmp_host[cmp_host_len - 1] == ']') {
+        cmp_host++;
+        cmp_host_len -= 2;
+      }
+      if (cmp_host_len != cmp_entry_len) continue;
+    }
+    size_t offset = cmp_host_len >= cmp_entry_len ? cmp_host_len - cmp_entry_len : 0;
     bool boundary =
-        host->len == host_len ||
-        (host->len > host_len && host->data[offset - 1] == '.');
+        cmp_host_len == cmp_entry_len ||
+        (!entry_ipv6 && cmp_host_len > cmp_entry_len && cmp_host[offset - 1] == '.');
     if (!boundary) continue;
     bool equal = true;
-    for (size_t i = 0; i < host_len; i++) {
-      char a = host->data[offset + i];
-      char b = start[i];
+    for (size_t i = 0; i < cmp_entry_len; i++) {
+      char a = cmp_host[offset + i];
+      char b = cmp_entry[i];
       if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
       if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
       if (a != b) {
@@ -7854,14 +7882,15 @@ static void sf_on_end(ScrClosure *cb) {
   sf_release(t);
 }
 
+static void sf_reject_failure(SfTransfer *t, const ScrStr *message);
+
 static void sf_on_res_error(ScrClosure *cb, ScrStr *message) {
-  (void)message;
   SfTransfer *t = sf_from(cb);
   if (!t) return;
   if (!t->done && t->response_stream) {
     sf_response_terminate(t);
   } else {
-    sf_reject(t, "fetch failed");
+    sf_reject_failure(t, message);
   }
   sf_release(t);
 }
