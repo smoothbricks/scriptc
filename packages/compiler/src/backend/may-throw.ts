@@ -1581,6 +1581,10 @@ export const BOUNDED_POSIX_LIB_CALLS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "posix.fstatatRaw",
   "posix.fchmodatRaw",
   "posix.renameatRaw",
+  "posix.signalLatchOpen",
+  "posix.signalLatchFd",
+  "posix.signalLatchDrain",
+  "posix.signalLatchClose",
 ]);
 /** Array methods that can call back into scriptc code (a comparator, or
  * element string conversion). */

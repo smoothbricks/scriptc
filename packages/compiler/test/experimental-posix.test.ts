@@ -4171,4 +4171,107 @@ console.log(JSON.stringify({
     },
     120_000,
   );
+
+  test.skipIf(process.platform === "win32")(
+    "supports fd-backed posixSignalLatchOpen/Fd/Drain/Close and descriptorWatchOpenWrite",
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), "scriptc-watch-primitives-"));
+      try {
+        await linkWorkspacePackages(dir);
+        const entry = join(dir, "main.ts");
+        const outExe = join(dir, "main");
+        const src = `
+import {
+  descriptorWatchArm,
+  descriptorWatchClose,
+  descriptorWatchDisarm,
+  descriptorWatchOpenWrite,
+  posixClose,
+  posixIsOk,
+  posixPipeCloexecRaw,
+  posixPollFd,
+  posixSignalLatchClose,
+  posixSignalLatchDrain,
+  posixSignalLatchFd,
+  posixSignalLatchOpen,
+  posixVerifyFd,
+} from "@scriptc/experimental";
+
+const h1 = posixSignalLatchOpen();
+const busyRc = posixSignalLatchOpen();
+const fd1 = posixSignalLatchFd(h1);
+const badFdRc = posixSignalLatchFd(h1 + 99);
+const emptyDrain = posixSignalLatchDrain(h1);
+process.kill(process.pid, "SIGTERM");
+const vfd1 = posixVerifyFd(fd1);
+const pollRc = posixIsOk(vfd1) ? posixPollFd(vfd1, 1, 1000) : vfd1;
+const drained = posixSignalLatchDrain(h1);
+const drainedAgain = posixSignalLatchDrain(h1);
+const closeRc = posixSignalLatchClose(h1);
+const doubleCloseRc = posixSignalLatchClose(h1);
+const h2 = posixSignalLatchOpen();
+const close2Rc = posixSignalLatchClose(h2);
+
+// Writable pipe readiness via descriptorWatchOpenWrite.
+// scr_posix_pipe_cloexec_raw_u64 packs (rfd << 32) | wfd.
+const packed = posixPipeCloexecRaw();
+const rfd = posixVerifyFd(Number(packed >> 32n) | 0);
+const wfd = posixVerifyFd(Number(packed & 0xffffffffn) | 0);
+let writeFired = 0;
+let watch = 0;
+watch = descriptorWatchOpenWrite(() => {
+  writeFired = (writeFired + 1) | 0;
+  descriptorWatchDisarm(watch);
+  descriptorWatchClose(watch);
+  if (posixIsOk(rfd)) posixClose(rfd);
+  if (posixIsOk(wfd)) posixClose(wfd);
+  console.log(JSON.stringify({
+    h1, busyRc, fd1, badFdRc, emptyDrain, pollRc, drained, drainedAgain,
+    closeRc, doubleCloseRc, h2, close2Rc, writeFired, watch,
+  }));
+});
+const armed = posixIsOk(wfd) ? descriptorWatchArm(watch, wfd) : false;
+if (!armed) {
+  descriptorWatchClose(watch);
+  if (posixIsOk(rfd)) posixClose(rfd);
+  if (posixIsOk(wfd)) posixClose(wfd);
+  console.log(JSON.stringify({ error: "arm failed", watch }));
+}
+`;
+        await writeFile(entry, src);
+        const res = await compile(entry, {
+          outDir: dir,
+          outPath: outExe,
+          tier: "static-only",
+          sanitize: true,
+        });
+        expect(
+          res.ok,
+          res.ok ? "" : res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+        ).toBe(true);
+        const run = await execFileAsync(outExe, []);
+        expect(run.stderr).toBe("");
+        const data = JSON.parse(run.stdout.trim());
+        const E = osConstants.errno;
+
+        expect(data.h1).toBeGreaterThan(0);
+        expect(data.busyRc).toBe(-E.EBUSY);
+        expect(data.fd1).toBeGreaterThanOrEqual(0);
+        expect(data.badFdRc).toBe(-E.EBADF);
+        expect(data.emptyDrain).toBe(0);
+        expect(data.pollRc).toBeGreaterThan(0);
+        expect(data.drained).toBe(4);
+        expect(data.drainedAgain).toBe(0);
+        expect(data.closeRc).toBe(0);
+        expect(data.doubleCloseRc).toBe(-E.EBADF);
+        expect(data.h2).toBeGreaterThan(data.h1);
+        expect(data.close2Rc).toBe(0);
+        expect(data.watch).toBeGreaterThan(0);
+        expect(data.writeFired).toBe(1);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
 });

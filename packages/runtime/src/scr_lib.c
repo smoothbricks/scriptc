@@ -19785,6 +19785,18 @@ double scr_posix_signal_latch_install(void) {
 double scr_posix_signal_latch_poll(double clear) {
   (void)clear; return -(double)ENOSYS;
 }
+double scr_posix_signal_latch_open(void) {
+  return -(double)ENOSYS;
+}
+double scr_posix_signal_latch_fd(double handle) {
+  (void)handle; return -(double)ENOSYS;
+}
+double scr_posix_signal_latch_drain(double handle) {
+  (void)handle; return -(double)ENOSYS;
+}
+double scr_posix_signal_latch_close(double handle) {
+  (void)handle; return -(double)ENOSYS;
+}
 double scr_posix_kill(double pid, double sig) { (void)pid; (void)sig; return -(double)ENOSYS; }
 double scr_posix_exec_replace(ScrStr *program, ScrBytes *argv_nul, double argv_count,
                               ScrBytes *inherit_fds, double inherit_count) {
@@ -23065,46 +23077,86 @@ double scr_posix_wait_fd_or_pid_exit(double fd_d, double pid_d, double timeout_m
 
 static _Atomic int scr_posix_sig_latch_mask = 0;
 static _Atomic int scr_posix_sig_install_lock = 0;
+static _Atomic int scr_posix_sig_pipe_wfd = -1;
+static _Atomic int scr_posix_sig_in_handler = 0;
+static int scr_posix_sig_pipe_rfd = -1;
+static int32_t scr_posix_sig_pipe_handle = 0;
+static int32_t scr_posix_sig_pipe_gen = 0;
+static bool scr_posix_sig_have_prev = false;
+static struct sigaction scr_posix_sig_prev_hup;
+static struct sigaction scr_posix_sig_prev_int;
+static struct sigaction scr_posix_sig_prev_term;
 
 static void scr_posix_signal_latch_handler(int sig) {
   int bit = 0;
   if (sig == SIGHUP) bit = 1;
   else if (sig == SIGINT) bit = 2;
   else if (sig == SIGTERM) bit = 4;
-  if (bit != 0) atomic_fetch_or_explicit(&scr_posix_sig_latch_mask, bit, memory_order_release);
+  if (bit == 0) return;
+  atomic_fetch_add_explicit(&scr_posix_sig_in_handler, 1, memory_order_acq_rel);
+  atomic_fetch_or_explicit(&scr_posix_sig_latch_mask, bit, memory_order_release);
+  int wfd = atomic_load_explicit(&scr_posix_sig_pipe_wfd, memory_order_acquire);
+  if (wfd >= 0) {
+    unsigned char b = (unsigned char)bit;
+    int saved = errno;
+    ssize_t _r = write(wfd, &b, 1);
+    (void)_r;
+    errno = saved;
+  }
+  atomic_fetch_sub_explicit(&scr_posix_sig_in_handler, 1, memory_order_release);
 }
 
-double scr_posix_signal_latch_install(void) {
-  sigset_t block_set, old_set;
-  sigemptyset(&block_set);
-  sigaddset(&block_set, SIGHUP);
-  sigaddset(&block_set, SIGINT);
-  sigaddset(&block_set, SIGTERM);
-  bool masked = pthread_sigmask(SIG_BLOCK, &block_set, &old_set) == 0;
-  while (atomic_exchange_explicit(&scr_posix_sig_install_lock, 1, memory_order_acquire) != 0) {
-    sched_yield();
-  }
-
+static int scr_posix_signal_install_locked(struct sigaction *prev_hup,
+                                           struct sigaction *prev_int,
+                                           struct sigaction *prev_term) {
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
   sa.sa_handler = scr_posix_signal_latch_handler;
   sigemptyset(&sa.sa_mask);
   sa.sa_flags = SA_RESTART;
-  struct sigaction old_hup, old_int;
-  int install_err = 0;
-  if (sigaction(SIGHUP, &sa, &old_hup) != 0) {
-    install_err = errno;
-  } else if (sigaction(SIGINT, &sa, &old_int) != 0) {
-    install_err = errno;
+  struct sigaction old_hup, old_int, old_term;
+  if (sigaction(SIGHUP, &sa, &old_hup) != 0) return errno;
+  if (sigaction(SIGINT, &sa, &old_int) != 0) {
+    int err = errno;
     (void)sigaction(SIGHUP, &old_hup, NULL);
-  } else if (sigaction(SIGTERM, &sa, NULL) != 0) {
-    install_err = errno;
+    return err;
+  }
+  if (sigaction(SIGTERM, &sa, &old_term) != 0) {
+    int err = errno;
     (void)sigaction(SIGINT, &old_int, NULL);
     (void)sigaction(SIGHUP, &old_hup, NULL);
+    return err;
   }
+  if (prev_hup != NULL) *prev_hup = old_hup;
+  if (prev_int != NULL) *prev_int = old_int;
+  if (prev_term != NULL) *prev_term = old_term;
+  return 0;
+}
 
+static int scr_posix_sig_lock(sigset_t *old_set, bool *masked) {
+  sigset_t block_set;
+  sigemptyset(&block_set);
+  sigaddset(&block_set, SIGHUP);
+  sigaddset(&block_set, SIGINT);
+  sigaddset(&block_set, SIGTERM);
+  *masked = pthread_sigmask(SIG_BLOCK, &block_set, old_set) == 0;
+  while (atomic_exchange_explicit(&scr_posix_sig_install_lock, 1, memory_order_acquire) != 0) {
+    sched_yield();
+  }
+  return 0;
+}
+
+static void scr_posix_sig_unlock(const sigset_t *old_set, bool masked) {
   atomic_store_explicit(&scr_posix_sig_install_lock, 0, memory_order_release);
-  if (masked) (void)pthread_sigmask(SIG_SETMASK, &old_set, NULL);
+  if (masked) (void)pthread_sigmask(SIG_SETMASK, old_set, NULL);
+}
+
+double scr_posix_signal_latch_install(void) {
+  sigset_t old_set;
+  bool masked = false;
+  (void)scr_posix_sig_lock(&old_set, &masked);
+  int install_err = scr_posix_signal_install_locked(NULL, NULL, NULL);
+  scr_posix_sig_unlock(&old_set, masked);
   return install_err == 0 ? 0.0 : -(double)install_err;
 }
 
@@ -23118,6 +23170,136 @@ double scr_posix_signal_latch_poll(double clear_d) {
     mask = atomic_load_explicit(&scr_posix_sig_latch_mask, memory_order_acquire);
   }
   return (double)mask;
+}
+
+static int scr_posix_set_cloexec_nonblock(int fd) {
+  int flags = fcntl(fd, F_GETFD);
+  if (flags < 0) return errno;
+  if (fcntl(fd, F_SETFD, flags | FD_CLOEXEC) != 0) return errno;
+  int fl = fcntl(fd, F_GETFL);
+  if (fl < 0) return errno;
+  if (fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) return errno;
+  return 0;
+}
+
+double scr_posix_signal_latch_open(void) {
+  int fds[2] = {-1, -1};
+  if (pipe(fds) != 0) return -(double)errno;
+  int err = scr_posix_set_cloexec_nonblock(fds[0]);
+  if (err == 0) err = scr_posix_set_cloexec_nonblock(fds[1]);
+  if (err != 0) {
+    (void)close(fds[0]);
+    (void)close(fds[1]);
+    return -(double)err;
+  }
+
+  sigset_t old_set;
+  bool masked = false;
+  (void)scr_posix_sig_lock(&old_set, &masked);
+  if (scr_posix_sig_pipe_rfd >= 0) {
+    scr_posix_sig_unlock(&old_set, masked);
+    (void)close(fds[0]);
+    (void)close(fds[1]);
+    return -(double)EBUSY;
+  }
+  // Clear any stale mask and publish wfd before installing handlers so a signal
+  // arriving on another thread in the install window is neither cleared nor missed.
+  atomic_store_explicit(&scr_posix_sig_latch_mask, 0, memory_order_release);
+  scr_posix_sig_pipe_rfd = fds[0];
+  atomic_store_explicit(&scr_posix_sig_pipe_wfd, fds[1], memory_order_release);
+  struct sigaction old_hup, old_int, old_term;
+  int install_err = scr_posix_signal_install_locked(&old_hup, &old_int, &old_term);
+  if (install_err != 0) {
+    atomic_store_explicit(&scr_posix_sig_pipe_wfd, -1, memory_order_release);
+    scr_posix_sig_pipe_rfd = -1;
+    while (atomic_load_explicit(&scr_posix_sig_in_handler, memory_order_acquire) != 0) {
+      sched_yield();
+    }
+    scr_posix_sig_unlock(&old_set, masked);
+    (void)close(fds[0]);
+    (void)close(fds[1]);
+    return -(double)install_err;
+  }
+  scr_posix_sig_prev_hup = old_hup;
+  scr_posix_sig_prev_int = old_int;
+  scr_posix_sig_prev_term = old_term;
+  scr_posix_sig_have_prev = true;
+  scr_posix_sig_pipe_gen = scr_posix_sig_pipe_gen == INT32_MAX ? 1 : scr_posix_sig_pipe_gen + 1;
+  scr_posix_sig_pipe_handle = scr_posix_sig_pipe_gen;
+  int32_t handle = scr_posix_sig_pipe_handle;
+  scr_posix_sig_unlock(&old_set, masked);
+  return (double)handle;
+}
+
+double scr_posix_signal_latch_fd(double handle_d) {
+  int32_t handle = 0;
+  if (!scr_posix_int32_arg(handle_d, &handle) || handle <= 0) return -(double)EBADF;
+  sigset_t old_set;
+  bool masked = false;
+  (void)scr_posix_sig_lock(&old_set, &masked);
+  int rfd = (handle == scr_posix_sig_pipe_handle) ? scr_posix_sig_pipe_rfd : -1;
+  scr_posix_sig_unlock(&old_set, masked);
+  return rfd >= 0 ? (double)rfd : -(double)EBADF;
+}
+
+double scr_posix_signal_latch_drain(double handle_d) {
+  int32_t handle = 0;
+  if (!scr_posix_int32_arg(handle_d, &handle) || handle <= 0) return -(double)EBADF;
+  sigset_t old_set;
+  bool masked = false;
+  (void)scr_posix_sig_lock(&old_set, &masked);
+  int rfd = (handle == scr_posix_sig_pipe_handle) ? scr_posix_sig_pipe_rfd : -1;
+  if (rfd < 0) {
+    scr_posix_sig_unlock(&old_set, masked);
+    return -(double)EBADF;
+  }
+  unsigned char buf[64];
+  int eintr = 0;
+  for (;;) {
+    ssize_t n = read(rfd, buf, sizeof buf);
+    if (n > 0) {
+      eintr = 0;
+      continue;
+    }
+    if (n == 0) break;
+    if (errno == EINTR) {
+      if (++eintr >= 64) break;
+      continue;
+    }
+    break;
+  }
+  int mask = atomic_exchange_explicit(&scr_posix_sig_latch_mask, 0, memory_order_acq_rel);
+  scr_posix_sig_unlock(&old_set, masked);
+  return (double)mask;
+}
+
+double scr_posix_signal_latch_close(double handle_d) {
+  int32_t handle = 0;
+  if (!scr_posix_int32_arg(handle_d, &handle) || handle <= 0) return -(double)EBADF;
+  sigset_t old_set;
+  bool masked = false;
+  (void)scr_posix_sig_lock(&old_set, &masked);
+  if (handle != scr_posix_sig_pipe_handle || scr_posix_sig_pipe_rfd < 0) {
+    scr_posix_sig_unlock(&old_set, masked);
+    return -(double)EBADF;
+  }
+  int rfd = scr_posix_sig_pipe_rfd;
+  int wfd = atomic_exchange_explicit(&scr_posix_sig_pipe_wfd, -1, memory_order_acq_rel);
+  scr_posix_sig_pipe_rfd = -1;
+  scr_posix_sig_pipe_handle = 0;
+  if (scr_posix_sig_have_prev) {
+    (void)sigaction(SIGHUP, &scr_posix_sig_prev_hup, NULL);
+    (void)sigaction(SIGINT, &scr_posix_sig_prev_int, NULL);
+    (void)sigaction(SIGTERM, &scr_posix_sig_prev_term, NULL);
+    scr_posix_sig_have_prev = false;
+  }
+  while (atomic_load_explicit(&scr_posix_sig_in_handler, memory_order_acquire) != 0) {
+    sched_yield();
+  }
+  scr_posix_sig_unlock(&old_set, masked);
+  if (wfd >= 0) (void)close(wfd);
+  if (rfd >= 0) (void)close(rfd);
+  return 0.0;
 }
 
 double scr_posix_kill(double pid_d, double sig_d) {

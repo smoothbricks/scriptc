@@ -197,12 +197,16 @@ export function emitNetworkHttpLibCall(host: LlvmEmitterContext, e: LibCallExpr)
     host.emitPendingCheck();
     return { name: "", type: e.type };
   }
-  if (e.fn === "net.fdWatchOpen") {
+  if (e.fn === "net.fdWatchOpen" || e.fn === "net.fdWatchOpenWrite") {
     const cb = host.emitExpr(e.args[0]!);
     host.toHeap(cb);
-    host.declare(`declare double @scr_net_fd_watch_open(ptr)`);
+    const sym =
+      e.fn === "net.fdWatchOpenWrite"
+        ? "scr_net_fd_watch_open_write"
+        : "scr_net_fd_watch_open";
+    host.declare(`declare double @${sym}(ptr)`);
     const t = B.tmp();
-    B.line(`${t} = call double @scr_net_fd_watch_open(ptr ${cb.name})`);
+    B.line(`${t} = call double @${sym}(ptr ${cb.name})`);
     return { name: t, type: e.type };
   }
   if (e.fn === "net.createServer" || e.fn === "net.createServerCb") {

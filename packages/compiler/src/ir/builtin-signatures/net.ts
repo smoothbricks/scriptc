@@ -54,6 +54,7 @@ export const netSignatures = defineLibFnSignatures({
    * The callback MOVES into the watch and is released by the close; the
    * watch is named by a positive integer id (0: none was made). */
   "net.fdWatchOpen": { argTypes: [{ kind: "func", params: [], ret: VOID }], result: F64 },
+  "net.fdWatchOpenWrite": { argTypes: [{ kind: "func", params: [], ret: VOID }], result: F64 },
   "net.fdWatchArm": { argTypes: [F64, F64], result: BOOL },
   "net.fdWatchDisarm": { argTypes: [F64], result: VOID },
   "net.fdWatchClose": { argTypes: [F64], result: VOID },

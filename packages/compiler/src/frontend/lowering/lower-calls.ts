@@ -2223,19 +2223,25 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
         loc,
       };
     }
-    if (expMember === "descriptorWatchOpen") {
+    if (expMember === "descriptorWatchOpen" || expMember === "descriptorWatchOpenWrite") {
       if (expr.arguments.nodes.length !== 1 || ts.isSpreadElement(expr.arguments.nodes[0]!))
-        lowerer.noLowering(`descriptorWatchOpen requires 1 callback argument`, expr);
+        lowerer.noLowering(`${expMember} requires 1 callback argument`, expr);
       const { cb } = lowerCallbackArg(
         lowerer,
         expr.arguments.nodes[0]!,
-        "descriptorWatchOpen callbacks",
+        `${expMember} callbacks`,
         0,
         () => false,
         "use ()",
         { rejectValueReturn: true },
       );
-      return { kind: "libCall", fn: "net.fdWatchOpen", args: [cb], type: F64, loc };
+      return {
+        kind: "libCall",
+        fn: expMember === "descriptorWatchOpenWrite" ? "net.fdWatchOpenWrite" : "net.fdWatchOpen",
+        args: [cb],
+        type: F64,
+        loc,
+      };
     }
     if (expMember === "descriptorWatchArm") {
       const nodes = expr.arguments.nodes;
@@ -17846,6 +17852,10 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
   ["posixWaitFdOrPidExit", { fn: "posix.waitFdOrPidExit", argTypes: [F64, F64, F64], result: F64 }],
   ["posixSignalLatchInstall", { fn: "posix.signalLatchInstall", argTypes: [], result: F64 }],
   ["posixSignalLatchPoll", { fn: "posix.signalLatchPoll", argTypes: [F64], result: F64 }],
+  ["posixSignalLatchOpen", { fn: "posix.signalLatchOpen", argTypes: [], result: F64 }],
+  ["posixSignalLatchFd", { fn: "posix.signalLatchFd", argTypes: [F64], result: F64 }],
+  ["posixSignalLatchDrain", { fn: "posix.signalLatchDrain", argTypes: [F64], result: F64 }],
+  ["posixSignalLatchClose", { fn: "posix.signalLatchClose", argTypes: [F64], result: F64 }],
   ["posixKill", { fn: "posix.kill", argTypes: [F64, F64], result: F64 }],
   [
     "posixExecReplace",

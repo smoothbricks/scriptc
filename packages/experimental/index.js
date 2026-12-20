@@ -63,6 +63,10 @@ export function descriptorWatchOpen(_ready) {
   return noDescriptorWatch();
 }
 
+export function descriptorWatchOpenWrite(_ready) {
+  return noDescriptorWatch();
+}
+
 export function descriptorWatchArm(_watch, _fd) {
   return noDescriptorWatch();
 }
@@ -385,6 +389,18 @@ export function posixSignalLatchInstall() {
 }
 export function posixSignalLatchPoll(_clear) {
   return noPosixIntrinsic("posixSignalLatchPoll");
+}
+export function posixSignalLatchOpen() {
+  return noPosixIntrinsic("posixSignalLatchOpen");
+}
+export function posixSignalLatchFd(_handle) {
+  return noPosixIntrinsic("posixSignalLatchFd");
+}
+export function posixSignalLatchDrain(_handle) {
+  return noPosixIntrinsic("posixSignalLatchDrain");
+}
+export function posixSignalLatchClose(_handle) {
+  return noPosixIntrinsic("posixSignalLatchClose");
 }
 export function posixKill(_pid, _sig) {
   return noPosixIntrinsic("posixKill");

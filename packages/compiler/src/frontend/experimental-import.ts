@@ -26,6 +26,7 @@ export type ExperimentalMember =
   | "probeEnabled"
   | "probeFire"
   | "descriptorWatchOpen"
+  | "descriptorWatchOpenWrite"
   | "descriptorWatchArm"
   | "descriptorWatchDisarm"
   | "descriptorWatchClose"
@@ -159,6 +160,10 @@ export type ExperimentalMember =
   | "posixWaitFdOrPidExit"
   | "posixSignalLatchInstall"
   | "posixSignalLatchPoll"
+  | "posixSignalLatchOpen"
+  | "posixSignalLatchFd"
+  | "posixSignalLatchDrain"
+  | "posixSignalLatchClose"
   | "posixKill"
   | "posixExecReplace"
   | "posixArgvRaw"
@@ -211,6 +216,7 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "probeEnabled",
       "probeFire",
       "descriptorWatchOpen",
+      "descriptorWatchOpenWrite",
       "descriptorWatchArm",
       "descriptorWatchDisarm",
       "descriptorWatchClose",
@@ -344,6 +350,10 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "posixWaitFdOrPidExit",
       "posixSignalLatchInstall",
       "posixSignalLatchPoll",
+      "posixSignalLatchOpen",
+      "posixSignalLatchFd",
+      "posixSignalLatchDrain",
+      "posixSignalLatchClose",
       "posixKill",
       "posixExecReplace",
       "posixArgvRaw",

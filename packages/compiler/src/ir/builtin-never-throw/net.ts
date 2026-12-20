@@ -7,6 +7,7 @@ export const netNeverThrow: readonly IrLibFn[] = [
   // dispatch. A refused registration answers false and an id that names no
   // watch is a no-op.
   "net.fdWatchOpen",
+  "net.fdWatchOpenWrite",
   "net.fdWatchArm",
   "net.fdWatchDisarm",
   "net.fdWatchClose",

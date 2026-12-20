@@ -648,6 +648,7 @@ typedef struct ScrNetFdWatch ScrNetFdWatch;
 typedef void (*ScrNetFdReady)(void *ctx);
 /* NULL on allocation failure. */
 ScrNetFdWatch *scr_net_fd_watch_new(ScrNetFdReady ready, void *ctx);
+ScrNetFdWatch *scr_net_fd_watch_new_write(ScrNetFdReady ready, void *ctx);
 /* Arming an armed token on the same descriptor changes nothing; on another
  * descriptor it moves the registration. False when the poller refuses or when
  * another watch, server, or socket on this poller already holds the descriptor. */
@@ -659,6 +660,7 @@ void scr_net_fd_watch_free(ScrNetFdWatch *w);
  * is released by the close. An id that names no open watch arms nothing
  * (false) and is disarmed and closed as a no-op. */
 double scr_net_fd_watch_open(ScrClosure *ready /*moves*/);
+double scr_net_fd_watch_open_write(ScrClosure *ready /*moves*/);
 bool scr_net_fd_watch_arm_id(double id, double fd);
 void scr_net_fd_watch_disarm_id(double id);
 void scr_net_fd_watch_close_id(double id);

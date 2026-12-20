@@ -1139,6 +1139,10 @@ double scr_posix_proc_tree_metrics(double root_pid, ScrBytes *out3_f64);
 double scr_posix_wait_fd_or_pid_exit(double fd, double pid, double timeout_ms);
 double scr_posix_signal_latch_install(void);
 double scr_posix_signal_latch_poll(double clear);
+double scr_posix_signal_latch_open(void);
+double scr_posix_signal_latch_fd(double handle);
+double scr_posix_signal_latch_drain(double handle);
+double scr_posix_signal_latch_close(double handle);
 double scr_posix_kill(double pid, double sig);
 double scr_posix_exec_replace(ScrStr *program, ScrBytes *argv_nul, double argv_count,
                               ScrBytes *inherit_fds, double inherit_count);
