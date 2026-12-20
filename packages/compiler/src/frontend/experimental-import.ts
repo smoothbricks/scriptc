@@ -180,6 +180,11 @@ export type ExperimentalMember =
   | "posixPipeCloexecRaw"
   | "posixWritev2Raw"
   | "posixSetsockoptTimevalMsRaw"
+  | "posixStatfsRaw"
+  | "posixFstatatRaw"
+  | "posixFchmodatRaw"
+  | "posixRenameatRaw"
+  | "posixSpawnDup2Raw"
   | "posixOpenptRaw";
 
 const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
@@ -358,6 +363,11 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "posixPipeCloexecRaw",
       "posixWritev2Raw",
       "posixSetsockoptTimevalMsRaw",
+      "posixStatfsRaw",
+      "posixFstatatRaw",
+      "posixFchmodatRaw",
+      "posixRenameatRaw",
+      "posixSpawnDup2Raw",
       "posixOpenptRaw",
     ] satisfies readonly ExperimentalMember[]
   ).map((member) => [member, member]),

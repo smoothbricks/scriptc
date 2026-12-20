@@ -3942,4 +3942,233 @@ console.log(JSON.stringify({
     },
     120_000,
   );
+
+  test.skipIf(process.platform === "win32")(
+    "raw Shed-08 POSIX leaves: statfs, fstatat, fchmodat, renameat, spawnDup2 cycle/shared",
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), "scriptc-posix-s8-"));
+      try {
+        await linkWorkspacePackages(dir);
+        const target = join(dir, "target.txt");
+        const linkPath = join(dir, "link.txt");
+        await writeFile(target, "hello!");
+        await writeFile(join(dir, "existing.txt"), "x");
+        await symlink(target, linkPath);
+        const entry = join(dir, "entry.ts");
+        const outExe = join(dir, "prog");
+        const src = `
+import {
+  POSIX_O_CLOEXEC,
+  POSIX_O_DIRECTORY,
+  POSIX_O_NOFOLLOW,
+  POSIX_O_RDONLY,
+  posixAbsPath,
+  posixAdoptChildPid,
+  posixClose,
+  posixFchmodatRaw,
+  posixFstatatRaw,
+  posixGeteuid,
+  posixIsOk,
+  posixOpenFile,
+  posixPipeCloexec,
+  posixRead,
+  posixRenameatRaw,
+  posixSpawnDup2Raw,
+  posixStatfsRaw,
+  posixVerifyFd,
+  posixWaitPidExit,
+} from "@scriptc/experimental";
+import type { Int32, NoThrow } from "@scriptc/types";
+
+function packNul(items: string[]): Uint8Array {
+  const enc = new TextEncoder();
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for (let i = 0; i < items.length; i++) {
+    const b = enc.encode(items[i]!);
+    parts.push(b);
+    total += b.byteLength + 1;
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (let i = 0; i < parts.length; i++) {
+    out.set(parts[i]!, off);
+    off += parts[i]!.byteLength + 1;
+  }
+  return out;
+}
+
+const port = {
+  statfs(fd: number, out4: Float64Array): NoThrow<Int32> {
+    return posixStatfsRaw(fd | 0, out4);
+  },
+  fstatat(dfd: number, rel: string, out3: Float64Array): NoThrow<Int32> {
+    return posixFstatatRaw(dfd | 0, rel, out3);
+  },
+  fchmodat(dfd: number, rel: string, mode: number): NoThrow<Int32> {
+    return posixFchmodatRaw(dfd | 0, rel, mode | 0);
+  },
+  renameat(od: number, oldRel: string, nd: number, newRel: string): NoThrow<Int32> {
+    return posixRenameatRaw(od | 0, oldRel, nd | 0, newRel);
+  },
+};
+
+function waitAll(pid: number): number {
+  const p = posixAdoptChildPid(pid | 0);
+  if (!posixIsOk(p)) return p;
+  const st = new Int32Array(2);
+  const r = posixWaitPidExit(p, 5000, st);
+  if (r === 1) return st[0]!;
+  if (r === 2) return -(st[1]!);
+  return r === 0 ? -998 : r;
+}
+
+const dirAbs = posixAbsPath(${JSON.stringify(dir)});
+if (dirAbs === undefined) throw new Error("bad dir");
+const dfd = posixOpenFile(dirAbs, POSIX_O_RDONLY | POSIX_O_DIRECTORY | POSIX_O_NOFOLLOW | POSIX_O_CLOEXEC, 0);
+if (!posixIsOk(dfd)) throw new Error("open dir failed: " + dfd);
+
+const sf4 = new Float64Array(4);
+const sfRc = port.statfs(dfd, sf4);
+const sfValid = sf4[0]! > 0 && sf4[1]! > 0 && sf4[2]! >= 0 && sf4[2]! <= sf4[1]! && sf4[3]! >= 0 && sf4[3]! <= sf4[1]! ? 1 : 0;
+const sfBadFd = port.statfs(-1, sf4);
+const sfShort = port.statfs(dfd, new Float64Array(3));
+
+const st3 = new Float64Array(3);
+const stFileRc = port.fstatat(dfd, "target.txt", st3);
+const fileIsReg = (st3[0]! & 0o170000) === 0o100000 ? 1 : 0;
+const fileSize = st3[1]!;
+const fileUidOk = st3[2]! === posixGeteuid() ? 1 : 0;
+const stLinkRc = port.fstatat(dfd, "link.txt", st3);
+const linkIsSym = (st3[0]! & 0o170000) === 0o120000 ? 1 : 0;
+const stMiss = port.fstatat(dfd, "missing.txt", st3);
+const stShort = port.fstatat(dfd, "target.txt", new Float64Array(2));
+
+const cmRc = port.fchmodat(dfd, "target.txt", 0o640);
+const stAfterCm = new Float64Array(3);
+const cmCheckRc = port.fstatat(dfd, "target.txt", stAfterCm);
+const cmMode = stAfterCm[0]! & 0o777;
+const cmNeg = port.fchmodat(dfd, "target.txt", -1);
+const cmBadFd = port.fchmodat(-1, "target.txt", 0o600);
+
+const rnRc = port.renameat(dfd, "target.txt", dfd, "existing.txt");
+const rnOldGone = port.fstatat(dfd, "target.txt", st3);
+const rnNewExists = port.fstatat(dfd, "existing.txt", st3);
+const rnNewSize = st3[1]!;
+const rnBadFd = port.renameat(-1, "a", dfd, "b");
+posixClose(dfd);
+
+// Cycle swap test: [w1 -> w2, w2 -> w1]
+const p1 = new Int32Array(2);
+const p2 = new Int32Array(2);
+if (posixPipeCloexec(p1) !== 0 || posixPipeCloexec(p2) !== 0) throw new Error("pipe failed");
+const r1 = posixVerifyFd(p1[0]!);
+const w1 = posixVerifyFd(p1[1]!);
+const r2 = posixVerifyFd(p2[0]!);
+const w2 = posixVerifyFd(p2[1]!);
+if (!posixIsOk(r1) || !posixIsOk(w1) || !posixIsOk(r2) || !posixIsOk(w2)) throw new Error("verify pipe failed");
+const empty = new Uint8Array(0);
+const swapCmd = "printf A >&" + String(w1) + "; printf B >&" + String(w2);
+const swapPairs = new Int32Array([w1, w2, w2, w1]);
+const swapPid = posixSpawnDup2Raw("/bin/sh", packNul(["/bin/sh", "-c", swapCmd]), 3, empty, -1, swapPairs, 2);
+posixClose(w1);
+posixClose(w2);
+const swapExit = swapPid > 0 ? waitAll(swapPid) : swapPid;
+const b1 = new Uint8Array(8);
+const b2 = new Uint8Array(8);
+const n1 = posixRead(r1, b1, 0, 8);
+const n2 = posixRead(r2, b2, 0, 8);
+posixClose(r1);
+posixClose(r2);
+
+// Shared source test: [w3 -> 5, w3 -> 6]
+const p3 = new Int32Array(2);
+if (posixPipeCloexec(p3) !== 0) throw new Error("pipe3 failed");
+const r3 = posixVerifyFd(p3[0]!);
+const w3 = posixVerifyFd(p3[1]!);
+if (!posixIsOk(r3) || !posixIsOk(w3)) throw new Error("verify pipe3 failed");
+const sharePairs = new Int32Array([w3, 5, w3, 6]);
+const sharePid = posixSpawnDup2Raw("/bin/sh", packNul(["/bin/sh", "-c", "printf X >&5; printf Y >&6"]), 3, empty, -1, sharePairs, 2);
+posixClose(w3);
+const shareExit = sharePid > 0 ? waitAll(sharePid) : sharePid;
+const b3 = new Uint8Array(8);
+const n3 = posixRead(r3, b3, 0, 8);
+posixClose(r3);
+
+// Validation errors
+const dupDstRc = posixSpawnDup2Raw("/bin/sh", packNul(["/bin/sh"]), 1, empty, -1, new Int32Array([1, 5, 2, 5]), 2);
+const negSrcRc = posixSpawnDup2Raw("/bin/sh", packNul(["/bin/sh"]), 1, empty, -1, new Int32Array([-1, 5]), 1);
+const negDstRc = posixSpawnDup2Raw("/bin/sh", packNul(["/bin/sh"]), 1, empty, -1, new Int32Array([1, -1]), 1);
+const tooManyRc = posixSpawnDup2Raw("/bin/sh", packNul(["/bin/sh"]), 1, empty, -1, new Int32Array(514), 257);
+const missBinRc = posixSpawnDup2Raw("/no/such/scriptc-bin", packNul(["/no/such/scriptc-bin"]), 1, empty, -1, new Int32Array(0), 0);
+
+console.log(JSON.stringify({
+  sfRc, sfValid, sfBadFd, sfShort,
+  stFileRc, fileIsReg, fileSize, fileUidOk, stLinkRc, linkIsSym, stMiss, stShort,
+  cmRc, cmCheckRc, cmMode, cmNeg, cmBadFd,
+  rnRc, rnOldGone, rnNewExists, rnNewSize, rnBadFd,
+  swapExit, n1, c1: b1[0], n2, c2: b2[0],
+  shareExit, n3, s0: b3[0], s1: b3[1],
+  dupDstRc, negSrcRc, negDstRc, tooManyRc, missBinRc,
+}));
+`;
+        await writeFile(entry, src);
+        const res = await compile(entry, {
+          outDir: dir,
+          outPath: outExe,
+          tier: "static-only",
+          sanitize: true,
+        });
+        expect(
+          res.ok,
+          res.ok ? "" : res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+        ).toBe(true);
+        const run = await execFileAsync(outExe, []);
+        expect(run.stderr).toBe("");
+        const data = JSON.parse(run.stdout.trim());
+        const E = osConstants.errno;
+
+        expect(data.sfRc).toBe(0);
+        expect(data.sfValid).toBe(1);
+        expect(data.sfBadFd).toBe(-E.EBADF);
+        expect(data.sfShort).toBe(-E.EINVAL);
+        expect(data.stFileRc).toBe(0);
+        expect(data.fileIsReg).toBe(1);
+        expect(data.fileSize).toBe(6);
+        expect(data.fileUidOk).toBe(1);
+        expect(data.stLinkRc).toBe(0);
+        expect(data.linkIsSym).toBe(1);
+        expect(data.stMiss).toBe(-E.ENOENT);
+        expect(data.stShort).toBe(-E.EINVAL);
+        expect(data.cmRc).toBe(0);
+        expect(data.cmCheckRc).toBe(0);
+        expect(data.cmMode).toBe(0o640);
+        expect(data.cmNeg).toBe(-E.EINVAL);
+        expect(data.cmBadFd).toBe(-E.EBADF);
+        expect(data.rnRc).toBe(0);
+        expect(data.rnOldGone).toBe(-E.ENOENT);
+        expect(data.rnNewExists).toBe(0);
+        expect(data.rnNewSize).toBe(6);
+        expect(data.rnBadFd).toBe(-E.EBADF);
+        // Swapped: child wrote 'A' to w1 (now pointing to r2) and 'B' to w2 (now pointing to r1)!
+        expect(data.swapExit).toBe(0);
+        expect(data.n1).toBe(1);
+        expect(data.c1).toBe(66);
+        expect(data.n2).toBe(1);
+        expect(data.c2).toBe(65);
+        expect(data.shareExit).toBe(0);
+        expect(data.n3).toBe(2);
+        expect(data.s0).toBe(88);
+        expect(data.s1).toBe(89);
+        expect(data.dupDstRc).toBe(-E.EINVAL);
+        expect(data.negSrcRc).toBe(-E.EBADF);
+        expect(data.negDstRc).toBe(-E.EINVAL);
+        expect(data.tooManyRc).toBe(-E.EINVAL);
+        expect(data.missBinRc).toBe(-E.ENOENT);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
 });

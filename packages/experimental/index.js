@@ -476,6 +476,29 @@ export function posixWritev2Raw(_fd, _a, _aOff, _aLen, _b, _bOff, _bLen) {
 export function posixSetsockoptTimevalMsRaw(_fd, _kind, _timeoutMs) {
   return noPosixIntrinsic("posixSetsockoptTimevalMsRaw");
 }
+export function posixStatfsRaw(_fd, _out4F64) {
+  return noPosixIntrinsic("posixStatfsRaw");
+}
+export function posixFstatatRaw(_dirFd, _relPath, _out3F64) {
+  return noPosixIntrinsic("posixFstatatRaw");
+}
+export function posixFchmodatRaw(_dirFd, _relPath, _mode) {
+  return noPosixIntrinsic("posixFchmodatRaw");
+}
+export function posixRenameatRaw(_oldDirFd, _oldRel, _newDirFd, _newRel) {
+  return noPosixIntrinsic("posixRenameatRaw");
+}
+export function posixSpawnDup2Raw(
+  _program,
+  _argvNul,
+  _argvCount,
+  _envNul,
+  _envCount,
+  _dupPairs,
+  _pairCount,
+) {
+  return noPosixIntrinsic("posixSpawnDup2Raw");
+}
 export function posixOpenptRaw() {
   return noPosixIntrinsic("posixOpenptRaw");
 }
