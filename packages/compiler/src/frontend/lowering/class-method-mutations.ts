@@ -979,9 +979,19 @@ export function collectClassMethodMutations(
     // method slots. Unlike structural interfaces, it cannot be a live
     // class-method view.
     if (receiver && (freshReceiver(receiver) || functionFreeDictionary(receiver))) continue;
+    const isNumberLike = (t: ts.Type): boolean => {
+      if ((t.flags & ts.TypeFlags.NumberLike) !== 0) return true;
+      if (t.isIntersectionType()) return ts.constituentTypes(t).some(isNumberLike);
+      if (t.isUnionType()) {
+        const parts = ts.constituentTypes(t);
+        return parts.length > 0 && parts.every(isNumberLike);
+      }
+      return false;
+    };
     const flags = type?.flags ?? ts.TypeFlags.Unknown;
-    if (flags & ts.TypeFlags.NumberLike) {
-      // Numeric writes can replace numeric names but not ordinary names.
+    if (type !== undefined && isNumberLike(type)) {
+      // Numeric writes (including branded number intersections) can replace
+      // numeric names, never ordinary method names.
       numericKey = site;
     } else if (!(flags & ts.TypeFlags.ESSymbolLike)) {
       markUnknownKey(site);
