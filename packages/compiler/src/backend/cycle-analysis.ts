@@ -625,9 +625,9 @@ function analyzeCycles(
       if (goal(n)) {
         const steps: CycleStep[] = [];
         for (
-          let at = n, from = previous.get(n)!;
+          let at = n, from = previous.get(n) ?? null;
           from !== null;
-          at = from, from = previous.get(from)!
+          at = from, from = previous.get(from) ?? null
         )
           steps.unshift({ from: from.name, label: from.labels?.get(at) ?? { kind: "arm" } });
         return { steps, end: n };
