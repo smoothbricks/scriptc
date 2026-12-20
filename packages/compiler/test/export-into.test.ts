@@ -461,3 +461,36 @@ test("compiled <name>$scr_into writes exact record layout with zero heap allocs 
     expect(await runNativeExportInto(dir, true)).toBe("ok\n");
   });
 });
+
+test("pointer-bearing closed Ok|Err union emits <name>$scr_into when facts.exportInto is true", async () => {
+  await inDir("scriptc-export-into-ru-ptr-", async (dir) => {
+    const source = `export type MsgResult =
+  | { readonly ok: true; readonly value: string }
+  | { readonly ok: false; readonly error: number };
+
+export function parseMsg(x: number): MsgResult {
+  if (x < 0) return { ok: false, error: -x };
+  return { ok: true, value: "ok" };
+}
+`;
+    const entry = join(dir, "main.ts");
+    const llOut = join(dir, "main.ll");
+    await writeFile(entry, source);
+    const res = await compile(entry, {
+      outDir: dir,
+      outPath: llOut,
+      outputKind: "llvm",
+      keepExports: true,
+      facts: intoFacts(entry, source, [
+        { name: "parseMsg", decl: "export function parseMsg", exportInto: true },
+      ]),
+    });
+    if (!res.ok) throw new Error(res.diagnostics.map((d) => d.message).join("\n"));
+    const ll = await readFile(llOut, "utf8");
+    const msgInto =
+      /^define void @"parseMsg\$scr_into"\(double %a0, ptr %dst\)[^\n]*\{[\s\S]*?^\}/m.exec(ll);
+    expect(msgInto).not.toBeNull();
+    expect(msgInto![0]).toContain("call { i32, i32, i64, ptr } @sc_f_parseMsg.i32(");
+    expect(msgInto![0]).not.toMatch(/@sc_rnew_|@calloc|@scr_alloc/);
+  });
+});

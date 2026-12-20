@@ -765,6 +765,7 @@ export function attachRecordUnionAbis(
   isTreeType: (type: IrType) => boolean,
   borrowedReturns: ReadonlySet<string>,
   boxedUnions?: ReadonlySet<string>,
+  keepExports = false,
 ): Map<string, RecordUnionLayout> {
   const layouts = new Map<string, RecordUnionLayout>();
   const recordLinkShapes = new Set<string>();
@@ -788,6 +789,7 @@ export function attachRecordUnionAbis(
   }
   if (layouts.size === 0) return layouts;
 
+  const exportedSet = new Set<string>(mod.exportedFunctions ?? []);
   const candidates: { fn: IrFunction; layout: RecordUnionLayout }[] = [];
   const producers = new Map<string, RecordUnionLayout>();
   const paramConsumers = new Map<string, (RecordUnionLayout | null)[]>();
@@ -802,32 +804,39 @@ export function attachRecordUnionAbis(
     ) {
       continue;
     }
-    // Only unbox when there is at least one direct call in the module.
-    if (!int32Slots.called.has(fn.name)) continue;
+    const isCalled = int32Slots.called.has(fn.name);
+    const isKeptExport = keepExports && exportedSet.has(fn.name);
+    // Unbox when there is at least one direct call in the module, or when the
+    // function is a kept export so `.i32` and `<export>$scr_into` stay unboxed
+    // even without a same-module caller.
+    if (!isCalled && !isKeptExport) continue;
     const existing = int32Abis.get(fn.name);
 
-    // Candidate scalar-only discriminated-record union parameters.
-    const localById = new Map(fn.locals.map((l) => [l.id, l]));
-    let hasParamCand = false;
-    const paramLayouts: (RecordUnionLayout | null)[] = fn.params.map((p, index) => {
-      if (
-        p.byRef !== undefined ||
-        p.type.kind !== "union" ||
-        existing?.params[index] ||
-        existing?.uint64Params?.[index]
-      ) {
-        return null;
+    // Candidate scalar-only discriminated-record union parameters (only needed
+    // when an internal direct caller can pass them unboxed).
+    if (isCalled) {
+      const localById = new Map(fn.locals.map((l) => [l.id, l]));
+      let hasParamCand = false;
+      const paramLayouts: (RecordUnionLayout | null)[] = fn.params.map((p, index) => {
+        if (
+          p.byRef !== undefined ||
+          p.type.kind !== "union" ||
+          existing?.params[index] ||
+          existing?.uint64Params?.[index]
+        ) {
+          return null;
+        }
+        const loc = localById.get(p.localId);
+        if (!loc || loc.boxed || loc.tdz) return null;
+        const layout = layouts.get(p.type.unionId);
+        if (!layout || layout.hasPtrs) return null;
+        hasParamCand = true;
+        return layout;
+      });
+      if (hasParamCand) {
+        paramConsumers.set(fn.name, paramLayouts);
+        paramFns.push(fn);
       }
-      const loc = localById.get(p.localId);
-      if (!loc || loc.boxed || loc.tdz) return null;
-      const layout = layouts.get(p.type.unionId);
-      if (!layout || layout.hasPtrs) return null;
-      hasParamCand = true;
-      return layout;
-    });
-    if (hasParamCand) {
-      paramConsumers.set(fn.name, paramLayouts);
-      paramFns.push(fn);
     }
 
     if (borrowedReturns.has(fn.name)) continue;
@@ -854,7 +863,7 @@ export function attachRecordUnionAbis(
   // Track which internal-only functions (not exported, not referenced as values)
   // receive exclusively fresh literal/unit/producer arguments at each param slot,
   // so returning that parameter cannot break JS `===` object identity.
-  const exposedFns = new Set<string>(mod.exportedFunctions ?? []);
+  const exposedFns = new Set<string>(exportedSet);
   const callsByCallee = new Map<string, ExprOf<"call">[]>();
   const scanExprCalls = (e: IrExpr): boolean => {
     if (e.kind === "closure") exposedFns.add(e.fnName);
