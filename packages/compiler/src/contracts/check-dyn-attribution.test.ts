@@ -51,7 +51,7 @@ test("SC7002 and SC7001 from %dyn.* dispatch helpers do not blame the helper's u
         name: "bLen",
         type: F64,
         mutable: false,
-        source: { name: "bLen", loc: BLEN_LOC },
+        source: { loc: BLEN_LOC, scope: WORK_LOC },
       },
     ],
     body: [],
@@ -67,7 +67,7 @@ test("SC7002 and SC7001 from %dyn.* dispatch helpers do not blame the helper's u
         name: "initialLsn",
         type: { kind: "union", unionId: "u0" },
         mutable: false,
-        source: { name: "initialLsn", loc: INIT_LSN_LOC },
+        source: { loc: INIT_LSN_LOC, scope: RESET_LOC },
       },
     ],
     body: [
@@ -76,6 +76,7 @@ test("SC7002 and SC7001 from %dyn.* dispatch helpers do not blame the helper's u
         expr: {
           kind: "dynCall",
           callee: { kind: "varRef", localId: "p.0", type: DYN, loc: RESET_LOC },
+          calleeName: "dynFn",
           args: [],
           type: DYN,
           loc: RESET_LOC,
