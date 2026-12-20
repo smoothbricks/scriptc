@@ -3762,4 +3762,184 @@ console.log(JSON.stringify({
       await rm(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test.skipIf(process.platform === "win32")(
+    "raw Shed-06 POSIX leaves (rename, fstatIsFifo, lstatModeUid, RLIMIT_MEMLOCK, pipeCloexecRaw, writev2, setsockoptTimevalMs) work natively and stay bounded",
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), "scriptc-posix-s6-"));
+      try {
+        await linkWorkspacePackages(dir);
+        const entry = join(dir, "main.ts");
+        const outLl = join(dir, "main.ll");
+        const outExe = join(dir, "main");
+        const srcA = join(dir, "a.bin");
+        const srcB = join(dir, "b.bin");
+        await writeFile(srcA, "A");
+        await writeFile(srcB, "B");
+        await writeFile(
+          entry,
+          `import {
+  POSIX_O_NONBLOCK,
+  POSIX_O_RDONLY,
+  POSIX_RLIMIT_MEMLOCK,
+  posixClose,
+  posixFcntlGetfl,
+  posixFstatIsFifoRaw,
+  posixGetCloexec,
+  posixGeteuid,
+  posixGetrlimit,
+  posixIsOk,
+  posixLstatModeUidRaw,
+  posixOpenFile,
+  posixAbsPath,
+  posixPipeCloexecRaw,
+  posixRead,
+  posixRenameRaw,
+  posixSetsockoptTimevalMsRaw,
+  posixSocketpairUnix,
+  posixUnlink,
+  posixVerifyFd,
+  posixWritev2Raw,
+} from "@scriptc/experimental";
+import type { Int32, NoThrow, UInt64 } from "@scriptc/types";
+
+function packPipe(): UInt64 {
+  return posixPipeCloexecRaw();
+}
+function wrapRename(a: string, b: string): NoThrow<Int32> {
+  return posixRenameRaw(a, b) | 0;
+}
+function wrapFifo(fd: number): NoThrow<Int32> {
+  return posixFstatIsFifoRaw(fd | 0) | 0;
+}
+function wrapLstat(p: string, out2: Uint32Array): NoThrow<Int32> {
+  return posixLstatModeUidRaw(p, out2) | 0;
+}
+function wrapWritev(fd: number, a: Uint8Array, b: Uint8Array): NoThrow<Int32> {
+  return posixWritev2Raw(fd | 0, a, 0, a.length, b, 0, b.length) | 0;
+}
+function wrapSockopt(fd: number, k: number, ms: number): NoThrow<Int32> {
+  return posixSetsockoptTimevalMsRaw(fd | 0, k | 0, ms | 0) | 0;
+}
+const port = { wrapRename, wrapFifo, wrapLstat, wrapWritev, wrapSockopt };
+
+const lim = new Float64Array(2);
+const rlimRc = posixGetrlimit(POSIX_RLIMIT_MEMLOCK, lim);
+
+const renRc = port.wrapRename(${JSON.stringify(srcA)}, ${JSON.stringify(srcB)});
+const renBad = port.wrapRename("", ${JSON.stringify(srcB)});
+
+const meta = new Uint32Array(2);
+const lstatRc = port.wrapLstat(${JSON.stringify(srcB)}, meta);
+const lstatMiss = port.wrapLstat(${JSON.stringify(srcA)}, meta);
+const euid = posixGeteuid();
+
+const fileAbs = posixAbsPath(${JSON.stringify(srcB)})!;
+const fileFd = posixOpenFile(fileAbs, POSIX_O_RDONLY, 0);
+const fileFifo = posixIsOk(fileFd) ? port.wrapFifo(fileFd) : -999;
+if (posixIsOk(fileFd)) posixClose(fileFd);
+const badFifo = port.wrapFifo(-1);
+
+const packed = packPipe();
+const pipeErr = BigInt.asUintN(64, packed >> 63n);
+const rfd = posixVerifyFd(Number(BigInt.asUintN(32, packed >> 32n)) | 0);
+const wfd = posixVerifyFd(Number(BigInt.asUintN(32, packed)) | 0);
+const cloR = posixIsOk(rfd) ? posixGetCloexec(rfd) : -1;
+const cloW = posixIsOk(wfd) ? posixGetCloexec(wfd) : -1;
+const flR = posixIsOk(rfd) ? posixFcntlGetfl(rfd) : -1;
+const pipeFifo = posixIsOk(rfd) ? port.wrapFifo(rfd) : -1;
+const a = new Uint8Array([1, 2, 3]);
+const b = new Uint8Array([4, 5]);
+const empty = new Uint8Array(0);
+const wvZero = posixIsOk(wfd) ? port.wrapWritev(wfd, empty, empty) : -1;
+const wvRc = posixIsOk(wfd) ? port.wrapWritev(wfd, a, b) : -1;
+const rx = new Uint8Array(5);
+const rdRc = posixIsOk(rfd) ? posixRead(rfd, rx, 0, 5) : -1;
+if (posixIsOk(rfd)) posixClose(rfd);
+if (posixIsOk(wfd)) posixClose(wfd);
+
+const sp = new Int32Array(2);
+const spRc = posixSocketpairUnix(sp);
+const sfd = spRc === 0 ? posixVerifyFd(sp[0]!) : posixVerifyFd(-1);
+const soR = posixIsOk(sfd) ? port.wrapSockopt(sfd, 1, 25) : -999;
+const soS = posixIsOk(sfd) ? port.wrapSockopt(sfd, 2, 0) : -999;
+const soBadK = posixIsOk(sfd) ? port.wrapSockopt(sfd, 3, 10) : -999;
+const soBadMs = posixIsOk(sfd) ? port.wrapSockopt(sfd, 1, -1) : -999;
+const soBadFd = port.wrapSockopt(-1, 1, 10);
+if (spRc === 0) {
+  const sv0 = posixVerifyFd(sp[0]!);
+  const sv1 = posixVerifyFd(sp[1]!);
+  if (posixIsOk(sv0)) posixClose(sv0);
+  if (posixIsOk(sv1)) posixClose(sv1);
+}
+posixUnlink(fileAbs);
+
+console.log(JSON.stringify({
+  rlimRc, renRc, renBad,
+  lstatRc, lstatMiss, isReg: (meta[0]! & 0o170000) === 0o100000 ? 1 : 0, uidMatch: meta[1] === euid ? 1 : 0,
+  fileFifo, badFifo,
+  pipeErr: Number(pipeErr), cloR, cloW, nonblockOff: (flR & POSIX_O_NONBLOCK) === 0 ? 1 : 0, pipeFifo,
+  wvZero, wvRc, rdRc, rx: Array.from(rx),
+  soR, soS, soBadK, soBadMs, soBadFd,
+}));
+`,
+        );
+        const llRes = await compile(entry, {
+          outDir: dir,
+          outPath: outLl,
+          outputKind: "llvm",
+          tier: "static-only",
+        });
+        expect(
+          llRes.ok,
+          llRes.ok ? "" : llRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+        ).toBe(true);
+        const ll = await readFile(outLl, "utf8");
+        const pipeFn = /define [^\n]*@sc_b?f_packPipe[^\n]*\{[\s\S]*?^\}/m.exec(ll);
+        expect(pipeFn?.[0] ?? "").not.toContain("@scr_bigint_from_mag64");
+
+        const res = await compile(entry, {
+          outDir: dir,
+          outPath: outExe,
+          tier: "static-only",
+          sanitize: true,
+        });
+        expect(
+          res.ok,
+          res.ok ? "" : res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+        ).toBe(true);
+        const run = await execFileAsync(outExe, []);
+        expect(run.stderr).toBe("");
+        const data = JSON.parse(run.stdout.trim());
+        const E = osConstants.errno;
+
+        expect(data.rlimRc).toBe(0);
+        expect(data.renRc).toBe(0);
+        expect(data.renBad).toBe(-E.EINVAL);
+        expect(data.lstatRc).toBe(0);
+        expect(data.lstatMiss).toBe(-E.ENOENT);
+        expect(data.isReg).toBe(1);
+        expect(data.uidMatch).toBe(1);
+        expect(data.fileFifo).toBe(0);
+        expect(data.badFifo).toBe(-E.EBADF);
+        expect(data.pipeErr).toBe(0);
+        expect(data.cloR).toBe(1);
+        expect(data.cloW).toBe(1);
+        expect(data.nonblockOff).toBe(1);
+        expect(data.pipeFifo).toBe(1);
+        expect(data.wvZero).toBe(0);
+        expect(data.wvRc).toBe(5);
+        expect(data.rdRc).toBe(5);
+        expect(data.rx).toEqual([1, 2, 3, 4, 5]);
+        expect(data.soR).toBe(0);
+        expect(data.soS).toBe(0);
+        expect(data.soBadK).toBe(-E.EINVAL);
+        expect(data.soBadMs).toBe(-E.EINVAL);
+        expect(data.soBadFd).toBe(-E.EBADF);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
 });

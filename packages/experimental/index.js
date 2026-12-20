@@ -149,6 +149,7 @@ export const POSIX_F_SEAL_GROW = 4;
 export const POSIX_F_SEAL_WRITE = 8;
 export const POSIX_RLIMIT_CORE = 4;
 export const POSIX_RLIMIT_NOFILE = 7;
+export const POSIX_RLIMIT_MEMLOCK = 8;
 export const POSIX_SIG_LATCH_INT = 2;
 export const POSIX_SIG_LATCH_TERM = 4;
 
@@ -456,6 +457,24 @@ export function posixUnlinkatRaw(_dirFd, _relPath, _flags) {
 }
 export function posixMkdiratRaw(_dirFd, _relPath, _mode) {
   return noPosixIntrinsic("posixMkdiratRaw");
+}
+export function posixRenameRaw(_oldPath, _newPath) {
+  return noPosixIntrinsic("posixRenameRaw");
+}
+export function posixFstatIsFifoRaw(_fd) {
+  return noPosixIntrinsic("posixFstatIsFifoRaw");
+}
+export function posixLstatModeUidRaw(_path, _outModeUid2) {
+  return noPosixIntrinsic("posixLstatModeUidRaw");
+}
+export function posixPipeCloexecRaw() {
+  return noPosixIntrinsic("posixPipeCloexecRaw");
+}
+export function posixWritev2Raw(_fd, _a, _aOff, _aLen, _b, _bOff, _bLen) {
+  return noPosixIntrinsic("posixWritev2Raw");
+}
+export function posixSetsockoptTimevalMsRaw(_fd, _kind, _timeoutMs) {
+  return noPosixIntrinsic("posixSetsockoptTimevalMsRaw");
 }
 export function posixOpenptRaw() {
   return noPosixIntrinsic("posixOpenptRaw");

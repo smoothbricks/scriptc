@@ -17824,6 +17824,25 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
   ["posixOpenatRaw", { fn: "posix.openatRaw", argTypes: [F64, STRING, F64, F64], result: F64 }],
   ["posixUnlinkatRaw", { fn: "posix.unlinkatRaw", argTypes: [F64, STRING, F64], result: F64 }],
   ["posixMkdiratRaw", { fn: "posix.mkdiratRaw", argTypes: [F64, STRING, F64], result: F64 }],
+  ["posixRenameRaw", { fn: "posix.renameRaw", argTypes: [STRING, STRING], result: F64 }],
+  ["posixFstatIsFifoRaw", { fn: "posix.fstatIsFifoRaw", argTypes: [F64], result: F64 }],
+  [
+    "posixLstatModeUidRaw",
+    { fn: "posix.lstatModeUidRaw", argTypes: [STRING, BYTES_U32], result: F64 },
+  ],
+  ["posixPipeCloexecRaw", { fn: "posix.pipeCloexecRaw", argTypes: [], result: BIGINT_T }],
+  [
+    "posixWritev2Raw",
+    {
+      fn: "posix.writev2Raw",
+      argTypes: [F64, BYTES_U8, F64, F64, BYTES_U8, F64, F64],
+      result: F64,
+    },
+  ],
+  [
+    "posixSetsockoptTimevalMsRaw",
+    { fn: "posix.setsockoptTimevalMsRaw", argTypes: [F64, F64, F64], result: F64 },
+  ],
   ["posixOpenptRaw", { fn: "posix.openptRaw", argTypes: [], result: BIGINT_T }],
 ]);
 

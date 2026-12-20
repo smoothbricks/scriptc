@@ -712,7 +712,7 @@ function uint64ExternalLeaf(host: LlvmEmitterContext, e: IrExpr): UInt64Mode | n
     case "libCall":
       return e.fn === "bigint.fromF64" && e.args.length === 1
         ? conversionMode(host, e.args[0]!)
-        : e.fn === "posix.monotonicNs" || e.fn === "posix.openptRaw"
+        : e.fn === "posix.monotonicNs" || e.fn === "posix.pipeCloexecRaw" || e.fn === "posix.openptRaw"
           ? "exact"
           : null;
     default:
@@ -1190,9 +1190,17 @@ export function emitUInt64(host: LlvmEmitterContext, e: IrExpr): string {
         const direct = emitBytesReadU64(host, e);
         if (direct !== null) return direct;
       }
-      if (e.fn === "posix.monotonicNs" || e.fn === "posix.openptRaw") {
+      if (
+        e.fn === "posix.monotonicNs" ||
+        e.fn === "posix.pipeCloexecRaw" ||
+        e.fn === "posix.openptRaw"
+      ) {
         const sym =
-          e.fn === "posix.monotonicNs" ? "scr_posix_monotonic_ns" : "scr_posix_openpt_raw";
+          e.fn === "posix.monotonicNs"
+            ? "scr_posix_monotonic_ns"
+            : e.fn === "posix.pipeCloexecRaw"
+              ? "scr_posix_pipe_cloexec_raw_u64"
+              : "scr_posix_openpt_raw";
         host.declare(`declare i64 @${sym}()`);
         const t = B.tmp();
         B.line(`${t} = call i64 @${sym}()`);

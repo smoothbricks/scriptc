@@ -1130,6 +1130,13 @@ double scr_posix_clone_file_raw(ScrStr *src_path, ScrStr *dst_path);
 double scr_posix_openat_raw(double dir_fd, ScrStr *rel_path, double flags, double mode);
 double scr_posix_unlinkat_raw(double dir_fd, ScrStr *rel_path, double flags);
 double scr_posix_mkdirat_raw(double dir_fd, ScrStr *rel_path, double mode);
+double scr_posix_rename_raw(ScrStr *old_path, ScrStr *new_path);
+double scr_posix_fstat_is_fifo_raw(double fd);
+double scr_posix_lstat_mode_uid_raw(ScrStr *path, ScrBytes *out_mode_uid2);
+uint64_t scr_posix_pipe_cloexec_raw_u64(void);
+double scr_posix_writev2_raw(double fd, ScrBytes *a, double a_off, double a_len,
+                             ScrBytes *b, double b_off, double b_len);
+double scr_posix_setsockopt_timeval_ms_raw(double fd, double kind, double timeout_ms);
 uint64_t scr_posix_openpt_raw(void);
 
 #endif /* SCR_LIB_H */
