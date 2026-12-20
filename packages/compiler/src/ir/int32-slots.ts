@@ -708,6 +708,32 @@ const DYN_READ_ONLY = new Set<IrLibFn>([
   "error.new",
   "error.newOptions",
   "fs.utimesSync",
+  // Pure OS fs calls verified free of JS execution (no scr_dyn_call,
+  // scr_dyn_obj_read_receiver, or scr_dyn_string_coerce_js_held on non-error
+  // paths; verified against scr_bytes_io.c, scr_builtin_values.c, scr_lib.c).
+  // Excluded:
+  // - fs.cpSync (options.filter via scr_dyn_call)
+  // - fs.readFileSync{Dyn,StrOpts,BytesOpts} (options.buffer via scr_dyn_call)
+  // - fs.readlinkSync{,Str,Buffer} (options getter; handled conditionally in
+  //   isReadOnlyFsReadlinkCall when path is string|Buffer and options is primitive)
+  // - fs.statfsSync, fs.{,l,f}statSyncDyn (options getter via scr_fs_cb_option)
+  // - fs.realpathValue, fs.symlinkSync (scr_dyn_string_coerce_js_held)
+  // - fs.existsSyncValue (warning listener via scr_dyn_call)
+  "fs.linkSync",
+  "fs.statsFromDyn",
+  "fs.statsFromDynOpt",
+  "fs.fchmodSyncDyn",
+  "fs.futimesSync",
+  "fs.lutimesSync",
+  "fs.openNumericDynSync",
+  "fs.openDynSync",
+  "fs.openModeDynSync",
+  "fs.openNativeDynSync",
+  "fs.ftruncateSyncDyn",
+  "fs.closeSyncDyn",
+  "fs.fsyncSyncDyn",
+  "fs.fdatasyncSyncDyn",
+  "fs.fchownSyncDyn",
   // Buffer.prototype members read as values: a lookup by key.
   "buffer.prototypeMember",
   "buffer.prototypeObject",
@@ -1125,6 +1151,29 @@ export function dynamicFieldStores(
       expr.fn === "dyn.defineProperty" ||
       expr.fn === "dyn.setPrototype") &&
       isFreshPlainDynObject(expr.args[0]));
+  const isKnownStringOrBytesU8 = (expr: IrExpr | undefined): boolean => {
+    if (expr === undefined) return false;
+    if (expr.kind === "strLit") return true;
+    const inner = expr.kind === "dynFrom" ? expr.value : expr;
+    return inner.type.kind === "string" || (inner.type.kind === "bytes" && inner.type.elem === "u8");
+  };
+  const isKnownPrimitiveReadlinkOption = (expr: IrExpr | undefined): boolean => {
+    if (expr === undefined) return true;
+    if (expr.kind === "strLit") return true;
+    if (expr.kind === "unitLit") return expr.unit === "undefined" || expr.unit === "null";
+    const inner = expr.kind === "dynFrom" ? expr.value : expr;
+    return (
+      inner.type.kind === "string" ||
+      inner.type.kind === "undefinedT" ||
+      inner.type.kind === "nullT"
+    );
+  };
+  const isReadOnlyFsReadlinkCall = (expr: IrExpr & { kind: "libCall" }): boolean =>
+    (expr.fn === "fs.readlinkSync" ||
+      expr.fn === "fs.readlinkSyncStr" ||
+      expr.fn === "fs.readlinkSyncBuffer") &&
+    isKnownStringOrBytesU8(expr.args[0]) &&
+    isKnownPrimitiveReadlinkOption(expr.args[1]);
   const scan = nodes?.scan(LIB_CALL_KINDS);
   for (const fn of mod.functions) {
     if (unprovableAll) break;
@@ -1134,6 +1183,7 @@ export function dynamicFieldStores(
         if (
           e.kind === "libCall" &&
           !DYN_READ_ONLY.has(e.fn) &&
+          !isReadOnlyFsReadlinkCall(e) &&
           !mutatesOnlyFreshPlainDynObject(e) &&
           !compiledCallee(e.args[DYN_CALLS_ARGUMENT.get(e.fn) ?? -1]) &&
           e.args.some((a) => dynish(a.type))

@@ -1099,3 +1099,75 @@ test("a constructor parameter is proven only from every new and super() caller",
   ]);
   expect(analyzeInt32Slots(onlyInts).isField("C", "b")).toBe(true);
 });
+
+test("pure OS fs.* calls and primitive-arg fs.readlinkSync* do not mark dynWritesAll, while JS-reaching fs.* calls still do", () => {
+  const pathLit: IrExpr = { loc, kind: "strLit", value: "x", type: STRING };
+  const utf8Lit: IrExpr = { loc, kind: "strLit", value: "utf8", type: STRING };
+  const dynUtf8: IrExpr = { loc, kind: "dynFrom", value: utf8Lit, type: DYN };
+  const dynPath: IrExpr = { loc, kind: "dynFrom", value: pathLit, type: DYN };
+  const undefLit: IrExpr = { loc, kind: "unitLit", unit: "undefined", type: { kind: "undefinedT" } };
+  const nullLit: IrExpr = { loc, kind: "unitLit", unit: "null", type: { kind: "nullT" } };
+  const bytesPath: IrExpr = { loc, kind: "dynFrom", value: ref("b", { kind: "bytes", elem: "u8" }), type: DYN };
+
+  // readlinkSync{,Str,Buffer} with known string|u8-bytes path and primitive/absent options.
+  for (const name of ["fs.readlinkSync", "fs.readlinkSyncStr", "fs.readlinkSyncBuffer"] as const) {
+    for (const opts of [utf8Lit, dynUtf8, undefLit, nullLit]) {
+      const m = mod([], [fn("probe", [], [libCall(name, [dynPath, opts])])]);
+      const res = dynamicFieldStores(m);
+      expect(res.all).toBe(false);
+      expect(res.sites).toHaveLength(0);
+    }
+    const omitted = mod([], [fn("probe", [], [libCall(name, [dynPath])])]);
+    expect(dynamicFieldStores(omitted).all).toBe(false);
+    const withBytes = mod(
+      [],
+      [fn("probe", [{ id: "b", type: { kind: "bytes", elem: "u8" } }], [libCall(name, [bytesPath, dynUtf8])])],
+    );
+    expect(dynamicFieldStores(withBytes).all).toBe(false);
+  }
+
+  // Verified PURE_OS entries remain read-only for arbitrary DYN args.
+  for (const name of [
+    "fs.linkSync",
+    "fs.statsFromDyn",
+    "fs.fchmodSyncDyn",
+    "fs.openDynSync",
+    "fs.closeSyncDyn",
+  ] as const) {
+    const m = mod([], [fn("f", [{ id: "p", type: DYN }], [libCall(name, [ref("p", DYN)])])]);
+    expect(dynamicFieldStores(m).all).toBe(false);
+  }
+
+  // Non-primitive options or unknown DYN path on readlinkSync* must stay conservative.
+  for (const name of ["fs.readlinkSync", "fs.readlinkSyncStr", "fs.readlinkSyncBuffer"] as const) {
+    const objOpts = mod(
+      [],
+      [fn("f", [{ id: "opts", type: DYN }], [libCall(name, [dynPath, ref("opts", DYN)])])],
+    );
+    expect(dynamicFieldStores(objOpts).all).toBe(true);
+
+    const unknownPath = mod(
+      [],
+      [fn("f", [{ id: "p", type: DYN }], [libCall(name, [ref("p", DYN), dynUtf8])])],
+    );
+    expect(dynamicFieldStores(unknownPath).all).toBe(true);
+  }
+
+  // Excluded fs.* calls (getters / string coercion / warning listeners / callbacks) must stay conservative.
+  for (const name of [
+    "fs.statfsSync",
+    "fs.existsSyncValue",
+    "fs.realpathValue",
+    "fs.symlinkSync",
+    "fs.statSyncDyn",
+    "fs.lstatSyncDyn",
+    "fs.fstatSyncDyn",
+    "fs.cpSync",
+    "fs.readFileSyncDyn",
+    "fs.readFileSyncStrOpts",
+    "fs.readFileSyncBytesOpts",
+  ] as const) {
+    const m = mod([], [fn("f", [{ id: "p", type: DYN }], [libCall(name, [pathLit, ref("p", DYN)])])]);
+    expect(dynamicFieldStores(m).all).toBe(true);
+  }
+});
