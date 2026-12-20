@@ -1791,7 +1791,7 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
     const sym = host.internBigIntLiteral(e.args[0].value);
     if (sym) return host.own({ name: host.retainFrame(sym, e.type), type: e.type });
   }
-  if (e.fn === "posix.monotonicNs" || e.fn === "posix.openptRaw") {
+  if (e.fn === "posix.monotonicNs" || e.fn === "posix.pipeCloexecRaw" || e.fn === "posix.openptRaw") {
     const sym = LIB_FN_SYMS[e.fn]!;
     host.declare(`declare i64 @${sym}()`);
     const t = host.B.tmp();

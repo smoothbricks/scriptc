@@ -454,6 +454,8 @@ export declare const POSIX_F_SEAL_WRITE: 8;
 export declare const POSIX_RLIMIT_CORE: 4;
 /** Portable `posixSetrlimit`/`posixGetrlimit` resource: `RLIMIT_NOFILE`. */
 export declare const POSIX_RLIMIT_NOFILE: 7;
+/** Portable `posixSetrlimit`/`posixGetrlimit` resource: `RLIMIT_MEMLOCK`. */
+export declare const POSIX_RLIMIT_MEMLOCK: 8;
 /** Portable `posixSignalLatchPoll` bit: `SIGINT` received (`2`). */
 export declare const POSIX_SIG_LATCH_INT: 2;
 /** Portable `posixSignalLatchPoll` bit: `SIGTERM` received (`4`). */
@@ -784,4 +786,22 @@ export declare function posixUnlinkatRaw(
   flags: Int32,
 ): NoThrow<Int32>;
 export declare function posixMkdiratRaw(dirFd: Int32, relPath: string, mode: Int32): NoThrow<Int32>;
+export declare function posixRenameRaw(oldPath: string, newPath: string): NoThrow<Int32>;
+export declare function posixFstatIsFifoRaw(fd: Int32): NoThrow<Int32>;
+export declare function posixLstatModeUidRaw(path: string, outModeUid2: Uint32Array): NoThrow<Int32>;
+export declare function posixPipeCloexecRaw(): NoThrow<UInt64>;
+export declare function posixWritev2Raw(
+  fd: Int32,
+  a: Uint8Array,
+  aOff: Int32,
+  aLen: Int32,
+  b: Uint8Array,
+  bOff: Int32,
+  bLen: Int32,
+): NoThrow<Int32>;
+export declare function posixSetsockoptTimevalMsRaw(
+  fd: Int32,
+  kind: Int32,
+  timeoutMs: Int32,
+): NoThrow<Int32>;
 export declare function posixOpenptRaw(): NoThrow<UInt64>;

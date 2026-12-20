@@ -155,6 +155,7 @@ static WCHAR *scr_win_wide_utf8(const char *text, size_t length) {
 #include <poll.h>
 #include <sys/file.h> /* flock */
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #endif
@@ -19830,6 +19831,16 @@ double scr_posix_clone_file_raw(ScrStr *a, ScrStr *b) { (void)a; (void)b; return
 double scr_posix_openat_raw(double d, ScrStr *r, double f, double m) { (void)d; (void)r; (void)f; (void)m; return -(double)ENOSYS; }
 double scr_posix_unlinkat_raw(double d, ScrStr *r, double f) { (void)d; (void)r; (void)f; return -(double)ENOSYS; }
 double scr_posix_mkdirat_raw(double d, ScrStr *r, double m) { (void)d; (void)r; (void)m; return -(double)ENOSYS; }
+double scr_posix_rename_raw(ScrStr *a, ScrStr *b) { (void)a; (void)b; return -(double)ENOSYS; }
+double scr_posix_fstat_is_fifo_raw(double f) { (void)f; return -(double)ENOSYS; }
+double scr_posix_lstat_mode_uid_raw(ScrStr *p, ScrBytes *o) { (void)p; (void)o; return -(double)ENOSYS; }
+uint64_t scr_posix_pipe_cloexec_raw_u64(void) { return (1ULL << 63) | (uint32_t)ENOSYS; }
+double scr_posix_writev2_raw(double f, ScrBytes *a, double ao, double al, ScrBytes *b, double bo, double bl) {
+  (void)f; (void)a; (void)ao; (void)al; (void)b; (void)bo; (void)bl; return -(double)ENOSYS;
+}
+double scr_posix_setsockopt_timeval_ms_raw(double f, double k, double t) {
+  (void)f; (void)k; (void)t; return -(double)ENOSYS;
+}
 uint64_t scr_posix_openpt_raw(void) { return (1ULL << 63) | (uint32_t)ENOSYS; }
 
 #else /* POSIX (Linux / Darwin / BSD) */
@@ -23385,7 +23396,7 @@ double scr_posix_set_dumpable(double dumpable_d) {
 #endif
 }
 
-/* Portable resources: POSIX_RLIMIT_CORE=4, POSIX_RLIMIT_NOFILE=7. Limit -1 means RLIM_INFINITY. */
+/* Portable resources: POSIX_RLIMIT_CORE=4, POSIX_RLIMIT_NOFILE=7, POSIX_RLIMIT_MEMLOCK=8. Limit -1 means RLIM_INFINITY. */
 static bool scr_posix_rlimit_resource(double resource_d, int *out) {
   int32_t r = 0;
   if (!scr_posix_int32_arg(resource_d, &r)) return false;
@@ -23396,6 +23407,14 @@ static bool scr_posix_rlimit_resource(double resource_d, int *out) {
   if (r == 7) {
     *out = RLIMIT_NOFILE;
     return true;
+  }
+  if (r == 8) {
+#ifdef RLIMIT_MEMLOCK
+    *out = RLIMIT_MEMLOCK;
+    return true;
+#else
+    return false;
+#endif
   }
   return false;
 }
@@ -23562,6 +23581,60 @@ double scr_posix_mkdirat_raw(double dir_d, ScrStr *rel, double mode_d) {
   if (!scr_posix_fd_arg(dir_d, &dfd)) return -(double)EBADF;
   if (!scr_posix_path_valid(rel) || !scr_posix_int32_arg(mode_d, &mode) || mode < 0) return -(double)EINVAL;
   return mkdirat(dfd, rel->data, (mode_t)(mode & 07777)) == 0 ? 0.0 : -(double)errno;
+}
+double scr_posix_rename_raw(ScrStr *a, ScrStr *b) {
+  if (!scr_posix_path_valid(a) || !scr_posix_path_valid(b)) return -(double)EINVAL;
+  return rename(a->data, b->data) == 0 ? 0.0 : -(double)errno;
+}
+double scr_posix_fstat_is_fifo_raw(double fd_d) {
+  int fd = -1; struct stat st;
+  if (!scr_posix_fd_arg(fd_d, &fd)) return -(double)EBADF;
+  return fstat(fd, &st) == 0 ? (S_ISFIFO(st.st_mode) ? 1.0 : 0.0) : -(double)errno;
+}
+double scr_posix_lstat_mode_uid_raw(ScrStr *p, ScrBytes *out2) {
+  struct stat st;
+  if (!scr_posix_path_valid(p) || !scr_posix_u32_ok(out2, 2)) return -(double)EINVAL;
+  if (lstat(p->data, &st) != 0) return -(double)errno;
+  uint32_t out[2] = { (uint32_t)st.st_mode, (uint32_t)st.st_uid };
+  scr_bytes_write(out2, 0, out, sizeof out);
+  return 0.0;
+}
+uint64_t scr_posix_pipe_cloexec_raw_u64(void) {
+  int fds[2];
+  int rc = scr_posix_pipe_cloexec_raw(fds, false);
+  if (rc != 0) return (1ULL << 63) | (uint32_t)(-rc);
+  return ((uint64_t)(uint32_t)fds[0] << 32) | (uint32_t)fds[1];
+}
+double scr_posix_writev2_raw(double fd_d, ScrBytes *a, double a_off_d, double a_len_d,
+                             ScrBytes *b, double b_off_d, double b_len_d) {
+  int fd = -1; size_t a_off = 0, a_len = 0, b_off = 0, b_len = 0;
+  if (!scr_posix_fd_arg(fd_d, &fd)) return -(double)EBADF;
+  if (!scr_posix_u8_slice_ok(a, a_off_d, a_len_d, &a_off, &a_len) ||
+      !scr_posix_u8_slice_ok(b, b_off_d, b_len_d, &b_off, &b_len)) return -(double)EINVAL;
+  if (a_len == 0 && b_len == 0) return 0.0;
+  uint8_t *ba = (a_len && a->shared) ? malloc(a_len) : NULL;
+  uint8_t *bb = (b_len && b->shared) ? malloc(b_len) : NULL;
+  if ((a_len && a->shared && !ba) || (b_len && b->shared && !bb)) {
+    free(ba); free(bb); return -(double)ENOMEM;
+  }
+  if (ba) scr_bytes_read(a, a_off, ba, a_len);
+  if (bb) scr_bytes_read(b, b_off, bb, b_len);
+  struct iovec iov[2]; int n_iov = 0;
+  if (a_len) { iov[n_iov].iov_base = ba ? ba : a->data + a_off; iov[n_iov].iov_len = a_len; n_iov++; }
+  if (b_len) { iov[n_iov].iov_base = bb ? bb : b->data + b_off; iov[n_iov].iov_len = b_len; n_iov++; }
+  ssize_t n;
+  do { n = writev(fd, iov, n_iov); } while (n < 0 && errno == EINTR);
+  int err = errno; free(ba); free(bb);
+  return n >= 0 ? (double)n : -(double)err;
+}
+double scr_posix_setsockopt_timeval_ms_raw(double fd_d, double kind_d, double timeout_d) {
+  int fd = -1; int32_t kind = 0, ms = 0;
+  if (!scr_posix_fd_arg(fd_d, &fd)) return -(double)EBADF;
+  if (!scr_posix_int32_arg(kind_d, &kind) || (kind != 1 && kind != 2) ||
+      !scr_posix_int32_arg(timeout_d, &ms) || ms < 0) return -(double)EINVAL;
+  int opt = kind == 1 ? SO_RCVTIMEO : SO_SNDTIMEO;
+  struct timeval tv = { .tv_sec = ms / 1000, .tv_usec = (suseconds_t)((ms % 1000) * 1000) };
+  return setsockopt(fd, SOL_SOCKET, opt, &tv, sizeof tv) == 0 ? 0.0 : -(double)errno;
 }
 uint64_t scr_posix_openpt_raw(void) {
   int m = posix_openpt(O_RDWR | O_NOCTTY), s = -1, pr = 0, rc; char name[128];

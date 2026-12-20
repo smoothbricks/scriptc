@@ -74,6 +74,7 @@ export type ExperimentalMember =
   | "POSIX_F_SEAL_WRITE"
   | "POSIX_RLIMIT_CORE"
   | "POSIX_RLIMIT_NOFILE"
+  | "POSIX_RLIMIT_MEMLOCK"
   | "POSIX_SIG_LATCH_INT"
   | "POSIX_SIG_LATCH_TERM"
   | "POSIX_STDIO_INHERIT"
@@ -175,6 +176,12 @@ export type ExperimentalMember =
   | "posixOpenatRaw"
   | "posixUnlinkatRaw"
   | "posixMkdiratRaw"
+  | "posixRenameRaw"
+  | "posixFstatIsFifoRaw"
+  | "posixLstatModeUidRaw"
+  | "posixPipeCloexecRaw"
+  | "posixWritev2Raw"
+  | "posixSetsockoptTimevalMsRaw"
   | "posixOpenptRaw";
 
 const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
@@ -247,6 +254,7 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "POSIX_F_SEAL_WRITE",
       "POSIX_RLIMIT_CORE",
       "POSIX_RLIMIT_NOFILE",
+      "POSIX_RLIMIT_MEMLOCK",
       "POSIX_SIG_LATCH_INT",
       "POSIX_SIG_LATCH_TERM",
       "POSIX_STDIO_INHERIT",
@@ -348,6 +356,12 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "posixOpenatRaw",
       "posixUnlinkatRaw",
       "posixMkdiratRaw",
+      "posixRenameRaw",
+      "posixFstatIsFifoRaw",
+      "posixLstatModeUidRaw",
+      "posixPipeCloexecRaw",
+      "posixWritev2Raw",
+      "posixSetsockoptTimevalMsRaw",
       "posixOpenptRaw",
     ] satisfies readonly ExperimentalMember[]
   ).map((member) => [member, member]),

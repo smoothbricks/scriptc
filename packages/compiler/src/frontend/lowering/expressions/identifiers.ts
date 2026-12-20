@@ -1050,6 +1050,7 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
     if (expConst === "POSIX_F_SEAL_WRITE") return { kind: "numLit", value: 8, type: F64, loc };
     if (expConst === "POSIX_RLIMIT_CORE") return { kind: "numLit", value: 4, type: F64, loc };
     if (expConst === "POSIX_RLIMIT_NOFILE") return { kind: "numLit", value: 7, type: F64, loc };
+    if (expConst === "POSIX_RLIMIT_MEMLOCK") return { kind: "numLit", value: 8, type: F64, loc };
     if (expConst === "POSIX_SIG_LATCH_INT") return { kind: "numLit", value: 2, type: F64, loc };
     if (expConst === "POSIX_SIG_LATCH_TERM") return { kind: "numLit", value: 4, type: F64, loc };
     if (expConst === "POSIX_STDIO_INHERIT") return { kind: "numLit", value: 0, type: F64, loc };
