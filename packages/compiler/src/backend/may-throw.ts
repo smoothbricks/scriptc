@@ -999,8 +999,8 @@ export function computeMayThrow(
     const walkExpr = (node: IrExpr): boolean => {
       if (!visit(node)) return false;
       // Match lib-dispatch.ts's zero-alloc peephole: `<bytes>.buffer instanceof
-      // ArrayBuffer / SharedArrayBuffer` compiles directly to `@scr_bytes_is_shared`
-      // on the receiver without allocating an ArrayBuffer handle.
+      // ArrayBuffer / SharedArrayBuffer` compiles directly to an inline `ScrBytes::shared`
+      // check on the receiver without allocating an ArrayBuffer handle.
       if (
         node.kind === "libCall" &&
         (node.fn === "sharedArrayBuffer.is" || node.fn === "arrayBuffer.is") &&
@@ -1619,7 +1619,7 @@ export function boundedNode(rec: IrExpr | IrStmt): boolean {
       return preservesDynTest(rec.test);
     case "libCall":
       // Built-in pure tag predicates read the runtime handle/bytes tag directly
-      // (or peephole to `@scr_bytes_is_shared` on `<bytes>.buffer`) and never
+      // (or peephole to an inline `ScrBytes::shared` check on `<bytes>.buffer`) and never
       // invoke user code or `Symbol.hasInstance`.
       if (
         rec.fn === "arrayBuffer.is" ||

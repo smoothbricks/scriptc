@@ -339,6 +339,122 @@ export function emitBytesLength(
   };
 }
 
+/** A view's immutable backing owner (null for owners themselves). */
+export function emitBytesBacking(host: LlvmEmitterContext, receiver: string): string {
+  const B = host.B;
+  const slot = B.tmp();
+  const root = B.tmp();
+  B.line(`${slot} = getelementptr inbounds %ScrBytes, ptr ${receiver}, i64 0, i32 4`);
+  B.line(`${root} = load ptr, ptr ${slot}${bytesHeaderAlias(host)}`);
+  return root;
+}
+
+/** Inline equivalent of `scr_bytes_is_shared`: true iff `ScrBytes::shared != NULL`. */
+export function emitBytesIsShared(host: LlvmEmitterContext, receiver: string): string {
+  const shared = emitBytesSharedStorage(host, receiver);
+  const isShared = host.B.tmp();
+  host.B.line(`${isShared} = icmp ne ptr ${shared}, null`);
+  return isShared;
+}
+
+/** Inline equivalent of `scr_bytes_same_buffer` for two non-null typed `bytes` views. */
+export function emitBytesSameBuffer(host: LlvmEmitterContext, a: string, b: string): string {
+  if (a === b) return "true";
+  const B = host.B;
+  const sa = emitBytesSharedStorage(host, a);
+  const sb = emitBytesSharedStorage(host, b);
+  const saNn = B.tmp();
+  const sbNn = B.tmp();
+  const anyShared = B.tmp();
+  const sharedEq = B.tmp();
+  B.line(`${saNn} = icmp ne ptr ${sa}, null`);
+  B.line(`${sbNn} = icmp ne ptr ${sb}, null`);
+  B.line(`${anyShared} = or i1 ${saNn}, ${sbNn}`);
+  B.line(`${sharedEq} = icmp eq ptr ${sa}, ${sb}`);
+  const ba = emitBytesBacking(host, a);
+  const baNull = B.tmp();
+  const ra = B.tmp();
+  B.line(`${baNull} = icmp eq ptr ${ba}, null`);
+  B.line(`${ra} = select i1 ${baNull}, ptr ${a}, ptr ${ba}`);
+  const bb = emitBytesBacking(host, b);
+  const bbNull = B.tmp();
+  const rb = B.tmp();
+  B.line(`${bbNull} = icmp eq ptr ${bb}, null`);
+  B.line(`${rb} = select i1 ${bbNull}, ptr ${b}, ptr ${bb}`);
+  const rootEq = B.tmp();
+  const eq = B.tmp();
+  B.line(`${rootEq} = icmp eq ptr ${ra}, ${rb}`);
+  B.line(`${eq} = select i1 ${anyShared}, i1 ${sharedEq}, i1 ${rootEq}`);
+  return eq;
+}
+
+/** Inline equivalent of `scr_bytes_byte_offset_sz`: 0 for owners, otherwise
+ * `data - backing->data` clamped against `backing->len << shift(backing->elem)`. */
+function emitBytesByteOffsetSz(host: LlvmEmitterContext, receiver: string): string {
+  const B = host.B;
+  const sizeTy = host.sizeType;
+  const root = emitBytesBacking(host, receiver);
+  const hasRoot = B.tmp();
+  const fromLabel = B.currentLabel();
+  const viewLabel = B.newLabel("bo.view");
+  const doneLabel = B.newLabel("bo.done");
+  B.line(`${hasRoot} = icmp ne ptr ${root}, null`);
+  B.condBr(hasRoot, viewLabel, doneLabel);
+
+  B.startBlock(viewLabel);
+  const pPtr = emitBytesData(host, receiver);
+  const basePtr = emitBytesData(host, root);
+  const p = B.tmp();
+  const base = B.tmp();
+  const inLo = B.tmp();
+  const delta = B.tmp();
+  B.line(`${p} = ptrtoint ptr ${pPtr} to ${sizeTy}`);
+  B.line(`${base} = ptrtoint ptr ${basePtr} to ${sizeTy}`);
+  B.line(`${inLo} = icmp uge ${sizeTy} ${p}, ${base}`);
+  B.line(`${delta} = sub ${sizeTy} ${p}, ${base}`);
+
+  const rootLen = emitBytesHeaderLength(host, root, true, false);
+  const elemSlot = B.tmp();
+  const elem = B.tmp();
+  const elemOk = B.tmp();
+  const safeElem = B.tmp();
+  const sh2 = B.tmp();
+  const packed = B.tmp();
+  const shift32 = B.tmp();
+  B.line(`${elemSlot} = getelementptr inbounds %ScrBytes, ptr ${root}, i64 0, i32 2`);
+  B.line(`${elem} = load i32, ptr ${elemSlot}${bytesHeaderAlias(host)}`);
+  // ScrBytesElem tags 0..11 packed 2 bits each: [0,2,2,2,3,0,1,1,0,1,3,3] = 0x00f453a8.
+  B.line(`${elemOk} = icmp ule i32 ${elem}, 11`);
+  B.line(`${safeElem} = select i1 ${elemOk}, i32 ${elem}, i32 0`);
+  B.line(`${sh2} = shl i32 ${safeElem}, 1`);
+  B.line(`${packed} = lshr i32 16012200, ${sh2}`);
+  B.line(`${shift32} = and i32 ${packed}, 3`);
+  const shift = sizeTy === "i64" ? B.tmp() : shift32;
+  if (sizeTy === "i64") B.line(`${shift} = zext i32 ${shift32} to i64`);
+  const maxLen = B.tmp();
+  const fits = B.tmp();
+  const scaled = B.tmp();
+  const rootBytes = B.tmp();
+  const inHi = B.tmp();
+  const valid0 = B.tmp();
+  const valid = B.tmp();
+  const viewResult = B.tmp();
+  B.line(`${maxLen} = lshr ${sizeTy} -1, ${shift}`);
+  B.line(`${fits} = icmp ule ${sizeTy} ${rootLen}, ${maxLen}`);
+  B.line(`${scaled} = shl ${sizeTy} ${rootLen}, ${shift}`);
+  B.line(`${rootBytes} = select i1 ${fits}, ${sizeTy} ${scaled}, ${sizeTy} -1`);
+  B.line(`${inHi} = icmp ule ${sizeTy} ${delta}, ${rootBytes}`);
+  B.line(`${valid0} = and i1 ${elemOk}, ${inLo}`);
+  B.line(`${valid} = and i1 ${valid0}, ${inHi}`);
+  B.line(`${viewResult} = select i1 ${valid}, ${sizeTy} ${delta}, ${sizeTy} 0`);
+  B.br(doneLabel);
+
+  B.startBlock(doneLabel);
+  const count = B.tmp();
+  B.line(`${count} = phi ${sizeTy} [ 0, %${fromLabel} ], [ ${viewResult}, %${viewLabel} ]`);
+  return count;
+}
+
 /** A view's shared backing (null for a buffer this thread owns). It is
  * set at construction, before script code can see the view. */
 export function emitBytesSharedStorage(host: LlvmEmitterContext, receiver: string): string {
@@ -2330,11 +2446,7 @@ export function emitBytesIntrinsic(
       // As byteLength: a DataView's getter throws on a detached buffer.
       if (host.mod.bytesViewsRegistry === true)
         return call("scr_js_bytes_byte_offset", "double (ptr)", `ptr ${r.name}`, false, true);
-      host.declare(
-        `declare ${host.sizeType} @scr_bytes_byte_offset_sz(ptr) nounwind willreturn memory(read)`,
-      );
-      const count = B.tmp();
-      B.line(`${count} = call ${host.sizeType} @scr_bytes_byte_offset_sz(ptr ${r.name})`);
+      const count = emitBytesByteOffsetSz(host, r.name);
       const out = B.tmp();
       B.line(`${out} = ${sizeToDouble(host.sizeType)} ${host.sizeType} ${count} to double`);
       // Do NOT set `uint32` here: offsets >= 2^32 would be truncated by

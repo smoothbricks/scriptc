@@ -33,6 +33,7 @@ import {
 import { isDynUndefined } from "../../ir/runtime-features.js";
 import { everyStmtList } from "../../ir/traverse.js";
 import { DYN_KIND } from "./dyn.js";
+import { emitBytesIsShared } from "./expr-bytes.js";
 import { typedRefRecipe } from "./expr-calls.js";
 import { CLASS_KEY_LEN_MIX, CLASS_VALUE_SLOT_MIX, classKeyHash } from "../../ir/class-key-index.js";
 import { caBytes, callRuntime, ptr } from "./lib-abi.js";
@@ -2001,11 +2002,7 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
         arg0.receiver.type.kind === "bytes"
       ) {
         const recv = emitBorrowedInput(host, arg0.receiver);
-        host.declare(
-          `declare zeroext i1 @scr_bytes_is_shared(ptr) nounwind willreturn memory(read)`,
-        );
-        const isShared = host.B.tmp();
-        host.B.line(`${isShared} = call zeroext i1 @scr_bytes_is_shared(ptr ${recv.name})`);
+        const isShared = emitBytesIsShared(host, recv.name);
         if (e.fn === "sharedArrayBuffer.is") {
           return { name: isShared, type: e.type };
         }
