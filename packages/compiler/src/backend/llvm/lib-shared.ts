@@ -937,6 +937,10 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "posix.waitFdOrPidExit": "scr_posix_wait_fd_or_pid_exit",
   "posix.signalLatchInstall": "scr_posix_signal_latch_install",
   "posix.signalLatchPoll": "scr_posix_signal_latch_poll",
+  "posix.signalLatchOpen": "scr_posix_signal_latch_open",
+  "posix.signalLatchFd": "scr_posix_signal_latch_fd",
+  "posix.signalLatchDrain": "scr_posix_signal_latch_drain",
+  "posix.signalLatchClose": "scr_posix_signal_latch_close",
   "posix.kill": "scr_posix_kill",
   "posix.execReplace": "scr_posix_exec_replace",
   "posix.argvRaw": "scr_posix_argv_raw",
@@ -3112,5 +3116,6 @@ export const USES_TIMERS_LIB_FNS = new Set<IrLibFn>([
   "nodeIsland.instanceof",
   // An armed descriptor watch keeps the loop alive until it is disarmed.
   "net.fdWatchOpen",
+  "net.fdWatchOpenWrite",
   "net.fdWatchArm",
 ]);

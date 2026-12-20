@@ -1314,6 +1314,7 @@ static void scr_net_watch_write(int fd, void *udata, bool on) {
 struct ScrNetFdWatch {
   int kind; /* SCR_NET_K_FD: the dispatch routes on it */
   int fd;   /* -1 while disarmed */
+  bool write; /* true for EVFILT_WRITE/EPOLLOUT, false for read */
   uint64_t armed_batch;
   ScrNetFdReady ready;
   void *ctx;
@@ -1327,11 +1328,12 @@ static SCR_TL ScrNetFdWatch *scr_net_fdw_freed = NULL;
  * copied before the arm is not delivered to the new registration. */
 static SCR_TL uint64_t scr_net_fdw_batch = 0;
 
-ScrNetFdWatch *scr_net_fd_watch_new(ScrNetFdReady ready, void *ctx) {
+static ScrNetFdWatch *scr_net_fd_watch_new_kind(ScrNetFdReady ready, void *ctx, bool write) {
   ScrNetFdWatch *w = (ScrNetFdWatch *)malloc(sizeof *w);
   if (w == NULL) return NULL;
   w->kind = SCR_NET_K_FD;
   w->fd = -1;
+  w->write = write;
   w->armed_batch = 0;
   w->ready = ready;
   w->ctx = ctx;
@@ -1339,11 +1341,20 @@ ScrNetFdWatch *scr_net_fd_watch_new(ScrNetFdReady ready, void *ctx) {
   return w;
 }
 
+ScrNetFdWatch *scr_net_fd_watch_new(ScrNetFdReady ready, void *ctx) {
+  return scr_net_fd_watch_new_kind(ready, ctx, false);
+}
+
+ScrNetFdWatch *scr_net_fd_watch_new_write(ScrNetFdReady ready, void *ctx) {
+  return scr_net_fd_watch_new_kind(ready, ctx, true);
+}
+
 void scr_net_fd_watch_disarm(ScrNetFdWatch *w) {
   if (w->fd < 0) return;
-  /* The caller keeps this fd open, so remove the read interest explicitly.
+  /* The caller keeps this fd open, so remove the interest explicitly.
    * The close-path helper may rely on close(2) to remove it. */
-  (void)scrp_watch_read(scr_net_poller, w->fd, NULL, false);
+  if (w->write) (void)scrp_watch_write(scr_net_poller, w->fd, NULL, false);
+  else (void)scrp_watch_read(scr_net_poller, w->fd, NULL, false);
   w->fd = -1;
   if (w->prev != NULL) w->prev->next = w->next;
   else scr_net_fdws = w->next;
@@ -1370,7 +1381,9 @@ bool scr_net_fd_watch_arm(ScrNetFdWatch *w, int fd) {
   scr_net_fd_watch_disarm(w);
   scr_net_install();
   if (!scr_net_poller_init()) return false;
-  if (!scrp_watch_read(scr_net_poller, fd, w, true)) return false;
+  if (w->write ? !scrp_watch_write(scr_net_poller, fd, w, true)
+               : !scrp_watch_read(scr_net_poller, fd, w, true))
+    return false;
   w->fd = fd;
   w->armed_batch = scr_net_fdw_batch;
   w->next = scr_net_fdws;
@@ -1407,7 +1420,7 @@ static ScrNetFdWatch **scr_net_fdw_slot(double id) {
   return &scr_net_fdw_slots[i - 1];
 }
 
-double scr_net_fd_watch_open(ScrClosure *ready) {
+static double scr_net_fd_watch_open_kind(ScrClosure *ready, bool write) {
   size_t i = 0;
   while (i < scr_net_fdw_slots_n && scr_net_fdw_slots[i] != NULL) i++;
   if (i == scr_net_fdw_slots_n) {
@@ -1422,13 +1435,21 @@ double scr_net_fd_watch_open(ScrClosure *ready) {
     scr_net_fdw_slots = grown;
     scr_net_fdw_slots_n = n;
   }
-  ScrNetFdWatch *w = scr_net_fd_watch_new(scr_net_fdw_call, ready);
+  ScrNetFdWatch *w = scr_net_fd_watch_new_kind(scr_net_fdw_call, ready, write);
   if (w == NULL) {
     scr_closure_release(ready);
     return 0;
   }
   scr_net_fdw_slots[i] = w;
   return (double)(i + 1);
+}
+
+double scr_net_fd_watch_open(ScrClosure *ready) {
+  return scr_net_fd_watch_open_kind(ready, false);
+}
+
+double scr_net_fd_watch_open_write(ScrClosure *ready) {
+  return scr_net_fd_watch_open_kind(ready, true);
 }
 
 bool scr_net_fd_watch_arm_id(double id, double fd) {

@@ -204,6 +204,11 @@ export declare function probeFire(
  * throws: they have no such registration. */
 export declare function descriptorWatchOpen(ready: () => void): number;
 
+/** Same as `descriptorWatchOpen`, except armed descriptors register writable
+ * readiness (`EVFILT_WRITE` / `EPOLLOUT`) on the event loop's poller. Reuse
+ * `descriptorWatchArm`, `descriptorWatchDisarm`, and `descriptorWatchClose`. */
+export declare function descriptorWatchOpenWrite(ready: () => void): number;
+
 /** Arms `watch` on `fd`; an armed watch keeps the program running. Arming a
  * watch armed on the same descriptor changes nothing; on another descriptor
  * it moves the watch. Returns false when `watch` is not an open watch, `fd`
@@ -722,6 +727,14 @@ export declare function posixWaitFdOrPidExit(
 export declare function posixSignalLatchInstall(): NoThrow<Int32>;
 /** Reads the latched `POSIX_SIG_LATCH_*` signal bitmask (`0..7`), atomically clearing it when `clear !== 0`. Returns bitmask or `-errno`. */
 export declare function posixSignalLatchPoll(clear: Int32): NoThrow<Int32>;
+/** Opens a self-pipe fd-backed async-signal-safe latch for `SIGHUP`, `SIGINT`, and `SIGTERM`. Returns a positive handle or `-errno` (`-EBUSY` if already open). */
+export declare function posixSignalLatchOpen(): NoThrow<Int32>;
+/** Returns the non-blocking `O_CLOEXEC` read file descriptor for an open `posixSignalLatchOpen()` handle, or `-EBADF`. */
+export declare function posixSignalLatchFd(handle: Int32): NoThrow<Int32>;
+/** Drains pending wakeup bytes from an open signal latch fd (`EINTR` capped at 64) and atomically clears and returns the latched `POSIX_SIG_LATCH_*` bitmask (`0..7`), or `-EBADF`. */
+export declare function posixSignalLatchDrain(handle: Int32): NoThrow<Int32>;
+/** Closes an open signal latch handle, restoring prior signal handlers and waiting for in-flight handlers before closing the pipe fds. Returns `0` or `-EBADF`. */
+export declare function posixSignalLatchClose(handle: Int32): NoThrow<Int32>;
 /** Sends `sig` to `pid` (`kill(2)`). Returns `0` or `-errno`. */
 export declare function posixKill(pid: ChildPid, sig: PosixSignal): NoThrow<Int32>;
 /** Clears `FD_CLOEXEC` on `inheritFds[0..inheritCount)` and replaces the current process image via `execv(program, argv)`. Restores original `FD_CLOEXEC` flags and returns `-errno` if `execv` fails. */
