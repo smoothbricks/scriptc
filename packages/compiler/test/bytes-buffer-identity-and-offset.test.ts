@@ -113,8 +113,12 @@ console.log(
       expect(rawMixedI64).toBeDefined();
 
       // emitPtrArgU64 / emitSizeArg must pass full i64 sums (never zext i32 truncation).
-      expect(rawWide).toContain("call ptr @scr_bytes_from_ptr(i64 ");
-      expect(rawWide).not.toContain("zext i32");
+      // Slice past the bo.doneN: block header so the 2-bit element shift zext inside inline byteOffset isn't conflated.
+      const boDoneMatch = /\nbo\.done\d*:/.exec(rawWide!);
+      expect(boDoneMatch).not.toBeNull();
+      const rawWideTail = rawWide!.slice(boDoneMatch!.index);
+      expect(rawWideTail).toContain("call ptr @scr_bytes_from_ptr(i64 ");
+      expect(rawWideTail).not.toContain("zext i32");
 
       // Signed Int32 pointer must zero-extend i32 -> i64 (never fptoui double poison on bit 31).
       expect(rawSignedI32).toContain("zext i32");
@@ -125,14 +129,14 @@ console.log(
       expect(rawMixedI64).toContain("select i1");
       expect(rawMixedI64).not.toContain("fptoui double");
 
-      // Pre-opt IR must already avoid scr_array_buffer_from_bytes, fptosi, and fadd double.
-      expect(rawSame).toContain("@scr_bytes_same_buffer(");
-      expect(rawSame).toContain("@scr_bytes_byte_offset_sz(");
+      // Pre-opt IR must inline buffer-identity and byteOffset checks directly (no runtime calls, no scr_array_buffer_from_bytes, fptosi, or fadd double).
+      expect(rawSame).not.toContain("@scr_bytes_same_buffer(");
+      expect(rawSame).not.toContain("@scr_bytes_byte_offset_sz(");
       expect(rawSame).not.toContain("@scr_array_buffer_from_bytes(");
       expect(rawSame).not.toContain("fptosi");
       expect(rawSame).not.toContain("fadd double");
 
-      expect(rawDiff).toContain("@scr_bytes_same_buffer(");
+      expect(rawDiff).not.toContain("@scr_bytes_same_buffer(");
       expect(rawDiff).not.toContain("@scr_array_buffer_from_bytes(");
 
       // Run LLVM -O2 over standalone non-inlined functions and verify zero FP instructions remain.
@@ -174,17 +178,20 @@ console.log(
       expect(optDiff).toBeDefined();
       expect(optBare).toBeDefined();
 
-      expect(optSame).toContain("@scr_bytes_same_buffer(");
-      expect(optSame).toContain("@scr_bytes_byte_offset_sz(");
+      expect(optSame).not.toContain("@scr_bytes_same_buffer(");
+      expect(optSame).not.toContain("@scr_bytes_byte_offset_sz(");
       expect(optSame).not.toContain("@scr_array_buffer_from_bytes");
+      expect(optSame).not.toMatch(/\bcall\b/);
       expect(optSame).not.toMatch(/\b(?:fptosi|sitofp|uitofp)\b/);
       expect(optSame).not.toContain("fadd double");
 
-      expect(optDiff).toContain("@scr_bytes_same_buffer(");
+      expect(optDiff).not.toContain("@scr_bytes_same_buffer(");
       expect(optDiff).not.toContain("@scr_array_buffer_from_bytes");
+      expect(optDiff).not.toMatch(/\bcall\b/);
       expect(optDiff).not.toMatch(/\b(?:fptosi|sitofp|uitofp)\b/);
 
-      expect(optBare).toContain("@scr_bytes_byte_offset_sz(");
+      expect(optBare).not.toContain("@scr_bytes_byte_offset_sz(");
+      expect(optBare).not.toMatch(/\bcall\b/);
       expect(optBare).not.toMatch(/\b(?:fptosi|sitofp|uitofp)\b/);
     } finally {
       await rm(dir, { recursive: true, force: true });
@@ -471,7 +478,7 @@ console.log(readBox(b) + makeView(0, 0).byteLength);
   });
 
   test.skipIf(process.platform === "win32")(
-    "x.buffer instanceof SharedArrayBuffer / ArrayBuffer lowers zero-alloc via scr_bytes_is_shared and matches runtime semantics",
+    "x.buffer instanceof SharedArrayBuffer / ArrayBuffer lowers inline with zero calls and matches runtime semantics",
     async () => {
       const dir = await mkdtemp(join(tmpdir(), "scriptc-bytes-is-shared-"));
       try {
@@ -528,14 +535,16 @@ console.log(
         const fnAb = ll.match(/define internal i32 @sc_(?:b)?f_isAbDv\.i32\([\s\S]*?\n\}/)?.[0];
         expect(fnSab).toBeDefined();
         expect(fnAb).toBeDefined();
-        expect(fnSab).toContain("@scr_bytes_is_shared(");
+        expect(fnSab).not.toContain("@scr_bytes_is_shared(");
         expect(fnSab).not.toContain("@scr_array_buffer_from_bytes");
         expect(fnSab).not.toContain("@scr_shared_array_buffer_is");
         expect(fnSab).not.toContain("@scr_trap");
-        expect(fnAb).toContain("@scr_bytes_is_shared(");
+        expect(fnSab).not.toMatch(/\bcall\b/);
+        expect(fnAb).not.toContain("@scr_bytes_is_shared(");
         expect(fnAb).not.toContain("@scr_array_buffer_from_bytes");
         expect(fnAb).not.toContain("@scr_array_buffer_is");
         expect(fnAb).not.toContain("@scr_trap");
+        expect(fnAb).not.toMatch(/\bcall\b/);
 
         const exeRes = await compile(entry, {
           outDir: dir,

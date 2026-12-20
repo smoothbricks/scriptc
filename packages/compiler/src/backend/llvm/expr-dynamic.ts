@@ -33,6 +33,7 @@ import { JS_BITS, JS_TAGS } from "./jsval-encoding.js";
 import { LlvmUnsupportedError } from "./unsupported.js";
 import type { LlvmEmitterContext, ExprOf, LlValue } from "./expr-context.js";
 import { emitUnionWiden } from "./expr-records.js";
+import { emitBytesSameBuffer } from "./expr-bytes.js";
 import { emitJsIcLiteralMember, emitJsIcMethod, jsIcMethods } from "./js-ic.js";
 import { jsImmediates } from "./jsval.js";
 import { jsIcLiteralKey } from "../../ir/js-ic.js";
@@ -966,13 +967,7 @@ export function emitDynamicExpr(
         isPureBytesReceiver(e.right.receiver)
       ) {
         const inputs = emitBorrowedInputs(host, [e.left.receiver, e.right.receiver]);
-        host.declare(
-          `declare zeroext i1 @scr_bytes_same_buffer(ptr, ptr) nounwind willreturn memory(read)`,
-        );
-        const eq = B.tmp();
-        B.line(
-          `${eq} = call zeroext i1 @scr_bytes_same_buffer(ptr ${inputs[0]!.name}, ptr ${inputs[1]!.name})`,
-        );
+        const eq = emitBytesSameBuffer(host, inputs[0]!.name, inputs[1]!.name);
         if (!e.negated) return { name: eq, type: e.type };
         const neg = B.tmp();
         B.line(`${neg} = xor i1 ${eq}, true`);
