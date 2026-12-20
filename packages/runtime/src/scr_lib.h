@@ -1171,6 +1171,14 @@ uint64_t scr_posix_pipe_cloexec_raw_u64(void);
 double scr_posix_writev2_raw(double fd, ScrBytes *a, double a_off, double a_len,
                              ScrBytes *b, double b_off, double b_len);
 double scr_posix_setsockopt_timeval_ms_raw(double fd, double kind, double timeout_ms);
+double scr_posix_statfs_raw(double fd, ScrBytes *out4_f64);
+double scr_posix_fstatat_raw(double dir_fd, ScrStr *rel_path, ScrBytes *out3_f64);
+double scr_posix_fchmodat_raw(double dir_fd, ScrStr *rel_path, double mode);
+double scr_posix_renameat_raw(double old_dir_fd, ScrStr *old_rel, double new_dir_fd,
+                              ScrStr *new_rel);
+double scr_posix_spawn_dup2_raw(ScrStr *program, ScrBytes *argv_nul, double argv_count,
+                                ScrBytes *env_nul, double env_count, ScrBytes *dup_pairs,
+                                double pair_count);
 uint64_t scr_posix_openpt_raw(void);
 
 #endif /* SCR_LIB_H */

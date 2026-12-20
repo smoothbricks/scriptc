@@ -804,4 +804,26 @@ export declare function posixSetsockoptTimevalMsRaw(
   kind: Int32,
   timeoutMs: Int32,
 ): NoThrow<Int32>;
+export declare function posixStatfsRaw(fd: Int32, out4F64: Float64Array): NoThrow<Int32>;
+export declare function posixFstatatRaw(
+  dirFd: Int32,
+  relPath: string,
+  out3F64: Float64Array,
+): NoThrow<Int32>;
+export declare function posixFchmodatRaw(dirFd: Int32, relPath: string, mode: Int32): NoThrow<Int32>;
+export declare function posixRenameatRaw(
+  oldDirFd: Int32,
+  oldRel: string,
+  newDirFd: Int32,
+  newRel: string,
+): NoThrow<Int32>;
+export declare function posixSpawnDup2Raw(
+  program: string,
+  argvNul: Uint8Array,
+  argvCount: Int32,
+  envNul: Uint8Array,
+  envCount: Int32,
+  dupPairs: Int32Array,
+  pairCount: Int32,
+): NoThrow<Int32>;
 export declare function posixOpenptRaw(): NoThrow<UInt64>;

@@ -93,5 +93,10 @@ export const posixNeverThrow: readonly IrLibFn[] = [
   "posix.pipeCloexecRaw",
   "posix.writev2Raw",
   "posix.setsockoptTimevalMsRaw",
+  "posix.statfsRaw",
+  "posix.fstatatRaw",
+  "posix.fchmodatRaw",
+  "posix.renameatRaw",
+  "posix.spawnDup2Raw",
   "posix.openptRaw",
 ];
