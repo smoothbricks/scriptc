@@ -1547,6 +1547,31 @@ export const BOUNDED_BIGINT_LIB_CALLS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "bigint.dataViewGet",
   "bigint.dataViewSet",
 ]);
+
+/** Raw POSIX leaf syscalls (`@scriptc/experimental`) that never throw, take
+ * no script callback, and cannot reenter scriptc code. Keeping them bounded
+ * prevents `stackCheckGraph` from adding a spurious reentry cycle and stack
+ * guard (`SC7001`) when a `NoThrow` wrapper is stored in an object literal or
+ * interface method. */
+export const BOUNDED_POSIX_LIB_CALLS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
+  "posix.fsyncRaw",
+  "posix.unlinkatRaw",
+  "posix.mkdiratRaw",
+  "posix.openatRaw",
+  "posix.cloneFileRaw",
+  "posix.renameNoReplaceRaw",
+  "posix.pwriteSync",
+  "posix.mlockRaw",
+  "posix.munlockRaw",
+  "posix.madviseDontDumpRaw",
+  "posix.explicitBzero",
+  "posix.getentropyRaw",
+  "posix.monotonicNs",
+  "posix.openptRaw",
+  "posix.pollFds",
+  "posix.read",
+  "posix.close",
+]);
 /** Array methods that can call back into scriptc code (a comparator, or
  * element string conversion). */
 const UNBOUNDED_ARR_METHODS: ReadonlySet<string> = new Set(["sortValues", "sortDense", "join"]);
@@ -1604,7 +1629,11 @@ export function boundedNode(rec: IrExpr | IrStmt): boolean {
       // program (or a dynamically typed alias it passed the stream through)
       // can replace with code that writes again. That re-entry edge keeps
       // the stack check on a recursive writer or hook cycle.
-      return rec.fn.startsWith("math.") || BOUNDED_BIGINT_LIB_CALLS.has(rec.fn);
+      return (
+        rec.fn.startsWith("math.") ||
+        BOUNDED_BIGINT_LIB_CALLS.has(rec.fn) ||
+        BOUNDED_POSIX_LIB_CALLS.has(rec.fn)
+      );
     case "intrinsic":
       // A module binding read before its declaration ran only throws. A USDT
       // probe site is a linker-patched instruction: it runs no script code,
