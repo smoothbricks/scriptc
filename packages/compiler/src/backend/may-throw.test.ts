@@ -1,4 +1,8 @@
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "vitest";
+import { compile } from "../index.js";
 import {
   BIGINT_T,
   BOOL,
@@ -15,7 +19,13 @@ import {
   type IrType,
 } from "../ir/ir.js";
 import { extendContractsForClones, stripCloneSuffix } from "../ir/clone-contracts.js";
-import { completesNormally, computeMayThrow } from "./may-throw.js";
+import {
+  BOUNDED_POSIX_LIB_CALLS,
+  boundedNode,
+  completesNormally,
+  computeMayThrow,
+  stackCheckedFunctions,
+} from "./may-throw.js";
 
 const loc = { file: "tdz.ts", start: 0, end: 1 };
 const value: IrExpr = { kind: "numLit", value: 1, type: F64, loc };
@@ -1074,4 +1084,93 @@ test("fallibleAlloc marks allocating functions as throwing while keeping pure fu
     "allocBytes",
     "caller",
   ]);
+});
+
+test("BOUNDED_POSIX_LIB_CALLS keeps NoThrow raw POSIX wrappers free of reentry stack guards", async () => {
+  for (const name of BOUNDED_POSIX_LIB_CALLS) {
+    expect(boundedNode({ kind: "libCall", fn: name, args: [], type: F64, loc })).toBe(true);
+  }
+  expect(
+    boundedNode({ kind: "libCall", fn: "posix.spawnInheriting", args: [], type: F64, loc }),
+  ).toBe(false);
+  expect(boundedNode({ kind: "libCall", fn: "posix.execReplace", args: [], type: F64, loc })).toBe(
+    false,
+  );
+
+  // Direct IR check: a rawFsync wrapper does not pull itself onto the stack-guard cycle.
+  const rawFsyncFn = fn(
+    "rawFsync",
+    [
+      {
+        kind: "return",
+        value: { kind: "libCall", fn: "posix.fsyncRaw", args: [], type: F64, loc },
+        loc,
+      },
+    ],
+    [],
+  );
+  const caller = fn("makePort", [exprStmt(closureOf("rawFsync"))], []);
+  expect(stackCheckedFunctions(moduleWith(caller, rawFsyncFn)).has("rawFsync")).toBe(false);
+
+  // End-to-end compile check: NoThrow rawFsync/rawUnlinkat/rawMkdirat used inside
+  // an object-literal/interface port method pass with zero SC7001.
+  const repoRoot = join(import.meta.dirname, "../../../..");
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-bounded-posix-nothrow-"));
+  try {
+    const scopeDir = join(dir, "node_modules", "@scriptc");
+    await mkdir(scopeDir, { recursive: true });
+    await symlink(join(repoRoot, "packages", "types"), join(scopeDir, "types"), "dir");
+    await symlink(
+      join(repoRoot, "packages", "experimental"),
+      join(scopeDir, "experimental"),
+      "dir",
+    );
+    const entry = join(dir, "main.ts");
+    await writeFile(
+      entry,
+      `import { posixFsyncRaw, posixMkdiratRaw, posixUnlinkatRaw } from "@scriptc/experimental";
+import type { Int32, NoThrow } from "@scriptc/types";
+
+export interface FsPort {
+  fsync(fd: number, fullSync: number): number;
+  unlinkat(dirFd: number, relPath: string, flags: number): number;
+  mkdirat(dirFd: number, relPath: string, mode: number): number;
+}
+
+export function rawFsync(fd: Int32, fullSync: Int32): NoThrow<Int32> {
+  return posixFsyncRaw(fd, fullSync) | 0;
+}
+
+export function rawUnlinkat(dirFd: Int32, relPath: string, flags: Int32): NoThrow<Int32> {
+  return posixUnlinkatRaw(dirFd, relPath, flags) | 0;
+}
+
+export function rawMkdirat(dirFd: Int32, relPath: string, mode: Int32): NoThrow<Int32> {
+  return posixMkdiratRaw(dirFd, relPath, mode) | 0;
+}
+
+export function makePort(): FsPort {
+  return {
+    fsync: (fd: number, fullSync: number) => rawFsync(fd | 0, fullSync | 0),
+    unlinkat: (dirFd: number, relPath: string, flags: number) =>
+      rawUnlinkat(dirFd | 0, relPath, flags | 0),
+    mkdirat: (dirFd: number, relPath: string, mode: number) =>
+      rawMkdirat(dirFd | 0, relPath, mode | 0),
+  };
+}
+`,
+    );
+    const res = await compile(entry, {
+      outDir: dir,
+      outPath: join(dir, "main.ll"),
+      outputKind: "llvm",
+      keepExports: true,
+    });
+    expect(
+      res.ok,
+      res.ok ? "" : res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+    ).toBe(true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
