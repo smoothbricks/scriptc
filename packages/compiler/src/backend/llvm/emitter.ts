@@ -3942,6 +3942,7 @@ export class LlEmitter {
         (t) => this.isTreeValue(t),
         this.borrowedReturns,
         options.boxedUnions,
+        this.keepExports,
       );
       for (const [id, layout] of layouts) this.recordUnionLayouts.set(id, layout);
       for (const [name, abi] of int32AbisMap) {
@@ -12026,31 +12027,41 @@ export class LlEmitter {
     }
   }
 
-  /** Kept exports whose proven facts opt into an external destination-slot
-   * entry (`<name>$scr_into`) and whose record result can be written
-   * directly into caller-provided record storage. Ineligible shapes or
-   * bodies fail closed by emitting no entry. */
+  /** Kept exports eligible for an external destination-slot entry
+   * (`<name>$scr_into`): closed records whose proven facts opt in via
+   * `exportInto: true`, scalar-only unboxed closed record unions under
+   * `--keep-exports`, and pointer-bearing unboxed closed record unions that
+   * explicitly opt in via `exportInto: true`. Ineligible shapes or bodies
+   * fail closed by emitting no entry. */
   private planExportIntoFunctions(): ReadonlySet<string> {
     const out = new Set<string>();
-    if (!this.keepExports || this.factsIndex === null) return out;
+    if (!this.keepExports) return out;
     for (const fn of this.mod.functions) {
       if (!this.exportedFunctions.has(fn.name)) continue;
-      if (fn.returnType.kind !== "record") continue;
-      if (!this.fnByName.has(resultEntryName(fn.name))) continue;
-      const facts = this.factsIndex.functionFor(fn);
-      if (facts?.exportInto !== true) continue;
-      const shapeId = fn.returnType.shapeId;
-      const shape = this.recordsById.get(shapeId);
-      if (
-        shape === undefined ||
-        shape.indexValue !== undefined ||
-        shape.freezable === true ||
-        this.publishedTypes?.recordGuarded(shapeId) === true ||
-        this.shapeHost.tracedShapes.has(`record:${shapeId}`) ||
-        this.shapeHost.recordViews?.partialTargets.has(shapeId) === true
-      )
+      if (fn.returnType.kind === "record") {
+        if (this.factsIndex === null) continue;
+        if (!this.fnByName.has(resultEntryName(fn.name))) continue;
+        const facts = this.factsIndex.functionFor(fn);
+        if (facts?.exportInto !== true) continue;
+        const shapeId = fn.returnType.shapeId;
+        const shape = this.recordsById.get(shapeId);
+        if (
+          shape === undefined ||
+          shape.indexValue !== undefined ||
+          shape.freezable === true ||
+          this.publishedTypes?.recordGuarded(shapeId) === true ||
+          this.shapeHost.tracedShapes.has(`record:${shapeId}`) ||
+          this.shapeHost.recordViews?.partialTargets.has(shapeId) === true
+        )
+          continue;
+        out.add(fn.name);
         continue;
-      out.add(fn.name);
+      }
+      const layout = this.int32Abis.get(fn.name)?.recordUnion;
+      if (fn.returnType.kind === "union" && layout !== undefined) {
+        if (layout.hasPtrs && this.factsIndex?.functionFor(fn)?.exportInto !== true) continue;
+        out.add(fn.name);
+      }
     }
     return out;
   }

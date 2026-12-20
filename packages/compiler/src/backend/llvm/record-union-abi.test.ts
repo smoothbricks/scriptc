@@ -1,15 +1,25 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
-import { compile, deserializeModule } from "../../index.js";
+import { compile, compileC, deserializeModule } from "../../index.js";
 import { validateModule } from "../../ir/validate.js";
 import { emitLlvmModule, type LlvmTargetOptions } from "./emitter.js";
 
-async function llvmFor(source: string, options?: LlvmTargetOptions): Promise<string> {
+const repoRoot = join(import.meta.dirname, "../../../../..");
+
+async function llvmFor(
+  source: string,
+  options?: LlvmTargetOptions & { withTypes?: boolean },
+): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-record-union-abi-"));
   try {
+    if (options?.withTypes) {
+      const scopeDir = join(dir, "node_modules", "@scriptc");
+      await mkdir(scopeDir, { recursive: true });
+      await symlink(join(repoRoot, "packages", "types"), join(scopeDir, "types"), "dir");
+    }
     const entry = join(dir, "main.ts");
     const output = join(dir, "main.ir.json");
     await writeFile(entry, source);
@@ -529,6 +539,216 @@ console.log(runLabel(3));
       true,
     );
     expect(execFileSync(binOut, { encoding: "utf8" }).trim()).toBe("iv:3..8");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("caller-less keepExports closed Ok|Err union emits unboxed .i32 and $scr_into with zero heap allocs", async () => {
+  const src = `import type { CheckFree, Int32, NoThrow } from "@scriptc/types";
+
+export type RegResult =
+  | { readonly ok: true; readonly value: number }
+  | { readonly ok: false; readonly error: number };
+
+export function checkPlain(x: number): RegResult {
+  if (x < 0) return { ok: false, error: -x };
+  return { ok: true, value: x * 2 };
+}
+
+export function checkInt32(x: Int32): CheckFree<NoThrow<RegResult>> {
+  if (x < 0) return { ok: false, error: 22 };
+  return { ok: true, value: x + 1 };
+}
+`;
+  const llvm = await llvmFor(src, { keepExports: true, withTypes: true });
+
+  // Plain number param: caller-less export still unboxes .i32 and $scr_into.
+  const plainI32 = findFn(
+    llvm,
+    /^define internal \{ i32, i32, i64 \} @sc_f_checkPlain\.i32\([^\n]*\{[^]*?^}/m,
+  );
+  expect(plainI32).not.toMatch(/@sc_rnew_|@calloc|@scr_alloc/);
+  const plainInto = findFn(
+    llvm,
+    /^define void @"checkPlain\$scr_into"\(double %a0, ptr %dst\)[^\n]*\{[^]*?^}/m,
+  );
+  expect(plainInto).toContain("call { i32, i32, i64 } @sc_f_checkPlain.i32(");
+  expect(plainInto).not.toMatch(/@sc_rnew_|@calloc|@scr_alloc/);
+  const plainExt = findFn(llvm, /^define ptr @checkPlain\(double %a0\)[^\n]*\{[^]*?^}/m);
+  expect(plainExt).toContain("call ptr @sc_f_checkPlain(");
+
+  // Int32 param + CheckFree<NoThrow<RegResult>>: caller-less export unboxes too.
+  const i32Entry = findFn(
+    llvm,
+    /^define internal \{ i32, i32, i64 \} @sc_f_checkInt32\.i32\([^\n]*\{[^]*?^}/m,
+  );
+  expect(i32Entry).not.toMatch(/@sc_rnew_|@calloc|@scr_alloc/);
+  const i32Into = findFn(
+    llvm,
+    /^define void @"checkInt32\$scr_into"\(i32 %a0, ptr %dst\)[^\n]*\{[^]*?^}/m,
+  );
+  expect(i32Into).toContain("call { i32, i32, i64 } @sc_f_checkInt32.i32(");
+  expect(i32Into).not.toMatch(/@sc_rnew_|@calloc|@scr_alloc/);
+  const i32Ext = findFn(llvm, /^define ptr @checkInt32\(i32 %a0\)[^\n]*\{[^]*?^}/m);
+  expect(i32Ext).toContain("call ptr @sc_f_checkInt32(");
+});
+
+test("keepExports closed Ok|Err union with internal caller and union param emits unboxed .i32 and $scr_into", async () => {
+  const src = `
+export type RegResult =
+  | { readonly ok: true; readonly value: number }
+  | { readonly ok: false; readonly error: number };
+
+export function checkOne(x: number): RegResult {
+  if (x < 0) return { ok: false, error: -x };
+  return { ok: true, value: x + 10 };
+}
+
+export function chain(prev: RegResult, delta: number): RegResult {
+  if (!prev.ok) return { ok: false, error: prev.error };
+  return { ok: true, value: prev.value + delta };
+}
+
+export function driver(n: number): number {
+  let acc = 0;
+  for (let i = -1; i < n; i++) {
+    const r = checkOne(i);
+    const c = chain(r, 1);
+    if (c.ok) acc += c.value;
+    else acc -= c.error;
+  }
+  return acc;
+}
+`;
+  const llvm = await llvmFor(src, { keepExports: true });
+
+  const checkI32 = findFn(
+    llvm,
+    /^define internal \{ i32, i32, i64 \} @sc_f_checkOne\.i32\([^\n]*\{[^]*?^}/m,
+  );
+  expect(checkI32).not.toMatch(/@sc_rnew_|@calloc|@scr_alloc/);
+  const checkInto = findFn(
+    llvm,
+    /^define void @"checkOne\$scr_into"\(double %a0, ptr %dst\)[^\n]*\{[^]*?^}/m,
+  );
+  expect(checkInto).toContain("call { i32, i32, i64 } @sc_f_checkOne.i32(");
+  expect(checkInto).not.toMatch(/@sc_rnew_|@calloc|@scr_alloc/);
+
+  const chainInto = findFn(
+    llvm,
+    /^define void @"chain\$scr_into"\(ptr %a0, double %a1, ptr %dst\)[^\n]*\{[^]*?^}/m,
+  );
+  expect(chainInto).toMatch(/call \{ i32, i32, i64 \} @sc_b?f_chain\.i32\(\{ i32, i32, i64 \} /);
+  expect(chainInto).not.toMatch(/@sc_rnew_|@calloc|@scr_alloc|@sc_release_|@sc_retain_/);
+
+  const driver = findFn(llvm, /^define internal double @sc_f_driver(?:\.i32)?\([^\n]*\{[^]*?^}/m);
+  expect(driver).toContain("call { i32, i32, i64 } @sc_f_checkOne.i32(");
+  expect(driver).not.toMatch(/@sc_rnew_|@calloc|@scr_alloc/);
+});
+
+test("pointer-bearing closed Ok|Err union unboxes .i32 without caller and withholds $scr_into without facts.exportInto", async () => {
+  const src = `
+export type MsgResult =
+  | { readonly ok: true; readonly value: string }
+  | { readonly ok: false; readonly error: number };
+
+export function parseMsg(x: number): MsgResult {
+  if (x < 0) return { ok: false, error: -x };
+  return { ok: true, value: "ok" };
+}
+`;
+  const withoutFacts = await llvmFor(src, { keepExports: true });
+  const msgI32 = findFn(
+    withoutFacts,
+    /^define internal \{ i32, i32, i64, ptr \} @sc_f_parseMsg\.i32\([^\n]*\{[^]*?^}/m,
+  );
+  expect(msgI32).not.toMatch(/@sc_rnew_|@calloc|@scr_alloc/);
+  expect(withoutFacts).not.toContain('define void @"parseMsg$scr_into"(');
+});
+
+test("compiled record-union <name>$scr_into writes exact register-struct layout with zero heap allocs", async () => {
+  const src = `
+export type RegResult =
+  | { readonly ok: true; readonly value: number }
+  | { readonly ok: false; readonly error: number };
+
+export function check(x: number): RegResult {
+  if (x < 0) return { ok: false, error: -x };
+  return { ok: true, value: x * 3 + 1 };
+}
+`;
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-record-union-into-native-"));
+  try {
+    const entry = join(dir, "main.ts");
+    const objOut = join(dir, "mod.o");
+    const cPath = join(dir, "harness.c");
+    const binOut = join(dir, "harness");
+    await writeFile(entry, src);
+    const res = await compile(entry, {
+      outDir: dir,
+      outPath: objOut,
+      outputKind: "obj",
+      keepExports: true,
+    });
+    expect(res.ok, res.ok ? "" : res.diagnostics.map((d) => d.message).join("\n")).toBe(true);
+    const cSrc = `
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define STR1(x) #x
+#define STR(x) STR1(x)
+#define LABEL(p, n) STR(p) n
+typedef struct { int32_t tag; int32_t bools; uint64_t payload; } RegResult;
+extern void check_into(double x, RegResult *dst) __asm__(LABEL(__USER_LABEL_PREFIX__, "check$scr_into"));
+static double bits_to_f64(uint64_t bits) { double d; memcpy(&d, &bits, sizeof(d)); return d; }
+int main(void) {
+  RegResult ok = {99, 99, 99};
+  RegResult err = {99, 99, 99};
+  check_into(4.0, &ok);
+  check_into(-7.0, &err);
+  if (ok.tag != 0 || (ok.bools & 1) != 1 || bits_to_f64(ok.payload) != 13.0) {
+    fprintf(stderr, "bad ok: tag=%d bools=%d val=%f\\n", ok.tag, ok.bools, bits_to_f64(ok.payload));
+    return 1;
+  }
+  if (err.tag != 1 || (err.bools & 1) != 0 || bits_to_f64(err.payload) != 7.0) {
+    fprintf(stderr, "bad err: tag=%d bools=%d err=%f\\n", err.tag, err.bools, bits_to_f64(err.payload));
+    return 2;
+  }
+  puts("ok");
+  return 0;
+}
+`;
+    await writeFile(cPath, cSrc);
+    await compileC({ cPath, outPath: binOut, linkInputs: [objOut] });
+    expect(execFileSync(binOut, { encoding: "utf8" }).trim()).toBe("ok");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Int32 lane inside a closed record union remains rejected with SC7006", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-record-union-int32-sc7006-"));
+  try {
+    const scopeDir = join(dir, "node_modules", "@scriptc");
+    await mkdir(scopeDir, { recursive: true });
+    await symlink(join(repoRoot, "packages", "types"), join(scopeDir, "types"), "dir");
+    const entry = join(dir, "main.ts");
+    await writeFile(
+      entry,
+      `import type { Int32 } from "@scriptc/types";
+export type Bad = { readonly ok: true; readonly value: Int32 } | { readonly ok: false; readonly error: Int32 };
+export function check(x: Int32): Bad { return { ok: true, value: x }; }
+`,
+    );
+    const res = await compile(entry, {
+      outDir: dir,
+      outPath: join(dir, "main.ll"),
+      outputKind: "llvm",
+      keepExports: true,
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.diagnostics.map((d) => d.code)).toContain("SC7006");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

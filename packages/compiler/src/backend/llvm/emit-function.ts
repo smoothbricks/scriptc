@@ -90,8 +90,12 @@ import { InternalCompilerError } from "../../errors.js";
 import { classEnvironmentIndex } from "./classes.js";
 import { FN_ATTRS, boxNewCall, releaseSym, retainSym, traceArg, vAdapters } from "./shapes.js";
 import type { LlValue } from "./expr-context.js";
-import { INT32_ABI_SUFFIX, SCALAR_UNION_RESULT } from "./int32-abi.js";
-import { findUnboxedRecordUnionLocals, type RecordUnionLayout } from "./record-union-abi.js";
+import { INT32_ABI_SUFFIX, SCALAR_UNION_RESULT, type Int32Abi } from "./int32-abi.js";
+import {
+  findUnboxedRecordUnionLocals,
+  unboxRecordUnion,
+  type RecordUnionLayout,
+} from "./record-union-abi.js";
 import { llvmCommentText, f64Lit } from "./common.js";
 import { EXPORT_INTO_SUFFIX, RESULT_ENTRY_PREFIX, resultEntryName } from "./record-results.js";
 import { SHAPE_WORD_INDEX, type PointerUnion } from "./nullable-unions.js";
@@ -2197,6 +2201,23 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         intoLines.push(`  ret void`);
       }
       body += `\ndefine void @"${fn.name}${EXPORT_INTO_SUFFIX}"(${intoExtParams.join(", ")}) ${FN_ATTRS} {\nentry:\n${intoLines.join("\n")}\n}`;
+    } else if (
+      emitter.exportIntoFunctions.has(fn.name) &&
+      fn.returnType.kind === "union" &&
+      int32Abi?.recordUnion !== undefined
+    ) {
+      body += emitRecordUnionExportInto(
+        emitter,
+        fn,
+        symbol,
+        int32Abi,
+        int32Abi.recordUnion,
+        borrowed,
+        extParamIsI32,
+        extParamIsI64,
+        extParams,
+        wasmUncaughtCheck,
+      );
     }
     // An export that returns a program class hands its caller the instance
     // with its own reference; later exports borrow it (their wrappers call
@@ -2229,6 +2250,124 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   return slot.size > 0 && slot.size !== borrowed.size
     ? body + "\n" + emitter.emitOwnedCallAdapter(fn, borrowed, slot)
     : body;
+}
+
+/** Emit `<name>$scr_into(...params, ptr %dst)` for a kept export returning an
+ * unboxed discriminated-record union, calling the internal `.i32` register-struct
+ * entry and storing each slot directly into `%dst` with zero heap allocation. */
+function emitRecordUnionExportInto(
+  emitter: LlEmitter,
+  fn: IrFunction,
+  symbol: string,
+  int32Abi: Int32Abi,
+  layout: RecordUnionLayout,
+  borrowed: ReadonlySet<number> | undefined,
+  extParamIsI32: readonly boolean[],
+  extParamIsI64: readonly boolean[],
+  extParams: readonly string[],
+  wasmUncaughtCheck: boolean,
+): string {
+  const B = new BlockBuilder();
+  const savedB = emitter.B;
+  const savedUnion = emitter.currentUnionResult;
+  const savedRecordUnion = emitter.currentRecordUnionLayout;
+  const savedInt32 = emitter.currentInt32Result;
+  const savedUInt64 = emitter.currentUInt64Result;
+  const savedTry = emitter.tryStack;
+  const savedScopes = emitter.scopes;
+  const savedFrames = emitter.frames;
+  emitter.B = B;
+  emitter.currentUnionResult = false;
+  emitter.currentRecordUnionLayout = null;
+  emitter.currentInt32Result = false;
+  emitter.currentUInt64Result = false;
+  emitter.tryStack = [];
+  emitter.scopes = [];
+  emitter.frames = [];
+  try {
+    if (emitter.wasmFreestanding) {
+      B.line("call void @__scriptc_wasm_ensure_init()");
+    }
+    const callArgs: string[] = [];
+    fn.params.forEach((p, index) => {
+      if (p.byRef !== undefined) {
+        callArgs.push(`ptr %a${index}`);
+        return;
+      }
+      const isI32 = extParamIsI32[index] === true;
+      const isU64 = extParamIsI64[index] === true;
+      const ruLayout = int32Abi.recordUnionParams?.[index];
+      if (ruLayout != null) {
+        // `unboxRecordUnion` only peeks the tag and loads scalar lanes (zero RC);
+        // the caller keeps ownership of `%a${index}`.
+        const unboxed = unboxRecordUnion(emitter, `%a${index}`, ruLayout);
+        callArgs.push(`${ruLayout.llType} ${unboxed}`);
+        return;
+      }
+      if (!isI32 && !isU64 && isRefCounted(p.type) && borrowed?.has(index) !== true) {
+        if (emitter.llType(p.type) === "ptr") {
+          const some = B.tmp();
+          const own = B.newLabel(`a${index}.own`);
+          const lent = B.newLabel(`a${index}.lent`);
+          B.line(`${some} = icmp ne ptr %a${index}, null`);
+          B.condBr(some, own, lent);
+          B.startBlock(own);
+          B.line(`call ptr ${retainSym(emitter.shapeHost, p.type)}(ptr %a${index})`);
+          B.br(lent);
+          B.startBlock(lent);
+        }
+      }
+      if (isI32) {
+        if (int32Abi.params[index]) {
+          callArgs.push(`i32 %a${index}`);
+        } else {
+          const widened = B.tmp();
+          B.line(`${widened} = sitofp i32 %a${index} to double`);
+          callArgs.push(`double ${widened}`);
+        }
+      } else if (isU64) {
+        callArgs.push(`i64 %a${index}`);
+      } else {
+        callArgs.push(`${emitter.llType(p.type)} %a${index}`);
+      }
+    });
+    const targetSym = `${symbol}${INT32_ABI_SUFFIX}`;
+    const agg = B.tmp();
+    B.line(`${agg} = call ${layout.llType} @${targetSym}(${callArgs.join(", ")})`);
+    if (wasmUncaughtCheck) {
+      const pend = B.tmp();
+      const trap = B.newLabel("exc.uncaught");
+      const ok = B.newLabel("exc.ok");
+      for (const line of emitter.pendingTestLines(pend)) B.line(line.trim());
+      B.condBr(pend, trap, ok);
+      B.startBlock(trap);
+      B.line("call void @scr_exc_clear() cold");
+      B.terminate("unreachable");
+      B.startBlock(ok);
+    }
+    const elemTypes: string[] = ["i32"];
+    if (layout.hasBools) elemTypes.push("i32");
+    for (let i = 0; i < layout.scalar64Count; i++) elemTypes.push("i64");
+    for (let i = 0; i < layout.ptrCount; i++) elemTypes.push("ptr");
+    for (let i = 0; i < elemTypes.length; i++) {
+      const val = B.tmp();
+      const ptr = B.tmp();
+      B.line(`${val} = extractvalue ${layout.llType} ${agg}, ${i}`);
+      B.line(`${ptr} = getelementptr inbounds ${layout.llType}, ptr %dst, i32 0, i32 ${i}`);
+      B.line(`store ${elemTypes[i]} ${val}, ptr ${ptr}`);
+    }
+    B.terminate("ret void");
+  } finally {
+    emitter.B = savedB;
+    emitter.currentUnionResult = savedUnion;
+    emitter.currentRecordUnionLayout = savedRecordUnion;
+    emitter.currentInt32Result = savedInt32;
+    emitter.currentUInt64Result = savedUInt64;
+    emitter.tryStack = savedTry;
+    emitter.scopes = savedScopes;
+    emitter.frames = savedFrames;
+  }
+  return `\ndefine void @"${fn.name}${EXPORT_INTO_SUFFIX}"(${[...extParams, "ptr %dst"].join(", ")}) ${FN_ATTRS} {\n${B.render()}\n}`;
 }
 
 /** Per-generator-function machinery — the async scaffolding's lazy
