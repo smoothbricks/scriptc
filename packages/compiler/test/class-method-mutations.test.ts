@@ -211,3 +211,36 @@ console.log(lamp.toggle());
   // The method has a slot the write can replace, which calls consult.
   expect(await callersOf(source, "%Lamp.toggle")).toContain("%method.value:%Lamp.toggle");
 });
+
+test("a branded numeric index store into a typed array leaves method calls direct", async () => {
+  const source = `
+type TraceOrdinal = number & { readonly __brand: "TraceOrdinal" };
+class Counter {
+  n = 0;
+  tick(): number { return ++this.n; }
+}
+const counter = new Counter();
+const marks = new Uint8Array(8);
+const ord = (process.argv.length & 7) as TraceOrdinal;
+marks[ord] = 1;
+console.log(counter.tick(), marks[ord]);
+`;
+  expect(await callersOf(source, "%dyn.class.properties")).toEqual([]);
+});
+
+test("a union of branded number and string index store keeps checked dispatch", async () => {
+  const source = `
+type TraceOrdinal = number & { readonly __brand: "TraceOrdinal" };
+class Counter {
+  n = 0;
+  tick(): number { return ++this.n; }
+}
+const counter = new Counter();
+const view: {} = counter;
+const slots: Record<string, string> = view;
+const key: TraceOrdinal | string = process.argv.length > 0 ? (0 as TraceOrdinal) : "tick";
+slots[key] = "replaced";
+console.log(counter.tick());
+`;
+  expect(await callersOf(source, "%Counter.tick")).toContain("%method.value:%Counter.tick");
+});
