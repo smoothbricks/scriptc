@@ -1,0 +1,178 @@
+import { expect, test } from "vitest";
+import { contractLocKey, type ContractAnnotations } from "../frontend/contract-types.js";
+import type { IrFunction, IrModule, SrcLoc } from "../ir/ir.js";
+import { checkContracts } from "./check.js";
+
+const F64 = { kind: "f64" } as const;
+const DYN = { kind: "dyn" } as const;
+const VOID = { kind: "void" } as const;
+const UNDEF = { kind: "undefinedT" } as const;
+
+const UNRELATED_FILE = "inference.ts";
+const UNRELATED_TEXT = "export const x = platforms.values().next().value;\n";
+const UNRELATED_LOC: SrcLoc = {
+  file: UNRELATED_FILE,
+  start: UNRELATED_TEXT.indexOf("platforms"),
+  end: UNRELATED_TEXT.indexOf(";"),
+};
+
+const TARGET_FILE = "target.ts";
+const TARGET_TEXT =
+  "export function work(bLen: Int32): void {}\nexport function reset(initialLsn = 0): NoThrow<void> { dynFn(); }\n";
+const BLEN_LOC: SrcLoc = {
+  file: TARGET_FILE,
+  start: TARGET_TEXT.indexOf("bLen"),
+  end: TARGET_TEXT.indexOf("bLen") + 4,
+};
+const WORK_LOC: SrcLoc = {
+  file: TARGET_FILE,
+  start: TARGET_TEXT.indexOf("export function work"),
+  end: TARGET_TEXT.indexOf("{}"),
+};
+const RESET_LOC: SrcLoc = {
+  file: TARGET_FILE,
+  start: TARGET_TEXT.indexOf("export function reset"),
+  end: TARGET_TEXT.indexOf("dynFn"),
+};
+const INIT_LSN_LOC: SrcLoc = {
+  file: TARGET_FILE,
+  start: TARGET_TEXT.indexOf("initialLsn"),
+  end: TARGET_TEXT.indexOf("initialLsn") + "initialLsn".length,
+};
+
+test("SC7002 and SC7001 from %dyn.* dispatch helpers do not blame the helper's unrelated first-site loc", () => {
+  const workFn: IrFunction = {
+    name: "work",
+    params: [{ localId: "p.0", name: "bLen", type: F64 }],
+    returnType: VOID,
+    locals: [
+      {
+        id: "p.0",
+        name: "bLen",
+        type: F64,
+        mutable: false,
+        source: { name: "bLen", loc: BLEN_LOC },
+      },
+    ],
+    body: [],
+    loc: WORK_LOC,
+  };
+  const resetFn: IrFunction = {
+    name: "reset",
+    params: [{ localId: "p.0", name: "initialLsn", type: { kind: "union", unionId: "u0" } }],
+    returnType: VOID,
+    locals: [
+      {
+        id: "p.0",
+        name: "initialLsn",
+        type: { kind: "union", unionId: "u0" },
+        mutable: false,
+        source: { name: "initialLsn", loc: INIT_LSN_LOC },
+      },
+    ],
+    body: [
+      {
+        kind: "exprStmt",
+        expr: {
+          kind: "dynCall",
+          callee: { kind: "varRef", localId: "p.0", type: DYN, loc: RESET_LOC },
+          args: [],
+          type: DYN,
+          loc: RESET_LOC,
+        },
+        loc: RESET_LOC,
+      },
+    ],
+    loc: RESET_LOC,
+  };
+  const dynHelper: IrFunction = {
+    name: "%dyn.class.call.abc123",
+    params: [{ localId: "p.1", name: "arg", type: DYN }],
+    returnType: VOID,
+    locals: [{ id: "p.1", name: "arg", type: DYN, mutable: false }],
+    body: [
+      {
+        kind: "exprStmt",
+        expr: {
+          kind: "call",
+          callee: "work",
+          args: [
+            {
+              kind: "dynCheck",
+              value: { kind: "varRef", localId: "p.1", type: DYN, loc: UNRELATED_LOC },
+              type: F64,
+              loc: UNRELATED_LOC,
+            },
+          ],
+          type: VOID,
+          loc: UNRELATED_LOC,
+        },
+        loc: UNRELATED_LOC,
+      },
+      {
+        kind: "exprStmt",
+        expr: {
+          kind: "call",
+          callee: "reset",
+          args: [
+            {
+              kind: "unionWrap",
+              unionId: "u0",
+              tag: 1,
+              value: { kind: "unitLit", unit: "undefined", type: UNDEF, loc: UNRELATED_LOC },
+              type: { kind: "union", unionId: "u0" },
+              loc: UNRELATED_LOC,
+            },
+          ],
+          type: VOID,
+          loc: UNRELATED_LOC,
+        },
+        loc: UNRELATED_LOC,
+      },
+    ],
+    loc: UNRELATED_LOC,
+  };
+
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: TARGET_FILE,
+    entry: "work",
+    functions: [workFn, resetFn, dynHelper],
+    unions: [{ id: "u0", arms: [F64, UNDEF] }],
+  };
+  const annotations: ContractAnnotations = {
+    functions: new Map([
+      [contractLocKey(RESET_LOC), [{ marker: "NoThrow", name: "reset", loc: RESET_LOC }]],
+    ]),
+    bindings: new Map([
+      [contractLocKey(BLEN_LOC), { marker: "Int32", name: "bLen", loc: BLEN_LOC }],
+    ]),
+    fields: new Map(),
+    recordFields: [],
+    interfaceMethods: [],
+    acyclic: [],
+    classes: new Map(),
+    inlineArrays: new Map(),
+    singleOwner: new Map(),
+    diagnostics: [],
+    count: 2,
+  };
+  const sources = new Map([
+    [UNRELATED_FILE, UNRELATED_TEXT],
+    [TARGET_FILE, TARGET_TEXT],
+  ]);
+
+  const result = checkContracts(mod, annotations, sources);
+  const sc7002 = result.diagnostics.filter((d) => d.code === "SC7002");
+  const sc7001 = result.diagnostics.filter((d) => d.code === "SC7001");
+
+  expect(sc7002).toHaveLength(1);
+  expect(sc7002[0]!.loc?.file).toBe(TARGET_FILE);
+  expect(sc7002[0]!.message).toContain("dynamic dispatch (via 'dyn.class.call.abc123')");
+  expect(sc7002[0]!.message).toContain("'bLen' (Int32)");
+  expect(sc7002[0]!.message).not.toContain("platforms.values().next().value");
+
+  expect(sc7001).toHaveLength(1);
+  expect(sc7001[0]!.message).not.toContain(UNRELATED_FILE);
+  expect(sc7001[0]!.message).toContain("a dynamic dispatch call can omit or widen it");
+});

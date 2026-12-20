@@ -402,7 +402,20 @@ class ContractChecker {
     const p = params[0]!;
     const index = fn.params.indexOf(p);
     let site: SrcLoc | null = null;
+    let fromDyn = false;
     for (const caller of this.mod.functions) {
+      if (caller.name.startsWith("%dyn.")) {
+        if (!fromDyn) {
+          walk(caller.body, {
+            expr: (e) => {
+              if (fromDyn || e.kind !== "call" || e.callee !== fn.name) return;
+              const arg = e.args[index];
+              if (arg !== undefined && nullable(arg.type)) fromDyn = true;
+            },
+          });
+        }
+        continue;
+      }
       if (site !== null) break;
       walk(caller.body, {
         expr: (e) => {
@@ -413,7 +426,12 @@ class ContractChecker {
       });
     }
     const name = p.name;
-    const because = site !== null ? `: the argument at ${this.where(site)} can be missing` : "";
+    const because =
+      site !== null
+        ? `: the argument at ${this.where(site)} can be missing`
+        : fromDyn
+          ? ": a dynamic dispatch call can omit or widen it"
+          : "";
     return ` (parameter '${name}' is compiled as ${this.typeText(p.type)}${because})`;
   }
 
@@ -1962,6 +1980,7 @@ class Int32Contracts {
       const checkArgs = (callee: string, args: IrExpr[], offset: number, at: SrcLoc): void => {
         const target = c.functions.get(callee);
         if (!target) return;
+        const syntheticDyn = fn.name.startsWith("%dyn.");
         target.params.forEach((param, i) => {
           const key = `${callee}\0${param.localId}`;
           const slotNote = this.defaulted.get(key);
@@ -1969,6 +1988,21 @@ class Int32Contracts {
           if (!note) return;
           const arg = args[i - offset];
           if (i < offset) return;
+          if (syntheticDyn) {
+            const invalid = slotNote
+              ? arg !== undefined && !defaultedArgument(arg)
+              : arg === undefined || !int32(arg);
+            if (!invalid) return;
+            c.report(
+              "SC7002",
+              note.loc,
+              arg === undefined
+                ? `dynamic dispatch (via '${c.displayName(fn.name)}') can omit the argument for '${note.name}' (Int32)`
+                : `dynamic dispatch (via '${c.displayName(fn.name)}') passes an unchecked argument for '${note.name}' (Int32)`,
+              "keep this class out of dynamic/any dispatch, or remove Int32 from the parameter",
+            );
+            return;
+          }
           if (slotNote) {
             // A missing argument and an undefined one both select the default, which is checked where it is stored.
             if (arg !== undefined && !defaultedArgument(arg))
