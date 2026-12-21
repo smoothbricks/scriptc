@@ -583,6 +583,42 @@ static void in_place_append_asserts(void) {
       if (cc->data[i] != (char)('a' + (i % 26))) cc_ok = false;
     APPEND_CHECK(cc_ok, "10,000-char scr_str_concat_move_char_code content");
     scr_str_release(cc);
+
+    /* Non-ASCII 2-byte (U+00E9) and 3-byte (U+FFFD) BMP code points also grow
+     * geometrically in O(log N) steps without copying on every iteration. */
+    ScrStr *u2 = scr_str_new("", 0);
+    size_t u2_growths = 0, u2_cap = (size_t)u2->cap;
+    for (size_t i = 0; i < 10000; i++) {
+      u2 = scr_str_concat_move_char_code(u2, 0x00E9);
+      if ((size_t)u2->cap != u2_cap) {
+        u2_growths++;
+        u2_cap = (size_t)u2->cap;
+      }
+    }
+    bool u2_ok = u2->len == 20000 && !scr_str_known_ascii(u2) && u2->data[20000] == '\0' &&
+                 u2_growths <= 18;
+    for (size_t i = 0; i < 10000 && u2_ok; i++)
+      u2_ok = (unsigned char)u2->data[i * 2] == 0xC3 && (unsigned char)u2->data[i * 2 + 1] == 0xA9;
+    APPEND_CHECK(u2_ok, "10,000-char 2-byte BMP scr_str_concat_move_char_code grows in O(log N)");
+    scr_str_release(u2);
+
+    ScrStr *u3 = scr_str_new("", 0);
+    size_t u3_growths = 0, u3_cap = (size_t)u3->cap;
+    for (size_t i = 0; i < 10000; i++) {
+      u3 = scr_str_concat_move_char_code(u3, 0xFFFD);
+      if ((size_t)u3->cap != u3_cap) {
+        u3_growths++;
+        u3_cap = (size_t)u3->cap;
+      }
+    }
+    bool u3_ok = u3->len == 30000 && !scr_str_known_ascii(u3) && u3->data[30000] == '\0' &&
+                 u3_growths <= 18;
+    for (size_t i = 0; i < 10000 && u3_ok; i++)
+      u3_ok = (unsigned char)u3->data[i * 3] == 0xEF &&
+              (unsigned char)u3->data[i * 3 + 1] == 0xBF &&
+              (unsigned char)u3->data[i * 3 + 2] == 0xBD;
+    APPEND_CHECK(u3_ok, "10,000-char 3-byte BMP scr_str_concat_move_char_code grows in O(log N)");
+    scr_str_release(u3);
   }
 
   /* A shared text is copied by both forms and keeps its bytes. */

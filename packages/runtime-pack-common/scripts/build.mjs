@@ -514,7 +514,9 @@ async function build() {
           ? [
               "-g0",
               ...(flavor === "speed" ? speedRuntimeAlignment : []),
-              ...(config.platform === "linux" ? ["-fomit-frame-pointer"] : []),
+              ...(config.platform === "linux"
+                ? [config.target.architecture === "arm64" ? "-fno-omit-frame-pointer" : "-fomit-frame-pointer"]
+                : []),
             ]
           : [];
       const profileMatches = [];

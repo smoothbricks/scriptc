@@ -1032,29 +1032,68 @@ ScrStr *scr_str_concat_move(ScrStr *a, ScrStr *b) {
 
 ScrStr *scr_str_concat_move_char_code(ScrStr *a, double code) {
   uint32_t cp = scr_to_uint32(code) & 0xFFFFu;
-  if (cp < 0x80 && a->rc == 1 && a->len != SIZE_MAX) {
-    if (a->cap <= a->len) {
-      ScrStr *grown = scr_str_grow_owned(a, 1);
+  if (a->rc == 1 && a->len != SIZE_MAX) {
+    if (cp < 0x80) {
+      if (a->cap <= a->len) {
+        ScrStr *grown = scr_str_grow_owned(a, 1);
 #ifdef SCR_FALLIBLE_OOM
-      if (!grown) return a;
+        if (!grown) return a;
 #endif
-      a = grown;
+        a = grown;
+      }
+      /* scr_str_concat's in-place append of one ASCII byte: the string stays
+       * ASCII if it was, and a non-ASCII string's index facts below the old
+       * end stay valid (scr_sidx_concat_append). */
+      size_t oldlen = a->len;
+      /* scr_str_hash_forget clears the proven-ASCII fact with the hash; an
+       * ASCII byte appended to a proven-ASCII string keeps it. */
+      bool ascii = a->ascii;
+      scr_short_forget(a);
+      scr_str_hash_forget(a);
+      a->data[oldlen] = (char)cp;
+      a->len = oldlen + 1;
+      a->data[oldlen + 1] = '\0';
+      a->ascii = ascii;
+      if (!ascii) scr_sidx_concat_append(a, oldlen);
+      return a;
     }
-    /* scr_str_concat's in-place append of one ASCII byte: the string stays
-     * ASCII if it was, and a non-ASCII string's index facts below the old
-     * end stay valid (scr_sidx_concat_append). */
-    size_t oldlen = a->len;
-    /* scr_str_hash_forget clears the proven-ASCII fact with the hash; an
-     * ASCII byte appended to a proven-ASCII string keeps it. */
-    bool ascii = a->ascii;
-    scr_short_forget(a);
-    scr_str_hash_forget(a);
-    a->data[oldlen] = (char)cp;
-    a->len = oldlen + 1;
-    a->data[oldlen + 1] = '\0';
-    a->ascii = ascii;
-    if (!ascii) scr_sidx_concat_append(a, oldlen);
-    return a;
+    /* Non-surrogate BMP code points (0x80..0xD7FF, 0xE000..0xFFFF) append
+     * in-place with geometric growth so UTF-8 decoders stay O(N) instead of
+     * copying the prefix on every multi-byte character. */
+    /* A non-surrogate code point can never complete a trailing lead surrogate,
+     * so this fast path stays sound even when scr_wtf8_any() is true. */
+    if (cp < 0xD800 || cp > 0xDFFF) {
+      char bytes[3];
+      size_t n;
+      if (cp < 0x800) {
+        bytes[0] = (char)(0xC0 | (cp >> 6));
+        bytes[1] = (char)(0x80 | (cp & 0x3F));
+        n = 2;
+      } else {
+        bytes[0] = (char)(0xE0 | (cp >> 12));
+        bytes[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        bytes[2] = (char)(0x80 | (cp & 0x3F));
+        n = 3;
+      }
+      if (a->len <= SCR_STR_MAX_CAP - n) {
+        if (a->cap < a->len || a->cap - a->len < n) {
+          ScrStr *grown = scr_str_grow_owned(a, n);
+#ifdef SCR_FALLIBLE_OOM
+          if (!grown) return a;
+#endif
+          a = grown;
+        }
+        size_t oldlen = a->len;
+        scr_short_forget(a);
+        scr_str_hash_forget(a);
+        scr_copy_bytes(a->data + oldlen, bytes, n);
+        a->len = oldlen + n;
+        a->data[oldlen + n] = '\0';
+        a->ascii = false;
+        scr_sidx_concat_append(a, oldlen);
+        return a;
+      }
+    }
   }
   ScrStr *c = scr_str_from_char_code_one(code);
 #ifdef SCR_FALLIBLE_OOM
