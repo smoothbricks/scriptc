@@ -2679,11 +2679,13 @@ export function emitSwitch(emitter: LlEmitter, s: IrStmt & { kind: "switch" }): 
   if (discKind !== "f64" && discKind !== "string" && discKind !== "bool") {
     throw new LlvmUnsupportedError(`switch:${discKind}`, s.loc);
   }
-  // The disc temp lives in the whole statement's frame: for a string
-  // discriminant it stays alive across every test and body, released
-  // when the switch statement ends (break lands past this statement's
-  // frame release — releaseForJump keeps the target's own frame).
-  const disc = emitter.emitExpr(s.disc);
+  // When a string switch has only literal (or default) cases, dispatch
+  // finishes before any case body runs and never reads the discriminant
+  // again, so a borrowable receiver needs no retain/release pair.
+  const disc =
+    discKind === "string" && s.cases.every((c) => c.test === null || c.test.kind === "strLit")
+      ? emitStringInputs(emitter, [s.disc])[0]!
+      : emitter.emitExpr(s.disc);
   for (const c of s.cases) {
     for (const stmt of c.body) {
       if (stmt.kind !== "varDecl") continue;

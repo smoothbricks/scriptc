@@ -2059,3 +2059,24 @@ test("does not narrow 64-bit byte-count posix intrinsics to signed i32", () => {
   expect(ranges.get(procRss)).toBeNull();
   expect(ranges.get(dup2Call)).toEqual({ min: -2147483648, max: 2147483647 });
 });
+
+test("a seeded loop range narrows to a fact the function already proved", () => {
+  // while (x < 8) x = (x + 1) | 0;
+  const increment = bin("+", ref(), num(1));
+  const loop: IrStmt = {
+    loc,
+    kind: "while",
+    cond: condition("<", ref(), num(8)),
+    body: [assign(bin("|", increment, num(0)))],
+  };
+  const entry = new Map([["x", INT32]]);
+  const locals = new Map([["x", { id: "x", name: "x", type: F64, mutable: true }]]);
+  expect(analyzeLoopSubtreeRanges(loop, entry, new Set(), locals).get(increment)).toEqual({
+    min: -2147483647,
+    max: 2147483648,
+  });
+  const proven = new Map([[increment, { min: -2147483647, max: 2147483647 }]]);
+  expect(
+    analyzeLoopSubtreeRanges(loop, entry, new Set(), locals, { proven }).get(increment),
+  ).toEqual({ min: -2147483647, max: 2147483647 });
+});

@@ -327,10 +327,10 @@ const methodCases: {
   /** Sites enter through the inlined sc_str_* wrapper (string-reads.ts). */
   inline?: boolean;
 }[] = [
-  { method: "length", args: [], result: F64, target: "utf16_len", inline: true },
+  { method: "length", args: [], result: F64, target: "utf16_len_i64", inline: true },
   // An exact integer index skips the double conversion; any other index
   // enters through the double ABI.
-  { method: "charCodeAt", args: [num(1)], result: F64, target: "char_code_at_int", inline: true },
+  { method: "charCodeAt", args: [num(1)], result: F64, target: "char_code_at_int_i32", inline: true },
   { method: "charCodeAt", args: [num(1.5)], result: F64, target: "char_code_at", inline: true },
   { method: "charAt", args: [num(1)], result: STRING, target: "char_at_int", inline: true },
   { method: "charAt", args: [num(1.5)], result: STRING, target: "char_at", inline: true },

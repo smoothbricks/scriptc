@@ -1052,3 +1052,78 @@ test("32-bit sizeType keeps proven nonnegative in-bounds reads branchless withou
   expect(body).not.toContain(`zext i32 ${idxLoad![1]} to i64`);
   expect(body).not.toContain(`sext i32 ${idxLoad![1]} to i64`);
 });
+
+test("string length | 0 and charCodeAt(i) | 0 stay in integer registers without double round-trips", () => {
+  const s = { kind: "varRef", localId: "s", type: STRING, loc } as const;
+  const idx = { kind: "varRef", localId: "i", type: F64, loc } as const;
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "main",
+    functions: [
+      { name: "main", params: [], returnType: VOID, locals: [], body: [], loc },
+      {
+        name: "readCode",
+        params: [
+          { name: "s", localId: "s", type: STRING },
+          { name: "i", localId: "i", type: F64 },
+        ],
+        returnType: F64,
+        locals: [
+          { id: "s", name: "s", type: STRING, mutable: false },
+          { id: "i", name: "i", type: F64, mutable: false },
+        ],
+        loc,
+        body: [
+          {
+            kind: "return",
+            value: {
+              kind: "bin",
+              op: "|",
+              left: {
+                kind: "strIntrinsic",
+                receiver: s,
+                method: "charCodeAt",
+                args: [{ kind: "bin", op: "|", left: idx, right: { kind: "numLit", value: 0, type: F64, loc }, type: F64, loc }],
+                type: F64,
+                loc,
+              },
+              right: { kind: "numLit", value: 0, type: F64, loc },
+              type: F64,
+              loc,
+            },
+            loc,
+          },
+        ],
+      },
+      {
+        name: "readLen",
+        params: [{ name: "s", localId: "s", type: STRING }],
+        returnType: F64,
+        locals: [{ id: "s", name: "s", type: STRING, mutable: false }],
+        loc,
+        body: [
+          {
+            kind: "return",
+            value: {
+              kind: "bin",
+              op: "|",
+              left: { kind: "strIntrinsic", receiver: s, method: "length", args: [], type: F64, loc },
+              right: { kind: "numLit", value: 0, type: F64, loc },
+              type: F64,
+              loc,
+            },
+            loc,
+          },
+        ],
+      },
+    ],
+  };
+  const llvm = emitLlvmModule(mod);
+  const readCode = /^define internal [^\n]*@sc_bf_readCode(?:\.i32)?\([^]*?^}/m.exec(llvm)![0];
+  expect(readCode).toContain("@sc_str_char_code_at_int_i32");
+  expect(readCode).not.toContain("fcmp ord double");
+  const readLen = /^define internal [^\n]*@sc_bf_readLen(?:\.i32)?\([^]*?^}/m.exec(llvm)![0];
+  expect(readLen).toContain("@sc_str_utf16_len_i64");
+  expect(readLen).not.toContain("fptosi double");
+});

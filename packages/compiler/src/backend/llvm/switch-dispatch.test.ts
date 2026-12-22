@@ -75,6 +75,13 @@ test("a proven integer discriminant selects without converting", () => {
   expect(body).not.toContain("fcmp oeq double");
 });
 
+test("literal string switch borrows its discriminant without retain or release", () => {
+  const body = emit(STRING, [string("rm"), string("mkdir"), string("cp"), string("echo"), null]);
+  expect(body).toContain("switch i64");
+  expect(body).not.toContain("@scr_str_retain_v");
+  expect(body).not.toContain("@scr_str_release");
+});
+
 test("duplicate numeric labels keep the first destination and share zero", () => {
   const body = emit(F64, [-0, 0, 1, 2, 3, 1].map(number));
   const dispatch = body.split("\n").find((line) => line.includes("switch i32"))!;

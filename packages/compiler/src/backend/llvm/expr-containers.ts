@@ -579,15 +579,32 @@ export function emitStrIntrinsic(
   switch (method) {
     case "length": {
       const t = B.tmp();
+      const u32 = B.tmp();
       const length = host.stringLengthReads.get(e);
       if (length !== undefined) {
+        B.line(`${u32} = trunc i64 ${length} to i32`);
         B.line(`${t} = sitofp i64 ${length} to double`);
-        return { name: t, type: e.type };
+        return {
+          name: t,
+          type: e.type,
+          integer: { name: length, type: "i64", signed: false, range: { min: 0, max: 2147483647 } },
+          uint32: u32,
+          ordered: "true",
+        };
       }
-      // sc_str_utf16_len (string-reads.ts) answers proven-ASCII strings inline.
+      // sc_str_utf16_len_i64 (string-reads.ts) answers proven-ASCII strings inline as i64.
       host.declare(STRING_UTF16_LEN_DECL);
-      B.line(`${t} = call double @sc_str_utf16_len(ptr ${r.name})`);
-      return { name: t, type: e.type };
+      const lenI64 = B.tmp();
+      B.line(`${lenI64} = call i64 @sc_str_utf16_len_i64(ptr ${r.name})`);
+      B.line(`${u32} = trunc i64 ${lenI64} to i32`);
+      B.line(`${t} = sitofp i64 ${lenI64} to double`);
+      return {
+        name: t,
+        type: e.type,
+        integer: { name: lenI64, type: "i64", signed: false, range: { min: 0, max: 2147483647 } },
+        uint32: u32,
+        ordered: "true",
+      };
     }
     case "charCodeAt": {
       host.declare(STRING_CHAR_CODE_AT_DECL);
@@ -596,12 +613,37 @@ export function emitStrIntrinsic(
       if (index) {
         const wide = widenInteger(host, index);
         const units = provenUnitsRead(host, e);
-        if (units !== null) return { name: emitUnitCharCode(host, units, wide), type: e.type };
-        if (provenStringRead(host, e))
-          return { name: emitAsciiCharCode(host, r.name, wide), type: e.type };
+        if (units !== null) {
+          const u = emitUnitCharCode(host, units, wide);
+          return {
+            name: u.name,
+            type: e.type,
+            integer: { name: u.uint32, type: "i32", signed: false, range: { min: 0, max: 65535 } },
+            uint32: u.uint32,
+            ordered: "true",
+          };
+        }
+        if (provenStringRead(host, e)) {
+          const a = emitAsciiCharCode(host, r.name, wide);
+          return {
+            name: a.name,
+            type: e.type,
+            integer: { name: a.uint32, type: "i32", signed: false, range: { min: 0, max: 127 } },
+            uint32: a.uint32,
+            ordered: "true",
+          };
+        }
         host.declare(STRING_CHAR_CODE_AT_INT_MARKER);
-        B.line(`${t} = call double @sc_str_char_code_at_int(ptr ${r.name}, i64 ${wide})`);
-        return { name: t, type: e.type };
+        const raw = B.tmp(),
+          ok = B.tmp(),
+          u32 = B.tmp(),
+          fp = B.tmp();
+        B.line(`${raw} = call i32 @sc_str_char_code_at_int_i32(ptr ${r.name}, i64 ${wide})`);
+        B.line(`${ok} = icmp sge i32 ${raw}, 0`);
+        B.line(`${u32} = select i1 ${ok}, i32 ${raw}, i32 0`);
+        B.line(`${fp} = sitofp i32 ${raw} to double`);
+        B.line(`${t} = select i1 ${ok}, double ${fp}, double 0x7FF8000000000000`);
+        return { name: t, type: e.type, uint32: u32, ordered: ok };
       }
       B.line(`${t} = call double @sc_str_char_code_at(ptr ${r.name}, double ${args[0]!.name})`);
       return { name: t, type: e.type };

@@ -72,31 +72,43 @@ export function emitStringByteLength(host: LlvmEmitterContext, s: string): strin
 }
 
 /** Unit `index` (an i64) of a proven-ASCII string `s` whose length covers
- * it: one byte load, as a double. */
-export function emitAsciiCharCode(host: LlvmEmitterContext, s: string, index: string): string {
+ * it: one byte load, with both its double and zero-extended i32 views. */
+export function emitAsciiCharCode(
+  host: LlvmEmitterContext,
+  s: string,
+  index: string,
+): { name: string; uint32: string } {
   const B = host.B;
   const data = B.tmp(),
     pointer = B.tmp(),
     byte = B.tmp(),
+    u32 = B.tmp(),
     code = B.tmp();
   B.line(`${data} = getelementptr inbounds %ScrStr, ptr ${s}, i32 1`);
   B.line(`${pointer} = getelementptr inbounds i8, ptr ${data}, i64 ${index}`);
   B.line(`${byte} = load i8, ptr ${pointer}`);
   B.line(`${code} = uitofp i8 ${byte} to double`);
-  return code;
+  B.line(`${u32} = zext i8 ${byte} to i32`);
+  return { name: code, uint32: u32 };
 }
 
 /** Unit `index` (an i64, below their count) of a string's UTF-16 `units`
- * (ScrStrScan): one 16-bit load, as a double. */
-export function emitUnitCharCode(host: LlvmEmitterContext, units: string, index: string): string {
+ * (ScrStrScan): one 16-bit load, with both its double and zero-extended i32 views. */
+export function emitUnitCharCode(
+  host: LlvmEmitterContext,
+  units: string,
+  index: string,
+): { name: string; uint32: string } {
   const B = host.B;
   const pointer = B.tmp(),
     unit = B.tmp(),
+    u32 = B.tmp(),
     code = B.tmp();
   B.line(`${pointer} = getelementptr inbounds i16, ptr ${units}, i64 ${index}`);
   B.line(`${unit} = load i16, ptr ${pointer}`);
   B.line(`${code} = uitofp i16 ${unit} to double`);
-  return code;
+  B.line(`${u32} = zext i16 ${unit} to i32`);
+  return { name: code, uint32: u32 };
 }
 
 /** The one-character string of unit `index` (an i64) of a proven-ASCII
@@ -240,6 +252,27 @@ export const STRING_READ_HELPERS: readonly StringReadHelper[] = [
       `  %r = call double @scr_str_utf16_len(ptr %s) ${LENGTH_CALL_ATTRS}`,
       `  ret double %r`,
       `}`,
+      ``,
+      `define internal i64 @sc_str_utf16_len_i64(ptr %s) ${attrs} {`,
+      `entry:`,
+      ...asciiTest(),
+      `  br i1 %ascii, label %fast, label %${scan ? "wide" : "slow"}`,
+      `fast:`,
+      ...loadLength(sz),
+      ...(sz === "i64" ? [`  ret i64 %len`] : [`  %len64 = zext ${sz} %len to i64`, `  ret i64 %len64`]),
+      ...(scan
+        ? [
+            `wide:`,
+            ...scanTest(sz, "scan.len", "slow"),
+            `scan.len:`,
+            `  ret i64 %scan.n`,
+          ]
+        : []),
+      `slow:`,
+      `  %r = call double @scr_str_utf16_len(ptr %s) ${LENGTH_CALL_ATTRS}`,
+      `  %ri = fptosi double %r to i64`,
+      `  ret i64 %ri`,
+      `}`,
     ],
   },
   {
@@ -322,6 +355,44 @@ export const STRING_READ_HELPERS: readonly StringReadHelper[] = [
       `  %d = sitofp i64 %i to double`,
       `  %r = call double @scr_str_char_code_at(ptr %s, double %d) ${READ_CALL_ATTRS}`,
       `  ret double %r`,
+      `}`,
+      ``,
+      `define internal i32 @sc_str_char_code_at_int_i32(ptr %s, i64 %i) ${attrs} {`,
+      `entry:`,
+      ...asciiTest(),
+      `  br i1 %ascii, label %bounds, label %${scan ? "wide" : "slow"}`,
+      ...(scan
+        ? [
+            `wide:`,
+            ...scanTest(sz, "scan.bounds", "slow"),
+            `scan.bounds:`,
+            `  %scan.ok = icmp ult i64 %i, %scan.n`,
+            `  br i1 %scan.ok, label %scan.read, label %slow`,
+            `scan.read:`,
+            `  %scan.p = getelementptr inbounds i16, ptr %scan.units, i64 %i`,
+            `  %scan.unit = load i16, ptr %scan.p`,
+            `  %scan.u = zext i16 %scan.unit to i32`,
+            `  ret i32 %scan.u`,
+          ]
+        : []),
+      `bounds:`,
+      ...loadLength(sz),
+      ...(sz === "i64" ? [] : [`  %len64 = zext ${sz} %len to i64`]),
+      `  %ok = icmp ult i64 %i, ${sz === "i64" ? "%len" : "%len64"}`,
+      `  br i1 %ok, label %read, label %slow`,
+      `read:`,
+      `  %data = getelementptr inbounds %ScrStr, ptr %s, i32 1`,
+      `  %p = getelementptr inbounds i8, ptr %data, i64 %i`,
+      `  %byte = load i8, ptr %p`,
+      `  %unit = zext i8 %byte to i32`,
+      `  ret i32 %unit`,
+      `slow:`,
+      `  %d = sitofp i64 %i to double`,
+      `  %r = call double @scr_str_char_code_at(ptr %s, double %d) ${READ_CALL_ATTRS}`,
+      `  %ord = fcmp ord double %r, 0.0`,
+      `  %ri = fptosi double %r to i32`,
+      `  %res = select i1 %ord, i32 %ri, i32 -1`,
+      `  ret i32 %res`,
       `}`,
     ],
   },
