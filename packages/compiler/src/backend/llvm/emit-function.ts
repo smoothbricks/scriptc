@@ -1434,6 +1434,8 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   if (emitter.workerEntryPolls?.has(fn.name)) emitter.emitPendingCheck(undefined, true);
   const prevBytesHeaders = emitter.bytesHeaders;
   const prevBytesAliasScopes = emitter.bytesAliasScopes;
+  const prevProvenAsciiStrings = emitter.provenAsciiStrings;
+  emitter.provenAsciiStrings = new Set();
   if (emitter.currentCheckFree || emitter.debug === null) {
     emitter.bytesHeaders = emitFunctionBytesHeaders(emitter, fn) ?? prevBytesHeaders;
   }
@@ -1498,7 +1500,64 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         bytesLenI64.set(key, len64);
         return len64;
       };
+      let reboundParams: Set<string> | null = null;
+      const getReboundParams = (): Set<string> => {
+        if (reboundParams !== null) return reboundParams;
+        reboundParams = new Set<string>();
+        everyStmtList(fn.body, {
+          expr: (e) => {
+            if (e.kind === "assignExpr" || e.kind === "incDec") reboundParams!.add(e.localId);
+            return true;
+          },
+          stmt: (s) => {
+            if (s.kind === "assign" || s.kind === "forOf" || s.kind === "varDecl")
+              reboundParams!.add(s.localId);
+            else if (s.kind === "tryCatch" && s.catchLocalId !== null)
+              reboundParams!.add(s.catchLocalId);
+            return true;
+          },
+        });
+        return reboundParams;
+      };
+      const provenAscii = new Set<string>();
+      const stringPtrByIdx = new Map<number, string>();
+      const loadStringPtr = (idx: number): string | null => {
+        const cached = stringPtrByIdx.get(idx);
+        if (cached !== undefined) return cached;
+        const p = fn.params[idx];
+        if (p === undefined || p.type.kind !== "string") return null;
+        const local = emitter.currentLocals.get(p.localId);
+        if (local === undefined || local.boxed === true) return null;
+        if (getReboundParams().has(p.localId)) return null;
+        const ptr = B.tmp();
+        B.line(
+          `${ptr} = load ptr, ptr ${emitter.binding(p.localId).slot}${emitter.slotAlias(p.localId)}`,
+        );
+        stringPtrByIdx.set(idx, ptr);
+        return ptr;
+      };
+      // Pass 1: register proven-ASCII string params and assume SCR_STR_ASCII_BIT.
       for (const req of reqs) {
+        if (req.kind !== "asciiString") continue;
+        const p = fn.params[req.paramIndex];
+        if (p === undefined || p.type.kind !== "string") continue;
+        const ptr = loadStringPtr(req.paramIndex);
+        if (ptr === null || provenAscii.has(p.localId)) continue;
+        provenAscii.add(p.localId);
+        emitter.declare("declare void @llvm.assume(i1)");
+        const wp = B.tmp();
+        const w = B.tmp();
+        const ascii = B.tmp();
+        B.line(`${wp} = getelementptr inbounds %ScrStr, ptr ${ptr}, i32 0, i32 2`);
+        B.line(`${w} = load i32, ptr ${wp}`);
+        B.line(`${ascii} = icmp slt i32 ${w}, 0`);
+        B.line(`call void @llvm.assume(i1 ${ascii})`);
+      }
+      if (provenAscii.size > 0) emitter.provenAsciiStrings = provenAscii;
+
+      // Pass 2: numeric, bytes, and length assumptions.
+      for (const req of reqs) {
+        if (req.kind === "asciiString") continue;
         if (req.kind === "nonNeg") {
           const val = loadParamI64(req.paramIndex);
           if (val === null) continue;
@@ -1506,7 +1565,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
           const cmp = B.tmp();
           B.line(`${cmp} = icmp sge i64 ${val}, 0`);
           B.line(`call void @llvm.assume(i1 ${cmp})`);
-        } else {
+        } else if (req.kind === "leBytesLength") {
           const val = loadParamI64(req.paramIndex);
           const len = loadBytesLenI64(req.bytesParamIndex, req.byteLength);
           if (val === null || len === null) continue;
@@ -1524,6 +1583,33 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
           emitter.declare("declare void @llvm.assume(i1)");
           const cmp = B.tmp();
           B.line(`${cmp} = icmp sle i64 ${lhs}, ${len}`);
+          B.line(`call void @llvm.assume(i1 ${cmp})`);
+        } else if (req.kind === "exactLength" || req.kind === "minLength") {
+          const p = fn.params[req.paramIndex];
+          if (p === undefined || getReboundParams().has(p.localId)) continue;
+          let len64: string | null = null;
+          if (p.type.kind === "bytes") {
+            len64 = loadBytesLenI64(req.paramIndex, req.byteLength);
+          } else if (p.type.kind === "string" && provenAscii.has(p.localId)) {
+            const ptr = loadStringPtr(req.paramIndex);
+            if (ptr !== null) {
+              const lp = B.tmp();
+              const rawLen = B.tmp();
+              B.line(`${lp} = getelementptr inbounds %ScrStr, ptr ${ptr}, i32 0, i32 1`);
+              B.line(`${rawLen} = load ${sizeTy}, ptr ${lp}`);
+              if (sizeTy === "i64") {
+                len64 = rawLen;
+              } else {
+                len64 = B.tmp();
+                B.line(`${len64} = zext ${sizeTy} ${rawLen} to i64`);
+              }
+            }
+          }
+          if (len64 === null) continue;
+          emitter.declare("declare void @llvm.assume(i1)");
+          const pred = req.kind === "exactLength" ? "eq" : "uge";
+          const cmp = B.tmp();
+          B.line(`${cmp} = icmp ${pred} i64 ${len64}, ${req.length}`);
           B.line(`call void @llvm.assume(i1 ${cmp})`);
         }
       }
@@ -1623,6 +1709,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   if (!tryEmitCompactUnionDispatch(emitter, fn)) {
     emitter.emitStmts(fn.body, true);
   }
+  emitter.provenAsciiStrings = prevProvenAsciiStrings;
   emitter.bytesAliasScopes = prevBytesAliasScopes;
   emitter.bytesHeaders = prevBytesHeaders;
   emitter.frameActive = false;

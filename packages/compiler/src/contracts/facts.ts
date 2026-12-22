@@ -89,6 +89,19 @@ export type EntryFact =
       readonly shift: number;
       readonly bytesParamIndex: number;
       readonly byteLength: boolean;
+    }
+  | { readonly kind: "asciiString"; readonly paramIndex: number }
+  | {
+      readonly kind: "exactLength";
+      readonly paramIndex: number;
+      readonly length: number;
+      readonly byteLength: boolean;
+    }
+  | {
+      readonly kind: "minLength";
+      readonly paramIndex: number;
+      readonly length: number;
+      readonly byteLength: boolean;
     };
 
 /** The obligations a function's body assumes of its callers. */

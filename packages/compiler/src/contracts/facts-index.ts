@@ -54,7 +54,10 @@ export function spendable(facts: FunctionFacts): boolean {
  * and the bound's offset and shift in the ranges the IR's arithmetic holds. */
 function wellFormed(fact: EntryFact): boolean {
   if (!Number.isInteger(fact.paramIndex) || fact.paramIndex < 0) return false;
-  if (fact.kind === "nonNeg") return true;
+  if (fact.kind === "nonNeg" || fact.kind === "asciiString") return true;
+  if (fact.kind === "exactLength" || fact.kind === "minLength") {
+    return Number.isInteger(fact.length) && fact.length >= 0 && fact.length <= 0x7fffffff;
+  }
   return (
     Number.isInteger(fact.bytesParamIndex) &&
     fact.bytesParamIndex >= 0 &&

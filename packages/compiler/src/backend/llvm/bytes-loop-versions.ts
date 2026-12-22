@@ -234,6 +234,8 @@ export interface BytesLoopFacts {
    * (e.g., distinct fresh construction-only class fields or certified
    * disjoint parameters). */
   disjointPair?: (a: string, b: string) => boolean;
+  /** Unrebound string parameters proven 7-bit ASCII by external ProvenFacts. */
+  provenAsciiStrings?: ReadonlySet<string>;
 }
 
 const MAX_COST = 400;
@@ -312,7 +314,9 @@ export function matchBytesLoopVersion(
     version !== null &&
     version.bounded.length > 0 &&
     version.unitsReceiver === null &&
-    version.receivers.some((receiver) => receiver.string)
+    version.receivers.some(
+      (receiver) => receiver.string && !facts.provenAsciiStrings?.has(receiver.ref.localId),
+    )
   ) {
     version = matchVersion(loop, counted, facts, paired, false);
     plain = true;
@@ -1191,9 +1195,12 @@ function matchVersion(
     if (receivers[group.check.receiver]!.string)
       for (const { node } of group.nodes) stringReads.add(node);
   const strings = order.filter((index) => receivers[index]!.string);
+  const singleStringLocal = strings.length === 1 ? receivers[strings[0]!]!.ref.localId : null;
   const unitSafe =
-    facts.unitSafeFunctions != null && strings.length === 1
-      ? unitSafeLoop(loop, receivers[strings[0]!]!.ref.localId, facts.unitSafeFunctions)
+    facts.unitSafeFunctions != null &&
+    singleStringLocal !== null &&
+    !facts.provenAsciiStrings?.has(singleStringLocal)
+      ? unitSafeLoop(loop, singleStringLocal, facts.unitSafeFunctions)
       : null;
   const unitLengths = unitSafe?.lengths ?? null;
   const unitsReceiver = unitLengths !== null ? renumber.get(strings[0]!)! : null;
@@ -2096,8 +2103,8 @@ function emitVersionChecks(
   // runtime publishes the receiver itself.
   if (units.read) conditions.push(units.read.published);
   // A string's byte length is its UTF-16 length when it is ASCII.
-  version.receivers.forEach(({ string }, index) => {
-    if (string && index !== unitsIndex)
+  version.receivers.forEach(({ ref, string }, index) => {
+    if (string && index !== unitsIndex && !host.provenAsciiStrings.has(ref.localId))
       conditions.push(emitStringAsciiFlag(host, receivers[index]!));
   });
   // Without `sharedFast`, shared storage sends the loop to the checked copy

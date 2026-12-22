@@ -328,6 +328,16 @@ function decodeBorrowedModuleFacts(r: FactsReader): ModuleFacts {
             bytesParamIndex,
             byteLength,
           });
+        } else if (kind === 3) {
+          entryFacts.push({ kind: "asciiString", paramIndex });
+        } else if (kind === 4) {
+          const length = r.u32();
+          const byteLength = r.u8() !== 0;
+          entryFacts.push({ kind: "exactLength", paramIndex, length, byteLength });
+        } else if (kind === 5) {
+          const length = r.u32();
+          const byteLength = r.u8() !== 0;
+          entryFacts.push({ kind: "minLength", paramIndex, length, byteLength });
         } else {
           valid = false;
         }

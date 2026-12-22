@@ -100,3 +100,107 @@ main();
   // c: 0
   expect(out).toBe("11148,1118,0,4,6,1,1,1,1,1,3,0,3");
 }, 30_000);
+
+test("ProvenFacts asciiString/exactLength/minLength eliminate ASCII flag tests, unitsFast clones, and cold fallbacks while failing closed when unestablished", async () => {
+  const source = `
+function inspectAscii(s: string, pfx: string, kb: Uint8Array): number {
+  let out = s.length | 0;
+  if (s.startsWith(pfx)) out = (out + 100) | 0;
+  if (s.endsWith(pfx)) out = (out + 200) | 0;
+  if (s.startsWith("src/", 4)) out = (out + 400) | 0;
+  const idx = s.indexOf("/");
+  if (idx >= 0) out = (out + idx) | 0;
+  const n = s.length < kb.length ? s.length : kb.length;
+  for (let i = 0; i < n; i = (i + 1) | 0) {
+    if ((s.charCodeAt(i) | 0) !== (kb[i] | 0)) return -out;
+  }
+  return out;
+}
+
+function main(): void {
+  const kb = new Uint8Array(32);
+  const s = "pkg/src/mod/pkg";
+  for (let i = 0; i < s.length; i = (i + 1) | 0) kb[i] = s.charCodeAt(i);
+  console.log(inspectAscii(s, "pkg", kb));
+}
+main();
+`;
+  const makeFacts = (established: boolean) => ({
+    identity: new Uint8Array([established ? 1 : 0, 42]),
+    module() {
+      return {
+        function(site: { readonly names: readonly string[] }) {
+          if (!site.names.includes("inspectAscii")) return undefined;
+          return {
+            checkFree: false,
+            requirements: {
+              established,
+              facts: [
+                { kind: "asciiString" as const, paramIndex: 0 },
+                { kind: "asciiString" as const, paramIndex: 1 },
+                { kind: "minLength" as const, paramIndex: 0, length: 4, byteLength: true },
+                { kind: "exactLength" as const, paramIndex: 2, length: 32, byteLength: true },
+              ],
+            },
+            disjointParams: [],
+            inBounds: () => false,
+            nonZero: () => false,
+            stepLocal: () => false,
+            byteSearch: () => undefined,
+          };
+        },
+      };
+    },
+  });
+
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-str-facts-"));
+  try {
+    const entry = join(dir, "main.ts");
+    await writeFile(entry, source, "utf8");
+
+    const outEst = join(dir, "est.ll");
+    const resEst = await compile(entry, {
+      outDir: dir,
+      outPath: outEst,
+      outputKind: "llvm",
+      facts: makeFacts(true),
+    });
+    expect(resEst.ok).toBe(true);
+    const llEst = await readFile(outEst, "utf8");
+    const fnEst =
+      llEst.match(/define internal [^\n]*@sc_bf_inspectAscii(?:\.i32)?\([\s\S]*?\n\}/)?.[0] ?? "";
+    expect(fnEst).toContain("call void @llvm.assume(");
+    expect(fnEst).toContain("@sc_str_starts_with_ascii(");
+    expect(fnEst).toContain("@sc_str_ends_with_ascii(");
+    expect(fnEst).toContain("@sc_str_index_of_byte_ascii(");
+    expect(fnEst).toContain("call i32 @memcmp(");
+    expect(fnEst).not.toContain("@sc_str_utf16_len");
+    expect(fnEst).not.toContain("@scr_str_starts_with_from");
+    expect(fnEst).not.toContain("bytes.version.fast.units");
+
+    // Fail-closed: unestablished requirements must NOT drop runtime checks.
+    const outOpen = join(dir, "open.ll");
+    const resOpen = await compile(entry, {
+      outDir: dir,
+      outPath: outOpen,
+      outputKind: "llvm",
+      facts: makeFacts(false),
+    });
+    expect(resOpen.ok).toBe(true);
+    const llOpen = await readFile(outOpen, "utf8");
+    const fnOpen =
+      llOpen.match(/define internal [^\n]*@sc_bf_inspectAscii(?:\.i32)?\([\s\S]*?\n\}/)?.[0] ?? "";
+    expect(fnOpen).not.toContain("@sc_str_starts_with_ascii(");
+    expect(fnOpen).not.toContain("@sc_str_index_of_byte_ascii(");
+    expect(fnOpen).toContain("@sc_str_utf16_len_i64(");
+
+    const exe = join(dir, "est");
+    const resExe = await compile(entry, { outDir: dir, outPath: exe, facts: makeFacts(true) });
+    expect(resExe.ok).toBe(true);
+    const out = execFileSync(exe, { encoding: "utf8" }).trim();
+    // len(15) + sw(100) + ew(200) + swAt4(400) + idx(3) = 718
+    expect(out).toBe("718");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 30_000);

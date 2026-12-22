@@ -593,6 +593,23 @@ export function emitStrIntrinsic(
           ordered: "true",
         };
       }
+      if (e.receiver.kind === "varRef" && host.provenAsciiStrings.has(e.receiver.localId)) {
+        const rawLen = emitStringByteLength(host, r.name);
+        let lenI64 = rawLen;
+        if (host.sizeType !== "i64") {
+          lenI64 = B.tmp();
+          B.line(`${lenI64} = zext ${host.sizeType} ${rawLen} to i64`);
+        }
+        B.line(`${u32} = trunc i64 ${lenI64} to i32`);
+        B.line(`${t} = sitofp i64 ${lenI64} to double`);
+        return {
+          name: t,
+          type: e.type,
+          integer: { name: lenI64, type: "i64", signed: false, range: { min: 0, max: 2147483647 } },
+          uint32: u32,
+          ordered: "true",
+        };
+      }
       // sc_str_utf16_len_i64 (string-reads.ts) answers proven-ASCII strings inline as i64.
       host.declare(STRING_UTF16_LEN_DECL);
       const lenI64 = B.tmp();

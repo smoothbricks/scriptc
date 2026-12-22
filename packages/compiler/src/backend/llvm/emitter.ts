@@ -2820,6 +2820,9 @@ export class LlEmitter {
   /** `length` reads of a loop version's string, with the i64 UTF-16
    * length its guard took (bytes-loop-versions.ts). */
   stringLengthReads: ReadonlyMap<IrExpr, string> = new Map();
+  /** Unrebound string parameters established as proven 7-bit ASCII by
+   * external ProvenFacts (e.g. @smoothbricks/aspects Ascii). */
+  provenAsciiStrings: ReadonlySet<string> = new Set();
   /** Worker programs: typed-array accesses whose views an enclosing version
    * guard proved thread-owned. */
   bytesOwned: ReadonlySet<IrExpr | IrStmt> = new Set();
@@ -7929,6 +7932,7 @@ export class LlEmitter {
         scalarStrings: new Set(this.stringSlices.keys()),
         unitSafeFunctions: this.unitSafeFunctions(),
         disjointPair: LOOPS.of(this).bytesLoopDisjoint!,
+        provenAsciiStrings: this.provenAsciiStrings,
       },
       paired,
     );
