@@ -191,3 +191,72 @@ function emitLlvmModuleFor(labels: string[]): string {
   };
   return emitLlvmModule(mod);
 }
+
+test("nullable string switch borrows its discriminant without retain or release", () => {
+  const nullableType: IrType = { kind: "union", unionId: "optStr" };
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "main",
+    unions: [{ id: "optStr", arms: [STRING, { kind: "undefinedT" }] }],
+    functions: [
+      { name: "main", params: [], returnType: VOID, locals: [], body: [], loc },
+      {
+        name: "dispatchNullable",
+        params: [{ name: "value", localId: "value", type: nullableType }],
+        returnType: F64,
+        locals: [
+          { id: "value", name: "value", type: nullableType, mutable: true },
+          { id: "%switch", name: "%switch", type: nullableType, mutable: false },
+        ],
+        loc,
+        body: [
+          { kind: "varDecl", localId: "%switch", init: { kind: "varRef", localId: "value", type: nullableType, loc }, loc },
+          {
+            kind: "switch",
+            disc: { kind: "boolLit", value: true, type: BOOL, loc },
+            cases: [
+              {
+                test: {
+                  kind: "unionEq",
+                  unionId: "optStr",
+                  negated: false,
+                  sameValue: false,
+                  left: { kind: "varRef", localId: "%switch", type: nullableType, loc },
+                  right: { kind: "unionWrap", unionId: "optStr", tag: 0, value: string("rm"), type: nullableType, loc },
+                  type: BOOL,
+                  loc,
+                },
+                body: [{ kind: "return", value: number(1), loc }],
+              },
+              {
+                test: {
+                  kind: "unionEq",
+                  unionId: "optStr",
+                  negated: false,
+                  sameValue: false,
+                  left: { kind: "varRef", localId: "%switch", type: nullableType, loc },
+                  right: { kind: "unionWrap", unionId: "optStr", tag: 0, value: string("cp"), type: nullableType, loc },
+                  type: BOOL,
+                  loc,
+                },
+                body: [{ kind: "return", value: number(2), loc }],
+              },
+              { test: null, body: [{ kind: "return", value: number(0), loc }] },
+            ],
+            loc,
+          },
+        ],
+      },
+    ],
+  };
+  const body = /^define internal [^
+]*@sc_[bf]+_dispatchNullable(?:.i32)?([^]*?^}/m.exec(
+    emitLlvmModule(mod),
+  )![0];
+  expect(body).toContain("switch i64");
+  expect(body).not.toContain("@sc_nretain_string");
+  expect(body).not.toContain("@scr_str_retain_v");
+  expect(body).not.toContain("@sc_rc_release_str");
+  expect(body).not.toContain("@scr_str_release");
+});

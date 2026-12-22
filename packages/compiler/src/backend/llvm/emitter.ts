@@ -3452,6 +3452,7 @@ export class LlEmitter {
         return shape !== undefined && !recordDynKeepsIdentity(shape);
       },
       (wrap) => this.borrowableNullableWrap(wrap) === "ref",
+      (unionId) => this.nullableUnions.single(unionId) !== null,
     );
     if (this.stackObjects) this.frameEscapes = analyzeFrameEscapes(this.mod);
     if (this.debug === null) {

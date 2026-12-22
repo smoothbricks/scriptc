@@ -2704,8 +2704,11 @@ export function emitSwitch(emitter: LlEmitter, s: IrStmt & { kind: "switch" }): 
   const nullableString = nullableStringSwitch(emitter, s);
   if (nullableString !== null) {
     // `undefined` matches no string literal; any other value is the
-    // string itself and dispatches as a string switch.
-    const value = emitter.emitExpr(nullableString.value);
+    // string itself and dispatches as a string switch. Dispatch finishes
+    // before any case body runs, so a borrowable binding needs no retain.
+    const value = emitter.canBorrowReceiver(nullableString.value)
+      ? emitter.emitReadReceiver(nullableString.value)
+      : emitter.emitExpr(nullableString.value);
     const present = B.tmp();
     const dispatch = B.newLabel("sw.string");
     B.line(`${present} = icmp ne ptr ${value.name}, null`);

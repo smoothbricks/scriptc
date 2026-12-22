@@ -130,6 +130,7 @@ export type RecordDynCopyTest = (shapeId: string) => boolean;
  * itself (LlEmitter.borrowableNullableWrap): the wrapped binding reaches the
  * callee's parameter unchanged. */
 export type PointerWrapTest = (wrap: IrExpr & { kind: "unionWrap" }) => boolean;
+export type NullableUnionTest = (unionId: string) => boolean;
 
 function collectUses(
   fn: IrFunction,
@@ -138,6 +139,7 @@ function collectUses(
   inlineField: InlineFieldTest,
   recordDynCopy: RecordDynCopyTest,
   pointerWrap: PointerWrapTest,
+  nullableUnion: NullableUnionTest,
 ): Uses {
   const uses: Uses = {
     invalid: new Set(),
@@ -337,14 +339,27 @@ function collectUses(
       case "varDecl":
         uses.declarations.set(node.localId, (uses.declarations.get(node.localId) ?? 0) + 1);
         if (unionCopy(node.localId, node.init)) return true;
-        // A receiver temporary (`%compoundReceiver = this`) projects its
-        // source as long as the temporary itself is only projected.
+        // A receiver temporary (`%compoundReceiver = this`) or switch temporary
+        // (`%switch = s`) projects its source as long as the temporary itself
+        // is only projected and cannot alias a stack-boxed union.
         if (
           node.init?.kind === "varRef" &&
-          (node.init.type.kind === "object" || node.init.type.kind === "record")
+          (node.init.type.kind === "object" ||
+            node.init.type.kind === "record" ||
+            node.init.type.kind === "string" ||
+            (node.init.type.kind === "union" && nullableUnion(node.init.type.unionId)))
         ) {
           aliases.push({ alias: node.localId, source: node.init.localId });
           return true;
+        }
+        break;
+      case "switch":
+        if (
+          node.disc.kind === "varRef" &&
+          node.disc.type.kind === "string" &&
+          node.cases.every((c) => c.test === null || c.test.kind === "strLit")
+        ) {
+          return node.cases.every((c) => c.body.every((inner) => stmt(inner, inExpression)));
         }
         break;
       case "fieldSet": {
@@ -407,6 +422,10 @@ function collectUses(
     changed = false;
     for (const { alias, source } of aliases) {
       const local = locals.get(alias);
+      if (uses.payloadKept.has(alias) && !uses.payloadKept.has(source)) {
+        uses.payloadKept.add(source);
+        changed = true;
+      }
       if (
         !uses.invalid.has(source) &&
         (!local ||
@@ -416,7 +435,9 @@ function collectUses(
           uses.written.has(alias) ||
           uses.written.has(source) ||
           uses.declarations.get(alias) !== 1 ||
-          uses.forwards.has(alias))
+          uses.forwards.has(alias) ||
+          uses.payloadForwards.has(alias) ||
+          uses.copies.has(alias))
       ) {
         uses.invalid.add(source);
         changed = true;
@@ -452,6 +473,7 @@ export function analyzeCallLifetimes(
   inlineField: InlineFieldTest = NO_INLINE_FIELDS,
   recordDynCopy: RecordDynCopyTest = () => false,
   pointerWrap: PointerWrapTest = () => false,
+  nullableUnion: NullableUnionTest = () => false,
 ): CallLifetimes {
   const usesByFunction = new Map<string, Uses>();
   const lazyCaptures = new LazyCaptures(functions);
@@ -472,7 +494,15 @@ export function analyzeCallLifetimes(
   };
   for (const fn of functions.values()) {
     if (fn.generator !== undefined && fn.classCaptures === undefined) {
-      const uses = collectUses(fn, nullableField, false, inlineField, recordDynCopy, pointerWrap);
+      const uses = collectUses(
+        fn,
+        nullableField,
+        false,
+        inlineField,
+        recordDynCopy,
+        pointerWrap,
+        nullableUnion,
+      );
       const locals = new Map(fn.locals.map((local) => [local.id, local]));
       const stable = new Set<string>();
       for (const param of fn.params) {
@@ -498,6 +528,7 @@ export function analyzeCallLifetimes(
       inlineField,
       recordDynCopy,
       pointerWrap,
+      nullableUnion,
     );
     usesByFunction.set(fn.name, uses);
     // Class-capturing bodies get only local facts (computed below from

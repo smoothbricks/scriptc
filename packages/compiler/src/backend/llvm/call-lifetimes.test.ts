@@ -1045,3 +1045,49 @@ test("a pointer-wrapped binding needs a callee that keeps the narrowed payload i
   innerReturned.returnType = record;
   expect(keeps(passUnion, innerReturned)).toBe(true);
 });
+
+test("literal string switch and nullable-pointer switch aliases keep parameter projection-only", () => {
+  const strFn: IrFunction = {
+    name: "isKeyword",
+    params: [{ name: "s", localId: "s", type: STRING }],
+    returnType: F64,
+    locals: [{ id: "s", name: "s", type: STRING, mutable: true }],
+    loc,
+    body: [
+      {
+        kind: "switch",
+        disc: { kind: "varRef", localId: "s", type: STRING, loc },
+        cases: [
+          { test: { kind: "strLit", value: "rm", type: STRING, loc }, body: [ret(num(1))] },
+          { test: null, body: [ret(num(0))] },
+        ],
+        loc,
+      },
+    ],
+  };
+  expect(analyze(strFn).parameters.get("isKeyword")).toEqual(new Set([0]));
+
+  const nullableFn = helper("isNullableKeyword");
+  nullableFn.locals.push(local("%switch"));
+  nullableFn.body = [
+    { kind: "varDecl", localId: "%switch", init: ref("value"), loc },
+    {
+      kind: "if",
+      cond: tag("%switch"),
+      then: [ret(num(1))],
+      else_: [ret(num(0))],
+      loc,
+    },
+  ];
+  const withNullable = analyzeCallLifetimes(
+    new Map([[nullableFn.name, nullableFn]]),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    (id) => id === "optional",
+  );
+  expect(withNullable.parameters.get("isNullableKeyword")).toEqual(new Set([0]));
+});
