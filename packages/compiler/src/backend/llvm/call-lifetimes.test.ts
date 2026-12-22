@@ -1047,18 +1047,19 @@ test("a pointer-wrapped binding needs a callee that keeps the narrowed payload i
 });
 
 test("literal string switch and nullable-pointer switch aliases keep parameter projection-only", () => {
+  const strType = { kind: "string" } as const;
   const strFn: IrFunction = {
     name: "isKeyword",
-    params: [{ name: "s", localId: "s", type: STRING }],
+    params: [{ name: "s", localId: "s", type: strType }],
     returnType: F64,
-    locals: [{ id: "s", name: "s", type: STRING, mutable: true }],
+    locals: [{ id: "s", name: "s", type: strType, mutable: true }],
     loc,
     body: [
       {
         kind: "switch",
-        disc: { kind: "varRef", localId: "s", type: STRING, loc },
+        disc: { kind: "varRef", localId: "s", type: strType, loc },
         cases: [
-          { test: { kind: "strLit", value: "rm", type: STRING, loc }, body: [ret(num(1))] },
+          { test: { kind: "strLit", value: "rm", type: strType, loc }, body: [ret(num(1))] },
           { test: null, body: [ret(num(0))] },
         ],
         loc,

@@ -211,7 +211,12 @@ test("nullable string switch borrows its discriminant without retain or release"
         ],
         loc,
         body: [
-          { kind: "varDecl", localId: "%switch", init: { kind: "varRef", localId: "value", type: nullableType, loc }, loc },
+          {
+            kind: "varDecl",
+            localId: "%switch",
+            init: { kind: "varRef", localId: "value", type: nullableType, loc },
+            loc,
+          },
           {
             kind: "switch",
             disc: { kind: "boolLit", value: true, type: BOOL, loc },
@@ -223,7 +228,14 @@ test("nullable string switch borrows its discriminant without retain or release"
                   negated: false,
                   sameValue: false,
                   left: { kind: "varRef", localId: "%switch", type: nullableType, loc },
-                  right: { kind: "unionWrap", unionId: "optStr", tag: 0, value: string("rm"), type: nullableType, loc },
+                  right: {
+                    kind: "unionWrap",
+                    unionId: "optStr",
+                    tag: 0,
+                    value: string("rm"),
+                    type: nullableType,
+                    loc,
+                  },
                   type: BOOL,
                   loc,
                 },
@@ -236,7 +248,14 @@ test("nullable string switch borrows its discriminant without retain or release"
                   negated: false,
                   sameValue: false,
                   left: { kind: "varRef", localId: "%switch", type: nullableType, loc },
-                  right: { kind: "unionWrap", unionId: "optStr", tag: 0, value: string("cp"), type: nullableType, loc },
+                  right: {
+                    kind: "unionWrap",
+                    unionId: "optStr",
+                    tag: 0,
+                    value: string("cp"),
+                    type: nullableType,
+                    loc,
+                  },
                   type: BOOL,
                   loc,
                 },
@@ -250,8 +269,7 @@ test("nullable string switch borrows its discriminant without retain or release"
       },
     ],
   };
-  const body = /^define internal [^
-]*@sc_[bf]+_dispatchNullable(?:.i32)?([^]*?^}/m.exec(
+  const body = /^define internal [^\n]*@sc_[bf]+_dispatchNullable(?:\.i32)?\([^]*?^}/m.exec(
     emitLlvmModule(mod),
   )![0];
   expect(body).toContain("switch i64");
