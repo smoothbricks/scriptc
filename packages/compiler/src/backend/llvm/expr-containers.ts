@@ -52,6 +52,7 @@ import {
 import { emitBorrowedInput } from "./borrowed-inputs.js";
 import { emitFusedMapSet, rememberMapEntry } from "./map-entry-fusion.js";
 import { emitScratchStringSlice, emitStringSliceRead } from "./string-slices.js";
+import { tryEmitFastStringSearch } from "./string-search.js";
 import {
   STRING_CHAR_AT_DECL,
   STRING_CP_AT_BYTE_DECL,
@@ -668,7 +669,9 @@ export function emitStrIntrinsic(
       if (host.wasmFreestanding) host.emitPendingCheck();
       return out;
     }
-    case "indexOf":
+    case "indexOf": {
+      const fast = tryEmitFastStringSearch(host, e, r, args);
+      if (fast !== null) return fast;
       return call(
         "scr_str_index_of",
         "double (ptr, ptr, double)",
@@ -676,7 +679,10 @@ export function emitStrIntrinsic(
         "double",
         false,
       );
+    }
     case "includes": {
+      const fast = tryEmitFastStringSearch(host, e, r, args);
+      if (fast !== null) return fast;
       if (args[1]) {
         // The position form is indexOf's clamp exactly: found ⇔ != -1.
         const idx = call(
@@ -698,7 +704,9 @@ export function emitStrIntrinsic(
         false,
       );
     }
-    case "startsWith":
+    case "startsWith": {
+      const fast = tryEmitFastStringSearch(host, e, r, args);
+      if (fast !== null) return fast;
       return args[1]
         ? call(
             "scr_str_starts_with_from",
@@ -714,7 +722,10 @@ export function emitStrIntrinsic(
             "i1",
             false,
           );
-    case "endsWith":
+    }
+    case "endsWith": {
+      const fast = tryEmitFastStringSearch(host, e, r, args);
+      if (fast !== null) return fast;
       return args[1]
         ? call(
             "scr_str_ends_with_from",
@@ -730,6 +741,7 @@ export function emitStrIntrinsic(
             "i1",
             false,
           );
+    }
     case "slice":
       if (host.scratchStringSlices.has(e)) return emitScratchStringSlice(host, e, r, args);
       return call(

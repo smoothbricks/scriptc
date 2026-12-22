@@ -21,6 +21,7 @@ import type { LlvmEmitterContext } from "./expr-context.js";
 import { exactIndexLines, sizeToDouble } from "./common.js";
 import { wtf8Bytes } from "../literals.js";
 import { literalCapWord, literalCapWord32 } from "./string-key-hash.js";
+import { STRING_SEARCH_HELPER_DEFS } from "./string-search.js";
 
 export const STRING_UTF16_LEN_DECL = "declare double @scr_str_utf16_len(ptr)";
 export const STRING_CHAR_CODE_AT_DECL = "declare double @scr_str_char_code_at(ptr, double)";
@@ -472,4 +473,5 @@ export const STRING_READ_HELPERS: readonly StringReadHelper[] = [
       `}`,
     ],
   },
+  ...STRING_SEARCH_HELPER_DEFS,
 ];
