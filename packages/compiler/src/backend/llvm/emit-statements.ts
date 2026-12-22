@@ -87,6 +87,7 @@ import {
   emitPairedLoopSafety,
 } from "./counted-loops.js";
 import { emitBytesLoopVersionGuard, type BytesLoopVersion } from "./bytes-loop-versions.js";
+import { tryEmitByteCompareLoop } from "./byte-compare-loops.js";
 import { bytesHeaderAlias } from "./bytes-alias.js";
 import { mangleLocal } from "../mangle.js";
 import { findLoopInt32Locals } from "./int32-locals.js";
@@ -1584,6 +1585,13 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         LOOPS.of(emitter).countedLoopsEnabled = true;
         B.br(countedJoin);
         B.startBlock(fast);
+      }
+      if (countedLoop && !integerLoop && tryEmitByteCompareLoop(emitter, s, countedLoop)) {
+        if (countedJoin !== null) {
+          B.br(countedJoin);
+          B.startBlock(countedJoin);
+        }
+        break;
       }
       emitter.scopes.push([]);
       let integerSlot: string | null = null;

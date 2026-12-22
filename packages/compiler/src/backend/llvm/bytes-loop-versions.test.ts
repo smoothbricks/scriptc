@@ -926,7 +926,7 @@ test("the guard tests a string's ASCII bit and the fast copy reads bytes", () =>
   // The byte copy, up to the units copy that follows it.
   const units = body.search(/^bytes\.version\.fast\.units\d+:/m);
   const fast = body.slice(body.search(/^bytes\.version\.fast\d+:/m), units < 0 ? undefined : units);
-  expect(fast).toMatch(/load i8, ptr %\S+\n\s+%\S+ = uitofp i8/);
+  expect(fast).toMatch(/load i8, ptr %\S+, !range !\{i8 0, i8 128\}\n\s+%\S+ = uitofp i8/);
   expect(fast).not.toContain("@sc_str_char_code_at_int");
   // The checked copy keeps the inline helper and its fallback.
   expect(body).toContain("@sc_str_char_code_at_int");

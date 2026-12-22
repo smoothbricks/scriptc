@@ -86,7 +86,7 @@ export function emitAsciiCharCode(
     code = B.tmp();
   B.line(`${data} = getelementptr inbounds %ScrStr, ptr ${s}, i32 1`);
   B.line(`${pointer} = getelementptr inbounds i8, ptr ${data}, i64 ${index}`);
-  B.line(`${byte} = load i8, ptr ${pointer}`);
+  B.line(`${byte} = load i8, ptr ${pointer}, !range !{i8 0, i8 128}`);
   B.line(`${code} = uitofp i8 ${byte} to double`);
   B.line(`${u32} = zext i8 ${byte} to i32`);
   return { name: code, uint32: u32 };
@@ -308,7 +308,7 @@ export const STRING_READ_HELPERS: readonly StringReadHelper[] = [
           : `  %k = trunc i64 ${exactIndex.wide} to ${sz}`,
         `  %data = getelementptr inbounds %ScrStr, ptr %s, i32 1`,
         `  %p = getelementptr inbounds i8, ptr %data, ${sz} %k`,
-        `  %byte = load i8, ptr %p`,
+        `  %byte = load i8, ptr %p, !range !{i8 0, i8 128}`,
         `  %unit = uitofp i8 %byte to double`,
         `  ret double %unit`,
         `slow:`,
@@ -348,7 +348,7 @@ export const STRING_READ_HELPERS: readonly StringReadHelper[] = [
       `read:`,
       `  %data = getelementptr inbounds %ScrStr, ptr %s, i32 1`,
       `  %p = getelementptr inbounds i8, ptr %data, i64 %i`,
-      `  %byte = load i8, ptr %p`,
+      `  %byte = load i8, ptr %p, !range !{i8 0, i8 128}`,
       `  %unit = uitofp i8 %byte to double`,
       `  ret double %unit`,
       `slow:`,
@@ -383,7 +383,7 @@ export const STRING_READ_HELPERS: readonly StringReadHelper[] = [
       `read:`,
       `  %data = getelementptr inbounds %ScrStr, ptr %s, i32 1`,
       `  %p = getelementptr inbounds i8, ptr %data, i64 %i`,
-      `  %byte = load i8, ptr %p`,
+      `  %byte = load i8, ptr %p, !range !{i8 0, i8 128}`,
       `  %unit = zext i8 %byte to i32`,
       `  ret i32 %unit`,
       `slow:`,
