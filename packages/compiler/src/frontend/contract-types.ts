@@ -221,11 +221,30 @@ export function interfaceMethodInt32ContractKey(
   )
     return null;
   let current: ts.TypeNode = decl.type;
-  for (let step = 0; step < 8 && ts.isTypeReferenceNode(current); step++) {
+  for (let step = 0; step < 8; step++) {
+    if (ts.isParenthesizedTypeNode(current)) {
+      current = current.type;
+      continue;
+    }
+    if (ts.isIntersectionTypeNode(current)) {
+      const arm = current.types.nodes.find((part) => {
+        if (!ts.isTypeReferenceNode(part)) return false;
+        return markerTypeOf(checker, part) === "Int32" || isTransparentWrapperAlias(checker, part);
+      });
+      if (arm !== undefined) {
+        current = arm;
+        continue;
+      }
+      break;
+    }
+    if (!ts.isTypeReferenceNode(current)) break;
     const marker = markerTypeOf(checker, current);
     if (marker === "Int32") return contractLocKey(locOf(decl));
-    if (current.typeArguments?.nodes.length === 1 && isTransparentWrapperAlias(checker, current)) {
-      current = current.typeArguments.nodes[0]!;
+    if (
+      (current.typeArguments?.nodes.length ?? 0) >= 1 &&
+      isTransparentWrapperAlias(checker, current)
+    ) {
+      current = current.typeArguments!.nodes[0]!;
       continue;
     }
     break;
@@ -238,14 +257,50 @@ export function interfaceMethodInt32ContractKey(
  * declaration-typed boundary. */
 export const PROJECTED_CONTRACT_PREFIX = "__scriptc_contract_";
 
-/** Whether `ref` names a transparent type alias wrapper whose body is its
- * first type parameter (`type W<T> = T` or `type W<T, ...> = T & Brand`) so
- * an inner contract marker like `Int32` or `UInt64` still attaches to the
- * enclosing declaration or return type. */
-export function isTransparentWrapperAlias(
+function typeBodyCarriesFirstParam(
+  checker: ts.TypeChecker,
+  node: ts.TypeNode,
+  paramName: string,
+  seen: Set<ts.Symbol>,
+  depth: number,
+): boolean {
+  if (depth > 8) return false;
+  if (ts.isParenthesizedTypeNode(node)) {
+    return typeBodyCarriesFirstParam(checker, node.type, paramName, seen, depth + 1);
+  }
+  if (ts.isTypeReferenceNode(node)) {
+    if (
+      ts.isIdentifier(node.typeName) &&
+      node.typeName.text === paramName &&
+      (node.typeArguments?.nodes.length ?? 0) === 0
+    ) {
+      return true;
+    }
+    const arg0 = node.typeArguments?.nodes[0];
+    if (
+      arg0 !== undefined &&
+      isTransparentWrapperAliasInner(checker, node, seen, depth + 1) &&
+      typeBodyCarriesFirstParam(checker, arg0, paramName, seen, depth + 1)
+    ) {
+      return true;
+    }
+    return false;
+  }
+  if (ts.isIntersectionTypeNode(node)) {
+    return node.types.nodes.some((part) =>
+      typeBodyCarriesFirstParam(checker, part, paramName, seen, depth + 1),
+    );
+  }
+  return false;
+}
+
+function isTransparentWrapperAliasInner(
   checker: ts.TypeChecker,
   ref: ts.TypeReferenceNode,
+  seen: Set<ts.Symbol>,
+  depth: number,
 ): boolean {
+  if (depth > 8) return false;
   const name = ref.typeName;
   const ident = ts.isIdentifier(name)
     ? name
@@ -254,7 +309,6 @@ export function isTransparentWrapperAlias(
       : undefined;
   if (ident === undefined) return false;
   let current = symbolAt(checker, ident);
-  const seen = new Set<ts.Symbol>();
   for (let step = 0; current !== undefined && step < 8; step++) {
     if (seen.has(current)) break;
     seen.add(current);
@@ -263,28 +317,29 @@ export function isTransparentWrapperAlias(
     if (ts.isTypeAliasDeclaration(decl)) {
       const firstParam = decl.typeParameters?.nodes[0];
       if (firstParam === undefined) return false;
-      const paramName = firstParam.name.text;
-      const rhs = decl.type;
-      if (
-        ts.isTypeReferenceNode(rhs) &&
-        ts.isIdentifier(rhs.typeName) &&
-        rhs.typeName.text === paramName
-      ) {
-        return true;
-      }
-      if (ts.isIntersectionTypeNode(rhs)) {
-        return rhs.types.nodes.some(
-          (part) =>
-            ts.isTypeReferenceNode(part) &&
-            ts.isIdentifier(part.typeName) &&
-            part.typeName.text === paramName,
-        );
-      }
-      return false;
+      return typeBodyCarriesFirstParam(
+        checker,
+        decl.type,
+        firstParam.name.text,
+        new Set(seen),
+        depth + 1,
+      );
     }
     current = current.flags & ts.SymbolFlags.Alias ? aliasOf(checker, current) : undefined;
   }
   return false;
+}
+
+/** Whether `ref` names a transparent type alias wrapper whose body carries its
+ * first type parameter (`type W<T> = T`, `type W<T, ...> = T & Brand`, or
+ * nested `type NonNegative<T = Int32> = WithAspect<T, 'NonNegative'>`) so an
+ * inner contract marker like `Int32` or `UInt64` still attaches to the
+ * enclosing declaration or return type. */
+export function isTransparentWrapperAlias(
+  checker: ts.TypeChecker,
+  ref: ts.TypeReferenceNode,
+): boolean {
+  return isTransparentWrapperAliasInner(checker, ref, new Set(), 0);
 }
 
 /** The module a declaration file is the entry of: the contract packages'
@@ -962,11 +1017,39 @@ function place(
 ): void {
   let node: ts.Node = ref;
   let parent = ref.parent;
-  // Int32[] (readonly Int32[], Array<Int32>, ReadonlyArray<Int32>): the
-  // contract covers the elements of the annotated array.
+  const unwrapBrandWrapper = (): boolean => {
+    if (parent === undefined) return false;
+    if (ts.isParenthesizedTypeNode(parent) && parent.type === node) {
+      node = parent;
+      parent = parent.parent;
+      return true;
+    }
+    if (ts.isIntersectionTypeNode(parent) && parent.types.nodes.includes(node as ts.TypeNode)) {
+      node = parent;
+      parent = parent.parent;
+      return true;
+    }
+    if (
+      ts.isTypeReferenceNode(parent) &&
+      parent.typeArguments?.nodes[0] === node &&
+      isTransparentWrapperAlias(checker, parent)
+    ) {
+      node = parent;
+      parent = parent.parent;
+      return true;
+    }
+    return false;
+  };
+  if (marker !== "NoThrow" && marker !== "CheckFree") {
+    while (unwrapBrandWrapper()) {
+      // Unwrap inner aspect/brand wrappers around Int32/UInt64/Immutable (e.g. NonNegative<Int32>[]).
+    }
+  }
+  // Int32[] (readonly Int32[], Array<Int32>, ReadonlyArray<Int32>, NonNegative<Int32>[]):
+  // the contract covers the elements of the annotated array.
   let elements = false;
   if (marker === "Int32" && parent !== undefined) {
-    if (ts.isArrayTypeNode(parent) && parent.elementType === ref) {
+    if (ts.isArrayTypeNode(parent) && parent.elementType === node) {
       node = parent;
       parent = parent.parent;
       elements = true;
@@ -983,7 +1066,7 @@ function place(
       ts.isIdentifier(parent.typeName) &&
       (parent.typeName.text === "Array" || parent.typeName.text === "ReadonlyArray") &&
       parent.typeArguments?.nodes.length === 1 &&
-      parent.typeArguments.nodes[0] === ref
+      parent.typeArguments.nodes[0] === node
     ) {
       node = parent;
       parent = parent.parent;
@@ -993,21 +1076,19 @@ function place(
   // NoThrow<Int32> / CheckFree<UInt64> / NoThrow<Wrapper<Int32>>: unwrap outer
   // return-wrapper markers and transparent identity/brand type aliases so the
   // inner marker attaches to the same function or binding.
-  while (parent !== undefined && ts.isTypeReferenceNode(parent)) {
-    const wrapper = markerTypeOf(checker, parent);
-    if (
-      (wrapper === "NoThrow" || wrapper === "CheckFree") &&
-      wrapper !== marker &&
-      parent.typeArguments?.nodes[0] === node
-    ) {
-      node = parent;
-      parent = parent.parent;
-      continue;
-    }
-    if (parent.typeArguments?.nodes[0] === node && isTransparentWrapperAlias(checker, parent)) {
-      node = parent;
-      parent = parent.parent;
-      continue;
+  while (parent !== undefined) {
+    if (unwrapBrandWrapper()) continue;
+    if (ts.isTypeReferenceNode(parent)) {
+      const wrapper = markerTypeOf(checker, parent);
+      if (
+        (wrapper === "NoThrow" || wrapper === "CheckFree") &&
+        wrapper !== marker &&
+        parent.typeArguments?.nodes[0] === node
+      ) {
+        node = parent;
+        parent = parent.parent;
+        continue;
+      }
     }
     break;
   }

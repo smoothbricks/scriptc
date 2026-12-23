@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, test } from "vitest";
@@ -628,6 +628,168 @@ console.log(out.join("|"));
     expect(execFileSync(outBin, { encoding: "utf8" }).trim()).toBe(
       "s1s2s3s5|boom:2|boom:3|boom:4|boom:5",
     );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("declaration-file [ASPECT_BRAND] phantom brands and nested transparent aspect wrappers compile to native bytes and unboxed i32", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-dts-aspect-brand-"));
+  try {
+    const typesDir = join(dir, "src", "@scriptc", "types");
+    const libDir = join(dir, "src", "lib");
+    const appDir = join(dir, "src", "app");
+    await mkdir(typesDir, { recursive: true });
+    await mkdir(libDir, { recursive: true });
+    await mkdir(appDir, { recursive: true });
+
+    // 1. Hand-written @scriptc/types/index.d.ts with NO trailing `export {};`
+    await writeFile(
+      join(typesDir, "index.d.ts"),
+      `export type Int32 = number;
+export type NoThrow<T> = T;
+export type CheckFree<T> = T;
+declare const ASPECT_BRAND: unique symbol;
+export type WithAspect<T, A extends string> = T & { readonly [ASPECT_BRAND]: { readonly [K in A]: true } };
+export type NonNegative<T = Int32> = WithAspect<T, "NonNegative">;
+export type NonZero<T = Int32> = WithAspect<T, "NonZero">;
+export type Sorted<T = Int32Array> = WithAspect<T, "Sorted">;
+`,
+    );
+
+    // 2. JS-backed .d.ts with an unexported `declare const LOCAL_BRAND: unique symbol` (no `export {};`)
+    // and a type-only exported `TYPE_ONLY_BRAND`.
+    await writeFile(join(libDir, "brands.js"), `export function runtimeSeed() { return 7; }\n`);
+    await writeFile(
+      join(libDir, "brands.d.ts"),
+      `export declare function runtimeSeed(): number;
+declare const LOCAL_BRAND: unique symbol;
+declare const TYPE_ONLY_BRAND: unique symbol;
+export type { TYPE_ONLY_BRAND };
+export type JsModulePhantom<T> = T & {
+  readonly [LOCAL_BRAND]: { readonly Sorted: true };
+  readonly [TYPE_ONLY_BRAND]?: true;
+};
+`,
+    );
+
+    const entry = join(appDir, "kernels.ts");
+    const outLl = join(dir, "kernels.ll");
+    await writeFile(
+      entry,
+      `import type { CheckFree, Int32, NonNegative, NonZero, NoThrow, Sorted, WithAspect } from "../@scriptc/types/index.d.ts";
+import { runtimeSeed, type JsModulePhantom } from "../lib/brands.js";
+
+type DenseSortedI32 = Sorted<Int32Array>;
+
+function isDenseSorted(arr: Int32Array): arr is DenseSortedI32 {
+  const n: Int32 = arr.length | 0;
+  return n < 2 || (arr[0] | 0) <= (arr[(n - 1) | 0] | 0);
+}
+
+function isNonNeg(x: Int32): x is NonNegative<Int32> {
+  return x >= 0;
+}
+
+function readSortedHead(csrHead: DenseSortedI32, idx: NonNegative<Int32>): CheckFree<NoThrow<Int32>> {
+  return csrHead[idx] | 0;
+}
+
+function readPhantomBytes(buf: JsModulePhantom<Uint8Array>): NoThrow<Int32> {
+  return buf[0] | 0;
+}
+
+function sumNonNegArr(xs: readonly NonNegative<Int32>[]): NoThrow<Int32> {
+  let acc: Int32 = 0;
+  for (let i: Int32 = 0; i < (xs.length | 0); i = (i + 1) | 0) {
+    acc = (acc + (xs[i] ?? 0)) | 0;
+  }
+  return acc;
+}
+
+export function stepKernel(
+  raw: Int32Array,
+  bytes: Uint8Array,
+  i: NonNegative<Int32>,
+  delta: WithAspect<Int32, "NonZero">,
+): NoThrow<NonNegative<Int32>> {
+  let total: Int32 = (readPhantomBytes(bytes as JsModulePhantom<Uint8Array>) + (runtimeSeed() | 0)) | 0;
+  if (isDenseSorted(raw) && raw.length > i) {
+    total = (total + readSortedHead(raw, i)) | 0;
+  }
+  const arr: NonNegative<Int32>[] = [i];
+  const res: Int32 = (total + sumNonNegArr(arr) + delta) | 0;
+  return isNonNeg(res) ? res : (0 as never);
+}
+`,
+    );
+
+    const llRes = await compile(entry, {
+      outDir: dir,
+      outPath: outLl,
+      outputKind: "llvm",
+      keepExports: true,
+    });
+    expect(
+      llRes.ok,
+      llRes.ok ? "" : llRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+    ).toBe(true);
+    const ll = await readFile(outLl, "utf8");
+    expect(ll).toContain("define i32 @stepKernel(ptr %a0, ptr %a1, i32 %a2, i32 %a3)");
+
+    // Negative 1: float written into NonNegative<Int32> is still caught by SC7002.
+    const badFloatEntry = join(appDir, "bad-float.ts");
+    await writeFile(
+      badFloatEntry,
+      `import type { Int32, NonNegative } from "../@scriptc/types/index.d.ts";
+export function badFloat(): NonNegative<Int32> {
+  const x: NonNegative<Int32> = 1.5 as any;
+  return x;
+}
+`,
+    );
+    const badFloatRes = await compile(badFloatEntry, {
+      outDir: dir,
+      outPath: join(dir, "bad-float.ir.json"),
+      outputKind: "ir",
+      keepExports: true,
+    });
+    expect(badFloatRes.ok).toBe(false);
+    if (!badFloatRes.ok) {
+      expect(badFloatRes.diagnostics.some((d) => d.code === "SC7002")).toBe(true);
+    }
+
+    // Negative 2: JS-backed `export declare const REAL: unique symbol` refuses static TypedArray branding with SC2022.
+    await writeFile(join(libDir, "real-sym.js"), `export const REAL_SYM = Symbol("real");\n`);
+    await writeFile(
+      join(libDir, "real-sym.d.ts"),
+      `export declare const REAL_SYM: unique symbol;
+export type RuntimeTagged<T = Int32Array> = T & { readonly [REAL_SYM]: { readonly Tag: true } };
+`,
+    );
+    const badSymEntry = join(appDir, "bad-sym.ts");
+    await writeFile(
+      badSymEntry,
+      `import type { RuntimeTagged } from "../lib/real-sym.js";
+type LocalTagged = RuntimeTagged<Int32Array>;
+function isTagged(a: Int32Array): a is LocalTagged { return a.length >= 0; }
+function inner(a: LocalTagged): number { return a[0] ?? 0; }
+export function outer(a: Int32Array): number { return isTagged(a) ? inner(a) : 0; }
+`,
+    );
+    const badSymRes = await compile(badSymEntry, {
+      outDir: dir,
+      outPath: join(dir, "bad-sym.ir.json"),
+      outputKind: "ir",
+      keepExports: true,
+      tier: "static-only",
+    });
+    expect(badSymRes.ok).toBe(false);
+    if (!badSymRes.ok) {
+      expect(
+        badSymRes.diagnostics.some((d) => d.code === "SC2022" && d.message.includes("REAL_SYM")),
+      ).toBe(true);
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

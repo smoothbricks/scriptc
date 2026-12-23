@@ -1,3 +1,4 @@
+import { trackedFileExists } from "./input-tracker.js";
 import { everyTypeChild } from "../ir/traverse.js";
 import { InternalCompilerError } from "../errors.js";
 import { keyedHelperName, type KeyedNameOwner } from "./lowering/stable-names.js";
@@ -12096,16 +12097,63 @@ function isPhantomBrandObject(part: ts.Type, checker: ts.TypeChecker): boolean {
   });
 }
 
-/** Whether `variable` is exported from a declaration file (`.d.ts`/`.d.cts`/`.d.mts`),
- * meaning it types a JS-backed runtime symbol exported by a companion module
- * rather than a type-only ambient marker. */
+/** Whether a declaration file backs a companion runtime module that can export
+ * a JavaScript `Symbol(...)` value. `@scriptc/types` is purely compile-time;
+ * outside `node_modules`, a standalone `.d.ts`/`.d.mts`/`.d.cts` file with no
+ * sibling runtime/source module has no runtime implementation. */
+function declarationFileHasRuntimeModule(sf: ts.SourceFile): boolean {
+  const name = sf.fileName;
+  if (CONTRACT_TYPES_FILE.test(name)) return false;
+  if (/[\\/]node_modules[\\/]/.test(name)) return true;
+  const pairs: readonly [string, readonly string[]][] = [
+    [".d.ts", [".js", ".ts", ".mjs", ".cjs"]],
+    [".d.mts", [".mjs", ".mts"]],
+    [".d.cts", [".cjs", ".cts"]],
+  ];
+  for (const [declared, runtimes] of pairs) {
+    if (!name.endsWith(declared)) continue;
+    const stem = name.slice(0, -declared.length);
+    return runtimes.some((ext) => trackedFileExists(stem + ext));
+  }
+  return false;
+}
+
+/** Whether `exp` is an explicit value (non-type-only) alias export of `key`
+ * (`export { K }`, `export { K as K2 }`, or `export default K`). TypeScript's
+ * `.d.ts` binder implicitly places unexported top-level `declare const`
+ * bindings directly into `modSym.exports` (`exp === key`, non-alias) whenever
+ * the declaration file lacks an `export {}` or `export =` clause, so only
+ * explicit value export syntax counts. */
+function isExplicitValueAliasExport(
+  exp: ts.Symbol,
+  key: ts.Symbol,
+  checker: ts.TypeChecker,
+): boolean {
+  if ((exp.flags & ts.SymbolFlags.Alias) === 0) return false;
+  if (checker.getAliasedSymbol(exp) !== key) return false;
+  if (exp.declarations.length === 0) return true;
+  return exp.declarations.some((d) => {
+    if (ts.isExportSpecifier(d)) {
+      if (d.isTypeOnly) return false;
+      const exportDecl = d.parent?.parent;
+      return (
+        exportDecl === undefined || !ts.isExportDeclaration(exportDecl) || !exportDecl.isTypeOnly
+      );
+    }
+    return ts.isExportAssignment(d);
+  });
+}
+
+/** Whether `variable` is exported as a runtime value from a declaration file
+ * (`.d.ts`/`.d.cts`/`.d.mts`) backed by a companion JS module, rather than a
+ * type-only ambient phantom marker. */
 function isDeclarationFileExportedSymbol(
   variable: ts.VariableDeclaration,
   key: ts.Symbol,
   checker: ts.TypeChecker,
 ): boolean {
   const sf = ts.getSourceFileOfNode(variable);
-  if (!sf.isDeclarationFile) return false;
+  if (!sf.isDeclarationFile || !declarationFileHasRuntimeModule(sf)) return false;
   const list = variable.parent;
   const stmt = list !== undefined && ts.isVariableDeclarationList(list) ? list.parent : undefined;
   if (
@@ -12115,11 +12163,18 @@ function isDeclarationFileExportedSymbol(
   ) {
     return true;
   }
+  for (const top of sf.statements.nodes) {
+    if (!ts.isExportAssignment(top)) continue;
+    let target = checker.getSymbolAtLocation(top.expression);
+    if (target !== undefined && (target.flags & ts.SymbolFlags.Alias) !== 0) {
+      target = checker.getAliasedSymbol(target);
+    }
+    if (target === key) return true;
+  }
   const modSym = checker.getSymbolAtLocation(sf);
   if (modSym !== undefined) {
     for (const exp of checker.getExportsOfModule(modSym)) {
-      const target = (exp.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(exp) : exp;
-      if (target === key) return true;
+      if (isExplicitValueAliasExport(exp, key, checker)) return true;
     }
   }
   return false;
