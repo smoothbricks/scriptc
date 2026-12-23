@@ -506,6 +506,32 @@ export function emitOperatorExpr(
           length.method === "length" &&
           length.args.length === 0
         ) {
+          if (length.receiver.kind === "varRef") {
+            const slice = host.stringSlices.get(length.receiver.localId);
+            if (slice) {
+              const pointer = B.tmp(),
+                units = B.tmp(),
+                result = B.tmp();
+              B.line(
+                `${pointer} = getelementptr inbounds { ${host.sizeType}, ${host.sizeType}, i32 }, ptr ${slice.range}, i32 0, i32 1`,
+              );
+              B.line(`${units} = load ${host.sizeType}, ptr ${pointer}`);
+              B.line(
+                `${result} = icmp ${e.op === "===" ? "eq" : "ne"} ${host.sizeType} ${units}, 0`,
+              );
+              return { name: result, type: e.type };
+            }
+            const cursor = host.stringCursors.get(length.receiver.localId);
+            if (cursor) {
+              const offset = B.tmp(),
+                result = B.tmp();
+              B.line(`${offset} = load ${host.sizeType}, ptr ${cursor.offset}`);
+              B.line(
+                `${result} = icmp ${e.op === "===" ? "eq" : "ne"} ${host.sizeType} ${offset}, ${cursor.length}`,
+              );
+              return { name: result, type: e.type };
+            }
+          }
           const receiver = emitStringInputs(host, [length.receiver])[0]!;
           const pointer = B.tmp(),
             bytes = B.tmp(),

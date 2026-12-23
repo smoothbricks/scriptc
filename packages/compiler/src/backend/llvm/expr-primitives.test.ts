@@ -1084,7 +1084,16 @@ test("string length | 0 and charCodeAt(i) | 0 stay in integer registers without 
                 kind: "strIntrinsic",
                 receiver: s,
                 method: "charCodeAt",
-                args: [{ kind: "bin", op: "|", left: idx, right: { kind: "numLit", value: 0, type: F64, loc }, type: F64, loc }],
+                args: [
+                  {
+                    kind: "bin",
+                    op: "|",
+                    left: idx,
+                    right: { kind: "numLit", value: 0, type: F64, loc },
+                    type: F64,
+                    loc,
+                  },
+                ],
                 type: F64,
                 loc,
               },
@@ -1108,7 +1117,14 @@ test("string length | 0 and charCodeAt(i) | 0 stay in integer registers without 
             value: {
               kind: "bin",
               op: "|",
-              left: { kind: "strIntrinsic", receiver: s, method: "length", args: [], type: F64, loc },
+              left: {
+                kind: "strIntrinsic",
+                receiver: s,
+                method: "length",
+                args: [],
+                type: F64,
+                loc,
+              },
               right: { kind: "numLit", value: 0, type: F64, loc },
               type: F64,
               loc,
@@ -1127,3 +1143,70 @@ test("string length | 0 and charCodeAt(i) | 0 stay in integer registers without 
   expect(readLen).toContain("@sc_str_utf16_len_i64");
   expect(readLen).not.toContain("fptosi double");
 });
+
+test("scalar string slice and string cursor zero-length comparisons read slice/cursor state without dereferencing null", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { mkdtemp, readFile, rm, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { compile } = await import("../../index.js");
+
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-slice-zero-len-"));
+  try {
+    const entry = join(dir, "entry.ts");
+    await writeFile(
+      entry,
+      [
+        "function checkSlice(s: string, pos: number): number {",
+        "  const rest = s.slice(pos);",
+        "  if (rest.length === 0) return 1;",
+        "  if (rest.length !== 0 && (rest.charCodeAt(0) | 0) === 44) return 2;",
+        "  return rest.charCodeAt(0) | 0;",
+        "}",
+        "function checkCursor(s: string): number {",
+        "  let cur = s;",
+        "  let sum = 0;",
+        "  while (cur.length !== 0) {",
+        "    if (cur.length === 0) break;",
+        "    sum = (sum + (cur.charCodeAt(0) | 0)) | 0;",
+        "    cur = cur.slice(1);",
+        "  }",
+        "  return sum;",
+        "}",
+        "console.log(",
+        '  `${checkSlice("abc", 3)},${checkSlice("a,c", 1)},${checkSlice("abc", 1)},${checkCursor("AB")},${checkCursor("")}`,',
+        ");",
+        "",
+      ].join("\n"),
+    );
+
+    const llPath = join(dir, "out.ll");
+    const llRes = await compile(entry, {
+      outDir: dir,
+      outPath: llPath,
+      outputKind: "llvm",
+    });
+    expect(
+      llRes.ok,
+      llRes.ok ? "" : llRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+    ).toBe(true);
+    const ll = await readFile(llPath, "utf8");
+    const sliceFn =
+      /^define internal [^\n]*@sc_bf_checkSlice(?:\.i32)?\([\s\S]*?^\}/m.exec(ll)?.[0] ?? "";
+    expect(sliceFn).toContain("@scr_str_slice_char_code_at");
+    expect(sliceFn).not.toContain("ptr null, i32 1");
+
+    const exePath = join(dir, "out");
+    const exeRes = await compile(entry, { outDir: dir, outPath: exePath });
+    expect(
+      exeRes.ok,
+      exeRes.ok ? "" : exeRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+    ).toBe(true);
+    const stdout = execFileSync(exePath, { encoding: "utf8" }).trim();
+    // checkSlice("abc", 3)=1, checkSlice("a,c", 1)=2, checkSlice("abc", 1)=98 ('b'),
+    // checkCursor("AB")=65+66=131, checkCursor("")=0
+    expect(stdout).toBe("1,2,98,131,0");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 30_000);
