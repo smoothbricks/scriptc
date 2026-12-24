@@ -6012,7 +6012,11 @@ export class LlEmitter {
                 ? `ret double ${f64Lit(0)}`
                 : t === "i1"
                   ? "ret i1 false"
-                  : "ret ptr null";
+                  : t === "i64"
+                    ? "ret i64 0"
+                    : t === "i32"
+                      ? "ret i32 0"
+                      : "ret ptr null";
   }
 
   isEntryNullPlainEntry(entry: LlScopeEntry): boolean {

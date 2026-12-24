@@ -4582,7 +4582,7 @@ function programSymbolInUnion(
   const description = display.slice("Symbol(".length, -")".length);
   if (
     description.startsWith("nodejs.") &&
-    lowerer.registeredClassSymbols.get(description) === key.identity
+    key.identity === `registered:${description}`
   )
     return null;
   const receiver = tryLowerExpression(lowerer, expr.right);

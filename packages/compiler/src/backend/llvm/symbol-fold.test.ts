@@ -572,3 +572,34 @@ entry:
     'define void @f() "k"="scriptc" {\n  ; "stray\n  %p = getelementptr %New, ptr null\n  @s = constant [4 x i8] c"%Old"\n}\n',
   );
 });
+
+test("a generic body folds across a function-dedupe wrapper and keeps the canonical body", () => {
+  // The wrapper `@sc_f__x25_fn_a` sorts before its canonical target `@sc_f__x25_fn_z`:
+  // symbol-fold must recognize the forwarding wrapper as equal to its target and keep
+  // `@sc_f__x25_fn_z` (never dropping the canonical body in favor of a self-call).
+  const source = `define internal double @sc_f__x25_fn_a(ptr %sc_env) alwaysinline {
+entry:
+  %dedupe = call double @sc_f__x25_fn_z(ptr %sc_env)
+  ret double %dedupe
+}
+define internal double @sc_f__x25_fn_z(ptr %sc_env) {
+entry:
+  ret double 0x0000000000000000
+}
+define internal double @sc_bf__x25_fn_root1(ptr %sc_env) {
+entry:
+  %r = call double @sc_f__x25_fn_a(ptr %sc_env)
+  ret double %r
+}
+define internal double @sc_bf__x25_fn_root2(ptr %sc_env) {
+entry:
+  %r = call double @sc_f__x25_fn_z(ptr %sc_env)
+  ret double %r
+}
+`;
+  const folded = foldSymbolIdenticalBodies(source);
+  expect(folded).not.toContain("@sc_bf__x25_fn_root2(");
+  expect(folded).not.toContain("@sc_f__x25_fn_a(");
+  expect(folded).toContain("define internal double @sc_f__x25_fn_z(");
+  expect(folded).not.toContain("%dedupe");
+});

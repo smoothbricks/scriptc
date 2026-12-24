@@ -590,6 +590,58 @@ function initializerFields(definition: string): string[] | null {
   return fields;
 }
 
+const DEDUPE_VALUE_BODY =
+  /^entry:\n  %dedupe = call [^\n]* @([.$A-Za-z0-9_-]+)\(([^\n]*)\)\n  ret [^\n]* %dedupe\n\}$/;
+const DEDUPE_VOID_BODY =
+  /^entry:\n  call void @([.$A-Za-z0-9_-]+)\(([^\n]*)\)\n  ret void\n\}$/;
+
+/** Parameter list inside a define header's outer `(...)` (normalized without
+ * its symbol name). */
+function headerParamList(header: string): string | null {
+  const open = header.indexOf("(");
+  if (open < 0) return null;
+  let depth = 0;
+  for (let i = open; i < header.length; i++) {
+    const c = header.charCodeAt(i);
+    if (c === 40 || c === 91 || c === 123 || c === 60) depth++;
+    else if (c === 41 || c === 93 || c === 125 || c === 62) {
+      depth--;
+      if (depth === 0) return header.slice(open + 1, i).trim();
+    }
+  }
+  return null;
+}
+
+/** If `text` (from `definitionText`) is a single-call forwarding wrapper
+ * emitted by `function-dedupe.ts`, returns its normalized header (without
+ * `alwaysinline`) and `@target`; otherwise null. */
+function dedupeWrapperTarget(text: string): { header: string; target: string } | null {
+  const nl = text.indexOf("\n");
+  if (nl < 0) return null;
+  const header = text.slice(0, nl);
+  const body = text.slice(nl + 1).trimEnd();
+  const match = DEDUPE_VALUE_BODY.exec(body) ?? DEDUPE_VOID_BODY.exec(body);
+  if (match === null) return null;
+  const params = headerParamList(header);
+  if (params === null || params !== match[2]!.trim()) return null;
+  return { header: header.replace(" alwaysinline", ""), target: `@${match[1]!}` };
+}
+
+/** Whether `wrapperText` is a `function-dedupe.ts` forwarding wrapper whose
+ * target is `targetKey` and whose header matches `targetText`'s header (apart
+ * from `alwaysinline`, which `function-dedupe.ts` strips on canonical bodies). */
+function isDedupeWrapperFor(
+  wrapperText: string,
+  targetKey: string,
+  targetText: string,
+): boolean {
+  const info = dedupeWrapperTarget(wrapperText);
+  if (info === null || info.target !== targetKey) return false;
+  const targetNl = targetText.indexOf("\n");
+  if (targetNl < 0) return false;
+  return info.header === targetText.slice(0, targetNl).replace(" alwaysinline", "");
+}
+
 /** Compares two definitions. Two record structs need only agree on their
  * common field prefix: an access the shorter struct's body could contain
  * indexes a field both have, at the same offset and with the same type (a GEP
@@ -647,7 +699,16 @@ function compareDefinitions(
     }
     return true;
   }
-  if (ea.kind !== "type" || eb.kind !== "type") return compareTexts(textA, textB, proof, map, work);
+  if (ea.kind !== "type" || eb.kind !== "type") {
+    if (
+      ea.kind === "function" &&
+      eb.kind === "function" &&
+      (isDedupeWrapperFor(textA, keyOf(eb), textB) ||
+        isDedupeWrapperFor(textB, keyOf(ea), textA))
+    )
+      return true;
+    return compareTexts(textA, textB, proof, map, work);
+  }
   // A packed struct's fields sit at other offsets than a plain one's.
   if (textA.includes("<{") !== textB.includes("<{")) return false;
   const fieldsA = structFields(textA);
@@ -996,9 +1057,24 @@ function foldSymbolIdenticalBodiesPartsInternal(
     }
     return keep;
   };
+  const dedupeWrapperCache = new Map<string, boolean>();
+  const isDedupeWrapper = (key: string): boolean => {
+    const cached = dedupeWrapperCache.get(key);
+    if (cached !== undefined) return cached;
+    const entity = table.get(key);
+    let result = false;
+    if (entity !== undefined && entity.kind === "function") {
+      const text = definitionText(source, entity);
+      result = text !== null && dedupeWrapperTarget(text) !== null;
+    }
+    dedupeWrapperCache.set(key, result);
+    return result;
+  };
   const renamed = new Map<string, string>();
   for (const members of classes.groups()) {
-    const keep = members[0]!.startsWith("%") ? earliest(members) : members[0]!;
+    const keep = members[0]!.startsWith("%")
+      ? earliest(members)
+      : (members.find((m) => !isDedupeWrapper(m)) ?? members[0]!);
     for (const member of members) if (member !== keep) renamed.set(member, keep);
   }
   if (renamed.size === 0) return null;

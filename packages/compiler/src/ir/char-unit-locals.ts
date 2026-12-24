@@ -203,6 +203,56 @@ interface UnitTest {
   test: (unit: () => IrExpr) => IrExpr;
 }
 
+/** If `e` is the static ordered-comparison shape lowered for an optional
+ * string operand (`seqExpr([varDecl(tmp, init)], ternary(unionIsTag(undef, tmp), false, strCmp(op, unionNarrow(str, tmp), oneCharLit)))`),
+ * returns the matched temp id, init expression, comparison op (with operand on the left), and char code. */
+function optionalCompareSeq(
+  e: IrExpr,
+  tagsOf: (operand: IrExpr) => OptionalCharRead | null,
+): { tempId: string; operand: IrExpr; op: CompareOp; code: number } | null {
+  if (
+    e.kind !== "seqExpr" ||
+    e.stmts.length !== 1 ||
+    e.stmts[0]!.kind !== "varDecl" ||
+    e.stmts[0]!.init === undefined ||
+    e.result.kind !== "ternary" ||
+    e.result.cond.kind !== "unionIsTag" ||
+    e.result.cond.negated ||
+    e.result.then.kind !== "boolLit" ||
+    e.result.then.value ||
+    e.result.else_.kind !== "strCmp" ||
+    !(e.result.else_.op in FLIPPED)
+  )
+    return null;
+  const decl = e.stmts[0]!;
+  const init = decl.init!;
+  const tags = tagsOf(init);
+  const cond = e.result.cond;
+  if (
+    tags === null ||
+    cond.unionId !== tags.unionId ||
+    cond.tag !== tags.undefinedTag ||
+    cond.value.kind !== "varRef" ||
+    cond.value.localId !== decl.localId
+  )
+    return null;
+  const cmp = e.result.else_;
+  const op = cmp.op as CompareOp;
+  const isNarrowed = (x: IrExpr): boolean =>
+    x.kind === "unionNarrow" &&
+    x.unionId === tags.unionId &&
+    x.tag === tags.stringTag &&
+    x.value.kind === "varRef" &&
+    x.value.localId === decl.localId;
+  const charLit = (x: IrExpr): number | null =>
+    x.kind === "strLit" && x.value.length === 1 ? x.value.charCodeAt(0) : null;
+  const left = isNarrowed(cmp.left);
+  const right = isNarrowed(cmp.right);
+  const code = left ? charLit(cmp.right) : right ? charLit(cmp.left) : null;
+  if (code === null) return null;
+  return { tempId: decl.localId, operand: init, op: left ? op : FLIPPED[op], code };
+}
+
 function optionalUnitTest(
   e: IrExpr,
   tagsOf: (operand: IrExpr) => OptionalCharRead | null,
@@ -283,6 +333,13 @@ function optionalUnitTest(
     const ordered = left ? op : FLIPPED[op];
     return { operand, test: (unit) => compare(ordered, unit(), num(code)) };
   }
+  const seqCmp = optionalCompareSeq(e, tagsOf);
+  if (seqCmp !== null) {
+    return {
+      operand: seqCmp.operand,
+      test: (unit) => compare(seqCmp.op, unit(), num(seqCmp.code)),
+    };
+  }
   if (e.kind === "unionIsTag") {
     const tags = tagsOf(e.value);
     if (!tags || tags.unionId !== e.unionId) return null;
@@ -309,14 +366,26 @@ function rewriteFunction(fn: IrFunction): IrFunction {
   );
   // The optional reads candidate union locals are declared from, directly
   // or as copies of another such local (a switch's discriminant temp).
+  // Hidden temps inside an optional-string ordered comparison `seqExpr`
+  // (`%compareOperand`) are rewritten away with their enclosing `seqExpr`
+  // and must not be recorded as independent copies of their source local.
   const reads = new Map<string, OptionalCharRead>();
   const copyOf = new Map<string, string>();
+  const compareTemps = new Set<string>();
+  const localTags = (operand: IrExpr): OptionalCharRead | null =>
+    operand.kind === "varRef" ? (reads.get(operand.localId) ?? null) : null;
   // Whether a candidate string is declared from a charAt.
   let charAtDeclared = false;
   // The declarations, in the order a walk of every field finds them.
   const collector: IrFieldWalker = {
     node: (node) => {
+      if (node.kind === "seqExpr") {
+        const cmp = optionalCompareSeq(node, (op) => localTags(op) ?? optionalCharRead(op));
+        if (cmp !== null) compareTemps.add(cmp.tempId);
+        return;
+      }
       if (node.kind !== "varDecl" || !candidates.has(node.localId) || !node.init) return;
+      if (compareTemps.has(node.localId)) return;
       const id = node.localId;
       const init = node.init;
       if (locals.get(id)?.type.kind === "string" && isCharAt(init)) charAtDeclared = true;
@@ -331,8 +400,6 @@ function rewriteFunction(fn: IrFunction): IrFunction {
   };
   // Both walks only record candidates: a function without one holds none.
   if (candidates.size > 0) for (const stmt of fn.body) walkStmtFields(stmt, collector, false);
-  const localTags = (operand: IrExpr): OptionalCharRead | null =>
-    operand.kind === "varRef" ? (reads.get(operand.localId) ?? null) : null;
 
   // Every mention of a candidate, in any field, against the mentions the
   // rewrite understands.
@@ -512,6 +579,7 @@ function understoodMention(
     kind !== "switch" &&
     kind !== "unionEq" &&
     kind !== "libCall" &&
+    kind !== "seqExpr" &&
     kind !== "unionIsTag"
   )
     return null;
