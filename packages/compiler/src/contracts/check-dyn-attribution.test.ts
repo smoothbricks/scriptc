@@ -177,3 +177,143 @@ test("SC7002 and SC7001 from %dyn.* dispatch helpers do not blame the helper's u
   expect(sc7001[0]!.message).not.toContain(UNRELATED_FILE);
   expect(sc7001[0]!.message).toContain("a dynamic dispatch call can omit or widen it");
 });
+
+test("%method.value:* for an unexposed class produces no SC7002, and for an exposed class attributes SC7002 to the param loc instead of the helper's first-site loc", () => {
+  const clsName = "Box";
+  const methodFn: IrFunction = {
+    name: `%${clsName}.put`,
+    params: [
+      { localId: "this", name: "this", type: { kind: "object", className: clsName } },
+      { localId: "p.0", name: "bLen", type: F64 },
+    ],
+    returnType: VOID,
+    locals: [
+      { id: "this", name: "this", type: { kind: "object", className: clsName }, mutable: false },
+      {
+        id: "p.0",
+        name: "bLen",
+        type: F64,
+        mutable: false,
+        source: { loc: BLEN_LOC, scope: WORK_LOC },
+      },
+    ],
+    body: [],
+    loc: WORK_LOC,
+  };
+  const methodValueHelper: IrFunction = {
+    name: `%method.value:%${clsName}.put`,
+    params: [
+      { localId: "this", name: "this", type: DYN },
+      { localId: "p.0", name: "a0", type: DYN },
+    ],
+    returnType: VOID,
+    locals: [
+      { id: "this", name: "this", type: DYN, mutable: false },
+      { id: "p.0", name: "a0", type: DYN, mutable: false },
+    ],
+    body: [
+      {
+        kind: "exprStmt",
+        expr: {
+          kind: "call",
+          callee: methodFn.name,
+          args: [
+            {
+              kind: "dynCheck",
+              value: { kind: "varRef", localId: "this", type: DYN, loc: UNRELATED_LOC },
+              type: { kind: "object", className: clsName },
+              loc: UNRELATED_LOC,
+            },
+            {
+              kind: "dynCheck",
+              value: { kind: "varRef", localId: "p.0", type: DYN, loc: UNRELATED_LOC },
+              type: F64,
+              loc: UNRELATED_LOC,
+            },
+          ],
+          type: VOID,
+          loc: UNRELATED_LOC,
+        },
+        loc: UNRELATED_LOC,
+      },
+    ],
+    loc: UNRELATED_LOC,
+  };
+  const annotations: ContractAnnotations = {
+    functions: new Map(),
+    bindings: new Map([
+      [contractLocKey(BLEN_LOC), { marker: "Int32", name: "bLen", loc: BLEN_LOC }],
+    ]),
+    fields: new Map(),
+    recordFields: [],
+    interfaceMethods: [],
+    acyclic: [],
+    classes: new Map(),
+    inlineArrays: new Map(),
+    singleOwner: new Map(),
+    diagnostics: [],
+    count: 1,
+  };
+  const sources = new Map([
+    [UNRELATED_FILE, UNRELATED_TEXT],
+    [TARGET_FILE, TARGET_TEXT],
+  ]);
+
+  // Unexposed class: `%method.value:%Box.put` is dead code and emits zero SC7002.
+  const entryUnexposed: IrFunction = {
+    name: "entry",
+    params: [],
+    returnType: VOID,
+    locals: [],
+    body: [],
+    loc: WORK_LOC,
+  };
+  const unexposedMod: IrModule = {
+    irVersion: 17,
+    sourceFile: TARGET_FILE,
+    entry: "entry",
+    classes: [{ name: clsName, fields: [], loc: WORK_LOC }],
+    functions: [entryUnexposed, methodFn, methodValueHelper],
+  };
+  expect(checkContracts(unexposedMod, annotations, sources).diagnostics).toHaveLength(0);
+
+  // Exposed class: `%method.value:%Box.put` is reachable and attributes SC7002 to BLEN_LOC,
+  // not to the unrelated first-site expression text.
+  const entryExposed: IrFunction = {
+    name: "entry",
+    params: [{ localId: "b", name: "b", type: { kind: "object", className: clsName } }],
+    returnType: VOID,
+    locals: [{ id: "b", name: "b", type: { kind: "object", className: clsName }, mutable: false }],
+    body: [
+      {
+        kind: "exprStmt",
+        expr: {
+          kind: "dynFrom",
+          value: {
+            kind: "varRef",
+            localId: "b",
+            type: { kind: "object", className: clsName },
+            loc: WORK_LOC,
+          },
+          type: DYN,
+          loc: WORK_LOC,
+        },
+        loc: WORK_LOC,
+      },
+    ],
+    loc: WORK_LOC,
+  };
+  const exposedMod: IrModule = {
+    irVersion: 17,
+    sourceFile: TARGET_FILE,
+    entry: "entry",
+    classes: [{ name: clsName, fields: [], loc: WORK_LOC }],
+    functions: [entryExposed, methodFn, methodValueHelper],
+  };
+  const res = checkContracts(exposedMod, annotations, sources);
+  const sc7002 = res.diagnostics.filter((d) => d.code === "SC7002");
+  expect(sc7002).toHaveLength(1);
+  expect(sc7002[0]!.loc?.file).toBe(TARGET_FILE);
+  expect(sc7002[0]!.message).toContain("dynamic dispatch (via 'method.value:%Box.put')");
+  expect(sc7002[0]!.message).not.toContain("platforms.values().next().value");
+});

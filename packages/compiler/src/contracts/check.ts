@@ -55,11 +55,17 @@ import {
 import { findInitializerBindings, withInitializerBindings } from "../ir/initializer-bindings.js";
 import { unshareNodes } from "../ir/unshare.js";
 import {
+  dynamicallyExposedClasses,
   dynamicallyStoredFamilies,
   dynamicStoreWrites,
   functionCallFacts,
   Int32Slots,
   int32Literal,
+  isClassDispatchHelper,
+  isReachableDispatchHelper,
+  matchCallbackUnreplacedSeq,
+  typedRefBranchClass,
+  type DynamicallyExposedClasses,
   type DynamicStoreWrite,
 } from "../ir/int32-slots.js";
 import { provenCharCodeReads } from "../ir/string-index-bounds.js";
@@ -458,9 +464,10 @@ class ContractChecker {
     this.checkCheckFree();
     this.checkStepLocal();
     this.checkAcyclic();
-    const elements = new Int32ElementContracts(this);
+    const exposed = dynamicallyExposedClasses(this.mod);
+    const elements = new Int32ElementContracts(this, exposed);
     elements.analyze();
-    const int32 = new Int32Contracts(this, elements);
+    const int32 = new Int32Contracts(this, elements, exposed);
     int32.run();
     const uint64 = new UInt64Contracts(this);
     uint64.run();
@@ -1116,6 +1123,7 @@ class Int32Contracts {
   constructor(
     private readonly c: ContractChecker,
     private readonly elements: Int32ElementContracts,
+    private readonly exposed: DynamicallyExposedClasses,
   ) {
     this.slots = new Int32Slots(c.classes);
   }
@@ -1851,7 +1859,7 @@ class Int32Contracts {
         }
         return out;
       };
-      const calls = functionCallFacts(mod, c.classes, subtree);
+      const calls = functionCallFacts(mod, c.classes, subtree, undefined, this.exposed);
       const exported = new Set(mod.exportedFunctions ?? []);
       for (const [key, note] of [...this.params, ...this.defaulted]) {
         const fnName = key.slice(0, key.indexOf("\0"));
@@ -1914,7 +1922,7 @@ class Int32Contracts {
     // hold, so the contract cannot be checked.
     const dynamicWrites = new Map<string, DynamicStoreWrite[]>();
     if (this.fields.size > 0)
-      for (const write of dynamicStoreWrites(c.mod, this.slots))
+      for (const write of dynamicStoreWrites(c.mod, this.slots, undefined, undefined, this.exposed))
         push(dynamicWrites, write.family, write);
     const pendingDynamicRefusals: {
       note: ContractNote;
@@ -1922,6 +1930,7 @@ class Int32Contracts {
       hint: string;
     }[] = [];
     for (const fn of c.mod.functions) {
+      if (!isReachableDispatchHelper(fn, c.classes, this.exposed)) continue;
       const numeric = withInitializerBindings(fn, bindings.get(fn.name) ?? []);
       // A `charCodeAt` whose index is proven inside the string reads a code unit, not NaN (string-index-bounds.ts).
       const reads = provenCharCodeReads(fn);
@@ -1980,7 +1989,7 @@ class Int32Contracts {
       const checkArgs = (callee: string, args: IrExpr[], offset: number, at: SrcLoc): void => {
         const target = c.functions.get(callee);
         if (!target) return;
-        const syntheticDyn = fn.name.startsWith("%dyn.");
+        const syntheticDyn = isClassDispatchHelper(fn.name);
         target.params.forEach((param, i) => {
           const key = `${callee}\0${param.localId}`;
           const slotNote = this.defaulted.get(key);
@@ -2033,78 +2042,129 @@ class Int32Contracts {
         if (prefix) return withinInt32(result);
         return withinInt32(integerArithmeticRange(op, result, { min: 1, max: 1 }));
       };
-      walk(fn.body, {
-        stmt: (s) => {
-          if (s.kind === "varDecl" || s.kind === "assign") {
-            const note = localNote(s.localId);
-            const value = s.kind === "varDecl" ? s.init : s.value;
-            const dflt = s.kind === "varDecl" && value ? defaultOf(s.localId, value) : null;
-            if (note && dflt) {
-              if (!int32(dflt)) fail(note, dflt, dflt.loc, "the default stored into");
-            } else if (note && value && !int32(value))
-              fail(note, value, value.loc, "the value stored into");
-          } else if (s.kind === "forOf" || (s.kind === "tryCatch" && s.catchLocalId !== null)) {
-            const id = s.kind === "forOf" ? s.localId : s.catchLocalId!;
-            const note = localNote(id);
-            if (note)
-              fail(
-                note,
-                null,
-                s.loc,
-                s.kind === "forOf"
-                  ? "a for-of loop element stored into"
-                  : "a caught value stored into",
-              );
-          } else if (s.kind === "fieldSet") {
-            const family = this.slots.family(s.className, s.field);
-            const note = family !== null ? this.fields.get(family) : undefined;
-            // A checked-dynamic value is judged by the store check below,
-            // which every value the store can receive must pass.
-            if (note && !int32(s.value) && s.value.kind !== "dynCheck")
-              fail(note, s.value, s.value.loc, "the value stored into");
-          } else if (s.kind === "return") {
-            const note = this.returns.get(fn.name);
-            if (
-              note &&
-              !this.verifiedProtocolDispatches.has(fn.name) &&
-              (!s.value || !int32(s.value))
-            )
-              fail(note, s.value, s.value?.loc ?? s.loc, "the value returned from");
+      const filterBranches = !this.exposed.all && isClassDispatchHelper(fn.name);
+      const intactUnexposed = this.exposed.intactUnexposedRoots;
+      const filterGuards =
+        !filterBranches && intactUnexposed !== undefined && intactUnexposed.size > 0;
+      const onStmt = (s: IrStmt): void => {
+        if (s.kind === "varDecl" || s.kind === "assign") {
+          const note = localNote(s.localId);
+          const value = s.kind === "varDecl" ? s.init : s.value;
+          const dflt = s.kind === "varDecl" && value ? defaultOf(s.localId, value) : null;
+          if (note && dflt) {
+            if (!int32(dflt)) fail(note, dflt, dflt.loc, "the default stored into");
+          } else if (note && value && !int32(value))
+            fail(note, value, value.loc, "the value stored into");
+        } else if (s.kind === "forOf" || (s.kind === "tryCatch" && s.catchLocalId !== null)) {
+          const id = s.kind === "forOf" ? s.localId : s.catchLocalId!;
+          const note = localNote(id);
+          if (note)
+            fail(
+              note,
+              null,
+              s.loc,
+              s.kind === "forOf"
+                ? "a for-of loop element stored into"
+                : "a caught value stored into",
+            );
+        } else if (s.kind === "fieldSet") {
+          const family = this.slots.family(s.className, s.field);
+          const note = family !== null ? this.fields.get(family) : undefined;
+          // A checked-dynamic value is judged by the store check below,
+          // which every value the store can receive must pass.
+          if (note && !int32(s.value) && s.value.kind !== "dynCheck")
+            fail(note, s.value, s.value.loc, "the value stored into");
+        } else if (s.kind === "return") {
+          const note = this.returns.get(fn.name);
+          if (
+            note &&
+            !this.verifiedProtocolDispatches.has(fn.name) &&
+            (!s.value || !int32(s.value))
+          )
+            fail(note, s.value, s.value?.loc ?? s.loc, "the value returned from");
+        }
+      };
+      const onExpr = (e: IrExpr): void => {
+        if (e.kind === "assignExpr") {
+          const note = localNote(e.localId);
+          if (note && !int32(e.value)) fail(note, e.value, e.value.loc, "the value stored into");
+        } else if (e.kind === "incDec") {
+          const note = localNote(e.localId);
+          if (note && !incDecStored(e, e.prefix, e.op))
+            c.report(
+              "SC7002",
+              e.loc,
+              `'${c.text(e.loc)}' can step '${note.name}' (Int32) outside the int32 range`,
+              `bound the value by an Int32 comparison in the loop condition, or write '${note.name} = (${note.name} ${e.op} 1) | 0'`,
+            );
+        } else if (e.kind === "fieldIncDec") {
+          const family = this.slots.family(e.className, e.field);
+          const note = family !== null ? this.fields.get(family) : undefined;
+          if (note) {
+            const target = c.text(e.obj.loc);
+            const field = `${target}.${e.field}`;
+            c.report(
+              "SC7002",
+              e.loc,
+              `'${c.text(e.loc)}' can step the Int32 field '${note.name}' outside the int32 range`,
+              `write '${field} = (${field} ${e.op} 1) | 0'`,
+            );
           }
-        },
-        expr: (e) => {
-          if (e.kind === "assignExpr") {
-            const note = localNote(e.localId);
-            if (note && !int32(e.value)) fail(note, e.value, e.value.loc, "the value stored into");
-          } else if (e.kind === "incDec") {
-            const note = localNote(e.localId);
-            if (note && !incDecStored(e, e.prefix, e.op))
-              c.report(
-                "SC7002",
-                e.loc,
-                `'${c.text(e.loc)}' can step '${note.name}' (Int32) outside the int32 range`,
-                `bound the value by an Int32 comparison in the loop condition, or write '${note.name} = (${note.name} ${e.op} 1) | 0'`,
-              );
-          } else if (e.kind === "fieldIncDec") {
-            const family = this.slots.family(e.className, e.field);
-            const note = family !== null ? this.fields.get(family) : undefined;
-            if (note) {
-              const target = c.text(e.obj.loc);
-              const field = `${target}.${e.field}`;
-              c.report(
-                "SC7002",
-                e.loc,
-                `'${c.text(e.loc)}' can step the Int32 field '${note.name}' outside the int32 range`,
-                `write '${field} = (${field} ${e.op} 1) | 0'`,
-              );
+        } else if (e.kind === "call") checkArgs(e.callee, e.args, 0, e.loc);
+        else if (e.kind === "new") checkArgs(`%${e.className}.constructor`, e.args, 1, e.loc);
+        else if (e.kind === "virtualCall")
+          for (const impl of c.dispatchTargets(e.className, e.method))
+            checkArgs(impl, e.args, 0, e.loc);
+      };
+      if (!filterBranches && !filterGuards) {
+        walk(fn.body, { stmt: onStmt, expr: onExpr });
+      } else {
+        const visitExpr = (e: IrExpr): void => {
+          if (filterGuards) {
+            const guarded = matchCallbackUnreplacedSeq(e, intactUnexposed!, this.exposed.familyRoot);
+            if (guarded !== null) {
+              for (const st of guarded.fastStmts) visitStmt(st);
+              for (const ex of guarded.fastExprs) visitExpr(ex);
+              return;
             }
-          } else if (e.kind === "call") checkArgs(e.callee, e.args, 0, e.loc);
-          else if (e.kind === "new") checkArgs(`%${e.className}.constructor`, e.args, 1, e.loc);
-          else if (e.kind === "virtualCall")
-            for (const impl of c.dispatchTargets(e.className, e.method))
-              checkArgs(impl, e.args, 0, e.loc);
-        },
-      });
+          }
+          onExpr(e);
+          everyExprChild(
+            e,
+            (child) => {
+              visitExpr(child);
+              return true;
+            },
+            (child) => {
+              visitStmt(child);
+              return true;
+            },
+          );
+        };
+        const visitStmt = (s: IrStmt): void => {
+          if (filterBranches && s.kind === "if") {
+            const branchCls = typedRefBranchClass(s.cond, c.classes);
+            if (branchCls !== null && !this.exposed.classes.has(branchCls)) {
+              visitExpr(s.cond);
+              if (s.else_) for (const st of s.else_) visitStmt(st);
+              return;
+            }
+          }
+          onStmt(s);
+          everyStmtChild(
+            s,
+            (child) => {
+              visitExpr(child);
+              return true;
+            },
+            (child) => {
+              visitStmt(child);
+              return true;
+            },
+          );
+        };
+        for (const st of fn.body) visitStmt(st);
+      }
     }
     if (pendingDynamicRefusals.length > 0) {
       type DynCascadeGroup = {

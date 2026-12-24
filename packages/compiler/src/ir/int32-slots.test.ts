@@ -1,5 +1,11 @@
 import { expect, test } from "vitest";
-import { analyzeInt32Slots, dynamicFieldStores } from "./int32-slots.js";
+import {
+  analyzeInt32Slots,
+  dynamicallyExposedClasses,
+  dynamicFieldStores,
+  dynamicStoreWrites,
+  Int32Slots,
+} from "./int32-slots.js";
 import {
   BOOL,
   DYN,
@@ -1153,7 +1159,8 @@ test("pure OS fs.* calls and primitive-arg fs.readlinkSync* do not mark dynWrite
     expect(dynamicFieldStores(unknownPath).all).toBe(true);
   }
 
-  // Excluded fs.* calls (getters / string coercion / warning listeners / callbacks) must stay conservative.
+  // Excluded fs.* calls (getters / string coercion / warning listeners / callbacks) must stay conservative
+  // when passed unknown DYN arguments.
   for (const name of [
     "fs.statfsSync",
     "fs.existsSyncValue",
@@ -1170,4 +1177,217 @@ test("pure OS fs.* calls and primitive-arg fs.readlinkSync* do not mark dynWrite
     const m = mod([], [fn("f", [{ id: "p", type: DYN }], [libCall(name, [pathLit, ref("p", DYN)])])]);
     expect(dynamicFieldStores(m).all).toBe(true);
   }
+});
+
+test("wrapped primitive-arg fs.readlinkSync*, fs.symlinkSync, and fs.realpathValue are non-mutating while unknown/ambiguous forms stay conservative", () => {
+  const pathLit: IrExpr = { loc, kind: "strLit", value: "/tmp/a", type: STRING };
+  const dstLit: IrExpr = { loc, kind: "strLit", value: "/tmp/b", type: STRING };
+  const undefLit: IrExpr = { loc, kind: "unitLit", unit: "undefined", type: { kind: "undefinedT" } };
+  const nullLit: IrExpr = { loc, kind: "unitLit", unit: "null", type: { kind: "nullT" } };
+  const dynStr = (e: IrExpr): IrExpr => ({ loc, kind: "dynFrom", value: e, type: DYN });
+  const dynUndef: IrExpr = { loc, kind: "dynFrom", value: undefLit, type: DYN };
+  const dynNull: IrExpr = { loc, kind: "dynFrom", value: nullLit, type: DYN };
+
+  // Real lowered IR of `readlinkSync(dst)` where `dst: string` and options is omitted (`dynFrom(unitLit:undefinedT)`).
+  for (const name of ["fs.readlinkSync", "fs.readlinkSyncStr", "fs.readlinkSyncBuffer"] as const) {
+    const loweredShape = mod(
+      [],
+      [fn("f", [{ id: "dst", type: STRING }], [libCall(name, [dynStr(ref("dst", STRING)), dynUndef])])],
+    );
+    expect(dynamicFieldStores(loweredShape).all).toBe(false);
+
+    // Wrapped in seqExpr, ternary, js.toDyn, single-def varRef, and string|undefined union.
+    const wrappedArg: IrExpr = {
+      loc,
+      kind: "seqExpr",
+      stmts: [],
+      result: {
+        loc,
+        kind: "ternary",
+        cond: { loc, kind: "boolLit", value: true, type: BOOL },
+        then: { loc, kind: "libCall", fn: "js.toDyn", args: [pathLit], type: DYN },
+        else_: dynStr(dstLit),
+        type: DYN,
+      },
+      type: DYN,
+    };
+    const unionOptFn: IrFunction = {
+      ...fn(
+        "f",
+        [{ id: "opt", type: { kind: "union", unionId: "uOpt" } }],
+        [
+          {
+            loc,
+            kind: "varDecl",
+            localId: "p",
+            init: wrappedArg,
+          },
+          libCall(name, [
+            ref("p", DYN),
+            { loc, kind: "dynFrom", value: ref("opt", { kind: "union", unionId: "uOpt" }), type: DYN },
+          ]),
+        ],
+      ),
+      locals: [
+        { id: "opt", name: "opt", type: { kind: "union", unionId: "uOpt" }, mutable: true },
+        { id: "p", name: "p", type: DYN, mutable: true },
+      ],
+    };
+    const unionOptMod: IrModule = {
+      ...mod([], [unionOptFn]),
+      unions: [{ id: "uOpt", arms: [STRING, { kind: "undefinedT" }] }],
+    };
+    expect(dynamicFieldStores(unionOptMod).all).toBe(false);
+  }
+
+  // fs.symlinkSync(string, string, string|undefined|null|omitted) and fs.realpathValue(string, string|undefined|null|omitted).
+  for (const opt of [undefined, dynUndef, dynNull, dynStr({ loc, kind: "strLit", value: "file", type: STRING })]) {
+    const symArgs = opt === undefined ? [dynStr(pathLit), dynStr(dstLit)] : [dynStr(pathLit), dynStr(dstLit), opt];
+    expect(dynamicFieldStores(mod([], [fn("s", [], [libCall("fs.symlinkSync", symArgs)])])).all).toBe(false);
+    const rpArgs = opt === undefined ? [dynStr(pathLit)] : [dynStr(pathLit), opt];
+    expect(dynamicFieldStores(mod([], [fn("r", [], [libCall("fs.realpathValue", rpArgs)])])).all).toBe(false);
+  }
+
+  // Negative soundness: multi-assigned local, unknown DYN arg, or object-containing union stays conservative.
+  const multiAssignedFn: IrFunction = {
+    ...fn(
+      "f",
+      [{ id: "unk", type: DYN }],
+      [
+        { loc, kind: "varDecl", localId: "p", init: dynStr(pathLit) },
+        { loc, kind: "assign", localId: "p", value: ref("unk", DYN) },
+        libCall("fs.readlinkSyncStr", [ref("p", DYN), dynUndef]),
+      ],
+    ),
+    locals: [
+      { id: "unk", name: "unk", type: DYN, mutable: true },
+      { id: "p", name: "p", type: DYN, mutable: true },
+    ],
+  };
+  const multiAssigned = mod([], [multiAssignedFn]);
+  expect(dynamicFieldStores(multiAssigned).all).toBe(true);
+
+  const symUnknownTarget = mod(
+    [],
+    [fn("s", [{ id: "t", type: DYN }], [libCall("fs.symlinkSync", [ref("t", DYN), dynStr(dstLit), dynUndef])])],
+  );
+  expect(dynamicFieldStores(symUnknownTarget).all).toBe(true);
+
+  const symUnknownOpt = mod(
+    [],
+    [fn("s", [{ id: "o", type: DYN }], [libCall("fs.symlinkSync", [dynStr(pathLit), dynStr(dstLit), ref("o", DYN)])])],
+  );
+  expect(dynamicFieldStores(symUnknownOpt).all).toBe(true);
+
+  const rpUnknownPath = mod(
+    [],
+    [fn("r", [{ id: "p", type: DYN }], [libCall("fs.realpathValue", [ref("p", DYN), dynUndef])])],
+  );
+  expect(dynamicFieldStores(rpUnknownPath).all).toBe(true);
+});
+
+test("compiler-synthesized class dispatch helpers do not self-bootstrap exposure of unexposed classes, while exposed classes still expose transitive helper results", () => {
+  const unexposedCls: IrClassDef = {
+    loc,
+    name: "Unexposed",
+    fields: [
+      { name: "x", type: F64 },
+      { name: "%dynProperties", type: DYN },
+    ],
+  };
+  const outerCls: IrClassDef = {
+    loc,
+    name: "Outer",
+    fields: [{ name: "%dynProperties", type: DYN }],
+  };
+  const secretCls: IrClassDef = {
+    loc,
+    name: "Secret",
+    fields: [{ name: "z", type: F64 }],
+  };
+
+  // `%class.branchPropertiesLookup:Unexposed` reading `%dynProperties` (toDyn:fieldGet),
+  // `%method.receiver:Unexposed` doing dynCheck, and `%dyn.class.keys.1` doing dynCheck fieldSet
+  // must NOT expose `Unexposed`.
+  const branchLookup: IrFunction = fn(
+    "%class.branchPropertiesLookup:Unexposed",
+    [{ id: "p.0", type: obj("Unexposed") }],
+    [
+      {
+        loc,
+        kind: "return",
+        value: { loc, kind: "fieldGet", obj: ref("p.0", obj("Unexposed")), className: "Unexposed", field: "%dynProperties", type: DYN },
+      },
+    ],
+  );
+  const methodRecv: IrFunction = fn(
+    "%method.receiver:Unexposed",
+    [{ id: "p.0", type: DYN }],
+    [{ loc, kind: "return", value: { loc, kind: "dynCheck", value: ref("p.0", DYN), type: obj("Unexposed") } }],
+  );
+  const keysSet: IrFunction = fn(
+    "%dyn.class.keys.set0",
+    [
+      { id: "p.0", type: DYN },
+      { id: "p.1", type: STRING },
+      { id: "p.2", type: obj("Unexposed") },
+      { id: "p.3", type: DYN },
+    ],
+    [
+      {
+        loc,
+        kind: "fieldSet",
+        obj: ref("p.2", obj("Unexposed")),
+        className: "Unexposed",
+        field: "x",
+        value: { loc, kind: "dynCheck", value: ref("p.3", DYN), type: F64 },
+      },
+    ],
+  );
+  // `%class.view:Outer:get:secret` boxes `Secret` when `Outer` is exposed.
+  const outerView: IrFunction = fn(
+    "%class.view:Outer:get:secret",
+    [{ id: "this", type: obj("Outer") }],
+    [{ loc, kind: "return", value: { loc, kind: "dynFrom", value: { loc, kind: "new", className: "Secret", args: [], type: obj("Secret") }, type: DYN } }],
+  );
+  // User function passing a DYN arg to a compiled function returning Unexposed must not expose Unexposed.
+  const factory: IrFunction = fn("makeUnexposed", [{ id: "raw", type: DYN }], [
+    { loc, kind: "return", value: { loc, kind: "new", className: "Unexposed", args: [], type: obj("Unexposed") } },
+  ]);
+  const mainOnlyUnexposed: IrFunction = fn(
+    "main",
+    [{ id: "bag", type: DYN }],
+    [
+      stmt({ loc, kind: "call", callee: "makeUnexposed", args: [ref("bag", DYN)], type: obj("Unexposed") }),
+      libCall("dyn.keySetComputed", [ref("bag", DYN), { loc, kind: "strLit", value: "x", type: STRING }, ref("bag", DYN)]),
+    ],
+  );
+
+  const mUnexposed = mod(
+    [unexposedCls, outerCls, secretCls],
+    [mainOnlyUnexposed, factory, branchLookup, methodRecv, keysSet, outerView],
+  );
+  const exp1 = dynamicallyExposedClasses(mUnexposed);
+  expect(exp1.all).toBe(false);
+  expect(exp1.classes.has("Unexposed")).toBe(false);
+  expect(exp1.classes.has("Outer")).toBe(false);
+  expect(exp1.classes.has("Secret")).toBe(false);
+  const slots1 = new Int32Slots(new Map((mUnexposed.classes ?? []).map((c) => [c.name, c])));
+  expect(dynamicStoreWrites(mUnexposed, slots1, undefined, undefined, exp1)).toHaveLength(0);
+
+  // Once `Outer` IS genuinely exposed via user `dynFrom`, `%class.view:Outer:get:secret`
+  // transitively exposes `Secret`, while `Unexposed` stays unexposed.
+  const mainExposeOuter: IrFunction = fn(
+    "main",
+    [{ id: "o", type: obj("Outer") }],
+    [stmt({ loc, kind: "dynFrom", value: ref("o", obj("Outer")), type: DYN })],
+  );
+  const mExposedOuter = mod(
+    [unexposedCls, outerCls, secretCls],
+    [mainExposeOuter, branchLookup, methodRecv, keysSet, outerView],
+  );
+  const exp2 = dynamicallyExposedClasses(mExposedOuter);
+  expect(exp2.classes.has("Outer")).toBe(true);
+  expect(exp2.classes.has("Secret")).toBe(true);
+  expect(exp2.classes.has("Unexposed")).toBe(false);
 });

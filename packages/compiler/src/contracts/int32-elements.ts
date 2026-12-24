@@ -54,7 +54,17 @@ import type {
 } from "../ir/ir.js";
 import { typeKey } from "../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
-import { functionCallFacts, int32ElementSlot, Int32Slots } from "../ir/int32-slots.js";
+import {
+  dynamicallyExposedClasses,
+  functionCallFacts,
+  int32ElementSlot,
+  Int32Slots,
+  isClassDispatchHelper,
+  isReachableDispatchHelper,
+  matchCallbackUnreplacedSeq,
+  typedRefBranchClass,
+  type DynamicallyExposedClasses,
+} from "../ir/int32-slots.js";
 
 /** What the Int32[] check needs from the contract checker. */
 export interface ElementContractHost {
@@ -205,12 +215,17 @@ export class Int32ElementContracts {
   /** Functions whose callers are not all visible. */
   private valueEscaped: ReadonlySet<string> = new Set();
   private runtimeVirtual: (name: string) => boolean = () => false;
+  private exposed: DynamicallyExposedClasses | null = null;
 
-  constructor(private readonly c: ElementContractHost) {
+  constructor(
+    private readonly c: ElementContractHost,
+    exposed?: DynamicallyExposedClasses,
+  ) {
     this.slots = new Int32Slots(c.classes);
     this.unions = new Map((c.mod.unions ?? []).map((u) => [u.id, u.arms]));
     this.records = new Map((c.mod.records ?? []).map((r) => [r.id, r]));
     for (const cls of c.classes.values()) if (cls.base) push(this.subclasses, cls.base, cls.name);
+    this.exposed = exposed ?? null;
   }
 
   /** Whether any Int32[] annotation exists. */
@@ -223,10 +238,20 @@ export class Int32ElementContracts {
   analyze(): void {
     this.bind();
     if (this.annotated.size === 0) return;
-    const calls = functionCallFacts(this.c.mod, this.c.classes, (name) => this.subtree(name));
+    const exposed = (this.exposed ??= dynamicallyExposedClasses(this.c.mod));
+    const calls = functionCallFacts(
+      this.c.mod,
+      this.c.classes,
+      (name) => this.subtree(name),
+      undefined,
+      exposed,
+    );
     this.valueEscaped = calls.valueEscaped;
     this.runtimeVirtual = calls.runtimeVirtual;
-    for (const fn of this.c.mod.functions) this.scanFunction(fn);
+    for (const fn of this.c.mod.functions) {
+      if (!isReachableDispatchHelper(fn, this.c.classes, exposed)) continue;
+      this.scanFunction(fn);
+    }
     this.solve();
   }
 
@@ -814,8 +839,14 @@ export class Int32ElementContracts {
         case "nullish":
         case "orDefault":
           return [...sources(e.left), ...sources(e.right)];
-        case "seqExpr":
+        case "seqExpr": {
+          const intactUnexposed = this.exposed?.intactUnexposedRoots;
+          if (intactUnexposed !== undefined && !isClassDispatchHelper(fn.name)) {
+            const guarded = matchCallbackUnreplacedSeq(e, intactUnexposed, this.exposed?.familyRoot);
+            if (guarded !== null) return sources(guarded.fastResult);
+          }
           return sources(e.result);
+        }
         case "optChain":
           return sources(e.body);
         case "chainRecv": {
@@ -875,7 +906,19 @@ export class Int32ElementContracts {
     // Live views handed straight to a read-only library call (util.inspect
     // of an array with properties) are only read through.
     const readOnlyViews = new Set<IrExpr>();
+    const exposed = this.exposed;
+    const filterBranches = exposed !== null && !exposed.all && isClassDispatchHelper(fn.name);
+    const intactUnexposed = exposed?.intactUnexposedRoots;
+    const filterGuards = !filterBranches && intactUnexposed !== undefined && intactUnexposed.size > 0;
     const expr = (e: IrExpr): void => {
+      if (filterGuards) {
+        const guarded = matchCallbackUnreplacedSeq(e, intactUnexposed!, exposed?.familyRoot);
+        if (guarded !== null) {
+          for (const st of guarded.fastStmts) stmt(st);
+          for (const ex of guarded.fastExprs) expr(ex);
+          return;
+        }
+      }
       switch (e.kind) {
         case "assignExpr":
           this.store(sources(e.value), this.localSlot(fn, e.localId));
@@ -1045,6 +1088,14 @@ export class Int32ElementContracts {
     };
 
     const stmt = (s: IrStmt): void => {
+      if (filterBranches && s.kind === "if") {
+        const branchCls = typedRefBranchClass(s.cond, c.classes);
+        if (branchCls !== null && !exposed!.classes.has(branchCls)) {
+          expr(s.cond);
+          if (s.else_) for (const st of s.else_) stmt(st);
+          return;
+        }
+      }
       switch (s.kind) {
         case "varDecl":
           if (s.init) this.store(sources(s.init), this.localSlot(fn, s.localId));

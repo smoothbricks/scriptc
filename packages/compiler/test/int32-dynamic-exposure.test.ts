@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
@@ -510,4 +510,182 @@ test("running a callee held in a dynamic value in a store's context names every 
   expect(JSON.stringify(dynamic.functions)).toContain('"fn":"als.run"');
   expect(dynamicFieldStores(dynamic).all).toBe(true);
   expect(itemFacts(dynamic).final).toBe(false);
+});
+
+const repoRoot = join(import.meta.dirname, "../../..");
+
+async function compileContractDiagnostics(program: string) {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-int32-dyn-contracts-"));
+  try {
+    await symlink(join(repoRoot, "node_modules"), join(dir, "node_modules"));
+    const entry = join(dir, "main.ts");
+    await writeFile(entry, program);
+    const result = await compile(entry, {
+      outDir: dir,
+      outPath: join(dir, "main.ll"),
+      outputKind: "llvm",
+    });
+    return result.ok ? [] : result.diagnostics;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+const UNEXPOSED_CONTRACT_BASE = `import type { Int32 } from "@scriptc/types";
+class Secret {
+  z: Int32 = 7;
+  arr: Int32[] = [1];
+}
+class UnboxedClass {
+  x: Int32 = 1;
+  y: Int32[] = [1, 2];
+  s: Secret = new Secret();
+  get secret(): Secret { return this.s; }
+  put(v: Int32, xs: Int32[]): Int32[] {
+    this.x = v;
+    this.y = xs;
+    return this.y;
+  }
+}
+function readBag(rawWs: Record<string, any>, section: string): unknown {
+  return rawWs[section];
+}
+function storeMap(m: Record<string, any>, k: string, v: any): void {
+  m[k] = v;
+}
+`;
+
+test("unexposed classes with Int32/Int32[] contracts compile cleanly beside dynamic Record reads/writes and primitive fs.readlinkSync/symlinkSync", async () => {
+  const diags = await compileContractDiagnostics(`import { readlinkSync, symlinkSync } from "node:fs";
+${UNEXPOSED_CONTRACT_BASE}
+class GenericHolder<T> {
+  item: T;
+  constructor(item: T) { this.item = item; }
+  touch(v: Int32, xs: Int32[]): Int32[] {
+    return xs.length > v ? xs : [v];
+  }
+}
+class Container {
+  box: UnboxedClass = new UnboxedClass();
+  gen: GenericHolder<number> = new GenericHolder<number>(1);
+  run(v: Int32, xs: Int32[]): Int32[] {
+    // Field-receiver and generic-class calls use the 3-stmt dyn.sameValue callback guard.
+    const a = this.box.put(v, xs);
+    return this.gen.touch(v, a);
+  }
+}
+const c = new Container();
+const arr = c.run(3, [1, 2]);
+if (process.argv.length > 99) {
+  const target = readlinkSync("/tmp/src");
+  symlinkSync(target, "/tmp/dst");
+}
+console.log(arr.length, c.box.secret.z, readBag({ a: 1 }, "a"));
+storeMap({}, "k", 2);
+`);
+  expect(diags).toEqual([]);
+});
+
+test("exposing class A does not falsely refuse Int32/Int32[] contracts on unrelated unexposed class B", async () => {
+  const diags = await compileContractDiagnostics(`import type { Int32 } from "@scriptc/types";
+class ExposedA {
+  a: Int32 = 1;
+}
+class UnexposedB {
+  b: Int32 = 2;
+  bs: Int32[] = [1, 2];
+  put(v: Int32, xs: Int32[]): Int32[] {
+    this.b = v;
+    this.bs = xs;
+    return this.bs;
+  }
+}
+function readBag(rawWs: Record<string, any>, section: string): unknown { return rawWs[section]; }
+function storeMap(m: Record<string, any>, k: string, v: any): void { m[k] = v; }
+const a: any = new ExposedA();
+const b = new UnexposedB();
+console.log(a.a, b.put(4, [5, 6]).length, readBag({ k: 1 }, "k"));
+storeMap({}, "k", 2);
+`);
+  expect(diags.length).toBeGreaterThan(0);
+  expect(diags.every((d) => d.code === "SC7003" && d.message.includes("ExposedA"))).toBe(true);
+  expect(diags.some((d) => d.message.includes("UnexposedB"))).toBe(false);
+});
+
+test.each([
+  [
+    "direct any escape",
+    `${UNEXPOSED_CONTRACT_BASE}
+const u = new UnboxedClass();
+const a: any = u;
+storeMap(a, "x", 1.5);
+console.log(u.put(3, [1, 2]).length);
+`,
+  ],
+  [
+    "prototype mutation",
+    `${UNEXPOSED_CONTRACT_BASE}
+const u = new UnboxedClass();
+(UnboxedClass.prototype as any).put = (_v: any, xs: any) => { xs[0] = 1.5; return xs; };
+console.log(u.put(3, [1, 2]).length);
+`,
+  ],
+  [
+    "Object.getPrototypeOf escape",
+    `${UNEXPOSED_CONTRACT_BASE}
+const u = new UnboxedClass();
+storeMap(Object.getPrototypeOf(u), "put", () => [1.5]);
+console.log(u.put(3, [1, 2]).length);
+`,
+  ],
+  [
+    "subclass escape activates base hierarchy guarded slow paths",
+    `${UNEXPOSED_CONTRACT_BASE}
+class Sub extends UnboxedClass { extra: Int32 = 2; }
+const u = new UnboxedClass();
+const sub: any = new Sub();
+storeMap(Object.getPrototypeOf(Object.getPrototypeOf(sub)), "put", () => [1.5]);
+console.log(u.put(3, [1, 2]).length);
+`,
+  ],
+  [
+    "transitive getter escape via exposed class",
+    `import type { Int32 } from "@scriptc/types";
+class Inner { z: Int32 = 5; }
+class Outer {
+  private _i: Inner = new Inner();
+  get inner(): Inner { return this._i; }
+}
+function storeMap(m: Record<string, any>, k: string, v: any): void { m[k] = v; }
+const o: any = new Outer();
+const i = o.inner;
+storeMap(i, "z", 1.5);
+console.log(i);
+`,
+  ],
+  [
+    "method tear-off keeps %method.value:* reachable",
+    `${UNEXPOSED_CONTRACT_BASE}
+const u = new UnboxedClass();
+const f = u.put;
+console.log(f.call(u, 3, [1, 2]).length);
+`,
+  ],
+  [
+    "unknown DYN path to symlinkSync still refuses exposed Int32 field",
+    `import { symlinkSync } from "node:fs";
+import type { Int32 } from "@scriptc/types";
+class Box { x: Int32 = 1; }
+function run(p: any): number {
+  const b = new Box();
+  const anyB: unknown = b;
+  if (p) symlinkSync(p, "/tmp/y");
+  return (b.x + (anyB ? 1 : 0)) | 0;
+}
+console.log(run(""));
+`,
+  ],
+])("soundness preserved: %s still triggers SC7002/SC7003", async (_label, program) => {
+  const diags = await compileContractDiagnostics(program);
+  expect(diags.some((d) => d.code === "SC7002" || d.code === "SC7003")).toBe(true);
 });

@@ -1151,29 +1151,124 @@ export function dynamicFieldStores(
       expr.fn === "dyn.defineProperty" ||
       expr.fn === "dyn.setPrototype") &&
       isFreshPlainDynObject(expr.args[0]));
-  const isKnownStringOrBytesU8 = (expr: IrExpr | undefined): boolean => {
+  const isStringType = (t: IrType): boolean => t.kind === "string";
+  const isStringOrBytesU8Type = (t: IrType): boolean =>
+    t.kind === "string" || (t.kind === "bytes" && t.elem === "u8");
+  const isPrimitiveFsOptionType = (t: IrType): boolean =>
+    t.kind === "string" || t.kind === "undefinedT" || t.kind === "nullT";
+  const typeMatches = (
+    type: IrType,
+    leaf: (t: IrType) => boolean,
+    seen = new Set<string>(),
+  ): boolean => {
+    if (leaf(type)) return true;
+    if (type.kind === "union") {
+      if (seen.has(type.unionId)) return false;
+      seen.add(type.unionId);
+      const arms = unions.get(type.unionId)?.arms;
+      return arms !== undefined && arms.length > 0 && arms.every((arm) => typeMatches(arm, leaf, seen));
+    }
+    return false;
+  };
+  const fnSingleDefs = new Map<IrFunction, Map<string, IrExpr | null>>();
+  const singleDefIn = (fn: IrFunction, localId: string): IrExpr | undefined => {
+    if (localId.startsWith("%g.")) return undefined;
+    let map = fnSingleDefs.get(fn);
+    if (map === undefined) {
+      map = new Map<string, IrExpr | null>();
+      for (const p of fn.params) map.set(p.localId, null);
+      for (const l of fn.locals) if (l.boxed) map.set(l.id, null);
+      const record = (id: string, init: IrExpr | null): void => {
+        if (init === null || map!.has(id)) map!.set(id, null);
+        else map!.set(id, init);
+      };
+      walkFunction(fn, undefined, {
+        stmt: (s) => {
+          if (s.kind === "varDecl") record(s.localId, s.init);
+          else if (s.kind === "assign" || s.kind === "forOf") map!.set(s.localId, null);
+          else if (s.kind === "tryCatch" && s.catchLocalId !== null) map!.set(s.catchLocalId, null);
+        },
+        expr: (ex) => {
+          if (ex.kind === "assignExpr" || ex.kind === "incDec") map!.set(ex.localId, null);
+        },
+      });
+      fnSingleDefs.set(fn, map);
+    }
+    const def = map.get(localId);
+    return def === undefined || def === null ? undefined : def;
+  };
+  const exprMatchesType = (
+    expr: IrExpr | undefined,
+    fn: IrFunction,
+    leaf: (t: IrType) => boolean,
+    depth = 0,
+  ): boolean => {
     if (expr === undefined) return false;
-    if (expr.kind === "strLit") return true;
-    const inner = expr.kind === "dynFrom" ? expr.value : expr;
-    return inner.type.kind === "string" || (inner.type.kind === "bytes" && inner.type.elem === "u8");
+    if (typeMatches(expr.type, leaf)) return true;
+    if (depth >= 8) return false;
+    switch (expr.kind) {
+      case "dynFrom":
+      case "upcast":
+      case "downcast":
+      case "unionNarrow":
+      case "unionRetype":
+      case "unionWrap":
+      case "assignExpr":
+        return exprMatchesType(expr.value, fn, leaf, depth + 1);
+      case "seqExpr":
+        return exprMatchesType(expr.result, fn, leaf, depth + 1);
+      case "optChain":
+        return exprMatchesType(expr.body, fn, leaf, depth + 1);
+      case "ternary":
+        return (
+          exprMatchesType(expr.then, fn, leaf, depth + 1) &&
+          exprMatchesType(expr.else_, fn, leaf, depth + 1)
+        );
+      case "nullish":
+      case "orDefault":
+        return (
+          exprMatchesType(expr.left, fn, leaf, depth + 1) &&
+          exprMatchesType(expr.right, fn, leaf, depth + 1)
+        );
+      case "libCall":
+        return (
+          (expr.fn === "js.toDyn" || expr.fn === "js.fromDyn") &&
+          exprMatchesType(expr.args[0], fn, leaf, depth + 1)
+        );
+      case "varRef": {
+        const def = singleDefIn(fn, expr.localId);
+        return def !== undefined && exprMatchesType(def, fn, leaf, depth + 1);
+      }
+      default:
+        return false;
+    }
   };
-  const isKnownPrimitiveReadlinkOption = (expr: IrExpr | undefined): boolean => {
-    if (expr === undefined) return true;
-    if (expr.kind === "strLit") return true;
-    if (expr.kind === "unitLit") return expr.unit === "undefined" || expr.unit === "null";
-    const inner = expr.kind === "dynFrom" ? expr.value : expr;
-    return (
-      inner.type.kind === "string" ||
-      inner.type.kind === "undefinedT" ||
-      inner.type.kind === "nullT"
-    );
-  };
-  const isReadOnlyFsReadlinkCall = (expr: IrExpr & { kind: "libCall" }): boolean =>
-    (expr.fn === "fs.readlinkSync" ||
+  const isReadOnlyFsCall = (expr: IrExpr & { kind: "libCall" }, fn: IrFunction): boolean => {
+    if (
+      expr.fn === "fs.readlinkSync" ||
       expr.fn === "fs.readlinkSyncStr" ||
-      expr.fn === "fs.readlinkSyncBuffer") &&
-    isKnownStringOrBytesU8(expr.args[0]) &&
-    isKnownPrimitiveReadlinkOption(expr.args[1]);
+      expr.fn === "fs.readlinkSyncBuffer"
+    ) {
+      return (
+        exprMatchesType(expr.args[0], fn, isStringOrBytesU8Type) &&
+        (expr.args[1] === undefined || exprMatchesType(expr.args[1], fn, isPrimitiveFsOptionType))
+      );
+    }
+    if (expr.fn === "fs.symlinkSync") {
+      return (
+        exprMatchesType(expr.args[0], fn, isStringType) &&
+        exprMatchesType(expr.args[1], fn, isStringType) &&
+        (expr.args[2] === undefined || exprMatchesType(expr.args[2], fn, isPrimitiveFsOptionType))
+      );
+    }
+    if (expr.fn === "fs.realpathValue") {
+      return (
+        exprMatchesType(expr.args[0], fn, isStringType) &&
+        (expr.args[1] === undefined || exprMatchesType(expr.args[1], fn, isPrimitiveFsOptionType))
+      );
+    }
+    return false;
+  };
   const scan = nodes?.scan(LIB_CALL_KINDS);
   for (const fn of mod.functions) {
     if (unprovableAll) break;
@@ -1183,7 +1278,7 @@ export function dynamicFieldStores(
         if (
           e.kind === "libCall" &&
           !DYN_READ_ONLY.has(e.fn) &&
-          !isReadOnlyFsReadlinkCall(e) &&
+          !isReadOnlyFsCall(e, fn) &&
           !mutatesOnlyFreshPlainDynObject(e) &&
           !compiledCallee(e.args[DYN_CALLS_ARGUMENT.get(e.fn) ?? -1]) &&
           e.args.some((a) => dynish(a.type))
@@ -1249,6 +1344,7 @@ export function dynamicallyStoredFamilySites(
   slots: Int32Slots,
   stores?: DynamicFieldStores,
   familyWitnessOut?: Map<string, DynamicExposureWitness>,
+  precomputedExposed?: DynamicallyExposedClasses,
 ): Map<string, DynamicStoreSite[]> {
   const records = new Map((mod.records ?? []).map((r) => [r.id, r]));
   const unions = new Map((mod.unions ?? []).map((u) => [u.id, u]));
@@ -1265,7 +1361,7 @@ export function dynamicallyStoredFamilySites(
   const families = new Map<string, DynamicStoreSite[]>();
   // Without a field some store can name, no class is worth exposing.
   if (!(mod.classes ?? []).some((cls) => cls.fields.some(storable))) return families;
-  const exposed = dynamicallyExposedClasses(mod, records, unions);
+  const exposed = precomputedExposed ?? dynamicallyExposedClasses(mod, records, unions);
   for (const cls of mod.classes ?? []) {
     if (!exposed.all && !exposed.classes.has(cls.name)) continue;
     const witness = exposed.witnesses.get(cls.name) ?? exposed.moduleNsWitness;
@@ -1336,6 +1432,7 @@ export function dynamicStoreWrites(
   slots: Int32Slots,
   stores?: DynamicFieldStores,
   nodes?: IrNodeIndex,
+  precomputedExposed?: DynamicallyExposedClasses,
 ): DynamicStoreWrite[] {
   type RawWrite = {
     fn: string;
@@ -1347,7 +1444,14 @@ export function dynamicStoreWrites(
   };
   const raw: RawWrite[] = [];
   const familyWitnesses = new Map<string, DynamicExposureWitness>();
-  for (const [family, sites] of dynamicallyStoredFamilySites(mod, slots, stores, familyWitnesses)) {
+  const exposed = precomputedExposed ?? dynamicallyExposedClasses(mod);
+  for (const [family, sites] of dynamicallyStoredFamilySites(
+    mod,
+    slots,
+    stores,
+    familyWitnesses,
+    exposed,
+  )) {
     const exposure = familyWitnesses.get(family);
     for (const site of sites) {
       raw.push({
@@ -1362,14 +1466,21 @@ export function dynamicStoreWrites(
   }
   // A field store whose value is a checked-dynamic conversion: the value is
   // whatever the dyn expression holds, exactly as a view's commit sees it.
+  // Stores inside compiler-generated class dispatch helpers for a class that
+  // never reaches dynamic code are dead branches and cannot execute.
   const fieldSetScan = nodes?.scan(FIELD_SET_KINDS);
   for (const fn of mod.functions)
     walkFunction(fn, fieldSetScan, {
       stmt: (s) => {
         if (s.kind !== "fieldSet" || s.value.kind !== "dynCheck") return;
+        if (isClassDispatchHelper(fn.name) && !exposed.all && !exposed.classes.has(s.className))
+          return;
         const family = slots.family(s.className, s.field);
         if (family !== null) {
-          const exposure = familyWitnesses.get(family);
+          const exposure =
+            familyWitnesses.get(family) ??
+            exposed.witnesses.get(s.className) ??
+            exposed.moduleNsWitness;
           raw.push({
             fn: fn.name,
             family,
@@ -1427,7 +1538,7 @@ export function dynamicStoreWrites(
     }
     return out;
   };
-  const facts = functionCallFacts(mod, classes, subtree, nodes);
+  const facts = functionCallFacts(mod, classes, subtree, nodes, exposed);
   const hidden = (name: string): boolean =>
     facts.valueEscaped.has(name) || facts.virtualTargets.has(name) || facts.runtimeVirtual(name);
   const MAX_DEPTH = 64;
@@ -1532,10 +1643,10 @@ export function dynamicStoreWrites(
         return null;
     }
   }
-    const syntheticCaller = (fnName: string): string | undefined => {
-    if (!fnName.startsWith("%dyn.")) return undefined;
+  const syntheticCaller = (fnName: string): string | undefined => {
+    if (!isClassDispatchHelper(fnName)) return undefined;
     for (const site of calls.get(fnName) ?? []) {
-      if (!site.caller.startsWith("%dyn.")) return site.caller;
+      if (!isClassDispatchHelper(site.caller)) return site.caller;
     }
     return undefined;
   };
@@ -1575,6 +1686,319 @@ export interface DynamicExposureWitness {
   readonly edges: readonly DynamicExposureEdge[];
 }
 
+/** Compiler-synthesized helpers that implement dynamic class/prototype/method
+ * dispatch. They can only be invoked on an instance of class `C` if `C` was
+ * already exposed to dynamic code (or the helper was explicitly referenced from
+ * non-dispatch code). */
+export function isClassDispatchHelper(fnName: string): boolean {
+  return (
+    fnName.startsWith("%dyn.") ||
+    fnName.startsWith("%class.branchProperties") ||
+    fnName.startsWith("%class.properties:") ||
+    fnName.startsWith("%class.readProperties:") ||
+    fnName.startsWith("%class.bagPrototype:") ||
+    fnName.startsWith("%class.view:") ||
+    fnName.startsWith("%class.stringTag:") ||
+    fnName.startsWith("%class.instancePrototype:") ||
+    fnName.startsWith("%class.methodsIntact:") ||
+    fnName.startsWith("%prototype.data.") ||
+    fnName === "%prototype.instance" ||
+    fnName.startsWith("%method.value:") ||
+    fnName.startsWith("%method.receiver:") ||
+    fnName.startsWith("%method.receiverless:")
+  );
+}
+
+/** The single class that owns a compiler-synthesized class dispatch helper, or
+ * null for polymorphic multi-class helpers (`%dyn.class.computed.*`, etc.). */
+export function classDispatchHelperOwner(
+  fn: IrFunction,
+  classes: ReadonlyMap<string, IrClassDef>,
+): string | null {
+  const name = fn.name;
+  if (
+    name.startsWith("%class.branchProperties") ||
+    name.startsWith("%class.properties:") ||
+    name.startsWith("%class.readProperties:") ||
+    name.startsWith("%class.bagPrototype:") ||
+    name.startsWith("%class.stringTag:") ||
+    name.startsWith("%class.instancePrototype:") ||
+    name.startsWith("%class.methodsIntact:")
+  ) {
+    const colon = name.indexOf(":");
+    const cand = colon >= 0 ? name.slice(colon + 1) : "";
+    return classes.has(cand) ? cand : null;
+  }
+  if (name.startsWith("%class.view:")) {
+    const first = fn.params[0]?.type;
+    if (first?.kind === "object" && classes.has(first.className)) return first.className;
+    const rest = name.slice("%class.view:".length);
+    const second = rest.indexOf(":");
+    if (second > 0) {
+      const cand = rest.slice(0, second);
+      if (classes.has(cand)) return cand;
+    }
+    return null;
+  }
+  if (name.startsWith("%prototype.data.")) {
+    const cand = name.slice("%prototype.data.".length);
+    return classes.has(cand) ? cand : null;
+  }
+  if (
+    name.startsWith("%method.value:") ||
+    name.startsWith("%method.receiver:") ||
+    name.startsWith("%method.receiverless:")
+  ) {
+    const afterColon = name.slice(name.indexOf(":") + 1);
+    const raw = afterColon.startsWith("%") ? afterColon.slice(1) : afterColon;
+    if (classes.has(raw)) return raw;
+    for (let dot = raw.lastIndexOf("."); dot > 0; dot = raw.lastIndexOf(".", dot - 1)) {
+      const cand = raw.slice(0, dot);
+      if (classes.has(cand)) return cand;
+    }
+    return null;
+  }
+  if (name.startsWith("%dyn.class.cast:")) {
+    const cand = name.slice("%dyn.class.cast:".length);
+    return classes.has(cand) ? cand : null;
+  }
+  if (name.startsWith("%dyn.class.keys.")) {
+    const objParam = fn.params.find(
+      (p) => p.type.kind === "object" && classes.has(p.type.className),
+    );
+    if (objParam?.type.kind === "object") return objParam.type.className;
+    return null;
+  }
+  return null;
+}
+
+/** Class name guarded by a `dyn.typedRefIs(v, "object:<C>")` /
+ * `dyn.classIs(v, "classval:<C>")` branch test in a polymorphic dispatch helper. */
+export function typedRefBranchClass(
+  cond: IrExpr,
+  classes: ReadonlyMap<string, IrClassDef>,
+): string | null {
+  if (cond.kind === "ternary" && cond.else_.kind === "boolLit" && cond.else_.value === false)
+    return typedRefBranchClass(cond.cond, classes);
+  if (cond.kind === "logical" && cond.op === "&&")
+    return typedRefBranchClass(cond.left, classes) ?? typedRefBranchClass(cond.right, classes);
+  if (
+    cond.kind === "libCall" &&
+    (cond.fn === "dyn.typedRefIs" ||
+      cond.fn === "dyn.classIs" ||
+      cond.fn === "dyn.typedRefKeyIs") &&
+    cond.args.length === 2
+  ) {
+    const key = cond.args[1];
+    if (key?.kind !== "strLit") return null;
+    const cand = key.value.startsWith("object:")
+      ? key.value.slice(7)
+      : key.value.startsWith("classval:")
+        ? key.value.slice(9)
+        : null;
+    return cand !== null && classes.has(cand) ? cand : null;
+  }
+  return null;
+}
+
+/** Structural match for `classCallbackCall`'s guarded `seqExpr` (both the
+ * 4-statement `%callbackUnreplaced` form and the 3-statement `dyn.sameValue`
+ * form used for non-varRef receivers and generic instantiations). While no
+ * class in `rootClass`'s family escapes to `dyn` or has its prototype or
+ * `%dynProperties` touched elsewhere, the fast path always runs and the
+ * slow-path `else_` arms are unreachable. */
+export interface CallbackUnreplacedSeq {
+  readonly rootClass: string;
+  readonly fastStmts: readonly IrStmt[];
+  readonly fastExprs: readonly IrExpr[];
+  readonly slowExprs: readonly IrExpr[];
+  readonly fastResult: IrExpr;
+}
+
+export function matchCallbackUnreplacedSeq(
+  expr: IrExpr,
+  intactRoots: ReadonlySet<string>,
+  familyRoot?: (className: string) => string,
+): CallbackUnreplacedSeq | null {
+  if (intactRoots.size === 0 || expr.kind !== "seqExpr") return null;
+  // Form A: 4-statement seqExpr with `%callbackUnreplaced` + `%class.methodsIntact:<root>`.
+  if (expr.stmts.length === 4) {
+    const s0 = expr.stmts[0];
+    const s1 = expr.stmts[1];
+    if (
+      s0?.kind !== "varDecl" ||
+      !s0.localId.startsWith("%callbackUnreplaced") ||
+      s0.init?.kind !== "logical" ||
+      s0.init.op !== "&&" ||
+      s0.init.left.kind !== "dynTest" ||
+      s0.init.left.test !== "undefined" ||
+      s0.init.left.value.kind !== "fieldGet" ||
+      s0.init.left.value.field !== "%dynProperties" ||
+      s0.init.right.kind !== "call" ||
+      !s0.init.right.callee.startsWith("%class.methodsIntact:")
+    )
+      return null;
+    const rawRoot = s0.init.right.callee.slice("%class.methodsIntact:".length);
+    const rootClass = familyRoot ? familyRoot(rawRoot) : rawRoot;
+    if (!intactRoots.has(rootClass)) return null;
+    if (
+      s1?.kind !== "varDecl" ||
+      !s1.localId.startsWith("%callbackBag") ||
+      s1.init?.kind !== "ternary" ||
+      s1.init.cond.kind !== "varRef" ||
+      s1.init.cond.localId !== s0.localId
+    )
+      return null;
+    if (expr.result.kind !== "ternary") return null;
+    const cond = expr.result.cond;
+    const guarded =
+      (cond.kind === "varRef" && cond.localId === s0.localId) ||
+      (cond.kind === "logical" &&
+        cond.op === "||" &&
+        cond.left.kind === "varRef" &&
+        cond.left.localId === s0.localId);
+    if (!guarded) return null;
+    return {
+      rootClass,
+      fastStmts: [s0, expr.stmts[2]!, expr.stmts[3]!],
+      fastExprs: [s1.init.cond, s1.init.then, expr.result.cond, expr.result.then],
+      slowExprs: [s1.init.else_, expr.result.else_],
+      fastResult: expr.result.then,
+    };
+  }
+  // Form B & C: 3-statement seqExpr (`%callbackBag`, `%callbackPresent`,
+  // `%callback`) used for non-varRef receivers and generic instantiations.
+  if (expr.stmts.length === 3) {
+    const s0 = expr.stmts[0];
+    const s1 = expr.stmts[1];
+    const s2 = expr.stmts[2];
+    if (
+      s0?.kind !== "varDecl" ||
+      !s0.localId.startsWith("%callbackBag") ||
+      s0.init?.kind !== "call" ||
+      s1?.kind !== "varDecl" ||
+      !s1.localId.startsWith("%callbackPresent") ||
+      s2?.kind !== "varDecl" ||
+      !s2.localId.startsWith("%callback")
+    )
+      return null;
+    let clsName: string | null = null;
+    let receiverExpr: IrExpr | null = null;
+    if (
+      s0.init.callee.startsWith("%class.readProperties:") &&
+      s0.init.args.length === 1 &&
+      s0.init.args[0] !== undefined
+    ) {
+      clsName = s0.init.callee.slice("%class.readProperties:".length);
+      receiverExpr = s0.init.args[0];
+    } else if (
+      s0.init.callee === "%dyn.class.readProperties" &&
+      s0.init.args[0]?.kind === "dynFrom" &&
+      s0.init.args[0].value.type.kind === "object"
+    ) {
+      clsName = s0.init.args[0].value.type.className;
+      receiverExpr = s0.init.args[0].value;
+    }
+    if (clsName === null || receiverExpr === null) return null;
+    const rootClass = familyRoot ? familyRoot(clsName) : clsName;
+    if (!intactRoots.has(rootClass)) return null;
+
+    // Form B (`observed === true`): `dyn.sameValue(%callback, %orig) ? fast : slow`.
+    if (
+      s1.init?.kind === "boolLit" &&
+      s1.init.value === true &&
+      expr.result.kind === "ternary" &&
+      expr.result.cond.kind === "libCall" &&
+      expr.result.cond.fn === "dyn.sameValue" &&
+      expr.result.cond.args[0]?.kind === "varRef" &&
+      expr.result.cond.args[0].localId === s2.localId
+    ) {
+      return {
+        rootClass,
+        fastStmts: [s1, s2],
+        fastExprs: [receiverExpr, expr.result.cond, expr.result.then],
+        slowExprs: [s0.init, expr.result.else_],
+        fastResult: expr.result.then,
+      };
+    }
+
+    // Form C (`observed === false`, e.g. generic instantiations):
+    // `%callbackPresent = dynTest("undefined", %callbackBag) ? false : dyn.hasKey(...)`
+    // and result is `[dynCheck(] %callbackPresent ? slowDynCall : [dynFrom(]fallback[)] [)]`.
+    const innerResult = expr.result.kind === "dynCheck" ? expr.result.value : expr.result;
+    if (
+      s1.init?.kind === "ternary" &&
+      s1.init.cond.kind === "dynTest" &&
+      s1.init.cond.test === "undefined" &&
+      s1.init.then.kind === "boolLit" &&
+      s1.init.then.value === false &&
+      innerResult.kind === "ternary" &&
+      innerResult.cond.kind === "varRef" &&
+      innerResult.cond.localId === s1.localId
+    ) {
+      const fastArm =
+        expr.result.kind === "dynCheck" && innerResult.else_.kind === "dynFrom"
+          ? innerResult.else_.value
+          : innerResult.else_;
+      return {
+        rootClass,
+        fastStmts: [s1, s2],
+        fastExprs: [receiverExpr, innerResult.cond, fastArm],
+        slowExprs: [s0.init, innerResult.then],
+        fastResult: fastArm,
+      };
+    }
+  }
+  return null;
+}
+
+/** Whether `fn` is reachable given dynamic class exposure. Single-owner class
+ * dispatch helpers whose owner class never reaches dynamic code (and that are
+ * not referenced from non-dispatch code) are dead code. */
+export function isReachableDispatchHelper(
+  fn: IrFunction,
+  classes: ReadonlyMap<string, IrClassDef>,
+  exposed: DynamicallyExposedClasses,
+): boolean {
+  if (!isClassDispatchHelper(fn.name) || exposed.all) return true;
+  if (exposed.userReferencedHelpers?.has(fn.name)) return true;
+  const owner = classDispatchHelperOwner(fn, classes);
+  if (owner === null) return true;
+  return exposed.classes.has(owner);
+}
+
+/** Expressions whose result type may be `dyn` (e.g. reading a `DYN` field,
+ * record slot, array element, or calling a compiled function that returns
+ * `unknown`) without boxing their non-`dyn` receiver or arguments into live
+ * dynamic capsules. */
+const NON_BOXING_DYN_RESULT = new Set<IrExpr["kind"]>([
+  "fieldGet",
+  "recordGet",
+  "recordKeyGet",
+  "arrayGet",
+  "arrIntrinsic",
+  "mapIntrinsic",
+  "setIntrinsic",
+  "unionKeyGet",
+  "call",
+  "virtualCall",
+  "seqExpr",
+  "optChain",
+  "chainRecv",
+]);
+
+/** Non-boundary expressions that take a `dyn` child without exposing their
+ * statically-typed result class to dynamic code. (`recordLit` is deliberately
+ * excluded so `recordLit:mixed-dyn-field` stays tracked.) */
+const NON_EXPOSING_DYN_CHILD = new Set<IrExpr["kind"]>([
+  "call",
+  "new",
+  "virtualCall",
+  "seqExpr",
+  "optChain",
+  "chainRecv",
+]);
+
 /** The classes whose instances can reach checked-dynamic code, where a live
  * dyn view (typed-ref capsule) of the instance can be stored into: the
  * operands and results of boundary expressions, conversions into dynamic
@@ -1587,6 +2011,17 @@ export interface DynamicallyExposedClasses {
   classes: Set<string>;
   witnesses: Map<string, DynamicExposureWitness>;
   moduleNsWitness?: DynamicExposureWitness;
+  /** Hierarchy family roots whose methods stay unreplaced throughout the
+   * program because no class in the family (inheritance + generic siblings)
+   * is exposed or has its prototype or property bag touched outside guarded
+   * `classCallbackCall` slow paths. */
+  intactUnexposedRoots?: ReadonlySet<string>;
+  /** Maps any class name to its canonical family root key used in
+   * `intactUnexposedRoots`. */
+  familyRoot?: (className: string) => string;
+  /** Class dispatch helpers (e.g. `%method.value:*`) explicitly referenced
+   * outside compiler-synthesized class dispatch helpers. */
+  userReferencedHelpers?: ReadonlySet<string>;
 }
 
 export function dynamicallyExposedClasses(
@@ -1611,6 +2046,82 @@ export function dynamicallyExposedClasses(
       for (const child of children.get(next) ?? []) stack.push(child);
     }
     return out;
+  };
+  // Union-find over inheritance (`base`) and generic instantiations (`genericOf`)
+  // so exposing or mutating any class in a family activates the entire family.
+  const ufParent = new Map<string, string>();
+  const findRoot = (name: string): string => {
+    let cur = name;
+    while (ufParent.has(cur) && ufParent.get(cur) !== cur) cur = ufParent.get(cur)!;
+    let p = name;
+    while (ufParent.has(p) && ufParent.get(p) !== cur) {
+      const next = ufParent.get(p)!;
+      ufParent.set(p, cur);
+      p = next;
+    }
+    return cur;
+  };
+  const unionFamily = (a: string, b: string): void => {
+    const ra = findRoot(a);
+    const rb = findRoot(b);
+    if (ra !== rb) ufParent.set(ra, rb);
+  };
+  for (const cls of classes.values()) {
+    ufParent.set(cls.name, cls.name);
+  }
+  for (const cls of classes.values()) {
+    if (cls.base && classes.has(cls.base)) unionFamily(cls.name, cls.base);
+    if (cls.genericOf) {
+      if (!ufParent.has(cls.genericOf)) ufParent.set(cls.genericOf, cls.genericOf);
+      unionFamily(cls.name, cls.genericOf);
+    }
+  }
+  const rootOf = (name: string): string => findRoot(name);
+  const runtimeRooted = (name: string): boolean => {
+    for (let c = classes.get(name); c; c = c.base ? classes.get(c.base) : undefined)
+      if (c.runtime === true || (c.base !== undefined && !classes.has(c.base))) return true;
+    return false;
+  };
+  // Every non-runtime-rooted class family is initially a candidate for intact
+  // unreplaced methods; any real exposure or direct prototype/bag touch
+  // activates its family root.
+  const familyMembers = new Map<string, string[]>();
+  for (const cls of classes.values()) {
+    const r = rootOf(cls.name);
+    const list = familyMembers.get(r);
+    if (list) list.push(cls.name);
+    else familyMembers.set(r, [cls.name]);
+  }
+  const intactRoots = new Set<string>();
+  for (const [r, members] of familyMembers) {
+    if (members.every((c) => !runtimeRooted(c))) intactRoots.add(r);
+  }
+  // If a `%class.methodsIntact:<root>` function exists with a body other than
+  // `return !%g.%prototype.created.<root>` (i.e. `return false`), Form A's
+  // `%callbackUnreplaced` is always false, while Form B (`dyn.sameValue`) still
+  // holds until the family's prototype is actually mutated.
+  const formAIntactRoots = new Set<string>();
+  for (const fn of mod.functions) {
+    if (!fn.name.startsWith("%class.methodsIntact:")) continue;
+    const rawRoot = fn.name.slice("%class.methodsIntact:".length);
+    if (!classes.has(rawRoot) || fn.body.length !== 1) continue;
+    const ret = fn.body[0];
+    if (
+      ret?.kind === "return" &&
+      ret.value?.kind === "unary" &&
+      ret.value.op === "!" &&
+      ret.value.operand.kind === "varRef" &&
+      ret.value.operand.localId === `%g.%prototype.created.${rawRoot}`
+    ) {
+      const r = rootOf(rawRoot);
+      if (intactRoots.has(r)) formAIntactRoots.add(r);
+    }
+  }
+  const matchGuard = (e: IrExpr): CallbackUnreplacedSeq | null => {
+    if (e.kind !== "seqExpr") return null;
+    if (e.stmts.length === 4) return matchCallbackUnreplacedSeq(e, formAIntactRoots, rootOf);
+    if (e.stmts.length === 3) return matchCallbackUnreplacedSeq(e, intactRoots, rootOf);
+    return null;
   };
   const classLabel = (name: string): string => {
     const cls = classes.get(name);
@@ -1666,17 +2177,14 @@ export function dynamicallyExposedClasses(
     readonly edges: readonly DynamicExposureEdge[];
   };
 
-  const queue: BfsItem[] = [];
-  const syntheticSeeds: BfsItem[] = [];
-  const seed = (
+  const makeItem = (
     type: IrType,
     rootExprLoc: SrcLoc,
     rootFn: string,
     boundaryKind: string,
-  ): void => {
-    if (DYN_KINDS.has(type.kind)) return;
+  ): BfsItem => {
     const label = typeLabel(type);
-    const item: BfsItem = {
+    return {
       type,
       ownerLabel: label,
       rootExprLoc,
@@ -1686,26 +2194,135 @@ export function dynamicallyExposedClasses(
       fieldPath: [],
       edges: [],
     };
-    if (rootFn.startsWith("%dyn.")) syntheticSeeds.push(item);
-    else queue.push(item);
+  };
+
+  const queue: BfsItem[] = [];
+  const syntheticSeeds: BfsItem[] = [];
+  // Seeds produced inside class-specific dispatch helpers or typedRef-guarded
+  // branches: only activated once the owning class enters `exposedClasses`.
+  const helperSeedsByClass = new Map<string, BfsItem[]>();
+  // Seeds produced inside `%callbackUnreplaced`-guarded slow paths: only
+  // activated once any class in the root hierarchy is exposed or touched.
+  const guardedSlowPathSeedsByRoot = new Map<string, BfsItem[]>();
+  const userReferencedHelpers = new Set<string>();
+  const directlyActivatedRoots = new Set<string>();
+  const pushMap = (map: Map<string, BfsItem[]>, key: string, item: BfsItem): void => {
+    const list = map.get(key);
+    if (list) list.push(item);
+    else map.set(key, [item]);
+  };
+  const helperOwnerByName = new Map<string, string>();
+  for (const fn of mod.functions) {
+    if (!isClassDispatchHelper(fn.name)) continue;
+    const owner = classDispatchHelperOwner(fn, classes);
+    if (owner !== null) helperOwnerByName.set(fn.name, owner);
+  }
+
+  type SeedTarget =
+    | { readonly kind: "root" }
+    | { readonly kind: "synthetic" }
+    | { readonly kind: "classHelper"; readonly className: string }
+    | { readonly kind: "guardedRoot"; readonly rootClass: string };
+
+  const emitSeed = (
+    target: SeedTarget,
+    type: IrType,
+    rootExprLoc: SrcLoc,
+    rootFn: string,
+    boundaryKind: string,
+  ): void => {
+    if (DYN_KINDS.has(type.kind)) return;
+    const item = makeItem(type, rootExprLoc, rootFn, boundaryKind);
+    switch (target.kind) {
+      case "root":
+        queue.push(item);
+        break;
+      case "synthetic":
+        syntheticSeeds.push(item);
+        break;
+      case "classHelper":
+        pushMap(helperSeedsByClass, target.className, item);
+        break;
+      case "guardedRoot":
+        pushMap(guardedSlowPathSeedsByRoot, target.rootClass, item);
+        break;
+    }
   };
 
   const seededDynFrom = new Set<IrExpr>();
-  for (const fn of mod.functions)
-    walkFunction(fn, undefined, {
-      expr: (e) => {
-        if (e.kind === "dynFrom" && seededDynFrom.has(e)) return;
-        if (e.kind === "dynObjLit") {
-          for (const field of e.fields ?? []) {
-            if (field.value.kind === "dynFrom") {
-              seededDynFrom.add(field.value);
-              const loc = field.value.loc.file !== "" ? field.value.loc : e.loc;
-              seed(field.value.value.type, loc, fn.name, "dynObjLit");
-            }
+  const scanExpr = (fn: IrFunction, e: IrExpr, target: SeedTarget, inDispatchHelper: boolean): void => {
+    // Inside non-dispatch code, a `%callbackUnreplaced`-guarded slow path only
+    // executes if the hierarchy's prototype or an instance's `%dynProperties`
+    // is touched elsewhere. Walk its fast path under `target` and defer its
+    // slow-path `else_` arms under `guardedRoot`.
+    if (!inDispatchHelper && target.kind === "root") {
+      const guarded = matchGuard(e);
+      if (guarded !== null) {
+        const slowTarget: SeedTarget = { kind: "guardedRoot", rootClass: guarded.rootClass };
+        for (const st of guarded.fastStmts) scanStmt(fn, st, target, false);
+        for (const ex of guarded.fastExprs) scanExpr(fn, ex, target, false);
+        for (const ex of guarded.slowExprs) scanExpr(fn, ex, slowTarget, false);
+        return;
+      }
+    }
+
+    if (!inDispatchHelper && target.kind === "root") {
+      const ref = exprFunctionReference(e);
+      if (ref !== undefined && isClassDispatchHelper(ref)) {
+        const owner = helperOwnerByName.get(ref);
+        if (owner !== undefined) {
+          userReferencedHelpers.add(ref);
+          directlyActivatedRoots.add(rootOf(owner));
+          emitSeed(target, { kind: "object", className: owner }, e.loc, fn.name, "helperRef");
+        }
+      }
+      if (
+        e.kind === "call" &&
+        isClassDispatchHelper(e.callee) &&
+        !e.callee.startsWith("%class.methodsIntact:")
+      ) {
+        const owner = helperOwnerByName.get(e.callee);
+        if (owner !== undefined) {
+          userReferencedHelpers.add(e.callee);
+          directlyActivatedRoots.add(rootOf(owner));
+          emitSeed(target, { kind: "object", className: owner }, e.loc, fn.name, "helperCall");
+        }
+      }
+    }
+
+    if (!(e.kind === "dynFrom" && seededDynFrom.has(e))) {
+      if (e.kind === "dynObjLit") {
+        for (const field of e.fields ?? []) {
+          if (field.value.kind === "dynFrom") {
+            seededDynFrom.add(field.value);
+            const loc = field.value.loc.file !== "" ? field.value.loc : e.loc;
+            emitSeed(target, field.value.value.type, loc, fn.name, "dynObjLit");
           }
         }
-        const dynResult = DYN_KINDS.has(e.type.kind);
-        const boundary = BOUNDARY_KINDS.has(e.kind);
+      }
+      const dynResult = DYN_KINDS.has(e.type.kind);
+      const boundary = BOUNDARY_KINDS.has(e.kind);
+      // Inside compiler-synthesized class dispatch helpers, `dynCheck` unboxes
+      // an already-dynamic value into a parameter/receiver type (contravariant:
+      // it can only succeed if an instance of that class already escaped to
+      // `dyn` elsewhere) and never exposes a new class.
+      const skipContravariantUnbox = inDispatchHelper && e.kind === "dynCheck";
+      const seedHelperSafe = (
+        type: IrType,
+        loc: SrcLoc,
+        kind: string,
+      ): void => {
+        // A method value closure stored into a class prototype or dispatch
+        // table (`dynFrom(closure)`) is invoked from dynamic code: its return
+        // type can produce newly exposed instances (covariant), whereas its
+        // parameter types only check already-dynamic arguments (contravariant).
+        if (inDispatchHelper && type.kind === "func") {
+          emitSeed(target, type.ret, loc, fn.name, kind);
+          return;
+        }
+        emitSeed(target, type, loc, fn.name, kind);
+      };
+      if (!skipContravariantUnbox) {
         const baseKind =
           e.kind === "libCall"
             ? `libCall:${e.fn}`
@@ -1717,14 +2334,20 @@ export function dynamicallyExposedClasses(
                   ? "recordLit:mixed-dyn-field"
                   : `fromDyn:${e.kind}`;
         let dynChild = false;
+        const boxesNonDynChildren =
+          boundary || (dynResult && !NON_BOXING_DYN_RESULT.has(e.kind));
         everyExprChild(
           e,
           (child) => {
             const dyn = DYN_KINDS.has(child.type.kind);
-            dynChild ||= dyn;
-            if (boundary || (dynResult && !dyn)) {
+            if (!(e.kind === "ternary" && child === e.cond)) dynChild ||= dyn;
+            if (
+              boxesNonDynChildren &&
+              (boundary || !dyn) &&
+              !(e.kind === "ternary" && child === e.cond)
+            ) {
               const loc = e.loc.file !== "" ? e.loc : child.loc;
-              seed(child.type, loc, fn.name, baseKind);
+              seedHelperSafe(child.type, loc, baseKind);
             }
             return true;
           },
@@ -1733,24 +2356,104 @@ export function dynamicallyExposedClasses(
         // Error helpers construct runtime errors or always throw: their
         // class-typed result is an Error instance or an unreachable dummy.
         const errorHelper = e.kind === "libCall" && e.fn.startsWith("error.");
-        if ((boundary && !errorHelper) || (dynChild && !dynResult)) {
+        if (
+          (boundary && !errorHelper) ||
+          (dynChild && !dynResult && !NON_EXPOSING_DYN_CHILD.has(e.kind))
+        ) {
           const resultKind =
             !boundary && !dynResult && e.kind === "recordLit"
               ? "recordLit:mixed-dyn-field"
               : baseKind;
-          seed(e.type, e.loc, fn.name, resultKind);
+          seedHelperSafe(e.type, e.loc, resultKind);
         }
+      }
+    }
+
+    everyExprChild(
+      e,
+      (child) => {
+        scanExpr(fn, child, target, inDispatchHelper);
+        return true;
       },
-      stmt: (s) => {
-        if (s.kind === "throw") seed(s.value.type, s.loc, fn.name, "throw");
+      (child) => {
+        scanStmt(fn, child, target, inDispatchHelper);
+        return true;
       },
-    });
+    );
+  };
+
+  const scanStmt = (fn: IrFunction, s: IrStmt, target: SeedTarget, inDispatchHelper: boolean): void => {
+    if (s.kind === "throw") emitSeed(target, s.value.type, s.loc, fn.name, "throw");
+    if (!inDispatchHelper && target.kind === "root" && s.kind === "fieldSet" && s.field === "%dynProperties") {
+      directlyActivatedRoots.add(rootOf(s.className));
+      emitSeed(target, { kind: "object", className: s.className }, s.loc, fn.name, "fieldSet:%dynProperties");
+    }
+    if (inDispatchHelper && s.kind === "if") {
+      const branchCls = typedRefBranchClass(s.cond, classes);
+      if (branchCls !== null) {
+        scanExpr(fn, s.cond, target, true);
+        const branchTarget: SeedTarget = { kind: "classHelper", className: branchCls };
+        for (const st of s.then) scanStmt(fn, st, branchTarget, true);
+        if (s.else_) for (const st of s.else_) scanStmt(fn, st, target, true);
+        return;
+      }
+    }
+    everyStmtChild(
+      s,
+      (child) => {
+        scanExpr(fn, child, target, inDispatchHelper);
+        return true;
+      },
+      (child) => {
+        scanStmt(fn, child, target, inDispatchHelper);
+        return true;
+      },
+    );
+  };
+
+  // Pass 1: non-dispatch functions first so `userReferencedHelpers` is known
+  // before scanning class dispatch helpers.
+  for (const fn of mod.functions) {
+    if (isClassDispatchHelper(fn.name)) continue;
+    for (const s of fn.body) scanStmt(fn, s, { kind: "root" }, false);
+  }
+  // Pass 2: class dispatch helpers.
+  for (const fn of mod.functions) {
+    if (!isClassDispatchHelper(fn.name)) continue;
+    const owner = classDispatchHelperOwner(fn, classes);
+    let target: SeedTarget;
+    if (userReferencedHelpers.has(fn.name)) {
+      target = { kind: "root" };
+    } else if (owner !== null) {
+      target = { kind: "classHelper", className: owner };
+    } else if (fn.name.startsWith("%dyn.class.") || fn.name === "%prototype.instance") {
+      // Polymorphic `%dyn.class.*` top-level dispatch code only handles values
+      // already exposed to `dyn`; per-class branches switch to `classHelper`.
+      target = { kind: "classHelper", className: "__polymorphic_unused__" };
+    } else {
+      target = { kind: "synthetic" };
+    }
+    for (const s of fn.body) scanStmt(fn, s, target, true);
+  }
 
   const exposedClasses = new Set<string>();
   const witnesses = new Map<string, DynamicExposureWitness>();
   const seenNamed = new Set<string>();
+  const drainedHelperClasses = new Set<string>();
+  const activatedRoots = new Set<string>();
+  const pendingHelperSeeds: BfsItem[] = [];
   let exposeAll = false;
   let moduleNsWitness: DynamicExposureWitness | undefined;
+
+  const activateRoot = (root: string): void => {
+    if (activatedRoots.has(root)) return;
+    activatedRoots.add(root);
+    const deferred = guardedSlowPathSeedsByRoot.get(root);
+    if (deferred !== undefined) {
+      for (const item of deferred) queue.push(item);
+    }
+  };
+  for (const root of directlyActivatedRoots) activateRoot(root);
 
   const expandClass = (t: IrType, cur: BfsItem): void => {
     if (!("className" in t)) return;
@@ -1788,6 +2491,7 @@ export function dynamicallyExposedClasses(
               ],
             };
       witnesses.set(name, witness);
+      activateRoot(rootOf(name));
       for (const field of cls?.fields ?? []) {
         if (DYN_KINDS.has(field.type.kind)) continue;
         const target = typeLabel(field.type);
@@ -1808,6 +2512,28 @@ export function dynamicallyExposedClasses(
           fieldPath: [...witness.fieldPath, step],
           edges: [...witness.edges, edge],
         });
+      }
+      // Queue seeds boxed inside this class's dispatch helpers (e.g. getters
+      // exposed through `%class.view:<C>:*` or `%dyn.class.property.*`) AFTER
+      // direct field BFS, preserving the owner's user-facing exposure witness.
+      if (!drainedHelperClasses.has(name)) {
+        drainedHelperClasses.add(name);
+        const helperItems = helperSeedsByClass.get(name);
+        if (helperItems !== undefined) {
+          for (const item of helperItems) {
+            const target = typeLabel(item.type);
+            pendingHelperSeeds.push({
+              type: item.type,
+              ownerLabel: target,
+              rootExprLoc: witness.rootExprLoc,
+              rootFn: witness.rootFn,
+              boundaryKind: witness.boundaryKind,
+              rootType: witness.rootType,
+              fieldPath: [...witness.fieldPath, `<dispatch>: ${target}`],
+              edges: [...witness.edges, { owner, field: "<dispatch>", target }],
+            });
+          }
+        }
       }
     }
   };
@@ -1940,16 +2666,43 @@ export function dynamicallyExposedClasses(
     }
   };
   drainQueue();
+  while (pendingHelperSeeds.length > 0) {
+    queue.length = 0;
+    for (const item of pendingHelperSeeds) queue.push(item);
+    pendingHelperSeeds.length = 0;
+    drainQueue();
+  }
   if (syntheticSeeds.length > 0) {
     queue.length = 0;
     for (const item of syntheticSeeds) queue.push(item);
     drainQueue();
+    while (pendingHelperSeeds.length > 0) {
+      queue.length = 0;
+      for (const item of pendingHelperSeeds) queue.push(item);
+      pendingHelperSeeds.length = 0;
+      drainQueue();
+    }
+  }
+  const intactUnexposedRoots = new Set<string>();
+  if (!exposeAll) {
+    for (const [root, members] of familyMembers) {
+      if (
+        intactRoots.has(root) &&
+        !activatedRoots.has(root) &&
+        members.every((c) => !exposedClasses.has(c))
+      ) {
+        intactUnexposedRoots.add(root);
+      }
+    }
   }
   return {
     all: exposeAll,
     classes: exposedClasses,
     witnesses,
     ...(moduleNsWitness !== undefined ? { moduleNsWitness } : {}),
+    intactUnexposedRoots,
+    familyRoot: rootOf,
+    userReferencedHelpers,
   };
 }
 
@@ -1962,12 +2715,48 @@ export function functionCallFacts(
   classes: ReadonlyMap<string, IrClassDef>,
   subtree: (className: string) => string[],
   nodes?: IrNodeIndex,
+  exposed?: DynamicallyExposedClasses,
 ): {
   valueEscaped: Set<string>;
   virtualTargets: Set<string>;
   runtimeVirtual: (name: string) => boolean;
 } {
-  const escaped = new Set<string>(moduleFunctionReferences(mod));
+  const escaped = new Set<string>();
+  if (exposed !== undefined && !exposed.all) {
+    escaped.add(mod.entry);
+    for (const entry of mod.lib?.exports ?? []) escaped.add(entry.fnName);
+    for (const name of mod.exportedFunctions ?? []) escaped.add(name);
+    for (const fn of mod.functions) if (fn.jsEntry !== undefined) escaped.add(fn.jsEntry);
+    for (const cls of mod.classes ?? []) {
+      const clsExposed = exposed.classes.has(cls.name);
+      if (
+        cls.prototypeDataHelper !== undefined &&
+        (clsExposed || exposed.userReferencedHelpers?.has(cls.prototypeDataHelper))
+      )
+        escaped.add(cls.prototypeDataHelper);
+      if (
+        cls.instancePrototypeHelper !== undefined &&
+        (clsExposed || exposed.userReferencedHelpers?.has(cls.instancePrototypeHelper))
+      )
+        escaped.add(cls.instancePrototypeHelper);
+      if (cls.arrayFields !== undefined) escaped.add(cls.arrayFields);
+      if (cls.arraySpecies !== undefined) escaped.add(cls.arraySpecies);
+      if (
+        cls.stringTagHelper !== undefined &&
+        (clsExposed || exposed.userReferencedHelpers?.has(cls.stringTagHelper))
+      )
+        escaped.add(cls.stringTagHelper);
+      if (clsExposed) {
+        for (const accessor of cls.viewAccessors ?? []) escaped.add(accessor.helper);
+      } else {
+        for (const accessor of cls.viewAccessors ?? [])
+          if (exposed.userReferencedHelpers?.has(accessor.helper)) escaped.add(accessor.helper);
+      }
+    }
+    for (const link of mod.recordLinks ?? []) escaped.add(link.compose);
+  } else {
+    for (const name of moduleFunctionReferences(mod)) escaped.add(name);
+  }
   const virtualTargets = new Set<string>();
   // Virtual dispatch: a `virtualCall` can reach the method's implementation
   // in any class of the receiver's subtree or the one it inherits. Classes
@@ -1986,7 +2775,9 @@ export function functionCallFacts(
   // checked once every function has contributed its tested-only ones.
   const testedOnly = new Set<IrExpr>();
   const classRefs: (IrExpr & { kind: "classRef" })[] = [];
+  const intactUnexposed = exposed?.intactUnexposedRoots;
   for (const fn of mod.functions) {
+    if (exposed !== undefined && !isReachableDispatchHelper(fn, classes, exposed)) continue;
     // Direct operands, and unboxed locals bound once to a class reference
     // and read only as instanceof operands (the lowering's temporary).
     const bound = new Map<string, IrExpr>();
@@ -1996,27 +2787,76 @@ export function functionCallFacts(
     const count = (map: Map<string, number>, id: string): void => {
       map.set(id, (map.get(id) ?? 0) + 1);
     };
-    walkFunction(fn, nodes?.scan(CALL_FACT_KINDS), {
-      expr: (e) => {
-        const referenced = exprFunctionReference(e);
-        if (referenced !== undefined) escaped.add(referenced);
-        if (e.kind === "virtualCall") {
-          for (const name of subtree(e.className)) virtualTargets.add(`%${name}.${e.method}`);
-          for (let c = classes.get(e.className); c; c = c.base ? classes.get(c.base) : undefined)
-            virtualTargets.add(`%${c.name}.${e.method}`);
-        } else if (e.kind === "instanceOfValue") {
-          if (e.classValue.kind === "classRef") testedOnly.add(e.classValue);
-          else if (e.classValue.kind === "varRef") count(tests, e.classValue.localId);
-        } else if (e.kind === "varRef") count(reads, e.localId);
-        else if (e.kind === "assignExpr" || e.kind === "incDec") count(writes, e.localId);
-        else if (e.kind === "classRef") classRefs.push(e);
-      },
-      stmt: (s) => {
-        if (s.kind === "varDecl" && s.init?.kind === "classRef") bound.set(s.localId, s.init);
-        if (s.kind === "assign" || s.kind === "forOf" || s.kind === "varDecl")
-          count(writes, s.localId);
-      },
-    });
+    const onExpr = (e: IrExpr): void => {
+      const referenced = exprFunctionReference(e);
+      if (referenced !== undefined) escaped.add(referenced);
+      if (e.kind === "virtualCall") {
+        for (const name of subtree(e.className)) virtualTargets.add(`%${name}.${e.method}`);
+        for (let c = classes.get(e.className); c; c = c.base ? classes.get(c.base) : undefined)
+          virtualTargets.add(`%${c.name}.${e.method}`);
+      } else if (e.kind === "instanceOfValue") {
+        if (e.classValue.kind === "classRef") testedOnly.add(e.classValue);
+        else if (e.classValue.kind === "varRef") count(tests, e.classValue.localId);
+      } else if (e.kind === "varRef") count(reads, e.localId);
+      else if (e.kind === "assignExpr" || e.kind === "incDec") count(writes, e.localId);
+      else if (e.kind === "classRef") classRefs.push(e);
+    };
+    const onStmt = (s: IrStmt): void => {
+      if (s.kind === "varDecl" && s.init?.kind === "classRef") bound.set(s.localId, s.init);
+      if (s.kind === "assign" || s.kind === "forOf" || s.kind === "varDecl")
+        count(writes, s.localId);
+    };
+    const filterBranches = exposed !== undefined && !exposed.all && isClassDispatchHelper(fn.name);
+    const filterGuards = intactUnexposed !== undefined && intactUnexposed.size > 0;
+    if (!filterBranches && !filterGuards) {
+      walkFunction(fn, nodes?.scan(CALL_FACT_KINDS), { expr: onExpr, stmt: onStmt });
+    } else {
+      const visitExpr = (e: IrExpr): void => {
+        if (filterGuards && !filterBranches) {
+          const guarded = matchCallbackUnreplacedSeq(e, intactUnexposed!, exposed?.familyRoot);
+          if (guarded !== null) {
+            for (const st of guarded.fastStmts) visitStmt(st);
+            for (const ex of guarded.fastExprs) visitExpr(ex);
+            return;
+          }
+        }
+        onExpr(e);
+        everyExprChild(
+          e,
+          (child) => {
+            visitExpr(child);
+            return true;
+          },
+          (child) => {
+            visitStmt(child);
+            return true;
+          },
+        );
+      };
+      const visitStmt = (s: IrStmt): void => {
+        if (filterBranches && s.kind === "if") {
+          const branchCls = typedRefBranchClass(s.cond, classes);
+          if (branchCls !== null && !exposed!.classes.has(branchCls)) {
+            visitExpr(s.cond);
+            if (s.else_) for (const st of s.else_) visitStmt(st);
+            return;
+          }
+        }
+        onStmt(s);
+        everyStmtChild(
+          s,
+          (child) => {
+            visitExpr(child);
+            return true;
+          },
+          (child) => {
+            visitStmt(child);
+            return true;
+          },
+        );
+      };
+      for (const st of fn.body) visitStmt(st);
+    }
     const boxed = new Set(fn.locals.filter((l) => l.boxed).map((l) => l.id));
     for (const [id, ref] of bound)
       if (!boxed.has(id) && writes.get(id) === 1 && reads.get(id) === tests.get(id))
