@@ -101,19 +101,57 @@ async function build() {
   const objcopy = process.env.OBJCOPY ?? config.objcopy ?? "llvm-objcopy";
   // Zig's C driver emits .eh_frame even with -fno-asynchronous-unwind-tables
   // (it keeps the CIE and FDEs for its own use), so release and speed ELF
-  // objects drop the table after the compile instead.
+  // objects drop the table after the compile instead. Drop .llvm_addrsig too
+  // so stripped objects never carry broken sh_link=0 SHT_LLVM_ADDRSIG sections
+  // that trigger ld.lld --icf=safe warnings.
   const stripUnwindTables = async (object) => {
-    await run(objcopy, ["--remove-section=.eh_frame", "--remove-section=.eh_frame_hdr", object]);
+    await run(objcopy, [
+      "--remove-section=.eh_frame",
+      "--remove-section=.eh_frame_hdr",
+      "--remove-section=.llvm_addrsig",
+      object,
+    ]);
   };
   // Optional hardening flags follow what this compiler accepts.
   const hardeningSupport = await probeHardeningSupport({
     compiler,
     args: [...compilerArgs, ...config.targetArgs, ...(config.compilerFlags ?? [])],
   });
+  // Suppress Clang/Zig's .llvm_addrsig table on ELF objects when supported so
+  // archive members (such as libscriptc_embed.a's rt_scr_*.o) never ship
+  // SHT_LLVM_ADDRSIG sections whose sh_link breaks under objcopy or lld --icf.
+  const noAddrsigFlags = await (async () => {
+    if (matrix.target.object_format !== "elf") return [];
+    const probeDir = await mkdtemp(join(tmpdir(), "scriptc-addrsig-probe-"));
+    try {
+      const source = join(probeDir, "probe.c");
+      await writeFile(source, "int scriptc_addrsig_probe;\n");
+      await run(
+        compiler,
+        [
+          ...compilerArgs,
+          ...config.targetArgs,
+          ...(config.compilerFlags ?? []),
+          "-fno-addrsig",
+          "-c",
+          source,
+          "-o",
+          join(probeDir, "probe.o"),
+        ],
+        { cwd: probeDir },
+      );
+      return ["-fno-addrsig"];
+    } catch {
+      return [];
+    } finally {
+      await rm(probeDir, { recursive: true, force: true });
+    }
+  })();
   const commonFlags = [
     ...config.targetArgs,
     ...(config.compilerFlags ?? []),
     ...RUNTIME_COMPILE_FLAGS,
+    ...noAddrsigFlags,
     "-std=c11",
     ...(config.threadArgs ?? []),
     "-fno-math-errno",
@@ -315,6 +353,7 @@ async function build() {
       "-std=c++17",
       ...optimize,
       "-fno-exceptions",
+      ...(matrix.target.object_format === "elf" ? ["-fno-addrsig"] : []),
       "-ffunction-sections",
       "-fdata-sections",
     ];
@@ -348,6 +387,7 @@ async function build() {
       "-std=c++23",
       ...optimize,
       "-fno-exceptions",
+      ...(matrix.target.object_format === "elf" ? ["-fno-addrsig"] : []),
       "-ffunction-sections",
       "-fdata-sections",
       "-I",
@@ -697,6 +737,7 @@ async function build() {
       ...config.targetArgs,
       ...(config.compilerFlags ?? []),
       ...RUNTIME_COMPILE_FLAGS,
+      ...noAddrsigFlags,
       "-g0",
       ...codeAlignment,
       ...(config.runtimeDefines ?? []).map((define) => `-D${define}`),
