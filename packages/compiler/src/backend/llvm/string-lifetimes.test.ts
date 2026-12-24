@@ -118,13 +118,6 @@ test("string comparisons borrow parameters while owned entry adapters release th
 
 test("returning a borrowed input hands the owned reference back", () => {
   const identity = fn("identity", ["text"], ref("text"));
-  const escape = fn("escape", [], {
-    kind: "closure",
-    fnName: "identity",
-    captures: [],
-    type: funcOf([STRING], STRING),
-    loc,
-  });
   expect(facts(identity).parameters.size).toBe(0);
   // The input's last use is the return, so the parameter takes the owned
   // convention: the body moves it to the result instead of acquiring a new

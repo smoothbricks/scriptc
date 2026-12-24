@@ -929,7 +929,7 @@ export function scriptcEmbedLowerBorrowed(
               const delta = now - lastTimingMark;
               lastTimingMark = now;
               console.error(
-                `scriptc emit ${JSON.stringify({ phase, phase_ms: delta, ...(detail ?? {}) })}`,
+                `scriptc emit ${JSON.stringify({ phase, phase_ms: delta, ...detail })}`,
               );
             }
           : undefined;
