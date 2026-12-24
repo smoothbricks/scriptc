@@ -58,6 +58,7 @@ function fixture(debug = false) {
   });
   const output = join(stage, "program");
   writeFileSync(output, Buffer.from([0, 128, 255, 10]));
+  utimesSync(output, 0, 0);
   if (debug) {
     const contents = join(output + ".dSYM", "Contents");
     mkdirSync(join(contents, "Resources", "DWARF"), { recursive: true });
