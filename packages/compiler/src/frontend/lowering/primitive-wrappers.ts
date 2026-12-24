@@ -75,8 +75,8 @@ function wrapperKindsOfValue(lowerer: Lowerer, node: ts.Expression): readonly Wr
 export function programCreatesWrappers(lowerer: Lowerer): boolean {
   if (lowerer.wrapperKinds !== undefined) return lowerer.wrapperKinds.length > 0;
   const kinds = new Set<WrapperKind>();
-  for (const sf of lowerer.program.getSourceFiles()) {
-    if (sf.isDeclarationFile || !isJsSourceFile(sf)) continue;
+  for (const sf of lowerer.program.getImplementationSourceFiles()) {
+    if (!isJsSourceFile(sf)) continue;
     const text = sf.text;
     if (
       !text.includes("String") &&
