@@ -5,6 +5,7 @@ import {
   dynamicFieldStores,
   dynamicStoreWrites,
   Int32Slots,
+  matchUnexposedCallbackSeq,
 } from "./int32-slots.js";
 import {
   BOOL,
@@ -1390,4 +1391,117 @@ test("compiler-synthesized class dispatch helpers do not self-bootstrap exposure
   expect(exp2.classes.has("Outer")).toBe(true);
   expect(exp2.classes.has("Secret")).toBe(true);
   expect(exp2.classes.has("Unexposed")).toBe(false);
+});
+
+test("intactUnexposedFormARoots excludes classes whose %class.methodsIntact returns false while keeping Form B intact", () => {
+  const fooCls: IrClassDef = {
+    loc,
+    name: "Foo",
+    fields: [{ name: "%dynProperties", type: DYN }],
+  };
+  const barCls: IrClassDef = {
+    loc,
+    name: "Bar",
+    fields: [{ name: "%dynProperties", type: DYN }],
+  };
+  const fooMethodsIntact: IrFunction = fn("%class.methodsIntact:Foo", [], [
+    { loc, kind: "return", value: { loc, kind: "boolLit", value: false, type: BOOL } },
+  ]);
+  const barMethodsIntact: IrFunction = fn("%class.methodsIntact:Bar", [], [
+    {
+      loc,
+      kind: "return",
+      value: {
+        loc,
+        kind: "unary",
+        op: "!",
+        operand: ref("%g.%prototype.created.Bar", BOOL),
+        type: BOOL,
+      },
+    },
+  ]);
+  const makeFormA = (cls: string): IrExpr => ({
+    loc,
+    kind: "seqExpr",
+    stmts: [
+      {
+        loc,
+        kind: "varDecl",
+        localId: "%callbackUnreplaced.0",
+        init: {
+          loc,
+          kind: "logical",
+          op: "&&",
+          left: {
+            loc,
+            kind: "dynTest",
+            test: "undefined",
+            value: { loc, kind: "fieldGet", obj: ref("recv", obj(cls)), className: cls, field: "%dynProperties", type: DYN },
+            type: BOOL,
+          },
+          right: { loc, kind: "call", callee: `%class.methodsIntact:${cls}`, args: [], type: BOOL },
+          type: BOOL,
+        },
+      },
+      {
+        loc,
+        kind: "varDecl",
+        localId: "%callbackBag.0",
+        init: {
+          loc,
+          kind: "ternary",
+          cond: ref("%callbackUnreplaced.0", BOOL),
+          then: { loc, kind: "unitLit", unit: "undefined", type: DYN },
+          else_: { loc, kind: "call", callee: `%class.readProperties:${cls}`, args: [ref("recv", obj(cls))], type: DYN },
+          type: DYN,
+        },
+      },
+      { loc, kind: "varDecl", localId: "%callbackPresent.0", init: { loc, kind: "boolLit", value: false, type: BOOL } },
+      { loc, kind: "varDecl", localId: "%callback.0", init: { loc, kind: "unitLit", unit: "undefined", type: DYN } },
+    ],
+    result: {
+      loc,
+      kind: "ternary",
+      cond: ref("%callbackUnreplaced.0", BOOL),
+      then: num(1),
+      else_: num(2),
+      type: F64,
+    },
+    type: F64,
+  });
+  const makeFormB = (cls: string): IrExpr => ({
+    loc,
+    kind: "seqExpr",
+    stmts: [
+      {
+        loc,
+        kind: "varDecl",
+        localId: "%callbackBag.1",
+        init: { loc, kind: "call", callee: `%class.readProperties:${cls}`, args: [ref("recv", obj(cls))], type: DYN },
+      },
+      { loc, kind: "varDecl", localId: "%callbackPresent.1", init: { loc, kind: "boolLit", value: true, type: BOOL } },
+      { loc, kind: "varDecl", localId: "%callback.1", init: { loc, kind: "unitLit", unit: "undefined", type: DYN } },
+    ],
+    result: {
+      loc,
+      kind: "ternary",
+      cond: { loc, kind: "libCall", fn: "dyn.sameValue", args: [ref("%callback.1", DYN), { loc, kind: "unitLit", unit: "undefined", type: DYN }], type: BOOL },
+      then: num(1),
+      else_: num(2),
+      type: F64,
+    },
+    type: F64,
+  });
+
+  const m = mod([fooCls, barCls], [fn("main", [], []), fooMethodsIntact, barMethodsIntact]);
+  const exposed = dynamicallyExposedClasses(m);
+  expect(exposed.intactUnexposedRoots?.has("Foo")).toBe(true);
+  expect(exposed.intactUnexposedFormARoots?.has("Foo")).toBe(false);
+  expect(exposed.intactUnexposedRoots?.has("Bar")).toBe(true);
+  expect(exposed.intactUnexposedFormARoots?.has("Bar")).toBe(true);
+
+  expect(matchUnexposedCallbackSeq(makeFormA("Foo"), exposed)).toBeNull();
+  expect(matchUnexposedCallbackSeq(makeFormB("Foo"), exposed)).not.toBeNull();
+  expect(matchUnexposedCallbackSeq(makeFormA("Bar"), exposed)).not.toBeNull();
+  expect(matchUnexposedCallbackSeq(makeFormB("Bar"), exposed)).not.toBeNull();
 });

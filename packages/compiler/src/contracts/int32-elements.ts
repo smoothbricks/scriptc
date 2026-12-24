@@ -61,7 +61,7 @@ import {
   Int32Slots,
   isClassDispatchHelper,
   isReachableDispatchHelper,
-  matchCallbackUnreplacedSeq,
+  matchUnexposedCallbackSeq,
   typedRefBranchClass,
   type DynamicallyExposedClasses,
 } from "../ir/int32-slots.js";
@@ -840,9 +840,8 @@ export class Int32ElementContracts {
         case "orDefault":
           return [...sources(e.left), ...sources(e.right)];
         case "seqExpr": {
-          const intactUnexposed = this.exposed?.intactUnexposedRoots;
-          if (intactUnexposed !== undefined && !isClassDispatchHelper(fn.name)) {
-            const guarded = matchCallbackUnreplacedSeq(e, intactUnexposed, this.exposed?.familyRoot);
+          if (!isClassDispatchHelper(fn.name)) {
+            const guarded = matchUnexposedCallbackSeq(e, this.exposed);
             if (guarded !== null) return sources(guarded.fastResult);
           }
           return sources(e.result);
@@ -912,7 +911,7 @@ export class Int32ElementContracts {
     const filterGuards = !filterBranches && intactUnexposed !== undefined && intactUnexposed.size > 0;
     const expr = (e: IrExpr): void => {
       if (filterGuards) {
-        const guarded = matchCallbackUnreplacedSeq(e, intactUnexposed!, exposed?.familyRoot);
+        const guarded = matchUnexposedCallbackSeq(e, exposed);
         if (guarded !== null) {
           for (const st of guarded.fastStmts) stmt(st);
           for (const ex of guarded.fastExprs) expr(ex);

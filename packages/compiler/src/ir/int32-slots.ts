@@ -1819,8 +1819,10 @@ export function matchCallbackUnreplacedSeq(
   expr: IrExpr,
   intactRoots: ReadonlySet<string>,
   familyRoot?: (className: string) => string,
+  formAIntactRoots: ReadonlySet<string> = intactRoots,
 ): CallbackUnreplacedSeq | null {
-  if (intactRoots.size === 0 || expr.kind !== "seqExpr") return null;
+  if ((intactRoots.size === 0 && formAIntactRoots.size === 0) || expr.kind !== "seqExpr")
+    return null;
   // Form A: 4-statement seqExpr with `%callbackUnreplaced` + `%class.methodsIntact:<root>`.
   if (expr.stmts.length === 4) {
     const s0 = expr.stmts[0];
@@ -1840,7 +1842,7 @@ export function matchCallbackUnreplacedSeq(
       return null;
     const rawRoot = s0.init.right.callee.slice("%class.methodsIntact:".length);
     const rootClass = familyRoot ? familyRoot(rawRoot) : rawRoot;
-    if (!intactRoots.has(rootClass)) return null;
+    if (!formAIntactRoots.has(rootClass)) return null;
     if (
       s1?.kind !== "varDecl" ||
       !s1.localId.startsWith("%callbackBag") ||
@@ -2016,8 +2018,13 @@ export interface DynamicallyExposedClasses {
    * is exposed or has its prototype or property bag touched outside guarded
    * `classCallbackCall` slow paths. */
   intactUnexposedRoots?: ReadonlySet<string>;
+  /** Subset of `intactUnexposedRoots` whose `%class.methodsIntact:<root>`
+   * helper returns `!%g.%prototype.created.<root>` (required for 4-stmt Form A
+   * `%callbackUnreplaced` guards, whereas 3-stmt Form B/C guards only depend
+   * on `intactUnexposedRoots`). */
+  intactUnexposedFormARoots?: ReadonlySet<string>;
   /** Maps any class name to its canonical family root key used in
-   * `intactUnexposedRoots`. */
+   * `intactUnexposedRoots` and `intactUnexposedFormARoots`. */
   familyRoot?: (className: string) => string;
   /** Class dispatch helpers (e.g. `%method.value:*`) explicitly referenced
    * outside compiler-synthesized class dispatch helpers. */
@@ -2117,12 +2124,8 @@ export function dynamicallyExposedClasses(
       if (intactRoots.has(r)) formAIntactRoots.add(r);
     }
   }
-  const matchGuard = (e: IrExpr): CallbackUnreplacedSeq | null => {
-    if (e.kind !== "seqExpr") return null;
-    if (e.stmts.length === 4) return matchCallbackUnreplacedSeq(e, formAIntactRoots, rootOf);
-    if (e.stmts.length === 3) return matchCallbackUnreplacedSeq(e, intactRoots, rootOf);
-    return null;
-  };
+  const matchGuard = (e: IrExpr): CallbackUnreplacedSeq | null =>
+    matchCallbackUnreplacedSeq(e, intactRoots, rootOf, formAIntactRoots);
   const classLabel = (name: string): string => {
     const cls = classes.get(name);
     return cls?.jsName && cls.jsName.length > 0 ? cls.jsName : name.replace(/^%(m\d+\.)?/, "");
@@ -2684,6 +2687,7 @@ export function dynamicallyExposedClasses(
     }
   }
   const intactUnexposedRoots = new Set<string>();
+  const intactUnexposedFormARoots = new Set<string>();
   if (!exposeAll) {
     for (const [root, members] of familyMembers) {
       if (
@@ -2692,6 +2696,7 @@ export function dynamicallyExposedClasses(
         members.every((c) => !exposedClasses.has(c))
       ) {
         intactUnexposedRoots.add(root);
+        if (formAIntactRoots.has(root)) intactUnexposedFormARoots.add(root);
       }
     }
   }
@@ -2701,9 +2706,27 @@ export function dynamicallyExposedClasses(
     witnesses,
     ...(moduleNsWitness !== undefined ? { moduleNsWitness } : {}),
     intactUnexposedRoots,
+    intactUnexposedFormARoots,
     familyRoot: rootOf,
     userReferencedHelpers,
   };
+}
+
+/** Matches a guarded `classCallbackCall` seqExpr whose slow path is proven
+ * unreachable using `exposed`: 4-stmt Form A requires `intactUnexposedFormARoots`
+ * while 3-stmt Form B/C requires `intactUnexposedRoots`. */
+export function matchUnexposedCallbackSeq(
+  expr: IrExpr,
+  exposed: DynamicallyExposedClasses | null | undefined,
+): CallbackUnreplacedSeq | null {
+  const intact = exposed?.intactUnexposedRoots;
+  if (intact === undefined || intact.size === 0) return null;
+  return matchCallbackUnreplacedSeq(
+    expr,
+    intact,
+    exposed?.familyRoot,
+    exposed?.intactUnexposedFormARoots ?? intact,
+  );
 }
 
 /** How functions can be reached besides direct calls: as values (closures,
@@ -2813,7 +2836,7 @@ export function functionCallFacts(
     } else {
       const visitExpr = (e: IrExpr): void => {
         if (filterGuards && !filterBranches) {
-          const guarded = matchCallbackUnreplacedSeq(e, intactUnexposed!, exposed?.familyRoot);
+          const guarded = matchUnexposedCallbackSeq(e, exposed);
           if (guarded !== null) {
             for (const st of guarded.fastStmts) visitStmt(st);
             for (const ex of guarded.fastExprs) visitExpr(ex);

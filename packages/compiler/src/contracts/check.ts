@@ -63,7 +63,7 @@ import {
   int32Literal,
   isClassDispatchHelper,
   isReachableDispatchHelper,
-  matchCallbackUnreplacedSeq,
+  matchUnexposedCallbackSeq,
   typedRefBranchClass,
   type DynamicallyExposedClasses,
   type DynamicStoreWrite,
@@ -2121,7 +2121,7 @@ class Int32Contracts {
       } else {
         const visitExpr = (e: IrExpr): void => {
           if (filterGuards) {
-            const guarded = matchCallbackUnreplacedSeq(e, intactUnexposed!, this.exposed.familyRoot);
+            const guarded = matchUnexposedCallbackSeq(e, this.exposed);
             if (guarded !== null) {
               for (const st of guarded.fastStmts) visitStmt(st);
               for (const ex of guarded.fastExprs) visitExpr(ex);
