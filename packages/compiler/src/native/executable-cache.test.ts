@@ -403,3 +403,182 @@ test("a Linux link that runs as its linker job is traced from the job's run, and
     identity(f.library),
   ]);
 });
+
+function shapeFixture() {
+  const root = mkdtempSync(join(tmpdir(), "scriptc-native-shape-"));
+  directories.push(root);
+  const lib = join(root, "lib");
+  mkdirSync(lib);
+  const crt = join(root, "Scrt1.o");
+  writeFileSync(crt, "crt");
+  const gcc = join(lib, "libgcc_eh.a");
+  writeFileSync(gcc, "gcc unwind archive");
+  const libc = join(lib, "libc.so");
+  writeFileSync(libc, "libc");
+  const stage = join(root, "stage");
+  mkdirSync(stage);
+  const output = join(stage, "program");
+  writeFileSync(output, "executable");
+  const cache = new NativeCache(join(root, "cache"));
+  const state = new NativeCache(join(root, "state"));
+  vi.mocked(spawnSync).mockReturnValue({
+    pid: 1,
+    status: 0,
+    signal: null,
+    output: [],
+    stdout: [crt, gcc, libc].map((path) => `"${path}"`).join("\n"),
+    stderr: "",
+  } as never);
+  return { root, crt, gcc, libc, stage, output, cache, state };
+}
+
+test("a traced link's inputs are remembered for later keys of its shape", () => {
+  const f = shapeFixture();
+  const first = new NativeExecutableCache(
+    f.cache,
+    "one",
+    process.execPath,
+    false,
+    [],
+    true,
+    () => [],
+    f.state,
+    "linux:dynamic",
+  );
+  // Nothing is remembered yet, so the caller traces.
+  expect(first.prepareLink()).toBe(true);
+  expect(spawnSync).not.toHaveBeenCalled();
+  expect(first.trace(["-o", f.output], f.stage)).toBe(true);
+  expect(spawnSync).toHaveBeenCalledTimes(1);
+  first.recordOutput(f.output);
+  vi.mocked(spawnSync).mockClear();
+  const second = new NativeExecutableCache(
+    f.cache,
+    "two",
+    process.execPath,
+    false,
+    [],
+    true,
+    () => [],
+    f.state,
+    "linux:dynamic",
+  );
+  expect(second.prepareLink()).toBe(false);
+  expect(spawnSync).not.toHaveBeenCalled();
+  second.recordOutput(f.output);
+  const kept = JSON.parse(f.cache.read("kept", "two")!.toString()) as {
+    inputs: { path: string }[];
+  };
+  const paths = kept.inputs.map((input) => input.path);
+  expect(paths).toContain(f.crt);
+  expect(paths).toContain(f.gcc);
+  expect(paths).toContain(f.libc);
+});
+
+test("a changed unwind archive makes a static link's kept output miss", () => {
+  const f = shapeFixture();
+  const first = new NativeExecutableCache(
+    f.cache,
+    "first",
+    process.execPath,
+    false,
+    [],
+    true,
+    () => [],
+    f.state,
+    "linux:static",
+  );
+  expect(first.prepareLink()).toBe(true);
+  expect(first.trace(["-o", f.output], f.stage)).toBe(true);
+  first.recordOutput(f.output);
+  // A later key of the same shape reuses the traced inputs.
+  const second = new NativeExecutableCache(
+    f.cache,
+    "second",
+    process.execPath,
+    false,
+    [],
+    true,
+    () => [],
+    f.state,
+    "linux:static",
+  );
+  expect(second.prepareLink()).toBe(false);
+  second.recordOutput(f.output);
+  expect(second.keep(f.output)).toBe(true);
+  writeFileSync(f.gcc, "changed unwind archive");
+  expect(second.keep(f.output)).toBe(false);
+});
+
+test("a static link does not reuse a dynamic link's remembered inputs", () => {
+  const f = shapeFixture();
+  const dynamic = new NativeExecutableCache(
+    f.cache,
+    "dynamic",
+    process.execPath,
+    false,
+    [],
+    true,
+    () => [],
+    f.state,
+    "linux:dynamic",
+  );
+  expect(dynamic.trace(["-o", f.output], f.stage)).toBe(true);
+  const staticLink = new NativeExecutableCache(
+    f.cache,
+    "static",
+    process.execPath,
+    false,
+    [],
+    true,
+    () => [],
+    f.state,
+    "linux:static",
+  );
+  expect(staticLink.prepareLink()).toBe(true);
+});
+
+test("without a state store a first Linux link is traced", () => {
+  const root = mkdtempSync(join(tmpdir(), "scriptc-native-no-state-"));
+  directories.push(root);
+  const stage = join(root, "stage");
+  mkdirSync(stage);
+  const output = join(stage, "program");
+  writeFileSync(output, "executable");
+  const linux = new NativeExecutableCache(
+    new NativeCache(join(root, "cache")),
+    "key",
+    process.execPath,
+    false,
+    [],
+    true,
+  );
+  expect(linux.prepareLink()).toBe(true);
+});
+
+test("a first untraced Linux build records its output for keep", () => {
+  const root = mkdtempSync(join(tmpdir(), "scriptc-native-untraced-kept-"));
+  directories.push(root);
+  const cache = new NativeCache(root);
+  const output = join(root, "program");
+  writeFileSync(output, "executable");
+  const linux = new NativeExecutableCache(cache, "key", "clang", false, [], true);
+  expect(linux.canPublish()).toBe(false);
+  linux.recordOutput(output);
+  expect(cache.has("kept", "key")).toBe(true);
+  expect(linux.canPublish()).toBe(true);
+});
+
+test("a Linux key publishes only once a build has recorded its output", () => {
+  const root = mkdtempSync(join(tmpdir(), "scriptc-native-publish-"));
+  directories.push(root);
+  const cache = new NativeCache(root);
+  const linux = new NativeExecutableCache(cache, "key", "clang", false, [], true);
+  // A key's first Linux build only records its output (recordOutput).
+  expect(linux.canPublish()).toBe(false);
+  cache.write("kept", "key", "{}");
+  expect(linux.canPublish()).toBe(true);
+  // Other platforms publish the trace's own output.
+  const other = new NativeExecutableCache(cache, "other", "clang", false, []);
+  expect(other.canPublish()).toBe(true);
+});
