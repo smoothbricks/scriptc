@@ -45,7 +45,8 @@ export const NATIVE_RECIPE_IMPLEMENTATION_PATHS = [
   "native/cache-warm",
 ].map((stem) => join(backendDir, `${stem}${extname(implementationPath)}`));
 
-export { EXECUTABLE_RUNTIME_SOURCES, LIB_RUNTIME_SOURCES } from "./runtime-sources.js";
+import { EXECUTABLE_RUNTIME_SOURCES, LIB_RUNTIME_SOURCES } from "./runtime-sources.js";
+export { EXECUTABLE_RUNTIME_SOURCES, LIB_RUNTIME_SOURCES };
 
 /** The executable runtime sources for a program: the Proxy build swaps the
  * feature-gated scr_dyn_proxy.c for scr_json.c. */
