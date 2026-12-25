@@ -57,7 +57,14 @@ import {
   type WaveHost,
   decodeRecordFunction,
 } from "./unit-journal.js";
-import { UnitReuse, unitReuseVerify, verifyStoredUnit, type UnitStore } from "./unit-reuse.js";
+import {
+  UnitReuse,
+  unitReuseVerify,
+  verifyStoredUnit,
+  type UnitReuseCounts,
+  type UnitStore,
+} from "./unit-reuse.js";
+import { loweringKey } from "./unit-store-key.js";
 import { changesEnvironmentByComputedName } from "./constant-conditions.js";
 import { ShardRetention, shardCountOf } from "./shard-retention.js";
 import {
@@ -1377,6 +1384,10 @@ export interface LowerResult {
    * A per-unit consumer keys its cache by this set instead of hashing every
    * function's IR. */
   changedUnits?: readonly string[];
+  /** With unit reuse: how many units applied a stored record and how many
+   * this build lowered. Absent without a unit store, and when a later pass
+   * replaced the one that read the store. */
+  unitReuse?: UnitReuseCounts;
   /** SCRIPTC_UNITS=observe: the unit graph's inputs and the per-file data a
    * unit summary reads (units/). Present only when the mode is on and the
    * program lowered; it changes nothing the build emits. */
@@ -1431,6 +1442,13 @@ export interface LowerResult {
    * roots; a root name that resolves to no unit is absent from the map
    * (the export-map resolution reports it as SC4002). */
   libExportUnits?: ReadonlyMap<string, string>;
+}
+
+/** The unit store a pass reads and writes, with the lowering key of the
+ * build (unit-store-key.ts). */
+interface StoredUnits {
+  readonly store: UnitStore;
+  readonly key: string;
 }
 
 export interface LowerOptions {
@@ -2451,7 +2469,16 @@ function lowerToIrWithIslands(
       ? [...new Set([...(options.libRoots ?? []), ...exportedRootNames])]
       : options.libRoots;
   try {
-    const emitted = pushDownEmit.emitReachable(effectiveLibRoots, options.unitStore ?? null);
+    const unitStore = options.unitStore ?? null;
+    const emitted = pushDownEmit.emitReachable(
+      effectiveLibRoots,
+      unitStore === null
+        ? null
+        : {
+            store: unitStore,
+            key: loweringKey(options, targetPlatform, targetArch, program.getCompilerOptions()),
+          },
+    );
     reachable = emitted.reachable;
     result = emitted.result;
   } catch (e) {
@@ -19097,10 +19124,10 @@ export class Lowerer {
    * themselves. */
   emitReachable(
     extraRoots?: readonly string[],
-    unitStore: UnitStore | null = null,
+    stored: StoredUnits | null = null,
   ): { reachable: Set<string>; result: LowerResult } {
     try {
-      return this.emitReachablePass(extraRoots, unitStore);
+      return this.emitReachablePass(extraRoots, stored);
     } catch (e) {
       if (!(e instanceof StreamFlagsAbort)) throw e;
       // The pass unwound before it cleared the hooks it installed for the
@@ -19114,7 +19141,7 @@ export class Lowerer {
 
   private emitReachablePass(
     extraRoots?: readonly string[],
-    unitStore: UnitStore | null = null,
+    stored: StoredUnits | null = null,
   ): { reachable: Set<string>; result: LowerResult } {
     // Frontend passes below rewrite function bodies through the IR mapper
     // (caught-value and class dispatch); key-order notes follow the record
@@ -19779,10 +19806,10 @@ export class Lowerer {
     // a unit applies the record an earlier build stored for it where that
     // record still holds (unit-reuse.ts).
     const reuse =
-      unitStore === null
+      stored === null
         ? null
         : UnitReuse.open(
-            unitStore,
+            stored.store,
             this.program,
             parts.map((fp) => fp.sf),
             {
@@ -19811,6 +19838,7 @@ export class Lowerer {
                 ? { computedEnvironmentWrite: () => changesEnvironmentByComputedName(this) }
                 : {}),
               nodeIslandsKey: () => this.nodeIslandsReuseKey(),
+              loweringKey: () => stored.key,
             },
           );
     const recorded =
@@ -20147,12 +20175,14 @@ export class Lowerer {
       this.finishModule(functions, extraRoots !== undefined, bodies, classDispatch),
     );
     this.emitPhase("finish-module", finishStarted);
+    if (reuse === null) return { reachable, result: finished };
     return {
       reachable,
-      result:
-        changedUnits === undefined || changedUnits.length === 0
-          ? finished
-          : { ...finished, changedUnits },
+      result: {
+        ...finished,
+        ...(changedUnits === undefined || changedUnits.length === 0 ? {} : { changedUnits }),
+        unitReuse: reuse.counts(),
+      },
     };
   }
 

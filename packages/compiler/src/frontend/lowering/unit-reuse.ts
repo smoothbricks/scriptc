@@ -6,9 +6,11 @@
  * The next build applies a unit's stored record in place of lowering the
  * unit when nothing the unit's lowering read can have changed:
  *
- * - the program digest is unchanged: the IR version, the files outside the
- *   program's own modules (declaration files, the library), the module
- *   order and the statements with global effect;
+ * - the program digest is unchanged: the IR version and the layout of its
+ *   coders, the lowering options and the project's compiler options
+ *   (unit-store-key.ts), the Node islands, the files outside the program's
+ *   own modules (declaration files, the library), the module order and the
+ *   statements with global effect;
  * - the unit's source file has the same text, and so does every other file
  *   whose source positions its record holds;
  * - the unit's text spells no name in the build's changed names.
@@ -50,7 +52,7 @@
  * throws an InternalCompilerError naming the unit when the new record
  * differs from the stored one. */
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { InternalCompilerError } from "../../errors.js";
 import type { IrFunction } from "../../ir/ir.js";
@@ -84,6 +86,21 @@ export interface UnitStore {
   readonly eager?: boolean;
 }
 
+/** The storage a unit store keeps its entries in: bytes by name. A caller
+ * backs it with a directory (directoryUnitEntries) or with a store of its
+ * own. The names are the compiler's: `program/<key>` for the program entry
+ * of one store key, and `files/<digest>` for a file entry, named by the
+ * sha256 of its bytes. Entries of any number of programs, options and
+ * compiler builds share one storage, since each is found only by its name. */
+export interface UnitEntries {
+  /** The bytes last written under `name`, or null. A failing read is a
+   * miss. */
+  read(name: string): Uint8Array | null;
+  /** Keeps `bytes` under `name`, whole or not at all. A failing write only
+   * costs the next build its reuse. */
+  write(name: string, bytes: Uint8Array): void;
+}
+
 /** What reuse asks the lowerer. */
 export interface UnitReuseHooks {
   /** The facts the steps before the worklist settled for a declaration (a
@@ -105,43 +122,63 @@ export interface UnitReuseHooks {
    * or retry rounds with different islands or `%g.island.*` IDs never replay
    * incompatible units (which would otherwise reference undeclared globals). */
   nodeIslandsKey?(): string;
+  /** The lowering options and the project's compiler options this build
+   * lowers under, as text (unit-store-key.ts). Hashed into the program
+   * digest, so a unit lowered under other options is never applied,
+   * whatever key its store was opened with. */
+  loweringKey(): string;
+}
+
+/** Unit entries in `directory`, each a file at its name. A file entry that
+ * exists is left as it is: its name is the digest of its bytes. */
+export function directoryUnitEntries(directory: string): UnitEntries {
+  return {
+    read: (name) => {
+      try {
+        return readFileSync(join(directory, name));
+      } catch {
+        return null;
+      }
+    },
+    write: (name, bytes) => {
+      const path = join(directory, name);
+      try {
+        if (name.startsWith("files/") && existsSync(path)) return;
+        mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
+        const stage = `${path}.${process.pid}.tmp`;
+        writeFileSync(stage, bytes);
+        renameSync(stage, path);
+        invalidateTrackedPath(path);
+      } catch {
+        // A failed write only costs the next build its reuse.
+      }
+    },
+  };
+}
+
+/** The unit store of the builds with store key `key`, kept in `entries`. */
+export function unitStoreOf(entries: UnitEntries, key: string, eager = false): UnitStore {
+  const program = `program/${key}`;
+  return {
+    readProgram: () => entries.read(program),
+    writeProgram: (bytes) => entries.write(program, bytes),
+    // A program entry names its file entries, and its bytes are the
+    // storage's: only a digest's spelling reaches the storage as a name.
+    readFile: (name) => (/^[0-9a-f]{64}$/.test(name) ? entries.read(`files/${name}`) : null),
+    writeFile: (bytes) => {
+      const name = createHash("sha256").update(bytes).digest("hex");
+      entries.write(`files/${name}`, bytes);
+      return name;
+    },
+    ...(eager ? { eager: true } : {}),
+  };
 }
 
 /** A unit store in `directory`: the program entry for `key` under
  * `program/`, file entries by content digest under `files/`. Failing reads
  * are misses and failing writes leave the store as it was. */
 export function directoryUnitStore(directory: string, key: string, eager = false): UnitStore {
-  const read = (path: string): Uint8Array | null => {
-    try {
-      return readFileSync(path);
-    } catch {
-      return null;
-    }
-  };
-  const write = (path: string, bytes: Uint8Array): void => {
-    try {
-      mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
-      const stage = `${path}.${process.pid}.tmp`;
-      writeFileSync(stage, bytes);
-      renameSync(stage, path);
-      invalidateTrackedPath(path);
-    } catch {
-      // A failed write only costs the next build its reuse.
-    }
-  };
-  const programPath = join(directory, "program", key);
-  return {
-    readProgram: () => read(programPath),
-    writeProgram: (bytes) => write(programPath, bytes),
-    readFile: (name) => (/^[0-9a-f]{64}$/.test(name) ? read(join(directory, "files", name)) : null),
-    writeFile: (bytes) => {
-      const name = createHash("sha256").update(bytes).digest("hex");
-      const path = join(directory, "files", name);
-      if (read(path) === null) write(path, bytes);
-      return name;
-    },
-    ...(eager ? { eager: true } : {}),
-  };
+  return unitStoreOf(directoryUnitEntries(directory), key, eager);
 }
 
 /** Whether builds reuse lowered units. On by default: a build with a
@@ -845,6 +882,14 @@ function surfaceNames(declaration: DeclarationNode): Set<string> {
   return names;
 }
 
+/** What a build with a unit store did with its units. */
+export interface UnitReuseCounts {
+  /** Units that took the record an earlier build stored. */
+  readonly applied: number;
+  /** Units this build lowered. */
+  readonly lowered: number;
+}
+
 /** What a build knows about the units it lowers, and what it writes. */
 export class UnitReuse {
   /** Whether this build records its units. A build that finds no program
@@ -923,6 +968,7 @@ export class UnitReuse {
     if (hooks.nodeIslandsKey !== undefined) {
       digest.update(`nodeIslands=${hooks.nodeIslandsKey()}\n`);
     }
+    digest.update(`lowering=${hooks.loweringKey()}\n`);
     for (const sf of files) {
       const file = fileTable(sf, hooks, previous?.tables.get(sf.fileName));
       tables.set(sf.fileName, file.table);
@@ -1050,6 +1096,12 @@ export class UnitReuse {
    * function's IR. */
   changedUnits(): string[] {
     return [...this.lowered].sort();
+  }
+
+  /** How many units applied a stored record, and how many this build
+   * lowered. */
+  counts(): UnitReuseCounts {
+    return { applied: this.stats.hits, lowered: this.stats.misses };
   }
 
   /** Writes the file entries of files whose units changed and the program

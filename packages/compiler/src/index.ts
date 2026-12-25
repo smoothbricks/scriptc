@@ -550,10 +550,13 @@ export * as ir from "./ir/api.js";
 export {
   checkLoweredContracts,
   lowerToIr,
+  type LoweredUnits,
+  type LoweringUnits,
   type LowerToIrOptions,
   type LowerToIrResult,
   type LowerToIrTimes,
 } from "./phases/lower.js";
+export { directoryUnitEntries, type UnitEntries } from "./frontend/lowering/unit-reuse.js";
 export {
   emitFromIr,
   emitLoweredIr,

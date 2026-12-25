@@ -40,6 +40,9 @@ export interface EmbedTestOptions {
   readonly target?: string;
   readonly artifactOrigins?: boolean;
   readonly define?: Readonly<Record<string, string>>;
+  /** Where the call keeps lowered units: a directory, or the host's
+   * `unitEntries`. */
+  readonly unitStore?: { readonly directory?: string; readonly host?: boolean };
 }
 
 /** One function's facts, as the host encodes them for the embed entry. */
@@ -193,8 +196,14 @@ export class EmbedTestHost {
   private readonly project: Ts7ReportedProjectData;
   private reply: Uint8Array = new Uint8Array(0);
   private factsReply: Uint8Array = new Uint8Array(0);
+  private unitReply: Uint8Array = new Uint8Array(0);
   /** The facts the host answers, by file. */
   readonly facts = new Map<string, Buffer>();
+  /** The host's unit storage: what the unit callbacks read and write. A test
+   * hands one map to the hosts of several loads of a program. */
+  unitEntries = new Map<string, Uint8Array>();
+  /** The digest the host answers for the compiler's build. */
+  compilerDigest = "c".repeat(64);
 
   constructor(readonly entryPath: string) {
     // The requests of the load, by connection: the last one that names the
@@ -265,6 +274,7 @@ export class EmbedTestHost {
         // name the one the loader read, so the next host loads from it too.
         declarationRoot: dirname(require.resolve("@scriptc/compiler/scriptc.d.ts")),
         ...(options.define === undefined ? {} : { define: options.define }),
+        ...(options.unitStore === undefined ? {} : { unitStore: options.unitStore }),
       }),
       "utf8",
     );
@@ -317,6 +327,20 @@ export class EmbedTestHost {
       scriptcEmbedExited: (): Int32 => -1,
       scriptcEmbedRuntimeDigestCopy: (dst: Uint8Array, cap: Int32): Int32 =>
         answer(Buffer.from("0".repeat(64), "utf8"), dst, cap),
+      scriptcEmbedCompilerDigestCopy: (dst: Uint8Array, cap: Int32): Int32 =>
+        answer(Buffer.from(this.compilerDigest, "utf8"), dst, cap),
+      scriptcEmbedUnitLen: (name: string): Int32 => {
+        const held = this.unitEntries.get(name);
+        if (held === undefined) return -1;
+        this.unitReply = held;
+        return held.length;
+      },
+      scriptcEmbedUnitCopy: (dst: Uint8Array, length: Int32): Int32 =>
+        answer(this.unitReply, dst, length),
+      scriptcEmbedUnitPut: (name: string, bytes: Uint8Array, length: Int32): Int32 => {
+        this.unitEntries.set(name, bytes.slice(0, length));
+        return 0;
+      },
     });
   }
 

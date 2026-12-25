@@ -11,8 +11,7 @@
  * Metadata is returned as compact UTF-8 JSON (`scriptcEmbedCopyMeta`), and
  * emitted LLVM IR parts are streamed directly into caller-owned memory
  * (`scriptcEmbedCopyLlvmAt`) with zero intermediate concatenation copies. */
-import { createHash } from "node:crypto";
-import { statSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { SHARE_ENV } from "node:worker_threads";
 import type { Int32 } from "@scriptc/types";
 import { borrowTs7Program } from "../frontend/ts7/program-host.js";
@@ -34,7 +33,7 @@ import { resetDeclOriginVersions } from "../frontend/lowering/decl-origin.js";
 import { markFrontendInputsUnstable } from "../frontend/input-tracker.js";
 import { FrontendServices } from "../frontend/services.js";
 import { lowRegionTarget } from "../backend/llvm/emitter.js";
-import { lowerToIr } from "../phases/lower.js";
+import { lowerToIr, type LoweredUnits, type LoweringUnits } from "../phases/lower.js";
 import { emitLoweredIr, readLoweredIr } from "../phases/emit.js";
 import {
   contractsDigest,
@@ -47,7 +46,7 @@ import {
   stdlibOverridesCacheKey,
   type StdlibOverrides,
 } from "../stdlib-overrides.js";
-import { directoryUnitStore, unitReuseEnabled } from "../frontend/lowering/unit-reuse.js";
+import { directoryUnitEntries, type UnitEntries } from "../frontend/lowering/unit-reuse.js";
 import { IR_VERSION } from "../ir/serialize.js";
 import { IR_CODEC_LAYOUT } from "../ir/codec.generated.js";
 import { initBodySymbols } from "../backend/llvm/emit-module.js";
@@ -104,6 +103,18 @@ declare function scriptcEmbedExit(code: number): void;
 declare function scriptcEmbedWait(pid: number): number;
 declare function scriptcEmbedExited(): number;
 declare function scriptcEmbedRuntimeDigestCopy(dst: Uint8Array, cap: number): number;
+declare function scriptcEmbedCompilerDigestCopy(dst: Uint8Array, cap: number): number;
+declare function scriptcEmbedUnitLen(name: string): number;
+declare function scriptcEmbedUnitCopy(dst: Uint8Array, len: number): number;
+declare function scriptcEmbedUnitPut(name: string, bytes: Uint8Array, len: number): number;
+
+/** Where a request keeps lowered units between calls: a directory, by its
+ * absolute path, or the host's own storage behind the unit callbacks.
+ * Exactly one is named. */
+interface EmbedUnitStoreRequest {
+  readonly directory?: string;
+  readonly host?: boolean;
+}
 
 interface EmbedLowerRequest {
   readonly entryPath: string;
@@ -122,6 +133,10 @@ interface EmbedLowerRequest {
   readonly define?: Readonly<Record<string, string>>;
   readonly stdlibOverrides?: StdlibOverrides;
   readonly emitWorkers?: number;
+  /** Reuse lowered units across calls (frontend/lowering/unit-reuse.ts).
+   * Absent: every unit is lowered and none is kept. The request is the only
+   * input that selects a store; no environment variable does. */
+  readonly unitStore?: EmbedUnitStoreRequest | null;
 }
 
 export interface EmbedLowerDiagCause {
@@ -172,6 +187,9 @@ interface EmbedLowerMeta {
   /** scriptcEmbedLowerIrBorrowed only: the IR version and codec layout of
    * the lowered IR, which only the same compiler release reads. */
   readonly ir?: { readonly version: number; readonly layout: string };
+  /** With the request's `unitStore`: how many units applied a stored record,
+   * how many the call lowered, and the emitted-function names of those. */
+  readonly units?: LoweredUnits;
 }
 
 let cachedRuntimeSrcDigest: string | null = null;
@@ -728,6 +746,7 @@ interface EmbedBuild {
 interface EmbedLowered {
   readonly module: IrModule;
   readonly sourceTexts: ReadonlyMap<string, string>;
+  readonly units: LoweredUnits | undefined;
   readonly frontendMs: number;
   readonly lowerMs: number;
   readonly validateMs: number;
@@ -761,11 +780,7 @@ function embedBuild(
           : "linux-x64-gnu"
         : "windows-x64-msvc";
   const hostSpec = NATIVE_TARGETS.find((item) => item.name === hostName) ?? NATIVE_TARGETS[0]!;
-  const target = selectNativeTarget(
-    req.target ?? process.env["SCRIPTC_TARGET"] ?? "",
-    hostSpec,
-    hostSpec.platform,
-  );
+  const target = selectNativeTarget(req.target ?? "", hostSpec, hostSpec.platform);
   if (target === null) {
     setEmbedError("unsupported native target");
     return null;
@@ -808,11 +823,55 @@ function embedLoweringIdentity(build: EmbedBuild): LoweringIdentity {
   };
 }
 
+/** The host's unit storage, behind its callbacks. */
+const HOST_UNIT_ENTRIES: UnitEntries = {
+  read: (name) => {
+    const n = scriptcEmbedUnitLen(name);
+    if (n < 0) return null;
+    const bytes = new Uint8Array(n);
+    return n === 0 || scriptcEmbedUnitCopy(bytes, n) === n ? bytes : null;
+  },
+  write: (name, bytes) => {
+    scriptcEmbedUnitPut(name, bytes, bytes.length);
+  },
+};
+
+/** The build of the compiler a store's units belong to: the digest of this
+ * compiled code, which the archive carries beside it
+ * (scripts/build-embed-archive.mjs). Empty when the archive names none. */
+function embedCompilerDigest(): string {
+  const buf = new Uint8Array(128);
+  const n = scriptcEmbedCompilerDigestCopy(buf, buf.length);
+  return n > 0 ? Buffer.from(buf.buffer, buf.byteOffset, n).toString("utf8") : "";
+}
+
+/** The unit storage a request names, undefined when it names none, or, as
+ * text, the refusal of a request that names it wrongly. */
+function embedUnits(req: EmbedLowerRequest): LoweringUnits | string | undefined {
+  const named = req.unitStore;
+  if (named === undefined || named === null) return undefined;
+  const directory = typeof named.directory === "string" ? named.directory : "";
+  if ((directory !== "") === (named.host === true))
+    return "unitStore names either a directory or the host";
+  if (directory !== "" && !isAbsolute(directory))
+    return "unitStore.directory is not an absolute path: " + directory;
+  const compiler = embedCompilerDigest();
+  // Units of an unnamed compiler could be applied by any other.
+  if (compiler === "") return "unitStore needs a compiler digest, and this build carries none";
+  return {
+    entries: directory !== "" ? directoryUnitEntries(directory) : HOST_UNIT_ENTRIES,
+    compiler,
+    entry: req.entryPath,
+  };
+}
+
 /** Borrows the caller's program, runs the lowering phase over it, and
  * answers `next` of its result while the frontend is alive. A refusal is
  * stored as the call's result instead. */
 function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) => Int32): Int32 {
   const { req, provenFacts } = build;
+  const units = embedUnits(req);
+  if (typeof units === "string") return setEmbedError(units);
   const query = (method: string, payload: Uint8Array): Uint8Array => {
     const n = scriptcEmbedQueryLen(method, payload, payload.length);
     if (n < 0) {
@@ -908,6 +967,7 @@ function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) =
       const lowered = lowerToIr(fe, {
         lowerOptions: (frontend) => embedLowerOptions(build, frontend),
         facts: provenFacts,
+        units,
       });
       if (!lowered.ok) {
         const load = (f: string): string | undefined => program.getSourceFile(f)?.text;
@@ -929,6 +989,7 @@ function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) =
       return next({
         module: lowered.module,
         sourceTexts: lowered.sourceTexts,
+        units: lowered.units,
         frontendMs: tLower0 - tFe0,
         lowerMs: lowered.times.lowered - tLower0,
         validateMs: lowered.times.validated - lowered.times.lowered,
@@ -945,7 +1006,7 @@ function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) =
 
 /** The options the lowering phase lowers a build's program with. */
 function embedLowerOptions(build: EmbedBuild, fe: Frontend): LowerOptions {
-  const { req, target, ffiFuncs, provenFacts } = build;
+  const { req, target, ffiFuncs } = build;
   let initialStreamMode: "general" | "dyn" | undefined;
   for (const text of fe.sourceTexts().values()) {
     if (
@@ -968,41 +1029,10 @@ function embedLowerOptions(build: EmbedBuild, fe: Frontend): LowerOptions {
       initialStreamMode = "general";
     }
   }
-  let unitStore = null;
-  const unitDir = process.env["SCRIPTC_UNIT_STORE_DIR"];
-  if (unitDir && unitReuseEnabled() && process.env["SCRIPTC_NO_CACHE"] !== "1") {
-    let execId = "unknown";
-    try {
-      const st = statSync(process.execPath);
-      execId = `${process.execPath}:${st.size}:${Math.trunc(st.mtimeMs)}`;
-    } catch {
-      // ignore
-    }
-    const unitKey = createHash("sha256")
-      .update(
-        JSON.stringify({
-          schema: 1,
-          irVersion: IR_VERSION,
-          entry: req.entryPath,
-          keepExports: req.keepExports === true,
-          threadInstances: req.threadInstances === true,
-          initialStreamMode: initialStreamMode ?? null,
-          targetPlatform: target.platform,
-          ffi: ffiFuncs ?? null,
-          define: req.define ?? null,
-          stdlibOverrides: stdlibOverridesCacheKey(req.stdlibOverrides) ?? null,
-          proofsRequired: provenFacts !== undefined,
-          compiler: execId,
-        }),
-      )
-      .digest("hex");
-    unitStore = directoryUnitStore(unitDir, unitKey, true);
-  }
   return {
     ...(req.keepExports ? { keepExports: true } : {}),
     ...(req.threadInstances === true ? { threadInstances: true } : {}),
     ...(initialStreamMode !== undefined ? { initialStreamMode } : {}),
-    ...(unitStore !== null ? { unitStore } : {}),
     targetPlatform: target.platform,
     ...(ffiFuncs !== undefined ? { ffiImports: ffiFuncs } : {}),
     ...(req.define !== undefined && Object.keys(req.define).length > 0
@@ -1137,6 +1167,7 @@ function emitEmbedLowered(build: EmbedBuild, lowered: EmbedLowered): Int32 {
         emitLlvmMs: Math.max(0, tSupport0 - tEmit0) >>> 0,
         supportMs: Math.max(0, tPack0 - tSupport0) >>> 0,
       },
+      ...(lowered.units !== undefined ? { units: lowered.units } : {}),
     },
     parts,
   );
@@ -1216,6 +1247,7 @@ export function scriptcEmbedLowerIrBorrowed(
             irCodecMs: Math.max(0, Date.now() - tEncode0) >>> 0,
           },
           ir: { version: IR_VERSION, layout: IR_CODEC_LAYOUT },
+          ...(lowered.units !== undefined ? { units: lowered.units } : {}),
         },
         EMPTY_STRS,
       );
@@ -1250,6 +1282,7 @@ export function scriptcEmbedEmitIr(
     return emitEmbedLowered(build, {
       module: read.lowered.module,
       sourceTexts: read.lowered.sourceTexts,
+      units: undefined,
       frontendMs: 0,
       lowerMs: 0,
       validateMs: Date.now() - tRead0,

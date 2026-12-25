@@ -531,6 +531,10 @@
         "id": "entry-points"
       },
       {
+        "text": "Reuse lowered units between builds",
+        "id": "reuse-lowered-units-between-builds"
+      },
+      {
         "text": "Lowered IR",
         "id": "lowered-ir"
       },

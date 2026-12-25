@@ -8,12 +8,15 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  closeSync,
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -97,9 +100,30 @@ function stripLeadingUnderscore(sym) {
   return sym.startsWith("_") ? sym.slice(1) : sym;
 }
 
-function compileRuntimeDigestObject(ccBin, stage, runtimeDigest, target) {
+/** The digest of the compiled compiler: what names this build of it to the
+ * unit stores it reads and writes (packages/compiler/src/embed). */
+function computeCompilerDigest(embedObj) {
+  const hash = createHash("sha256");
+  const chunk = Buffer.allocUnsafe(1 << 22);
+  const fd = openSync(embedObj, "r");
+  try {
+    for (;;) {
+      const read = readSync(fd, chunk, 0, chunk.length, null);
+      if (read === 0) break;
+      hash.update(chunk.subarray(0, read));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest("hex");
+}
+
+function compileRuntimeDigestObject(ccBin, stage, runtimeDigest, compilerDigest, target) {
   if (!/^[0-9a-f]{64}$/.test(runtimeDigest)) {
     throw new Error(`build-embed-archive: invalid runtime digest: ${runtimeDigest}`);
+  }
+  if (!/^[0-9a-f]{64}$/.test(compilerDigest)) {
+    throw new Error(`build-embed-archive: invalid compiler digest: ${compilerDigest}`);
   }
   const cPath = join(stage, "runtime_digest.c");
   const objPath = join(stage, "runtime_digest.o");
@@ -110,14 +134,24 @@ function compileRuntimeDigestObject(ccBin, stage, runtimeDigest, target) {
 #include <string.h>
 
 static const char SCRIPTC_EMBED_RUNTIME_DIGEST_BYTES[] = "${runtimeDigest}";
+static const char SCRIPTC_EMBED_COMPILER_DIGEST_BYTES[] = "${compilerDigest}";
 
-int32_t scriptc_embed_runtime_digest_copy(uint8_t *dst_ptr, size_t dst_size, int32_t cap) {
-  size_t len = sizeof(SCRIPTC_EMBED_RUNTIME_DIGEST_BYTES) - 1;
+static int32_t copy_digest(const char *digest, size_t len, uint8_t *dst_ptr, size_t dst_size, int32_t cap) {
   if (!dst_ptr || cap <= 0) return 0;
   size_t limit = (size_t)cap < dst_size ? (size_t)cap : dst_size;
   if (len > limit) len = limit;
-  memcpy(dst_ptr, SCRIPTC_EMBED_RUNTIME_DIGEST_BYTES, len);
+  memcpy(dst_ptr, digest, len);
   return (int32_t)len;
+}
+
+int32_t scriptc_embed_runtime_digest_copy(uint8_t *dst_ptr, size_t dst_size, int32_t cap) {
+  return copy_digest(SCRIPTC_EMBED_RUNTIME_DIGEST_BYTES,
+                     sizeof(SCRIPTC_EMBED_RUNTIME_DIGEST_BYTES) - 1, dst_ptr, dst_size, cap);
+}
+
+int32_t scriptc_embed_compiler_digest_copy(uint8_t *dst_ptr, size_t dst_size, int32_t cap) {
+  return copy_digest(SCRIPTC_EMBED_COMPILER_DIGEST_BYTES,
+                     sizeof(SCRIPTC_EMBED_COMPILER_DIGEST_BYTES) - 1, dst_ptr, dst_size, cap);
 }
 `,
   );
@@ -223,10 +257,12 @@ function main() {
 
     // Compute exact transitive closure of workers-flavor (-DSCR_WORKERS) runtime & vendor objects.
     const manifest = JSON.parse(readFileSync(join(packRoot, "runtime-pack.json"), "utf8"));
+    const compilerDigest = computeCompilerDigest(embedObj);
     const runtimeDigestObj = compileRuntimeDigestObject(
       ccBin,
       stage,
       runtimeDigest,
+      compilerDigest,
       target ? manifest?.target?.llvm_triple : undefined,
     );
     const runtimeUnits = manifest?.flavors?.release?.runtime_units;
@@ -381,6 +417,7 @@ function main() {
         {
           schema: "scriptc.embed.v1",
           runtime_digest: runtimeDigest,
+          compiler_digest: compilerDigest,
           target: target ?? `${process.platform}-${process.arch}`,
           runtime_objects: needed.size,
           archive_bytes: archiveStat.size,

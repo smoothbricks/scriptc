@@ -23,7 +23,35 @@ extern int32_t scriptc_embed_init(void);
 
 /* Runs borrowed-program frontend + lowering + contract check + LLVM IR emit.
  * Stores metadata JSON and emitted LLVM string parts internally (zero join copy).
- * Returns 0 once result metadata is populated, or < 0 on fatal internal error. */
+ * Returns 0 once result metadata is populated, or < 0 on fatal internal error.
+ *
+ * The request JSON is the call's whole input: no environment variable selects
+ * a target or a store. Its `target` names the target triple, and the host's
+ * when it is absent or empty.
+ *
+ * Unit store. A request that lowers may name where lowered units are kept
+ * between calls, as `"unitStore": {"directory": "<absolute path>"}` or
+ * `"unitStore": {"host": true}` (the scriptc_embed_unit_* callbacks below).
+ * A later call that names the same storage applies a stored unit in place of
+ * lowering it where nothing the unit's lowering read has changed. Without the
+ * member every unit is lowered and none is kept. The metadata then adds
+ * `units: { applied, lowered, changed }`: how many units took a stored record,
+ * how many the call lowered, and the emitted-function names of those.
+ *
+ * One storage serves any number of entries, requests and compiler builds. The
+ * compiler names every entry: `program/<64 hex>` for the units of one entry
+ * file lowered under one set of lowering options by one compiler build, and
+ * `files/<64 hex>` for a file's units, named by the sha256 of the bytes. The
+ * first name digests the compiler build (the archive carries the digest of
+ * its own compiler object), the entry path, the options of the request that
+ * reach lowering (the target platform, `keepExports`, `threadInstances`,
+ * `define`, `stdlibOverrides` and the FFI functions of `ffiProfilePath`), and
+ * the SCRIPTC_* environment variables the frontend's output can depend on.
+ * Inside it, a digest of the IR version and codec layout, the same options,
+ * the project's compiler options, and every source file's name and text is
+ * compared before any unit is applied. The facts of a call do not reach
+ * lowering, so they select no unit: the contract check and the emission read
+ * them on every call. */
 extern int32_t scriptcEmbedLowerBorrowed(
     ScrBytes *req_bytes,
     int32_t req_len,
@@ -108,6 +136,24 @@ extern int32_t scriptc_embed_facts_module_copy(
  * code generator keeps on the heap: a u32 count, then for each one the u32
  * index of its function and its span (start byte, end byte, line, column,
  * each u32 little-endian). Facts that end after the functions name none. */
+
+/* The host's unit storage, asked only by a request with
+ * `"unitStore": {"host": true}`: bytes by name. A host that never sends such
+ * a request answers -1 from each.
+ *
+ * scriptc_embed_unit_len: the byte length of the entry `name`, or -1 when the
+ * host holds none. The host keeps the entry until the copy that follows.
+ * scriptc_embed_unit_copy: copies that entry into `dst` and returns `len`.
+ * scriptc_embed_unit_put: keeps `len` bytes under `name`, whole or not at
+ * all, replacing an entry of that name. A `files/` name is the digest of its
+ * bytes, so a host may skip one it holds. The return value is not read: a
+ * failed write only costs a later call its reuse. */
+extern int32_t scriptc_embed_unit_len(const uint8_t *name_ptr, size_t name_len);
+extern int32_t scriptc_embed_unit_copy(
+    uint8_t *dst_ptr, size_t dst_size, int32_t len);
+extern int32_t scriptc_embed_unit_put(
+    const uint8_t *name_ptr, size_t name_len,
+    const uint8_t *bytes_ptr, size_t bytes_size, int32_t len);
 
 /* Optional POSIX fork primitives for multi-worker LLVM IR emission (return -1 to run in-process). */
 extern int32_t scriptc_embed_fork(void);

@@ -728,11 +728,12 @@ test("UnitReuse invalidates cached units when nodeIslandsKey changes", async () 
   try {
     const store = directoryUnitStore(join(dir, "units"), "k", true);
     const fakeProgram = { getSourceFiles: () => [] } as unknown as ts.Program;
-    const hooks = (nodeIslandsKey: string) => ({
+    const hooks = (nodeIslandsKey: string, loweringKey = "") => ({
       facts: () => "",
       exportsOf: () => null,
       isLocal: () => true,
       nodeIslandsKey: () => nodeIslandsKey,
+      loweringKey: () => loweringKey,
     });
     const fakeFile = {
       fileName: join(dir, "raw_port.ts"),
@@ -769,6 +770,11 @@ test("UnitReuse invalidates cached units when nodeIslandsKey changes", async () 
 
     const shiftedGlobal = UnitReuse.open(store, fakeProgram, [fakeFile], hooks(key25));
     expect(shiftedGlobal.candidate("rawExplicitBzero", fakeFile.fileName, fakeNode, [])).toBeNull();
+
+    // The lowering key is part of the digest too: the same store key does
+    // not make a unit of other options apply.
+    const otherOptions = UnitReuse.open(store, fakeProgram, [fakeFile], hooks(key24, "other"));
+    expect(otherOptions.candidate("rawExplicitBzero", fakeFile.fileName, fakeNode, [])).toBeNull();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

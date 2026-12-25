@@ -10,23 +10,55 @@
  * as written, and its diagnostics name source the user wrote. What it
  * verifies becomes `IrModule.contracts`, which the backend trusts. The IR
  * validator runs again on a module that re-enters (validateLoweredIr),
- * because that judges the module emission is about to read. */
+ * because that judges the module emission is about to read.
+ *
+ * A caller that lowers one program again and again hands the phase its
+ * storage (`units`): the lowering keeps each unit it lowers there and
+ * applies the stored one where nothing the unit read has changed
+ * (frontend/lowering/unit-reuse.ts). The caller chooses where the entries
+ * live and nothing else: the phase derives the key they are stored under
+ * from the options it lowers with (frontend/lowering/unit-store-key.ts), so
+ * entries of other options, another entry or another compiler are never
+ * read. No environment variable selects the storage. */
 import { checkContracts, keepsColumnLists } from "../contracts/check.js";
 import type { ProvenFacts } from "../contracts/facts.js";
 import type { ScrDiagnostic } from "../diagnostics/diagnostic.js";
 import type { ContractAnnotations } from "../frontend/contract-types.js";
 import type { LowerOptions } from "../frontend/lowering/lowerer.js";
+import {
+  unitStoreOf,
+  type UnitEntries,
+  type UnitReuseCounts,
+} from "../frontend/lowering/unit-reuse.js";
+import { unitStoreKey, type UnitStoreOwner } from "../frontend/lowering/unit-store-key.js";
 import type { Frontend } from "../frontend/pipeline.js";
 import type { IrModule, IrWrittenSource } from "../ir/ir.js";
 import { validateModule, type IrValidationError } from "../ir/validate.js";
 
+/** A caller's storage for lowered units, and whose it is. */
+export interface LoweringUnits extends UnitStoreOwner {
+  /** Where the entries live. */
+  readonly entries: UnitEntries;
+}
+
+/** What a lowering with `units` did. */
+export interface LoweredUnits extends UnitReuseCounts {
+  /** The emitted-function names the lowering lowered instead of applying
+   * their stored unit, sorted. */
+  readonly changed: readonly string[];
+}
+
 export interface LowerToIrOptions {
   /** The lowering options. They are asked for once the preflight has
-   * passed, so they may be derived from the frontend's sources. */
+   * passed, so they may be derived from the frontend's sources. With
+   * `units`, the unit store is the phase's to open. */
   readonly lowerOptions: (frontend: Frontend) => LowerOptions;
   /** The caller's proven facts (contracts/facts.ts). With facts, every
    * contract needs its proof. */
   readonly facts?: ProvenFacts | undefined;
+  /** Storage for the units this lowering makes and the ones an earlier
+   * lowering made. Absent: every unit is lowered and none is kept. */
+  readonly units?: LoweringUnits | undefined;
 }
 
 /** When each step ended, in milliseconds since the epoch. */
@@ -44,6 +76,9 @@ export type LowerToIrResult =
       /** The texts the module's locations are offsets of. */
       readonly sourceTexts: Map<string, string>;
       readonly times: LowerToIrTimes;
+      /** With `units`: what the lowering applied and what it lowered.
+       * Absent when the module comes from a pass that read no unit. */
+      readonly units?: LoweredUnits;
     }
   /** The frontend's preflight refused the program. */
   | { readonly ok: false; readonly step: "preflight"; readonly diagnostics: ScrDiagnostic[] }
@@ -92,8 +127,16 @@ export function checkLoweredContracts(
 export function lowerToIr(frontend: Frontend, options: LowerToIrOptions): LowerToIrResult {
   if (frontend.preflight.length > 0)
     return { ok: false, step: "preflight", diagnostics: frontend.preflight };
+  const units = options.units;
+  const lowerOptions = options.lowerOptions(frontend);
   const lowered = frontend.lower(
-    options.lowerOptions(frontend),
+    units === undefined
+      ? lowerOptions
+      : {
+          ...lowerOptions,
+          // Every lowering records: the caller asked for the storage.
+          unitStore: unitStoreOf(units.entries, unitStoreKey(units, lowerOptions), true),
+        },
     (candidate) => validateModule(candidate).length === 0,
   );
   const loweredAt = Date.now();
@@ -123,5 +166,8 @@ export function lowerToIr(frontend: Frontend, options: LowerToIrOptions): LowerT
     module,
     sourceTexts,
     times: { lowered: loweredAt, validated: validatedAt, checked: Date.now() },
+    ...(lowered.unitReuse !== undefined
+      ? { units: { ...lowered.unitReuse, changed: lowered.changedUnits ?? [] } }
+      : {}),
   };
 }

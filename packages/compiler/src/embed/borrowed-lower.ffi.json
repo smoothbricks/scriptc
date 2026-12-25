@@ -66,6 +66,30 @@
       "symbol": "scriptc_embed_runtime_digest_copy",
       "params": ["mutable-bytes", "i32"],
       "returns": "i32"
+    },
+    {
+      "name": "scriptcEmbedCompilerDigestCopy",
+      "symbol": "scriptc_embed_compiler_digest_copy",
+      "params": ["mutable-bytes", "i32"],
+      "returns": "i32"
+    },
+    {
+      "name": "scriptcEmbedUnitLen",
+      "symbol": "scriptc_embed_unit_len",
+      "params": ["string"],
+      "returns": "i32"
+    },
+    {
+      "name": "scriptcEmbedUnitCopy",
+      "symbol": "scriptc_embed_unit_copy",
+      "params": ["mutable-bytes", "i32"],
+      "returns": "i32"
+    },
+    {
+      "name": "scriptcEmbedUnitPut",
+      "symbol": "scriptc_embed_unit_put",
+      "params": ["string", "bytes", "i32"],
+      "returns": "i32"
     }
   ]
 }

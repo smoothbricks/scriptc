@@ -64,6 +64,52 @@ The phases are functions of `@scriptc/compiler` and C functions of the embeddabl
   <dd>The emission phase, with the lowering call's request and facts identity. The LLVM assembly and the metadata are read as after <code>scriptcEmbedLowerBorrowed</code>.</dd>
 </dl>
 
+## Reuse lowered units between builds
+
+The lowering phase can keep what it lowers and skip that work in the next build. It stores one unit for each function it lowers. A later build applies a stored unit instead of lowering the function again when nothing that the function's lowering read has changed. A build that applies stored units answers the lowered IR that a build without a store answers, byte for byte.
+
+The host names the storage in each call. No environment variable selects one, so a host that serves several projects from one process gives each call the storage it means.
+
+<dl>
+  <dt><code>units</code> option of <code>lowerToIr</code></dt>
+  <dd>An object with <code>entries</code>, <code>compiler</code>, and <code>entry</code>. <code>entries</code> is the storage: an object with <code>read(name)</code>, which answers the bytes last written under a name or <code>null</code>, and <code>write(name, bytes)</code>. <code>directoryUnitEntries(directory)</code> is a storage that keeps each entry as a file. <code>compiler</code> is a string that names this build of the compiler, and <code>entry</code> is the program's entry file.</dd>
+
+  <dt><code>unitStore</code> member of the embeddable library's request JSON</dt>
+  <dd>Either <code>&#123;"directory": "/absolute/path"&#125;</code> or <code>&#123;"host": true&#125;</code>. With <code>host</code>, the library reads and writes entries through the host's <code>scriptc_embed_unit_len</code>, <code>scriptc_embed_unit_copy</code>, and <code>scriptc_embed_unit_put</code> functions, which every host defines. A relative directory is refused. Both lowering entry points read the member.</dd>
+</dl>
+
+The result reports what the store did. The successful result of `lowerToIr` and the library's metadata JSON add `units`, with `applied` (the units taken from the store), `lowered` (the units this build lowered), and `changed` (the emitted names of the lowered functions). A host that caches work for each function can key that cache by `changed`.
+
+The compiler names every entry, and one storage holds the entries of any number of programs, options, and compiler builds. A name is `program/` or `files/` followed by 64 hexadecimal digits. A `files/` name is the SHA-256 digest of the entry's bytes, so a storage can skip a write under a name it already holds.
+
+A stored unit is applied only when all of the following are as they were when it was stored:
+
+<table>
+  <thead>
+    <tr><th>Checked through</th><th>What must be unchanged</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>The name of the program entry</td>
+      <td>The compiler build, the entry file, the lowering options, and the <code>SCRIPTC_*</code> environment variables that the frontend's output can depend on.</td>
+    </tr>
+    <tr>
+      <td>A digest inside the program entry</td>
+      <td>The IR version and codec layout, the lowering options with the target platform and architecture, the project's TypeScript compiler options, the name and text of every declaration and library file, the order of the program's modules, and their statements with global effect.</td>
+    </tr>
+    <tr>
+      <td>Each unit</td>
+      <td>The text of the unit's source file, and the declarations whose names the unit's text spells.</td>
+    </tr>
+  </tbody>
+</table>
+
+The lowering options in the key are the ones a caller or the project's configuration chooses, such as the target platform, `keepExports`, `threadInstances`, `define`, `stdlibOverrides`, the FFI imports, and the tier mode. Facts given to lowering as `provenFacts` are in the key by their identity. The embeddable library gives its facts to the contract check and to emission, which run in every call, and not to lowering, so there the facts select no unit.
+
+The units of one source file are stored together. After an edit to one function, the build lowers the units of that file again, and the units elsewhere that spell the name of a declaration that changed. It applies the rest.
+
+The embeddable library takes the compiler build's name from the archive, which carries the digest of its own compiled compiler. A host that calls `lowerToIr` supplies the name, and it must differ between two builds of the compiler that can lower one program differently.
+
 ## Lowered IR
 
 A lowered IR is a byte string that holds everything emission reads besides its own options:
