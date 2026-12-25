@@ -68,6 +68,20 @@ WebAssembly code generation differs from LLVM's default pipeline in two ways tha
 
 `--disable-llvm-passes` skips the middle-end IR optimization pipeline (`buildPerModuleDefaultPipeline`) while keeping `TargetMachine` at the requested `--opt-level` `CodeGenOptLevel` and running single-object (including `--codegen-threads`) or `--split codegen` machine code generation directly on pre-optimized IR.
 
+`emit` and `optimize` take passes from the caller and run them with the helper's own pipeline. `--passes-ep <point>=<pipeline>` adds a textual pass pipeline at one of LLVM's `PassBuilder` extension points, and may be repeated. The points are the ones `opt -passes-ep-<point>` names: `pipeline-start`, `pipeline-early-simplification`, `optimizer-early`, `optimizer-last`, `cgscc-optimizer-late`, `peephole`, `scalar-optimizer-late`, `vectorizer-start`, `vectorizer-end`, `late-loop-optimizations`, and `loop-optimizer-end`. The pipeline is the text `opt -passes` takes, for the pass manager the point fills: module passes at the first four, CGSCC passes at `cgscc-optimizer-late`, loop passes at the two loop points, and function passes at the others.
+
+```console
+scriptc-llvm-codegen emit --input app.ll --output app.o \
+  --target x86_64-unknown-linux-gnu \
+  --passes-ep 'optimizer-last=function(adce)'
+```
+
+`--load-pass-plugin <file>` loads an LLVM pass plugin, the shared library `opt -load-pass-plugin` takes. Its registration callback runs on every `PassBuilder` the command creates, so the plugin adds passes at extension points itself, and a pass it registers by name can appear in a `--passes-ep` pipeline. Loading a plugin needs a helper built with `-DSCRIPTC_PASS_PLUGINS=ON`, which exports LLVM's symbols for the plugin to resolve; such a helper lists `pass-plugins` in `features`. The packaged helpers are built without it, and a static Linux helper can't load a shared library at all, so they refuse the option with `pass_plugins_unsupported`. Build the plugin against the same LLVM release and without linking LLVM into it.
+
+The helper loads every plugin and parses every pipeline before it compiles anything. A plugin that does not load fails the command with `pass_plugin_load_failed`, and a pipeline that does not parse with `pass_pipeline_invalid`. Both options add to the optimization pipeline, so they are refused with `--disable-llvm-passes`.
+
+A build with several outputs runs a `--passes-ep` pipeline in each partition's pipeline before the thin link, where LLVM also runs the `optimizer-early` and `optimizer-last` points. The optimization after the thin link is LLVM's own and takes passes from plugins only. A single output, and `--split codegen`, run one pipeline with every point. The bytes of each plugin file and each point with its pipeline are part of the key of every artifact in `--cache-dir`, so an artifact compiled with one plugin or pipeline is never reused for another. The runtime units (`runtime-unit`) are not program code and take no passes from the caller.
+
 `optimize` runs LLVM middle-end optimization and writes a single optimized LLVM IR (`.ll`, `--filetype ir`, default) or bitcode (`.bc`, `--filetype bc`) module without running machine code generation:
 
 ```console

@@ -119,3 +119,17 @@ A pass follows three rules:
 - Keep the `loc` of a node you replace on the node you make. Positions and the caller's facts bind to a node by its source location.
 - Leave `module.contracts` and `verifiedContracts` as they are. The backend trusts the contracts, for example to keep an `Int32` local in an `i32`, so a rewrite must also keep them true of the code it produces.
 - Answer a module the validator accepts. Call `validateModule` in the pass's own tests, so a mistake is found where it is made.
+
+## Add LLVM passes to code generation
+
+The code generation helper, `scriptc-llvm-codegen`, runs LLVM's optimization pipeline over the emitted assembly. Its `emit` and `optimize` commands take passes from the caller and run them inside that pipeline, at LLVM's own extension points. A pass that runs there reads LLVM IR through LLVM's analyses, for example its capture tracking and loop information, so it needs no parser of its own.
+
+<dl>
+  <dt><code>--passes-ep &lt;point&gt;=&lt;pipeline&gt;</code></dt>
+  <dd>Adds a textual pass pipeline at an extension point, written as <code>opt -passes</code> takes it. The points are <code>pipeline-start</code>, <code>pipeline-early-simplification</code>, <code>optimizer-early</code>, <code>optimizer-last</code>, <code>cgscc-optimizer-late</code>, <code>peephole</code>, <code>scalar-optimizer-late</code>, <code>vectorizer-start</code>, <code>vectorizer-end</code>, <code>late-loop-optimizations</code>, and <code>loop-optimizer-end</code>. Every helper takes this option.</dd>
+
+  <dt><code>--load-pass-plugin &lt;file&gt;</code></dt>
+  <dd>Loads an LLVM pass plugin, which registers its own passes at extension points and by name. It needs a helper built with <code>-DSCRIPTC_PASS_PLUGINS=ON</code>. The packaged helpers are built without it.</dd>
+</dl>
+
+A helper that takes these options lists `passes-ep`, and `pass-plugins` when it loads plugins, in the `features` of `scriptc-llvm-codegen version --format=json`. The bytes of each plugin and each pipeline's text are part of the key of every artifact the helper caches, so a changed plugin never reuses an object compiled with the old one. The helper's `README.md` in `native/llvm-codegen` describes which pipeline each kind of build runs.

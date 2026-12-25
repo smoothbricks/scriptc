@@ -5,6 +5,7 @@
 #include "diagnostics.h"
 #include "object-merge.h"
 #include "partition.h"
+#include "pass-hooks.h"
 #include "profile-blocks.h"
 #include "runtime-import.h"
 #include "target.h"
@@ -152,6 +153,10 @@ std::optional<EmitOptions> parseEmitOptions(int Argc, char **Argv) {
       Options.SplitCodegen = true;
     else if (Arg == "--dispatch-opt" && (Value == "off" || Value == "light"))
       Options.DispatchOpt = Value.str();
+    else if (Arg == "--load-pass-plugin")
+      Options.Hooks.Plugins.push_back(Value.str());
+    else if (Arg == "--passes-ep" && Options.Hooks.addPipeline(Value))
+      continue;
     else
       return std::nullopt;
   }
@@ -191,7 +196,11 @@ std::optional<OptimizeOptions> parseOptimizeOptions(int Argc, char **Argv) {
       if (Value.getAsInteger(10, Options.Partitions) ||
           Options.Partitions > MaxPartitions)
         return std::nullopt;
-    } else
+    } else if (Arg == "--load-pass-plugin")
+      Options.Hooks.Plugins.push_back(Value.str());
+    else if (Arg == "--passes-ep" && Options.Hooks.addPipeline(Value))
+      continue;
+    else
       return std::nullopt;
   }
   if (Options.Input.empty() || Options.Output.empty())
@@ -757,6 +766,9 @@ struct Pipeline {
   Pipeline(TargetMachine &Machine, OptimizationPolicy Policy,
            std::optional<PGOOptions> Profile = std::nullopt)
       : PB(&Machine, tuningFor(Policy), std::move(Profile), &Callbacks) {
+    // Before the analyses: a plugin may register its own.
+    if (const PassHooks *Hooks = activePassHooks())
+      Hooks->registerCallbacks(PB);
     PB.registerModuleAnalyses(MAM);
     PB.registerCGSCCAnalyses(CGAM);
     PB.registerFunctionAnalyses(FAM);
@@ -1524,6 +1536,9 @@ compileOptimizedPartitions(const EmitOptions &Options,
                     : Policy.Level == OptimizationLevel::O3 ? 3
                                                             : 2;
   Config.PTO = tuningFor(Policy);
+  // The thin backend builds its own PassBuilder, which takes plugins only.
+  if (const PassHooks *Hooks = activePassHooks())
+    Config.LoadedPassPlugins = Hooks->plugins();
   // The thin backend instruments or annotates context-sensitive counts after
   // its inlining (see profileOptions).
   if (!Options.ProfileGenerate.empty() && !Options.ProfileUse.empty()) {
@@ -1746,6 +1761,10 @@ compilePartitions(const EmitOptions &Options, const PartitionPlan &Plan,
                          Path + ": " + Bitcode.getError().message()};
     Salt = hashParts({Salt, (*Bitcode)->getBuffer()});
   }
+  // A plugin or an extension-point pipeline changes what every partition
+  // compiles to, so its bytes or text key them.
+  if (const PassHooks *Hooks = activePassHooks())
+    Salt = hashParts({Salt, "pass-hooks", Hooks->identity()});
   ArtifactCache Cache(Options.CacheDirectory);
   Objects.assign(Plan.Modules.size(), {});
   if (Options.OptLevel == "0")
@@ -2517,6 +2536,16 @@ int emit(const EmitOptions &Options) {
                        Twine("unsupported target '") + Options.Target +
                            "' (supported: " + AllowedTargets + ")",
                        Options.DiagnosticFormat);
+  if (Options.DisableLlvmPasses && !Options.Hooks.empty())
+    return reportError("invalid_disable_llvm_passes",
+                       "--load-pass-plugin and --passes-ep add passes to the "
+                       "optimization pipeline, which --disable-llvm-passes "
+                       "skips",
+                       Options.DiagnosticFormat);
+  PassHookScope HookScope(Options.Hooks);
+  if (HookScope.failure())
+    return reportError(HookScope.failure()->Code, HookScope.failure()->Message,
+                       Options.DiagnosticFormat);
   if (Options.FileType != "obj" && Options.FileType != "asm")
     return reportError("invalid_filetype", "filetype must be obj or asm",
                        Options.DiagnosticFormat);
@@ -3066,6 +3095,9 @@ optimizeParallelPartitions(const OptimizeOptions &Options,
                     : Policy.Level == OptimizationLevel::O3 ? 3
                                                             : 2;
   Config.PTO = tuningFor(Policy);
+  // The thin backend builds its own PassBuilder, which takes plugins only.
+  if (const PassHooks *Hooks = activePassHooks())
+    Config.LoadedPassPlugins = Hooks->plugins();
   Config.CGFileType = CodeGenFileType::ObjectFile;
   Config.DefaultTriple = Options.Target;
   Config.DiagHandler = [&](const DiagnosticInfo &Info) {
@@ -3291,6 +3323,10 @@ int optimizeIr(const OptimizeOptions &Options) {
     return reportError("unsupported_target",
                        Twine("unsupported target '") + Options.Target +
                            "' (supported: " + AllowedTargets + ")",
+                       Options.DiagnosticFormat);
+  PassHookScope HookScope(Options.Hooks);
+  if (HookScope.failure())
+    return reportError(HookScope.failure()->Code, HookScope.failure()->Message,
                        Options.DiagnosticFormat);
   if (Options.FileType != "ir" && Options.FileType != "bc")
     return reportError("invalid_filetype", "filetype must be ir or bc",

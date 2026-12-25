@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pass-hooks.h"
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -60,6 +62,9 @@ struct EmitOptions {
   // disables splitting, N > 1 splits into up to N parallel parts. Unset
   // checks SCRIPTC_CODEGEN_THREADS before defaulting to 0.
   std::optional<unsigned> CodegenThreads;
+  // Pass plugins and extension-point pipelines the optimization pipeline
+  // runs besides its own passes (pass-hooks.h).
+  PassHookOptions Hooks;
 };
 
 std::optional<EmitOptions> parseEmitOptions(int Argc, char **Argv);
@@ -82,6 +87,9 @@ struct OptimizeOptions {
   // optimization (0: select automatically from module size and Jobs,
   // 1: run the single-module pipeline directly).
   unsigned Partitions = 0;
+  // Pass plugins and extension-point pipelines the optimization pipeline
+  // runs besides its own passes (pass-hooks.h).
+  PassHookOptions Hooks;
 };
 
 std::optional<OptimizeOptions> parseOptimizeOptions(int Argc, char **Argv);

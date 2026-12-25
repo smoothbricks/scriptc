@@ -2,6 +2,7 @@
 #include "emit.h"
 #include "link.h"
 #include "partition.h"
+#include "pass-hooks.h"
 #include "profile.h"
 #include "runtime-unit.h"
 #include "server.h"
@@ -51,6 +52,17 @@ int version(int Argc, char **Argv) {
     SupportedTargets.push_back(Split.first);
     TargetsText = Split.second;
   }
+  // Commands and options added within one protocol version, for callers
+  // that also run against older helpers.
+  json::Array Features{"runtime-unit-profile", "profile-functions",
+                       "runtime-unit-optional-bitcode",
+                       "partition-jobs", "dispatch-opt", "partition",
+                       "lld-link", "link-support",
+                       "link-support-filetype", "codegen-threads",
+                       "disable-llvm-passes", "optimize", "passes-ep"};
+  // Only a helper built to export LLVM's symbols loads a pass plugin.
+  if (scriptc::supportsPassPlugins())
+    Features.push_back("pass-plugins");
   json::Object Response{
       {"ok", true},
       {"protocol_version", scriptc::ProtocolVersion},
@@ -61,14 +73,7 @@ int version(int Argc, char **Argv) {
       {"supported_targets", std::move(SupportedTargets)},
       {"default_target", scriptc::DefaultTarget},
       {"data_layout", Machine->createDataLayout().getStringRepresentation()},
-      // Commands and options added within one protocol version, for callers
-      // that also run against older helpers.
-      {"features", json::Array{"runtime-unit-profile", "profile-functions",
-                                "runtime-unit-optional-bitcode",
-                                "partition-jobs", "dispatch-opt", "partition",
-                                "lld-link", "link-support",
-                                "link-support-filetype", "codegen-threads",
-                                "disable-llvm-passes", "optimize"}},
+      {"features", std::move(Features)},
   };
   outs() << formatv("{0}\n", json::Value(std::move(Response)));
   return 0;
@@ -107,7 +112,8 @@ int scriptc::runCommand(int Argc, char **Argv) {
           "optimize requires --input <file> --output <file> and accepts "
           "--filetype <ir|bc> --target <triple> --opt-level <0|1|2|3|s|z> "
           "--relocation-model pic --diagnostic-format json "
-          "--source-path <path> --jobs <n> --partitions <n>");
+          "--source-path <path> --jobs <n> --partitions <n> "
+          "--passes-ep <point>=<pipeline> --load-pass-plugin <file>");
     return scriptc::optimizeIr(*Options);
   }
   if (Argc >= 2 && StringRef(Argv[1]) == "emit") {
@@ -121,7 +127,8 @@ int scriptc::runCommand(int Argc, char **Argv) {
           "--relocation-model pic --diagnostic-format json "
           "--source-path <path> --import-bitcode <file> --cache-dir <dir> "
           "--jobs <n> --codegen-threads <n> --disable-llvm-passes --split codegen "
-          "--profile-generate <pattern> --profile-use <file.profdata>");
+          "--profile-generate <pattern> --profile-use <file.profdata> "
+          "--passes-ep <point>=<pipeline> --load-pass-plugin <file>");
     return scriptc::emit(*Options);
   }
   return scriptc::reportError("usage",

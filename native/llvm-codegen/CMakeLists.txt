@@ -25,6 +25,12 @@ set(SCRIPTC_LLVM_PROFILE_USE "" CACHE FILEPATH
     "Indexed profile the helper's own sources are optimized with")
 option(SCRIPTC_LLVM_PROFILE_GENERATE
        "Instrument the helper's sources to collect that profile" OFF)
+# A pass plugin resolves LLVM's symbols from the helper that loads it, so a
+# helper that loads plugins exports every symbol it links. That keeps code a
+# release helper would drop, so the packaged helpers leave it off; a static
+# Linux helper cannot load a shared library at all.
+option(SCRIPTC_PASS_PLUGINS
+       "Export LLVM's symbols so --load-pass-plugin can load pass plugins" OFF)
 
 # These must be cache variables before project() enables the Apple toolchain.
 # A target property named OSX_DEPLOYMENT_TARGET is not recognized by CMake and
@@ -183,6 +189,7 @@ add_executable(scriptc-llvm-codegen
   src/main.cpp
   src/object-merge.cpp
   src/partition.cpp
+  src/pass-hooks.cpp
   src/profile-blocks.cpp
   src/profile.cpp
   src/runtime-import.cpp
@@ -192,6 +199,13 @@ add_executable(scriptc-llvm-codegen
 )
 
 target_compile_features(scriptc-llvm-codegen PRIVATE cxx_std_17)
+if(SCRIPTC_PASS_PLUGINS)
+  if(SCRIPTC_STATIC_LINUX_BUILD OR CMAKE_C_COMPILER_TARGET MATCHES "linux-musl")
+    message(FATAL_ERROR "a static helper cannot load pass plugins")
+  endif()
+  target_compile_definitions(scriptc-llvm-codegen PRIVATE SCRIPTC_PASS_PLUGINS=1)
+  set_target_properties(scriptc-llvm-codegen PROPERTIES ENABLE_EXPORTS ON)
+endif()
 target_include_directories(scriptc-llvm-codegen PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
 target_compile_definitions(scriptc-llvm-codegen PRIVATE
   ${LLVM_DEFINITIONS}
