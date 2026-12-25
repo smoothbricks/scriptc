@@ -519,6 +519,28 @@
     ]
   },
   {
+    "href": "/docs/embedding",
+    "title": "Embedding the Compiler",
+    "headings": [
+      {
+        "text": "Phases",
+        "id": "phases"
+      },
+      {
+        "text": "Entry points",
+        "id": "entry-points"
+      },
+      {
+        "text": "Lowered IR",
+        "id": "lowered-ir"
+      },
+      {
+        "text": "Write an IR pass",
+        "id": "write-an-ir-pass"
+      }
+    ]
+  },
+  {
     "legacy": "/how-it-works",
     "href": "/docs/how-it-works",
     "title": "How It Works",

@@ -14,14 +14,12 @@
 import { decodeModuleBinary, isIrEncoding } from "./codec.js";
 import { IR_CODEC_LAYOUT } from "./codec.generated.js";
 import type { IrModule } from "./ir.js";
-import { IR_VERSION, deserializeModuleBytes } from "./serialize.js";
+import { IR_VERSION, MIN_SUPPORTED_IR_VERSION, deserializeModuleBytes } from "./serialize.js";
 
 export const IR_ENVELOPE_FORMAT = "scriptc-ir" as const;
 export const IR_ENVELOPE_VERSION = 1 as const;
 
-/** The oldest IR version this compiler accepts (and would upcast). No
- * earlier version has a migration yet. */
-export const MIN_SUPPORTED_IR_VERSION = 17 as const;
+export { MIN_SUPPORTED_IR_VERSION };
 
 /** Bound on JSON nesting during envelope and chunk parsing. */
 export const MAX_JSON_DEPTH = 256;

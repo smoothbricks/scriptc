@@ -43,7 +43,46 @@ extern int32_t scriptcEmbedLlvmTotalLen(void);
  * Avoids any intermediate concatenated LLVM buffer. Returns bytes written or -2. */
 extern int32_t scriptcEmbedCopyLlvmAt(ScrBytes *dst, int32_t offset, int32_t cap);
 
-/* Releases retained metadata and LLVM IR parts from the most recent call. */
+/* The two phases of scriptcEmbedLowerBorrowed, for a host that runs its own
+ * passes over the IR between them. Each stores the same metadata JSON, read
+ * with scriptcEmbedMetaLen / scriptcEmbedCopyMeta.
+ *
+ * Lowering phase: borrowed-program frontend + lowering + IR validation +
+ * contract check. Stores the lowered IR and emits no LLVM IR. The metadata
+ * adds `ir: { version, layout }`: only the compiler release that wrote a
+ * lowered IR reads it. Returns 0 once result metadata is populated. */
+extern int32_t scriptcEmbedLowerIrBorrowed(
+    ScrBytes *req_bytes,
+    int32_t req_len,
+    ScrBytes *facts_identity,
+    int32_t facts_identity_len);
+
+/* Byte length of the lowered IR of the most recent scriptcEmbedLowerIrBorrowed
+ * call (0 on error/diagnostics, and after every other call). */
+extern int32_t scriptcEmbedIrTotalLen(void);
+
+/* Copies the lowered IR into `dst` starting at `offset` (up to `cap` bytes),
+ * straight from the encoder's buffer. Returns bytes written or -2. */
+extern int32_t scriptcEmbedCopyIrAt(ScrBytes *dst, int32_t offset, int32_t cap);
+
+/* Emission phase: decodes and validates the lowered IR in `ir_bytes`, then
+ * emits LLVM IR from it, read with scriptcEmbedLlvmTotalLen /
+ * scriptcEmbedCopyLlvmAt. `req_bytes` and `facts_identity` are the lowering
+ * call's: the snapshot and project are not read, and the facts callbacks are
+ * asked again. Bytes that are truncated, written by another IR version or
+ * codec layout, lowered for another request, or invalid are refused with a
+ * diagnostic in the metadata (SC3010, SC3011, SC3002, SC3012) and no LLVM IR.
+ * Returns 0 once result metadata is populated. */
+extern int32_t scriptcEmbedEmitIr(
+    ScrBytes *req_bytes,
+    int32_t req_len,
+    ScrBytes *ir_bytes,
+    int32_t ir_len,
+    ScrBytes *facts_identity,
+    int32_t facts_identity_len);
+
+/* Releases retained metadata, LLVM IR parts and lowered IR from the most
+ * recent call. */
 extern void scriptcEmbedResetResult(void);
 
 /* Host callbacks required at link time by libscriptc_embed.a: */

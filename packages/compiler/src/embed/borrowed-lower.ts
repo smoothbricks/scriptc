@@ -2,6 +2,12 @@
  * IR lowering, contract verification, and LLVM IR emission inside a host
  * process (Go, Rust, C, or STS) without spawning Node.js or tsc-ts.
  *
+ * One call runs the whole pipeline (`scriptcEmbedLowerBorrowed`). A host that
+ * runs its own passes over the IR calls the two phases instead: the lowering
+ * phase answers a lowered IR (`scriptcEmbedLowerIrBorrowed`), and the emission
+ * phase takes one back (`scriptcEmbedEmitIr`). The whole pipeline is those
+ * two phases with nothing between them.
+ *
  * Metadata is returned as compact UTF-8 JSON (`scriptcEmbedCopyMeta`), and
  * emitted LLVM IR parts are streamed directly into caller-owned memory
  * (`scriptcEmbedCopyLlvmAt`) with zero intermediate concatenation copies. */
@@ -10,7 +16,12 @@ import { statSync } from "node:fs";
 import { SHARE_ENV } from "node:worker_threads";
 import type { Int32 } from "@scriptc/types";
 import { borrowTs7Program } from "../frontend/ts7/program-host.js";
-import { borrowFrontend, runFrontend, type ProgramLoader } from "../frontend/pipeline.js";
+import {
+  borrowFrontend,
+  runFrontend,
+  type Frontend,
+  type ProgramLoader,
+} from "../frontend/pipeline.js";
 import { borrowModuleResolution, type BorrowedModuleResolver } from "../frontend/program.js";
 import { setNpmStaticPackages, setProgramDefines } from "../frontend/npm-static.js";
 import { setStdlibModuleRedirects } from "../frontend/builtin-modules.js";
@@ -22,9 +33,15 @@ import { resetDeclBoundaryOrigins } from "../frontend/decl-projection.js";
 import { resetDeclOriginVersions } from "../frontend/lowering/decl-origin.js";
 import { markFrontendInputsUnstable } from "../frontend/input-tracker.js";
 import { FrontendServices } from "../frontend/services.js";
-import { validateModule } from "../ir/validate.js";
-import { checkContracts, keepsColumnLists } from "../contracts/check.js";
-import { emitLlvmModuleParts, lowRegionTarget } from "../backend/llvm/emitter.js";
+import { lowRegionTarget } from "../backend/llvm/emitter.js";
+import { lowerToIr } from "../phases/lower.js";
+import { emitLoweredIr, readLoweredIr } from "../phases/emit.js";
+import {
+  contractsDigest,
+  encodeLoweredIr,
+  type LoweredIrDiagnostic,
+  type LoweringIdentity,
+} from "../phases/lowered-ir.js";
 import {
   stdlibOverrideLibSymbols,
   stdlibOverridesCacheKey,
@@ -32,12 +49,13 @@ import {
 } from "../stdlib-overrides.js";
 import { directoryUnitStore, unitReuseEnabled } from "../frontend/lowering/unit-reuse.js";
 import { IR_VERSION } from "../ir/serialize.js";
+import { IR_CODEC_LAYOUT } from "../ir/codec.generated.js";
 import { initBodySymbols } from "../backend/llvm/emit-module.js";
 import { setDeclarationRoot } from "../frontend/dts-paths.js";
-import { loadFfiProfile } from "../ffi/ffi-manifest.js";
-import { NATIVE_TARGETS, selectNativeTarget } from "../backend/targets.js";
+import { loadFfiProfile, type FfiFunction } from "../ffi/ffi-manifest.js";
+import { NATIVE_TARGETS, selectNativeTarget, type NativeTargetSpec } from "../backend/targets.js";
 import { LIB_RUNTIME_SOURCES } from "../backend/native/runtime-sources.js";
-import { blake3 } from "../blake3.js";
+import { blake3, blake3Hex } from "../blake3.js";
 import { declaresRuntimeSymbol } from "../executable/prepare.js";
 import { moduleLibAsyncSurface } from "../library/ir-policy.js";
 import { SourceLocations } from "../backend/source-locations.js";
@@ -46,7 +64,8 @@ import {
   type ScrDiagnostic,
   type ScrDiagnosticCauseRole,
 } from "../diagnostics/diagnostic.js";
-import type { IrWrittenSource, SrcLoc } from "../ir/ir.js";
+import type { IrModule, IrWrittenSource, SrcLoc } from "../ir/ir.js";
+import type { LowerOptions } from "../frontend/lowering/lowerer.js";
 import { moduleRuntimeFeatures, type RuntimeFeatures } from "../ir/runtime-features.js";
 import type {
   AccessSite,
@@ -134,6 +153,8 @@ interface EmbedLowerTimings {
   readonly contractsMs: number;
   readonly emitLlvmMs: number;
   readonly supportMs: number;
+  /** scriptcEmbedLowerIrBorrowed only: encoding the lowered IR. */
+  readonly irCodecMs?: number;
 }
 
 interface EmbedLowerMeta {
@@ -147,6 +168,9 @@ interface EmbedLowerMeta {
   readonly diagnostics: readonly EmbedLowerDiag[];
   readonly error: string;
   readonly timings?: EmbedLowerTimings;
+  /** scriptcEmbedLowerIrBorrowed only: the IR version and codec layout of
+   * the lowered IR, which only the same compiler release reads. */
+  readonly ir?: { readonly version: number; readonly layout: string };
 }
 
 let cachedRuntimeSrcDigest: string | null = null;
@@ -509,6 +533,9 @@ const EMPTY_BYTES = new Uint8Array(0);
 let lastMetaBytes: Uint8Array = EMPTY_BYTES;
 let lastLlvmParts: readonly string[] = EMPTY_STRS;
 let lastLlvmTotalBytes: Int32 = 0;
+/** The lowered IR of the most recent scriptcEmbedLowerIrBorrowed call: the
+ * encoder's own buffer, copied once, into the caller's memory. */
+let lastIrBytes: Uint8Array = EMPTY_BYTES;
 
 function storeMeta(meta: EmbedLowerMeta, llvmParts: readonly string[]): Int32 {
   const metaJson = JSON.stringify(meta);
@@ -668,394 +695,545 @@ function setEmbedDiagnostics(diagnostics: readonly EmbedLowerDiag[]): Int32 {
   );
 }
 
+/** What every phase of one embed call reads of its request. */
+interface EmbedBuild {
+  readonly req: EmbedLowerRequest;
+  readonly target: NativeTargetSpec;
+  readonly ffiFuncs: readonly FfiFunction[] | undefined;
+  readonly provenFacts: ProvenFacts | undefined;
+}
+
+/** The lowering phase's result and how long its steps took. */
+interface EmbedLowered {
+  readonly module: IrModule;
+  readonly sourceTexts: ReadonlyMap<string, string>;
+  readonly frontendMs: number;
+  readonly lowerMs: number;
+  readonly validateMs: number;
+  readonly contractsMs: number;
+}
+
+/** Reads a request and resolves what it names. Null: the refusal is the
+ * call's stored result. */
+function embedBuild(
+  reqBytes: Uint8Array,
+  reqLen: Int32,
+  factsIdentity: Uint8Array,
+  factsIdentityLen: Int32,
+): EmbedBuild | null {
+  const reqJson = Buffer.from(reqBytes.buffer, reqBytes.byteOffset, reqLen).toString("utf8");
+  const req = JSON.parse(reqJson) as EmbedLowerRequest;
+  setDeclarationRoot(
+    req.declarationRoot !== undefined && req.declarationRoot !== ""
+      ? req.declarationRoot
+      : "/__scriptc_borrowed_decls__",
+  );
+
+  const hostName =
+    process.platform === "darwin"
+      ? process.arch === "arm64"
+        ? "macos-arm64"
+        : "macos-x64"
+      : process.platform === "linux"
+        ? process.arch === "arm64"
+          ? "linux-arm64-gnu"
+          : "linux-x64-gnu"
+        : "windows-x64-msvc";
+  const hostSpec = NATIVE_TARGETS.find((item) => item.name === hostName) ?? NATIVE_TARGETS[0]!;
+  const target = selectNativeTarget(
+    req.target ?? process.env["SCRIPTC_TARGET"] ?? "",
+    hostSpec,
+    hostSpec.platform,
+  );
+  if (target === null) {
+    setEmbedError("unsupported native target");
+    return null;
+  }
+
+  let ffiFuncs = undefined;
+  if (req.ffiProfilePath !== "") {
+    const loaded = loadFfiProfile(req.ffiProfilePath);
+    if (!loaded.ok) {
+      setEmbedScrDiagnostics(loaded.diagnostics);
+      return null;
+    }
+    ffiFuncs = loaded.profile.functions;
+  }
+
+  let provenFacts: ProvenFacts | undefined;
+  if (factsIdentityLen > 0) {
+    const identity = new Uint8Array(factsIdentityLen);
+    for (let i = 0; i < factsIdentityLen; i += 1) identity[i] = factsIdentity[i]!;
+    provenFacts = buildBorrowedProvenFacts(identity);
+  }
+  return { req, target, ffiFuncs, provenFacts };
+}
+
+/** What lowering read of a build's request (phases/lowered-ir.ts): a
+ * lowered IR is emitted only by a call whose request answers the same. */
+function embedLoweringIdentity(build: EmbedBuild): LoweringIdentity {
+  const { req, target, ffiFuncs, provenFacts } = build;
+  const define =
+    req.define !== undefined && Object.keys(req.define).length > 0 ? req.define : undefined;
+  return {
+    entry: req.entryPath,
+    targetPlatform: target.platform,
+    keepExports: req.keepExports === true,
+    threadInstances: req.threadInstances === true,
+    ffi: ffiFuncs === undefined ? null : blake3Hex(JSON.stringify(ffiFuncs)),
+    define: define === undefined ? null : blake3Hex(JSON.stringify(define)),
+    stdlibOverrides: stdlibOverridesCacheKey(req.stdlibOverrides) ?? null,
+    facts: provenFacts === undefined ? null : blake3Hex(provenFacts.identity),
+  };
+}
+
+/** Borrows the caller's program, runs the lowering phase over it, and
+ * answers `next` of its result while the frontend is alive. A refusal is
+ * stored as the call's result instead. */
+function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) => Int32): Int32 {
+  const { req, provenFacts } = build;
+  const query = (method: string, payload: Uint8Array): Uint8Array => {
+    const n = scriptcEmbedQueryLen(method, payload, payload.length);
+    if (n < 0) {
+      const errLen = (-n - 1) | 0;
+      let errText = "borrowed ts7 query failed: " + method;
+      if (errLen > 0) {
+        const errBuf = new Uint8Array(errLen);
+        const copied = scriptcEmbedQueryCopy(errBuf, errLen);
+        if (copied > 0) {
+          errText = Buffer.from(errBuf.buffer, errBuf.byteOffset, copied).toString("utf8");
+        }
+      }
+      throw new Error(errText);
+    }
+    const out = new Uint8Array(n);
+    if (n > 0) {
+      const copied = scriptcEmbedQueryCopy(out, n);
+      if (copied < 0) throw new Error("borrowed ts7 query copy failed: " + method);
+    }
+    return out;
+  };
+
+  const program = borrowTs7Program(req.snapshotId, req.project, query);
+  const services = new FrontendServices(() => {
+    throw new Error("borrowed lowering does not spawn a ts7 parser");
+  });
+  const pathBuf = new Uint8Array(65536);
+  try {
+    const resolveBorrowedModule: BorrowedModuleResolver = (from, spec, kind) => {
+      const n = scriptcEmbedResolveModule(from.fileName, spec, kind, pathBuf, pathBuf.length);
+      if (n <= 0) return null;
+      const resolved = Buffer.from(pathBuf.buffer, pathBuf.byteOffset, n).toString("utf8");
+      return program.getSourceFile(resolved) ?? null;
+    };
+    const hasDefines = req.define !== undefined && Object.keys(req.define).length > 0;
+    setStdlibModuleRedirects(req.stdlibOverrides?.modules);
+    const tFe0 = Date.now();
+    const fe = hasDefines
+      ? (() => {
+          const entry = program.getSourceFile(req.entryPath);
+          if (entry === undefined) {
+            throw new Error("entry is not in the supplied TypeScript program: " + req.entryPath);
+          }
+          markFrontendInputsUnstable("the caller supplied the TypeScript program");
+          resetShapeOverlay();
+          configurePackageShims(entry.fileName);
+          configureTypePatches(entry.fileName, (path, text, kind) =>
+            services.parse(path, text, kind),
+          );
+          resetDeclBoundaryOrigins();
+          resetDeclOriginVersions();
+          const noPackages: string[] = [];
+          setNpmStaticPackages(noPackages);
+          setProgramDefines(req.define);
+          const release = borrowModuleResolution(program, resolveBorrowedModule);
+          const load: ProgramLoader = () => {
+            setProjectRealm(entry.fileName);
+            setProjectPathMappings(null);
+            return {
+              program,
+              entry,
+              moduleOrder: [],
+              configDiags: [],
+              externalTypes: new Map(),
+              externalTypeSpecifiersByFile: new Map(),
+              projectWorld: () => program,
+              projectCheckJs: program.getCompilerOptions().checkJs ?? false,
+              parameterPropertiesFirst: new Set<string>(),
+              services,
+              dispose: release,
+            };
+          };
+          try {
+            return runFrontend(entry.fileName, load, undefined, undefined, noPackages, {
+              define: req.define!,
+            });
+          } catch (error) {
+            release();
+            throw error;
+          }
+        })()
+      : borrowFrontend(program, services, resolveBorrowedModule, {
+          paths: null,
+          parameterPropertiesFirst: new Set<string>(),
+          readPackageJson: (p: string) => {
+            const n = scriptcEmbedReadPackageJson(p, pathBuf, pathBuf.length);
+            if (n < 0) return null;
+            return Buffer.from(pathBuf.buffer, pathBuf.byteOffset, n).toString("utf8");
+          },
+        }).create(req.entryPath);
+    try {
+      const tLower0 = Date.now();
+      const lowered = lowerToIr(fe, {
+        lowerOptions: (frontend) => embedLowerOptions(build, frontend),
+        facts: provenFacts,
+      });
+      if (!lowered.ok) {
+        const load = (f: string): string | undefined => program.getSourceFile(f)?.text;
+        if (lowered.step === "preflight")
+          return setEmbedScrDiagnostics(lowered.diagnostics, undefined, load);
+        if (lowered.step === "lowering")
+          return setEmbedScrDiagnostics(lowered.diagnostics, lowered.sourceTexts, load);
+        if (lowered.step === "validation")
+          return setEmbedDiagnostics(
+            lowered.errors.map((v) => ({ code: "SC9000", message: v.message })),
+          );
+        return setEmbedScrDiagnostics(
+          lowered.diagnostics,
+          lowered.sourceTexts,
+          load,
+          lowered.writtenSources,
+        );
+      }
+      return next({
+        module: lowered.module,
+        sourceTexts: lowered.sourceTexts,
+        frontendMs: tLower0 - tFe0,
+        lowerMs: lowered.times.lowered - tLower0,
+        validateMs: lowered.times.validated - lowered.times.lowered,
+        contractsMs: lowered.times.checked - lowered.times.validated,
+      });
+    } finally {
+      fe.dispose();
+    }
+  } finally {
+    program.dispose();
+    services.close();
+  }
+}
+
+/** The options the lowering phase lowers a build's program with. */
+function embedLowerOptions(build: EmbedBuild, fe: Frontend): LowerOptions {
+  const { req, target, ffiFuncs, provenFacts } = build;
+  let initialStreamMode: "general" | "dyn" | undefined;
+  for (const text of fe.sourceTexts().values()) {
+    if (
+      text.includes("node:net") ||
+      text.includes("node:tls") ||
+      text.includes("node:http") ||
+      text.includes("node:https")
+    ) {
+      initialStreamMode = "dyn";
+      break;
+    }
+    if (
+      initialStreamMode === undefined &&
+      (text.includes("node:stream") ||
+        text.includes("node:readline") ||
+        text.includes("node:zlib") ||
+        text.includes("createReadStream") ||
+        text.includes("createWriteStream"))
+    ) {
+      initialStreamMode = "general";
+    }
+  }
+  let unitStore = null;
+  const unitDir = process.env["SCRIPTC_UNIT_STORE_DIR"];
+  if (unitDir && unitReuseEnabled() && process.env["SCRIPTC_NO_CACHE"] !== "1") {
+    let execId = "unknown";
+    try {
+      const st = statSync(process.execPath);
+      execId = `${process.execPath}:${st.size}:${Math.trunc(st.mtimeMs)}`;
+    } catch {
+      // ignore
+    }
+    const unitKey = createHash("sha256")
+      .update(
+        JSON.stringify({
+          schema: 1,
+          irVersion: IR_VERSION,
+          entry: req.entryPath,
+          keepExports: req.keepExports === true,
+          threadInstances: req.threadInstances === true,
+          initialStreamMode: initialStreamMode ?? null,
+          targetPlatform: target.platform,
+          ffi: ffiFuncs ?? null,
+          define: req.define ?? null,
+          stdlibOverrides: stdlibOverridesCacheKey(req.stdlibOverrides) ?? null,
+          proofsRequired: provenFacts !== undefined,
+          compiler: execId,
+        }),
+      )
+      .digest("hex");
+    unitStore = directoryUnitStore(unitDir, unitKey, true);
+  }
+  return {
+    ...(req.keepExports ? { keepExports: true } : {}),
+    ...(req.threadInstances === true ? { threadInstances: true } : {}),
+    ...(initialStreamMode !== undefined ? { initialStreamMode } : {}),
+    ...(unitStore !== null ? { unitStore } : {}),
+    targetPlatform: target.platform,
+    ...(ffiFuncs !== undefined ? { ffiImports: ffiFuncs } : {}),
+    ...(req.define !== undefined && Object.keys(req.define).length > 0
+      ? { define: req.define }
+      : {}),
+    ...(req.stdlibOverrides !== undefined ? { stdlibOverrides: req.stdlibOverrides } : {}),
+    tierMode: "static-only",
+  };
+}
+
+/** The emission phase of a build: the LLVM text of a lowered module and
+ * the result metadata, stored as the call's result. */
+function emitEmbedLowered(build: EmbedBuild, lowered: EmbedLowered): Int32 {
+  const { req, target, provenFacts } = build;
+  const tEmit0 = Date.now();
+  const emitWorkers =
+    req.emitWorkers !== undefined && Number.isFinite(req.emitWorkers) && req.emitWorkers > 1
+      ? Math.floor(req.emitWorkers)
+      : 1;
+  const isWasm = target.platform === "wasi" || target.platform === "wasm32";
+  const wasmFreestanding =
+    req.wasmFreestanding === true ||
+    (req.wasmFreestanding === undefined && target.platform === "wasm32" && req.keepExports);
+  const loweredEntry = lowered.module.entry;
+  if (
+    wasmFreestanding &&
+    lowered.module.functions.some((f) => f.name === loweredEntry && f.async === true)
+  ) {
+    return setEmbedDiagnostics([
+      {
+        code: "SC3002",
+        message:
+          "freestanding wasm32 modules evaluate module initialization synchronously: a module graph with top-level await is not supported",
+      },
+    ]);
+  }
+  const runtimeFeaturesOut: { runtimeFeatures?: RuntimeFeatures } = {};
+  const timingOn = process.env["SCRIPTC_TIMING"] === "1";
+  let lastTimingMark = timingOn ? Date.now() : 0;
+  const emitTiming = timingOn
+    ? (phase: string, detail?: Record<string, unknown>) => {
+        const now = Date.now();
+        const delta = now - lastTimingMark;
+        lastTimingMark = now;
+        console.error(`scriptc emit ${JSON.stringify({ phase, phase_ms: delta, ...detail })}`);
+      }
+    : undefined;
+  const stdlibLibSymbols = stdlibOverrideLibSymbols(req.stdlibOverrides);
+  const parts = emitLoweredIr(lowered, {
+    ...(emitTiming !== undefined ? { timing: emitTiming } : {}),
+    ...(stdlibLibSymbols !== undefined ? { stdlibLibSymbols } : {}),
+    targetTriple: target.llvmTriple,
+    pointerBits: target.pointerBits,
+    wasi: isWasm,
+    ...(wasmFreestanding ? { wasmFreestanding: true } : {}),
+    unwindAbi: target.platform === "linux",
+    lowRegion: lowRegionTarget(target.platform, false),
+    keepExports: req.keepExports,
+    omitMain: req.keepExports,
+    ltoExports: req.ltoExports,
+    ...(req.exportInit !== "" ? { exportInit: req.exportInit } : {}),
+    ...(req.supportClosure === true ? { supportClosure: true } : {}),
+    ...(provenFacts !== undefined ? { facts: provenFacts, requireProofs: true } : {}),
+    ...(emitWorkers > 1
+      ? {
+          functionWorkers: emitWorkers,
+          forkPrimitives: {
+            fork: () => scriptcEmbedFork(),
+            exit: (code: number) => scriptcEmbedExit(code),
+            wait: (pid: number) => scriptcEmbedWait(pid),
+            exited: () => scriptcEmbedExited(),
+          },
+        }
+      : {}),
+    runtimeFeaturesOut,
+    sourceOrigins: true,
+    artifactOrigins: req.artifactOrigins,
+  });
+  const tSupport0 = Date.now();
+  let supportSources: string[] = [];
+  let supportFlags: string[] = [];
+  if (req.supportClosure === true && declaresRuntimeSymbol(parts)) {
+    const asyncSurface = moduleLibAsyncSurface(lowered.module);
+    if (asyncSurface !== null) {
+      const diag = libAsyncSurfaceDiag(asyncSurface.surface, asyncSurface.loc);
+      return setEmbedDiagnostics([{ code: diag.code, message: diag.message }]);
+    }
+    const features = runtimeFeaturesOut.runtimeFeatures ?? moduleRuntimeFeatures(lowered.module);
+    if (features.regex || features.zlib) {
+      return setEmbedDiagnostics([
+        {
+          code: "SC3002",
+          message:
+            "a kept-export object links its runtime as bitcode, and the vendored regex and zlib engines have none: build a library archive (--lib) for a program that uses them",
+        },
+      ]);
+    }
+    const plan = collectSupportClosurePlan(
+      features,
+      target.platform,
+      target.name.includes("musl"),
+      target.runtimeCompileDefines,
+      req.threadInstances === true,
+    );
+    supportSources = plan.sources;
+    supportFlags = plan.flags;
+  }
+  const featuresForMeta =
+    runtimeFeaturesOut.runtimeFeatures ??
+    (wasmFreestanding ? moduleRuntimeFeatures(lowered.module) : undefined);
+  const jsObjectModel =
+    featuresForMeta !== undefined &&
+    (featuresForMeta.bigintBytes || featuresForMeta.mutableBuffers);
+  const initBodies = req.exportInit !== "" ? initBodySymbols(lowered.module, req.exportInit) : [];
+  const tPack0 = Date.now();
+  return storeMeta(
+    {
+      ok: true,
+      initBodies,
+      llvmTriple: target.llvmTriple,
+      jsObjectModel,
+      supportSources,
+      supportFlags,
+      runtimeDigest: getRuntimeSrcDigest(),
+      diagnostics: EMPTY_DIAGS,
+      error: "",
+      timings: {
+        frontendMs: Math.max(0, lowered.frontendMs) >>> 0,
+        lowerMs: Math.max(0, lowered.lowerMs) >>> 0,
+        validateMs: Math.max(0, lowered.validateMs) >>> 0,
+        contractsMs: Math.max(0, lowered.contractsMs) >>> 0,
+        emitLlvmMs: Math.max(0, tSupport0 - tEmit0) >>> 0,
+        supportMs: Math.max(0, tPack0 - tSupport0) >>> 0,
+      },
+    },
+    parts,
+  );
+}
+
+/** A refusal of a lowered IR that re-entered (phases/lowered-ir.ts), as
+ * the call's result. */
+function setEmbedLoweredIrDiagnostics(diagnostics: readonly LoweredIrDiagnostic[]): Int32 {
+  return setEmbedDiagnostics(
+    diagnostics.map((d) =>
+      normalizeEmbedDiag({
+        code: d.code,
+        message: d.message,
+        ...(d.loc !== undefined ? resolveEmbedLoc(null, d.loc) : {}),
+      }),
+    ),
+  );
+}
+
 export function scriptcEmbedLowerBorrowed(
   reqBytes: Uint8Array,
   reqLen: Int32,
   factsIdentity: Uint8Array,
   factsIdentityLen: Int32,
 ): Int32 {
-  lastMetaBytes = EMPTY_BYTES;
-  lastLlvmParts = EMPTY_STRS;
-  lastLlvmTotalBytes = 0;
+  scriptcEmbedResetResult();
   try {
-    const reqJson = Buffer.from(reqBytes.buffer, reqBytes.byteOffset, reqLen).toString("utf8");
-    const req = JSON.parse(reqJson) as EmbedLowerRequest;
-    setDeclarationRoot(
-      req.declarationRoot !== undefined && req.declarationRoot !== ""
-        ? req.declarationRoot
-        : "/__scriptc_borrowed_decls__",
-    );
+    const build = embedBuild(reqBytes, reqLen, factsIdentity, factsIdentityLen);
+    if (build === null) return 0;
+    return withBorrowedLowering(build, (lowered) => emitEmbedLowered(build, lowered));
+  } catch (err) {
+    return setEmbedError(err instanceof Error ? err.message : String(err));
+  }
+}
 
-    const hostName =
-      process.platform === "darwin"
-        ? process.arch === "arm64"
-          ? "macos-arm64"
-          : "macos-x64"
-        : process.platform === "linux"
-          ? process.arch === "arm64"
-            ? "linux-arm64-gnu"
-            : "linux-x64-gnu"
-          : "windows-x64-msvc";
-    const hostSpec = NATIVE_TARGETS.find((item) => item.name === hostName) ?? NATIVE_TARGETS[0]!;
-    const target = selectNativeTarget(
-      req.target ?? process.env["SCRIPTC_TARGET"] ?? "",
-      hostSpec,
-      hostSpec.platform,
-    );
-    if (target === null) {
-      return setEmbedError("unsupported native target");
-    }
-
-    let ffiFuncs = undefined;
-    if (req.ffiProfilePath !== "") {
-      const loaded = loadFfiProfile(req.ffiProfilePath);
-      if (!loaded.ok) {
-        return setEmbedScrDiagnostics(loaded.diagnostics);
-      }
-      ffiFuncs = loaded.profile.functions;
-    }
-
-    let provenFacts: ProvenFacts | undefined;
-    if (factsIdentityLen > 0) {
-      const identity = new Uint8Array(factsIdentityLen);
-      for (let i = 0; i < factsIdentityLen; i += 1) identity[i] = factsIdentity[i]!;
-      provenFacts = buildBorrowedProvenFacts(identity);
-    }
-
-    const query = (method: string, payload: Uint8Array): Uint8Array => {
-      const n = scriptcEmbedQueryLen(method, payload, payload.length);
-      if (n < 0) {
-        const errLen = (-n - 1) | 0;
-        let errText = "borrowed ts7 query failed: " + method;
-        if (errLen > 0) {
-          const errBuf = new Uint8Array(errLen);
-          const copied = scriptcEmbedQueryCopy(errBuf, errLen);
-          if (copied > 0) {
-            errText = Buffer.from(errBuf.buffer, errBuf.byteOffset, copied).toString("utf8");
-          }
-        }
-        throw new Error(errText);
-      }
-      const out = new Uint8Array(n);
-      if (n > 0) {
-        const copied = scriptcEmbedQueryCopy(out, n);
-        if (copied < 0) throw new Error("borrowed ts7 query copy failed: " + method);
-      }
-      return out;
-    };
-
-    const program = borrowTs7Program(req.snapshotId, req.project, query);
-    const services = new FrontendServices(() => {
-      throw new Error("borrowed lowering does not spawn a ts7 parser");
+/** The lowering phase alone: the lowered IR of the caller's program
+ * (phases/lowered-ir.ts) is the call's result, with the same metadata a
+ * whole build answers. The contract check has run; no LLVM is emitted. */
+export function scriptcEmbedLowerIrBorrowed(
+  reqBytes: Uint8Array,
+  reqLen: Int32,
+  factsIdentity: Uint8Array,
+  factsIdentityLen: Int32,
+): Int32 {
+  scriptcEmbedResetResult();
+  try {
+    const build = embedBuild(reqBytes, reqLen, factsIdentity, factsIdentityLen);
+    if (build === null) return 0;
+    return withBorrowedLowering(build, (lowered) => {
+      const tEncode0 = Date.now();
+      const bytes = encodeLoweredIr({
+        module: lowered.module,
+        sourceTexts: lowered.sourceTexts,
+        lowering: embedLoweringIdentity(build),
+        verifiedContracts: contractsDigest(lowered.module.contracts),
+      });
+      if (bytes.length > 0x7fffffff)
+        return setEmbedError("the lowered IR is larger than the embed interface returns");
+      lastIrBytes = bytes;
+      return storeMeta(
+        {
+          ok: true,
+          initBodies: EMPTY_STRS,
+          llvmTriple: build.target.llvmTriple,
+          supportSources: EMPTY_STRS,
+          supportFlags: EMPTY_STRS,
+          runtimeDigest: getRuntimeSrcDigest(),
+          diagnostics: EMPTY_DIAGS,
+          error: "",
+          timings: {
+            frontendMs: Math.max(0, lowered.frontendMs) >>> 0,
+            lowerMs: Math.max(0, lowered.lowerMs) >>> 0,
+            validateMs: Math.max(0, lowered.validateMs) >>> 0,
+            contractsMs: Math.max(0, lowered.contractsMs) >>> 0,
+            emitLlvmMs: 0,
+            supportMs: 0,
+            irCodecMs: Math.max(0, Date.now() - tEncode0) >>> 0,
+          },
+          ir: { version: IR_VERSION, layout: IR_CODEC_LAYOUT },
+        },
+        EMPTY_STRS,
+      );
     });
-    const pathBuf = new Uint8Array(65536);
-    try {
-      const resolveBorrowedModule: BorrowedModuleResolver = (from, spec, kind) => {
-        const n = scriptcEmbedResolveModule(from.fileName, spec, kind, pathBuf, pathBuf.length);
-        if (n <= 0) return null;
-        const resolved = Buffer.from(pathBuf.buffer, pathBuf.byteOffset, n).toString("utf8");
-        return program.getSourceFile(resolved) ?? null;
-      };
-      const hasDefines = req.define !== undefined && Object.keys(req.define).length > 0;
-      setStdlibModuleRedirects(req.stdlibOverrides?.modules);
-      const tFe0 = Date.now();
-      const fe = hasDefines
-        ? (() => {
-            const entry = program.getSourceFile(req.entryPath);
-            if (entry === undefined) {
-              throw new Error("entry is not in the supplied TypeScript program: " + req.entryPath);
-            }
-            markFrontendInputsUnstable("the caller supplied the TypeScript program");
-            resetShapeOverlay();
-            configurePackageShims(entry.fileName);
-            configureTypePatches(entry.fileName, (path, text, kind) =>
-              services.parse(path, text, kind),
-            );
-            resetDeclBoundaryOrigins();
-            resetDeclOriginVersions();
-            const noPackages: string[] = [];
-            setNpmStaticPackages(noPackages);
-            setProgramDefines(req.define);
-            const release = borrowModuleResolution(program, resolveBorrowedModule);
-            const load: ProgramLoader = () => {
-              setProjectRealm(entry.fileName);
-              setProjectPathMappings(null);
-              return {
-                program,
-                entry,
-                moduleOrder: [],
-                configDiags: [],
-                externalTypes: new Map(),
-                externalTypeSpecifiersByFile: new Map(),
-                projectWorld: () => program,
-                projectCheckJs: program.getCompilerOptions().checkJs ?? false,
-                parameterPropertiesFirst: new Set<string>(),
-                services,
-                dispose: release,
-              };
-            };
-            try {
-              return runFrontend(entry.fileName, load, undefined, undefined, noPackages, {
-                define: req.define!,
-              });
-            } catch (error) {
-              release();
-              throw error;
-            }
-          })()
-        : borrowFrontend(program, services, resolveBorrowedModule, {
-            paths: null,
-            parameterPropertiesFirst: new Set<string>(),
-            readPackageJson: (p: string) => {
-              const n = scriptcEmbedReadPackageJson(p, pathBuf, pathBuf.length);
-              if (n < 0) return null;
-              return Buffer.from(pathBuf.buffer, pathBuf.byteOffset, n).toString("utf8");
-            },
-          }).create(req.entryPath);
-      try {
-        const tLower0 = Date.now();
-        if (fe.preflight.length > 0) {
-          return setEmbedScrDiagnostics(
-            fe.preflight,
-            undefined,
-            (f) => program.getSourceFile(f)?.text,
-          );
-        }
-        let initialStreamMode: "general" | "dyn" | undefined;
-        for (const text of fe.sourceTexts().values()) {
-          if (
-            text.includes("node:net") ||
-            text.includes("node:tls") ||
-            text.includes("node:http") ||
-            text.includes("node:https")
-          ) {
-            initialStreamMode = "dyn";
-            break;
-          }
-          if (
-            initialStreamMode === undefined &&
-            (text.includes("node:stream") ||
-              text.includes("node:readline") ||
-              text.includes("node:zlib") ||
-              text.includes("createReadStream") ||
-              text.includes("createWriteStream"))
-          ) {
-            initialStreamMode = "general";
-          }
-        }
-        let unitStore = null;
-        const unitDir = process.env["SCRIPTC_UNIT_STORE_DIR"];
-        if (unitDir && unitReuseEnabled() && process.env["SCRIPTC_NO_CACHE"] !== "1") {
-          let execId = "unknown";
-          try {
-            const st = statSync(process.execPath);
-            execId = `${process.execPath}:${st.size}:${Math.trunc(st.mtimeMs)}`;
-          } catch {
-            // ignore
-          }
-          const unitKey = createHash("sha256")
-            .update(
-              JSON.stringify({
-                schema: 1,
-                irVersion: IR_VERSION,
-                entry: req.entryPath,
-                keepExports: req.keepExports === true,
-                threadInstances: req.threadInstances === true,
-                initialStreamMode: initialStreamMode ?? null,
-                targetPlatform: target.platform,
-                ffi: ffiFuncs ?? null,
-                define: req.define ?? null,
-                stdlibOverrides: stdlibOverridesCacheKey(req.stdlibOverrides) ?? null,
-                proofsRequired: provenFacts !== undefined,
-                compiler: execId,
-              }),
-            )
-            .digest("hex");
-          unitStore = directoryUnitStore(unitDir, unitKey, true);
-        }
-        const lowered = fe.lower(
-          {
-            ...(req.keepExports ? { keepExports: true } : {}),
-            ...(req.threadInstances === true ? { threadInstances: true } : {}),
-            ...(initialStreamMode !== undefined ? { initialStreamMode } : {}),
-            ...(unitStore !== null ? { unitStore } : {}),
-            targetPlatform: target.platform,
-            ...(ffiFuncs !== undefined ? { ffiImports: ffiFuncs } : {}),
-            ...(req.define !== undefined && Object.keys(req.define).length > 0
-              ? { define: req.define }
-              : {}),
-            ...(req.stdlibOverrides !== undefined ? { stdlibOverrides: req.stdlibOverrides } : {}),
-            tierMode: "static-only",
-          },
-          (m) => validateModule(m).length === 0,
-        );
-        const tVal0 = Date.now();
-        if (lowered.module === null) {
-          return setEmbedScrDiagnostics(
-            lowered.diagnostics,
-            fe.sourceTexts(),
-            (f) => program.getSourceFile(f)?.text,
-          );
-        }
-        const validation = validateModule(lowered.module);
-        if (validation.length > 0) {
-          return setEmbedDiagnostics(
-            validation.map((v) => ({ code: "SC9000", message: v.message })),
-          );
-        }
-        const tContracts0 = Date.now();
-        const sourceTexts = fe.sourceTexts();
-        const proofsRequired = provenFacts !== undefined;
-        if (lowered.contracts || provenFacts !== undefined || keepsColumnLists(lowered.module)) {
-          const checked = checkContracts(lowered.module, lowered.contracts, sourceTexts, {
-            ...(provenFacts !== undefined ? { facts: provenFacts } : {}),
-            requireProofs: proofsRequired,
-          });
-          if (checked.diagnostics.length > 0) {
-            return setEmbedScrDiagnostics(
-              checked.diagnostics,
-              sourceTexts,
-              (f) => program.getSourceFile(f)?.text,
-              lowered.module.writtenSources,
-            );
-          }
-          if (checked.contracts) lowered.module.contracts = checked.contracts;
-        }
-        const tEmit0 = Date.now();
-        const emitWorkers =
-          req.emitWorkers !== undefined && Number.isFinite(req.emitWorkers) && req.emitWorkers > 1
-            ? Math.floor(req.emitWorkers)
-            : 1;
-        const isWasm = target.platform === "wasi" || target.platform === "wasm32";
-        const wasmFreestanding =
-          req.wasmFreestanding === true ||
-          (req.wasmFreestanding === undefined && target.platform === "wasm32" && req.keepExports);
-        const loweredEntry = lowered.module.entry;
-        if (
-          wasmFreestanding &&
-          lowered.module.functions.some((f) => f.name === loweredEntry && f.async === true)
-        ) {
-          return setEmbedDiagnostics([
-            {
-              code: "SC3002",
-              message:
-                "freestanding wasm32 modules evaluate module initialization synchronously: a module graph with top-level await is not supported",
-            },
-          ]);
-        }
-        const runtimeFeaturesOut: { runtimeFeatures?: RuntimeFeatures } = {};
-        const timingOn = process.env["SCRIPTC_TIMING"] === "1";
-        let lastTimingMark = timingOn ? Date.now() : 0;
-        const emitTiming = timingOn
-          ? (phase: string, detail?: Record<string, unknown>) => {
-              const now = Date.now();
-              const delta = now - lastTimingMark;
-              lastTimingMark = now;
-              console.error(
-                `scriptc emit ${JSON.stringify({ phase, phase_ms: delta, ...detail })}`,
-              );
-            }
-          : undefined;
-        const stdlibLibSymbols = stdlibOverrideLibSymbols(req.stdlibOverrides);
-        const parts = emitLlvmModuleParts(lowered.module, {
-          ...(emitTiming !== undefined ? { timing: emitTiming } : {}),
-          ...(stdlibLibSymbols !== undefined ? { stdlibLibSymbols } : {}),
-          targetTriple: target.llvmTriple,
-          pointerBits: target.pointerBits,
-          wasi: isWasm,
-          ...(wasmFreestanding ? { wasmFreestanding: true } : {}),
-          unwindAbi: target.platform === "linux",
-          lowRegion: lowRegionTarget(target.platform, false),
-          keepExports: req.keepExports,
-          omitMain: req.keepExports,
-          ltoExports: req.ltoExports,
-          ...(req.exportInit !== "" ? { exportInit: req.exportInit } : {}),
-          ...(req.supportClosure === true ? { supportClosure: true } : {}),
-          ...(provenFacts !== undefined ? { facts: provenFacts, requireProofs: true } : {}),
-          ...(emitWorkers > 1
-            ? {
-                functionWorkers: emitWorkers,
-                forkPrimitives: {
-                  fork: () => scriptcEmbedFork(),
-                  exit: (code: number) => scriptcEmbedExit(code),
-                  wait: (pid: number) => scriptcEmbedWait(pid),
-                  exited: () => scriptcEmbedExited(),
-                },
-              }
-            : {}),
-          runtimeFeaturesOut,
-          sourceOrigins: true,
-          artifactOrigins: req.artifactOrigins,
-          positionSources: sourceTexts,
-        });
-        const tSupport0 = Date.now();
-        let supportSources: string[] = [];
-        let supportFlags: string[] = [];
-        if (req.supportClosure === true && declaresRuntimeSymbol(parts)) {
-          const asyncSurface = moduleLibAsyncSurface(lowered.module);
-          if (asyncSurface !== null) {
-            const diag = libAsyncSurfaceDiag(asyncSurface.surface, asyncSurface.loc);
-            return setEmbedDiagnostics([{ code: diag.code, message: diag.message }]);
-          }
-          const features =
-            runtimeFeaturesOut.runtimeFeatures ?? moduleRuntimeFeatures(lowered.module);
-          if (features.regex || features.zlib) {
-            return setEmbedDiagnostics([
-              {
-                code: "SC3002",
-                message:
-                  "a kept-export object links its runtime as bitcode, and the vendored regex and zlib engines have none: build a library archive (--lib) for a program that uses them",
-              },
-            ]);
-          }
-          const plan = collectSupportClosurePlan(
-            features,
-            target.platform,
-            target.name.includes("musl"),
-            target.runtimeCompileDefines,
-            req.threadInstances === true,
-          );
-          supportSources = plan.sources;
-          supportFlags = plan.flags;
-        }
-        const featuresForMeta =
-          runtimeFeaturesOut.runtimeFeatures ??
-          (wasmFreestanding ? moduleRuntimeFeatures(lowered.module) : undefined);
-        const jsObjectModel =
-          featuresForMeta !== undefined &&
-          (featuresForMeta.bigintBytes || featuresForMeta.mutableBuffers);
-        const initBodies =
-          req.exportInit !== "" ? initBodySymbols(lowered.module, req.exportInit) : [];
-        const tPack0 = Date.now();
-        return storeMeta(
-          {
-            ok: true,
-            initBodies,
-            llvmTriple: target.llvmTriple,
-            jsObjectModel,
-            supportSources,
-            supportFlags,
-            runtimeDigest: getRuntimeSrcDigest(),
-            diagnostics: EMPTY_DIAGS,
-            error: "",
-            timings: {
-              frontendMs: Math.max(0, tLower0 - tFe0) >>> 0,
-              lowerMs: Math.max(0, tVal0 - tLower0) >>> 0,
-              validateMs: Math.max(0, tContracts0 - tVal0) >>> 0,
-              contractsMs: Math.max(0, tEmit0 - tContracts0) >>> 0,
-              emitLlvmMs: Math.max(0, tSupport0 - tEmit0) >>> 0,
-              supportMs: Math.max(0, tPack0 - tSupport0) >>> 0,
-            },
-          },
-          parts,
-        );
-      } finally {
-        fe.dispose();
-      }
-    } finally {
-      program.dispose();
-      services.close();
-    }
+  } catch (err) {
+    return setEmbedError(err instanceof Error ? err.message : String(err));
+  }
+}
+
+/** The emission phase alone, from a lowered IR the caller holds: the bytes
+ * scriptcEmbedLowerIrBorrowed answered, or a module rewritten from them. The
+ * bytes are decoded and validated first, and bytes that are refused are
+ * never emitted. The request is the lowering call's, and so are the facts:
+ * emission binds them to the sources the lowered IR carries. */
+export function scriptcEmbedEmitIr(
+  reqBytes: Uint8Array,
+  reqLen: Int32,
+  irBytes: Uint8Array,
+  irLen: Int32,
+  factsIdentity: Uint8Array,
+  factsIdentityLen: Int32,
+): Int32 {
+  scriptcEmbedResetResult();
+  try {
+    const build = embedBuild(reqBytes, reqLen, factsIdentity, factsIdentityLen);
+    if (build === null) return 0;
+    if (irLen < 0 || irLen > irBytes.length)
+      return setEmbedError("the lowered IR's length is outside its buffer");
+    const tRead0 = Date.now();
+    const read = readLoweredIr(irBytes.subarray(0, irLen), embedLoweringIdentity(build));
+    if (!read.ok) return setEmbedLoweredIrDiagnostics(read.diagnostics);
+    return emitEmbedLowered(build, {
+      module: read.lowered.module,
+      sourceTexts: read.lowered.sourceTexts,
+      frontendMs: 0,
+      lowerMs: 0,
+      validateMs: Date.now() - tRead0,
+      contractsMs: 0,
+    });
   } catch (err) {
     return setEmbedError(err instanceof Error ? err.message : String(err));
   }
@@ -1088,10 +1266,22 @@ export function scriptcEmbedCopyLlvmAt(dst: Uint8Array, offset: Int32, cap: Int3
   return written | 0;
 }
 
+export function scriptcEmbedIrTotalLen(): Int32 {
+  return lastIrBytes.length | 0;
+}
+
+export function scriptcEmbedCopyIrAt(dst: Uint8Array, offset: Int32, cap: Int32): Int32 {
+  const total = lastIrBytes.length;
+  if (offset < 0 || cap < total || offset + total > dst.length) return -2;
+  dst.set(lastIrBytes, offset);
+  return total | 0;
+}
+
 export function scriptcEmbedResetResult(): void {
   lastMetaBytes = EMPTY_BYTES;
   lastLlvmParts = EMPTY_STRS;
   lastLlvmTotalBytes = 0;
+  lastIrBytes = EMPTY_BYTES;
 }
 
 /** Ensures the compiled object selects the thread-safe workers runtime ABI. */

@@ -15,6 +15,10 @@ import { InternalCompilerError } from "../errors.js";
 // design stage S3) and serializes each function's execution tier.
 export const IR_VERSION = 17 as const;
 
+/** The oldest IR version this compiler accepts (and would upcast). No
+ * earlier version has a migration yet. */
+export const MIN_SUPPORTED_IR_VERSION = 17 as const;
+
 /** IR artifacts are plain data. Scan each function once before deciding
  * whether its JSON encoding needs the complete-number-domain replacer. */
 function ordinaryNumbers(root: unknown): boolean {

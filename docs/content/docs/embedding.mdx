@@ -1,0 +1,121 @@
+---
+title: "Embedding the Compiler"
+---
+
+A build system that runs scriptc inside its own process can stop between the compiler's phases. It takes the typed IR after lowering, rewrites it with its own passes, hands the result back for LLVM emission, and adds LLVM passes to code generation. Each seam is typed: a pass reads and writes IR nodes or LLVM values, never the text of the emitted LLVM assembly.
+
+This page is for the author of such a host. It describes the phases, the lowered IR that travels between them, and the rules a pass follows. The interface is experimental and can change in any release before 1.0.
+
+## Phases
+
+A build runs these steps in order. The host can take the result of the lowering phase and supply the input of the emission phase.
+
+<table>
+  <thead>
+    <tr><th>Phase</th><th>Steps</th><th>Result</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Lowering</td>
+      <td>The frontend's preflight, lowering to IR, the IR validator, and the contract check.</td>
+      <td>A lowered IR: the module, its source texts, and what identifies the build it was lowered for.</td>
+    </tr>
+    <tr>
+      <td>Your passes</td>
+      <td>Decode the lowered IR, rewrite the module, and encode it again.</td>
+      <td>A lowered IR.</td>
+    </tr>
+    <tr>
+      <td>Emission</td>
+      <td>Decode and validate the lowered IR, then emit LLVM assembly from it.</td>
+      <td>LLVM assembly and the build metadata.</td>
+    </tr>
+  </tbody>
+</table>
+
+The whole pipeline is the lowering phase followed by the emission phase with nothing between them. Both paths run the same code, so a host that decodes and encodes the lowered IR without changing it gets the LLVM assembly the single call produces, byte for byte.
+
+The contract check runs in the lowering phase, before any pass. It judges the program as written: its diagnostics name source the user wrote, and a rewritten module would make it blame the user for what a pass did. The contracts it verifies are recorded on the module, where the backend trusts them. The IR validator runs in both phases. In the emission phase it judges the module that emission is about to read, which is the one a pass may have changed.
+
+## Entry points
+
+The phases are functions of `@scriptc/compiler` and C functions of the embeddable library (`scriptc_embed.h`).
+
+<dl>
+  <dt><code>lowerToIr(frontend, options)</code></dt>
+  <dd>Runs the lowering phase over a checked program, for example one from <code>borrowFrontend</code>. The result is the validated module and its source texts, or the diagnostics of the step that refused the program: <code>preflight</code>, <code>lowering</code>, <code>validation</code>, or <code>contracts</code>.</dd>
+
+  <dt><code>checkLoweredContracts(module, annotations, sourceTexts, facts)</code></dt>
+  <dd>The contract check on its own. <code>lowerToIr</code> calls it as its last step.</dd>
+
+  <dt><code>encodeLoweredIr(lowered)</code> and <code>decodeLoweredIr(bytes)</code></dt>
+  <dd>Write and read a lowered IR. Decoding reports a refusal as diagnostics and never throws for malformed bytes.</dd>
+
+  <dt><code>readLoweredIr(bytes, expected)</code></dt>
+  <dd>Decodes a lowered IR and validates it for a build whose lowering identity is <code>expected</code>.</dd>
+
+  <dt><code>emitFromIr(bytes, expected, options)</code></dt>
+  <dd>Runs the emission phase: <code>readLoweredIr</code>, then LLVM emission with the given target options. It answers the LLVM assembly as parts that concatenate to it, or the diagnostics of the refusal.</dd>
+
+  <dt><code>scriptcEmbedLowerIrBorrowed(req, req_len, facts_identity, facts_identity_len)</code></dt>
+  <dd>The lowering phase of <code>scriptcEmbedLowerBorrowed</code>, with the same request. The lowered IR is read with <code>scriptcEmbedIrTotalLen</code> and <code>scriptcEmbedCopyIrAt</code>, and the metadata JSON adds <code>ir: &#123; version, layout &#125;</code>.</dd>
+
+  <dt><code>scriptcEmbedEmitIr(req, req_len, ir, ir_len, facts_identity, facts_identity_len)</code></dt>
+  <dd>The emission phase, with the lowering call's request and facts identity. The LLVM assembly and the metadata are read as after <code>scriptcEmbedLowerBorrowed</code>.</dd>
+</dl>
+
+## Lowered IR
+
+A lowered IR is a byte string that holds everything emission reads besides its own options:
+
+- The module, as the frontend made it. Every object reads back with its own keys in their own order.
+- The source texts that the module's locations are offsets of. Stack positions, debug information, and the caller's facts bind to the module through them.
+- The lowering identity: the entry, the target platform, and digests of the options and facts that shaped the module.
+- A digest of the contracts the contract check verified.
+
+It starts with the bytes `SCLI` (`0x53 0x43 0x4c 0x49`), a format byte, the IR version, and the digest of the binary coders' layout.
+
+The compiler release that wrote a lowered IR is the only one that reads it. A reader accepts an IR version in the range it supports, which is `17..17`, and only its own codec layout. The layout digest changes whenever the IR's types change, so lower and emit with the same release, and treat a lowered IR in a cache as valid for that release only. A producer that is not the compiler itself sends the [IR input format](/docs/ir-format) instead. Its validator refuses the fields that only the compiler's own lowering writes, and a lowered module carries those fields.
+
+Emission refuses a lowered IR it cannot trust, with one of these codes. A refused lowered IR produces no LLVM assembly, and nothing falls back to lowering the program again.
+
+<table>
+  <thead>
+    <tr><th>Input</th><th>Code</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>The bytes do not start with <code>SCLI</code>, are truncated, have bytes after the module, or hold a module of another IR version than they name.</td><td><code>SC3010</code></td></tr>
+    <tr><td>The format byte, the IR version, or the codec layout is not this compiler's.</td><td><code>SC3011</code></td></tr>
+    <tr><td>The lowering identity differs from the emitting build's: another entry, target platform, option, or set of facts.</td><td><code>SC3002</code></td></tr>
+    <tr><td>The module's contracts are not the ones the contract check verified.</td><td><code>SC3012</code></td></tr>
+    <tr><td>The IR validator refuses the module.</td><td><code>SC3012</code></td></tr>
+  </tbody>
+</table>
+
+The validator is the one the compiler runs on its own frontend's output. It checks types, signatures, and references, and it treats a pass as it treats the frontend: as part of the compiler. It is a backstop for a pass's mistakes, not a sandbox for hostile input.
+
+## Write an IR pass
+
+A pass imports `@scriptc/compiler/ir`: the IR's types, the lowered IR's coders, `validateModule`, and the traversals. `transformModule` applies a rewrite to every function body and answers the module it was given when the rewrite changes nothing.
+
+```ts:shout.ts
+import { decodeLoweredIr, encodeLoweredIr, transformModule } from "@scriptc/compiler/ir";
+
+/** Rewrites the string literal "hello" to "HELLO". */
+export function shout(bytes: Uint8Array): Uint8Array {
+  const decoded = decodeLoweredIr(bytes);
+  if (!decoded.ok) throw new Error(decoded.diagnostics[0]!.message);
+  const module = transformModule(decoded.lowered.module, {
+    expr: (node) =>
+      node.kind === "strLit" && node.value === "hello" ? { ...node, value: "HELLO" } : node,
+    stmt: (node) => node,
+  });
+  return encodeLoweredIr({ ...decoded.lowered, module });
+}
+```
+
+A pass follows three rules:
+
+- Keep the `loc` of a node you replace on the node you make. Positions and the caller's facts bind to a node by its source location.
+- Leave `module.contracts` and `verifiedContracts` as they are. The backend trusts the contracts, for example to keep an `Int32` local in an `i32`, so a rewrite must also keep them true of the code it produces.
+- Answer a module the validator accepts. Call `validateModule` in the pass's own tests, so a mistake is found where it is made.

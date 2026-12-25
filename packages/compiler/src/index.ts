@@ -543,8 +543,34 @@ export {
   type OptimizeNativeIrOptions,
   linkNativeSupportToFile,
 } from "./backend/native-codegen.js";
-export { borrowFrontend, type BorrowedFrontend } from "./frontend/pipeline.js";
+export { borrowFrontend, type BorrowedFrontend, type Frontend } from "./frontend/pipeline.js";
+export type { LowerOptions } from "./frontend/lowering/lowerer.js";
 export * as ir from "./ir/api.js";
+export {
+  checkLoweredContracts,
+  lowerToIr,
+  type LowerToIrOptions,
+  type LowerToIrResult,
+  type LowerToIrTimes,
+} from "./phases/lower.js";
+export {
+  emitFromIr,
+  emitLoweredIr,
+  readLoweredIr,
+  type EmitFromIrResult,
+  type ReadLoweredIrResult,
+} from "./phases/emit.js";
+export {
+  contractsDigest,
+  decodeLoweredIr,
+  encodeLoweredIr,
+  isLoweredIr,
+  validateLoweredIr,
+  type DecodeLoweredIrResult,
+  type LoweredIr,
+  type LoweredIrDiagnostic,
+  type LoweringIdentity,
+} from "./phases/lowered-ir.js";
 
 /** Clang may print every warning from the generated/runtime translation
  * units before the actionable linker failure. Keep the source diagnostic

@@ -20,6 +20,7 @@
     "---Reference---",
     "cli",
     "ir-format",
+    "embedding",
     "limitations",
     "[Node.js Compatibility](/compatibility)",
     "how-it-works"

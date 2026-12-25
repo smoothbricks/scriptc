@@ -15,6 +15,7 @@
   "exports": {
     ".": "./dist/index.js",
     "./startup-cache": "./dist/startup-cache.js",
+    "./ir": "./dist/ir/api.js",
     "./scriptc.d.ts": "./ambient/scriptc.d.ts",
     "./scriptc-overrides.d.ts": "./ambient/scriptc-overrides.d.ts",
     "./scriptc-node-fallback.d.ts": "./ambient/scriptc-node-fallback.d.ts",

@@ -5,6 +5,7 @@ export const PAGE_TITLES: Record<string, string> = {
   "node-development-loop": "Node.js Development Loop",
   cli: "CLI Reference",
   "ir-format": "IR Input Format",
+  embedding: "Embedding the Compiler",
   coverage: "Coverage Reports",
   dependencies: "npm Dependencies",
   ffi: "Native FFI",
