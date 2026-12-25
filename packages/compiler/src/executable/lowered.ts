@@ -54,17 +54,11 @@ import {
 } from "../frontend/input-tracker.js";
 import type { LowerStats } from "../frontend/lowering/lowerer.js";
 import { provenanceSources } from "../frontend/provenance-registry.js";
-import { IrReader, IrWriter, encodeFunctionInOrder } from "../ir/codec.js";
-import { IR_CODEC_LAYOUT, decodeIrFunction, encodeIrFunction } from "../ir/codec.generated.js";
+import { IrReader, IrWriter } from "../ir/codec.js";
+import { IR_CODEC_LAYOUT } from "../ir/codec.generated.js";
 import type { IrFunction, IrModule } from "../ir/ir.js";
-import {
-  IR_VERSION,
-  deserializeFunction,
-  deserializeModuleBytes,
-  encodeFunction,
-  serializeModuleParts,
-  type SerializedFileRoot,
-} from "../ir/serialize.js";
+import { readModuleFrame, writeModuleFrame } from "../ir/module-frame.js";
+import { IR_VERSION, deserializeModuleBytes, type SerializedFileRoot } from "../ir/serialize.js";
 import { validateModule } from "../ir/validate.js";
 import type { CompilationTiming } from "../timing.js";
 import type { PreparedExecutableModule } from "./prepare.js";
@@ -84,7 +78,13 @@ export function loweringOptions(
   options: CompileRequestOptions,
 ): Omit<
   CompileRequestOptions,
-  "outPath" | "outDir" | "emitLowered" | "fromLowered" | "fromLoweredAccept" | "fromModule" | "facts"
+  | "outPath"
+  | "outDir"
+  | "emitLowered"
+  | "fromLowered"
+  | "fromLoweredAccept"
+  | "fromModule"
+  | "facts"
 > {
   const {
     outPath: _outPath,
@@ -213,9 +213,6 @@ function relocateFunctionFiles(fn: IrFunction, roots: readonly SerializedFileRoo
     }
   }
 }
-/** How a function is stored. */
-const FUNCTION_BINARY = 0;
-const FUNCTION_JSON = 1;
 
 interface LoweredManifest {
   schema: "scriptc.lowered.v1";
@@ -376,23 +373,10 @@ export function encodeLoweredProgram(
     w.str(mapFileRoot(path, roots));
     w.str(text);
   }
-  const mod = prepared.mod;
-  w.str(
-    relocateSerializedFiles(serializeModuleParts({ ...mod, functions: [] }, roots).join(""), roots),
-  );
-  w.length(mod.functions.length);
-  for (const fn of mod.functions) {
-    // The binary decoder builds every object with its declared fields in
-    // declared order; a function holding an object in another shape keeps
-    // it through JSON.
-    if (encodeFunctionInOrder(fn) !== null) {
-      w.byte(FUNCTION_BINARY);
-      encodeIrFunction(w, fn);
-    } else {
-      w.byte(FUNCTION_JSON);
-      w.str(relocateSerializedFiles(encodeFunction(fn) ?? "null", roots));
-    }
-  }
+  writeModuleFrame(w, prepared.mod, {
+    fileRoots: roots,
+    json: (text) => relocateSerializedFiles(text, roots),
+  });
   return w.finish();
 }
 
@@ -467,24 +451,13 @@ export function decodeLoweredProgram(
         const path = mapFileRoot(r.str(), roots);
         sourceTexts.set(path, r.str());
       }
-      const mod = deserializeModuleBytes(
-        Buffer.from(relocateSerializedFiles(r.str(), roots), "utf8"),
+      const mod = readModuleFrame(
+        r,
+        (text) => relocateSerializedFiles(text, roots),
+        (fn) => relocateFunctionFiles(fn, roots),
       );
       mod.sourceFile = mapFileRoot(mod.sourceFile, roots);
-      const functions: IrFunction[] = [];
-      const total = r.length();
-      for (let index = 0; index < total; index++) {
-        const stored = r.byte();
-        let fn: IrFunction;
-        if (stored === FUNCTION_BINARY) fn = decodeIrFunction(r);
-        else if (stored === FUNCTION_JSON)
-          fn = deserializeFunction(relocateSerializedFiles(r.str(), roots));
-        else throw new Error("a function is stored in a form this compiler does not read");
-        relocateFunctionFiles(fn, roots);
-        functions.push(fn);
-      }
       if (!r.done()) throw new Error("it has bytes after the module");
-      mod.functions = functions;
       return { mod, sourceTexts };
     },
   };
