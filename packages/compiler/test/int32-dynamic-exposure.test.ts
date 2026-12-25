@@ -689,3 +689,83 @@ console.log(run(""));
   const diags = await compileContractDiagnostics(program);
   expect(diags.some((d) => d.code === "SC7002" || d.code === "SC7003")).toBe(true);
 });
+
+test("exposed Int32 class and unexposed Int32[] class compile cleanly beside 1-arg/2-arg readlinkSync and fresh-object computed Record writes", async () => {
+  const diags = await compileContractDiagnostics(`import { readlinkSync } from "node:fs";
+import type { Int32 } from "@scriptc/types";
+
+class DigestKeySet {
+  w0And: Int32 = -1;
+  tagOr: Int32 = 0;
+}
+
+class CircuitScratch {
+  dirty: Int32[] = [1, 2];
+}
+
+function hasOwnKeys(obj: Readonly<Record<string, readonly string[]>>): boolean {
+  for (const _k in obj) return true;
+  return false;
+}
+
+function buildGateProjectMaps(
+  root: string,
+  namedInputs: Readonly<Record<string, readonly string[]>> | undefined,
+): Record<string, unknown> {
+  const namedInputsByProjectRoot: Record<string, unknown> = {};
+  if (namedInputs !== undefined && hasOwnKeys(namedInputs)) {
+    namedInputsByProjectRoot[root] = namedInputs;
+  }
+  return namedInputsByProjectRoot;
+}
+
+function destAlreadyHoldsCasEntry(src: string, dst: string): boolean {
+  if (process.argv.length > 99) {
+    return readlinkSync(dst, "utf8") === readlinkSync(src, "utf8") && readlinkSync(src).length > 0;
+  }
+  return false;
+}
+
+const d = new DigestKeySet();
+const c = new CircuitScratch();
+const exposed: unknown[] = [d];
+console.log(
+  exposed.length,
+  d.w0And,
+  d.tagOr,
+  c.dirty.length,
+  buildGateProjectMaps("pkg", { default: ["a"] }),
+  destAlreadyHoldsCasEntry("/a", "/b"),
+);
+`);
+  expect(diags).toEqual([]);
+});
+
+test("dyn.classCase switch with >= 10 classes skips unexposed classes while still checking the exposed class", async () => {
+  const diags = await compileContractDiagnostics(`import type { Int32 } from "@scriptc/types";
+class Exposed0 { x: Int32 = 1; }
+class Unexp1 { x: Int32 = 1; xs: Int32[] = [1]; put(v: Int32, a: Int32[]): Int32[] { this.x = v; this.xs = a; return this.xs; } }
+class Unexp2 { x: Int32 = 2; xs: Int32[] = [2]; put(v: Int32, a: Int32[]): Int32[] { this.x = v; this.xs = a; return this.xs; } }
+class Unexp3 { x: Int32 = 3; xs: Int32[] = [3]; put(v: Int32, a: Int32[]): Int32[] { this.x = v; this.xs = a; return this.xs; } }
+class Unexp4 { x: Int32 = 4; xs: Int32[] = [4]; put(v: Int32, a: Int32[]): Int32[] { this.x = v; this.xs = a; return this.xs; } }
+class Unexp5 { x: Int32 = 5; xs: Int32[] = [5]; put(v: Int32, a: Int32[]): Int32[] { this.x = v; this.xs = a; return this.xs; } }
+class Unexp6 { x: Int32 = 6; xs: Int32[] = [6]; put(v: Int32, a: Int32[]): Int32[] { this.x = v; this.xs = a; return this.xs; } }
+class Unexp7 { x: Int32 = 7; xs: Int32[] = [7]; put(v: Int32, a: Int32[]): Int32[] { this.x = v; this.xs = a; return this.xs; } }
+class Unexp8 { x: Int32 = 8; xs: Int32[] = [8]; put(v: Int32, a: Int32[]): Int32[] { this.x = v; this.xs = a; return this.xs; } }
+class Unexp9 { x: Int32 = 9; xs: Int32[] = [9]; put(v: Int32, a: Int32[]): Int32[] { this.x = v; this.xs = a; return this.xs; } }
+function storeMap(m: Record<string, any>, k: string, v: any): void { m[k] = v; }
+const e: any = new Exposed0();
+const u1 = new Unexp1(), u2 = new Unexp2(), u3 = new Unexp3(), u4 = new Unexp4(), u5 = new Unexp5();
+const u6 = new Unexp6(), u7 = new Unexp7(), u8 = new Unexp8(), u9 = new Unexp9();
+console.log(
+  e.x,
+  u1.put(1, [1]).length, u2.put(2, [2]).length, u3.put(3, [3]).length,
+  u4.put(4, [4]).length, u5.put(5, [5]).length, u6.put(6, [6]).length,
+  u7.put(7, [7]).length, u8.put(8, [8]).length, u9.put(9, [9]).length,
+);
+storeMap({}, "x", 1.5);
+`);
+  expect(diags.length).toBeGreaterThan(0);
+  expect(diags.every((d) => d.code === "SC7003" && d.message.includes("Exposed0"))).toBe(true);
+  expect(diags.some((d) => d.message.includes("Unexp"))).toBe(false);
+});

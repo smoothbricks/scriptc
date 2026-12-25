@@ -55,6 +55,7 @@ import {
 import { findInitializerBindings, withInitializerBindings } from "../ir/initializer-bindings.js";
 import { unshareNodes } from "../ir/unshare.js";
 import {
+  classCaseSwitchClasses,
   dynamicallyExposedClasses,
   dynamicallyStoredFamilies,
   dynamicStoreWrites,
@@ -62,6 +63,8 @@ import {
   Int32Slots,
   int32Literal,
   isClassDispatchHelper,
+  isPlainObjectImpossibleClassCase,
+  isPlainObjectImpossibleGuard,
   isReachableDispatchHelper,
   matchUnexposedCallbackSeq,
   typedRefBranchClass,
@@ -2042,7 +2045,8 @@ class Int32Contracts {
         if (prefix) return withinInt32(result);
         return withinInt32(integerArithmeticRange(op, result, { min: 1, max: 1 }));
       };
-      const filterBranches = !this.exposed.all && isClassDispatchHelper(fn.name);
+      const plainReceiver = this.exposed.plainReceiverHelpers?.has(fn.name) === true;
+      const filterBranches = (!this.exposed.all || plainReceiver) && isClassDispatchHelper(fn.name);
       const intactUnexposed = this.exposed.intactUnexposedRoots;
       const filterGuards =
         !filterBranches && intactUnexposed !== undefined && intactUnexposed.size > 0;
@@ -2143,10 +2147,41 @@ class Int32Contracts {
         };
         const visitStmt = (s: IrStmt): void => {
           if (filterBranches && s.kind === "if") {
-            const branchCls = typedRefBranchClass(s.cond, c.classes);
-            if (branchCls !== null && !this.exposed.classes.has(branchCls)) {
+            const deadPlain = plainReceiver && isPlainObjectImpossibleGuard(s.cond, "p.0");
+            const branchCls = !deadPlain && !this.exposed.all ? typedRefBranchClass(s.cond, c.classes) : null;
+            if (deadPlain || (branchCls !== null && !this.exposed.classes.has(branchCls))) {
               visitExpr(s.cond);
               if (s.else_) for (const st of s.else_) visitStmt(st);
+              return;
+            }
+          }
+          if (filterBranches && s.kind === "switch") {
+            const deadPlainSwitch = plainReceiver && isPlainObjectImpossibleClassCase(s, "p.0");
+            const caseMap =
+              !deadPlainSwitch && !this.exposed.all ? classCaseSwitchClasses(s, c.classes) : null;
+            if (deadPlainSwitch || caseMap !== null) {
+              onStmt(s);
+              visitExpr(s.disc);
+              for (const cs of s.cases) {
+                if (cs.test !== null) visitExpr(cs.test);
+                if (
+                  deadPlainSwitch &&
+                  cs.test !== null &&
+                  cs.test.kind === "numLit" &&
+                  cs.test.value !== 0
+                )
+                  continue;
+                if (caseMap !== null && cs.test?.kind === "numLit") {
+                  const caseClasses = caseMap.get(cs.test.value);
+                  if (
+                    caseClasses !== undefined &&
+                    caseClasses !== null &&
+                    caseClasses.every((cls) => !this.exposed.classes.has(cls))
+                  )
+                    continue;
+                }
+                for (const st of cs.body) visitStmt(st);
+              }
               return;
             }
           }

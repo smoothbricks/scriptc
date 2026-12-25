@@ -1,10 +1,12 @@
 import { expect, test } from "vitest";
 import {
   analyzeInt32Slots,
+  classCaseSwitchClasses,
   dynamicallyExposedClasses,
   dynamicFieldStores,
   dynamicStoreWrites,
   Int32Slots,
+  isReachableDispatchHelper,
   matchUnexposedCallbackSeq,
 } from "./int32-slots.js";
 import {
@@ -1504,4 +1506,283 @@ test("intactUnexposedFormARoots excludes classes whose %class.methodsIntact retu
   expect(matchUnexposedCallbackSeq(makeFormB("Foo"), exposed)).not.toBeNull();
   expect(matchUnexposedCallbackSeq(makeFormA("Bar"), exposed)).not.toBeNull();
   expect(matchUnexposedCallbackSeq(makeFormB("Bar"), exposed)).not.toBeNull();
+});
+
+test("fresh plain dynObjLit receivers in %dyn.class.computed.* and delegated %dyn.class.keys.* produce zero dynamic stores while mixed callers stay conservative", () => {
+  const baseCls: IrClassDef = {
+    loc,
+    name: "Base",
+    fields: [{ name: "n", type: F64 }],
+  };
+  const subCls: IrClassDef = {
+    loc,
+    name: "Sub",
+    base: "Base",
+    fields: [
+      { name: "n", type: F64 },
+      { name: "m", type: F64 },
+    ],
+  };
+  const baseKeys: IrFunction = fn(
+    "%dyn.class.keys.base0",
+    [
+      { id: "p.0", type: DYN },
+      { id: "p.name", type: STRING },
+      { id: "p.1", type: DYN },
+      { id: "p.receiver", type: obj("Base") },
+    ],
+    [
+      {
+        loc,
+        kind: "fieldSet",
+        obj: ref("p.receiver", obj("Base")),
+        className: "Base",
+        field: "n",
+        value: { loc, kind: "dynCheck", value: ref("p.1", DYN), type: F64 },
+      },
+      libCall("dyn.bagSet", [
+        ref("p.0", DYN),
+        ref("p.name", STRING),
+        ref("p.1", DYN),
+        { loc, kind: "dynFrom", value: ref("p.receiver", obj("Base")), type: DYN },
+      ]),
+    ],
+  );
+  const subKeys: IrFunction = fn(
+    "%dyn.class.keys.sub0",
+    [
+      { id: "p.0", type: DYN },
+      { id: "p.name", type: STRING },
+      { id: "p.1", type: DYN },
+      { id: "p.receiver", type: obj("Sub") },
+    ],
+    [
+      {
+        loc,
+        kind: "fieldSet",
+        obj: ref("p.receiver", obj("Sub")),
+        className: "Sub",
+        field: "m",
+        value: { loc, kind: "dynCheck", value: ref("p.1", DYN), type: F64 },
+      },
+      stmt({
+        loc,
+        kind: "call",
+        callee: "%dyn.class.keys.base0",
+        args: [
+          ref("p.0", DYN),
+          ref("p.name", STRING),
+          ref("p.1", DYN),
+          { loc, kind: "upcast", value: ref("p.receiver", obj("Sub")), type: obj("Base") },
+        ],
+        type: VOID,
+      }),
+    ],
+  );
+  const computedSet: IrFunction = fn(
+    "%dyn.class.computed.set0",
+    [
+      { id: "p.0", type: DYN },
+      { id: "p.key", type: STRING },
+      { id: "p.1", type: DYN },
+    ],
+    [
+      {
+        loc,
+        kind: "if",
+        cond: {
+          loc,
+          kind: "libCall",
+          fn: "dyn.typedRefIs",
+          args: [ref("p.0", DYN), { loc, kind: "strLit", value: "object:Base", type: STRING }],
+          type: BOOL,
+        },
+        then: [
+          stmt({
+            loc,
+            kind: "call",
+            callee: "%dyn.class.keys.base0",
+            args: [
+              ref("p.0", DYN),
+              ref("p.key", STRING),
+              ref("p.1", DYN),
+              { loc, kind: "dynCheck", value: ref("p.0", DYN), type: obj("Base") },
+            ],
+            type: VOID,
+          }),
+          { loc, kind: "return", value: null },
+        ],
+        else_: null,
+      },
+      {
+        loc,
+        kind: "switch",
+        disc: {
+          loc,
+          kind: "libCall",
+          fn: "dyn.classCase",
+          args: [ref("p.0", DYN), { loc, kind: "strLit", value: "1 object:Sub", type: STRING }],
+          type: F64,
+        },
+        cases: [
+          {
+            test: num(1),
+            body: [
+              stmt({
+                loc,
+                kind: "call",
+                callee: "%dyn.class.keys.sub0",
+                args: [
+                  ref("p.0", DYN),
+                  ref("p.key", STRING),
+                  ref("p.1", DYN),
+                  { loc, kind: "dynCheck", value: ref("p.0", DYN), type: obj("Sub") },
+                ],
+                type: VOID,
+              }),
+              { loc, kind: "break" },
+            ],
+          },
+        ],
+      },
+      libCall("dyn.keySet", [ref("p.0", DYN), ref("p.key", STRING), ref("p.1", DYN)]),
+    ],
+  );
+  const buildMap: IrFunction = {
+    ...fn(
+      "buildMap",
+      [
+        { id: "k", type: STRING },
+        { id: "v", type: DYN },
+      ],
+      [
+        { loc, kind: "varDecl", localId: "out", init: { loc, kind: "dynObjLit", fields: [], type: DYN } },
+        { loc, kind: "varDecl", localId: "%setReceiver.0", init: ref("out", DYN) },
+        stmt({
+          loc,
+          kind: "call",
+          callee: "%dyn.class.computed.set0",
+          args: [ref("%setReceiver.0", DYN), ref("k", STRING), ref("v", DYN)],
+          type: VOID,
+        }),
+        stmt({
+          loc,
+          kind: "dynFrom",
+          value: { loc, kind: "new", className: "Base", args: [], type: obj("Base") },
+          type: DYN,
+        }),
+      ],
+    ),
+    locals: [
+      { id: "k", name: "k", type: STRING, mutable: false },
+      { id: "v", name: "v", type: DYN, mutable: false },
+      { id: "out", name: "out", type: DYN, mutable: false },
+      { id: "%setReceiver.0", name: "%setReceiver", type: DYN, mutable: false },
+    ],
+  };
+
+  // Every caller of `%dyn.class.computed.set0` passes a fresh plain `dynObjLit`.
+  const freshMod = mod([baseCls, subCls], [buildMap, computedSet, baseKeys, subKeys]);
+  const freshStores = dynamicFieldStores(freshMod);
+  expect(freshStores.all).toBe(false);
+  expect(freshStores.sites).toHaveLength(0);
+  const freshExposed = dynamicallyExposedClasses(freshMod);
+  expect(freshExposed.classes.has("Base")).toBe(true);
+  expect(freshExposed.classes.has("Sub")).toBe(true);
+  expect(freshExposed.plainReceiverHelpers?.has("%dyn.class.computed.set0")).toBe(true);
+  expect(freshExposed.deadDispatchHelpers?.has("%dyn.class.keys.base0")).toBe(true);
+  expect(freshExposed.deadDispatchHelpers?.has("%dyn.class.keys.sub0")).toBe(true);
+  const classMap = new Map([baseCls, subCls].map((c) => [c.name, c]));
+  expect(isReachableDispatchHelper(baseKeys, classMap, freshExposed)).toBe(false);
+  expect(isReachableDispatchHelper(subKeys, classMap, freshExposed)).toBe(false);
+  const freshSlots = new Int32Slots(classMap);
+  expect(dynamicStoreWrites(freshMod, freshSlots, freshStores, undefined, freshExposed)).toHaveLength(0);
+
+  // Adding a second caller passing an arbitrary DYN receiver keeps `%dyn.class.computed.set0`
+  // and `%dyn.class.keys.*` active and conservative.
+  const dynCaller = fn(
+    "writeAny",
+    [
+      { id: "obj", type: DYN },
+      { id: "k", type: STRING },
+      { id: "v", type: DYN },
+    ],
+    [
+      stmt({
+        loc,
+        kind: "call",
+        callee: "%dyn.class.computed.set0",
+        args: [ref("obj", DYN), ref("k", STRING), ref("v", DYN)],
+        type: VOID,
+      }),
+    ],
+  );
+  const mixedMod = mod([baseCls, subCls], [buildMap, dynCaller, computedSet, baseKeys, subKeys]);
+  const mixedStores = dynamicFieldStores(mixedMod);
+  expect(mixedStores.all).toBe(true);
+  const mixedExposed = dynamicallyExposedClasses(mixedMod);
+  expect(mixedExposed.plainReceiverHelpers?.has("%dyn.class.computed.set0")).toBe(false);
+  expect(mixedExposed.deadDispatchHelpers?.has("%dyn.class.keys.base0")).toBe(false);
+  expect(mixedExposed.deadDispatchHelpers?.has("%dyn.class.keys.sub0")).toBe(false);
+  const mixedSlots = new Int32Slots(classMap);
+  expect(dynamicStoreWrites(mixedMod, mixedSlots, mixedStores, undefined, mixedExposed).length).toBeGreaterThan(0);
+
+  // classCaseSwitchClasses parses multi-class case tables and fails closed on unknown keys.
+  const swStmt: IrStmt = {
+    loc,
+    kind: "switch",
+    disc: {
+      loc,
+      kind: "libCall",
+      fn: "dyn.classCase",
+      args: [ref("p.0", DYN), { loc, kind: "strLit", value: "1 object:Base\n1 object:Sub\n2 object:UnknownRuntime", type: STRING }],
+      type: F64,
+    },
+    cases: [],
+  };
+  const parsedCases = classCaseSwitchClasses(swStmt, classMap);
+  expect(parsedCases?.get(1)).toEqual(["Base", "Sub"]);
+  expect(parsedCases?.get(2)).toBeNull();
+});
+
+test("logical-wrapped primitive fs.readlinkSyncStr (1-arg and 2-arg) produces zero dynamic stores", () => {
+  const dstRef = ref("dst", STRING);
+  const srcRef = ref("src", STRING);
+  const dynStr = (e: IrExpr): IrExpr => ({ loc, kind: "dynFrom", value: e, type: DYN });
+  const dynUndef: IrExpr = {
+    loc,
+    kind: "dynFrom",
+    value: { loc, kind: "unitLit", unit: "undefined", type: { kind: "undefinedT" } },
+    type: DYN,
+  };
+  const utf8Opt = dynStr({ loc, kind: "strLit", value: "utf8", type: STRING });
+  const logicalOpt: IrExpr = {
+    loc,
+    kind: "logical",
+    op: "||",
+    left: dynUndef,
+    right: utf8Opt,
+    type: DYN,
+  };
+  const m = mod(
+    [],
+    [
+      fn(
+        "destAlreadyHoldsCasEntry",
+        [
+          { id: "src", type: STRING },
+          { id: "dst", type: STRING },
+        ],
+        [
+          libCall("fs.readlinkSyncStr", [dynStr(dstRef), utf8Opt]),
+          libCall("fs.readlinkSyncStr", [dynStr(srcRef), utf8Opt]),
+          libCall("fs.readlinkSyncStr", [dynStr(srcRef), dynUndef]),
+          libCall("fs.readlinkSyncStr", [dynStr(srcRef), logicalOpt]),
+        ],
+      ),
+    ],
+  );
+  const stores = dynamicFieldStores(m);
+  expect(stores.all).toBe(false);
+  expect(stores.sites).toHaveLength(0);
 });

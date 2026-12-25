@@ -55,11 +55,14 @@ import type {
 import { typeKey } from "../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
 import {
+  classCaseSwitchClasses,
   dynamicallyExposedClasses,
   functionCallFacts,
   int32ElementSlot,
   Int32Slots,
   isClassDispatchHelper,
+  isPlainObjectImpossibleClassCase,
+  isPlainObjectImpossibleGuard,
   isReachableDispatchHelper,
   matchUnexposedCallbackSeq,
   typedRefBranchClass,
@@ -906,7 +909,9 @@ export class Int32ElementContracts {
     // of an array with properties) are only read through.
     const readOnlyViews = new Set<IrExpr>();
     const exposed = this.exposed;
-    const filterBranches = exposed !== null && !exposed.all && isClassDispatchHelper(fn.name);
+    const plainReceiver = exposed?.plainReceiverHelpers?.has(fn.name) === true;
+    const filterBranches =
+      exposed !== null && (!exposed.all || plainReceiver) && isClassDispatchHelper(fn.name);
     const intactUnexposed = exposed?.intactUnexposedRoots;
     const filterGuards = !filterBranches && intactUnexposed !== undefined && intactUnexposed.size > 0;
     const expr = (e: IrExpr): void => {
@@ -1088,10 +1093,39 @@ export class Int32ElementContracts {
 
     const stmt = (s: IrStmt): void => {
       if (filterBranches && s.kind === "if") {
-        const branchCls = typedRefBranchClass(s.cond, c.classes);
-        if (branchCls !== null && !exposed!.classes.has(branchCls)) {
+        const deadPlain = plainReceiver && isPlainObjectImpossibleGuard(s.cond, "p.0");
+        const branchCls = !deadPlain && !exposed!.all ? typedRefBranchClass(s.cond, c.classes) : null;
+        if (deadPlain || (branchCls !== null && !exposed!.classes.has(branchCls))) {
           expr(s.cond);
           if (s.else_) for (const st of s.else_) stmt(st);
+          return;
+        }
+      }
+      if (filterBranches && s.kind === "switch") {
+        const deadPlainSwitch = plainReceiver && isPlainObjectImpossibleClassCase(s, "p.0");
+        const caseMap = !deadPlainSwitch && !exposed!.all ? classCaseSwitchClasses(s, c.classes) : null;
+        if (deadPlainSwitch || caseMap !== null) {
+          expr(s.disc);
+          for (const cs of s.cases) {
+            if (cs.test !== null) expr(cs.test);
+            if (
+              deadPlainSwitch &&
+              cs.test !== null &&
+              cs.test.kind === "numLit" &&
+              cs.test.value !== 0
+            )
+              continue;
+            if (caseMap !== null && cs.test?.kind === "numLit") {
+              const caseClasses = caseMap.get(cs.test.value);
+              if (
+                caseClasses !== undefined &&
+                caseClasses !== null &&
+                caseClasses.every((cls) => !exposed!.classes.has(cls))
+              )
+                continue;
+            }
+            for (const st of cs.body) stmt(st);
+          }
           return;
         }
       }
