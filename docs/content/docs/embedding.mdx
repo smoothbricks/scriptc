@@ -58,7 +58,7 @@ The phases are functions of `@scriptc/compiler` and C functions of the embeddabl
   <dd>Runs the emission phase: <code>readLoweredIr</code>, then LLVM emission with the given target options. It answers the LLVM assembly as parts that concatenate to it, or the diagnostics of the refusal.</dd>
 
   <dt><code>scriptcEmbedLowerIrBorrowed(req, req_len, facts_identity, facts_identity_len)</code></dt>
-  <dd>The lowering phase of <code>scriptcEmbedLowerBorrowed</code>, with the same request. The lowered IR is read with <code>scriptcEmbedIrTotalLen</code> and <code>scriptcEmbedCopyIrAt</code>, and the metadata JSON adds <code>ir: &#123; version, layout &#125;</code>.</dd>
+  <dd>The lowering phase of <code>scriptcEmbedLowerBorrowed</code>, with the same request. The lowered IR is read with <code>scriptcEmbedIrTotalLen</code> and <code>scriptcEmbedCopyIrAt</code>, and the metadata JSON adds <code>{`ir: { version, layout }`}</code>.</dd>
 
   <dt><code>scriptcEmbedEmitIr(req, req_len, ir, ir_len, facts_identity, facts_identity_len)</code></dt>
   <dd>The emission phase, with the lowering call's request and facts identity. The LLVM assembly and the metadata are read as after <code>scriptcEmbedLowerBorrowed</code>.</dd>
@@ -75,7 +75,7 @@ The host names the storage in each call. No environment variable selects one, so
   <dd>An object with <code>entries</code>, <code>compiler</code>, and <code>entry</code>. <code>entries</code> is the storage: an object with <code>read(name)</code>, which answers the bytes last written under a name or <code>null</code>, and <code>write(name, bytes)</code>. <code>directoryUnitEntries(directory)</code> is a storage that keeps each entry as a file. <code>compiler</code> is a string that names this build of the compiler, and <code>entry</code> is the program's entry file.</dd>
 
   <dt><code>unitStore</code> member of the embeddable library's request JSON</dt>
-  <dd>Either <code>&#123;"directory": "/absolute/path"&#125;</code> or <code>&#123;"host": true&#125;</code>. With <code>host</code>, the library reads and writes entries through the host's <code>scriptc_embed_unit_len</code>, <code>scriptc_embed_unit_copy</code>, and <code>scriptc_embed_unit_put</code> functions, which every host defines. A relative directory is refused. Both lowering entry points read the member.</dd>
+  <dd>Either <code>{`{"directory": "/absolute/path"}`}</code> or <code>{`{"host": true}`}</code>. With <code>host</code>, the library reads and writes entries through the host's <code>scriptc_embed_unit_len</code>, <code>scriptc_embed_unit_copy</code>, and <code>scriptc_embed_unit_put</code> functions, which every host defines. A relative directory is refused. Both lowering entry points read the member.</dd>
 </dl>
 
 The result reports what the store did. The successful result of `lowerToIr` and the library's metadata JSON add `units`, with `applied` (the units taken from the store), `lowered` (the units this build lowered), and `changed` (the emitted names of the lowered functions). A host that caches work for each function can key that cache by `changed`.
