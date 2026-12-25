@@ -30,6 +30,7 @@ import { decodeLoweredIr, encodeLoweredIr, type LoweredIr } from "../src/phases/
 const corpus = (name: string): string =>
   fileURLToPath(new URL(`../../../tests/corpus/${name}`, import.meta.url));
 const fixture = fileURLToPath(new URL("./fixtures/embed-phases/proven-read.ts", import.meta.url));
+const placed = fileURLToPath(new URL("./fixtures/embed-phases/placed-record.ts", import.meta.url));
 
 /** Corpus programs across the features a pass is likely to rewrite. */
 const PROGRAMS = [
@@ -221,6 +222,50 @@ beforeAll(() => {
       host.dispose();
     }
   }
+  // A kept export with and without a placement that keeps its record on
+  // the heap, which the host encodes after the functions' facts.
+  const placedText = readFileSync(placed, "utf8");
+  const declared = placedText.indexOf("function placedRecord");
+  const literal = placedText.indexOf("{ x: a, y: b }");
+  for (const vetoed of [false, true]) {
+    const host = new EmbedTestHost(placed);
+    try {
+      host.facts.set(
+        placed,
+        encodeEmbedModuleFacts([
+          {
+            name: "placedRecord",
+            span: {
+              startByte: declared,
+              endByte: placedText.indexOf("\n}\n", declared) + 2,
+              line: 8,
+              col: 1,
+            },
+            ...(vetoed
+              ? {
+                  heapPlacements: [
+                    {
+                      startByte: literal,
+                      endByte: literal + "{ x: a, y: b }".length,
+                      line: 9,
+                      col: 24,
+                    },
+                  ],
+                }
+              : {}),
+          },
+        ]),
+      );
+      lowerUnit(
+        `placed-record.ts (${vetoed ? "heap" : "frame"})`,
+        host,
+        { keepExports: true, exportInit: "unit_init", artifactOrigins: true },
+        Buffer.from(vetoed ? "placement-v1" : "placement-v0", "utf8"),
+      );
+    } finally {
+      host.dispose();
+    }
+  }
 });
 
 for (const program of PROGRAMS)
@@ -242,6 +287,16 @@ test("the caller's facts reach emission through the lowered IR", () => {
   expect(emit(proven, encodeLoweredIr(decoded(proven)))).toEqual(proven.whole);
   // A lowered IR is emitted with the facts it was lowered with.
   expect(refusalCodes(emit({ ...plain, ir: proven.ir }, proven.ir))).toEqual(["SC3002"]);
+});
+
+test("a placement in the caller's facts reaches emission through the lowered IR", () => {
+  const frame = unitOf("placed-record.ts (frame)");
+  const heap = unitOf("placed-record.ts (heap)");
+  const constructions = (llvm: string): number => llvm.match(/call ptr @sc_rnew_/g)?.length ?? 0;
+  expect(constructions(frame.whole.llvm)).toBe(0);
+  expect(constructions(heap.whole.llvm)).toBe(1);
+  expect(emit(frame, encodeLoweredIr(decoded(frame)))).toEqual(frame.whole);
+  expect(emit(heap, encodeLoweredIr(decoded(heap)))).toEqual(heap.whole);
 });
 
 test("a rewritten module emits the rewritten program", () => {

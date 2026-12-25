@@ -151,7 +151,23 @@ export interface FunctionFacts {
    * bodies fail closed and emit no entry.
    */
   readonly exportInto?: boolean;
+  /**
+   * The caller's placement of the allocation at `site` (an object literal,
+   * a spread copy, a `new`, or a call that builds its result), or undefined
+   * to leave it to the code generator. `heap` is a veto: the generator keeps
+   * the object out of the frame even where its own analysis proves the frame
+   * can hold it, so the allocation stays a constructor call that a later
+   * pass can find. A veto takes no proof and never rests on what a caller
+   * establishes, because the heap holds every object. The claim in the other
+   * direction is `stepLocal`, which the generator checks against its own IR.
+   */
+  placement?(site: SourceBytes): Placement | undefined;
 }
+
+/** Where a caller places an allocation the code generator would place
+ * itself. `heap`: an ordinary heap allocation, built by the shape's or
+ * class's constructor call. */
+export type Placement = "heap";
 
 /** An inclusive range of exact safe integers (excluding -0). */
 export interface ProvenIntegerRange {

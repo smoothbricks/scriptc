@@ -724,6 +724,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     emitter.callLifetimes,
     emitter.boxedUnionsById,
   );
+  emitter.heapSites = emitter.heapSitesOf(fn, numericFn);
   emitter.localStackObjects = emitter.stackObjects
     ? findLocalStackObjects(emitter, fn, emitter.callLifetimes)
     : new Map();
@@ -887,7 +888,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
           emitter.recordUnionProducers,
           emitter.currentRecordUnionLayout,
           unboxedRecordUnionParamsMap.size > 0 ? unboxedRecordUnionParamsMap : undefined,
-          emitter.recordUnionParamConsumers.size > 0 ? emitter.recordUnionParamConsumers : undefined,
+          emitter.recordUnionParamConsumers.size > 0
+            ? emitter.recordUnionParamConsumers
+            : undefined,
           unboxedRecordUnionParamsMap.size > 0 && int32Abi?.recordUnion !== undefined
             ? new Set(unboxedRecordUnionParamsMap.keys())
             : undefined,
@@ -1102,7 +1105,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
             ? "i64"
             : unboxedRecordUnion !== undefined
               ? unboxedRecordUnion.llType
-            : emitter.llType(local.type);
+              : emitter.llType(local.type);
     B.entryAllocas.push(
       `%${mangleLocal(local.id)} = alloca ${slotTy} ; ${llvmCommentText(local.name)}`,
     );
@@ -2096,7 +2099,10 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         if (hasBoxedBigInts) releaseBoxedBigInts();
         lines.push(...emitBoxedRet());
       } else {
-        lines.push(`  %r = tail call ${boxedRet} @${symbol}(${boxedArgs.join(", ")})`, `  ret ${extRet} %r`);
+        lines.push(
+          `  %r = tail call ${boxedRet} @${symbol}(${boxedArgs.join(", ")})`,
+          `  ret ${extRet} %r`,
+        );
       }
       entry = (sym) =>
         `\ndefine ${extRet} @${sym}(${extParams.join(", ")}) ${FN_ATTRS}${wasmExportAttr(fn.name)} {\nentry:\n${lines.join("\n")}\n}`;

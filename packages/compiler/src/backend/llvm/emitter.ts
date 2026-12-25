@@ -12110,6 +12110,22 @@ export class LlEmitter {
     return out;
   }
 
+  /** The allocations of the function being emitted that the caller's facts
+   * place on the heap (FunctionFacts placement): none of them takes frame
+   * storage (stack-objects.ts). Set when a function's emission starts. */
+  heapSites: ReadonlySet<IrExpr> = new Set();
+
+  /** The heap-placed allocations of `fn`, as lowered and as emitted: the
+   * frame analysis reads the one and emission the other. */
+  heapSitesOf(fn: IrFunction, emitted: IrFunction): ReadonlySet<IrExpr> {
+    const index = this.factsIndex;
+    const facts = index?.functionFor(fn) ?? null;
+    if (index === null || facts === null || facts.placement === undefined) return new Set();
+    const sites = index.heapPlacements(fn, facts);
+    if (emitted !== fn) for (const site of index.heapPlacements(emitted, facts)) sites.add(site);
+    return sites;
+  }
+
   /** The step-local sites (lent-region.ts) of the function being emitted:
    * the allocations its certificate attests whose layout has a step
    * constructor. Set when a function's emission starts. */

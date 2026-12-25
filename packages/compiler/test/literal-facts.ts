@@ -50,6 +50,8 @@ export interface LiteralFunction {
   readonly stepLocal?: readonly LiteralSpan[];
   readonly byteSearches?: readonly LiteralByteSearch[];
   readonly exportInto?: boolean;
+  /** Allocations the code generator keeps on the heap. */
+  readonly heapPlacements?: readonly LiteralSpan[];
 }
 
 export interface LiteralModule {
@@ -112,6 +114,12 @@ function functionFacts(fn: LiteralFunction): FunctionFacts {
         : undefined;
     },
     ...(fn.exportInto === true ? { exportInto: true } : {}),
+    ...(fn.heapPlacements !== undefined
+      ? {
+          placement: (site: SourceBytes) =>
+            fn.heapPlacements!.some((span) => same(span, site)) ? ("heap" as const) : undefined,
+        }
+      : {}),
   };
 }
 

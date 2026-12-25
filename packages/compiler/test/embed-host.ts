@@ -55,6 +55,8 @@ export interface EmbedTestFunctionFacts {
     readonly width: number;
   }[];
   readonly stepLocals?: readonly EmbedTestSpan[];
+  /** Allocations the code generator keeps on the heap. */
+  readonly heapPlacements?: readonly EmbedTestSpan[];
 }
 
 export interface EmbedTestSpan {
@@ -120,6 +122,17 @@ export function encodeEmbedModuleFacts(functions: readonly EmbedTestFunctionFact
     for (const site of fn.stepLocals ?? []) w.span(site);
     w.u32(0); // byte searches
     w.u32(0); // expression ranges
+  }
+  // The heap placements follow the functions; facts without any end here.
+  const placements = functions.flatMap((fn, index) =>
+    (fn.heapPlacements ?? []).map((site) => ({ index, site })),
+  );
+  if (placements.length > 0) {
+    w.u32(placements.length);
+    for (const { index, site } of placements) {
+      w.u32(index);
+      w.span(site);
+    }
   }
   return w.finish();
 }

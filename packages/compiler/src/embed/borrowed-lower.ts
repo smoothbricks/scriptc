@@ -77,6 +77,7 @@ import type {
   FunctionSite,
   LoopSite,
   ModuleFacts,
+  Placement,
   ProvenFacts,
   SourceBytes,
 } from "../contracts/facts.js";
@@ -486,6 +487,26 @@ function decodeBorrowedModuleFacts(r: FactsReader): ModuleFacts {
       },
     };
     functions.push({ name, span, facts });
+  }
+  // The placements follow the functions, so facts encoded without them end
+  // here and read as none: a function index, then the allocation's span.
+  const placementCount = r.u32();
+  for (let i = 0; i < placementCount; i += 1) {
+    const index = r.u32();
+    const site = r.span();
+    const fn = functions[index];
+    if (fn === undefined) continue;
+    const others = fn.facts.placement;
+    functions[index] = {
+      name: fn.name,
+      span: fn.span,
+      facts: {
+        ...fn.facts,
+        placement(asked: SourceBytes): Placement | undefined {
+          return sameSpan(site, asked) ? "heap" : others?.(asked);
+        },
+      },
+    };
   }
   return {
     function(site: FunctionSite): FunctionFacts | undefined {

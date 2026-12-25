@@ -291,6 +291,30 @@ export class FactsIndex {
     return out;
   }
 
+  /** The allocations of `fn` the facts place on the heap (FunctionFacts
+   * placement): the object literals, spread copies, constructions and calls
+   * whose source span is exactly a vetoed one. */
+  heapPlacements(fn: IrFunction, facts: FunctionFacts): Set<IrExpr> {
+    const out = new Set<IrExpr>();
+    if (facts.placement === undefined) return out;
+    const query = facts.placement;
+    everyStmtList(fn.body, {
+      expr: (e) => {
+        if (
+          (e.kind === "recordLit" ||
+            e.kind === "recordClone" ||
+            e.kind === "new" ||
+            e.kind === "call") &&
+          query(this.bytesOf(e.loc)) === "heap"
+        )
+          out.add(e);
+        return true;
+      },
+      stmt: () => true,
+    });
+    return out;
+  }
+
   /** The byte search `facts` prove at the canonical loop `s` of `fn`
    * (ir/byte-search-loops.ts), or undefined. Its operands are named by their
    * source names, and each is a parameter or a local of `fn` itself. */

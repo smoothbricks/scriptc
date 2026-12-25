@@ -120,6 +120,83 @@ A pass follows three rules:
 - Leave `module.contracts` and `verifiedContracts` as they are. The backend trusts the contracts, for example to keep an `Int32` local in an `i32`, so a rewrite must also keep them true of the code it produces.
 - Answer a module the validator accepts. Call `validateModule` in the pass's own tests, so a mistake is found where it is made.
 
+## Give the backend your decisions
+
+Some of what the backend emits depends on decisions it takes while it emits: whether an access needs its bounds check, and where an allocation lives. A caller that has proven more than the backend can see states it as facts, through the `facts` option of the phases or the facts callbacks of the embeddable library. A fact names a site by its source bytes, so it stays bound to a node across a rewrite that keeps the node's `loc`.
+
+The backend honors a claim only when its own IR does not contradict it. Without facts, every check and every placement is the backend's own.
+
+<table>
+  <thead>
+    <tr><th>Fact</th><th>Decision it changes</th><th>What the backend checks</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>inBounds</code>, <code>checkFree</code>, <code>exprRange</code>, and a function's entry <code>requirements</code></td>
+      <td>The bounds check of a TypedArray, DataView, or Buffer access is dropped, and a proven integer range feeds the range analysis.</td>
+      <td>The site's kind, width, and receiver must match, and a body whose entry obligations are not established gets nothing.</td>
+    </tr>
+    <tr>
+      <td><code>nonZero</code></td>
+      <td>The zero test of a divisor is dropped.</td>
+      <td>A literal zero divisor keeps its test.</td>
+    </tr>
+    <tr>
+      <td><code>stepLocal</code></td>
+      <td>An object literal or <code>new</code> is allocated in the caller's step region instead of the heap.</td>
+      <td>The claim is refused as a proof error when the function stores the value in a module binding, captures it in a closure, or throws it. A layout the region can't hold keeps the heap.</td>
+    </tr>
+    <tr>
+      <td><code>byteSearch</code></td>
+      <td>A canonical first-match byte search loop runs as one word or vector compare.</td>
+      <td>The loop's shape and operands must be the ones the fact names.</td>
+    </tr>
+    <tr>
+      <td><code>placement</code></td>
+      <td><code>heap</code> keeps an allocation out of the frame, as a constructor call that an LLVM pass can find and replace.</td>
+      <td>Nothing: a veto takes no proof, because the heap holds every object.</td>
+    </tr>
+  </tbody>
+</table>
+
+`placement` is a veto only. The backend decides by its own analysis which objects live in the frame and which calls open an arena, and a caller can't yet claim either placement. To place an allocation somewhere the backend doesn't, veto its frame placement and replace the constructor call in an LLVM pass.
+
+## Choose a seam
+
+Use the earliest seam that can express the change. An IR pass sees types, shapes, and source locations that are gone in LLVM IR. An LLVM pass sees the runtime calls and memory operations the backend chose.
+
+<table>
+  <thead>
+    <tr><th>Transformation</th><th>Seam</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Drop bounds checks that a caller's proof covers, including proofs about a function's callers.</td>
+      <td>Facts: <code>inBounds</code>, <code>checkFree</code>, <code>exprRange</code>, and entry <code>requirements</code>.</td>
+    </tr>
+    <tr>
+      <td>Rewrite an element loop into a bulk copy or fill.</td>
+      <td>An IR pass that replaces the loop with a <code>bytesIntrinsic</code> call (<code>setFrom</code>, <code>fill</code>, or <code>copyWithin</code>), or a loop pass at <code>late-loop-optimizations</code>. LLVM's own loop idiom pass already runs in the pipeline.</td>
+    </tr>
+    <tr>
+      <td>Allocate objects that die with a unit of work in a region.</td>
+      <td>Facts: <code>stepLocal</code>. A different allocator is an LLVM pass that replaces the constructor calls, with a <code>placement</code> veto on the sites it takes.</td>
+    </tr>
+    <tr>
+      <td>Keep a short-lived string, typed array, or other runtime-allocated value on the stack.</td>
+      <td>An LLVM pass. It replaces the runtime call that allocates the value, and LLVM's capture tracking tells it whether the value escapes.</td>
+    </tr>
+    <tr>
+      <td>Infer function and parameter attributes, remove dead code, or reassociate arithmetic.</td>
+      <td><code>--passes-ep</code> with LLVM's own passes, for example <code>function-attrs</code>, <code>adce</code>, or <code>reassociate</code>.</td>
+    </tr>
+    <tr>
+      <td>Put a constant typed array in read-only data.</td>
+      <td>Not covered. The IR has no node for constant element data, so an IR pass can't express it, and adding one changes the IR. An LLVM pass can do it once the initializer is a recognizable sequence of runtime calls.</td>
+    </tr>
+  </tbody>
+</table>
+
 ## Add LLVM passes to code generation
 
 The code generation helper, `scriptc-llvm-codegen`, runs LLVM's optimization pipeline over the emitted assembly. Its `emit` and `optimize` commands take passes from the caller and run them inside that pipeline, at LLVM's own extension points. A pass that runs there reads LLVM IR through LLVM's analyses, for example its capture tracking and loop information, so it needs no parser of its own.

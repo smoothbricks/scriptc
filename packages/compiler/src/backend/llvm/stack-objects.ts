@@ -49,6 +49,8 @@ export type StackObjectFieldOwner = (fields: readonly StackObjectField[]) => voi
  * their field guards treat the immortal header as a frozen object, and a
  * frozen record keeps its frozen bit in a counted header. */
 export function canStackObject(host: LlvmEmitterContext, e: IrExpr): e is StackObjectSource {
+  // The caller's facts keep this allocation on the heap.
+  if (host.heapSites.has(e)) return false;
   // A ThreadSlots key keeps its slot index for its lifetime and has its
   // values released when it is freed: it lives on the heap.
   if (e.type.kind === "object" && host.classMeta.get(e.type.className)?.threadSlot === true)
@@ -197,6 +199,7 @@ export function findLocalStackObjects(
         stmt.init &&
         ((safe?.has(stmt.localId) === true && canStackObject(host, stmt.init)) ||
           (stmt.init.kind === "new" &&
+            !host.heapSites.has(stmt.init) &&
             frameClass(host, stmt.init.className) &&
             frameLocal(stmt.localId))) &&
         !(caseScoped.has(stmt.localId) && ownsReferences(host, stmt.init.type))

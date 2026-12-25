@@ -104,6 +104,10 @@ extern int32_t scriptc_embed_facts_module_len(
     const uint8_t *digest_ptr, size_t digest_size, int32_t digest_len);
 extern int32_t scriptc_embed_facts_module_copy(
     uint8_t *dst_ptr, size_t dst_size, int32_t len);
+/* A module's facts may end, after its functions, with the allocations the
+ * code generator keeps on the heap: a u32 count, then for each one the u32
+ * index of its function and its span (start byte, end byte, line, column,
+ * each u32 little-endian). Facts that end after the functions name none. */
 
 /* Optional POSIX fork primitives for multi-worker LLVM IR emission (return -1 to run in-process). */
 extern int32_t scriptc_embed_fork(void);

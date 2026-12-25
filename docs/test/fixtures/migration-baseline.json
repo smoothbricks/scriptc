@@ -537,6 +537,18 @@
       {
         "text": "Write an IR pass",
         "id": "write-an-ir-pass"
+      },
+      {
+        "text": "Give the backend your decisions",
+        "id": "give-the-backend-your-decisions"
+      },
+      {
+        "text": "Choose a seam",
+        "id": "choose-a-seam"
+      },
+      {
+        "text": "Add LLVM passes to code generation",
+        "id": "add-llvm-passes-to-code-generation"
       }
     ]
   },

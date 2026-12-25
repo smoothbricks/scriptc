@@ -300,6 +300,7 @@ export type {
   FunctionFacts,
   FunctionSite,
   ModuleFacts,
+  Placement,
   ProvenFacts,
   ProvenFactsModule,
   SourceBytes,
