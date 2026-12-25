@@ -85,7 +85,21 @@ export type {
   CompileLibraryResult,
   AnalyzeOptions,
   AnalyzeResult,
+  StdlibBuiltinCallDomain,
+  StdlibBuiltinCallInfo,
+  StdlibBuiltinOverride,
+  StdlibEnvAccessOp,
+  StdlibEnvOverride,
+  StdlibIrPassContext,
+  StdlibLoweringContext,
+  StdlibLoweringHooks,
+  StdlibOverrides,
 } from "./compile-types.js";
+import {
+  hasStdlibLoweringHooks,
+  stdlibOverrideLibSymbols,
+  stdlibOverridesCacheKey,
+} from "./stdlib-overrides.js";
 import { compilePackedLibrary } from "./backend/library-pack.js";
 import { isWasmPlatform } from "./backend/target-platform.js";
 import { linkFreestandingWasm } from "./backend/wasm-freestanding.js";
@@ -1756,9 +1770,7 @@ async function prepareExecutableInput(
         targetTriple,
         dataLayout:
           objectTarget?.dataLayout ??
-          (buildPlatform === "wasm32"
-            ? dataLayoutForTriple(targetTriple)
-            : emissionTargetLayout()),
+          (buildPlatform === "wasm32" ? dataLayoutForTriple(targetTriple) : emissionTargetLayout()),
         profileGuided: opts.profileUse !== undefined,
         ...debugOptions,
         positionSources: sourceTexts,
@@ -1792,6 +1804,9 @@ async function prepareExecutableInput(
         ...(nodeIslandModuleData === undefined ? {} : { nodeIslandModuleData }),
         ...targetCpuField(opts.targetCpu),
         ...wasmSimdField(buildPlatform, opts.wasmSimd),
+        ...(stdlibOverrideLibSymbols(opts.stdlibOverrides) !== undefined
+          ? { stdlibLibSymbols: stdlibOverrideLibSymbols(opts.stdlibOverrides)! }
+          : {}),
       });
     } catch (err) {
       await disposePrestartedSupport();
@@ -2113,6 +2128,9 @@ async function prepareExecutableInput(
       ...wasmSimdField(buildPlatform, opts.wasmSimd),
       ...(opts.profileGenerate === undefined ? {} : { profileGenerate: true }),
       ...(cpuCopyFunctionNames === undefined ? {} : { cpuCopyFunctions: cpuCopyFunctionNames }),
+      ...(stdlibOverrideLibSymbols(opts.stdlibOverrides) !== undefined
+        ? { stdlibLibSymbols: stdlibOverrideLibSymbols(opts.stdlibOverrides)! }
+        : {}),
       runtimeFeaturesOut: emitted,
     });
   } catch (err) {
@@ -2264,8 +2282,9 @@ const frontendProcessEntry = fileURLToPath(new URL("./frontend-process.js", impo
 function preparesInChildProcess(opts: CompileRequestOptions): boolean {
   return (
     process.env["SCRIPTC_FRONTEND_PROCESS"] !== "0" &&
-    // The caller's facts provider is an object of this process.
+    // The caller's facts provider and in-process stdlib hooks live in this process.
     opts.facts === undefined &&
+    !hasStdlibLoweringHooks(opts.stdlibOverrides) &&
     (opts.outputKind ?? "exe") === "exe" &&
     opts.fromModule === undefined &&
     existsSync(frontendProcessEntry)
@@ -3015,6 +3034,9 @@ async function compileTracked(
       ...(heapCensusRequested() ? { heapCensus: true as const } : {}),
       npmStatic: opts.npmStatic ?? null,
       ...(opts.define !== undefined ? { define: JSON.stringify(opts.define) } : {}),
+      ...(stdlibOverridesCacheKey(opts.stdlibOverrides) !== undefined
+        ? { stdlibOverrides: stdlibOverridesCacheKey(opts.stdlibOverrides)! }
+        : {}),
       ...(shapeOverlayEnabled() ? { shapeOverlay: true as const } : {}),
       ...(jsInferenceEnabled() && process.env["SCRIPTC_SHAPE_OVERLAY"] !== "0"
         ? { jsInference: true as const }

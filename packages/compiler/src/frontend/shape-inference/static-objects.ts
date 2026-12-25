@@ -1380,12 +1380,13 @@ export function planStaticObjectRewrites(
   };
   const moduleBindings = new Map<string, string>();
   const exportAdds = new Map<ts.SourceFile, Set<string>>();
+  const allowCrossFileRefs = process.env["SCRIPTC_SHAPE_CROSS_FILE_REFS"] !== "0";
   const crossFileReference = (
     node: ts.PropertyAccessExpression,
     defining: ts.SourceFile,
     name: string,
   ): string | null => {
-    if (process.env["SCRIPTC_SHAPE_CROSS_FILE_REFS"] === "0") return null;
+    if (!allowCrossFileRefs) return null;
     const sf = node.getSourceFile();
     if (!fileSet.has(sf) || exportLiteralOf(defining) === null) return null;
     // A cycle back to the reading file, directly or through other files,
@@ -1591,6 +1592,7 @@ export function planStaticObjectRewrites(
     }
     return quiet ? { literal, stmt, statements } : null;
   };
+  const foldStores = process.env["SCRIPTC_SHAPE_FOLD_STORES"] !== "0";
   let foldedReads = 0;
   for (const { op, atoms, nullish } of mergedOps) {
     if (op.kind !== "read" || op.name === null) continue;
@@ -1612,7 +1614,7 @@ export function planStaticObjectRewrites(
       continue;
     }
     let literal = ownLiteralMember(o.site.node, op.name);
-    if (literal === null && process.env["SCRIPTC_SHAPE_FOLD_STORES"] !== "0") {
+    if (literal === null && foldStores) {
       const stored = storedLiteral(atom, o.site.node, op.name);
       if (stored === null) continue;
       const inFunction = enclosingFunctionLike(node) !== null;
@@ -1678,8 +1680,9 @@ export function planStaticObjectRewrites(
   // of the table, and its body neither assigns the parameter nor uses
   // `arguments` (which aliases parameters in sloppy code). The dispatch
   // then needs no arm for other keys.
+  const exhaustiveTables = process.env["SCRIPTC_SHAPE_EXHAUSTIVE_TABLES"] !== "0";
   const literalKeysOnly = (keyDecl: Node, keys: ReadonlySet<string>): boolean => {
-    if (process.env["SCRIPTC_SHAPE_EXHAUSTIVE_TABLES"] === "0") return false;
+    if (!exhaustiveTables) return false;
     if (!ts.isParameter(keyDecl) || !ts.isIdentifier(keyDecl.name)) return false;
     const fn = keyDecl.parent;
     if (fn === undefined || !ts.isFunctionLike(fn) || escapedFns.has(fn)) return false;

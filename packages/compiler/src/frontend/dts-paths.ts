@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { stdlibModuleRedirectFor } from "./builtin-modules.js";
 import { npmPackageNameOf } from "./workspace-registry.js";
 import { tsgoPath } from "./ts7/session-path.js";
 
@@ -262,7 +263,9 @@ const QUOTED_SPECIFIER = /["'`]((?:node:)?[a-z][a-z0-9_]*(?:[-/][a-z0-9_]+)?)["'
 export function fallbackModulesNamedIn(text: string): string[] {
   const files = new Set<string>();
   for (const match of text.matchAll(QUOTED_SPECIFIER)) {
-    const file = fallbackModulePath(match[1]!);
+    const spec = match[1]!;
+    if (stdlibModuleRedirectFor(spec) !== null) continue;
+    const file = fallbackModulePath(spec);
     if (file !== null) files.add(file);
   }
   return [...files];

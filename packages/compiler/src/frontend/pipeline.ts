@@ -130,6 +130,8 @@ export interface ProgramLoadOptions {
   npmStatic?: readonly string[];
   externalTypes?: Readonly<Record<string, string>> | undefined;
   define?: Defines | undefined;
+  extraRoots?: readonly string[] | undefined;
+  moduleRedirects?: Readonly<Record<string, string>> | undefined;
 }
 
 /** A load owns its program resources until LoadResult.dispose(). Host
@@ -211,6 +213,11 @@ export interface FrontendOptions {
    * JavaScript instead of becoming islands or refusals (see the selection
    * in loadFrontend). */
   strict?: boolean;
+  /** Extra absolute module paths to include in the TypeScript program
+   * (compile-time stdlib override modules). */
+  extraRoots?: readonly string[];
+  /** Compile-time module specifier redirects (`stdlibOverrides.modules`). */
+  moduleRedirects?: Readonly<Record<string, string>>;
 }
 
 export type FrontendFactory = (
@@ -814,7 +821,16 @@ export function runFrontend(
   // also closes both the current program and a failed temporary probe.
   const active: ReturnType<ProgramLoader>[] = [];
   const trackedLoader: ProgramLoader = (path, loadOptions) => {
-    const load = loadProgram(path, { ...loadOptions, define: options.define });
+    const load = loadProgram(path, {
+      ...loadOptions,
+      define: options.define,
+      ...(options.extraRoots !== undefined && options.extraRoots.length > 0
+        ? { extraRoots: options.extraRoots }
+        : {}),
+      ...(options.moduleRedirects !== undefined
+        ? { moduleRedirects: options.moduleRedirects }
+        : {}),
+    });
     active.push(load);
     return {
       ...load,

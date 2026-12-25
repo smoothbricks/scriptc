@@ -1011,6 +1011,7 @@ export function emitProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
   if (
     e.fn === "process.envGet" ||
     e.fn === "process.envGetDyn" ||
+    e.fn === "process.envRawGet" ||
     e.fn === "process.columns" ||
     e.fn === "process.rows" ||
     e.fn === "process.columnsOf" ||
@@ -1026,8 +1027,10 @@ export function emitProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
       throw new InternalCompilerError(`llvm emitter bug: ${e.fn} result is not a union`);
     const def = host.unionsById.get(e.type.unionId);
     const undefTag = undefinedArmTag(e.type, host.unionsById);
-    const isEnv = e.fn === "process.envGet" || e.fn === "process.envGetDyn";
+    const isEnv =
+      e.fn === "process.envGet" || e.fn === "process.envGetDyn" || e.fn === "process.envRawGet";
     const isEnvDyn = e.fn === "process.envGetDyn";
+    const isEnvRaw = e.fn === "process.envRawGet";
     const isRaw = e.fn === "process.stdinIsRaw";
     const valTag = def
       ? def.arms.findIndex((a) => a.kind === (isEnv ? "string" : isRaw ? "bool" : "f64"))
@@ -1043,7 +1046,8 @@ export function emitProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
     const raw = B.tmp();
     const present = B.tmp();
     if (isEnv) {
-      const getter = isEnvDyn ? "scr_env_get_dyn" : "scr_env_get";
+      const defaultGetter = isEnvDyn ? "scr_env_get_dyn" : "scr_env_get";
+      const getter = isEnvRaw ? "scr_env_get" : host.libSym(e.fn, defaultGetter);
       host.declare(`declare ptr @${getter}(ptr)`);
       B.line(`${raw} = call ptr @${getter}(ptr ${args[0]!.name})`);
       // The dynamic key's ToString (or a key object's toString) can throw;

@@ -158,10 +158,71 @@ export function builtinDefaultImportModule(spec: string): string | null {
     : null;
 }
 
+/** Active compile-time module specifier redirects (`stdlibOverrides.modules`).
+ * Any specifier redirected here is treated as an ordinary user/workspace
+ * module instead of a built-in C runtime module. */
+let activeStdlibModuleRedirects: ReadonlyMap<string, string> | null = null;
+
+/** Configures compile-time module specifier redirects for the current program
+ * load. For Node builtin specifiers (e.g. `"node:path"` or `"path"`), both the
+ * `node:`-prefixed and bare spellings redirect unless explicitly mapped
+ * separately. Pass `null` or `undefined` to clear. */
+export function setStdlibModuleRedirects(
+  redirects: Readonly<Record<string, string>> | null | undefined,
+): void {
+  if (redirects === null || redirects === undefined) {
+    activeStdlibModuleRedirects = null;
+    return;
+  }
+  const entries = Object.entries(redirects);
+  if (entries.length === 0) {
+    activeStdlibModuleRedirects = null;
+    return;
+  }
+  const map = new Map<string, string>();
+  for (const [spec, target] of entries) {
+    if (spec === "" || target === "") continue;
+    map.set(spec, target);
+  }
+  // Mirror bare <-> `node:` spelling for builtin modules unless the sibling
+  // spelling was explicitly specified.
+  for (const [spec, target] of entries) {
+    if (spec === "" || target === "") continue;
+    if (spec.startsWith("node:")) {
+      const bare = spec.slice(5);
+      if (
+        !PREFIX_ONLY_BUILTIN_MODULES.has(bare) &&
+        (SUPPORTED_BUILTIN_MODULES as readonly string[]).includes(bare) &&
+        !map.has(bare)
+      ) {
+        map.set(bare, target);
+      }
+    } else if (
+      !PREFIX_ONLY_BUILTIN_MODULES.has(spec) &&
+      (SUPPORTED_BUILTIN_MODULES as readonly string[]).includes(spec) &&
+      !map.has(`node:${spec}`)
+    ) {
+      map.set(`node:${spec}`, target);
+    }
+  }
+  activeStdlibModuleRedirects = map.size > 0 ? map : null;
+}
+
+/** Returns the compile-time redirect target for `spec`, or null if none. */
+export function stdlibModuleRedirectFor(spec: string): string | null {
+  return activeStdlibModuleRedirects?.get(spec) ?? null;
+}
+
+/** Returns all active compile-time module redirects (or null if none). */
+export function activeStdlibModuleRedirectEntries(): ReadonlyMap<string, string> | null {
+  return activeStdlibModuleRedirects;
+}
+
 /** Canonical (bare) name of a supported builtin-module specifier — "fs"
  * for both "fs" and "node:fs" — or null for everything else. The lowering
  * tables and the preflight allowlist share this one normalization. */
 export function canonicalBuiltinModule(spec: string): string | null {
+  if (activeStdlibModuleRedirects !== null && activeStdlibModuleRedirects.has(spec)) return null;
   const bare = spec.startsWith("node:") ? spec.slice(5) : spec;
   if (bare === spec && PREFIX_ONLY_BUILTIN_MODULES.has(bare)) return null;
   if ((SUPPORTED_BUILTIN_MODULES as readonly string[]).includes(bare)) return bare;

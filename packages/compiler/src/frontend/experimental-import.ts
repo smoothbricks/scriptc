@@ -192,7 +192,13 @@ export type ExperimentalMember =
   | "posixFchmodatRaw"
   | "posixRenameatRaw"
   | "posixSpawnDup2Raw"
-  | "posixOpenptRaw";
+  | "posixOpenptRaw"
+  | "rawEnvGet"
+  | "rawEnvSet"
+  | "rawEnvUnset"
+  | "rawEnvPairs"
+  | "rawJsonParse"
+  | "rawJsonStringify";
 
 const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
   string,
@@ -383,6 +389,12 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "posixRenameatRaw",
       "posixSpawnDup2Raw",
       "posixOpenptRaw",
+      "rawEnvGet",
+      "rawEnvSet",
+      "rawEnvUnset",
+      "rawEnvPairs",
+      "rawJsonParse",
+      "rawJsonStringify",
     ] satisfies readonly ExperimentalMember[]
   ).map((member) => [member, member]),
 );

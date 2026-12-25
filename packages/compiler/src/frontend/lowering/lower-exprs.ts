@@ -3325,6 +3325,15 @@ export function lowerAbsenceProbe(lowerer: Lowerer, node: ts.Expression): IrExpr
     // reads the field, with its absence, off a present receiver. A field
     // target here would read `.c` off the short-circuited `a?.b`.
     if (!expr.questionDotToken && hasOptionalChainGuard(expr.expression, lowerer)) return null;
+    // Direct `process.env.NAME` and held-env dot reads lower to getenv
+    // (`string | undefined`), which already carries the missing arm; avoid
+    // routing them through fieldTarget (which would snapshot `process.env` as
+    // a record).
+    if (
+      lowerer.isProcessEnv(expr.expression) ||
+      heldEnvValueType(lowerer, expr.expression) !== null
+    )
+      return null;
     const target = lowerer.fieldTarget(expr);
     if (
       target?.container === "class" &&
@@ -3367,11 +3376,14 @@ export function lowerAbsenceProbe(lowerer: Lowerer, node: ts.Expression): IrExpr
   const header = lowerer.lowerHttpHeadersElement(expr);
   if (header) return header;
 
-  // A keyed read through a value HELD from process.env (`const env =
-  // process.env; env[k] ?? fallback`) aliases the live table: the ordinary
-  // lowering is getenv, whose `string | undefined` result already carries
-  // the missing arm this probe reconstructs for record keys.
-  if (heldEnvValueType(lowerer, expr.expression) !== null) return null;
+  // Direct `process.env[k]` and keyed reads through a value HELD from
+  // process.env (`const env = process.env; env[k] ?? fallback`) read the live
+  // table: the ordinary lowering is getenv, whose `string | undefined` result
+  // already carries the missing arm this probe reconstructs for record keys.
+  // Falling through to lowerRecordKeyRead here would lower `process.env` as a
+  // whole-table `%env.snapshot`.
+  if (lowerer.isProcessEnv(expr.expression) || heldEnvValueType(lowerer, expr.expression) !== null)
+    return null;
 
   const receiverT = lowerer.mapTypeOf(lowerer.typeOf(expr.expression));
   if (receiverT?.kind === "record") {

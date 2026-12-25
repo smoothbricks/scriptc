@@ -75,6 +75,7 @@ import type { NodeIslandMarker } from "../node-islands/detect.js";
 import { isJsSourceFileName } from "../frontend/tsc-codes.js";
 import { builtinPackageAliasFor, packageShimFor } from "../frontend/package-shims.js";
 import { withInsertedSpans } from "../frontend/js-void-initializers.js";
+import { stdlibOverrideModulePaths } from "../stdlib-overrides.js";
 
 export interface PreparedExecutableModule {
   ok: true;
@@ -451,11 +452,15 @@ function prepareRound(
     state.firstLoad === null
       ? null
       : decideNodeIslands(entryPath, opts, state.firstLoad, lowerIslands, lowerModules);
+  const overrideRoots = stdlibOverrideModulePaths(opts.stdlibOverrides);
+  const moduleRedirects = opts.stdlibOverrides?.modules;
   if (state.firstLoad === null || islandDecision === null || islandDecision.errors.length > 0) {
     first = createFrontend(entryPath, opts.npmStatic, undefined, undefined, {
       islandScan,
       ...(opts.define !== undefined ? { define: opts.define } : {}),
       ...(opts.strict === true ? { strict: true } : {}),
+      ...(overrideRoots.length > 0 ? { extraRoots: overrideRoots } : {}),
+      ...(moduleRedirects !== undefined ? { moduleRedirects } : {}),
     });
     timing("frontend-load");
     // A mark that names nothing the build could act on is refused instead of
@@ -514,6 +519,8 @@ function prepareRound(
       // branches and set its variables at startup.
       ...(opts.define !== undefined ? { define: opts.define } : {}),
       ...(opts.strict === true ? { strict: true } : {}),
+      ...(overrideRoots.length > 0 ? { extraRoots: overrideRoots } : {}),
+      ...(moduleRedirects !== undefined ? { moduleRedirects } : {}),
     });
     timing("frontend-island-reload");
   } else {
@@ -712,6 +719,7 @@ function prepareRound(
           ...(buildArch !== undefined ? { targetArch: buildArch } : {}),
           ...(ffi !== null ? { ffiImports: ffi.functions } : {}),
           ...(opts.tier !== undefined ? { tierMode: opts.tier } : {}),
+          ...(opts.stdlibOverrides !== undefined ? { stdlibOverrides: opts.stdlibOverrides } : {}),
           ...(unitStore !== null ? { unitStore } : {}),
         },
         (module) => validateModule(module).length === 0,

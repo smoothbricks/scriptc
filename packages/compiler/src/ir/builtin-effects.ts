@@ -1263,6 +1263,8 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "json.stringifyReplacer",
   "json.stringifyArrayReplacer",
   "json.stringifyValue",
+  "json.rawParse",
+  "json.rawStringify",
   "date.nativeNew",
   "date.nativeNewFields",
   "date.nativeNewValue",

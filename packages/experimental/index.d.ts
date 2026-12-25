@@ -801,7 +801,10 @@ export declare function posixUnlinkatRaw(
 export declare function posixMkdiratRaw(dirFd: Int32, relPath: string, mode: Int32): NoThrow<Int32>;
 export declare function posixRenameRaw(oldPath: string, newPath: string): NoThrow<Int32>;
 export declare function posixFstatIsFifoRaw(fd: Int32): NoThrow<Int32>;
-export declare function posixLstatModeUidRaw(path: string, outModeUid2: Uint32Array): NoThrow<Int32>;
+export declare function posixLstatModeUidRaw(
+  path: string,
+  outModeUid2: Uint32Array,
+): NoThrow<Int32>;
 export declare function posixPipeCloexecRaw(): NoThrow<UInt64>;
 export declare function posixWritev2Raw(
   fd: Int32,
@@ -823,7 +826,11 @@ export declare function posixFstatatRaw(
   relPath: string,
   out3F64: Float64Array,
 ): NoThrow<Int32>;
-export declare function posixFchmodatRaw(dirFd: Int32, relPath: string, mode: Int32): NoThrow<Int32>;
+export declare function posixFchmodatRaw(
+  dirFd: Int32,
+  relPath: string,
+  mode: Int32,
+): NoThrow<Int32>;
 export declare function posixRenameatRaw(
   oldDirFd: Int32,
   oldRel: string,
@@ -840,3 +847,24 @@ export declare function posixSpawnDup2Raw(
   pairCount: Int32,
 ): NoThrow<Int32>;
 export declare function posixOpenptRaw(): NoThrow<UInt64>;
+
+/** Direct OS `process.env` primitives that always bypass compile-time
+ * `stdlibOverrides.env` hooks. Use inside a custom `process.env` override
+ * module (such as a CART-backed provider) to bootstrap from and write through
+ * to POSIX/Win32 `environ` without recursion. Under Node.js, delegates
+ * directly to `process.env`. */
+export declare function rawEnvGet(name: string): string | undefined;
+export declare function rawEnvSet(name: string, value: string): void;
+export declare function rawEnvUnset(name: string): void;
+export declare function rawEnvPairs(): string[];
+
+/** Direct runtime `JSON.parse` / `JSON.stringify` escape hatches that always
+ * bypass compile-time `stdlibOverrides` (`libSymbols` / `json` / `hooks`) so
+ * a custom JSON override module (such as `@axe.sc/json-sts`) can fall back to
+ * the underlying C runtime implementation without recursion. */
+export declare function rawJsonParse(text: string): unknown;
+export declare function rawJsonStringify(
+  value: unknown,
+  replacer?: unknown,
+  space?: unknown,
+): unknown;

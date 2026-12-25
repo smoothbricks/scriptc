@@ -349,6 +349,28 @@ export function appendWorkerModules(
   appendEntryModules(program, order, targets, workerTargetPaths(program, order), onCycle, graph);
 }
 
+/** Walks compile-time stdlib override modules (`stdlibOverrides.*.modulePath`)
+ * and their transitive static imports, splicing them at the front of `order`
+ * so their module-level state initializes before any user module runs. */
+export function prependStdlibOverrideModules(
+  program: ts.Program,
+  order: ts.SourceFile[],
+  paths: readonly string[],
+  onCycle: (cycle: string, reason: string) => void,
+  graph?: AppendGraph,
+): void {
+  if (paths.length === 0 || order.length === 0) return;
+  const targets: ts.SourceFile[] = [];
+  const before = order.length;
+  appendEntryModules(program, order, targets, paths, onCycle, graph);
+  const addedCount = order.length - before;
+  if (addedCount > 0) {
+    // appendEntryModules inserts right before the entry (index `order.length - 1`).
+    const added = order.splice(before - 1, addedCount);
+    order.unshift(...added);
+  }
+}
+
 function appendEntryModules(
   program: ts.Program,
   order: ts.SourceFile[],
@@ -5987,13 +6009,21 @@ export function buildMain(lowerer: Lowerer): IrFunction {
   // main thread before any module runs, so no thread reads the environment meanwhile.
   if (lowerer.define !== undefined) {
     const envStmts: IrStmt[] = [];
+    // When a compile-time env override module is active, `--define` runs
+    // before any module initializer so it writes directly to the raw OS
+    // environment; the override module's initializer then observes the
+    // defined values when it seeds from `rawEnvPairs()`.
+    const setFn =
+      lowerer.stdlibOverrides?.env?.modulePath !== undefined
+        ? ("process.envRawSet" as const)
+        : ("process.envSet" as const);
     for (const [key, value] of Object.entries(lowerer.define)) {
       if (!key.startsWith("process.env.") || typeof value !== "string") continue;
       envStmts.push({
         kind: "exprStmt",
         expr: {
           kind: "libCall",
-          fn: "process.envSet",
+          fn: setFn,
           args: [
             { kind: "strLit", value: key.slice("process.env.".length), type: STRING, loc },
             { kind: "strLit", value, type: STRING, loc },

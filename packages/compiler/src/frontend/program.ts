@@ -154,9 +154,12 @@ import {
   webSocketDtsPath,
 } from "./dts-paths.js";
 import {
+  activeStdlibModuleRedirectEntries,
   builtinDefaultImportModule,
   canonicalBuiltinModule,
   npmBuiltinAliasOf,
+  setStdlibModuleRedirects,
+  stdlibModuleRedirectFor,
   SUPPORTED_NODE_MODULES,
   unsupportedModuleFeatureOf,
   TEMPORAL_GLOBAL,
@@ -2259,6 +2262,8 @@ function loadProgram7(
   /** Shape inference's typed overlay (shape-inference/overlay.ts):
    * rewritten package JavaScript for the lowering world, or null. */
   overlayer?: (program: ts.Program, round: number) => ReadonlyMap<string, string> | null,
+  /** Extra absolute module paths to include as roots (stdlibOverrides). */
+  extraModuleRoots: readonly string[] = [],
 ): LoadResult & { disposeAll: () => void } {
   const config = adoptProjectConfig7(host, entryPath);
   const customConditions = config.options.customConditions;
@@ -2318,7 +2323,8 @@ function loadProgram7(
       options = { ...options, lib: [...new Set([...lib, ...libs])] };
     }
   }
-  if (provenance !== null || externalTypes.size > 0) {
+  const moduleRedirects = activeStdlibModuleRedirectEntries();
+  if (provenance !== null || externalTypes.size > 0 || moduleRedirects !== null) {
     const paths: Record<string, string[]> = {
       ...(configuredPaths as Record<string, string[]> | undefined),
       // Keep an index-signature source for native lowering when provenance is absent.
@@ -2328,7 +2334,23 @@ function loadProgram7(
     for (const [specifier, declarationPath] of externalTypes) {
       paths[specifier] = [declarationPath];
     }
+    if (moduleRedirects !== null) {
+      for (const [specifier, target] of moduleRedirects) {
+        const resolvedTarget = resolveProjectModule(entryPath, specifier, "import");
+        paths[specifier] = [resolvedTarget ?? resolve(target)];
+      }
+    }
     options = { ...options, paths };
+  }
+  const redirectedModuleRoots: string[] = [];
+  if (moduleRedirects !== null) {
+    for (const [specifier, target] of moduleRedirects) {
+      const resolvedTarget =
+        resolveProjectModule(entryPath, specifier, "import") ?? resolve(target);
+      if (!redirectedModuleRoots.includes(resolvedTarget)) {
+        redirectedModuleRoots.push(resolvedTarget);
+      }
+    }
   }
   // The declarations only the project's own resolution settings find
   // (typesAsProject7), as far as an earlier load of this compile learned
@@ -2350,6 +2372,8 @@ function loadProgram7(
   // program.
   const coreRoots = [
     entryPath,
+    ...extraModuleRoots,
+    ...redirectedModuleRoots,
     ambientDtsPath(),
     // Without @types/node the fallback stands in; the web stream globals it
     // carried through a reference path join as their own root (a declaration
@@ -2828,6 +2852,11 @@ export interface ProgramLoadOptions {
   /** `--define` values: JavaScript files' `if` statements they decide
    * resolve to their taken branches. */
   define?: Defines | undefined;
+  /** Extra absolute module paths to include in the TypeScript program
+   * (e.g. compile-time stdlib override modules from `stdlibOverrides`). */
+  extraRoots?: readonly string[] | undefined;
+  /** Compile-time module specifier redirects (`stdlibOverrides.modules`). */
+  moduleRedirects?: Readonly<Record<string, string>> | undefined;
 }
 
 /** A binding the elision dropped is declared type-only, so a value use of
@@ -3047,6 +3076,7 @@ export function loadProgram(
   const npmShadow = npmStaticFsShadow(services);
   clearProgramBuiltinAliasCache();
   setProgramDefines(opts?.define);
+  setStdlibModuleRedirects(opts?.moduleRedirects);
   resetVoidInitializerCasts();
   // The casts of `void <literal>` initializers (js-void-initializers.ts) are
   // written into whatever text a world serves for a JavaScript file: the
@@ -3120,6 +3150,9 @@ export function loadProgram(
         npmStaticPackages.length > 0
           ? { edges: edgesOfUnloaded(authoredHost), declared: true }
           : null,
+        undefined,
+        undefined,
+        opts?.extraRoots ?? [],
       );
     }
     return authoredLoad;
@@ -3171,6 +3204,7 @@ export function loadProgram(
         (jsInferenceEnabled() && process.env["SCRIPTC_SHAPE_OVERLAY"] !== "0")
         ? shapeOverlayer
         : undefined,
+      opts?.extraRoots ?? [],
     );
     // Shape inference, stage S1: a report only (SCRIPTC_DEBUG_SHAPES).
     const shapes = process.env["SCRIPTC_DEBUG_SHAPES"];
@@ -8785,7 +8819,9 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
     }
   }
 
-  const ambientModules = new Set<string>(SUPPORTED_NODE_MODULES);
+  const ambientModules = new Set<string>(
+    SUPPORTED_NODE_MODULES.filter((spec) => stdlibModuleRedirectFor(spec) === null),
+  );
 
   // Ambient `declare module "name"` declarations anywhere in the program —
   // exact names and `*` patterns — so the import fence can say "type

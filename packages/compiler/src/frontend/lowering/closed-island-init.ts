@@ -263,8 +263,7 @@ function traceClosed(
   declaration: ts.VariableDeclaration | ts.ExpressionStatement | ts.ForOfStatement,
   why: string | null,
 ): void {
-  const trace = process.env["SCRIPTC_NODE_ISLANDS_TRACE"];
-  if (trace === undefined || !trace.includes("closed")) return;
+  if (!lowerer.traceClosedIslands) return;
   // A decision taken while a table is only assumed the island's own is
   // taken again once the table is decided: that one is the answer.
   if (deciding(lowerer).assumed !== null) return;

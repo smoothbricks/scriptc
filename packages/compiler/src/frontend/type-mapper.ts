@@ -3024,7 +3024,16 @@ class TypeWalk {
   /** What the walk was started for (the statistics name it). */
   root: ts.Type | null = null;
   rootLenient = false;
+  // Fast path for the primary (ctx, scope) pair in a walk (almost every walk
+  // sees at most one pair): reuses primaryEntries via .clear() across resets
+  // instead of destroying and reallocating nested Maps on every mapType call.
+  private hasPrimary = false;
+  private primaryCtx: TypeMapperCtx | null = null;
+  private primaryScope: unknown = undefined;
+  private readonly primaryEntries = new Map<number, WalkEntry>();
   readonly entries = new Map<TypeMapperCtx, Map<unknown, Map<number, WalkEntry>>>();
+  private readonly scopeMapPool: Map<unknown, Map<number, WalkEntry>>[] = [];
+  private readonly entryMapPool: Map<number, WalkEntry>[] = [];
   private lastCtx: TypeMapperCtx | null = null;
   private lastScope: unknown = undefined;
   private lastEntries: Map<number, WalkEntry> | null = null;
@@ -3037,10 +3046,31 @@ class TypeWalk {
 
   entriesFor(ctx: TypeMapperCtx, scope: unknown): Map<number, WalkEntry> {
     if (this.lastCtx === ctx && this.lastScope === scope) return this.lastEntries!;
+    if (!this.hasPrimary) {
+      this.hasPrimary = true;
+      this.primaryCtx = ctx;
+      this.primaryScope = scope;
+      this.lastCtx = ctx;
+      this.lastScope = scope;
+      this.lastEntries = this.primaryEntries;
+      return this.primaryEntries;
+    }
+    if (this.primaryCtx === ctx && this.primaryScope === scope) {
+      this.lastCtx = ctx;
+      this.lastScope = scope;
+      this.lastEntries = this.primaryEntries;
+      return this.primaryEntries;
+    }
     let scopes = this.entries.get(ctx);
-    if (scopes === undefined) this.entries.set(ctx, (scopes = new Map()));
+    if (scopes === undefined) {
+      scopes = this.scopeMapPool.pop() ?? new Map();
+      this.entries.set(ctx, scopes);
+    }
     let entries = scopes.get(scope);
-    if (entries === undefined) scopes.set(scope, (entries = new Map()));
+    if (entries === undefined) {
+      entries = this.entryMapPool.pop() ?? new Map();
+      scopes.set(scope, entries);
+    }
     this.lastCtx = ctx;
     this.lastScope = scope;
     this.lastEntries = entries;
@@ -3057,13 +3087,29 @@ class TypeWalk {
     this.unions = null;
     this.root = null;
     this.rootLenient = false;
-    this.entries.clear();
+    if (this.hasPrimary) {
+      this.hasPrimary = false;
+      this.primaryCtx = null;
+      this.primaryScope = undefined;
+      if (this.primaryEntries.size !== 0) this.primaryEntries.clear();
+    }
+    if (this.entries.size !== 0) {
+      for (const scopes of this.entries.values()) {
+        for (const entries of scopes.values()) {
+          if (entries.size !== 0) entries.clear();
+          if (this.entryMapPool.length < 64) this.entryMapPool.push(entries);
+        }
+        scopes.clear();
+        if (this.scopeMapPool.length < 64) this.scopeMapPool.push(scopes);
+      }
+      this.entries.clear();
+    }
     this.lastCtx = null;
     this.lastScope = undefined;
     this.lastEntries = null;
-    for (const table of this.active) table.clear();
-    for (const table of this.finished) table.clear();
-    this.reentered.length = 0;
+    for (const table of this.active) if (table.size !== 0) table.clear();
+    for (const table of this.finished) if (table.size !== 0) table.clear();
+    if (this.reentered.length !== 0) this.reentered.length = 0;
   }
 }
 

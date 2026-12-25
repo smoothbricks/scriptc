@@ -1,5 +1,5 @@
 import { memberCallReceivers, type MemberCallReceivers } from "./member-call-receivers.js";
-import { writeFileSync } from "node:fs";
+import { realpathSync, writeFileSync } from "node:fs";
 import { unshareAcrossFunctions } from "../../ir/unshare.js";
 import { createHash } from "node:crypto";
 import {
@@ -617,9 +617,21 @@ import {
   appendDynamicImportModules,
   appendForkModules,
   appendWorkerModules,
+  prependStdlibOverrideModules,
   workerThreadModules,
   widenCjsExportsOfWidenedBindings,
 } from "./lower-modules.js";
+import {
+  rewriteStdlibEnvLibCalls,
+  stdlibOverrideModulePaths,
+  type StdlibBuiltinCallDomain,
+  type StdlibBuiltinCallInfo,
+  type StdlibEnvAccessOp,
+  type StdlibLoweringContext,
+  type StdlibLoweringHooks,
+  type StdlibOverrides,
+} from "../../stdlib-overrides.js";
+import type { IrLibFn } from "../../ir/ir.js";
 import {
   isCjsRequireGlobal,
   isNodeModuleHandle,
@@ -1504,6 +1516,8 @@ export interface LowerOptions {
   /** `--define` values: %main sets each defined `process.env.NAME` first,
    * and writes to one are refused. */
   define?: Defines | undefined;
+  /** Compile-time stdlib override hooks (stdlib-overrides.ts). */
+  stdlibOverrides?: StdlibOverrides | undefined;
   /** Node's startup refusal (LoadResult.startupCrash — preflight's
    * resolution walk and named-import link checks): the program
    * compiles to that startup crash. */
@@ -1638,10 +1652,12 @@ export interface DegradedType {
   generatorArray?: { loc: SrcLoc; type: string };
 }
 
-
 const KINDS_VAR_DECL = new Set<ts.SyntaxKind>([ts.SyntaxKind.VariableDeclaration]);
 const KINDS_FOR_IN = new Set<ts.SyntaxKind>([ts.SyntaxKind.ForInStatement]);
-const KINDS_CALL_OR_NEW = new Set<ts.SyntaxKind>([ts.SyntaxKind.CallExpression, ts.SyntaxKind.NewExpression]);
+const KINDS_CALL_OR_NEW = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.CallExpression,
+  ts.SyntaxKind.NewExpression,
+]);
 const KINDS_IDENTIFIER = new Set<ts.SyntaxKind>([ts.SyntaxKind.Identifier]);
 const KINDS_OP_WIDEN = new Set<ts.SyntaxKind>([
   ts.SyntaxKind.Identifier,
@@ -1831,6 +1847,8 @@ export interface LowererMode {
   targetArch?: string;
   /** LowerOptions.define, shared by every pass. */
   define?: Defines | undefined;
+  /** Compile-time stdlib override hooks (stdlib-overrides.ts). */
+  stdlibOverrides?: StdlibOverrides | undefined;
   /** LowerOptions.tierMode, shared by every pass. */
   tierMode?: TierMode;
   /** LowerOptions.requireProofs, shared by every pass. */
@@ -2250,6 +2268,10 @@ function lowerToIrWithIslands(
     inlineCycleCalls: inlineRequireCycleCalls,
     rejected: options.dynamicImportRejections,
   };
+  const overrideModulePaths = stdlibOverrideModulePaths(options.stdlibOverrides);
+  if (overrideModulePaths.length > 0) {
+    prependStdlibOverrideModules(program, moduleOrder, overrideModulePaths, onExtraCycle, graph);
+  }
   for (let pass = 0; pass < 32; pass++) {
     const before = moduleOrder.length;
     appendDynamicImportModules(program, moduleOrder, onExtraCycle, graph);
@@ -2327,6 +2349,7 @@ function lowerToIrWithIslands(
       targetPlatform,
       targetArch,
       define: options.define,
+      stdlibOverrides: options.stdlibOverrides,
       startupCrash,
       admittedOpinions: options.admittedOpinions,
       inlineRequireCycleCalls,
@@ -2382,6 +2405,7 @@ function lowerToIrWithIslands(
             targetPlatform,
             targetArch,
             define: options.define,
+            stdlibOverrides: options.stdlibOverrides,
             startupCrash,
             admittedOpinions: options.admittedOpinions,
             inlineRequireCycleCalls,
@@ -2550,6 +2574,7 @@ function lowerToIrWithIslands(
         targetPlatform,
         targetArch,
         define: options.define,
+        stdlibOverrides: options.stdlibOverrides,
         startupCrash,
         admittedOpinions: options.admittedOpinions,
         inlineRequireCycleCalls,
@@ -2654,6 +2679,7 @@ function lowerToIrWithIslands(
       targetPlatform,
       targetArch,
       define: options.define,
+      stdlibOverrides: options.stdlibOverrides,
       startupCrash,
       admittedOpinions: options.admittedOpinions,
       inlineRequireCycleCalls,
@@ -2766,6 +2792,7 @@ function lowerToIrWithIslands(
       targetPlatform,
       targetArch,
       define: options.define,
+      stdlibOverrides: options.stdlibOverrides,
       startupCrash,
       admittedOpinions: options.admittedOpinions,
       inlineRequireCycleCalls,
@@ -3094,6 +3121,7 @@ function lowerToIrWithIslands(
       targetPlatform,
       targetArch,
       define: options.define,
+      stdlibOverrides: options.stdlibOverrides,
       ffiImports,
       libraryCallbacks,
       moduleEdges: options.moduleEdges,
@@ -8539,6 +8567,9 @@ export class Lowerer {
   /** The build's target architecture (`"arm64"` | `"x64"` | `"wasm32"`). */
   readonly targetArch: string;
   readonly define: Defines | undefined;
+  readonly stdlibOverrides: StdlibOverrides | undefined;
+  readonly stdlibHooks: StdlibLoweringHooks | undefined;
+  private cachedStdlibLoweringCtx: StdlibLoweringContext | null = null;
   /** Pointer width in bytes for the target (4 on wasm32/wasi, 8 on 64-bit native). */
   get targetPointerSize(): number {
     return this.targetArch === "wasm32" ||
@@ -9202,6 +9233,14 @@ export class Lowerer {
   /** Tracked classes' bag initializers over a typed `this`
    * (class-dynamic-dispatch.ts recordBagInitializers). */
   readonly classBagInitializers = new Map<string, IrExpr>();
+  /** Per-compilation debug/timing flags read once at construction so hot
+   * per-node lowering paths avoid repeated environment lookups while tests
+   * that mutate `process.env` between compilations still take effect. */
+  readonly debugReflect = process.env["SCRIPTC_DEBUG_REFLECT"] === "1";
+  readonly debugDomException = Boolean(process.env["SCRIPTC_DBG_DOMEX"]);
+  readonly timingEnabled = process.env["SCRIPTC_TIMING"] === "1";
+  readonly traceClosedIslands =
+    process.env["SCRIPTC_NODE_ISLANDS_TRACE"]?.includes("closed") ?? false;
 
   constructor(
     readonly program: ts.Program,
@@ -9260,6 +9299,8 @@ export class Lowerer {
         ? "wasm32"
         : process.arch);
     this.define = mode.define;
+    this.stdlibOverrides = mode.stdlibOverrides;
+    this.stdlibHooks = mode.stdlibOverrides?.hooks;
     this.tierMode = mode.tierMode ?? "auto";
     this.requireProofs = mode.requireProofs === true;
     this.provenFacts = mode.provenFacts ?? null;
@@ -12588,34 +12629,38 @@ export class Lowerer {
   analyzeJsonStringifyBindings(parts: FileParts[]): void {
     for (const { sf } of parts) {
       if (!ts.sourceTextIncludes(sf, "stringify")) continue;
-      ts.walkPreorder(sf, (node) => {
-        if (!ts.isVariableDeclaration(node) || node.type || !node.initializer) return undefined;
-        if (!ts.isIdentifier(node.name)) return undefined;
-        // A JavaScript binding stays whatever it is assigned: the source
-        // widening analysis owns its storage, and pinning `string |
-        // undefined` here would make a later `s = 3` throw.
-        if (isJsSourceFile(ts.getSourceFileOfNode(node))) return undefined;
-        let init: ts.Expression = node.initializer;
-        while (ts.isParenthesizedExpression(init)) init = init.expression;
-        // The syntactic guard keeps every other call's arguments out of the
-        // type queries below: an object literal passed elsewhere must keep
-        // the layout ordinary lowering gives it.
-        if (
-          !ts.isCallExpression(init) ||
-          !ts.isPropertyAccessExpression(init.expression) ||
-          init.expression.name.text !== "stringify" ||
-          !this.isStdlibGlobal(init.expression.expression, "JSON")
-        )
+      ts.walkPreorder(
+        sf,
+        (node) => {
+          if (!ts.isVariableDeclaration(node) || node.type || !node.initializer) return undefined;
+          if (!ts.isIdentifier(node.name)) return undefined;
+          // A JavaScript binding stays whatever it is assigned: the source
+          // widening analysis owns its storage, and pinning `string |
+          // undefined` here would make a later `s = 3` throw.
+          if (isJsSourceFile(ts.getSourceFileOfNode(node))) return undefined;
+          let init: ts.Expression = node.initializer;
+          while (ts.isParenthesizedExpression(init)) init = init.expression;
+          // The syntactic guard keeps every other call's arguments out of the
+          // type queries below: an object literal passed elsewhere must keep
+          // the layout ordinary lowering gives it.
+          if (
+            !ts.isCallExpression(init) ||
+            !ts.isPropertyAccessExpression(init.expression) ||
+            init.expression.name.text !== "stringify" ||
+            !this.isStdlibGlobal(init.expression.expression, "JSON")
+          )
+            return undefined;
+          if (!this.jsonStringifyMayAnswerUndefined(init)) return undefined;
+          const symbol = this.checker.getSymbolAtLocation(node.name);
+          if (!symbol) return undefined;
+          const widened = this.withUndefinedArm(STRING);
+          this.runtimeOptionalBindingTypes.set(symbol, widened);
+          const global = this.globalOf(node.name);
+          if (global && !typeEquals(global.type, widened)) global.type = widened;
           return undefined;
-        if (!this.jsonStringifyMayAnswerUndefined(init)) return undefined;
-        const symbol = this.checker.getSymbolAtLocation(node.name);
-        if (!symbol) return undefined;
-        const widened = this.withUndefinedArm(STRING);
-        this.runtimeOptionalBindingTypes.set(symbol, widened);
-        const global = this.globalOf(node.name);
-        if (global && !typeEquals(global.type, widened)) global.type = widened;
-        return undefined;
-      }, KINDS_VAR_DECL);
+        },
+        KINDS_VAR_DECL,
+      );
     }
   }
 
@@ -12626,52 +12671,56 @@ export class Lowerer {
     const nullable = dateJsonType(this);
     for (const { sf } of parts) {
       if (!ts.sourceTextIncludes(sf, "toJSON")) continue;
-      ts.walkPreorder(sf, (node) => {
-        // `x = d.toJSON()`: the checker narrows x to string after the
-        // assignment, so its reads must stay checked.
-        if (
-          ts.isBinaryExpression(node) &&
-          node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-          ts.isIdentifier(node.left) &&
-          isDateJsonSource(this, node.right)
-        ) {
-          const symbol = this.checker.getSymbolAtLocation(node.left);
-          if (symbol) this.dateJsonBindings.add(symbol);
+      ts.walkPreorder(
+        sf,
+        (node) => {
+          // `x = d.toJSON()`: the checker narrows x to string after the
+          // assignment, so its reads must stay checked.
+          if (
+            ts.isBinaryExpression(node) &&
+            node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            ts.isIdentifier(node.left) &&
+            isDateJsonSource(this, node.right)
+          ) {
+            const symbol = this.checker.getSymbolAtLocation(node.left);
+            if (symbol) this.dateJsonBindings.add(symbol);
+            return undefined;
+          }
+          if (!ts.isVariableDeclaration(node) || !node.initializer) return undefined;
+          if (!ts.isIdentifier(node.name)) return undefined;
+          const symbol = this.checker.getSymbolAtLocation(node.name);
+          if (!symbol) return undefined;
+          let init: ts.Expression = node.initializer;
+          while (ts.isParenthesizedExpression(init)) init = init.expression;
+          if (isDateJsonSource(this, init)) {
+            this.dateJsonBindings.add(symbol);
+            // An annotation keeps its declared storage.
+            if (!node.type) this.runtimeOptionalBindingTypes.set(symbol, nullable);
+            return undefined;
+          }
+          if (node.type) return undefined;
+          if (!ts.isObjectLiteralExpression(init)) return undefined;
+          const declared = this.mapTypeOf(this.typeOf(node.name));
+          if (declared?.kind !== "record") return undefined;
+          let widened: IrType = declared;
+          for (const property of init.properties.nodes) {
+            const value = ts.isPropertyAssignment(property)
+              ? property.initializer
+              : ts.isShorthandPropertyAssignment(property)
+                ? property.name
+                : null;
+            const name =
+              property.name && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))
+                ? property.name.text
+                : null;
+            if (value && name !== null && isDateJsonSource(this, value))
+              widened = this.runtimeOptionalRecordField(widened, name, nullable);
+          }
+          if (widened !== declared) this.runtimeOptionalBindingTypes.set(symbol, widened);
           return undefined;
-        }
-        if (!ts.isVariableDeclaration(node) || !node.initializer) return undefined;
-        if (!ts.isIdentifier(node.name)) return undefined;
-        const symbol = this.checker.getSymbolAtLocation(node.name);
-        if (!symbol) return undefined;
-        let init: ts.Expression = node.initializer;
-        while (ts.isParenthesizedExpression(init)) init = init.expression;
-        if (isDateJsonSource(this, init)) {
-          this.dateJsonBindings.add(symbol);
-          // An annotation keeps its declared storage.
-          if (!node.type) this.runtimeOptionalBindingTypes.set(symbol, nullable);
-          return undefined;
-        }
-        if (node.type) return undefined;
-        if (!ts.isObjectLiteralExpression(init)) return undefined;
-        const declared = this.mapTypeOf(this.typeOf(node.name));
-        if (declared?.kind !== "record") return undefined;
-        let widened: IrType = declared;
-        for (const property of init.properties.nodes) {
-          const value = ts.isPropertyAssignment(property)
-            ? property.initializer
-            : ts.isShorthandPropertyAssignment(property)
-              ? property.name
-              : null;
-          const name =
-            property.name && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))
-              ? property.name.text
-              : null;
-          if (value && name !== null && isDateJsonSource(this, value))
-            widened = this.runtimeOptionalRecordField(widened, name, nullable);
-        }
-        if (widened !== declared) this.runtimeOptionalBindingTypes.set(symbol, widened);
-        return undefined;
-      }, KINDS_DATE_JSON);
+        },
+        KINDS_DATE_JSON,
+      );
     }
   }
 
@@ -12904,32 +12953,36 @@ export class Lowerer {
     for (const { sf } of parts) {
       if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
       if (this.checkedJsFile(sf)) continue;
-      ts.walkPreorder(sf, (node) => {
-        if (!ts.isForInStatement(node) || ts.isVariableDeclarationList(node.initializer))
+      ts.walkPreorder(
+        sf,
+        (node) => {
+          if (!ts.isForInStatement(node) || ts.isVariableDeclarationList(node.initializer))
+            return undefined;
+          let target: ts.Node = node.initializer;
+          while (ts.isParenthesizedExpression(target)) target = target.expression;
+          if (!ts.isIdentifier(target)) return undefined;
+          const symbol = this.checker.getSymbolAtLocation(target);
+          if (!symbol) return undefined;
+          const decl = symbol.valueDeclaration;
+          if (
+            decl === undefined ||
+            !(ts.isVariableDeclaration(decl) || ts.isParameter(decl)) ||
+            !isJsSourceFileName(ts.getSourceFileOfNode(decl).fileName)
+          )
+            return undefined;
+          const declared = this.checker.getTypeOfSymbol(symbol);
+          if (
+            jsTypeIsTyped(declared) &&
+            !this.checker.isTypeAssignableTo(declared, this.checker.getStringType())
+          ) {
+            this.runtimeOptionalBindingTypes.set(symbol, DYN);
+            this.jsWidenedBindings.add(symbol);
+            widened.add(symbol);
+          }
           return undefined;
-        let target: ts.Node = node.initializer;
-        while (ts.isParenthesizedExpression(target)) target = target.expression;
-        if (!ts.isIdentifier(target)) return undefined;
-        const symbol = this.checker.getSymbolAtLocation(target);
-        if (!symbol) return undefined;
-        const decl = symbol.valueDeclaration;
-        if (
-          decl === undefined ||
-          !(ts.isVariableDeclaration(decl) || ts.isParameter(decl)) ||
-          !isJsSourceFileName(ts.getSourceFileOfNode(decl).fileName)
-        )
-          return undefined;
-        const declared = this.checker.getTypeOfSymbol(symbol);
-        if (
-          jsTypeIsTyped(declared) &&
-          !this.checker.isTypeAssignableTo(declared, this.checker.getStringType())
-        ) {
-          this.runtimeOptionalBindingTypes.set(symbol, DYN);
-          this.jsWidenedBindings.add(symbol);
-          widened.add(symbol);
-        }
-        return undefined;
-      }, KINDS_FOR_IN);
+        },
+        KINDS_FOR_IN,
+      );
     }
     // The propagation below also carries a return the call-argument scan
     // widened (analyzeJsCallArgumentParameters) into the functions that
@@ -13158,35 +13211,39 @@ export class Lowerer {
     for (const { sf } of parts) {
       if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
       if (this.checkedJsFile(sf)) continue;
-      ts.walkPreorder(sf, (node) => {
-        if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return undefined;
-        for (const argument of node.arguments?.nodes ?? []) {
-          if (!this.opinionAtNode(argument, 2739)) continue;
-          const parameter = jsCallArgumentImplementationParameter(argument, this.program, files);
-          if (parameter === null) continue;
-          const symbol = this.checker.getSymbolAtLocation(parameter.name);
-          if (symbol === null || symbol === undefined) continue;
-          this.runtimeOptionalBindingTypes.set(symbol, DYN);
-          this.jsWidenedBindings.add(symbol);
-          // A local the function initializes from the parameter carries the
-          // caller's value too (`const b = value.b`): its inferred slot must
-          // not convert a missing property back to the documented type.
-          if (parameter.parent !== undefined)
-            this.widenLocalsReadingParameter(parameter.parent, symbol);
-          // The function's result follows the values its callers pass too:
-          // a return that reads the widened parameter answers what the
-          // caller supplied, so the checker's inferred (or documented)
-          // return slot cannot convert it back (declaredReturnTypeInner).
-          const owner = parameter.parent;
-          if (
-            owner !== undefined &&
-            ts.isSignatureDeclaration(owner) &&
-            this.returnsValueReadingParameter(owner, symbol)
-          )
-            this.jsWidenedReturnDecls.add(owner);
-        }
-        return undefined;
-      }, KINDS_CALL_OR_NEW);
+      ts.walkPreorder(
+        sf,
+        (node) => {
+          if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return undefined;
+          for (const argument of node.arguments?.nodes ?? []) {
+            if (!this.opinionAtNode(argument, 2739)) continue;
+            const parameter = jsCallArgumentImplementationParameter(argument, this.program, files);
+            if (parameter === null) continue;
+            const symbol = this.checker.getSymbolAtLocation(parameter.name);
+            if (symbol === null || symbol === undefined) continue;
+            this.runtimeOptionalBindingTypes.set(symbol, DYN);
+            this.jsWidenedBindings.add(symbol);
+            // A local the function initializes from the parameter carries the
+            // caller's value too (`const b = value.b`): its inferred slot must
+            // not convert a missing property back to the documented type.
+            if (parameter.parent !== undefined)
+              this.widenLocalsReadingParameter(parameter.parent, symbol);
+            // The function's result follows the values its callers pass too:
+            // a return that reads the widened parameter answers what the
+            // caller supplied, so the checker's inferred (or documented)
+            // return slot cannot convert it back (declaredReturnTypeInner).
+            const owner = parameter.parent;
+            if (
+              owner !== undefined &&
+              ts.isSignatureDeclaration(owner) &&
+              this.returnsValueReadingParameter(owner, symbol)
+            )
+              this.jsWidenedReturnDecls.add(owner);
+          }
+          return undefined;
+        },
+        KINDS_CALL_OR_NEW,
+      );
     }
   }
 
@@ -13446,15 +13503,19 @@ export class Lowerer {
       // before the test (or in a function the test reaches) is covered.
       const truthinessBindings = new Set<ts.Symbol>();
       if (this.admittedOpinions.length > 0)
-        ts.walkPreorder(sf, (node) => {
-          if (ts.isIdentifier(node) && this.opinionAt(node, 1345)) {
-            if (voidTruthinessHeldCall(node, this.program) !== null) {
-              const symbol = this.resolveValueSymbol(node);
-              if (symbol !== null) truthinessBindings.add(symbol);
+        ts.walkPreorder(
+          sf,
+          (node) => {
+            if (ts.isIdentifier(node) && this.opinionAt(node, 1345)) {
+              if (voidTruthinessHeldCall(node, this.program) !== null) {
+                const symbol = this.resolveValueSymbol(node);
+                if (symbol !== null) truthinessBindings.add(symbol);
+              }
             }
-          }
-          return undefined;
-        }, KINDS_IDENTIFIER);
+            return undefined;
+          },
+          KINDS_IDENTIFIER,
+        );
       ts.walkPreorder(sf, (node) => {
         if (
           ts.isParameter(node) &&
@@ -13834,21 +13895,25 @@ export class Lowerer {
     for (const { sf } of parts) {
       if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
       if (this.checkedJsFile(sf)) continue;
-      ts.walkPreorder(sf, (node) => {
-        if (ts.isIdentifier(node) && this.opinionAtNode(node, 2454)) {
-          widenOperand(node);
+      ts.walkPreorder(
+        sf,
+        (node) => {
+          if (ts.isIdentifier(node) && this.opinionAtNode(node, 2454)) {
+            widenOperand(node);
+            return undefined;
+          }
+          if (
+            (ts.isBinaryExpression(node) ||
+              ts.isPrefixUnaryExpression(node) ||
+              ts.isPostfixUnaryExpression(node)) &&
+            (this.opinionAtNode(node, 2365) || this.opinionAtNode(node, 2356))
+          ) {
+            for (const operand of operatorOperandNodes(node)) widenOperand(operand);
+          }
           return undefined;
-        }
-        if (
-          (ts.isBinaryExpression(node) ||
-            ts.isPrefixUnaryExpression(node) ||
-            ts.isPostfixUnaryExpression(node)) &&
-          (this.opinionAtNode(node, 2365) || this.opinionAtNode(node, 2356))
-        ) {
-          for (const operand of operatorOperandNodes(node)) widenOperand(operand);
-        }
-        return undefined;
-      }, KINDS_OP_WIDEN);
+        },
+        KINDS_OP_WIDEN,
+      );
     }
   }
 
@@ -13952,19 +14017,23 @@ export class Lowerer {
       if (symbol) functionDeclBySymbol.set(symbol, decl);
     }
     for (const sf of sourceFiles) {
-      ts.walkPreorder(sf, (node) => {
-        if (
-          (ts.isMethodDeclaration(node) ||
-            ts.isGetAccessorDeclaration(node) ||
-            ts.isSetAccessorDeclaration(node)) &&
-          node.body &&
-          node.name &&
-          (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name))
-        ) {
-          const symbol = symbolOf(node.name);
-          if (symbol) functionDeclBySymbol.set(symbol, node);
-        }
-      }, KINDS_METHOD_OR_ACCESSOR);
+      ts.walkPreorder(
+        sf,
+        (node) => {
+          if (
+            (ts.isMethodDeclaration(node) ||
+              ts.isGetAccessorDeclaration(node) ||
+              ts.isSetAccessorDeclaration(node)) &&
+            node.body &&
+            node.name &&
+            (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name))
+          ) {
+            const symbol = symbolOf(node.name);
+            if (symbol) functionDeclBySymbol.set(symbol, node);
+          }
+        },
+        KINDS_METHOD_OR_ACCESSOR,
+      );
     }
     for (const info of this.classes.values()) {
       for (const { mName, member } of this.classMethodMembers(info, true)) {
@@ -14417,18 +14486,22 @@ export class Lowerer {
     const genericClassMethods: ts.MethodDeclaration[] = [];
     for (const sf of sourceFiles) {
       if (isJsSourceFile(sf) || sf.isDeclarationFile) continue;
-      ts.walkPreorder(sf, (node) => {
-        if (!ts.isClassDeclaration(node)) return undefined;
-        const genericClass = (node.typeParameters?.nodes.length ?? 0) > 0;
-        for (const member of node.members.nodes)
-          if (
-            ts.isMethodDeclaration(member) &&
-            member.body &&
-            (genericClass || (member.typeParameters?.nodes.length ?? 0) > 0)
-          )
-            genericClassMethods.push(member);
-        return undefined;
-      }, KINDS_CLASS_DECL);
+      ts.walkPreorder(
+        sf,
+        (node) => {
+          if (!ts.isClassDeclaration(node)) return undefined;
+          const genericClass = (node.typeParameters?.nodes.length ?? 0) > 0;
+          for (const member of node.members.nodes)
+            if (
+              ts.isMethodDeclaration(member) &&
+              member.body &&
+              (genericClass || (member.typeParameters?.nodes.length ?? 0) > 0)
+            )
+              genericClassMethods.push(member);
+          return undefined;
+        },
+        KINDS_CLASS_DECL,
+      );
     }
     const genericMayBeOptional = (node: ts.Expression): boolean => {
       if (explicitlyNonNull(node)) return false;
@@ -15207,14 +15280,18 @@ export class Lowerer {
     for (const sf of sourceFiles) {
       const js = isJsSourceFile(sf);
       if (!js && sf.isDeclarationFile) continue;
-      ts.walkPreorder(sf, (node) => {
-        if (ts.isArrowFunction(node) || ts.isFunctionExpression(node))
-          (js ? jsLambdas : tsLambdas).push(node);
-        else if (!js && ts.isFunctionDeclaration(node) && node.name) {
-          const symbol = symbolOf(node.name);
-          if (symbol && nestedFunctionDeclaration(symbol) === node) tsLambdas.push(node);
-        }
-      }, KINDS_LAMBDA_OR_FN);
+      ts.walkPreorder(
+        sf,
+        (node) => {
+          if (ts.isArrowFunction(node) || ts.isFunctionExpression(node))
+            (js ? jsLambdas : tsLambdas).push(node);
+          else if (!js && ts.isFunctionDeclaration(node) && node.name) {
+            const symbol = symbolOf(node.name);
+            if (symbol && nestedFunctionDeclaration(symbol) === node) tsLambdas.push(node);
+          }
+        },
+        KINDS_LAMBDA_OR_FN,
+      );
     }
     /** The primitive result union of a lambda's returns (see
      * optionalPrimitiveResultType), as declared functions record it. */
@@ -16103,15 +16180,19 @@ export class Lowerer {
           else found.set(written, [value]);
         };
         for (const sf of sourceFiles)
-          ts.walkPreorder(sf, (node) => {
-            if (ts.isBinaryExpression(node)) {
-              const op = node.operatorToken.kind;
-              if (op === ts.SyntaxKind.EqualsToken) add(node.left, node.right);
-              else if (op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment)
-                add(node.left, null);
-            }
-            return undefined;
-          }, KINDS_BINARY);
+          ts.walkPreorder(
+            sf,
+            (node) => {
+              if (ts.isBinaryExpression(node)) {
+                const op = node.operatorToken.kind;
+                if (op === ts.SyntaxKind.EqualsToken) add(node.left, node.right);
+                else if (op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment)
+                  add(node.left, null);
+              }
+              return undefined;
+            },
+            KINDS_BINARY,
+          );
         assignments = found;
       }
       return assignments.get(symbol);
@@ -16583,42 +16664,46 @@ export class Lowerer {
       if (cached !== undefined) return cached;
       const nodes: ts.Node[] = [];
       const values: ts.Node[] = [];
-      ts.walkPreorder(sf, (node) => {
-        if (
-          ts.isVariableDeclaration(node) ||
-          (ts.isParameter(node) && ts.isObjectBindingPattern(node.name)) ||
-          ts.isBinaryExpression(node) ||
-          ts.isCallExpression(node) ||
-          ts.isNewExpression(node) ||
-          ts.isArrayLiteralExpression(node) ||
-          ts.isDeleteExpression(node) ||
-          ts.isForOfStatement(node) ||
-          ts.isForInStatement(node) ||
-          ts.isArrayBindingPattern(node) ||
-          ts.isPrefixUnaryExpression(node) ||
-          ts.isPostfixUnaryExpression(node)
-        )
-          nodes.push(node);
-        // The values these sites store, whose checker types mayBeUndefined
-        // reads: batched here, since dead bodies are scanned too.
-        if (ts.isArrayLiteralExpression(node))
-          for (const element of node.elements.nodes)
-            values.push(ts.isSpreadElement(element) ? element.expression : element);
-        else if (ts.isCallExpression(node) || ts.isNewExpression(node))
-          for (const arg of node.arguments?.nodes ?? [])
-            values.push(ts.isSpreadElement(arg) ? arg.expression : arg);
-        else if (
-          ts.isBinaryExpression(node) &&
-          node.operatorToken.kind === ts.SyntaxKind.EqualsToken
-        )
-          values.push(node.right);
-        // A for-of loop reads its iterable's array keys.
-        if (ts.isForOfStatement(node)) values.push(node.expression);
-        // A property read in such a slot reads its declared type through
-        // its receiver's (widenedType).
-        const receiver = widenedReceiver(node);
-        if (receiver !== null) values.push(receiver);
-      }, KINDS_SCAN_SITES);
+      ts.walkPreorder(
+        sf,
+        (node) => {
+          if (
+            ts.isVariableDeclaration(node) ||
+            (ts.isParameter(node) && ts.isObjectBindingPattern(node.name)) ||
+            ts.isBinaryExpression(node) ||
+            ts.isCallExpression(node) ||
+            ts.isNewExpression(node) ||
+            ts.isArrayLiteralExpression(node) ||
+            ts.isDeleteExpression(node) ||
+            ts.isForOfStatement(node) ||
+            ts.isForInStatement(node) ||
+            ts.isArrayBindingPattern(node) ||
+            ts.isPrefixUnaryExpression(node) ||
+            ts.isPostfixUnaryExpression(node)
+          )
+            nodes.push(node);
+          // The values these sites store, whose checker types mayBeUndefined
+          // reads: batched here, since dead bodies are scanned too.
+          if (ts.isArrayLiteralExpression(node))
+            for (const element of node.elements.nodes)
+              values.push(ts.isSpreadElement(element) ? element.expression : element);
+          else if (ts.isCallExpression(node) || ts.isNewExpression(node))
+            for (const arg of node.arguments?.nodes ?? [])
+              values.push(ts.isSpreadElement(arg) ? arg.expression : arg);
+          else if (
+            ts.isBinaryExpression(node) &&
+            node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+          )
+            values.push(node.right);
+          // A for-of loop reads its iterable's array keys.
+          if (ts.isForOfStatement(node)) values.push(node.expression);
+          // A property read in such a slot reads its declared type through
+          // its receiver's (widenedType).
+          const receiver = widenedReceiver(node);
+          if (receiver !== null) values.push(receiver);
+        },
+        KINDS_SCAN_SITES,
+      );
       this.checker.prefetchCollectionTypes(values);
       scanSites.set(sf, nodes);
       return nodes;
@@ -17759,101 +17844,106 @@ export class Lowerer {
       };
     }
     for (const sf of sourceFiles) {
-      ts.walkPreorder(sf, (node) => {
-        if (!ts.isVariableDeclaration(node) || !ts.isIdentifier(node.name)) return;
-        const symbol = symbolOf(node.name);
-        if (!symbol) return;
-        if (
-          !node.type &&
-          !hasJsTypeAnnotation(node) &&
-          node.initializer &&
-          (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer)) &&
-          (isJsSourceFile(sf) || this.runtimeOptionalFunctionReturns.has(node.initializer))
-        ) {
-          const global = this.globalsBySymbol.get(symbol);
-          if (global?.type.kind === "func")
-            global.type = {
-              ...global.type,
-              ret: this.runtimeOptionalFunctionReturnType(node.initializer, global.type.ret),
-            };
-          // A binding whose parameter a possibly missing argument widened
-          // (promoteHofCallback) carries its own function type, built from
-          // the checker's result: it takes the widened result as well, so a
-          // call through the binding is typed as the closure it calls.
-          const promoted = this.runtimeOptionalBindingTypes.get(symbol);
-          if (promoted?.kind === "func")
-            this.runtimeOptionalBindingTypes.set(symbol, {
-              ...promoted,
-              ret: this.runtimeOptionalFunctionReturnType(node.initializer, promoted.ret),
-            });
-        }
-        if (
-          !node.type &&
-          !hasJsTypeAnnotation(node) &&
-          node.initializer &&
-          ts.isIdentifier(node.initializer)
-        ) {
-          const global = this.globalsBySymbol.get(symbol);
-          const current = global?.type ?? this.mapTypeOf(this.typeOf(node.name));
-          const source = current?.kind === "func" ? signatureOf(node.initializer) : null;
-          if (source && current?.kind === "func") {
-            const promoted: IrType = {
-              ...current,
-              params: source.params
-                .filter((param) => param.mode !== "dynRest" && param.mode !== "arguments")
-                .map((param) => param.type),
-              ret: source.returnType,
-            };
+      ts.walkPreorder(
+        sf,
+        (node) => {
+          if (!ts.isVariableDeclaration(node) || !ts.isIdentifier(node.name)) return;
+          const symbol = symbolOf(node.name);
+          if (!symbol) return;
+          if (
+            !node.type &&
+            !hasJsTypeAnnotation(node) &&
+            node.initializer &&
+            (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer)) &&
+            (isJsSourceFile(sf) || this.runtimeOptionalFunctionReturns.has(node.initializer))
+          ) {
+            const global = this.globalsBySymbol.get(symbol);
+            if (global?.type.kind === "func")
+              global.type = {
+                ...global.type,
+                ret: this.runtimeOptionalFunctionReturnType(node.initializer, global.type.ret),
+              };
+            // A binding whose parameter a possibly missing argument widened
+            // (promoteHofCallback) carries its own function type, built from
+            // the checker's result: it takes the widened result as well, so a
+            // call through the binding is typed as the closure it calls.
+            const promoted = this.runtimeOptionalBindingTypes.get(symbol);
+            if (promoted?.kind === "func")
+              this.runtimeOptionalBindingTypes.set(symbol, {
+                ...promoted,
+                ret: this.runtimeOptionalFunctionReturnType(node.initializer, promoted.ret),
+              });
+          }
+          if (
+            !node.type &&
+            !hasJsTypeAnnotation(node) &&
+            node.initializer &&
+            ts.isIdentifier(node.initializer)
+          ) {
+            const global = this.globalsBySymbol.get(symbol);
+            const current = global?.type ?? this.mapTypeOf(this.typeOf(node.name));
+            const source = current?.kind === "func" ? signatureOf(node.initializer) : null;
+            if (source && current?.kind === "func") {
+              const promoted: IrType = {
+                ...current,
+                params: source.params
+                  .filter((param) => param.mode !== "dynRest" && param.mode !== "arguments")
+                  .map((param) => param.type),
+                ret: source.returnType,
+              };
+              this.runtimeOptionalBindingTypes.set(symbol, promoted);
+              if (global) global.type = promoted;
+            }
+          }
+          const flowClass = recordFlows.bindingClass(symbol);
+          const fields = settledFields(flowClass, optionalFields.get(symbol));
+          if (!dynamicObjectEntryRows.has(symbol) && !optionalSymbols.has(symbol) && !fields)
+            return;
+          // A checked-dynamic module global (a JavaScript literal holding an
+          // existing checked-dynamic value registers that storage before any
+          // body lowers) already stores undefined natively and carries no
+          // record layout. Promoting it to the checker's narrowed arm would
+          // leave every read above its declaration at a type the storage does
+          // not have, which the backend rejects.
+          const storedGlobal = ts.isIdentifier(node.name)
+            ? this.globalOf(node.name)
+            : this.globalsBySymbol.get(symbol);
+          if (storedGlobal?.type.kind === "dyn") return;
+          const current = this.mapTypeOf(this.typeOf(node.name));
+          if (!current) return;
+          let promoted = dynamicObjectEntryRows.has(symbol) ? DYN : current;
+          if (!dynamicObjectEntryRows.has(symbol) && optionalSymbols.has(symbol))
+            promoted = addUndefined(promoted);
+          if (promoted.kind === "func" && node.initializer && ts.isIdentifier(node.initializer)) {
+            const sourceSig = signatureOf(node.initializer);
+            if (sourceSig) {
+              promoted = {
+                ...promoted,
+                params: sourceSig.params.filter((p) => p.mode !== "dynRest").map((p) => p.type),
+                ret: sourceSig.returnType,
+              };
+            }
+          }
+          if (fields && promoted.kind === "record")
+            promoted = widenRecordFields(promoted, fields, flowClass);
+          if (!typeEquals(promoted, current)) {
             this.runtimeOptionalBindingTypes.set(symbol, promoted);
-            if (global) global.type = promoted;
+            const global = ts.isIdentifier(node.name)
+              ? this.globalOf(node.name)
+              : this.globalsBySymbol.get(symbol);
+            if (global) {
+              global.type = tdzStorage(global, promoted);
+              this.runtimeOptionalGlobals.add(global);
+            }
+          } else if (promoted.kind === "union" && this.armTag(promoted.unionId, UNDEFINED_T) >= 0) {
+            const global = ts.isIdentifier(node.name)
+              ? this.globalOf(node.name)
+              : this.globalsBySymbol.get(symbol);
+            if (global) this.runtimeOptionalGlobals.add(global);
           }
-        }
-        const flowClass = recordFlows.bindingClass(symbol);
-        const fields = settledFields(flowClass, optionalFields.get(symbol));
-        if (!dynamicObjectEntryRows.has(symbol) && !optionalSymbols.has(symbol) && !fields) return;
-        // A checked-dynamic module global (a JavaScript literal holding an
-        // existing checked-dynamic value registers that storage before any
-        // body lowers) already stores undefined natively and carries no
-        // record layout. Promoting it to the checker's narrowed arm would
-        // leave every read above its declaration at a type the storage does
-        // not have, which the backend rejects.
-        const storedGlobal = ts.isIdentifier(node.name)
-          ? this.globalOf(node.name)
-          : this.globalsBySymbol.get(symbol);
-        if (storedGlobal?.type.kind === "dyn") return;
-        const current = this.mapTypeOf(this.typeOf(node.name));
-        if (!current) return;
-        let promoted = dynamicObjectEntryRows.has(symbol) ? DYN : current;
-        if (!dynamicObjectEntryRows.has(symbol) && optionalSymbols.has(symbol))
-          promoted = addUndefined(promoted);
-        if (promoted.kind === "func" && node.initializer && ts.isIdentifier(node.initializer)) {
-          const sourceSig = signatureOf(node.initializer);
-          if (sourceSig) {
-            promoted = {
-              ...promoted,
-              params: sourceSig.params.filter((p) => p.mode !== "dynRest").map((p) => p.type),
-              ret: sourceSig.returnType,
-            };
-          }
-        }
-        if (fields && promoted.kind === "record")
-          promoted = widenRecordFields(promoted, fields, flowClass);
-        if (!typeEquals(promoted, current)) {
-          this.runtimeOptionalBindingTypes.set(symbol, promoted);
-          const global = ts.isIdentifier(node.name)
-            ? this.globalOf(node.name)
-            : this.globalsBySymbol.get(symbol);
-          if (global) {
-            global.type = tdzStorage(global, promoted);
-            this.runtimeOptionalGlobals.add(global);
-          }
-        } else if (promoted.kind === "union" && this.armTag(promoted.unionId, UNDEFINED_T) >= 0) {
-          const global = ts.isIdentifier(node.name)
-            ? this.globalOf(node.name)
-            : this.globalsBySymbol.get(symbol);
-          if (global) this.runtimeOptionalGlobals.add(global);
-        }
-      }, KINDS_VAR_DECL);
+        },
+        KINDS_VAR_DECL,
+      );
     }
 
     for (const symbol of optionalSymbols) this.runtimeOptionalAssignedSymbols.add(symbol);
@@ -18156,7 +18246,7 @@ export class Lowerer {
   /** Writes a `scriptc lowering` line for a pass of reachable emit
    * (SCRIPTC_TIMING=1): the pass's own time. */
   private emitPhase(phase: string, started: number, detail: Record<string, unknown> = {}): void {
-    if (process.env["SCRIPTC_TIMING"] !== "1") return;
+    if (!this.timingEnabled) return;
     const event: Record<string, unknown> = {
       phase,
       phase_ms: Math.round((performance.now() - started) * 10) / 10,
@@ -18542,8 +18632,16 @@ export class Lowerer {
     // program whose finished module gives a function its own.
     const ownCallRefusals = module ? refuseForwardsToOwnCall(this, module) : [];
     for (const diag of ownCallRefusals) this.pushDiag(diag);
+    const finalModule = ownCallRefusals.length > 0 ? null : module;
+    if (finalModule !== null && this.stdlibHooks?.onLoweredProgram !== undefined) {
+      this.stdlibHooks.onLoweredProgram(finalModule, {
+        module: finalModule,
+        shapes: new Map((finalModule.records ?? []).map((r) => [r.id, r] as const)),
+        unions: new Map((finalModule.unions ?? []).map((u) => [u.id, u] as const)),
+      });
+    }
     return {
-      module: ownCallRefusals.length > 0 ? null : module,
+      module: finalModule,
       diagnostics: this.diags,
       runtimeFences: this.runtimeFences,
       stats: this.stats,
@@ -18714,6 +18812,270 @@ export class Lowerer {
     }
     memo.set(name, unit);
     return unit;
+  }
+
+  /** Returns the lazily-constructed plain callback context handed to Layer 3
+   * `stdlibOverrides.hooks`. Never allocates when `stdlibHooks` is unset. */
+  stdlibLoweringContext(): StdlibLoweringContext {
+    if (this.cachedStdlibLoweringCtx !== null) return this.cachedStdlibLoweringCtx;
+    const ctx: StdlibLoweringContext = {
+      lowerExpr: (expr) => this.lowerExpr(expr),
+      lowerExprExpecting: (expr, expected) => this.lowerExprExpecting(expr, expected),
+      mapTypeOf: (node) => this.mapTypeOf(this.typeOf(node)),
+      envValueType: () => this.envValueType(),
+      resolveExportUnit: (modulePath, exportName) =>
+        this.resolveModuleExportUnit(modulePath, exportName),
+      demandUnit: (unitName) => {
+        this.onEdge?.(unitName);
+      },
+    };
+    this.cachedStdlibLoweringCtx = ctx;
+    return ctx;
+  }
+
+  /** Resolves an exported function name from any loaded `moduleOrder` file
+   * into its lowered IR unit name (or null if absent). */
+  resolveModuleExportUnit(modulePath: string, exportName: string): string | null {
+    const wanted = resolve(modulePath);
+    let sf = this.moduleOrder.find((file) => resolve(file.fileName) === wanted);
+    if (sf === undefined) {
+      try {
+        const realWanted = realpathSync(wanted);
+        sf = this.moduleOrder.find((file) => {
+          try {
+            return realpathSync(file.fileName) === realWanted;
+          } catch {
+            return false;
+          }
+        });
+      } catch {
+        // ignore
+      }
+    }
+    if (sf === undefined) return null;
+    const symbol = resolveEntryExportSymbol(this.checker, sf, exportName);
+    if (symbol === null) return null;
+    const direct = this.fnSigsBySymbol.get(symbol)?.name ?? null;
+    if (direct !== null) return direct;
+    for (const declaration of symbol.declarations) {
+      if (!ts.isFunctionDeclaration(declaration)) continue;
+      const declared = declSymbolOf(this, declaration);
+      const unit =
+        declared === undefined ? null : (this.fnSigsBySymbol.get(declared)?.name ?? null);
+      if (unit !== null) return unit;
+    }
+    return null;
+  }
+
+  /** Fires Layer 3 `onEnvAccess` hook if registered. */
+  tryStdlibEnvAccessHook(op: StdlibEnvAccessOp): IrExpr | null {
+    const hook = this.stdlibHooks?.onEnvAccess;
+    if (hook === undefined) return null;
+    return hook(this.stdlibLoweringContext(), op);
+  }
+
+  /** Fires Layer 3 `onMethodCall` and `onBuiltinCall` hooks if registered. */
+  tryStdlibCallHook(expr: ts.CallExpression): IrExpr | null {
+    const hooks = this.stdlibHooks;
+    if (hooks === undefined) return null;
+    if (hooks.onMethodCall === undefined && hooks.onBuiltinCall === undefined) return null;
+    const ctx = this.stdlibLoweringContext();
+    const loc = locOf(expr);
+    if (ts.isPropertyAccessExpression(expr.expression) && !expr.expression.questionDotToken) {
+      const recvNode = expr.expression.expression;
+      const methodName = expr.expression.name.text;
+      const receiverType = this.mapTypeOf(this.typeOf(recvNode));
+      if (hooks.onMethodCall !== undefined) {
+        const res = hooks.onMethodCall(ctx, expr, receiverType, methodName);
+        if (res !== null) return res;
+      }
+      if (hooks.onBuiltinCall !== undefined) {
+        let domain: StdlibBuiltinCallDomain = "other";
+        let calleeName = methodName;
+        if (this.stdlibGlobalMember(expr.expression, "JSON") !== null) {
+          domain = "json";
+          calleeName = `JSON.${methodName}`;
+        } else {
+          const bi = ts.isIdentifier(recvNode) ? this.builtinImportOf(recvNode) : null;
+          if (
+            bi !== null &&
+            (bi.module === "path" || bi.module === "path/posix" || bi.module === "path/win32")
+          ) {
+            domain = "path";
+            calleeName = `path.${methodName}`;
+          } else if (bi !== null && bi.module === "crypto") {
+            domain = "crypto";
+            calleeName = `crypto.${methodName}`;
+          } else if (receiverType?.kind === "string") {
+            domain = "string";
+            calleeName = `String.prototype.${methodName}`;
+          } else if (receiverType?.kind === "bytes") {
+            domain = "typedArray";
+            calleeName = `TypedArray.prototype.${methodName}`;
+          } else if (receiverType?.kind === "array") {
+            domain = "array";
+            calleeName = `Array.prototype.${methodName}`;
+          } else if (receiverType?.kind === "regex") {
+            domain = "regexp";
+            calleeName = `RegExp.prototype.${methodName}`;
+          } else if (receiverType?.kind === "url" || receiverType?.kind === "searchParams") {
+            domain = "url";
+            calleeName = `URL.${methodName}`;
+          } else if (receiverType?.kind === "map") {
+            domain = "map";
+            calleeName = `Map.prototype.${methodName}`;
+          } else if (receiverType?.kind === "set") {
+            domain = "set";
+            calleeName = `Set.prototype.${methodName}`;
+          }
+        }
+        const info: StdlibBuiltinCallInfo = {
+          domain,
+          calleeName,
+          receiverNode: recvNode,
+          receiverType,
+          methodName,
+          argTypes: expr.arguments.nodes.map((a) => this.mapTypeOf(this.typeOf(a))),
+          loc,
+        };
+        const res = hooks.onBuiltinCall(ctx, expr, info);
+        if (res !== null) return res;
+      }
+      return null;
+    }
+    if (hooks.onBuiltinCall !== undefined) {
+      const bi = ts.isIdentifier(expr.expression) ? this.builtinImportOf(expr.expression) : null;
+      let domain: StdlibBuiltinCallDomain = "other";
+      let calleeName = ts.isIdentifier(expr.expression) ? expr.expression.text : "";
+      if (bi !== null) {
+        if (bi.module === "path" || bi.module === "path/posix" || bi.module === "path/win32") {
+          domain = "path";
+          calleeName = `path.${bi.member ?? ""}`;
+        } else if (bi.module === "crypto") {
+          domain = "crypto";
+          calleeName = `crypto.${bi.member ?? ""}`;
+        }
+      }
+      const info: StdlibBuiltinCallInfo = {
+        domain,
+        calleeName,
+        receiverType: null,
+        argTypes: expr.arguments.nodes.map((a) => this.mapTypeOf(this.typeOf(a))),
+        loc,
+      };
+      return hooks.onBuiltinCall(ctx, expr, info);
+    }
+    return null;
+  }
+
+  /** Resolves compile-time `stdlibOverrides.env.modulePath` exports
+   * (`envGet`, `envSet`, `envUnset`, `envPairs` or custom names) into their
+   * lowered unit names. */
+  private resolveStdlibEnvOverrides(): {
+    sourceFile: ts.SourceFile;
+    targets: Map<IrLibFn, string>;
+  } | null {
+    const env = this.stdlibOverrides?.env;
+    if (env?.modulePath === undefined || env.modulePath === "") return null;
+    const wanted = resolve(env.modulePath);
+    let sf = this.moduleOrder.find((file) => resolve(file.fileName) === wanted);
+    if (sf === undefined) {
+      try {
+        const realWanted = realpathSync(wanted);
+        sf = this.moduleOrder.find((file) => {
+          try {
+            return realpathSync(file.fileName) === realWanted;
+          } catch {
+            return false;
+          }
+        });
+      } catch {
+        // ignore
+      }
+    }
+    if (sf === undefined) {
+      throw new InternalCompilerError(
+        `stdlibOverrides.env.modulePath was not loaded in the TypeScript program: ${env.modulePath}`,
+      );
+    }
+    const resolveExportUnit = (exportName: string): string | null => {
+      const symbol = resolveEntryExportSymbol(this.checker, sf!, exportName);
+      if (symbol === null) return null;
+      const direct = this.fnSigsBySymbol.get(symbol)?.name ?? null;
+      if (direct !== null) return direct;
+      for (const declaration of symbol.declarations) {
+        if (!ts.isFunctionDeclaration(declaration)) continue;
+        const declared = declSymbolOf(this, declaration);
+        const unit =
+          declared === undefined ? null : (this.fnSigsBySymbol.get(declared)?.name ?? null);
+        if (unit !== null) return unit;
+      }
+      return null;
+    };
+    const targets = new Map<IrLibFn, string>();
+    const entries: readonly (readonly [IrLibFn, string, boolean])[] = [
+      ["process.envGet", env.exports?.get ?? "envGet", env.exports?.get !== undefined],
+      ["process.envSet", env.exports?.set ?? "envSet", env.exports?.set !== undefined],
+      ["process.envUnset", env.exports?.unset ?? "envUnset", env.exports?.unset !== undefined],
+      ["process.envPairs", env.exports?.pairs ?? "envPairs", env.exports?.pairs !== undefined],
+    ];
+    for (const [libFn, exportName, explicit] of entries) {
+      const unit = resolveExportUnit(exportName);
+      if (unit !== null) {
+        targets.set(libFn, unit);
+      } else if (explicit) {
+        throw new InternalCompilerError(
+          `stdlibOverrides.env export '${exportName}' not found as a function in ${sf.fileName}`,
+        );
+      }
+    }
+    return targets.size > 0 ? { sourceFile: sf, targets } : null;
+  }
+
+  /** Verifies that each resolved `stdlibOverrides.env` function has the exact
+   * IR signature expected by the `process.env*` libCall it replaces. */
+  private validateStdlibEnvOverrides(
+    functions: readonly IrFunction[],
+    targets: ReadonlyMap<IrLibFn, string>,
+  ): void {
+    const byName = new Map(functions.map((fn) => [fn.name, fn] as const));
+    const envVal = this.envValueType();
+    for (const [libFn, unitName] of targets) {
+      const fn = byName.get(unitName);
+      if (fn === undefined) {
+        throw new InternalCompilerError(
+          `stdlibOverrides.env target function '${unitName}' for ${libFn} was not lowered`,
+        );
+      }
+      let ok = false;
+      if (libFn === "process.envGet") {
+        ok =
+          fn.params.length === 1 &&
+          fn.params[0]!.type.kind === "string" &&
+          typeEquals(fn.returnType, envVal);
+      } else if (libFn === "process.envSet") {
+        ok =
+          fn.params.length === 2 &&
+          fn.params[0]!.type.kind === "string" &&
+          fn.params[1]!.type.kind === "string" &&
+          fn.returnType.kind === "void";
+      } else if (libFn === "process.envUnset") {
+        ok =
+          fn.params.length === 1 &&
+          fn.params[0]!.type.kind === "string" &&
+          fn.returnType.kind === "void";
+      } else if (libFn === "process.envPairs") {
+        ok =
+          fn.params.length === 0 &&
+          fn.returnType.kind === "array" &&
+          fn.returnType.elem.kind === "string";
+      }
+      if (!ok) {
+        throw new InternalCompilerError(
+          `stdlibOverrides.env function '${unitName}' has incompatible signature for ${libFn}`,
+        );
+      }
+    }
   }
 
   /** One answer per root name: a pass builds its own Lowerer, and the
@@ -19359,7 +19721,7 @@ export class Lowerer {
     ]);
     const rootWaveStarted = performance.now();
     const slowInits: { file: string; ms: number; stmts: number }[] = [];
-    const rwTiming = process.env["SCRIPTC_TIMING"] === "1";
+    const rwTiming = this.timingEnabled;
     parts.forEach((fp, index) => {
       this.settleStreamRequest();
       const tf0 = rwTiming ? performance.now() : 0;
@@ -19376,7 +19738,8 @@ export class Lowerer {
       );
       if (rwTiming) {
         const ms = performance.now() - tf0;
-        if (ms >= 200) slowInits.push({ file: fp.sf.fileName, ms: Math.round(ms), stmts: fp.topStmts.length });
+        if (ms >= 200)
+          slowInits.push({ file: fp.sf.fileName, ms: Math.round(ms), stmts: fp.topStmts.length });
       }
     });
     if (rwTiming && slowInits.length > 0) {
@@ -19394,6 +19757,10 @@ export class Lowerer {
     for (const root of extraRoots ?? []) {
       const unit = this.libExportUnit(root);
       if (unit !== null) rootEdge?.(unit);
+    }
+    const envOverride = this.resolveStdlibEnvOverrides();
+    if (envOverride !== null) {
+      for (const unit of envOverride.targets.values()) rootEdge?.(unit);
     }
     const shuffle = lowerShuffle();
     const lowerUnitBody = (name: string): IrFunction | null => {
@@ -19686,16 +20053,16 @@ export class Lowerer {
       // A shard's producer pass reads the plan's records and must not
       // replace them with its own.
       if (!this.reuseReadOnly) reuse.finish();
-      if (process.env["SCRIPTC_TIMING"] === "1")
+      if (this.timingEnabled)
         process.stderr.write(
           `scriptc lowering ${JSON.stringify({ phase: "unit-reuse", ...timingProcessMetrics(), ...reuse.stats })}\n`,
         );
     }
-    if (recorded !== null && process.env["SCRIPTC_TIMING"] === "1")
+    if (recorded !== null && this.timingEnabled)
       process.stderr.write(
         `scriptc lowering ${JSON.stringify({ phase: "unit-records", ...timingProcessMetrics(), ...recorded })}\n`,
       );
-    if (shardRetention !== null && process.env["SCRIPTC_TIMING"] === "1")
+    if (shardRetention !== null && this.timingEnabled)
       process.stderr.write(
         `scriptc lowering ${JSON.stringify({ phase: "unit-shards", ...timingProcessMetrics(), ...shardRetention.stats() })}\n`,
       );
@@ -19749,6 +20116,10 @@ export class Lowerer {
     // (static-protocol-fallbacks.ts). A library's callers are outside the
     // program, so its fallbacks stay.
     if (extraRoots === undefined) retireStaticProtocolFallbacks(functions, this);
+    if (envOverride !== null) {
+      this.validateStdlibEnvOverrides(functions, envOverride.targets);
+      rewriteStdlibEnvLibCalls(functions, envOverride.targets, envOverride.sourceFile.fileName);
+    }
     if (this.regexGroupResults) for (const fn of functions) foldRegexSpanReads(this, fn);
     // The worklist can leave a virtual site with a single implementation.
     // Devirtualize after construction/override reachability has settled.

@@ -320,7 +320,7 @@ export function lowerDOMExceptionStaticProperty(
   expr: ts.PropertyAccessExpression,
 ): IrExpr | null {
   const member = lowerer.stdlibGlobalMember(expr, "DOMException");
-  if (process.env.SCRIPTC_DBG_DOMEX) console.error("[dbg domex]", expr.getText(), member);
+  if (lowerer.debugDomException) console.error("[dbg domex]", expr.getText(), member);
   if (member === null) return null;
   const value = own(DOM_EXCEPTION_CODES, member);
   if (value === undefined) return null;

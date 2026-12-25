@@ -19,6 +19,7 @@ import {
   type ForkPrimitives,
   lowRegionTarget,
 } from "../backend/llvm/emitter.js";
+import { stdlibOverrideLibSymbols } from "../stdlib-overrides.js";
 import { initBodySymbols } from "../backend/llvm/emit-module.js";
 import { moduleLibAsyncSurface } from "../library/ir-policy.js";
 import { inlineRcOption } from "../backend/llvm/shapes.js";
@@ -889,6 +890,9 @@ export function prepareNativeExecutable(
           ...(options.facts !== undefined ? { facts: options.facts } : {}),
           ...(options.requireProofs === true || options.facts !== undefined
             ? { requireProofs: true }
+            : {}),
+          ...(stdlibOverrideLibSymbols(options.stdlibOverrides) !== undefined
+            ? { stdlibLibSymbols: stdlibOverrideLibSymbols(options.stdlibOverrides)! }
             : {}),
         });
   timing("llvm-emit");

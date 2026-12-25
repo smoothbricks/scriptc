@@ -713,3 +713,31 @@ export function hostOperation(name, payload) {
     return Promise.reject(error);
   }
 }
+
+export function rawEnvGet(name) {
+  return process.env[name];
+}
+
+export function rawEnvSet(name, value) {
+  process.env[name] = value;
+}
+
+export function rawEnvUnset(name) {
+  delete process.env[name];
+}
+
+export function rawEnvPairs() {
+  const out = [];
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined) out.push(k, v);
+  }
+  return out;
+}
+
+export function rawJsonParse(text) {
+  return JSON.parse(text);
+}
+
+export function rawJsonStringify(value, replacer, space) {
+  return JSON.stringify(value, replacer, space);
+}

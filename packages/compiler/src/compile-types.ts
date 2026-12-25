@@ -12,6 +12,28 @@ import type { TierMode } from "./frontend/tier-analysis.js";
 import type { NodeIslandOptions } from "./node-islands/policy.js";
 import type { Defines } from "./frontend/defines.js";
 import type { ProvenFacts } from "./contracts/facts.js";
+import type {
+  StdlibBuiltinCallDomain,
+  StdlibBuiltinCallInfo,
+  StdlibBuiltinOverride,
+  StdlibEnvAccessOp,
+  StdlibEnvOverride,
+  StdlibIrPassContext,
+  StdlibLoweringContext,
+  StdlibLoweringHooks,
+  StdlibOverrides,
+} from "./stdlib-overrides.js";
+export type {
+  StdlibBuiltinCallDomain,
+  StdlibBuiltinCallInfo,
+  StdlibBuiltinOverride,
+  StdlibEnvAccessOp,
+  StdlibEnvOverride,
+  StdlibIrPassContext,
+  StdlibLoweringContext,
+  StdlibLoweringHooks,
+  StdlibOverrides,
+};
 
 export type CompileOutputKind = "ir" | "llvm" | "asm" | "obj" | "wasm" | "exe";
 
@@ -229,6 +251,10 @@ export interface CompileBaseOptions {
    * multiple of 65536 and at most 4294967296 (4 GiB). Valid only for
    * WebAssembly builds. */
   wasmMaxMemory?: number;
+  /** Compile-time stdlib override hooks (`process.env`, `json`, `path`, and
+   * direct `IrLibFn` -> LLVM symbol remapping). Zero runtime vtable or
+   * indirection; replacement modules compile as regular STS IR. */
+  stdlibOverrides?: StdlibOverrides;
   /** Explicit opt-out allowing unverified `@checkfree` annotations when no
    * facts are given. */
   allowUnverifiedCheckFree?: boolean;

@@ -54,4 +54,10 @@ export const processNeverThrow: readonly IrLibFn[] = [
   // list and the list grows with realloc, whose failure ends the process. The
   // callback runs when a chunk arrives, not in this call.
   "stdin.onDataDyn",
+  // Direct OS environment primitives (@scriptc/experimental rawEnv*): plain
+  // getenv/setenv/unsetenv/environ reads and writes with string arguments.
+  "process.envRawGet",
+  "process.envRawSet",
+  "process.envRawUnset",
+  "process.envRawPairs",
 ];

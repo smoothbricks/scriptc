@@ -14858,6 +14858,13 @@ function lowerUtf8StreamNew(lowerer: Lowerer, expr: ts.NewExpression, loc: SrcLo
 
 export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
   const loc = locOf(expr);
+  if (lowerer.stdlibHooks?.onNewExpr !== undefined) {
+    const typeArgs = (expr.typeArguments?.nodes ?? []).map((t) =>
+      lowerer.mapTypeOf(lowerer.checker.getTypeFromTypeNode(t)),
+    );
+    const hooked = lowerer.stdlibHooks.onNewExpr(lowerer.stdlibLoweringContext(), expr, typeArgs);
+    if (hooked !== null) return hooked;
+  }
   // Constructing a Node 24 global the native runtime does not provide
   // (WebSocket, FormData, …): the value a read answers refuses construction
   // (host-global-values.ts), so the construction is that refusal — SC2020,

@@ -1373,7 +1373,7 @@ export function emitGenericLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
   }
   // queueMicrotask's checked-dynamic form carries the AsyncLocalStorage
   // context like the static one (lib-process.ts).
-  const sym =
+  const baseSym =
     mockTimerSym(host, e) ??
     (e.fn === "timers.queueMicrotaskDyn" && host.schedulesInContext
       ? "scr_queue_microtask_dyn_als"
@@ -1398,6 +1398,7 @@ export function emitGenericLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
                     host.sloppyDynWrites.has(`${e.loc.file}\0${e.loc.start}\0${e.loc.end}`)
                   ? `${LIB_FN_SYMS[e.fn]}_sloppy`
                   : LIB_FN_SYMS[e.fn]);
+  const sym = baseSym !== undefined ? host.libSym(e.fn, baseSym) : undefined;
   if (sym === undefined) throw new LlvmUnsupportedError(`libCall:${e.fn}`, e.loc);
   // The runtime's Date functions take and answer time values: a Date
   // operand passes its time value, read at once from the borrowed object,
@@ -1792,7 +1793,11 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
     const sym = host.internBigIntLiteral(e.args[0].value);
     if (sym) return host.own({ name: host.retainFrame(sym, e.type), type: e.type });
   }
-  if (e.fn === "posix.monotonicNs" || e.fn === "posix.pipeCloexecRaw" || e.fn === "posix.openptRaw") {
+  if (
+    e.fn === "posix.monotonicNs" ||
+    e.fn === "posix.pipeCloexecRaw" ||
+    e.fn === "posix.openptRaw"
+  ) {
     const sym = LIB_FN_SYMS[e.fn]!;
     host.declare(`declare i64 @${sym}()`);
     const t = host.B.tmp();

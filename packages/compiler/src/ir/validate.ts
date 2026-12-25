@@ -5297,7 +5297,7 @@ function validateFunction(
       }
       return true;
     }
-    if (e.fn === "process.envGet" || e.fn === "process.envGetDyn") {
+    if (e.fn === "process.envGet" || e.fn === "process.envGetDyn" || e.fn === "process.envRawGet") {
       // Result is the module's interned `string | undefined` union.
       const def = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
       const ok =
@@ -5306,7 +5306,7 @@ function validateFunction(
         def.arms[0]!.kind === "string" &&
         def.arms[1]!.kind === "undefinedT";
       if (!ok) {
-        err(`libCall process.envGet must return the 'string | undefined' union`, e.loc);
+        err(`libCall ${e.fn} must return the 'string | undefined' union`, e.loc);
       }
       return true;
     }

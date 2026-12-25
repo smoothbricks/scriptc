@@ -15,6 +15,8 @@ export interface NodeProgramLoadOptions {
   npmStatic?: Iterable<string>;
   externalTypes?: ReadonlyMap<string, string> | Readonly<Record<string, string>> | undefined;
   define?: Defines | undefined;
+  extraRoots?: readonly string[] | undefined;
+  moduleRedirects?: Readonly<Record<string, string>> | undefined;
 }
 
 function serviceOptions(options: NodeProgramLoadOptions | undefined) {
@@ -25,6 +27,10 @@ function serviceOptions(options: NodeProgramLoadOptions | undefined) {
         ? [...options.externalTypes]
         : Object.entries(options?.externalTypes ?? {}),
     define: options?.define,
+    ...(options?.extraRoots !== undefined && options.extraRoots.length > 0
+      ? { extraRoots: options.extraRoots }
+      : {}),
+    ...(options?.moduleRedirects !== undefined ? { moduleRedirects: options.moduleRedirects } : {}),
   };
 }
 

@@ -215,6 +215,11 @@ export function planShapeOverlay(
 ): ShapeOverlayPlan {
   // Debugging: SCRIPTC_DEBUG_SHAPE_FIELD=name prints that field's values per atom.
   const debugField = process.env["SCRIPTC_DEBUG_SHAPE_FIELD"];
+  const allowCrossFile = process.env["SCRIPTC_SHAPE_CROSS_FILE"] !== "0";
+  const overlayWhy = process.env["SCRIPTC_DEBUG_SHAPE_OVERLAY_WHY"];
+  const overlayMemberFunctions = process.env["SCRIPTC_SHAPE_MEMBER_FUNCTIONS"] !== "0";
+  const overlayModuleVars = process.env["SCRIPTC_SHAPE_OVERLAY_MODULE_VARS"] === "1";
+  const overlayOnly = process.env["SCRIPTC_SHAPE_OVERLAY_ONLY"];
   if (debugField !== undefined)
     for (const [atom, fields] of analysis.fields) {
       const id = fields.get(debugField);
@@ -353,7 +358,7 @@ export function planShapeOverlay(
       if (decl.getSourceFile() !== sf) {
         const other = decl.getSourceFile();
         if (
-          process.env["SCRIPTC_SHAPE_CROSS_FILE"] === "0" ||
+          !allowCrossFile ||
           own === undefined ||
           !ts.isClassDeclaration(decl) ||
           decl.parent !== other ||
@@ -831,14 +836,13 @@ export function planShapeOverlay(
       if (!ts.isConstructorDeclaration(fn) && !constructed.has(fn) && !doc.returns) {
         const ret = returnValues(fn);
         const t = ret !== undefined && ret.size > 0 ? typeOf(ret, false, 0) : null;
-        const why = process.env["SCRIPTC_DEBUG_SHAPE_OVERLAY_WHY"];
         if (
-          why !== undefined &&
+          overlayWhy !== undefined &&
           t === null &&
           ret !== undefined &&
           ts.isMethodDeclaration(fn) &&
           ts.isIdentifier(fn.name) &&
-          fn.name.text === why
+          fn.name.text === overlayWhy
         )
           process.stderr.write(
             `[shape-overlay-why] ${fn.name.text}: ${[...ret].map((a) => `${a.kind}:${a.label}${analysis.escaped.has(a) ? "(escaped)" : ""}`).join(" | ")}\n`,
@@ -972,7 +976,7 @@ export function planShapeOverlay(
         ts.isConstructorDeclaration(node) ||
         ts.isFunctionDeclaration(node) ||
         // Functions stored as object members (`run: function (…) {…}`).
-        (process.env["SCRIPTC_SHAPE_MEMBER_FUNCTIONS"] !== "0" &&
+        (overlayMemberFunctions &&
           ts.isFunctionExpression(node) &&
           node.parent !== undefined &&
           ts.isPropertyAssignment(node.parent) &&
@@ -1018,10 +1022,7 @@ export function planShapeOverlay(
       // `const a = {…}, b = {…}` would otherwise see a record while the
       // lowering kept that binding dynamic, a copy of it.
       const moduleLevel = node.parent === sf;
-      if (
-        ts.isVariableStatement(node) &&
-        (!moduleLevel || programFile || process.env["SCRIPTC_SHAPE_OVERLAY_MODULE_VARS"] === "1")
-      ) {
+      if (ts.isVariableStatement(node) && (!moduleLevel || programFile || overlayModuleVars)) {
         const declarations = node.declarationList.declarations.nodes;
         for (const d of declarations) {
           const init = d.initializer;
@@ -1036,7 +1037,7 @@ export function planShapeOverlay(
           // as the checker reads it: the later ones have their own trivia.
           const documented = d === declarations[0] ? packageDocOf(node).type : declTypeDoc(d, sf);
           const t = typeOf(analysis.declValues(d), false, 0);
-          if (process.env["SCRIPTC_DEBUG_SHAPE_OVERLAY_WHY"] === d.name.text)
+          if (overlayWhy !== undefined && overlayWhy === d.name.text)
             process.stderr.write(
               `[shape-overlay-why] ${d.name.text}@${sf.getLineAndCharacterOfPosition(ts.tokenStartOfNode(d)).line + 1}: ${t} <- ${[...analysis.declValues(d)].map((a) => `${a.kind}:${a.label}`).join(" | ")}\n`,
             );
@@ -1160,9 +1161,8 @@ export function planShapeOverlay(
     }
     // Debugging: SCRIPTC_SHAPE_OVERLAY_ONLY=a-b keeps the annotations
     // numbered a..b (program order across files), to bisect a miscompile.
-    const only = process.env["SCRIPTC_SHAPE_OVERLAY_ONLY"];
-    if (only !== undefined) {
-      const [lo, hi] = only.split("-").map(Number) as [number, number];
+    if (overlayOnly !== undefined) {
+      const [lo, hi] = overlayOnly.split("-").map(Number) as [number, number];
       edits.sort((a, b) => a.pos - b.pos);
       const kept = edits.filter(() => {
         const n = debugIndex++;

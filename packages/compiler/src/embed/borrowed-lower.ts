@@ -13,6 +13,7 @@ import { borrowTs7Program } from "../frontend/ts7/program-host.js";
 import { borrowFrontend, runFrontend, type ProgramLoader } from "../frontend/pipeline.js";
 import { borrowModuleResolution, type BorrowedModuleResolver } from "../frontend/program.js";
 import { setNpmStaticPackages, setProgramDefines } from "../frontend/npm-static.js";
+import { setStdlibModuleRedirects } from "../frontend/builtin-modules.js";
 import { setProjectPathMappings, setProjectRealm } from "../frontend/resolve.js";
 import { resetShapeOverlay } from "../frontend/shape-inference/index.js";
 import { configurePackageShims } from "../frontend/package-shims.js";
@@ -24,6 +25,11 @@ import { FrontendServices } from "../frontend/services.js";
 import { validateModule } from "../ir/validate.js";
 import { checkContracts, keepsColumnLists } from "../contracts/check.js";
 import { emitLlvmModuleParts, lowRegionTarget } from "../backend/llvm/emitter.js";
+import {
+  stdlibOverrideLibSymbols,
+  stdlibOverridesCacheKey,
+  type StdlibOverrides,
+} from "../stdlib-overrides.js";
 import { directoryUnitStore, unitReuseEnabled } from "../frontend/lowering/unit-reuse.js";
 import { IR_VERSION } from "../ir/serialize.js";
 import { initBodySymbols } from "../backend/llvm/emit-module.js";
@@ -94,6 +100,7 @@ interface EmbedLowerRequest {
   readonly ffiProfilePath: string;
   readonly declarationRoot?: string;
   readonly define?: Readonly<Record<string, string>>;
+  readonly stdlibOverrides?: StdlibOverrides;
   readonly emitWorkers?: number;
 }
 
@@ -750,6 +757,7 @@ export function scriptcEmbedLowerBorrowed(
         return program.getSourceFile(resolved) ?? null;
       };
       const hasDefines = req.define !== undefined && Object.keys(req.define).length > 0;
+      setStdlibModuleRedirects(req.stdlibOverrides?.modules);
       const tFe0 = Date.now();
       const fe = hasDefines
         ? (() => {
@@ -807,7 +815,11 @@ export function scriptcEmbedLowerBorrowed(
       try {
         const tLower0 = Date.now();
         if (fe.preflight.length > 0) {
-          return setEmbedScrDiagnostics(fe.preflight, undefined, (f) => program.getSourceFile(f)?.text);
+          return setEmbedScrDiagnostics(
+            fe.preflight,
+            undefined,
+            (f) => program.getSourceFile(f)?.text,
+          );
         }
         let initialStreamMode: "general" | "dyn" | undefined;
         for (const text of fe.sourceTexts().values()) {
@@ -853,6 +865,7 @@ export function scriptcEmbedLowerBorrowed(
                 targetPlatform: target.platform,
                 ffi: ffiFuncs ?? null,
                 define: req.define ?? null,
+                stdlibOverrides: stdlibOverridesCacheKey(req.stdlibOverrides) ?? null,
                 proofsRequired: provenFacts !== undefined,
                 compiler: execId,
               }),
@@ -871,13 +884,18 @@ export function scriptcEmbedLowerBorrowed(
             ...(req.define !== undefined && Object.keys(req.define).length > 0
               ? { define: req.define }
               : {}),
+            ...(req.stdlibOverrides !== undefined ? { stdlibOverrides: req.stdlibOverrides } : {}),
             tierMode: "static-only",
           },
           (m) => validateModule(m).length === 0,
         );
         const tVal0 = Date.now();
         if (lowered.module === null) {
-          return setEmbedScrDiagnostics(lowered.diagnostics, fe.sourceTexts(), (f) => program.getSourceFile(f)?.text);
+          return setEmbedScrDiagnostics(
+            lowered.diagnostics,
+            fe.sourceTexts(),
+            (f) => program.getSourceFile(f)?.text,
+          );
         }
         const validation = validateModule(lowered.module);
         if (validation.length > 0) {
@@ -894,7 +912,12 @@ export function scriptcEmbedLowerBorrowed(
             requireProofs: proofsRequired,
           });
           if (checked.diagnostics.length > 0) {
-            return setEmbedScrDiagnostics(checked.diagnostics, sourceTexts, (f) => program.getSourceFile(f)?.text, lowered.module.writtenSources);
+            return setEmbedScrDiagnostics(
+              checked.diagnostics,
+              sourceTexts,
+              (f) => program.getSourceFile(f)?.text,
+              lowered.module.writtenSources,
+            );
           }
           if (checked.contracts) lowered.module.contracts = checked.contracts;
         }
@@ -933,8 +956,10 @@ export function scriptcEmbedLowerBorrowed(
               );
             }
           : undefined;
+        const stdlibLibSymbols = stdlibOverrideLibSymbols(req.stdlibOverrides);
         const parts = emitLlvmModuleParts(lowered.module, {
           ...(emitTiming !== undefined ? { timing: emitTiming } : {}),
+          ...(stdlibLibSymbols !== undefined ? { stdlibLibSymbols } : {}),
           targetTriple: target.llvmTriple,
           pointerBits: target.pointerBits,
           wasi: isWasm,

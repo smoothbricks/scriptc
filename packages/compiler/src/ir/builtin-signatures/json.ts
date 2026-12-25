@@ -8,4 +8,6 @@ export const jsonSignatures = defineLibFnSignatures({
   "json.stringifyReplacer": { argTypes: [DYN, DYN, STRING], result: DYN },
   "json.stringifyArrayReplacer": { argTypes: [DYN, DYN, STRING], result: DYN },
   "json.stringifyValue": { argTypes: [DYN, DYN, DYN], result: DYN },
+  "json.rawParse": { argTypes: [STRING], result: DYN },
+  "json.rawStringify": { argTypes: [DYN, DYN, DYN], result: DYN },
 });

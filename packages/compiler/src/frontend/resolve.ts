@@ -16,6 +16,7 @@
 
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { compilerOwnedFileName } from "./dts-paths.js";
+import { stdlibModuleRedirectFor } from "./builtin-modules.js";
 import {
   isNpmStaticPackage,
   npmStaticActive,
@@ -871,6 +872,20 @@ export function resolveProjectModule(
   specifier: string,
   kind: "import" | "require" = "import",
 ): string | null {
+  const redirected = stdlibModuleRedirectFor(specifier);
+  if (redirected !== null) {
+    if (isRelativeSpecifier(redirected) || isAbsolute(redirected)) {
+      const abs = resolve(redirected);
+      if (resolve(fromFile) !== abs) return resolveRelativeModule(fromFile, abs) ?? abs;
+    } else if (redirected !== specifier) {
+      return (
+        resolveProjectImport(fromFile, redirected, kind) ??
+        resolveWorkspaceSourceModule(fromFile, redirected)?.typesFile ??
+        resolveBareModule(fromFile, redirected, undefined, kind)?.typesFile ??
+        null
+      );
+    }
+  }
   if (isRelativeSpecifier(specifier) || isAbsolute(specifier)) {
     // A bundled copy's forwarder (a virtual declaration module) answers
     // the shim it forwards to.

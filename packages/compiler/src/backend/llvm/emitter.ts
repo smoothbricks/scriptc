@@ -439,6 +439,7 @@ import {
 } from "./frame-positions.js";
 import { emitStreamLibCall } from "./lib-stream.js";
 import { emitNetworkHttpLibCall } from "./lib-network.js";
+import { STDLIB_RAW_BYPASS_LIB_FNS } from "../../stdlib-overrides.js";
 import {
   emitAssertInspectLibCall,
   emitIoLibCall,
@@ -831,6 +832,9 @@ export interface LlvmTargetOptions {
    * (`--stdout-buffering`). Executables only; the runtime's weak default
    * keeps the per-call policy. */
   stdoutBuffering?: boolean;
+  /** Compile-time LLVM symbol overrides keyed by `IrLibFn`
+   * (stdlib-overrides.ts). Raw OS env primitives always bypass this map. */
+  stdlibLibSymbols?: ReadonlyMap<string, string>;
   /** The files of the program's Node island module tree, in manifest order
    * (node-islands/modules.ts), when the executable carries the tree. */
   nodeIslandModuleData?: Uint8Array;
@@ -1147,8 +1151,8 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                                 ),
                                 nodes,
                               ),
-                          ),
-                          nodes,
+                            ),
+                            nodes,
                           ),
                           nodes,
                         ),
@@ -1661,6 +1665,8 @@ export class LlEmitter {
    * 32-bit references (LlClassMeta.compressed):
    * loadField/loadRef decode them and storeField/storeRef encode them. */
   readonly compressedFieldPtrs = new Set<string>();
+  /** Compile-time LLVM symbol overrides keyed by `IrLibFn`. */
+  readonly stdlibLibSymbols: ReadonlyMap<string, string> | null;
   /** The window base that 32-bit references are offsets from (classes.ts
    * compactRefBaseOf): 0 unless the low region applies on a target that
    * places the window at a base. */
@@ -1677,6 +1683,13 @@ export class LlEmitter {
    * reference block (scr_sa_require_window), and ends the process when it
    * cannot, rather than hand out an address a field would truncate. */
   windowRefs = false;
+
+  /** Resolves the LLVM runtime symbol for `fn`, applying any compile-time
+   * `stdlibLibSymbols` override except on raw OS env primitives. */
+  libSym(fn: string, fallback: string): string {
+    if (this.stdlibLibSymbols === null || STDLIB_RAW_BYPASS_LIB_FNS.has(fn)) return fallback;
+    return this.stdlibLibSymbols.get(fn) ?? fallback;
+  }
 
   /** Native class fields with different property names cannot occupy the
    * same slot of one object. Inherited views of the same property share a
@@ -3193,6 +3206,10 @@ export class LlEmitter {
     this.emitLibraryIdentity = options.emitLibraryIdentity !== false;
     this.runtimeAbiMarker = options.runtimeAbiMarker === true;
     this.keepExports = options.keepExports === true;
+    this.stdlibLibSymbols =
+      options.stdlibLibSymbols !== undefined && options.stdlibLibSymbols.size > 0
+        ? options.stdlibLibSymbols
+        : null;
     this.ltoExports = options.ltoExports === true;
     this.wasmFreestanding = options.wasmFreestanding === true;
     this.exportInit = options.exportInit ?? null;

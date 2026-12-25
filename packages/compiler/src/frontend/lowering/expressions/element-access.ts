@@ -783,12 +783,25 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
   // lower to the ONE process.envGet intrinsic. The read narrows like any
   // union-typed expression when the checker narrowed this occurrence.
   if (lowerer.isProcessEnv(expr.expression)) {
+    const loc = locOf(expr);
+    if (lowerer.stdlibHooks?.onEnvAccess !== undefined) {
+      const hooked = lowerer.tryStdlibEnvAccessHook({
+        kind: "get",
+        node: expr,
+        keyNode: expr.argumentExpression,
+        ...(ts.isStringLiteral(expr.argumentExpression)
+          ? { keyLiteral: expr.argumentExpression.text }
+          : {}),
+        loc,
+      });
+      if (hooked !== null) return lowerer.maybeNarrow(hooked, expr);
+    }
     const get: IrExpr = {
       kind: "libCall",
       fn: envGetFn(lowerer, expr.argumentExpression),
       args: [envKeyArg(lowerer, expr.argumentExpression)],
       type: lowerer.envValueType(),
-      loc: locOf(expr),
+      loc,
     };
     return lowerer.maybeNarrow(get, expr);
   }
@@ -3616,6 +3629,19 @@ export function lowerElementWrite(lowerer: Lowerer, expr: ts.BinaryExpression): 
   ) {
     const loc = locOf(expr);
     refuseDefinedEnvKey(lowerer, target.argumentExpression, target);
+    if (lowerer.stdlibHooks?.onEnvAccess !== undefined) {
+      const hooked = lowerer.tryStdlibEnvAccessHook({
+        kind: "set",
+        node: expr,
+        keyNode: target.argumentExpression,
+        ...(ts.isStringLiteral(target.argumentExpression)
+          ? { keyLiteral: target.argumentExpression.text }
+          : {}),
+        valueNode: expr.right,
+        loc,
+      });
+      if (hooked !== null) return { kind: "exprStmt", expr: hooked, loc };
+    }
     // Node's env proxy ToStrings the key and the value (a Symbol on
     // either side throws); string keys and values keep the fast setenv.
     if (envKeyIsString(lowerer, target.argumentExpression)) {

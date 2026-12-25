@@ -220,6 +220,15 @@ export const processSignatures = defineLibFnSignatures({
    * into a fresh `{ [k: string]: string | undefined }` record). Fresh +1
    * array; never throws. */
   "process.envPairs": { argTypes: [], result: arrayOf(STRING) },
+  /** Raw OS environment primitives exposed via `@scriptc/experimental`
+   * (`rawEnvGet` / `rawEnvSet` / `rawEnvUnset` / `rawEnvPairs`). Always emit
+   * the underlying runtime `scr_env_*` symbols directly, bypassing
+   * `stdlibOverrides.env` so custom STS env implementations can bootstrap
+   * from and write through to OS `environ` without recursion. */
+  "process.envRawGet": { argTypes: [STRING], result: VOID },
+  "process.envRawSet": { argTypes: [STRING, STRING], result: VOID },
+  "process.envRawUnset": { argTypes: [STRING], result: VOID },
+  "process.envRawPairs": { argTypes: [], result: arrayOf(STRING) },
   "process.exit": { argTypes: [F64], result: VOID },
   /** process.abort(): settles stdout, then raises SIGABRT with the default
    * disposition (Node's dump names its own frames, so the compiled binary

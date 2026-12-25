@@ -11992,6 +11992,24 @@ function lowerDeleteStatement(lowerer: Lowerer, expr: ts.DeleteExpression): IrSt
   ) {
     if (ts.isElementAccessExpression(target))
       refuseDefinedEnvKey(lowerer, target.argumentExpression, target);
+    if (lowerer.stdlibHooks?.onEnvAccess !== undefined) {
+      const keyNode = ts.isPropertyAccessExpression(target)
+        ? target.name
+        : target.argumentExpression;
+      const keyLiteral = ts.isPropertyAccessExpression(target)
+        ? target.name.text
+        : ts.isStringLiteral(target.argumentExpression)
+          ? target.argumentExpression.text
+          : undefined;
+      const hooked = lowerer.tryStdlibEnvAccessHook({
+        kind: "unset",
+        node: target,
+        keyNode,
+        ...(keyLiteral !== undefined ? { keyLiteral } : {}),
+        loc,
+      });
+      if (hooked !== null) return { kind: "exprStmt", expr: hooked, loc };
+    }
     // A dynamic key keeps Node's delete trap semantics: a Symbol removes
     // nothing (and never converts), anything else ToStrings first.
     if (
@@ -13870,6 +13888,17 @@ export function lowerExprStatement(
             heldEnvValueType(lowerer, expr.left.expression) !== null)
         ) {
           const loc = locOf(expr);
+          if (lowerer.stdlibHooks?.onEnvAccess !== undefined) {
+            const hooked = lowerer.tryStdlibEnvAccessHook({
+              kind: "set",
+              node: expr,
+              keyNode: expr.left.name,
+              keyLiteral: expr.left.name.text,
+              valueNode: expr.right,
+              loc,
+            });
+            if (hooked !== null) return { kind: "exprStmt", expr: hooked, loc };
+          }
           const key: IrExpr = {
             kind: "strLit",
             value: expr.left.name.text,

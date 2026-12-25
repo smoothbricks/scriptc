@@ -1044,6 +1044,10 @@ function callableHybridClosure(lowerer: Lowerer, value: IrExpr): IrExpr | null {
 
 function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   refuseOwnCallPrototype(lowerer, expr);
+  if (lowerer.stdlibHooks !== undefined) {
+    const hooked = lowerer.tryStdlibCallHook(expr);
+    if (hooked !== null) return hooked;
+  }
   // `Function("return this")()`: the receiver-free immediate call of the
   // global-object probe answers the global object (code-generation.ts). A
   // probe whose result escapes keeps Node's EvalError below.
@@ -1080,10 +1084,7 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   // other member is a runtime property of the global object the compiled
   // module graph mutates. Calling it through the shared Reflect namespace
   // value keeps the package's own implementation in play.
-  if (
-    process.env["SCRIPTC_DEBUG_REFLECT"] === "1" &&
-    ts.getTextOfNode(expr.expression).startsWith("Reflect.")
-  )
+  if (lowerer.debugReflect && ts.getTextOfNode(expr.expression).startsWith("Reflect."))
     console.error(
       "REFLECT-DBG",
       ts.getTextOfNode(expr.expression),
@@ -2266,6 +2267,63 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
         type: VOID,
         loc,
       };
+    }
+    if (expMember === "rawEnvGet") {
+      if (expr.arguments.nodes.length !== 1 || ts.isSpreadElement(expr.arguments.nodes[0]!))
+        lowerer.noLowering("rawEnvGet requires 1 string argument (name)", expr);
+      const name = lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, STRING);
+      if (name.type.kind !== "string")
+        lowerer.noLowering("rawEnvGet argument must be a string", expr);
+      return {
+        kind: "libCall",
+        fn: "process.envRawGet",
+        args: [name],
+        type: lowerer.envValueType(),
+        loc,
+      };
+    }
+    if (expMember === "rawEnvSet") {
+      const nodes = expr.arguments.nodes;
+      if (nodes.length !== 2 || ts.isSpreadElement(nodes[0]!) || ts.isSpreadElement(nodes[1]!))
+        lowerer.noLowering("rawEnvSet requires 2 string arguments (name, value)", expr);
+      const name = lowerer.lowerExprExpecting(nodes[0]!, STRING);
+      const value = lowerer.lowerExprExpecting(nodes[1]!, STRING);
+      if (name.type.kind !== "string" || value.type.kind !== "string")
+        lowerer.noLowering("rawEnvSet arguments must be strings", expr);
+      return { kind: "libCall", fn: "process.envRawSet", args: [name, value], type: VOID, loc };
+    }
+    if (expMember === "rawEnvUnset") {
+      if (expr.arguments.nodes.length !== 1 || ts.isSpreadElement(expr.arguments.nodes[0]!))
+        lowerer.noLowering("rawEnvUnset requires 1 string argument (name)", expr);
+      const name = lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, STRING);
+      if (name.type.kind !== "string")
+        lowerer.noLowering("rawEnvUnset argument must be a string", expr);
+      return { kind: "libCall", fn: "process.envRawUnset", args: [name], type: VOID, loc };
+    }
+    if (expMember === "rawEnvPairs") {
+      if (expr.arguments.nodes.length !== 0)
+        lowerer.noLowering("rawEnvPairs takes no arguments", expr);
+      return { kind: "libCall", fn: "process.envRawPairs", args: [], type: arrayOf(STRING), loc };
+    }
+    if (expMember === "rawJsonParse") {
+      if (expr.arguments.nodes.length !== 1 || ts.isSpreadElement(expr.arguments.nodes[0]!))
+        lowerer.noLowering("rawJsonParse requires 1 string argument (text)", expr);
+      const text = lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, STRING);
+      if (text.type.kind !== "string")
+        lowerer.noLowering("rawJsonParse argument must be a string", expr);
+      return { kind: "libCall", fn: "json.rawParse", args: [text], type: DYN, loc };
+    }
+    if (expMember === "rawJsonStringify") {
+      const nodes = expr.arguments.nodes;
+      if (nodes.length < 1 || nodes.length > 3 || nodes.some((n) => ts.isSpreadElement(n)))
+        lowerer.noLowering(
+          "rawJsonStringify requires 1 to 3 arguments (value, replacer?, space?)",
+          expr,
+        );
+      const args = [0, 1, 2].map((index) =>
+        nodes[index] ? lowerer.lowerExprExpecting(nodes[index]!, DYN) : dynUndefinedExpr(loc),
+      );
+      return { kind: "libCall", fn: "json.rawStringify", args, type: DYN, loc };
     }
     if (expMember === "copyFdRange") {
       const nodes = expr.arguments.nodes;
@@ -17918,10 +17976,7 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
     { fn: "posix.setsockoptTimevalMsRaw", argTypes: [F64, F64, F64], result: F64 },
   ],
   ["posixStatfsRaw", { fn: "posix.statfsRaw", argTypes: [F64, BYTES_F64], result: F64 }],
-  [
-    "posixFstatatRaw",
-    { fn: "posix.fstatatRaw", argTypes: [F64, STRING, BYTES_F64], result: F64 },
-  ],
+  ["posixFstatatRaw", { fn: "posix.fstatatRaw", argTypes: [F64, STRING, BYTES_F64], result: F64 }],
   ["posixFchmodatRaw", { fn: "posix.fchmodatRaw", argTypes: [F64, STRING, F64], result: F64 }],
   [
     "posixRenameatRaw",

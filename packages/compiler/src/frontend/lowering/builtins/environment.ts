@@ -534,6 +534,16 @@ export function lowerProcessEnvGet(
   if (expr.questionDotToken) return null;
   if (!lowerer.isProcessEnv(expr.expression)) return null;
   const loc = locOf(expr);
+  if (lowerer.stdlibHooks?.onEnvAccess !== undefined) {
+    const hooked = lowerer.tryStdlibEnvAccessHook({
+      kind: "get",
+      node: expr,
+      keyNode: expr.name,
+      keyLiteral: expr.name.text,
+      loc,
+    });
+    if (hooked !== null) return hooked;
+  }
   const key: IrExpr = {
     kind: "strLit",
     value: expr.name.text,

@@ -2744,6 +2744,14 @@ export function lowerProcessProperty(
     return { kind: "libCall", fn: "process.execPath", args: [], type: STRING, loc };
   }
   if (member === "env") {
+    if (lowerer.stdlibHooks?.onEnvAccess !== undefined) {
+      const hooked = lowerer.tryStdlibEnvAccessHook({
+        kind: "pairs",
+        node: expr,
+        loc,
+      });
+      if (hooked !== null) return hooked;
+    }
     let mapped = lowerer.mapTypeOf(lowerer.typeOf(expr));
     // `(globalThis as { process?: { env?: E } }).process?.env`: the cast
     // types env as optional, but Node always defines it. Snapshot into the
