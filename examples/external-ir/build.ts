@@ -32,7 +32,7 @@ function envelopeFor(name: string, module: ReturnType<typeof emitProgram>): IrIn
     format: "scriptc-ir",
     formatVersion: 1,
     irVersion: module.irVersion,
-    runtimeAbi: { min: 55, max: 55 },
+    runtimeAbi: { min: 56, max: 56 },
     capabilities,
     producer: { name: "toy-language", version: "1.0.0" },
     sources: [{ file: "toy.toy", text: `program ${name}` }],

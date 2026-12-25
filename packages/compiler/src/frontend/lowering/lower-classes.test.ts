@@ -52,4 +52,8 @@ test("the compiler's error prefix mirrors scr_error.h field for field", () => {
   expect(fields.map((f) => cCategory(f.type))).toEqual(
     RUNTIME_ERROR_PREFIX_FIELDS.map((f) => category(f.type)),
   );
+  // Adding url_input / url_base (#5507) grew sizeof(ScrError) from 128 to 144
+  // bytes on 64-bit targets; keep both slots present in the lowering prefix.
+  expect(fields.map((f) => f.name)).toContain("url_input");
+  expect(fields.map((f) => f.name)).toContain("url_base");
 });

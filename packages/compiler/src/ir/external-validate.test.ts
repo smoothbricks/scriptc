@@ -54,7 +54,7 @@ function valuesModule(values: number[]): IrModule {
 function envelope(
   module: IrModule,
   capabilities: readonly IrCapability[] = ["core-static"],
-  runtimeAbi: { min: number; max?: number } = { min: 55, max: 55 },
+  runtimeAbi: { min: number; max?: number } = { min: 56, max: 56 },
 ): IrInputEnvelope {
   return {
     format: IR_ENVELOPE_FORMAT,

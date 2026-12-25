@@ -57,7 +57,7 @@ function envelope(mod: IrModule = module()): IrInputEnvelope {
     format: IR_ENVELOPE_FORMAT,
     formatVersion: IR_ENVELOPE_VERSION,
     irVersion: mod.irVersion,
-    runtimeAbi: { min: 55, max: 55 },
+    runtimeAbi: { min: 56, max: 56 },
     capabilities: ["core-static"],
     sources: [{ file: loc.file, text: "console.log(1);" }],
     module: mod,

@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
 import { RUNTIME_ABI_MARKER, RUNTIME_ABI_VERSION } from "../backend/runtime-abi.js";
 import {
@@ -13,7 +15,7 @@ import { IR_VERSION } from "./serialize.js";
 
 const header = (overrides: Partial<IrAbiHeader> = {}): IrAbiHeader => ({
   irVersion: 17,
-  runtimeAbi: { min: 54, max: 55 },
+  runtimeAbi: { min: 54, max: 56 },
   capabilities: ["core-static"],
   ...overrides,
 });
@@ -35,9 +37,23 @@ test("the table covers the IR version and runtime ABI this compiler emits", () =
   expect(row.minAbi).toBeLessThanOrEqual(RUNTIME_ABI_VERSION);
   expect(RUNTIME_ABI_VERSION).toBeLessThanOrEqual(row.maxAbi);
   expect(IR_VERSION).toBe(17);
-  expect(RUNTIME_ABI_VERSION).toBe(55);
+  expect(RUNTIME_ABI_VERSION).toBe(56);
   expect(row.minAbi).toBe(54);
-  expect(row.maxAbi).toBe(55);
+  expect(row.maxAbi).toBe(56);
+});
+
+test("ScrError layout growth (#5507 url_input/url_base) requires RUNTIME_ABI_VERSION >= 56", () => {
+  const headerPath = fileURLToPath(new URL("../../../runtime/src/scr_error.h", import.meta.url));
+  const scrErrorHeader = readFileSync(headerPath, "utf8");
+  const start = scrErrorHeader.indexOf("typedef struct ScrError {");
+  const end = scrErrorHeader.indexOf("} ScrError;", start);
+  const body = scrErrorHeader.slice(start, end);
+  // Pre-#5507 ABI v55 compilers emit 128-byte Error subclasses; scr_error_init
+  // zeroes url_input and url_base at +0x80..+0x8f, overflowing into the next
+  // heap object if linked against a v55 object.
+  expect(body).toContain("url_input");
+  expect(body).toContain("url_base");
+  expect(RUNTIME_ABI_VERSION).toBeGreaterThanOrEqual(56);
 });
 
 test("the table is ordered, names only known capabilities, and keeps floors inside each row", () => {
@@ -62,15 +78,15 @@ test("a header for the current IR version and compiler ABI is compatible", () =>
   const result = expectOk(checkIrAbiCompat({ header: header() }));
   expect(result.irVersion).toBe(17);
   expect(result.minAbi).toBe(54);
-  expect(result.maxAbi).toBe(55);
+  expect(result.maxAbi).toBe(56);
 });
 
 test("an omitted maximum defaults to the minimum", () => {
-  // An omitted maximum is the minimum, so this header declares 55..55: inside
-  // the row's 54..55 and around the compiler's own 55.
-  const exact = expectOk(checkIrAbiCompat({ header: header({ runtimeAbi: { min: 55 } }) }));
+  // An omitted maximum is the minimum, so this header declares 56..56: inside
+  // the row's 54..56 and around the compiler's own 56.
+  const exact = expectOk(checkIrAbiCompat({ header: header({ runtimeAbi: { min: 56 } }) }));
   expect(exact.minAbi).toBe(54);
-  expect(exact.maxAbi).toBe(55);
+  expect(exact.maxAbi).toBe(56);
   const failures = expectFailures(
     checkIrAbiCompat({ header: header({ runtimeAbi: { min: 53 } }) }),
   );
@@ -120,13 +136,13 @@ test("an unsupported IR version or capability is rejected before the ABI check",
 });
 
 test("a declared range that misses the table's range is an ABI mismatch", () => {
-  for (const runtimeAbi of [{ min: 56 }, { min: 50, max: 53 }]) {
+  for (const runtimeAbi of [{ min: 57 }, { min: 50, max: 53 }]) {
     const failures = expectFailures(checkIrAbiCompat({ header: header({ runtimeAbi }) }));
     expect(
       failures.map((failure) => failure.code),
       JSON.stringify(runtimeAbi),
     ).toEqual(["SC3013", "SC3013"]);
-    expect(failures[0]?.message).toContain("does not intersect the supported range 54..55");
+    expect(failures[0]?.message).toContain("does not intersect the supported range 54..56");
   }
 });
 
@@ -208,7 +224,7 @@ test("the check reads only its input", () => {
   expect(IR_ABI_COMPAT_TABLE).toEqual(table);
   expect(input).toEqual({
     irVersion: 17,
-    runtimeAbi: { min: 54, max: 55 },
+    runtimeAbi: { min: 54, max: 56 },
     capabilities: ["core-static", "workers"],
   });
 });

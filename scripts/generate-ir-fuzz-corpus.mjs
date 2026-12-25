@@ -61,7 +61,7 @@ function generate() {
       format: IR_ENVELOPE_FORMAT,
       formatVersion: IR_ENVELOPE_VERSION,
       irVersion: module.irVersion,
-      runtimeAbi: { min: 55, max: 55 },
+      runtimeAbi: { min: 56, max: 56 },
       capabilities: validateModule.moduleCapabilities(module),
       producer: { name: "scriptc-ir-fuzz-corpus", version: "1" },
       sources: [{ file: sourceFile, text: source }],
