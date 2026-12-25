@@ -442,7 +442,7 @@ export class KeyOrderNotes {
       entries: (from) => {
         const out: string[] = [];
         for (let at = from; at < this.journalLog.length; at++) {
-          const text = this.journalLog[at]!;
+          const text = this.journalLog[at] ?? null;
           if (text === null) return null;
           out.push(text);
         }

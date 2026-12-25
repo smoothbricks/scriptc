@@ -131,7 +131,7 @@ export class IslandTreeModel {
     for (let i = 0; i < parts.length; i++) {
       const next = real === "" ? parts[i]! : `${real}/${parts[i]}`;
       if (this.links.has(next)) {
-        const target = this.links.get(next)!;
+        const target = this.links.get(next) ?? null;
         if (target === null || ++hops > 40) return null;
         parts = [...(target === "" ? [] : target.split("/")), ...parts.slice(i + 1)];
         real = "";

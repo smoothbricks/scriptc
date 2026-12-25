@@ -1246,12 +1246,18 @@ test("a binding read on two paths seeds the join, never the intersection", () =>
   ]);
   const seeded = loopReadRanges(loop, ranges);
   expect(seeded.get("off")).toEqual({ min: 0, max: 300 });
-  // One read with no range leaves the binding unproven: a conditional read fails closed.
+  // One read with no range leaves the binding unproven: a conditional read fails closed,
+  // regardless of whether the unproven read comes first or second.
   const unknown = new Map<IrExpr, { min: number; max: number } | null>([
     [first, { min: 0, max: 100 }],
     [second, null],
   ]);
   expect(loopReadRanges(loop, unknown).has("off")).toBe(false);
+  const unknownFirst = new Map<IrExpr, { min: number; max: number } | null>([
+    [first, null],
+    [second, { min: 0, max: 100 }],
+  ]);
+  expect(loopReadRanges(loop, unknownFirst).has("off")).toBe(false);
 });
 
 /** `counted(body, limit)` stepped by `i = (i + 1) | 0`. */

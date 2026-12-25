@@ -1880,7 +1880,7 @@ export function loopReadRanges(loop: IrStmt, ranges: IntegerRanges): Map<string,
       const range = ranges.get(e) ?? null;
       if (!agreed.has(e.localId)) agreed.set(e.localId, range);
       else {
-        const known = agreed.get(e.localId)!;
+        const known = agreed.get(e.localId) ?? null;
         // Two reads of one binding can be fed by different paths: a value set
         // under a condition on one path and left alone on the other. The range
         // that covers every read is their join, never their intersection: an
