@@ -49,7 +49,9 @@ type ConstantKeySite = Extract<JsIcSite, { key: string }>;
  * selects the key path the sites used before the arms existed. The value
  * changes emitted code, so the build cache keys on it
  * (executable/executable-cache.ts). */
-export function dynIndexFastpath(env: NodeJS.ProcessEnv = process.env): boolean {
+export function dynIndexFastpath(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
   const raw = env["SCRIPTC_DYN_INDEX_FASTPATH"];
   if (raw === undefined || raw === "" || raw === "1") return true;
   if (raw === "0") return false;
