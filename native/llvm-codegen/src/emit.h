@@ -10,6 +10,8 @@
 
 namespace llvm {
 class Module;
+template <typename T> class SmallVectorImpl;
+class StringRef;
 class TargetMachine;
 } // namespace llvm
 
@@ -94,6 +96,13 @@ struct OptimizeOptions {
 
 std::optional<OptimizeOptions> parseOptimizeOptions(int Argc, char **Argv);
 int optimizeIr(const OptimizeOptions &Options);
+
+// Zero-copy in-memory entry points shared with the embedded C ABI.
+std::optional<std::string> optimizeIrInMemory(const OptimizeOptions &Options,
+                                              llvm::StringRef InputIR,
+                                              llvm::SmallVectorImpl<char> &Out);
+std::optional<std::string> emitObjFromMemory(const EmitOptions &Options,
+                                             llvm::StringRef InputIR);
 
 // How a profile matched the functions of one optimized module: functions
 // that received its counts, functions whose control flow changed since it

@@ -2714,7 +2714,17 @@ ThreadPoolStrategy optimizeLaneStrategy(unsigned Jobs) {
 }
 
 std::optional<EmitFailure>
-writeOptimizedModule(Module &M, StringRef FileType, StringRef OutputPath) {
+writeOptimizedModule(Module &M, StringRef FileType, StringRef OutputPath,
+                     SmallVectorImpl<char> *OutBuf = nullptr) {
+  if (OutBuf != nullptr) {
+    OutBuf->clear();
+    raw_svector_ostream Output(*OutBuf);
+    if (FileType == "bc")
+      WriteBitcodeToFile(M, Output);
+    else
+      M.print(Output, nullptr);
+    return std::nullopt;
+  }
   SmallString<256> TemporaryPath(OutputPath);
   TemporaryPath.append(".tmp-%%%%%%");
   int TemporaryFd = -1;
@@ -2972,7 +2982,8 @@ void deduplicateDebugCompileUnits(Module &M) {
 
 std::optional<EmitFailure>
 optimizeSingleModule(const OptimizeOptions &Options, Module &M,
-                     TargetMachine &Machine, OptimizationPolicy Policy) {
+                     TargetMachine &Machine, OptimizationPolicy Policy,
+                     SmallVectorImpl<char> *OutBuf = nullptr) {
   std::string Identity = optimizeModuleIdentity(Options);
   M.setModuleIdentifier(Identity);
   M.setSourceFileName(Identity);
@@ -2987,7 +2998,7 @@ optimizeSingleModule(const OptimizeOptions &Options, Module &M,
   if (std::optional<EmitFailure> Failure =
           verify(M, "post_optimization_verification_failed"))
     return Failure;
-  return writeOptimizedModule(M, Options.FileType, Options.Output);
+  return writeOptimizedModule(M, Options.FileType, Options.Output, OutBuf);
 }
 
 unsigned chooseOptimizePartitions(const OptimizeOptions &Options,
@@ -3035,7 +3046,8 @@ optimizeParallelPartitions(const OptimizeOptions &Options,
                            const PartitionPlan &Plan,
                            const StringSet<> &OrigAvailableExternally,
                            const StringMap<OriginalLinkage> &OrigLinkages,
-                           OptimizationPolicy Policy) {
+                           OptimizationPolicy Policy,
+                           SmallVectorImpl<char> *OutBuf = nullptr) {
   size_t Count = Plan.Modules.size();
   ThreadPoolStrategy Strategy = optimizeLaneStrategy(Options.Jobs);
   std::vector<std::unique_ptr<MemoryBuffer>> Summaries(Count);
@@ -3313,7 +3325,7 @@ optimizeParallelPartitions(const OptimizeOptions &Options,
   if (std::optional<EmitFailure> Failure =
           verify(*Merged, "post_optimization_verification_failed"))
     return Failure;
-  return writeOptimizedModule(*Merged, Options.FileType, Options.Output);
+  return writeOptimizedModule(*Merged, Options.FileType, Options.Output, OutBuf);
 }
 
 } // namespace
@@ -3483,6 +3495,190 @@ int optimizeIr(const OptimizeOptions &Options) {
     return reportError(Failure->Code, Failure->Message,
                        Options.DiagnosticFormat);
   return 0;
+}
+
+std::optional<std::string> optimizeIrInMemory(const OptimizeOptions &Options,
+                                              StringRef InputIR,
+                                              SmallVectorImpl<char> &Out) {
+  if (!supportsTarget(Options.Target))
+    return (Twine("unsupported target '") + Options.Target + "'").str();
+  if (Options.FileType != "ir" && Options.FileType != "bc")
+    return std::string("filetype must be ir or bc");
+  if (Options.OptLevel != "0" && Options.OptLevel != "1" &&
+      Options.OptLevel != "2" && Options.OptLevel != "3" &&
+      Options.OptLevel != "s" && Options.OptLevel != "z")
+    return std::string("opt-level must be 0, 1, 2, 3, s, or z");
+
+  initializeTargets();
+  OptimizationPolicy Policy = optimizationPolicy(Options.OptLevel);
+  unsigned Parts = chooseOptimizePartitions(Options, InputIR.size());
+  bool SkipDominated = Options.Partitions == 0;
+  if (Parts >= 2 && !isBitcodePrefix(InputIR)) {
+    std::optional<ProgramPartitions> Text = partitionProgramText(
+        InputIR, Parts, SkipDominated, Options.Jobs, /*BalanceClusters=*/true);
+    if (Text && Text->Sources.empty()) {
+      Parts = 1;
+    } else if (Text) {
+      StringMap<OriginalLinkage> OrigLinkages;
+      for (const auto &Entry : Text->LocalSymbols) {
+        OrigLinkages.try_emplace(
+            Entry.getKey(),
+            OriginalLinkage{Entry.getValue() ? GlobalValue::PrivateLinkage
+                                             : GlobalValue::InternalLinkage,
+                            GlobalValue::DefaultVisibility});
+      }
+      PartitionPlan Plan{std::move(Text->Sources),
+                         std::move(Text->PublicSymbols)};
+      StringSet<> OrigAvailableExternally;
+      std::optional<EmitFailure> Failure = optimizeParallelPartitions(
+          Options, Plan, OrigAvailableExternally, OrigLinkages, Policy, &Out);
+      if (!Failure)
+        return std::nullopt;
+      if (Failure->Code != "text_partition_failed")
+        return Failure->Message;
+    }
+  }
+
+  SMDiagnostic ParseDiagnostic;
+  LLVMContext Context;
+  std::unique_ptr<MemoryBuffer> OwnedText;
+  MemoryBufferRef InputRef =
+      isBitcodePrefix(InputIR)
+          ? MemoryBufferRef(InputIR, "program.bc")
+          : (OwnedText = MemoryBuffer::getMemBufferCopy(InputIR, "program.ll"),
+             OwnedText->getMemBufferRef());
+  std::unique_ptr<Module> Mod =
+      parseIR(InputRef, ParseDiagnostic, Context);
+  if (!Mod) {
+    std::string Detail;
+    raw_string_ostream Stream(Detail);
+    ParseDiagnostic.print("scriptc-llvm-codegen", Stream);
+    return Detail;
+  }
+  if (!Options.SourcePath.empty())
+    Mod->setSourceFileName(moduleSourceName(Options.SourcePath));
+
+  std::string LookupError;
+  std::unique_ptr<TargetMachine> Machine =
+      createTargetMachine(Options.Target, Options.OptLevel, LookupError);
+  if (!Machine)
+    return LookupError;
+  Triple TargetTriple(Options.Target);
+  Mod->setTargetTriple(TargetTriple);
+  Mod->setDataLayout(Machine->createDataLayout());
+  if (std::optional<EmitFailure> Failure = verify(*Mod, "verification_failed"))
+    return Failure->Message;
+
+  if (Parts >= 2) {
+    size_t DefinedFunctions = 0;
+    uint64_t TotalInstructions = 0;
+    uint64_t MaxInstructions = 0;
+    for (const Function &F : *Mod) {
+      if (F.isDeclaration())
+        continue;
+      ++DefinedFunctions;
+      uint64_t Count = F.getInstructionCount();
+      TotalInstructions += Count;
+      MaxInstructions = std::max(MaxInstructions, Count);
+    }
+    if (DefinedFunctions < 4 ||
+        (SkipDominated && MaxInstructions * 3 > TotalInstructions * 2)) {
+      Parts = 1;
+    } else if (Parts > DefinedFunctions / 2) {
+      Parts = static_cast<unsigned>(std::max<size_t>(2, DefinedFunctions / 2));
+    }
+  }
+  if (Parts < 2) {
+    if (std::optional<EmitFailure> Failure =
+            optimizeSingleModule(Options, *Mod, *Machine, Policy, &Out))
+      return Failure->Message;
+    return std::nullopt;
+  }
+  PartitionPlan Plan;
+  StringSet<> OrigAvailableExternally;
+  StringMap<OriginalLinkage> OrigLinkages;
+  for (GlobalValue &GV : Mod->global_values()) {
+    if (GV.hasAvailableExternallyLinkage())
+      OrigAvailableExternally.insert(GV.getName());
+    if (GV.isDeclaration())
+      continue;
+    OrigLinkages.try_emplace(
+        GV.getName(), OriginalLinkage{GV.getLinkage(), GV.getVisibility()});
+    if (!GV.hasLocalLinkage())
+      Plan.PublicSymbols.insert(GV.getName());
+    if (GV.getLinkage() == GlobalValue::LinkOnceAnyLinkage)
+      GV.setLinkage(GlobalValue::WeakAnyLinkage);
+    else if (GV.getLinkage() == GlobalValue::LinkOnceODRLinkage)
+      GV.setLinkage(GlobalValue::WeakODRLinkage);
+  }
+  SplitModule(*Mod, Parts, [&](std::unique_ptr<Module> Partition) {
+    Plan.Modules.emplace_back();
+    raw_string_ostream Stream(Plan.Modules.back());
+    WriteBitcodeToFile(*Partition, Stream);
+  });
+  Mod.reset();
+  Machine.reset();
+  if (Plan.Modules.size() != Parts)
+    return std::string("LLVM produced an unexpected number of program partitions");
+  if (std::optional<EmitFailure> Failure = optimizeParallelPartitions(
+          Options, Plan, OrigAvailableExternally, OrigLinkages, Policy, &Out))
+    return Failure->Message;
+  return std::nullopt;
+}
+
+std::optional<std::string> emitObjFromMemory(const EmitOptions &Options,
+                                             StringRef InputIR) {
+  if (!supportsTarget(Options.Target))
+    return (Twine("unsupported target '") + Options.Target + "'").str();
+  if (Options.Outputs.size() != 1 || Options.Outputs[0].empty())
+    return std::string("emitObjFromMemory requires exactly one output path");
+  initializeTargets();
+  SMDiagnostic ParseDiagnostic;
+  LLVMContext Context;
+  std::unique_ptr<MemoryBuffer> OwnedText;
+  MemoryBufferRef InputRef =
+      isBitcodePrefix(InputIR)
+          ? MemoryBufferRef(InputIR, "program.bc")
+          : (OwnedText = MemoryBuffer::getMemBufferCopy(InputIR, "program.ll"),
+             OwnedText->getMemBufferRef());
+  std::unique_ptr<Module> Mod =
+      parseIR(InputRef, ParseDiagnostic, Context);
+  if (!Mod) {
+    std::string Detail;
+    raw_string_ostream Stream(Detail);
+    ParseDiagnostic.print("scriptc-llvm-codegen", Stream);
+    return Detail;
+  }
+  if (!Options.SourcePath.empty())
+    Mod->setSourceFileName(moduleSourceName(Options.SourcePath));
+  std::string LookupError;
+  std::unique_ptr<TargetMachine> Machine =
+      createTargetMachine(Options.Target, Options.OptLevel, LookupError);
+  if (!Machine)
+    return LookupError;
+  Mod->setTargetTriple(Triple(Options.Target));
+  Mod->setDataLayout(Machine->createDataLayout());
+  std::string VerificationError;
+  raw_string_ostream VerificationStream(VerificationError);
+  if (verifyModule(*Mod, &VerificationStream))
+    return VerificationStream.str();
+  stripLocalValueNames(*Mod);
+
+  OptimizationPolicy Policy = optimizationPolicy(Options.OptLevel);
+  std::vector<SmallString<256>> Temporaries;
+  ProfileMatch Match;
+  std::optional<EmitFailure> Failure =
+      emitModule(Options, *Mod, *Machine, Policy, std::nullopt,
+                 CodeGenFileType::ObjectFile, Options.Outputs[0], Temporaries,
+                 Match, dispatchOptimization(Options));
+  if (!Failure)
+    Failure = publish(Temporaries[0], Options.Outputs[0]);
+  if (Failure) {
+    for (const SmallString<256> &Temporary : Temporaries)
+      sys::fs::remove(Temporary);
+    return Failure->Message;
+  }
+  return std::nullopt;
 }
 
 } // namespace scriptc

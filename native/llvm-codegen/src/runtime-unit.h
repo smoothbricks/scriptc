@@ -1,5 +1,14 @@
 #pragma once
 
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace llvm {
+template <typename T> class SmallVectorImpl;
+class StringRef;
+} // namespace llvm
+
 namespace scriptc {
 
 // `scriptc-llvm-codegen runtime-unit`: emit a runtime-pack unit's object and
@@ -17,5 +26,11 @@ int pruneImport(int Argc, char **Argv);
 // reaches, and nothing else, into its module, so the one module is the
 // artifact's whole code and its audit reads every body the object runs.
 int linkSupport(int Argc, char **Argv);
+
+// Zero-copy in-memory support-closure linking shared with the embedded C ABI.
+std::optional<std::string> linkSupportInMemory(
+    llvm::StringRef InputIR, llvm::StringRef Target,
+    const std::vector<std::string> &Bitcode, bool EmitBitcode,
+    llvm::SmallVectorImpl<char> &Out);
 
 } // namespace scriptc

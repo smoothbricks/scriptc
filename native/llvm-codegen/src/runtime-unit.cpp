@@ -28,6 +28,7 @@
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
+#include "llvm/Object/IRSymtab.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalIFunc.h"
 #include "llvm/IR/GlobalVariable.h"
@@ -405,22 +406,27 @@ struct SupportUnit {
   // The names the unit references without defining: what the program or
   // another unit supplies to it.
   std::vector<std::string> Declarations;
+  bool Loaded = false;
   bool Materialized = false;
 };
 
-std::optional<std::string> readSupportUnit(const std::string &Path, unsigned Index,
+std::optional<std::string> loadSupportUnit(const std::string &Path, unsigned Index,
                                            Module &Program, SupportUnit &Unit) {
-  ErrorOr<std::unique_ptr<MemoryBuffer>> Buffer = MemoryBuffer::getFile(Path);
-  if (!Buffer)
-    return (Twine("could not read runtime bitcode ") + Path + ": " +
-            Buffer.getError().message())
-        .str();
+  if (Unit.Loaded)
+    return std::nullopt;
+  if (!Unit.Buffer) {
+    ErrorOr<std::unique_ptr<MemoryBuffer>> Buffer = MemoryBuffer::getFile(Path);
+    if (!Buffer)
+      return (Twine("could not read runtime bitcode ") + Path + ": " +
+              Buffer.getError().message())
+          .str();
+    Unit.Buffer = std::move(*Buffer);
+  }
   Expected<std::unique_ptr<Module>> Code =
-      getLazyBitcodeModule((*Buffer)->getMemBufferRef(), Program.getContext(),
+      getLazyBitcodeModule(Unit.Buffer->getMemBufferRef(), Program.getContext(),
                            /*ShouldLazyLoadMetadata=*/true);
   if (!Code)
     return (Twine("invalid runtime bitcode ") + Path + ": " + toString(Code.takeError())).str();
-  Unit.Buffer = std::move(*Buffer);
   Module &M = **Code;
   // The emitter leaves the data layout to the object compiler; the runtime
   // compiler states it, for the same target.
@@ -454,12 +460,55 @@ std::optional<std::string> readSupportUnit(const std::string &Path, unsigned Ind
       }
     Ctors->eraseFromParent();
   }
+  Unit.Definitions.clear();
+  Unit.Declarations.clear();
   for (const GlobalValue &GV : M.global_values())
     if (GV.isDeclaration())
       Unit.Declarations.push_back(GV.getName().str());
     else if (!GV.hasLocalLinkage())
       Unit.Definitions.push_back(GV.getName().str());
   Unit.Code = std::move(*Code);
+  Unit.Loaded = true;
+  return std::nullopt;
+}
+
+std::optional<std::string> indexSupportUnit(const std::string &Path, unsigned Index,
+                                            Module &Program, SupportUnit &Unit,
+                                            StringSet<> &Supplied,
+                                            StringMap<SmallVector<unsigned, 1>> &Owners) {
+  ErrorOr<std::unique_ptr<MemoryBuffer>> Buffer = MemoryBuffer::getFile(Path);
+  if (!Buffer)
+    return (Twine("could not read runtime bitcode ") + Path + ": " +
+            Buffer.getError().message())
+        .str();
+  Unit.Buffer = std::move(*Buffer);
+  Expected<BitcodeFileContents> BFC = getBitcodeFileContents(Unit.Buffer->getMemBufferRef());
+  if (!BFC)
+    return (Twine("invalid runtime bitcode ") + Path + ": " + toString(BFC.takeError())).str();
+  if (!BFC->Symtab.empty()) {
+    Expected<irsymtab::FileContents> Symtab = irsymtab::readBitcode(*BFC);
+    if (Symtab) {
+      for (const irsymtab::Symbol &Sym : Symtab->TheReader.symbols()) {
+        if (Sym.isFormatSpecific())
+          continue;
+        StringRef Name = Sym.getIRName();
+        if (Name.empty())
+          continue;
+        if (Sym.isUndefined())
+          Supplied.insert(Name);
+        else if (Sym.isGlobal())
+          Owners[Name].push_back(Index);
+      }
+      return std::nullopt;
+    }
+    consumeError(Symtab.takeError());
+  }
+  if (std::optional<std::string> Failure = loadSupportUnit(Path, Index, Program, Unit))
+    return Failure;
+  for (const std::string &Name : Unit.Declarations)
+    Supplied.insert(Name);
+  for (const std::string &Name : Unit.Definitions)
+    Owners[Name].push_back(Index);
   return std::nullopt;
 }
 
@@ -522,20 +571,14 @@ std::optional<std::string> linkReached(Module &Program, const std::vector<std::s
   if (Paths.empty())
     return std::nullopt;
   std::vector<SupportUnit> Units(Paths.size());
-  for (unsigned I = 0; I < Paths.size(); ++I)
-    if (std::optional<std::string> Failure = readSupportUnit(Paths[I], I, Program, Units[I]))
-      return Failure;
-  for (const SupportUnit &Unit : Units)
-    for (const std::string &Name : Unit.Declarations)
-      Supplied.insert(Name);
-
   DenseMap<const Module *, unsigned> ModuleToUnit;
   StringMap<SmallVector<unsigned, 1>> Owners;
   StringMap<const GlobalValue *> DefByName;
-  for (unsigned I = 0; I < Units.size(); ++I) {
+  std::optional<std::string> MaterializeFailure;
+
+  auto RegisterLoadedUnit = [&](unsigned I) {
     ModuleToUnit[Units[I].Code.get()] = I;
     for (const std::string &Name : Units[I].Definitions) {
-      Owners[Name].push_back(I);
       const GlobalValue *GV = Units[I].Code->getNamedValue(Name);
       if (GV && !GV->isDeclaration() && !GV->hasLocalLinkage()) {
         auto [It, Inserted] = DefByName.try_emplace(Name, GV);
@@ -543,6 +586,28 @@ std::optional<std::string> linkReached(Module &Program, const std::vector<std::s
           It->second = GV;
       }
     }
+  };
+  auto EnsureUnitLoaded = [&](unsigned I) -> bool {
+    if (Units[I].Loaded)
+      return true;
+    if (std::optional<std::string> Failure = loadSupportUnit(Paths[I], I, Program, Units[I])) {
+      MaterializeFailure = std::move(Failure);
+      return false;
+    }
+    RegisterLoadedUnit(I);
+    return true;
+  };
+
+  for (unsigned I = 0; I < Paths.size(); ++I) {
+    if (std::optional<std::string> Failure =
+            indexSupportUnit(Paths[I], I, Program, Units[I], Supplied, Owners))
+      return Failure;
+    if (Units[I].Loaded)
+      RegisterLoadedUnit(I);
+  }
+  if (Program.getDataLayoutStr().empty()) {
+    if (!EnsureUnitLoaded(0))
+      return MaterializeFailure;
   }
 
   SmallPtrSet<const Function *, 8> BracketFns;
@@ -556,7 +621,19 @@ std::optional<std::string> linkReached(Module &Program, const std::vector<std::s
   std::vector<const GlobalValue *> Work;
   std::vector<const Constant *> Pending;
   std::vector<const CallInst *> SkippedBracketCalls;
-  std::optional<std::string> MaterializeFailure;
+
+  auto ResolveDef = [&](StringRef Name, const GlobalValue *&Out) -> bool {
+    Out = nullptr;
+    if (auto OwnerIt = Owners.find(Name); OwnerIt != Owners.end()) {
+      for (unsigned U : OwnerIt->second) {
+        if (!EnsureUnitLoaded(U))
+          return false;
+      }
+    }
+    if (auto It = DefByName.find(Name); It != DefByName.end())
+      Out = It->second;
+    return true;
+  };
 
   auto Visit = [&](const GlobalValue *GV) {
     if (GV != nullptr && Seen.insert(GV).second)
@@ -583,6 +660,8 @@ std::optional<std::string> linkReached(Module &Program, const std::vector<std::s
   auto JoinUnit = [&](unsigned I) -> bool {
     if (Joined[I])
       return true;
+    if (!EnsureUnitLoaded(I))
+      return false;
     Joined[I] = true;
     if (std::optional<std::string> Failure = materializeSupportUnit(Units[I], Paths[I])) {
       MaterializeFailure = std::move(Failure);
@@ -604,14 +683,21 @@ std::optional<std::string> linkReached(Module &Program, const std::vector<std::s
       if (GV->isDeclaration()) {
         if (!GV->hasLocalLinkage() && GV->hasName()) {
           if (FromProgram) {
-            if (auto It = DefByName.find(GV->getName()); It != DefByName.end())
-              Visit(It->second);
+            const GlobalValue *Def = nullptr;
+            if (!ResolveDef(GV->getName(), Def))
+              return false;
+            if (Def != nullptr)
+              Visit(Def);
           } else {
             if (const GlobalValue *ProgDef = Program.getNamedValue(GV->getName());
                 ProgDef && !ProgDef->isDeclaration() && !ProgDef->hasLocalLinkage()) {
               Visit(ProgDef);
-            } else if (auto It = DefByName.find(GV->getName()); It != DefByName.end()) {
-              Visit(It->second);
+            } else {
+              const GlobalValue *Def = nullptr;
+              if (!ResolveDef(GV->getName(), Def))
+                return false;
+              if (Def != nullptr)
+                Visit(Def);
             }
           }
         }
@@ -721,6 +807,77 @@ std::optional<std::string> linkReached(Module &Program, const std::vector<std::s
 
 } // namespace
 
+std::optional<std::string> linkSupportInMemory(
+    StringRef InputIR, StringRef Target,
+    const std::vector<std::string> &Bitcode, bool EmitBitcode,
+    SmallVectorImpl<char> &Out) {
+  if (Target.empty() || Bitcode.empty())
+    return std::string("link-support requires target and at least one bitcode unit");
+  LLVMContext Context;
+  SMDiagnostic Diagnostic;
+  const bool IsBC =
+      InputIR.size() >= 4 &&
+      ((static_cast<unsigned char>(InputIR[0]) == 0x42 &&
+        static_cast<unsigned char>(InputIR[1]) == 0x43 &&
+        static_cast<unsigned char>(InputIR[2]) == 0xc0 &&
+        static_cast<unsigned char>(InputIR[3]) == 0xde) ||
+       (static_cast<unsigned char>(InputIR[0]) == 0xde &&
+        static_cast<unsigned char>(InputIR[1]) == 0xc0 &&
+        static_cast<unsigned char>(InputIR[2]) == 0x17 &&
+        static_cast<unsigned char>(InputIR[3]) == 0x0b));
+  std::unique_ptr<MemoryBuffer> OwnedText;
+  MemoryBufferRef InputRef =
+      IsBC ? MemoryBufferRef(InputIR, "program.bc")
+           : (OwnedText = MemoryBuffer::getMemBufferCopy(InputIR, "program.ll"),
+              OwnedText->getMemBufferRef());
+  std::unique_ptr<Module> Program =
+      parseIR(InputRef, Diagnostic, Context);
+  if (!Program) {
+    std::string Detail;
+    raw_string_ostream Stream(Detail);
+    Diagnostic.print("scriptc-llvm-codegen", Stream);
+    return Detail;
+  }
+  if (Program->getTargetTriple().empty())
+    Program->setTargetTriple(Triple(Target));
+  std::vector<std::string> Interface;
+  for (const GlobalValue &GV : Program->global_values())
+    if (!GV.isDeclaration() && !GV.hasLocalLinkage())
+      Interface.push_back(GV.getName().str());
+  StringSet<> Supplied;
+  if (std::optional<std::string> Failure = linkReached(*Program, Bitcode, Interface, Supplied))
+    return Failure;
+  StringSet<> Kept;
+  for (const std::string &Name : Interface)
+    if (!Supplied.contains(Name))
+      Kept.insert(Name);
+  internalizeModule(*Program, [&](const GlobalValue &GV) { return Kept.contains(GV.getName()); });
+  LoopAnalysisManager LAM;
+  FunctionAnalysisManager FAM;
+  CGSCCAnalysisManager CGAM;
+  ModuleAnalysisManager MAM;
+  PassBuilder PB;
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+  ModulePassManager Passes;
+  Passes.addPass(GlobalDCEPass());
+  Passes.run(*Program, MAM);
+  std::string VerifyError;
+  raw_string_ostream VerifyStream(VerifyError);
+  if (verifyModule(*Program, &VerifyStream))
+    return VerifyStream.str();
+  Out.clear();
+  raw_svector_ostream OutStream(Out);
+  if (EmitBitcode)
+    WriteBitcodeToFile(*Program, OutStream);
+  else
+    Program->print(OutStream, nullptr);
+  return std::nullopt;
+}
+
 int linkSupport(int Argc, char **Argv) {
   std::string Input, Output, Target;
   std::string FileType = "ir";
@@ -746,60 +903,16 @@ int linkSupport(int Argc, char **Argv) {
     return fail("usage",
                 "link-support requires --input <ll> --output <ll|bc> --target <triple> and one "
                 "--bitcode <bc> per runtime unit (optional --filetype <ir|bc>)");
-  LLVMContext Context;
-  SMDiagnostic Diagnostic;
-  std::unique_ptr<Module> Program = parseIRFile(Input, Diagnostic, Context);
-  if (!Program) {
-    std::string Detail;
-    raw_string_ostream Stream(Detail);
-    Diagnostic.print("scriptc-llvm-codegen", Stream);
-    return fail("invalid_ir", Stream.str());
-  }
-  // The artifact is for the build's target; the runtime compiler may spell
-  // another deployment version of it into the units.
-  if (Program->getTargetTriple().empty())
-    Program->setTargetTriple(Triple(Target));
-  // The program's own external definitions are the artifact's interface
-  // (its exports, its initializer and the host ABI it defines), except what
-  // it supplies to the runtime (the trap overlay table). Every runtime body
-  // the link brings in becomes internal to the artifact, so several such
-  // artifacts link into one host, each with its own runtime instance.
-  std::vector<std::string> Interface;
-  for (const GlobalValue &GV : Program->global_values())
-    if (!GV.isDeclaration() && !GV.hasLocalLinkage())
-      Interface.push_back(GV.getName().str());
-  StringSet<> Supplied;
-  if (std::optional<std::string> Failure = linkReached(*Program, Bitcode, Interface, Supplied))
+  ErrorOr<std::unique_ptr<MemoryBuffer>> InputBuf =
+      MemoryBuffer::getFile(Input, /*IsText=*/false, /*RequiresNullTerminator=*/false);
+  if (!InputBuf)
+    return fail("invalid_ir", InputBuf.getError().message());
+  SmallVector<char, 0> LinkedOut;
+  if (std::optional<std::string> Failure = linkSupportInMemory(
+          (*InputBuf)->getBuffer(), Target, Bitcode, FileType == "bc", LinkedOut))
     return fail("link_failed", *Failure);
-  StringSet<> Kept;
-  for (const std::string &Name : Interface)
-    if (!Supplied.contains(Name))
-      Kept.insert(Name);
-  internalizeModule(*Program, [&](const GlobalValue &GV) { return Kept.contains(GV.getName()); });
-  LoopAnalysisManager LAM;
-  FunctionAnalysisManager FAM;
-  CGSCCAnalysisManager CGAM;
-  ModuleAnalysisManager MAM;
-  PassBuilder PB;
-  PB.registerModuleAnalyses(MAM);
-  PB.registerCGSCCAnalyses(CGAM);
-  PB.registerFunctionAnalyses(FAM);
-  PB.registerLoopAnalyses(LAM);
-  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
-  ModulePassManager Passes;
-  Passes.addPass(GlobalDCEPass());
-  Passes.run(*Program, MAM);
-  std::string VerifyError;
-  raw_string_ostream VerifyStream(VerifyError);
-  if (verifyModule(*Program, &VerifyStream))
-    return fail("verification_failed", VerifyStream.str());
   if (std::optional<std::string> Failure = writeFileAtomically(
-          Output, [&](raw_fd_ostream &Out) {
-            if (FileType == "bc")
-              WriteBitcodeToFile(*Program, Out);
-            else
-              Program->print(Out, nullptr);
-          }))
+          Output, [&](raw_fd_ostream &Out) { Out.write(LinkedOut.data(), LinkedOut.size()); }))
     return fail("output_write_failed", *Failure);
   return 0;
 }
