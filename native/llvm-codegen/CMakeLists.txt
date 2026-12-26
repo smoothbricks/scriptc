@@ -31,6 +31,8 @@ option(SCRIPTC_LLVM_PROFILE_GENERATE
 # Linux helper cannot load a shared library at all.
 option(SCRIPTC_PASS_PLUGINS
        "Export LLVM's symbols so --load-pass-plugin can load pass plugins" OFF)
+option(SCRIPTC_BUILD_EMBED_LIB
+       "Build in-process shared library libscriptc_llvm_codegen_embed" OFF)
 
 # These must be cache variables before project() enables the Apple toolchain.
 # A target property named OSX_DEPLOYMENT_TARGET is not recognized by CMake and
@@ -425,5 +427,74 @@ if(APPLE)
     target_link_options(scriptc-llvm-codegen PRIVATE
       "LINKER:-lto_library,${LLVM_LIBRARY_DIR}/libLTO.dylib"
     )
+  endif()
+endif()
+
+if(SCRIPTC_BUILD_EMBED_LIB)
+  add_library(scriptc_llvm_codegen_embed SHARED
+    src/cache.cpp
+    src/cpu-copies.cpp
+    src/diagnostics.cpp
+    src/emit.cpp
+    src/embed_capi.cpp
+    src/link.cpp
+    src/llvm/MemoryDependenceAnalysis.cpp
+    src/object-merge.cpp
+    src/partition.cpp
+    src/pass-hooks.cpp
+    src/profile-blocks.cpp
+    src/profile.cpp
+    src/runtime-import.cpp
+    src/runtime-unit.cpp
+    src/target.cpp
+  )
+  target_compile_features(scriptc_llvm_codegen_embed PRIVATE cxx_std_17)
+  target_include_directories(scriptc_llvm_codegen_embed PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${LLVM_INCLUDE_DIRS}
+    ${LLD_INCLUDE_DIRS}
+  )
+  target_compile_definitions(scriptc_llvm_codegen_embed PRIVATE
+    ${LLVM_DEFINITIONS}
+    ${SCRIPTC_LLD_DEFINES}
+    SCRIPTC_PACKAGE_VERSION="${SCRIPTC_PACKAGE_VERSION}"
+    SCRIPTC_DEFAULT_TARGET="${SCRIPTC_DEFAULT_TARGET}"
+    SCRIPTC_DEFAULT_DATA_LAYOUT="${SCRIPTC_DEFAULT_DATA_LAYOUT}"
+    SCRIPTC_TARGET_BACKENDS="${SCRIPTC_TARGET_BACKENDS_JSON}"
+    SCRIPTC_ALLOWED_TARGETS="${SCRIPTC_ALLOWED_TARGETS}"
+  )
+  foreach(SCRIPTC_TARGET_BACKEND IN LISTS SCRIPTC_TARGET_BACKENDS)
+    if(SCRIPTC_TARGET_BACKEND STREQUAL "AArch64")
+      target_compile_definitions(scriptc_llvm_codegen_embed PRIVATE SCRIPTC_ENABLE_AARCH64=1)
+    elseif(SCRIPTC_TARGET_BACKEND STREQUAL "X86")
+      target_compile_definitions(scriptc_llvm_codegen_embed PRIVATE SCRIPTC_ENABLE_X86=1)
+    elseif(SCRIPTC_TARGET_BACKEND STREQUAL "WebAssembly")
+      target_compile_definitions(scriptc_llvm_codegen_embed PRIVATE SCRIPTC_ENABLE_WEBASSEMBLY=1)
+    endif()
+  endforeach()
+  if(NOT LLVM_ENABLE_RTTI)
+    if(MSVC)
+      target_compile_options(scriptc_llvm_codegen_embed PRIVATE /GR-)
+    else()
+      target_compile_options(scriptc_llvm_codegen_embed PRIVATE -fno-rtti)
+    endif()
+  endif()
+  target_link_libraries(scriptc_llvm_codegen_embed PRIVATE
+    ${SCRIPTC_LLD_LIBS} ${SCRIPTC_LLVM_LIBS} ${SCRIPTC_LLVM_SYSTEM_LIBS})
+  if(APPLE)
+    target_link_options(scriptc_llvm_codegen_embed PRIVATE
+      "LINKER:-exported_symbol,_scriptc_llvm_buffer_free"
+      "LINKER:-exported_symbol,_scriptc_llvm_link_support_mem"
+      "LINKER:-exported_symbol,_scriptc_llvm_optimize_mem"
+      "LINKER:-exported_symbol,_scriptc_llvm_emit_obj_mem"
+      "LINKER:-dead_strip"
+      "LINKER:-dead_strip_dylibs"
+    )
+    if(EXISTS "${LLVM_LIBRARY_DIR}/libLTO.dylib")
+      target_link_options(scriptc_llvm_codegen_embed PRIVATE
+        "LINKER:-lto_library,${LLVM_LIBRARY_DIR}/libLTO.dylib"
+      )
+    endif()
   endif()
 endif()
