@@ -27,7 +27,7 @@ export function wasmtimeMissingMessage(command: string): string {
  * host can read them from the process list. */
 export interface WasmtimeComponentRun {
   args: string[];
-  env: NodeJS.ProcessEnv;
+  env: Record<string, string>;
 }
 
 export function wasmtimeComponentRun(

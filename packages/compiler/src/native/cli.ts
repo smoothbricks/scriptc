@@ -226,7 +226,7 @@ async function main(): Promise<number> {
       let executable = binary;
       let args: string[] = [];
       let wasmtime: string | null = null;
-      let guestEnv: NodeJS.ProcessEnv | undefined;
+      let guestEnv: Record<string, string> | undefined;
       if (toolchain.target.platform === "wasi") {
         if (toolchain.target.wasmComponent === true) {
           wasmtime = wasmtimeCommand();
@@ -241,7 +241,10 @@ async function main(): Promise<number> {
           args.push("--no-warnings", toolchain.wasiNodeRunner, binary);
         }
       }
-      const result = spawnSync(executable, args, { stdio: "inherit", env: guestEnv });
+      const result =
+        guestEnv !== undefined
+          ? spawnSync(executable, args, { stdio: "inherit", env: guestEnv })
+          : spawnSync(executable, args, { stdio: "inherit" });
       if (result.error) {
         if (wasmtime !== null) {
           throw new Error(`${wasmtimeMissingMessage(wasmtime)} (${result.error.message})`);
