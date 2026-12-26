@@ -119,6 +119,9 @@ extern int32_t scriptc_embed_query_len(
     const uint8_t *payload_ptr, size_t payload_size, int32_t payload_len);
 extern int32_t scriptc_embed_query_copy(
     uint8_t *dst_ptr, size_t dst_size, int32_t len);
+/* Optional zero-copy view pointer for the most recent query reply (pinned in
+ * host memory). Return 0 to fall back to scriptc_embed_query_copy. */
+extern uint64_t scriptc_embed_query_view_ptr(void);
 extern int32_t scriptc_embed_resolve_module(
     const uint8_t *from_ptr, size_t from_len,
     const uint8_t *spec_ptr, size_t spec_len,

@@ -13,6 +13,7 @@
  * (`scriptcEmbedCopyLlvmAt`) with zero intermediate concatenation copies. */
 import { isAbsolute } from "node:path";
 import { SHARE_ENV } from "node:worker_threads";
+import { externalBytesView } from "@scriptc/experimental";
 import type { Int32 } from "@scriptc/types";
 import { borrowTs7Program } from "../frontend/ts7/program-host.js";
 import {
@@ -84,6 +85,7 @@ import type { Ts7ReportedProjectData } from "../frontend/ts7/session.js";
 
 declare function scriptcEmbedQueryLen(method: string, payload: Uint8Array, len: number): number;
 declare function scriptcEmbedQueryCopy(dst: Uint8Array, len: number): number;
+declare function scriptcEmbedQueryViewPtr(): bigint;
 declare function scriptcEmbedResolveModule(
   from: string,
   spec: string,
@@ -433,14 +435,67 @@ function decodeBorrowedModuleFacts(r: FactsReader): ModuleFacts {
         max: Number(r.str()),
       });
     }
+    const accessByStart = new Map<number, BorrowAccess[]>();
+    for (let j = 0; j < accesses.length; j += 1) {
+      const a = accesses[j]!;
+      let list = accessByStart.get(a.span.startByte);
+      if (list === undefined) {
+        list = [];
+        accessByStart.set(a.span.startByte, list);
+      }
+      list.push(a);
+    }
+    const divisorByStart = new Map<number, number[]>();
+    for (let j = 0; j < divisors.length; j += 1) {
+      const d = divisors[j]!;
+      let list = divisorByStart.get(d.startByte);
+      if (list === undefined) {
+        list = [];
+        divisorByStart.set(d.startByte, list);
+      }
+      list.push(d.endByte);
+    }
+    const stepLocalByStart = new Map<number, number[]>();
+    for (let j = 0; j < stepLocals.length; j += 1) {
+      const s = stepLocals[j]!;
+      let list = stepLocalByStart.get(s.startByte);
+      if (list === undefined) {
+        list = [];
+        stepLocalByStart.set(s.startByte, list);
+      }
+      list.push(s.endByte);
+    }
+    const searchByStart = new Map<number, BorrowByteSearch[]>();
+    for (let j = 0; j < searches.length; j += 1) {
+      const s = searches[j]!;
+      let list = searchByStart.get(s.span.startByte);
+      if (list === undefined) {
+        list = [];
+        searchByStart.set(s.span.startByte, list);
+      }
+      list.push(s);
+    }
+    const exprRangeByStart = new Map<number, BorrowExprRange[]>();
+    for (let j = 0; j < exprRanges.length; j += 1) {
+      const er = exprRanges[j]!;
+      let list = exprRangeByStart.get(er.span.startByte);
+      if (list === undefined) {
+        list = [];
+        exprRangeByStart.set(er.span.startByte, list);
+      }
+      list.push(er);
+    }
     const facts: ExtendedFunctionFacts = {
       checkFree,
       ...(exportInto ? { exportInto: true } : {}),
       requirements,
       disjointParams,
       inBounds(site: AccessSite): boolean {
+        const list = accessByStart.get(site.startByte);
+        if (list === undefined) return false;
         let matched = false;
-        for (const access of accesses) {
+        for (let j = 0; j < list.length; j += 1) {
+          const access = list[j]!;
           if (
             access.kind !== site.kind ||
             access.width !== site.width ||
@@ -449,10 +504,8 @@ function decodeBorrowedModuleFacts(r: FactsReader): ModuleFacts {
             continue;
           }
           const covers =
-            sameSpan(access.span, site) ||
-            (site.statement &&
-              access.span.startByte === site.startByte &&
-              access.span.endByte <= site.endByte);
+            access.span.endByte === site.endByte ||
+            (site.statement && access.span.endByte <= site.endByte);
           if (!covers) continue;
           if (matched) return false;
           matched = true;
@@ -460,22 +513,29 @@ function decodeBorrowedModuleFacts(r: FactsReader): ModuleFacts {
         return matched;
       },
       nonZero(site: SourceBytes): boolean {
-        for (const d of divisors) {
-          if (sameSpan(d, site)) return true;
+        const list = divisorByStart.get(site.startByte);
+        if (list === undefined) return false;
+        for (let j = 0; j < list.length; j += 1) {
+          if (list[j] === site.endByte) return true;
         }
         return false;
       },
       stepLocal(site: SourceBytes): boolean {
-        for (const s of stepLocals) {
-          if (sameSpan(s, site)) return true;
+        const list = stepLocalByStart.get(site.startByte);
+        if (list === undefined) return false;
+        for (let j = 0; j < list.length; j += 1) {
+          if (list[j] === site.endByte) return true;
         }
         return false;
       },
       byteSearch(site: LoopSite): ByteSearchFact | undefined {
+        const list = searchByStart.get(site.startByte);
+        if (list === undefined) return undefined;
         let fact: ByteSearchFact | undefined;
-        for (const search of searches) {
+        for (let j = 0; j < list.length; j += 1) {
+          const search = list[j]!;
           if (
-            !sameSpan(search.span, site) ||
+            search.span.endByte !== site.endByte ||
             search.accessKind !== site.kind ||
             search.receiver !== site.receiver ||
             search.base !== site.base ||
@@ -493,9 +553,12 @@ function decodeBorrowedModuleFacts(r: FactsReader): ModuleFacts {
         return fact;
       },
       exprRange(site: SourceBytes): { readonly min: number; readonly max: number } | undefined {
+        const list = exprRangeByStart.get(site.startByte);
+        if (list === undefined) return undefined;
         let found: { readonly min: number; readonly max: number } | undefined;
-        for (const er of exprRanges) {
-          if (!sameSpan(er.span, site)) continue;
+        for (let j = 0; j < list.length; j += 1) {
+          const er = list[j]!;
+          if (er.span.endByte !== site.endByte) continue;
           if (found !== undefined) return undefined;
           if (!Number.isSafeInteger(er.min) || !Number.isSafeInteger(er.max) || er.min > er.max)
             return undefined;
@@ -887,11 +950,14 @@ function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) =
       }
       throw new Error(errText);
     }
-    const out = new Uint8Array(n);
-    if (n > 0) {
-      const copied = scriptcEmbedQueryCopy(out, n);
-      if (copied < 0) throw new Error("borrowed ts7 query copy failed: " + method);
+    if (n === 0) return new Uint8Array(0);
+    const viewPtr = scriptcEmbedQueryViewPtr();
+    if (viewPtr !== 0n) {
+      return externalBytesView(viewPtr, n);
     }
+    const out = new Uint8Array(n);
+    const copied = scriptcEmbedQueryCopy(out, n);
+    if (copied < 0) throw new Error("borrowed ts7 query copy failed: " + method);
     return out;
   };
 
