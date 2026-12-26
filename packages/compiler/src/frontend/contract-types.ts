@@ -1464,20 +1464,21 @@ function place(
     ) {
       const group = overloadGroupOf(checker, parent.parent);
       if (group.impl !== null) {
-        if (group.overloads.length === 1) {
-          const paramIdx = parent.parent.parameters.nodes.indexOf(parent);
-          const implParam = paramIdx >= 0 ? group.impl.parameters.nodes[paramIdx] : undefined;
-          if (
-            implParam !== undefined &&
-            ts.isIdentifier(implParam.name) &&
-            implParam.dotDotDotToken === undefined &&
-            implParam.questionToken === undefined &&
-            implParam.initializer === undefined
-          ) {
-            const implKey = contractLocKey(locOf(implParam.name));
-            if (!out.bindings.has(implKey)) {
-              out.bindings.set(implKey, note(implParam.name.text));
-            }
+        const paramIdx = parent.parent.parameters.nodes.indexOf(parent);
+        const implParam = paramIdx >= 0 ? group.impl.parameters.nodes[paramIdx] : undefined;
+        if (
+          implParam !== undefined &&
+          ts.isIdentifier(implParam.name) &&
+          implParam.dotDotDotToken === undefined &&
+          implParam.questionToken === undefined
+        ) {
+          const implKey = contractLocKey(locOf(implParam.name));
+          const existing = out.bindings.get(implKey);
+          if (existing === undefined) {
+            out.bindings.set(implKey, note(implParam.name.text));
+            return;
+          }
+          if (existing.marker === marker && (existing.elements === true) === elements) {
             return;
           }
         }

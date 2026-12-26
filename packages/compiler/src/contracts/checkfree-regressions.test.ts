@@ -1002,3 +1002,81 @@ export function bad2d(xs: SlabCounts[], y: Sneaky<number>, raw: number): number 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("multi-overload Int32 signatures and optional-overload defaulted Int32 parameters propagate soundly and enforce SC7002", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-overload-int32-"));
+  try {
+    const typesDir = join(dir, "src", "@scriptc", "types");
+    await mkdir(typesDir, { recursive: true });
+    await writeFile(
+      join(typesDir, "index.d.ts"),
+      `export type Int32 = number;
+declare const ASPECT_BRAND: unique symbol;
+export type WithAspect<T, A extends string> = T & { readonly [ASPECT_BRAND]: { readonly [K in A]: true } };
+export type NonNegative<T = Int32> = WithAspect<T, "NonNegative">;
+`,
+    );
+
+    const entry = join(dir, "src", "multi.ts");
+    const outLl = join(dir, "multi.ll");
+    await writeFile(
+      entry,
+      `import type { Int32, NonNegative } from "./@scriptc/types/index.d.ts";
+
+export function slotBits(chunks: Int32, first: NonNegative<number>, last: NonNegative<number>): Int32;
+export function slotBits(chunks: Int32, first: Int32, last: Int32): Int32;
+export function slotBits(chunks: Int32, first: Int32, last: Int32): Int32 {
+  return chunks <= 64 || last - first === chunks - 1 ? 0 : (chunks << 1) | 0;
+}
+
+export function fmtFlags(label: string, flags?: Int32): string;
+export function fmtFlags(label: string, flags: Int32 = 0): string {
+  return label + String(flags);
+}
+
+export function runValid(u32: Uint32Array): Int32 {
+  const fk = (u32[0] ?? 0) >>> 16;
+  const lk = (u32[1] ?? 0) >>> 16;
+  const s = fmtFlags("ok") + fmtFlags(" explicit", 3);
+  return (slotBits(128, fk as NonNegative<number>, lk as NonNegative<number>) + s.length) | 0;
+}
+`,
+    );
+    const res = await compile(entry, {
+      outDir: dir,
+      outPath: outLl,
+      outputKind: "llvm",
+      keepExports: true,
+    });
+    expect(
+      res.ok,
+      res.ok ? "" : res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+    ).toBe(true);
+    const ll = await readFile(outLl, "utf8");
+    expect(ll).toContain("define i32 @slotBits(i32 %a0, i32 %a1, i32 %a2)");
+
+    // Negative: passing non-Int32 float via multi-overload fails SC7002
+    const bad = join(dir, "src", "bad.ts");
+    await writeFile(
+      bad,
+      `import { slotBits } from "./multi.js";
+import type { NonNegative } from "./@scriptc/types/index.d.ts";
+export function badCall(): number {
+  return slotBits(128, 1.5 as NonNegative<number>, 2.5 as NonNegative<number>);
+}
+`,
+    );
+    const badRes = await compile(bad, {
+      outDir: dir,
+      outPath: join(dir, "bad.ir.json"),
+      outputKind: "ir",
+      keepExports: true,
+    });
+    expect(badRes.ok).toBe(false);
+    if (!badRes.ok) {
+      expect(badRes.diagnostics.some((d) => d.code === "SC7002")).toBe(true);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
