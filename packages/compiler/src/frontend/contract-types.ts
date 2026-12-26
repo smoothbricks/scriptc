@@ -160,7 +160,7 @@ export function contractLocKey(loc: SrcLoc): string {
  * contract package but whose alias chain stops before the package's own
  * declaration (reported instead of dropping the contract). */
 type MarkerResolution =
-  | { kind: "marker"; marker: ContractMarker }
+  | { kind: "marker"; marker: ContractMarker; elements?: boolean }
   | {
       kind: "unresolved";
       name: string;
@@ -168,6 +168,25 @@ type MarkerResolution =
        * known; the contract module otherwise. */
       module?: string;
     };
+
+type ValueContractMarker = "Int32" | "UInt64" | "Immutable";
+
+interface ValueContractSpec {
+  marker: ValueContractMarker;
+  elements: boolean;
+}
+
+interface ValueContractExtract {
+  invalid: boolean;
+  marker: ValueContractMarker;
+  elements: boolean;
+}
+
+const INVALID_VALUE_CONTRACT: ValueContractExtract = {
+  invalid: true,
+  marker: "Int32",
+  elements: false,
+};
 
 /** The marker a type reference names when its name is a named or namespace
  * import binding of @scriptc/types (`import type { Int32 } from
@@ -200,7 +219,7 @@ export function markerTypeOf(
   ref: ts.TypeReferenceNode,
 ): ContractMarker | null {
   const resolution = markerOf(checker, ref);
-  return resolution?.kind === "marker" ? resolution.marker : null;
+  return resolution?.kind === "marker" && resolution.elements !== true ? resolution.marker : null;
 }
 
 /** When `decl` is an interface method signature whose return type carries an
@@ -388,7 +407,216 @@ function importedFrom(decl: ts.Node): { module: string; member: string } | null 
  * `import type { Immutable as RO } from "@scriptc/types"`,
  * `export type { Immutable } from "@scriptc/types"` in a local module, and
  * `export * from "@scriptc/types"` all reach the same declaration. */
+function directPackageMarkerOf(
+  checker: ts.TypeChecker,
+  ref: ts.TypeReferenceNode,
+): MarkerResolution | null {
+  const name = ref.typeName;
+  if (ts.isIdentifier(name)) return directPackageMarkerNamed(checker, name, false);
+  if (ts.isQualifiedName(name) && ts.isIdentifier(name.left))
+    return directPackageMarkerNamed(checker, name.left, true, name.right.text);
+  return null;
+}
+
+function resolveUserTypeAliasDecl(
+  checker: ts.TypeChecker,
+  ident: ts.Identifier,
+  qualified: boolean,
+  member: string | undefined,
+  seen: Set<ts.Symbol>,
+): ts.TypeAliasDeclaration | null {
+  let current = symbolAt(checker, ident);
+  for (let step = 0; current !== undefined && step < 8; step++) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    const decl = current.declarations?.[0];
+    if (decl === undefined) break;
+    if (ts.isSourceFile(decl) || ts.isModuleDeclaration(decl)) {
+      if (!qualified || member === undefined) return null;
+      const exported = checker.getExportsOfModule(current).find((s) => ts.symbolName(s) === member);
+      if (exported === undefined) return null;
+      current = exported;
+      continue;
+    }
+    if (contractModuleOfFile(decl.getSourceFile().fileName) !== null) return null;
+    if (ts.isTypeAliasDeclaration(decl)) return decl;
+    current = current.flags & ts.SymbolFlags.Alias ? aliasOf(checker, current) : undefined;
+  }
+  return null;
+}
+
+function extractTypeNodeValueContract(
+  checker: ts.TypeChecker,
+  node: ts.TypeNode,
+  typeParamNames: ReadonlySet<string>,
+  seen: Set<ts.Symbol>,
+  depth: number,
+): ValueContractExtract | null {
+  if (depth > 8) return null;
+  if (ts.isParenthesizedTypeNode(node)) {
+    return extractTypeNodeValueContract(checker, node.type, typeParamNames, seen, depth + 1);
+  }
+  if (ts.isTypeOperatorNode(node)) {
+    if (node.operator === ts.SyntaxKind.ReadonlyKeyword && ts.isArrayTypeNode(node.type)) {
+      const inner = extractTypeNodeValueContract(
+        checker,
+        node.type.elementType,
+        typeParamNames,
+        seen,
+        depth + 1,
+      );
+      if (inner === null) return null;
+      if (inner.invalid) return INVALID_VALUE_CONTRACT;
+      return inner.marker === "Int32" && !inner.elements
+        ? { invalid: false, marker: "Int32", elements: true }
+        : INVALID_VALUE_CONTRACT;
+    }
+    const inner = extractTypeNodeValueContract(checker, node.type, typeParamNames, seen, depth + 1);
+    return inner === null ? null : INVALID_VALUE_CONTRACT;
+  }
+  if (ts.isArrayTypeNode(node)) {
+    const inner = extractTypeNodeValueContract(
+      checker,
+      node.elementType,
+      typeParamNames,
+      seen,
+      depth + 1,
+    );
+    if (inner === null) return null;
+    if (inner.invalid) return INVALID_VALUE_CONTRACT;
+    return inner.marker === "Int32" && !inner.elements
+      ? { invalid: false, marker: "Int32", elements: true }
+      : INVALID_VALUE_CONTRACT;
+  }
+  if (ts.isIntersectionTypeNode(node)) {
+    let sawBareTypeParamArm = false;
+    let found: ValueContractExtract | null = null;
+    for (const part of node.types.nodes) {
+      if (
+        ts.isTypeReferenceNode(part) &&
+        ts.isIdentifier(part.typeName) &&
+        (part.typeArguments?.nodes.length ?? 0) === 0 &&
+        typeParamNames.has(part.typeName.text)
+      ) {
+        sawBareTypeParamArm = true;
+        continue;
+      }
+      const arm = extractTypeNodeValueContract(checker, part, typeParamNames, seen, depth + 1);
+      if (arm === null) continue;
+      if (arm.invalid) return INVALID_VALUE_CONTRACT;
+      if (found === null) {
+        found = arm;
+      } else if (found.marker !== arm.marker || found.elements !== arm.elements) {
+        return INVALID_VALUE_CONTRACT;
+      }
+    }
+    if (found !== null && sawBareTypeParamArm) return INVALID_VALUE_CONTRACT;
+    return found;
+  }
+  if (ts.isTypeReferenceNode(node)) {
+    if (
+      ts.isIdentifier(node.typeName) &&
+      (node.typeArguments?.nodes.length ?? 0) === 0 &&
+      typeParamNames.has(node.typeName.text)
+    ) {
+      return null;
+    }
+    if (
+      ts.isIdentifier(node.typeName) &&
+      (node.typeName.text === "Array" || node.typeName.text === "ReadonlyArray") &&
+      node.typeArguments?.nodes.length === 1
+    ) {
+      const inner = extractTypeNodeValueContract(
+        checker,
+        node.typeArguments.nodes[0]!,
+        typeParamNames,
+        seen,
+        depth + 1,
+      );
+      if (inner === null) return null;
+      if (inner.invalid) return INVALID_VALUE_CONTRACT;
+      return inner.marker === "Int32" && !inner.elements
+        ? { invalid: false, marker: "Int32", elements: true }
+        : INVALID_VALUE_CONTRACT;
+    }
+    const direct = directPackageMarkerOf(checker, node);
+    if (direct !== null) {
+      if (direct.kind === "unresolved") return INVALID_VALUE_CONTRACT;
+      if (direct.marker === "Int32" || direct.marker === "UInt64") {
+        return (node.typeArguments?.nodes.length ?? 0) === 0
+          ? { invalid: false, marker: direct.marker, elements: false }
+          : INVALID_VALUE_CONTRACT;
+      }
+      if (direct.marker === "Immutable") {
+        return node.typeArguments?.nodes.length === 1
+          ? { invalid: false, marker: "Immutable", elements: false }
+          : INVALID_VALUE_CONTRACT;
+      }
+      return INVALID_VALUE_CONTRACT;
+    }
+    const arg0 = node.typeArguments?.nodes[0];
+    if (
+      arg0 !== undefined &&
+      isTransparentWrapperAliasInner(checker, node, new Set(seen), depth + 1)
+    ) {
+      return extractTypeNodeValueContract(checker, arg0, typeParamNames, seen, depth + 1);
+    }
+    const name = node.typeName;
+    const targetDecl = ts.isIdentifier(name)
+      ? resolveUserTypeAliasDecl(checker, name, false, undefined, new Set(seen))
+      : ts.isQualifiedName(name) && ts.isIdentifier(name.left)
+        ? resolveUserTypeAliasDecl(checker, name.left, true, name.right.text, new Set(seen))
+        : null;
+    if (targetDecl === null) return null;
+    const sym = symbolAt(checker, targetDecl.name);
+    const nextSeen = new Set(seen);
+    if (sym !== undefined) {
+      if (nextSeen.has(sym)) return null;
+      nextSeen.add(sym);
+    }
+    const targetParams = new Set((targetDecl.typeParameters?.nodes ?? []).map((p) => p.name.text));
+    return extractTypeNodeValueContract(
+      checker,
+      targetDecl.type,
+      targetParams,
+      nextSeen,
+      depth + 1,
+    );
+  }
+  return null;
+}
+
+function extractAliasValueContract(
+  checker: ts.TypeChecker,
+  decl: ts.TypeAliasDeclaration,
+): ValueContractSpec | null {
+  const seen = new Set<ts.Symbol>();
+  const sym = symbolAt(checker, decl.name);
+  if (sym !== undefined) seen.add(sym);
+  const paramNames = new Set((decl.typeParameters?.nodes ?? []).map((p) => p.name.text));
+  const res = extractTypeNodeValueContract(checker, decl.type, paramNames, seen, 0);
+  if (res === null || res.invalid) return null;
+  return { marker: res.marker, elements: res.elements };
+}
+
 function markerNamed(
+  checker: ts.TypeChecker,
+  ident: ts.Identifier,
+  qualified: boolean,
+  member?: string,
+): MarkerResolution | null {
+  const direct = directPackageMarkerNamed(checker, ident, qualified, member);
+  if (direct !== null) return direct;
+  const aliasDecl = resolveUserTypeAliasDecl(checker, ident, qualified, member, new Set());
+  if (aliasDecl === null) return null;
+  const spec = extractAliasValueContract(checker, aliasDecl);
+  if (spec === null) return null;
+  return spec.elements
+    ? { kind: "marker", marker: spec.marker, elements: true }
+    : { kind: "marker", marker: spec.marker };
+}
+
+function directPackageMarkerNamed(
   checker: ts.TypeChecker,
   ident: ts.Identifier,
   qualified: boolean,
@@ -493,7 +721,7 @@ function contractFiles(
   files: readonly ts.SourceFile[],
 ): Set<ts.SourceFile> {
   const byPath = new Map<string, ts.SourceFile>();
-  for (const sf of files) byPath.set(resolve(sf.fileName), sf);
+  for (const sf of files) if (!sf.isDeclarationFile) byPath.set(resolve(sf.fileName), sf);
   const importers = new Map<ts.SourceFile, ts.SourceFile[]>();
   const found = new Set<ts.SourceFile>();
   const queue: ts.SourceFile[] = [];
@@ -670,6 +898,62 @@ export function hasCheckFreeJsDocTag(node: ts.Node): boolean {
   return false;
 }
 
+function hasStaticModifier(node: ts.Node): boolean {
+  return ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword) === true;
+}
+
+function overloadGroupOf(
+  checker: ts.TypeChecker,
+  decl: ts.FunctionLikeDeclaration,
+): { overloads: ts.FunctionLikeDeclaration[]; impl: ts.FunctionLikeDeclaration | null } {
+  if (ts.isConstructorDeclaration(decl)) {
+    const cls = decl.parent;
+    if (cls === undefined || (!ts.isClassDeclaration(cls) && !ts.isClassExpression(cls))) {
+      return {
+        overloads: decl.body === undefined ? [decl] : [],
+        impl: decl.body !== undefined ? decl : null,
+      };
+    }
+    const overloads: ts.FunctionLikeDeclaration[] = [];
+    let impl: ts.FunctionLikeDeclaration | null = null;
+    for (const member of cls.members.nodes) {
+      if (!ts.isConstructorDeclaration(member)) continue;
+      if (member.body === undefined) overloads.push(member);
+      else impl = member;
+    }
+    return { overloads, impl };
+  }
+  if ((ts.isFunctionDeclaration(decl) || ts.isMethodDeclaration(decl)) && decl.name !== undefined) {
+    const declStatic = hasStaticModifier(decl);
+    const sym = symbolAt(checker, decl.name);
+    const overloads: ts.FunctionLikeDeclaration[] = [];
+    let impl: ts.FunctionLikeDeclaration | null = null;
+    for (const candidate of sym?.declarations ?? []) {
+      if (
+        candidate.kind === decl.kind &&
+        candidate.parent === decl.parent &&
+        hasStaticModifier(candidate) === declStatic
+      ) {
+        const fn = candidate as ts.FunctionLikeDeclaration;
+        if (fn.body === undefined) overloads.push(fn);
+        else impl = fn;
+      }
+    }
+    return { overloads, impl };
+  }
+  return {
+    overloads: decl.body === undefined ? [decl] : [],
+    impl: decl.body !== undefined ? decl : null,
+  };
+}
+
+function implementationOfOverload(
+  checker: ts.TypeChecker,
+  decl: ts.FunctionLikeDeclaration,
+): ts.FunctionLikeDeclaration | null {
+  return decl.body !== undefined ? decl : overloadGroupOf(checker, decl).impl;
+}
+
 export function collectContractAnnotations(
   checker: ts.TypeChecker,
   files: readonly ts.SourceFile[],
@@ -717,13 +1001,14 @@ export function collectContractAnnotations(
         (node) => {
           if (!ts.isFunctionLikeDeclaration(node)) return;
           if (!hasCheckFreeJsDocTag(node)) return;
-          const key = contractLocKey(locOf(node));
+          const target = implementationOfOverload(checker, node) ?? node;
+          const key = contractLocKey(locOf(target));
           const list = out.functions.get(key) ?? [];
           if (!list.some((n) => n.marker === "CheckFree")) {
             list.push({
               marker: "CheckFree",
               loc: locOf(node),
-              name: ts.isConstructorDeclaration(node) ? "constructor" : nameText(node.name),
+              name: ts.isConstructorDeclaration(target) ? "constructor" : nameText(target.name),
             });
             out.functions.set(key, list);
             out.count++;
@@ -758,7 +1043,16 @@ export function collectContractAnnotations(
         else if (marker === "ProgramLifetime" || marker === SINGLE_OWNER_MARKER)
           unsupported(out, node, marker);
         else if (marker === INLINE_ARRAY_MARKER) placeInlineArray(out, node);
-        else place(out, checker, node, marker, resolveUnit, pendingInterfaceMethods);
+        else
+          place(
+            out,
+            checker,
+            node,
+            marker,
+            resolution.elements === true,
+            resolveUnit,
+            pendingInterfaceMethods,
+          );
       },
       kinds,
     );
@@ -900,8 +1194,8 @@ function unsupported(out: ContractAnnotations, node: ts.Node, marker: ContractMa
         : marker === "ProgramLifetime"
           ? "declare it on the class itself: class Node implements ProgramLifetime { ... }"
           : marker === "Int32"
-            ? "write Int32 or Int32[] directly as the annotation of the declaration; type aliases, interface members and types nested in other types (unions, nested arrays, other type arguments) are not followed"
-            : `write ${marker} directly as the annotation of the declaration; type aliases, interface members and types nested in other types (arrays, unions, type arguments) are not followed`,
+            ? "write Int32 or Int32[] (or a concrete type alias of one) as the annotation of the declaration; interface fields and types nested in other types (unions, nested arrays, other type arguments) are not followed"
+            : `write ${marker} (or a concrete type alias of it) as the annotation of the declaration; interface fields and types nested in other types (arrays, unions, type arguments) are not followed`,
     ),
   );
 }
@@ -1012,6 +1306,7 @@ function place(
   checker: ts.TypeChecker,
   ref: ts.TypeReferenceNode,
   marker: ContractMarker,
+  initialElements: boolean,
   resolveUnit: ContractUnitResolver,
   pendingInterfaceMethods: PendingInterfaceMethod[],
 ): void {
@@ -1047,8 +1342,8 @@ function place(
   }
   // Int32[] (readonly Int32[], Array<Int32>, ReadonlyArray<Int32>, NonNegative<Int32>[]):
   // the contract covers the elements of the annotated array.
-  let elements = false;
-  if (marker === "Int32" && parent !== undefined) {
+  let elements = initialElements;
+  if (marker === "Int32" && !elements && parent !== undefined) {
     if (ts.isArrayTypeNode(parent) && parent.elementType === node) {
       node = parent;
       parent = parent.parent;
@@ -1100,10 +1395,22 @@ function place(
   if (ts.isTypePredicateNode(parent)) return;
   if (ts.isFunctionLike(parent) && parent.type === node) {
     if (ts.isFunctionLikeDeclaration(parent)) {
-      const key = contractLocKey(locOf(parent));
+      const target = implementationOfOverload(checker, parent) ?? parent;
+      const key = contractLocKey(locOf(target));
       const list = out.functions.get(key) ?? [];
-      list.push(note(ts.isConstructorDeclaration(parent) ? "constructor" : nameText(parent.name)));
-      out.functions.set(key, list);
+      const newNote = note(
+        ts.isConstructorDeclaration(target) ? "constructor" : nameText(target.name),
+      );
+      if (
+        !list.some(
+          (existing) =>
+            existing.marker === newNote.marker &&
+            (existing.elements === true) === (newNote.elements === true),
+        )
+      ) {
+        list.push(newNote);
+        out.functions.set(key, list);
+      }
       return;
     }
     if (
@@ -1119,23 +1426,64 @@ function place(
       const ifaceSymbol = checker.getSymbolAtLocation(iface.name);
       const ifaceType = ifaceSymbol ? checker.getDeclaredTypeOfSymbol(ifaceSymbol) : null;
       const method = nameText(parent.name);
-      pendingInterfaceMethods.push({
-        note: note(`${iface.name.text}.${method}`),
-        methodKey: contractLocKey(locOf(parent)),
-        method,
-        ifaceSymbol,
-        ifaceType,
-      });
+      const methodKey = contractLocKey(locOf(parent));
+      if (!pendingInterfaceMethods.some((p) => p.methodKey === methodKey)) {
+        pendingInterfaceMethods.push({
+          note: note(`${iface.name.text}.${method}`),
+          methodKey,
+          method,
+          ifaceSymbol,
+          ifaceType,
+        });
+      }
       return;
     }
     return unsupported(out, ref, marker);
   }
   if (marker === "NoThrow" || marker === "CheckFree") return unsupported(out, ref, marker);
   if (
+    ts.isTypeAliasDeclaration(parent) &&
+    parent.type === node &&
+    (marker === "Int32" || marker === "UInt64" || marker === "Immutable")
+  ) {
+    const aliased = extractAliasValueContract(checker, parent);
+    if (aliased !== null && aliased.marker === marker && aliased.elements === elements) {
+      return;
+    }
+  }
+  if (
     (ts.isParameter(parent) || ts.isVariableDeclaration(parent)) &&
     parent.type === node &&
     ts.isIdentifier(parent.name)
   ) {
+    if (
+      ts.isParameter(parent) &&
+      parent.parent !== undefined &&
+      ts.isFunctionLikeDeclaration(parent.parent) &&
+      parent.parent.body === undefined
+    ) {
+      const group = overloadGroupOf(checker, parent.parent);
+      if (group.impl !== null) {
+        if (group.overloads.length === 1) {
+          const paramIdx = parent.parent.parameters.nodes.indexOf(parent);
+          const implParam = paramIdx >= 0 ? group.impl.parameters.nodes[paramIdx] : undefined;
+          if (
+            implParam !== undefined &&
+            ts.isIdentifier(implParam.name) &&
+            implParam.dotDotDotToken === undefined &&
+            implParam.questionToken === undefined &&
+            implParam.initializer === undefined
+          ) {
+            const implKey = contractLocKey(locOf(implParam.name));
+            if (!out.bindings.has(implKey)) {
+              out.bindings.set(implKey, note(implParam.name.text));
+            }
+            return;
+          }
+        }
+        return unsupported(out, ref, marker);
+      }
+    }
     out.bindings.set(contractLocKey(locOf(parent.name)), note(parent.name.text));
     return;
   }

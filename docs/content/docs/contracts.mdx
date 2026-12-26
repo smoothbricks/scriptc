@@ -140,7 +140,7 @@ scriptc recognizes a contract where it is written as the annotation of a declara
   <dd>The <code>implements</code> clause of a class declaration: <code>class Node implements ProgramLifetime</code>.</dd>
 </dl>
 
-A contract anywhere else (a type alias, an interface member, a nested array or other type argument such as `Int32[][]` or `Map<string, Int32[]>`, a function type) would promise something scriptc does not check, so the build reports it with SC7006.
+Concrete and branded type aliases over value contracts (such as `type NodeId = Int32`, `type NonNegLen = NonNegative<Int32>` or `type ByteCount = Int32 & { readonly __brand: "ByteCount" }`) carry their contract to every declaration annotated with the alias. A contract anywhere else (an unchecked union or container type alias, an interface field, a nested array or other type argument such as `Int32[][]` or `Map<string, Int32[]>`, a function type) would promise something scriptc does not check, so the build reports it with SC7006.
 
 ## NoThrow
 

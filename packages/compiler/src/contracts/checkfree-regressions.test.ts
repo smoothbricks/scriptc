@@ -794,3 +794,211 @@ export function outer(a: Int32Array): number { return isTagged(a) ? inner(a) : 0
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("concrete and branded value-contract type aliases (Utf8ByteCount, NonNegSlabLen, overloaded brand constructors) unbox to i32 and enforce SC7002/SC7006", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-contract-type-aliases-"));
+  try {
+    const typesDir = join(dir, "src", "@scriptc", "types");
+    const codecDir = join(dir, "src", "codec");
+    const appDir = join(dir, "src", "app");
+    await mkdir(typesDir, { recursive: true });
+    await mkdir(codecDir, { recursive: true });
+    await mkdir(appDir, { recursive: true });
+
+    await writeFile(
+      join(typesDir, "index.d.ts"),
+      `export type Int32 = number;
+export type UInt64 = bigint;
+export type NoThrow<T> = T;
+export type CheckFree<T> = T;
+export type Immutable<T> = Readonly<T>;
+declare const ASPECT_BRAND: unique symbol;
+export type WithAspect<T, A extends string> = T & { readonly [ASPECT_BRAND]: { readonly [K in A]: true } };
+export type NonNegative<T = Int32> = WithAspect<T, "NonNegative">;
+export type NonZero<T = Int32> = WithAspect<T, "NonZero">;
+`,
+    );
+
+    // Module A exports branded Int32 aliases + single-overload brand constructor
+    await writeFile(
+      join(codecDir, "utf8.ts"),
+      `import type { CheckFree, Int32, NonNegative, NoThrow } from "../@scriptc/types/index.d.ts";
+
+export type Utf8ByteCount = Int32 & { readonly __brand: "Utf8ByteCount" };
+export type NonNegSlabLen = NonNegative<Int32>;
+export type SlabCounts = readonly NonNegSlabLen[];
+
+function asUtf8ByteCount(n: Int32): Utf8ByteCount;
+function asUtf8ByteCount(n: Int32): number {
+  return n;
+}
+
+export function utf8ByteLen(text: string): CheckFree<NoThrow<Utf8ByteCount>> {
+  const n: Int32 = text.length | 0;
+  return asUtf8ByteCount(n);
+}
+
+function asNonNegSlabLen(n: Int32): NonNegSlabLen;
+function asNonNegSlabLen(n: Int32): number {
+  return n;
+}
+
+export { asUtf8ByteCount };
+
+export function clampSlabLen(raw: Int32): NoThrow<NonNegSlabLen> {
+  const c: Int32 = raw < 0 ? 0 : raw;
+  return asNonNegSlabLen(c);
+}
+`,
+    );
+
+    // Module B does NOT import @scriptc/types directly — only imports aliases from codec/utf8.ts
+    const entry = join(appDir, "consumer.ts");
+    const outLl = join(dir, "consumer.ll");
+    await writeFile(
+      entry,
+      `import {
+  asUtf8ByteCount,
+  clampSlabLen,
+  utf8ByteLen,
+  type NonNegSlabLen,
+  type SlabCounts,
+  type Utf8ByteCount,
+} from "../codec/utf8.js";
+
+type PosByteCount = Utf8ByteCount & { readonly __pos: true };
+
+function isPosByteCount(n: Utf8ByteCount): n is PosByteCount {
+  return n > 0;
+}
+
+interface SizedItem {
+  byteSize(): Utf8ByteCount;
+}
+
+class AsciiAtom implements SizedItem {
+  readonly bytes: Utf8ByteCount;
+  constructor(s: string) {
+    this.bytes = utf8ByteLen(s);
+  }
+  byteSize(): Utf8ByteCount {
+    return this.bytes;
+  }
+}
+
+function sumSlabCounts(counts: SlabCounts): Utf8ByteCount {
+  let acc: Utf8ByteCount = asUtf8ByteCount(0);
+  for (let i = 0; i < counts.length; i = (i + 1) | 0) {
+    acc = asUtf8ByteCount((acc + (counts[i] ?? 0)) | 0);
+  }
+  return acc;
+}
+
+export function totalSlabBytes(
+  a: string,
+  extra: NonNegSlabLen,
+): Utf8ByteCount {
+  const atom: SizedItem = new AsciiAtom(a);
+  const rawAtomBytes: Utf8ByteCount = atom.byteSize();
+  const pos: Utf8ByteCount = isPosByteCount(rawAtomBytes) ? rawAtomBytes : asUtf8ByteCount(0);
+  const arr: NonNegSlabLen[] = [extra];
+  return asUtf8ByteCount((pos + sumSlabCounts(arr)) | 0);
+}
+
+export function runSample(s: string): number {
+  const len = clampSlabLen(s.length | 0);
+  return totalSlabBytes(s, len);
+}
+`,
+    );
+
+    const llRes = await compile(entry, {
+      outDir: dir,
+      outPath: outLl,
+      outputKind: "llvm",
+      keepExports: true,
+    });
+    expect(
+      llRes.ok,
+      llRes.ok ? "" : llRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+    ).toBe(true);
+    const ll = await readFile(outLl, "utf8");
+    expect(ll).toContain("define i32 @totalSlabBytes(ptr %a0, i32 %a1)");
+
+    // Negative 1: float stored into Utf8ByteCount in cross-module consumer (without direct @scriptc/types import) fails SC7002.
+    const badFloatConsumer = join(appDir, "bad-consumer.ts");
+    await writeFile(
+      badFloatConsumer,
+      `import type { Utf8ByteCount } from "../codec/utf8.js";
+export function badCount(): Utf8ByteCount {
+  const c: Utf8ByteCount = 1.5 as any;
+  return c;
+}
+`,
+    );
+    const badRes1 = await compile(badFloatConsumer, {
+      outDir: dir,
+      outPath: join(dir, "bad1.ir.json"),
+      outputKind: "ir",
+      keepExports: true,
+    });
+    expect(badRes1.ok).toBe(false);
+    if (!badRes1.ok) {
+      expect(badRes1.diagnostics.some((d) => d.code === "SC7002")).toBe(true);
+    }
+
+    // Negative 2: lying single-overload brand constructor taking unnarrowed number fails SC7002.
+    const badOverload = join(appDir, "bad-overload.ts");
+    await writeFile(
+      badOverload,
+      `import type { Utf8ByteCount } from "../codec/utf8.js";
+function forgeCount(n: number): Utf8ByteCount;
+function forgeCount(n: number): number {
+  return n;
+}
+export function leak(x: number): Utf8ByteCount {
+  return forgeCount(x);
+}
+`,
+    );
+    const badRes2 = await compile(badOverload, {
+      outDir: dir,
+      outPath: join(dir, "bad2.ir.json"),
+      outputKind: "ir",
+      keepExports: true,
+    });
+    expect(badRes2.ok).toBe(false);
+    if (!badRes2.ok) {
+      expect(badRes2.diagnostics.some((d) => d.code === "SC7002")).toBe(true);
+    }
+
+    // Negative 3: 2D array over an Int32[] alias (`SlabCounts[]`) and generic type-parameter intersection (`T & Int32`) still fail SC7006.
+    const badPositions = join(appDir, "bad-positions.ts");
+    await writeFile(
+      badPositions,
+      `import type { Int32 } from "../@scriptc/types/index.d.ts";
+import type { SlabCounts } from "../codec/utf8.js";
+import type { Utf8ByteCount } from "../codec/utf8.js";
+type Sneaky<T> = T & Int32;
+export function bad2d(xs: SlabCounts[], y: Sneaky<number>, raw: number): number {
+  const forged = raw as Utf8ByteCount;
+  return xs.length + y + forged;
+}
+`,
+    );
+    const badRes3 = await compile(badPositions, {
+      outDir: dir,
+      outPath: join(dir, "bad3.ir.json"),
+      outputKind: "ir",
+      keepExports: true,
+    });
+    expect(badRes3.ok).toBe(false);
+    if (!badRes3.ok) {
+      expect(badRes3.diagnostics.filter((d) => d.code === "SC7006").length).toBeGreaterThanOrEqual(
+        3,
+      );
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

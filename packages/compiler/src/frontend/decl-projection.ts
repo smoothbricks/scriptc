@@ -928,6 +928,14 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
 
   const usedContractMarkers = new Set<ContractMarker>();
   const projectContractType = (node: ts.Node): string | null => {
+    if (ts.isParenthesizedTypeNode(node)) return projectContractType(node.type);
+    if (ts.isIntersectionTypeNode(node)) {
+      for (const arm of node.types.nodes) {
+        const projected = projectContractType(arm);
+        if (projected !== null) return projected;
+      }
+      return null;
+    }
     if (!ts.isTypeReferenceNode(node)) return null;
     const marker = markerTypeOf(declChecker, node);
     if (marker === "Int32" || marker === "UInt64") {

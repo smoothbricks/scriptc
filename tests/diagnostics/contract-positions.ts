@@ -4,7 +4,7 @@
 // build reports them.
 import type { Immutable, Int32, NoThrow } from "@scriptc/types";
 
-type NodeId = Int32;
+type MaybeId = Int32 | null;
 
 interface Point {
   x: Int32;
@@ -12,7 +12,7 @@ interface Point {
 
 const ids: Int32[][] = [[1, 2]];
 const point: Point = { x: 1 };
-const id: NodeId = 3;
+const id: MaybeId = 3;
 const callback: (x: number) => NoThrow<number> = (x) => x;
 const table: Map<string, Immutable<number[]>> = new Map();
 let last: NoThrow<number> = 0;

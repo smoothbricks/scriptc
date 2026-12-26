@@ -1,11 +1,11 @@
-contract-positions.ts:7:15 - error SC7006: the Int32 contract is not checked in this position (Int32 and Int32[] are checked on parameters, variables, class instance fields and function results)
+contract-positions.ts:7:16 - error SC7006: the Int32 contract is not checked in this position (Int32 and Int32[] are checked on parameters, variables, class instance fields and function results)
 
   6 | 
-  7 | type NodeId = Int32;
-    |               ^~~~~
+  7 | type MaybeId = Int32 | null;
+    |                ^~~~~
   8 | 
 
-  hint: write Int32 or Int32[] directly as the annotation of the declaration; type aliases, interface members and types nested in other types (unions, nested arrays, other type arguments) are not followed
+  hint: write Int32 or Int32[] (or a concrete type alias of one) as the annotation of the declaration; interface fields and types nested in other types (unions, nested arrays, other type arguments) are not followed
 
 contract-positions.ts:10:6 - error SC7006: the Int32 contract is not checked in this position (Int32 and Int32[] are checked on parameters, variables, class instance fields and function results)
 
@@ -14,7 +14,7 @@ contract-positions.ts:10:6 - error SC7006: the Int32 contract is not checked in 
      |      ^~~~~
   11 | }
 
-  hint: write Int32 or Int32[] directly as the annotation of the declaration; type aliases, interface members and types nested in other types (unions, nested arrays, other type arguments) are not followed
+  hint: write Int32 or Int32[] (or a concrete type alias of one) as the annotation of the declaration; interface fields and types nested in other types (unions, nested arrays, other type arguments) are not followed
 
 contract-positions.ts:13:12 - error SC7006: the Int32 contract is not checked in this position (Int32 and Int32[] are checked on parameters, variables, class instance fields and function results)
 
@@ -23,11 +23,11 @@ contract-positions.ts:13:12 - error SC7006: the Int32 contract is not checked in
      |            ^~~~~
   14 | const point: Point = { x: 1 };
 
-  hint: write Int32 or Int32[] directly as the annotation of the declaration; type aliases, interface members and types nested in other types (unions, nested arrays, other type arguments) are not followed
+  hint: write Int32 or Int32[] (or a concrete type alias of one) as the annotation of the declaration; interface fields and types nested in other types (unions, nested arrays, other type arguments) are not followed
 
 contract-positions.ts:16:32 - error SC7006: the NoThrow contract is not checked in this position (NoThrow wraps a function's written return type)
 
-  15 | const id: NodeId = 3;
+  15 | const id: MaybeId = 3;
   16 | const callback: (x: number) => NoThrow<number> = (x) => x;
      |                                ^~~~~~~~~~~~~~~
   17 | const table: Map<string, Immutable<number[]>> = new Map();
@@ -41,7 +41,7 @@ contract-positions.ts:17:26 - error SC7006: the Immutable contract is not checke
      |                          ^~~~~~~~~~~~~~~~~~~
   18 | let last: NoThrow<number> = 0;
 
-  hint: write Immutable directly as the annotation of the declaration; type aliases, interface members and types nested in other types (arrays, unions, type arguments) are not followed
+  hint: write Immutable (or a concrete type alias of it) as the annotation of the declaration; interface fields and types nested in other types (arrays, unions, type arguments) are not followed
 
 contract-positions.ts:18:11 - error SC7006: the NoThrow contract is not checked in this position (NoThrow wraps a function's written return type)
 
