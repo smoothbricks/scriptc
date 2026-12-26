@@ -742,8 +742,10 @@ test("UnitReuse invalidates cached units when nodeIslandsKey changes", async () 
       isDeclarationFile: false,
     } as unknown as ts.SourceFile;
     const fakeNode = { pos: 0, end: 10, kind: 0 } as unknown as ts.Node;
-    const key24 = '{"packages":["@scriptc/experimental\\u0000/x"],"modules":[],"globals":["/x=%g.island.24[]"]}';
-    const key25 = '{"packages":["@scriptc/experimental\\u0000/x"],"modules":[],"globals":["/x=%g.island.25[]"]}';
+    const key24 =
+      '{"packages":["@scriptc/experimental\\u0000/x"],"modules":[],"globals":["/x=%g.island.24[]"]}';
+    const key25 =
+      '{"packages":["@scriptc/experimental\\u0000/x"],"modules":[],"globals":["/x=%g.island.25[]"]}';
 
     const first = UnitReuse.open(store, fakeProgram, [fakeFile], hooks(key24));
     first.note(

@@ -285,7 +285,9 @@ function main() {
           if (fallbackWorkers === null) fallbackWorkers = variant.path;
           const isJsOm =
             when.jsObjectModel === true &&
-            Object.entries(when).every(([k, v]) => k === "workers" || k === "jsObjectModel" || v === false);
+            Object.entries(when).every(
+              ([k, v]) => k === "workers" || k === "jsObjectModel" || v === false,
+            );
           if (isJsOm && jsOmWorkers === null) jsOmWorkers = variant.path;
           const isExact = Object.entries(when).every(([k, v]) => k === "workers" || v === false);
           if (isExact && exactWorkers === null) exactWorkers = variant.path;

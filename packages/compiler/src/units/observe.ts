@@ -135,10 +135,15 @@ export function observeUnits(
   }
   const summaryMs = performance.now() - summaryStarted;
 
+  // No host-supplied admitted root means no persistent entries: the
+  // observation still reports, but it does not re-resolve the configured
+  // cache path on its own.
+  const storeRoot = context.storeRoot ?? null;
+
   const keyStarted = performance.now();
   const filesByUnit = filesOfUnits(input, membership.fileUnit);
   const keys = new Map<string, string>();
-  const keyInputs = new Map<string, UnitKeyInput>();
+  const keyPartsByUnit = new Map<string, { [key: string]: string }>();
   const lowering = loweringKeyValue(context.lowering as Record<string, unknown>);
   for (const node of graph.units) {
     const keyInput: UnitKeyInput = {
@@ -152,15 +157,12 @@ export function observeUnits(
       files: filesByUnit.get(node.id) ?? [],
       dependencies: node.dependencies.map((id) => [id, summaries.get(id)?.digest ?? ""] as const),
     };
-    keyInputs.set(node.id, keyInput);
     keys.set(node.id, unitKey(keyInput));
+    if (storeRoot !== null) {
+      keyPartsByUnit.set(node.id, unitKeyParts(keyInput));
+    }
   }
   const keyMs = performance.now() - keyStarted;
-
-  // No host-supplied admitted root means no persistent entries: the
-  // observation still reports, but it does not re-resolve the configured
-  // cache path on its own.
-  const storeRoot = context.storeRoot ?? null;
   const entries: UnitReportEntry[] = [];
   let summaryBytes = 0;
   for (const node of graph.units) {
@@ -179,7 +181,7 @@ export function observeUnits(
         summaryBytes: summaryBytesOfThis,
         unit: node,
         compiler: context.compilerIdentity,
-        keyParts: unitKeyParts(keyInputs.get(node.id)!),
+        keyParts: keyPartsByUnit.get(node.id)!,
         timings: { graphMs, summaryMs, keyMs },
       };
       try {

@@ -814,6 +814,7 @@ function embedLoweringIdentity(build: EmbedBuild): LoweringIdentity {
   return {
     entry: req.entryPath,
     targetPlatform: target.platform,
+    targetArch: target.architecture,
     keepExports: req.keepExports === true,
     threadInstances: req.threadInstances === true,
     ffi: ffiFuncs === undefined ? null : blake3Hex(JSON.stringify(ffiFuncs)),
@@ -868,7 +869,7 @@ function embedUnits(req: EmbedLowerRequest): LoweringUnits | string | undefined 
 /** Borrows the caller's program, runs the lowering phase over it, and
  * answers `next` of its result while the frontend is alive. A refusal is
  * stored as the call's result instead. */
-function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) => Int32): Int32 {
+function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) => number): Int32 {
   const { req, provenFacts } = build;
   const units = embedUnits(req);
   if (typeof units === "string") return setEmbedError(units);
@@ -977,7 +978,7 @@ function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) =
           return setEmbedScrDiagnostics(lowered.diagnostics, lowered.sourceTexts, load);
         if (lowered.step === "validation")
           return setEmbedDiagnostics(
-            lowered.errors.map((v) => ({ code: "SC9000", message: v.message })),
+            lowered.errors.map((v) => ({ code: "SC9001", message: v.message })),
           );
         return setEmbedScrDiagnostics(
           lowered.diagnostics,
@@ -986,15 +987,17 @@ function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) =
           lowered.writtenSources,
         );
       }
-      return next({
-        module: lowered.module,
-        sourceTexts: lowered.sourceTexts,
-        units: lowered.units,
-        frontendMs: tLower0 - tFe0,
-        lowerMs: lowered.times.lowered - tLower0,
-        validateMs: lowered.times.validated - lowered.times.lowered,
-        contractsMs: lowered.times.checked - lowered.times.validated,
-      });
+      return (
+        next({
+          module: lowered.module,
+          sourceTexts: lowered.sourceTexts,
+          units: lowered.units,
+          frontendMs: tLower0 - tFe0,
+          lowerMs: lowered.times.lowered - tLower0,
+          validateMs: lowered.times.validated - lowered.times.lowered,
+          contractsMs: lowered.times.checked - lowered.times.validated,
+        }) | 0
+      );
     } finally {
       fe.dispose();
     }
@@ -1034,6 +1037,7 @@ function embedLowerOptions(build: EmbedBuild, fe: Frontend): LowerOptions {
     ...(req.threadInstances === true ? { threadInstances: true } : {}),
     ...(initialStreamMode !== undefined ? { initialStreamMode } : {}),
     targetPlatform: target.platform,
+    targetArch: target.architecture,
     ...(ffiFuncs !== undefined ? { ffiImports: ffiFuncs } : {}),
     ...(req.define !== undefined && Object.keys(req.define).length > 0
       ? { define: req.define }
