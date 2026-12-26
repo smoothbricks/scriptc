@@ -501,6 +501,15 @@ export function posixFstatatRaw(_dirFd, _relPath, _out3F64) {
 export function posixFchmodatRaw(_dirFd, _relPath, _mode) {
   return noPosixIntrinsic("posixFchmodatRaw");
 }
+export function posixFchmodRaw(_fd, _mode) {
+  return noPosixIntrinsic("posixFchmodRaw");
+}
+export function posixLinkatRaw(_oldDirFd, _oldRel, _newDirFd, _newRel, _flags) {
+  return noPosixIntrinsic("posixLinkatRaw");
+}
+export function posixReaddirFdRaw(_dirFd, _dst) {
+  return noPosixIntrinsic("posixReaddirFdRaw");
+}
 export function posixRenameatRaw(_oldDirFd, _oldRel, _newDirFd, _newRel) {
   return noPosixIntrinsic("posixRenameatRaw");
 }

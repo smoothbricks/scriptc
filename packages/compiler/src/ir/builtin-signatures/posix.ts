@@ -115,6 +115,9 @@ export const posixSignatures = defineLibFnSignatures({
   "posix.statfsRaw": { argTypes: [F64, BYTES_F64], result: F64 },
   "posix.fstatatRaw": { argTypes: [F64, STRING, BYTES_F64], result: F64 },
   "posix.fchmodatRaw": { argTypes: [F64, STRING, F64], result: F64 },
+  "posix.fchmodRaw": { argTypes: [F64, F64], result: F64 },
+  "posix.linkatRaw": { argTypes: [F64, STRING, F64, STRING, F64], result: F64 },
+  "posix.readdirFdRaw": { argTypes: [F64, BYTES_U8], result: F64 },
   "posix.renameatRaw": { argTypes: [F64, STRING, F64, STRING], result: F64 },
   "posix.spawnDup2Raw": {
     argTypes: [STRING, BYTES_U8, F64, BYTES_U8, F64, BYTES_I32, F64],

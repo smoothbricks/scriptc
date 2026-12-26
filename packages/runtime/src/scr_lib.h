@@ -1178,6 +1178,10 @@ double scr_posix_setsockopt_timeval_ms_raw(double fd, double kind, double timeou
 double scr_posix_statfs_raw(double fd, ScrBytes *out4_f64);
 double scr_posix_fstatat_raw(double dir_fd, ScrStr *rel_path, ScrBytes *out3_f64);
 double scr_posix_fchmodat_raw(double dir_fd, ScrStr *rel_path, double mode);
+double scr_posix_fchmod_raw(double fd, double mode);
+double scr_posix_linkat_raw(double old_dir_fd, ScrStr *old_rel, double new_dir_fd,
+                            ScrStr *new_rel, double flags);
+double scr_posix_readdir_fd_raw(double dir_fd, ScrBytes *dst);
 double scr_posix_renameat_raw(double old_dir_fd, ScrStr *old_rel, double new_dir_fd,
                               ScrStr *new_rel);
 double scr_posix_spawn_dup2_raw(ScrStr *program, ScrBytes *argv_nul, double argv_count,

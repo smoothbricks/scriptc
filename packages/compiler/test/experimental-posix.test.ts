@@ -47,6 +47,7 @@ import {
   posixClose,
   posixDup2,
   posixEventfdCreate,
+  posixFchmodRaw,
   posixFtruncate,
   posixGetenv,
   posixGetsocknameTcp,
@@ -55,6 +56,7 @@ import {
   posixHostAvailableMemoryBytes,
   posixIsErr,
   posixIsOk,
+  posixLinkatRaw,
   posixPidfdOpen,
   posixPollFds,
   posixActionTreeSnapshot,
@@ -62,6 +64,7 @@ import {
   posixProcTreeMetrics,
   posixProcTreeRssBytes,
   posixProcessTableRaw,
+  posixReaddirFdRaw,
   posixSendtoUnixDgram,
   posixSignalLatchInstall,
   posixSignalLatchPoll,
@@ -143,6 +146,9 @@ describe("experimental aspect-branded POSIX OS intrinsics", () => {
     expect(() => posixArgvRaw(new Uint8Array(0), new Int32Array(1))).toThrow(/scriptc build/);
     expect(() => posixGetenv("PATH", new Uint8Array(0))).toThrow(/scriptc build/);
     expect(() => posixFtruncate(POSIX_STDIN_FD, 0)).toThrow(/scriptc build/);
+    expect(() => posixFchmodRaw(3, 0o444)).toThrow(/scriptc build/);
+    expect(() => posixLinkatRaw(3, "a", 3, "b", 0)).toThrow(/scriptc build/);
+    expect(() => posixReaddirFdRaw(3, new Uint8Array(0))).toThrow(/scriptc build/);
     expect(() =>
       posixPollFds(new Int32Array(1), new Int32Array(1), new Int32Array(1), 1, 0),
     ).toThrow(/scriptc build/);
@@ -4268,6 +4274,154 @@ if (!armed) {
         expect(data.close2Rc).toBe(0);
         expect(data.watch).toBeGreaterThan(0);
         expect(data.writeFired).toBe(1);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "pinned fd primitives posixFchmodRaw, posixLinkatRaw, and posixReaddirFdRaw work natively under sanitizer",
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), "scriptc-posix-at-"));
+      try {
+        await linkWorkspacePackages(dir);
+        await writeFile(join(dir, "src.txt"), "payload");
+        await mkdir(join(dir, "sub"));
+        await symlink(join(dir, "src.txt"), join(dir, "sym.txt"));
+        const entry = join(dir, "main.ts");
+        const outExe = join(dir, "main");
+        const src = `
+import {
+  POSIX_O_CLOEXEC,
+  POSIX_O_DIRECTORY,
+  POSIX_O_NOFOLLOW,
+  POSIX_O_RDONLY,
+  posixAbsPath,
+  posixClose,
+  posixFchmodRaw,
+  posixFstatatRaw,
+  posixIsOk,
+  posixLinkatRaw,
+  posixOpenFile,
+  posixOpenatRaw,
+  posixReaddirFdRaw,
+  posixVerifyFd,
+} from "@scriptc/experimental";
+
+const dirAbs = posixAbsPath(${JSON.stringify(dir)});
+if (dirAbs === undefined) throw new Error("bad dir");
+const dfd = posixOpenFile(
+  dirAbs,
+  POSIX_O_RDONLY | POSIX_O_DIRECTORY | POSIX_O_NOFOLLOW | POSIX_O_CLOEXEC,
+  0,
+);
+if (!posixIsOk(dfd)) throw new Error("open dir failed: " + dfd);
+
+const rawFileFd = posixOpenatRaw(
+  dfd,
+  "src.txt",
+  POSIX_O_RDONLY | POSIX_O_NOFOLLOW | POSIX_O_CLOEXEC,
+  0,
+);
+if (rawFileFd < 0) throw new Error("openat src.txt failed: " + rawFileFd);
+const fcOk = posixFchmodRaw(rawFileFd, 0o440);
+const fcBadMode = posixFchmodRaw(rawFileFd, -1);
+const fcBadFd = posixFchmodRaw(-1, 0o444);
+const rdNotDir = posixReaddirFdRaw(rawFileFd, new Uint8Array(0));
+const vFile = posixVerifyFd(rawFileFd);
+if (posixIsOk(vFile)) posixClose(vFile);
+
+const st3 = new Float64Array(3);
+const stRc = posixFstatatRaw(dfd, "src.txt", st3);
+const modeAfterFchmod = st3[0]! & 0o777;
+
+const lnOk = posixLinkatRaw(dfd, "src.txt", dfd, "hard.txt", 0);
+const lnExist = posixLinkatRaw(dfd, "src.txt", dfd, "hard.txt", 0);
+const lnBadFlags = posixLinkatRaw(dfd, "src.txt", dfd, "hard2.txt", 1);
+const lnBadFd = posixLinkatRaw(-1, "src.txt", dfd, "hard3.txt", 0);
+const lnBadPath = posixLinkatRaw(dfd, "", dfd, "hard4.txt", 0);
+
+const probeLen = posixReaddirFdRaw(dfd, new Uint8Array(0));
+const shortRc = probeLen > 1 ? posixReaddirFdRaw(dfd, new Uint8Array(probeLen - 1)) : -999;
+const buf = new Uint8Array(probeLen > 0 ? probeLen : 1);
+const readLen = posixReaddirFdRaw(dfd, buf);
+const rdBadFd = posixReaddirFdRaw(-1, new Uint8Array(0));
+
+const entries: Array<{ name: string; kind: number }> = [];
+const dec = new TextDecoder();
+let off = 0;
+while (off < readLen) {
+  const kind = buf[off]!;
+  let nul = off + 1;
+  while (nul < readLen && buf[nul] !== 0) nul++;
+  entries.push({ name: dec.decode(buf.subarray(off + 1, nul)), kind });
+  off = nul + 1;
+}
+entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+posixClose(dfd);
+
+console.log(JSON.stringify({
+  fcOk,
+  fcBadMode,
+  fcBadFd,
+  stRc,
+  modeAfterFchmod,
+  lnOk,
+  lnExist,
+  lnBadFlags,
+  lnBadFd,
+  lnBadPath,
+  rdNotDir,
+  probeLen,
+  shortRc,
+  readLen,
+  rdBadFd,
+  entries,
+}));
+`;
+        await writeFile(entry, src);
+        const res = await compile(entry, {
+          outDir: dir,
+          outPath: outExe,
+          tier: "static-only",
+          sanitize: true,
+        });
+        expect(
+          res.ok,
+          res.ok ? "" : res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+        ).toBe(true);
+        const run = await execFileAsync(outExe, []);
+        expect(run.stderr).toBe("");
+        const data = JSON.parse(run.stdout.trim());
+        const E = osConstants.errno;
+
+        expect(data.fcOk).toBe(0);
+        expect(data.fcBadMode).toBe(-E.EINVAL);
+        expect(data.fcBadFd).toBe(-E.EBADF);
+        expect(data.stRc).toBe(0);
+        expect(data.modeAfterFchmod).toBe(0o440);
+        expect(data.lnOk).toBe(0);
+        expect(data.lnExist).toBe(-E.EEXIST);
+        expect(data.lnBadFlags).toBe(-E.EINVAL);
+        expect(data.lnBadFd).toBe(-E.EBADF);
+        expect(data.lnBadPath).toBe(-E.EINVAL);
+        expect(data.rdNotDir).toBe(-E.ENOTDIR);
+        expect(data.probeLen).toBeGreaterThan(0);
+        expect(data.shortRc).toBe(-E.ERANGE);
+        expect(data.readLen).toBe(data.probeLen);
+        expect(data.rdBadFd).toBe(-E.EBADF);
+        const byName = new Map<string, number>(
+          (data.entries as Array<{ name: string; kind: number }>).map((e) => [e.name, e.kind]),
+        );
+        expect(byName.has(".")).toBe(false);
+        expect(byName.has("..")).toBe(false);
+        expect([0, 1]).toContain(byName.get("src.txt"));
+        expect([0, 1]).toContain(byName.get("hard.txt"));
+        expect([0, 2]).toContain(byName.get("sub"));
+        expect([0, 3]).toContain(byName.get("sym.txt"));
       } finally {
         await rm(dir, { recursive: true, force: true });
       }

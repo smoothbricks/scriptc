@@ -1128,13 +1128,16 @@ test("BOUNDED_POSIX_LIB_CALLS keeps NoThrow raw POSIX wrappers free of reentry s
     const entry = join(dir, "main.ts");
     await writeFile(
       entry,
-      `import { posixFsyncRaw, posixMkdiratRaw, posixUnlinkatRaw } from "@scriptc/experimental";
+      `import { posixFchmodRaw, posixFsyncRaw, posixLinkatRaw, posixMkdiratRaw, posixReaddirFdRaw, posixUnlinkatRaw } from "@scriptc/experimental";
 import type { Int32, NoThrow } from "@scriptc/types";
 
 export interface FsPort {
   fsync(fd: number, fullSync: number): number;
   unlinkat(dirFd: number, relPath: string, flags: number): number;
   mkdirat(dirFd: number, relPath: string, mode: number): number;
+  fchmod(fd: number, mode: number): number;
+  linkat(oldDirFd: number, oldRel: string, newDirFd: number, newRel: string, flags: number): number;
+  readdirFd(dirFd: number, dst: Uint8Array): number;
 }
 
 export function rawFsync(fd: Int32, fullSync: Int32): NoThrow<Int32> {
@@ -1149,6 +1152,24 @@ export function rawMkdirat(dirFd: Int32, relPath: string, mode: Int32): NoThrow<
   return posixMkdiratRaw(dirFd, relPath, mode) | 0;
 }
 
+export function rawFchmod(fd: Int32, mode: Int32): NoThrow<Int32> {
+  return posixFchmodRaw(fd, mode) | 0;
+}
+
+export function rawLinkat(
+  oldDirFd: Int32,
+  oldRel: string,
+  newDirFd: Int32,
+  newRel: string,
+  flags: Int32,
+): NoThrow<Int32> {
+  return posixLinkatRaw(oldDirFd, oldRel, newDirFd, newRel, flags) | 0;
+}
+
+export function rawReaddirFd(dirFd: Int32, dst: Uint8Array): NoThrow<Int32> {
+  return posixReaddirFdRaw(dirFd, dst) | 0;
+}
+
 export function makePort(): FsPort {
   return {
     fsync: (fd: number, fullSync: number) => rawFsync(fd | 0, fullSync | 0),
@@ -1156,6 +1177,10 @@ export function makePort(): FsPort {
       rawUnlinkat(dirFd | 0, relPath, flags | 0),
     mkdirat: (dirFd: number, relPath: string, mode: number) =>
       rawMkdirat(dirFd | 0, relPath, mode | 0),
+    fchmod: (fd: number, mode: number) => rawFchmod(fd | 0, mode | 0),
+    linkat: (oldDirFd: number, oldRel: string, newDirFd: number, newRel: string, flags: number) =>
+      rawLinkat(oldDirFd | 0, oldRel, newDirFd | 0, newRel, flags | 0),
+    readdirFd: (dirFd: number, dst: Uint8Array) => rawReaddirFd(dirFd | 0, dst),
   };
 }
 `,

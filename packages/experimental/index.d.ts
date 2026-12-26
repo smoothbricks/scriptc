@@ -831,6 +831,16 @@ export declare function posixFchmodatRaw(
   relPath: string,
   mode: Int32,
 ): NoThrow<Int32>;
+export declare function posixFchmodRaw(fd: Int32, mode: Int32): NoThrow<Int32>;
+export declare function posixLinkatRaw(
+  oldDirFd: Int32,
+  oldRel: string,
+  newDirFd: Int32,
+  newRel: string,
+  flags: Int32,
+): NoThrow<Int32>;
+/** Enumerates entries of pinned directory `dirFd` via `dup` + `fdopendir` + `rewinddir` + `readdir` + single `closedir`, skipping `.` and `..`. Writes `[kindByte, ...nameUtf8, 0]` records (`0=unknown, 1=file, 2=dir, 3=symlink, 4=other`) into `dst`. When `dst.length === 0`, probes required byte length `>= 0`; returns bytes written, `-ERANGE` if `0 < dst.length < required`, or `-errno`. */
+export declare function posixReaddirFdRaw(dirFd: Int32, dst: Uint8Array): NoThrow<Int32>;
 export declare function posixRenameatRaw(
   oldDirFd: Int32,
   oldRel: string,

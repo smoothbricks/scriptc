@@ -19860,6 +19860,15 @@ double scr_posix_fstatat_raw(double d, ScrStr *r, ScrBytes *o) {
 double scr_posix_fchmodat_raw(double d, ScrStr *r, double m) {
   (void)d; (void)r; (void)m; return -(double)ENOSYS;
 }
+double scr_posix_fchmod_raw(double f, double m) {
+  (void)f; (void)m; return -(double)ENOSYS;
+}
+double scr_posix_linkat_raw(double od, ScrStr *or_, double nd, ScrStr *nr, double fl) {
+  (void)od; (void)or_; (void)nd; (void)nr; (void)fl; return -(double)ENOSYS;
+}
+double scr_posix_readdir_fd_raw(double d, ScrBytes *dst) {
+  (void)d; (void)dst; return -(double)ENOSYS;
+}
 double scr_posix_renameat_raw(double od, ScrStr *or_, double nd, ScrStr *nr) {
   (void)od; (void)or_; (void)nd; (void)nr; return -(double)ENOSYS;
 }
@@ -23877,6 +23886,88 @@ double scr_posix_fchmodat_raw(double dir_d, ScrStr *rel, double mode_d) {
     return -(double)EINVAL;
   do { rc = fchmodat(dfd, rel->data, (mode_t)(mode & 07777), 0); } while (rc < 0 && errno == EINTR);
   return rc == 0 ? 0.0 : -(double)errno;
+}
+double scr_posix_fchmod_raw(double fd_d, double mode_d) {
+  int fd = -1, rc = 0; int32_t mode = 0;
+  if (!scr_posix_fd_arg(fd_d, &fd)) return -(double)EBADF;
+  if (!scr_posix_int32_arg(mode_d, &mode) || mode < 0) return -(double)EINVAL;
+  do { rc = fchmod(fd, (mode_t)(mode & 07777)); } while (rc < 0 && errno == EINTR);
+  return rc == 0 ? 0.0 : -(double)errno;
+}
+double scr_posix_linkat_raw(double old_dir_d, ScrStr *old_rel, double new_dir_d,
+                            ScrStr *new_rel, double flags_d) {
+  int old_dfd = -1, new_dfd = -1, rc = 0; int32_t flags = 0;
+  if (!scr_posix_fd_arg(old_dir_d, &old_dfd) || !scr_posix_fd_arg(new_dir_d, &new_dfd))
+    return -(double)EBADF;
+  if (!scr_posix_path_valid(old_rel) || !scr_posix_path_valid(new_rel)) return -(double)EINVAL;
+  if (!scr_posix_int32_arg(flags_d, &flags) || flags != 0) return -(double)EINVAL;
+  do {
+    rc = linkat(old_dfd, old_rel->data, new_dfd, new_rel->data, 0);
+  } while (rc < 0 && errno == EINTR);
+  return rc == 0 ? 0.0 : -(double)errno;
+}
+double scr_posix_readdir_fd_raw(double dir_d, ScrBytes *dst) {
+  int dfd = -1;
+  if (!scr_posix_fd_arg(dir_d, &dfd)) return -(double)EBADF;
+  if (!dst || dst->elem != SCR_BYTES_U8) return -(double)EINVAL;
+  int dup_fd = -1;
+#ifdef F_DUPFD_CLOEXEC
+  do { dup_fd = fcntl(dfd, F_DUPFD_CLOEXEC, 0); } while (dup_fd < 0 && errno == EINTR);
+#else
+  do { dup_fd = dup(dfd); } while (dup_fd < 0 && errno == EINTR);
+#endif
+  if (dup_fd < 0) return -(double)errno;
+  DIR *dp = NULL;
+  do { dp = fdopendir(dup_fd); } while (dp == NULL && errno == EINTR);
+  if (dp == NULL) {
+    int err = errno;
+    close(dup_fd);
+    return -(double)err;
+  }
+  rewinddir(dp);
+  size_t total = 0;
+  int read_err = 0;
+  int overflow = 0;
+  for (;;) {
+    errno = 0;
+    struct dirent *ent = readdir(dp);
+    if (ent == NULL) {
+      if (errno == EINTR) continue;
+      if (errno != 0) read_err = errno;
+      break;
+    }
+    const char *name = ent->d_name;
+    if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
+    uint8_t kind = 0;
+#if defined(DT_REG) && defined(DT_DIR) && defined(DT_LNK) && defined(DT_UNKNOWN)
+    if (ent->d_type == DT_REG) kind = 1;
+    else if (ent->d_type == DT_DIR) kind = 2;
+    else if (ent->d_type == DT_LNK) kind = 3;
+    else if (ent->d_type == DT_UNKNOWN) kind = 0;
+    else kind = 4;
+#endif
+    size_t name_len = strlen(name);
+    size_t rec_len = name_len + 2;
+    if (total > (size_t)INT32_MAX - rec_len) {
+      overflow = 1;
+      break;
+    }
+    if (dst->len > 0 && total + rec_len <= dst->len) {
+      uint8_t zero = 0;
+      scr_bytes_write(dst, total, &kind, 1);
+      scr_bytes_write(dst, total + 1, name, name_len);
+      scr_bytes_write(dst, total + 1 + name_len, &zero, 1);
+    }
+    total += rec_len;
+  }
+  /* Call closedir exactly once: BSD/Darwin frees DIR* before _close. */
+  int close_err = closedir(dp) != 0 ? errno : 0;
+  if (read_err != 0) return -(double)read_err;
+  if (close_err != 0) return -(double)close_err;
+  if (overflow) return -(double)ERANGE;
+  if (dst->len == 0) return (double)total;
+  if (total > dst->len) return -(double)ERANGE;
+  return (double)total;
 }
 double scr_posix_renameat_raw(double old_dir_d, ScrStr *old_rel, double new_dir_d,
                               ScrStr *new_rel) {

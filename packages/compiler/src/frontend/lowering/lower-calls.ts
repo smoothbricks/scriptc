@@ -17978,6 +17978,12 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
   ["posixStatfsRaw", { fn: "posix.statfsRaw", argTypes: [F64, BYTES_F64], result: F64 }],
   ["posixFstatatRaw", { fn: "posix.fstatatRaw", argTypes: [F64, STRING, BYTES_F64], result: F64 }],
   ["posixFchmodatRaw", { fn: "posix.fchmodatRaw", argTypes: [F64, STRING, F64], result: F64 }],
+  ["posixFchmodRaw", { fn: "posix.fchmodRaw", argTypes: [F64, F64], result: F64 }],
+  [
+    "posixLinkatRaw",
+    { fn: "posix.linkatRaw", argTypes: [F64, STRING, F64, STRING, F64], result: F64 },
+  ],
+  ["posixReaddirFdRaw", { fn: "posix.readdirFdRaw", argTypes: [F64, BYTES_U8], result: F64 }],
   [
     "posixRenameatRaw",
     { fn: "posix.renameatRaw", argTypes: [F64, STRING, F64, STRING], result: F64 },

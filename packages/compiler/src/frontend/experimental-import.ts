@@ -190,6 +190,9 @@ export type ExperimentalMember =
   | "posixStatfsRaw"
   | "posixFstatatRaw"
   | "posixFchmodatRaw"
+  | "posixFchmodRaw"
+  | "posixLinkatRaw"
+  | "posixReaddirFdRaw"
   | "posixRenameatRaw"
   | "posixSpawnDup2Raw"
   | "posixOpenptRaw"
@@ -386,6 +389,9 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "posixStatfsRaw",
       "posixFstatatRaw",
       "posixFchmodatRaw",
+      "posixFchmodRaw",
+      "posixLinkatRaw",
+      "posixReaddirFdRaw",
       "posixRenameatRaw",
       "posixSpawnDup2Raw",
       "posixOpenptRaw",
