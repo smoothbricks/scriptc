@@ -22,22 +22,37 @@ import type {
   SourceBytes,
 } from "./facts.js";
 
-/** Convert a UTF-16 code-unit offset inside `sourceText` to its UTF-8 byte offset. */
-function utf16ToUtf8Offset(sourceText: string, utf16Offset: number): number {
-  if (utf16Offset <= 0) return 0;
-  const clamped = Math.min(utf16Offset, sourceText.length);
-  return Buffer.byteLength(sourceText.slice(0, clamped), "utf8");
-}
-
-function byteSpanOf(
-  loc: SrcLoc,
-  sourceText: string | undefined,
-): { startByte: number; endByte: number } {
-  if (sourceText === undefined) return { startByte: loc.start, endByte: loc.end };
-  return {
-    startByte: utf16ToUtf8Offset(sourceText, loc.start),
-    endByte: utf16ToUtf8Offset(sourceText, loc.end),
-  };
+/** Build a one-time UTF-16 code-unit -> UTF-8 byte-offset prefix table for a non-ASCII source file.
+ * Matches `Buffer.byteLength(sourceText.slice(0, clamped), "utf8")` for every index, including
+ * surrogate pairs (4 UTF-8 bytes) and lone surrogates (U+FFFD = 3 UTF-8 bytes). */
+function buildUtf16ToUtf8Table(sourceText: string): Uint32Array {
+  const len = sourceText.length;
+  const table = new Uint32Array(len + 1);
+  let byteOff = 0;
+  for (let i = 0; i < len; i += 1) {
+    table[i] = byteOff;
+    const c = sourceText.charCodeAt(i);
+    if (c < 0x80) {
+      byteOff += 1;
+    } else if (c < 0x800) {
+      byteOff += 2;
+    } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
+      const next = sourceText.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        // Surrogate pair: 4 UTF-8 bytes across 2 UTF-16 code units.
+        // Slicing between the pair would yield a lone high surrogate (3 bytes).
+        table[i + 1] = byteOff + 3;
+        byteOff += 4;
+        i += 1;
+        continue;
+      }
+      byteOff += 3;
+    } else {
+      byteOff += 3;
+    }
+  }
+  table[len] = byteOff;
+  return table;
 }
 
 /** Whether `facts` may be spent: the function's entry obligations, if it
@@ -102,6 +117,8 @@ export interface FactsFileRefusal {
 export class FactsIndex {
   private readonly modules = new Map<string, ModuleFacts | FactsRefusal | undefined>();
   private readonly methodNames = new Map<string, string>();
+  /** Per-file UTF-16 -> UTF-8 offset prefix table, or `null` when the file is pure ASCII. */
+  private readonly utf8OffsetTables = new Map<string, Uint32Array | null>();
 
   constructor(
     readonly facts: ProvenFacts,
@@ -139,8 +156,25 @@ export class FactsIndex {
     return out;
   }
 
+  private utf8Offset(file: string, text: string, utf16Offset: number): number {
+    if (utf16Offset <= 0) return 0;
+    const clamped = utf16Offset < text.length ? utf16Offset : text.length;
+    let table = this.utf8OffsetTables.get(file);
+    if (table === undefined) {
+      table = Buffer.byteLength(text, "utf8") === text.length ? null : buildUtf16ToUtf8Table(text);
+      this.utf8OffsetTables.set(file, table);
+    }
+    return table === null ? clamped : table[clamped]!;
+  }
+
   private bytesOf(loc: SrcLoc): SourceBytes {
-    return byteSpanOf(this.positions.span(loc), this.positions.text(loc.file));
+    const span = this.positions.span(loc);
+    const text = this.positions.text(loc.file);
+    if (text === undefined) return { startByte: span.start, endByte: span.end };
+    return {
+      startByte: this.utf8Offset(loc.file, text, span.start),
+      endByte: this.utf8Offset(loc.file, text, span.end),
+    };
   }
 
   /** The provider's facts for `fn`, or null when it holds none. */

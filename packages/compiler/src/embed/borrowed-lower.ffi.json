@@ -14,6 +14,12 @@
       "returns": "i32"
     },
     {
+      "name": "scriptcEmbedQueryViewPtr",
+      "symbol": "scriptc_embed_query_view_ptr",
+      "params": [],
+      "returns": "u64"
+    },
+    {
       "name": "scriptcEmbedResolveModule",
       "symbol": "scriptc_embed_resolve_module",
       "params": ["string", "string", "string", "mutable-bytes", "i32"],

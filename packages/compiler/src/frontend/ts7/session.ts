@@ -215,8 +215,11 @@ export class Ts7Session {
   }
 
   binary(method: string, json: string): Uint8Array {
+    return this.binaryRaw(method, Buffer.from(json, "utf8"));
+  }
+
+  binaryRaw(method: string, payload: Uint8Array): Uint8Array {
     this.ensureOpen();
-    const payload = Buffer.from(json, "utf8");
     const start = this.timing.enabled ? performance.now() : 0;
     const bytes = this.transport.request(method, payload);
     if (this.timing.enabled)
