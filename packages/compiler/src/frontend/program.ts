@@ -2906,6 +2906,23 @@ function withFilesAsWritten<T>(
   }
 }
 
+/** Resolve the package/tsconfig root that keys the shared `tsc-ts` checker server so
+ * multiple entry files across subdirectories of one package share a single warm server
+ * instead of spawning one cold daemon per entry subdirectory. */
+function findCheckerServerCwd(entryPath: string): string {
+  const pkgPath = nearestPkgJsonPath(entryPath);
+  const stopDir = pkgPath !== null ? dirname(pkgPath) : null;
+  let dir = dirname(entryPath);
+  for (;;) {
+    if (trackedFileExists(resolve(dir, "tsconfig.json"))) return dir;
+    if (stopDir !== null && dir === stopDir) return stopDir;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return stopDir ?? dirname(entryPath);
+}
+
 export function loadProgram(
   entryPath: string,
   services: FrontendServices,
@@ -3119,7 +3136,8 @@ export function loadProgram(
     readFile: (path: string) => voidCasts(path, scriptcManifest(path)),
     hideFile: () => false,
   };
-  const host = services.createProgramHost({ cwd: dirname(entryPath), fsShadow });
+  const projectHostCwd = findCheckerServerCwd(entryPath);
+  const host = services.createProgramHost({ cwd: projectHostCwd, fsShadow });
   // The edges of a package file as a host serves it (the lowering world's
   // rewritten text, the project world's text as written), read once per
   // load and host.
@@ -3140,7 +3158,7 @@ export function loadProgram(
   const authored = (): ReturnType<typeof loadProgram7> => {
     if (!authoredLoad) {
       authoredHost = services.createProgramHost({
-        cwd: dirname(entryPath),
+        cwd: projectHostCwd,
         fsShadow: authoredShadow,
       });
       authoredLoad = loadProgram7(
