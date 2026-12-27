@@ -235,6 +235,7 @@
             -DSCRIPTC_DEFAULT_DATA_LAYOUT="${meta.defaultDataLayout}" \
             -DSCRIPTC_TARGET_BACKENDS="AArch64;X86;WebAssembly" \
             -DSCRIPTC_ALLOWED_TARGETS="${allowedTargets}" \
+            -DSCRIPTC_BUILD_EMBED_LIB=ON \
             -DCMAKE_BUILD_TYPE=Release
 
           node --input-type=module -e '
