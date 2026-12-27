@@ -248,7 +248,7 @@
           ' &
           comptime_pid=$!
 
-          cmake --build build-helper --target scriptc-llvm-codegen -j "$NIX_BUILD_CORES"
+          cmake --build build-helper --target scriptc-llvm-codegen --target scriptc_llvm_codegen_embed -j "$NIX_BUILD_CORES"
           wait "$comptime_pid"
 
           runHook postBuild
@@ -259,6 +259,12 @@
 
           install -Dm755 build-helper/scriptc-llvm-codegen "$out/bin/scriptc-llvm-codegen"
           install -Dm755 build-comptime/scriptc-comptime "$out/bin/scriptc-comptime"
+          mkdir -p "$out/lib"
+          for lib in build-helper/libscriptc_llvm_codegen_embed.*; do
+            if [ -f "$lib" ]; then
+              install -Dm755 "$lib" "$out/lib/$(basename "$lib")"
+            fi
+          done
 
           runHook postInstall
         '';
