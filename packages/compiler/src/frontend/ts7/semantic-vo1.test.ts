@@ -150,6 +150,7 @@ describe("VO1S / VO1R semantic binary codec", () => {
 
   test("decodes types and signatures with VO1_ITEM_REF reuse", () => {
     const { project } = makeProject();
+    const table = new Ts71SymbolTable();
     const typeCache = new Map<number, ReturnType<typeof project.type>>();
     const frame = new TestBuf()
       .magic("VO1S")
@@ -172,7 +173,7 @@ describe("VO1S / VO1R semantic binary codec", () => {
       frame,
       (id) => typeCache.get(id),
       (d: Ts71TypeData) => {
-        const t = project.type(d);
+        const t = project.type(table.typeData(d, project.id));
         typeCache.set(d.id, t);
         return t;
       },
@@ -182,9 +183,13 @@ describe("VO1S / VO1R semantic binary codec", () => {
     expect((types[0] as unknown as { value: number }).value).toBe(42.5);
 
     const singleType = new TestBuf().magic("VO1S").u8(1).u8(2).u32(10).build();
-    expect(decodeVo1Type(singleType, (id) => typeCache.get(id), (d) => project.type(d))).toBe(
-      types[0],
-    );
+    expect(
+      decodeVo1Type(
+        singleType,
+        (id) => typeCache.get(id),
+        (d) => project.type(table.typeData(d, project.id)),
+      ),
+    ).toBe(types[0]);
 
     const sigCache = new Map<number, ReturnType<typeof project.signature>>();
     const sigId = 0x2_0000_004d;
@@ -204,7 +209,7 @@ describe("VO1S / VO1R semantic binary codec", () => {
       sigFrame,
       (id) => sigCache.get(id),
       (d: Ts71SignatureData) => {
-        const s = project.signature(d);
+        const s = project.signature(table.signatureData(d, project.id));
         sigCache.set(d.id, s);
         return s;
       },
@@ -212,9 +217,13 @@ describe("VO1S / VO1R semantic binary codec", () => {
     expect(sigs).toHaveLength(2);
     expect(sigs[0]).toBe(sigs[1]);
     const sigOne = new TestBuf().magic("VO1S").u8(5).u8(2).u64(sigId).build();
-    expect(decodeVo1Signature(sigOne, (id) => sigCache.get(id), (d) => project.signature(d))).toBe(
-      sigs[0],
-    );
+    expect(
+      decodeVo1Signature(
+        sigOne,
+        (id) => sigCache.get(id),
+        (d) => project.signature(table.signatureData(d, project.id)),
+      ),
+    ).toBe(sigs[0]);
   });
 
   test("encodes VO1R requests with expected magic, field mask, and interned symbol refs", () => {
@@ -261,11 +270,12 @@ describe("FactsIndex UTF-16 -> UTF-8 prefix offset table", () => {
     const positions = new SourceLocations(new Map([[file, text]]));
     const idx = new FactsIndex(
       {
+        identity: new Uint8Array(32),
         module() {
           return {
             function(at) {
               seen.push({ startByte: at.startByte, endByte: at.endByte });
-              return null;
+              return undefined;
             },
           };
         },
