@@ -157,8 +157,10 @@ import { copyStableCaptures } from "../../ir/capture-values.js";
 import { resolveSelfCaptures } from "../../ir/self-captures.js";
 import {
   analyzeInt32Slots,
+  dynamicallyExposedClasses,
   dynamicFieldStores,
   Int32RevisionConflict,
+  type DynamicallyExposedClasses,
   type DynamicFieldStores,
   Int32Slots,
 } from "../../ir/int32-slots.js";
@@ -899,6 +901,7 @@ export interface Int32SlotAnalysis {
   readonly nodeIndex: IrNodeIndex;
   readonly initializerBindings: ReturnType<typeof findInitializerBindings>;
   readonly dynamicStores: DynamicFieldStores;
+  readonly exposed: DynamicallyExposedClasses | undefined;
   readonly slots: Int32Slots;
 }
 
@@ -937,14 +940,18 @@ function analyzeModuleInt32Slots(
   const nodeIndex = new IrNodeIndex(mod, previous);
   const initializerBindings = findInitializerBindings(mod, nodeIndex);
   const dynamicStores = dynamicFieldStores(mod, undefined, undefined, nodeIndex);
+  const exposed = mod.lib
+    ? undefined
+    : dynamicallyExposedClasses(mod, undefined, undefined, nodeIndex);
   const slots = analyzeInt32Slots(mod, {
     dynamicStores,
+    ...(exposed === undefined ? {} : { exposed }),
     initializerBindings,
     nodes: nodeIndex,
     ...(provenBytesGets === undefined ? {} : { provenBytesGets }),
     ...(revise === undefined ? {} : { revise }),
   });
-  return { mod, nodeIndex, initializerBindings, dynamicStores, slots };
+  return { mod, nodeIndex, initializerBindings, dynamicStores, exposed, slots };
 }
 
 /** The candidates an analysis keeps: int32 arrays and checked ones. */
@@ -978,6 +985,7 @@ function revisedAnalysis(analysis: Int32SlotAnalysis, mod: IrModule): Int32SlotA
     nodeIndex,
     initializerBindings,
     dynamicStores,
+    exposed: undefined,
     slots: analysis.slots,
   };
 }
@@ -1601,26 +1609,30 @@ function mentionsLocal(e: IrExpr, localId: string): boolean {
  * writes and closure captures. */
 function countLocalMentions(body: readonly IrStmt[], id: string): number {
   let count = 0;
-  const visit = (node: unknown): void => {
-    if (node === null || typeof node !== "object") return;
-    if (Array.isArray(node)) {
-      for (const item of node) visit(item);
-      return;
+  const expr = (node: IrExpr): boolean => {
+    if (node.kind === "varRef" || node.kind === "incDec" || node.kind === "assignExpr") {
+      if (node.localId === id) count++;
+    } else if (node.kind === "closure") {
+      for (const c of node.captures) if (c === id) count++;
+    } else if (node.kind === "classRef") {
+      for (const c of node.captures ?? []) if (c === id) count++;
     }
-    const record = node as Record<string, unknown>;
-    if (record["localId"] === id) count++;
-    const captures = record["captures"];
-    if (Array.isArray(captures))
-      for (const c of captures)
-        if (
-          c === id ||
-          (typeof c === "object" && c !== null && (c as { localId?: unknown }).localId === id)
-        )
-          count++;
-    for (const [key, value] of Object.entries(record))
-      if (key !== "type" && key !== "loc" && key !== "captures") visit(value);
+    return everyExprChild(node, expr, stmt);
   };
-  visit(body);
+  const stmt = (node: IrStmt): boolean => {
+    if (
+      node.kind === "varDecl" ||
+      node.kind === "assign" ||
+      node.kind === "forOf" ||
+      node.kind === "rethrow"
+    ) {
+      if (node.localId === id) count++;
+    } else if (node.kind === "tryCatch" && node.catchLocalId === id) {
+      count++;
+    }
+    return everyStmtChild(node, expr, stmt);
+  };
+  for (const s of body) stmt(s);
   return count;
 }
 
@@ -3164,7 +3176,13 @@ export class LlEmitter {
         ? findUInt64Globals(mod, this.nodeIndex)
         : new Map<string, bigint | null>();
     this.programLifetime = new Set(mod.contracts?.programLifetime ?? []);
-    this.finalFields = analyzeFinalFields(mod, false, dynamicStores, this.nodeIndex);
+    this.finalFields = analyzeFinalFields(
+      mod,
+      false,
+      dynamicStores,
+      this.nodeIndex,
+      int32Analysis?.exposed,
+    );
     this.sizeType = options.pointerBits === 32 ? "i32" : "i64";
     this.ffiExtendNarrowIntegers =
       options.wasi === true || ffiExtendsNarrowIntegers(options.targetTriple);

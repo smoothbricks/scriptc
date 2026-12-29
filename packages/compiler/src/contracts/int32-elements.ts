@@ -219,16 +219,18 @@ export class Int32ElementContracts {
   private valueEscaped: ReadonlySet<string> = new Set();
   private runtimeVirtual: (name: string) => boolean = () => false;
   private exposed: DynamicallyExposedClasses | null = null;
+  private readonly getExposed: (() => DynamicallyExposedClasses) | null = null;
 
   constructor(
     private readonly c: ElementContractHost,
-    exposed?: DynamicallyExposedClasses,
+    exposed?: DynamicallyExposedClasses | (() => DynamicallyExposedClasses),
   ) {
     this.slots = new Int32Slots(c.classes);
     this.unions = new Map((c.mod.unions ?? []).map((u) => [u.id, u.arms]));
     this.records = new Map((c.mod.records ?? []).map((r) => [r.id, r]));
     for (const cls of c.classes.values()) if (cls.base) push(this.subclasses, cls.base, cls.name);
-    this.exposed = exposed ?? null;
+    if (typeof exposed === "function") this.getExposed = exposed;
+    else this.exposed = exposed ?? null;
   }
 
   /** Whether any Int32[] annotation exists. */
@@ -241,7 +243,8 @@ export class Int32ElementContracts {
   analyze(): void {
     this.bind();
     if (this.annotated.size === 0) return;
-    const exposed = (this.exposed ??= dynamicallyExposedClasses(this.c.mod));
+    const exposed = (this.exposed ??=
+      this.getExposed !== null ? this.getExposed() : dynamicallyExposedClasses(this.c.mod));
     const calls = functionCallFacts(
       this.c.mod,
       this.c.classes,

@@ -18,51 +18,52 @@ export interface ByteNumberAccess extends ByteNumberFormat {
   endianArg: number;
 }
 
-const FORMATS: Readonly<Record<string, ByteNumberFormat | undefined>> = {
-  u8: { width: 1, signed: false, floating: false },
-  i8: { width: 1, signed: true, floating: false },
-  u16: { width: 2, signed: false, floating: false },
-  i16: { width: 2, signed: true, floating: false },
-  u32: { width: 4, signed: false, floating: false },
-  i32: { width: 4, signed: true, floating: false },
-  f16: { width: 2, signed: false, floating: true },
-  f32: { width: 4, signed: false, floating: true },
-  f64: { width: 8, signed: false, floating: true },
-  u64: { width: 8, signed: false, floating: false },
-  i64: { width: 8, signed: true, floating: false },
-};
+const FORMATS: ReadonlyMap<string, ByteNumberFormat> = new Map<string, ByteNumberFormat>([
+  ["u8", { width: 1, signed: false, floating: false }],
+  ["i8", { width: 1, signed: true, floating: false }],
+  ["u16", { width: 2, signed: false, floating: false }],
+  ["i16", { width: 2, signed: true, floating: false }],
+  ["u32", { width: 4, signed: false, floating: false }],
+  ["i32", { width: 4, signed: true, floating: false }],
+  ["f16", { width: 2, signed: false, floating: true }],
+  ["f32", { width: 4, signed: false, floating: true }],
+  ["f64", { width: 8, signed: false, floating: true }],
+  ["u64", { width: 8, signed: false, floating: false }],
+  ["i64", { width: 8, signed: true, floating: false }],
+]);
 
-const VIEW_FORMATS: Readonly<Record<string, string | undefined>> = {
-  dvGetUint8: "u8",
-  dvGetInt8: "i8",
-  dvGetUint16: "u16",
-  dvGetInt16: "i16",
-  dvGetUint32: "u32",
-  dvGetInt32: "i32",
-  dvGetFloat16: "f16",
-  dvGetFloat32: "f32",
-  dvGetFloat64: "f64",
-  dvGetBigUint64Number: "u64",
-  dvGetBigInt64Number: "i64",
-  dvSetUint8: "u8",
-  dvSetInt8: "i8",
-  dvSetUint16: "u16",
-  dvSetInt16: "i16",
-  dvSetUint32: "u32",
-  dvSetInt32: "i32",
-  dvSetFloat16: "f16",
-  dvSetFloat32: "f32",
-  dvSetFloat64: "f64",
-};
+const VIEW_FORMATS: ReadonlyMap<string, string> = new Map<string, string>([
+  ["dvGetUint8", "u8"],
+  ["dvGetInt8", "i8"],
+  ["dvGetUint16", "u16"],
+  ["dvGetInt16", "i16"],
+  ["dvGetUint32", "u32"],
+  ["dvGetInt32", "i32"],
+  ["dvGetFloat16", "f16"],
+  ["dvGetFloat32", "f32"],
+  ["dvGetFloat64", "f64"],
+  ["dvGetBigUint64Number", "u64"],
+  ["dvGetBigInt64Number", "i64"],
+  ["dvSetUint8", "u8"],
+  ["dvSetInt8", "i8"],
+  ["dvSetUint16", "u16"],
+  ["dvSetInt16", "i16"],
+  ["dvSetUint32", "u32"],
+  ["dvSetInt32", "i32"],
+  ["dvSetFloat16", "f16"],
+  ["dvSetFloat32", "f32"],
+  ["dvSetFloat64", "f64"],
+]);
 
 export function isDataViewNumberMethod(method: IrBytesIntrinsicMethod): boolean {
-  return Object.hasOwn(VIEW_FORMATS, method);
+  return VIEW_FORMATS.has(method);
 }
 
 function bufferFormat(token: string): ByteNumberFormat | null {
   const kind = token.length === 2 ? token : token.slice(0, -2);
-  if (!Object.hasOwn(FORMATS, kind) || kind === "u64" || kind === "i64") return null;
-  const format = FORMATS[kind]!;
+  if (kind === "u64" || kind === "i64") return null;
+  const format = FORMATS.get(kind);
+  if (format === undefined) return null;
   return format.width === 1
     ? token === kind
       ? format
@@ -122,8 +123,9 @@ export function byteNumberAccess(e: IrExpr): ByteNumberAccess | null {
       endianArg: -1,
     };
   }
-  if (!isDataViewNumberMethod(e.method)) return null;
-  const format = FORMATS[VIEW_FORMATS[e.method]!]!,
+  const viewKind = VIEW_FORMATS.get(e.method);
+  if (viewKind === undefined) return null;
+  const format = FORMATS.get(viewKind)!,
     write = e.method.startsWith("dvSet");
   return {
     ...format,

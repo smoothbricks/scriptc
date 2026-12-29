@@ -340,7 +340,13 @@ export function matchIntegerCountedForLoop(
     op: string = cond.op;
   if (cond.left.kind !== "varRef" || cond.left.localId !== local.id) {
     limit = cond.left;
-    op = ({ "<": ">", "<=": ">=", ">": "<", ">=": "<=" } as Record<string, string>)[op] ?? "";
+    switch (op) {
+      case "<": op = ">"; break;
+      case "<=": op = ">="; break;
+      case ">": op = "<"; break;
+      case ">=": op = "<="; break;
+      default: op = ""; break;
+    }
   }
   if (step > 0 ? op !== "<" && op !== "<=" : op !== ">" && op !== ">=") return null;
   // An ascending counter compared below `a.length - c` holds an index below

@@ -1040,30 +1040,27 @@ export function analyzeIntegerRangeFacts(
     }
     if (condition.kind !== "bin") return;
     let op: string = condition.op;
-    if (!truth)
-      op =
-        (
-          {
-            "<": ">=",
-            "<=": ">",
-            ">": "<=",
-            ">=": "<",
-            "===": "!==",
-            "!==": "===",
-          } as Record<string, string>
-        )[op] ?? "";
+    if (!truth) {
+      switch (op) {
+        case "<": op = ">="; break;
+        case "<=": op = ">"; break;
+        case ">": op = "<="; break;
+        case ">=": op = "<"; break;
+        case "===": op = "!=="; break;
+        case "!==": op = "==="; break;
+        default: op = ""; break;
+      }
+    }
     if (!op) return;
-    const mirror =
-      (
-        {
-          "<": ">",
-          "<=": ">=",
-          ">": "<",
-          ">=": "<=",
-          "===": "===",
-          "!==": "!==",
-        } as Record<string, string>
-      )[op] ?? "";
+    let mirror = "";
+    switch (op) {
+      case "<": mirror = ">"; break;
+      case "<=": mirror = ">="; break;
+      case ">": mirror = "<"; break;
+      case ">=": mirror = "<="; break;
+      case "===": mirror = "==="; break;
+      case "!==": mirror = "!=="; break;
+    }
     narrowSide(condition.left, condition.right, op, facts);
     if (mirror) narrowSide(condition.right, condition.left, mirror, facts);
   }

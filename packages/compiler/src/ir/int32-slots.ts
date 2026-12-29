@@ -990,6 +990,8 @@ const CANDIDATE_WRITE_KINDS: readonly IrNodeKind[] = [
   "assignExpr",
 ];
 const CALL_KINDS: readonly IrNodeKind[] = ["call", "new"];
+const CALL_ONLY_KINDS: readonly IrNodeKind[] = ["call"];
+const DYNAMIC_FIELD_DEF_KINDS: readonly IrNodeKind[] = ["fieldSet", "varDecl", "assign", "assignExpr"];
 const SLOT_WRITE_KINDS: readonly IrNodeKind[] = ["return", "call", "new"];
 const NARROW_WRITE_KINDS: readonly IrNodeKind[] = ["assign", "varDecl", "fieldSet", "assignExpr"];
 const FIELD_SET_KINDS: readonly IrNodeKind[] = ["fieldSet"];
@@ -1104,8 +1106,9 @@ export function dynamicFieldStores(
     if (defs === undefined) localDefs.set(localId, [value]);
     else defs.push(value);
   };
+  const defScan = nodes?.scan(DYNAMIC_FIELD_DEF_KINDS);
   for (const fn of mod.functions)
-    walkFunction(fn, undefined, {
+    walkFunction(fn, defScan, {
       stmt: (s) => {
         if (s.kind === "fieldSet") {
           const stores = fieldStores.get(s.field);
@@ -1132,7 +1135,7 @@ export function dynamicFieldStores(
   // the i32 store: later stores add nothing, so the walk stops there.
   let unprovableAll = false;
   const singleDefIn = createSingleDefLookup();
-  const plainDispatch = plainDynObjectDispatch(mod, singleDefIn);
+  const plainDispatch = plainDynObjectDispatch(mod, singleDefIn, nodes);
   const { plainReceiverHelpers, deadKeyHelpers, isFreshPlainDynObject } = plainDispatch;
   const isStringType = (t: IrType): boolean => t.kind === "string";
   const isStringOrBytesU8Type = (t: IrType): boolean =>
@@ -1433,7 +1436,7 @@ export function dynamicStoreWrites(
   };
   const raw: RawWrite[] = [];
   const familyWitnesses = new Map<string, DynamicExposureWitness>();
-  const exposed = precomputedExposed ?? dynamicallyExposedClasses(mod);
+  const exposed = precomputedExposed ?? dynamicallyExposedClasses(mod, undefined, undefined, nodes);
   for (const [family, sites] of dynamicallyStoredFamilySites(
     mod,
     slots,
@@ -1885,6 +1888,7 @@ function walkWithoutPlainDeadBranches(
 function plainDynObjectDispatch(
   mod: IrModule,
   singleDefIn: (fn: IrFunction, localId: string) => IrExpr | undefined,
+  nodes?: IrNodeIndex,
 ): {
   readonly plainReceiverHelpers: Set<string>;
   readonly deadKeyHelpers: Set<string>;
@@ -1964,9 +1968,10 @@ function plainDynObjectDispatch(
   escaped.add(mod.entry);
   for (const entry of mod.lib?.exports ?? []) escaped.add(entry.fnName);
 
+  const callOnlyScan = nodes?.scan(CALL_ONLY_KINDS);
   const computedCalls = new Map<string, { caller: IrFunction; arg0: IrExpr | undefined }[]>();
   for (const fn of mod.functions) {
-    walkFunction(fn, undefined, {
+    walkFunction(fn, callOnlyScan, {
       expr: (e) => {
         if (e.kind === "call" && candidateComputed.has(e.callee)) {
           const list = computedCalls.get(e.callee);
@@ -2014,7 +2019,7 @@ function plainDynObjectDispatch(
       if (escaped.has(name)) reachableKeyHelpers.add(name);
     }
     const recordAllKeyCalls = (fn: IrFunction): void => {
-      walkFunction(fn, undefined, {
+      walkFunction(fn, callOnlyScan, {
         expr: (e) => {
           if (e.kind === "call" && keyHelpers.has(e.callee)) seenKeyCallers.add(e.callee);
         },
@@ -2024,7 +2029,7 @@ function plainDynObjectDispatch(
     for (const fn of mod.functions) {
       if (keyHelpers.has(fn.name)) {
         const targets = new Set<string>();
-        walkFunction(fn, undefined, {
+        walkFunction(fn, callOnlyScan, {
           expr: (e) => {
             if (e.kind === "call" && keyHelpers.has(e.callee)) {
               seenKeyCallers.add(e.callee);
@@ -2043,7 +2048,7 @@ function plainDynObjectDispatch(
           },
         });
       } else {
-        walkFunction(fn, undefined, {
+        walkFunction(fn, callOnlyScan, {
           expr: (e) => {
             if (e.kind === "call" && keyHelpers.has(e.callee)) {
               seenKeyCallers.add(e.callee);
@@ -2385,6 +2390,7 @@ export function dynamicallyExposedClasses(
   mod: IrModule,
   records = new Map((mod.records ?? []).map((r) => [r.id, r])),
   unions = new Map((mod.unions ?? []).map((u) => [u.id, u])),
+  nodes?: IrNodeIndex,
 ): DynamicallyExposedClasses {
   const classes = new Map((mod.classes ?? []).map((c) => [c.name, c]));
   const children = new Map<string, string[]>();
@@ -2480,43 +2486,40 @@ export function dynamicallyExposedClasses(
     const cls = classes.get(name);
     return cls?.jsName && cls.jsName.length > 0 ? cls.jsName : name.replace(/^%(m\d+\.)?/, "");
   };
-  const labelHandlers: {
-    readonly [K in IrType["kind"]]?: (t: IrType, depth: number) => string;
-  } = {
-    f64: () => "number",
-    bool: () => "boolean",
-    object: (t) => ("className" in t ? classLabel(t.className) : "object"),
-    classval: (t) => ("className" in t ? classLabel(t.className) : "classval"),
-    record: (t, depth) => {
-      if (!("shapeId" in t)) return "record";
-      const shape = records.get(t.shapeId);
-      if (!shape) return t.shapeId;
-      if (shape.tuple) {
-        return `[${shape.fields.map((f) => typeLabel(f.type, depth + 1)).join(", ")}]`;
-      }
-      const parts = shape.fields.slice(0, 4).map((f) => f.name);
-      if (shape.fields.length > 4) parts.push("...");
-      if (shape.indexValue) parts.push(`[string]: ${typeLabel(shape.indexValue, depth + 1)}`);
-      return `{ ${parts.join(", ")} }`;
-    },
-    array: (t, depth) =>
-      ("elem" in t ? ((): string => { const elem = t.elem; return typeof elem === "object" ? `${typeLabel(elem, depth + 1)}[]` : "array"; })() : "array"),
-    map: (t, depth) =>
-      "key" in t && "value" in t
-        ? `Map<${typeLabel(t.key, depth + 1)}, ${typeLabel(t.value, depth + 1)}>`
-        : "Map",
-    set: (t, depth) =>
-      ("elem" in t ? ((): string => { const elem = t.elem; return typeof elem === "object" ? `Set<${typeLabel(elem, depth + 1)}>` : "Set"; })() : "Set"),
-    union: (t, depth) => {
-      if (!("unionId" in t)) return "union";
-      const u = unions.get(t.unionId);
-      return u ? u.arms.slice(0, 3).map((a) => typeLabel(a, depth + 1)).join(" | ") : t.unionId;
-    },
-  };
   const typeLabel = (type: IrType, depth = 0): string => {
     if (depth > 3) return type.kind;
-    const handler = labelHandlers[type.kind];
-    return handler !== undefined ? handler(type, depth) : type.kind;
+    switch (type.kind) {
+      case "f64":
+        return "number";
+      case "bool":
+        return "boolean";
+      case "object":
+      case "classval":
+        return classLabel(type.className);
+      case "record": {
+        const shape = records.get(type.shapeId);
+        if (!shape) return type.shapeId;
+        if (shape.tuple) {
+          return `[${shape.fields.map((f) => typeLabel(f.type, depth + 1)).join(", ")}]`;
+        }
+        const parts = shape.fields.slice(0, 4).map((f) => f.name);
+        if (shape.fields.length > 4) parts.push("...");
+        if (shape.indexValue) parts.push(`[string]: ${typeLabel(shape.indexValue, depth + 1)}`);
+        return `{ ${parts.join(", ")} }`;
+      }
+      case "array":
+        return `${typeLabel(type.elem, depth + 1)}[]`;
+      case "map":
+        return `Map<${typeLabel(type.key, depth + 1)}, ${typeLabel(type.value, depth + 1)}>`;
+      case "set":
+        return `Set<${typeLabel(type.elem, depth + 1)}>`;
+      case "union": {
+        const u = unions.get(type.unionId);
+        return u ? u.arms.slice(0, 3).map((a) => typeLabel(a, depth + 1)).join(" | ") : type.unionId;
+      }
+      default:
+        return type.kind;
+    }
   };
 
   type BfsItem = {
@@ -2736,7 +2739,7 @@ export function dynamicallyExposedClasses(
   };
 
   const singleDefIn = createSingleDefLookup();
-  const { plainReceiverHelpers, deadKeyHelpers } = plainDynObjectDispatch(mod, singleDefIn);
+  const { plainReceiverHelpers, deadKeyHelpers } = plainDynObjectDispatch(mod, singleDefIn, nodes);
 
   const scanStmt = (fn: IrFunction, s: IrStmt, target: SeedTarget, inDispatchHelper: boolean): void => {
     if (s.kind === "throw") emitSeed(target, s.value.type, s.loc, fn.name, "throw");
@@ -2845,17 +2848,16 @@ export function dynamicallyExposedClasses(
   };
   for (const root of directlyActivatedRoots) activateRoot(root);
 
-  const expandClass = (t: IrType, cur: BfsItem): void => {
-    if (!("className" in t)) return;
+  const expandClass = (className: string, cur: BfsItem): void => {
     // A live dyn view of an instance materializes its fields as live
     // views in turn: everything reachable from an exposed class is exposed.
-    for (const name of subtree(t.className)) {
+    for (const name of subtree(className)) {
       if (exposedClasses.has(name)) continue;
       exposedClasses.add(name);
       const owner = classLabel(name);
       const cls = classes.get(name);
       const witness: DynamicExposureWitness =
-        name === t.className
+        name === className
           ? {
               rootExprLoc: cur.rootExprLoc,
               rootFn: cur.rootFn,
@@ -2873,7 +2875,7 @@ export function dynamicallyExposedClasses(
               edges: [
                 ...cur.edges,
                 {
-                  owner: classLabel(t.className),
+                  owner: classLabel(className),
                   field: "<subclass>",
                   target: owner,
                   ...(cls?.loc !== undefined ? { loc: cls.loc } : {}),
@@ -2928,130 +2930,125 @@ export function dynamicallyExposedClasses(
     }
   };
 
-  const bfsExpanders: {
-    readonly [K in IrType["kind"]]?: (t: IrType, cur: BfsItem) => void;
-  } = {
-    object: expandClass,
-    classval: expandClass,
-    moduleNs: (_t, cur) => {
-      exposeAll = true;
-      moduleNsWitness ??= {
-        rootExprLoc: cur.rootExprLoc,
-        rootFn: cur.rootFn,
-        boundaryKind: cur.boundaryKind,
-        rootType: cur.rootType,
-        fieldPath: cur.fieldPath,
-        edges: cur.edges,
-      };
-    },
-    record: (t, cur) => {
-      if (!("shapeId" in t)) return;
-      const key = `r:${t.shapeId}`;
-      if (seenNamed.has(key)) return;
-      seenNamed.add(key);
-      const shape = records.get(t.shapeId);
-      const owner = cur.ownerLabel || typeLabel(t);
-      for (const field of shape?.fields ?? []) {
-        if (DYN_KINDS.has(field.type.kind)) continue;
-        const target = typeLabel(field.type);
-        queue.push({
-          ...cur,
-          type: field.type,
-          ownerLabel: target,
-          fieldPath: [...cur.fieldPath, `${field.name}: ${target}`],
-          edges: [...cur.edges, { owner, field: field.name, target }],
-        });
-      }
-      if (shape?.indexValue && !DYN_KINDS.has(shape.indexValue.kind)) {
-        const target = typeLabel(shape.indexValue);
-        queue.push({
-          ...cur,
-          type: shape.indexValue,
-          ownerLabel: target,
-          fieldPath: [...cur.fieldPath, `[index]: ${target}`],
-          edges: [...cur.edges, { owner, field: "[index]", target }],
-        });
-      }
-    },
-    union: (t, cur) => {
-      if (!("unionId" in t)) return;
-      const key = `u:${t.unionId}`;
-      if (seenNamed.has(key)) return;
-      seenNamed.add(key);
-      for (const arm of unions.get(t.unionId)?.arms ?? []) {
-        if (!DYN_KINDS.has(arm.kind)) {
-          queue.push({ ...cur, type: arm, ownerLabel: typeLabel(arm) });
-        }
-      }
-    },
-    array: (t, cur) => {
-      if (!("elem" in t)) return;
-      const elem = t.elem;
-      if (typeof elem !== "object") return;
-      const target = typeLabel(elem);
-      queue.push({
-        ...cur,
-        type: elem,
-        ownerLabel: target,
-        fieldPath: [...cur.fieldPath, `[]: ${target}`],
-        edges: [...cur.edges, { owner: cur.ownerLabel || typeLabel(t), field: "[]", target }],
-      });
-    },
-    map: (t, cur) => {
-      if (!("key" in t) || !("value" in t)) return;
-      const owner = cur.ownerLabel || typeLabel(t);
-      if (!DYN_KINDS.has(t.key.kind)) {
-        const keyTarget = typeLabel(t.key);
-        queue.push({
-          ...cur,
-          type: t.key,
-          ownerLabel: keyTarget,
-          fieldPath: [...cur.fieldPath, `Map.key: ${keyTarget}`],
-          edges: [...cur.edges, { owner, field: "Map.key", target: keyTarget }],
-        });
-      }
-      if (!DYN_KINDS.has(t.value.kind)) {
-        const valTarget = typeLabel(t.value);
-        queue.push({
-          ...cur,
-          type: t.value,
-          ownerLabel: valTarget,
-          fieldPath: [...cur.fieldPath, `Map.value: ${valTarget}`],
-          edges: [...cur.edges, { owner, field: "Map.value", target: valTarget }],
-        });
-      }
-    },
-    set: (t, cur) => {
-      if (!("elem" in t)) return;
-      const elem = t.elem;
-      if (typeof elem !== "object" || DYN_KINDS.has(elem.kind)) return;
-      const elemTarget = typeLabel(elem);
-      queue.push({
-        ...cur,
-        type: elem,
-        ownerLabel: elemTarget,
-        fieldPath: [...cur.fieldPath, `Set.elem: ${elemTarget}`],
-        edges: [
-          ...cur.edges,
-          { owner: cur.ownerLabel || typeLabel(t), field: "Set.elem", target: elemTarget },
-        ],
-      });
-    },
-  };
-
   const drainQueue = (): void => {
     for (let head = 0; head < queue.length; head += 1) {
       const cur = queue[head]!;
-      const expander = bfsExpanders[cur.type.kind];
-      if (expander !== undefined) {
-        expander(cur.type, cur);
-      } else {
-        everyTypeChild(cur.type, (child) => {
-          if (!DYN_KINDS.has(child.kind)) {
-            queue.push({ ...cur, type: child, ownerLabel: typeLabel(child) });
+      const t = cur.type;
+      switch (t.kind) {
+        case "object":
+        case "classval":
+          expandClass(t.className, cur);
+          break;
+        case "moduleNs":
+          exposeAll = true;
+          moduleNsWitness ??= {
+            rootExprLoc: cur.rootExprLoc,
+            rootFn: cur.rootFn,
+            boundaryKind: cur.boundaryKind,
+            rootType: cur.rootType,
+            fieldPath: cur.fieldPath,
+            edges: cur.edges,
+          };
+          break;
+        case "record": {
+          const key = `r:${t.shapeId}`;
+          if (seenNamed.has(key)) break;
+          seenNamed.add(key);
+          const shape = records.get(t.shapeId);
+          const owner = cur.ownerLabel || typeLabel(t);
+          for (const field of shape?.fields ?? []) {
+            if (DYN_KINDS.has(field.type.kind)) continue;
+            const target = typeLabel(field.type);
+            queue.push({
+              ...cur,
+              type: field.type,
+              ownerLabel: target,
+              fieldPath: [...cur.fieldPath, `${field.name}: ${target}`],
+              edges: [...cur.edges, { owner, field: field.name, target }],
+            });
           }
-          return true;
-        });
+          if (shape?.indexValue && !DYN_KINDS.has(shape.indexValue.kind)) {
+            const target = typeLabel(shape.indexValue);
+            queue.push({
+              ...cur,
+              type: shape.indexValue,
+              ownerLabel: target,
+              fieldPath: [...cur.fieldPath, `[index]: ${target}`],
+              edges: [...cur.edges, { owner, field: "[index]", target }],
+            });
+          }
+          break;
+        }
+        case "union": {
+          const key = `u:${t.unionId}`;
+          if (seenNamed.has(key)) break;
+          seenNamed.add(key);
+          for (const arm of unions.get(t.unionId)?.arms ?? []) {
+            if (!DYN_KINDS.has(arm.kind)) {
+              queue.push({ ...cur, type: arm, ownerLabel: typeLabel(arm) });
+            }
+          }
+          break;
+        }
+        case "array": {
+          const target = typeLabel(t.elem);
+          queue.push({
+            ...cur,
+            type: t.elem,
+            ownerLabel: target,
+            fieldPath: [...cur.fieldPath, `[]: ${target}`],
+            edges: [...cur.edges, { owner: cur.ownerLabel || typeLabel(t), field: "[]", target }],
+          });
+          break;
+        }
+        case "map": {
+          const owner = cur.ownerLabel || typeLabel(t);
+          if (!DYN_KINDS.has(t.key.kind)) {
+            const keyTarget = typeLabel(t.key);
+            queue.push({
+              ...cur,
+              type: t.key,
+              ownerLabel: keyTarget,
+              fieldPath: [...cur.fieldPath, `Map.key: ${keyTarget}`],
+              edges: [...cur.edges, { owner, field: "Map.key", target: keyTarget }],
+            });
+          }
+          if (!DYN_KINDS.has(t.value.kind)) {
+            const valTarget = typeLabel(t.value);
+            queue.push({
+              ...cur,
+              type: t.value,
+              ownerLabel: valTarget,
+              fieldPath: [...cur.fieldPath, `Map.value: ${valTarget}`],
+              edges: [...cur.edges, { owner, field: "Map.value", target: valTarget }],
+            });
+          }
+          break;
+        }
+        case "set": {
+          if (!DYN_KINDS.has(t.elem.kind)) {
+            const elemTarget = typeLabel(t.elem);
+            queue.push({
+              ...cur,
+              type: t.elem,
+              ownerLabel: elemTarget,
+              fieldPath: [...cur.fieldPath, `Set.elem: ${elemTarget}`],
+              edges: [
+                ...cur.edges,
+                { owner: cur.ownerLabel || typeLabel(t), field: "Set.elem", target: elemTarget },
+              ],
+            });
+          }
+          break;
+        }
+        default:
+          everyTypeChild(t, (child) => {
+            if (!DYN_KINDS.has(child.kind)) {
+              queue.push({ ...cur, type: child, ownerLabel: typeLabel(child) });
+            }
+            return true;
+          });
+          break;
       }
     }
   };
@@ -3310,6 +3307,9 @@ export function functionCallFacts(
 /** Facts about the same module that a caller has already computed. */
 export interface Int32SlotInputs {
   dynamicStores?: DynamicFieldStores;
+  /** Precomputed dynamically-exposed classes for `mod`, shared with downstream
+   * analyses (e.g. `analyzeFinalFields`) to avoid redundant full-module walks. */
+  exposed?: DynamicallyExposedClasses;
   initializerBindings?: ReadonlyMap<string, IrGlobal[]>;
   /** The module's node index, read instead of walking the bodies. */
   nodes?: IrNodeIndex;
@@ -3531,7 +3531,7 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
     if (list === undefined) dynamicFamiliesByFunction.set(fn, [{ family, values }]);
     else list.push({ family, values });
   };
-  for (const write of dynamicStoreWrites(mod, slots, dynamicStores, nodes)) {
+  for (const write of dynamicStoreWrites(mod, slots, dynamicStores, nodes, inputs.exposed)) {
     if (write.values === null) addDynamicWrite(write.fn, write.family, null);
     else for (const value of write.values) addDynamicWrite(value.fn, write.family, [value]);
   }

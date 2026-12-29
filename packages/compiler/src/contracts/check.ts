@@ -467,10 +467,12 @@ class ContractChecker {
     this.checkCheckFree();
     this.checkStepLocal();
     this.checkAcyclic();
-    const exposed = dynamicallyExposedClasses(this.mod);
-    const elements = new Int32ElementContracts(this, exposed);
+    let cachedExposed: DynamicallyExposedClasses | null = null;
+    const getExposed = (): DynamicallyExposedClasses =>
+      (cachedExposed ??= dynamicallyExposedClasses(this.mod));
+    const elements = new Int32ElementContracts(this, getExposed);
     elements.analyze();
-    const int32 = new Int32Contracts(this, elements, exposed);
+    const int32 = new Int32Contracts(this, elements, getExposed);
     int32.run();
     const uint64 = new UInt64Contracts(this);
     uint64.run();
@@ -1123,10 +1125,15 @@ class Int32Contracts {
    * (or the undefined that selects the default), which the call sites are checked for. */
   private readonly defaulted = new Map<string, ContractNote>(); // fn\0slotLocalId
 
+  private exposedCache: DynamicallyExposedClasses | null = null;
+  private get exposed(): DynamicallyExposedClasses {
+    return (this.exposedCache ??= this.getExposed());
+  }
+
   constructor(
     private readonly c: ContractChecker,
     private readonly elements: Int32ElementContracts,
-    private readonly exposed: DynamicallyExposedClasses,
+    private readonly getExposed: () => DynamicallyExposedClasses,
   ) {
     this.slots = new Int32Slots(c.classes);
   }

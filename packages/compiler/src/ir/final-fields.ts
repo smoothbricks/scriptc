@@ -2,6 +2,7 @@ import { isRefCounted, type IrClassDef, type IrExpr, type IrModule, type IrStmt 
 import {
   dynamicallyExposedClasses,
   dynamicFieldStores,
+  type DynamicallyExposedClasses,
   type DynamicFieldStores,
 } from "./int32-slots.js";
 import { everyExprChild, everyStmtChild } from "./traverse.js";
@@ -91,6 +92,7 @@ export function analyzeFinalFields(
   scalars = false,
   stores?: DynamicFieldStores,
   nodes?: IrNodeIndex,
+  precomputedExposed?: DynamicallyExposedClasses,
 ): FinalFields {
   const classes = new Map((mod.classes ?? []).map((c) => [c.name, c]));
   const finals = new FinalFields(classes);
@@ -99,7 +101,9 @@ export function analyzeFinalFields(
   // A store whose key is not a literal can name every field, but only of an
   // instance that has a live dynamic view: one whose class reaches
   // checked-dynamic code. The fields of every other class stay final.
-  const exposed = dynamic.all ? dynamicallyExposedClasses(mod) : null;
+  const exposed = dynamic.all
+    ? (precomputedExposed ?? dynamicallyExposedClasses(mod, undefined, undefined, nodes))
+    : null;
   if (exposed?.all) return finals;
 
   const genericFamilies = new Set<string>();

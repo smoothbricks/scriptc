@@ -16,7 +16,7 @@ import {
   type IrType,
 } from "./ir.js";
 import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "./node-index.js";
-import { transformStmtList } from "./traverse.js";
+import { everyStmtList, transformStmtList } from "./traverse.js";
 
 /** The nodes the bag analysis reads: stores of a bag, calls, property
  * stores and function references. */
@@ -26,6 +26,9 @@ const BAG_FACT_KINDS: readonly IrNodeKind[] = [
   "libCall",
   ...FUNCTION_REFERENCE_KINDS,
 ];
+
+const DEF_KINDS: readonly IrNodeKind[] = ["varDecl", "assign", "assignExpr", "incDec"];
+const STORE_CALL_KINDS: readonly IrNodeKind[] = ["libCall", "call"];
 
 /** Names of the lowering's lazily created property-bag accessors
  * (class-dynamic-dispatch.ts). Only direct calls reach them. */
@@ -76,19 +79,14 @@ function pureReceiver(expr: IrExpr): boolean {
 
 /** The value an identity-preserving conversion or a sequence passes to its
  * result: what receiverCanBeInstance (class-dynamic-dispatch.ts) looks
- * through to read a receiver's static type. Field-wise reads only: a walked
- * IR node's fields are untyped here, and a cast that claimed them as IR
- * values would reject a literal's own payload (numLit.value is a number)
- * that the walk never reads. */
-function innermostValue(expr: unknown): unknown {
-  let value = expr;
+ * through to read a receiver's static type. */
+function innermostValue(expr: IrExpr): IrExpr {
+  let value: IrExpr = expr;
   for (let steps = 0; steps < 64; steps++) {
-    if (value === null || typeof value !== "object") break;
-    const node = value as { kind?: unknown; value?: unknown; result?: unknown };
-    if (node.kind === "dynFrom" || node.kind === "downcast" || node.kind === "unionNarrow") {
-      value = node.value;
-    } else if (node.kind === "seqExpr") {
-      value = node.result;
+    if (value.kind === "dynFrom" || value.kind === "downcast" || value.kind === "unionNarrow") {
+      value = value.value;
+    } else if (value.kind === "seqExpr") {
+      value = value.result;
     } else break;
   }
   return value;
@@ -102,28 +100,25 @@ function innermostValue(expr: unknown): unknown {
  * site gets class branches at all: a `record` made dynamic is still a
  * record, and an array, a string or a function is never an instance. */
 function receiverRoots(
-  expr: unknown,
+  expr: IrExpr,
   rootOf: (name: string) => string,
   unions: ReadonlyMap<string, readonly IrType[]>,
-  defs?: ReadonlyMap<string, unknown>,
-  globals?: ReadonlyMap<string, unknown>,
+  defs?: ReadonlyMap<string, IrExpr | null>,
+  globals?: ReadonlyMap<string, IrExpr | null>,
   seen = new Set<string>(),
 ): Set<string> | "unknown" {
-  const visit = (type: unknown): Set<string> | "unknown" => {
-    if (type === null || typeof type !== "object") return new Set();
-    const node = type as { kind?: unknown; className?: unknown; unionId?: unknown };
-    switch (node.kind) {
+  const visit = (type: IrType): Set<string> | "unknown" => {
+    switch (type.kind) {
       case "object":
-        return typeof node.className === "string" ? new Set([rootOf(node.className)]) : new Set();
+        return new Set([rootOf(type.className)]);
       case "dyn":
       case "jsval":
         return "unknown";
       case "union": {
-        const unionId = typeof node.unionId === "string" ? node.unionId : null;
-        if (unionId === null || seen.has(unionId)) return new Set();
-        seen.add(unionId);
+        if (seen.has(type.unionId)) return new Set();
+        seen.add(type.unionId);
         const roots = new Set<string>();
-        for (const arm of unions.get(unionId) ?? []) {
+        for (const arm of unions.get(type.unionId) ?? []) {
           const armRoots = visit(arm);
           if (armRoots === "unknown") return "unknown";
           for (const root of armRoots) roots.add(root);
@@ -135,37 +130,38 @@ function receiverRoots(
     }
   };
   const value = innermostValue(expr);
-  if (value === null || typeof value !== "object") return new Set();
-  const node = value as { kind?: unknown; type?: unknown; localId?: unknown };
   // A dynamic object or array literal is a plain object or array: it is
   // never a class instance, whatever its checked-dynamic type says.
-  if (node.kind === "dynObjLit" || node.kind === "dynArrLit" || node.kind === "arrayLit")
+  if (value.kind === "dynObjLit" || value.kind === "dynArrLit" || value.kind === "arrayLit")
     return new Set();
   // A lowering temporary can hold the checked dynamic conversion of a
   // record or class the source named: follow a local bound once to the
   // value it holds. A local with no single binding in this function (a
   // parameter, a capture) keeps its own type.
-  if (node.kind === "varRef" && typeof node.localId === "string") {
-    const typeKind = (node.type as { kind?: unknown } | null | undefined)?.kind;
+  if (value.kind === "varRef") {
+    const typeKind = value.type.kind;
     if (typeKind === "dyn" || typeKind === "jsval") {
-      const bound = defs?.get(node.localId) ?? globals?.get(node.localId);
-      if (bound !== undefined && bound !== null && !seen.has(node.localId)) {
-        seen.add(node.localId);
+      const bound = defs?.get(value.localId) ?? globals?.get(value.localId);
+      if (bound !== undefined && bound !== null && !seen.has(value.localId)) {
+        seen.add(value.localId);
         return receiverRoots(bound, rootOf, unions, defs, globals, seen);
       }
     }
   }
-  return visit(node.type);
+  return visit(value.type);
 }
 
 /** The single definition of each local of a function body, for
  * receiverRoots. A local the body writes more than once, or writes through
  * an expression assignment, resolves to nothing: the store could see another
  * value. */
-function localDefinitions(body: readonly IrStmt[]): Map<string, unknown> {
-  const defs = new Map<string, unknown>();
+function localDefinitions(
+  fn: IrFunction,
+  defScan: ReturnType<IrNodeIndex["scan"]> | undefined,
+): Map<string, IrExpr | null> {
+  const defs = new Map<string, IrExpr | null>();
   const written = new Set<string>();
-  const bind = (localId: string, value: unknown): void => {
+  const bind = (localId: string, value: IrExpr): void => {
     if (written.has(localId)) {
       defs.set(localId, null);
       return;
@@ -177,23 +173,16 @@ function localDefinitions(body: readonly IrStmt[]): Map<string, unknown> {
     written.add(localId);
     defs.set(localId, null);
   };
-  const visit = (value: unknown): void => {
-    if (value === null || typeof value !== "object") return;
-    if (Array.isArray(value)) {
-      for (const item of value) visit(item);
-      return;
+  eachNodeOfKinds(fn, defScan, (node, statement) => {
+    if (statement) {
+      const s = node as IrStmt;
+      if (s.kind === "varDecl" && s.init !== null) bind(s.localId, s.init);
+      else if (s.kind === "assign") write(s.localId);
+    } else {
+      const e = node as IrExpr;
+      if (e.kind === "assignExpr" || e.kind === "incDec") write(e.localId);
     }
-    const node = value as { kind?: unknown; localId?: unknown; init?: unknown };
-    if (node.kind === "varDecl" && typeof node.localId === "string" && node.init != null)
-      bind(node.localId, node.init);
-    else if (
-      (node.kind === "assign" || node.kind === "assignExpr" || node.kind === "incDec") &&
-      typeof node.localId === "string"
-    )
-      write(node.localId);
-    for (const child of Object.values(value)) visit(child);
-  };
-  visit(body);
+  });
   return defs;
 }
 
@@ -202,7 +191,10 @@ function localDefinitions(body: readonly IrStmt[]): Map<string, unknown> {
  * that position is the object the store can reach. Null when the receiver is
  * built inside the helper, so that the call site cannot name it. */
 function receiverParameter(fn: IrFunction): number | null {
-  const bindings = new Map<string, unknown>();
+  const bindings = new Map<string, IrExpr | null>();
+  const bind = (localId: string, value: IrExpr): void => {
+    bindings.set(localId, bindings.has(localId) ? null : value);
+  };
   const collect = (stmts: readonly IrStmt[]): void => {
     for (const stmt of stmts) {
       if (stmt.kind === "varDecl" && stmt.init !== null) bind(stmt.localId, stmt.init);
@@ -213,49 +205,39 @@ function receiverParameter(fn: IrFunction): number | null {
       } else if (stmt.kind === "block") collect(stmt.body);
     }
   };
-  const bind = (localId: string, value: unknown): void => {
-    bindings.set(localId, bindings.has(localId) ? null : value);
-  };
   collect(fn.body);
-  const findReceiver = (value: unknown): unknown => {
-    if (value === null || typeof value !== "object") return null;
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        const found = findReceiver(item);
-        if (found !== null) return found;
+  let receiver: IrExpr | null = null;
+  everyStmtList(fn.body, {
+    expr: (node) => {
+      if (receiver !== null) return false;
+      if (node.kind === "libCall") {
+        const position = PROPERTY_STORE_ARGS.get(node.fn);
+        if (position !== undefined) {
+          const extra = PROPERTY_STORE_RECEIVER_ARGS.get(node.fn);
+          // The receiver a Reflect.set store writes, when the site names it.
+          const candidate =
+            extra !== undefined && node.args[extra] !== undefined
+              ? node.args[extra]
+              : node.args[position];
+          if (candidate !== undefined) {
+            receiver = candidate;
+            return false;
+          }
+        }
       }
-      return null;
-    }
-    const node = value as { kind?: unknown; fn?: unknown; args?: unknown };
-    if (node.kind === "libCall" && typeof node.fn === "string") {
-      const fnName = node.fn as IrLibFn;
-      const position = PROPERTY_STORE_ARGS.get(fnName);
-      if (position !== undefined) {
-        const args = Array.isArray(node.args) ? (node.args as unknown[]) : undefined;
-        const extra = PROPERTY_STORE_RECEIVER_ARGS.get(fnName);
-        // The receiver a Reflect.set store writes, when the site names it.
-        if (extra !== undefined && args?.[extra] !== undefined) return args[extra];
-        return args?.[position] ?? null;
-      }
-    }
-    for (const child of Object.values(value)) {
-      const found = findReceiver(child);
-      if (found !== null) return found;
-    }
-    return null;
-  };
-  const receiver = findReceiver(fn.body);
-  if (receiver === null || receiver === undefined) return null;
-  let value: unknown = innermostValue(receiver);
+      return true;
+    },
+    stmt: () => receiver === null,
+  });
+  if (receiver === null) return null;
+  let value: IrExpr = innermostValue(receiver);
   for (let steps = 0; steps < 64; steps++) {
-    if (value === null || typeof value !== "object") return null;
-    const node = value as { kind?: unknown; value?: unknown; localId?: unknown };
-    if (node.kind === "dynCheck") {
-      value = innermostValue(node.value);
+    if (value.kind === "dynCheck") {
+      value = innermostValue(value.value);
       continue;
     }
-    if (node.kind !== "varRef" || typeof node.localId !== "string") return null;
-    const localId = node.localId;
+    if (value.kind !== "varRef") return null;
+    const localId = value.localId;
     const index = fn.params.findIndex((param) => param.localId === localId);
     if (index >= 0) return index;
     const bound = bindings.get(localId);
@@ -268,46 +250,30 @@ function receiverParameter(fn: IrFunction): number | null {
 /** The single assignment of each module global: a global assigned once has
  * that value at every store that reads it (or none yet, which is no class
  * instance). */
-function moduleGlobalDefinitions(mod: IrModule): Map<string, unknown> {
+function moduleGlobalDefinitions(
+  mod: IrModule,
+  defScan: ReturnType<IrNodeIndex["scan"]> | undefined,
+): Map<string, IrExpr | null> {
   const globals = new Set((mod.globals ?? []).map((global) => global.id));
-  const defs = new Map<string, unknown>();
-  const visit = (value: unknown): void => {
-    if (value === null || typeof value !== "object") return;
-    if (Array.isArray(value)) {
-      for (const item of value) visit(item);
-      return;
-    }
-    // `value` and `init` hold an IR node OR a literal's own payload (a
-    // number, a string, a boolean): claiming IrExpr here makes the checked
-    // conversion of an untyped node reject a literal node at $.value, where
-    // a dynamic read would simply not look. Read them as unknown.
-    const node = value as { kind?: unknown; localId?: unknown; init?: unknown; value?: unknown };
-    if (typeof node.localId === "string" && globals.has(node.localId)) {
-      // An assignment expression (`a = b = x`, a comma operator, a
-      // conditional arm) or an increment can run at any point and any
-      // number of times, so a global it targets has no fixed definition.
-      if (node.kind === "assignExpr" || node.kind === "incDec") {
-        defs.set(node.localId, null);
-        for (const child of Object.values(value)) visit(child);
-        return;
+  const defs = new Map<string, IrExpr | null>();
+  if (globals.size === 0) return defs;
+  for (const fn of mod.functions) {
+    eachNodeOfKinds(fn, defScan, (node, statement) => {
+      if (statement) {
+        const s = node as IrStmt;
+        if (s.kind === "assign" && globals.has(s.localId)) {
+          defs.set(s.localId, !defs.has(s.localId) ? s.value : null);
+        } else if (s.kind === "varDecl" && globals.has(s.localId)) {
+          defs.set(s.localId, s.init !== null && !defs.has(s.localId) ? s.init : null);
+        }
+      } else {
+        const e = node as IrExpr;
+        if ((e.kind === "assignExpr" || e.kind === "incDec") && globals.has(e.localId)) {
+          defs.set(e.localId, null);
+        }
       }
-    }
-    if (
-      typeof node.localId === "string" &&
-      globals.has(node.localId) &&
-      (node.kind === "assign" || (node.kind === "varDecl" && node.init !== undefined))
-    ) {
-      // A definition the analysis can follow must be an IR node; a literal
-      // (a number, a string) leaves the global without one.
-      const stored = node.kind === "assign" ? node.value : node.init;
-      defs.set(
-        node.localId,
-        stored !== null && stored !== undefined && !defs.has(node.localId) ? stored : null,
-      );
-    }
-    for (const child of Object.values(value)) visit(child);
-  };
-  for (const fn of mod.functions) visit(fn.body);
+    });
+  }
   return defs;
 }
 
@@ -435,7 +401,8 @@ export function dropUnwrittenPropertyBags(mod: IrModule, nodes?: IrNodeIndex): I
   // of each store path: a store written in the program itself, or a call to
   // a lowering helper that stores, whose argument names the stored-into
   // value.
-  const moduleGlobals = moduleGlobalDefinitions(mod);
+  const defScan = nodes?.scan(DEF_KINDS);
+  const storeCallScan = nodes?.scan(STORE_CALL_KINDS);
   const reached = new Set<string>();
   let reachesAll = false;
   const keepReached = (roots: Set<string> | "unknown"): void => {
@@ -444,9 +411,12 @@ export function dropUnwrittenPropertyBags(mod: IrModule, nodes?: IrNodeIndex): I
   };
   if (storesLength) reachesAll = true;
   if (hasStores && !reachesAll) {
+    const moduleGlobals = moduleGlobalDefinitions(mod, defScan);
+    const fnByName = new Map<string, IrFunction>();
+    for (const fn of mod.functions) fnByName.set(fn.name, fn);
     const receiverIndex = new Map<string, number | null>();
     for (const name of helperStores) {
-      const fn = mod.functions.find((candidate) => candidate.name === name);
+      const fn = fnByName.get(name);
       // A dispatch helper's first parameter is the value stored into; its
       // body may hand a normalized copy of it to the store, which names no
       // parameter, and the call site still names the value.
@@ -460,54 +430,46 @@ export function dropUnwrittenPropertyBags(mod: IrModule, nodes?: IrNodeIndex): I
       // A shared dispatch helper's own receiver is the checked dynamic value
       // every class of its site shares; the store site that calls it names
       // the value stored into. A source closure is read like source code.
-      const dispatch = isPropertyDispatch(fn.name);
-      const defs = dispatch ? undefined : localDefinitions(fn.body);
-      const visit = (value: unknown): void => {
-        if (reachesAll || value === null || typeof value !== "object") return;
-        if (Array.isArray(value)) {
-          for (const item of value) visit(item);
-          return;
-        }
-        const node = value as {
-          kind?: unknown;
-          fn?: unknown;
-          args?: unknown;
-          callee?: unknown;
-        };
-        const args = Array.isArray(node.args) ? (node.args as unknown[]) : undefined;
-        if (node.kind === "libCall" && typeof node.fn === "string") {
-          const fnName = node.fn as IrLibFn;
-          const position = PROPERTY_STORE_ARGS.get(fnName);
-          if (position !== undefined && !dispatch) {
-            const receiver = args?.[position];
+      if (isPropertyDispatch(fn.name)) continue;
+      let defs: Map<string, IrExpr | null> | undefined;
+      const defsOf = (): Map<string, IrExpr | null> =>
+        (defs ??= localDefinitions(fn, defScan));
+      eachNodeOfKinds(fn, storeCallScan, (node, statement) => {
+        if (reachesAll) return false;
+        if (statement) return true;
+        const expr = node as IrExpr;
+        if (expr.kind === "libCall") {
+          const position = PROPERTY_STORE_ARGS.get(expr.fn);
+          if (position !== undefined) {
+            const receiver = expr.args[position];
             if (receiver !== undefined)
-              keepReached(receiverRoots(receiver, rootOf, unions, defs, moduleGlobals));
-            const extra = PROPERTY_STORE_RECEIVER_ARGS.get(fnName);
+              keepReached(receiverRoots(receiver, rootOf, unions, defsOf(), moduleGlobals));
+            const extra = PROPERTY_STORE_RECEIVER_ARGS.get(expr.fn);
             if (extra !== undefined) {
               // Reflect.set defines the property on its receiver. A site that
               // does not name it may hand any value there: keep every bag.
-              const written = args?.[extra];
+              const written = expr.args[extra];
               if (written === undefined) reachesAll = true;
-              else keepReached(receiverRoots(written, rootOf, unions, defs, moduleGlobals));
+              else keepReached(receiverRoots(written, rootOf, unions, defsOf(), moduleGlobals));
             }
           }
-        } else if (node.kind === "call" && typeof node.callee === "string" && !dispatch) {
-          const callee = node.callee;
+        } else if (expr.kind === "call") {
+          const callee = expr.callee;
           if (helperStores.has(callee)) {
             // A helper the program holds as a value has callers the module
             // does not show.
             if (referenced.has(callee)) reachesAll = true;
             else {
               const index = receiverIndex.get(callee);
-              const receiver = index === null || index === undefined ? undefined : args?.[index];
+              const receiver =
+                index === null || index === undefined ? undefined : expr.args[index];
               if (receiver === undefined) reachesAll = true;
-              else keepReached(receiverRoots(receiver, rootOf, unions, defs, moduleGlobals));
+              else keepReached(receiverRoots(receiver, rootOf, unions, defsOf(), moduleGlobals));
             }
           }
         }
-        for (const child of Object.values(value)) visit(child);
-      };
-      visit(fn.body);
+        return !reachesAll;
+      });
     }
   }
 
