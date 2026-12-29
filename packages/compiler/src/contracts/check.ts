@@ -245,14 +245,19 @@ export function checkContracts(
   sourceTexts: ReadonlyMap<string, string>,
   proofs?: ProofCheckOptions,
 ): ContractCheckResult {
+  const prof = process.env["SCRIPTC_PROFILE_LOWERING"] === "1";
+  const t0 = prof ? performance.now() : 0;
   // Range proofs are keyed by node identity: check the module emission sees.
+  const unshared = unshareNodes(mod);
+  const t1 = prof ? performance.now() : 0;
   const checker = new ContractChecker(
-    unshareNodes(mod),
+    unshared,
     annotations ?? EMPTY_ANNOTATIONS,
     sourceTexts,
     proofs,
   );
-  return checker.run();
+  const res = checker.run(prof, t0, t1);
+  return res;
 }
 
 class ContractChecker {
@@ -460,26 +465,50 @@ class ContractChecker {
     return this.classesByLoc.get(key) ?? [];
   }
 
-  run(): ContractCheckResult {
+  run(prof = false, tUnshareStart = 0, tUnshareEnd = 0): ContractCheckResult {
+    const tRun0 = prof ? performance.now() : 0;
     this.checkProgramLifetime();
     this.checkInlineArrays();
     this.checkSingleOwner();
     this.checkCheckFree();
     this.checkStepLocal();
     this.checkAcyclic();
+    const tBasic = prof ? performance.now() : 0;
     let cachedExposed: DynamicallyExposedClasses | null = null;
     const getExposed = (): DynamicallyExposedClasses =>
       (cachedExposed ??= dynamicallyExposedClasses(this.mod));
     const elements = new Int32ElementContracts(this, getExposed);
     elements.analyze();
+    const tElem = prof ? performance.now() : 0;
     const int32 = new Int32Contracts(this, elements, getExposed);
     int32.run();
+    const tInt32 = prof ? performance.now() : 0;
     const uint64 = new UInt64Contracts(this);
     uint64.run();
+    const tU64 = prof ? performance.now() : 0;
     this.checkNoThrow();
+    const tNoThrow = prof ? performance.now() : 0;
     const immutable = new ImmutableContracts(this);
     immutable.run();
+    const tImmut = prof ? performance.now() : 0;
     this.checkImmutableParams();
+    if (prof) {
+      const tEnd = performance.now();
+      console.error(
+        `scriptc contracts ${JSON.stringify({
+          unshare_ms: Math.round(tUnshareEnd - tUnshareStart),
+          ctor_ms: Math.round(tRun0 - tUnshareEnd),
+          basic_ms: Math.round(tBasic - tRun0),
+          elements_ms: Math.round(tElem - tBasic),
+          int32_ms: Math.round(tInt32 - tElem),
+          uint64_ms: Math.round(tU64 - tInt32),
+          noThrow_ms: Math.round(tNoThrow - tU64),
+          immutable_ms: Math.round(tImmut - tNoThrow),
+          immutParams_ms: Math.round(tEnd - tImmut),
+          total_ms: Math.round(tEnd - tUnshareStart),
+        })}`,
+      );
+    }
     if (this.diagnostics.length > 0)
       return { diagnostics: this.diagnostics, warnings: this.warnings, contracts: null };
     const c = this.contracts;
@@ -1109,13 +1138,22 @@ function defaultedSlot(fn: IrFunction, bodyLocal: string): string | null {
 
 /* ─────────────────────────────── Int32 ─────────────────────────────── */
 
+const EMPTY_PARAM_RANGES: ReadonlyMap<string, IntegerRange> = new Map();
+
 class Int32Contracts {
   private readonly slots: Int32Slots;
   /** Field families, with the note that declared them. */
   private readonly fields = new Map<string, ContractNote>();
   private readonly params = new Map<string, ContractNote>(); // fn\0localId
+  /** Pre-indexed Int32 parameter ranges per function to avoid O(F*P) scans in int32Facts. */
+  private readonly paramsByFn = new Map<string, Map<string, IntegerRange>>();
+  /** Callees that have at least one Int32 or defaulted Int32 parameter. */
+  private readonly paramCallees = new Set<string>();
   private readonly returns = new Map<string, ContractNote>(); // fn
   private readonly locals = new Map<string, ContractNote>(); // fn\0localId or \0globalId
+  /** Functions that own at least one Int32 local slot. */
+  private readonly localsByFn = new Set<string>();
+  private hasGlobalLocals = false;
   /** `%dyn.class.protocol.<n>` helpers proven closed-world for an Int32
    * interface method contract: every reachable receiver class dispatches to
    * a verified Int32 method arm, so the fallback return is unreachable. */
@@ -1124,6 +1162,24 @@ class Int32Contracts {
    * the body local `x` reads the slot only when an argument was passed, so every argument must be an int32
    * (or the undefined that selects the default), which the call sites are checked for. */
   private readonly defaulted = new Map<string, ContractNote>(); // fn\0slotLocalId
+
+  private recordParam(fnName: string, localId: string, note: ContractNote): void {
+    this.params.set(`${fnName}\0${localId}`, note);
+    this.paramCallees.add(fnName);
+    let map = this.paramsByFn.get(fnName);
+    if (!map) {
+      map = new Map();
+      this.paramsByFn.set(fnName, map);
+    }
+    map.set(localId, INT32_RANGE);
+  }
+
+  private recordLocalKey(key: string, note: ContractNote): void {
+    this.locals.set(key, note);
+    const cut = key.indexOf("\0");
+    if (cut === 0) this.hasGlobalLocals = true;
+    else if (cut > 0) this.localsByFn.add(key.slice(0, cut));
+  }
 
   private exposedCache: DynamicallyExposedClasses | null = null;
   private get exposed(): DynamicallyExposedClasses {
@@ -1207,14 +1263,17 @@ class Int32Contracts {
           continue;
         }
         if (b.fn === null) {
-          this.locals.set(`\0${b.id}`, note);
+          this.recordLocalKey(`\0${b.id}`, note);
           continue;
         }
-        this.locals.set(`${b.fn.name}\0${b.id}`, note);
+        this.recordLocalKey(`${b.fn.name}\0${b.id}`, note);
         if (b.fn.params.some((p) => p.localId === b.id))
-          this.params.set(`${b.fn.name}\0${b.id}`, note);
+          this.recordParam(b.fn.name, b.id, note);
         const slot = defaultedSlot(b.fn, b.id);
-        if (slot !== null) this.defaulted.set(`${b.fn.name}\0${slot}`, note);
+        if (slot !== null) {
+          this.defaulted.set(`${b.fn.name}\0${slot}`, note);
+          this.paramCallees.add(b.fn.name);
+        }
       }
     }
     for (const [key, note] of c.notes.fields) {
@@ -1799,30 +1858,34 @@ class Int32Contracts {
 
   private propagateCaptures(): void {
     const c = this.c;
+    const pairs: [string, string][] = [];
+    for (const fn of c.mod.functions)
+      walk(fn.body, {
+        expr: (e) => {
+          if (e.kind !== "closure") return;
+          const lifted = c.functions.get(e.fnName);
+          if (!lifted?.captures) return;
+          e.captures.forEach((id, i) => {
+            const inner = lifted.captures?.[i];
+            if (!inner) return;
+            pairs.push([`${fn.name}\0${id}`, `${lifted.name}\0${inner.localId}`]);
+          });
+        },
+      });
+    if (pairs.length === 0) return;
     for (let changed = true; changed;) {
       changed = false;
-      for (const fn of c.mod.functions)
-        walk(fn.body, {
-          expr: (e) => {
-            if (e.kind !== "closure") return;
-            const lifted = c.functions.get(e.fnName);
-            e.captures.forEach((id, i) => {
-              const inner = lifted?.captures?.[i];
-              if (!inner) return;
-              const outerKey = `${fn.name}\0${id}`;
-              const innerKey = `${lifted!.name}\0${inner.localId}`;
-              const outer = this.locals.get(outerKey);
-              const innerNote = this.locals.get(innerKey);
-              if (outer && !innerNote) {
-                this.locals.set(innerKey, outer);
-                changed = true;
-              } else if (innerNote && !outer) {
-                this.locals.set(outerKey, innerNote);
-                changed = true;
-              }
-            });
-          },
-        });
+      for (const [outerKey, innerKey] of pairs) {
+        const outer = this.locals.get(outerKey);
+        const innerNote = this.locals.get(innerKey);
+        if (outer && !innerNote) {
+          this.recordLocalKey(innerKey, outer);
+          changed = true;
+        } else if (innerNote && !outer) {
+          this.recordLocalKey(outerKey, innerNote);
+          changed = true;
+        }
+      }
     }
   }
 
@@ -1890,9 +1953,7 @@ class Int32Contracts {
   }
 
   private int32Facts(fnName: string): IntegerSlotFacts {
-    const params = new Map<string, IntegerRange>();
-    for (const key of this.params.keys())
-      if (key.startsWith(`${fnName}\0`)) params.set(key.slice(fnName.length + 1), INT32_RANGE);
+    const params = this.paramsByFn.get(fnName) ?? EMPTY_PARAM_RANGES;
     return {
       params,
       field: (className, field) => {
@@ -1934,6 +1995,110 @@ class Int32Contracts {
     if (this.fields.size > 0)
       for (const write of dynamicStoreWrites(c.mod, this.slots, undefined, undefined, this.exposed))
         push(dynamicWrites, write.family, write);
+    const dynamicWritesByFn = new Map<
+      string,
+      { note: ContractNote; write: DynamicStoreWrite; values: { fn: string; value: IrExpr }[] | null }[]
+    >();
+    if (dynamicWrites.size > 0) {
+      for (const [family, note] of this.fields) {
+        for (const write of dynamicWrites.get(family) ?? []) {
+          if (write.values === null) {
+            push(dynamicWritesByFn, write.fn, { note, write, values: null });
+          } else {
+            const byFn = new Map<string, { fn: string; value: IrExpr }[]>();
+            for (const v of write.values) push(byFn, v.fn, v);
+            for (const [targetFn, values] of byFn)
+              push(dynamicWritesByFn, targetFn, { note, write, values });
+          }
+        }
+      }
+    }
+    const fnTouchesInt32Write = (fn: IrFunction): boolean => {
+      if (
+        elementFunctions.has(fn.name) ||
+        dynamicWritesByFn.has(fn.name) ||
+        this.localsByFn.has(fn.name) ||
+        (this.returns.has(fn.name) && !this.verifiedProtocolDispatches.has(fn.name))
+      ) {
+        return true;
+      }
+      if (!this.hasGlobalLocals && this.fields.size === 0 && this.paramCallees.size === 0) {
+        return false;
+      }
+      let touched = false;
+      const checkExpr = (e: IrExpr): boolean => {
+        if (touched) return false;
+        switch (e.kind) {
+          case "assignExpr":
+          case "incDec":
+            if (this.hasGlobalLocals && this.locals.has(`\0${e.localId}`)) {
+              touched = true;
+              return false;
+            }
+            break;
+          case "fieldIncDec":
+            if (this.fields.size > 0) {
+              const fam = this.slots.family(e.className, e.field);
+              if (fam !== null && this.fields.has(fam)) {
+                touched = true;
+                return false;
+              }
+            }
+            break;
+          case "call":
+            if (this.paramCallees.has(e.callee)) {
+              touched = true;
+              return false;
+            }
+            break;
+          case "new":
+            if (this.paramCallees.has(`%${e.className}.constructor`)) {
+              touched = true;
+              return false;
+            }
+            break;
+          case "virtualCall":
+            if (this.paramCallees.size > 0) {
+              for (const impl of c.dispatchTargets(e.className, e.method)) {
+                if (this.paramCallees.has(impl)) {
+                  touched = true;
+                  return false;
+                }
+              }
+            }
+            break;
+        }
+        return everyExprChild(e, checkExpr, checkStmt);
+      };
+      const checkStmt = (s: IrStmt): boolean => {
+        if (touched) return false;
+        if (this.hasGlobalLocals) {
+          if (
+            (s.kind === "varDecl" || s.kind === "assign" || s.kind === "forOf") &&
+            this.locals.has(`\0${s.localId}`)
+          ) {
+            touched = true;
+            return false;
+          }
+          if (s.kind === "tryCatch" && s.catchLocalId !== null && this.locals.has(`\0${s.catchLocalId}`)) {
+            touched = true;
+            return false;
+          }
+        }
+        if (s.kind === "fieldSet" && this.fields.size > 0) {
+          const fam = this.slots.family(s.className, s.field);
+          if (fam !== null && this.fields.has(fam)) {
+            touched = true;
+            return false;
+          }
+        }
+        return everyStmtChild(s, checkExpr, checkStmt);
+      };
+      for (const s of fn.body) {
+        if (!checkStmt(s) || touched) break;
+      }
+      return touched;
+    };
     const pendingDynamicRefusals: {
       note: ContractNote;
       write: DynamicStoreWrite;
@@ -1941,6 +2106,7 @@ class Int32Contracts {
     }[] = [];
     for (const fn of c.mod.functions) {
       if (!isReachableDispatchHelper(fn, c.classes, this.exposed)) continue;
+      if (!fnTouchesInt32Write(fn)) continue;
       const numeric = withInitializerBindings(fn, bindings.get(fn.name) ?? []);
       // A `charCodeAt` whose index is proven inside the string reads a code unit, not NaN (string-index-bounds.ts).
       const reads = provenCharCodeReads(fn);
@@ -1967,29 +2133,25 @@ class Int32Contracts {
         ...(mergedExprRanges !== undefined ? { exprRanges: mergedExprRanges } : {}),
       });
       if (elementFunctions.has(fn.name)) elementRanges.set(fn.name, ranges);
-      if (dynamicWrites.size > 0)
-        for (const [family, note] of this.fields) {
-          for (const write of dynamicWrites.get(family) ?? []) {
-            let hint: string;
-            if (write.values === null) {
-              if (write.fn !== fn.name) continue;
-              hint = "keep instances of this class out of any-typed values, or remove Int32";
-            } else {
-              const values = write.values.filter((v) => v.fn === fn.name);
-              if (values.length === 0) continue;
-              if (
-                values.every(
-                  (v) =>
-                    withinInt32(ranges.get(v.value)) ||
-                    (v.value.kind === "numLit" && int32Literal(v.value.value)),
-                )
+      const fnDynWrites = dynamicWritesByFn.get(fn.name);
+      if (fnDynWrites !== undefined)
+        for (const { note, write, values } of fnDynWrites) {
+          let hint: string;
+          if (values === null) {
+            hint = "keep instances of this class out of any-typed values, or remove Int32";
+          } else {
+            if (
+              values.every(
+                (v) =>
+                  withinInt32(ranges.get(v.value)) ||
+                  (v.value.kind === "numLit" && int32Literal(v.value.value)),
               )
-                continue;
-              const shown = c.text(write.loc);
-              hint = `make the int32 conversion explicit, for example '${int32Rewrite(shown)}', so Node computes the same value`;
-            }
-            pendingDynamicRefusals.push({ note, write, hint });
+            )
+              continue;
+            const shown = c.text(write.loc);
+            hint = `make the int32 conversion explicit, for example '${int32Rewrite(shown)}', so Node computes the same value`;
           }
+          pendingDynamicRefusals.push({ note, write, hint });
         }
       // Scalar Int32 slots accept exactly what the backend's int32 storage
       // proves (int32-slots.ts stores pinned slots from proven writes).

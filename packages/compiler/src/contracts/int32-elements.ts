@@ -215,6 +215,8 @@ export class Int32ElementContracts {
   private readonly unions: ReadonlyMap<string, IrType[]>;
   private readonly records: ReadonlyMap<string, IrRecordShape>;
   private readonly subclasses = new Map<string, string[]>();
+  /** Methods with classCaptures, indexed by class name (`%<className>.<method>`). */
+  private readonly classCaptureMethods = new Map<string, IrFunction[]>();
   /** Functions whose callers are not all visible. */
   private valueEscaped: ReadonlySet<string> = new Set();
   private runtimeVirtual: (name: string) => boolean = () => false;
@@ -229,6 +231,11 @@ export class Int32ElementContracts {
     this.unions = new Map((c.mod.unions ?? []).map((u) => [u.id, u.arms]));
     this.records = new Map((c.mod.records ?? []).map((r) => [r.id, r]));
     for (const cls of c.classes.values()) if (cls.base) push(this.subclasses, cls.base, cls.name);
+    for (const fn of c.mod.functions) {
+      if (!fn.classCaptures || fn.classCaptures.length === 0 || !fn.name.startsWith("%")) continue;
+      const dot = fn.name.lastIndexOf(".");
+      if (dot > 1) push(this.classCaptureMethods, fn.name.slice(1, dot), fn);
+    }
     if (typeof exposed === "function") this.getExposed = exposed;
     else this.exposed = exposed ?? null;
   }
@@ -1040,8 +1047,7 @@ export class Int32ElementContracts {
         }
         case "classRef":
           if (e.captures)
-            for (const method of c.mod.functions) {
-              if (!method.name.startsWith(`%${e.className}.`)) continue;
+            for (const method of this.classCaptureMethods.get(e.className) ?? []) {
               for (const cc of method.classCaptures ?? []) {
                 const id = e.captures[cc.slot];
                 if (id === undefined) continue;
