@@ -2809,6 +2809,8 @@ const BYTES_ALIASES: ReadonlySet<string> = new Set([
  * result shares the buffer's bytes. */
 const isBufferView = (fn: string): boolean => fn.startsWith("arrayBuffer.view");
 
+const EMPTY_STR_SET: ReadonlySet<string> = new Set();
+
 class ImmutableContracts {
   /** Annotated slots: storing into them requires a fresh or immutable value. */
   private readonly annotated = new Map<string, ContractNote>();
@@ -2820,7 +2822,11 @@ class ImmutableContracts {
   private readonly freshFns = new Set<string>();
   private readonly slots: Int32Slots;
   /** freshLocalsOf results, valid once the factory set is final. */
-  private readonly freshLocalsCache = new Map<string, Set<string>>();
+  private readonly freshLocalsCache = new Map<string, ReadonlySet<string>>();
+  /** Integer range proofs cached per function so fixpoint rounds never recompute them. */
+  private readonly rangesCache = new Map<string, IntegerRanges>();
+  /** Memoized constructorKeepsThis per className. */
+  private readonly ctorKeepsThisCache = new Map<string, boolean>();
   private factoriesFinal = false;
   /** With a seed: the writes and unchecked escapes the final pass met, in
    * place of diagnostics. */
@@ -2908,27 +2914,58 @@ class ImmutableContracts {
    * write can reach, so passing one in cannot make the result shared). */
   private computeFreshFunctions(): void {
     const c = this.c;
-    for (let changed = true; changed;) {
-      changed = false;
-      for (const fn of c.mod.functions) {
-        if (this.freshFns.has(fn.name) || fn.async || fn.generator || fn.captures?.length) continue;
-        if (!isRefCounted(fn.returnType) || fn.returnType.kind === "string") continue;
-        const freshLocals = this.freshLocalsOf(fn);
-        const declared = (e: IrExpr): boolean => this.declaredImmutable(fn, e);
-        let returns = 0;
-        let ok = true;
-        walk(fn.body, {
-          stmt: (s) => {
-            if (s.kind !== "return") return;
-            returns++;
-            if (!s.value || !this.fresh(s.value, freshLocals, declared)) ok = false;
-          },
-        });
-        if (ok && returns > 0) {
-          this.freshFns.add(fn.name);
-          changed = true;
-        }
+    const eligible: IrFunction[] = [];
+    const callersByCallee = new Map<string, IrFunction[]>();
+    for (const fn of c.mod.functions) {
+      if (fn.async || fn.generator || fn.captures?.length) continue;
+      if (!isRefCounted(fn.returnType) || fn.returnType.kind === "string") continue;
+      eligible.push(fn);
+      let seenCallees: Set<string> | null = null;
+      walk(fn.body, {
+        expr: (e) => {
+          if (e.kind !== "call") return;
+          if (seenCallees === null) seenCallees = new Set();
+          if (seenCallees.has(e.callee)) return;
+          seenCallees.add(e.callee);
+          push(callersByCallee, e.callee, fn);
+        },
+      });
+    }
+    const checkOne = (fn: IrFunction): boolean => {
+      if (this.freshFns.has(fn.name)) return false;
+      const freshLocals = this.freshLocalsOf(fn);
+      const declared = (e: IrExpr): boolean => this.declaredImmutable(fn, e);
+      let returns = 0;
+      let ok = true;
+      walk(fn.body, {
+        stmt: (s) => {
+          if (s.kind !== "return") return;
+          returns++;
+          if (!s.value || !this.fresh(s.value, freshLocals, declared)) ok = false;
+        },
+      });
+      if (ok && returns > 0) {
+        this.freshFns.add(fn.name);
+        return true;
       }
+      return false;
+    };
+    const queue: IrFunction[] = [];
+    const queued = new Set<string>();
+    const enqueueCallers = (calleeName: string): void => {
+      for (const caller of callersByCallee.get(calleeName) ?? []) {
+        if (this.freshFns.has(caller.name) || queued.has(caller.name)) continue;
+        queued.add(caller.name);
+        queue.push(caller);
+      }
+    };
+    for (const fn of eligible) {
+      if (checkOne(fn)) enqueueCallers(fn.name);
+    }
+    for (let head = 0; head < queue.length; head++) {
+      const fn = queue[head]!;
+      queued.delete(fn.name);
+      if (checkOne(fn)) enqueueCallers(fn.name);
     }
     this.factoriesFinal = true;
   }
@@ -2947,7 +2984,7 @@ class ImmutableContracts {
   /** Locals of `fn` that only ever hold fresh values and are used only as
    * intrinsic receivers, field-write targets, element writes and returns:
    * the value leaves the function only by `return`. */
-  private freshLocalsOf(fn: IrFunction): Set<string> {
+  private freshLocalsOf(fn: IrFunction): ReadonlySet<string> {
     const cached = this.factoriesFinal ? this.freshLocalsCache.get(fn.name) : undefined;
     if (cached !== undefined) return cached;
     const result = this.computeFreshLocals(fn);
@@ -2955,13 +2992,15 @@ class ImmutableContracts {
     return result;
   }
 
-  private computeFreshLocals(fn: IrFunction): Set<string> {
-    const candidates = new Set(
-      fn.locals.filter((l) => !l.boxed && isRefCounted(l.type)).map((l) => l.id),
-    );
+  private computeFreshLocals(fn: IrFunction): ReadonlySet<string> {
+    const candidates = new Set<string>();
+    for (const l of fn.locals) {
+      if (!l.boxed && isRefCounted(l.type)) candidates.add(l.id);
+    }
     for (const p of fn.params) candidates.delete(p.localId);
+    if (candidates.size === 0) return EMPTY_STR_SET;
     const allowed = new Set<IrExpr>();
-    let ranges: IntegerRanges | undefined;
+    let ranges: IntegerRanges | undefined = this.rangesCache.get(fn.name);
     // An element write at a negative, fractional or too-large index adds an
     // ordinary property instead, and publication refuses arrays that carry
     // properties: only writes at provable array indexes keep a value fresh.
@@ -2986,6 +3025,7 @@ class ImmutableContracts {
               )
             : {};
         ranges = analyzeIntegerRanges(fn, provenGets);
+        this.rangesCache.set(fn.name, ranges);
       }
       const range = ranges.get(index);
       return (
@@ -3080,6 +3120,7 @@ class ImmutableContracts {
           if (
             (s.kind === "arraySet" || s.kind === "arraySetUndefined") &&
             s.arr.kind === "varRef" &&
+            (candidates.has(s.arr.localId) || temporaries.has(s.arr.localId)) &&
             arrayIndex(s.arr, s.index)
           )
             allowed.add(s.arr);
@@ -3272,6 +3313,14 @@ class ImmutableContracts {
   /** The constructor chain uses `this` only to read and write its own
    * fields: the new object is referenced from nowhere else. */
   private constructorKeepsThis(className: string): boolean {
+    const cached = this.ctorKeepsThisCache.get(className);
+    if (cached !== undefined) return cached;
+    const res = this.computeConstructorKeepsThis(className);
+    this.ctorKeepsThisCache.set(className, res);
+    return res;
+  }
+
+  private computeConstructorKeepsThis(className: string): boolean {
     const c = this.c;
     for (
       let cls = c.classes.get(className);
