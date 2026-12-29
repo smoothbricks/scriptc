@@ -458,11 +458,18 @@ export function createTs7Host(
   );
 }
 
+export interface BorrowTs7ProgramOptions {
+  /** Skip TypeScript `getGlobalDiagnostics` RPC calls (e.g. when the caller
+   * already validated the program or requested `--no-check`). Default false. */
+  readonly skipGlobalDiagnostics?: boolean;
+}
+
 /** Read the caller's exact Program and Checker without opening a project or owning its lease. */
 export function borrowTs7Program(
   snapshotId: number,
   metadata: Ts7ReportedProjectData,
   transport: QueryTransport | Ts7BorrowedQuery,
+  options?: BorrowTs7ProgramOptions,
 ): Ts7Program {
   const session = new Ts7Session(transport, { borrowed: true });
   try {
@@ -480,6 +487,7 @@ export function borrowTs7Program(
       metadata.configFileName,
       undefined,
       session,
+      options?.skipGlobalDiagnostics === true,
     );
   } catch (error) {
     session.close();
@@ -516,6 +524,9 @@ export class Ts7Program {
     /** Owned local session created by `borrowTs7Program`; closed on dispose
      * without releasing the owner's Program or Checker. */
     private readonly borrowedSession?: Ts7Session,
+    /** When true, skip `getGlobalDiagnostics` RPC calls on borrowed `--no-check`
+     * or already-validated programs. */
+    private readonly skipGlobalDiagnostics = false,
   ) {
     this.aliasMembers = host?.aliasMembers ?? new Map();
   }
@@ -607,6 +618,7 @@ export class Ts7Program {
   }
 
   getGlobalDiagnostics(): readonly Diagnostic[] {
+    if (this.skipGlobalDiagnostics) return [];
     return this.project.program.getGlobalDiagnostics();
   }
 
@@ -656,8 +668,22 @@ export class Ts7Program {
           ? "declarations"
           : "library";
     return kept === null
-      ? reusedLibDiagnostics(program, names, supplied, sourceFile, kind)
-      : reusedKeptLibDiagnostics(program, names, supplied, sourceFile, kept);
+      ? reusedLibDiagnostics(
+          program,
+          names,
+          supplied,
+          sourceFile,
+          kind,
+          this.skipGlobalDiagnostics,
+        )
+      : reusedKeptLibDiagnostics(
+          program,
+          names,
+          supplied,
+          sourceFile,
+          kept,
+          this.skipGlobalDiagnostics,
+        );
   }
 
   isSourceFileDefaultLibrary(file: SourceFile): boolean {

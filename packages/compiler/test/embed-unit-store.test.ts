@@ -293,3 +293,62 @@ test("a directory holds the same entries, and a request that names its store wro
     expect(host.result().meta).toMatchObject({ ok: false, error: message });
   }
 });
+
+test("units with local layout-preserving consts record, replay byte-identically, and skipGlobalDiagnostics omits global diag queries", () => {
+  const dir = workspace({
+    "layout.ts": [
+      "interface Base { id: number; name: string }",
+      "interface Rich extends Base { owned?: boolean; tag?: string }",
+      "export function inspectBase(items: Rich[], item: Rich): number {",
+      "  const view: Base[] = items;",
+      "  const first: Base = item;",
+      "  return view.length + first.id;",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { inspectBase } from "./layout.js";',
+      'import { area } from "./shapes.js";',
+      "const sample = { id: 1, name: 'a', owned: true };",
+      "console.log(inspectBase([sample], sample), area(2, 3));",
+      "",
+    ].join("\n"),
+  });
+  const entries = new Map<string, Uint8Array>();
+  const host = load(dir, entries);
+  const cold = lower(host, {});
+  const filled = lower(host, HOST_STORE);
+  expect(filled.ir.equals(cold.ir)).toBe(true);
+  // Every unit — including inspectBase with local layout-preserving consts —
+  // must record and apply on the unchanged rebuild with lowered === 0.
+  const again = lower(host, HOST_STORE);
+  expect(again.ir.equals(cold.ir)).toBe(true);
+  expect(again.units).toMatchObject({ applied: filled.units!.lowered, lowered: 0, changed: [] });
+
+  // skipGlobalDiagnostics produces byte-identical IR without querying getGlobalDiagnostics.
+  const origQueryLen = (globalThis as Record<string, unknown>)["scriptcEmbedQueryLen"] as (
+    method: string,
+    payload: Uint8Array,
+    length: number,
+  ) => number;
+  const methods: string[] = [];
+  (globalThis as Record<string, unknown>)["scriptcEmbedQueryLen"] = (
+    method: string,
+    payload: Uint8Array,
+    length: number,
+  ) => {
+    methods.push(method);
+    return origQueryLen(method, payload, length);
+  };
+  try {
+    const request = host.request({ skipGlobalDiagnostics: true });
+    expect(scriptcEmbedLowerIrBorrowed(request, request.length, NO_FACTS, 0)).toBe(0);
+    expect(host.result().meta).toMatchObject({ ok: true, error: "" });
+    const ir = Buffer.alloc(scriptcEmbedIrTotalLen());
+    expect(scriptcEmbedCopyIrAt(ir, 0, ir.length)).toBe(ir.length);
+    expect(ir.equals(cold.ir)).toBe(true);
+    expect(methods).not.toContain("getGlobalDiagnostics");
+  } finally {
+    (globalThis as Record<string, unknown>)["scriptcEmbedQueryLen"] = origQueryLen;
+  }
+});

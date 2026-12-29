@@ -43,6 +43,8 @@ export interface EmbedTestOptions {
   /** Where the call keeps lowered units: a directory, or the host's
    * `unitEntries`. */
   readonly unitStore?: { readonly directory?: string; readonly host?: boolean };
+  /** Skip TypeScript `getGlobalDiagnostics` RPC calls during preflight. */
+  readonly skipGlobalDiagnostics?: boolean;
 }
 
 /** One function's facts, as the host encodes them for the embed entry. */
@@ -275,6 +277,9 @@ export class EmbedTestHost {
         declarationRoot: dirname(require.resolve("@scriptc/compiler/scriptc.d.ts")),
         ...(options.define === undefined ? {} : { define: options.define }),
         ...(options.unitStore === undefined ? {} : { unitStore: options.unitStore }),
+        ...(options.skipGlobalDiagnostics === undefined
+          ? {}
+          : { skipGlobalDiagnostics: options.skipGlobalDiagnostics }),
       }),
       "utf8",
     );
@@ -299,6 +304,7 @@ export class EmbedTestHost {
       },
       scriptcEmbedQueryCopy: (dst: Uint8Array, length: Int32): Int32 =>
         answer(this.reply, dst, length),
+      scriptcEmbedQueryViewPtr: (): bigint => 0n,
       scriptcEmbedResolveModule: (
         from: string,
         specifier: string,

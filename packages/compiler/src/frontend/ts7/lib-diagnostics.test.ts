@@ -621,6 +621,24 @@ test("module files that declare something global, and programs with scripts, che
   expect(script.asked[0]).toBe("getGlobalDiagnostics");
 });
 
+test("skipGlobalDiagnostics omits getGlobalDiagnostics and does not populate the lib-diagnostics cache", () => {
+  const semantic = new Map([[main, []]]);
+  const store = memoryStore();
+  setLibDiagnosticsStore(store, "checker");
+  const skipped = sessionProgram({ semantic });
+  const result = reusedLibDiagnostics(
+    skipped,
+    withModules(),
+    suppliedWithModules,
+    moduleSources,
+    kind,
+    true,
+  );
+  expect(result).toEqual({ semantic: [], global: [] });
+  expect(skipped.asked).not.toContain("getGlobalDiagnostics");
+  expect(store.entries.size).toBe(0);
+});
+
 test("the TypeScript libs declare no ambient module and import none, so module files cannot reach them", () => {
   const libDir = dirname(hostTscTsExecutable());
   const libFiles = readdirSync(libDir).filter((name) => /^lib\..*\.d\.ts$/.test(name));

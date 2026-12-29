@@ -139,6 +139,10 @@ interface EmbedLowerRequest {
    * Absent: every unit is lowered and none is kept. The request is the only
    * input that selects a store; no environment variable does. */
   readonly unitStore?: EmbedUnitStoreRequest | null;
+  /** Skip TypeScript `getGlobalDiagnostics` RPC calls during preflight when the
+   * caller already validated the program or passed `--no-check`. Default false
+   * preserves all existing CLI/test contracts. */
+  readonly skipGlobalDiagnostics?: boolean;
 }
 
 export interface EmbedLowerDiagCause {
@@ -961,7 +965,9 @@ function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) =
     return out;
   };
 
-  const program = borrowTs7Program(req.snapshotId, req.project, query);
+  const program = borrowTs7Program(req.snapshotId, req.project, query, {
+    skipGlobalDiagnostics: req.skipGlobalDiagnostics === true,
+  });
   const services = new FrontendServices(() => {
     throw new Error("borrowed lowering does not spawn a ts7 parser");
   });

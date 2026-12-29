@@ -232,8 +232,18 @@ export function reusedLibDiagnostics(
   supplied: (fileName: string) => boolean,
   sourceFile: (fileName: string) => SourceFile | undefined,
   kind: (fileName: string) => SuppliedKind = () => "declarations",
+  skipGlobalDiagnostics = false,
 ): { semantic: Ts7DiagnosticData[]; global: Ts7DiagnosticData[] } | null {
-  return reuse(program, fileNames, supplied, sourceFile, () => true, false, kind);
+  return reuse(
+    program,
+    fileNames,
+    supplied,
+    sourceFile,
+    () => true,
+    false,
+    kind,
+    skipGlobalDiagnostics,
+  );
 }
 
 /** reusedLibDiagnostics for a caller that keeps only the diagnostics of the
@@ -246,6 +256,7 @@ export function reusedKeptLibDiagnostics(
   supplied: (fileName: string) => boolean,
   sourceFile: (fileName: string) => SourceFile | undefined,
   kept: ReadonlySet<string>,
+  skipGlobalDiagnostics = false,
 ): { semantic: Ts7DiagnosticData[]; global: Ts7DiagnosticData[] } | null {
   return reuse(
     program,
@@ -255,6 +266,7 @@ export function reusedKeptLibDiagnostics(
     (name) => kept.has(name),
     true,
     () => "declarations",
+    skipGlobalDiagnostics,
   );
 }
 
@@ -266,6 +278,7 @@ function reuse(
   keep: (fileName: string) => boolean,
   storedOnly: boolean,
   kind: (fileName: string) => SuppliedKind,
+  skipGlobalDiagnostics = false,
 ): { semantic: Ts7DiagnosticData[]; global: Ts7DiagnosticData[] } | null {
   if (configured === null || process.env["SCRIPTC_LIB_DIAGNOSTICS"] === "0") return null;
   const { store, checker } = configured;
@@ -352,10 +365,17 @@ function reuse(
   // what those files report). A cold store on a large program can push the
   // one full-check response over the channel frame limit; the batched
   // checked-file path answers the same diagnostics then.
-  const global = program.diagnosticData("getGlobalDiagnostics");
+  const global: Ts7DiagnosticData[] = skipGlobalDiagnostics
+    ? []
+    : program.diagnosticData("getGlobalDiagnostics");
   const semantic = fullCheckSemantics(program, fileNames);
   // A server that cannot check only some files could never use the answer.
-  if (global.length === 0 && stored === null && program.checkedFileDiagnosticData([]) !== null) {
+  if (
+    !skipGlobalDiagnostics &&
+    global.length === 0 &&
+    stored === null &&
+    program.checkedFileDiagnosticData([]) !== null
+  ) {
     const names = scripts.length === 0 ? null : suppliedGlobalNames(libs, sourceFile);
     if (scripts.length === 0 || (names !== null && !collides(names))) {
       const files: Record<string, Ts7DiagnosticData[]> = {};
