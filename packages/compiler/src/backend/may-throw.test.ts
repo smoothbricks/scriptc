@@ -737,6 +737,36 @@ test("class members are reachable from reentrant operations", () => {
   ]);
 });
 
+test("numeric-length bytesNew stays bounded and creates no spurious stack-check cycle", () => {
+  const alloc: IrExpr = {
+    kind: "bytesNew",
+    source: { kind: "numLit", value: 16, type: F64, loc },
+    type: { kind: "bytes", elem: "i32" },
+    loc,
+  };
+  const dynAlloc: IrExpr = {
+    kind: "bytesNew",
+    source: { kind: "dynFrom", value, type: DYN, loc },
+    type: { kind: "bytes", elem: "u8" },
+    loc,
+  };
+  const mod: IrModule = {
+    ...moduleWith(
+      fn("%Arena.constructor", [exprStmt(alloc)], []),
+      fn("createArena", [exprStmt({ kind: "new", className: "Arena", args: [], type: DYN, loc })], []),
+      fn("%Cache.grow", [exprStmt({ kind: "call", callee: "createArena", args: [], type: DYN, loc })], []),
+    ),
+    classes: [
+      { name: "Arena", fields: [], methods: [], loc },
+      { name: "Cache", fields: [], methods: ["grow"], loc },
+    ],
+  };
+  expect([...computeMayThrow(mod, { stackChecks: true }).stackChecks!]).toEqual([]);
+  // A dynamic source (which may walk a user iterator) still creates the reentry edge.
+  mod.functions[0]!.body = [exprStmt(dynAlloc)];
+  expect(computeMayThrow(mod, { stackChecks: true }).stackChecks!.size).toBeGreaterThan(0);
+});
+
 test("throw-only, storage and primitive library operations stay bounded in workers", () => {
   const text: IrExpr = { kind: "strLit", value: "a", type: STRING, loc };
   const nodeThrow: IrExpr = {

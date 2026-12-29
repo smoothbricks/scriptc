@@ -1685,7 +1685,11 @@ export function boundedNode(rec: IrExpr | IrStmt): boolean {
     case "setNew":
       return rec.seed === undefined || staticContainer(rec.seed.type);
     case "bytesNew":
-      return rec.source === null || staticContainer(rec.source.type);
+      // A numeric length allocates a zero-filled typed array (or throws RangeError)
+      // and never invokes user code or Symbol.iterator.
+      return (
+        rec.source === null || rec.source.type.kind === "f64" || staticContainer(rec.source.type)
+      );
     default:
       return false;
   }
