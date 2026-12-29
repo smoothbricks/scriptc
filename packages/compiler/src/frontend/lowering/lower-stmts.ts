@@ -9814,7 +9814,7 @@ export function lowerVarDecl(
     keepsInitializerLayout(lowerer, decl.initializer, init.type, type)
   ) {
     type = init.type;
-    notePreservedLayout(lowerer, decl);
+    notePreservedLayout(lowerer, decl, true);
   } else if (!isLet && type !== null && callResultKeepsLayout(lowerer, decl, init.type, type)) {
     type = init.type;
   }
@@ -10267,7 +10267,7 @@ export function lowerVarDecl(
   // value and read members the writes have not created yet.
   if (!isLet && assertionKeepsStorageLayout(lowerer, decl, init.type, settledType)) {
     settledType = init.type;
-    notePreservedLayout(lowerer, decl);
+    notePreservedLayout(lowerer, decl, true);
   }
   // Inside a generic instance an unannotated `const` read from the
   // instance's own values (`const row = reading.row`) is the value's record
@@ -10319,7 +10319,7 @@ export function lowerVarDecl(
     annotatedLayoutFits(lowerer, init.type, settledType)
   ) {
     settledType = init.type;
-    notePreservedLayout(lowerer, decl);
+    notePreservedLayout(lowerer, decl, true);
   } else if (!runtimeOptional && !runtimeStringArithmetic && annotatedKeepsLayoutTarget(decl)) {
     refuseWidenedDeclaration(lowerer, decl, init.type, settledType);
   }

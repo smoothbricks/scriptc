@@ -432,6 +432,40 @@ export interface RecordedUnit {
   readonly files: readonly string[] | null;
 }
 
+/** Cached lookup structures over a `WaveHost`'s `tables` array, avoiding
+ * repeated O(tables.length) scans and plain-object dynamic key lookups on
+ * every recorded/applied unit. */
+interface TableIndex {
+  readonly byName: ReadonlyMap<string, JournalTable>;
+  readonly indexByName: ReadonlyMap<string, number>;
+  readonly withAttach: readonly JournalTable[];
+  readonly withDigest: readonly { readonly index: number; readonly table: JournalTable }[];
+  readonly withContents: readonly number[];
+}
+
+const tableIndexCache = new WeakMap<readonly JournalTable[], TableIndex>();
+
+function tableIndexOf(tables: readonly JournalTable[]): TableIndex {
+  let cached = tableIndexCache.get(tables);
+  if (cached !== undefined) return cached;
+  const byName = new Map<string, JournalTable>();
+  const indexByName = new Map<string, number>();
+  const withAttach: JournalTable[] = [];
+  const withDigest: { readonly index: number; readonly table: JournalTable }[] = [];
+  const withContents: number[] = [];
+  for (let i = 0; i < tables.length; i++) {
+    const table = tables[i]!;
+    byName.set(table.name, table);
+    indexByName.set(table.name, i);
+    if (table.attach !== undefined) withAttach.push(table);
+    if (table.digest !== undefined) withDigest.push({ index: i, table });
+    if (table.contents !== undefined) withContents.push(i);
+  }
+  cached = { byName, indexByName, withAttach, withDigest, withContents };
+  tableIndexCache.set(tables, cached);
+  return cached;
+}
+
 /** Lowers `name` with its events recording, and makes its record. The unit
  * has a record when every table that grew is appendable and holds the
  * entries it held before, every field is as it was or a flag that was set,
@@ -443,13 +477,20 @@ export function recordUnit(
   contents: readonly (HeldContents | null)[] | null = null,
 ): RecordedUnit {
   const tables = host.tables;
-  const before = tables.map((table) => table.size());
+  const tableIdx = tableIndexOf(tables);
+  const tableCount = tables.length;
+  const before: number[] = new Array<number>(tableCount);
+  for (let i = 0; i < tableCount; i++) before[i] = tables[i]!.size();
   // Outside a recorded wave, the unit's own snapshot of the tables' content.
-  const own =
-    contents === null
-      ? tables.map((table) => (table.contents === undefined ? null : table.contents()))
-      : null;
-  const marks = host.scalars.map((scalar) => scalar.mark());
+  let own: (HeldContents | null)[] | null = null;
+  if (contents === null) {
+    own = new Array<HeldContents | null>(tableCount).fill(null);
+    for (const i of tableIdx.withContents) own[i] = tables[i]!.contents!();
+  }
+  const scalars = host.scalars;
+  const scalarCount = scalars.length;
+  const marks: ScalarMark[] = new Array<ScalarMark>(scalarCount);
+  for (let i = 0; i < scalarCount; i++) marks[i] = scalars[i]!.mark();
   const counts = host.statementCounts();
   const recorder = new UnitEvents();
   const lowering = performance.now();
@@ -457,22 +498,27 @@ export function recordUnit(
   const lowerMs = performance.now() - lowering;
   const reasons: string[] = [];
   const grown: number[] = [];
-  tables.forEach((table, index) => {
-    if (table.size() === before[index]) return;
+  const sizeChanged: number[] = [];
+  for (let index = 0; index < tableCount; index++) {
+    const table = tables[index]!;
+    if (table.size() === before[index]) continue;
+    sizeChanged.push(index);
     const blocked = table.blocked?.(before[index]!) ?? null;
     if (blocked !== null) reasons.push(`${table.name}:${blocked}`);
     else if (table.entries === undefined) reasons.push(table.name);
     else grown.push(index);
-  });
+  }
   const events = [...recorder.events];
-  host.scalars.forEach((scalar, index) => {
+  for (let index = 0; index < scalarCount; index++) {
     const change = marks[index]!.change();
-    if (change === "set") events.push({ kind: "flag", name: scalar.name, detail: null, index: 0 });
-    else if (change === "changed") reasons.push(scalar.name);
-  });
+    if (change === "set")
+      events.push({ kind: "flag", name: scalars[index]!.name, detail: null, index: 0 });
+    else if (change === "changed") reasons.push(scalars[index]!.name);
+  }
   let statements = 0;
   let failed = 0;
-  for (const event of events) {
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]!;
     if (event.kind === "statement") statements++;
     else if (event.kind === "failedStatement") failed++;
     if (!host.resolves(event)) reasons.push(`event:${event.kind}`);
@@ -485,7 +531,8 @@ export function recordUnit(
   if (fn !== null && encoded === null) reasons.push("encoding");
   const added: Record<string, readonly string[]> = {};
   if (reasons.length === 0)
-    for (const index of grown) {
+    for (let g = 0; g < grown.length; g++) {
+      const index = grown[g]!;
       const table = tables[index]!;
       const entries = table.entries!(before[index]!);
       if (entries === null) reasons.push(`${table.name}:encoding`);
@@ -495,7 +542,8 @@ export function recordUnit(
   // a unit that changes one in place changes one it names.
   const texts: string[] = [];
   if (typeof encoded?.fn === "string") texts.push(encoded.fn);
-  for (const index of grown) {
+  for (let g = 0; g < grown.length; g++) {
+    const index = grown[g]!;
     const table = tables[index]!;
     const entries = added[table.name] ?? table.entries!(before[index]!);
     if (entries !== null) for (const entry of entries) texts.push(entry);
@@ -507,31 +555,31 @@ export function recordUnit(
   for (const touched of recorder.touched) names.add(touched);
   if (own !== null) {
     if (reasons.length === 0)
-      tables.forEach((table, index) => {
-        if ((own[index] ?? null)?.changed() != null) reasons.push(`${table.name}:changed`);
-      });
+      for (const index of tableIdx.withContents) {
+        if (own[index]?.changed() != null) reasons.push(`${tables[index]!.name}:changed`);
+      }
   } else if (contents !== null) {
     // A unit with a record must leave the entries it names as they were; a
     // unit without one keeps its changes.
     if (reasons.length === 0)
-      tables.forEach((table, index) => {
-        if ((contents[index] ?? null)?.changedAmong(names) != null)
-          reasons.push(`${table.name}:changed`);
-      });
-    if (reasons.length > 0) for (const held of contents) held?.refresh(names);
-    for (const held of contents) held?.extend();
+      for (const index of tableIdx.withContents) {
+        if (contents[index]?.changedAmong(names) != null)
+          reasons.push(`${tables[index]!.name}:changed`);
+      }
+    if (reasons.length > 0)
+      for (const index of tableIdx.withContents) contents[index]?.refresh(names);
+    for (let s = 0; s < sizeChanged.length; s++) contents[sizeChanged[s]!]?.extend();
   }
   const reads: Record<string, (readonly [string, string])[]> = {};
-  if (reasons.length === 0)
-    tables.forEach((table, index) => {
-      if (table.digest === undefined) return;
+  if (reasons.length === 0 && names.size > 0)
+    for (const { index, table } of tableIdx.withDigest) {
       const read: (readonly [string, string])[] = [];
       for (const key of names) {
-        const digest = table.digest(key, before[index]!);
+        const digest = table.digest!(key, before[index]!);
         if (digest !== null) read.push([key, digest]);
       }
       if (read.length > 0) reads[table.name] = read;
-    });
+    }
   if (reasons.length > 0) return { record: null, reasons, fn, before, lowerMs, files: null };
   return {
     record: { name, fn: encoded?.fn ?? null, poisoned, events, tables: added, reads },
@@ -616,21 +664,23 @@ export function lowerWaveRecorded(
     // lowering made: its records apply in later builds, which verify mode
     // and the edit-sequence tests check.
     let fn = unit.fn;
+    const tableIdx = tableIndexOf(tables);
     if (reuse === null) {
       const replacing = performance.now();
-      tables.forEach((table, index) => {
-        const entries = record.tables[table.name];
-        if (entries === undefined) return;
+      for (const [tableName, entries] of Object.entries(record.tables)) {
+        const index = tableIdx.indexByName.get(tableName);
+        if (index === undefined) continue;
+        const table = tables[index]!;
         table.truncate!(unit.before[index]!);
         table.apply!(entries);
-      });
+      }
       fn = record.fn === null ? null : decodeRecordFunction(record.fn);
       stats.replaceMs += performance.now() - replacing;
     }
     host.store(name, fn);
     // The record's function replaced what lowering made; a table whose
     // entries name its nodes attaches them to it (JournalTable.attach).
-    for (const table of tables) table.attach?.();
+    for (const table of tableIdx.withAttach) table.attach!();
     if (stored !== null && reuse!.verify) reuse!.check(name, stored, pending, unit);
     reuse?.note(name, record, false, unit.files);
   }
@@ -647,6 +697,10 @@ export function lowerWaveRecorded(
  * is the content the next one starts with. */
 export class HeldTables {
   private contents: (HeldContents | null)[] | null = null;
+  /** True when stored records applied since the last `take()` may have
+   * appended new entries; flushed lazily before the next lowering unit
+   * instead of rescanning every table after every applied record. */
+  private stale = false;
 
   constructor(
     private readonly tables: readonly JournalTable[],
@@ -660,14 +714,22 @@ export class HeldTables {
       this.contents = this.tables.map((table) =>
         table.contents === undefined ? null : table.contents(),
       );
+      this.stale = false;
+      this.stats.holdMs += performance.now() - taken;
+    } else if (this.stale) {
+      const taken = performance.now();
+      this.stale = false;
+      const idx = tableIndexOf(this.tables);
+      for (const i of idx.withContents) this.contents[i]?.extend();
       this.stats.holdMs += performance.now() - taken;
     }
     return this.contents;
   }
 
-  /** Adds the entries past the held ones, when the content is taken. */
+  /** Marks that applied records may have added entries past the held ones,
+   * to be extended before the next lowering unit takes the snapshot. */
   extendTaken(): void {
-    if (this.contents !== null) for (const entry of this.contents) entry?.extend();
+    if (this.contents !== null) this.stale = true;
   }
 
   /** Throws an InternalCompilerError when an entry a table held changed in
@@ -677,13 +739,14 @@ export class HeldTables {
     const contents = this.contents;
     if (contents === null) return;
     const started = performance.now();
-    this.tables.forEach((table, index) => {
+    const idx = tableIndexOf(this.tables);
+    for (const index of idx.withContents) {
       const key = contents[index]?.changed() ?? null;
       if (key !== null)
         throw new InternalCompilerError(
-          `a unit changed ${table.name} entry ${key} in place without naming it, which no unit record carries`,
+          `a unit changed ${this.tables[index]!.name} entry ${key} in place without naming it, which no unit record carries`,
         );
-    });
+    }
     this.stats.holdMs += performance.now() - started;
   }
 }
@@ -702,9 +765,9 @@ export function applyRecord(
 ): string[] {
   const reasons = recordApplies(host, record);
   if (reasons.length > 0) return reasons;
-  for (const table of host.tables) {
-    const entries = record.tables[table.name];
-    if (entries !== undefined) table.apply!(entries);
+  const idx = tableIndexOf(host.tables);
+  for (const [name, entries] of Object.entries(record.tables)) {
+    idx.byName.get(name)!.apply!(entries);
   }
   const fn = record.poisoned
     ? null
@@ -716,7 +779,7 @@ export function applyRecord(
   host.keep(record.name, fn, record.events);
   // A table whose entries name nodes of the functions this build keeps
   // attaches them once they are kept (JournalTable.attach).
-  for (const table of host.tables) table.attach?.();
+  for (const table of idx.withAttach) table.attach!();
   return [];
 }
 
@@ -726,12 +789,13 @@ export function pendingEntries(
   host: WaveHost,
   record: UnitRecord,
 ): Record<string, readonly string[]> {
+  const idx = tableIndexOf(host.tables);
   const out: Record<string, readonly string[]> = {};
-  for (const table of host.tables) {
-    const entries = record.tables[table.name];
-    if (entries === undefined) continue;
+  for (const [name, entries] of Object.entries(record.tables)) {
+    const table = idx.byName.get(name);
+    if (table === undefined) continue;
     const pending = entries.filter((entry) => table.holds?.(entry) !== true);
-    if (pending.length > 0) out[table.name] = pending;
+    if (pending.length > 0) out[name] = pending;
   }
   return out;
 }
@@ -739,26 +803,37 @@ export function pendingEntries(
 /** Why `record` does not apply at its unit's turn (applyRecord), or no
  * reasons when it does. */
 export function recordApplies(host: WaveHost, record: UnitRecord): string[] {
-  const tables = host.tables;
-  for (const table of tables) {
-    const entries = record.tables[table.name];
-    if (entries === undefined) continue;
+  const idx = tableIndexOf(host.tables);
+  let unknownTable: string | null = null;
+  for (const [name, entries] of Object.entries(record.tables)) {
+    const table = idx.byName.get(name);
+    if (table === undefined) {
+      if (unknownTable === null) unknownTable = name;
+      continue;
+    }
     if (table.agrees === undefined || table.apply === undefined || !table.agrees(entries))
-      return [`disagrees:${table.name}`];
+      return [`disagrees:${name}`];
   }
-  for (const table of Object.keys(record.tables))
-    if (!tables.some((held) => held.name === table)) return [`unknown table:${table}`];
-  for (const event of record.events) if (!host.resolves(event)) return [`event:${event.kind}`];
-  for (const table of tables) {
-    const reads = record.reads[table.name];
-    if (reads === undefined) continue;
-    if (table.digest === undefined) return [`unknown read:${table.name}`];
+  if (unknownTable !== null) return [`unknown table:${unknownTable}`];
+  for (let i = 0; i < record.events.length; i++) {
+    const event = record.events[i]!;
+    if (!host.resolves(event)) return [`event:${event.kind}`];
+  }
+  let unknownRead: string | null = null;
+  for (const [name, reads] of Object.entries(record.reads)) {
+    const table = idx.byName.get(name);
+    if (table === undefined) {
+      if (unknownRead === null) unknownRead = name;
+      continue;
+    }
+    if (table.digest === undefined) return [`unknown read:${name}`];
     const size = table.size();
-    for (const [key, digest] of reads)
-      if (table.digest(key, size) !== digest) return [`read:${table.name}`];
+    for (let i = 0; i < reads.length; i++) {
+      const [key, digest] = reads[i]!;
+      if (table.digest(key, size) !== digest) return [`read:${name}`];
+    }
   }
-  for (const table of Object.keys(record.reads))
-    if (!tables.some((held) => held.name === table)) return [`unknown read:${table}`];
+  if (unknownRead !== null) return [`unknown read:${unknownRead}`];
   return [];
 }
 
@@ -912,7 +987,11 @@ export function codecTable<V>(
       }
     },
     truncate: (from) => {
-      const keys = [...map.keys()].slice(from);
+      const keys: string[] = [];
+      let index = 0;
+      for (const key of map.keys()) {
+        if (index++ >= from) keys.push(key);
+      }
       for (const key of keys) map.delete(key);
     },
     contents: () =>
@@ -938,14 +1017,25 @@ export function setTable(name: string, set: Set<string>): JournalTable {
   return {
     name,
     size: () => set.size,
-    entries: (from) => [...set].slice(from),
+    entries: (from) => {
+      const out: string[] = [];
+      let index = 0;
+      for (const entry of set) {
+        if (index++ >= from) out.push(entry);
+      }
+      return out;
+    },
     agrees: () => true,
     holds: (entry) => set.has(entry),
     apply: (entries) => {
       for (const entry of entries) set.add(entry);
     },
     truncate: (from) => {
-      const entries = [...set].slice(from);
+      const entries: string[] = [];
+      let index = 0;
+      for (const entry of set) {
+        if (index++ >= from) entries.push(entry);
+      }
       for (const entry of entries) set.delete(entry);
     },
     contents: () =>

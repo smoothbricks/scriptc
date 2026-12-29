@@ -339,7 +339,9 @@ export function preservedLayoutOf(lowerer: Lowerer, arg: ts.Expression): ts.Type
   while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
   if (!ts.isIdentifier(e)) return undefined;
   const symbol = lowerer.resolveValueSymbol(e);
-  const recorded = symbol ? lowerer.preservedLayoutTypes.get(symbol) : undefined;
+  const recorded = symbol
+    ? (lowerer.localPreservedLayoutTypes.get(symbol) ?? lowerer.preservedLayoutTypes.get(symbol))
+    : undefined;
   if (recorded === undefined) return undefined;
   const binding = lowerer.peekLocal(e)?.type ?? lowerer.globalOf(e)?.type;
   const layout = lowerer.mapTypeOf(recorded);
@@ -465,14 +467,22 @@ export function keepsCheckedDynamicValue(
 }
 
 /** Records that the const `decl` keeps its initializer's layout, so calls
- * that pass it bind the initializer's type (preservedLayoutOf). */
-export function notePreservedLayout(lowerer: Lowerer, decl: ts.VariableDeclaration): void {
+ * that pass it bind the initializer's type (preservedLayoutOf). Local
+ * declarations record into the per-unit `localPreservedLayoutTypes` map so
+ * they do not prevent unit journaling; module-scope globals record into the
+ * cross-unit `preservedLayoutTypes` table. */
+export function notePreservedLayout(
+  lowerer: Lowerer,
+  decl: ts.VariableDeclaration,
+  local = false,
+): void {
   if (!ts.isIdentifier(decl.name) || !decl.initializer) return;
   const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
   if (!symbol) return;
   const initializer =
     preservedLayoutOf(lowerer, decl.initializer) ?? lowerer.typeOf(decl.initializer);
-  lowerer.preservedLayoutTypes.set(symbol, initializer);
+  if (local) lowerer.localPreservedLayoutTypes.set(symbol, initializer);
+  else lowerer.preservedLayoutTypes.set(symbol, initializer);
   lowerer.layoutKeptNodes.add(decl.initializer);
 }
 

@@ -561,8 +561,7 @@ export class ShapeRegistry {
         return contentDigest(JSON.stringify(shape));
       },
       holds: (entry) => this.journalHolds(JSON.parse(entry) as ShapeJournalOp),
-      agrees: (entries) =>
-        entries.every((entry) => this.journalAgrees(JSON.parse(entry) as ShapeJournalOp)),
+      agrees: (entries) => this.journalEntriesAgree(entries),
       entries: (from) => {
         const out: string[] = [];
         for (let at = from; at < this.journalLog.length; at++) {
@@ -652,32 +651,116 @@ export class ShapeRegistry {
     }
   }
 
-  /** Whether `op` makes the same change on the state it was made on, so
-   * applying it gives the state its unit left. */
-  private journalAgrees(op: ShapeJournalOp): boolean {
-    switch (op.k) {
-      case "intern": {
-        const id = this.byKey.get(op.key);
-        if (id === undefined) return this.byId.get(op.id) === undefined;
-        if (id !== op.id) return false;
-        return this.journalHolds(op);
+  /** Whether every entry in a unit's `entries` sequence agrees with the
+   * registry as earlier entries of the same unit apply in order. A single unit
+   * frequently interns a shape and later offers a `declare`/`accessor`/`extend`
+   * for that same shape; simulating the unit's own earlier ops avoids false
+   * disagreements before `apply` runs, and allows already-interned shapes
+   * whose observable `declaredOrder` matches what the unit saw. */
+  private journalEntriesAgree(entries: readonly string[]): boolean {
+    if (entries.length === 0) return true;
+    const simByKey = new Map<string, string>();
+    const simShape = new Map<
+      string,
+      {
+        order: string[] | undefined;
+        priority: DeclaredOrderPriority | undefined;
+        hasAccessor: boolean;
+        fieldCount: number;
       }
-      case "declare": {
-        const shape = this.byId.get(op.id);
-        if (shape === undefined) return false;
-        if (this.journalHolds(op)) return true;
-        return (
-          sameOrder(shape.declaredOrder, op.previousOrder ?? undefined) &&
-          samePriority(this.declaredOrderPriority.get(op.id), op.previousPriority ?? undefined)
-        );
+    >();
+    const getSim = (id: string) => {
+      const existing = simShape.get(id);
+      if (existing !== undefined) return existing;
+      const shape = this.byId.get(id);
+      if (shape === undefined) return undefined;
+      return {
+        order: shape.declaredOrder,
+        priority: this.declaredOrderPriority.get(id),
+        hasAccessor: shape.accessorOrder !== undefined,
+        fieldCount: shape.fields.length,
+      };
+    };
+    for (let i = 0; i < entries.length; i++) {
+      const op = JSON.parse(entries[i]!) as ShapeJournalOp;
+      switch (op.k) {
+        case "intern": {
+          const existingId = simByKey.get(op.key) ?? this.byKey.get(op.key);
+          if (existingId === undefined) {
+            if (getSim(op.id) !== undefined) return false;
+            simByKey.set(op.key, op.id);
+            simShape.set(op.id, {
+              order: op.declaredOrder ?? undefined,
+              priority: op.declaredOrder === null ? undefined : op.priority,
+              hasAccessor: false,
+              fieldCount: op.fields.length,
+            });
+            break;
+          }
+          if (existingId !== op.id) return false;
+          const cur = getSim(op.id);
+          if (cur === undefined) return false;
+          if (!this.journalHolds(op)) {
+            // Shape already exists (e.g. interned by an earlier unit in this
+            // build). Applying `op` adds its `(declaredOrder, priority)`
+            // candidate via `adoptDeclaredOrder`; this is sound iff the shape
+            // has the same field list (unextended) and the exact same visible
+            // `declaredOrder` the unit observed.
+            if (cur.fieldCount !== op.fields.length) return false;
+            if (op.declaredOrder !== null && !sameOrder(cur.order, op.declaredOrder)) return false;
+            const nextPriority =
+              op.declaredOrder !== null &&
+              (cur.priority === undefined || comparePriority(cur.priority, op.priority) > 0)
+                ? op.priority
+                : cur.priority;
+            simShape.set(op.id, {
+              order: cur.order,
+              priority: nextPriority,
+              hasAccessor: cur.hasAccessor,
+              fieldCount: cur.fieldCount,
+            });
+          }
+          break;
+        }
+        case "declare": {
+          const cur = getSim(op.id);
+          if (cur === undefined) return false;
+          if (this.journalHolds(op)) break;
+          if (!sameOrder(cur.order, op.previousOrder ?? undefined)) return false;
+          const expectedAfter =
+            op.previousPriority === null || comparePriority(op.previousPriority, op.priority) > 0
+              ? this.withExtendedNames(op.id, op.order)
+              : (op.previousOrder ?? undefined);
+          const winsNow =
+            cur.priority === undefined || comparePriority(cur.priority, op.priority) > 0;
+          const actualAfter = winsNow ? this.withExtendedNames(op.id, op.order) : cur.order;
+          if (!sameOrder(actualAfter, expectedAfter)) return false;
+          simShape.set(op.id, {
+            order: actualAfter,
+            priority: winsNow ? op.priority : cur.priority,
+            hasAccessor: cur.hasAccessor,
+            fieldCount: cur.fieldCount,
+          });
+          break;
+        }
+        case "accessor": {
+          const cur = getSim(op.id);
+          if (cur === undefined || cur.hasAccessor) return false;
+          simShape.set(op.id, { ...cur, hasAccessor: true });
+          break;
+        }
+        case "extend": {
+          const cur = getSim(op.id);
+          if (cur === undefined) return false;
+          simShape.set(op.id, {
+            ...cur,
+            fieldCount: cur.fieldCount + op.fields.length,
+          });
+          break;
+        }
       }
-      case "accessor": {
-        const shape = this.byId.get(op.id);
-        return shape !== undefined && shape.accessorOrder === undefined;
-      }
-      case "extend":
-        return this.byId.has(op.id);
     }
+    return true;
   }
 
   /** Makes `op`'s change again: the op a record carries, at its unit's

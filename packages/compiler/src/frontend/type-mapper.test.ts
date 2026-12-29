@@ -513,6 +513,42 @@ describe("the shape journal", () => {
     expect(writing.get(id)!.declaredOrder).toEqual(["a", "b"]);
     expect(reading.get(id)!.declaredOrder).toEqual(["a", "b"]);
   });
+
+  test("agrees succeeds when one unit interns a shape and also records a declare on it", () => {
+    const writing = new ShapeRegistry();
+    writing.journaling = true;
+    const table = writing.journalTable();
+    writing.withDeclaredOrderPriority([1, 5], () => {
+      writing.intern(fields("a", "b"), false, undefined, ["b", "a"]);
+      writing.intern(fields("a", "b"), false, undefined, ["b", "a"]);
+    });
+    const entries = table.entries!(0)!;
+    expect(entries.length).toBe(2);
+
+    const reading = new ShapeRegistry();
+    reading.journaling = true;
+    const reader = reading.journalTable();
+    expect(reader.agrees!(entries)).toBe(true);
+    reader.apply!(entries);
+    expect(reading.shapes).toEqual(writing.shapes);
+
+    // A second unit that recorded an intern for the same shape at a different
+    // priority also agrees when the visible declaredOrder is identical, and
+    // rejects when the visible declaredOrder differs.
+    const other = new ShapeRegistry();
+    other.journaling = true;
+    other.withDeclaredOrderPriority([2, 0], () =>
+      other.intern(fields("a", "b"), false, undefined, ["b", "a"]),
+    );
+    expect(reader.agrees!(other.journalTable().entries!(0)!)).toBe(true);
+
+    const conflicting = new ShapeRegistry();
+    conflicting.journaling = true;
+    conflicting.withDeclaredOrderPriority([2, 0], () =>
+      conflicting.intern(fields("a", "b"), false, undefined, ["a", "b"]),
+    );
+    expect(reader.agrees!(conflicting.journalTable().entries!(0)!)).toBe(false);
+  });
 });
 
 describe("isDynHostObjectType", () => {

@@ -4104,11 +4104,18 @@ export class Lowerer {
   /** Typed declarations' instances for arguments that keep their own
    * record or array layout (structural-instances.ts). */
   readonly structuralFnInfos = new Map<ts.Symbol, GenericFnInfo>();
-  /** Consts that keep their initializer's record or array layout, with the
-   * initializer's checker type (structural-instances.ts). */
+  /** Module-scope consts that keep their initializer's record or array layout,
+   * with the initializer's checker type (structural-instances.ts). Module
+   * `%init` units that add to this stay unrecorded so later units see them. */
   readonly preservedLayoutTypes = new Map<ts.Symbol, ts.Type>();
+  /** Local consts inside the unit currently being lowered that keep their
+   * initializer's record or array layout (structural-instances.ts). Scoped
+   * to the unit (cleared on unit exit when no local class expression was
+   * registered). */
+  readonly localPreservedLayoutTypes = new Map<ts.Symbol, ts.Type>();
   /** Arguments and const initializers whose array or record layout the
-   * lowering kept instead of copying (divergences.ts reports no copy there). */
+   * lowering kept instead of copying (read only within the same call or
+   * variable declaration of the unit being lowered). */
   readonly layoutKeptNodes = new Set<ts.Node>();
   /** fs.statSync/lstatSync/fstatSync calls lowered to the run-time options
    * ladder: the value is a checked-dynamic Stats, BigIntStats or undefined
@@ -7599,7 +7606,6 @@ export class Lowerer {
       checkedTable("genericAliasPresence", () => this.genericAliasPresence.size),
       checkedTable("bindingIdentifiers", () => this.bindingIdentifiers.size),
       checkedTable("ownToStringTargets", () => this.ownToStringTargets.size),
-      checkedTable("rewrittenBindingSymbolsByFile", () => this.rewrittenBindingSymbolsByFile.size),
       checkedTable("jsBindingWritesByOwner", () => this.jsBindingWritesByOwner.size),
       checkedTable("jsForOfHeadSourcesByOwner", () => this.jsForOfHeadSourcesByOwner.size),
       checkedTable("rebindableFunctions", () => this.rebindableFunctions.size),
@@ -7838,7 +7844,6 @@ export class Lowerer {
       checkedTable("mainPrelude", () => this.mainPrelude.length),
       checkedTable("structuralFnInfos", () => this.structuralFnInfos.size),
       checkedTable("preservedLayoutTypes", () => this.preservedLayoutTypes.size),
-      checkedTable("layoutKeptNodes", () => this.layoutKeptNodes.size),
       checkedTable("dynStatCalls", () => this.dynStatCalls.size),
       checkedTable("dynPromptReads", () => this.dynPromptReads.size),
       checkedTable("boundAliasInstances", () => this.boundAliasInstances.size),
@@ -7901,6 +7906,10 @@ export class Lowerer {
     // sources: a memo read only to classify a replacer, and the same answer
     // on every build.
     "writtenBindingSymbols",
+    // Per-file pure memo of bindings written or mutated in that source file
+    // (recordBindingIsRewritten in receiver-reads.ts): recomputed lazily on
+    // demand and identical on every build.
+    "rewrittenBindingSymbolsByFile",
     // A memo of the one program scan behind union field-call receiver
     // classification: the same answer on every build, read only while
     // lowering call sites.
@@ -7970,6 +7979,13 @@ export class Lowerer {
     "targetPlatform",
     "targetArch",
     "define",
+    "stdlibOverrides",
+    "stdlibHooks",
+    "cachedStdlibLoweringCtx",
+    "debugReflect",
+    "debugDomException",
+    "timingEnabled",
+    "traceClosedIslands",
     "startupCrash",
     "projectCheckJs",
     // The load's dependency-JavaScript predicate (LoadResult.dependencyJs):
@@ -8232,6 +8248,8 @@ export class Lowerer {
     "structuredCloneReadCounts",
     // state of the unit being lowered
     "assertedValues",
+    "localPreservedLayoutTypes",
+    "layoutKeptNodes",
     "unitPlaceholders",
     "timeValueDateLocals",
     "speculatedClosures",
@@ -20568,6 +20586,7 @@ export class Lowerer {
         this.unitEvents = events;
         const lifted = this.liftedFns.length;
         const implicit = this.implicitFns.length;
+        const exprClassesBefore = this.exprClasses.length;
         this.keyOrder.beginUnit();
         let fn: IrFunction | null = null;
         try {
@@ -20585,6 +20604,10 @@ export class Lowerer {
             ...this.liftedFns.slice(lifted),
             ...this.implicitFns.slice(implicit),
           ]);
+          this.layoutKeptNodes.clear();
+          if (this.exprClasses.length === exprClassesBefore) {
+            this.localPreservedLayoutTypes.clear();
+          }
           this.unitEvents = null;
         }
       },
