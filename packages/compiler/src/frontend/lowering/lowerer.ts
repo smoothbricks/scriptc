@@ -20605,9 +20605,12 @@ export class Lowerer {
             ...this.implicitFns.slice(implicit),
           ]);
           this.layoutKeptNodes.clear();
-          if (this.exprClasses.length === exprClassesBefore) {
-            this.localPreservedLayoutTypes.clear();
+          if (this.exprClasses.length > exprClassesBefore) {
+            for (const [sym, ty] of this.localPreservedLayoutTypes) {
+              this.preservedLayoutTypes.set(sym, ty);
+            }
           }
+          this.localPreservedLayoutTypes.clear();
           this.unitEvents = null;
         }
       },
