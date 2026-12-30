@@ -189,7 +189,7 @@ export function analyzeVarReads(
         }
       }
       return undefined;
-    });
+    }, KINDS_HOIST_DECL);
     if (bindings.size === 0) continue;
     const refs = referencesByName(lowerer, sf, names);
     const analysis = new ScopeAnalysis(lowerer, sf, functionNames);
@@ -617,16 +617,26 @@ function isPlainWriteTarget(ref: ts.Identifier): boolean {
 
 /** Identifier references in `sf` named in `names`, by resolved symbol.
  * Declaration names and type positions resolve too; callers filter. */
+const KINDS_HOIST_DECL = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.FunctionDeclaration,
+  ts.SyntaxKind.VariableDeclarationList,
+]);
+const KINDS_IDENT = new Set<ts.SyntaxKind>([ts.SyntaxKind.Identifier]);
+
 function referencesByName(
   lowerer: Lowerer,
   sf: ts.SourceFile,
   names: ReadonlySet<string>,
 ): Map<ts.Symbol, ts.Identifier[]> {
   const idents: ts.Identifier[] = [];
-  ts.walkPreorder(sf, (node) => {
-    if (ts.isIdentifier(node) && names.has(node.text)) idents.push(node);
-    return undefined;
-  });
+  ts.walkPreorder(
+    sf,
+    (node) => {
+      if (ts.isIdentifier(node) && names.has(node.text)) idents.push(node);
+      return undefined;
+    },
+    KINDS_IDENT,
+  );
   return referencesBySymbol(lowerer, idents);
 }
 
@@ -637,13 +647,17 @@ function identifiersByName(
   names: ReadonlySet<string>,
 ): Map<string, ts.Identifier[]> {
   const out = new Map<string, ts.Identifier[]>();
-  ts.walkPreorder(sf, (node) => {
-    if (!ts.isIdentifier(node) || !names.has(node.text)) return undefined;
-    const list = out.get(node.text);
-    if (list) list.push(node);
-    else out.set(node.text, [node]);
-    return undefined;
-  });
+  ts.walkPreorder(
+    sf,
+    (node) => {
+      if (!ts.isIdentifier(node) || !names.has(node.text)) return undefined;
+      const list = out.get(node.text);
+      if (list) list.push(node);
+      else out.set(node.text, [node]);
+      return undefined;
+    },
+    KINDS_IDENT,
+  );
   return out;
 }
 

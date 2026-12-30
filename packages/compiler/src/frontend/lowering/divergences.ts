@@ -46,6 +46,24 @@ interface IdentityUse {
   copy?: boolean;
 }
 
+const KINDS_DIVERGENCE = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.FunctionDeclaration,
+  ts.SyntaxKind.MethodDeclaration,
+  ts.SyntaxKind.CallExpression,
+  ts.SyntaxKind.ForInStatement,
+  ts.SyntaxKind.ObjectLiteralExpression,
+  ts.SyntaxKind.AsExpression,
+  ts.SyntaxKind.TypeAssertionExpression,
+  ts.SyntaxKind.BinaryExpression,
+  ts.SyntaxKind.IntersectionType,
+  ts.SyntaxKind.HeritageClause,
+]);
+
+const KINDS_DIVERGENCE_WITH_ISLANDS = new Set<ts.SyntaxKind>([
+  ...KINDS_DIVERGENCE,
+  ts.SyntaxKind.VariableDeclaration,
+]);
+
 export function scanDivergences(
   lowerer: Lowerer,
   files: readonly ts.SourceFile[],
@@ -61,7 +79,7 @@ export function scanDivergences(
   // ── pass 1: syntactic collection ────────────────────────────────────
   const fnsByName = new Map<string, ts.FunctionLikeDeclaration[]>();
   const calls: ts.CallExpression[] = [];
-  const literals: ts.ObjectLiteralExpression[] = [];
+  const literals = new Set<ts.ObjectLiteralExpression>();
   const observers: ts.Expression[] = [];
   const casts: (ts.AsExpression | ts.TypeAssertion)[] = [];
   /** `const v: T = e`, collected only for a program that links Node islands. */
@@ -140,7 +158,7 @@ export function scanDivergences(
         annotatedDecls.push(node);
     } else if (ts.isObjectLiteralExpression(node)) {
       if (node.properties.nodes.length >= 1 && node.properties.nodes.every(isPlainProperty))
-        literals.push(node);
+        literals.add(node);
     } else if (ts.isAsExpression(node) || ts.isTypeAssertion(node)) {
       casts.push(node);
     } else if (
@@ -161,7 +179,14 @@ export function scanDivergences(
     }
   };
   // Iterative: absurdly deep nesting must reach the lowering's own fence.
-  for (const sf of own) ts.walkPreorder(sf, visit);
+  // When no Error-extending interface is declared, skip materializing all
+  // unrelated syntax kinds in the AST walk.
+  const walkKinds = errorInterfaces
+    ? undefined
+    : islands
+      ? KINDS_DIVERGENCE_WITH_ISLANDS
+      : KINDS_DIVERGENCE;
+  for (const sf of own) ts.walkPreorder(sf, visit, walkKinds);
 
   // ── key order: a reordered literal that reaches an order observer ───
   // Local flow only: the observer's argument is the literal itself, or a
@@ -190,7 +215,7 @@ export function scanDivergences(
           binding = inner.text;
         }
       }
-      if (lit === null || reported.has(lit) || !literals.includes(lit)) continue;
+      if (lit === null || reported.has(lit) || !literals.has(lit)) continue;
       const contextual = safely(() => checker.getContextualType(lit!));
       if (contextual === undefined) continue;
       // A literal typed by an interface that extends Error is the object it
@@ -292,9 +317,13 @@ export function scanDivergences(
     downcasts.set(fn, list);
   }
   if (downcasts.size > 0) {
+    const downcastNames = new Set<string>();
+    for (const fn of downcasts.keys()) {
+      if (fn.name !== undefined && ts.isIdentifier(fn.name)) downcastNames.add(fn.name.text);
+    }
     for (const call of calls) {
       const name = calleeName(call);
-      if (name === null || !fnsByName.has(name)) continue;
+      if (name === null || !downcastNames.has(name)) continue;
       const signature = safely(() => checker.getResolvedSignature(call));
       const decl = signature === undefined ? undefined : safely(() => signature.declaration);
       const sites = decl === undefined ? undefined : downcasts.get(decl);

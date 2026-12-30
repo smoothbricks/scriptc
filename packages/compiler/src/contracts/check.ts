@@ -40,6 +40,7 @@ import type {
   SrcLoc,
 } from "../ir/ir.js";
 import { isRefCounted, typeKey } from "../ir/ir.js";
+import { IrNodeIndex } from "../ir/node-index.js";
 import { ALWAYS_THROW_LIB_FNS } from "../ir/builtin-effects.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "../ir/traverse.js";
 import { isUInt64Value, type UInt64Mode } from "../ir/uint64-trees.js";
@@ -295,13 +296,27 @@ class ContractChecker {
       this.functions.set(fn.name, fn);
       // Synthetic dynamic-class helpers (%dyn.*) carry the location of the
       // code that first needed them, which is not their declaration.
-      if (!fn.name.startsWith("%dyn.")) push(this.fnByLoc, contractLocKey(fn.loc), fn);
-      for (const local of fn.locals)
-        if (local.source)
-          push(this.localsByLoc, contractLocKey(local.source.loc), { fn, localId: local.id });
+      if (!fn.name.startsWith("%dyn.") && notes.functions.size > 0) {
+        const k = contractLocKey(fn.loc);
+        if (notes.functions.has(k)) push(this.fnByLoc, k, fn);
+      }
+      if (notes.bindings.size > 0) {
+        for (const local of fn.locals) {
+          if (local.source) {
+            const k = contractLocKey(local.source.loc);
+            if (notes.bindings.has(k)) push(this.localsByLoc, k, { fn, localId: local.id });
+          }
+        }
+      }
     }
-    for (const g of mod.globals ?? [])
-      if (g.source) push(this.globalsByLoc, contractLocKey(g.source.loc), g.id);
+    if (notes.bindings.size > 0) {
+      for (const g of mod.globals ?? []) {
+        if (g.source) {
+          const k = contractLocKey(g.source.loc);
+          if (notes.bindings.has(k)) push(this.globalsByLoc, k, g.id);
+        }
+      }
+    }
     for (const cls of mod.classes ?? []) {
       this.classes.set(cls.name, cls);
       push(this.classesByLoc, contractLocKey(cls.loc), cls);
@@ -905,17 +920,20 @@ class ContractChecker {
     // contract holds on every platform. Every function on a call cycle counts
     // as checking it, a superset of the functions the backend picks, so the
     // answer does not depend on that choice.
-    const modForMayThrow = specializeDirectCallbacks(
-      this.recorded
-        ? {
-            ...this.mod,
-            contracts: { ...this.mod.contracts, ...this.contracts },
-          }
-        : this.mod,
-    );
+    const baseModForMayThrow = this.recorded
+      ? {
+          ...this.mod,
+          contracts: { ...this.mod.contracts, ...this.contracts },
+        }
+      : this.mod;
+    const baseNodes = new IrNodeIndex(baseModForMayThrow);
+    const modForMayThrow = specializeDirectCallbacks(baseModForMayThrow, undefined, baseNodes);
+    const mayThrowNodes =
+      modForMayThrow === baseModForMayThrow ? baseNodes : new IrNodeIndex(modForMayThrow);
     const mt = computeMayThrow(modForMayThrow, {
       stackChecks: "everyCycleMember",
       explain: true,
+      nodes: mayThrowNodes,
       ...(this.factsIndex !== null ? { facts: this.factsIndex } : {}),
       ...(this.requireProofs ? { requireProofs: true } : {}),
     });
@@ -1008,7 +1026,7 @@ class ContractChecker {
       return;
     }
 
-    const bytesHeaderMutators = findBytesHeaderMutators(this.mod);
+    let bytesHeaderMutators: Set<string> | null = null;
     const names = new Set<string>();
     for (const [key, list] of this.notes.functions) {
       for (const note of list) {
@@ -1016,7 +1034,8 @@ class ContractChecker {
         for (const fn of this.fnByLoc.get(key) ?? []) {
           if (
             !this.requireProofs &&
-            (this.mod.bytesHeadersMutable === true || bytesHeaderMutators.has(fn.name))
+            (this.mod.bytesHeadersMutable === true ||
+              (bytesHeaderMutators ??= findBytesHeaderMutators(this.mod)).has(fn.name))
           ) {
             this.report(
               "SC7005",
@@ -2292,36 +2311,27 @@ class Int32Contracts {
       if (!filterBranches && !filterGuards) {
         walk(fn.body, { stmt: onStmt, expr: onExpr });
       } else {
-        const visitExpr = (e: IrExpr): void => {
+        const visitExpr = (e: IrExpr): boolean => {
           if (filterGuards) {
             const guarded = matchUnexposedCallbackSeq(e, this.exposed);
             if (guarded !== null) {
               for (const st of guarded.fastStmts) visitStmt(st);
               for (const ex of guarded.fastExprs) visitExpr(ex);
-              return;
+              return true;
             }
           }
           onExpr(e);
-          everyExprChild(
-            e,
-            (child) => {
-              visitExpr(child);
-              return true;
-            },
-            (child) => {
-              visitStmt(child);
-              return true;
-            },
-          );
+          everyExprChild(e, visitExpr, visitStmt);
+          return true;
         };
-        const visitStmt = (s: IrStmt): void => {
+        const visitStmt = (s: IrStmt): boolean => {
           if (filterBranches && s.kind === "if") {
             const deadPlain = plainReceiver && isPlainObjectImpossibleGuard(s.cond, "p.0");
             const branchCls = !deadPlain && !this.exposed.all ? typedRefBranchClass(s.cond, c.classes) : null;
             if (deadPlain || (branchCls !== null && !this.exposed.classes.has(branchCls))) {
               visitExpr(s.cond);
               if (s.else_) for (const st of s.else_) visitStmt(st);
-              return;
+              return true;
             }
           }
           if (filterBranches && s.kind === "switch") {
@@ -2351,21 +2361,12 @@ class Int32Contracts {
                 }
                 for (const st of cs.body) visitStmt(st);
               }
-              return;
+              return true;
             }
           }
           onStmt(s);
-          everyStmtChild(
-            s,
-            (child) => {
-              visitExpr(child);
-              return true;
-            },
-            (child) => {
-              visitStmt(child);
-              return true;
-            },
-          );
+          everyStmtChild(s, visitExpr, visitStmt);
+          return true;
         };
         for (const st of fn.body) visitStmt(st);
       }

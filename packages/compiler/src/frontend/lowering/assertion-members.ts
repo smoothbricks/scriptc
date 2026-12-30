@@ -122,15 +122,22 @@ export function extendAssertedRecordMembers(
       }
     }
   };
-  const visit = (node: ts.Node): void => {
-    if (ts.isAsExpression(node) || ts.isTypeAssertion(node)) consider(node);
-    ts.forEachChild(node, visit);
-  };
+  const KINDS_AS_OR_ASSERT = new Set<ts.SyntaxKind>([
+    ts.SyntaxKind.AsExpression,
+    ts.SyntaxKind.TypeAssertionExpression,
+  ]);
   for (const sf of files) {
     if (sf.isDeclarationFile) continue;
     // Cheap text gate: the form needs an intersection with a type literal.
     if (!ts.sourceTextMatches(sf, /&\s*\{/)) continue;
-    visit(sf);
+    ts.walkPreorder(
+      sf,
+      (node) => {
+        if (ts.isAsExpression(node) || ts.isTypeAssertion(node)) consider(node);
+        return undefined;
+      },
+      KINDS_AS_OR_ASSERT,
+    );
   }
   for (const [shapeId, added] of additions) {
     const extra = [...added]

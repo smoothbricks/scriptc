@@ -36,6 +36,14 @@ const READING_CALLS = new Map([
   ["Array", new Set(["isArray"])],
 ]);
 
+const KINDS_INDEX = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.ElementAccessExpression,
+  ts.SyntaxKind.Identifier,
+]);
+const KINDS_FUNC_DECL = new Set<ts.SyntaxKind>([ts.SyntaxKind.FunctionDeclaration]);
+const KINDS_METHOD_DECL = new Set<ts.SyntaxKind>([ts.SyntaxKind.MethodDeclaration]);
+const KINDS_VAR_DECL = new Set<ts.SyntaxKind>([ts.SyntaxKind.VariableDeclaration]);
+
 /** Method names the runtime calls without a visible call site. */
 const PROTOCOL_METHODS = new Set([
   "handleEvent",
@@ -332,21 +340,25 @@ export class RecordFlowClasses {
 
   private index(): void {
     for (const file of this.files) {
-      ts.walkPreorder(file, (node) => {
-        if (ts.isElementAccessExpression(node)) {
-          const key = withoutParenthesesTypeWrappers(node.argumentExpression);
-          if (ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key))
-            this.literalKeys.add(key.text);
+      ts.walkPreorder(
+        file,
+        (node) => {
+          if (ts.isElementAccessExpression(node)) {
+            const key = withoutParenthesesTypeWrappers(node.argumentExpression);
+            if (ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key))
+              this.literalKeys.add(key.text);
+            return undefined;
+          }
+          if (!ts.isIdentifier(node)) return undefined;
+          if (node.parent && ts.isShorthandPropertyAssignment(node.parent))
+            this.shorthandNames.add(node.text);
+          const list = this.names.get(node.text);
+          if (list) list.push(node);
+          else this.names.set(node.text, [node]);
           return undefined;
-        }
-        if (!ts.isIdentifier(node)) return undefined;
-        if (node.parent && ts.isShorthandPropertyAssignment(node.parent))
-          this.shorthandNames.add(node.text);
-        const list = this.names.get(node.text);
-        if (list) list.push(node);
-        else this.names.set(node.text, [node]);
-        return undefined;
-      });
+        },
+        KINDS_INDEX,
+      );
     }
   }
 
@@ -371,33 +383,37 @@ export class RecordFlowClasses {
   private collectFunctions(): void {
     for (const file of this.files) {
       if (file.isDeclarationFile || isJsFile(file)) continue;
-      ts.walkPreorder(file, (node) => {
-        if (!ts.isFunctionDeclaration(node) || !node.name || !node.body) return undefined;
-        if (node.asteriskToken || node.typeParameters?.nodes.length) return undefined;
-        const flags = ts.getCombinedModifierFlags(node);
-        if (flags & (ts.ModifierFlags.Export | ts.ModifierFlags.Async | ts.ModifierFlags.Ambient))
+      ts.walkPreorder(
+        file,
+        (node) => {
+          if (!ts.isFunctionDeclaration(node) || !node.name || !node.body) return undefined;
+          if (node.asteriskToken || node.typeParameters?.nodes.length) return undefined;
+          const flags = ts.getCombinedModifierFlags(node);
+          if (flags & (ts.ModifierFlags.Export | ts.ModifierFlags.Async | ts.ModifierFlags.Ambient))
+            return undefined;
+          if (node.parameters.nodes.some((p) => p.dotDotDotToken || !ts.isIdentifier(p.name)))
+            return undefined;
+          if (usesArguments(node.body)) return undefined;
+          const symbol = this.host.symbolOf(node.name);
+          if (!symbol || (symbol.declarations?.length ?? 0) !== 1) return undefined;
+          const calledByName = this.referencesOf(symbol).every((reference) => {
+            if (reference === node.name) return true;
+            const call = reference.parent;
+            return (
+              !!call &&
+              ts.isCallExpression(call) &&
+              call.expression === reference &&
+              !call.arguments.nodes.some(ts.isSpreadElement)
+            );
+          });
+          if (calledByName) {
+            this.functions.set(symbol, node);
+            this.families.set(symbol, [symbol]);
+          }
           return undefined;
-        if (node.parameters.nodes.some((p) => p.dotDotDotToken || !ts.isIdentifier(p.name)))
-          return undefined;
-        if (usesArguments(node.body)) return undefined;
-        const symbol = this.host.symbolOf(node.name);
-        if (!symbol || (symbol.declarations?.length ?? 0) !== 1) return undefined;
-        const calledByName = this.referencesOf(symbol).every((reference) => {
-          if (reference === node.name) return true;
-          const call = reference.parent;
-          return (
-            !!call &&
-            ts.isCallExpression(call) &&
-            call.expression === reference &&
-            !call.arguments.nodes.some(ts.isSpreadElement)
-          );
-        });
-        if (calledByName) {
-          this.functions.set(symbol, node);
-          this.families.set(symbol, [symbol]);
-        }
-        return undefined;
-      });
+        },
+        KINDS_FUNC_DECL,
+      );
     }
     this.collectMethods();
   }
@@ -431,33 +447,37 @@ export class RecordFlowClasses {
     const candidates = new Map<ts.Symbol, ts.MethodDeclaration>();
     for (const file of this.files) {
       if (file.isDeclarationFile || isJsFile(file)) continue;
-      ts.walkPreorder(file, (node) => {
-        if (!ts.isMethodDeclaration(node) || !ts.isIdentifier(node.name) || !node.body)
+      ts.walkPreorder(
+        file,
+        (node) => {
+          if (!ts.isMethodDeclaration(node) || !ts.isIdentifier(node.name) || !node.body)
+            return undefined;
+          const owner = node.parent;
+          if (!owner || !ts.isClassDeclaration(owner)) return undefined;
+          if (
+            ts.getCombinedModifierFlags(owner) &
+            (ts.ModifierFlags.Export | ts.ModifierFlags.Ambient)
+          )
+            return undefined;
+          // The runtime calls protocol methods and the overrides of its own
+          // classes (`_read`, `handleEvent`) with no call site to see.
+          if (PROTOCOL_METHODS.has(node.name.text) || this.extendsForeignClass(owner))
+            return undefined;
+          if (node.asteriskToken || node.typeParameters?.nodes.length) return undefined;
+          if (
+            ts.getCombinedModifierFlags(node) &
+            (ts.ModifierFlags.Async | ts.ModifierFlags.Abstract)
+          )
+            return undefined;
+          if (node.parameters.nodes.some((p) => p.dotDotDotToken || !ts.isIdentifier(p.name)))
+            return undefined;
+          if (usesArguments(node.body)) return undefined;
+          const symbol = this.host.symbolOf(node.name);
+          if (symbol && (symbol.declarations?.length ?? 0) === 1) candidates.set(symbol, node);
           return undefined;
-        const owner = node.parent;
-        if (!owner || !ts.isClassDeclaration(owner)) return undefined;
-        if (
-          ts.getCombinedModifierFlags(owner) &
-          (ts.ModifierFlags.Export | ts.ModifierFlags.Ambient)
-        )
-          return undefined;
-        // The runtime calls protocol methods and the overrides of its own
-        // classes (`_read`, `handleEvent`) with no call site to see.
-        if (PROTOCOL_METHODS.has(node.name.text) || this.extendsForeignClass(owner))
-          return undefined;
-        if (node.asteriskToken || node.typeParameters?.nodes.length) return undefined;
-        if (
-          ts.getCombinedModifierFlags(node) &
-          (ts.ModifierFlags.Async | ts.ModifierFlags.Abstract)
-        )
-          return undefined;
-        if (node.parameters.nodes.some((p) => p.dotDotDotToken || !ts.isIdentifier(p.name)))
-          return undefined;
-        if (usesArguments(node.body)) return undefined;
-        const symbol = this.host.symbolOf(node.name);
-        if (symbol && (symbol.declarations?.length ?? 0) === 1) candidates.set(symbol, node);
-        return undefined;
-      });
+        },
+        KINDS_METHOD_DECL,
+      );
     }
     const decided = new Set<ts.Symbol>();
     for (const [symbol, decl] of candidates) {
@@ -500,10 +520,14 @@ export class RecordFlowClasses {
     const names: ts.Identifier[] = [];
     for (const file of this.files) {
       if (file.isDeclarationFile || isJsFile(file)) continue;
-      ts.walkPreorder(file, (node) => {
-        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) names.push(node.name);
-        return undefined;
-      });
+      ts.walkPreorder(
+        file,
+        (node) => {
+          if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) names.push(node.name);
+          return undefined;
+        },
+        KINDS_VAR_DECL,
+      );
     }
     // The scan runs before reachability is known, so it asks about bodies
     // lowering may skip; one batch answers them.

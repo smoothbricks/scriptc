@@ -342,48 +342,62 @@ export class ArrayOwnership {
       if (list) list.push(node);
       else references.set(name, [node]);
     };
+    const KINDS_OWNERSHIP = new Set<ts.SyntaxKind>([
+      ts.SyntaxKind.Identifier,
+      ts.SyntaxKind.PrivateIdentifier,
+      ts.SyntaxKind.PropertyAccessExpression,
+      ts.SyntaxKind.ElementAccessExpression,
+      ts.SyntaxKind.SpreadAssignment,
+      ts.SyntaxKind.ForInStatement,
+      ts.SyntaxKind.CallExpression,
+      ts.SyntaxKind.ObjectBindingPattern,
+    ]);
     for (const file of this.files) {
-      ts.walkPreorder(file, (node) => {
-        if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) add(node.text, node);
-        else if (ts.isPropertyAccessExpression(node)) {
-          const list = this.namedAccesses.get(node.name.text);
-          if (list) list.push(node.expression);
-          else this.namedAccesses.set(node.name.text, [node.expression]);
-        } else if (ts.isElementAccessExpression(node)) {
-          const key = withoutParenthesesTypeWrappers(node.argumentExpression);
-          if (ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)) {
-            const list = this.literalKeyAccesses.get(key.text);
+      ts.walkPreorder(
+        file,
+        (node) => {
+          if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) add(node.text, node);
+          else if (ts.isPropertyAccessExpression(node)) {
+            const list = this.namedAccesses.get(node.name.text);
             if (list) list.push(node.expression);
-            else this.literalKeyAccesses.set(key.text, [node.expression]);
-          } else if (!ts.isNumericLiteral(key)) this.reflected.push(node.expression);
-        } else if (ts.isSpreadAssignment(node)) this.copiedObjects.push(node.expression);
-        else if (ts.isForInStatement(node)) this.reflected.push(node.expression);
-        else if (ts.isCallExpression(node)) {
-          const callee = withoutParenthesesTypeWrappers(node.expression);
-          const walker =
-            ts.isPropertyAccessExpression(callee) &&
-            (this.host.isGlobal(callee.expression, "Object") ||
-              this.host.isGlobal(callee.expression, "Reflect"));
-          const clone = ts.isIdentifier(callee) && this.host.isGlobal(callee, "structuredClone");
-          if (walker || clone)
-            for (const arg of node.arguments.nodes)
-              this.reflected.push(ts.isSpreadElement(arg) ? arg.expression : arg);
-        } else if (ts.isObjectBindingPattern(node)) {
-          for (const element of node.elements.nodes) {
-            const name = element.propertyName ?? element.name;
-            // A rest element copies every remaining field.
-            const key =
-              !element.dotDotDotToken &&
-              (ts.isIdentifier(name) || ts.isPrivateIdentifier(name) || ts.isStringLiteral(name))
-                ? name.text
-                : "";
-            const list = this.destructurings.get(key);
-            if (list) list.push(node);
-            else this.destructurings.set(key, [node]);
+            else this.namedAccesses.set(node.name.text, [node.expression]);
+          } else if (ts.isElementAccessExpression(node)) {
+            const key = withoutParenthesesTypeWrappers(node.argumentExpression);
+            if (ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)) {
+              const list = this.literalKeyAccesses.get(key.text);
+              if (list) list.push(node.expression);
+              else this.literalKeyAccesses.set(key.text, [node.expression]);
+            } else if (!ts.isNumericLiteral(key)) this.reflected.push(node.expression);
+          } else if (ts.isSpreadAssignment(node)) this.copiedObjects.push(node.expression);
+          else if (ts.isForInStatement(node)) this.reflected.push(node.expression);
+          else if (ts.isCallExpression(node)) {
+            const callee = withoutParenthesesTypeWrappers(node.expression);
+            const walker =
+              ts.isPropertyAccessExpression(callee) &&
+              (this.host.isGlobal(callee.expression, "Object") ||
+                this.host.isGlobal(callee.expression, "Reflect"));
+            const clone = ts.isIdentifier(callee) && this.host.isGlobal(callee, "structuredClone");
+            if (walker || clone)
+              for (const arg of node.arguments.nodes)
+                this.reflected.push(ts.isSpreadElement(arg) ? arg.expression : arg);
+          } else if (ts.isObjectBindingPattern(node)) {
+            for (const element of node.elements.nodes) {
+              const name = element.propertyName ?? element.name;
+              // A rest element copies every remaining field.
+              const key =
+                !element.dotDotDotToken &&
+                (ts.isIdentifier(name) || ts.isPrivateIdentifier(name) || ts.isStringLiteral(name))
+                  ? name.text
+                  : "";
+              const list = this.destructurings.get(key);
+              if (list) list.push(node);
+              else this.destructurings.set(key, [node]);
+            }
           }
-        }
-        return undefined;
-      });
+          return undefined;
+        },
+        KINDS_OWNERSHIP,
+      );
     }
     this.references = references;
     return references;

@@ -1239,6 +1239,49 @@ export function collectClassMethodMutations(
     )
       markTarget(target.left, site);
   };
+  const escapeBaseClasses: (ts.ClassDeclaration | ts.ClassExpression)[] = [];
+  const escapeCalls: (ts.CallExpression | ts.NewExpression)[] = [];
+  const escapeReturns: ts.ReturnStatement[] = [];
+  const escapeVarInits: (ts.VariableDeclaration | ts.PropertyDeclaration)[] = [];
+  const escapeAssigns: ts.BinaryExpression[] = [];
+  let escapeCollected = false;
+  const ensureEscapeCollected = (): void => {
+    if (escapeCollected) return;
+    escapeCollected = true;
+    for (let i = 0; i < escapeBaseClasses.length && !escapeUnjudged; i++) {
+      noteBaseConstruction(escapeBaseClasses[i]!);
+    }
+    for (let i = 0; i < escapeCalls.length && !escapeUnjudged; i++) {
+      const call = escapeCalls[i]!;
+      lowerer.checker.prefetchRoots(call.arguments?.nodes ?? []);
+      noteEscapeArgument(call);
+    }
+    for (let i = 0; i < escapeReturns.length && !escapeUnjudged; i++) {
+      const ret = escapeReturns[i]!;
+      if (ret.expression !== undefined && isAnyOrUnknown(enclosingReturnType(ret))) {
+        lowerer.checker.prefetchRoots([ret.expression]);
+        noteEscape(ret.expression);
+      }
+    }
+    for (let i = 0; i < escapeVarInits.length && !escapeUnjudged; i++) {
+      const decl = escapeVarInits[i]!;
+      if (
+        decl.initializer !== undefined &&
+        decl.type !== undefined &&
+        isAnyOrUnknown(lowerer.checker.getTypeAtLocation(decl.type))
+      ) {
+        lowerer.checker.prefetchRoots([decl.initializer]);
+        noteEscape(decl.initializer);
+      }
+    }
+    for (let i = 0; i < escapeAssigns.length && !escapeUnjudged; i++) {
+      const bin = escapeAssigns[i]!;
+      if (isAnyOrUnknown(lowerer.checker.getTypeAtLocation(bin.left))) {
+        lowerer.checker.prefetchRoots([bin.right]);
+        noteEscape(bin.right);
+      }
+    }
+  };
   for (const file of files) {
     const untypedFile = isJsSourceFile(file) && !lowerer.checkedJsFile(file);
     ts.walkPreorder(file, (node) => {
@@ -1249,7 +1292,7 @@ export function collectClassMethodMutations(
         // base-constructor call, so its instance reaches the base's package
         // even though the census sees no call site.
         if (!node.members.nodes.some((member) => ts.isConstructorDeclaration(member)))
-          noteBaseConstruction(node);
+          escapeBaseClasses.push(node);
       }
       // A method of an unchecked JavaScript class is a method Node can call
       // and a write can replace, so its name joins the census even though the
@@ -1287,34 +1330,27 @@ export function collectClassMethodMutations(
       if (ts.isBinaryExpression(node) && ASSIGNMENT_OPERATORS.has(node.operatorToken.kind))
         noteSlotWrite(node.left, node.right, node.operatorToken.kind === ts.SyntaxKind.EqualsToken);
       // A value crossing a package boundary escapes from whichever compiled
-      // file hands it over: a package's own factory can build a service that
-      // another package wraps, so escape collection runs in every file.
+      // file hands it over: collect candidate sites syntactically and run the
+      // checker-backed escape queries lazily only if an npm unknown-key site
+      // asks for escapingClassNodes().
       if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
-        lowerer.checker.prefetchRoots(node.arguments?.nodes ?? []);
-        noteEscapeArgument(node);
+        escapeCalls.push(node);
       } else if (ts.isReturnStatement(node) && node.expression !== undefined) {
-        if (isAnyOrUnknown(enclosingReturnType(node))) {
-          lowerer.checker.prefetchRoots([node.expression]);
-          noteEscape(node.expression);
-        }
+        escapeReturns.push(node);
       } else if (
         (ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node)) &&
         node.initializer !== undefined &&
-        node.type !== undefined &&
-        isAnyOrUnknown(lowerer.checker.getTypeAtLocation(node.type))
+        node.type !== undefined
       ) {
-        lowerer.checker.prefetchRoots([node.initializer]);
-        noteEscape(node.initializer);
+        escapeVarInits.push(node);
       } else if (
         ts.isBinaryExpression(node) &&
         node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
         (ts.isIdentifier(node.left) ||
           ts.isPropertyAccessExpression(node.left) ||
-          ts.isElementAccessExpression(node.left)) &&
-        isAnyOrUnknown(lowerer.checker.getTypeAtLocation(node.left))
+          ts.isElementAccessExpression(node.left))
       ) {
-        lowerer.checker.prefetchRoots([node.right]);
-        noteEscape(node.right);
+        escapeAssigns.push(node);
       }
       if (
         (ts.isPropertyDeclaration(node) ||
@@ -1921,6 +1957,7 @@ export function collectClassMethodMutations(
   let escapingNodes: Set<ts.Node> | null | undefined;
   const escapingClassNodes = (): Set<ts.Node> | null => {
     if (escapingNodes !== undefined) return escapingNodes;
+    ensureEscapeCollected();
     if (escapeUnjudged) {
       escapingNodes = null;
       return null;

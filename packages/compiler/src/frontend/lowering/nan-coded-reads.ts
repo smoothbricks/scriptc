@@ -388,30 +388,38 @@ export class NanCodedReads {
     if (this.analyzed) return;
     this.analyzed = true;
     const candidates = new Map<ts.ElementAccessExpression, IrBytesElem>();
+    const KINDS_NAN_SCAN = new Set<ts.SyntaxKind>([
+      ts.SyntaxKind.Identifier,
+      ts.SyntaxKind.ElementAccessExpression,
+    ]);
     for (const sf of this.files) {
       if (sf.isDeclarationFile) continue;
       const js = isJsSourceFile(sf);
-      ts.walkPreorder(sf, (node) => {
-        if (ts.isIdentifier(node)) {
-          const list = this.names.get(node.text);
-          if (list) list.push(node);
-          else this.names.set(node.text, [node]);
-          return;
-        }
-        if (ts.isElementAccessExpression(node) && this.isReadCandidate(node)) {
-          // A record's number values may hold a genuine NaN, like f64
-          // elements. A JavaScript source contributes only its `number[]`
-          // reads: its typed-array and record reads lower through the
-          // dynamic key path, never to the plain number a candidate needs.
-          const elem = js
-            ? this.host.isJsNumberArray(node.expression)
-              ? "f64"
-              : null
-            : (this.host.bytesElemOf(node.expression) ??
-              (this.host.isNumberRecordRead(node) ? "f64" : null));
-          if (elem) candidates.set(node, elem);
-        }
-      });
+      ts.walkPreorder(
+        sf,
+        (node) => {
+          if (ts.isIdentifier(node)) {
+            const list = this.names.get(node.text);
+            if (list) list.push(node);
+            else this.names.set(node.text, [node]);
+            return;
+          }
+          if (ts.isElementAccessExpression(node) && this.isReadCandidate(node)) {
+            // A record's number values may hold a genuine NaN, like f64
+            // elements. A JavaScript source contributes only its `number[]`
+            // reads: its typed-array and record reads lower through the
+            // dynamic key path, never to the plain number a candidate needs.
+            const elem = js
+              ? this.host.isJsNumberArray(node.expression)
+                ? "f64"
+                : null
+              : (this.host.bytesElemOf(node.expression) ??
+                (this.host.isNumberRecordRead(node) ? "f64" : null));
+            if (elem) candidates.set(node, elem);
+          }
+        },
+        KINDS_NAN_SCAN,
+      );
     }
     this.named = true;
     // A proven-present read is a plain number; only the rest may be

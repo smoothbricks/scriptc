@@ -1117,6 +1117,23 @@ export function functionTable(
   };
   let lastEntries: readonly string[] | null = null;
   let lastDecoded: IrFunction[] | null = null;
+  const encodedMemo = new Map<IrFunction, string | null>();
+  const digestMemo = new Map<IrFunction, string | null>();
+  const encodeCached = (fn: IrFunction): string | null => {
+    const cached = encodedMemo.get(fn);
+    if (cached !== undefined) return cached;
+    const text = encodeUnitFunction(fn);
+    encodedMemo.set(fn, text);
+    return text;
+  };
+  const digestCached = (fn: IrFunction): string | null => {
+    const cached = digestMemo.get(fn);
+    if (cached !== undefined) return cached;
+    const text = encodeCached(fn);
+    const d = text === null ? null : contentDigest(text);
+    digestMemo.set(fn, d);
+    return d;
+  };
   return {
     name,
     size: () => functions.length,
@@ -1124,13 +1141,12 @@ export function functionTable(
       if (!has(key)) return null;
       const index = indexOf(key);
       if (index === undefined || index >= before) return null;
-      const text = encodeUnitFunction(functions[index]!);
-      return text === null ? null : contentDigest(text);
+      return digestCached(functions[index]!);
     },
     entries: (from) => {
       const out: string[] = [];
       for (const fn of functions.slice(from)) {
-        const text = encodeUnitFunction(fn);
+        const text = encodeCached(fn);
         if (text === null) return null;
         out.push(text);
       }
@@ -1144,7 +1160,7 @@ export function functionTable(
         decoded[i] = fn;
         if (has(fn.name)) {
           const index = indexOf(fn.name);
-          if (index === undefined || encodeUnitFunction(functions[index]!) !== entry) {
+          if (index === undefined || encodeCached(functions[index]!) !== entry) {
             lastEntries = null;
             lastDecoded = null;
             return false;
@@ -1167,7 +1183,11 @@ export function functionTable(
       changed();
     },
     truncate: (from) => {
-      while (functions.length > from) functions.pop();
+      while (functions.length > from) {
+        const popped = functions.pop()!;
+        encodedMemo.delete(popped);
+        digestMemo.delete(popped);
+      }
       changed();
     },
     // Held functions are their content digests (heldFunction).

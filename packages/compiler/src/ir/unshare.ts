@@ -15,25 +15,28 @@ import { everyExprChild, everyStmtChild, mapExprChildren, mapStmtChildren } from
  * Functions without a repeated node are kept as they are; the input is
  * never mutated. */
 export function unshareNodes(mod: IrModule): IrModule {
-  const seen = new Set<IrExpr | IrStmt>();
-  const repeated = new Set<IrExpr | IrStmt>();
+  const seenExpr = new Set<IrExpr>();
+  const seenStmt = new Set<IrStmt>();
+  const repeatedExpr = new Set<IrExpr>();
+  const repeatedStmt = new Set<IrStmt>();
   const affected = new Set<IrFunction>();
   let current: IrFunction | null = null;
   // A repeated node marks the function holding the later occurrence. Its
   // subtree is walked again, so every node under it is repeated as well.
-  const visit = (node: IrExpr | IrStmt): void => {
-    if (!seen.has(node)) seen.add(node);
+  const findExpr = (node: IrExpr): boolean => {
+    if (!seenExpr.has(node)) seenExpr.add(node);
     else {
-      repeated.add(node);
+      repeatedExpr.add(node);
       affected.add(current!);
     }
-  };
-  const findExpr = (node: IrExpr): boolean => {
-    visit(node);
     return everyExprChild(node, findExpr, findStmt);
   };
   const findStmt = (node: IrStmt): boolean => {
-    visit(node);
+    if (!seenStmt.has(node)) seenStmt.add(node);
+    else {
+      repeatedStmt.add(node);
+      affected.add(current!);
+    }
     return everyStmtChild(node, findExpr, findStmt);
   };
   for (const fn of mod.functions) {
@@ -46,11 +49,11 @@ export function unshareNodes(mod: IrModule): IrModule {
   // Both kinds of copy keep sharing the type and location objects.
   const expr = (node: IrExpr): IrExpr => {
     const copy = mapExprChildren(node, expr, stmt);
-    return copy !== node || !repeated.has(node) ? copy : copyChildlessExpr(node);
+    return copy !== node || !repeatedExpr.has(node) ? copy : copyChildlessExpr(node);
   };
   const stmt = (node: IrStmt): IrStmt => {
     const copy = mapStmtChildren(node, expr, stmt);
-    return copy !== node || !repeated.has(node) ? copy : copyChildlessStmt(node);
+    return copy !== node || !repeatedStmt.has(node) ? copy : copyChildlessStmt(node);
   };
   return {
     ...mod,

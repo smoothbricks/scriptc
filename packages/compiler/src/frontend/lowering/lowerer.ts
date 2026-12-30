@@ -7906,6 +7906,9 @@ export class Lowerer {
     // sources: a memo read only to classify a replacer, and the same answer
     // on every build.
     "writtenBindingSymbols",
+    // Pure memo of class declarations already passed to prefetchClassCollection
+    // in the initial wave, avoiding redundant per-class re-walks.
+    "prefetchedClassDecls",
     // Per-file pure memo of bindings written or mutated in that source file
     // (recordBindingIsRewritten in receiver-reads.ts): recomputed lazily on
     // demand and identical on every build.
@@ -8975,20 +8978,26 @@ export class Lowerer {
    * function body several times: each receiver probe of
    * `(function () { ... }).call(this)` lowers it. A source statement counts
    * once however many times it lowers. */
-  private readonly countedStatements = new Set<ts.Node>();
-  private readonly failedStatements = new Set<ts.Node>();
+  private readonly countedStatements = new Map<string, Set<number>>();
+  private readonly failedStatements = new Map<string, Set<number>>();
 
   /** Adds `node` to the coverage totals unless it is already counted (the
    * caller checks suppressStats). */
   countStatement(node: ts.Node, file: string | undefined): void {
-    if (this.countedStatements.has(node)) return;
-    this.countedStatements.add(node);
-    this.unitEvents?.record(
-      "statement",
-      ts.getSourceFileOfNode(node).fileName,
-      file ?? null,
-      node.index,
-    );
+    this.countStatementAt(ts.getSourceFileOfNode(node).fileName, node.index, file);
+  }
+
+  /** Counts a statement by `(sfFileName, nodeIndex)` without materializing an
+   * `AstNode` during cached-unit replay. */
+  countStatementAt(sfFileName: string, nodeIndex: number, file: string | undefined): void {
+    let seen = this.countedStatements.get(sfFileName);
+    if (seen === undefined) {
+      seen = new Set<number>();
+      this.countedStatements.set(sfFileName, seen);
+    }
+    if (seen.has(nodeIndex)) return;
+    seen.add(nodeIndex);
+    this.unitEvents?.record("statement", sfFileName, file ?? null, nodeIndex);
     this.stats.statementsTotal++;
     if (file !== undefined) this.bumpFileStat(file, "total");
   }
@@ -8996,14 +9005,20 @@ export class Lowerer {
   /** Counts `node` as failed unless it already is (the caller checks
    * suppressStats). */
   countStatementFailed(node: ts.Node, file: string | undefined): void {
-    if (this.failedStatements.has(node)) return;
-    this.failedStatements.add(node);
-    this.unitEvents?.record(
-      "failedStatement",
-      ts.getSourceFileOfNode(node).fileName,
-      file ?? null,
-      node.index,
-    );
+    this.countStatementFailedAt(ts.getSourceFileOfNode(node).fileName, node.index, file);
+  }
+
+  /** Counts a failed statement by `(sfFileName, nodeIndex)` without
+   * materializing an `AstNode` during cached-unit replay. */
+  countStatementFailedAt(sfFileName: string, nodeIndex: number, file: string | undefined): void {
+    let seen = this.failedStatements.get(sfFileName);
+    if (seen === undefined) {
+      seen = new Set<number>();
+      this.failedStatements.set(sfFileName, seen);
+    }
+    if (seen.has(nodeIndex)) return;
+    seen.add(nodeIndex);
+    this.unitEvents?.record("failedStatement", sfFileName, file ?? null, nodeIndex);
     this.stats.statementsFailed++;
     if (file !== undefined) this.bumpFileStat(file, "failed");
   }
@@ -16704,11 +16719,8 @@ export class Lowerer {
     // The generic arrays each present loop's elements come from.
     const loopSources = new Map<ts.ForOfStatement, readonly ts.Expression[]>();
     const scanSites = new Map<ts.SourceFile, ts.Node[]>();
-    const sitesOf = (sf: ts.SourceFile): ts.Node[] => {
-      const cached = scanSites.get(sf);
-      if (cached !== undefined) return cached;
+    const collectScanSitesForFile = (sf: ts.SourceFile, values: ts.Node[]): ts.Node[] => {
       const nodes: ts.Node[] = [];
-      const values: ts.Node[] = [];
       ts.walkPreorder(
         sf,
         (node) => {
@@ -16749,8 +16761,20 @@ export class Lowerer {
         },
         KINDS_SCAN_SITES,
       );
-      this.checker.prefetchCollectionTypes(values);
       scanSites.set(sf, nodes);
+      return nodes;
+    };
+    {
+      const allValues: ts.Node[] = [];
+      for (const sf of sourceFiles) collectScanSitesForFile(sf, allValues);
+      if (allValues.length > 0) this.checker.prefetchCollectionTypes(allValues);
+    }
+    const sitesOf = (sf: ts.SourceFile): ts.Node[] => {
+      const cached = scanSites.get(sf);
+      if (cached !== undefined) return cached;
+      const values: ts.Node[] = [];
+      const nodes = collectScanSitesForFile(sf, values);
+      if (values.length > 0) this.checker.prefetchCollectionTypes(values);
       return nodes;
     };
     const scanFile = (sf: ts.SourceFile): boolean => {
@@ -19215,7 +19239,9 @@ export class Lowerer {
     // assignments. Batch those collection-time queries across declarations
     // before collectProgram visits them one by one; reached body lowering
     // will reuse the same answers later.
-    this.prefetchClassCollection(parts.flatMap((fp) => fp.classDecls));
+    const initialClassDecls = parts.flatMap((fp) => fp.classDecls);
+    for (const d of initialClassDecls) this.prefetchedClassDecls.add(d);
+    this.prefetchClassCollection(initialClassDecls);
     const collectionEdges = new Set<string>();
     this.onEdge = (name) => {
       collectionEdges.add(name);
@@ -20527,11 +20553,15 @@ export class Lowerer {
     const scalars = this.journalScalars();
     const flags = new Map(scalars.map((scalar) => [scalar.name, scalar]));
     let instances = new Map<string, GenericInstance>();
-    let indexed = -1;
+    let indexed = 0;
     const instanceNamed = (name: string): GenericInstance | undefined => {
-      if (indexed !== this.instantiationQueue.length) {
-        instances = new Map(this.instantiationQueue.map(({ inst }) => [inst.name, inst]));
-        indexed = this.instantiationQueue.length;
+      if (indexed > this.instantiationQueue.length) {
+        instances = new Map();
+        indexed = 0;
+      }
+      for (; indexed < this.instantiationQueue.length; indexed++) {
+        const inst = this.instantiationQueue[indexed]!.inst;
+        instances.set(inst.name, inst);
       }
       return instances.get(name);
     };
@@ -20540,18 +20570,13 @@ export class Lowerer {
       return info !== undefined && info.def.name === name ? info : undefined;
     };
     const files = new Map<string, ts.SourceFile | undefined>();
-    const statementNode = (event: JournalEvent): ts.Node | undefined => {
+    const hasStatementIndex = (event: JournalEvent): boolean => {
       let sf = files.get(event.name);
       if (sf === undefined && !files.has(event.name)) {
         sf = this.program.getSourceFile(event.name);
         files.set(event.name, sf);
       }
-      if (sf === undefined) return undefined;
-      try {
-        return sf.file.node(event.index);
-      } catch {
-        return undefined;
-      }
+      return sf !== undefined && event.index >= 0 && event.index < sf.file.nodeCount;
     };
     // Makes a recorded call again (resolves has answered true for it).
     const replay = (event: JournalEvent): void => {
@@ -20572,10 +20597,10 @@ export class Lowerer {
           this.noteGenericClassInstanceDemand(classNamed(event.name)!);
           break;
         case "statement":
-          this.countStatement(statementNode(event)!, event.detail ?? undefined);
+          this.countStatementAt(event.name, event.index, event.detail ?? undefined);
           break;
         case "failedStatement":
-          this.countStatementFailed(statementNode(event)!, event.detail ?? undefined);
+          this.countStatementFailedAt(event.name, event.index, event.detail ?? undefined);
           break;
         case "flag":
           flags.get(event.name)!.set!();
@@ -20634,7 +20659,7 @@ export class Lowerer {
             return instanceNamed(event.name) !== undefined;
           case "statement":
           case "failedStatement":
-            return statementNode(event) !== undefined;
+            return hasStatementIndex(event);
           case "flag":
             return flags.get(event.name)?.set !== undefined;
           default:
@@ -27004,6 +27029,8 @@ export class Lowerer {
     }
   }
 
+  private readonly prefetchedClassDecls = new Set<ts.ClassLikeDeclaration>();
+
   collectClassShape(decl: ts.ClassDeclaration): void {
     return collectClassShape(this, decl);
   }
@@ -27033,7 +27060,10 @@ export class Lowerer {
     // in emitReachable's initial declaration wave. Prime their mandatory
     // shape queries at the collection boundary; initial declarations are
     // already warm and this is memo-free.
-    this.prefetchClassCollection([decl]);
+    if (!this.prefetchedClassDecls.has(decl)) {
+      this.prefetchedClassDecls.add(decl);
+      this.prefetchClassCollection([decl]);
+    }
     return collectClassShapeInner(this, decl, jsNameOverride, inst, mixin);
   }
 
@@ -31043,13 +31073,9 @@ export class Lowerer {
       });
     }
     if (valueParams.some((param) => param.name !== undefined)) {
-      // Every materialization writes this entry at ITS location, so a second
-      // one overwrites the first in place. A table only grows by addition, so
-      // that change is no part of this unit's function: name it (unit-journal.ts
-      // UnitEvents.touch), and the change is counted here instead of being
-      // found by HeldTables.check as an unnamed write.
-      if (this.builtinCheckedValues.has(fnName)) this.unitEvents?.touch(fnName);
-      this.builtinCheckedValues.set(fnName, { fn, display, loc, type: funcType });
+      if (!this.builtinCheckedValues.has(fnName)) {
+        this.builtinCheckedValues.set(fnName, { fn, display, loc, type: funcType });
+      }
     }
     return { kind: "closure", fnName, captures: [], type: funcType, loc };
   }
@@ -31062,7 +31088,7 @@ export class Lowerer {
     const checked =
       expr.kind === "closure" ? this.builtinCheckedValues.get(expr.fnName) : undefined;
     return checked
-      ? checkedNativeCallableValue(this, checked.fn, checked.display, checked.loc)
+      ? checkedNativeCallableValue(this, checked.fn, checked.display, expr.loc)
       : expr;
   }
 
