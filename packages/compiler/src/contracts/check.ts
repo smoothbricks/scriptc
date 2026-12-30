@@ -1026,7 +1026,7 @@ class ContractChecker {
       return;
     }
 
-    let bytesHeaderMutators: Set<string> | null = null;
+    let bytesHeaderMutators: ReadonlySet<string> | null = null;
     const names = new Set<string>();
     for (const [key, list] of this.notes.functions) {
       for (const note of list) {
@@ -1069,7 +1069,8 @@ class ContractChecker {
         if (fn.async === true || fn.generator !== undefined) continue;
         if (
           !this.requireProofs &&
-          (this.mod.bytesHeadersMutable === true || bytesHeaderMutators.has(fn.name))
+          (this.mod.bytesHeadersMutable === true ||
+            (bytesHeaderMutators ??= findBytesHeaderMutators(this.mod)).has(fn.name))
         ) {
           continue;
         }
