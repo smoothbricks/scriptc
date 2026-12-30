@@ -6,7 +6,7 @@ import type { IrSchemaTable } from "./schema.js";
 
 /** A digest of the coders below: an encoding written with other coders is
  * refused instead of misread, also after a change that keeps IR_VERSION. */
-export const IR_CODEC_LAYOUT = "1b759d2642acdbec";
+export const IR_CODEC_LAYOUT = "1235ba0ca972ae29";
 
 /** Writes `mod` field by field (codec.ts describes the bytes). */
 export function encodeIrModule(w: IrWriter, mod: IrModule): void {
@@ -1019,6 +1019,7 @@ function decT19(r: IrReader): NonNullable<IrFunction["params"]> {
 }
 
 function encIrType(w: IrWriter, v: IrType): void {
+  const kind: string = v.kind;
   switch (v.kind) {
     case "array": {
       w.length(0);
@@ -1343,7 +1344,7 @@ function encIrType(w: IrWriter, v: IrType): void {
       return;
     }
   }
-  w.refuse("IrType kind " + String((v as { kind: unknown }).kind));
+  w.refuse("IrType kind " + kind);
 }
 function decIrType(r: IrReader): IrType {
   switch (r.length()) {
@@ -2287,6 +2288,7 @@ function decT44(r: IrReader): NonNullable<NonNullable<IrFunction["classCaptures"
 }
 
 function encIrStmt(w: IrWriter, v: IrStmt): void {
+  const kind: string = v.kind;
   switch (v.kind) {
     case "arrayDelete": {
       w.length(0);
@@ -2645,7 +2647,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
       return;
     }
   }
-  w.refuse("IrStmt kind " + String((v as { kind: unknown }).kind));
+  w.refuse("IrStmt kind " + kind);
 }
 function decIrStmt(r: IrReader): IrStmt {
   switch (r.length()) {
@@ -3110,6 +3112,7 @@ function decIrLibTrapOverlay(r: IrReader): IrLibTrapOverlay {
 }
 
 function encIrExpr(w: IrWriter, v: IrExpr): void {
+  const kind: string = v.kind;
   switch (v.kind) {
     case "arrIntrinsic": {
       w.length(0);
@@ -4366,7 +4369,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
       return;
     }
   }
-  w.refuse("IrExpr kind " + String((v as { kind: unknown }).kind));
+  w.refuse("IrExpr kind " + kind);
 }
 function decIrExpr(r: IrReader): IrExpr {
   switch (r.length()) {

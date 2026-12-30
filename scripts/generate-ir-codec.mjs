@@ -377,7 +377,11 @@ function emit(coder) {
     const members = [...coder.members].sort((a, b) => (kindOf(a) < kindOf(b) ? -1 : 1));
     let kinds = schema.get(name);
     if (kinds === undefined) schema.set(name, (kinds = { t: "kinds", m: [] }));
-    const enc = [`function enc${name}(w: IrWriter, v: ${typeExpr}): void {`, "  switch (v.kind) {"];
+    const enc = [
+      `function enc${name}(w: IrWriter, v: ${typeExpr}): void {`,
+      "  const kind: string = v.kind;",
+      "  switch (v.kind) {",
+    ];
     const dec = [`function dec${name}(r: IrReader): ${typeExpr} {`, `  switch (r.length()) {`];
     members.forEach((member, index) => {
       const kind = kindOf(member);
@@ -394,7 +398,7 @@ function emit(coder) {
       dec.push(`    case ${index}: {`, ...lines.dec.map((l) => `      ${l}`), "    }");
     });
     // A kind the union does not declare writes nothing that decodes.
-    enc.push("  }", `  w.refuse("${name} kind " + String((v as { kind: unknown }).kind));`, "}");
+    enc.push("  }", `  w.refuse("${name} kind " + kind);`, "}");
     dec.push("  }", `  throw new Error("IR codec: invalid ${name} kind");`, "}", "");
     body.push(...enc, ...dec);
   } else if (coder.code === "arms") {
