@@ -793,7 +793,8 @@ export function bridgePlainUnwindCalls(
     }
     if (violations.size > 0) throw new UnwindAbiViolation(violations);
   }
-  // The declarations go at the front of the module, as part of its first part.
+  // The declarations go at the front of the module, right after any leading
+  // module header lines (`source_filename`, `target datalayout`, `target triple`).
   let prefix = "";
   if (personality && !hasPersonalityDecl)
     prefix += "declare i32 @__gcc_personality_v0(...)\n";
@@ -801,12 +802,66 @@ export function bridgePlainUnwindCalls(
     prefix += `${UNWIND_RESUME_DECLARATION}\n`;
   if (prefix !== "") {
     const first = out[0];
-    out[0] =
-      first === undefined
-        ? prefix
-        : typeof first === "string"
+    if (first === undefined) {
+      out[0] = prefix;
+    } else if (typeof first === "string") {
+      const split = moduleHeaderEnd(first);
+      out[0] =
+        split === 0
           ? `${prefix}${first}`
-          : Buffer.concat([Buffer.from(prefix, "utf8"), Buffer.from(bytesOfPart(first))]);
+          : `${first.slice(0, split)}${prefix}${first.slice(split)}`;
+    } else {
+      const bytes = bytesOfPart(first);
+      const split = moduleHeaderEndBytes(bytes);
+      const prefixBuf = Buffer.from(prefix, "utf8");
+      out[0] =
+        split === 0
+          ? Buffer.concat([prefixBuf, bytes])
+          : Buffer.concat([bytes.subarray(0, split), prefixBuf, bytes.subarray(split)]);
+    }
   }
   return out;
+}
+
+function isModuleHeaderLine(trimmed: string): boolean {
+  return (
+    trimmed === "" ||
+    trimmed.startsWith(";") ||
+    trimmed.startsWith("source_filename =") ||
+    trimmed.startsWith("target datalayout =") ||
+    trimmed.startsWith("target triple =")
+  );
+}
+
+/** Char offset immediately after leading LLVM module header lines. */
+function moduleHeaderEnd(text: string): number {
+  let offset = 0;
+  while (offset < text.length) {
+    const nl = text.indexOf("\n", offset);
+    const lineEnd = nl < 0 ? text.length : nl + 1;
+    const trimmed = text.slice(offset, nl < 0 ? text.length : nl).trim();
+    if (isModuleHeaderLine(trimmed)) {
+      offset = lineEnd;
+      continue;
+    }
+    break;
+  }
+  return offset;
+}
+
+/** Byte offset immediately after leading LLVM module header lines. */
+function moduleHeaderEndBytes(bytes: Uint8Array): number {
+  let offset = 0;
+  while (offset < bytes.length) {
+    let nl = bytes.indexOf(0x0a, offset);
+    const lineEnd = nl < 0 ? bytes.length : nl + 1;
+    if (nl < 0) nl = bytes.length;
+    const line = Buffer.from(bytes.subarray(offset, nl)).toString("utf8").trim();
+    if (isModuleHeaderLine(line)) {
+      offset = lineEnd;
+      continue;
+    }
+    break;
+  }
+  return offset;
 }

@@ -577,3 +577,39 @@ test("an emission that runs again reports it and gives the text one emission giv
     half.ir,
   );
 });
+
+test("bridgePlainUnwindCalls inserts synthesized declarations after target datalayout/triple headers", () => {
+  const ir = [
+    "; ModuleID = 'header-order'",
+    'source_filename = "header-order.ts"',
+    'target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"',
+    'target triple = "arm64-apple-macosx14.0.0"',
+    "",
+    "define internal void @raiser() {",
+    "entry:",
+    "  call void @scr_unwind_raise()",
+    "  ret void",
+    "}",
+    "",
+    "define internal void @caller() {",
+    "entry:",
+    "  call void @raiser()",
+    "  ret void",
+    "}",
+    "",
+  ].join("\n");
+
+  const stringOut = bridgePlainUnwindCalls([ir]).join("");
+  const datalayoutIdx = stringOut.indexOf("target datalayout =");
+  const tripleIdx = stringOut.indexOf("target triple =");
+  const declIdx = stringOut.indexOf("declare i32 @__gcc_personality_v0(...)");
+  expect(datalayoutIdx).toBeGreaterThan(-1);
+  expect(tripleIdx).toBeGreaterThan(datalayoutIdx);
+  expect(declIdx).toBeGreaterThan(tripleIdx);
+  expect(declIdx).toBeLessThan(stringOut.indexOf("define internal void @raiser()"));
+
+  const bufOut = bridgePlainUnwindCalls([Buffer.from(ir, "utf8")])
+    .map((p) => (typeof p === "string" ? p : p instanceof Uint8Array ? Buffer.from(p).toString("utf8") : ""))
+    .join("");
+  expect(bufOut).toBe(stringOut);
+});
