@@ -515,6 +515,8 @@ double scr_js_bytes_byte_offset(const ScrBytes *b);
 /* The dispose hook's installation point (scr_json.c): the registry must see
  * frees even in a program with no weak collection. */
 void scr_js_dispose_hook_install(void);
+void scr_js_dispose_note(const void *obj);
+void scr_js_dispose_unnote(void);
 #endif
 
 /* `new DataView(src.buffer, byteOffset?, byteLength?)` — src is the bytes

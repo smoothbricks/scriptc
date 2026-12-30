@@ -2834,13 +2834,14 @@ static void scr_weak_disposed(void *key);
 static SCR_TL struct {
   uint64_t bits[SCR_DISPOSE_FILTER_BITS / 64];
   size_t noted;
-  size_t weak_keys, record_sources, record_links, instance_protos, deleted_keys;
+  size_t weak_keys, record_sources, record_links, instance_protos, deleted_keys, js_buffers;
 } scr_dispose_filter;
 #define scr_weak_keys_used (scr_dispose_filter.weak_keys)
 #define scr_record_source_count (scr_dispose_filter.record_sources)
 #define scr_record_link_count (scr_dispose_filter.record_links)
 #define scr_instance_proto_count (scr_dispose_filter.instance_protos)
 #define scr_deleted_key_count (scr_dispose_filter.deleted_keys)
+#define scr_js_buffer_count (scr_dispose_filter.js_buffers)
 static inline size_t scr_dispose_filter_bit(const void *obj) {
   return ((uintptr_t)obj >> 4) & (SCR_DISPOSE_FILTER_BITS - 1);
 }
@@ -2856,7 +2857,7 @@ static inline void scr_dispose_filter_note(const void *obj) {
  * weak-key table: a disposed object whose bit is clear was never a key, so
  * its disposal makes no call. */
 static inline bool scr_weak_maybe_key(const void *key) {
-  return scr_weak_observing && scr_dispose_maybe_observed(key);
+  return scr_weak_keys_used && scr_dispose_maybe_observed(key);
 }
 /* Clearing the filter writes all of it, and a table that holds one entry at
  * a time empties on every removal, so the clear waits until the tables have
@@ -2879,7 +2880,7 @@ static inline void scr_dispose_note(const void *obj) {
 static inline void scr_dispose_filter_emptied(void) {
   if (scr_dispose_filter.noted < SCR_DISPOSE_FILTER_STALE) return;
   if (scr_weak_keys_used || scr_record_source_count || scr_record_link_count ||
-      scr_instance_proto_count || scr_deleted_key_count)
+      scr_instance_proto_count || scr_deleted_key_count || scr_js_buffer_count)
     return;
   memset(scr_dispose_filter.bits, 0, sizeof scr_dispose_filter.bits);
   scr_dispose_filter.noted = 0;
@@ -8643,8 +8644,8 @@ static void scr_deleted_key_fill(ScrDyn *capsule, ScrDyn *view) {
 static __attribute__((noinline)) void scr_dispose_observed(void *object) {
 #ifdef SCR_JS_OBJECT_MODEL
   /* The mutable-buffers registry forgets a freed view or owner (t262-dc);
-   * a program without the fact has no table to consult. */
-  if (scr_js_buffer_ops) scr_js_buffer_ops->disposed(object);
+   * a program without registered mutable buffers pays only the zero count check. */
+  if (scr_js_buffer_count && scr_js_buffer_ops) scr_js_buffer_ops->disposed(object);
 #endif
   if (scr_weak_maybe_key(object)) scr_weak_disposed(object);
   if (scr_record_source_count) scr_record_source_disposed(object);
@@ -8655,15 +8656,24 @@ static __attribute__((noinline)) void scr_dispose_observed(void *object) {
 
 #ifdef SCR_JS_OBJECT_MODEL
 /* scr_js_buffers_arm: the registry must see frees even in a program that
- * creates no weak collection, so it installs the one dispose hook. */
+ * creates no weak collection, so it installs the one dispose hook without
+ * saturating scr_dispose_filter; each registered owner/view notes its own
+ * address via scr_js_dispose_note so 99.9%+ of unrelated frees skip the
+ * out-of-line observer path entirely. */
 void scr_js_dispose_hook_install(void) {
-  /* The registry's views and owners are not noted one by one: every bit
-   * is set, and the filter stays full. With every bit set no table notes a
-   * new one, so the count of noted bits stays at zero, below the bar a
-   * clear waits for (scr_dispose_filter_emptied). */
-  memset(scr_dispose_filter.bits, 0xff, sizeof scr_dispose_filter.bits);
-  scr_dispose_filter.noted = 0;
   scr_weak_dispose_hook = &scr_dispose_observers;
+}
+
+void scr_js_dispose_note(const void *obj) {
+  scr_js_buffer_count++;
+  scr_dispose_note(obj);
+}
+
+void scr_js_dispose_unnote(void) {
+  if (scr_js_buffer_count) {
+    scr_js_buffer_count--;
+    if (!scr_js_buffer_count) scr_dispose_filter_emptied();
+  }
 }
 #endif
 

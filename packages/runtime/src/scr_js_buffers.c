@@ -113,6 +113,7 @@ static ScrJsBufferOwner *scr_js_buffer_owner_state(ScrBytes *owner, bool create)
   *entry = (ScrJsBufferOwner){0};
   entry->owner = owner;
   entry->capacity = (size_t)scr_bytes_byte_len(owner);
+  scr_js_dispose_note(owner);
   return entry;
 }
 
@@ -165,6 +166,7 @@ static ScrJsBufferViewSlot *scr_js_buffer_view_slot(const ScrBytes *view, bool c
   if (entry->view != SCR_JS_BUFFER_TOMBSTONE) scr_js_buffer_views_used++;
   entry->view = (ScrBytes *)view;
   entry->node = NULL;
+  scr_js_dispose_note(view);
   return entry;
 }
 
@@ -200,6 +202,7 @@ static void scr_js_buffer_view_forget(const ScrBytes *view) {
   if (!slot) return;
   slot->node = NULL;
   slot->view = SCR_JS_BUFFER_TOMBSTONE;
+  scr_js_dispose_unnote();
 }
 
 /* ── the lengths ─────────────────────────────────────────────────────── */
@@ -273,6 +276,7 @@ static void scr_js_buffer_owner_forget(ScrBytes *owner) {
     }
     entry->views = NULL;
     entry->owner = SCR_JS_BUFFER_TOMBSTONE;
+    scr_js_dispose_unnote();
     return;
   }
 }

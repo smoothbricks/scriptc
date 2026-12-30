@@ -14,7 +14,10 @@ import { everyExprChild, everyStmtChild, mapExprChildren, mapStmtChildren } from
  * a module lowered in memory and on one read back from its artifact.
  * Functions without a repeated node are kept as they are; the input is
  * never mutated. */
+const unsharedModules = new WeakSet<IrModule>();
+
 export function unshareNodes(mod: IrModule): IrModule {
+  if (unsharedModules.has(mod)) return mod;
   const seenExpr = new Set<IrExpr>();
   const seenStmt = new Set<IrStmt>();
   const repeatedExpr = new Set<IrExpr>();
@@ -43,7 +46,10 @@ export function unshareNodes(mod: IrModule): IrModule {
     current = fn;
     for (const node of fn.body) findStmt(node);
   }
-  if (affected.size === 0) return mod;
+  if (affected.size === 0) {
+    unsharedModules.add(mod);
+    return mod;
+  }
   // Rebuilding a function copies every node that has children; a repeated
   // childless node gets its own shallow copy at each of its sites there.
   // Both kinds of copy keep sharing the type and location objects.
@@ -55,12 +61,14 @@ export function unshareNodes(mod: IrModule): IrModule {
     const copy = mapStmtChildren(node, expr, stmt);
     return copy !== node || !repeatedStmt.has(node) ? copy : copyChildlessStmt(node);
   };
-  return {
+  const result: IrModule = {
     ...mod,
     functions: mod.functions.map((fn) =>
       affected.has(fn) ? { ...fn, body: fn.body.map(stmt) } : fn,
     ),
   };
+  unsharedModules.add(result);
+  return result;
 }
 
 /** A shallow copy of a node that mapExprChildren returns unchanged. Each
