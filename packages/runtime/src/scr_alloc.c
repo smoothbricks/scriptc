@@ -14,6 +14,125 @@
 #include <errno.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
+#elif defined(__APPLE__) && !defined(SCR_HEAP_SANITIZER)
+#include <malloc/malloc.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+#if defined(__APPLE__) && !defined(SCR_HEAP_SANITIZER)
+/* Large blocks on Darwin (>= 256 KiB) go straight to anonymous mmap/munmap
+ * with a 16-byte header so freed buffers return physical pages immediately
+ * instead of accumulating in macOS xzone MALLOC_REALLOC/MALLOC_LARGE empty
+ * regions and swap. malloc_size(p) is O(1) and returns > 0 for every malloc
+ * pointer and 0 for every mmap pointer. */
+#define SCR_APPLE_MMAP_THRESHOLD ((size_t)256 << 10)
+#define SCR_APPLE_MMAP_HDR ((size_t)16)
+#define SCR_APPLE_MMAP_MAGIC ((uint64_t)0x5343524d4d415031ULL)
+
+typedef struct {
+  size_t map_len;
+  uint64_t magic;
+} ScrAppleMmapHdr;
+
+_Static_assert(sizeof(ScrAppleMmapHdr) == SCR_APPLE_MMAP_HDR, "16-byte alignment");
+
+static inline size_t scr_apple_page_size(void) {
+  static size_t cached;
+  size_t pg = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+  if (pg == 0) {
+    long sys_pg = sysconf(_SC_PAGESIZE);
+    pg = sys_pg > 0 ? (size_t)sys_pg : (size_t)16384;
+    __atomic_store_n(&cached, pg, __ATOMIC_RELAXED);
+  }
+  return pg;
+}
+
+static inline bool scr_apple_is_mmap_ptr(const void *p, ScrAppleMmapHdr *out_hdr) {
+  if (!p || malloc_size(p) != 0) return false;
+  if (((uintptr_t)p & 0xfffu) != SCR_APPLE_MMAP_HDR) return false;
+  const ScrAppleMmapHdr *hdr = (const ScrAppleMmapHdr *)((const char *)p - SCR_APPLE_MMAP_HDR);
+  if (hdr->magic != SCR_APPLE_MMAP_MAGIC || hdr->map_len < 4096) return false;
+  if (out_hdr) *out_hdr = *hdr;
+  return true;
+}
+
+static void *scr_apple_mmap_alloc(size_t n) {
+  if (n > SIZE_MAX - SCR_APPLE_MMAP_HDR - 65536) return NULL;
+  size_t pg = scr_apple_page_size();
+  size_t map_len = (n + SCR_APPLE_MMAP_HDR + pg - 1) & ~(pg - 1);
+  void *base = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (base == MAP_FAILED) return NULL;
+  ScrAppleMmapHdr *hdr = (ScrAppleMmapHdr *)base;
+  hdr->map_len = map_len;
+  hdr->magic = SCR_APPLE_MMAP_MAGIC;
+  return (char *)base + SCR_APPLE_MMAP_HDR;
+}
+
+void *scr_sys_alloc(size_t n) {
+  if (n >= SCR_APPLE_MMAP_THRESHOLD) return scr_apple_mmap_alloc(n);
+  return malloc(n);
+}
+
+void *scr_sys_calloc(size_t n) {
+  /* Anonymous mmap pages are already zero-filled by the kernel. */
+  if (n >= SCR_APPLE_MMAP_THRESHOLD) return scr_apple_mmap_alloc(n);
+  return calloc(1, n);
+}
+
+void scr_sys_free(void *p) {
+  if (!p) return;
+  ScrAppleMmapHdr hdr;
+  if (scr_apple_is_mmap_ptr(p, &hdr)) {
+    char *base = (char *)p - SCR_APPLE_MMAP_HDR;
+    ((ScrAppleMmapHdr *)base)->magic = 0;
+    (void)munmap(base, hdr.map_len);
+    return;
+  }
+  free(p);
+}
+
+size_t scr_sys_usable_size(const void *p) {
+  if (!p) return 0;
+  size_t ms = malloc_size(p);
+  if (ms != 0) return ms;
+  ScrAppleMmapHdr hdr;
+  if (scr_apple_is_mmap_ptr(p, &hdr)) return hdr.map_len - SCR_APPLE_MMAP_HDR;
+  return 0;
+}
+
+void *scr_sys_realloc(void *p, size_t n) {
+  if (!p) return scr_sys_alloc(n);
+  if (n == 0) {
+    scr_sys_free(p);
+    return NULL;
+  }
+  ScrAppleMmapHdr hdr;
+  if (scr_apple_is_mmap_ptr(p, &hdr)) {
+    size_t usable = hdr.map_len - SCR_APPLE_MMAP_HDR;
+    if (n <= usable && n >= SCR_APPLE_MMAP_THRESHOLD / 2 && n >= usable / 2) return p;
+    void *q = scr_sys_alloc(n);
+    if (!q) return NULL;
+    memcpy(q, p, usable < n ? usable : n);
+    char *base = (char *)p - SCR_APPLE_MMAP_HDR;
+    ((ScrAppleMmapHdr *)base)->magic = 0;
+    (void)munmap(base, hdr.map_len);
+    return q;
+  }
+  if (n >= SCR_APPLE_MMAP_THRESHOLD) {
+    size_t old_sz = malloc_size(p);
+    void *q = scr_apple_mmap_alloc(n);
+    if (!q) return NULL;
+    if (old_sz > 0) memcpy(q, p, old_sz < n ? old_sz : n);
+    free(p);
+    return q;
+  }
+  return realloc(p, n);
+}
+#endif
+
+#if (defined(__linux__) && defined(MADV_DONTNEED)) || defined(__APPLE__)
+#define SCR_SA_CAN_RETURN_PAGES 1
 #endif
 
 /* Defined in every build: the emitted fast paths read it (see the layout
@@ -1199,6 +1318,9 @@ static size_t scr_sa_dirty_chunks; /* chunks of the dirty free runs */
 static void scr_sa_pages_return(char *lo, char *hi) {
 #if defined(__linux__) && defined(MADV_DONTNEED)
   if (hi > lo) (void)madvise(lo, (size_t)(hi - lo), MADV_DONTNEED);
+#elif defined(__APPLE__)
+  if (hi > lo)
+    (void)mmap(lo, (size_t)(hi - lo), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
 #else
   if (hi > lo) memset(lo, 0, (size_t)(hi - lo));
 #endif
@@ -1341,7 +1463,7 @@ static void scr_sa_large_stats(size_t *held, size_t *idle) {
  * block's first page (which keeps the free-list link). */
 static void scr_sa_runs_trim(void);
 static void scr_sa_large_trim(void) {
-#if defined(__linux__) && defined(MADV_DONTNEED)
+#ifdef SCR_SA_CAN_RETURN_PAGES
   scr_sa_runs_trim();
   if (!scr_sa.span) return;
   ScrSaLarge *l = &scr_sa_large[SCR_SA_ARENA_NOW];
@@ -1383,7 +1505,7 @@ static size_t scr_sa_class_chunks(unsigned c, uint32_t *out) {
   return n;
 }
 
-#if defined(__linux__) && defined(MADV_DONTNEED)
+#ifdef SCR_SA_CAN_RETURN_PAGES
 /* The free blocks of class c, marked in one bitmap per chunk of the class
  * (`chunks`, in address order): a block's bit is word (slot * words + k / 64)
  * for its index k in its chunk. Shared by the exit trim and scr_heap_trim. */
@@ -1485,7 +1607,7 @@ static size_t scr_sa_marks_return(ScrSaMarks *m, unsigned c, char *top, size_t p
       }
       if (empty && !run) run = (char *)pg;
       if (!empty && run) {
-        (void)madvise(run, (size_t)((char *)pg - run), MADV_DONTNEED);
+        scr_sa_pages_return(run, (char *)pg);
         returned += (size_t)((char *)pg - run);
         /* Blocks wholly inside the returned pages leave the free list. */
         char *lo = start + ((size_t)(run - start) + sz - 1) / sz * sz;
@@ -2700,7 +2822,7 @@ void scr_sa_free_foreign(void *p) {
 #ifdef SCR_SA_TRIM
   if (scr_sa_keep) (void)scr_sa_keep_remove(scr_sa_keep, p);
 #endif
-  free(p);
+  scr_sys_free(p);
 }
 #else
 static bool scr_sa_refused;
@@ -2734,7 +2856,7 @@ void scr_sa_free_foreign(void *p) {
     }
     return;
   }
-  free(p);
+  scr_sys_free(p);
 }
 #endif /* SCR_WORKERS */
 
@@ -2861,7 +2983,7 @@ __attribute__((cold, noinline)) void *scr_sa_slow(size_t n, bool zero) {
     scr_sa.bump[c] = p;
   }
   /* Large or zero-sized, an exhausted window, or no reservation. */
-  void *q = zero ? calloc(1, n) : malloc(n);
+  void *q = zero ? scr_sys_calloc(n) : scr_sys_alloc(n);
   if (n > SCR_SA_MAX) {
     SCR_SA_LARGE_NOTE(q, n);
     SCR_SA_THREAD_LARGE_NOTE();
@@ -2889,7 +3011,7 @@ static void *scr_sa_large_take(size_t n, bool zero) {
     if (zero) memset(b, 0, n);
     return b;
   }
-#if defined(__linux__) && defined(MADV_DONTNEED)
+#ifdef SCR_SA_CAN_RETURN_PAGES
   if ((b = l->trimmed[c]) != NULL) {
     /* The whole pages after the block's first page went back and read as
      * zero (scr_sa_large_trim); the parts of its first and last pages kept
@@ -3128,7 +3250,7 @@ void *scr_mem_realloc_ref(void *p, size_t n) {
 #ifdef SCR_SA_TRIM
     bool kept = scr_sa_keep && scr_sa_keep_remove(scr_sa_keep, p);
 #endif
-    void *q = realloc(p, n);
+    void *q = scr_sys_realloc(p, n);
     if (n > SCR_SA_MAX) SCR_SA_LARGE_NOTE(q, n);
 #ifdef SCR_SA_TRIM
     if (kept) scr_sa_keep_note_system(q ? q : p); /* a failed realloc leaves p */
@@ -3153,11 +3275,7 @@ size_t scr_mem_block_size(const void *p) {
     if (e & SCR_SA_LARGE_TAG) return scr_sa_large_bytes(p, e);
     if (e) return scr_sa_class_size(e & 0xff);
   }
-#if defined(__GLIBC__)
-  return malloc_usable_size((void *)p);
-#else
-  return 0;
-#endif
+  return scr_sys_usable_size(p);
 }
 
 void *scr_mem_realloc(void *p, size_t n) {
@@ -3188,7 +3306,7 @@ void *scr_mem_realloc(void *p, size_t n) {
 #ifdef SCR_SA_TRIM
     bool kept = scr_sa_keep && scr_sa_keep_remove(scr_sa_keep, p);
 #endif
-    void *q = realloc(p, n);
+    void *q = scr_sys_realloc(p, n);
     if (n > SCR_SA_MAX) SCR_SA_LARGE_NOTE(q, n);
 #ifdef SCR_SA_TRIM
     if (kept) scr_sa_keep_note_system(q ? q : p); /* a failed realloc leaves p */
@@ -3205,7 +3323,7 @@ void *scr_mem_realloc(void *p, size_t n) {
 }
 #else
 void *scr_mem_realloc(void *p, size_t n) {
-  void *q = realloc(p, n);
+  void *q = scr_sys_realloc(p, n);
   /* Realloc moved (or ended) the block, and the library audit lane's
    * registry follows it; a failed request leaves p live and registered. */
   if (q != NULL || n == 0) {
@@ -3217,20 +3335,13 @@ void *scr_mem_realloc(void *p, size_t n) {
 /* Without the small object allocator every block is a reference block, so the
  * reference twin shares the plain path, audit registry included. */
 void *scr_mem_realloc_ref(void *p, size_t n) { return scr_mem_realloc(p, n); }
-size_t scr_mem_block_size(const void *p) {
-#if defined(__GLIBC__)
-  return malloc_usable_size((void *)p);
-#else
-  (void)p;
-  return 0;
-#endif
-}
+size_t scr_mem_block_size(const void *p) { return scr_sys_usable_size(p); }
 #ifdef SCR_WORKERS
 void scr_sa_thread_park(void) {}
 void scr_sa_wait_trims(void) {}
 void scr_sa_thread_shares(void) {}
 void scr_sa_loop_waiting(bool waiting) { (void)waiting; }
-void scr_sa_free_foreign(void *p) { free(p); }
+void scr_sa_free_foreign(void *p) { scr_sys_free(p); }
 #endif
 #endif
 
@@ -3313,6 +3424,9 @@ void scr_mem_release_ahead(void *lo, void *hi) {
 #endif
 #if defined(__linux__) && defined(MADV_DONTNEED)
   if ((char *)hi > (char *)lo) (void)madvise(lo, (size_t)((char *)hi - (char *)lo), MADV_DONTNEED);
+#elif defined(__APPLE__)
+  if ((char *)hi > (char *)lo)
+    (void)mmap(lo, (size_t)((char *)hi - (char *)lo), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
 #else
   (void)lo;
   (void)hi;
@@ -3525,14 +3639,15 @@ void scr_heap_stats(double *total, double *used) {
 #if defined(__GLIBC__) && !defined(SCR_HEAP_SANITIZER)
 #include <malloc.h>
 #endif
-#if SCR_SMALL_ALLOC && !defined(SCR_WORKERS) && defined(__linux__) && defined(MADV_DONTNEED)
+#if SCR_SMALL_ALLOC && !defined(SCR_WORKERS) && defined(SCR_SA_CAN_RETURN_PAGES)
 #include <sys/mman.h>
 #include <unistd.h>
 
 /* Returns the pages of class c below its frontier that hold only free
- * blocks (MADV_DONTNEED), and relinks the class's other free blocks in
- * address order. A block wholly inside a returned page leaves the free list:
- * the class carves new blocks past its frontier instead. */
+ * blocks (MADV_DONTNEED on Linux, MAP_FIXED anonymous remap on Darwin), and
+ * relinks the class's other free blocks in address order. A block wholly
+ * inside a returned page leaves the free list: the class carves new blocks
+ * past its frontier instead. */
 static void scr_sa_return_free_pages(unsigned c, size_t page) {
   size_t sz = scr_sa_class_size(c);
   char *top = scr_sa.bump[c];
@@ -3558,7 +3673,7 @@ void scr_heap_trim(void) {
     scr_sa_trim();
     return;
   }
-#elif SCR_SMALL_ALLOC && !defined(SCR_WORKERS) && defined(__linux__) && defined(MADV_DONTNEED)
+#elif SCR_SMALL_ALLOC && !defined(SCR_WORKERS) && defined(SCR_SA_CAN_RETURN_PAGES)
   if (scr_sa.span) {
     long page = sysconf(_SC_PAGESIZE);
     for (unsigned c = 0; c < SCR_SA_NCLASS; c++)

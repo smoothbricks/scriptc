@@ -686,6 +686,8 @@ export declare function posixShmCreateAnon(byteLength: Int32): NoThrow<SharedMem
 export declare function posixMmapShared(fd: SharedMemFd, byteLength: Int32): MmapSharedView;
 /** Detaches `view` and every derived view (`subarray`, `DataView`, TypedArray over `.buffer`), then unmaps the underlying `MAP_SHARED` region. Returns `0` or `-errno`. */
 export declare function posixMunmapShared(view: MmapSharedView): NoThrow<Int32>;
+/** Maps a regular file at `path` read-only (`PROT_READ, MAP_PRIVATE`) and closes the file descriptor immediately. The mapping is unmapped automatically when the returned `Uint8Array` and all views derived from it are released. Returns a 0-length `Uint8Array` on empty file or failure. */
+export declare function posixMmapReadOnly(path: string): Uint8Array;
 
 /** Spawns `program` with NUL-separated `argvNul`/`envNul` (`envCount < 0` inherits synchronized snapshot of parent `environ`), explicitly clearing `FD_CLOEXEC` only on `inheritFds[0..inheritCount)`, configuring stdio per `POSIX_STDIO_*`, and writing `[stdinWriteFd, stdoutReadFd, stderrReadFd]` (or `[-1, -1, -1]`) into `outStdio3`. Returns `ChildPid` or `-errno`. */
 export declare function posixSpawnInheriting(

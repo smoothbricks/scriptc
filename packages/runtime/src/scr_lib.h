@@ -1122,6 +1122,7 @@ double scr_posix_poll_fds(ScrBytes *fds, ScrBytes *events, ScrBytes *out_revents
 double scr_posix_shm_create_anon(double byte_length);
 ScrBytes *scr_posix_mmap_shared(double fd, double byte_length);
 double scr_posix_munmap_shared(ScrBytes *view);
+ScrBytes *scr_posix_mmap_readonly(ScrStr *path);
 double scr_posix_spawn_inheriting(ScrStr *program, ScrBytes *argv_nul, double argv_count,
                                   ScrBytes *env_nul, double env_count, ScrBytes *inherit_fds,
                                   double inherit_count, double stdio_mode,

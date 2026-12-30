@@ -81,7 +81,7 @@ typedef struct ScrBytes {
   struct ScrBytes *backing;
   bool is_buffer; /* Buffer brand belongs to the view, not its backing. */
   bool is_data_view; /* DataView is distinct from a numeric typed array. */
-  bool external; /* Root aliases foreign memory; releasing it never frees data. */
+  uint8_t external; /* 0 = owned heap, 1 = foreign/external, 2 = owned read-only mmap (munmap on release). */
   bool untransferable; /* A Buffer pool slab: its ArrayBuffer cannot be transferred. */
   /* The cycle collector's last trace of `properties` from the one checked
    * value that held this view (see scr_dyn_trace_v). In padding, so the
@@ -232,6 +232,10 @@ void scr_ffi_borrow_detach(uint32_t family, uint64_t owner);
  * Derived views (subarray, DataView, TypedArray over .buffer) join the
  * mapping's borrow family and are detached together before munmap(). +1. */
 ScrBytes *scr_bytes_mmap_view(void *data, size_t len);
+/* Owned read-only mmap view (@scriptc/experimental posixMmapReadOnly):
+ * automatically munmap(data, len) when its reference count (including all
+ * derived subarray/DataView views) reaches zero. +1. */
+ScrBytes *scr_bytes_from_readonly_mmap(void *data, size_t len);
 /* Validates an mmap root view without detaching it yet.
  * Returns 1 when a live mapping is registered (*addr_out and *len_out populated),
  * 0 when already detached/empty, or -1 if `view` is not a valid mmap root. */

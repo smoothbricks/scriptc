@@ -682,6 +682,32 @@ static inline void *scr_sa_take(size_t n, bool zero, bool ref) {
   return ref ? scr_sa_slow_ref(n, zero) : scr_sa_slow(n, zero);
 }
 
+#if defined(__APPLE__) && !defined(SCR_HEAP_SANITIZER)
+/* System-backed allocations >= 256 KiB on Darwin use anonymous mmap/munmap so
+ * macOS xzone does not retain freed multi-MiB MALLOC_LARGE/MALLOC_REALLOC
+ * regions in dirty/swapped memory. malloc_size(p) == 0 identifies mmap blocks
+ * in O(1), so scr_sys_free / scr_sys_realloc safely accept plain malloc pointers
+ * too (e.g. buffers adopted by scr_bytes_take_data). */
+void *scr_sys_alloc(size_t n);
+void *scr_sys_calloc(size_t n);
+void *scr_sys_realloc(void *p, size_t n);
+void scr_sys_free(void *p);
+size_t scr_sys_usable_size(const void *p);
+#else
+static inline void *scr_sys_alloc(size_t n) { return malloc(n); }
+static inline void *scr_sys_calloc(size_t n) { return calloc(1, n); }
+static inline void *scr_sys_realloc(void *p, size_t n) { return realloc(p, n); }
+static inline void scr_sys_free(void *p) { free(p); }
+static inline size_t scr_sys_usable_size(const void *p) {
+#if defined(__GLIBC__)
+  return malloc_usable_size((void *)p);
+#else
+  (void)p;
+  return 0;
+#endif
+}
+#endif
+
 static inline void *scr_mem_alloc(size_t n) { return scr_sa_take(n, false, false); }
 static inline void *scr_mem_calloc(size_t n) { return scr_sa_take(n, true, false); }
 /* Blocks a 32-bit reference may name: strings with their characters, class
@@ -743,19 +769,39 @@ void scr_library_heap_note_free(void *p);
 #define SCR_LIBRARY_HEAP_ALLOC(p) ((void)(p))
 #define SCR_LIBRARY_HEAP_FREE(p) ((void)(p))
 #endif
+#if defined(__APPLE__) && !defined(SCR_HEAP_SANITIZER)
+void *scr_sys_alloc(size_t n);
+void *scr_sys_calloc(size_t n);
+void *scr_sys_realloc(void *p, size_t n);
+void scr_sys_free(void *p);
+size_t scr_sys_usable_size(const void *p);
+#else
+static inline void *scr_sys_alloc(size_t n) { return malloc(n); }
+static inline void *scr_sys_calloc(size_t n) { return calloc(1, n); }
+static inline void *scr_sys_realloc(void *p, size_t n) { return realloc(p, n); }
+static inline void scr_sys_free(void *p) { free(p); }
+static inline size_t scr_sys_usable_size(const void *p) {
+#if defined(__GLIBC__)
+  return malloc_usable_size((void *)p);
+#else
+  (void)p;
+  return 0;
+#endif
+}
+#endif
 static inline void *scr_mem_alloc(size_t n) {
-  void *p = malloc(n);
+  void *p = scr_sys_alloc(n);
   SCR_LIBRARY_HEAP_ALLOC(p);
   return p;
 }
 static inline void *scr_mem_calloc(size_t n) {
-  void *p = calloc(1, n);
+  void *p = scr_sys_calloc(n);
   SCR_LIBRARY_HEAP_ALLOC(p);
   return p;
 }
 static inline void scr_mem_free(void *p) {
   SCR_LIBRARY_HEAP_FREE(p);
-  free(p);
+  scr_sys_free(p);
 }
 /* Without the small object allocator every block is a reference block, so the
  * reference twins are the plain path, audit hooks included. */

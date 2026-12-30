@@ -341,6 +341,9 @@ export function posixMmapShared(_fd, _byteLength) {
 export function posixMunmapShared(_view) {
   return noPosixIntrinsic("posixMunmapShared");
 }
+export function posixMmapReadOnly(_path) {
+  return noPosixIntrinsic("posixMmapReadOnly");
+}
 export function posixSpawnInheriting(
   _program,
   _argvNul,

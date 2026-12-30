@@ -19740,6 +19740,9 @@ ScrBytes *scr_posix_mmap_shared(double fd, double byte_length) {
   (void)fd; (void)byte_length; return scr_bytes_from_ptr(0, 0);
 }
 double scr_posix_munmap_shared(ScrBytes *view) { (void)view; return -(double)ENOSYS; }
+ScrBytes *scr_posix_mmap_readonly(ScrStr *path) {
+  (void)path; return scr_bytes_from_ptr(0, 0);
+}
 double scr_posix_spawn_inheriting(ScrStr *program, ScrBytes *argv_nul, double argv_count,
                                   ScrBytes *env_nul, double env_count, ScrBytes *inherit_fds,
                                   double inherit_count, double stdio_mode,
@@ -21667,6 +21670,35 @@ double scr_posix_munmap_shared(ScrBytes *view) {
   if (munmap(ptr, len) != 0) return -(double)errno;
   scr_bytes_mmap_commit_detach(ptr);
   return 0.0;
+}
+
+ScrBytes *scr_posix_mmap_readonly(ScrStr *path) {
+  if (!scr_posix_path_valid(path)) return scr_bytes_from_ptr(0, 0);
+  int fd;
+  do {
+    fd = open(path->data, O_RDONLY | O_CLOEXEC);
+  } while (fd < 0 && errno == EINTR);
+  if (fd < 0) return scr_bytes_from_ptr(0, 0);
+  struct stat st;
+  int st_rc;
+  do {
+    st_rc = fstat(fd, &st);
+  } while (st_rc < 0 && errno == EINTR);
+  if (st_rc != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+      (uint64_t)st.st_size > ((uint64_t)1ULL << 48)) {
+    close(fd);
+    return scr_bytes_from_ptr(0, 0);
+  }
+  size_t byte_length = (size_t)st.st_size;
+  void *ptr = mmap(NULL, byte_length, PROT_READ, MAP_PRIVATE, fd, 0);
+  close(fd);
+  if (ptr == MAP_FAILED) return scr_bytes_from_ptr(0, 0);
+  ScrBytes *view = scr_bytes_from_readonly_mmap(ptr, byte_length);
+  if (!view) {
+    (void)munmap(ptr, byte_length);
+    return scr_bytes_from_ptr(0, 0);
+  }
+  return view;
 }
 
 double scr_posix_spawn_inheriting(ScrStr *program, ScrBytes *argv_nul, double argv_count_d,

@@ -66,6 +66,7 @@ export function llvmQuoted(text: string): string {
  * never end the comment and introduce an instruction. Lines without a
  * comment, and `;` inside quoted string constants, are unchanged. */
 export function sanitizeLlvmComments(line: string): string {
+  if (line.indexOf(";") < 0) return line;
   let quoted = false;
   for (let index = 0; index < line.length; index++) {
     const char = line[index]!;
@@ -97,5 +98,5 @@ export function commentText(text: string): string {
       start = i + 1;
     }
   }
-  return out + text.slice(start);
+  return start === 0 ? text : out + text.slice(start);
 }

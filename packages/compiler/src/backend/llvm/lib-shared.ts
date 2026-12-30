@@ -936,6 +936,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "posix.shmCreateAnon": "scr_posix_shm_create_anon",
   "posix.mmapShared": "scr_posix_mmap_shared",
   "posix.munmapShared": "scr_posix_munmap_shared",
+  "posix.mmapReadOnly": "scr_posix_mmap_readonly",
   "posix.spawnInheriting": "scr_posix_spawn_inheriting",
   "posix.waitpidNonblock": "scr_posix_waitpid_nonblock",
   "posix.waitPidExit": "scr_posix_wait_pid_exit",

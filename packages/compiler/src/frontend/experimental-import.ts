@@ -147,6 +147,7 @@ export type ExperimentalMember =
   | "posixShmCreateAnon"
   | "posixMmapShared"
   | "posixMunmapShared"
+  | "posixMmapReadOnly"
   | "posixSpawnInheriting"
   | "posixWaitpidNonblock"
   | "posixWaitPidExit"
@@ -343,6 +344,7 @@ const EXPERIMENTAL_MEMBERS: ReadonlyMap<string, ExperimentalMember> = new Map<
       "posixShmCreateAnon",
       "posixMmapShared",
       "posixMunmapShared",
+      "posixMmapReadOnly",
       "posixSpawnInheriting",
       "posixWaitpidNonblock",
       "posixWaitPidExit",

@@ -18,6 +18,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(__wasm__) && !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #elif defined(__ARM_NEON) && defined(__aarch64__)
@@ -408,13 +411,13 @@ scr_bytes_own_ex(uint8_t *data, size_t len, ScrBytesElem elem, size_t held, bool
   if (!data && len) scr_trap("scriptc: NULL owned byte storage\n");
   ScrBytes *b = malloc(sizeof(ScrBytes));
   if (!b) {
-    if (free_on_fail) free(data);
+    if (free_on_fail) scr_sys_free(data);
     SCR_OOM_RET(NULL);
   }
   b->rc = 1;
   b->len = len;
   b->elem = elem;
-  b->data = data ? data : malloc(1);
+  b->data = data ? data : scr_sys_alloc(1);
   if (!b->data) {
     free(b);
     SCR_OOM_RET(NULL);
@@ -457,7 +460,7 @@ ScrBytes *scr_bytes_take_mapped(uint8_t *data, size_t len) {
 static ScrBytes *scr_bytes_alloc_private(ScrBytesElem elem, size_t len) {
   size_t width = scr_bytes_elem_size(elem);
   if (len > SIZE_MAX / width) SCR_OOM_RET(NULL);
-  uint8_t *data = malloc(len ? len * width : 1);
+  uint8_t *data = scr_sys_alloc(len ? len * width : 1);
   if (!data) SCR_OOM_RET(NULL);
   return scr_bytes_own(data, len, elem, len * width);
 }
@@ -465,7 +468,7 @@ static ScrBytes *scr_bytes_alloc_private(ScrBytesElem elem, size_t len) {
 static ScrBytes *scr_bytes_alloc(ScrBytesElem elem, size_t len) {
   size_t width = scr_bytes_elem_size(elem);
   if (len > SIZE_MAX / width) SCR_OOM_RET(NULL);
-  uint8_t *data = calloc(len ? len : 1, width);
+  uint8_t *data = scr_sys_calloc(len ? len * width : width);
   if (!data) SCR_OOM_RET(NULL);
   return scr_bytes_own(data, len, elem, len * width);
 }
@@ -485,9 +488,9 @@ ScrBytes *scr_bytes_from_external(void *data, size_t length) {
   /* Keep the owned empty allocation for NULL/zero-length views: existing
    * view operations may add zero to the data pointer. */
   if (data) {
-    free(b->data);
+    scr_sys_free(b->data);
     b->data = data;
-    b->external = true;
+    b->external = 1;
   }
   b->len = length;
   scr_bytes_set_held(b, 0);
@@ -733,6 +736,14 @@ ScrBytes *scr_bytes_mmap_view(void *data, size_t len) {
   return view;
 }
 
+ScrBytes *scr_bytes_from_readonly_mmap(void *data, size_t len) {
+  if (!data || len == 0) return scr_bytes_alloc_external_root(0, 0);
+  ScrBytes *view = scr_bytes_alloc_external_root((uint64_t)(uintptr_t)data, len);
+  if (!view) return NULL;
+  view->external = 2; /* owned read-only mmap: munmap on rc == 0 */
+  return view;
+}
+
 int scr_bytes_mmap_lookup(const ScrBytes *view, void **addr_out, size_t *len_out) {
   if (!view || !view->external || view->backing != NULL || view->elem != SCR_BYTES_U8) {
     return -1;
@@ -840,9 +851,13 @@ void scr_bytes_release(ScrBytes *b) {
       scr_bytes_release(b->backing); /* a view: data points into the owner */
     } else if (b->shared) {
       scr_shared_release(b->shared);
+    } else if (b->external == 2) {
+#if !defined(__wasm__) && !defined(_WIN32)
+      if (b->data && b->len > 0) (void)munmap(b->data, b->len);
+#endif
     } else if (!b->external) {
       scr_array_buffers_local -= scr_bytes_held(b);
-      free(b->data);
+      scr_sys_free(b->data);
     }
 #ifdef SCR_RC_AUDIT
     scr_live_bytes--;

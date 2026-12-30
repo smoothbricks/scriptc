@@ -17871,6 +17871,7 @@ const EXPERIMENTAL_POSIX_CALLS: ReadonlyMap<
   ["posixShmCreateAnon", { fn: "posix.shmCreateAnon", argTypes: [F64], result: F64 }],
   ["posixMmapShared", { fn: "posix.mmapShared", argTypes: [F64, F64], result: BYTES_U8 }],
   ["posixMunmapShared", { fn: "posix.munmapShared", argTypes: [BYTES_U8], result: F64 }],
+  ["posixMmapReadOnly", { fn: "posix.mmapReadOnly", argTypes: [STRING], result: BYTES_U8 }],
   [
     "posixSpawnInheriting",
     {

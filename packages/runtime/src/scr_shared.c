@@ -99,9 +99,9 @@ void scr_shared_release(ScrSharedBytes *storage) {
   scr_array_buffers_sub(true, storage->held);
 #if SCR_SHARED_MMAP
   if (storage->mapped) munmap(storage->data, storage->mapped);
-  else free(storage->data);
+  else scr_sys_free(storage->data);
 #else
-  free(storage->data);
+  scr_sys_free(storage->data);
 #endif
   free(storage);
 }
