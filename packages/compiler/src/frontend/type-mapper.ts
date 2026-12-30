@@ -509,6 +509,13 @@ export class ShapeRegistry {
   private readonly journalBorn = new Map<string, number>();
   /** The journal positions of each shape's changes, newest last. */
   private readonly journalChanges = new Map<string, number[]>();
+  /** Monotonic per-shape mutation counter so `journalTable().digest` can
+   * cache shape content digests across thousands of reused units. */
+  private readonly shapeVersions = new Map<string, number>();
+
+  private bumpShapeVersion(id: string): void {
+    this.shapeVersions.set(id, (this.shapeVersions.get(id) ?? 0) + 1);
+  }
 
   /** The interned shapes as a table a unit's record carries
    * (unit-journal.ts). An entry is one change the unit made, in the order it
@@ -546,6 +553,9 @@ export class ShapeRegistry {
         return null;
       }
     };
+    const digestCache = new Map<string, { version: number; digest: string }>();
+    let lastEntries: readonly string[] | null = null;
+    let lastOps: ShapeJournalOp[] | null = null;
     return {
       name: "shapes",
       size: () => this.journalLog.length,
@@ -558,10 +568,31 @@ export class ShapeRegistry {
         // check the state they were made on.
         const changes = this.journalChanges.get(key);
         if (changes !== undefined && changes[changes.length - 1]! >= before) return null;
-        return contentDigest(JSON.stringify(shape));
+        const version = this.shapeVersions.get(key) ?? 0;
+        const cached = digestCache.get(key);
+        if (cached !== undefined && cached.version === version) return cached.digest;
+        const digest = contentDigest(JSON.stringify(shape));
+        digestCache.set(key, { version, digest });
+        return digest;
       },
       holds: (entry) => this.journalHolds(JSON.parse(entry) as ShapeJournalOp),
-      agrees: (entries) => this.journalEntriesAgree(entries),
+      agrees: (entries) => {
+        if (entries.length === 0) {
+          lastEntries = null;
+          lastOps = null;
+          return true;
+        }
+        const ops = new Array<ShapeJournalOp>(entries.length);
+        for (let i = 0; i < entries.length; i++) ops[i] = JSON.parse(entries[i]!) as ShapeJournalOp;
+        if (!this.journalEntriesAgree(ops)) {
+          lastEntries = null;
+          lastOps = null;
+          return false;
+        }
+        lastEntries = entries;
+        lastOps = ops;
+        return true;
+      },
       entries: (from) => {
         const out: string[] = [];
         for (let at = from; at < this.journalLog.length; at++) {
@@ -572,9 +603,18 @@ export class ShapeRegistry {
         return out;
       },
       apply: (entries) => {
-        for (const entry of entries) this.journalApply(JSON.parse(entry) as ShapeJournalOp);
+        const cached = entries === lastEntries ? lastOps : null;
+        lastEntries = null;
+        lastOps = null;
+        for (let i = 0; i < entries.length; i++) {
+          this.journalApply(
+            cached !== null ? cached[i]! : (JSON.parse(entries[i]!) as ShapeJournalOp),
+          );
+        }
       },
       truncate: (from) => {
+        lastEntries = null;
+        lastOps = null;
         for (let at = this.journalLog.length - 1; at >= from; at--) this.journalLog[at]!.undo();
         this.journalLog.length = from;
       },
@@ -657,8 +697,8 @@ export class ShapeRegistry {
    * for that same shape; simulating the unit's own earlier ops avoids false
    * disagreements before `apply` runs, and allows already-interned shapes
    * whose observable `declaredOrder` matches what the unit saw. */
-  private journalEntriesAgree(entries: readonly string[]): boolean {
-    if (entries.length === 0) return true;
+  private journalEntriesAgree(ops: readonly ShapeJournalOp[]): boolean {
+    if (ops.length === 0) return true;
     const simByKey = new Map<string, string>();
     const simShape = new Map<
       string,
@@ -681,8 +721,8 @@ export class ShapeRegistry {
         fieldCount: shape.fields.length,
       };
     };
-    for (let i = 0; i < entries.length; i++) {
-      const op = JSON.parse(entries[i]!) as ShapeJournalOp;
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i]!;
       switch (op.k) {
         case "intern": {
           const existingId = simByKey.get(op.key) ?? this.byKey.get(op.key);
@@ -915,6 +955,7 @@ export class ShapeRegistry {
     if (previous === undefined || comparePriority(previous, priority) > 0) {
       shape.declaredOrder = this.withExtendedNames(shape.id, declaredOrder);
       this.declaredOrderPriority.set(shape.id, priority);
+      this.bumpShapeVersion(shape.id);
     }
     this.journalChange(
       shape.id,
@@ -934,6 +975,7 @@ export class ShapeRegistry {
         else shape.declaredOrder = previousOrder;
         if (previous === undefined) this.declaredOrderPriority.delete(shape.id);
         else this.declaredOrderPriority.set(shape.id, previous);
+        this.bumpShapeVersion(shape.id);
         this.forgetJournal(shape.id);
       },
     );
@@ -953,6 +995,7 @@ export class ShapeRegistry {
       if (!shape) continue;
       shape.declaredOrder = this.withExtendedNames(shapeId, best.order);
       this.declaredOrderPriority.set(shapeId, best.priority);
+      this.bumpShapeVersion(shapeId);
     }
     for (const finalize of this.derivedDeclaredOrderFinalizers) finalize();
   }
@@ -984,7 +1027,10 @@ export class ShapeRegistry {
       // still obeys first-writer-wins.
       if (shape?.declaredOrder !== originalOrder) return;
       const next = order();
-      if (next !== undefined) shape.declaredOrder = this.withExtendedNames(shape.id, next);
+      if (next !== undefined) {
+        shape.declaredOrder = this.withExtendedNames(shape.id, next);
+        this.bumpShapeVersion(shape.id);
+      }
     };
   }
 
@@ -1122,6 +1168,7 @@ export class ShapeRegistry {
       const shape = this.byId.get(id)!;
       shape.fields = fields;
       if (indexValue) shape.indexValue = indexValue;
+      this.bumpShapeVersion(id);
       this.adoptDeclaredOrder(shape, declaredOrder);
       this.pendingRec.delete(id);
       this.revision++;
@@ -1223,6 +1270,7 @@ export class ShapeRegistry {
             this.declaredOrderPriority.delete(id!);
           }
           this.journalBorn.delete(id!);
+          this.bumpShapeVersion(id!);
           this.forgetJournal(id!);
         },
       );
@@ -1297,6 +1345,7 @@ export class ShapeRegistry {
       for (const c of candidates) c.order = this.withExtendedNames(shapeId, c.order);
     }
     this.revision++;
+    this.bumpShapeVersion(shapeId);
     const key = this.keyOf(shape.fields, false, shape.indexValue);
     const addedKey = !this.byKey.has(key);
     if (addedKey) this.byKey.set(key, shapeId);
@@ -1317,6 +1366,7 @@ export class ShapeRegistry {
         if (candidates !== undefined && previousCandidateOrders !== undefined)
           candidates.forEach((c, at) => (c.order = previousCandidateOrders[at]!));
         this.revision--;
+        this.bumpShapeVersion(shapeId);
         if (addedKey) this.byKey.delete(key);
         this.forgetJournal(shapeId);
       },
@@ -1327,11 +1377,13 @@ export class ShapeRegistry {
   adoptAccessorOrder(shape: IrRecordShape | undefined, order: string[] | undefined): void {
     if (shape === undefined || order === undefined || shape.accessorOrder !== undefined) return;
     shape.accessorOrder = order;
+    this.bumpShapeVersion(shape.id);
     this.journalChange(
       shape.id,
       () => ({ k: "accessor", id: shape.id, order: order.slice() }),
       () => {
         delete shape.accessorOrder;
+        this.bumpShapeVersion(shape.id);
         this.forgetJournal(shape.id);
       },
     );
@@ -1436,6 +1488,9 @@ export class UnionRegistry {
       const index = indexes.get(id);
       return index !== undefined && this.unions[index]?.id === id ? index : undefined;
     };
+    const digestCache = new Map<string, { version: number; digest: string }>();
+    let lastEntries: readonly string[] | null = null;
+    let lastDefs: IrUnionDef[] | null = null;
     return {
       name: "unions",
       size: () => this.unions.length,
@@ -1450,7 +1505,16 @@ export class UnionRegistry {
           index = indexOf(key);
         }
         if (index === undefined || index >= before) return null;
-        return contentDigest(JSON.stringify(this.unions[index]!));
+        const def = this.unions[index]!;
+        if (!this.pendingRec.has(key)) {
+          const version = this.unionVersions.get(key) ?? 0;
+          const cached = digestCache.get(key);
+          if (cached !== undefined && cached.version === version) return cached.digest;
+          const digest = contentDigest(JSON.stringify(def));
+          digestCache.set(key, { version, digest });
+          return digest;
+        }
+        return contentDigest(JSON.stringify(def));
       },
       holds: (entry) => {
         const def = JSON.parse(entry) as IrUnionDef;
@@ -1466,15 +1530,28 @@ export class UnionRegistry {
         }
         return out;
       },
-      agrees: (entries) =>
-        entries.every((entry) => {
-          const def = JSON.parse(entry) as IrUnionDef;
+      agrees: (entries) => {
+        const defs = new Array<IrUnionDef>(entries.length);
+        for (let i = 0; i < entries.length; i++) {
+          const def = JSON.parse(entries[i]!) as IrUnionDef;
+          defs[i] = def;
           const held = this.byKey.get(unionKey(def.arms, def.discriminant));
-          return held === undefined ? !this.byId.has(def.id) : held === def.id;
-        }),
+          if (held === undefined ? this.byId.has(def.id) : held !== def.id) {
+            lastEntries = null;
+            lastDefs = null;
+            return false;
+          }
+        }
+        lastEntries = entries;
+        lastDefs = defs;
+        return true;
+      },
       apply: (entries) => {
-        for (const entry of entries) {
-          const def = JSON.parse(entry) as IrUnionDef;
+        const cached = entries === lastEntries ? lastDefs : null;
+        lastEntries = null;
+        lastDefs = null;
+        for (let i = 0; i < entries.length; i++) {
+          const def = cached !== null ? cached[i]! : (JSON.parse(entries[i]!) as IrUnionDef);
           const key = unionKey(def.arms, def.discriminant);
           if (this.byKey.has(key)) continue;
           if (keyedHelperName(this, "u", key, "") !== def.id)
@@ -1485,11 +1562,15 @@ export class UnionRegistry {
         }
       },
       truncate: (from) => {
+        lastEntries = null;
+        lastDefs = null;
         while (this.unions.length > from) {
           const def = this.unions.pop()!;
           this.byKey.delete(unionKey(def.arms, def.discriminant));
           this.byId.delete(def.id);
           this.keyedNameKeys.delete(def.id);
+          this.bumpUnionVersion(def.id);
+          digestCache.delete(def.id);
         }
       },
       contents: () => {
@@ -1553,6 +1634,11 @@ export class UnionRegistry {
    * folding one-level unfoldings in). */
   private readonly recIds = new Map<ts.Type, string>();
   private readonly pendingRec = new Set<string>();
+  private readonly unionVersions = new Map<string, number>();
+
+  private bumpUnionVersion(id: string): void {
+    this.unionVersions.set(id, (this.unionVersions.get(id) ?? 0) + 1);
+  }
   /** Pending recursive union placeholders provisionally accepted as a Map key
    * or Set element while their outer union frame is still mapping. Validated
    * against isSupportedMapKey before finalizeRecursive and cleared when the
@@ -1575,6 +1661,7 @@ export class UnionRegistry {
         const def = this.byId.get(id)!;
         def.arms.length = 0;
         delete def.discriminant;
+        this.bumpUnionVersion(id);
       } else {
         id = recursivePlaceholderName(this, "u", describe(), (name) => this.byId.has(name));
         const def: IrUnionDef = { id, arms: [] };
@@ -1678,6 +1765,7 @@ export class UnionRegistry {
       const def = this.byId.get(id)!;
       def.arms.push(...arms);
       if (discriminant) def.discriminant = discriminant;
+      this.bumpUnionVersion(id);
       this.pendingRec.delete(id);
       this.armTags.delete(id);
       this.revision++;

@@ -9,6 +9,17 @@ export interface SourcePosition {
 /** The UTF-16 offsets at which each line of `text` starts. */
 function lineStarts(text: string): number[] {
   const starts = [0];
+  // Fast path: pure LF text (the common case) uses native indexOf/memchr
+  // instead of per-character JS loops.
+  if (text.indexOf("\r") < 0 && text.indexOf("\u2028") < 0 && text.indexOf("\u2029") < 0) {
+    let pos = text.indexOf("\n");
+    while (pos >= 0) {
+      const next = pos + 1;
+      starts.push(next);
+      pos = text.indexOf("\n", next);
+    }
+    return starts;
+  }
   for (let i = 0; i < text.length; i++) {
     const ch = text.charCodeAt(i);
     if (ch === 13 && text.charCodeAt(i + 1) === 10) i++;
@@ -90,6 +101,12 @@ export class SourceLocations {
       start: writtenOffset(edits, loc.start, false),
       end: writtenOffset(edits, loc.end, true),
     };
+  }
+
+  /** Precomputes line-start tables for `files` so forked workers and later
+   * replays share them via copy-on-write without recomputing `lineStarts`. */
+  prewarm(files: Iterable<string>): void {
+    for (const file of files) if (file !== "") this.startsOf(file);
   }
 
   private startsOf(file: string): number[] | null {

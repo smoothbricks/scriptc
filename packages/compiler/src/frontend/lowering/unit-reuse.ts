@@ -65,6 +65,7 @@ import { isJsSourceFileName } from "../tsc-codes.js";
 import {
   decodeRecordFunction,
   encodeUnitFunction,
+  type JournalEvent,
   type StoredRecord,
   type UnitRecord,
 } from "./unit-journal.js";
@@ -197,9 +198,12 @@ export function unitReuseVerify(): boolean {
   return process.env["SCRIPTC_INCR_VERIFY"] === "1";
 }
 
-/** The first line of a program entry and of a file entry. */
-const PROGRAM_MAGIC = "scriptc-units-program-2";
-const FILE_MAGIC = "scriptc-units-file-4";
+/** The version tags of a program entry and of a file entry. */
+const PROGRAM_MAGIC = "scriptc-units-program-3";
+const FILE_MAGIC = "scriptc-units-file-5";
+/** 4-byte binary header prefix ("SCUP") so legacy text program entries miss
+ * immediately on byte 0 without throwing inside IrReader. */
+const PROGRAM_BIN_PREFIX = [0x53, 0x43, 0x55, 0x50] as const;
 
 /** A unit's record as an entry holds it, with the files other than the
  * unit's own whose source positions the record holds. The function is in
@@ -1227,40 +1231,196 @@ function changedNames(
   return surfaces;
 }
 
+function writeStrList(w: IrWriter, values: readonly string[]): void {
+  w.length(values.length);
+  for (let i = 0; i < values.length; i++) w.str(values[i]!);
+}
+
+function readStrList(r: IrReader): string[] {
+  const count = r.length();
+  const out = new Array<string>(count);
+  for (let i = 0; i < count; i++) out[i] = r.str();
+  return out;
+}
+
+const JOURNAL_EVENT_KINDS: readonly JournalEvent["kind"][] = [
+  "edge",
+  "superConstructorEdge",
+  "virtualEdge",
+  "functionDemand",
+  "classDemand",
+  "statement",
+  "failedStatement",
+  "flag",
+];
+
+function eventKindByte(kind: JournalEvent["kind"]): number {
+  switch (kind) {
+    case "edge":
+      return 0;
+    case "superConstructorEdge":
+      return 1;
+    case "virtualEdge":
+      return 2;
+    case "functionDemand":
+      return 3;
+    case "classDemand":
+      return 4;
+    case "statement":
+      return 5;
+    case "failedStatement":
+      return 6;
+    case "flag":
+      return 7;
+  }
+}
+
 function encodeProgramEntry(program: string, tables: Map<string, FileTable>): Uint8Array {
-  const lines = [PROGRAM_MAGIC, program];
-  for (const table of tables.values()) lines.push(JSON.stringify(table));
-  return Buffer.from(lines.join("\n"), "utf8");
+  const w = new IrWriter();
+  for (let i = 0; i < PROGRAM_BIN_PREFIX.length; i++) w.byte(PROGRAM_BIN_PREFIX[i]!);
+  w.str(PROGRAM_MAGIC);
+  w.str(program);
+  w.length(tables.size);
+  for (const table of tables.values()) {
+    w.str(table.path);
+    w.str(table.text);
+    w.str(table.entry);
+    w.length(table.declarations.length);
+    for (let i = 0; i < table.declarations.length; i++) {
+      const d = table.declarations[i]!;
+      w.str(d.key);
+      writeStrList(w, d.names);
+      w.bool(d.member);
+      if (d.owner === null) w.byte(0);
+      else {
+        w.byte(1);
+        w.str(d.owner);
+      }
+      w.str(d.text);
+      w.str(d.surface);
+      w.str(d.facts);
+      writeStrList(w, d.assigns);
+    }
+    w.length(table.namespaces.length);
+    for (let i = 0; i < table.namespaces.length; i++) {
+      const ns = table.namespaces[i]!;
+      w.str(ns.key);
+      writeStrList(w, ns.names);
+      w.str(ns.exports);
+    }
+  }
+  return w.finish();
 }
 
 function readProgram(store: UnitStore): { program: string; tables: Map<string, FileTable> } | null {
   const bytes = store.readProgram();
-  if (bytes === null) return null;
+  if (bytes === null || bytes.length < PROGRAM_BIN_PREFIX.length) return null;
+  for (let i = 0; i < PROGRAM_BIN_PREFIX.length; i++) {
+    if (bytes[i] !== PROGRAM_BIN_PREFIX[i]) return null;
+  }
   try {
-    const lines = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-      .toString("utf8")
-      .split("\n");
-    if (lines[0] !== PROGRAM_MAGIC || lines.length < 2) return null;
+    const buf = Buffer.isBuffer(bytes)
+      ? bytes
+      : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const r = new IrReader(buf);
+    for (let i = 0; i < PROGRAM_BIN_PREFIX.length; i++) r.byte();
+    if (r.str() !== PROGRAM_MAGIC) return null;
+    const program = r.str();
+    const tableCount = r.length();
     const tables = new Map<string, FileTable>();
-    for (const line of lines.slice(2)) {
-      const table = JSON.parse(line) as FileTable;
-      tables.set(table.path, table);
+    for (let t = 0; t < tableCount; t++) {
+      const path = r.str();
+      const text = r.str();
+      const entry = r.str();
+      const declCount = r.length();
+      const declarations = new Array<Declaration>(declCount);
+      for (let i = 0; i < declCount; i++) {
+        const key = r.str();
+        const names = readStrList(r);
+        const member = r.bool();
+        const owner = r.byte() === 0 ? null : r.str();
+        const declText = r.str();
+        const surface = r.str();
+        const facts = r.str();
+        const assigns = readStrList(r);
+        declarations[i] = {
+          key,
+          names,
+          member,
+          owner,
+          text: declText,
+          surface,
+          facts,
+          assigns,
+        };
+      }
+      const nsCount = r.length();
+      const namespaces = new Array<NamespaceSite>(nsCount);
+      for (let i = 0; i < nsCount; i++) {
+        const key = r.str();
+        const names = readStrList(r);
+        const exports = r.str();
+        namespaces[i] = { key, names, exports };
+      }
+      tables.set(path, { path, text, entry, declarations, namespaces });
     }
-    return { program: lines[1]!, tables };
+    return r.done() ? { program, tables } : null;
   } catch {
     // An unreadable entry is a miss.
     return null;
   }
 }
 
-/** A file entry: per stored unit, the unit without its function's bytes as
- * JSON, then the bytes when it has them. */
+/** A file entry: per stored unit, its statically-typed `UnitRecord`, referenced
+ * `files`, and optional binary function `bytes`, encoded directly with
+ * `IrWriter` (zero JSON.stringify/JSON.parse). */
 function encodeFileEntry(units: Map<string, StoredUnit>): Uint8Array {
   const w = new IrWriter();
   w.str(FILE_MAGIC);
   w.length(units.size);
   for (const unit of units.values()) {
-    w.str(JSON.stringify({ record: unit.record, files: unit.files }));
+    const rec = unit.record;
+    w.str(rec.name);
+    if (typeof rec.fn === "string") {
+      w.byte(1);
+      w.str(rec.fn);
+    } else {
+      w.byte(0);
+    }
+    w.bool(rec.poisoned);
+    w.length(rec.events.length);
+    for (let i = 0; i < rec.events.length; i++) {
+      const ev = rec.events[i]!;
+      w.byte(eventKindByte(ev.kind));
+      w.str(ev.name);
+      if (ev.detail === null) w.byte(0);
+      else {
+        w.byte(1);
+        w.str(ev.detail);
+      }
+      w.num(ev.index);
+    }
+    const tableKeys = Object.keys(rec.tables);
+    w.length(tableKeys.length);
+    for (let i = 0; i < tableKeys.length; i++) {
+      const key = tableKeys[i]!;
+      w.str(key);
+      writeStrList(w, rec.tables[key]!);
+    }
+    const readKeys = Object.keys(rec.reads);
+    w.length(readKeys.length);
+    for (let i = 0; i < readKeys.length; i++) {
+      const key = readKeys[i]!;
+      w.str(key);
+      const pairs = rec.reads[key]!;
+      w.length(pairs.length);
+      for (let j = 0; j < pairs.length; j++) {
+        const pair = pairs[j]!;
+        w.str(pair[0]);
+        w.str(pair[1]);
+      }
+    }
+    writeStrList(w, unit.files);
     if (unit.bytes === null) w.byte(0);
     else {
       w.byte(1);
@@ -1274,13 +1434,55 @@ function readFileEntry(store: UnitStore, name: string): Map<string, StoredUnit> 
   const bytes = store.readFile(name);
   if (bytes === null) return null;
   try {
-    const r = new IrReader(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+    const buf = Buffer.isBuffer(bytes)
+      ? bytes
+      : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const r = new IrReader(buf);
     if (r.str() !== FILE_MAGIC) return null;
     const units = new Map<string, StoredUnit>();
     for (let count = r.length(); count > 0; count--) {
-      const unit = JSON.parse(r.str()) as { record: UnitRecord; files: string[] };
-      const fn = r.byte() === 0 ? null : r.blob();
-      units.set(unit.record.name, { record: unit.record, files: unit.files, bytes: fn });
+      const recName = r.str();
+      const recFn = r.byte() === 0 ? null : r.str();
+      const poisoned = r.bool();
+      const eventCount = r.length();
+      const events = new Array<JournalEvent>(eventCount);
+      for (let i = 0; i < eventCount; i++) {
+        const kindTag = r.byte();
+        const kind = JOURNAL_EVENT_KINDS[kindTag];
+        if (kind === undefined) return null;
+        const evName = r.str();
+        const detail = r.byte() === 0 ? null : r.str();
+        const index = r.num();
+        events[i] = { kind, name: evName, detail, index };
+      }
+      const tableCount = r.length();
+      const tables: Record<string, string[]> = {};
+      for (let i = 0; i < tableCount; i++) {
+        const key = r.str();
+        tables[key] = readStrList(r);
+      }
+      const readCount = r.length();
+      const reads: Record<string, (readonly [string, string])[]> = {};
+      for (let i = 0; i < readCount; i++) {
+        const key = r.str();
+        const pairCount = r.length();
+        const pairs = new Array<readonly [string, string]>(pairCount);
+        for (let j = 0; j < pairCount; j++) {
+          pairs[j] = [r.str(), r.str()];
+        }
+        reads[key] = pairs;
+      }
+      const files = readStrList(r);
+      const fnBytes = r.byte() === 0 ? null : r.blob();
+      const record: UnitRecord = {
+        name: recName,
+        fn: recFn,
+        poisoned,
+        events,
+        tables,
+        reads,
+      };
+      units.set(recName, { record, files, bytes: fnBytes });
     }
     return r.done() ? units : null;
   } catch {

@@ -8751,6 +8751,21 @@ export class LlEmitter {
     }
   }
 
+  /** Precomputes source line-start tables for all files referenced by this
+   * module's functions before forking emit workers, so workers and the
+   * parent's debug replay share them via copy-on-write. */
+  prewarmSourceLocations(): void {
+    if (this.locations === null && this.writtenPositions === null) return;
+    const files = new Set<string>();
+    if (this.mod.sourceFile !== "") files.add(this.mod.sourceFile);
+    for (let i = 0; i < this.mod.functions.length; i++) {
+      const file = this.mod.functions[i]!.loc.file;
+      if (file !== "") files.add(file);
+    }
+    this.locations?.prewarm(files);
+    this.writtenPositions?.prewarm(files);
+  }
+
   /** What this range emitter (chunkEmitter) hands the merging emitter, as
    * plain data a worker process can write: its journal and the sets and
    * flags its functions set. */

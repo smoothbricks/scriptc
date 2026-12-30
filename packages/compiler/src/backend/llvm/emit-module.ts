@@ -4,7 +4,12 @@ import { relieveHeapPressure } from "../../heap-pressure.js";
 import { emitWasmModules } from "./wasm-modules.js";
 import { weakTraceTable } from "./alloc.js";
 import { DYN_ABSENT, type LlEmitter, ffiCallbackDummyLl, llStrBytes } from "./emitter.js";
-import { type ChunkResult, EmitJournal } from "./emit-journal.js";
+import {
+  type ChunkResult,
+  EmitJournal,
+  decodeChunkResult,
+  encodeChunkResult,
+} from "./emit-journal.js";
 import { libHostStateType } from "./lib-host-state.js";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -134,8 +139,8 @@ function emitFunctionsInChunks(emitter: LlEmitter, chunks: number): string[] {
   }
   const fnDefs: string[] = [];
   for (const { chunk, texts } of ranges) {
-    // The plain-data result a worker process would write, round-tripped.
-    const result = JSON.parse(JSON.stringify(chunk.chunkResult())) as ChunkResult;
+    // The binary result a worker process writes, round-tripped.
+    const result = decodeChunkResult(encodeChunkResult(chunk.chunkResult()));
     const rename = emitter.mergeChunk(result);
     for (const text of texts) {
       const def = rename(text);
@@ -200,10 +205,11 @@ function emitFunctionsOnWorkers(emitter: LlEmitter, workers: number): string[] |
   const functions = emitter.mod.functions;
   if (fork === undefined || workers < 2) return null;
   if (functions.length < workerMinFunctions()) return null;
-  // More ranges than workers: a range's merge overlaps the later ranges'
-  // emission, and a slow range holds back less. Ranges of equal cost finish
-  // at about the same time.
-  const starts = emitRangeStarts(functions, Math.min(functions.length, workers * 3), (fn) =>
+  // One cost-balanced range per worker, all forked upfront before any merge
+  // grows the parent's page tables. Pre-warm source line-start tables once so
+  // workers and the parent's debug replay share them via copy-on-write.
+  emitter.prewarmSourceLocations();
+  const starts = emitRangeStarts(functions, Math.min(functions.length, workers), (fn) =>
     emitter.nodeIndex.nodeCount(fn),
   );
   const count = starts.length - 1;
@@ -226,7 +232,7 @@ function emitFunctionsOnWorkers(emitter: LlEmitter, workers: number): string[] |
           texts.push(emitter.emitFunction(fn));
           relieveHeapPressure();
         }
-        writeFileSync(join(dir, `${range}.json`), JSON.stringify(emitter.chunkResult()));
+        writeFileSync(join(dir, `${range}.bin`), encodeChunkResult(emitter.chunkResult()));
         // Function text never holds NUL, so it separates the functions.
         writeFileSync(join(dir, `${range}.ll`), texts.join("\0"));
         code = 0;
@@ -308,7 +314,7 @@ function emitFunctionsOnWorkers(emitter: LlEmitter, workers: number): string[] |
 /** A worker's range result, or null when its files are missing. */
 function readRange(dir: string, range: number): { result: ChunkResult; texts: string[] } | null {
   try {
-    const result = JSON.parse(readFileSync(join(dir, `${range}.json`), "utf8")) as ChunkResult;
+    const result = decodeChunkResult(readFileSync(join(dir, `${range}.bin`)));
     const texts = readFileSync(join(dir, `${range}.ll`), "utf8").split("\0");
     return { result, texts };
   } catch {
@@ -4381,7 +4387,13 @@ export function emitParts(emitter: LlEmitter): TextPart[] {
   const timing = process.env["SCRIPTC_TIMING"] === "1";
   const rawParts = emitter.emitModuleParts();
   const tFold0 = timing ? performance.now() : 0;
-  const deduped = emitter.targetOptions.noBodyFold ? rawParts : foldIdenticalBodies(rawParts, emitter.targetOptions.forkPrimitives, emitter.targetOptions.functionWorkers);
+  const deduped = emitter.targetOptions.noBodyFold
+    ? rawParts
+    : foldIdenticalBodies(
+        rawParts,
+        emitter.targetOptions.forkPrimitives,
+        emitter.targetOptions.functionWorkers,
+      );
   const tLimit0 = timing ? performance.now() : 0;
   const limited = limitInlineReleases(deduped, emitter.shapeHost.rcMode);
   const tTls0 = timing ? performance.now() : 0;

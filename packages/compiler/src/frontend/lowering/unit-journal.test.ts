@@ -49,6 +49,7 @@ const sized: Record<string, readonly string[]> = {
     "journalLog",
     "journalBorn",
     "journalChanges",
+    "shapeVersions",
     "publicParamWidenings",
   ],
   unions: [
@@ -62,6 +63,7 @@ const sized: Record<string, readonly string[]> = {
     "finalizedRec",
     "retiredRec",
     "failedRecursive",
+    "unionVersions",
   ],
   keyOrder: [
     "literals",

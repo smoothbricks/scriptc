@@ -903,6 +903,22 @@ function keyedContents(
   return held;
 }
 
+/** Fast path for JSON-encoded strings with no backslash escapes (almost all
+ * map keys and values in unit-reuse journal tables), avoiding `JSON.parse`
+ * and its dynamic boxed allocations in self-hosted builds. */
+function parseJsonStringFast(text: string): string {
+  if (
+    text.length >= 2 &&
+    text.charCodeAt(0) === 34 &&
+    text.charCodeAt(text.length - 1) === 34 &&
+    text.indexOf("\\") < 0 &&
+    text.indexOf('"', 1) === text.length - 1
+  ) {
+    return text.slice(1, -1);
+  }
+  return JSON.parse(text) as string;
+}
+
 /** An appendable table over a Map from strings to strings, such as helper
  * names by key. */
 export function mapTable(name: string, map: Map<string, string>): JournalTable {
@@ -910,7 +926,7 @@ export function mapTable(name: string, map: Map<string, string>): JournalTable {
     name,
     map,
     (value) => JSON.stringify(value),
-    (text) => JSON.parse(text) as string,
+    parseJsonStringFast,
     (value) => value,
     (value) => value,
   );
@@ -958,6 +974,8 @@ export function codecTable<V>(
   nameOf: ((value: V) => string) | null = null,
   content: (value: V) => string | number | null = encode,
 ): JournalTable {
+  let lastEntries: readonly string[] | null = null;
+  let lastParsed: { key: string; split: number }[] | null = null;
   return {
     name,
     size: () => map.size,
@@ -972,17 +990,33 @@ export function codecTable<V>(
       }
       return out;
     },
-    agrees: (entries) =>
-      entries.every((entry) => {
+    agrees: (entries) => {
+      const parsed = new Array<{ key: string; split: number }>(entries.length);
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i]!;
         const split = entry.indexOf("\n");
-        const held = map.get(JSON.parse(entry.slice(0, split)) as string);
-        return held === undefined || encode(held) === entry.slice(split + 1);
-      }),
-    holds: (entry) => map.has(JSON.parse(entry.slice(0, entry.indexOf("\n"))) as string),
+        const key = parseJsonStringFast(entry.slice(0, split));
+        parsed[i] = { key, split };
+        const held = map.get(key);
+        if (held !== undefined && encode(held) !== entry.slice(split + 1)) {
+          lastEntries = null;
+          lastParsed = null;
+          return false;
+        }
+      }
+      lastEntries = entries;
+      lastParsed = parsed;
+      return true;
+    },
+    holds: (entry) => map.has(parseJsonStringFast(entry.slice(0, entry.indexOf("\n")))),
     apply: (entries) => {
-      for (const entry of entries) {
-        const split = entry.indexOf("\n");
-        const key = JSON.parse(entry.slice(0, split)) as string;
+      const cached = entries === lastEntries ? lastParsed : null;
+      lastEntries = null;
+      lastParsed = null;
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i]!;
+        const split = cached !== null ? cached[i]!.split : entry.indexOf("\n");
+        const key = cached !== null ? cached[i]!.key : parseJsonStringFast(entry.slice(0, split));
         if (!map.has(key)) map.set(key, decode(entry.slice(split + 1)));
       }
     },
@@ -1081,6 +1115,8 @@ export function functionTable(
     indexed = 0;
     return lookup(key);
   };
+  let lastEntries: readonly string[] | null = null;
+  let lastDecoded: IrFunction[] | null = null;
   return {
     name,
     size: () => functions.length,
@@ -1100,17 +1136,32 @@ export function functionTable(
       }
       return out;
     },
-    agrees: (entries) =>
-      entries.every((entry) => {
+    agrees: (entries) => {
+      const decoded = new Array<IrFunction>(entries.length);
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i]!;
         const fn = decodeUnitFunction(entry);
-        if (!has(fn.name)) return true;
-        const index = indexOf(fn.name);
-        return index !== undefined && encodeUnitFunction(functions[index]!) === entry;
-      }),
+        decoded[i] = fn;
+        if (has(fn.name)) {
+          const index = indexOf(fn.name);
+          if (index === undefined || encodeUnitFunction(functions[index]!) !== entry) {
+            lastEntries = null;
+            lastDecoded = null;
+            return false;
+          }
+        }
+      }
+      lastEntries = entries;
+      lastDecoded = decoded;
+      return true;
+    },
     holds: (entry) => has(decodeUnitFunction(entry).name),
     apply: (entries) => {
-      for (const entry of entries) {
-        const fn = decodeUnitFunction(entry);
+      const cached = entries === lastEntries ? lastDecoded : null;
+      lastEntries = null;
+      lastDecoded = null;
+      for (let i = 0; i < entries.length; i++) {
+        const fn = cached !== null ? cached[i]! : decodeUnitFunction(entries[i]!);
         if (!has(fn.name)) functions.push(fn);
       }
       changed();

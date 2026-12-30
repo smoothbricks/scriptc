@@ -99,3 +99,36 @@ test("a span of a rewritten file reads as the span it covers in the file as writ
     column: 8,
   });
 });
+
+test("pure-LF lineStarts fast path matches exact positions and prewarm loads once", () => {
+  const lf = "first line\nsecond line\n\nfourth\n";
+  const reads: string[] = [];
+  const sources = new SourceLocations(new Map(), (file) => {
+    reads.push(file);
+    return file === "lf.ts" ? lf : undefined;
+  });
+  sources.prewarm(["lf.ts", "", "missing.ts", "lf.ts"]);
+  expect(reads).toEqual(["lf.ts", "missing.ts"]);
+  expect(sources.position({ file: "lf.ts", start: 0, end: 5 })).toEqual({
+    file: "lf.ts",
+    line: 1,
+    column: 1,
+  });
+  expect(sources.position({ file: "lf.ts", start: lf.indexOf("second"), end: 0 })).toEqual({
+    file: "lf.ts",
+    line: 2,
+    column: 1,
+  });
+  expect(sources.position({ file: "lf.ts", start: lf.indexOf("fourth"), end: 0 })).toEqual({
+    file: "lf.ts",
+    line: 4,
+    column: 1,
+  });
+  expect(sources.position({ file: "lf.ts", start: lf.length, end: lf.length })).toEqual({
+    file: "lf.ts",
+    line: 5,
+    column: 1,
+  });
+  // Calling position after prewarm never re-invokes the loader.
+  expect(reads).toEqual(["lf.ts", "missing.ts"]);
+});

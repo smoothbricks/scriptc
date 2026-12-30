@@ -50,7 +50,7 @@ const partsKey = (parts) =>
     .map((p) => p.id)
     .sort((a, b) => a - b)
     .join("|");
-const used = new Set(["IrModule", "IrFunction"]);
+const used = new Set(["IrModule", "IrFunction", "IrType", "IrLocal", "SrcLoc"]);
 const moduleType = [...exported].find(([, name]) => name === "IrModule")[0];
 const functionType = [...exported].find(([, name]) => name === "IrFunction")[0];
 
@@ -485,6 +485,30 @@ const lines = [
   "/** Reads a function encodeIrFunction wrote. */",
   "export function decodeIrFunction(r: IrReader): IrFunction {",
   "  return decIrFunction(r);",
+  "}",
+  "/** Writes one IR type. */",
+  "export function encodeIrType(w: IrWriter, type: IrType): void {",
+  "  encIrType(w, type);",
+  "}",
+  "/** Reads an IR type encodeIrType wrote. */",
+  "export function decodeIrType(r: IrReader): IrType {",
+  "  return decIrType(r);",
+  "}",
+  "/** Writes one IR local. */",
+  "export function encodeIrLocal(w: IrWriter, local: IrLocal): void {",
+  "  encIrLocal(w, local);",
+  "}",
+  "/** Reads an IR local encodeIrLocal wrote. */",
+  "export function decodeIrLocal(r: IrReader): IrLocal {",
+  "  return decIrLocal(r);",
+  "}",
+  "/** Writes one source location. */",
+  "export function encodeSrcLoc(w: IrWriter, loc: SrcLoc): void {",
+  "  encSrcLoc(w, loc);",
+  "}",
+  "/** Reads a source location encodeSrcLoc wrote. */",
+  "export function decodeSrcLoc(r: IrReader): SrcLoc {",
+  "  return decSrcLoc(r);",
   "}",
   "",
   ...keyLists,

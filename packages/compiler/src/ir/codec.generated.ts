@@ -24,6 +24,30 @@ export function encodeIrFunction(w: IrWriter, fn: IrFunction): void {
 export function decodeIrFunction(r: IrReader): IrFunction {
   return decIrFunction(r);
 }
+/** Writes one IR type. */
+export function encodeIrType(w: IrWriter, type: IrType): void {
+  encIrType(w, type);
+}
+/** Reads an IR type encodeIrType wrote. */
+export function decodeIrType(r: IrReader): IrType {
+  return decIrType(r);
+}
+/** Writes one IR local. */
+export function encodeIrLocal(w: IrWriter, local: IrLocal): void {
+  encIrLocal(w, local);
+}
+/** Reads an IR local encodeIrLocal wrote. */
+export function decodeIrLocal(r: IrReader): IrLocal {
+  return decIrLocal(r);
+}
+/** Writes one source location. */
+export function encodeSrcLoc(w: IrWriter, loc: SrcLoc): void {
+  encSrcLoc(w, loc);
+}
+/** Reads a source location encodeSrcLoc wrote. */
+export function decodeSrcLoc(r: IrReader): SrcLoc {
+  return decSrcLoc(r);
+}
 
 const KEYS0: readonly string[] = ["irVersion","sourceFile","functions","classes","globals","records","unions","entry","workers","workerThreads","declBoundary","inferredFactFiles","declOrigins","writtenSources","lifetimeRegions","foreignElementKeys","recordLinks","recordSourcesFolded","threadSlotKeys","weakKeys","bytesHeadersMutable","bytesViewsRegistry","freezableArrays","sloppyDynWrites","sloppyArrayWrites","untypedIntegrity","commonJsEntry","nodeIsland","ffiImports","lib","contracts","int32ArrayCandidates","wasmModules","wasmUntranslated","wasmCustomSections","prototypeOverrideArrayKinds","exportedFunctions","threadInstances"];
 const KEYS1: readonly string[] = ["name","sourceName","origin","displayName","sourceText","ownsPrototype","params","returnType","locals","captures","classCaptures","body","loc","jsEntry","boxesSource","tier","speculativeDispatch","fastRead","plainLoops","async","generator","asyncCacheGlobal","asyncCycleCacheGlobal"];

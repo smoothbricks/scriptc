@@ -1,6 +1,21 @@
 import { expect, test } from "vitest";
-import { STRING, VOID, type IrFunction, type IrModule, type IrType } from "../../ir/ir.js";
+import {
+  BOOL,
+  F64,
+  STRING,
+  VOID,
+  type IrFunction,
+  type IrModule,
+  type IrType,
+} from "../../ir/ir.js";
 import { LlEmitter } from "./emitter.js";
+import {
+  type ChunkResult,
+  decodeChunkResult,
+  encodeChunkResult,
+  hasOpArgSchema,
+  registeredReplayOps,
+} from "./emit-journal.js";
 import { textOfPart } from "../../text-parts.js";
 
 const loc = { file: "large-metadata.ts", start: 0, end: 0 };
@@ -181,10 +196,167 @@ test("a worker range's http trace stubs are defined by the merging emitter", () 
   const parent = new LlEmitter(module, {});
   const range = parent.chunkEmitter();
   for (const fn of module.functions) range.emitFunction(fn);
-  // A worker hands its result over as plain JSON (emit-module.ts).
-  parent.mergeChunk(JSON.parse(JSON.stringify(range.chunkResult())));
+  // A worker hands its result over via the binary chunk codec (emit-module.ts).
+  parent.mergeChunk(decodeChunkResult(encodeChunkResult(range.chunkResult())));
   expect(parent.traceStubs.has("httpRes")).toBe(true);
   expect(parent.helperDefs().join("\n")).toContain("define internal void @__sc_trace_http_res(");
+});
+
+test("every registered replay op has a binary ChunkResult arg schema", () => {
+  const ops = [...registeredReplayOps()];
+  expect(ops.length).toBeGreaterThan(30);
+  const missing = ops.filter((op) => !hasOpArgSchema(op));
+  expect(missing).toEqual([]);
+});
+
+test("ChunkResult binary codec round-trips every entry table, op arg schema, debug request, and flag", () => {
+  const fnType: IrType = { kind: "func", params: [F64, STRING], ret: BOOL };
+  const recType: IrType = { kind: "record", shapeId: "r0123456789ab" };
+  const unionType: IrType = { kind: "union", unionId: "u0123456789ab" };
+  const sampleLoc = { file: "/src/sample.ts", start: 10, end: 42 };
+  const chunk: ChunkResult = {
+    entries: [
+      { kind: "entry", table: "decl", key: "declare void @foo()", value: null },
+      { kind: "entry", table: "literal", key: "hello", value: { sym: "sc_lit_1", len: 5 } },
+      { kind: "entry", table: "literalEquality", key: "5", value: "@sc_streq_5" },
+      { kind: "entry", table: "bigint", key: "ff", value: { sym: "sc_bigint_1", value: "255" } },
+      { kind: "entry", table: "cstr", key: "abc", value: { sym: "sc_cs_1", len: 3 } },
+      {
+        kind: "entry",
+        table: "arrayConst",
+        key: "double:f:0:1",
+        value: { sym: "sc_arr_const_1", type: "double", values: ["0x7FF8000000000000", "-0.0"] },
+      },
+      { kind: "entry", table: "imageData", key: 'constant [2 x i8] c"ab"', value: "sc_data_1" },
+      { kind: "entry", table: "mapOps", key: "ptr @a, ptr @b", value: "sc_map_ops_1" },
+      { kind: "entry", table: "methodIdSlot", key: "toString", value: "sc_mid_1" },
+      {
+        kind: "entry",
+        table: "classObj",
+        key: "Widget",
+        value: { nameSym: "@sc_lit_w", baseNameSym: null },
+      },
+      {
+        kind: "entry",
+        table: "classObj",
+        key: "SubWidget",
+        value: { nameSym: "@sc_lit_sw", baseNameSym: "@sc_lit_w" },
+      },
+      { kind: "entry", table: "retainWrapper", key: "u1", value: "@sc_ret_1" },
+      { kind: "entry", table: "releaseWrapper", key: "u1", value: "@sc_rel_1" },
+      { kind: "entry", table: "unit", key: "u1:0", value: "sc_unit_1" },
+      { kind: "entry", table: "absent", key: "u1", value: "sc_absent_1" },
+      { kind: "entry", table: "retype", key: "u1", value: "sc_retype_guard_1" },
+      { kind: "entry", table: "slots", key: "s1", value: "@sc_slots_1" },
+      {
+        kind: "entry",
+        table: "regex",
+        key: "g/ab+",
+        value: { sym: "sc_re_1", src: "@sc_lit_p", fl: "@sc_lit_f", pattern: "ab+", flags: "g" },
+      },
+      {
+        kind: "entry",
+        table: "regexReplacer",
+        key: "g/ab+\0x",
+        value: { sym: "sc_rr_1", pattern: "ab+", flags: "g", replacement: "x" },
+      },
+      {
+        kind: "entry",
+        table: "templateStrings",
+        key: "ts:1",
+        value: { sym: "sc_tsa_1", slots: ["@sc_lit_a", "@sc_lit_b"] },
+      },
+      { kind: "entry", table: "tag", key: "field:x", value: 42 },
+      { kind: "op", name: "sc_ic_1", op: "jsIcSite", args: [], file: "/src/a.ts" },
+      { kind: "op", name: "sc_dc_1", op: "dyn.toDynHelper", args: [recType] },
+      { kind: "op", name: "sc_ra_1", op: "raceAdapterFor", args: [recType, unionType] },
+      { kind: "op", name: "sc_dm_1", op: "dyn.dynMatchHelper", args: [recType, true] },
+      { kind: "op", name: "sc_jw_1", op: "walkers.jsonWriteHelper", args: [recType] },
+      { kind: "op", name: "sc_jw_2", op: "walkers.jsonWriteHelper", args: [recType, true] },
+      { kind: "op", name: "sc_dc_2", op: "dyn.dynCheckHelper", args: [recType, false] },
+      { kind: "op", name: "sc_dc_3", op: "dyn.dynCheckHelper", args: [recType, true, true] },
+      {
+        kind: "op",
+        name: "sc_dc_4",
+        op: "dyn.dynCheckAdoptingHelper",
+        args: [recType, true, false, true],
+      },
+      { kind: "op", name: "sc_eo_1", op: "emitterOnceAdapter", args: [fnType, "data"] },
+      {
+        kind: "op",
+        name: "sc_zb_1",
+        op: "zlibBytesThunkFor",
+        args: [fnType, true, "gzip", "buffer"],
+      },
+      { kind: "op", name: "sc_rn_1", op: "dyn.recordNameTable", args: ["r0123456789ab"] },
+      { kind: "op", name: "sc_pr_1", op: "publish.refusal", args: ["bad", "at.path"] },
+      { kind: "op", name: "sc_at_1", op: "allTupleAdapterFor", args: ["builder", recType] },
+      { kind: "op", name: "sc_gk_1", op: "jsGroupKeys", args: [["a", "b", "c"]] },
+      { kind: "op", name: "sc_je_1", op: "dyn.jsEntryThunk", args: ["fn", [F64, STRING], BOOL] },
+      {
+        kind: "op",
+        name: "sc_pw_1",
+        op: "publish.walker",
+        args: [recType, "the published value", sampleLoc],
+      },
+      { kind: "op", name: "sc_dl_1", op: "lookupAdapter", args: [{ name: "%cb", type: fnType }] },
+      {
+        kind: "op",
+        name: "sc_ca_1",
+        op: "connectAdapter",
+        args: [{ name: "%cb", type: fnType }, true],
+      },
+    ],
+    debugRequests: [
+      { op: "function", fn: "main", result: "!10" },
+      { op: "function", fn: "helper", symbol: "sc_f_helper", result: "!11" },
+      {
+        op: "local",
+        local: {
+          id: "x.0",
+          name: "x",
+          type: F64,
+          mutable: true,
+          boxed: true,
+          source: { loc: sampleLoc, scope: sampleLoc },
+        },
+        fn: "!10",
+        arg: 1,
+        captured: false,
+        result: { variable: "!12", location: "!13" },
+      },
+      { op: "location", loc: null, fn: "!10", result: "!14" },
+      { op: "location", loc: sampleLoc, fn: "!10", result: "!15" },
+    ],
+    flags: {
+      usesCoroutines: true,
+      usesTimers: false,
+      usesPromises: true,
+      usesGenSlots: false,
+      needsUnionNone: true,
+      needsNullableAbsent: false,
+      needsDynAbsent: true,
+      needsOom: false,
+      needsBadTag: true,
+      needsBadKey: false,
+      needsRetainBox: true,
+    },
+    traceStubs: ["httpReq", "httpRes"],
+    publishedNamesSym: "@sc_pub_names",
+    rcHelpers: ["retain:r1"],
+    immortalValues: ["@sc_lit_1"],
+    fnValues: ["sc_f_main"],
+    arraySearchKinds: ["f64"],
+    recordCloneShapes: ["r0123456789ab"],
+    elfProbeSemaphores: ["probe_a"],
+    awaitCallees: ["asyncA"],
+    adoptCallees: ["adoptA"],
+    directAwaitCallees: ["directA"],
+    inlineAwaitCallees: ["inlineA"],
+  };
+  const encoded = encodeChunkResult(chunk);
+  const decoded = decodeChunkResult(encoded);
+  expect(decoded).toEqual(chunk);
 });
 
 test("a source file keeps its partition group number when a file is added", () => {

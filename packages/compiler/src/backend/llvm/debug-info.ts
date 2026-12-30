@@ -132,6 +132,11 @@ export class LlvmDebugInfo {
     return unit;
   }
 
+  /** Precomputes source line-start tables for `files` before forking workers. */
+  prewarm(files: Iterable<string>): void {
+    this.source.prewarm(files);
+  }
+
   /** Records the requests that add nodes from here on. */
   record(): void {
     this.requests = [];
