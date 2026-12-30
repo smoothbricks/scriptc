@@ -191,6 +191,12 @@ export interface ProvenFacts {
   /** Bytes that identify the facts: equal identities mean equal facts. The
    * compiler hashes them into every cache key the facts can change. */
   readonly identity: Uint8Array;
+  /** Optional per-file facts identity (hex string) for incremental unit reuse.
+   * When present, lowering unit-store keys omit the whole-program `identity`
+   * and fold `fileIdentity(file, text)` into each source file's unit digest
+   * instead, so editing one file's proven facts never invalidates unchanged
+   * modules. */
+  fileIdentity?(file: string, text: string): string | null;
   /** The facts of `file`, whose text as the compiler read it is `text`;
    * undefined when the provider holds none. */
   module(file: string, text: string): ModuleFacts | FactsRefusal | undefined;

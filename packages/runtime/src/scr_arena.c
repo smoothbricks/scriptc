@@ -192,7 +192,7 @@ void scr_arena_disposal(void *arena, void *obj, ScrArenaDispose dispose) {
   if (a->disposals == a->disposals_end) {
     size_t n = (size_t)(a->disposals - a->disposal_base);
     size_t cap = n ? n * 2 : 64;
-    ScrArenaDisposal *grown = realloc(a->disposal_base, cap * sizeof *grown);
+    ScrArenaDisposal *grown = scr_sys_realloc(a->disposal_base, cap * sizeof *grown);
     if (!grown) scr_trap("scriptc: out of memory\n");
     a->disposal_base = grown;
     a->disposals = grown + n;
@@ -235,7 +235,7 @@ static ScrArenaChunk *scr_arena_chunk(size_t want) {
 #endif
   /* A window chunk's objects can be truncated by a compact field; one the
    * window cannot serve ends the process (scr_sa_slow_ref). */
-  ScrArenaChunk *c = windowed ? scr_mem_alloc_ref(want) : malloc(want);
+  ScrArenaChunk *c = windowed ? scr_mem_alloc_ref(want) : scr_sys_alloc(want);
   if (!c) scr_trap("scriptc: out of memory\n");
   c->size = want;
   c->windowed = windowed;
@@ -253,7 +253,7 @@ static void scr_arena_chunk_release(ScrArenaChunk *c) {
   }
 #endif
   if (c->windowed) scr_mem_free(c);
-  else free(c);
+  else scr_sys_free(c);
 }
 
 static char *scr_arena_chunk_start(ScrArenaChunk *c) {
@@ -318,7 +318,7 @@ static void scr_arena_free(ScrArena *a) {
     d->dispose(d->obj);
   }
   if ((size_t)(a->disposals_end - a->disposal_base) > SCR_ARENA_POOL_DISPOSALS) {
-    free(a->disposal_base);
+    scr_sys_free(a->disposal_base);
     a->disposal_base = a->disposals_end = NULL;
   }
 #if SCR_SMALL_ALLOC
@@ -341,7 +341,7 @@ static void scr_arena_free(ScrArena *a) {
   for (size_t i = 0; i < a->nblocks; i++) free(a->blocks[i]);
   free(a->blocks);
 #endif
-  free(a->disposal_base);
+  scr_sys_free(a->disposal_base);
   free(a);
 }
 
@@ -349,7 +349,7 @@ void scr_arena_thread_exit(void) {
   while (scr_arena_pool) {
     ScrArena *a = scr_arena_pool;
     scr_arena_pool = a->next;
-    free(a->disposal_base);
+    scr_sys_free(a->disposal_base);
     free(a);
   }
   scr_arena_pooled = 0;

@@ -19857,6 +19857,9 @@ export class Lowerer {
                 : {}),
               nodeIslandsKey: () => this.nodeIslandsReuseKey(),
               loweringKey: () => stored.key,
+              ...(this.provenFacts?.fileIdentity !== undefined
+                ? { fileFactsKey: (sf: ts.SourceFile) => this.provenFacts!.fileIdentity!(sf.fileName, sf.text) }
+                : {}),
             },
           );
     const recorded =

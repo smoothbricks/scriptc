@@ -611,18 +611,32 @@ function decodeBorrowedModuleFacts(r: FactsReader): ModuleFacts {
 }
 
 function buildBorrowedProvenFacts(identity: Uint8Array): ProvenFacts {
+  const rawByFile = new Map<string, { readonly text: string; readonly bytes: Uint8Array | null }>();
+  const lookupRaw = (file: string, text: string): Uint8Array | null => {
+    const cached = rawByFile.get(file);
+    if (cached !== undefined && cached.text === text) return cached.bytes;
+    const digest = blake3(text);
+    const n = scriptcEmbedFactsModuleLen(file, digest, digest.length);
+    if (n <= 0) {
+      if (n < 0) throw new Error("borrowed proven facts lookup failed for: " + file);
+      rawByFile.set(file, { text, bytes: null });
+      return null;
+    }
+    const buf = new Uint8Array(n);
+    const copied = scriptcEmbedFactsModuleCopy(buf, n);
+    if (copied < 0) throw new Error("borrowed proven facts copy failed for: " + file);
+    rawByFile.set(file, { text, bytes: buf });
+    return buf;
+  };
   return {
     identity,
+    fileIdentity(file: string, text: string): string | null {
+      const buf = lookupRaw(file, text);
+      return buf === null ? null : blake3Hex(buf);
+    },
     module(file: string, text: string): ModuleFacts | FactsRefusal | undefined {
-      const digest = blake3(text);
-      const n = scriptcEmbedFactsModuleLen(file, digest, digest.length);
-      if (n <= 0) {
-        if (n < 0) throw new Error("borrowed proven facts lookup failed for: " + file);
-        return undefined;
-      }
-      const buf = new Uint8Array(n);
-      const copied = scriptcEmbedFactsModuleCopy(buf, n);
-      if (copied < 0) throw new Error("borrowed proven facts copy failed for: " + file);
+      const buf = lookupRaw(file, text);
+      if (buf === null) return undefined;
       const r = new FactsReader(buf);
       const tag = r.u8();
       if (tag === 1) return { refused: r.str() };

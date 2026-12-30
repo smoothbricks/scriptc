@@ -64,6 +64,14 @@ test("facts are keyed by their identity", () => {
   const one = canonicalJson(loweringOptionsKey({ ...BASE, provenFacts: facts("one") }));
   expect(canonicalJson(loweringOptionsKey({ ...BASE, provenFacts: facts("one") }))).toBe(one);
   expect(canonicalJson(loweringOptionsKey({ ...BASE, provenFacts: facts("two") }))).not.toBe(one);
+  const perFileOne: ProvenFacts = { ...facts("one"), fileIdentity: () => "f1" };
+  const perFileTwo: ProvenFacts = { ...facts("two"), fileIdentity: () => "f2" };
+  expect(canonicalJson(loweringOptionsKey({ ...BASE, provenFacts: perFileOne }))).toBe(
+    canonicalJson(loweringOptionsKey({ ...BASE, provenFacts: perFileTwo })),
+  );
+  expect(canonicalJson(loweringOptionsKey({ ...BASE, provenFacts: perFileOne }))).not.toBe(
+    canonicalJson(loweringOptionsKey(BASE)),
+  );
 });
 
 test("sets and maps are keyed by their content, in any order", () => {

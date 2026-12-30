@@ -173,7 +173,7 @@ static void scr_sidx_clear(ScrSidx *e, unsigned *live) {
     scr_str_scan.units = NULL;
     scr_str_scan.n = 0;
   }
-  free(e->units);
+  scr_sys_free(e->units);
   if (e->offsets) free(e->offsets); /* rare: skip the call on the hot clear */
   memset(e, 0, sizeof(*e));
 }
@@ -611,7 +611,7 @@ static void scr_sidx_concat_append(const ScrStr *s, size_t oldlen) {
         scr_str_scan.units = NULL;
         scr_str_scan.n = 0;
       }
-      free(e->units); /* the units describe the old content */
+      scr_sys_free(e->units); /* the units describe the old content */
       e->units = NULL;
       e->nunits = 0;
       e->reads = 0;
@@ -2517,7 +2517,7 @@ static inline bool scr_needle_halves_pairs(const ScrStr *n) {
  * allocation fails, so a caller that can fall back does not have to treat
  * exhausted memory as fatal. */
 static uint16_t *scr_str_units_try(const ScrStr *s, size_t *n) {
-  uint16_t *u = malloc((s->len + 1) * sizeof *u); /* units <= bytes */
+  uint16_t *u = scr_sys_alloc((s->len + 1) * sizeof *u); /* units <= bytes */
   if (!u) return NULL;
   size_t k = 0;
   for (size_t i = 0; i < s->len;) {
@@ -2675,8 +2675,8 @@ static __attribute__((noinline)) double scr_str_unit_search(const ScrStr *s, con
       }
     }
   }
-  free(h);
-  free(n);
+  scr_sys_free(h);
+  scr_sys_free(n);
   return found;
 }
 

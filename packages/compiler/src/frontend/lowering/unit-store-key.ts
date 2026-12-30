@@ -75,7 +75,9 @@ function sortedEntries<V>(
 /** The digest of a caller's facts by the identity it gives them
  * (contracts/facts.ts): facts with one identity answer alike. */
 function factsKey(facts: ProvenFacts | undefined): CanonicalValue {
-  return facts === undefined ? null : createHash("sha256").update(facts.identity).digest("hex");
+  if (facts === undefined) return null;
+  if (facts.fileIdentity !== undefined) return "per-file-v1";
+  return createHash("sha256").update(facts.identity).digest("hex");
 }
 
 /** The lowering options a unit's lowering can read, as key data. A value is

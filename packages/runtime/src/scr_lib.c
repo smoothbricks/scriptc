@@ -5552,7 +5552,7 @@ static void scr_file_read_grow(ScrFileRead *out) {
     out->text->len = out->len;
     out->text = scr_str_regrow(out->text, cap);
   } else {
-    uint8_t *grown = realloc(out->bytes, cap);
+    uint8_t *grown = scr_sys_realloc(out->bytes, cap);
     if (!grown) scr_trap("scriptc: out of memory\n");
     out->bytes = grown;
   }
@@ -5572,7 +5572,7 @@ static int scr_file_read_all(FILE *stream, int fd, bool text, ScrFileRead *out) 
     out->cap = out->text->cap;
     out->text->data[0] = '\0';
   } else {
-    out->bytes = malloc(out->cap);
+    out->bytes = scr_sys_alloc(out->cap);
     if (!out->bytes) scr_trap("scriptc: out of memory\n");
   }
   for (;;) {
@@ -5611,7 +5611,7 @@ static int scr_file_read_all(FILE *stream, int fd, bool text, ScrFileRead *out) 
       /* Raw strings must be safe for the normal cache-aware destructor. */
       if (out->text) { out->text->len = out->len; out->text->data[out->len] = '\0'; }
       scr_str_release(out->text);
-      free(out->bytes);
+      scr_sys_free(out->bytes);
       *out = (ScrFileRead){0};
       return error;
     }
@@ -5622,7 +5622,7 @@ static int scr_file_read_all(FILE *stream, int fd, bool text, ScrFileRead *out) 
   if (out->cap > 256 && out->len < out->cap / 2) {
     if (out->text) out->text = scr_str_regrow(out->text, out->len);
     else {
-      uint8_t *trimmed = realloc(out->bytes, out->len ? out->len : 1);
+      uint8_t *trimmed = scr_sys_realloc(out->bytes, out->len ? out->len : 1);
       if (trimmed) out->bytes = trimmed;
     }
   }

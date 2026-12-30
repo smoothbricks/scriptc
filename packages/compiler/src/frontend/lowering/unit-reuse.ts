@@ -128,6 +128,9 @@ export interface UnitReuseHooks {
    * digest, so a unit lowered under other options is never applied,
    * whatever key its store was opened with. */
   loweringKey(): string;
+  /** Optional per-file proven-facts digest folded into each file's text
+   * digest so editing facts for one file invalidates only that file's units. */
+  fileFactsKey?(sf: ts.SourceFile): string | null;
 }
 
 /** Unit entries in `directory`, each a file at its name. A file entry that
@@ -853,10 +856,13 @@ function fileTable(
     });
     nodes.push({ names, member: false, owner: null, node: statement, header: false, js });
   }
+  const fileFacts = hooks.fileFactsKey?.(sf) ?? null;
+  const textDigest =
+    fileFacts === null ? digestOf(sf.text) : digestOf(`${sf.text}\0facts:${fileFacts}`);
   return {
     table: {
       path: sf.fileName,
-      text: digestOf(sf.text),
+      text: textDigest,
       entry: "",
       declarations,
       namespaces,

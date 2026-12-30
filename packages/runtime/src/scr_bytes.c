@@ -4063,7 +4063,7 @@ static ScrBytes *scr_bytes_conversion_storage_in(ScrBytesSink *sink, size_t capa
     sink->header = (ScrBytes){.rc = 1, .len = 0, .elem = SCR_BYTES_U8, .data = sink->at};
     return &sink->header;
   }
-  uint8_t *data = malloc(capacity ? capacity : 1);
+  uint8_t *data = scr_sys_alloc(capacity ? capacity : 1);
   if (!data) SCR_OOM_RET(NULL);
   return scr_bytes_own(data, 0, SCR_BYTES_U8, capacity);
 }
