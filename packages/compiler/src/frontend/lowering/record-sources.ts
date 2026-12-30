@@ -545,29 +545,51 @@ export function carryAbsentFieldsFromSource(
   loc: SrcLoc,
 ): void {
   if (fields.length === 0 || !recordMayKeepSource(lowerer, source)) return;
-  lowerer.linkedHelperFinalizers.push((sourced) => {
-    if (!sourced.has(source.shapeId)) return;
-    const checkable = fields.filter(
-      (field) =>
-        field.type.kind === "dyn" ||
-        canDynCheckTo(
-          field.type,
-          (id) => lowerer.shapes.get(id),
-          (id) => lowerer.unions.get(id),
-        ),
-    );
-    if (checkable.length === 0) return;
-    const literal = projectionRecordLit(projection);
-    if (literal === null) return;
-    const param = projection.params[0];
-    if (param === undefined) return;
-    const receiver = varRef(param.localId, source, loc);
-    for (const field of checkable) {
-      const slot = literal.fields.find((entry) => entry.name === field.name);
-      if (slot === undefined) continue;
-      slot.value = absentFieldFromSource(field, receiver, slot.value, loc);
-    }
+  lowerer.linkedHelperFinalizers.set(projection.name, {
+    kind: "carryAbsentFields",
+    fnName: projection.name,
+    shapeId: source.shapeId,
+    fields,
+    loc,
   });
+}
+
+/** Materializes a `carryAbsentFields` finalizer descriptor during
+ * `finalizeRecordLinks`. */
+export function finalizeCarryAbsentFieldsLinked(
+  lowerer: Lowerer,
+  desc: {
+    readonly fnName: string;
+    readonly shapeId: string;
+    readonly fields: readonly AbsentSourceField[];
+    readonly loc: SrcLoc;
+  },
+  sourced: ReadonlySet<string>,
+): void {
+  if (!sourced.has(desc.shapeId)) return;
+  const projection = lowerer.liftedFnNamed(desc.fnName);
+  if (projection === undefined) return;
+  const checkable = desc.fields.filter(
+    (field) =>
+      field.type.kind === "dyn" ||
+      canDynCheckTo(
+        field.type,
+        (id) => lowerer.shapes.get(id),
+        (id) => lowerer.unions.get(id),
+      ),
+  );
+  if (checkable.length === 0) return;
+  const literal = projectionRecordLit(projection);
+  if (literal === null) return;
+  const param = projection.params[0];
+  if (param === undefined) return;
+  const source: IrType & { kind: "record" } = { kind: "record", shapeId: desc.shapeId };
+  const receiver = varRef(param.localId, source, desc.loc);
+  for (const field of checkable) {
+    const slot = literal.fields.find((entry) => entry.name === field.name);
+    if (slot === undefined) continue;
+    slot.value = absentFieldFromSource(field, receiver, slot.value, desc.loc);
+  }
 }
 
 /** A reflective answer over a record value that branches on its kept

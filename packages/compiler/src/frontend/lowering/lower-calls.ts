@@ -11549,8 +11549,6 @@ export function recordKeysArrayCall(
   let helper = lowerer.arrHofHelpers.get(key);
   if (!helper) {
     helper = keyedHelperName(lowerer, "%obj.keys", key);
-    const ref: IrExpr = { kind: "varRef", localId: "r.0", type: argIr, loc };
-    const outRef: IrExpr = { kind: "varRef", localId: "out.0", type: resultT, loc };
     lowerer.arrHofHelpers.set(key, helper);
     const fn: IrFunction = {
       name: helper,
@@ -11563,85 +11561,109 @@ export function recordKeysArrayCall(
       body: [],
       loc,
     };
-    const finalize = (): void => {
-      const latest = lowerer.shapes.get(argIr.shapeId);
-      const current: import("../../ir/ir.js").IrRecordShape = latest !== undefined ? latest : shape;
-      const body: IrStmt[] = [
-        {
-          kind: "varDecl",
-          localId: "out.0",
-          init: { kind: "arrayLit", elems: [], type: resultT, loc },
-          loc,
-        },
-      ];
-      // One walk per key order (see perKeyOrder).
-      const orders = shapeKeyOrders(current);
-      const walks = orders.map((): IrStmt[] => []);
-      for (const [k, name] of orders.flatMap((order, k) =>
-        order.map((name) => [k, name] as const),
-      )) {
-        const f = current.fields.find((x) => x.name === name)!;
-        const pushStmt: IrStmt = {
-          kind: "exprStmt",
-          expr: {
-            kind: "arrIntrinsic",
-            method: "push",
-            receiver: outRef,
-            args: [{ kind: "strLit", value: f.name, type: STRING, loc }],
-            type: F64,
-            loc,
-          },
-          loc,
-        };
-        // Fields that can be absent push behind their presence test (the
-        // key exists exactly when Object.keys would list it).
-        const present = lowerer.recordFieldPresent(ref, argIr.shapeId, f.name, loc);
-        walks[k]!.push(
-          present.kind === "recordHas"
-            ? { kind: "if", cond: present, then: [pushStmt], else_: null, loc }
-            : pushStmt,
-        );
-      }
-      body.push(...perKeyOrder(current, ref, walks, loc));
-      body.push({ kind: "return", value: outRef, loc });
-      // A record that kept the order of the sources a declared spread merge
-      // copied, or undeclared keys a width spread copied, answers for-in
-      // through its live kept view, exactly as Object.keys does at its call
-      // site. Gated on the shape being one a kept merge or kept width spread
-      // builds (every other shape stays byte-identical to main) and on the
-      // shape holding a source at all.
-      if (
-        lowerer.keyOrder.keptSourceShapes.has(argIr.shapeId) &&
-        recordMayKeepSource(lowerer, argIr)
-      ) {
-        body.unshift({
-          kind: "if",
-          cond: recordSourceTest(ref, loc),
-          then: [
-            {
-              kind: "return",
-              value: {
-                kind: "libCall",
-                fn: "dyn.objKeyStrings",
-                args: [{ kind: "dynFrom", value: ref, liveRef: true, type: DYN, loc }],
-                type: resultT,
-                loc,
-              },
-              loc,
-            },
-          ],
-          else_: null,
-          loc,
-        });
-      }
-      fn.body = body;
-    };
-    finalize();
-    lowerer.shapeOrderHelperFinalizers.push(finalize);
+    fn.body = buildRecordKeysBody(lowerer, argIr, shape, loc);
+    lowerer.shapeOrderHelperFinalizers.set(helper, {
+      kind: "recordKeys",
+      fnName: helper,
+      shapeId: argIr.shapeId,
+      loc,
+    });
     lowerer.liftedFns.push(fn);
     registerLinkedHelper(lowerer, fn, argIr.shapeId, "keys");
   }
   return { kind: "call", callee: helper, args: [receiver], type: resultT, loc };
+}
+
+function buildRecordKeysBody(
+  lowerer: Lowerer,
+  argIr: IrType & { kind: "record" },
+  fallbackShape: import("../../ir/ir.js").IrRecordShape | undefined,
+  loc: SrcLoc,
+): IrStmt[] {
+  const resultT = arrayOf(STRING);
+  const ref: IrExpr = { kind: "varRef", localId: "r.0", type: argIr, loc };
+  const outRef: IrExpr = { kind: "varRef", localId: "out.0", type: resultT, loc };
+  const current = lowerer.shapes.get(argIr.shapeId) ?? fallbackShape!;
+  const body: IrStmt[] = [
+    {
+      kind: "varDecl",
+      localId: "out.0",
+      init: { kind: "arrayLit", elems: [], type: resultT, loc },
+      loc,
+    },
+  ];
+  // One walk per key order (see perKeyOrder).
+  const orders = shapeKeyOrders(current);
+  const walks = orders.map((): IrStmt[] => []);
+  for (const [k, name] of orders.flatMap((order, k) => order.map((name) => [k, name] as const))) {
+    const f = current.fields.find((x) => x.name === name)!;
+    const pushStmt: IrStmt = {
+      kind: "exprStmt",
+      expr: {
+        kind: "arrIntrinsic",
+        method: "push",
+        receiver: outRef,
+        args: [{ kind: "strLit", value: f.name, type: STRING, loc }],
+        type: F64,
+        loc,
+      },
+      loc,
+    };
+    // Fields that can be absent push behind their presence test (the
+    // key exists exactly when Object.keys would list it).
+    const present = lowerer.recordFieldPresent(ref, argIr.shapeId, f.name, loc);
+    walks[k]!.push(
+      present.kind === "recordHas"
+        ? { kind: "if", cond: present, then: [pushStmt], else_: null, loc }
+        : pushStmt,
+    );
+  }
+  body.push(...perKeyOrder(current, ref, walks, loc));
+  body.push({ kind: "return", value: outRef, loc });
+  // A record that kept the order of the sources a declared spread merge
+  // copied, or undeclared keys a width spread copied, answers for-in
+  // through its live kept view, exactly as Object.keys does at its call
+  // site. Gated on the shape being one a kept merge or kept width spread
+  // builds (every other shape stays byte-identical to main) and on the
+  // shape holding a source at all.
+  if (lowerer.keyOrder.keptSourceShapes.has(argIr.shapeId) && recordMayKeepSource(lowerer, argIr)) {
+    body.unshift({
+      kind: "if",
+      cond: recordSourceTest(ref, loc),
+      then: [
+        {
+          kind: "return",
+          value: {
+            kind: "libCall",
+            fn: "dyn.objKeyStrings",
+            args: [{ kind: "dynFrom", value: ref, liveRef: true, type: DYN, loc }],
+            type: resultT,
+            loc,
+          },
+          loc,
+        },
+      ],
+      else_: null,
+      loc,
+    });
+  }
+  return body;
+}
+
+/** Rebuilds an interned `%obj.keys` helper once key orders settle. */
+export function finalizeRecordKeysHelper(
+  lowerer: Lowerer,
+  desc: { readonly fnName: string; readonly shapeId: string; readonly loc: SrcLoc },
+): void {
+  const fn = lowerer.liftedFnNamed(desc.fnName);
+  const shape = lowerer.shapes.get(desc.shapeId);
+  if (fn === undefined || shape === undefined) return;
+  fn.body = buildRecordKeysBody(
+    lowerer,
+    { kind: "record", shapeId: desc.shapeId },
+    shape,
+    desc.loc,
+  );
 }
 
 /** Interned `%obj.hasOwn.<n>(r, k)` — Object.hasOwn's membership walk
@@ -11704,27 +11726,43 @@ export function recordHasOwnHelper(lowerer: Lowerer, shapeId: string, loc: SrcLo
   // closed-shape `false` fallback becomes the view's own-key test when a
   // kept width spread builds this shape.
   if (!shape.indexValue && recordMayKeepSource(lowerer, recT)) {
-    lowerer.shapeOrderHelperFinalizers.push(() => {
-      if (!lowerer.keyOrder.keptSourceShapes.has(shapeId)) return;
-      const last = fn.body[fn.body.length - 1]!;
-      if (last.kind !== "return") return;
-      last.value = {
-        kind: "logical",
-        op: "&&",
-        left: recordSourceTest(rRef, loc),
-        right: {
-          kind: "libCall",
-          fn: "dyn.hasOwn",
-          args: [{ kind: "dynFrom", value: rRef, liveRef: true, type: DYN, loc }, kRef],
-          type: BOOL,
-          loc,
-        },
-        type: BOOL,
-        loc,
-      };
+    lowerer.shapeOrderHelperFinalizers.set(helper, {
+      kind: "recordHasOwn",
+      fnName: helper,
+      shapeId,
+      loc,
     });
   }
   return helper;
+}
+
+/** Updates an interned `%obj.hasOwn` helper once kept-source shapes settle. */
+export function finalizeRecordHasOwnHelper(
+  lowerer: Lowerer,
+  desc: { readonly fnName: string; readonly shapeId: string; readonly loc: SrcLoc },
+): void {
+  if (!lowerer.keyOrder.keptSourceShapes.has(desc.shapeId)) return;
+  const fn = lowerer.liftedFnNamed(desc.fnName);
+  if (fn === undefined) return;
+  const last = fn.body[fn.body.length - 1];
+  if (last === undefined || last.kind !== "return") return;
+  const recT: IrType = { kind: "record", shapeId: desc.shapeId };
+  const rRef: IrExpr = { kind: "varRef", localId: "r.0", type: recT, loc: desc.loc };
+  const kRef: IrExpr = { kind: "varRef", localId: "k.0", type: STRING, loc: desc.loc };
+  last.value = {
+    kind: "logical",
+    op: "&&",
+    left: recordSourceTest(rRef, desc.loc),
+    right: {
+      kind: "libCall",
+      fn: "dyn.hasOwn",
+      args: [{ kind: "dynFrom", value: rRef, liveRef: true, type: DYN, loc: desc.loc }, kRef],
+      type: BOOL,
+      loc: desc.loc,
+    },
+    type: BOOL,
+    loc: desc.loc,
+  };
 }
 
 /** Whether `Object.assign(instance, record)` can copy every field of the
@@ -14075,339 +14113,369 @@ function lowerObjectEnumerationOverRecord(
       body: [],
       loc,
     };
-    // The statement that pushes field `f` of the record `obj` (of shape
-    // `shapeId`), or the reason its value cannot flow into the result.
-    const fieldPush = (
-      obj: IrExpr,
-      shapeId: string,
-      f: import("../../ir/ir.js").IrRecordShape["fields"][number],
-      out: IrExpr,
-    ): IrStmt | string => {
-      const raw: IrExpr = {
-        kind: "recordGet",
-        obj,
-        shapeId,
-        field: f.name,
-        type: f.type,
-        loc,
-      };
-      // The pushed element per member; null when the field's value
-      // cannot flow into the result element type.
-      const elemOf = (value: IrExpr, vt: IrType): IrExpr | null => {
-        if (!valueT) return null;
-        if (typeEquals(vt, valueT)) return value;
-        if (valueT.kind === "dyn" && lowerer.dynConvertible(vt))
-          return lowerer.coerceToExpected(value, DYN);
-        if (valueT.kind === "union" && vt.kind === "union") {
-          // A field union that is a PROPER SUBSET of the element union
-          // (`{ accent: number | string; scrollbarThumb: number | string
-          // | undefined }` enumerates as `[string, number | string |
-          // undefined][]`): every arm the field can hold is an arm of the
-          // element union, so the box re-tags onto it — the same runtime
-          // value under the element union's tag numbering.
-          return lowerer.unionRetagMappable(vt.unionId, valueT.unionId)
-            ? lowerer.coerceToExpected(value, valueT)
-            : null;
-        }
-        if (valueT.kind === "union" && vt.kind !== "union") {
-          const lift = lowerer.widthLiftPlan(vt, valueT);
-          if (lift) return lowerer.applyWidthLift(lift, value, valueT, loc);
-          const tag = lowerer.armTag(valueT.unionId, vt);
-          if (tag >= 0) {
-            return { kind: "unionWrap", unionId: valueT.unionId, tag, value, type: valueT, loc };
-          }
-        }
-        return null;
-      };
-      // A field whose own type is a union (`ColorValue` = `string | number`)
-      // flows into a result element union that may be wider: `Object.entries`
-      // over a record with optional fields yields `string | number |
-      // undefined` for every key. That is the same conversion an assignment
-      // of the value to such a slot performs, so it re-tags at runtime
-      // through the interned helper; an arm the destination cannot take
-      // still refuses with the flat story.
-      const retagInto = (from: IrType & { kind: "union" }): IrExpr | null => {
-        if (!valueT || valueT.kind !== "union") return null;
-        const helper = lowerer.unionRetagHelper(from.unionId, valueT.unionId, loc);
-        return helper ? { kind: "call", callee: helper, args: [raw], type: valueT, loc } : null;
-      };
-      // Undefined-armed fields: the push is guarded by the field's
-      // presence; a narrowed push re-tags the non-undefined arm.
-      let guardUndefTag: number | null = null;
-      let value: IrExpr = raw;
-      let vt: IrType = f.type;
-      if (f.type.kind === "union") {
-        const undefTag = lowerer.armTag(f.type.unionId, UNDEFINED_T);
-        if (undefTag >= 0) {
-          guardUndefTag = undefTag;
-          const arms = lowerer.unions.get(f.type.unionId)?.arms ?? [];
-          const others = arms.filter((a): boolean => a.kind !== "undefinedT");
-          if (valueT?.kind === "dyn" || typeEquals(f.type, valueT ?? f.type)) {
-            // The field union IS the result union (single-field shapes):
-            // push the raw box — but then the undefined skip must NOT
-            // narrow. Handled below via vt === valueT.
-            value = raw;
-            vt = f.type;
-          } else if (others.length === 1) {
-            vt = others[0]!;
-            // A UNIT other arm (`null | undefined` fields — the mixed-
-            // defaults spread idiom; undefined was filtered above, so
-            // the unit is null): units carry no payload, so the guarded
-            // push writes the unit LITERAL — unionNarrow to a unit arm
-            // (and unionWrap of a narrowed unit) is malformed IR; the
-            // literal is the one legal unit spelling.
-            value = isUnitType(vt)
-              ? { kind: "unitLit", unit: "null", type: vt, loc }
-              : {
-                  kind: "unionNarrow",
-                  unionId: f.type.unionId,
-                  tag: lowerer.armTag(f.type.unionId, vt),
-                  value: raw,
-                  type: vt,
-                  loc,
-                };
-          } else {
-            const retagged = retagInto(f.type);
-            if (!retagged)
-              return `field '${f.name}' is a multi-arm union that cannot re-tag into the result element type`;
-            value = retagged;
-            vt = valueT!;
-          }
-        } else if (valueT?.kind !== "dyn" && !typeEquals(f.type, valueT ?? f.type)) {
-          const retagged = retagInto(f.type);
-          if (retagged) {
-            value = retagged;
-            vt = valueT!;
-          } else if (
-            !(
-              valueT?.kind === "union" && lowerer.unionRetagMappable(f.type.unionId, valueT.unionId)
-            )
-          ) {
-            return `field '${f.name}' is a union that cannot re-tag into the result element type`;
-          }
-        }
-      }
-      const coerced = elemOf(value, vt);
-      if (!coerced) {
-        return (
-          `field '${f.name}' of type '${lowerer.fmt(f.type)}' ` +
-          `cannot flow into the '${lowerer.fmt(valueT!)}' result element`
-        );
-      }
-      const pushOf = (element: IrExpr): IrStmt => ({
-        kind: "exprStmt",
-        expr: {
-          kind: "arrIntrinsic",
-          method: "push",
-          receiver: out,
-          args: [
-            member === "values"
-              ? element
-              : {
-                  kind: "recordLit",
-                  fields: [
-                    { name: "0", value: { kind: "strLit", value: f.name, type: STRING, loc } },
-                    { name: "1", value: element },
-                  ],
-                  type: tupleT!,
-                  loc,
-                },
-          ],
-          type: F64,
-          loc,
-        },
-        loc,
-      });
-      let stmt = pushOf(coerced);
-      if (guardUndefTag !== null && f.type.kind === "union") {
-        if (value !== raw) {
-          // A narrowed push: a present field holding undefined pushes
-          // the result element's own undefined when it has one; a values
-          // array without one stores a present undefined element (a
-          // runtime-optional field the checker typed as required). An
-          // entries tuple slot has no spelling for it.
-          const undefinedElement = valueT ? lowerer.wrappedUndefined(valueT, loc) : null;
-          const undefinedPush: IrStmt | null = undefinedElement
-            ? pushOf(undefinedElement)
-            : member === "values"
-              ? {
-                  kind: "arraySetUndefined",
-                  arr: out,
-                  index: {
-                    kind: "arrIntrinsic",
-                    method: "length",
-                    receiver: out,
-                    args: [],
-                    type: F64,
-                    loc,
-                  },
-                  loc,
-                }
-              : null;
-          stmt = {
-            kind: "if",
-            cond: {
-              kind: "unionIsTag",
-              unionId: f.type.unionId,
-              tag: guardUndefTag,
-              negated: true,
-              value: raw,
-              type: BOOL,
-              loc,
-            },
-            then: [stmt],
-            else_: undefinedPush ? [undefinedPush] : null,
-            loc,
-          };
-        }
-        // Absent fields contribute nothing; present ones push their
-        // value, undefined included.
-        stmt = {
-          kind: "if",
-          cond: lowerer.recordFieldPresent(obj, shapeId, f.name, loc),
-          then: [stmt],
-          else_: null,
-          loc,
-        };
-      } else if (f.optional === true && f.type.kind === "dyn") {
-        // An optional checked-dynamic field with the ABSENT marker
-        // contributes no key either.
-        stmt = {
-          kind: "if",
-          cond: lowerer.recordFieldPresent(obj, shapeId, f.name, loc),
-          then: [stmt],
-          else_: null,
-          loc,
-        };
-      }
-      return stmt;
-    };
-    // The walk that pushes the fields of `obj` (of `current`) into out.0,
-    // one walk per key order (see perKeyOrder). `refused` answers a field
-    // whose value cannot flow into the result.
-    // The walk that pushes the fields of `obj` (of `current`) into the
-    // local `outId` and returns it, one walk per key order (see
-    // perKeyOrder). `refused` answers a field whose value cannot flow into
-    // the result.
-    const fieldWalk = (
-      obj: IrExpr,
-      current: import("../../ir/ir.js").IrRecordShape,
-      outId: string,
-      refused: (reason: string) => IrStmt,
-    ): IrStmt[] => {
-      const out: IrExpr = { kind: "varRef", localId: outId, type: resultT, loc };
-      const orders = shapeKeyOrders(current);
-      const walks = orders.map((): IrStmt[] => []);
-      for (const [k, name] of orders.flatMap((order, k) =>
-        order.map((name) => [k, name] as const),
-      )) {
-        const f = current.fields.find((x) => x.name === name)!;
-        const stmt = fieldPush(obj, current.id, f, out);
-        walks[k]!.push(typeof stmt === "string" ? refused(stmt) : stmt);
-      }
-      return [
-        {
-          kind: "varDecl",
-          localId: outId,
-          init: { kind: "arrayLit", elems: [], type: resultT, loc },
-          loc,
-        },
-        ...perKeyOrder(current, obj, walks, loc),
-        { kind: "return", value: out, loc },
-      ];
-    };
-    const finalize = (): void => {
-      const latest = lowerer.shapes.get(argIr.shapeId);
-      const current: import("../../ir/ir.js").IrRecordShape = latest !== undefined ? latest : shape;
-      fn.body = fieldWalk(ref, current, "out.0", (reason) =>
-        lowerer.unsupported(
-          "SC1090",
-          call,
-          `Object.${member} over '${lowerer.fmt(argIr)}' (${reason} — read the fields directly)`,
-        ),
-      );
-    };
-    finalize();
+    const fieldWalk = makeObjectValuesEntriesFieldWalk(
+      lowerer,
+      member,
+      resultT,
+      valueT,
+      tupleT,
+      loc,
+    );
+    const latest = lowerer.shapes.get(argIr.shapeId);
+    const current: import("../../ir/ir.js").IrRecordShape = latest !== undefined ? latest : shape;
+    fn.body = fieldWalk(ref, current, "out.0", (reason) =>
+      lowerer.unsupported(
+        "SC1090",
+        call,
+        `Object.${member} over '${lowerer.fmt(argIr)}' (${reason} — read the fields directly)`,
+      ),
+    );
     lowerer.arrHofHelpers.set(key, helper);
-    lowerer.shapeOrderHelperFinalizers.push(finalize);
+    const desc = {
+      kind: "objectValuesEntries" as const,
+      fnName: helper,
+      member,
+      shapeId: argIr.shapeId,
+      resultT,
+      ...(valueT !== null ? { valueT } : {}),
+      ...(tupleT !== null ? { tupleT } : {}),
+      loc,
+    };
+    lowerer.shapeOrderHelperFinalizers.set(helper, desc);
     lowerer.liftedFns.push(fn);
     // A linked copy lists its source's fields. When one of them cannot
     // flow into the result, the copy answers as a kept source does: its
     // checked view's values, checked into the result (which throws).
     registerLinkedHelper(lowerer, fn, argIr.shapeId, "custom");
-    lowerer.linkedHelperFinalizers.push(() => {
-      // The answer for the composed record of a link, which can itself be
-      // a linked copy or keep a checked source: their properties come first.
-      // `path` holds the record types the links followed so far. Two types
-      // can link both ways (each lacks an optional field of the other): a
-      // composed record of this helper's own type calls the helper, and one
-      // of another type on the path answers from its checked view.
-      const answerAt =
-        (path: ReadonlySet<string>) =>
-        (composed: IrExpr & { kind: "varRef" }): IrStmt[] => {
-          const composedT = composed.type as IrType & { kind: "record" };
-          const sourceShape = lowerer.shapes.get(composedT.shapeId)!;
-          const view: IrExpr = { kind: "dynFrom", value: composed, liveRef: true, type: DYN, loc };
-          const viewAnswer: IrStmt = {
-            kind: "return",
-            value: {
-              kind: "dynCheck",
-              value: {
-                kind: "libCall",
-                fn: member === "values" ? "dyn.objValues" : "dyn.objEntries",
-                args: [view],
-                type: DYN,
-                loc,
-              },
-              type: resultT,
-              loc,
-            },
-            loc,
-          };
-          if (composedT.shapeId === argIr.shapeId)
-            return [
-              {
-                kind: "return",
-                value: { kind: "call", callee: fn.name, args: [composed], type: resultT, loc },
-                loc,
-              },
-            ];
-          if (path.has(composedT.shapeId)) return [viewAnswer];
-          let fits = true;
-          const walk = fieldWalk(composed, sourceShape, linkedOut(fn, resultT), () => {
-            fits = false;
-            return {
-              kind: "exprStmt",
-              expr: { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
-              loc,
-            };
-          });
-          const further = linkedCopyBranches(
-            lowerer,
-            fn,
-            composed,
-            composedT.shapeId,
-            answerAt(new Set([...path, composedT.shapeId])),
-          );
-          if (!fits) return [...further, viewAnswer];
-          if (!recordMayKeepSource(lowerer, composedT)) return [...further, ...walk];
-          return [
-            ...further,
-            {
-              kind: "if",
-              cond: recordSourceTest(composed, loc),
-              then: [viewAnswer],
-              else_: null,
-              loc,
-            },
-            ...walk,
-          ];
-        };
-      answerLinkedCopies(lowerer, fn, argIr.shapeId, answerAt(new Set([argIr.shapeId])));
-    });
+    lowerer.linkedHelperFinalizers.set(helper, desc);
   }
   const callee = helper;
   return sourced((receiver) => ({ kind: "call", callee, args: [receiver], type: resultT, loc }));
+}
+
+function makeObjectValuesEntriesFieldWalk(
+  lowerer: Lowerer,
+  member: "values" | "entries",
+  resultT: IrType,
+  valueT: IrType | null,
+  tupleT: (IrType & { kind: "record" }) | null,
+  loc: SrcLoc,
+): (
+  obj: IrExpr,
+  current: import("../../ir/ir.js").IrRecordShape,
+  outId: string,
+  refused: (reason: string) => IrStmt,
+) => IrStmt[] {
+  const fieldPush = (
+    obj: IrExpr,
+    shapeId: string,
+    f: import("../../ir/ir.js").IrRecordShape["fields"][number],
+    out: IrExpr,
+  ): IrStmt | string => {
+    const raw: IrExpr = {
+      kind: "recordGet",
+      obj,
+      shapeId,
+      field: f.name,
+      type: f.type,
+      loc,
+    };
+    const elemOf = (value: IrExpr, vt: IrType): IrExpr | null => {
+      if (!valueT) return null;
+      if (typeEquals(vt, valueT)) return value;
+      if (valueT.kind === "dyn" && lowerer.dynConvertible(vt))
+        return lowerer.coerceToExpected(value, DYN);
+      if (valueT.kind === "union" && vt.kind === "union") {
+        return lowerer.unionRetagMappable(vt.unionId, valueT.unionId)
+          ? lowerer.coerceToExpected(value, valueT)
+          : null;
+      }
+      if (valueT.kind === "union" && vt.kind !== "union") {
+        const lift = lowerer.widthLiftPlan(vt, valueT);
+        if (lift) return lowerer.applyWidthLift(lift, value, valueT, loc);
+        const tag = lowerer.armTag(valueT.unionId, vt);
+        if (tag >= 0) {
+          return { kind: "unionWrap", unionId: valueT.unionId, tag, value, type: valueT, loc };
+        }
+      }
+      return null;
+    };
+    const retagInto = (from: IrType & { kind: "union" }): IrExpr | null => {
+      if (!valueT || valueT.kind !== "union") return null;
+      const helper = lowerer.unionRetagHelper(from.unionId, valueT.unionId, loc);
+      return helper ? { kind: "call", callee: helper, args: [raw], type: valueT, loc } : null;
+    };
+    let guardUndefTag: number | null = null;
+    let value: IrExpr = raw;
+    let vt: IrType = f.type;
+    if (f.type.kind === "union") {
+      const undefTag = lowerer.armTag(f.type.unionId, UNDEFINED_T);
+      if (undefTag >= 0) {
+        guardUndefTag = undefTag;
+        const arms = lowerer.unions.get(f.type.unionId)?.arms ?? [];
+        const others = arms.filter((a): boolean => a.kind !== "undefinedT");
+        if (valueT?.kind === "dyn" || typeEquals(f.type, valueT ?? f.type)) {
+          value = raw;
+          vt = f.type;
+        } else if (others.length === 1) {
+          vt = others[0]!;
+          value = isUnitType(vt)
+            ? { kind: "unitLit", unit: "null", type: vt, loc }
+            : {
+                kind: "unionNarrow",
+                unionId: f.type.unionId,
+                tag: lowerer.armTag(f.type.unionId, vt),
+                value: raw,
+                type: vt,
+                loc,
+              };
+        } else {
+          const retagged = retagInto(f.type);
+          if (!retagged)
+            return `field '${f.name}' is a multi-arm union that cannot re-tag into the result element type`;
+          value = retagged;
+          vt = valueT!;
+        }
+      } else if (valueT?.kind !== "dyn" && !typeEquals(f.type, valueT ?? f.type)) {
+        const retagged = retagInto(f.type);
+        if (retagged) {
+          value = retagged;
+          vt = valueT!;
+        } else if (
+          !(valueT?.kind === "union" && lowerer.unionRetagMappable(f.type.unionId, valueT.unionId))
+        ) {
+          return `field '${f.name}' is a union that cannot re-tag into the result element type`;
+        }
+      }
+    }
+    const coerced = elemOf(value, vt);
+    if (!coerced) {
+      return (
+        `field '${f.name}' of type '${lowerer.fmt(f.type)}' ` +
+        `cannot flow into the '${lowerer.fmt(valueT!)}' result element`
+      );
+    }
+    const pushOf = (element: IrExpr): IrStmt => ({
+      kind: "exprStmt",
+      expr: {
+        kind: "arrIntrinsic",
+        method: "push",
+        receiver: out,
+        args: [
+          member === "values"
+            ? element
+            : {
+                kind: "recordLit",
+                fields: [
+                  { name: "0", value: { kind: "strLit", value: f.name, type: STRING, loc } },
+                  { name: "1", value: element },
+                ],
+                type: tupleT!,
+                loc,
+              },
+        ],
+        type: F64,
+        loc,
+      },
+      loc,
+    });
+    let stmt = pushOf(coerced);
+    if (guardUndefTag !== null && f.type.kind === "union") {
+      if (value !== raw) {
+        const undefinedElement = valueT ? lowerer.wrappedUndefined(valueT, loc) : null;
+        const undefinedPush: IrStmt | null = undefinedElement
+          ? pushOf(undefinedElement)
+          : member === "values"
+            ? {
+                kind: "arraySetUndefined",
+                arr: out,
+                index: {
+                  kind: "arrIntrinsic",
+                  method: "length",
+                  receiver: out,
+                  args: [],
+                  type: F64,
+                  loc,
+                },
+                loc,
+              }
+            : null;
+        stmt = {
+          kind: "if",
+          cond: {
+            kind: "unionIsTag",
+            unionId: f.type.unionId,
+            tag: guardUndefTag,
+            negated: true,
+            value: raw,
+            type: BOOL,
+            loc,
+          },
+          then: [stmt],
+          else_: undefinedPush ? [undefinedPush] : null,
+          loc,
+        };
+      }
+      stmt = {
+        kind: "if",
+        cond: lowerer.recordFieldPresent(obj, shapeId, f.name, loc),
+        then: [stmt],
+        else_: null,
+        loc,
+      };
+    } else if (f.optional === true && f.type.kind === "dyn") {
+      stmt = {
+        kind: "if",
+        cond: lowerer.recordFieldPresent(obj, shapeId, f.name, loc),
+        then: [stmt],
+        else_: null,
+        loc,
+      };
+    }
+    return stmt;
+  };
+  return (obj, current, outId, refused) => {
+    const out: IrExpr = { kind: "varRef", localId: outId, type: resultT, loc };
+    const orders = shapeKeyOrders(current);
+    const walks = orders.map((): IrStmt[] => []);
+    for (const [k, name] of orders.flatMap((order, k) => order.map((name) => [k, name] as const))) {
+      const f = current.fields.find((x) => x.name === name)!;
+      const stmt = fieldPush(obj, current.id, f, out);
+      walks[k]!.push(typeof stmt === "string" ? refused(stmt) : stmt);
+    }
+    return [
+      {
+        kind: "varDecl",
+        localId: outId,
+        init: { kind: "arrayLit", elems: [], type: resultT, loc },
+        loc,
+      },
+      ...perKeyOrder(current, obj, walks, loc),
+      { kind: "return", value: out, loc },
+    ];
+  };
+}
+
+/** Rebuilds an interned `%obj.values`/`%obj.entries` helper once key orders settle. */
+export function finalizeObjectValuesEntriesShapeOrder(
+  lowerer: Lowerer,
+  desc: {
+    readonly fnName: string;
+    readonly member: "values" | "entries";
+    readonly shapeId: string;
+    readonly resultT: IrType;
+    readonly valueT?: IrType;
+    readonly tupleT?: IrType & { kind: "record" };
+    readonly loc: SrcLoc;
+  },
+): void {
+  const fn = lowerer.liftedFnNamed(desc.fnName);
+  const current = lowerer.shapes.get(desc.shapeId);
+  if (fn === undefined || current === undefined) return;
+  const argIr: IrType & { kind: "record" } = { kind: "record", shapeId: desc.shapeId };
+  const ref: IrExpr = { kind: "varRef", localId: "r.0", type: argIr, loc: desc.loc };
+  const fieldWalk = makeObjectValuesEntriesFieldWalk(
+    lowerer,
+    desc.member,
+    desc.resultT,
+    desc.valueT ?? null,
+    desc.tupleT ?? null,
+    desc.loc,
+  );
+  fn.body = fieldWalk(ref, current, "out.0", (reason) => {
+    throw new InternalCompilerError(
+      `Object.${desc.member} over '${lowerer.fmt(argIr)}' (${reason} — read the fields directly)`,
+    );
+  });
+}
+
+/** Prepends linked-copy branches to an interned `%obj.values`/`%obj.entries`
+ * helper during `finalizeRecordLinks`. */
+export function finalizeObjectValuesEntriesLinked(
+  lowerer: Lowerer,
+  desc: {
+    readonly fnName: string;
+    readonly member: "values" | "entries";
+    readonly shapeId: string;
+    readonly resultT: IrType;
+    readonly valueT?: IrType;
+    readonly tupleT?: IrType & { kind: "record" };
+    readonly loc: SrcLoc;
+  },
+): void {
+  const fn = lowerer.liftedFnNamed(desc.fnName);
+  if (fn === undefined) return;
+  const { member, shapeId, resultT, loc } = desc;
+  const fieldWalk = makeObjectValuesEntriesFieldWalk(
+    lowerer,
+    member,
+    resultT,
+    desc.valueT ?? null,
+    desc.tupleT ?? null,
+    loc,
+  );
+  const answerAt =
+    (path: ReadonlySet<string>) =>
+    (composed: IrExpr & { kind: "varRef" }): IrStmt[] => {
+      const composedT = composed.type as IrType & { kind: "record" };
+      const sourceShape = lowerer.shapes.get(composedT.shapeId)!;
+      const view: IrExpr = { kind: "dynFrom", value: composed, liveRef: true, type: DYN, loc };
+      const viewAnswer: IrStmt = {
+        kind: "return",
+        value: {
+          kind: "dynCheck",
+          value: {
+            kind: "libCall",
+            fn: member === "values" ? "dyn.objValues" : "dyn.objEntries",
+            args: [view],
+            type: DYN,
+            loc,
+          },
+          type: resultT,
+          loc,
+        },
+        loc,
+      };
+      if (composedT.shapeId === shapeId)
+        return [
+          {
+            kind: "return",
+            value: { kind: "call", callee: fn.name, args: [composed], type: resultT, loc },
+            loc,
+          },
+        ];
+      if (path.has(composedT.shapeId)) return [viewAnswer];
+      let fits = true;
+      const walk = fieldWalk(composed, sourceShape, linkedOut(fn, resultT), () => {
+        fits = false;
+        return {
+          kind: "exprStmt",
+          expr: { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+          loc,
+        };
+      });
+      const further = linkedCopyBranches(
+        lowerer,
+        fn,
+        composed,
+        composedT.shapeId,
+        answerAt(new Set([...path, composedT.shapeId])),
+      );
+      if (!fits) return [...further, viewAnswer];
+      if (!recordMayKeepSource(lowerer, composedT)) return [...further, ...walk];
+      return [
+        ...further,
+        {
+          kind: "if",
+          cond: recordSourceTest(composed, loc),
+          then: [viewAnswer],
+          else_: null,
+          loc,
+        },
+        ...walk,
+      ];
+    };
+  answerLinkedCopies(lowerer, fn, shapeId, answerAt(new Set([shapeId])));
 }
 
 /** A fresh hidden local of `fn` for a linked copy's values or entries. */

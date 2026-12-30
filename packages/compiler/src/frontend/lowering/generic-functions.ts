@@ -1378,6 +1378,7 @@ function internGenericInstance(
         : {}),
     };
     info.instances.set(key, inst);
+    lowerer.genericInstanceKeyByName.set(inst.name, key);
     if (opts?.pinned !== undefined && opts.pinned.size > 0)
       lowerer.pinnedTypeParams.push({ tsBindings, pinned: opts.pinned });
     lowerer.instantiationQueue.push({ info, inst });

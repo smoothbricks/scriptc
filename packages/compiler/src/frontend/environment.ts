@@ -27,6 +27,9 @@ const FRONTEND_INDEPENDENT_VARIABLES = new Set([
   // key. Observe builds therefore miss the frontend cache (they run the full
   // lowering the observation reads), which is the cost of keeping one list.
   "SCRIPTC_TIMING",
+  // Confirming the fixed-point scan with an extra full pass changes no
+  // output (throws on mismatch), so it stays out of the cache key.
+  "SCRIPTC_VERIFY_SCANS",
 ]);
 
 /** The SCRIPTC_* variables the frontend's output can depend on, sorted by name. */

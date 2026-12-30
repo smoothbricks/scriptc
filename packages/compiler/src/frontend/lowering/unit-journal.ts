@@ -334,8 +334,18 @@ export interface WaveHost {
   store(name: string, fn: IrFunction | null): void;
   /** Statement totals, and the count of diagnostics and skipped functions. */
   statementCounts(): { total: number; failed: number; other: number };
-  /** Whether `event` names something this process holds. */
-  resolves(event: JournalEvent): boolean;
+  /** Whether `event` names something this process holds (or `record` is
+   * about to add). */
+  resolves(event: JournalEvent, record?: UnitRecord): boolean;
+  /** Optional transactional hook run after `record.tables` have been applied
+   * and before `keep`: resolves and applies any transitive cached generic
+   * instance records demanded by `record`. Returning non-empty reasons
+   * rolls back all tables to `before` and falls back to lowering the unit. */
+  readonly applyTransactions?: (
+    record: UnitRecord,
+    before: readonly number[],
+    tables: readonly JournalTable[],
+  ) => string[];
   /** Keeps a unit's function from its record and makes the record's events
    * again, under the unit's generic demand owner and declared-order
    * priority. */
@@ -806,8 +816,22 @@ export function applyRecord(
   const reasons = recordApplies(host, record);
   if (reasons.length > 0) return reasons;
   const idx = tableIndexOf(host.tables);
+  const before =
+    host.applyTransactions !== undefined ? host.tables.map((table) => table.size()) : null;
   for (const [name, entries] of Object.entries(record.tables)) {
     idx.byName.get(name)!.apply!(entries);
+  }
+  if (host.applyTransactions !== undefined && before !== null) {
+    const txReasons = host.applyTransactions(record, before, host.tables);
+    if (txReasons.length > 0) {
+      for (let i = host.tables.length - 1; i >= 0; i--) {
+        const table = host.tables[i]!;
+        if (table.truncate !== undefined && table.size() > before[i]!) {
+          table.truncate(before[i]!);
+        }
+      }
+      return txReasons;
+    }
   }
   const fn = record.poisoned
     ? null
@@ -857,7 +881,7 @@ export function recordApplies(host: WaveHost, record: UnitRecord): string[] {
   if (unknownTable !== null) return [`unknown table:${unknownTable}`];
   for (let i = 0; i < record.events.length; i++) {
     const event = record.events[i]!;
-    if (!host.resolves(event)) return [`event:${event.kind}`];
+    if (!host.resolves(event, record)) return [`event:${event.kind}`];
   }
   let unknownRead: string | null = null;
   for (const [name, reads] of Object.entries(record.reads)) {
@@ -1119,6 +1143,76 @@ export function setTable(name: string, set: Set<string>): JournalTable {
           for (const key of set) if (!visit(key)) break;
         },
         (key) => (set.has(key) ? "" : undefined),
+        () => null,
+      ),
+  };
+}
+
+/** An appendable table over a Map from strings to Sets of strings, tracked
+ * by flattened `(key, value)` pairs in insertion order. */
+export function mapOfSetsTable(name: string, map: Map<string, Set<string>>): JournalTable {
+  const pairCount = (): number => {
+    let count = 0;
+    for (const values of map.values()) count += values.size;
+    return count;
+  };
+  const encodePair = (key: string, value: string): string => JSON.stringify([key, value]);
+  const decodePair = (entry: string): [string, string] => JSON.parse(entry) as [string, string];
+  return {
+    name,
+    size: pairCount,
+    entries: (from) => {
+      const out: string[] = [];
+      let index = 0;
+      for (const [key, values] of map) {
+        for (const value of values) {
+          if (index++ >= from) out.push(encodePair(key, value));
+        }
+      }
+      return out;
+    },
+    agrees: () => true,
+    holds: (entry) => {
+      const [key, value] = decodePair(entry);
+      return map.get(key)?.has(value) === true;
+    },
+    apply: (entries) => {
+      for (const entry of entries) {
+        const [key, value] = decodePair(entry);
+        let values = map.get(key);
+        if (values === undefined) map.set(key, (values = new Set()));
+        values.add(value);
+      }
+    },
+    truncate: (from) => {
+      const remove: [string, string][] = [];
+      let index = 0;
+      for (const [key, values] of map) {
+        for (const value of values) {
+          if (index++ >= from) remove.push([key, value]);
+        }
+      }
+      for (const [key, value] of remove) {
+        const values = map.get(key);
+        if (values === undefined) continue;
+        values.delete(value);
+        if (values.size === 0) map.delete(key);
+      }
+    },
+    contents: () =>
+      keyedContents(
+        pairCount,
+        (visit) => {
+          for (const [key, values] of map) {
+            for (const value of values) {
+              if (!visit(encodePair(key, value))) return;
+            }
+          }
+        },
+        (entry) => {
+          const [key, value] = decodePair(entry);
+          return map.get(key)?.has(value) === true ? "" : undefined;
+        },
         () => null,
       ),
   };

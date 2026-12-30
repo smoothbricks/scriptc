@@ -695,11 +695,74 @@ function jsonErrorHelper(
   // adds a property bag to a class after this helper was built. JSON
   // enumerates those properties too, and only the checked-dynamic view
   // reads the bag, so a bagged class's arm switches to that view.
-  lowerer.shapeOrderHelperFinalizers.push(() => {
-    for (const { info: c, arm, dyn } of fieldArms)
-      if (c.def.fields.some((f) => f.name === DYN_CLASS_PROPERTIES)) arm.value = dyn();
-  });
+  if (fieldArms.length > 0) {
+    lowerer.shapeOrderHelperFinalizers.set(name, {
+      kind: "inspectJsonError",
+      fnName: name,
+      className: t.className,
+      fieldArmClasses: fieldArms.map(({ info: c }) => c.def.name),
+      loc,
+    });
+  }
   return name;
+}
+
+/** Updates a `%util.format.jsonError` helper's arms for classes that gained
+ * a dynamic property bag after the helper was built. */
+export function finalizeInspectJsonErrorHelper(
+  lowerer: Lowerer,
+  desc: {
+    readonly fnName: string;
+    readonly className: string;
+    readonly fieldArmClasses: readonly string[];
+    readonly loc: SrcLoc;
+  },
+): void {
+  const fn = lowerer.liftedFnNamed(desc.fnName);
+  if (fn === undefined) return;
+  const t: IrType & { kind: "object" } = { kind: "object", className: desc.className };
+  const v = (): IrExpr => varRef("v.0", t, desc.loc);
+  for (const cName of desc.fieldArmClasses) {
+    const c = lowerer.classes.get(cName);
+    if (c === undefined || !c.def.fields.some((f) => f.name === DYN_CLASS_PROPERTIES)) continue;
+    const recv: IrExpr =
+      cName === desc.className
+        ? v()
+        : {
+            kind: "downcast",
+            value: v(),
+            type: { kind: "object", className: cName },
+            loc: desc.loc,
+          };
+    const dyn: IrExpr = {
+      kind: "libCall",
+      fn: "insp.jsonDyn",
+      args: [{ kind: "dynFrom", value: recv, liveRef: true, type: DYN, loc: desc.loc }],
+      type: STRING,
+      loc: desc.loc,
+    };
+    for (const stmt of fn.body) {
+      if (
+        cName === desc.className &&
+        stmt.kind === "block" &&
+        stmt.body.length === 1 &&
+        stmt.body[0]?.kind === "return"
+      ) {
+        stmt.body[0].value = dyn;
+        break;
+      }
+      if (
+        stmt.kind === "if" &&
+        stmt.cond.kind === "instanceOf" &&
+        stmt.cond.className === cName &&
+        stmt.then.length === 1 &&
+        stmt.then[0]?.kind === "return"
+      ) {
+        stmt.then[0].value = dyn;
+        break;
+      }
+    }
+  }
 }
 
 /** Why a fielded error class's own properties have no static rendering,
@@ -1059,69 +1122,89 @@ function errorInspectHelper(
   // rendering reads only the declared fields, so an instance whose bag
   // holds properties renders through the checked-dynamic view, which lists
   // them where Node does.
-  lowerer.shapeOrderHelperFinalizers.push(() => {
-    const bagged = [info, ...userErrorClasses(info)].filter(
-      (c) =>
-        !c.builtinError &&
-        !c.def.runtime &&
-        c.def.fields.some((f) => f.name === DYN_CLASS_PROPERTIES),
-    );
-    if (bagged.length === 0) return;
-    fn.body = [
-      ...bagged.map((c): IrStmt => ({
-        kind: "if",
-        cond: {
-          kind: "logical",
-          op: "&&",
-          left: { kind: "instanceOf", value: v(), className: c.def.name, type: BOOL, loc },
-          right: {
-            kind: "libCall",
-            fn: "insp.errorBagHasProperties",
-            args: [
-              {
-                kind: "fieldGet",
-                obj:
-                  c.def.name === t.className
-                    ? v()
-                    : {
-                        kind: "downcast",
-                        value: v(),
-                        type: { kind: "object", className: c.def.name },
-                        loc,
-                      },
-                className: c.def.name,
-                field: DYN_CLASS_PROPERTIES,
-                type: DYN,
-                loc,
-              },
-            ],
-            type: BOOL,
-            loc,
-          },
-          type: BOOL,
-          loc,
-        },
-        then: [
-          {
-            kind: "return",
-            value: {
-              kind: "libCall",
-              fn: "insp.dyn",
-              args: [lowerer.coerceToExpected(v(), DYN), r(), d()],
-              type: STRING,
-              loc,
-            },
-            loc,
-          },
-        ],
-        else_: null,
-        loc,
-      })),
-      ...body,
-    ];
+  lowerer.shapeOrderHelperFinalizers.set(name, {
+    kind: "inspectError",
+    fnName: name,
+    className: t.className,
+    loc,
   });
   lowerer.liftedFns.push(fn);
   return name;
+}
+
+/** Prepends property-bag branches to an error inspect helper for classes
+ * that gained dynamic property bags after the helper was built. */
+export function finalizeInspectErrorHelper(
+  lowerer: Lowerer,
+  desc: { readonly fnName: string; readonly className: string; readonly loc: SrcLoc },
+): void {
+  const fn = lowerer.liftedFnNamed(desc.fnName);
+  const info = lowerer.classes.get(desc.className);
+  if (fn === undefined || info === undefined) return;
+  const bagged = [info, ...userErrorClasses(info)].filter(
+    (c) =>
+      !c.builtinError &&
+      !c.def.runtime &&
+      c.def.fields.some((f) => f.name === DYN_CLASS_PROPERTIES),
+  );
+  if (bagged.length === 0) return;
+  const t: IrType & { kind: "object" } = { kind: "object", className: desc.className };
+  const loc = desc.loc;
+  const v = (): IrExpr => varRef("v.0", t, loc);
+  const r = (): IrExpr => varRef("r.0", F64, loc);
+  const d = (): IrExpr => varRef("d.0", F64, loc);
+  fn.body = [
+    ...bagged.map((c): IrStmt => ({
+      kind: "if",
+      cond: {
+        kind: "logical",
+        op: "&&",
+        left: { kind: "instanceOf", value: v(), className: c.def.name, type: BOOL, loc },
+        right: {
+          kind: "libCall",
+          fn: "insp.errorBagHasProperties",
+          args: [
+            {
+              kind: "fieldGet",
+              obj:
+                c.def.name === t.className
+                  ? v()
+                  : {
+                      kind: "downcast",
+                      value: v(),
+                      type: { kind: "object", className: c.def.name },
+                      loc,
+                    },
+              className: c.def.name,
+              field: DYN_CLASS_PROPERTIES,
+              type: DYN,
+              loc,
+            },
+          ],
+          type: BOOL,
+          loc,
+        },
+        type: BOOL,
+        loc,
+      },
+      then: [
+        {
+          kind: "return",
+          value: {
+            kind: "libCall",
+            fn: "insp.dyn",
+            args: [lowerer.coerceToExpected(v(), DYN), r(), d()],
+            type: STRING,
+            loc,
+          },
+          loc,
+        },
+      ],
+      else_: null,
+      loc,
+    })),
+    ...fn.body,
+  ];
 }
 
 /** The program-declared classes among `info` and its descendants, most
@@ -3814,13 +3897,403 @@ function inspectHelper(lowerer: Lowerer, t: IrType, loc: SrcLoc): string {
     loc,
   };
   const inspected = t.kind === "object" ? lowerer.classes.get(t.className) : undefined;
-  if (inspected !== undefined) {
+  if (t.kind === "object" && inspected !== undefined) {
     // Dynamic stores add a property bag to the class after this helper was
     // built. The checked-dynamic view lists the bag's properties after the
     // declared fields, so a class that has one renders through the view.
-    lowerer.shapeOrderHelperFinalizers.push(() => {
-      if (!classInspectsAddedProperties(lowerer, inspected)) return;
-      fn.body = [
+    lowerer.shapeOrderHelperFinalizers.set(name, {
+      kind: "inspectClassBag",
+      fnName: name,
+      className: t.className,
+      loc,
+    });
+  }
+  if (rebuildShapeOrderBody !== null && t.kind === "record") {
+    lowerer.shapeOrderHelperFinalizers.set(name, {
+      kind: "inspectRecord",
+      fnName: name,
+      shapeId: t.shapeId,
+      onCycle,
+      hasSourceGate: sourceTest !== null,
+      loc,
+    });
+  }
+  lowerer.liftedFns.push(fn);
+  if (t.kind === "record" && recordMayKeepSource(lowerer, t))
+    registerLinkedHelper(lowerer, fn, t.shapeId, "inspect");
+  return name;
+}
+
+/** Switches an object inspect helper to dynamic-view inspection if the class
+ * gained a dynamic property bag after the helper was built. */
+export function finalizeInspectClassBagHelper(
+  lowerer: Lowerer,
+  desc: { readonly fnName: string; readonly className: string; readonly loc: SrcLoc },
+): void {
+  const fn = lowerer.liftedFnNamed(desc.fnName);
+  const inspected = lowerer.classes.get(desc.className);
+  if (fn === undefined || inspected === undefined) return;
+  if (!classInspectsAddedProperties(lowerer, inspected)) return;
+  const loc = desc.loc;
+  const t: IrType & { kind: "object" } = { kind: "object", className: desc.className };
+  fn.body = [
+    {
+      kind: "return",
+      value: {
+        kind: "libCall",
+        fn: "insp.dyn",
+        args: [
+          { kind: "dynFrom", value: varRef("v.0", t, loc), liveRef: true, type: DYN, loc },
+          varRef("r.0", F64, loc),
+          varRef("d.0", F64, loc),
+        ],
+        type: STRING,
+        loc,
+      },
+      loc,
+    },
+  ];
+}
+
+/** Rebuilds a record inspect helper's body once record key orders settle. */
+export function finalizeInspectRecordHelper(
+  lowerer: Lowerer,
+  desc: {
+    readonly fnName: string;
+    readonly shapeId: string;
+    readonly onCycle: boolean;
+    readonly hasSourceGate: boolean;
+    readonly loc: SrcLoc;
+  },
+): void {
+  const fn = lowerer.liftedFnNamed(desc.fnName);
+  const current = lowerer.shapes.get(desc.shapeId);
+  if (fn === undefined || current === undefined) return;
+  const loc = desc.loc;
+  const t: IrType & { kind: "record" } = { kind: "record", shapeId: desc.shapeId };
+  const v = (): IrExpr => varRef("v.0", t, loc);
+  const r = (): IrExpr => varRef("r.0", F64, loc);
+  const d = (): IrExpr => varRef("d.0", F64, loc);
+  const rPlus1 = (): IrExpr => ({
+    kind: "bin",
+    op: "+",
+    left: r(),
+    right: numLit(1, loc),
+    type: F64,
+    loc,
+  });
+  const ret = (value: IrExpr): IrStmt => ({ kind: "return", value, loc });
+  const begin = (): IrStmt[] => [
+    {
+      kind: "exprStmt",
+      expr: { kind: "libCall", fn: "insp.begin", args: [rPlus1()], type: VOID, loc },
+      loc,
+    },
+    ...(desc.onCycle
+      ? [
+          {
+            kind: "exprStmt" as const,
+            expr: { kind: "libCall" as const, fn: "insp.seenPush", args: [v()], type: VOID, loc },
+            loc,
+          },
+        ]
+      : []),
+  ];
+  const entry = (text: IrExpr, special: IrExpr): IrStmt => ({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "insp.entry", args: [text, special], type: VOID, loc },
+    loc,
+  });
+  const end = (
+    base: IrExpr,
+    b0: IrExpr,
+    b1: IrExpr,
+    arrayExtras: boolean,
+    trailingMore: IrExpr,
+  ): IrExpr => {
+    const reduced: IrExpr = {
+      kind: "libCall",
+      fn: "insp.end",
+      args: [base, b0, b1, rPlus1(), boolLit(arrayExtras, loc), trailingMore],
+      type: STRING,
+      loc,
+    };
+    if (!desc.onCycle) return reduced;
+    return { kind: "libCall", fn: "insp.refWrap", args: [v(), reduced], type: STRING, loc };
+  };
+  const depthGate = (placeholder: string): IrStmt => ({
+    kind: "if",
+    cond: { kind: "bin", op: ">", left: r(), right: d(), type: BOOL, loc },
+    then: [ret(strLit(placeholder, loc))],
+    else_: null,
+    loc,
+  });
+  const child = (elemT: IrType, value: IrExpr): IrExpr =>
+    inspectExpr(lowerer, elemT, value, rPlus1(), d(), loc);
+  const get = (field: string, ft: IrType): IrExpr => ({
+    kind: "recordGet",
+    obj: v(),
+    shapeId: desc.shapeId,
+    field,
+    type: ft,
+    loc,
+  });
+  interface AccessorSlots {
+    get?: IrType & { kind: "func" };
+    set?: IrType & { kind: "func" };
+  }
+  const accessors = new Map<string, AccessorSlots>();
+  for (const f of current.fields) {
+    const slot = accessorSlotProp(f.name);
+    if (!slot || f.type.kind !== "func") continue;
+    const slots = accessors.get(slot.prop) ?? {};
+    if (slot.kind === "get") slots.get = f.type;
+    else slots.set = f.type;
+    accessors.set(slot.prop, slots);
+  }
+  const ACCESSOR_PRIMITIVES = new Set([
+    "f64",
+    "string",
+    "bool",
+    "undefinedT",
+    "nullT",
+    "bigint",
+    "symbol",
+  ]);
+  const existingLocals = new Set(fn.locals.map((l) => l.id));
+  let accessorIndex = 0;
+  const accessorEntry = (name: string, slots: AccessorSlots): IrStmt[] => {
+    const index = accessorIndex++;
+    const strId = `a.${index}`;
+    const caughtId = `ae.${index}`;
+    const label = slots.get ? (slots.set ? "Getter/Setter" : "Getter") : "Setter";
+    const s = (): IrExpr => varRef(strId, STRING, loc);
+    const entryOf = (value: IrExpr): IrStmt =>
+      entry(concatAll([strLit(`${inspectKey(name)}: `, loc), value], loc), boolLit(false, loc));
+    const getType = slots.get;
+    if (getType === undefined) {
+      return [
+        { kind: "varDecl", localId: strId, init: strLit(`[${label}]`, loc), loc },
+        entryOf(s()),
+      ];
+    }
+    const called: IrExpr = {
+      kind: "callValue",
+      callee: {
+        kind: "recordGet",
+        obj: v(),
+        shapeId: desc.shapeId,
+        field: `%get:${name}`,
+        type: getType,
+        loc,
+      },
+      args: [],
+      type: getType.ret,
+      loc,
+    };
+    const resultT = getType.ret;
+    const primitiveText = (armT: IrType, value: IrExpr): IrExpr =>
+      concatAll([strLit(`[${label}: `, loc), child(armT, value), strLit("]", loc)], loc);
+    const rendered = (armT: IrType, value: IrExpr): IrExpr => {
+      if (armT.kind === "dyn")
+        return {
+          kind: "libCall",
+          fn: "insp.accessorValue",
+          args: [value, strLit(label, loc), rPlus1(), d()],
+          type: STRING,
+          loc,
+        };
+      return ACCESSOR_PRIMITIVES.has(armT.kind)
+        ? primitiveText(armT, value)
+        : concatAll([strLit(`[${label}] `, loc), child(armT, value)], loc);
+    };
+    const valueId = `av.${index}`;
+    const tokenId = `at.${index}`;
+    const hasValue = resultT.kind !== "void";
+    if (hasValue && !existingLocals.has(valueId)) {
+      existingLocals.add(valueId);
+      fn.locals.push({ id: valueId, name: "av", type: resultT, mutable: false });
+    }
+    if (!existingLocals.has(tokenId)) {
+      existingLocals.add(tokenId);
+      fn.locals.push({ id: tokenId, name: "at", type: F64, mutable: true });
+    }
+    const val = (): IrExpr => varRef(valueId, resultT, loc);
+    const render: IrStmt[] = [];
+    if (resultT.kind === "void") {
+      render.push({
+        kind: "assign",
+        localId: strId,
+        value: strLit(`[${label}: undefined]`, loc),
+        loc,
+      });
+    } else if (resultT.kind === "union") {
+      const def = lowerer.unions.get(resultT.unionId);
+      if (!def) throw new InternalCompilerError(`inspect of unknown union ${resultT.unionId}`);
+      def.arms.forEach((arm, tag) => {
+        const narrowed: IrExpr = {
+          kind: "unionNarrow",
+          unionId: resultT.unionId,
+          tag,
+          value: val(),
+          type: arm,
+          loc,
+        };
+        render.push({
+          kind: "if",
+          cond: {
+            kind: "unionIsTag",
+            unionId: resultT.unionId,
+            tag,
+            negated: false,
+            value: val(),
+            type: BOOL,
+            loc,
+          },
+          then: [{ kind: "assign", localId: strId, value: rendered(arm, narrowed), loc }],
+          else_: null,
+          loc,
+        });
+      });
+    } else {
+      render.push({ kind: "assign", localId: strId, value: rendered(resultT, val()), loc });
+    }
+    const threw = concatAll(
+      [
+        strLit(`[${label}: <Inspection threw (`, loc),
+        child(DYN, {
+          kind: "caughtToDyn",
+          value: varRef(caughtId, CAUGHT, loc),
+          type: DYN,
+          loc,
+        }),
+        strLit(")>]", loc),
+      ],
+      loc,
+    );
+    const mode = (n: number): IrExpr => ({
+      kind: "bin",
+      op: "===",
+      left: varRef("gm.0", F64, loc),
+      right: numLit(n, loc),
+      type: BOOL,
+      loc,
+    });
+    const either = (a: IrExpr, b: IrExpr): IrExpr => ({
+      kind: "logical",
+      op: "||",
+      left: a,
+      right: b,
+      type: BOOL,
+      loc,
+    });
+    const libStmt = (
+      fnName: "insp.mark" | "insp.unwind" | "insp.customCallEnd",
+      args: IrExpr[] = [],
+    ): IrStmt => ({
+      kind: "exprStmt",
+      expr: { kind: "libCall", fn: fnName, args, type: VOID, loc },
+      loc,
+    });
+    const endCall = libStmt("insp.customCallEnd", [varRef(tokenId, F64, loc)]);
+    return [
+      { kind: "varDecl", localId: strId, init: strLit(`[${label}]`, loc), loc },
+      {
+        kind: "if",
+        cond: slots.set ? either(mode(1), mode(3)) : either(mode(1), mode(2)),
+        then: [
+          libStmt("insp.mark"),
+          {
+            kind: "assign",
+            localId: tokenId,
+            value: { kind: "libCall", fn: "insp.customCallBegin", args: [], type: F64, loc },
+            loc,
+          },
+          {
+            kind: "tryCatch",
+            tryBody: [
+              hasValue
+                ? { kind: "varDecl", localId: valueId, init: called, loc }
+                : { kind: "exprStmt", expr: called, loc },
+              endCall,
+              ...render,
+              libStmt("insp.unwind"),
+            ],
+            catchLocalId: caughtId,
+            catchBody: [
+              libStmt("insp.unwind"),
+              { kind: "assign", localId: strId, value: threw, loc },
+            ],
+            finallyBody: null,
+            loc,
+          },
+        ],
+        else_: null,
+        loc,
+      },
+      entryOf(s()),
+    ];
+  };
+  const order = current.accessorOrder ?? current.declaredOrder ?? current.fields.map((f) => f.name);
+  const byName = new Map(current.fields.map((f) => [f.name, f.type] as const));
+  const presence = order
+    .filter((fname) => byName.has(fname))
+    .map((fname) => lowerer.recordFieldPresent(v(), desc.shapeId, fname, loc));
+  const body: IrStmt[] = [];
+  if (presence.length > 0 && presence.every((p) => p.kind === "recordHas")) {
+    const any = presence
+      .slice(1)
+      .reduce<IrExpr>(
+        (left, right) => ({ kind: "logical", op: "||", left, right, type: BOOL, loc }),
+        presence[0]!,
+      );
+    body.push({
+      kind: "if",
+      cond: { kind: "unary", op: "!", operand: any, type: BOOL, loc },
+      then: [ret(strLit("{}", loc))],
+      else_: null,
+      loc,
+    });
+  }
+  body.push(depthGate("[Object]"), ...begin());
+  if (accessors.size > 0) {
+    body.push({
+      kind: "varDecl",
+      localId: "gm.0",
+      init: { kind: "libCall", fn: "insp.gettersMode", args: [], type: F64, loc },
+      loc,
+    });
+  }
+  const orders =
+    current.accessorOrder !== undefined ? [current.accessorOrder] : shapeKeyOrders(current);
+  const walks = orders.map((): IrStmt[] => []);
+  for (const [k, fname] of orders.flatMap((o, k) => o.map((name) => [k, name] as const))) {
+    const ft = byName.get(fname);
+    if (!ft) {
+      const slots = accessors.get(fname);
+      if (slots) walks[k]!.push(...accessorEntry(fname, slots));
+      continue;
+    }
+    const show = entry(
+      propertyEntry(strLit(inspectKey(fname), loc), child(ft, get(fname, ft)), loc),
+      boolLit(false, loc),
+    );
+    const present = lowerer.recordFieldPresent(v(), desc.shapeId, fname, loc);
+    walks[k]!.push(
+      present.kind === "recordHas"
+        ? { kind: "if", cond: present, then: [show], else_: null, loc }
+        : show,
+    );
+  }
+  body.push(...perKeyOrder(current, v(), walks, loc));
+  body.push(
+    ret(end(strLit("", loc), strLit("{", loc), strLit("}", loc), false, boolLit(false, loc))),
+  );
+  if (desc.hasSourceGate) {
+    body.unshift({
+      kind: "if",
+      cond: recordSourceTest(v(), loc),
+      then: [
         ret({
           kind: "libCall",
           fn: "insp.dyn",
@@ -3828,21 +4301,30 @@ function inspectHelper(lowerer: Lowerer, t: IrType, loc: SrcLoc): string {
           type: STRING,
           loc,
         }),
-      ];
+      ],
+      else_: null,
+      loc,
     });
   }
-  if (rebuildShapeOrderBody !== null) {
-    lowerer.shapeOrderHelperFinalizers.push(() => {
-      rebuildShapeOrderBody!();
-      prependSourceGate?.();
-      prependCycleGuard?.();
-      fn.body = body;
-    });
+  if (desc.onCycle) {
+    const cc = (): IrExpr => varRef("cc.0", F64, loc);
+    body.unshift(
+      {
+        kind: "varDecl",
+        localId: "cc.0",
+        init: { kind: "libCall", fn: "insp.circCheck", args: [v()], type: F64, loc },
+        loc,
+      },
+      {
+        kind: "if",
+        cond: { kind: "bin", op: ">", left: cc(), right: numLit(0, loc), type: BOOL, loc },
+        then: [ret({ kind: "libCall", fn: "insp.circular", args: [cc()], type: STRING, loc })],
+        else_: null,
+        loc,
+      },
+    );
   }
-  lowerer.liftedFns.push(fn);
-  if (t.kind === "record" && recordMayKeepSource(lowerer, t))
-    registerLinkedHelper(lowerer, fn, t.shapeId, "inspect");
-  return name;
+  fn.body = body;
 }
 
 /** The rendering of `value` at recursion `r` and depth budget `d`: its

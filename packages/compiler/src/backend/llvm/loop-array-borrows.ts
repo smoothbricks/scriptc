@@ -9,7 +9,7 @@ import type { ReferenceWrites } from "./reference-writes.js";
 /** Typed interface dispatch helpers (class-protocol-dispatch.ts), not
  * their fallbacks or early method reads. */
 function isProtocolDispatch(name: string): boolean {
-  return /^%dyn\.class\.protocol\.\d+$/.test(name);
+  return /^%dyn\.class\.protocol\.[0-9a-f]+$/.test(name);
 }
 
 /** A dispatch helper keeps a lent receiver alive: every statement ahead of
@@ -25,7 +25,7 @@ function dispatchLends(
   if (
     last?.kind !== "return" ||
     last.value?.kind !== "call" ||
-    !/^%dyn\.class\.protocol\.fallback\.\d+$/.test(last.value.callee) ||
+    !/^%dyn\.class\.protocol\.fallback\.[0-9a-f]+$/.test(last.value.callee) ||
     last.value.args[0]?.kind !== "varRef" ||
     last.value.args[0].localId !== helper.params[0]?.localId
   )

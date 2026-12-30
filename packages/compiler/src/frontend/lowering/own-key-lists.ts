@@ -159,8 +159,9 @@ function call(callee: string, record: IrExpr, type: IrType, loc: SrcLoc): IrExpr
 }
 
 /** A helper over record type `type`, interned by `key`. `build` answers its
- * body from the shape as it is when it runs: once now, and again when the
- * key orders are settled. */
+ * body from the shape as it is when it runs; `finalizer`, when provided,
+ * registers the serializable descriptor that rebuilds the body once key
+ * orders settle. */
 function shapeHelper(
   lowerer: Lowerer,
   prefix: string,
@@ -169,6 +170,7 @@ function shapeHelper(
   returnType: IrType,
   loc: SrcLoc,
   build: (shape: IrRecordShape, r: IrExpr, fn: IrFunction) => IrStmt[],
+  registerFinalizer?: (fnName: string) => void,
 ): { name: string; fn: IrFunction | null } {
   const known = lowerer.arrHofHelpers.get(key);
   if (known !== undefined) return { name: known, fn: null };
@@ -183,14 +185,12 @@ function shapeHelper(
     body: [],
     loc,
   };
-  const finalize = (): void => {
-    const shape = lowerer.shapes.get(type.shapeId);
-    if (shape === undefined) return;
+  const shape = lowerer.shapes.get(type.shapeId);
+  if (shape !== undefined) {
     fn.locals.length = 1;
     fn.body = build(shape, r, fn);
-  };
-  finalize();
-  lowerer.shapeOrderHelperFinalizers.push(finalize);
+  }
+  registerFinalizer?.(name);
   lowerer.liftedFns.push(fn);
   return { name, fn };
 }
@@ -226,6 +226,35 @@ function presentCount(
   return { kind: "bin", op: "+", left: numLit(always, loc), right: sum, type: F64, loc };
 }
 
+function buildOwnKeyCountBody(
+  lowerer: Lowerer,
+  shape: IrRecordShape,
+  r: IrExpr,
+  shapeId: string,
+  loc: SrcLoc,
+): IrStmt[] {
+  return [
+    {
+      kind: "return",
+      value: presentCount(lowerer, r, shapeId, shapeKeyOrders(shape)[0]!, loc),
+      loc,
+    },
+  ];
+}
+
+/** Rebuilds an interned `%obj.keyCount` helper once key orders settle. */
+export function finalizeOwnKeyCountHelper(
+  lowerer: Lowerer,
+  desc: { readonly fnName: string; readonly shapeId: string; readonly loc: SrcLoc },
+): void {
+  const fn = lowerer.liftedFnNamed(desc.fnName);
+  const shape = lowerer.shapes.get(desc.shapeId);
+  if (fn === undefined || shape === undefined) return;
+  const r = varRef("r.0", { kind: "record", shapeId: desc.shapeId }, desc.loc);
+  fn.locals.length = 1;
+  fn.body = buildOwnKeyCountBody(lowerer, shape, r, desc.shapeId, desc.loc);
+}
+
 /** `%obj.keyCount(r)`: how many keys the shape's table lists for `r`. */
 function keyCountCall(lowerer: Lowerer, record: IrExpr, type: RecordType, loc: SrcLoc): IrExpr {
   lowerer.keyOrder.observe(type);
@@ -236,15 +265,70 @@ function keyCountCall(lowerer: Lowerer, record: IrExpr, type: RecordType, loc: S
     type,
     F64,
     loc,
-    (shape, r) => [
-      {
-        kind: "return",
-        value: presentCount(lowerer, r, type.shapeId, shapeKeyOrders(shape)[0]!, loc),
+    (shape, r) => buildOwnKeyCountBody(lowerer, shape, r, type.shapeId, loc),
+    (fnName) => {
+      lowerer.shapeOrderHelperFinalizers.set(fnName, {
+        kind: "ownKeyCount",
+        fnName,
+        shapeId: type.shapeId,
         loc,
-      },
-    ],
+      });
+    },
   );
   return call(helper.name, record, F64, loc);
+}
+
+function buildOwnKeyPositionBody(
+  lowerer: Lowerer,
+  shape: IrRecordShape,
+  r: IrExpr,
+  fn: IrFunction,
+  shapeId: string,
+  name: string,
+  loc: SrcLoc,
+): IrStmt[] {
+  fn.locals.push({ id: "at.0", name: "at", type: F64, mutable: true });
+  const walks = shapeKeyOrders(shape).map((order): IrStmt[] => {
+    const index = order.indexOf(name);
+    if (index < 0) return [];
+    const before = presentCount(lowerer, r, shapeId, order.slice(0, index), loc);
+    const present = lowerer.recordFieldPresent(r, shapeId, name, loc);
+    const value: IrExpr =
+      present.kind === "recordHas"
+        ? {
+            kind: "ternary",
+            cond: present,
+            then: before,
+            else_: numLit(-1, loc),
+            type: F64,
+            loc,
+          }
+        : before;
+    return [{ kind: "assign", localId: "at.0", value, loc }];
+  });
+  return [
+    { kind: "varDecl", localId: "at.0", init: numLit(-1, loc), loc },
+    ...perKeyOrder(shape, r, walks, loc),
+    { kind: "return", value: varRef("at.0", F64, loc), loc },
+  ];
+}
+
+/** Rebuilds an interned `%obj.keyPosition` helper once key orders settle. */
+export function finalizeOwnKeyPositionHelper(
+  lowerer: Lowerer,
+  desc: {
+    readonly fnName: string;
+    readonly shapeId: string;
+    readonly propName: string;
+    readonly loc: SrcLoc;
+  },
+): void {
+  const fn = lowerer.liftedFnNamed(desc.fnName);
+  const shape = lowerer.shapes.get(desc.shapeId);
+  if (fn === undefined || shape === undefined) return;
+  const r = varRef("r.0", { kind: "record", shapeId: desc.shapeId }, desc.loc);
+  fn.locals.length = 1;
+  fn.body = buildOwnKeyPositionBody(lowerer, shape, r, fn, desc.shapeId, desc.propName, desc.loc);
 }
 
 /** `%obj.keyPosition(r)`: the position of `name` in the keys the shape's
@@ -264,34 +348,48 @@ function keyPositionCall(
     type,
     F64,
     loc,
-    (shape, r, fn) => {
-      fn.locals.push({ id: "at.0", name: "at", type: F64, mutable: true });
-      const walks = shapeKeyOrders(shape).map((order): IrStmt[] => {
-        const index = order.indexOf(name);
-        if (index < 0) return [];
-        const before = presentCount(lowerer, r, type.shapeId, order.slice(0, index), loc);
-        const present = lowerer.recordFieldPresent(r, type.shapeId, name, loc);
-        const value: IrExpr =
-          present.kind === "recordHas"
-            ? {
-                kind: "ternary",
-                cond: present,
-                then: before,
-                else_: numLit(-1, loc),
-                type: F64,
-                loc,
-              }
-            : before;
-        return [{ kind: "assign", localId: "at.0", value, loc }];
+    (shape, r, fn) => buildOwnKeyPositionBody(lowerer, shape, r, fn, type.shapeId, name, loc),
+    (fnName) => {
+      lowerer.shapeOrderHelperFinalizers.set(fnName, {
+        kind: "ownKeyPosition",
+        fnName,
+        shapeId: type.shapeId,
+        propName: name,
+        loc,
       });
-      return [
-        { kind: "varDecl", localId: "at.0", init: numLit(-1, loc), loc },
-        ...perKeyOrder(shape, r, walks, loc),
-        { kind: "return", value: varRef("at.0", F64, loc), loc },
-      ];
     },
   );
   return call(helper.name, record, F64, loc);
+}
+
+/** Updates an interned `%obj.reflectsStatic` helper once record links settle. */
+export function finalizeReflectsStaticLinked(
+  lowerer: Lowerer,
+  desc: { readonly fnName: string; readonly shapeId: string; readonly loc: SrcLoc },
+): void {
+  const fn = lowerer.liftedFnNamed(desc.fnName);
+  if (fn === undefined) return;
+  const type: RecordType = { kind: "record", shapeId: desc.shapeId };
+  const r = varRef("r.0", type, desc.loc);
+  const linked: IrExpr & { kind: "boolLit" } = {
+    kind: "boolLit",
+    value: recordLinksInto(lowerer, desc.shapeId).length > 0,
+    type: BOOL,
+    loc: desc.loc,
+  };
+  fn.body = [
+    {
+      kind: "return",
+      value: {
+        kind: "libCall",
+        fn: "record.reflectsStatic",
+        args: [r, linked],
+        type: BOOL,
+        loc: desc.loc,
+      },
+      loc: desc.loc,
+    },
+  ];
 }
 
 /** Whether `record` answers reflection from its shape's table and has
@@ -320,8 +418,11 @@ function reflectsStatic(lowerer: Lowerer, record: IrExpr, type: RecordType, loc:
   );
   if (helper.fn !== null) {
     registerLinkedHelper(lowerer, helper.fn, type.shapeId, "custom");
-    lowerer.linkedHelperFinalizers.push(() => {
-      linked.value = recordLinksInto(lowerer, type.shapeId).length > 0;
+    lowerer.linkedHelperFinalizers.set(helper.name, {
+      kind: "reflectsStatic",
+      fnName: helper.name,
+      shapeId: type.shapeId,
+      loc,
     });
   }
   return call(helper.name, record, BOOL, loc);

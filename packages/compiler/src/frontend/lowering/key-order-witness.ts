@@ -432,6 +432,7 @@ export class KeyOrderNotes {
    * (unit-journal.ts). `functions` finds a kept function by the name its
    * entries hold. */
   journalTable(functions: (name: string) => IrFunction | undefined): JournalTable {
+    const appliedAt = new Map<number, { observedAdded?: string; wasPending?: boolean }>();
     return {
       name: "keyOrder",
       size: () => this.journalLog.length,
@@ -458,15 +459,34 @@ export class KeyOrderNotes {
       apply: (entries) => {
         for (const entry of entries) {
           const op = JSON.parse(entry) as JournalNoteOp;
-          if (op.k === "observe") this.observed.add(op.s);
-          else this.pendingAttach.push(entry);
+          const idx = this.journalLog.length;
+          if (op.k === "observe") {
+            if (!this.observed.has(op.s)) {
+              this.observed.add(op.s);
+              appliedAt.set(idx, { observedAdded: op.s });
+            }
+          } else {
+            this.pendingAttach.push(entry);
+            appliedAt.set(idx, { wasPending: true });
+          }
           this.journalLog.push(entry);
         }
       },
       truncate: (from) => {
+        for (let at = this.journalLog.length - 1; at >= from; at--) {
+          const info = appliedAt.get(at);
+          if (info !== undefined) {
+            appliedAt.delete(at);
+            if (info.observedAdded !== undefined) this.observed.delete(info.observedAdded);
+            if (info.wasPending === true) this.pendingAttach.pop();
+          }
+        }
         this.journalLog.length = from;
       },
-      attach: () => this.attach(functions),
+      attach: () => {
+        appliedAt.clear();
+        this.attach(functions);
+      },
     };
   }
 

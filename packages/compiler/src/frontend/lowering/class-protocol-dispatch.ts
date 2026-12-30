@@ -21,6 +21,7 @@ import { type Lowerer } from "./lowerer.js";
 import { findMethodOn, upcastTo, type ClassInfo } from "./lower-classes.js";
 import { isClassCallback } from "./class-callbacks.js";
 import { tryLowerExpression } from "./expressions/try-lower-expression.js";
+import { keyedHelperName } from "./stable-names.js";
 
 /** A method call through a class-backed protocol (`s.area()` with
  * `s: Shape`) that keeps its static signature. ClassDynamicDispatch adds
@@ -302,7 +303,9 @@ export function lowerProtocolMethodCall(
       : JSON.stringify([method, params.map(typeKey), typeKey(result), returnsVoid, probed]);
   let dispatch = lowerer.protocolDispatches.get(key);
   if (!dispatch) {
-    const index = lowerer.protocolDispatches.size;
+    const fnName = keyedHelperName(lowerer, "%dyn.class.protocol", key);
+    const fallbackName = keyedHelperName(lowerer, "%dyn.class.protocol.fallback", key);
+    const probeName = probed ? keyedHelperName(lowerer, "%dyn.class.protocol.callee", key) : null;
     const signatureParams: IrParam[] = [
       { localId: "p.0", name: "receiver", type: DYN },
       ...(probed ? [{ localId: "p.callee", name: "callee", type: DYN }] : []),
@@ -334,7 +337,7 @@ export function lowerProtocolMethodCall(
       loc,
     };
     const fallback: IrFunction = {
-      name: `%dyn.class.protocol.fallback.${index}`,
+      name: fallbackName,
       params: ownedReceiver(signatureParams),
       returnType: result,
       locals: locals(),
@@ -342,7 +345,7 @@ export function lowerProtocolMethodCall(
       loc,
     };
     const fn: IrFunction = {
-      name: `%dyn.class.protocol.${index}`,
+      name: fnName,
       params: signatureParams,
       returnType: result,
       locals: locals(),
@@ -361,16 +364,17 @@ export function lowerProtocolMethodCall(
       ],
       loc,
     };
-    const probe: IrFunction | null = probed
-      ? {
-          name: `%dyn.class.protocol.callee.${index}`,
-          params: [signatureParams[0]!],
-          returnType: DYN,
-          locals: [{ id: "p.0", name: "receiver", type: DYN, mutable: false }],
-          body: [{ kind: "return", value: read(), loc }],
-          loc,
-        }
-      : null;
+    const probe: IrFunction | null =
+      probeName !== null
+        ? {
+            name: probeName,
+            params: [signatureParams[0]!],
+            returnType: DYN,
+            locals: [{ id: "p.0", name: "receiver", type: DYN, mutable: false }],
+            body: [{ kind: "return", value: read(), loc }],
+            loc,
+          }
+        : null;
     dispatch = {
       method,
       fn,
@@ -555,7 +559,8 @@ export function lowerProtocolPropertyRead(
   const key = JSON.stringify(["get", name, typeKey(result)]);
   let dispatch = lowerer.protocolDispatches.get(key);
   if (!dispatch) {
-    const index = lowerer.protocolDispatches.size;
+    const fnName = keyedHelperName(lowerer, "%dyn.class.protocol", key);
+    const fallbackName = keyedHelperName(lowerer, "%dyn.class.protocol.fallback", key);
     const params: IrParam[] = [{ localId: "p.0", name: "receiver", type: DYN }];
     const locals = () => [{ id: "p.0", name: "receiver", type: DYN, mutable: false }];
     const read: IrExpr = {
@@ -566,7 +571,7 @@ export function lowerProtocolPropertyRead(
       loc,
     };
     const fallback: IrFunction = {
-      name: `%dyn.class.protocol.fallback.${index}`,
+      name: fallbackName,
       params: ownedReceiver(params),
       returnType: result,
       locals: locals(),
@@ -574,7 +579,7 @@ export function lowerProtocolPropertyRead(
       loc,
     };
     const fn: IrFunction = {
-      name: `%dyn.class.protocol.${index}`,
+      name: fnName,
       params,
       returnType: result,
       locals: locals(),

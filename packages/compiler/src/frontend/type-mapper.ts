@@ -575,7 +575,10 @@ export class ShapeRegistry {
         digestCache.set(key, { version, digest });
         return digest;
       },
-      holds: (entry) => this.journalHolds(JSON.parse(entry) as ShapeJournalOp),
+      holds: (entry) => {
+        const op = JSON.parse(entry) as ShapeJournalOp;
+        return op.k === "declare" ? false : this.journalHolds(op);
+      },
       agrees: (entries) => {
         if (entries.length === 0) {
           lastEntries = null;

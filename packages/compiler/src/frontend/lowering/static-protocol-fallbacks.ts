@@ -58,9 +58,9 @@ function generatedName(name: string): boolean {
 function protocolFamily(name: string): "dispatch" | "probe" | "fallback" | null {
   if (!name.startsWith(PROTOCOL_PREFIX)) return null;
   const rest = name.slice(PROTOCOL_PREFIX.length);
-  if (/^\d+$/.test(rest)) return "dispatch";
-  if (/^callee\.\d+$/.test(rest)) return "probe";
-  if (/^fallback\.\d+$/.test(rest)) return "fallback";
+  if (/^[0-9a-f]+$/.test(rest)) return "dispatch";
+  if (/^callee\.[0-9a-f]+$/.test(rest)) return "probe";
+  if (/^fallback\.[0-9a-f]+$/.test(rest)) return "fallback";
   return null;
 }
 

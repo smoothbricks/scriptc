@@ -850,3 +850,173 @@ test("@scriptc/experimental @inline wrapper lowers with zero %g.island globals u
     await rm(dir, { recursive: true, force: true });
   }
 }, 300_000);
+
+test("a unit calling a generic function records and reuses both caller and generic instance, and editing the generic invalidates cleanly", async () => {
+  const workspace = await Workspace.create({
+    "generic.ts": [
+      "export function wrap<T>(value: T): { value: T } {",
+      "  return { value };",
+      "}",
+      "",
+    ].join("\n"),
+    "caller.ts": [
+      'import { wrap } from "./generic.js";',
+      "export function useWrap(n: number, s: string): string {",
+      "  const a = wrap(n);",
+      "  const b = wrap(s);",
+      "  return `${a.value}:${b.value}`;",
+      "}",
+      "export function untouched(x: number): number {",
+      "  return x + 1;",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { untouched, useWrap } from "./caller.js";',
+      'console.log(useWrap(7, "ok"), untouched(3));',
+      "",
+    ].join("\n"),
+  });
+  try {
+    // First build records units + generic instances (matching plain IR & verify).
+    expect(await workspace.build()).toEqual([]);
+    expect(has(workspace.units, "useWrap")).toBe(true);
+    const wrapInstances = workspace.units.filter((u) => u.includes(".wrap%"));
+    expect(wrapInstances.length).toBe(2);
+
+    // Unchanged rebuild replays BOTH the caller AND both generic instances!
+    const applied = await workspace.build();
+    expect(has(applied, "useWrap")).toBe(true);
+    expect(has(applied, "untouched")).toBe(true);
+    for (const inst of wrapInstances) expect(applied).toContain(inst);
+
+    // Editing the generic declaration invalidates the cached generic instances
+    // and their caller, while keeping unrelated units cached.
+    await workspace.edit(
+      "generic.ts",
+      "return { value };",
+      "const v = value;\n  return { value: v };",
+    );
+    const afterEdit = await workspace.build();
+    expect(has(afterEdit, "useWrap")).toBe(false);
+    expect(has(afterEdit, "untouched")).toBe(true);
+    for (const inst of wrapInstances) expect(afterEdit).not.toContain(inst);
+
+    // Next unchanged rebuild reuses the updated caller and instances again.
+    const afterSecond = await workspace.build();
+    expect(has(afterSecond, "useWrap")).toBe(true);
+    for (const inst of wrapInstances) expect(afterSecond).toContain(inst);
+  } finally {
+    await workspace.dispose();
+  }
+}, 300_000);
+
+test("transitive generic calls (generic calling generic) record, replay, and invalidate on inner generic edits", async () => {
+  const workspace = await Workspace.create({
+    "inner.ts": [
+      "export function box<T>(x: T): { item: T } {",
+      "  return { item: x };",
+      "}",
+      "",
+    ].join("\n"),
+    "outer.ts": [
+      'import { box } from "./inner.js";',
+      "export function doubleBox<T>(x: T): { outer: { item: T } } {",
+      "  return { outer: box(x) };",
+      "}",
+      "",
+    ].join("\n"),
+    "consumer.ts": [
+      'import { doubleBox } from "./outer.js";',
+      "export function runConsumer(n: number): number {",
+      "  return doubleBox(n).outer.item;",
+      "}",
+      "export function unrelated(x: number): number {",
+      "  return x * 3;",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { runConsumer, unrelated } from "./consumer.js";',
+      "console.log(runConsumer(42), unrelated(5));",
+      "",
+    ].join("\n"),
+  });
+  try {
+    expect(await workspace.build()).toEqual([]);
+    expect(has(workspace.units, "runConsumer")).toBe(true);
+    const outerInst = workspace.units.find((u) => u.includes(".doubleBox%"));
+    const innerInst = workspace.units.find((u) => u.includes(".box%"));
+    expect(outerInst).toBeDefined();
+    expect(innerInst).toBeDefined();
+
+    // Unchanged rebuild replays consumer, outer generic instance, and inner generic instance.
+    const applied = await workspace.build();
+    expect(has(applied, "runConsumer")).toBe(true);
+    expect(applied).toContain(outerInst!);
+    expect(applied).toContain(innerInst!);
+
+    // Editing inner generic invalidates inner, outer, and consumer (consumer
+    // must re-lower because its transitive generic closure changed), while
+    // keeping unrelated units cached.
+    await workspace.edit("inner.ts", "return { item: x };", "const item = x;\n  return { item };");
+    const afterInnerEdit = await workspace.build();
+    expect(has(afterInnerEdit, "runConsumer")).toBe(false);
+    expect(afterInnerEdit).not.toContain(outerInst!);
+    expect(afterInnerEdit).not.toContain(innerInst!);
+    expect(has(afterInnerEdit, "unrelated")).toBe(true);
+  } finally {
+    await workspace.dispose();
+  }
+}, 300_000);
+
+test("units creating protocolDispatches, recordLinks, linkedHelperFinalizers, and shapeOrderHelperFinalizers record and replay", async () => {
+  const workspace = await Workspace.create({
+    "work.ts": [
+      "export interface Runner {",
+      "  run(x: number): number;",
+      "}",
+      "export class FastRunner implements Runner {",
+      "  run(x: number): number {",
+      "    return x + 1;",
+      "  }",
+      "}",
+      "export class SlowRunner implements Runner {",
+      "  run(x: number): number {",
+      "    return x + 2;",
+      "  }",
+      "}",
+      "export function invokeProtocol(r: Runner, x: number): number {",
+      "  return r.run(x);",
+      "}",
+      "export type Narrow = { a: number };",
+      "export type Wide = { a: number; b: string };",
+      "export function narrowAndInspect(w: Wide): string {",
+      "  const n: Narrow = w;",
+      "  const ks = Object.keys(n);",
+      "  const vs = Object.values(n);",
+      "  const es = Object.entries(n);",
+      "  return `${ks.join(',')}:${vs.length}:${es.length}:${Object.hasOwn(n, 'a')}`;",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { FastRunner, SlowRunner, invokeProtocol, narrowAndInspect } from "./work.js";',
+      "const r1 = new FastRunner();",
+      "const r2 = new SlowRunner();",
+      'console.log(invokeProtocol(r1, 1), invokeProtocol(r2, 2), narrowAndInspect({ a: 1, b: "hi" }));',
+      "",
+    ].join("\n"),
+  });
+  try {
+    expect(await workspace.build()).toEqual([]);
+    expect(has(workspace.units, "invokeProtocol")).toBe(true);
+    expect(has(workspace.units, "narrowAndInspect")).toBe(true);
+
+    const applied = await workspace.build();
+    expect(has(applied, "invokeProtocol")).toBe(true);
+    expect(has(applied, "narrowAndInspect")).toBe(true);
+  } finally {
+    await workspace.dispose();
+  }
+}, 300_000);

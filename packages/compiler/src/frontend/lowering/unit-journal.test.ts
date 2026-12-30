@@ -2,6 +2,7 @@ import { expect, test } from "vitest";
 import type { Program, SourceFile } from "../ts7/adapter.js";
 import { Lowerer } from "./lowerer.js";
 import {
+  applyRecord,
   checkedTable,
   contentDigest,
   decodeRecordFunction,
@@ -10,6 +11,7 @@ import {
   functionTable,
   irDataTable,
   lowerWaveRecorded,
+  mapOfSetsTable,
   mapTable,
   recordUnit,
   setTable,
@@ -539,4 +541,52 @@ test("a unit that changes an entry in place without touching it fails the wave",
   expect(() => lowerWaveRecorded(rewriteHost(false), ["a", "b"], waveStats())).toThrow(
     "a unit changed checkedValues entry %k in place without naming it",
   );
+});
+
+test("mapOfSetsTable appends, applies, truncates, and detects in-place changes", () => {
+  const map = new Map<string, Set<string>>([["k1", new Set(["a"])]]);
+  const table = mapOfSetsTable("dispatches", map);
+  expect(table.size()).toBe(1);
+  map.get("k1")!.add("b");
+  map.set("k2", new Set(["c"]));
+  expect(table.size()).toBe(3);
+  const added = table.entries!(1)!;
+  expect(added.length).toBe(2);
+  const target = new Map<string, Set<string>>([["k1", new Set(["a"])]]);
+  const targetTable = mapOfSetsTable("dispatches", target);
+  targetTable.apply!(added);
+  expect([...target.get("k1")!]).toEqual(["a", "b"]);
+  expect([...target.get("k2")!]).toEqual(["c"]);
+  targetTable.truncate!(1);
+  expect([...target.get("k1")!]).toEqual(["a"]);
+  expect(target.has("k2")).toBe(false);
+});
+
+test("applyRecord rolls back all tables when applyTransactions returns reasons", () => {
+  const helpers = new Map<string, string>([["existing", "%h.0"]]);
+  const kept: string[] = [];
+  const subject: WaveHost = {
+    tables: [mapTable("helpers", helpers)],
+    scalars: [],
+    lowerRecorded: () => ({ fn: fn("%u"), poisoned: false }),
+    store: () => {},
+    statementCounts: () => ({ total: 0, failed: 0, other: 0 }),
+    resolves: () => true,
+    applyTransactions: () => ["genericInstance:%g%abc"],
+    keep: (name) => {
+      kept.push(name);
+    },
+  };
+  const record: UnitRecord = {
+    name: "%u",
+    fn: encodeUnitFunction(fn("%u")),
+    poisoned: false,
+    events: [],
+    tables: { helpers: ['"newKey"\n"%h.1"'] },
+    reads: {},
+  };
+  const reasons = applyRecord(subject, record);
+  expect(reasons).toEqual(["genericInstance:%g%abc"]);
+  expect([...helpers]).toEqual([["existing", "%h.0"]]);
+  expect(kept).toEqual([]);
 });

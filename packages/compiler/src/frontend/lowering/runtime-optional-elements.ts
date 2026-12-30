@@ -473,7 +473,11 @@ export class ArrayElementStates {
         )
       );
     const owner = this.host.ownerOf(e);
-    if (owner !== null) return !this.captureOwners.has(owner) && !this.viewValues;
+    if (owner !== null) {
+      this.host.read?.(owner);
+      this.host.read?.(VIEW_VALUES);
+      return !this.captureOwners.has(owner) && !this.viewValues;
+    }
     if (ts.isIdentifier(e)) return this.host.provenNonCapture?.(e) === true;
     return false;
   }
@@ -559,6 +563,7 @@ export class ArrayElementStates {
         contents = orContents(contents, { undefined: true, holes: false });
       const parameter = this.host.parameterOf?.(e) ?? this.host.aliasedParameter?.(e) ?? null;
       if (stringElements && parameter !== null) {
+        this.host.read?.(parameter);
         const fact = this.parameterContents.get(parameter);
         if (fact !== undefined) contents = orContents(contents, fact);
       }
@@ -866,7 +871,9 @@ export class ArrayElementStates {
       // A parameter that received a match array from its caller carries the
       // fact on to a call it makes, through a const alias too.
       const parameter = this.host.parameterOf?.(e) ?? this.host.aliasedParameter?.(e) ?? null;
-      return parameter !== null && this.parameterContents.get(parameter)?.undefined === true;
+      if (parameter === null) return false;
+      this.host.read?.(parameter);
+      return this.parameterContents.get(parameter)?.undefined === true;
     }
     if (ts.isCallExpression(e) || ts.isNewExpression(e))
       return this.host.callReturnsCaptureArray?.(e) === true;
@@ -900,13 +907,16 @@ export class ArrayElementStates {
     if (keys !== null && keys.length === 0) return false;
     const owner = this.host.allocationOwner(node);
     if (owner !== null) {
-      if (
-        this.regexCaptureArray(node) ||
-        ((ts.isCallExpression(node) || ts.isNewExpression(node)) &&
-          this.captureResult(node) !== undefined)
-      )
-        this.captureOwners.add(owner);
       let changed = false;
+      if (
+        (this.regexCaptureArray(node) ||
+          ((ts.isCallExpression(node) || ts.isNewExpression(node)) &&
+            this.captureResult(node) !== undefined)) &&
+        !this.captureOwners.has(owner)
+      ) {
+        this.captureOwners.add(owner);
+        changed = true;
+      }
       if (contents.undefined && !this.undefinedOwners.has(owner)) {
         this.undefinedOwners.add(owner);
         changed = true;
@@ -1167,7 +1177,11 @@ export class ArrayElementStates {
     for (const value of stored) {
       if (this.argumentMayBeCapture(value)) {
         const owner = this.host.ownerOf(callee.expression);
-        if (owner !== null) this.captureOwners.add(owner);
+        if (owner !== null && !this.captureOwners.has(owner)) {
+          this.captureOwners.add(owner);
+          this.host.changed?.(owner);
+          changed = true;
+        }
       }
       if (this.valueMayBeUndefined(value) && this.addUndefinedTo(callee.expression)) changed = true;
     }

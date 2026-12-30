@@ -33,7 +33,10 @@ import { relieveHeapPressure } from "../../heap-pressure.js";
 import { timingProcessMetrics } from "../../timing.js";
 import { LiteralTexts } from "./literal-texts.js";
 import {
+  applyRecord,
   checkedTable,
+  codecTable,
+  contentDigest,
   countTable,
   fixedScalar,
   flagScalar,
@@ -43,7 +46,12 @@ import {
   journalMode,
   HeldTables,
   lowerWaveRecorded,
+  pendingEntries,
+  recordApplies,
+  recordLine,
+  recordUnit,
   type WaveReuse,
+  mapOfSetsTable,
   mapTable,
   setTable,
   waveStats,
@@ -394,6 +402,11 @@ import {
 } from "../tier-analysis.js";
 import { DeferredModuleInitializers } from "./deferred-module-initializers.js";
 import { finalizeClassMethodValues } from "./class-method-values.js";
+import {
+  runShapeOrderHelperFinalizers,
+  type LinkedHelperFinalizerDesc,
+  type ShapeOrderHelperFinalizerDesc,
+} from "./helper-finalizers.js";
 import { finalizeRecordLinks, type LinkedHelper, type StringFallback } from "./record-links.js";
 import { refuseSourceFieldDeletes } from "./record-source-deletes.js";
 import { finalizePrivateBrands } from "./private-brands.js";
@@ -4245,6 +4258,20 @@ export class Lowerer {
   /** Monomorphization worklist: instances queued by call sites, drained in
    * run() (processing an instance body can queue more). */
   readonly instantiationQueue: { info: GenericFnInfo; inst: GenericInstance }[] = [];
+  /** Instance key in `info.instances` for each queued generic instance name,
+   * so the instantiationQueue journal table can serialize requests without
+   * scanning every GenericFnInfo. */
+  readonly genericInstanceKeyByName = new Map<string, string>();
+  /** Cached generic instance records applied during unit replay, keyed by
+   * instance name: drained in `drainInstances` in `restoreGenericInstanceOrder`
+   * order without re-lowering. */
+  private readonly replayedGenericInstances = new Map<
+    string,
+    { stored: StoredRecord; declFile: string; fn: IrFunction | null }
+  >();
+  /** Decoded/recorded generic instance functions by name so `keyOrder.attach`
+   * can resolve nodes of replayed generic instances. */
+  private readonly recordedInstanceFns = new Map<string, IrFunction>();
   genericInstantiationPath: InstantiationPath | null = null;
   /** Historical emit rank of the retained declaration/init body currently
    * lowering, and the earliest such owner that demanded each generic
@@ -6098,7 +6125,7 @@ export class Lowerer {
   /** Helpers that snapshot shape declaration order into their bodies.
    * Reachability lowers inits before the declarations they discover, so
    * these rebuild after the worklist restores historical shape metadata. */
-  readonly shapeOrderHelperFinalizers: (() => void)[] = [];
+  readonly shapeOrderHelperFinalizers = new Map<string, ShapeOrderHelperFinalizerDesc>();
   /** Whether any lowered function converts a checked-dynamic value into a
    * closed record, the only conversion that can leave a record holding
    * undeclared source keys (record-sources.ts). Settled once lowering ends,
@@ -6840,7 +6867,7 @@ export class Lowerer {
   /** Completions of "custom" linked helpers (record-links.ts), which
    * finalizeRecordLinks runs once the links are known, with the record
    * shapes a checked conversion can leave holding a kept source. */
-  readonly linkedHelperFinalizers: ((sourced: ReadonlySet<string>) => void)[] = [];
+  readonly linkedHelperFinalizers = new Map<string, LinkedHelperFinalizerDesc>();
   /** Helpers over record types that finalizeRecordLinks completes. */
   readonly linkedHelpers: LinkedHelper[] = [];
   /** The JavaScript names of methods (an object literal's, a class's, the
@@ -7483,11 +7510,43 @@ export class Lowerer {
     return name === undefined ? undefined : this.liftedFnsByName.get(name);
   }
 
+  /** Looks up a pre-collected `GenericFnInfo` by its qualified name across
+   * module-level generic functions, generic bindings, object-literal generics,
+   * and non-generic class generic methods. */
+  private genericInfoByQualified(qualifiedName: string): GenericFnInfo | undefined {
+    for (const info of this.genericFnsBySymbol.values()) {
+      if (info.qualifiedName === qualifiedName) return info;
+    }
+    for (const info of this.bindingGenericFns.values()) {
+      if (info.qualifiedName === qualifiedName) return info;
+    }
+    for (const info of this.objLitGenericFns.values()) {
+      if (info.qualifiedName === qualifiedName) return info;
+    }
+    for (const cls of this.classes.values()) {
+      if (cls.generic) continue;
+      if (cls.genericMethods !== undefined) {
+        for (const info of cls.genericMethods.values()) {
+          if (info.qualifiedName === qualifiedName) return info;
+        }
+      }
+      if (cls.genericStatics !== undefined) {
+        for (const info of cls.genericStatics.values()) {
+          if (info.qualifiedName === qualifiedName) return info;
+        }
+      }
+    }
+    return undefined;
+  }
+
   /** The tables lowering a unit can grow (unit-journal.ts): the
    * appendable tables whose entries a unit's record carries, then the
    * tables whose growth leaves the unit without a record.
    * Lowerer.unjournaled lists the collections that are in neither. */
-  journalTables(units?: ReadonlyMap<string, IrFunction>): JournalTable[] {
+  journalTables(
+    units?: ReadonlyMap<string, IrFunction>,
+    storedGenericInstance?: (name: string, info: GenericFnInfo) => StoredRecord | null,
+  ): JournalTable[] {
     const sizes = (name: string, of: () => readonly number[]): JournalTable =>
       checkedTable(name, () => {
         let hash = 0;
@@ -7561,6 +7620,408 @@ export class Lowerer {
       setTable("freezableArrays", this.freezableArrays),
       setTable("weakKeys", this.weakKeys),
       setTable("receiverForwardSites", this.receiverForwardSites),
+      codecTable<ProtocolDispatch>(
+        "protocolDispatches",
+        this.protocolDispatches,
+        (dispatch) => {
+          const text = JSON.stringify({
+            method: dispatch.method,
+            fn: dispatch.fn.name,
+            fallback: dispatch.fallback.name,
+            ...(dispatch.probe !== null ? { probe: dispatch.probe.name } : {}),
+            params: dispatch.params,
+            result: dispatch.result,
+            returnsVoid: dispatch.returnsVoid,
+            field: dispatch.field,
+          });
+          return /[:,[]null\b/.test(text) ? null : text;
+        },
+        (text) => {
+          const desc = JSON.parse(text) as {
+            method: string;
+            fn: string;
+            fallback: string;
+            probe?: string;
+            params: IrType[];
+            result: IrType;
+            returnsVoid: boolean;
+            field: boolean;
+          };
+          const fn = this.liftedFnNamed(desc.fn);
+          const fallback = this.liftedFnNamed(desc.fallback);
+          const probe = desc.probe !== undefined ? this.liftedFnNamed(desc.probe) : null;
+          if (
+            fn === undefined ||
+            fallback === undefined ||
+            (desc.probe !== undefined && probe === undefined)
+          )
+            throw new InternalCompilerError(
+              `protocolDispatches record names unknown lifted function ${desc.fn}`,
+            );
+          return {
+            method: desc.method,
+            fn,
+            fallback,
+            probe: probe ?? null,
+            params: desc.params,
+            result: desc.result,
+            returnsVoid: desc.returnsVoid,
+            field: desc.field,
+            classes: new Set(),
+          };
+        },
+        (dispatch) => dispatch.fn.name,
+      ),
+      mapOfSetsTable("interfaceMethodDispatches", this.interfaceMethodDispatches),
+      (() => {
+        const base = irDataTable("recordLinks", this.recordLinks);
+        return {
+          ...base,
+          digest: (key: string, before: number): string | null => {
+            if (!key.startsWith("%rec.compose.")) return null;
+            let index = 0;
+            for (const link of this.recordLinks.values()) {
+              if (index++ >= before) break;
+              if (link.compose === key) return contentDigest(JSON.stringify(link));
+            }
+            return null;
+          },
+        };
+      })(),
+      irDataTable("recordLinkLocs", this.recordLinkLocs),
+      irDataTable("recordStringFallbacks", this.recordStringFallbacks),
+      (() => {
+        const encodeSite = (site: { link: IrRecordLink; projection: IrFunction }): string =>
+          JSON.stringify({
+            key: `${site.link.from}:${site.link.to}`,
+            compose: site.link.compose,
+            fn: site.projection.name,
+          });
+        const hasSite = (key: string, fn: string): boolean =>
+          this.recordLinkSites.some(
+            (site) => `${site.link.from}:${site.link.to}` === key && site.projection.name === fn,
+          );
+        return {
+          name: "recordLinkSites",
+          size: () => this.recordLinkSites.length,
+          entries: (from: number) => this.recordLinkSites.slice(from).map(encodeSite),
+          agrees: () => true,
+          holds: (entry: string) => {
+            const { key, fn } = JSON.parse(entry) as { key: string; fn: string };
+            return hasSite(key, fn);
+          },
+          apply: (entries: readonly string[]) => {
+            for (const entry of entries) {
+              const { key, fn } = JSON.parse(entry) as { key: string; fn: string };
+              if (hasSite(key, fn)) continue;
+              const link = this.recordLinks.get(key);
+              const projection = this.liftedFnNamed(fn);
+              if (link === undefined || projection === undefined)
+                throw new InternalCompilerError(
+                  `recordLinkSites record names unknown link ${key} or projection ${fn}`,
+                );
+              this.recordLinkSites.push({ link, projection });
+            }
+          },
+          truncate: (from: number) => {
+            this.recordLinkSites.length = from;
+          },
+          contents: () => {
+            const texts: string[] = [];
+            const byFn = new Map<string, number[]>();
+            const held = {
+              extend: () => {
+                for (let i = texts.length; i < this.recordLinkSites.length; i++) {
+                  const site = this.recordLinkSites[i]!;
+                  texts.push(encodeSite(site));
+                  let list = byFn.get(site.projection.name);
+                  if (list === undefined) byFn.set(site.projection.name, (list = []));
+                  list.push(i);
+                }
+              },
+              changed: () => {
+                for (let i = 0; i < texts.length; i++) {
+                  if (
+                    i >= this.recordLinkSites.length ||
+                    encodeSite(this.recordLinkSites[i]!) !== texts[i]
+                  )
+                    return texts[i]!;
+                }
+                return null;
+              },
+              changedAmong: (keys: ReadonlySet<string>) => {
+                for (const k of keys) {
+                  const indices = byFn.get(k);
+                  if (indices === undefined) continue;
+                  for (const i of indices) {
+                    if (
+                      i >= this.recordLinkSites.length ||
+                      encodeSite(this.recordLinkSites[i]!) !== texts[i]
+                    )
+                      return k;
+                  }
+                }
+                return null;
+              },
+              refresh: (keys: ReadonlySet<string>) => {
+                for (const k of keys) {
+                  const indices = byFn.get(k);
+                  if (indices === undefined) continue;
+                  for (const i of indices) {
+                    if (i < this.recordLinkSites.length)
+                      texts[i] = encodeSite(this.recordLinkSites[i]!);
+                  }
+                }
+              },
+            };
+            held.extend();
+            return held;
+          },
+        };
+      })(),
+      (() => {
+        const encodeHelper = (helper: LinkedHelper): string =>
+          JSON.stringify({ fn: helper.fn.name, shapeId: helper.shapeId, kind: helper.kind });
+        const hasHelper = (fn: string, shapeId: string, kind: LinkedHelper["kind"]): boolean =>
+          this.linkedHelpers.some(
+            (helper) => helper.fn.name === fn && helper.shapeId === shapeId && helper.kind === kind,
+          );
+        return {
+          name: "linkedHelpers",
+          size: () => this.linkedHelpers.length,
+          entries: (from: number) => this.linkedHelpers.slice(from).map(encodeHelper),
+          agrees: () => true,
+          holds: (entry: string) => {
+            const { fn, shapeId, kind } = JSON.parse(entry) as {
+              fn: string;
+              shapeId: string;
+              kind: LinkedHelper["kind"];
+            };
+            return hasHelper(fn, shapeId, kind);
+          },
+          apply: (entries: readonly string[]) => {
+            for (const entry of entries) {
+              const { fn, shapeId, kind } = JSON.parse(entry) as {
+                fn: string;
+                shapeId: string;
+                kind: LinkedHelper["kind"];
+              };
+              if (hasHelper(fn, shapeId, kind)) continue;
+              const lifted = this.liftedFnNamed(fn);
+              if (lifted === undefined)
+                throw new InternalCompilerError(
+                  `linkedHelpers record names unknown lifted function ${fn}`,
+                );
+              this.linkedHelpers.push({ fn: lifted, shapeId, kind });
+            }
+          },
+          truncate: (from: number) => {
+            this.linkedHelpers.length = from;
+          },
+          contents: () => {
+            const texts: string[] = [];
+            const byFn = new Map<string, number[]>();
+            const held = {
+              extend: () => {
+                for (let i = texts.length; i < this.linkedHelpers.length; i++) {
+                  const helper = this.linkedHelpers[i]!;
+                  texts.push(encodeHelper(helper));
+                  let list = byFn.get(helper.fn.name);
+                  if (list === undefined) byFn.set(helper.fn.name, (list = []));
+                  list.push(i);
+                }
+              },
+              changed: () => {
+                for (let i = 0; i < texts.length; i++) {
+                  if (
+                    i >= this.linkedHelpers.length ||
+                    encodeHelper(this.linkedHelpers[i]!) !== texts[i]
+                  )
+                    return texts[i]!;
+                }
+                return null;
+              },
+              changedAmong: (keys: ReadonlySet<string>) => {
+                for (const k of keys) {
+                  const indices = byFn.get(k);
+                  if (indices === undefined) continue;
+                  for (const i of indices) {
+                    if (
+                      i >= this.linkedHelpers.length ||
+                      encodeHelper(this.linkedHelpers[i]!) !== texts[i]
+                    )
+                      return k;
+                  }
+                }
+                return null;
+              },
+              refresh: (keys: ReadonlySet<string>) => {
+                for (const k of keys) {
+                  const indices = byFn.get(k);
+                  if (indices === undefined) continue;
+                  for (const i of indices) {
+                    if (i < this.linkedHelpers.length)
+                      texts[i] = encodeHelper(this.linkedHelpers[i]!);
+                  }
+                }
+              },
+            };
+            held.extend();
+            return held;
+          },
+        };
+      })(),
+      irDataTable("linkedHelperFinalizers", this.linkedHelperFinalizers),
+      irDataTable("shapeOrderHelperFinalizers", this.shapeOrderHelperFinalizers),
+      (() => {
+        interface GenericInstReq {
+          readonly name: string;
+          readonly generic: string;
+          readonly key: string;
+          readonly declFile: string;
+          readonly ordinalZero: boolean;
+          readonly params: ParamShape[];
+          readonly returnType: IrType;
+          readonly typeArgsText: string;
+          readonly boundTypes?: string;
+          readonly erased?: true;
+        }
+        const serialPreserved = new Map<
+          string,
+          { info: GenericFnInfo; inst: GenericInstance; key: string }
+        >();
+        const hasQueued = (name: string): boolean =>
+          this.instantiationQueue.some((entry) => entry.inst.name === name);
+        const encodeEntry = (entry: {
+          info: GenericFnInfo;
+          inst: GenericInstance;
+        }): string | null => {
+          const { info, inst } = entry;
+          if (
+            inst.staticFnNames !== undefined ||
+            inst.resultClass !== undefined ||
+            inst.implicitArgTypes !== undefined ||
+            info.functionScoped === true ||
+            info.captures !== undefined
+          )
+            return null;
+          if (this.genericInfoByQualified(info.qualifiedName) !== info) return null;
+          const key = this.genericInstanceKeyByName.get(inst.name);
+          if (key === undefined) return null;
+          const declFile = ts.getSourceFileOfNode(info.decl).fileName;
+          const req: GenericInstReq = {
+            name: inst.name,
+            generic: info.qualifiedName,
+            key,
+            declFile,
+            ordinalZero: inst.ordinal === 0,
+            params: inst.params,
+            returnType: inst.returnType,
+            typeArgsText: inst.typeArgsText,
+            ...(inst.boundTypes !== undefined ? { boundTypes: inst.boundTypes } : {}),
+            ...(inst.erased !== undefined ? { erased: inst.erased } : {}),
+          };
+          const text = JSON.stringify(req);
+          return text;
+        };
+        return {
+          name: "instantiationQueue",
+          size: () => this.instantiationQueue.length,
+          entries: (from: number) => {
+            const out: string[] = [];
+            for (let i = from; i < this.instantiationQueue.length; i++) {
+              const encoded = encodeEntry(this.instantiationQueue[i]!);
+              if (encoded === null) return null;
+              out.push(encoded);
+            }
+            return out;
+          },
+          agrees: (entries: readonly string[]) => {
+            const pendingCounts = new Map<string, number>();
+            for (const entry of entries) {
+              const req = JSON.parse(entry) as GenericInstReq;
+              if (hasQueued(req.name)) continue;
+              const info = this.genericInfoByQualified(req.generic);
+              if (info === undefined) return false;
+              const existing = info.instances.get(req.key);
+              if (existing !== undefined && existing.name !== req.name) return false;
+              const count = info.instances.size + (pendingCounts.get(req.generic) ?? 0);
+              if ((count === 0) !== req.ordinalZero) return false;
+              pendingCounts.set(req.generic, (pendingCounts.get(req.generic) ?? 0) + 1);
+              if (
+                storedGenericInstance !== undefined &&
+                !this.implicitFns.some((fn) => fn.name === req.name) &&
+                storedGenericInstance(req.name, info) === null
+              )
+                return false;
+            }
+            return true;
+          },
+          holds: (entry: string) => {
+            const req = JSON.parse(entry) as GenericInstReq;
+            return hasQueued(req.name);
+          },
+          apply: (entries: readonly string[]) => {
+            for (const entry of entries) {
+              const req = JSON.parse(entry) as GenericInstReq;
+              if (hasQueued(req.name)) {
+                serialPreserved.delete(req.name);
+                continue;
+              }
+              const preserved = serialPreserved.get(req.name);
+              if (preserved !== undefined) {
+                serialPreserved.delete(req.name);
+                preserved.info.instances.set(preserved.key, preserved.inst);
+                this.genericInstanceKeyByName.set(preserved.inst.name, preserved.key);
+                this.instantiationQueue.push({ info: preserved.info, inst: preserved.inst });
+                continue;
+              }
+              const info = this.genericInfoByQualified(req.generic);
+              if (info === undefined)
+                throw new InternalCompilerError(
+                  `instantiationQueue record names unknown generic ${req.generic}`,
+                );
+              const existing = info.instances.get(req.key);
+              if (existing !== undefined && existing.name === req.name) {
+                this.instantiationQueue.push({ info, inst: existing });
+                continue;
+              }
+              const inst: GenericInstance = {
+                path: { declaration: info.decl, parent: null },
+                name: req.name,
+                ordinal: info.instances.size,
+                params: req.params,
+                returnType: req.returnType,
+                bindings: new Map(),
+                typeArgsText: req.typeArgsText,
+                ...(req.boundTypes !== undefined ? { boundTypes: req.boundTypes } : {}),
+                ...(req.erased !== undefined ? { erased: req.erased } : {}),
+              };
+              info.instances.set(req.key, inst);
+              this.genericInstanceKeyByName.set(inst.name, req.key);
+              this.instantiationQueue.push({ info, inst });
+            }
+          },
+          truncate: (from: number) => {
+            while (this.instantiationQueue.length > from) {
+              const popped = this.instantiationQueue.pop()!;
+              const key = this.genericInstanceKeyByName.get(popped.inst.name);
+              if (key !== undefined) {
+                if (popped.info.instances.get(key) === popped.inst)
+                  popped.info.instances.delete(key);
+                this.genericInstanceKeyByName.delete(popped.inst.name);
+              }
+              if (popped.inst.tsBindings !== undefined) {
+                serialPreserved.set(popped.inst.name, {
+                  info: popped.info,
+                  inst: popped.inst,
+                  key: key ?? "",
+                });
+              }
+            }
+          },
+        };
+      })(),
       checkedTable("moduleOrder", () => this.moduleOrder.length),
       checkedTable("diags", () => this.diags.length),
       // The shared-module plan runs inside the first unit that lowers a
@@ -7622,7 +8083,6 @@ export class Lowerer {
       // rather than replaying a record.
       checkedTable("builtinMemberWrites", () => this.builtinMemberWrites.size),
       checkedTable("builtinFeatureTests", () => this.builtinFeatureTests.size),
-      checkedTable("instantiationQueue", () => this.instantiationQueue.length),
       checkedTable("genericFunctionDemandOwner", () => this.genericFunctionDemandOwner.size),
       checkedTable("genericClassDemandOwner", () => this.genericClassDemandOwner.size),
       checkedTable("erasingLambdas", () => this.erasingLambdas.size),
@@ -7700,7 +8160,6 @@ export class Lowerer {
       checkedTable("knownErrors", () => this.knownErrors.size),
       checkedTable("shapeOrderMetadataFinalizers", () => this.shapeOrderMetadataFinalizers.length),
       checkedTable("receiverTypeOverrides", () => this.receiverTypeOverrides.size),
-      checkedTable("shapeOrderHelperFinalizers", () => this.shapeOrderHelperFinalizers.length),
       checkedTable("emitSpecDone", () => this.emitSpecDone.size),
       checkedTable("emitSpecQueue", () => this.emitSpecQueue.length),
       checkedTable("structuralClassPeers", () => this.structuralClassPeers.size),
@@ -7724,8 +8183,6 @@ export class Lowerer {
       checkedTable("installedPrototypeDefines", () => this.installedPrototypeDefines.size),
       checkedTable("observedInstalledMembers", () => this.observedInstalledMembers.size),
       checkedTable("replacedSymbolMethods", () => this.replacedSymbolMethods.size),
-      checkedTable("protocolDispatches", () => this.protocolDispatches.size),
-      checkedTable("interfaceMethodDispatches", () => this.interfaceMethodDispatches.size),
       checkedTable("openInterfaceMethodContracts", () => this.openInterfaceMethodContracts.size),
       checkedTable("protocolOwnedBindings", () => this.protocolOwnedBindings.size),
       checkedTable("receiverFreeCallbackFields", () => this.receiverFreeCallbackFields.size),
@@ -7769,12 +8226,6 @@ export class Lowerer {
       checkedTable("threadSlotNames", () => this.threadSlotNames.size),
       checkedTable("threadSlotFamilies", () => this.threadSlotFamilies.size),
       checkedTable("threadSlotKeys", () => this.threadSlotKeys.size),
-      checkedTable("recordLinks", () => this.recordLinks.size),
-      checkedTable("recordLinkLocs", () => this.recordLinkLocs.size),
-      checkedTable("recordLinkSites", () => this.recordLinkSites.length),
-      checkedTable("recordStringFallbacks", () => this.recordStringFallbacks.size),
-      checkedTable("linkedHelpers", () => this.linkedHelpers.length),
-      checkedTable("linkedHelperFinalizers", () => this.linkedHelperFinalizers.length),
       checkedTable("recordMethodCalls", () => this.recordMethodCalls.length),
       checkedTable("recordSourceDeletes", () => this.recordSourceDeletes.length),
       checkedTable("objectMethodNames", () => this.objectMethodNames.size),
@@ -7888,6 +8339,7 @@ export class Lowerer {
       this.keyOrder.journalTable(
         (name) =>
           units?.get(name) ??
+          this.recordedInstanceFns.get(name) ??
           this.liftedFnNamed(name) ??
           this.implicitFns.find((fn) => fn.name === name),
       ),
@@ -7906,6 +8358,11 @@ export class Lowerer {
    * unwinds before the unit ends, and state that applying the unit's events
    * rebuilds. */
   static readonly unjournaled: readonly string[] = [
+    // Auxiliary indexes for journaling and replaying `instantiationQueue`
+    // (derived from `instantiationQueue` and unit-reuse store lookups).
+    "genericInstanceKeyByName",
+    "replayedGenericInstances",
+    "recordedInstanceFns",
     // Every binding the program writes, collected in one walk of the
     // sources: a memo read only to classify a replacer, and the same answer
     // on every build.
@@ -15567,6 +16024,7 @@ export class Lowerer {
           const slot = ownerIndex >= 0 ? ownerSig?.params[ownerIndex] : undefined;
           if (slot && !typeEquals(slot.type, promoted)) {
             slot.type = promoted;
+            if (ownerSymbol) siteDependencies?.changed(ownerSymbol);
             changed = true;
           }
         }
@@ -17593,11 +18051,11 @@ export class Lowerer {
     // store: the read sees the assignment, so the predeclaration carries
     // the declared type with an empty slot instead of fencing.
     for (const symbol of varReads.forwardStored) this.forwardStoredVars.add(symbol);
-    // Number the sites of every file. The first and the last pass visit
-    // every site; the passes between visit only the sites whose facts
-    // changed (SiteDependencies). When such a pass changes nothing, a full
-    // pass confirms the fixed point, and the iteration resumes if it
-    // changes a fact after all.
+    // Number the sites of every file. The first pass visits every site;
+    // later passes visit only the sites whose facts changed
+    // (SiteDependencies). Under SCRIPTC_VERIFY_SCANS=1, one confirmation
+    // full pass runs once a pass changes nothing and throws if any fact
+    // still changes (missing SiteDependencies edge).
     const siteBase = new Map<ts.SourceFile, number>();
     let siteCount = 0;
     for (const sf of sourceFiles) {
@@ -17606,9 +18064,11 @@ export class Lowerer {
     }
     // Each function's returns are one more site, after the files' sites.
     siteDependencies = new SiteDependencies(siteCount + functionDeclBySymbol.size);
+    const verifyScans = process.env["SCRIPTC_VERIFY_SCANS"] === "1";
     let fullPass = true;
-    for (let changed = true, first = true; changed || !fullPass; first = false) {
+    for (let changed = true, first = true; changed || (verifyScans && !fullPass); first = false) {
       fullPass = first || !changed;
+      const verifying = verifyScans && !first && !changed;
       changed = false;
       for (const [symbol, field] of staticFieldsBySymbol) {
         if (!optionalSymbols.has(symbol) && mayBeOptional(field.initializer)) {
@@ -17783,6 +18243,11 @@ export class Lowerer {
           siteDependencies.changed(symbol);
           changed = true;
         }
+      }
+      if (verifying && changed) {
+        throw new InternalCompilerError(
+          "SCRIPTC_VERIFY_SCANS: confirmation full pass changed a fact that SiteDependencies missed",
+        );
       }
     }
     // The site facts serve only the fixed point; release them for the rest
@@ -19777,8 +20242,12 @@ export class Lowerer {
           this.checker.prefetchRoots(
             this.instantiationQueue
               .slice(instLowered, waveEnd)
-              .flatMap(({ info }) => functionRoots(info.decl)),
+              .flatMap(({ info, inst }) =>
+                this.replayedGenericInstances.has(inst.name) ? [] : functionRoots(info.decl),
+              ),
           );
+          const instHeld =
+            host !== null && recorded !== null ? new HeldTables(host.tables, recorded) : null;
           while (instLowered < waveEnd) {
             this.settleStreamRequest();
             const { info, inst } = this.instantiationQueue[instLowered++]!;
@@ -19786,11 +20255,11 @@ export class Lowerer {
             // the record (implicitFns): lowering it again would put a second
             // function of the same name in the module. The fresh build lowers
             // the instance only here, so this never matches there.
-            const recorded = this.implicitFns.find((held) => held.name === inst.name);
-            if (recorded !== undefined) {
+            const recordedImplicit = this.implicitFns.find((held) => held.name === inst.name);
+            if (recordedImplicit !== undefined) {
               // The recorded function settles the return type the drain would
               // have inferred from the body, for callers lowered in this build.
-              inst.returnType = recorded.returnType;
+              inst.returnType = recordedImplicit.returnType;
               continue;
             }
             const owner = demandOwner();
@@ -19799,6 +20268,185 @@ export class Lowerer {
               rank: [4, instanceMetadataOrder++],
             };
             this.genericDemandPriority.set(inst, ref);
+            const replayed = this.replayedGenericInstances.get(inst.name);
+            if (replayed !== undefined) {
+              if (replayed.fn !== null) {
+                instanceFunctions.push(replayed.fn);
+                internLiteralTexts(null);
+              }
+              this.withGenericDemandOwner(owner, () =>
+                this.shapes.withDeclaredOrderPriority(ref, () => {
+                  host!.replayEvents(replayed.stored.record.events);
+                }),
+              );
+              if (recorded !== null) {
+                recorded.units++;
+                recorded.recorded++;
+                recorded.applied++;
+              }
+              if (dump !== null) recordLines.push(recordLine(replayed.stored.record, true));
+              captureRecord(inst.name, replayed.stored.record);
+              if (reuse !== null && reuse.records) {
+                reuse.note(inst.name, replayed.declFile, replayed.stored.record, true, null);
+              }
+              continue;
+            }
+            if (host !== null && recorded !== null) {
+              const declFile = ts.getSourceFileOfNode(info.decl).fileName;
+              const instHost: WaveHost = {
+                tables: host.tables,
+                scalars: host.scalars,
+                lowerRecorded: (unitName, events) => {
+                  this.unitEvents = events;
+                  const lifted = this.liftedFns.length;
+                  const implicit = this.implicitFns.length;
+                  const exprClassesBefore = this.exprClasses.length;
+                  this.keyOrder.beginUnit();
+                  let fn: IrFunction | null = null;
+                  try {
+                    fn = this.lowerUnitDegrading(() =>
+                      this.withGenericDemandOwner(owner, () =>
+                        this.shapes.withDeclaredOrderPriority(ref, () =>
+                          this.withClosureRoot(inst.name, () =>
+                            this.lowerGenericInstance(info, inst),
+                          ),
+                        ),
+                      ),
+                    );
+                    relieveHeapPressure();
+                    return { fn, poisoned: false };
+                  } catch (e) {
+                    if (!(e instanceof PoisonError)) throw e;
+                    return { fn: null, poisoned: true };
+                  } finally {
+                    this.keyOrder.noteUnit(unitName, [
+                      ...(fn === null ? [] : [fn]),
+                      ...this.liftedFns.slice(lifted),
+                      ...this.implicitFns.slice(implicit),
+                    ]);
+                    this.layoutKeptNodes.clear();
+                    if (this.exprClasses.length > exprClassesBefore) {
+                      for (const [sym, ty] of this.localPreservedLayoutTypes) {
+                        this.preservedLayoutTypes.set(sym, ty);
+                      }
+                    }
+                    this.localPreservedLayoutTypes.clear();
+                    this.unitEvents = null;
+                  }
+                },
+                store: () => {},
+                statementCounts: host.statementCounts,
+                resolves: host.resolves,
+                ...(host.applyTransactions !== undefined
+                  ? { applyTransactions: host.applyTransactions }
+                  : {}),
+                keep: (_unitName, fn, events) => {
+                  if (fn !== null) {
+                    this.recordedInstanceFns.set(inst.name, fn);
+                    instanceFunctions.push(fn);
+                    internLiteralTexts(null);
+                  }
+                  this.withGenericDemandOwner(owner, () =>
+                    this.shapes.withDeclaredOrderPriority(ref, () => {
+                      host.replayEvents(events);
+                    }),
+                  );
+                },
+              };
+              const cacheable =
+                inst.staticFnNames === undefined &&
+                inst.resultClass === undefined &&
+                inst.implicitArgTypes === undefined &&
+                info.functionScoped !== true &&
+                info.captures === undefined &&
+                this.genericInfoByQualified(info.qualifiedName) === info;
+              let storedInst =
+                cacheable && activeGenericLookup !== undefined
+                  ? activeGenericLookup(inst.name, info)
+                  : null;
+              let pending: Readonly<Record<string, readonly string[]>> = {};
+              const verifying = reuse !== null && reuse.records && unitReuseVerify();
+              if (storedInst !== null && verifying) {
+                if (recordApplies(instHost, storedInst.record).length === 0) {
+                  pending = pendingEntries(instHost, storedInst.record);
+                } else {
+                  storedInst = null;
+                }
+              } else if (storedInst !== null) {
+                const appliedStarted = performance.now();
+                const reasons = host.applyDirect(instHost, storedInst.record, storedInst.fn);
+                recorded.applyMs += performance.now() - appliedStarted;
+                if (reasons.length === 0) {
+                  recorded.units++;
+                  recorded.recorded++;
+                  recorded.applied++;
+                  instHeld!.extendTaken();
+                  if (dump !== null) recordLines.push(recordLine(storedInst.record, true));
+                  captureRecord(inst.name, storedInst.record);
+                  if (reuse !== null && reuse.records) {
+                    reuse.note(inst.name, declFile, storedInst.record, true, null);
+                  }
+                  continue;
+                }
+                for (const reason of reasons)
+                  recorded.reasons[`stored:${reason}`] =
+                    (recorded.reasons[`stored:${reason}`] ?? 0) + 1;
+              }
+              const recStarted = performance.now();
+              const unit = recordUnit(instHost, inst.name, instHeld!.take());
+              recorded.recordMs += performance.now() - recStarted;
+              recorded.lowerMs += unit.lowerMs;
+              recorded.units++;
+              const rec = unit.record;
+              if (rec === null) {
+                if (dump !== null)
+                  recordLines.push(JSON.stringify({ name: inst.name, reasons: unit.reasons }));
+                recorded.unrecorded++;
+                for (const reason of unit.reasons)
+                  recorded.reasons[reason] = (recorded.reasons[reason] ?? 0) + 1;
+                if (unit.fn !== null) {
+                  this.recordedInstanceFns.set(inst.name, unit.fn);
+                  instanceFunctions.push(unit.fn);
+                  internLiteralTexts(null);
+                }
+                if (storedInst !== null && verifying) {
+                  verifyStoredUnit(inst.name, storedInst, pending, unit.record, unit.reasons);
+                }
+                if (reuse !== null && reuse.records) {
+                  reuse.note(inst.name, declFile, null, false, null);
+                }
+                continue;
+              }
+              if (dump !== null) recordLines.push(recordLine(rec));
+              recorded.recorded++;
+              let fn = unit.fn;
+              if (waveReuse === null) {
+                const replacing = performance.now();
+                for (const [tableName, entries] of Object.entries(rec.tables)) {
+                  const tableIdx = host.tables.findIndex((t) => t.name === tableName);
+                  if (tableIdx < 0) continue;
+                  const table = host.tables[tableIdx]!;
+                  table.truncate!(unit.before[tableIdx]!);
+                  table.apply!(entries);
+                }
+                fn = rec.fn === null ? null : decodeRecordFunction(rec.fn);
+                recorded.replaceMs += performance.now() - replacing;
+              }
+              if (fn !== null) {
+                this.recordedInstanceFns.set(inst.name, fn);
+                instanceFunctions.push(fn);
+                internLiteralTexts(null);
+              }
+              for (const table of host.tables) if (table.attach !== undefined) table.attach();
+              if (storedInst !== null && verifying) {
+                verifyStoredUnit(inst.name, storedInst, pending, unit.record, unit.reasons);
+              }
+              captureRecord(inst.name, rec);
+              if (reuse !== null && reuse.records) {
+                reuse.note(inst.name, declFile, rec, false, unit.files);
+              }
+              continue;
+            }
             // Body-level poisons skip the instance after retaining the
             // diagnostic and every edge fired before poisoning.
             const fn = this.lowerUnitDegrading(() =>
@@ -19814,6 +20462,7 @@ export class Lowerer {
               relieveHeapPressure();
             }
           }
+          instHeld?.check();
         }
         // Emit-override specialization bodies fire edges of their own
         // (the super-forward chain, closures, generic calls) — lower them
@@ -19968,6 +20617,23 @@ export class Lowerer {
                 : {}),
             },
           );
+    const genericSourceOf = (info: GenericFnInfo): ts.Node => info.bindingDecl ?? info.decl;
+    const genericOwnersOf = (info: GenericFnInfo): readonly ts.Node[] =>
+      info.member?.cls.decl != null ? [info.member.cls.decl] : [];
+    const storedGenericInstance = (name: string, info: GenericFnInfo): StoredRecord | null => {
+      if (this.reuseOwn?.has(name) === true) return null;
+      if (this.recordSource !== null) {
+        const record = this.recordSource.get(name);
+        if (record === undefined) return null;
+        return {
+          record,
+          fn: () => (record.fn === null ? null : decodeRecordFunction(record.fn)),
+        };
+      }
+      if (reuse === null) return null;
+      const declFile = ts.getSourceFileOfNode(info.decl).fileName;
+      return reuse.candidate(name, declFile, genericSourceOf(info), genericOwnersOf(info));
+    };
     const recorded =
       journalMode() === "serial" ||
       (reuse !== null && reuse.records) ||
@@ -19978,13 +20644,21 @@ export class Lowerer {
     // The shape registry keeps the journal its records carry only in a build
     // that records units.
     this.shapes.journaling = recorded !== null;
+    const activeGenericLookup =
+      reuse !== null || this.recordSource !== null ? storedGenericInstance : undefined;
     const host =
       recorded === null
         ? null
-        : this.waveHost(loweredUnits, storeUnit, lowerUnitBody, (name) => {
-            const priority = metadataPriority.get(name)!;
-            return { owner: demandOwner(priority), priority };
-          });
+        : this.waveHost(
+            loweredUnits,
+            storeUnit,
+            lowerUnitBody,
+            (name) => {
+              const priority = metadataPriority.get(name)!;
+              return { owner: demandOwner(priority), priority };
+            },
+            activeGenericLookup,
+          );
     const dump = recorded === null ? null : journalDump();
     const fileOfUnit = (name: string): string | null => {
       const source = units.get(name)?.source;
@@ -20247,7 +20921,7 @@ export class Lowerer {
     // captures that consult a kept source must be active for it too.
     if (this.keyOrder.keptWidthSpreads > 0) this.recordSourcesPossible = true;
     observeRecordLiteralRebuilds(null);
-    for (const finalize of this.shapeOrderHelperFinalizers) finalize();
+    runShapeOrderHelperFinalizers(this);
     this.settleSharedHelperLocations([
       ...orderedUnits,
       ...initFunctions,
@@ -20629,21 +21303,44 @@ export class Lowerer {
     storeUnit: (name: string, fn: IrFunction) => void,
     lowerUnitBody: (name: string) => IrFunction | null,
     ownerOf: (name: string) => { owner: GenericDemandOwner; priority: readonly [number, number] },
-  ): WaveHost {
+    storedGenericInstance?: (name: string, info: GenericFnInfo) => StoredRecord | null,
+  ): WaveHost & {
+    replayEvents(events: readonly JournalEvent[]): void;
+    applyDirect(
+      targetHost: WaveHost,
+      record: UnitRecord,
+      stored?: () => IrFunction | null,
+    ): string[];
+  } {
     const scalars = this.journalScalars();
     const flags = new Map(scalars.map((scalar) => [scalar.name, scalar]));
     let instances = new Map<string, GenericInstance>();
     let indexed = 0;
+    let lastInst: GenericInstance | undefined = undefined;
     const instanceNamed = (name: string): GenericInstance | undefined => {
-      if (indexed > this.instantiationQueue.length) {
+      if (
+        indexed > this.instantiationQueue.length ||
+        (indexed > 0 && this.instantiationQueue[indexed - 1]?.inst !== lastInst)
+      ) {
         instances = new Map();
         indexed = 0;
+        lastInst = undefined;
       }
       for (; indexed < this.instantiationQueue.length; indexed++) {
         const inst = this.instantiationQueue[indexed]!.inst;
         instances.set(inst.name, inst);
+        lastInst = inst;
       }
       return instances.get(name);
+    };
+    const recordQueuesInstance = (record: UnitRecord | undefined, name: string): boolean => {
+      const entries = record?.tables["instantiationQueue"];
+      if (entries === undefined) return false;
+      for (let i = 0; i < entries.length; i++) {
+        const parsed = JSON.parse(entries[i]!) as { name: string };
+        if (parsed.name === name) return true;
+      }
+      return false;
     };
     const classNamed = (name: string): ClassInfo | undefined => {
       const info = this.classes.get(name);
@@ -20656,7 +21353,7 @@ export class Lowerer {
         sf = this.program.getSourceFile(event.name);
         files.set(event.name, sf);
       }
-      return sf !== undefined && event.index >= 0 && event.index < sf.file.nodeCount;
+      return sf !== undefined && event.index >= 0 && event.index < sf.file.wire.nodeCount;
     };
     // Makes a recorded call again (resolves has answered true for it).
     const replay = (event: JournalEvent): void => {
@@ -20687,8 +21384,18 @@ export class Lowerer {
           break;
       }
     };
-    return {
-      tables: this.journalTables(loweredUnits),
+    const tables = this.journalTables(loweredUnits, storedGenericInstance);
+    const tableByName = new Map(tables.map((t) => [t.name, t]));
+    const instTableIndex = tables.findIndex((t) => t.name === "instantiationQueue");
+    const hostObj: WaveHost & {
+      replayEvents(events: readonly JournalEvent[]): void;
+      applyDirect(
+        targetHost: WaveHost,
+        record: UnitRecord,
+        stored?: () => IrFunction | null,
+      ): string[];
+    } = {
+      tables,
       scalars,
       lowerRecorded: (name, events) => {
         this.unitEvents = events;
@@ -20730,13 +21437,15 @@ export class Lowerer {
         failed: this.stats.statementsFailed,
         other: this.stats.functionsSkipped + this.diags.length,
       }),
-      resolves: (event) => {
+      resolves: (event, record) => {
         switch (event.kind) {
           case "virtualEdge":
           case "classDemand":
             return classNamed(event.name) !== undefined;
           case "functionDemand":
-            return instanceNamed(event.name) !== undefined;
+            return (
+              instanceNamed(event.name) !== undefined || recordQueuesInstance(record, event.name)
+            );
           case "statement":
           case "failedStatement":
             return hasStatementIndex(event);
@@ -20745,6 +21454,49 @@ export class Lowerer {
           default:
             return true;
         }
+      },
+      applyTransactions: (_record, before) => {
+        if (storedGenericInstance === undefined || instTableIndex < 0) return [];
+        const instBefore = before[instTableIndex]!;
+        if (this.instantiationQueue.length <= instBefore) return [];
+        const stagedNames: string[] = [];
+        const rollbackStaged = (): void => {
+          for (const staged of stagedNames) {
+            this.replayedGenericInstances.delete(staged);
+            this.recordedInstanceFns.delete(staged);
+          }
+        };
+        for (let cursor = instBefore; cursor < this.instantiationQueue.length; cursor++) {
+          const { info, inst } = this.instantiationQueue[cursor]!;
+          if (
+            this.replayedGenericInstances.has(inst.name) ||
+            this.implicitFns.some((held) => held.name === inst.name)
+          )
+            continue;
+          const storedInst = storedGenericInstance(inst.name, info);
+          if (storedInst === null) {
+            rollbackStaged();
+            return [`genericInstance:${inst.name}`];
+          }
+          const instReasons = recordApplies(hostObj, storedInst.record);
+          if (instReasons.length > 0) {
+            rollbackStaged();
+            return [`genericInstance:${inst.name}:${instReasons[0]}`];
+          }
+          for (const [tableName, entries] of Object.entries(storedInst.record.tables)) {
+            tableByName.get(tableName)!.apply!(entries);
+          }
+          const instFn = storedInst.record.poisoned ? null : storedInst.fn();
+          const declFile = ts.getSourceFileOfNode(info.decl).fileName;
+          this.replayedGenericInstances.set(inst.name, {
+            stored: storedInst,
+            declFile,
+            fn: instFn,
+          });
+          if (instFn !== null) this.recordedInstanceFns.set(inst.name, instFn);
+          stagedNames.push(inst.name);
+        }
+        return [];
       },
       keep: (name, fn, events) => {
         if (fn) storeUnit(name, fn);
@@ -20755,7 +21507,12 @@ export class Lowerer {
           }),
         );
       },
+      replayEvents: (events) => {
+        for (const event of events) replay(event);
+      },
+      applyDirect: (targetHost, record, stored) => applyRecord(targetHost, record, stored),
     };
+    return hostObj;
   }
 
   /** Reachability hook (see emitReachable): fires when lowering resolves a

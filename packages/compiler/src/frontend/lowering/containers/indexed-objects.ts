@@ -532,7 +532,6 @@ export function objectIterOverIndexShape(
       ),
       { kind: "return", value: outRef, loc },
     );
-    const suffix = body.slice(1 + fieldStmts.size);
     lowerer.arrHofHelpers.set(key, helper);
     const fn: IrFunction = {
       name: helper,
@@ -549,17 +548,12 @@ export function objectIterOverIndexShape(
       body,
       loc,
     };
-    lowerer.shapeOrderHelperFinalizers.push(() => {
-      const current = lowerer.shapes.get(argIr.shapeId) ?? shape;
-      const currentOrder = current.declaredOrder ?? current.fields.map((f) => f.name);
-      fn.body = [
-        body[0]!,
-        ...currentOrder.flatMap((name) => {
-          const stmt = fieldStmts.get(name);
-          return stmt ? [stmt] : [];
-        }),
-        ...suffix,
-      ];
+    lowerer.shapeOrderHelperFinalizers.set(helper, {
+      kind: "reorderFieldStmts",
+      fnName: helper,
+      shapeId: argIr.shapeId,
+      prefixLen: 1,
+      fieldNames: [...fieldStmts.keys()],
     });
     lowerer.liftedFns.push(fn);
   }
@@ -1389,24 +1383,6 @@ function buildRecordCaptureHelper(
       (id) => lowerer.unions.get(id),
     );
   body.push({ kind: "return", value: outRef, loc });
-  const suffix = body.slice(1 + fieldStmts.size);
-  const keptSourceTail = (): IrStmt[] => {
-    const fromView: IrExpr = {
-      kind: "dynCheck",
-      value: { kind: "dynFrom", value: sRef, type: DYN, loc },
-      type: toT,
-      loc,
-    };
-    const fromViewReturn: IrStmt = { kind: "return", value: fromView, loc };
-    const fromViewBranch: IrStmt = {
-      kind: "if",
-      cond: recordSourceTest(sRef, loc),
-      then: [fromViewReturn],
-      else_: null,
-      loc,
-    };
-    return [fromViewBranch, ...suffix];
-  };
   const fn: IrFunction = {
     name,
     params: [{ localId: "s.0", name: "s", type: fromT }],
@@ -1425,19 +1401,13 @@ function buildRecordCaptureHelper(
     body,
     loc,
   };
-  lowerer.shapeOrderHelperFinalizers.push(() => {
-    const current = lowerer.shapes.get(fromId) ?? from;
-    const currentOrder = current.declaredOrder ?? current.fields.map((f) => f.name);
-    let tail: IrStmt[] = suffix;
-    if (sourcedFromView && lowerer.recordSourcesPossible) tail = keptSourceTail();
-    fn.body = [
-      body[0]!,
-      ...currentOrder.flatMap((field) => {
-        const stmt = fieldStmts.get(field);
-        return stmt ? [stmt] : [];
-      }),
-      ...tail,
-    ];
+  lowerer.shapeOrderHelperFinalizers.set(name, {
+    kind: "reorderFieldStmts",
+    fnName: name,
+    shapeId: fromId,
+    prefixLen: 1,
+    fieldNames: [...fieldStmts.keys()],
+    ...(sourcedFromView ? { sourcedFromView: { fromId, toId, loc } } : {}),
   });
   lowerer.liftedFns.push(fn);
   return name;
@@ -1688,7 +1658,6 @@ export function lowerObjectAssignIndexShape(
       );
     }
     body.push({ kind: "return", value: tRef, loc });
-    const suffix = body.slice(fieldStmts.size);
     const fn: IrFunction = {
       name,
       params: [
@@ -1710,16 +1679,12 @@ export function lowerObjectAssignIndexShape(
       body,
       loc,
     };
-    lowerer.shapeOrderHelperFinalizers.push(() => {
-      const current = lowerer.shapes.get(plan.fromId) ?? fromShape;
-      const currentOrder = current.declaredOrder ?? current.fields.map((f) => f.name);
-      fn.body = [
-        ...currentOrder.flatMap((field) => {
-          const stmt = fieldStmts.get(field);
-          return stmt ? [stmt] : [];
-        }),
-        ...suffix,
-      ];
+    lowerer.shapeOrderHelperFinalizers.set(name, {
+      kind: "reorderFieldStmts",
+      fnName: name,
+      shapeId: plan.fromId,
+      prefixLen: 0,
+      fieldNames: [...fieldStmts.keys()],
     });
     lowerer.liftedFns.push(fn);
     return name;
@@ -2260,12 +2225,14 @@ export function lowerIndexMergeHelper(
         );
       }
       // declaredOrder omits internal '%'-fields, which never copy.
-      const ordered = (shape: IrRecordShape): IrStmt[] =>
-        (shape.declaredOrder ?? shape.fields.map((f) => f.name)).flatMap((field) => {
-          const stmt = fieldStmts.get(field);
-          return stmt ? [stmt] : [];
-        });
-      const group: IrStmt & { kind: "block" } = { kind: "block", body: ordered(from), loc };
+      const initialOrder = (from.declaredOrder ?? from.fields.map((f) => f.name)).filter((field) =>
+        fieldStmts.has(field),
+      );
+      const group: IrStmt & { kind: "block" } = {
+        kind: "block",
+        body: initialOrder.map((field) => fieldStmts.get(field)!),
+        loc,
+      };
       // A closed source built by a checked conversion keeps the own keys its
       // shape does not declare, and their order, beside it (the
       // record-sources.ts view), and a spread copies every own key in that
@@ -2284,112 +2251,32 @@ export function lowerIndexMergeHelper(
           (id) => lowerer.shapes.get(id),
           (id) => lowerer.unions.get(id),
         );
-      lowerer.shapeOrderHelperFinalizers.push(() => {
-        const fields = ordered(lowerer.shapes.get(plan.shapeId) ?? from);
-        if (!sourcedFromView || !lowerer.recordSourcesPossible) {
-          group.body = fields;
-          return;
-        }
-        const view = `vw.${ci}`;
-        const ks = `ks.${ci}`;
-        const iv = `i.${ci}`;
-        const kv = `k.${ci}`;
-        locals.push(
-          { id: view, name: `vw${n}`, type: toT, mutable: false },
-          { id: ks, name: `ks${n}`, type: ksT, mutable: false },
-          { id: iv, name: `i${n}`, type: F64, mutable: true },
-          { id: kv, name: `k${n}`, type: STRING, mutable: false },
-        );
-        const viewRef = varRef(view, toT, loc);
-        const fromView: IrStmt[] = [
-          {
-            kind: "varDecl",
-            localId: view,
-            init: {
-              kind: "dynCheck",
-              value: { kind: "dynFrom", value: sRef, type: DYN, loc },
-              type: toT,
-              loc,
-            },
-            loc,
-          },
-          {
-            kind: "varDecl",
-            localId: ks,
-            init: { kind: "recordOvfKeys", obj: viewRef, shapeId: toId, type: ksT, loc },
-            loc,
-          },
-          {
-            kind: "for",
-            init: { kind: "varDecl", localId: iv, init: numLit(0, loc), loc },
-            cond: {
-              kind: "bin",
-              op: "<",
-              left: varRef(iv, F64, loc),
-              right: {
-                kind: "arrIntrinsic",
-                method: "length",
-                receiver: varRef(ks, ksT, loc),
-                args: [],
-                type: F64,
-                loc,
-              },
-              type: BOOL,
-              loc,
-            },
-            update: {
-              kind: "assign",
-              localId: iv,
-              value: {
-                kind: "bin",
-                op: "+",
-                left: varRef(iv, F64, loc),
-                right: numLit(1, loc),
-                type: F64,
-                loc,
-              },
-              loc,
-            },
-            body: [
-              {
-                kind: "varDecl",
-                localId: kv,
-                init: {
-                  kind: "arrayGet",
-                  arr: varRef(ks, ksT, loc),
-                  index: varRef(iv, F64, loc),
-                  type: STRING,
-                  loc,
-                },
-                loc,
-              },
-              {
-                kind: "recordKeySet",
-                obj: outRef,
-                shapeId: toId,
-                key: varRef(kv, STRING, loc),
-                value: {
-                  kind: "recordKeyGet",
-                  obj: viewRef,
-                  shapeId: toId,
-                  key: varRef(kv, STRING, loc),
-                  overflowOnly: true,
-                  type: tIv,
-                  loc,
-                },
-                overflowOnly: true,
-                loc,
-              },
-            ],
-            loc,
-          },
-        ];
-        group.body = [
-          { kind: "if", cond: recordSourceTest(sRef, loc), then: fromView, else_: fields, loc },
-        ];
-      });
+      const stmtIndex = body.length;
       present.push(group);
       emit();
+      lowerer.shapeOrderHelperFinalizers.set(`${name}:spread:${ci}`, {
+        kind: "spreadFixedSource",
+        fnName: name,
+        stmtIndex,
+        inThen: c.maybeAbsent !== undefined,
+        shapeId: plan.shapeId,
+        toId,
+        tIv,
+        ci,
+        n,
+        paramT,
+        ...(c.maybeAbsent !== undefined
+          ? {
+              maybeAbsent: {
+                unionId: c.maybeAbsent.unionId,
+                recordTag: c.maybeAbsent.recordTag,
+              },
+            }
+          : {}),
+        sourcedFromView,
+        fieldNames: initialOrder,
+        loc,
+      });
       return;
     }
     const fIv = from.indexValue!;
@@ -2880,4 +2767,219 @@ export function lowerEnvToPairsHelper(
     loc,
   });
   return name;
+}
+
+/** Materializes a `reorderFieldStmts` finalizer descriptor once shape
+ * declared orders and `recordSourcesPossible` have settled. */
+export function finalizeReorderFieldStmtsHelper(
+  lowerer: Lowerer,
+  desc: {
+    readonly fnName: string;
+    readonly shapeId: string;
+    readonly prefixLen: number;
+    readonly fieldNames: readonly string[];
+    readonly sourcedFromView?: {
+      readonly fromId: string;
+      readonly toId: string;
+      readonly loc: SrcLoc;
+    };
+  },
+): void {
+  const fn = lowerer.liftedFnNamed(desc.fnName);
+  const current = lowerer.shapes.get(desc.shapeId);
+  if (fn === undefined || current === undefined) return;
+  const prefix = fn.body.slice(0, desc.prefixLen);
+  const fieldStmts = new Map<string, IrStmt>();
+  for (let i = 0; i < desc.fieldNames.length; i++) {
+    const stmt = fn.body[desc.prefixLen + i];
+    if (stmt !== undefined) fieldStmts.set(desc.fieldNames[i]!, stmt);
+  }
+  const suffix = fn.body.slice(desc.prefixLen + desc.fieldNames.length);
+  const currentOrder = current.declaredOrder ?? current.fields.map((f) => f.name);
+  let tail: IrStmt[] = suffix;
+  if (desc.sourcedFromView !== undefined && lowerer.recordSourcesPossible) {
+    const { fromId, toId, loc } = desc.sourcedFromView;
+    const fromT: IrType = { kind: "record", shapeId: fromId };
+    const toT: IrType = { kind: "record", shapeId: toId };
+    const sRef = varRef("s.0", fromT, loc);
+    const fromView: IrExpr = {
+      kind: "dynCheck",
+      value: { kind: "dynFrom", value: sRef, type: DYN, loc },
+      type: toT,
+      loc,
+    };
+    const fromViewReturn: IrStmt = { kind: "return", value: fromView, loc };
+    const fromViewBranch: IrStmt = {
+      kind: "if",
+      cond: recordSourceTest(sRef, loc),
+      then: [fromViewReturn],
+      else_: null,
+      loc,
+    };
+    tail = [fromViewBranch, ...suffix];
+  }
+  fn.body = [
+    ...prefix,
+    ...currentOrder.flatMap((name) => {
+      const stmt = fieldStmts.get(name);
+      return stmt ? [stmt] : [];
+    }),
+    ...tail,
+  ];
+}
+
+/** Materializes a `spreadFixedSource` finalizer descriptor for an
+ * index-shape spread merge helper once declared orders and
+ * `recordSourcesPossible` have settled. */
+export function finalizeSpreadFixedSourceHelper(
+  lowerer: Lowerer,
+  desc: {
+    readonly fnName: string;
+    readonly stmtIndex: number;
+    readonly inThen: boolean;
+    readonly shapeId: string;
+    readonly toId: string;
+    readonly tIv: IrType;
+    readonly ci: number;
+    readonly n: number;
+    readonly paramT: IrType;
+    readonly maybeAbsent?: { readonly unionId: string; readonly recordTag: number };
+    readonly sourcedFromView: boolean;
+    readonly fieldNames: readonly string[];
+    readonly loc: SrcLoc;
+  },
+): void {
+  const fn = lowerer.liftedFnNamed(desc.fnName);
+  const current = lowerer.shapes.get(desc.shapeId);
+  if (fn === undefined || current === undefined) return;
+  const holder = fn.body[desc.stmtIndex];
+  const group = desc.inThen ? (holder?.kind === "if" ? holder.then[0] : undefined) : holder;
+  if (group?.kind !== "block") return;
+  const fieldStmts = new Map<string, IrStmt>();
+  for (let i = 0; i < desc.fieldNames.length; i++) {
+    const stmt = group.body[i];
+    if (stmt !== undefined) fieldStmts.set(desc.fieldNames[i]!, stmt);
+  }
+  const fields = (current.declaredOrder ?? current.fields.map((f) => f.name)).flatMap((field) => {
+    const stmt = fieldStmts.get(field);
+    return stmt ? [stmt] : [];
+  });
+  if (!desc.sourcedFromView || !lowerer.recordSourcesPossible) {
+    group.body = fields;
+    return;
+  }
+  const { toId, tIv, ci, n, paramT, loc } = desc;
+  const fromT: IrType = { kind: "record", shapeId: desc.shapeId };
+  const toT: IrType = { kind: "record", shapeId: toId };
+  const ksT = arrayOf(STRING);
+  const outRef = varRef("out.0", toT, loc);
+  const heldRef = varRef(`s.${ci}`, paramT, loc);
+  const sRef: IrExpr =
+    desc.maybeAbsent === undefined
+      ? heldRef
+      : {
+          kind: "unionNarrow",
+          unionId: desc.maybeAbsent.unionId,
+          tag: desc.maybeAbsent.recordTag,
+          value: heldRef,
+          type: fromT,
+          loc,
+        };
+  const view = `vw.${ci}`;
+  const ks = `ks.${ci}`;
+  const iv = `i.${ci}`;
+  const kv = `k.${ci}`;
+  fn.locals.push(
+    { id: view, name: `vw${n}`, type: toT, mutable: false },
+    { id: ks, name: `ks${n}`, type: ksT, mutable: false },
+    { id: iv, name: `i${n}`, type: F64, mutable: true },
+    { id: kv, name: `k${n}`, type: STRING, mutable: false },
+  );
+  const viewRef = varRef(view, toT, loc);
+  const fromView: IrStmt[] = [
+    {
+      kind: "varDecl",
+      localId: view,
+      init: {
+        kind: "dynCheck",
+        value: { kind: "dynFrom", value: sRef, type: DYN, loc },
+        type: toT,
+        loc,
+      },
+      loc,
+    },
+    {
+      kind: "varDecl",
+      localId: ks,
+      init: { kind: "recordOvfKeys", obj: viewRef, shapeId: toId, type: ksT, loc },
+      loc,
+    },
+    {
+      kind: "for",
+      init: { kind: "varDecl", localId: iv, init: numLit(0, loc), loc },
+      cond: {
+        kind: "bin",
+        op: "<",
+        left: varRef(iv, F64, loc),
+        right: {
+          kind: "arrIntrinsic",
+          method: "length",
+          receiver: varRef(ks, ksT, loc),
+          args: [],
+          type: F64,
+          loc,
+        },
+        type: BOOL,
+        loc,
+      },
+      update: {
+        kind: "assign",
+        localId: iv,
+        value: {
+          kind: "bin",
+          op: "+",
+          left: varRef(iv, F64, loc),
+          right: numLit(1, loc),
+          type: F64,
+          loc,
+        },
+        loc,
+      },
+      body: [
+        {
+          kind: "varDecl",
+          localId: kv,
+          init: {
+            kind: "arrayGet",
+            arr: varRef(ks, ksT, loc),
+            index: varRef(iv, F64, loc),
+            type: STRING,
+            loc,
+          },
+          loc,
+        },
+        {
+          kind: "recordKeySet",
+          obj: outRef,
+          shapeId: toId,
+          key: varRef(kv, STRING, loc),
+          value: {
+            kind: "recordKeyGet",
+            obj: viewRef,
+            shapeId: toId,
+            key: varRef(kv, STRING, loc),
+            overflowOnly: true,
+            type: tIv,
+            loc,
+          },
+          overflowOnly: true,
+          loc,
+        },
+      ],
+      loc,
+    },
+  ];
+  group.body = [
+    { kind: "if", cond: recordSourceTest(sRef, loc), then: fromView, else_: fields, loc },
+  ];
 }

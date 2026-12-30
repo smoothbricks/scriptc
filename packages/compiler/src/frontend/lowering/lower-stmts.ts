@@ -5849,42 +5849,65 @@ export function assertedOnlyFieldRead(
       body: [{ kind: "return", value: statics, loc }],
       loc,
     };
-    // `r.<key>` through the record's live view: the capsule of a record
-    // that kept a source starts from that view (scr_dyn.h's
-    // scr_record_source_view), and a composed linked copy declares the key.
-    const viewRead = (value: IrExpr): IrExpr => {
-      const got: IrExpr = {
-        kind: "dynKeyGet",
-        value: { kind: "dynFrom", value, liveRef: true, type: DYN, loc },
-        key: { kind: "strLit", value: propName, type: STRING, loc },
-        type: DYN,
-        loc,
-      };
-      return bodyT.kind === "dyn" ? got : { kind: "dynCheck", value: got, type: bodyT, loc };
-    };
-    const receiver = varRef("r.0", recT, loc);
-    lowerer.linkedHelperFinalizers.push((sourced) => {
-      // Links first: answerLinkedCopies prepends, and a kept source is
-      // tested on the record itself, before any composed copy.
-      answerLinkedCopies(lowerer, fn, srcType.shapeId, (composed) => [
-        { kind: "return", value: viewRead(composed), loc },
-      ]);
-      if (sourced.has(srcType.shapeId))
-        fn.body = [
-          {
-            kind: "if",
-            cond: recordSourceTest(receiver, loc),
-            then: [{ kind: "return", value: viewRead(receiver), loc }],
-            else_: null,
-            loc,
-          },
-          ...fn.body,
-        ];
+    lowerer.linkedHelperFinalizers.set(name, {
+      kind: "undeclaredPropRead",
+      fnName: name,
+      shapeId: srcType.shapeId,
+      propName,
+      bodyT,
+      loc,
     });
     registerLinkedHelper(lowerer, fn, srcType.shapeId, "custom");
     lowerer.liftedFns.push(fn);
   }
   return { kind: "call", callee: name, args: [srcRef()], type: bodyT, loc };
+}
+
+/** Materializes an `undeclaredPropRead` finalizer descriptor during
+ * `finalizeRecordLinks`. */
+export function finalizeUndeclaredPropReadLinked(
+  lowerer: Lowerer,
+  desc: {
+    readonly fnName: string;
+    readonly shapeId: string;
+    readonly propName: string;
+    readonly bodyT: IrType;
+    readonly loc: SrcLoc;
+  },
+  sourced: ReadonlySet<string>,
+): void {
+  const fn = lowerer.liftedFnNamed(desc.fnName);
+  if (fn === undefined) return;
+  const recT: IrType & { kind: "record" } = { kind: "record", shapeId: desc.shapeId };
+  const viewRead = (value: IrExpr): IrExpr => {
+    const got: IrExpr = {
+      kind: "dynKeyGet",
+      value: { kind: "dynFrom", value, liveRef: true, type: DYN, loc: desc.loc },
+      key: { kind: "strLit", value: desc.propName, type: STRING, loc: desc.loc },
+      type: DYN,
+      loc: desc.loc,
+    };
+    return desc.bodyT.kind === "dyn"
+      ? got
+      : { kind: "dynCheck", value: got, type: desc.bodyT, loc: desc.loc };
+  };
+  const receiver = varRef("r.0", recT, desc.loc);
+  // Links first: answerLinkedCopies prepends, and a kept source is
+  // tested on the record itself, before any composed copy.
+  answerLinkedCopies(lowerer, fn, desc.shapeId, (composed) => [
+    { kind: "return", value: viewRead(composed), loc: desc.loc },
+  ]);
+  if (sourced.has(desc.shapeId))
+    fn.body = [
+      {
+        kind: "if",
+        cond: recordSourceTest(receiver, desc.loc),
+        then: [{ kind: "return", value: viewRead(receiver), loc: desc.loc }],
+        else_: null,
+        loc: desc.loc,
+      },
+      ...fn.body,
+    ];
 }
 
 const INTEGER_LIKE_KEY = /^(0|[1-9][0-9]{0,9})$/;

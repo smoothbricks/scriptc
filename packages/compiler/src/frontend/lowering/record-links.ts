@@ -41,6 +41,7 @@ import { recordMayKeepSource } from "./record-sources.js";
 import { inspectHelperCall } from "./lower-inspect.js";
 import { InternalCompilerError } from "../../errors.js";
 import { unsupportedDiag } from "../../diagnostics/diagnostic.js";
+import { runLinkedHelperFinalizers } from "./helper-finalizers.js";
 
 /** The link pair of a conversion from record type `from` into the record
  * type `to`, or null when the conversion keeps no link: the target is a
@@ -74,7 +75,7 @@ export function recordLinkPair(
   // that can carry a source.
   if (!recordMayKeepSource(lowerer, { kind: "record", shapeId: to })) return null;
   const compose = keyedHelperName(lowerer, "%rec.compose", `compose:${key}`);
-  const link: IrRecordLink = { pair: lowerer.recordLinks.size + 1, from, to, compose };
+  const link: IrRecordLink = { pair: 0, from, to, compose };
   lowerer.recordLinks.set(key, link);
   lowerer.recordLinkLocs.set(compose, loc);
   return link;
@@ -241,16 +242,28 @@ export function finalizeRecordLinks(lowerer: Lowerer, functions: IrFunction[]): 
   if (
     lowerer.linkedHelpers.length === 0 &&
     lowerer.recordLinks.size === 0 &&
-    lowerer.linkedHelperFinalizers.length === 0
+    lowerer.linkedHelperFinalizers.size === 0
   )
     return;
   const lifted = lowerer.liftedFns.length;
   const scan = scanModule(lowerer, [...functions, ...lowerer.liftedFns]);
   const sourced = scan.sourced;
   keepObservedLinks(lowerer, scan.exposed, [...functions, ...lowerer.liftedFns]);
-  for (const site of lowerer.recordLinkSites)
-    if (lowerer.recordLinks.has(`${site.link.from}:${site.link.to}`))
-      linkCopies(site.projection, site.link);
+  if (lowerer.recordLinks.size > 0) {
+    const sorted = [...lowerer.recordLinks.entries()].sort(([a], [b]) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+    lowerer.recordLinks.clear();
+    let nextPair = 1;
+    for (const [key, link] of sorted) {
+      link.pair = nextPair++;
+      lowerer.recordLinks.set(key, link);
+    }
+  }
+  for (const site of lowerer.recordLinkSites) {
+    const link = lowerer.recordLinks.get(`${site.link.from}:${site.link.to}`);
+    if (link !== undefined) linkCopies(site.projection, link);
+  }
   for (const link of lowerer.recordLinks.values()) addComposer(lowerer, link, sourced);
   refuseShadowedMethodCalls(lowerer);
   const answering = new Set<string>();
@@ -272,7 +285,7 @@ export function finalizeRecordLinks(lowerer: Lowerer, functions: IrFunction[]): 
     )
       answering.add(helper.fn.name);
   }
-  for (const finalize of lowerer.linkedHelperFinalizers) finalize(sourced);
+  runLinkedHelperFinalizers(lowerer, sourced);
   // The module's functions already hold the helpers lifted before.
   functions.push(...lowerer.liftedFns.slice(lifted));
   restoreStringConversions(lowerer, functions, answering);
