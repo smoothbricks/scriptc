@@ -1027,6 +1027,10 @@ class ContractChecker {
     }
 
     let bytesHeaderMutators: ReadonlySet<string> | null = null;
+    const isBytesHeaderMutator = (fnName: string): boolean => {
+      if (bytesHeaderMutators === null) bytesHeaderMutators = findBytesHeaderMutators(this.mod);
+      return bytesHeaderMutators.has(fnName);
+    };
     const names = new Set<string>();
     for (const [key, list] of this.notes.functions) {
       for (const note of list) {
@@ -1034,8 +1038,7 @@ class ContractChecker {
         for (const fn of this.fnByLoc.get(key) ?? []) {
           if (
             !this.requireProofs &&
-            (this.mod.bytesHeadersMutable === true ||
-              (bytesHeaderMutators ??= findBytesHeaderMutators(this.mod)).has(fn.name))
+            (this.mod.bytesHeadersMutable === true || isBytesHeaderMutator(fn.name))
           ) {
             this.report(
               "SC7005",
@@ -1069,8 +1072,7 @@ class ContractChecker {
         if (fn.async === true || fn.generator !== undefined) continue;
         if (
           !this.requireProofs &&
-          (this.mod.bytesHeadersMutable === true ||
-            (bytesHeaderMutators ??= findBytesHeaderMutators(this.mod)).has(fn.name))
+          (this.mod.bytesHeadersMutable === true || isBytesHeaderMutator(fn.name))
         ) {
           continue;
         }
