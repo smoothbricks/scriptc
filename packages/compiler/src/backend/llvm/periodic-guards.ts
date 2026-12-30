@@ -82,6 +82,34 @@ export function loopUnrollAttachment(period: number): string {
   return `, !llvm.loop !${loopIds.get(period)!}`;
 }
 
+/** Bitmask flag for a periodic-guard unroll `period` (2, 4, or 8). */
+export function loopUnrollPeriodBit(period: number): number {
+  if (period === 2) return 1;
+  if (period === 4) return 2;
+  if (period === 8) return 4;
+  return 0;
+}
+
+/** Emits loop unroll metadata directly from the 3-bit `mask` recorded during
+ * emission (O(1), avoiding a full-module IR text scan). */
+export function loopUnrollMetadataForMask(mask: number): string[] {
+  if (mask === 0) return [];
+  const out: string[] = [];
+  if ((mask & 1) !== 0) {
+    const id = loopIds.get(2)!;
+    out.push(`!${id} = distinct !{!${id}, !{!"llvm.loop.unroll.count", i32 2}}`);
+  }
+  if ((mask & 2) !== 0) {
+    const id = loopIds.get(4)!;
+    out.push(`!${id} = distinct !{!${id}, !{!"llvm.loop.unroll.count", i32 4}}`);
+  }
+  if ((mask & 4) !== 0) {
+    const id = loopIds.get(8)!;
+    out.push(`!${id} = distinct !{!${id}, !{!"llvm.loop.unroll.count", i32 8}}`);
+  }
+  return out;
+}
+
 /** The loop ID nodes that the module's text `lines` refer to. */
 export function loopUnrollMetadata(lines: readonly TextPart[]): string[] {
   const used = new Set<number>();

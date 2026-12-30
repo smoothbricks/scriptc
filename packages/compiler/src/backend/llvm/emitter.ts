@@ -1572,6 +1572,7 @@ function inertJsSuffix(e: IrExpr): boolean {
     default:
       return false;
   }
+
 }
 
 function mentionsLocal(e: IrExpr, localId: string): boolean {
@@ -1581,7 +1582,8 @@ function mentionsLocal(e: IrExpr, localId: string): boolean {
     if (node.kind === "closure") return node.captures.includes(localId);
     if (node.kind === "classRef") return node.captures?.includes(localId) === true;
     return false;
-  };
+  }
+;
   const stmtNames = (node: IrStmt): boolean => {
     if (
       node.kind === "varDecl" ||
@@ -1591,7 +1593,8 @@ function mentionsLocal(e: IrExpr, localId: string): boolean {
     )
       return node.localId === localId;
     return false;
-  };
+  }
+;
   let found = false;
   const expr = (node: IrExpr): boolean => {
     if (found || exprNames(node)) return !(found = true);
@@ -2033,6 +2036,8 @@ export class LlEmitter {
   readonly stacklessAsync = new Set<string>();
   /** Some function in the module is lowered as a coroutine. */
   usesCoroutines = false;
+  /** Bitmask of periodic-guard loop unroll periods emitted (bit 0=2, 1=4, 2=8). */
+  loopUnrollMask = 0;
   /** The target lacks a rounding instruction at its baseline CPU (x86-64
    * before SSE4.1), so `llvm.trunc` would lower to a libm call: emit
    * truncation inline through an integer round trip instead. */
@@ -2562,6 +2567,7 @@ export class LlEmitter {
     }
     return false;
   }
+
   /** Scope slots dominate every throw site. Share their exceptional cleanup
    * via LIFO suffix-chained blocks (each releasing one scope entry and
    * branching to the next) and one shared function-level cleanup block for
@@ -4366,6 +4372,7 @@ export class LlEmitter {
     return false;
   }
 
+
   /** The dispose-observer gates the emitted frees and record writers test
    * (alloc.ts): defined after every helper is emitted, because dynCheck
    * builders, JSON schemas and weak collection constructors are requested
@@ -4588,6 +4595,94 @@ export class LlEmitter {
     }
 
     return false;
+  }
+
+  /** Single-pass scan over emitted function text that both visits every
+   * mentioned module function (`@sc_f_` / `@sc_bf_`) and reports whether the
+   * body directly mentions any `SUSPENDS` entry point (avoiding up to 9 extra
+   * full-text scans per function in `parkingFunctions`). */
+  scanFunctionMentionsAndSuspension(
+    text: string,
+    visit: (callee: string) => void,
+  ): boolean {
+    if (this.mangledFunctions === null) {
+      this.mangledFunctions = new Map();
+      for (const fn of this.mod.functions) {
+        this.mangledFunctions.set(mangleFunction(fn.name), fn.name);
+        this.mangledFunctions.set(mangleBorrowedFunction(fn.name), fn.name);
+      }
+    }
+    let parks = false;
+    const len = text.length;
+    for (let at = text.indexOf("@sc"); at >= 0; ) {
+      const c3 = text.charCodeAt(at + 3);
+      if (c3 === 95 /* _ */) {
+        const c4 = text.charCodeAt(at + 4);
+        if (
+          !parks &&
+          c4 === 97 /* a */ &&
+          (text.charCodeAt(at + 5) === 119 /* w */ || text.charCodeAt(at + 5) === 100 /* d */) &&
+          text.charCodeAt(at + 6) === 95 /* _ */
+        ) {
+          parks = true;
+          at = text.indexOf("@sc", at + 7);
+          continue;
+        }
+        let start = at + 4;
+        if (c4 === 98 /* b */) start++;
+        if (text.charCodeAt(start) === 102 /* f */ && text.charCodeAt(start + 1) === 95 /* _ */) {
+          let end = start + 2;
+          while (end < len && isIdentifierByte(text.charCodeAt(end))) end++;
+          if (end > start + 2) {
+            const callee = this.mangledFunctions.get(text.slice(at + 1, end));
+            if (callee !== undefined) visit(callee);
+            at = text.indexOf("@sc", end);
+            continue;
+          }
+        }
+      } else if (!parks && c3 === 114 /* r */ && text.charCodeAt(at + 4) === 95 /* _ */) {
+        const s = at + 5;
+        const c5 = text.charCodeAt(s);
+        if (c5 === 97 /* a */) {
+          if (text.startsWith("await_", s)) {
+            parks = true;
+          } else if (text.startsWith("async_gen_", s)) {
+            const tail = s + 10;
+            const excluded =
+              (text.startsWith("new", tail) && !isIdentifierByte(text.charCodeAt(tail + 3))) ||
+              text.startsWith("next_", tail) ||
+              text.startsWith("return_", tail) ||
+              (text.startsWith("throw", tail) && !isIdentifierByte(text.charCodeAt(tail + 5))) ||
+              (text.startsWith("hop_done", tail) && !isIdentifierByte(text.charCodeAt(tail + 8)));
+            if (!excluded) parks = true;
+          }
+        } else if (
+          c5 === 109 /* m */ &&
+          text.startsWith("module_await", s) &&
+          !isIdentifierByte(text.charCodeAt(s + 12))
+        ) {
+          parks = true;
+        } else if (
+          c5 === 112 /* p */ &&
+          text.startsWith("promise_await_settled", s) &&
+          !isIdentifierByte(text.charCodeAt(s + 21))
+        ) {
+          parks = true;
+        } else if (
+          c5 === 116 /* t */ &&
+          text.startsWith("test_sub", s) &&
+          !isIdentifierByte(text.charCodeAt(s + 8))
+        ) {
+          parks = true;
+        } else if (c5 === 103 /* g */ && text.startsWith("gen_yield_", s)) {
+          parks = true;
+        } else if (c5 === 102 /* f */ && text.startsWith("fiber_", s)) {
+          parks = true;
+        }
+      }
+      at = text.indexOf("@sc", at + 3);
+    }
+    return parks;
   }
 
   /** Chooses the native async functions and async generators whose bodies
@@ -8725,23 +8820,49 @@ export class LlEmitter {
       if (!origin) return text;
       const locations = this.locations;
       if (locations && locations !== this.debug) {
-        // Adapters are emitted beside their body by this invocation, not
-        // rediscovered by a name match. Each LLVM definition needs its own
-        // distinct subprogram. Their synthetic calls have no source line.
-        text = text.replace(
-          /^define ([^\n]*?)@("[^"]+"|[^\s(]+)(\([^\n]*?) \{([ \t]*(?:;[^\n]*)?\n[\s\S]*?^\})/gm,
-          (definition: string, lead: string, symbol: string, signature: string, body: string) => {
-            if (signature.includes(" !dbg ")) return definition;
-            const scope = locations.function(fn, symbol);
-            if (!scope) return definition;
-            const site = locations.location(null, scope);
-            const adapter = body.replace(
-              /^([ \t]+(?:[^;\n]*? = )?(?:(?:tail|musttail|notail) )?(?:call|invoke) [^;\n]+?)([ \t]*(?:;[^\n]*)?)$/gm,
-              (_: string, op: string, comment: string) => `${op}, !dbg ${site}${comment}`,
-            );
-            return `define ${lead}@${symbol}${signature} !dbg ${scope} {${adapter}`;
-          },
-        );
+        // Fast path: scan column-0 `define ` headers with indexOf and skip the
+        // multiline regex completely when every definition already carries `!dbg`.
+        let firstMissing = -1;
+        for (let pos = text.startsWith("define ") ? 0 : text.indexOf("\ndefine "); pos >= 0; ) {
+          const defStart = pos === 0 && text.startsWith("define ") ? 0 : pos + 1;
+          const lineEnd = text.indexOf("\n", defStart);
+          const headerEnd = lineEnd < 0 ? text.length : lineEnd;
+          const bracePos = text.lastIndexOf(" {", headerEnd);
+          const sigEnd = bracePos > defStart ? bracePos : headerEnd;
+          const dbgPos = text.indexOf(" !dbg ", defStart);
+          if (dbgPos < 0 || dbgPos >= sigEnd) {
+            firstMissing = defStart;
+            break;
+          }
+          pos = lineEnd < 0 ? -1 : text.indexOf("\ndefine ", lineEnd);
+        }
+        if (firstMissing >= 0) {
+          // Adapters are emitted beside their body by this invocation, not
+          // rediscovered by a name match. Each LLVM definition needs its own
+          // distinct subprogram. Their synthetic calls have no source line.
+          const tail = firstMissing === 0 ? text : text.slice(firstMissing);
+          const replaced = tail.replace(
+            /^define ([^\n]*?)@("[^"]+"|[^\s(]+)(\([^\n]*?) \{([ \t]*(?:;[^\n]*)?\n[\s\S]*?^\})/gm,
+            (
+              definition: string,
+              lead: string,
+              symbol: string,
+              signature: string,
+              body: string,
+            ) => {
+              if (signature.includes(" !dbg ")) return definition;
+              const scope = locations.function(fn, symbol);
+              if (!scope) return definition;
+              const site = locations.location(null, scope);
+              const adapter = body.replace(
+                /^([ \t]+(?:[^;\n]*? = )?(?:(?:tail|musttail|notail) )?(?:call|invoke) [^;\n]+?)([ \t]*(?:;[^\n]*)?)$/gm,
+                (_: string, op: string, comment: string) => `${op}, !dbg ${site}${comment}`,
+              );
+              return `define ${lead}@${symbol}${signature} !dbg ${scope} {${adapter}`;
+            },
+          );
+          text = firstMissing === 0 ? replaced : text.slice(0, firstMissing) + replaced;
+        }
       }
       return `; scriptc.origin.v1 ${origin}\n${text}\n; scriptc.origin.end`;
     } catch (error) {
@@ -8785,6 +8906,7 @@ export class LlEmitter {
         needsBadTag: this.needsBadTag,
         needsBadKey: this.needsBadKey,
         needsRetainBox: this.needsRetainBox,
+        loopUnrollMask: this.loopUnrollMask,
       },
       traceStubs: [...this.traceStubs],
       publishedNamesSym: this.publishedNamesSym,
@@ -8826,6 +8948,7 @@ export class LlEmitter {
     this.needsBadTag ||= flags.needsBadTag;
     this.needsBadKey ||= flags.needsBadKey;
     this.needsRetainBox ||= flags.needsRetainBox;
+    this.loopUnrollMask |= flags.loopUnrollMask ?? 0;
     // A range's bodies can be the only ones that name a trace stub, and its
     // environment-value table (journaled as an internal constant) names the
     // stub from this emitter's module. Defining the stub is helperDefs's
@@ -12235,6 +12358,7 @@ export class LlEmitter {
     }
     return false;
   }
+
 
   /** The record shapes and classes that get a step constructor: those of the
    * module's attested step-local allocations that the region can hold. */

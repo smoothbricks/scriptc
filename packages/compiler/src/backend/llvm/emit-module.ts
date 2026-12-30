@@ -1,5 +1,5 @@
 /* LlEmitter's module-level output: module parts, helper definitions, library declarations and FFI callback definitions. */
-import { loopUnrollMetadata } from "./periodic-guards.js";
+import { loopUnrollMetadataForMask } from "./periodic-guards.js";
 import { relieveHeapPressure } from "../../heap-pressure.js";
 import { emitWasmModules } from "./wasm-modules.js";
 import { weakTraceTable } from "./alloc.js";
@@ -2250,7 +2250,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     for (const line of functionAttributes(emitter, hasNoInlineRecordClone)) out.push(line);
     out.push(``);
     for (const line of emitter.fieldAliasMetadata()) out.push(line);
-    for (const line of loopUnrollMetadata(out)) out.push(line);
+    for (const line of loopUnrollMetadataForMask(emitter.loopUnrollMask)) out.push(line);
     if (emitter.exportInit !== null) {
       // An audit of the artifact must tell the bodies the initializer runs
       // from ordinary functions, and after LLVM a symbol name is all a
@@ -2277,7 +2277,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     for (const line of functionAttributes(emitter, hasNoInlineRecordClone)) out.push(line);
     out.push(``);
     for (const line of emitter.fieldAliasMetadata()) out.push(line);
-    for (const line of loopUnrollMetadata(out)) out.push(line);
+    for (const line of loopUnrollMetadataForMask(emitter.loopUnrollMask)) out.push(line);
     if (emitter.locations !== null) out.push(emitter.locations.render());
     return out;
   }
@@ -2547,7 +2547,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   const tTail0 = Date.now();
   for (const line of emitter.fieldAliasMetadata()) out.push(line);
   const tTail1 = Date.now();
-  for (const line of loopUnrollMetadata(out)) out.push(line);
+  for (const line of loopUnrollMetadataForMask(emitter.loopUnrollMask)) out.push(line);
   const tTail2 = Date.now();
   if (emitter.locations !== null) out.push(emitter.locations.render());
   const tTail3 = Date.now();

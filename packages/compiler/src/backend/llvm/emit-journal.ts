@@ -133,6 +133,7 @@ export interface ChunkResult {
     readonly needsBadTag: boolean;
     readonly needsBadKey: boolean;
     readonly needsRetainBox: boolean;
+    readonly loopUnrollMask?: number;
   };
   /** The per-module trace stubs the range's bodies named (shapes.ts
    * traceAdapter); the merging emitter defines them in helperDefs. */
@@ -602,7 +603,8 @@ export function encodeChunkResult(result: ChunkResult): Buffer {
     (f.needsOom ? 1 << 7 : 0) |
     (f.needsBadTag ? 1 << 8 : 0) |
     (f.needsBadKey ? 1 << 9 : 0) |
-    (f.needsRetainBox ? 1 << 10 : 0);
+    (f.needsRetainBox ? 1 << 10 : 0) |
+    (((f.loopUnrollMask ?? 0) & 0x7) << 11);
   w.length(flagBits);
   writeStrArray(w, result.traceStubs);
   writeNullableStr(w, result.publishedNamesSym);
@@ -697,6 +699,7 @@ export function decodeChunkResult(bytes: Uint8Array): ChunkResult {
     needsBadTag: (flagBits & (1 << 8)) !== 0,
     needsBadKey: (flagBits & (1 << 9)) !== 0,
     needsRetainBox: (flagBits & (1 << 10)) !== 0,
+    loopUnrollMask: (flagBits >>> 11) & 0x7,
   };
   const traceStubs = readStrArray(r);
   const publishedNamesSym = readNullableStr(r);
@@ -843,10 +846,31 @@ export function renameChunk(
   const prefixes = new Set<string>();
   for (const name of names.keys()) prefixes.add(name.replace(/\d+$/, ""));
   if (prefixes.size === 0 && tags.size === 0 && debugIds.size === 0) return (text) => text;
+  let debugIdTable: (string | undefined)[] | null = null;
+  let debugIdMax = -1;
+  if (debugIds.size > 0) {
+    let maxN = -1;
+    for (const k of debugIds.keys()) {
+      if (k.length > 1 && k.charCodeAt(0) === 33) {
+        const n = Number(k.slice(1));
+        if (Number.isInteger(n) && n >= 0 && n > maxN) maxN = n;
+      }
+    }
+    if (maxN >= 0) {
+      debugIdTable = new Array<string | undefined>(maxN + 1);
+      debugIdMax = maxN;
+      for (const [k, v] of debugIds) {
+        if (k.length > 1 && k.charCodeAt(0) === 33) {
+          const n = Number(k.slice(1));
+          if (Number.isInteger(n) && n >= 0 && n <= maxN) debugIdTable[n] = v;
+        }
+      }
+    }
+  }
   return (text) => {
     let out = prefixes.size === 0 ? text : renameNames(text, names, prefixes);
     if (tags.size > 0) out = renameTags(out, tags);
-    if (debugIds.size > 0) out = renameDebugIds(out, debugIds);
+    if (debugIdTable !== null) out = renameDebugIds(out, debugIdTable, debugIdMax);
     return out;
   };
 }
@@ -856,49 +880,69 @@ export function renameChunk(
  * function's text is a debug metadata id. A string literal or a comment
  * (`;` outside a string literal) ends at the end of its line; a quote
  * inside a string literal is escaped (`\22`). */
-function renameDebugIds(text: string, ids: ReadonlyMap<string, string>): string {
+function renameDebugIds(
+  text: string,
+  idTable: readonly (string | undefined)[],
+  maxId: number,
+): string {
+  const len = text.length;
   const parts: string[] = [];
   let copied = 0;
   // The line of the reference being looked at, and whether the reference
   // is inside a string literal or a comment there. The next quote and
   // semicolon positions only move forward, so each is found once.
+  // Fast path: skip newline scanning completely unless a quote or semicolon
+  // appears before the current `!` reference.
   let lineEnd = -1;
   let quoted = false;
   let comment = false;
   let quote = text.indexOf('"');
   let semicolon = text.indexOf(";");
   for (let at = text.indexOf("!"); at >= 0; at = text.indexOf("!", at + 1)) {
+    const needQuoteOrComment = (quote >= 0 && quote < at) || (semicolon >= 0 && semicolon < at);
     if (at > lineEnd) {
-      lineEnd = text.indexOf("\n", at);
-      if (lineEnd < 0) lineEnd = text.length;
       quoted = false;
       comment = false;
-      // Quotes and semicolons of earlier lines end with them.
-      if ((quote >= 0 && quote < at) || (semicolon >= 0 && semicolon < at)) {
+      if (needQuoteOrComment) {
+        lineEnd = text.indexOf("\n", at);
+        if (lineEnd < 0) lineEnd = len;
         const lineStart = text.lastIndexOf("\n", at) + 1;
         while (quote >= 0 && quote < lineStart) quote = text.indexOf('"', quote + 1);
         while (semicolon >= 0 && semicolon < lineStart)
           semicolon = text.indexOf(";", semicolon + 1);
       }
     }
-    while (!comment) {
-      const nextQuote = quote >= 0 && quote < at ? quote : -1;
-      const nextSemicolon = semicolon >= 0 && semicolon < at ? semicolon : -1;
-      if (nextQuote < 0 && nextSemicolon < 0) break;
-      if (nextQuote >= 0 && (nextSemicolon < 0 || nextQuote < nextSemicolon)) {
-        quoted = !quoted;
-        quote = text.indexOf('"', quote + 1);
-      } else {
-        if (!quoted) comment = true;
-        semicolon = text.indexOf(";", semicolon + 1);
+    if (needQuoteOrComment) {
+      while (!comment) {
+        const nextQuote = quote >= 0 && quote < at ? quote : -1;
+        const nextSemicolon = semicolon >= 0 && semicolon < at ? semicolon : -1;
+        if (nextQuote < 0 && nextSemicolon < 0) break;
+        if (nextQuote >= 0 && (nextSemicolon < 0 || nextQuote < nextSemicolon)) {
+          quoted = !quoted;
+          quote = text.indexOf('"', quote + 1);
+        } else {
+          if (!quoted) comment = true;
+          semicolon = text.indexOf(";", semicolon + 1);
+        }
       }
     }
     if (quoted || comment) continue;
     if (at > 0 && isNameChar(text.charCodeAt(at - 1))) continue;
     let end = at + 1;
-    while (end < text.length && isDigit(text.charCodeAt(end))) end++;
-    if (end === at + 1 || (end < text.length && isNameChar(text.charCodeAt(end)))) continue;
-    const own = ids.get(text.slice(at, end));
+    if (end >= len) break;
+    const c0 = text.charCodeAt(end);
+    if (c0 < 48 || c0 > 57) continue;
+    let num = c0 - 48;
+    end++;
+    while (end < len) {
+      const ch = text.charCodeAt(end);
+      if (ch < 48 || ch > 57) break;
+      num = num * 10 + (ch - 48);
+      end++;
+    }
+    if (end < len && isNameChar(text.charCodeAt(end))) continue;
+    if (num > maxId) continue;
+    const own = idTable[num];
     if (own === undefined) continue;
     parts.push(text.slice(copied, at), own);
     copied = end;

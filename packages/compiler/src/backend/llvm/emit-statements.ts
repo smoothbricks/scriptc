@@ -121,7 +121,7 @@ import { emitStringInputs } from "./string-lifetimes.js";
 import { LOOPS } from "./loop-state.js";
 import { emitLaneLoop, emitLaneOuter, laneLoopPlan, outerLanePlan } from "./lanes.js";
 import { emitTypedArrayUpdate, matchTypedArrayUpdate } from "./typed-array-updates.js";
-import { loopUnrollAttachment, periodicGuardPeriod } from "./periodic-guards.js";
+import { loopUnrollAttachment, loopUnrollPeriodBit, periodicGuardPeriod } from "./periodic-guards.js";
 import { containsLoop, loopAccessesTypedArrays } from "../loop-polls.js";
 import { emitConstantChoice, matchConstantChoice } from "./constant-choices.js";
 import { emitFusedRecordSet } from "./record-entry-fusion.js";
@@ -1802,7 +1802,11 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           countedLoop && integerSlot
             ? periodicGuardPeriod(s, countedLoop.localId, countedLoop.start, countedLoop.step)
             : null;
-        const backEdge = period === null ? "" : loopUnrollAttachment(period);
+        let backEdge = "";
+        if (period !== null) {
+          emitter.loopUnrollMask |= loopUnrollPeriodBit(period);
+          backEdge = loopUnrollAttachment(period);
+        }
         B.br(lc);
         B.startBlock(lc);
         enterLoopHeader(emitter, lc);

@@ -3146,60 +3146,27 @@ export function parkingFunctions(emitter: LlEmitter): Set<string> | null {
   if (hasTestSubDecl) {
     for (const part of emitter.fnDefText.values()) if (testSub(textOfPart(part))) return null;
   }
-  // Filter suspension prefix checks to those actually declared in this module
-  // (plus @sc_aw_/@sc_ad_ when async functions exist) so each function body
-  // isn't scanned 9 times for undeclared suspension families.
-  const activePrefixes: string[] = [];
-  for (const decl of emitter.decls) {
-    if (decl.includes("@scr_await_") && !activePrefixes.includes("@scr_await_"))
-      activePrefixes.push("@scr_await_");
-    if (decl.includes("@scr_module_await") && !activePrefixes.includes("@scr_module_await"))
-      activePrefixes.push("@scr_module_await");
-    if (
-      decl.includes("@scr_promise_await_settled") &&
-      !activePrefixes.includes("@scr_promise_await_settled")
-    )
-      activePrefixes.push("@scr_promise_await_settled");
-    if (decl.includes("@scr_test_sub") && !activePrefixes.includes("@scr_test_sub"))
-      activePrefixes.push("@scr_test_sub");
-    if (decl.includes("@scr_gen_yield_") && !activePrefixes.includes("@scr_gen_yield_"))
-      activePrefixes.push("@scr_gen_yield_");
-    if (decl.includes("@scr_async_gen_") && !activePrefixes.includes("@scr_async_gen_"))
-      activePrefixes.push("@scr_async_gen_");
-    if (decl.includes("@scr_fiber_") && !activePrefixes.includes("@scr_fiber_"))
-      activePrefixes.push("@scr_fiber_");
-  }
-  if (hasAsync) {
-    activePrefixes.push("@sc_aw_", "@sc_ad_");
-  }
-  const bodyMentionsSuspension = (text: string): boolean => {
-    for (let i = 0; i < activePrefixes.length; i++) {
-      if (text.includes(activePrefixes[i]!)) return mentionsSuspension(text);
-    }
-    return false;
-  };
   // Reverse mention edges, then propagate "may park" to every mentioner. Each
-  // function's text is decoded once, here, for both scans.
+  // function's text is decoded and scanned ONCE for both suspension calls and
+  // module-function mentions.
   const mentionedBy = new Map<string, Set<string>>();
   const parks = new Set<string>();
   const work: string[] = [];
 
   let caller = "";
-  const collectMention = (callee: string): boolean => {
-    if (callee === caller) return false;
+  const collectMention = (callee: string): void => {
+    if (callee === caller) return;
     let callers = mentionedBy.get(callee);
     if (callers === undefined) mentionedBy.set(callee, (callers = new Set()));
     callers.add(caller);
-    return false;
   };
   for (const [name, part] of emitter.fnDefText) {
     const text = textOfPart(part);
-    if (bodyMentionsSuspension(text)) {
+    caller = name;
+    if (emitter.scanFunctionMentionsAndSuspension(text, collectMention)) {
       parks.add(name);
       work.push(name);
     }
-    caller = name;
-    emitter.someMentionedFunction(text, collectMention);
   }
   while (work.length > 0) {
     const callers = mentionedBy.get(work.pop()!);

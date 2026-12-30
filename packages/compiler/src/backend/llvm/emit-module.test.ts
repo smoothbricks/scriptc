@@ -340,6 +340,7 @@ test("ChunkResult binary codec round-trips every entry table, op arg schema, deb
       needsBadTag: true,
       needsBadKey: false,
       needsRetainBox: true,
+      loopUnrollMask: 5,
     },
     traceStubs: ["httpReq", "httpRes"],
     publishedNamesSym: "@sc_pub_names",
