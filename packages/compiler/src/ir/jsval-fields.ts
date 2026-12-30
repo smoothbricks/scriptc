@@ -108,8 +108,24 @@ export function promoteJsvalFields(mod: IrModule): number {
 
   const candidates = candidateFields(classes, byName, rootOf, keyOf);
   if (candidates.size === 0) return 0;
-  blockOtherReferences(mod, candidates, keyOf);
+  // Single pre-pass: drop fields touched by fieldIncDec/unionDisc and extract
+  // all candidate fieldGet/fieldSet sites and dynamic-tier boxed-write locals
+  // so the fixpoint loop never re-walks the IR.
+  const pre = collectFieldSites(mod, candidates, keyOf);
   if (candidates.size === 0) return 0;
+
+  // Dynamic functions that never read/write any candidate field have
+  // fixpoint-invariant jsval locals; compute them once outside the loop.
+  const invariantLocals = new Map<IrFunction, Set<string>>();
+  const candidateDynamicFns: IrFunction[] = [];
+  for (const fn of mod.functions) {
+    if (fn.tier !== "dynamic") continue;
+    if (pre.fnsTouchingCandidates.has(fn)) candidateDynamicFns.push(fn);
+    else {
+      const own = jsvalLocals(fn, candidates, keyOf);
+      if (own.size > 0) invariantLocals.set(fn, own);
+    }
+  }
 
   // Start from every candidate and drop the fields whose saving no longer
   // pays, until nothing changes (jsvalParams in ir/jsval.ts decides the
@@ -117,13 +133,12 @@ export function promoteJsvalFields(mod: IrModule): number {
   let promoted = new Set(candidates);
   let locals = new Map<IrFunction, Set<string>>();
   for (;;) {
-    locals = new Map();
-    for (const fn of mod.functions) {
-      if (fn.tier !== "dynamic") continue;
+    locals = new Map(invariantLocals);
+    for (const fn of candidateDynamicFns) {
       const own = jsvalLocals(fn, promoted, keyOf);
       if (own.size > 0) locals.set(fn, own);
     }
-    const costs = fieldCosts(mod, promoted, locals, keyOf);
+    const costs = fieldCosts(pre, promoted, locals);
     const next = new Set(
       [...promoted].filter((key) => {
         const cost = costs.get(key);
@@ -135,7 +150,11 @@ export function promoteJsvalFields(mod: IrModule): number {
     if (promoted.size === 0) return 0;
   }
 
-  for (const fn of mod.functions) rewriteFunction(fn, promoted, locals.get(fn), keyOf);
+  for (const fn of mod.functions) {
+    const own = locals.get(fn);
+    if (own === undefined && !pre.fnsTouchingCandidates.has(fn)) continue;
+    rewriteFunction(fn, promoted, own, keyOf);
+  }
   for (const cls of classes)
     for (const field of cls.fields)
       if (promoted.has(keyOf(cls.name, field.name))) field.type = JSVAL;
@@ -184,28 +203,113 @@ function candidateFields(
   return candidates;
 }
 
-/** Drops the candidates that IR nodes other than fieldGet and fieldSet
- * reach: `fieldIncDec` updates the slot in place as a cell, and `unionDisc`
- * reads a shared field from every arm of a class union. */
-function blockOtherReferences(
+/** A candidate fieldGet site whose jsval consumption is not unconditionally
+ * true: it adds `weight` unless its parent `targetFieldKey` is promoted or
+ * `targetLocalId` is a jsval local of `fn`. */
+interface FieldGetSite {
+  readonly fn: IrFunction;
+  readonly key: string;
+  readonly weight: number;
+  readonly targetFieldKey: string | null;
+  readonly targetLocalId: string | null;
+}
+
+/** A candidate fieldSet site that saves `weight` either unconditionally
+ * (`valueLocalId === null`) or when `valueLocalId` is a jsval local of `fn`
+ * (already verified to have a boxed/immediate write). */
+interface FieldSetSite {
+  readonly fn: IrFunction;
+  readonly key: string;
+  readonly weight: number;
+  readonly valueLocalId: string | null;
+}
+
+interface CandidateSites {
+  readonly gets: readonly FieldGetSite[];
+  readonly sets: readonly FieldSetSite[];
+  readonly fnsTouchingCandidates: ReadonlySet<IrFunction>;
+}
+
+/** One weighted walk over the module that drops candidates reached by
+ * `fieldIncDec`/`unionDisc` and extracts every candidate `fieldGet`/`fieldSet`
+ * site needed by the fixpoint cost loop. */
+function collectFieldSites(
   mod: IrModule,
   candidates: Set<string>,
   keyOf: (className: string, field: string) => string,
-): void {
+): CandidateSites {
   const unions = new Map((mod.unions ?? []).map((u) => [u.id, u]));
-  const visitExpr = (e: IrExpr): boolean => {
-    if (e.kind === "fieldIncDec") candidates.delete(keyOf(e.className, e.field));
-    else if (e.kind === "unionDisc")
-      for (const arm of unions.get(e.unionId)?.arms ?? [])
-        if (arm.kind === "object") candidates.delete(keyOf(arm.className, e.field));
-    everyExprChild(e, visitExpr, visitStmt);
-    return true;
-  };
-  const visitStmt = (s: IrStmt): boolean => {
-    everyStmtChild(s, visitExpr, visitStmt);
-    return true;
-  };
-  for (const fn of mod.functions) for (const s of fn.body) visitStmt(s);
+  const gets: FieldGetSite[] = [];
+  const sets: FieldSetSite[] = [];
+  const fnsTouchingCandidates = new Set<IrFunction>();
+  for (const fn of mod.functions) {
+    const dynamic = fn.tier === "dynamic";
+    const boxedWrites = dynamic ? new Set<string>() : null;
+    const pendingVarSets: { key: string; weight: number; localId: string }[] = [];
+    everyWeighted(fn.body, {
+      expr: (e, weight, parent) => {
+        if (e.kind === "fieldIncDec") {
+          candidates.delete(keyOf(e.className, e.field));
+        } else if (e.kind === "unionDisc") {
+          for (const arm of unions.get(e.unionId)?.arms ?? [])
+            if (arm.kind === "object") candidates.delete(keyOf(arm.className, e.field));
+        } else if (e.kind === "fieldGet") {
+          const key = keyOf(e.className, e.field);
+          if (!candidates.has(key)) return;
+          fnsTouchingCandidates.add(fn);
+          if (parent !== null) {
+            if (parent.kind === "libCall" && parent.fn === "js.fromDyn" && parent.args[0] === e)
+              return;
+            if (
+              dynamic &&
+              parent.kind === "dynCheck" &&
+              parent.value === e &&
+              parent.type.kind === "f64" &&
+              parent.preserveRefs === undefined
+            )
+              return;
+            if (dynamic && parent.kind === "toBool" && parent.operand === e) return;
+          }
+          const targetFieldKey =
+            parent !== null && parent.kind === "fieldSet" && parent.value === e
+              ? keyOf(parent.className, parent.field)
+              : null;
+          const targetLocalId =
+            dynamic &&
+            parent !== null &&
+            ((parent.kind === "varDecl" && parent.init === e) ||
+              (parent.kind === "assign" && parent.value === e))
+              ? parent.localId
+              : null;
+          gets.push({ fn, key, weight, targetFieldKey, targetLocalId });
+        }
+      },
+      stmt: (s, weight) => {
+        if (boxedWrites !== null && (s.kind === "varDecl" || s.kind === "assign")) {
+          const value = s.kind === "varDecl" ? s.init : s.value;
+          if (value !== null && (isLib(value, "js.toDyn") || isImmediateSource(value)))
+            boxedWrites.add(s.localId);
+        }
+        if (s.kind !== "fieldSet") return;
+        const key = keyOf(s.className, s.field);
+        if (!candidates.has(key)) return;
+        fnsTouchingCandidates.add(fn);
+        const v = s.value;
+        if ((dynamic && isLib(v, "js.toDyn")) || isImmediateSource(v)) {
+          sets.push({ fn, key, weight, valueLocalId: null });
+        } else if (dynamic && v.kind === "varRef") {
+          pendingVarSets.push({ key, weight, localId: v.localId });
+        }
+      },
+    });
+    if (boxedWrites !== null && pendingVarSets.length > 0) {
+      for (const item of pendingVarSets) {
+        if (boxedWrites.has(item.localId))
+          sets.push({ fn, key: item.key, weight: item.weight, valueLocalId: item.localId });
+      }
+    }
+  }
+  return { gets, sets, fnsTouchingCandidates };
 }
 
 /* ── hidden locals ───────────────────────────────────────────────────── */
@@ -320,139 +424,60 @@ interface FieldCost {
 }
 
 function fieldCosts(
-  mod: IrModule,
+  sites: CandidateSites,
   promoted: ReadonlySet<string>,
   locals: ReadonlyMap<IrFunction, ReadonlySet<string>>,
-  keyOf: (className: string, field: string) => string,
 ): Map<string, FieldCost> {
   const costs = new Map<string, FieldCost>();
   for (const key of promoted) costs.set(key, { saved: 0, added: 0 });
-  for (const fn of mod.functions) {
-    const own = locals.get(fn) ?? new Set<string>();
-    // A jsval local saves its writes' boxes only when one of them was a
-    // box (`js.toDyn`) or a static immediate.
-    const boxedWrites = new Set<string>();
-    if (own.size > 0)
-      everyWeighted(fn.body, {
-        expr: () => {},
-        stmt: (s) => {
-          const value = s.kind === "varDecl" ? s.init : s.kind === "assign" ? s.value : null;
-          if (
-            value !== null &&
-            own.has((s as { localId: string }).localId) &&
-            (isLib(value, "js.toDyn") || isImmediateSource(value))
-          )
-            boxedWrites.add((s as { localId: string }).localId);
-        },
-      });
-    const read = (e: FieldGet, js: boolean, weight: number): void => {
-      if (js) return;
-      const cost = costs.get(keyOf(e.className, e.field));
-      if (cost !== undefined) cost.added += weight;
-    };
-    everyWeighted(fn.body, {
-      expr: (e, weight, js) => {
-        if (e.kind === "fieldGet") read(e, js, weight);
-      },
-      stmt: (s, weight) => {
-        if (s.kind !== "fieldSet") return;
-        const cost = costs.get(keyOf(s.className, s.field));
-        if (cost === undefined) return;
-        const v = s.value;
-        if (
-          (fn.tier === "dynamic" && isLib(v, "js.toDyn")) ||
-          isImmediateSource(v) ||
-          (v.kind === "varRef" && own.has(v.localId) && boxedWrites.has(v.localId))
-        )
-          cost.saved += weight;
-      },
-      jsUse: (parent, child) =>
-        jsConsumes(parent, child, promoted, own, keyOf, fn.tier === "dynamic"),
-    });
+  for (const site of sites.gets) {
+    const cost = costs.get(site.key);
+    if (cost === undefined) continue;
+    if (site.targetFieldKey !== null && promoted.has(site.targetFieldKey)) continue;
+    if (site.targetLocalId !== null && locals.get(site.fn)?.has(site.targetLocalId)) continue;
+    cost.added += site.weight;
+  }
+  for (const site of sites.sets) {
+    const cost = costs.get(site.key);
+    if (cost === undefined) continue;
+    if (site.valueLocalId === null || locals.get(site.fn)?.has(site.valueLocalId))
+      cost.saved += site.weight;
   }
   return costs;
 }
 
-/** Whether `parent` takes its child `child` (a promoted field read) as a
- * jsval: a `js.fromDyn` operand, a number check or truth test in a
- * dynamic-tier function, the value of a promoted field's write, or the
- * initializer of a jsval local. */
-function jsConsumes(
-  parent: IrExpr | IrStmt | null,
-  child: IrExpr,
-  promoted: ReadonlySet<string>,
-  locals: ReadonlySet<string>,
-  keyOf: (className: string, field: string) => string,
-  dynamic: boolean,
-): boolean {
-  if (parent === null) return false;
-  switch (parent.kind) {
-    case "libCall":
-      return parent.fn === "js.fromDyn" && parent.args[0] === child;
-    case "dynCheck":
-      return (
-        dynamic &&
-        parent.value === child &&
-        parent.type.kind === "f64" &&
-        parent.preserveRefs === undefined
-      );
-    case "toBool":
-      return dynamic && parent.operand === child;
-    case "fieldSet":
-      return parent.value === child && promoted.has(keyOf(parent.className, parent.field));
-    case "varDecl":
-      return parent.init === child && locals.has(parent.localId);
-    case "assign":
-      return parent.value === child && locals.has(parent.localId);
-    default:
-      return false;
-  }
-}
-
 interface WeightedVisitor {
-  expr: (e: IrExpr, weight: number, js: boolean) => void;
+  expr: (e: IrExpr, weight: number, parent: IrExpr | IrStmt | null) => void;
   stmt: (s: IrStmt, weight: number) => void;
-  /** Whether a parent takes a child as a jsval (fieldCosts). */
-  jsUse?: (parent: IrExpr | IrStmt | null, child: IrExpr) => boolean;
 }
 
 /** Visit every node of a body with its loop weight (everyWeightedExpr in
- * ir/jsval.ts), and each expression with whether its parent takes it as a
- * jsval. */
+ * ir/jsval.ts) and immediate parent expression/statement, using one closure
+ * pair per walk instead of allocating per IR node. */
 function everyWeighted(body: IrStmt[], visitor: WeightedVisitor): void {
-  const expr = (e: IrExpr, parent: IrExpr | IrStmt | null, weight: number): void => {
-    visitor.expr(e, weight, visitor.jsUse?.(parent, e) ?? false);
-    everyExprChild(
-      e,
-      (child) => {
-        expr(child, e, weight);
-        return true;
-      },
-      (child) => {
-        stmt(child, weight);
-        return true;
-      },
-    );
+  let curParent: IrExpr | IrStmt | null = null;
+  let curWeight = 1;
+  const visitExpr = (e: IrExpr): boolean => {
+    const prevParent = curParent;
+    visitor.expr(e, curWeight, prevParent);
+    curParent = e;
+    everyExprChild(e, visitExpr, visitStmt);
+    curParent = prevParent;
+    return true;
   };
-  const stmt = (s: IrStmt, weight: number): void => {
-    visitor.stmt(s, weight);
-    const inner =
-      s.kind === "while" || s.kind === "doWhile" || s.kind === "for" || s.kind === "forOf"
-        ? Math.min(weight * LOOP_WEIGHT, MAX_WEIGHT)
-        : weight;
-    everyStmtChild(
-      s,
-      (child) => {
-        expr(child, s, inner);
-        return true;
-      },
-      (child) => {
-        stmt(child, inner);
-        return true;
-      },
-    );
+  const visitStmt = (s: IrStmt): boolean => {
+    const prevParent = curParent;
+    const prevWeight = curWeight;
+    visitor.stmt(s, prevWeight);
+    curParent = s;
+    if (s.kind === "while" || s.kind === "doWhile" || s.kind === "for" || s.kind === "forOf")
+      curWeight = Math.min(prevWeight * LOOP_WEIGHT, MAX_WEIGHT);
+    everyStmtChild(s, visitExpr, visitStmt);
+    curParent = prevParent;
+    curWeight = prevWeight;
+    return true;
   };
-  for (const s of body) stmt(s, 1);
+  for (let i = 0; i < body.length; i++) visitStmt(body[i]!);
 }
 
 /* ── the rewrite ─────────────────────────────────────────────────────── */

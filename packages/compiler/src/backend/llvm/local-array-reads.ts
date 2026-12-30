@@ -12,7 +12,17 @@ import {
 import { InternalCompilerError } from "../../errors.js";
 import { emitInlineArrayGet, inlineFieldTail } from "./inline-arrays.js";
 import { emitDynCheckedLocalArrayRead } from "./live-array-access.js";
+import {
+  eachNodeOfKinds,
+  type IrNodeIndex,
+  type IrNodeKind,
+  lacksKinds,
+} from "../../ir/node-index.js";
 import { everyStmtList } from "../../ir/traverse.js";
+
+const ASSIGN_KINDS: readonly IrNodeKind[] = ["assign"];
+const VAR_DECL_KINDS: readonly IrNodeKind[] = ["varDecl"];
+const CALL_KINDS: readonly IrNodeKind[] = ["call"];
 import { analyzeCallLifetimes, type CallLifetimes } from "./call-lifetimes.js";
 import type { LlValue, LlvmEmitterContext } from "./expr-context.js";
 import { ReferenceEffects } from "./reference-effects.js";
@@ -294,20 +304,24 @@ export class OptionalArrayReads {
 /** A body can preserve caller-owned edges while rebinding its own locals.
  * Borrowing an array element for the whole frame additionally requires
  * that the parameter holding the array is never replaced or captured. */
-function stableArrayParameters(fn: IrFunction, lifetimes: CallLifetimes): Set<string> {
+function stableArrayParameters(
+  fn: IrFunction,
+  lifetimes: CallLifetimes,
+  nodes?: IrNodeIndex,
+): Set<string> {
   const borrowed = lifetimes.borrowed.get(fn.name);
+  if (borrowed === undefined || borrowed.size === 0) return new Set();
   // Borrowed walk parameters may be rebound by statements (walk-borrows.ts).
   const rebound = new Set<string>();
-  everyStmtList(fn.body, {
-    stmt: (stmt) => {
-      if (stmt.kind === "assign") rebound.add(stmt.localId);
-      return true;
-    },
-    expr: () => true,
-  });
+  const assignScan = nodes?.scan(ASSIGN_KINDS);
+  if (!lacksKinds(fn, assignScan)) {
+    eachNodeOfKinds(fn, assignScan, (node, statement) => {
+      if (statement && node.kind === "assign") rebound.add(node.localId);
+    });
+  }
   return new Set(
     fn.params
-      .filter((param, index) => borrowed?.has(index) && !rebound.has(param.localId))
+      .filter((param, index) => borrowed.has(index) && !rebound.has(param.localId))
       .map((param) => param.localId),
   );
 }
@@ -426,46 +440,42 @@ export function findLocalArrayReads(
   reads = new OptionalArrayReads(functions, unions),
   loopBorrows: ReadonlySet<IrStmt> = new Set(),
   effects?: ReferenceEffects,
+  nodes?: IrNodeIndex,
 ): Map<string, LocalArrayRead> {
   const result = new Map<string, LocalArrayRead>();
   if (fn.async || fn.generator) return result;
+  const lifetimeLocals = lifetimes.locals.get(fn.name);
+  if (lifetimeLocals === undefined || lifetimeLocals.size === 0) return result;
+  const declScan = nodes?.scan(VAR_DECL_KINDS);
+  if (lacksKinds(fn, declScan)) return result;
   const locals = new Map(fn.locals.map((l) => [l.id, l]));
   const captures = new Set(
     [...(fn.captures ?? []), ...(fn.classCaptures ?? [])].map((c) => c.localId),
   );
   const params = new Set(fn.params.map((p) => p.localId));
-  const stableParams = stableArrayParameters(fn, lifetimes);
+  const stableParams = stableArrayParameters(fn, lifetimes, nodes);
   const borrow = arrayPreservingFunctions.has(fn.name);
   let positions: Map<IrStmt, StatementPosition> | undefined;
-  everyStmtList(fn.body, {
-    expr: () => true,
-    stmt: (node) => {
-      if (node.kind !== "varDecl" || !node.init) return true;
-      const local = locals.get(node.localId);
-      if (!local || local.boxed || local.tdz || captures.has(local.id) || params.has(local.id))
-        return true;
-      const read = reads.get(node.init);
-      if (read && lifetimes.locals.get(fn.name)?.has(local.id)) {
-        const stable = stableArrayOperand(read.array, stableParams, locals);
-        if (
-          (borrow && stable) ||
-          (read.array.kind === "varRef" &&
-            loopBorrows.has(node) &&
-            !locals.get(read.array.localId)?.boxed) ||
-          (stable &&
-            effects !== undefined &&
-            preservingLiveRange(
-              node,
-              (positions ??= statementPositions(fn.body)),
-              fn.body,
-              effects,
-            ))
-        )
-          read.borrow = true;
-        result.set(local.id, read);
-      }
-      return true;
-    },
+  eachNodeOfKinds(fn, declScan, (node, statement) => {
+    if (!statement || node.kind !== "varDecl" || !node.init) return;
+    const local = locals.get(node.localId);
+    if (!local || local.boxed || local.tdz || captures.has(local.id) || params.has(local.id))
+      return;
+    const read = reads.get(node.init);
+    if (read && lifetimeLocals.has(local.id)) {
+      const stable = stableArrayOperand(read.array, stableParams, locals);
+      if (
+        (borrow && stable) ||
+        (read.array.kind === "varRef" &&
+          loopBorrows.has(node) &&
+          !locals.get(read.array.localId)?.boxed) ||
+        (stable &&
+          effects !== undefined &&
+          preservingLiveRange(node, (positions ??= statementPositions(fn.body)), fn.body, effects))
+      )
+        read.borrow = true;
+      result.set(local.id, read);
+    }
   });
   return result;
 }
@@ -482,31 +492,30 @@ export function findCallArrayReads(
   arrayPreservingFunctions: ReadonlySet<string>,
   lifetimes: CallLifetimes,
   effects?: ReferenceEffects,
+  nodes?: IrNodeIndex,
 ): Map<IrExpr, LocalArrayRead> {
   const result = new Map<IrExpr, LocalArrayRead>();
   if (fn.async || fn.generator) return result;
-  const stableParams = stableArrayParameters(fn, lifetimes);
+  const callScan = nodes?.scan(CALL_KINDS);
+  if (lacksKinds(fn, callScan)) return result;
+  const stableParams = stableArrayParameters(fn, lifetimes, nodes);
   const locals = new Map(fn.locals.map((local) => [local.id, local]));
   const borrow = arrayPreservingFunctions.has(fn.name);
-  everyStmtList(fn.body, {
-    stmt: () => true,
-    expr: (node) => {
-      if (node.kind !== "call") return true;
-      const parameters = lifetimes.parameters.get(node.callee);
-      if (!parameters) return true;
-      node.args.forEach((arg, index) => {
-        if (!parameters.has(index)) return;
-        const read = reads.get(arg);
-        if (!read) return;
-        if (
-          (borrow || effects?.preserves(node) === true) &&
-          stableArrayOperand(read.array, stableParams, locals)
-        )
-          read.borrow = true;
-        result.set(arg, read);
-      });
-      return true;
-    },
+  eachNodeOfKinds(fn, callScan, (node, statement) => {
+    if (statement || node.kind !== "call") return;
+    const parameters = lifetimes.parameters.get(node.callee);
+    if (!parameters) return;
+    node.args.forEach((arg, index) => {
+      if (!parameters.has(index)) return;
+      const read = reads.get(arg);
+      if (!read) return;
+      if (
+        (borrow || effects?.preserves(node) === true) &&
+        stableArrayOperand(read.array, stableParams, locals)
+      )
+        read.borrow = true;
+      result.set(arg, read);
+    });
   });
   return result;
 }

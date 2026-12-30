@@ -5,7 +5,15 @@ import {
   type IrLocal,
   type IrStmt,
 } from "../../ir/ir.js";
+import {
+  eachNodeOfKinds,
+  type IrKindScan,
+  type IrNodeIndex,
+  type IrNodeKind,
+} from "../../ir/node-index.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
+
+const VAR_REF_KINDS: readonly IrNodeKind[] = ["varRef"];
 import { borrowsStringInputs } from "./string-lifetimes.js";
 import { borrowsMapReadInputs } from "./map-read-lifetimes.js";
 import { LazyCaptures } from "./lazy-captures.js";
@@ -474,9 +482,11 @@ export function analyzeCallLifetimes(
   recordDynCopy: RecordDynCopyTest = () => false,
   pointerWrap: PointerWrapTest = () => false,
   nullableUnion: NullableUnionTest = () => false,
+  nodeIndex?: IrNodeIndex,
 ): CallLifetimes {
   const usesByFunction = new Map<string, Uses>();
-  const lazyCaptures = new LazyCaptures(functions);
+  const lazyCaptures = new LazyCaptures(functions, nodeIndex);
+  const varRefScan = nodeIndex?.scan(VAR_REF_KINDS);
   const nodes = new Map<string, Parameter[]>();
   /** Union parameters that keep their payload in place too, which a
    * pointer-wrapped argument needs (ForwardedUse.wrapped). */
@@ -586,7 +596,7 @@ export function analyzeCallLifetimes(
           !walks?.has(index) &&
           !unchangedCaptures.has(local.id) &&
           param.name !== "this" &&
-          consumedParameter(fn, param.localId, bodyLastUses)
+          consumedParameter(fn, param.localId, bodyLastUses, varRefScan)
         )
           consumed.push({ fn: fn.name, index });
       }
@@ -717,7 +727,12 @@ const verifiesLastUses = process.env["SCRIPTC_EMIT_FACTS_VERIFY"] === "1";
  * copy while the caller releases its temporary right after the call. The
  * read must be the only node of its kind in the function, like every
  * moved read. */
-function consumedParameter(fn: IrFunction, localId: string, lastUses: () => BodyLastUses): boolean {
+function consumedParameter(
+  fn: IrFunction,
+  localId: string,
+  lastUses: () => BodyLastUses,
+  varRefScan?: IrKindScan,
+): boolean {
   const last = lastUses().movedRead(localId);
   if (verifiesLastUses && last !== movedLastUseRead(fn.body, -1, localId, true))
     throw new InternalCompilerError(
@@ -732,12 +747,13 @@ function consumedParameter(fn: IrFunction, localId: string, lastUses: () => Body
     if (seen.has(read)) continue;
     seen.add(read);
     let count = 0;
-    const expr = (e: IrExpr): boolean => {
-      if (e === read) count++;
-      return everyExprChild(e, expr, stmt);
-    };
-    const stmt = (s: IrStmt): boolean => everyStmtChild(s, expr, stmt);
-    fn.body.every(stmt);
+    eachNodeOfKinds(fn, varRefScan, (node, statement) => {
+      if (!statement && node === read) {
+        count++;
+        if (count > 1) return false;
+      }
+      return true;
+    });
     if (count === 1) return true;
   }
   return false;

@@ -6,9 +6,16 @@ import {
   type IrType,
 } from "../../ir/ir.js";
 import type { Int32Slots } from "../../ir/int32-slots.js";
-import { everyStmtList } from "../../ir/traverse.js";
+import {
+  eachNodeOfKinds,
+  type IrKindScan,
+  type IrNodeIndex,
+  type IrNodeKind,
+} from "../../ir/node-index.js";
 import { RESULT_ENTRY_PREFIX } from "../result-slots.js";
 import type { RecordUnionLayout } from "./record-union-abi.js";
+
+const RETURN_KINDS: readonly IrNodeKind[] = ["return"];
 
 /** The i32 entry of a function: which number parameters it receives as
  * i32, and whether its number result is returned as i32 or its scalar
@@ -68,12 +75,17 @@ export const INT32_ABI_SUFFIX = ".i32";
  * a thin wrapper that converts and calls the i32 entry. Async functions and
  * generators keep their own entries; library builds (no slot facts) and
  * debug builds (numbers stay doubles for the debugger) select none. */
-export function findInt32Abis(mod: IrModule, slots: Int32Slots): Map<string, Int32Abi> {
+export function findInt32Abis(
+  mod: IrModule,
+  slots: Int32Slots,
+  nodes?: IrNodeIndex,
+): Map<string, Int32Abi> {
   const result = new Map<string, Int32Abi>();
   const unions = new Map((mod.unions ?? []).map((def) => [def.id, def.arms]));
   const uint64ParamsSet = new Set(mod.contracts?.uint64Params ?? []);
   const uint64ReturnsSet = new Set(mod.contracts?.uint64Returns ?? []);
   const exportedSet = new Set(mod.exportedFunctions ?? []);
+  const returnScan = nodes?.scan(RETURN_KINDS);
   for (const fn of mod.functions) {
     if (fn.async || fn.generator || fn.captures !== undefined) continue;
     const uint64Result = fn.returnType.kind === "bigint" && uint64ReturnsSet.has(fn.name);
@@ -103,7 +115,7 @@ export function findInt32Abis(mod: IrModule, slots: Int32Slots): Map<string, Int
         slots.hasParam(fn.name, param.localId),
     );
     if (!ret && params.includes(true)) {
-      const returned = returnedLocals(fn);
+      const returned = returnedLocals(fn, returnScan);
       params = params.map((i32, index) => i32 && !returned.has(fn.params[index]!.localId));
     }
     if (ret || union || params.includes(true) || hasU64) {
@@ -132,7 +144,7 @@ function scalarUnionResult(
 
 /** Locals some `return` hands back as its value (directly or as an arm of
  * a conditional). */
-function returnedLocals(fn: IrFunction): Set<string> {
+function returnedLocals(fn: IrFunction, returnScan: IrKindScan | undefined): Set<string> {
   const result = new Set<string>();
   const value = (e: IrExpr): void => {
     if (e.kind === "varRef") result.add(e.localId);
@@ -141,12 +153,8 @@ function returnedLocals(fn: IrFunction): Set<string> {
       value(e.else_);
     }
   };
-  everyStmtList(fn.body, {
-    stmt: (s) => {
-      if (s.kind === "return" && s.value) value(s.value);
-      return true;
-    },
-    expr: () => true,
+  eachNodeOfKinds(fn, returnScan, (node, statement) => {
+    if (statement && node.kind === "return" && node.value) value(node.value);
   });
   return result;
 }

@@ -15,8 +15,14 @@ import {
   type IrStmt,
   type IrType,
 } from "./ir.js";
-import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "./node-index.js";
-import { everyStmtList, transformStmtList } from "./traverse.js";
+import {
+  eachNodeOfKinds,
+  type IrNodeIndex,
+  type IrNodeKind,
+  lacksKinds,
+  lacksNode,
+} from "./node-index.js";
+import { everyStmtList, transformStmtList, withStructureSharing } from "./traverse.js";
 
 /** The nodes the bag analysis reads: stores of a bag, calls, property
  * stores and function references. */
@@ -29,6 +35,7 @@ const BAG_FACT_KINDS: readonly IrNodeKind[] = [
 
 const DEF_KINDS: readonly IrNodeKind[] = ["varDecl", "assign", "assignExpr", "incDec"];
 const STORE_CALL_KINDS: readonly IrNodeKind[] = ["libCall", "call"];
+const BAG_REWRITE_KINDS: readonly IrNodeKind[] = ["fieldGet", "fieldSet"];
 
 /** Names of the lowering's lazily created property-bag accessors
  * (class-dynamic-dispatch.ts). Only direct calls reach them. */
@@ -432,8 +439,7 @@ export function dropUnwrittenPropertyBags(mod: IrModule, nodes?: IrNodeIndex): I
       // the value stored into. A source closure is read like source code.
       if (isPropertyDispatch(fn.name)) continue;
       let defs: Map<string, IrExpr | null> | undefined;
-      const defsOf = (): Map<string, IrExpr | null> =>
-        (defs ??= localDefinitions(fn, defScan));
+      const defsOf = (): Map<string, IrExpr | null> => (defs ??= localDefinitions(fn, defScan));
       eachNodeOfKinds(fn, storeCallScan, (node, statement) => {
         if (reachesAll) return false;
         if (statement) return true;
@@ -461,8 +467,7 @@ export function dropUnwrittenPropertyBags(mod: IrModule, nodes?: IrNodeIndex): I
             if (referenced.has(callee)) reachesAll = true;
             else {
               const index = receiverIndex.get(callee);
-              const receiver =
-                index === null || index === undefined ? undefined : expr.args[index];
+              const receiver = index === null || index === undefined ? undefined : expr.args[index];
               if (receiver === undefined) reachesAll = true;
               else keepReached(receiverRoots(receiver, rootOf, unions, defsOf(), moduleGlobals));
             }
@@ -538,9 +543,20 @@ export function dropUnwrittenPropertyBags(mod: IrModule, nodes?: IrNodeIndex): I
       return stmt;
     },
   };
-  const functions = mod.functions
-    .filter((fn) => !removed.has(fn.name))
-    .map((fn): IrFunction => ({ ...fn, body: transformStmtList(fn.body, transform) }));
+  const rewriteScan = nodes?.scan(BAG_REWRITE_KINDS);
+  const isDroppedBagNode = (node: IrExpr | IrStmt): boolean =>
+    (node.kind === "fieldGet" || node.kind === "fieldSet") &&
+    node.field === DYN_CLASS_PROPERTIES &&
+    dropped.has(node.className);
+  const functions = withStructureSharing(() =>
+    mod.functions
+      .filter((fn) => !removed.has(fn.name))
+      .map((fn): IrFunction => {
+        if (lacksKinds(fn, rewriteScan) || lacksNode(fn, rewriteScan, isDroppedBagNode)) return fn;
+        const body = transformStmtList(fn.body, transform);
+        return body === fn.body ? fn : { ...fn, body };
+      }),
+  );
   return {
     ...mod,
     classes: classes.map((cls): IrClassDef =>

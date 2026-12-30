@@ -39,7 +39,7 @@ import {
   type IrNodeKind,
   LOCAL_BINDING_KINDS,
 } from "./node-index.js";
-import { everyStmtList, transformStmtList } from "./traverse.js";
+import { everyStmtList, transformStmtList, withStructureSharing } from "./traverse.js";
 
 /** The nodes that name a binding, and the calls and reads that may be a
  * constant-key read of one. */
@@ -181,10 +181,13 @@ export function dropUnreadObjectKeys(mod: IrModule, nodes?: IrNodeIndex): IrModu
     const value: ObjectLiteral = { ...literal, fields };
     return stmt.kind === "assign" ? { ...stmt, value } : { ...stmt, init: value };
   };
-  const functions = mod.functions.map((fn): IrFunction => {
-    if (!owners.has(fn.name)) return fn;
-    return { ...fn, body: transformStmtList(fn.body, { stmt: prune, expr: (e) => e }) };
-  });
+  const functions = withStructureSharing(() =>
+    mod.functions.map((fn): IrFunction => {
+      if (!owners.has(fn.name)) return fn;
+      const body = transformStmtList(fn.body, { stmt: prune, expr: (e) => e });
+      return body === fn.body ? fn : { ...fn, body };
+    }),
+  );
   return withoutUnreachedFunctions({ ...mod, functions }, liftedFrom(functions, dropped));
 }
 

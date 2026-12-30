@@ -1,8 +1,44 @@
 import type { IrExpr, IrFunction, IrModule, IrStmt, IrType } from "../ir/ir.js";
 import { RUNTIME_EMITTER_CLASS, RUNTIME_STREAM_CLASSES, typeKey } from "../ir/ir.js";
 import { dynamicFieldStores, type DynamicFieldStores } from "../ir/int32-slots.js";
+import {
+  eachNodeOfKinds,
+  type IrNodeIndex,
+  type IrNodeKind,
+  lacksKinds,
+} from "../ir/node-index.js";
 import { everyExprChild, everyStmtChild, everyTypeChild } from "../ir/traverse.js";
 import { resultSlotStore } from "./result-slots.js";
+
+const CYCLE_MUTABILITY_KINDS: readonly IrNodeKind[] = [
+  "dynFrom",
+  "libCall",
+  "intrinsic",
+  "jsonStringify",
+  "ffiCall",
+  "dynCheck",
+  "fieldIncDec",
+  "call",
+  "closure",
+  "fieldSet",
+  "recordSet",
+  "recordKeySet",
+  "recordKeyDelete",
+  "throw",
+];
+
+const CYCLE_MUTABILITY_NO_DYN_STORE_KINDS: readonly IrNodeKind[] = [
+  "intrinsic",
+  "ffiCall",
+  "dynCheck",
+  "fieldIncDec",
+  "call",
+  "closure",
+  "fieldSet",
+  "recordSet",
+  "recordKeySet",
+  "recordKeyDelete",
+];
 
 /** Which shape fields can be written after their object escapes.
  *
@@ -109,6 +145,7 @@ export function computeCycleMutability(
   mod: IrModule,
   unitOfClass: (className: string) => string,
   stores?: DynamicFieldStores,
+  nodes?: IrNodeIndex,
 ): CycleMutability {
   const result: CycleMutability = {
     all: false,
@@ -137,7 +174,7 @@ export function computeCycleMutability(
   // intrinsics other than publish (which only marks objects immortal), the
   // intern-table operations (which store published values) and ThreadSlots
   // reads stay conservative.
-  const dynStores = stores ?? dynamicFieldStores(mod);
+  const dynStores = stores ?? dynamicFieldStores(mod, undefined, undefined, nodes);
   const dynamicStores = dynStores.all || dynStores.names.size > 0;
   result.emptyPropertyBags = !dynamicStores;
   const boundaryWrites = (e: IrExpr): boolean =>
@@ -281,8 +318,66 @@ export function computeCycleMutability(
     return false;
   };
 
+  const nonCtorScan = nodes?.scan(
+    dynamicStores ? CYCLE_MUTABILITY_KINDS : CYCLE_MUTABILITY_NO_DYN_STORE_KINDS,
+  );
+  const exposeChild = (child: IrExpr): boolean => {
+    expose(child.type);
+    return true;
+  };
+  const noopStmt = (): boolean => true;
   for (const fn of mod.functions) {
     const ctorClass = ctorOf.get(fn.name);
+    if (ctorClass === undefined && nonCtorScan !== undefined) {
+      if (lacksKinds(fn, nonCtorScan)) continue;
+      eachNodeOfKinds(fn, nonCtorScan, (node, statement) => {
+        if (statement) {
+          const s = node as IrStmt;
+          switch (s.kind) {
+            case "fieldSet":
+              result.fields.add(fieldKey(unitOfClass(s.className), s.field));
+              break;
+            case "recordSet":
+              if (!resultSlotStore(fn.name, s))
+                result.fields.add(fieldKey(`record:${s.shapeId}`, s.field));
+              break;
+            case "recordKeySet":
+              if (s.overflowOnly !== true) result.units.add(`record:${s.shapeId}`);
+              break;
+            case "recordKeyDelete":
+              result.units.add(`record:${s.shapeId}`);
+              break;
+            case "throw":
+              if (dynamicStores) expose(s.value.type);
+              break;
+          }
+          return;
+        }
+        const e = node as IrExpr;
+        if (DYNAMIC_BOUNDARY_EXPRS.has(e.kind) && boundaryWrites(e)) {
+          everyExprChild(e, exposeChild, noopStmt);
+        }
+        switch (e.kind) {
+          case "dynCheck":
+            if (!convertsTree(e)) checkInto(e.type);
+            break;
+          case "fieldIncDec":
+            result.fields.add(fieldKey(unitOfClass(e.className), e.field));
+            break;
+          case "call": {
+            const target = ctorOf.get(e.callee);
+            if (target !== undefined) result.units.add(unitOfClass(target.name));
+            break;
+          }
+          case "closure": {
+            const target = ctorOf.get(e.fnName);
+            if (target !== undefined) result.units.add(unitOfClass(target.name));
+            break;
+          }
+        }
+      });
+      continue;
+    }
     const thisId = ctorClass !== undefined ? (fn.params[0]?.localId ?? null) : null;
     aliases = thisId !== null ? constructorThisAliases(fn, thisId) : new Set();
     privateUntil =
@@ -292,14 +387,7 @@ export function computeCycleMutability(
     const baseCtor = ctorClass?.base !== undefined ? `%${ctorClass.base}.constructor` : null;
     const expr = (e: IrExpr): boolean => {
       if (DYNAMIC_BOUNDARY_EXPRS.has(e.kind) && boundaryWrites(e)) {
-        everyExprChild(
-          e,
-          (child) => {
-            expose(child.type);
-            return true;
-          },
-          () => true,
-        );
+        everyExprChild(e, exposeChild, noopStmt);
       }
       switch (e.kind) {
         case "dynCheck":

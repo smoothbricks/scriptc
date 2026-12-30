@@ -66,6 +66,7 @@ import {
   widthCopyDivergenceDiag,
   type ScrDiagnostic,
 } from "../../diagnostics/diagnostic.js";
+import type { FunctionCensus } from "./function-census.js";
 import type { Lowerer } from "./lowerer.js";
 
 /** The conversions that answer a new object. */
@@ -170,7 +171,10 @@ interface CopyEffect {
  * names the helper call a value-depth copy is made by, for the pass that
  * turns observed record copies into record views; it never leaves this
  * module. */
-type CopySite = Omit<WidthCopyFact, "observed"> & { call?: IrExpr & { kind: "call" } };
+type CopySite = Omit<WidthCopyFact, "observed"> & {
+  call?: IrExpr & { kind: "call" };
+  owner?: IrFunction;
+};
 
 function copyKindOf(name: string): WidthCopyKind | null {
   if (name.charCodeAt(0) !== 37 /* % */) return null;
@@ -331,7 +335,11 @@ function collectCopies(
  * values have no view target at all (other threads cannot read one), so
  * those programs keep every copy. Returns the number of conversions
  * rewritten. */
-export function viewObservedRecordCopies(lowerer: Lowerer, functions: IrFunction[]): number {
+export function viewObservedRecordCopies(
+  lowerer: Lowerer,
+  functions: IrFunction[],
+  census?: FunctionCensus,
+): number {
   if (lowerer.usesWorkers) return 0;
   const helpers = new Map<string, IrFunction>();
   for (const fn of functions) if (isConversionHelper(fn.name)) helpers.set(fn.name, fn);
@@ -339,7 +347,8 @@ export function viewObservedRecordCopies(lowerer: Lowerer, functions: IrFunction
   // A published type has no view target: readers in other threads have no
   // entry for the value. The IR names the publish call its arguments reach.
   let publishes = false;
-  for (const fn of functions)
+  for (const fn of functions) {
+    if (census !== undefined && !census.hasExpr(fn, "intrinsic")) continue;
     everyStmtList(fn.body, {
       stmt: () => !publishes,
       expr: (expr) => {
@@ -347,43 +356,17 @@ export function viewObservedRecordCopies(lowerer: Lowerer, functions: IrFunction
         return !publishes;
       },
     });
-  if (publishes) return 0;
-  const scan = new CopyScan(helpers, functions, false, (id) => lowerer.unions.get(id)?.arms);
-  // Shapes whose values may carry properties their shape does not declare:
-  // the target of a narrowing copy keeps the source's other properties
-  // beside it, and a conversion of such a value keeps them again. A view of
-  // such a value answers its own-key queries (in, hasOwnProperty,
-  // getOwnPropertyNames, Object.keys/values/entries, JSON, spread, assign)
-  // from the target shape, so a pair with such a source keeps its copy.
-  const extraCarrying = extraCarryingShapes(lowerer, functions, scan.sites());
-  // Record shapes a union-typed binding holds: the arm keeps the properties
-  // its conversion kept beside it, and a view of the same shape loses them
-  // for the union's value.
-  const unionFed = unionFedShapes(lowerer, functions);
-  // Record shapes a width conversion reads: a copy made FROM a view loses
-  // the properties the view's source kept beside it, so a conversion whose
-  // result another width conversion reads stays a copy itself.
-  // Record shapes whose value the program also holds in a union arm: the
-  // arm keeps the properties its conversion kept beside it, and a view of
-  // the same shape would lose them for the arm.
-  const unionWrapped = new Set<string>();
-  const wrappedSource = (value: IrExpr): void => {
-    const target = value.kind === "dynCheck" ? value.value : value;
-    const source = target.kind === "dynFrom" ? target.value : target;
-    if (source.type.kind === "record") unionWrapped.add(source.type.shapeId);
-  };
-  function walkExpr(expr: IrExpr): boolean {
-    if (expr.kind === "unionWrap") wrappedSource(expr.value);
-    return everyExprChild(expr, walkExpr, walkStmt);
+    if (publishes) return 0;
   }
-  function walkStmt(stmt: IrStmt): boolean {
-    return everyStmtChild(stmt, walkExpr, walkStmt);
-  }
-  for (const fn of functions) for (const stmt of fn.body) walkStmt(stmt);
-  const widthSources = new Set<string>();
-  for (const site of scan.sites())
-    if (site.kind === "width" && site.from.kind === "record") widthSources.add(site.from.shapeId);
-  const sites = scan.sites().filter(
+  const scan = new CopyScan(
+    helpers,
+    functions,
+    false,
+    (id) => lowerer.unions.get(id)?.arms,
+    census,
+  );
+  const allSites = scan.sites();
+  const sites = allSites.filter(
     (site) =>
       site.call !== undefined &&
       site.kind === "width" &&
@@ -400,6 +383,43 @@ export function viewObservedRecordCopies(lowerer: Lowerer, functions: IrFunction
       typeKey(site.call.type) === typeKey(site.to),
   );
   if (sites.length === 0) return 0;
+  // Shapes whose values may carry properties their shape does not declare:
+  // the target of a narrowing copy keeps the source's other properties
+  // beside it, and a conversion of such a value keeps them again. A view of
+  // such a value answers its own-key queries (in, hasOwnProperty,
+  // getOwnPropertyNames, Object.keys/values/entries, JSON, spread, assign)
+  // from the target shape, so a pair with such a source keeps its copy.
+  const extraCarrying = extraCarryingShapes(lowerer, functions, allSites, census);
+  // Record shapes a union-typed binding holds: the arm keeps the properties
+  // its conversion kept beside it, and a view of the same shape loses them
+  // for the union's value.
+  const unionFed = unionFedShapes(lowerer, functions, census);
+  // Record shapes a width conversion reads: a copy made FROM a view loses
+  // the properties the view's source kept beside it, so a conversion whose
+  // result another width conversion reads stays a copy itself.
+  // Record shapes whose value the program also holds in a union arm: the
+  // arm keeps the properties its conversion kept beside it, and a view of
+  // the same shape would lose them for the arm.
+  const unionWrapped = new Set<string>();
+  const wrappedSource = (value: IrExpr): void => {
+    const target = value.kind === "dynCheck" ? value.value : value;
+    const source = target.kind === "dynFrom" ? target.value : target;
+    if (source.type.kind === "record") unionWrapped.add(source.type.shapeId);
+  };
+  const unionWrapVisitor = {
+    expr: (expr: IrExpr): boolean => {
+      if (expr.kind === "unionWrap") wrappedSource(expr.value);
+      return true;
+    },
+    stmt: (): boolean => true,
+  };
+  for (const fn of functions) {
+    if (census !== undefined && !census.hasExpr(fn, "unionWrap")) continue;
+    everyStmtList(fn.body, unionWrapVisitor);
+  }
+  const widthSources = new Set<string>();
+  for (const site of allSites)
+    if (site.kind === "width" && site.from.kind === "record") widthSources.add(site.from.shapeId);
   const observations = new Observations(lowerer, functions);
   const pairOf = (site: CopySite): string => `${typeKey(site.from)}\0${typeKey(site.to)}`;
   const candidates = new Map<string, { target: string; source: string }>();
@@ -421,17 +441,19 @@ export function viewObservedRecordCopies(lowerer: Lowerer, functions: IrFunction
   // The planner's refusal depends on every other planned pair (a source can
   // hold the target through the sources of the views it reaches), so the
   // pairs are settled together.
-  const observed = survivingPairs(lowerer, functions, candidates);
+  const observed = survivingPairs(lowerer, functions, candidates, census);
   if (observed.size === 0) return 0;
   const views = new Map<IrExpr, IrType>();
+  const owners = new Set<IrFunction>();
   for (const site of sites) {
     if (site.call === undefined || !site.aliasable) continue;
     if (!observed.has(pairOf(site))) continue;
     views.set(site.call, site.to);
+    if (site.owner !== undefined) owners.add(site.owner);
   }
   if (views.size === 0) return 0;
   let rewritten = 0;
-  for (const fn of functions) {
+  for (const fn of owners) {
     if (helpers.has(fn.name)) continue;
     fn.body = transformStmtList(fn.body, {
       stmt: (stmt) => stmt,
@@ -540,7 +562,11 @@ function viewableRecordPair(lowerer: Lowerer, from: IrType, to: IrType): boolean
 /** Record shapes a union-typed binding holds. A record assigned to a union
  * keeps the properties its conversion kept beside it; a view of the same
  * shape would lose them for the union's value. */
-function unionFedShapes(lowerer: Lowerer, functions: readonly IrFunction[]): Set<string> {
+function unionFedShapes(
+  lowerer: Lowerer,
+  functions: readonly IrFunction[],
+  census?: FunctionCensus,
+): Set<string> {
   const declared = new Map<string, IrType>();
   for (const fn of functions)
     for (const local of fn.locals ?? []) declared.set(local.id, local.type);
@@ -570,21 +596,30 @@ function unionFedShapes(lowerer: Lowerer, functions: readonly IrFunction[]): Set
     const record = recordTypeOf(expr);
     if (record !== null) out.add(record.shapeId);
   };
-  for (const fn of functions)
-    everyStmtList(fn.body, {
-      stmt: (stmt) => {
-        if (stmt.kind === "varDecl" && stmt.init !== null) note(stmt.init, stmt.localId);
-        else if (stmt.kind === "assign") note(stmt.value, stmt.localId);
-        return true;
-      },
-      expr: (expr) => {
-        if (expr.kind === "unionWrap") {
-          const record = recordTypeOf(expr.value);
-          if (record !== null) out.add(record.shapeId);
-        }
-        return true;
-      },
-    });
+  const visitor = {
+    stmt: (stmt: IrStmt) => {
+      if (stmt.kind === "varDecl" && stmt.init !== null) note(stmt.init, stmt.localId);
+      else if (stmt.kind === "assign") note(stmt.value, stmt.localId);
+      return true;
+    },
+    expr: (expr: IrExpr) => {
+      if (expr.kind === "unionWrap") {
+        const record = recordTypeOf(expr.value);
+        if (record !== null) out.add(record.shapeId);
+      }
+      return true;
+    },
+  };
+  for (const fn of functions) {
+    if (
+      census !== undefined &&
+      !census.hasStmt(fn, "varDecl") &&
+      !census.hasStmt(fn, "assign") &&
+      !census.hasExpr(fn, "unionWrap")
+    )
+      continue;
+    everyStmtList(fn.body, visitor);
+  }
   return out;
 }
 
@@ -596,6 +631,7 @@ function extraCarryingShapes(
   lowerer: Lowerer,
   functions: readonly IrFunction[],
   sites: readonly CopySite[],
+  census?: FunctionCensus,
 ): Set<string> {
   const pairs: { from: string; to: string }[] = [];
   for (const link of lowerer.recordLinks.values()) pairs.push({ from: link.from, to: link.to });
@@ -610,15 +646,19 @@ function extraCarryingShapes(
     if (value.kind === "record" && type?.kind === "record")
       pairs.push({ from: value.shapeId, to: type.shapeId });
   };
-  for (const fn of functions)
-    everyStmtList(fn.body, {
-      stmt: (stmt) => {
-        if (stmt.kind === "varDecl" && stmt.init !== null) binding(stmt.init.type, stmt.localId);
-        else if (stmt.kind === "assign") binding(stmt.value.type, stmt.localId);
-        return true;
-      },
-      expr: () => true,
-    });
+  const visitor = {
+    stmt: (stmt: IrStmt) => {
+      if (stmt.kind === "varDecl" && stmt.init !== null) binding(stmt.init.type, stmt.localId);
+      else if (stmt.kind === "assign") binding(stmt.value.type, stmt.localId);
+      return true;
+    },
+    expr: () => true,
+  };
+  for (const fn of functions) {
+    if (census !== undefined && !census.hasStmt(fn, "varDecl") && !census.hasStmt(fn, "assign"))
+      continue;
+    everyStmtList(fn.body, visitor);
+  }
   const extra = new Set<string>();
   for (let changed = true; changed;) {
     changed = false;
@@ -647,6 +687,7 @@ function survivingPairs(
   lowerer: Lowerer,
   functions: readonly IrFunction[],
   pairs: ReadonlyMap<string, { target: string; source: string }>,
+  census?: FunctionCensus,
 ): Set<string> {
   const sourcesOf = new Map<string, Set<string>>();
   const add = (target: string, source: string): void => {
@@ -666,7 +707,8 @@ function survivingPairs(
     const fields = new Map(source.fields.map((field) => [field.name, typeKey(field.type)]));
     return target.fields.every((field) => fields.get(field.name) === typeKey(field.type));
   };
-  for (const fn of functions)
+  for (const fn of functions) {
+    if (census !== undefined && !census.hasExpr(fn, "dynCheck")) continue;
     everyStmtList(fn.body, {
       stmt: () => true,
       expr: (expr) => {
@@ -679,6 +721,7 @@ function survivingPairs(
         return true;
       },
     });
+  }
   const holds = (shapeId: string): Set<string> | "any" => {
     const out = new Set<string>();
     const seen = new Set<string>();
@@ -803,6 +846,7 @@ class CopyScan {
     private readonly functions: readonly IrFunction[],
     private readonly withChecked: boolean,
     private readonly unionArms: (unionId: string) => readonly IrType[] | undefined,
+    private readonly census?: FunctionCensus,
   ) {
     for (const fn of functions) if (!this.byName.has(fn.name)) this.byName.set(fn.name, fn);
   }
@@ -819,16 +863,23 @@ class CopyScan {
   sites(): CopySite[] {
     for (const fn of this.functions) {
       if (this.helpers.has(fn.name)) continue;
+      if (
+        this.census !== undefined &&
+        !this.census.hasExpr(fn, "call") &&
+        !this.census.hasExpr(fn, "closure") &&
+        (!this.withChecked || !this.census.hasExpr(fn, "dynCheck"))
+      )
+        continue;
       this.walk(
         fn.body,
-        (call, slot) => this.site(call, slot),
+        (call, slot) => this.site(call, slot, fn),
         this.withChecked ? (check, slot) => this.checked(check, slot) : undefined,
       );
     }
     return this.out;
   }
 
-  private site(call: IrExpr & { kind: "call" }, slot: string): void {
+  private site(call: IrExpr & { kind: "call" }, slot: string, owner: IrFunction): void {
     const arg = call.args[0];
     if (arg === undefined) return;
     for (const effect of this.effectsOf(call.callee)) {
@@ -843,7 +894,7 @@ class CopyScan {
         loc: call.loc,
         aliasable: !unseen,
         slot,
-        ...(effect.depth === "value" ? { call } : {}),
+        ...(effect.depth === "value" ? { call, owner } : {}),
       });
     }
   }

@@ -34,6 +34,7 @@ import {
   type IrType,
   type IrUnionDef,
 } from "../ir/ir.js";
+import { eachNodeOfKinds, type IrNodeIndex } from "../ir/node-index.js";
 import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
 import { computeTraced, prototypeShapeIds } from "./cycle-analysis.js";
 import { expandedForcedArrayKinds } from "./llvm/shapes.js";
@@ -78,6 +79,8 @@ export interface TreeClassFacts {
   immutable?: ImmutableFields | null;
   /** computePublishedTypes(mod). */
   published?: PublishedTypes | null;
+  /** Optional node index for expression slot collection. */
+  nodes?: IrNodeIndex;
 }
 
 /** Every class name that passes both analyses, plus one rejection reason
@@ -110,7 +113,7 @@ export function planTreeClasses(mod: IrModule, facts: TreeClassFacts): TreeClass
   // own build. A module none of whose classes gets that far is not walked.
   const reach = new MentionedClasses(unions);
   let index: MentionIndex | null = null;
-  const mentioned = (): MentionIndex => (index ??= indexMentions(mod, reach));
+  const mentioned = (): MentionIndex => (index ??= indexMentions(mod, reach, facts.nodes));
 
   for (const def of defs) {
     if (def.runtime === true) continue;
@@ -882,7 +885,11 @@ interface MentionIndex {
   functions: ReadonlyMap<string, readonly IrFunction[]>;
 }
 
-function indexMentions(mod: IrModule, classes: MentionedClasses): MentionIndex {
+function indexMentions(
+  mod: IrModule,
+  classes: MentionedClasses,
+  nodes?: IrNodeIndex,
+): MentionIndex {
   const slots = new Map<string, TypeSlot[]>();
   const functions = new Map<string, IrFunction[]>();
   let holder: IrFunction | null = null;
@@ -904,6 +911,7 @@ function indexMentions(mod: IrModule, classes: MentionedClasses): MentionIndex {
       else if (holders[holders.length - 1] !== holder) holders.push(holder);
     }
   };
+  const exprScan = nodes?.expressions();
   for (const fn of mod.functions) {
     holder = fn;
     for (const param of fn.params) add(param.type, fn.name, " parameter ", param.name, "param");
@@ -918,7 +926,13 @@ function indexMentions(mod: IrModule, classes: MentionedClasses): MentionIndex {
       add(fn.generator.nextT, fn.name, " next", "", "capture");
       add(fn.generator.resultType, fn.name, " generator result", "", "capture");
     }
-    for (const stmt of fn.body) exprSlots(stmt, fn.name, add);
+    if (exprScan !== undefined) {
+      eachNodeOfKinds(fn, exprScan, (node, statement) => {
+        if (!statement) add((node as IrExpr).type, fn.name, " expression ", node.kind, "expr");
+      });
+    } else {
+      for (const stmt of fn.body) exprSlots(stmt, fn.name, add);
+    }
   }
   holder = null;
   for (const def of mod.classes ?? []) {

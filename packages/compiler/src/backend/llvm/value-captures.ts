@@ -5,7 +5,15 @@ import {
   type IrLocal,
   type IrStmt,
 } from "../../ir/ir.js";
+import {
+  type IrKindScan,
+  type IrNodeIndex,
+  type IrNodeKind,
+  lacksKinds,
+} from "../../ir/node-index.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
+
+const CLOSURE_KINDS: readonly IrNodeKind[] = ["closure"];
 
 /** Captures by value.
  *
@@ -63,11 +71,16 @@ export class ValueCaptures {
   /** A jsval twin (IrFunction.jsEntry) to the closure body it copies. */
   private primaries: Map<string, string> | null = null;
 
+  private readonly closureScan: IrKindScan | undefined;
+
   constructor(
     private readonly functions: ReadonlyMap<string, IrFunction>,
     /** Debug builds keep every binding in its box for the debugger. */
     private readonly enabled: boolean,
-  ) {}
+    nodes?: IrNodeIndex,
+  ) {
+    this.closureScan = nodes?.scan(CLOSURE_KINDS);
+  }
 
   /** The capture indexes of lifted function `fnName` whose environment
    * slot holds the value. */
@@ -159,6 +172,7 @@ export class ValueCaptures {
     if (this.sites !== null) return this.sites;
     const sites = new Map<string, Site[]>();
     for (const fn of this.functions.values()) {
+      if (lacksKinds(fn, this.closureScan)) continue;
       for (const site of this.factsOf(fn).sites) {
         let list = sites.get(site.target);
         if (list === undefined) sites.set(site.target, (list = []));

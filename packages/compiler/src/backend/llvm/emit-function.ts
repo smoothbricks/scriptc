@@ -680,6 +680,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     emitter.optionalArrayReads,
     emitter.loopArrayBorrows,
     emitter.debug === null ? emitter.referenceEffects : undefined,
+    emitter.nodeIndex,
   );
   emitter.callArrayReads = findCallArrayReads(
     fn,
@@ -687,6 +688,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     emitter.referenceEffects.functions,
     emitter.callLifetimes,
     emitter.debug === null ? emitter.referenceEffects : undefined,
+    emitter.nodeIndex,
   );
   emitter.scalarStringSlices =
     emitter.debug === null ? findScalarStringSlices(fn, emitter.callLifetimes) : new Map();

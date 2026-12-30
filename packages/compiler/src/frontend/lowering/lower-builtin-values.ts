@@ -1381,29 +1381,43 @@ export function boxBuiltinValuesChecked(
   };
   const localKey = (fn: IrFunction, id: string): string => `${fn.name}\u0000${id}`;
   for (const fn of functions) {
+    if (
+      !census.hasStmt(fn, "varDecl") &&
+      !census.hasStmt(fn, "assign") &&
+      !census.hasStmt(fn, "forOf") &&
+      !census.hasStmt(fn, "rethrow") &&
+      !census.hasStmt(fn, "tryCatch") &&
+      !census.hasExpr(fn, "assignExpr") &&
+      !census.hasExpr(fn, "incDec")
+    )
+      continue;
     const constLocals = new Set(fn.locals.filter((l) => !l.mutable).map((l) => l.id));
+    if (constLocals.size === 0 && globals.size === 0) continue;
     const keyOf = (id: string): string | null =>
       constLocals.has(id) ? localKey(fn, id) : globals.has(id) ? id : null;
     // Any other node naming a binding (a for-of target, a catch binding, an
     // expression-level write) may store something else in it.
-    const other = (node: object): void => {
-      for (const field of ["localId", "catchLocalId"]) {
-        const id = (node as Record<string, unknown>)[field];
-        const key = typeof id === "string" ? keyOf(id) : null;
-        if (key) note(key, null);
-      }
+    const noteId = (id: string): void => {
+      const key = keyOf(id);
+      if (key !== null) note(key, null);
     };
     everyStmtList(fn.body, {
       expr: (expr) => {
-        if (expr.kind !== "varRef") other(expr);
+        if (expr.kind === "assignExpr" || expr.kind === "incDec") noteId(expr.localId);
         return true;
       },
       stmt: (stmt) => {
-        const key = stmt.kind === "varDecl" || stmt.kind === "assign" ? keyOf(stmt.localId) : null;
-        if (stmt.kind === "varDecl" && key) {
-          if (stmt.init) note(key, stmt.init);
-        } else if (stmt.kind === "assign" && key) note(key, stmt.value);
-        else other(stmt);
+        if (stmt.kind === "varDecl") {
+          const key = keyOf(stmt.localId);
+          if (key !== null && stmt.init !== null) note(key, stmt.init);
+        } else if (stmt.kind === "assign") {
+          const key = keyOf(stmt.localId);
+          if (key !== null) note(key, stmt.value);
+        } else if (stmt.kind === "forOf" || stmt.kind === "rethrow") {
+          noteId(stmt.localId);
+        } else if (stmt.kind === "tryCatch" && stmt.catchLocalId !== null) {
+          noteId(stmt.catchLocalId);
+        }
         return true;
       },
     });

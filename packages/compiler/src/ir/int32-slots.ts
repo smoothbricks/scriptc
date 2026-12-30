@@ -991,7 +991,12 @@ const CANDIDATE_WRITE_KINDS: readonly IrNodeKind[] = [
 ];
 const CALL_KINDS: readonly IrNodeKind[] = ["call", "new"];
 const CALL_ONLY_KINDS: readonly IrNodeKind[] = ["call"];
-const DYNAMIC_FIELD_DEF_KINDS: readonly IrNodeKind[] = ["fieldSet", "varDecl", "assign", "assignExpr"];
+const DYNAMIC_FIELD_DEF_KINDS: readonly IrNodeKind[] = [
+  "fieldSet",
+  "varDecl",
+  "assign",
+  "assignExpr",
+];
 const SLOT_WRITE_KINDS: readonly IrNodeKind[] = ["return", "call", "new"];
 const NARROW_WRITE_KINDS: readonly IrNodeKind[] = ["assign", "varDecl", "fieldSet", "assignExpr"];
 const FIELD_SET_KINDS: readonly IrNodeKind[] = ["fieldSet"];
@@ -1005,6 +1010,7 @@ function walkFunction(
   visit: { expr?: (e: IrExpr) => void; stmt?: (s: IrStmt) => void },
 ): void {
   if (scan !== undefined) {
+    if (scan.index.lacksKinds(fn, scan)) return;
     eachNodeOfKinds(fn, scan, (node, statement) => {
       if (statement) visit.stmt?.(node as IrStmt);
       else visit.expr?.(node as IrExpr);
@@ -1158,7 +1164,9 @@ export function dynamicFieldStores(
       if (seen.has(type.unionId)) return false;
       seen.add(type.unionId);
       const arms = unions.get(type.unionId)?.arms;
-      return arms !== undefined && arms.length > 0 && arms.every((arm) => typeMatches(arm, leaf, seen));
+      return (
+        arms !== undefined && arms.length > 0 && arms.every((arm) => typeMatches(arm, leaf, seen))
+      );
     }
     return false;
   };
@@ -1657,7 +1665,7 @@ export function dynamicStoreWrites(
       loc,
       op,
       values: exhausted || values === null || values.length === 0 ? null : values,
-            ...(exposure !== undefined ? { exposure } : {}),
+      ...(exposure !== undefined ? { exposure } : {}),
       ...(syntheticCaller(fn) !== undefined ? { callerFn: syntheticCaller(fn)! } : {}),
     });
   }
@@ -1892,7 +1900,11 @@ function plainDynObjectDispatch(
 ): {
   readonly plainReceiverHelpers: Set<string>;
   readonly deadKeyHelpers: Set<string>;
-  readonly isFreshPlainDynObject: (expr: IrExpr | undefined, fn: IrFunction, depth?: number) => boolean;
+  readonly isFreshPlainDynObject: (
+    expr: IrExpr | undefined,
+    fn: IrFunction,
+    depth?: number,
+  ) => boolean;
 } {
   const plainReceiverHelpers = new Set<string>();
   const deadKeyHelpers = new Set<string>();
@@ -1945,11 +1957,8 @@ function plainDynObjectDispatch(
         return false;
     }
   };
-  const isFreshPlainDynObject = (
-    expr: IrExpr | undefined,
-    fn: IrFunction,
-    depth = 0,
-  ): boolean => isLocalFreshPlain(expr, fn, true, depth);
+  const isFreshPlainDynObject = (expr: IrExpr | undefined, fn: IrFunction, depth = 0): boolean =>
+    isLocalFreshPlain(expr, fn, true, depth);
 
   const candidateComputed = new Map<string, IrFunction>();
   const keyHelpers = new Map<string, IrFunction>();
@@ -1989,16 +1998,11 @@ function plainDynObjectDispatch(
     let written = false;
     walkFunction(fn, undefined, {
       stmt: (s) => {
-        if (
-          (s.kind === "assign" || s.kind === "forOf") &&
-          s.localId === "p.0"
-        )
-          written = true;
+        if ((s.kind === "assign" || s.kind === "forOf") && s.localId === "p.0") written = true;
         else if (s.kind === "tryCatch" && s.catchLocalId === "p.0") written = true;
       },
       expr: (e) => {
-        if ((e.kind === "assignExpr" || e.kind === "incDec") && e.localId === "p.0")
-          written = true;
+        if ((e.kind === "assignExpr" || e.kind === "incDec") && e.localId === "p.0") written = true;
       },
     });
     return !written;
@@ -2515,7 +2519,12 @@ export function dynamicallyExposedClasses(
         return `Set<${typeLabel(type.elem, depth + 1)}>`;
       case "union": {
         const u = unions.get(type.unionId);
-        return u ? u.arms.slice(0, 3).map((a) => typeLabel(a, depth + 1)).join(" | ") : type.unionId;
+        return u
+          ? u.arms
+              .slice(0, 3)
+              .map((a) => typeLabel(a, depth + 1))
+              .join(" | ")
+          : type.unionId;
       }
       default:
         return type.kind;
@@ -2606,7 +2615,12 @@ export function dynamicallyExposedClasses(
   };
 
   const seededDynFrom = new Set<IrExpr>();
-  const scanExpr = (fn: IrFunction, e: IrExpr, target: SeedTarget, inDispatchHelper: boolean): void => {
+  const scanExpr = (
+    fn: IrFunction,
+    e: IrExpr,
+    target: SeedTarget,
+    inDispatchHelper: boolean,
+  ): void => {
     // Inside non-dispatch code, a `%callbackUnreplaced`-guarded slow path only
     // executes if the hierarchy's prototype or an instance's `%dynProperties`
     // is touched elsewhere. Walk its fast path under `target` and defer its
@@ -2663,11 +2677,7 @@ export function dynamicallyExposedClasses(
       // it can only succeed if an instance of that class already escaped to
       // `dyn` elsewhere) and never exposes a new class.
       const skipContravariantUnbox = inDispatchHelper && e.kind === "dynCheck";
-      const seedHelperSafe = (
-        type: IrType,
-        loc: SrcLoc,
-        kind: string,
-      ): void => {
+      const seedHelperSafe = (type: IrType, loc: SrcLoc, kind: string): void => {
         // A method value closure stored into a class prototype or dispatch
         // table (`dynFrom(closure)`) is invoked from dynamic code: its return
         // type can produce newly exposed instances (covariant), whereas its
@@ -2690,8 +2700,7 @@ export function dynamicallyExposedClasses(
                   ? "recordLit:mixed-dyn-field"
                   : `fromDyn:${e.kind}`;
         let dynChild = false;
-        const boxesNonDynChildren =
-          boundary || (dynResult && !NON_BOXING_DYN_RESULT.has(e.kind));
+        const boxesNonDynChildren = boundary || (dynResult && !NON_BOXING_DYN_RESULT.has(e.kind));
         everyExprChild(
           e,
           (child) => {
@@ -2741,11 +2750,27 @@ export function dynamicallyExposedClasses(
   const singleDefIn = createSingleDefLookup();
   const { plainReceiverHelpers, deadKeyHelpers } = plainDynObjectDispatch(mod, singleDefIn, nodes);
 
-  const scanStmt = (fn: IrFunction, s: IrStmt, target: SeedTarget, inDispatchHelper: boolean): void => {
+  const scanStmt = (
+    fn: IrFunction,
+    s: IrStmt,
+    target: SeedTarget,
+    inDispatchHelper: boolean,
+  ): void => {
     if (s.kind === "throw") emitSeed(target, s.value.type, s.loc, fn.name, "throw");
-    if (!inDispatchHelper && target.kind === "root" && s.kind === "fieldSet" && s.field === "%dynProperties") {
+    if (
+      !inDispatchHelper &&
+      target.kind === "root" &&
+      s.kind === "fieldSet" &&
+      s.field === "%dynProperties"
+    ) {
       directlyActivatedRoots.add(rootOf(s.className));
-      emitSeed(target, { kind: "object", className: s.className }, s.loc, fn.name, "fieldSet:%dynProperties");
+      emitSeed(
+        target,
+        { kind: "object", className: s.className },
+        s.loc,
+        fn.name,
+        "fieldSet:%dynProperties",
+      );
     }
     if (inDispatchHelper && s.kind === "if") {
       if (plainReceiverHelpers.has(fn.name) && isPlainObjectImpossibleGuard(s.cond, "p.0")) {
@@ -3185,6 +3210,7 @@ export function functionCallFacts(
   const testedOnly = new Set<IrExpr>();
   const classRefs: (IrExpr & { kind: "classRef" })[] = [];
   const intactUnexposed = exposed?.intactUnexposedRoots;
+  const callFactScan = nodes?.scan(CALL_FACT_KINDS);
   for (const fn of mod.functions) {
     if (exposed !== undefined && !isReachableDispatchHelper(fn, classes, exposed)) continue;
     // Direct operands, and unboxed locals bound once to a class reference
@@ -3220,7 +3246,7 @@ export function functionCallFacts(
       exposed !== undefined && (!exposed.all || plainReceiver) && isClassDispatchHelper(fn.name);
     const filterGuards = intactUnexposed !== undefined && intactUnexposed.size > 0;
     if (!filterBranches && !filterGuards) {
-      walkFunction(fn, nodes?.scan(CALL_FACT_KINDS), { expr: onExpr, stmt: onStmt });
+      walkFunction(fn, callFactScan, { expr: onExpr, stmt: onStmt });
     } else {
       const visitExpr = (e: IrExpr): void => {
         if (filterGuards && !filterBranches) {
@@ -3247,7 +3273,8 @@ export function functionCallFacts(
       const visitStmt = (s: IrStmt): void => {
         if (filterBranches && s.kind === "if") {
           const deadPlain = plainReceiver && isPlainObjectImpossibleGuard(s.cond, "p.0");
-          const branchCls = !deadPlain && !exposed!.all ? typedRefBranchClass(s.cond, classes) : null;
+          const branchCls =
+            !deadPlain && !exposed!.all ? typedRefBranchClass(s.cond, classes) : null;
           if (deadPlain || (branchCls !== null && !exposed!.classes.has(branchCls))) {
             visitExpr(s.cond);
             if (s.else_) for (const st of s.else_) visitStmt(st);
@@ -3256,13 +3283,19 @@ export function functionCallFacts(
         }
         if (filterBranches && s.kind === "switch") {
           const deadPlainSwitch = plainReceiver && isPlainObjectImpossibleClassCase(s, "p.0");
-          const caseMap = !deadPlainSwitch && !exposed!.all ? classCaseSwitchClasses(s, classes) : null;
+          const caseMap =
+            !deadPlainSwitch && !exposed!.all ? classCaseSwitchClasses(s, classes) : null;
           if (deadPlainSwitch || caseMap !== null) {
             onStmt(s);
             visitExpr(s.disc);
             for (const c of s.cases) {
               if (c.test !== null) visitExpr(c.test);
-              if (deadPlainSwitch && c.test !== null && c.test.kind === "numLit" && c.test.value !== 0)
+              if (
+                deadPlainSwitch &&
+                c.test !== null &&
+                c.test.kind === "numLit" &&
+                c.test.value !== 0
+              )
                 continue;
               if (caseMap !== null && c.test?.kind === "numLit") {
                 const caseClasses = caseMap.get(c.test.value);
@@ -3588,6 +3621,7 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
   // Bindings written by `++`/`--` or bound by for-of and catch: a module
   // global among them is no candidate.
   const unstableGlobals = new Set<string>();
+  const censusScan = nodes?.scan(CENSUS_KINDS);
   for (const fn of mod.functions) {
     for (const local of fn.locals)
       if (local.boxed) {
@@ -3598,7 +3632,7 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
     for (const capture of fn.classCaptures ?? [])
       unstableBoxes.add(boxKey(fn.name, capture.localId));
     const read = new Set<string>();
-    walkFunction(fn, nodes?.scan(CENSUS_KINDS), {
+    walkFunction(fn, censusScan, {
       expr: (e) => {
         if (e.kind === "call") {
           called.add(e.callee);
@@ -3725,11 +3759,12 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
     return ids.has(localId);
   };
   const initializedDeclarations = new Map<string, Set<string>>();
+  const declScan = nodes?.scan(DECLARATION_KINDS);
   const initializedIn = (fn: IrFunction, localId: string): boolean => {
     let ids = initializedDeclarations.get(fn.name);
     if (ids === undefined) {
       const found = new Set<string>();
-      walkFunction(fn, nodes?.scan(DECLARATION_KINDS), {
+      walkFunction(fn, declScan, {
         stmt: (s) => {
           if (s.kind === "varDecl" && s.init) found.add(s.localId);
         },
@@ -3833,6 +3868,7 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
     return false;
   };
   const candidateWrites = nodes?.scan(CANDIDATE_WRITE_KINDS);
+  const slotWriteScan = nodes?.scan(SLOT_WRITE_KINDS);
   const hasCandidateWrite = (fn: IrFunction): boolean => {
     if (arrayCandidates.has(fn.name)) return true;
     if (globalArrayFunctions.has(fn.name)) return true;
@@ -3927,7 +3963,7 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
             ...inputs.provenBytesGets?.(numericFn),
           })
         : new Map();
-    if (ranges.size > 0) lastWrites.set(fn.name, slotWrites(fn, ranges, functions, nodes));
+    if (ranges.size > 0) lastWrites.set(fn.name, slotWrites(fn, ranges, functions, slotWriteScan));
     else lastWrites.delete(fn.name);
     const proven: IrExpr[] = [];
     // The walk below acts only at writes into candidate slots.
@@ -4117,7 +4153,7 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
         if (dropGlobal(localId, `write in ${fn.name} is not int32`)) invalidate(key);
       } else if (range!.min < 0 && slots.demote(key)) invalidate(key);
     };
-    walkFunction(fn, nodes?.scan(CANDIDATE_WRITE_KINDS), {
+    walkFunction(fn, candidateWrites, {
       stmt: (s) => {
         if (s.kind === "assign") {
           boxWrite(s.localId, s.value);
@@ -4275,6 +4311,7 @@ function rangedParameters(
     if (index >= 0) queue.splice(index, 1);
     enqueue(callee);
   };
+  const callScan = nodes?.scan(CALL_KINDS);
   const analyze = (fn: IrFunction): void => {
     const numericFn = numeric(fn);
     const ranges = analyzeIntegerRanges(numericFn, {
@@ -4289,7 +4326,7 @@ function rangedParameters(
           contribute(callee, param.localId, ranges.get(arg) ?? null);
       });
     };
-    walkFunction(fn, nodes?.scan(CALL_KINDS), {
+    walkFunction(fn, callScan, {
       expr: (e) => {
         if (e.kind === "call") args(functions.get(e.callee), e.args, 0);
         else if (e.kind === "new") args(functions.get(`%${e.className}.constructor`), e.args, 1);
@@ -4335,7 +4372,7 @@ function slotWrites(
   fn: IrFunction,
   ranges: IntegerRanges,
   functions: ReadonlyMap<string, IrFunction>,
-  nodes: IrNodeIndex | undefined,
+  slotWriteScan: IrKindScan | undefined,
 ): Map<string, IntegerRange | null> {
   const writes = new Map<string, IntegerRange | null>();
   const write = (key: string, value: IrExpr | null): void => {
@@ -4350,7 +4387,7 @@ function slotWrites(
       if (param) write(`param:${callee.name}\0${param.localId}`, arg);
     });
   };
-  walkFunction(fn, nodes?.scan(SLOT_WRITE_KINDS), {
+  walkFunction(fn, slotWriteScan, {
     stmt: (s) => {
       if (s.kind === "return") write(`ret:${fn.name}`, s.value);
     },
@@ -4438,6 +4475,8 @@ function narrowSlotRanges(
       call: (callee) => assumed.get(`ret:${callee}`) ?? (call ? call(callee) : null),
     };
   };
+  const narrowWriteScan = nodes?.scan(NARROW_WRITE_KINDS);
+  const slotWriteScan = nodes?.scan(SLOT_WRITE_KINDS);
   // Reanalyze one function: its slot writes, and whether it still proves
   // every write into field and box slots.
   const observe = (
@@ -4457,7 +4496,7 @@ function narrowSlotRanges(
       const level = slots.isNonNegative(`box:${group}`) ? NON_NEGATIVE_INT32_RANGE : INT32_RANGE;
       if (!rangeWithin(range, level)) sound = false;
     };
-    walkFunction(fn, nodes?.scan(NARROW_WRITE_KINDS), {
+    walkFunction(fn, narrowWriteScan, {
       stmt: (s) => {
         if (s.kind === "assign") box(s.localId, s.value);
         else if (s.kind === "varDecl" && s.init) box(s.localId, s.init);
@@ -4468,7 +4507,7 @@ function narrowSlotRanges(
         if (e.kind === "assignExpr") box(e.localId, e.value);
       },
     });
-    return { writes: slotWrites(fn, ranges, functions, nodes), sound };
+    return { writes: slotWrites(fn, ranges, functions, slotWriteScan), sound };
   };
   const writesByFunction = new Map(lastWrites);
   const join = (): Map<string, IntegerRange | null> => {

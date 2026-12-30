@@ -31,9 +31,26 @@
  * Async functions, generators and module code have no facts, since their
  * frames can outlive a call or are the program's own. */
 import type { IrExpr, IrFunction, IrModule, IrStmt } from "../../ir/ir.js";
+import { type IrNodeIndex, type IrNodeKind, lacksKinds } from "../../ir/node-index.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 import { indexOfNode, same, transparent } from "../../ir/analysis.js";
 import { isExpr, keepsInFrame, refType, type Node } from "./region-ir.js";
+
+const FRAME_ESCAPE_KINDS: readonly IrNodeKind[] = [
+  "varDecl",
+  "assign",
+  "assignExpr",
+  "incDec",
+  "classRef",
+  "closure",
+  "varRef",
+];
+
+const EMPTY_SUMMARY: Summary = {
+  root: new Map(),
+  escaping: new Set(),
+  uses: new Map(),
+};
 
 export interface FrameEscapes {
   /** The reference locals of `fn` whose value never leaves its frame:
@@ -170,13 +187,17 @@ function summarize(fn: IrFunction): Summary {
   return { root, escaping, uses };
 }
 
-export function analyzeFrameEscapes(mod: IrModule): FrameEscapes {
+export function analyzeFrameEscapes(mod: IrModule, nodes?: IrNodeIndex): FrameEscapes {
   const fns = new Map(mod.functions.map((fn) => [fn.name, fn]));
   const summaries = new Map<string, Summary>();
+  const escapeScan = nodes?.scan(FRAME_ESCAPE_KINDS);
   const summaryOf = (fn: IrFunction): Summary => {
     let summary = summaries.get(fn.name);
     if (summary === undefined) {
-      summary = summarize(fn);
+      summary =
+        lacksKinds(fn, escapeScan) && !fn.locals.some((local) => local.boxed === true)
+          ? EMPTY_SUMMARY
+          : summarize(fn);
       summaries.set(fn.name, summary);
     }
     return summary;
@@ -247,7 +268,7 @@ export function analyzeFrameEscapes(mod: IrModule): FrameEscapes {
       let kept = locals.get(fn.name);
       if (kept === undefined) {
         const set = new Set<string>();
-        if (!suspends(fn)) {
+        if (!suspends(fn) && fn.locals.some((local) => refType(local.type))) {
           const summary = summaryOf(fn);
           for (const local of fn.locals) {
             if (!refType(local.type)) continue;

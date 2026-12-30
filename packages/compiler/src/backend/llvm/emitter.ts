@@ -489,6 +489,7 @@ import {
   absentTrapLines,
   PARTIAL_DECLINE_TEXT,
   planRecordViews,
+  scanRecordViewSites,
   type RecordViews,
   recordViewFieldPtr,
   recordViewTest,
@@ -1001,9 +1002,19 @@ function resultEntryTargets(mod: IrModule): ReadonlySet<string> {
 
 /** The reads and constructions of inline array fields prepared for their
  * layout (ir/inline-arrays.ts), where the target keeps them inline. */
-function inlineArraysPass(options: LlvmTargetOptions, mod: IrModule): IrModule {
-  if (!inlineArraysApply(mod, options)) return mod;
-  return inlineArrayReads(mod, planInlineArrays(mod, programLifetimeClassOf(mod)));
+function inlineArraysPass(
+  options: LlvmTargetOptions,
+  mod: IrModule,
+  nodes: IrNodeIndex | undefined,
+  onPlan?: (plan: InlineArrayPlan) => void,
+): IrModule {
+  if (!inlineArraysApply(mod, options)) {
+    onPlan?.(NO_INLINE_ARRAYS);
+    return mod;
+  }
+  const plan = planInlineArrays(mod, programLifetimeClassOf(mod), nodes);
+  onPlan?.(plan);
+  return inlineArrayReads(mod, plan, nodes);
 }
 
 /** A module after the passes every emission runs, with the facts those
@@ -1015,6 +1026,8 @@ interface PreparedModule {
   readonly analysis: Int32SlotAnalysis | null;
   /** The node index of the latest module the passes analyzed. */
   readonly nodes: IrNodeIndex | undefined;
+  /** The inline-array layout plan computed during prepareModule. */
+  readonly inlineArrays?: InlineArrayPlan;
 }
 
 /** `input` after the module passes every emission runs. */
@@ -1072,7 +1085,8 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
     return { kept: keptInt32Arrays(rounds.last), functions: rounds.functions };
   };
   // Keep source storage intact for debugger inspection in dev builds.
-  if (options.debugSources !== undefined) return { mod: rolled, analysis: null, nodes: undefined };
+  if (options.debugSources !== undefined)
+    return { mod: rolled, analysis: null, nodes: undefined, inlineArrays: NO_INLINE_ARRAYS };
   const timing = options.timing ?? (() => {});
   // A read of a module constant is its literal before the initializers are
   // deferred: a function that reads only such constants of a deferred
@@ -1101,6 +1115,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   // an earlier pass rewrote, which the index does not record.
   const nodes = mod === prunedMod ? prunedNodes : new IrNodeIndex(mod, prunedNodes);
   rounds.nodes = nodes;
+  let inlineArraysPlan: InlineArrayPlan | undefined;
   const passed = versionUnionArmLoops(
     versionParameters(
       addRecordResultEntries(
@@ -1155,10 +1170,16 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                                       ),
                                       nodes,
                                     ),
+                                    nodes,
                                   ),
+                                  nodes,
                                 ),
                                 nodes,
                               ),
+                              nodes,
+                              (plan) => {
+                                inlineArraysPlan = plan;
+                              },
                             ),
                             nodes,
                           ),
@@ -1191,7 +1212,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
     nodes,
   );
   timing("llvm-emit-rewrites");
-  let emitted = selectInt32Arrays(passed, proven, resultEntryTargets);
+  let emitted = selectInt32Arrays(passed, proven, resultEntryTargets, rounds.nodes);
   let prepared = rounds.last;
   // A proof that revised functions analyzed the module of the functions it
   // ended with, which is the selected module unless selection fell back to
@@ -1206,7 +1227,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
         : null;
     if (prepared === null && emitted !== passed) {
       rounds.revising = false;
-      emitted = selectInt32Arrays(passed, proven, resultEntryTargets);
+      emitted = selectInt32Arrays(passed, proven, resultEntryTargets, rounds.nodes);
       prepared = rounds.last;
     }
   }
@@ -1222,6 +1243,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
     mod: emitted,
     analysis: prepared?.mod === emitted ? prepared : null,
     nodes: rounds.nodes,
+    ...(inlineArraysPlan === undefined ? {} : { inlineArrays: inlineArraysPlan }),
   };
 }
 
@@ -1256,7 +1278,14 @@ function moduleFacts(
 /** The emitter of a prepared module: its whole-program analyses, which
  * `llvm-emit-analyses` times. */
 function moduleEmitter(prepared: PreparedModule, options: LlvmTargetOptions): LlEmitter {
-  const emitter = new LlEmitter(prepared.mod, options, null, prepared.analysis, prepared.nodes);
+  const emitter = new LlEmitter(
+    prepared.mod,
+    options,
+    null,
+    prepared.analysis,
+    prepared.nodes,
+    prepared.inlineArrays,
+  );
   if (options.debugSources === undefined) options.timing?.("llvm-emit-analyses");
   return emitter;
 }
@@ -1572,7 +1601,6 @@ function inertJsSuffix(e: IrExpr): boolean {
     default:
       return false;
   }
-
 }
 
 function mentionsLocal(e: IrExpr, localId: string): boolean {
@@ -1582,8 +1610,7 @@ function mentionsLocal(e: IrExpr, localId: string): boolean {
     if (node.kind === "closure") return node.captures.includes(localId);
     if (node.kind === "classRef") return node.captures?.includes(localId) === true;
     return false;
-  }
-;
+  };
   const stmtNames = (node: IrStmt): boolean => {
     if (
       node.kind === "varDecl" ||
@@ -1593,8 +1620,7 @@ function mentionsLocal(e: IrExpr, localId: string): boolean {
     )
       return node.localId === localId;
     return false;
-  }
-;
+  };
   let found = false;
   const expr = (node: IrExpr): boolean => {
     if (found || exprNames(node)) return !(found = true);
@@ -3058,6 +3084,7 @@ export class LlEmitter {
     journal: EmitJournal | null = null,
     int32Analysis: Int32SlotAnalysis | null = null,
     previousIndex?: IrNodeIndex,
+    preparedInlineArrays?: InlineArrayPlan,
   ) {
     this.targetOptions = options;
     this.journal = journal;
@@ -3176,7 +3203,9 @@ export class LlEmitter {
     this.foreignElementKeys = new Set(mod.foreignElementKeys ?? []);
     this.retargetedElements = findRetargetedElements(mod);
     const int32AbisMap =
-      this.debug === null ? findInt32Abis(mod, this.int32Slots) : new Map<string, Int32Abi>();
+      this.debug === null
+        ? findInt32Abis(mod, this.int32Slots, this.nodeIndex)
+        : new Map<string, Int32Abi>();
     this.int32Abis = int32AbisMap;
     this.immortalGlobals = new Set(mod.contracts?.immortalGlobals ?? []);
     this.uint64Globals =
@@ -3311,7 +3340,7 @@ export class LlEmitter {
     this.freshFieldStores = construction.freshStores;
     this.publishedTypes = computePublishedTypes(mod, this.nodeIndex, construction);
     this.virtualTargets = new VirtualTargets(mod.classes ?? []);
-    this.bytesHeaderMutators = findBytesHeaderMutators(mod);
+    this.bytesHeaderMutators = findBytesHeaderMutators(mod, this.nodeIndex);
     this.currentBytesHeadersMutable = mod.bytesHeadersMutable === true;
     const mt = computeMayThrow(mod, {
       // A host-loop library (profile_format 3) runs async exports on native
@@ -3376,7 +3405,12 @@ export class LlEmitter {
         )
       : new Set();
     // One field-mutability answer serves immutable fields and traced shapes.
-    const cycleMutability = computeCycleMutability(mod, hierarchyUnitOfClass(mod), dynamicStores);
+    const cycleMutability = computeCycleMutability(
+      mod,
+      hierarchyUnitOfClass(mod),
+      dynamicStores,
+      this.nodeIndex,
+    );
     this.immutableFields = computeImmutableFields(mod, dynamicStores, cycleMutability);
     this.freshBytesFields = computeFreshBytesFields(mod, this.immutableFields, this.nodeIndex);
     this.constructorFunctions = new Set((mod.classes ?? []).map((c) => `%${c.name}.constructor`));
@@ -3414,6 +3448,7 @@ export class LlEmitter {
       this.fnByName,
       (call) => this.optionalArrayReads.get(call) !== null,
       mod.classes ?? [],
+      this.nodeIndex,
     );
     if (this.debug === null)
       this.referenceWrites = new ReferenceWrites(
@@ -3429,9 +3464,10 @@ export class LlEmitter {
     // Inline array fields (ir/inline-arrays.ts), where the module passes
     // prepared their reads and constructions.
     this.inlineArrays =
-      options.debugSources === undefined && inlineArraysApply(mod, options)
-        ? planInlineArrays(mod, programLifetimeClassOf(mod))
-        : NO_INLINE_ARRAYS;
+      preparedInlineArrays ??
+      (options.debugSources === undefined && inlineArraysApply(mod, options)
+        ? planInlineArrays(mod, programLifetimeClassOf(mod), this.nodeIndex)
+        : NO_INLINE_ARRAYS);
     this.prototypeOverrideShapes = prototypeShapeIds(mod);
     this.forcedCyclicArrayKinds = expandedForcedArrayKinds(mod.prototypeOverrideArrayKinds);
     const traced = computeTraced(
@@ -3447,6 +3483,7 @@ export class LlEmitter {
     // come first. The views are planned here from the traced shapes known so
     // far; the final plan below can only drop pairs from this one (more
     // traced shapes exclude more targets), so these marks cover it.
+    const recordViewSites = scanRecordViewSites(mod, this.nodeIndex);
     if (this.immutableFields !== null)
       this.immutableFields.markViewAliases(
         recordViewAliases(
@@ -3456,6 +3493,7 @@ export class LlEmitter {
               this.nullableUnions.shapeNumber(id) !== 0 ||
               this.publishedTypes?.recordGuarded(id) === true,
             workers: mod.workers === true,
+            sites: recordViewSites,
           }),
         ),
       );
@@ -3517,8 +3555,9 @@ export class LlEmitter {
       },
       (wrap) => this.borrowableNullableWrap(wrap) === "ref",
       (unionId) => this.nullableUnions.single(unionId) !== null,
+      this.nodeIndex,
     );
-    if (this.stackObjects) this.frameEscapes = analyzeFrameEscapes(this.mod);
+    if (this.stackObjects) this.frameEscapes = analyzeFrameEscapes(this.mod, this.nodeIndex);
     if (this.debug === null) {
       const strings = findLentStringParameters(this.fnByName, this.callLifetimes);
       this.lendingFacts = {
@@ -3531,9 +3570,14 @@ export class LlEmitter {
     this.inlineHintClosures = findInlineHintClosures(mod, this.nodeIndex, this.constantCallbacks);
     this.stackCallbacks = new StackCallbacks(this.fnByName);
     this.receiverReaders = new AmbientReceiverReaders(this.fnByName, this.nodeIndex);
-    this.stackCaptures = new StackCaptures(this.fnByName, this.callLifetimes, this.stackCallbacks);
+    this.stackCaptures = new StackCaptures(
+      this.fnByName,
+      this.callLifetimes,
+      this.stackCallbacks,
+      this.nodeIndex,
+    );
     this.lazyCaptures = new LazyCaptures(this.fnByName, this.nodeIndex);
-    this.valueCaptures = new ValueCaptures(this.fnByName, this.debug === null);
+    this.valueCaptures = new ValueCaptures(this.fnByName, this.debug === null, this.nodeIndex);
     // The prototype-bearing shapes the analysis seeds before it starts: a
     // receiver of Object.setPrototypeOf holds the prototype in a hidden slot
     // the field walk does not see, so the analysis treats the shape as able
@@ -3776,6 +3820,7 @@ export class LlEmitter {
           this.nullableUnions.shapeNumber(id) !== 0 ||
           this.publishedTypes?.recordGuarded(id) === true,
         workers: mod.workers === true,
+        sites: recordViewSites,
       });
       this.shapeHost.recordViews = views;
       this.recordViewTargets = views.targets as Set<string>;
@@ -3977,6 +4022,7 @@ export class LlEmitter {
         traced: { shapes: this.tracedShapes, unions: this.tracedUnions },
         immutable: this.immutableFields,
         published: this.publishedTypes,
+        nodes: this.nodeIndex,
       });
       for (const name of plan.classes) this.classMeta.get(name)!.tree = true;
       this.treeMoves = plan.classes.size > 0 ? new Set(plan.moves) : null;
@@ -4374,7 +4420,6 @@ export class LlEmitter {
     return false;
   }
 
-
   /** The dispose-observer gates the emitted frees and record writers test
    * (alloc.ts): defined after every helper is emitted, because dynCheck
    * builders, JSON schemas and weak collection constructors are requested
@@ -4603,10 +4648,7 @@ export class LlEmitter {
    * mentioned module function (`@sc_f_` / `@sc_bf_`) and reports whether the
    * body directly mentions any `SUSPENDS` entry point (avoiding up to 9 extra
    * full-text scans per function in `parkingFunctions`). */
-  scanFunctionMentionsAndSuspension(
-    text: string,
-    visit: (callee: string) => void,
-  ): boolean {
+  scanFunctionMentionsAndSuspension(text: string, visit: (callee: string) => void): boolean {
     if (this.mangledFunctions === null) {
       this.mangledFunctions = new Map();
       for (const fn of this.mod.functions) {
@@ -4616,14 +4658,14 @@ export class LlEmitter {
     }
     let parks = false;
     const len = text.length;
-    for (let at = text.indexOf("@sc"); at >= 0; ) {
+    for (let at = text.indexOf("@sc"); at >= 0;) {
       const c3 = text.charCodeAt(at + 3);
       if (c3 === 95 /* _ */) {
         const c4 = text.charCodeAt(at + 4);
         if (
           !parks &&
           c4 === 97 /* a */ &&
-          (text.charCodeAt(at + 5) === 119 /* w */ || text.charCodeAt(at + 5) === 100 /* d */) &&
+          (text.charCodeAt(at + 5) === 119 /* w */ || text.charCodeAt(at + 5) === 100) /* d */ &&
           text.charCodeAt(at + 6) === 95 /* _ */
         ) {
           parks = true;
@@ -8829,7 +8871,7 @@ export class LlEmitter {
         // Fast path: scan column-0 `define ` headers with indexOf and skip the
         // multiline regex completely when every definition already carries `!dbg`.
         let firstMissing = -1;
-        for (let pos = text.startsWith("define ") ? 0 : text.indexOf("\ndefine "); pos >= 0; ) {
+        for (let pos = text.startsWith("define ") ? 0 : text.indexOf("\ndefine "); pos >= 0;) {
           const defStart = pos === 0 && text.startsWith("define ") ? 0 : pos + 1;
           const lineEnd = text.indexOf("\n", defStart);
           const headerEnd = lineEnd < 0 ? text.length : lineEnd;
@@ -8849,13 +8891,7 @@ export class LlEmitter {
           const tail = firstMissing === 0 ? text : text.slice(firstMissing);
           const replaced = tail.replace(
             /^define ([^\n]*?)@("[^"]+"|[^\s(]+)(\([^\n]*?) \{([ \t]*(?:;[^\n]*)?\n[\s\S]*?^\})/gm,
-            (
-              definition: string,
-              lead: string,
-              symbol: string,
-              signature: string,
-              body: string,
-            ) => {
+            (definition: string, lead: string, symbol: string, signature: string, body: string) => {
               if (signature.includes(" !dbg ")) return definition;
               const scope = locations.function(fn, symbol);
               if (!scope) return definition;
@@ -9183,6 +9219,7 @@ export class LlEmitter {
       new EmitJournal(() => chunk?.currentFunctionFile ?? ""),
       null,
       this.nodeIndex,
+      this.inlineArrays,
     );
     chunk.locations?.record();
     return chunk;
@@ -12368,7 +12405,6 @@ export class LlEmitter {
     }
     return false;
   }
-
 
   /** The record shapes and classes that get a step constructor: those of the
    * module's attested step-local allocations that the region can hold. */

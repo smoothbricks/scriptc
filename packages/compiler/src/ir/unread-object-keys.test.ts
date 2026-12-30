@@ -288,7 +288,8 @@ test("the NUL scan reads each contract character once, however long the entry", 
   try {
     kept = storedKeys(dropUnreadObjectKeys(mod));
     // mockRestore clears the recorded calls, so read them here.
-    walked = charCodeAt.mock.calls.length;
+    // Ignore short strings (IR traversal dispatches on `node.kind.charCodeAt(0)`).
+    walked = charCodeAt.mock.contexts.filter((s) => typeof s === "string" && s.length >= 64).length;
     copied = slice.mock.calls.reduce((chars, call) => {
       const [start, end] = call;
       return chars + (typeof end === "number" ? Math.max(0, end - (start ?? 0)) : 0);

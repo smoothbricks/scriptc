@@ -60,8 +60,56 @@ import {
   type IrUnionDef,
   type SrcLoc,
 } from "../../ir/ir.js";
-import { everyStmtList } from "../../ir/traverse.js";
+import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "../../ir/node-index.js";
 import type { BlockBuilder } from "./blocks.js";
+
+const RECORD_VIEW_SCAN_KINDS: readonly IrNodeKind[] = ["dynCheck", "dynFrom", "libCall"];
+
+/** Pre-scanned conversion and boxing sites in a module for `planRecordViews`,
+ * reusable across multiple plan passes with different traced/excluded sets. */
+export interface RecordViewSites {
+  readonly checked: readonly IrType[];
+  readonly boxed: readonly IrType[];
+  readonly partialPairs: readonly { target: string; source: string; loc: SrcLoc }[];
+}
+
+export function scanRecordViewSites(mod: IrModule, nodes?: IrNodeIndex): RecordViewSites {
+  const checked: IrType[] = [];
+  const boxed: IrType[] = [];
+  const partialPairs: { target: string; source: string; loc: SrcLoc }[] = [];
+  const scan = nodes?.scan(RECORD_VIEW_SCAN_KINDS);
+  for (const fn of mod.functions) {
+    eachNodeOfKinds(fn, scan, (node, statement) => {
+      if (statement) return;
+      const e = node;
+      if (e.kind === "dynCheck") {
+        checked.push(e.type);
+        if (
+          e.partialView === true &&
+          e.type.kind === "record" &&
+          e.value.kind === "dynFrom" &&
+          e.value.value.type.kind === "record"
+        )
+          partialPairs.push({
+            target: e.type.shapeId,
+            source: e.value.value.type.shapeId,
+            loc: e.loc,
+          });
+      } else if (e.kind === "dynFrom" && e.liveRef === true) boxed.push(e.value.type);
+      else if (e.kind === "libCall" && /^(transform|passthrough)\.(new|init)$/.test(e.fn)) {
+        // A transform or flush callback's typed completion data
+        // (pinTypedDataCompletion) reaches untyped consumers as a live
+        // capsule: scr_stream_push_typed boxes it for them.
+        for (const arg of e.args) {
+          if (arg.type.kind !== "func") continue;
+          for (const param of arg.type.params)
+            if (param.kind === "func" && param.params[1] !== undefined) boxed.push(param.params[1]);
+        }
+      }
+    });
+  }
+  return { checked, boxed, partialPairs };
+}
 
 export interface RecordViews {
   /** Shape ids whose values may be views. */
@@ -133,6 +181,10 @@ interface ViewOptions {
   readonly excluded: (shapeId: string) => boolean;
   /** The program starts worker threads: it plans partial views only. */
   readonly workers?: boolean;
+  /** Optional node index used when `sites` is not pre-scanned. */
+  readonly nodes?: IrNodeIndex;
+  /** Pre-scanned conversion/boxing sites from `scanRecordViewSites`. */
+  readonly sites?: RecordViewSites;
 }
 
 function plainShape(shape: IrRecordShape, allowEmpty = false, allowKeyOrder = false): boolean {
@@ -162,7 +214,7 @@ export function planRecordViews(mod: IrModule, options: ViewOptions): RecordView
   // Targets: record types a checked conversion produces. Sources: record
   // types whose values reach untyped code as live capsules. A view arises
   // only where the two meet; elsewhere a conversion keeps its copy.
-  const closure = (roots: IrType[]): Set<string> => {
+  const closure = (roots: readonly IrType[]): Set<string> => {
     const out = new Set<string>();
     const seen = new Set<string>();
     const visit = (t: IrType): void => {
@@ -229,42 +281,7 @@ export function planRecordViews(mod: IrModule, options: ViewOptions): RecordView
     held.set(shapeId, result);
     return result;
   };
-  const checked: IrType[] = [];
-  const boxed: IrType[] = [];
-  // (target B, source A) of a partial record assertion's checked cast.
-  const partialPairs: { target: string; source: string; loc: SrcLoc }[] = [];
-  for (const fn of mod.functions)
-    everyStmtList(fn.body, {
-      stmt: () => true,
-      expr: (e) => {
-        if (e.kind === "dynCheck") {
-          checked.push(e.type);
-          if (
-            e.partialView === true &&
-            e.type.kind === "record" &&
-            e.value.kind === "dynFrom" &&
-            e.value.value.type.kind === "record"
-          )
-            partialPairs.push({
-              target: e.type.shapeId,
-              source: e.value.value.type.shapeId,
-              loc: e.loc,
-            });
-        } else if (e.kind === "dynFrom" && e.liveRef === true) boxed.push(e.value.type);
-        else if (e.kind === "libCall" && /^(transform|passthrough)\.(new|init)$/.test(e.fn)) {
-          // A transform or flush callback's typed completion data
-          // (pinTypedDataCompletion) reaches untyped consumers as a live
-          // capsule: scr_stream_push_typed boxes it for them.
-          for (const arg of e.args) {
-            if (arg.type.kind !== "func") continue;
-            for (const param of arg.type.params)
-              if (param.kind === "func" && param.params[1] !== undefined)
-                boxed.push(param.params[1]);
-          }
-        }
-        return true;
-      },
-    });
+  const { checked, boxed, partialPairs } = options.sites ?? scanRecordViewSites(mod, options.nodes);
   if ((checked.length === 0 || boxed.length === 0) && partialPairs.length === 0)
     return NO_RECORD_VIEWS;
   const reachable = closure(checked);

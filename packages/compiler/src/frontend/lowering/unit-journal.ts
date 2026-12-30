@@ -202,6 +202,32 @@ export function namedStrings(strings: Iterable<string>, out: Set<string>): void 
   }
 }
 
+/** Extracts every `%`-prefixed name and `u`/`r` interned shape/union id
+ * appearing as a string value anywhere inside `value`, without serializing. */
+function collectNamedStrings(value: unknown, out: Set<string>): void {
+  if (typeof value === "string") {
+    if (value.length === 0) return;
+    const first = value.charCodeAt(0);
+    if (
+      first === 37 /* % */ ||
+      isInternedId(value, 117 /* u */) ||
+      isInternedId(value, 114 /* r */)
+    )
+      out.add(value);
+    return;
+  }
+  if (value === null || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) collectNamedStrings(value[i], out);
+    return;
+  }
+  const obj = value as Record<string, unknown>;
+  for (const key in obj) {
+    if (key === "loc") continue;
+    collectNamedStrings(obj[key], out);
+  }
+}
+
 /** The names (namedStrings) quoted in JSON `texts`, unescaped only as far
  * as their delimiting quotes. */
 export function quotedStrings(texts: readonly string[]): Set<string> {
@@ -527,6 +553,20 @@ export function recordUnit(
   if (now.total - counts.total !== statements || now.failed - counts.failed !== failed)
     reasons.push("statements");
   if (now.other !== counts.other) reasons.push("diagnostics");
+  // When the unit already has refusal reasons, it will not be stored: skip
+  // encoding `fn` and `table.entries!()`, doing only the minimal `%`-name
+  // extraction needed to refresh shared held-table contents.
+  if (reasons.length > 0) {
+    if (own === null && contents !== null) {
+      if (tableIdx.withContents.length > 0) {
+        const names = new Set<string>(recorder.touched);
+        if (fn !== null) collectNamedStrings(fn, names);
+        for (const index of tableIdx.withContents) contents[index]?.refresh(names);
+      }
+      for (let s = 0; s < sizeChanged.length; s++) contents[sizeChanged[s]!]?.extend();
+    }
+    return { record: null, reasons, fn, before, lowerMs, files: null };
+  }
   const encoded = fn === null ? null : encodeRecordFunction(fn);
   if (fn !== null && encoded === null) reasons.push("encoding");
   const added: Record<string, readonly string[]> = {};

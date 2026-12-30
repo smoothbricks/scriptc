@@ -5,7 +5,16 @@ import {
   type IrStmt,
   type IrType,
 } from "../../ir/ir.js";
-import { everyExprChild, everyStmtChild, everyStmtList } from "../../ir/traverse.js";
+import {
+  eachNodeOfKinds,
+  type IrKindScan,
+  type IrNodeIndex,
+  type IrNodeKind,
+  lacksKinds,
+} from "../../ir/node-index.js";
+import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
+
+const CAPTURE_KINDS: readonly IrNodeKind[] = ["closure", "classRef"];
 import type { CallLifetimes } from "./call-lifetimes.js";
 import type { LlvmEmitterContext } from "./expr-context.js";
 import { vAdapters } from "./shapes.js";
@@ -20,11 +29,16 @@ export class StackCaptures {
   private locals = new Set<string>();
   private remaining = 0;
 
+  private readonly captureScan: IrKindScan | undefined;
+
   constructor(
     private readonly functions: ReadonlyMap<string, IrFunction>,
     private readonly lifetimes: CallLifetimes,
     private readonly callbacks: StackCallbacks,
-  ) {}
+    private readonly nodes?: IrNodeIndex,
+  ) {
+    this.captureScan = nodes?.scan(CAPTURE_KINDS);
+  }
 
   /** `parameters` are unchanged captured parameters (LazyCaptures). Their
    * scope is the whole call, so they need no single declaration. `plain`
@@ -54,6 +68,7 @@ export class StackCaptures {
         .map((local) => local.id),
     );
     if (possible.size === 0) return;
+    if ((this.nodes?.nodeCount(fn) ?? 0) > 4096) return;
     const invalid = new Set([
       ...fn.params.map((param) => param.localId).filter((id) => !parameters.has(id)),
       ...(fn.captures ?? []).map((capture) => capture.localId),
@@ -61,6 +76,7 @@ export class StackCaptures {
     ]);
     const declarations = new Map<string, number>();
     let nodes = 0;
+    const childExpr = (child: IrExpr): boolean => expr(child, false);
     const expr = (node: IrExpr, immediate: boolean): boolean => {
       if (++nodes > 4096) return false;
       if (node.kind === "closure") {
@@ -88,10 +104,10 @@ export class StackCaptures {
         return (
           expr(node.callee, true) &&
           (!node.receiver || expr(node.receiver, false)) &&
-          node.args.every((arg) => expr(arg, false))
+          node.args.every(childExpr)
         );
       }
-      return everyExprChild(node, (child) => expr(child, false), stmt);
+      return everyExprChild(node, childExpr, stmt);
     };
     const stmt = (node: IrStmt): boolean => {
       if (++nodes > 4096) return false;
@@ -114,7 +130,7 @@ export class StackCaptures {
           node.init?.kind === "block" ? node.init.body : node.init ? [node.init] : [];
         for (const init of initializers) if (init.kind === "varDecl") invalid.add(init.localId);
       }
-      return everyStmtChild(node, (child) => expr(child, false), stmt);
+      return everyStmtChild(node, childExpr, stmt);
     };
     if (!fn.body.every(stmt)) return;
     for (const id of possible) {
@@ -162,16 +178,14 @@ export class StackCaptures {
     const cached = this.recaptured.get(fn.name);
     if (cached) return cached;
     const captures = new Set<string>();
-    // eligible() already bounded this target's complete body traversal.
-    everyStmtList(fn.body, {
-      stmt: () => true,
-      expr: (node) => {
-        if (node.kind === "closure" || node.kind === "classRef") {
+    if (!lacksKinds(fn, this.captureScan)) {
+      // eligible() already bounded this target's complete body traversal.
+      eachNodeOfKinds(fn, this.captureScan, (node, statement) => {
+        if (!statement && (node.kind === "closure" || node.kind === "classRef")) {
           for (const id of node.captures ?? []) captures.add(id);
         }
-        return true;
-      },
-    });
+      });
+    }
     this.recaptured.set(fn.name, captures);
     return captures;
   }

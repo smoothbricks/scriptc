@@ -1,5 +1,20 @@
-import { exprFunctionReference, moduleFunctionReferences } from "./function-references.js";
+import {
+  exprFunctionReference,
+  FUNCTION_REFERENCE_KINDS,
+  moduleFunctionReferences,
+} from "./function-references.js";
 import { F64, type IrExpr, type IrFunction, type IrModule, type IrStmt } from "./ir.js";
+import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "./node-index.js";
+
+const ARRAY_CANDIDATE_SCAN_KINDS: readonly IrNodeKind[] = [
+  ...FUNCTION_REFERENCE_KINDS,
+  "moduleNsRef",
+  "call",
+  "varRef",
+  "assignExpr",
+  "varDecl",
+  "assign",
+];
 
 type SwitchCase = Extract<IrStmt, { kind: "switch" }>["cases"][number];
 import { reparseExpr } from "./serialize.js";
@@ -421,6 +436,7 @@ export function moduleInt32ArrayCandidates(
   readers: ReadonlySet<string>,
   keep: ReadonlySet<string> | null = null,
   redirected: ReadonlySet<string> = new Set(),
+  nodes?: IrNodeIndex,
 ): Map<string, Set<string>> {
   const kept = (key: string): boolean => keep === null || keep.has(key);
   const arrayParams = new Map<string, number[]>();
@@ -460,25 +476,24 @@ export function moduleInt32ArrayCandidates(
   const calls: { caller: string; call: IrExpr & { kind: "call" } }[] = [];
   const globalsIn = new Map<string, Set<string>>();
   let namespaces = false;
+  const scan = nodes?.scan(ARRAY_CANDIDATE_SCAN_KINDS);
   for (const fn of mod.functions) {
     const used = new Set<string>();
     const note = (id: string): void => {
       if (globals.has(id)) used.add(id);
     };
-    everyStmtList(fn.body, {
-      expr: (e) => {
-        const name = exprFunctionReference(e);
-        if (name !== undefined) reached.add(name);
-        if (e.kind === "moduleNsRef") namespaces = true;
-        if (e.kind === "call" && arrayParams.has(e.callee))
-          calls.push({ caller: fn.name, call: e });
-        if (e.kind === "varRef" || e.kind === "assignExpr") note(e.localId);
-        return true;
-      },
-      stmt: (s) => {
+    eachNodeOfKinds(fn, scan, (node, statement) => {
+      if (statement) {
+        const s = node as IrStmt;
         if (s.kind === "varDecl" || s.kind === "assign") note(s.localId);
-        return true;
-      },
+        return;
+      }
+      const e = node as IrExpr;
+      const name = exprFunctionReference(e);
+      if (name !== undefined) reached.add(name);
+      if (e.kind === "moduleNsRef") namespaces = true;
+      if (e.kind === "call" && arrayParams.has(e.callee)) calls.push({ caller: fn.name, call: e });
+      if (e.kind === "varRef" || e.kind === "assignExpr") note(e.localId);
     });
     if (used.size > 0) globalsIn.set(fn.name, used);
   }
@@ -820,11 +835,12 @@ function markCandidates(
   mod: IrModule,
   keep: ReadonlySet<string> | null,
   redirected: ReadonlySet<string>,
+  nodes?: IrNodeIndex,
 ): Int32ArrayMarking | null {
   if (mod.lib !== undefined) return null;
   const readers = new Map<string, IrFunction>();
   for (const fn of mod.functions) if (isElementReader(fn)) readers.set(fn.name, fn);
-  const all = moduleInt32ArrayCandidates(mod, new Set(readers.keys()), keep, redirected);
+  const all = moduleInt32ArrayCandidates(mod, new Set(readers.keys()), keep, redirected, nodes);
   if (all.size === 0) return null;
   const keys = new Set<string>();
   const functions = mod.functions.map((fn) => {
@@ -847,8 +863,9 @@ export function markInt32ArrayCandidates(
   mod: IrModule,
   keep: ReadonlySet<string> | null = null,
   redirected: ReadonlySet<string> = new Set(),
+  nodes?: IrNodeIndex,
 ): IrModule {
-  return markCandidates(mod, keep, redirected)?.mod ?? mod;
+  return markCandidates(mod, keep, redirected, nodes)?.mod ?? mod;
 }
 
 /** Revises a function of a module marked for int32 array candidates when
@@ -885,9 +902,10 @@ export function selectInt32Arrays(
   mod: IrModule,
   prove: (marked: IrModule, revise: Int32ArrayRevision | null) => Int32ArrayProof | null,
   redirected: (mod: IrModule) => ReadonlySet<string> = () => new Set(),
+  nodes?: IrNodeIndex,
 ): IrModule {
   const others = redirected(mod);
-  const marking = markCandidates(mod, null, others);
+  const marking = markCandidates(mod, null, others, nodes);
   if (marking === null) return mod;
   const original = new Map(mod.functions.map((fn) => [fn.name, fn]));
   const markedFunctions = new Map(marking.mod.functions.map((fn) => [fn.name, fn]));
@@ -917,11 +935,11 @@ export function selectInt32Arrays(
     keep = new Set(proposed.filter((key) => proof.kept.has(key)));
     round = 1;
   } else if (proof !== null) {
-    const settled = settleRevisions(mod, marking, proof, revisions, others);
+    const settled = settleRevisions(mod, marking, proof, revisions, others, nodes);
     if (settled !== null) return settled;
   }
   for (; round < 4; round++) {
-    const marked = markInt32ArrayCandidates(mod, keep, others);
+    const marked = markInt32ArrayCandidates(mod, keep, others, nodes);
     if (marked === mod) return mod;
     const kept = prove(marked, null)!.kept;
     const roundProposed = marked.int32ArrayCandidates ?? [];
@@ -941,16 +959,23 @@ function settleRevisions(
   proof: Int32ArrayProof,
   revisions: ReadonlyMap<string, { fn: IrFunction; ids: ReadonlySet<string> }>,
   redirected: ReadonlySet<string>,
+  nodes?: IrNodeIndex,
 ): IrModule | null {
   const kept = proof.kept;
   const functions = proof.functions!;
   if (functions.length !== mod.functions.length) return null;
-  const all = moduleInt32ArrayCandidates(
-    mod,
-    new Set(marking.readers.keys()),
-    new Set([...(marking.mod.int32ArrayCandidates ?? [])].filter((key) => kept.has(key))),
-    redirected,
-  );
+  const proposed = marking.mod.int32ArrayCandidates ?? [];
+  // When every proposed candidate survived, re-running candidate discovery
+  // under `keep = proposed` produces the exact same `marking.candidates`.
+  const all = proposed.every((key) => kept.has(key))
+    ? marking.candidates
+    : moduleInt32ArrayCandidates(
+        mod,
+        new Set(marking.readers.keys()),
+        new Set(proposed.filter((key) => kept.has(key))),
+        redirected,
+        nodes,
+      );
   const keys = new Set<string>();
   for (let i = 0; i < mod.functions.length; i++) {
     const fn = mod.functions[i]!;

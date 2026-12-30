@@ -1,6 +1,6 @@
 import { BOOL, F64, STRING, typeEquals, VOID } from "./ir.js";
 import type { IrExpr, IrFunction, IrLocal, IrModule, IrStmt, IrType, SrcLoc } from "./ir.js";
-import { everyStmtList, transformStmtList } from "./traverse.js";
+import { everyStmtList, transformStmtList, withStructureSharing } from "./traverse.js";
 
 /** A run of rows is built by a loop when it has more rows than one batch of
  * array values holds (the backend stores up to 64 and makes one call): a
@@ -369,21 +369,23 @@ function rollFunction(fn: IrFunction): IrFunction {
     return id;
   };
   let rolledAny = false;
-  const body = transformStmtList(fn.body, {
-    stmt: (s) => s,
-    expr: (e) => {
-      const table = tableOf(e);
-      if (table === null) return e;
-      const found = runs(table.items, table.rolls);
-      if (found.length === 0) return e;
-      // Every item from the first run on is added by a statement, which a
-      // declared record field cannot be.
-      if (table.items.slice(found[0]!.start).some((item) => item.length === 0)) return e;
-      rolledAny = true;
-      serial++;
-      return rollTable(table, found, local);
-    },
-  });
+  const body = withStructureSharing(() =>
+    transformStmtList(fn.body, {
+      stmt: (s) => s,
+      expr: (e) => {
+        const table = tableOf(e);
+        if (table === null) return e;
+        const found = runs(table.items, table.rolls);
+        if (found.length === 0) return e;
+        // Every item from the first run on is added by a statement, which a
+        // declared record field cannot be.
+        if (table.items.slice(found[0]!.start).some((item) => item.length === 0)) return e;
+        rolledAny = true;
+        serial++;
+        return rollTable(table, found, local);
+      },
+    }),
+  );
   if (!rolledAny) return fn;
   return { ...fn, locals: [...fn.locals, ...locals], body };
 }

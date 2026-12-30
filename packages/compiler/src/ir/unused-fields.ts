@@ -21,12 +21,37 @@
  * afterwards. Library builds keep their layout: an embedder reads it
  * across the boundary. */
 import type { IrClassDef, IrExpr, IrFunction, IrModule, IrStmt, IrType } from "./ir.js";
-import { everyModuleNode, everyStmtList, transformStmtList } from "./traverse.js";
+import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "./node-index.js";
+import { everyModuleNode, transformStmtList, withStructureSharing } from "./traverse.js";
+
+const UNUSED_FIELD_KINDS: readonly IrNodeKind[] = [
+  "fieldSet",
+  "fieldGet",
+  "fieldIncDec",
+  "new",
+  "classRef",
+  "instanceOf",
+  "virtualCall",
+  "caughtTest",
+  "caughtCheck",
+  "jsonStringify",
+  "libCall",
+  "intrinsic",
+  "unionDisc",
+  "dynFrom",
+  "dynCheck",
+  "dynHasKey",
+  "dynKeyGet",
+];
+
+const CALL_KINDS: readonly IrNodeKind[] = ["call"];
 
 /** Type ids named by the module's slots and contracts. */
-export function dropUnusedClassFields(mod: IrModule): IrModule {
+export function dropUnusedClassFields(mod: IrModule, nodes?: IrNodeIndex): IrModule {
   if (mod.lib || !mod.classes?.length) return mod;
   const classes = new Map(mod.classes.map((cls) => [cls.name, cls]));
+  const recordsById = new Map((mod.records ?? []).map((entry) => [entry.id, entry]));
+  const unionsById = new Map((mod.unions ?? []).map((entry) => [entry.id, entry]));
   const children = new Map<string, string[]>();
   for (const cls of mod.classes)
     if (cls.base !== undefined) {
@@ -34,25 +59,6 @@ export function dropUnusedClassFields(mod: IrModule): IrModule {
       if (list === undefined) children.set(cls.base, [cls.name]);
       else list.push(cls.name);
     }
-
-  // A class no function touches is dead layout: keeping it costs an
-  // executable nothing (the linker drops it) and keeps emitter-level
-  // modules (IR contracts, tests) describing the layouts they declare.
-  const referenced = new Set<string>();
-  for (const fn of mod.functions)
-    everyStmtList(fn.body as IrStmt[], {
-      stmt: (stmt) => {
-        if (stmt.kind === "fieldSet") referenced.add(stmt.className);
-        return true;
-      },
-      expr: (expr) => {
-        if ("className" in expr && typeof expr.className === "string")
-          referenced.add(expr.className);
-        if (expr.kind === "virtualCall")
-          for (const target of expr.targets ?? []) referenced.add(target);
-        return true;
-      },
-    });
 
   // An instance whose own properties serialize observes every field:
   // JSON.stringify and the enumeration consumers walk them, and a toJSON -
@@ -106,12 +112,12 @@ export function dropUnusedClassFields(mod: IrModule): IrModule {
         observeType(type.value, seen);
         break;
       case "record": {
-        const shape = mod.records?.find((entry) => entry.id === type.shapeId);
+        const shape = recordsById.get(type.shapeId);
         for (const field of shape?.fields ?? []) observeType(field.type, seen);
         break;
       }
       case "union": {
-        const union = mod.unions?.find((entry) => entry.id === type.unionId);
+        const union = unionsById.get(type.unionId);
         for (const arm of union?.arms ?? []) observeType(arm, seen);
         break;
       }
@@ -129,54 +135,118 @@ export function dropUnusedClassFields(mod: IrModule): IrModule {
         break;
     }
   };
-  for (const fn of mod.functions)
-    everyStmtList(fn.body as IrStmt[], {
-      stmt: () => true,
-      expr: (expr) => {
-        if (expr.kind === "jsonStringify") observeType(expr.value.type, new Set());
-        else if (isEnumerationConsumer(expr))
-          for (const arg of enumerationArgs(expr)) observeType(arg.type, new Set());
-        return true;
-      },
-    });
 
-  const dropped = new Map<string, Set<string>>();
+  // Single fused walk collecting class references, enumeration-observed types,
+  // field reads/writes, per-class fieldSet owners, and escaped classes.
+  const referenced = new Set<string>();
+  const escapedClasses = new Set<string>();
   const fieldSets = new Set<string>();
   const fieldGets = new Map<string, number>();
+  const fieldSetFnsByClass = new Map<string, Set<IrFunction>>();
   const noteRead = (className: string, field: string): void => {
     fieldGets.set(key(className, field), (fieldGets.get(key(className, field)) ?? 0) + 1);
   };
-  for (const fn of mod.functions)
-    everyStmtList(fn.body as IrStmt[], {
-      stmt: (stmt) => {
+  const scan = nodes?.scan(UNUSED_FIELD_KINDS);
+  for (const fn of mod.functions) {
+    eachNodeOfKinds(fn, scan, (node, statement) => {
+      if (statement) {
+        const stmt = node as IrStmt;
         if (stmt.kind === "fieldSet") {
+          referenced.add(stmt.className);
           fieldSets.add(key(stmt.className, stmt.field));
           // The store is dropped with the field, so neither the receiver
           // nor the value may evaluate anything.
           if (!pureValue(stmt.value) || !pureValue(stmt.obj))
             fieldSets.add(key(stmt.className, `!${stmt.field}`));
+          let fns = fieldSetFnsByClass.get(stmt.className);
+          if (fns === undefined) {
+            fns = new Set();
+            fieldSetFnsByClass.set(stmt.className, fns);
+          }
+          fns.add(fn);
         }
-        return true;
-      },
-      expr: (expr) => {
-        if (expr.kind === "fieldGet" || expr.kind === "fieldIncDec")
+        return;
+      }
+      const expr = node as IrExpr;
+      switch (expr.kind) {
+        case "fieldGet":
+        case "fieldIncDec":
+          referenced.add(expr.className);
           noteRead(expr.className, expr.field);
-        // A discriminant read over a union of classes/prototypes reads
-        // each class arm's slot; the shared-field projection names the
-        // field on the union, not on any one class.
-        if (expr.kind === "unionDisc") {
-          const union = mod.unions?.find((entry) => entry.id === expr.unionId);
+          break;
+        case "new":
+        case "classRef":
+        case "instanceOf":
+        case "caughtCheck":
+          referenced.add(expr.className);
+          break;
+        case "caughtTest":
+          if (expr.className !== undefined) referenced.add(expr.className);
+          break;
+        case "virtualCall":
+          referenced.add(expr.className);
+          for (const target of expr.targets ?? []) referenced.add(target);
+          break;
+        case "jsonStringify":
+          observeType(expr.value.type, new Set());
+          if (expr.value.type.kind === "object") escapedClasses.add(expr.value.type.className);
+          break;
+        case "libCall":
+        case "intrinsic":
+          if (isEnumerationConsumer(expr)) {
+            for (const arg of expr.args) {
+              observeType(arg.type, new Set());
+              if (arg.type.kind === "object") escapedClasses.add(arg.type.className);
+            }
+          }
+          break;
+        case "unionDisc": {
+          // A discriminant read over a union of classes/prototypes reads
+          // each class arm's slot; the shared-field projection names the
+          // field on the union, not on any one class.
+          const union = unionsById.get(expr.unionId);
           for (const arm of union?.arms ?? []) {
             if (arm.kind !== "object") continue;
-            const cls = mod.classes?.find((entry) => entry.name === arm.className);
+            const cls = classes.get(arm.className);
             if (cls?.fields.some((field) => field.name === expr.field))
               noteRead(arm.className, expr.field);
           }
+          break;
+        }
+        case "dynFrom":
+        case "dynCheck":
+        case "dynHasKey":
+        case "dynKeyGet":
+          if (expr.value.type.kind === "object") escapedClasses.add(expr.value.type.className);
+          break;
+        default:
+          break;
+      }
+    });
+  }
+
+  // Lazily check once whether any function calls a `%dyn.class` helper
+  // (which causes any public hierarchy to escape). Only scanned if an unread
+  // public field passes every other check.
+  let anyDynClassCall: boolean | undefined;
+  const hasDynClassCall = (): boolean => {
+    if (anyDynClassCall !== undefined) return anyDynClassCall;
+    anyDynClassCall = false;
+    const callScan = nodes?.scan(CALL_KINDS);
+    for (const fn of mod.functions) {
+      eachNodeOfKinds(fn, callScan, (node, statement) => {
+        if (!statement && node.kind === "call" && String(node.callee).includes("%dyn.class")) {
+          anyDynClassCall = true;
+          return false;
         }
         return true;
-      },
-    });
+      });
+      if (anyDynClassCall) break;
+    }
+    return anyDynClassCall;
+  };
 
+  const dropped = new Map<string, Set<string>>();
   for (const cls of mod.classes) {
     // Runtime-provided classes (the built-in Error hierarchy) keep their
     // layout: the runtime allocates and reads it.
@@ -185,7 +255,28 @@ export function dropUnusedClassFields(mod: IrModule): IrModule {
     const baseCount = cls.base === undefined ? 0 : (classes.get(cls.base)?.fields.length ?? 0);
     const subtree = subtreeOf(cls.name, children);
     if (!subtree.some((name) => referenced.has(name))) continue;
-    const subtreeSet = new Set(subtree);
+    let subtreeEscaped: boolean | undefined;
+    const escapes = (): boolean => {
+      if (subtreeEscaped !== undefined) return subtreeEscaped;
+      for (const name of subtree) {
+        const entry = classes.get(name);
+        if (
+          entry !== undefined &&
+          (entry.tracksOwnFields ||
+            entry.prototypeDataHelper !== undefined ||
+            entry.instancePrototypeHelper !== undefined)
+        ) {
+          subtreeEscaped = true;
+          return true;
+        }
+        if (escapedClasses.has(name)) {
+          subtreeEscaped = true;
+          return true;
+        }
+      }
+      subtreeEscaped = hasDynClassCall();
+      return subtreeEscaped;
+    };
     for (let i = baseCount; i < cls.fields.length; i++) {
       const field = cls.fields[i]!;
       // The runtime finds a toJSON by name.
@@ -204,7 +295,7 @@ export function dropUnusedClassFields(mod: IrModule): IrModule {
       if (subtree.some((name) => fieldGets.has(key(name, field.name)))) continue;
       if (subtree.some((name) => fieldSets.has(key(name, `!${field.name}`)))) continue;
       const privateField = field.name.startsWith("#");
-      if (!privateField && hierarchyEscapes(subtreeSet, subtree, mod)) continue;
+      if (!privateField && escapes()) continue;
       const set = dropped.get(cls.name);
       if (set === undefined) dropped.set(cls.name, new Set([field.name]));
       else set.add(field.name);
@@ -213,8 +304,14 @@ export function dropUnusedClassFields(mod: IrModule): IrModule {
   if (dropped.size === 0) return mod;
 
   const affected = new Set<string>();
-  for (const name of dropped.keys())
-    for (const member of subtreeOf(name, children)) affected.add(member);
+  const fnsToRewrite = new Set<IrFunction>();
+  for (const name of dropped.keys()) {
+    for (const member of subtreeOf(name, children)) {
+      affected.add(member);
+      const owners = fieldSetFnsByClass.get(member);
+      if (owners !== undefined) for (const fn of owners) fnsToRewrite.add(fn);
+    }
+  }
 
   const classesOut = mod.classes.map((cls): IrClassDef => {
     if (!affected.has(cls.name)) return cls;
@@ -229,23 +326,29 @@ export function dropUnusedClassFields(mod: IrModule): IrModule {
     return { ...cls, fields: cls.fields.filter((field) => !own.has(field.name)) };
   });
 
-  const functions = mod.functions.map((fn): IrFunction => {
-    let changed = false;
-    const body = transformStmtList(fn.body, {
-      stmt: (stmt): IrStmt => {
-        if (
-          stmt.kind === "fieldSet" &&
-          droppedClass(stmt.className, stmt.field, dropped, classes, affected)
-        ) {
-          changed = true;
-          return { kind: "block", body: [], loc: stmt.loc };
-        }
-        return stmt;
-      },
-      expr: (expr) => expr,
-    });
-    return changed ? { ...fn, body } : fn;
-  });
+  const functions =
+    fnsToRewrite.size === 0
+      ? mod.functions
+      : withStructureSharing(() =>
+          mod.functions.map((fn): IrFunction => {
+            if (!fnsToRewrite.has(fn)) return fn;
+            let changed = false;
+            const body = transformStmtList(fn.body, {
+              stmt: (stmt): IrStmt => {
+                if (
+                  stmt.kind === "fieldSet" &&
+                  droppedClass(stmt.className, stmt.field, dropped, classes, affected)
+                ) {
+                  changed = true;
+                  return { kind: "block", body: [], loc: stmt.loc };
+                }
+                return stmt;
+              },
+              expr: (expr) => expr,
+            });
+            return changed ? { ...fn, body } : fn;
+          }),
+        );
 
   const contracts = mod.contracts;
   const fieldsOut = contracts?.int32Fields?.filter((entry) => !droppedFieldNamed(entry, dropped));
@@ -259,7 +362,7 @@ export function dropUnusedClassFields(mod: IrModule): IrModule {
           contracts: fieldsOut === undefined ? contracts : { ...contracts, int32Fields: fieldsOut },
         }),
   };
-  return pruneTypes(affected, dropped, next);
+  return pruneTypes(affected, dropped, next, recordsById, unionsById);
 }
 
 /** Whether the class or an ancestor is an Array subclass: its layout
@@ -341,58 +444,6 @@ function pureValue(value: IrExpr): boolean {
   }
 }
 
-/** Whether an instance of the hierarchy can show its own enumerable
- * properties to code that did not name them. */
-function hierarchyEscapes(
-  subtree: ReadonlySet<string>,
-  names: readonly string[],
-  mod: IrModule,
-): boolean {
-  for (const name of names) {
-    const cls = mod.classes?.find((entry) => entry.name === name);
-    if (cls === undefined) continue;
-    if (
-      cls.tracksOwnFields ||
-      cls.prototypeDataHelper !== undefined ||
-      cls.instancePrototypeHelper !== undefined
-    )
-      return true;
-  }
-  let escaped = false;
-  const isHierarchy = (type: IrType | undefined): boolean =>
-    type !== undefined && type.kind === "object" && subtree.has(type.className);
-  for (const fn of mod.functions) {
-    everyStmtList(fn.body as IrStmt[], {
-      stmt: () => !escaped,
-      expr: (expr) => {
-        if (escaped) return false;
-        if ((expr.kind === "dynFrom" || expr.kind === "dynCheck") && isHierarchy(expr.value.type))
-          escaped = true;
-        else if (expr.kind === "call" && String(expr.callee).includes("%dyn.class")) escaped = true;
-        else if (expr.kind === "jsonStringify" && isHierarchy(expr.value.type)) escaped = true;
-        else if (
-          (expr.kind === "dynHasKey" || expr.kind === "dynKeyGet") &&
-          isHierarchy(expr.value.type)
-        )
-          escaped = true;
-        else if (
-          enumerationArgs(expr).some((arg) => isHierarchy(arg.type)) &&
-          isEnumerationConsumer(expr)
-        )
-          escaped = true;
-        return !escaped;
-      },
-    });
-    if (escaped) break;
-  }
-  return escaped;
-}
-
-/** The arguments a named boundary reads (empty for other expressions). */
-function enumerationArgs(expr: IrExpr): readonly IrExpr[] {
-  return expr.kind === "libCall" || expr.kind === "intrinsic" ? expr.args : [];
-}
-
 /** Named boundaries that enumerate, copy or inspect an object's own
  * properties. */
 function isEnumerationConsumer(expr: IrExpr): boolean {
@@ -442,6 +493,8 @@ function pruneTypes(
   _affected: Set<string>,
   _dropped: Map<string, Set<string>>,
   mod: IrModule,
+  recordsById: ReadonlyMap<string, NonNullable<IrModule["records"]>[number]>,
+  unionsById: ReadonlyMap<string, NonNullable<IrModule["unions"]>[number]>,
 ): IrModule {
   const reachableRecords = new Set<string>();
   const reachableUnions = new Set<string>();
@@ -507,7 +560,7 @@ function pruneTypes(
       case "record":
         if (!reachableRecords.has(type.shapeId)) {
           reachableRecords.add(type.shapeId);
-          const shape = mod.records?.find((entry) => entry.id === type.shapeId);
+          const shape = recordsById.get(type.shapeId);
           for (const field of shape?.fields ?? []) note(field.type);
           note(shape?.indexValue);
         }
@@ -515,7 +568,7 @@ function pruneTypes(
       case "union":
         if (!reachableUnions.has(type.unionId)) {
           reachableUnions.add(type.unionId);
-          const union = mod.unions?.find((entry) => entry.id === type.unionId);
+          const union = unionsById.get(type.unionId);
           for (const arm of union?.arms ?? []) note(arm);
         }
         break;

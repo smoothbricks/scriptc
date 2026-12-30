@@ -1,15 +1,17 @@
-import type { IrFunction, IrGlobal, IrModule, IrStmt } from "./ir.js";
+import type { IrExpr, IrFunction, IrGlobal, IrModule, IrStmt } from "./ir.js";
 import { namedOutsideFunctions } from "./named-outside-functions.js";
 import {
   eachNodeOfKinds,
   type IrNodeIndex,
   type IrNodeKind,
   LOCAL_BINDING_KINDS,
+  lacksNode,
 } from "./node-index.js";
-import { everyStmtList, transformStmtList } from "./traverse.js";
+import { everyStmtList, transformStmtList, withStructureSharing } from "./traverse.js";
 
 /** The nodes that name a binding. */
 const BINDING_KINDS: readonly IrNodeKind[] = [...LOCAL_BINDING_KINDS, "varRef"];
+const CALL_KINDS: readonly IrNodeKind[] = ["call"];
 
 /** Drops module constants nothing reads, and the module initializers that
  * only guarded them.
@@ -38,14 +40,22 @@ export function dropUnusedConstantGlobals(mod: IrModule, nodes?: IrNodeIndex): I
 
   const reads = new Set<string>();
   const stores = new Map<string, boolean>();
+  const writers = new Map<string, Set<IrFunction>>();
   const scan = nodes?.scan(BINDING_KINDS);
   for (const fn of mod.functions)
     eachNodeOfKinds(fn, scan, (node) => {
       if (node.kind === "varRef") {
         if (candidates.has(node.localId)) reads.add(node.localId);
       } else if (node.kind === "assign" || node.kind === "varDecl") {
-        if (candidates.has(node.localId))
+        if (candidates.has(node.localId)) {
           stores.set(node.localId, (stores.get(node.localId) ?? true) && literalStore(node));
+          let fns = writers.get(node.localId);
+          if (fns === undefined) {
+            fns = new Set();
+            writers.set(node.localId, fns);
+          }
+          fns.add(fn);
+        }
       }
     });
 
@@ -56,14 +66,22 @@ export function dropUnusedConstantGlobals(mod: IrModule, nodes?: IrNodeIndex): I
   const dropped = new Set(unnamed.filter((id) => !named.has(id)));
   if (dropped.size === 0) return mod;
 
+  const affectedFns = new Set<IrFunction>();
+  for (const id of dropped) {
+    const fns = writers.get(id);
+    if (fns !== undefined) for (const fn of fns) affectedFns.add(fn);
+  }
   const prune = (stmt: IrStmt): IrStmt =>
     (stmt.kind === "assign" || stmt.kind === "varDecl") && dropped.has(stmt.localId)
       ? { kind: "block", body: [], loc: stmt.loc }
       : stmt;
-  let functions = mod.functions.map((fn): IrFunction => {
-    if (!mentions(fn.body, dropped)) return fn;
-    return { ...fn, body: transformStmtList(fn.body, { stmt: prune, expr: (e) => e }) };
-  });
+  let functions = withStructureSharing(() =>
+    mod.functions.map((fn): IrFunction => {
+      if (!affectedFns.has(fn)) return fn;
+      const body = transformStmtList(fn.body, { stmt: prune, expr: (e) => e });
+      return body === fn.body ? fn : { ...fn, body };
+    }),
+  );
 
   const emptyInits = emptyInitializers(functions);
   const guards = new Set<string>();
@@ -73,21 +91,25 @@ export function dropUnusedConstantGlobals(mod: IrModule, nodes?: IrNodeIndex): I
     if (guard !== null) guards.add(guard);
   }
   if (emptyInits.size > 0) {
-    functions = functions
-      .filter((fn) => !emptyInits.has(fn.name))
-      .map((fn): IrFunction => {
-        if (!mentionsCall(fn.body, emptyInits)) return fn;
-        return {
-          ...fn,
-          body: transformStmtList(fn.body, {
+    const callScan = nodes?.scan(CALL_KINDS);
+    const callsEmptyInit = (node: IrExpr | IrStmt): boolean =>
+      node.kind === "call" && emptyInits.has(node.callee);
+    functions = withStructureSharing(() =>
+      functions
+        .filter((fn) => !emptyInits.has(fn.name))
+        .map((fn): IrFunction => {
+          if (lacksNode(fn, callScan, callsEmptyInit)) return fn;
+          if (nodes?.nodeCount(fn) === undefined && !mentionsCall(fn.body, emptyInits)) return fn;
+          const body = transformStmtList(fn.body, {
             stmt: (s): IrStmt =>
               s.kind === "exprStmt" && s.expr.kind === "call" && emptyInits.has(s.expr.callee)
                 ? { kind: "block", body: [], loc: s.loc }
                 : s,
             expr: (e) => e,
-          }),
-        };
-      });
+          });
+          return body === fn.body ? fn : { ...fn, body };
+        }),
+    );
   }
 
   const globals = mod.globals.filter((g) => !dropped.has(g.id) && !guards.has(g.id));
@@ -100,28 +122,6 @@ function literalStore(store: IrStmt & { kind: "assign" | "varDecl" }): boolean {
   const value = store.kind === "assign" ? store.value : store.init;
   if (value === null) return true;
   return value.kind === "numLit" || value.kind === "boolLit" || value.kind === "strLit";
-}
-
-/** Whether a statement list names a dropped global. */
-function mentions(body: readonly IrStmt[], dropped: ReadonlySet<string>): boolean {
-  let found = false;
-  everyStmtList(body as IrStmt[], {
-    stmt: (stmt) => {
-      if ((stmt.kind === "assign" || stmt.kind === "varDecl") && dropped.has(stmt.localId)) {
-        found = true;
-        return false;
-      }
-      return true;
-    },
-    expr: (expr) => {
-      if (expr.kind === "varRef" && dropped.has(expr.localId)) {
-        found = true;
-        return false;
-      }
-      return true;
-    },
-  });
-  return found;
 }
 
 /** Whether a statement list calls one of `names`. */

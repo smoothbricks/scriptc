@@ -8,7 +8,67 @@ import {
   type IrFunction,
   type IrStmt,
 } from "../../ir/ir.js";
+import { eachNodeOfKinds, type IrNodeIndex, lacksKinds } from "../../ir/node-index.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "../../ir/traverse.js";
+
+/** Expression and statement kinds that always preserve edges and add no
+ * callee dependencies (no call/virtualCall). */
+const ALWAYS_PRESERVING_KINDS: ReadonlySet<string> = new Set([
+  "numLit",
+  "boolLit",
+  "strLit",
+  "unitLit",
+  "constCell",
+  "varRef",
+  "bin",
+  "unary",
+  "incDec",
+  "toBool",
+  "logical",
+  "nullish",
+  "ternary",
+  "seqExpr",
+  "fieldGet",
+  "recordGet",
+  "unionNarrow",
+  "unionIsTag",
+  "unionWrap",
+  "unionRetype",
+  "arrayRetype",
+  "downcast",
+  "upcast",
+  "instanceOf",
+  "strConcat",
+  "strEq",
+  "strCmp",
+  "arrayGet",
+  "arrayHas",
+  "arrayState",
+  "unionEq",
+  "unionFuncEq",
+  "dynScalarEq",
+  "caughtTest",
+  "caughtNarrow",
+  "caughtCheck",
+  "classRef",
+  "optChain",
+  "chainRecv",
+  "varDecl",
+  "exprStmt",
+  "return",
+  "throw",
+  "runtimeFence",
+  "if",
+  "for",
+  "forOf",
+  "while",
+  "doWhile",
+  "block",
+  "switch",
+  "break",
+  "continue",
+  "bytesSet",
+]);
 import { borrowsStringInputs } from "./string-lifetimes.js";
 import { borrowsMapReadInputs } from "./map-read-lifetimes.js";
 import { byteNumberAccess } from "../../ir/byte-numbers.js";
@@ -251,6 +311,7 @@ export class ReferenceEffects {
     functions: ReadonlyMap<string, IrFunction>,
     private readonly intrinsicCall: (call: Call) => boolean,
     classes?: readonly IrClassDef[],
+    nodes?: IrNodeIndex,
   ) {
     this.virtualTargets = classes ? new VirtualTargets(classes) : null;
     const callers = new Map<string, Set<string>>();
@@ -262,33 +323,48 @@ export class ReferenceEffects {
       incoming.add(caller);
       return true;
     };
+    const checkScan = nodes?.scanExcept(ALWAYS_PRESERVING_KINDS);
     for (const fn of functions.values()) {
+      if (fn.async || fn.generator || fn.captures || fn.classCaptures) {
+        unsafe.push(fn.name);
+        continue;
+      }
+      if (lacksKinds(fn, checkScan)) {
+        this.functions.add(fn.name);
+        continue;
+      }
       // Rebinding a callee's unboxed local cannot replace the caller's
       // owner. The same write in a later caller operand still must reject
       // borrowing, so these facts apply only while summarizing this body.
       const privateLocals = new Set(
         fn.locals.filter((local) => !local.boxed).map((local) => local.id),
       );
-      const safe =
-        !fn.async &&
-        !fn.generator &&
-        !fn.captures &&
-        !fn.classCaptures &&
-        everyStmtList(fn.body, {
-          stmt: (stmt) => statementPreservesEdges(stmt, privateLocals),
-          expr: (e) =>
-            expressionPreservesEdges(
-              e,
-              (call) => intrinsicCall(call) || dependOn(call.callee, fn.name),
-              privateLocals,
-              // Every reachable implementation must preserve edges; the
-              // dispatch itself passes owned arguments that callees release.
-              (call) =>
-                this.virtualTargets
-                  ?.targets(call.className, call.method)
-                  ?.every((target) => dependOn(target, fn.name)) ?? false,
-            ),
-        });
+      let safe = true;
+      eachNodeOfKinds(fn, checkScan, (node, statement) => {
+        if (statement) {
+          if (!statementPreservesEdges(node as IrStmt, privateLocals)) {
+            safe = false;
+            return false;
+          }
+          return true;
+        }
+        const ok = expressionPreservesEdges(
+          node as IrExpr,
+          (call) => intrinsicCall(call) || dependOn(call.callee, fn.name),
+          privateLocals,
+          // Every reachable implementation must preserve edges; the
+          // dispatch itself passes owned arguments that callees release.
+          (call) =>
+            this.virtualTargets
+              ?.targets(call.className, call.method)
+              ?.every((target) => dependOn(target, fn.name)) ?? false,
+        );
+        if (!ok) {
+          safe = false;
+          return false;
+        }
+        return true;
+      });
       if (safe) this.functions.add(fn.name);
       else unsafe.push(fn.name);
     }

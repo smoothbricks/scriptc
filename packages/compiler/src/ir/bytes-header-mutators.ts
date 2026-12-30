@@ -10,8 +10,11 @@
  * mutable. Pure hot loops in the same module keep `!invariant.load`, header
  * hoisting, loop versioning, and bounds proofs intact. */
 import type { IrExpr, IrModule, IrStmt } from "./ir.js";
+import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "./node-index.js";
 import { everyStmtList } from "./traverse.js";
 import { VirtualTargets } from "./virtual-targets.js";
+
+const EXTERNAL_MUTATION_KINDS: readonly IrNodeKind[] = ["intrinsic", "libCall"];
 
 const LEAF_LIB_CALL_PREFIXES: readonly string[] = [
   "math.",
@@ -159,23 +162,23 @@ const PURE_NON_REENTRANT_EXPR_KINDS: ReadonlySet<IrExpr["kind"]> = new Set<IrExp
 /** Fast cached check for whether any function in `mod` directly mutates
  * external byte-view headers (`experimental.updateExternalBytesView` or
  * `posix.munmapShared`, which detaches the mmap root and derived views). */
-export function hasExternalBytesViewMutation(mod: IrModule): boolean {
+export function hasExternalBytesViewMutation(mod: IrModule, nodes?: IrNodeIndex): boolean {
   const cached = externalMutationCache.get(mod);
   if (cached !== undefined) return cached;
   let found = false;
+  const scan = nodes?.scan(EXTERNAL_MUTATION_KINDS);
   for (const fn of mod.functions) {
-    everyStmtList(fn.body, {
-      expr: (e) => {
-        if (
-          (e.kind === "intrinsic" && e.name === "experimental.updateExternalBytesView") ||
-          (e.kind === "libCall" && e.fn === "posix.munmapShared")
-        ) {
-          found = true;
-          return false;
-        }
-        return !found;
-      },
-      stmt: () => !found,
+    eachNodeOfKinds(fn, scan, (node, statement) => {
+      if (statement) return true;
+      const e = node as IrExpr;
+      if (
+        (e.kind === "intrinsic" && e.name === "experimental.updateExternalBytesView") ||
+        (e.kind === "libCall" && e.fn === "posix.munmapShared")
+      ) {
+        found = true;
+        return false;
+      }
+      return true;
     });
     if (found) break;
   }
@@ -185,13 +188,13 @@ export function hasExternalBytesViewMutation(mod: IrModule): boolean {
 
 /** Computes the cached set of function names in `mod` that may observe or cause
  * a `ScrBytes` header (`data` pointer or `len`) mutation during their execution. */
-export function findBytesHeaderMutators(mod: IrModule): ReadonlySet<string> {
+export function findBytesHeaderMutators(mod: IrModule, nodes?: IrNodeIndex): ReadonlySet<string> {
   if (mod.bytesHeadersMutable === true) {
     return new Set(mod.functions.map((fn) => fn.name));
   }
   const cached = mutatorsCache.get(mod);
   if (cached !== undefined) return cached;
-  if (!hasExternalBytesViewMutation(mod)) {
+  if (!hasExternalBytesViewMutation(mod, nodes)) {
     const empty: ReadonlySet<string> = new Set();
     mutatorsCache.set(mod, empty);
     return empty;

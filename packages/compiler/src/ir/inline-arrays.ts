@@ -33,14 +33,35 @@ import type {
   SrcLoc,
 } from "./ir.js";
 import {
+  eachNodeOfKinds,
+  type IrKindScan,
+  type IrNodeIndex,
+  type IrNodeKind,
+  lacksKinds,
+} from "./node-index.js";
+import {
   everyExprChild,
   everyStmtChild,
   everyStmtList,
   everyTypeChild,
   transformExpr,
   transformStmtList,
+  withStructureSharing,
 } from "./traverse.js";
 import { NORMALIZE, inlineArrayViewIssue } from "./inline-array-views.js";
+
+const OTHER_USES_KINDS: readonly IrNodeKind[] = [
+  "classRef",
+  "libCall",
+  "intrinsic",
+  "dynFrom",
+  "caughtToDyn",
+  "fieldIncDec",
+  "bin",
+  "fieldSet",
+];
+
+const INLINE_READ_KINDS: readonly IrNodeKind[] = ["varDecl", "new", "call"];
 
 /** A class whose instances may hold an inline array field. */
 export interface InlineArrayClass {
@@ -91,6 +112,7 @@ export const NO_INLINE_ARRAYS: InlineArrayPlan = {
 export function planInlineArrays(
   mod: IrModule,
   compactElem: (className: string) => boolean,
+  nodes?: IrNodeIndex,
 ): InlineArrayPlan {
   const entries = mod.contracts?.inlineArrays ?? [];
   if (entries.length === 0) return NO_INLINE_ARRAYS;
@@ -109,6 +131,7 @@ export function planInlineArrays(
   const planned = new Map<string, InlineArrayClass>();
   const rejected: InlineArrayRejection[] = [];
   const viewed = new Set<IrExpr>();
+  const otherScan = nodes?.scan(OTHER_USES_KINDS);
   for (const entry of entries) {
     const at = entry.indexOf("\0");
     const declaringClass = entry.slice(0, at);
@@ -169,7 +192,8 @@ export function planInlineArrays(
       }
       lengthParams.set(name, param);
     }
-    const other = reason === null ? otherUses(mod, members, field, declaringClass, viewed) : null;
+    const other =
+      reason === null ? otherUses(mod, members, field, declaringClass, viewed, otherScan) : null;
     if (reason !== null || other !== null) {
       reject(reason ?? other!.reason, other?.loc, other?.ordinary);
       continue;
@@ -281,6 +305,7 @@ function otherUses(
   field: string,
   declaringClass: string,
   viewed: Set<IrExpr>,
+  scan: IrKindScan | undefined,
 ): { reason: string; loc?: SrcLoc; ordinary?: true } | null {
   const reaches = holdersOf(mod, members, declaringClass);
   // A boxed function exposes only its results: its arguments come back
@@ -295,37 +320,10 @@ function otherUses(
   const readOnly = new Set<IrExpr>();
   for (const fn of mod.functions) {
     const isDeclaringCtor = fn.name === `%${declaringClass}.constructor`;
-    everyStmtList(fn.body, {
-      expr: (e) => {
-        if (reason !== null) return false;
-        if (e.kind === "classRef" && members.has(e.className))
-          reason = `${e.className} is used as a value`;
-        else if (
-          (e.kind === "libCall" && (readsArguments(e) || e.fn === "worker.new")) ||
-          (e.kind === "intrinsic" &&
-            (e.name.startsWith("console.") || e.name === "threads.publish"))
-        )
-          for (const a of e.args) readOnly.add(a);
-        else if (
-          (e.kind === "dynFrom" || e.kind === "caughtToDyn") &&
-          !readOnly.has(e) &&
-          boxesHolder(e.value.type)
-        ) {
-          // Normalization reboxes the instance its argument holds.
-          if (fn.name !== NORMALIZE) boxings.add(e);
-        } else if (e.kind === "fieldIncDec" && e.field === field && members.has(e.className))
-          reason = "the field is written outside the constructor";
-        else if (
-          e.kind === "bin" &&
-          (e.op === "===" || e.op === "!==") &&
-          (readsField(e.left, members, field) || readsField(e.right, members, field))
-        )
-          reason =
-            "the field is compared by identity, and each read of the field may give another array (compare a copy made with slice(), or compare the elements)";
-        return reason === null;
-      },
-      stmt: (s) => {
-        if (reason !== null) return false;
+    eachNodeOfKinds(fn, scan, (node, statement) => {
+      if (reason !== null) return false;
+      if (statement) {
+        const s = node as IrStmt;
         if (
           s.kind === "fieldSet" &&
           s.field === field &&
@@ -334,7 +332,32 @@ function otherUses(
         )
           reason = "the field is written outside the constructor";
         return reason === null;
-      },
+      }
+      const e = node as IrExpr;
+      if (e.kind === "classRef" && members.has(e.className))
+        reason = `${e.className} is used as a value`;
+      else if (
+        (e.kind === "libCall" && (readsArguments(e) || e.fn === "worker.new")) ||
+        (e.kind === "intrinsic" && (e.name.startsWith("console.") || e.name === "threads.publish"))
+      )
+        for (const a of e.args) readOnly.add(a);
+      else if (
+        (e.kind === "dynFrom" || e.kind === "caughtToDyn") &&
+        !readOnly.has(e) &&
+        boxesHolder(e.value.type)
+      ) {
+        // Normalization reboxes the instance its argument holds.
+        if (fn.name !== NORMALIZE) boxings.add(e);
+      } else if (e.kind === "fieldIncDec" && e.field === field && members.has(e.className))
+        reason = "the field is written outside the constructor";
+      else if (
+        e.kind === "bin" &&
+        (e.op === "===" || e.op === "!==") &&
+        (readsField(e.left, members, field) || readsField(e.right, members, field))
+      )
+        reason =
+          "the field is compared by identity, and each read of the field may give another array (compare a copy made with slice(), or compare the elements)";
+      return reason === null;
     });
     if (reason !== null) return { reason };
   }
@@ -422,16 +445,24 @@ function readsField(e: IrExpr, members: ReadonlySet<string>, field: string): boo
 
 /** Prepares the reads and constructions of planned classes (see the module
  * comment). Returns the module itself when nothing changes. */
-export function inlineArrayReads(mod: IrModule, plan: InlineArrayPlan): IrModule {
+export function inlineArrayReads(
+  mod: IrModule,
+  plan: InlineArrayPlan,
+  nodes?: IrNodeIndex,
+): IrModule {
   if (plan.classes.size === 0) return mod;
   const readers = new Map<string, IrFunction>();
   for (const fn of mod.functions) if (fn.name.startsWith(INDEX_READER)) readers.set(fn.name, fn);
+  const scan = nodes?.scan(INLINE_READ_KINDS);
   let changed = false;
-  const functions = mod.functions.map((fn) => {
-    const next = rewriteFunction(fn, plan, readers);
-    if (next !== fn) changed = true;
-    return next;
-  });
+  const functions = withStructureSharing(() =>
+    mod.functions.map((fn) => {
+      if (lacksKinds(fn, scan)) return fn;
+      const next = rewriteFunction(fn, plan, readers, scan);
+      if (next !== fn) changed = true;
+      return next;
+    }),
+  );
   return changed ? { ...mod, functions } : mod;
 }
 
@@ -521,6 +552,7 @@ function rewriteFunction(
   fn: IrFunction,
   plan: InlineArrayPlan,
   readers: ReadonlyMap<string, IrFunction>,
+  scan: IrKindScan | undefined,
 ): IrFunction {
   const locals = new Map<string, IrLocal>();
   for (const l of fn.locals) locals.set(l.id, l);
@@ -534,9 +566,11 @@ function rewriteFunction(
     const local = locals.get(id);
     return local !== undefined && !local.mutable && local.boxed !== true;
   };
-  everyStmtList(fn.body, {
-    expr: () => true,
-    stmt: (s) => {
+  let needsNew = false;
+  let hasReaderCall = false;
+  eachNodeOfKinds(fn, scan, (node, statement) => {
+    if (statement) {
+      const s = node as IrStmt;
       if (s.kind === "varDecl") {
         declared.set(s.localId, (declared.get(s.localId) ?? 0) + 1);
         if (s.init !== null && immutable(s.localId)) {
@@ -544,8 +578,11 @@ function rewriteFunction(
           else if (s.init.kind === "varRef") copyOf.set(s.localId, s.init.localId);
         }
       }
-      return true;
-    },
+    } else {
+      const e = node as IrExpr;
+      if (e.kind === "new" && !needsNew && newNeedsLocals(e, plan)) needsNew = true;
+      else if (e.kind === "call" && !hasReaderCall && readers.has(e.callee)) hasReaderCall = true;
+    }
   });
   for (const id of [...aliasDecl.keys()]) if (declared.get(id) !== 1) aliasDecl.delete(id);
   const isAlias = (id: string): boolean => aliasDecl.has(id) || copyOf.has(id);
@@ -610,10 +647,6 @@ function rewriteFunction(
     for (let source = copyOf.get(at); source !== undefined; source = copyOf.get(at)) at = source;
     return at;
   };
-  const needsNew = !everyStmtList(fn.body, {
-    expr: (e) => !(e.kind === "new" && newNeedsLocals(e, plan)),
-    stmt: () => true,
-  });
   // An element reader applied to an alias, or to a read of the field off a
   // local, reads the instance.
   const readsInline = (e: IrExpr): e is IrExpr & { kind: "call" } =>
@@ -622,7 +655,16 @@ function rewriteFunction(
     e.args.length === 2 &&
     ((e.args[0]!.kind === "varRef" && isAlias(e.args[0]!.localId)) ||
       (isInlineFieldRead(e.args[0]!, plan) && e.args[0]!.obj.kind === "varRef"));
-  const needsReads = !everyStmtList(fn.body, { expr: (e) => !readsInline(e), stmt: () => true });
+  let needsReads = false;
+  if (hasReaderCall) {
+    eachNodeOfKinds(fn, scan, (node, statement) => {
+      if (!statement && readsInline(node as IrExpr)) {
+        needsReads = true;
+        return false;
+      }
+      return true;
+    });
+  }
   if (aliasDecl.size === 0 && !needsNew && !needsReads) return fn;
   const newLocals: IrLocal[] = [];
   let counter = 0;

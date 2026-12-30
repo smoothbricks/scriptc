@@ -32,7 +32,7 @@ import { isStdlibGlobal } from "./surfaces.js";
 import type { IrExpr, IrFunction, IrLibFn, IrStmt, IrType, SrcLoc } from "../../ir/ir.js";
 import { DYN, F64, STRING, VOID } from "../../ir/ir.js";
 import { moduleUsesChildProcess } from "../../ir/runtime-features.js";
-import { everyStmt, transformStmtList } from "../../ir/traverse.js";
+import { everyStmtList, transformStmtList } from "../../ir/traverse.js";
 import { tryLowerExpression } from "./expressions/try-lower-expression.js";
 import { ENTRY_NAME, type Lowerer } from "./lowerer.js";
 import type { FunctionCensus } from "./function-census.js";
@@ -1458,23 +1458,24 @@ function functionsUseChildProcess(functions: IrFunction[]): boolean {
  * in both tiers, so a write onto one is an ordinary dynamic write that names
  * no handle class: the handle census cannot see it, and a program that uses
  * fetch installs the table for the classes it can reach. */
-function functionsUseFetch(functions: IrFunction[]): boolean {
+function functionsUseFetch(functions: IrFunction[], census: FunctionCensus): boolean {
   // The one signal moduleUsesFetch reads for fetch is a libCall whose name
   // starts with "fetch.", so the walk stops at the first one. The generated
   // class helpers (`%dyn.class.*`) hold the compiler's own property and
   // reflection code, never a program call.
   let found = false;
-  const expr = (node: IrExpr): boolean => {
-    if (node.kind === "libCall" && node.fn.startsWith("fetch.")) found = true;
-    return !found;
+  const visitor = {
+    expr: (node: IrExpr): boolean => {
+      if (node.kind === "libCall" && node.fn.startsWith("fetch.")) found = true;
+      return !found;
+    },
+    stmt: (): boolean => !found,
   };
-  const stmt = (): boolean => !found;
   for (const fn of functions) {
     if (fn.name.startsWith("%dyn.class.")) continue;
-    for (const statement of fn.body) {
-      everyStmt(statement, { expr, stmt });
-      if (found) return true;
-    }
+    if (!census.hasExpr(fn, "libCall")) continue;
+    everyStmtList(fn.body, visitor);
+    if (found) return true;
   }
   return false;
 }
@@ -1499,7 +1500,7 @@ export function applyHandleProperties(
     functionsUseChildProcess(functions);
   // A fetch value's expando writes are untyped, so the census above cannot
   // see them: any program that uses fetch asks for the table.
-  const handle = programAddsHandleProperties(lowerer) || functionsUseFetch(functions);
+  const handle = programAddsHandleProperties(lowerer) || functionsUseFetch(functions, census);
   const installed = handle || programDeletesHandleProperties(lowerer);
   if (!child && !installed) return;
   const renames = new Map<IrLibFn, IrLibFn>(child ? RENAMES : []);
@@ -1508,7 +1509,7 @@ export function applyHandleProperties(
   if (handle) renames.set("dyn.defineProps", "handle.propsDefineProps");
   // A node the IR shares at several places is renamed once.
   const calls = new Set<IrExpr & { kind: "libCall" }>();
-  for (const fn of functions) {
+  if (renames.size > 0) {
     let renamed = false;
     const visitor = {
       expr: (e: IrExpr): boolean => {
@@ -1520,10 +1521,14 @@ export function applyHandleProperties(
       },
       stmt: (): boolean => true,
     };
-    for (const s of fn.body) everyStmt(s, visitor);
-    // The rename below changes a libCall's entry point inside a statement
-    // list that stays the same array.
-    if (renamed) census.forget(fn);
+    for (const fn of functions) {
+      if (!census.hasExpr(fn, "libCall")) continue;
+      renamed = false;
+      everyStmtList(fn.body, visitor);
+      // The rename below changes a libCall's entry point inside a statement
+      // list that stays the same array.
+      if (renamed) census.forget(fn);
+    }
   }
   for (const call of calls) (call as { fn: IrLibFn }).fn = renames.get(call.fn)!;
   const main = functions.find((fn) => fn.name === ENTRY_NAME);
@@ -1556,8 +1561,9 @@ export function applyHandleProperties(
       loc,
     });
     main.body.unshift(...prologue);
+    census.forget(main);
   }
-  guardHandleConsumers(lowerer, functions);
+  guardHandleConsumers(lowerer, functions, census);
 }
 
 /** Whether a type holds a typed handle anywhere the dyn copy of the value
@@ -1594,8 +1600,24 @@ function containsHandleKind(lowerer: Lowerer, type: IrType): boolean {
  * refuse a value whose graph holds one: a dynamic argument passes through
  * handle.propsGuard, and a typed argument keeps its typed lowering with a
  * handle.propsCheck on a copy of the value first. */
-function guardHandleConsumers(lowerer: Lowerer, functions: IrFunction[]): void {
+function guardHandleConsumers(
+  lowerer: Lowerer,
+  functions: IrFunction[],
+  census: FunctionCensus,
+): void {
+  const isGuarded = (expr: IrExpr): boolean =>
+    (expr.kind === "libCall" && GUARDED_CONSUMERS.has(expr.fn)) ||
+    (expr.kind === "intrinsic" &&
+      (expr.name === "console.log" ||
+        expr.name === "console.error" ||
+        expr.name === "console.trace"));
   for (const fn of functions) {
+    if (!census.hasExpr(fn, "libCall") && !census.hasExpr(fn, "intrinsic")) continue;
+    const hasNone = everyStmtList(fn.body, {
+      expr: (expr) => !isGuarded(expr),
+      stmt: () => true,
+    });
+    if (hasNone) continue;
     const guarded = (arg: IrExpr, fnName: string): IrExpr => {
       if (arg.type.kind === "dyn" || (arg.type.kind === "array" && arg.type.elem.kind === "dyn")) {
         return {

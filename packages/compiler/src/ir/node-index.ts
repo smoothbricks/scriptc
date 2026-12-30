@@ -53,6 +53,17 @@ export class IrNodeIndex {
   private readonly scans = new Map<object, IrKindScan>();
   /** By kind code: 1 for statement kinds. */
   private readonly statements = new Uint8Array(256);
+  /** Compact CSR index of node positions grouped by kind code.
+   * kindPositions[kindStarts[c] .. kindStarts[c + 1] - 1] lists every index
+   * `i` where `codes[i] === c`, in strictly ascending (walk) order. */
+  private readonly kindStarts: Int32Array;
+  private readonly kindPositions: Int32Array;
+  /** Reusable k-way merge scratch buffers (guarded by `merging` for re-entrancy). */
+  private merging = false;
+  private readonly mergeLo = new Int32Array(8);
+  private readonly mergeLim = new Int32Array(8);
+  private readonly mergePos = new Int32Array(8);
+  private readonly mergeCode = new Uint8Array(8);
 
   /** With `previous`, an index of an earlier module, the functions both
    * modules hold take the nodes `previous` recorded for them instead of
@@ -127,6 +138,30 @@ export class IrNodeIndex {
     this.present = present;
     for (const [kind, code] of this.kindCodes)
       if (statementKinds.has(kind)) this.statements[code] = 1;
+    const total = nodes.length;
+    const kindCount = this.kindCodes.size;
+    const counts = new Int32Array(kindCount);
+    for (let i = 0; i < total; i++) {
+      const c = codes[i]!;
+      counts[c] = counts[c]! + 1;
+    }
+    const kindStarts = new Int32Array(kindCount + 1);
+    let offset = 0;
+    for (let c = 0; c < kindCount; c++) {
+      kindStarts[c] = offset;
+      offset += counts[c]!;
+      counts[c] = kindStarts[c]!;
+    }
+    kindStarts[kindCount] = offset;
+    const kindPositions = new Int32Array(total);
+    for (let i = 0; i < total; i++) {
+      const c = codes[i]!;
+      const at = counts[c]!;
+      counts[c] = at + 1;
+      kindPositions[at] = i;
+    }
+    this.kindStarts = kindStarts;
+    this.kindPositions = kindPositions;
   }
 
   /** Every type object the typed module traversal (everyModuleNode)
@@ -240,11 +275,14 @@ export class IrNodeIndex {
   private scanOf(key: object, codes: readonly number[]): IrKindScan {
     const table = new Uint8Array(256);
     const words = new Uint32Array(8);
+    const unique: number[] = [];
     for (const code of codes) {
+      if (table[code] !== 0) continue;
       table[code] = 1;
       words[code >>> 5]! |= 1 << (code & 31);
+      unique.push(code);
     }
-    const scan = { index: this, table, words };
+    const scan: IrKindScan = { index: this, table, words, codeList: unique };
     this.scans.set(key, scan);
     return scan;
   }
@@ -262,13 +300,129 @@ export class IrNodeIndex {
   visit(fn: IrFunction, scan: IrKindScan, note: IrNodeNote): boolean {
     const f = this.functionIndex.get(fn);
     if (f === undefined) return false;
+    const pBase = f * 8;
+    const present = this.present;
+    const words = scan.words;
     let any = 0;
-    for (let w = 0; w < 8; w++) any |= this.present[f * 8 + w]! & scan.words[w]!;
+    for (let w = 0; w < 8; w++) any |= present[pBase + w]! & words[w]!;
     if (any === 0) return true;
-    const { nodes, codes, statements } = this;
-    const table = scan.table;
+    const start = this.starts[f]!;
     const end = this.starts[f + 1]!;
-    for (let i = this.starts[f]!; i < end; i++) {
+    const fnLen = end - start;
+    const codeList = scan.codeList;
+    const nCodes = codeList.length;
+    const { nodes, statements } = this;
+    // Use CSR kind-position binary search when the function is large enough
+    // that jumping directly to matching kind positions beats scanning codes[].
+    if (fnLen > 24 && nCodes <= 24) {
+      const { kindStarts, kindPositions } = this;
+      if (nCodes === 1) {
+        const c = codeList[0]!;
+        const isStmt = statements[c] !== 0;
+        const kEnd = kindStarts[c + 1]!;
+        for (let lo = lowerBound(kindPositions, kindStarts[c]!, kEnd, start); lo < kEnd; lo++) {
+          const pos = kindPositions[lo]!;
+          if (pos >= end) break;
+          if (note(nodes[pos]!, isStmt) === false) break;
+        }
+        return true;
+      }
+      // Count how many of the scan's codes are actually present in this function.
+      let activeCount = 0;
+      let firstCode = 0;
+      let secondCode = 0;
+      for (let j = 0; j < nCodes; j++) {
+        const c = codeList[j]!;
+        if ((present[pBase + (c >>> 5)]! & (1 << (c & 31))) !== 0) {
+          if (activeCount === 0) firstCode = c;
+          else if (activeCount === 1) secondCode = c;
+          activeCount++;
+          if (activeCount > 8) break;
+        }
+      }
+      if (activeCount === 1) {
+        const isStmt = statements[firstCode] !== 0;
+        const kEnd = kindStarts[firstCode + 1]!;
+        for (
+          let lo = lowerBound(kindPositions, kindStarts[firstCode]!, kEnd, start);
+          lo < kEnd;
+          lo++
+        ) {
+          const pos = kindPositions[lo]!;
+          if (pos >= end) break;
+          if (note(nodes[pos]!, isStmt) === false) break;
+        }
+        return true;
+      }
+      if (activeCount === 2 && fnLen > 48) {
+        const isStmt0 = statements[firstCode] !== 0;
+        const isStmt1 = statements[secondCode] !== 0;
+        const lim0 = kindStarts[firstCode + 1]!;
+        const lim1 = kindStarts[secondCode + 1]!;
+        let lo0 = lowerBound(kindPositions, kindStarts[firstCode]!, lim0, start);
+        let lo1 = lowerBound(kindPositions, kindStarts[secondCode]!, lim1, start);
+        let pos0 = lo0 < lim0 ? kindPositions[lo0]! : end;
+        let pos1 = lo1 < lim1 ? kindPositions[lo1]! : end;
+        while (pos0 < end || pos1 < end) {
+          if (pos0 < pos1) {
+            const p = pos0;
+            lo0++;
+            pos0 = lo0 < lim0 ? kindPositions[lo0]! : end;
+            if (note(nodes[p]!, isStmt0) === false) break;
+          } else {
+            const p = pos1;
+            lo1++;
+            pos1 = lo1 < lim1 ? kindPositions[lo1]! : end;
+            if (note(nodes[p]!, isStmt1) === false) break;
+          }
+        }
+        return true;
+      }
+      if (activeCount <= 8 && fnLen > activeCount * 24) {
+        const reentrant = this.merging;
+        const mLo = reentrant ? new Int32Array(activeCount) : this.mergeLo;
+        const mLim = reentrant ? new Int32Array(activeCount) : this.mergeLim;
+        const mPos = reentrant ? new Int32Array(activeCount) : this.mergePos;
+        const mCode = reentrant ? new Uint8Array(activeCount) : this.mergeCode;
+        if (!reentrant) this.merging = true;
+        try {
+          let k = 0;
+          for (let j = 0; j < nCodes; j++) {
+            const c = codeList[j]!;
+            if ((present[pBase + (c >>> 5)]! & (1 << (c & 31))) === 0) continue;
+            const lim = kindStarts[c + 1]!;
+            const lo = lowerBound(kindPositions, kindStarts[c]!, lim, start);
+            mCode[k] = c;
+            mLo[k] = lo;
+            mLim[k] = lim;
+            mPos[k] = lo < lim ? kindPositions[lo]! : end;
+            k++;
+          }
+          for (;;) {
+            let best = 0;
+            let bestPos = mPos[0]!;
+            for (let j = 1; j < k; j++) {
+              const p = mPos[j]!;
+              if (p < bestPos) {
+                bestPos = p;
+                best = j;
+              }
+            }
+            if (bestPos >= end) break;
+            const nextLo = mLo[best]! + 1;
+            mLo[best] = nextLo;
+            mPos[best] = nextLo < mLim[best]! ? kindPositions[nextLo]! : end;
+            if (note(nodes[bestPos]!, statements[mCode[best]!] !== 0) === false) break;
+          }
+        } finally {
+          if (!reentrant) this.merging = false;
+        }
+        return true;
+      }
+    }
+    const codes = this.codes;
+    const table = scan.table;
+    for (let i = start; i < end; i++) {
       const code = codes[i]!;
       if (table[code] !== 0 && note(nodes[i]!, statements[code] !== 0) === false) break;
     }
@@ -284,6 +438,16 @@ export class IrNodeIndex {
   }
 }
 
+/** First index in `[lo, hi)` where `arr[idx] >= target`, or `hi`. */
+function lowerBound(arr: Int32Array, lo: number, hi: number, target: number): number {
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid]! < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 /** Receives a node and whether it is a statement; false stops the visit. */
 export type IrNodeNote = (node: IrExpr | IrStmt, statement: boolean) => boolean | void;
 
@@ -292,6 +456,7 @@ export interface IrKindScan {
   readonly index: IrNodeIndex;
   readonly table: Uint8Array;
   readonly words: Uint32Array;
+  readonly codeList: readonly number[];
 }
 
 /** Calls `note` for the nodes of `fn` in walk order (everyStmtList's)

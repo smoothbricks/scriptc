@@ -1695,6 +1695,10 @@ const KINDS_LAMBDA_OR_FN = new Set<ts.SyntaxKind>([
   ts.SyntaxKind.FunctionDeclaration,
 ]);
 const KINDS_BINARY = new Set<ts.SyntaxKind>([ts.SyntaxKind.BinaryExpression]);
+const KINDS_CALL_OR_BINARY = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.CallExpression,
+  ts.SyntaxKind.BinaryExpression,
+]);
 const KINDS_DATE_JSON = new Set<ts.SyntaxKind>([
   ts.SyntaxKind.BinaryExpression,
   ts.SyntaxKind.VariableDeclaration,
@@ -1715,7 +1719,7 @@ const KINDS_CONVERSIONS = new Set<ts.SyntaxKind>([
   ts.SyntaxKind.ArrayLiteralExpression,
   ts.SyntaxKind.ArrowFunction,
 ]);
-const KINDS_FLOW_CONVERSIONS = new Set<ts.SyntaxKind>([
+const KINDS_NATIVE_VIEWS = new Set<ts.SyntaxKind>([
   ...KINDS_CONVERSIONS,
   ts.SyntaxKind.ThrowStatement,
   ts.SyntaxKind.ShorthandPropertyAssignment,
@@ -12820,71 +12824,76 @@ export class Lowerer {
    * set (lower-classes.ts), so it is computed before the program collects
    * its classes. Checked JavaScript keeps its checker errors. */
   analyzeJsWidenedFields(parts: FileParts[]): void {
+    const walkKinds = this.admittedOpinions.length > 0 ? KINDS_CALL_OR_BINARY : KINDS_BINARY;
     for (const { sf } of parts) {
       if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
       if (this.checkedJsFile(sf)) continue;
-      ts.walkPreorder(sf, (node) => {
-        // An element appended to a JSDoc-typed array field that preflight
-        // admitted outside the element type (TS2739, jsArrayFieldAppend):
-        // the field holds what the program appends to it.
-        if (
-          ts.isCallExpression(node) &&
-          this.admittedOpinions.length > 0 &&
-          node.arguments.nodes.some((argument) => this.opinionAtNode(argument, 2739))
-        ) {
-          const owner = jsArrayFieldAppendOwner(this.checker, node);
-          if (owner !== undefined) this.markJsWidenedField(owner.decl, owner.name);
-          return undefined;
-        }
-        if (
-          !ts.isBinaryExpression(node) ||
-          !jsStoresWrittenValue(node.operatorToken.kind) ||
-          !ts.isPropertyAccessExpression(node.left) ||
-          !ts.isIdentifier(node.left.name)
-        )
-          return undefined;
-        const field = this.checker.getSymbolAtLocation(node.left.name);
-        if (!field) return undefined;
-        // A write through a JavaScript setter of a value outside the
-        // setter's JSDoc parameter type: the value reaches the setter as
-        // Node passes it, and the getter can answer it back.
-        const setter = field.declarations.find(
-          (decl): decl is ts.SetAccessorDeclaration =>
-            ts.isSetAccessorDeclaration(decl) &&
-            isJsSourceFileName(ts.getSourceFileOfNode(decl).fileName),
-        );
-        const setterParameter = setter?.parameters.nodes[0];
-        if (setter !== undefined && setterParameter !== undefined) {
-          if (setter.parameters.nodes.length !== 1 || this.jsWidenedAccessors.has(setter))
-            return undefined;
-          const declared = this.checker.getTypeAtLocation(setterParameter);
+      ts.walkPreorder(
+        sf,
+        (node) => {
+          // An element appended to a JSDoc-typed array field that preflight
+          // admitted outside the element type (TS2739, jsArrayFieldAppend):
+          // the field holds what the program appends to it.
           if (
-            jsTypeIsTyped(declared) &&
-            (this.jsStorageHoldsForeignValues(this.mapTypeOf(declared)) ||
-              this.jsAnnotationIsAdvisory(ts.getSourceFileOfNode(node))) &&
+            ts.isCallExpression(node) &&
+            this.admittedOpinions.length > 0 &&
+            node.arguments.nodes.some((argument) => this.opinionAtNode(argument, 2739))
+          ) {
+            const owner = jsArrayFieldAppendOwner(this.checker, node);
+            if (owner !== undefined) this.markJsWidenedField(owner.decl, owner.name);
+            return undefined;
+          }
+          if (
+            !ts.isBinaryExpression(node) ||
+            !jsStoresWrittenValue(node.operatorToken.kind) ||
+            !ts.isPropertyAccessExpression(node.left) ||
+            !ts.isIdentifier(node.left.name)
+          )
+            return undefined;
+          const field = this.checker.getSymbolAtLocation(node.left.name);
+          if (!field) return undefined;
+          // A write through a JavaScript setter of a value outside the
+          // setter's JSDoc parameter type: the value reaches the setter as
+          // Node passes it, and the getter can answer it back.
+          const setter = field.declarations.find(
+            (decl): decl is ts.SetAccessorDeclaration =>
+              ts.isSetAccessorDeclaration(decl) &&
+              isJsSourceFileName(ts.getSourceFileOfNode(decl).fileName),
+          );
+          const setterParameter = setter?.parameters.nodes[0];
+          if (setter !== undefined && setterParameter !== undefined) {
+            if (setter.parameters.nodes.length !== 1 || this.jsWidenedAccessors.has(setter))
+              return undefined;
+            const declared = this.checker.getTypeAtLocation(setterParameter);
+            if (
+              jsTypeIsTyped(declared) &&
+              (this.jsStorageHoldsForeignValues(this.mapTypeOf(declared)) ||
+                this.jsAnnotationIsAdvisory(ts.getSourceFileOfNode(node))) &&
+              !this.jsParsedDataKeepsStorage(declared, node.right) &&
+              !jsValueFits(this.checker, declared, this.checker.getTypeAtLocation(node.right))
+            )
+              this.widenJsAccessorPair(field);
+            return undefined;
+          }
+          const owner = jsFieldDeclaringClass(field);
+          if (owner === undefined || this.jsFieldWidened(owner, node.left.name.text))
+            return undefined;
+          const declared = this.checker.getTypeOfSymbol(field);
+          if (!jsTypeIsTyped(declared)) return undefined;
+          if (
+            !this.jsStorageHoldsForeignValues(this.mapTypeOf(declared)) &&
+            !this.jsAnnotationIsAdvisory(ts.getSourceFileOfNode(node))
+          )
+            return undefined;
+          if (
             !this.jsParsedDataKeepsStorage(declared, node.right) &&
             !jsValueFits(this.checker, declared, this.checker.getTypeAtLocation(node.right))
           )
-            this.widenJsAccessorPair(field);
+            this.markJsWidenedField(owner, node.left.name.text);
           return undefined;
-        }
-        const owner = jsFieldDeclaringClass(field);
-        if (owner === undefined || this.jsFieldWidened(owner, node.left.name.text))
-          return undefined;
-        const declared = this.checker.getTypeOfSymbol(field);
-        if (!jsTypeIsTyped(declared)) return undefined;
-        if (
-          !this.jsStorageHoldsForeignValues(this.mapTypeOf(declared)) &&
-          !this.jsAnnotationIsAdvisory(ts.getSourceFileOfNode(node))
-        )
-          return undefined;
-        if (
-          !this.jsParsedDataKeepsStorage(declared, node.right) &&
-          !jsValueFits(this.checker, declared, this.checker.getTypeAtLocation(node.right))
-        )
-          this.markJsWidenedField(owner, node.left.name.text);
-        return undefined;
-      });
+        },
+        walkKinds,
+      );
     }
   }
 
@@ -16040,20 +16049,30 @@ export class Lowerer {
       panicSafe(() => {
         if (!ts.isCallExpression(node)) return false;
         const callee = withoutParenthesesAssertionsNonNull(node.expression);
-        if (ts.isIdentifier(callee))
-          return [...readerFunctions].some((name) => this.isStdlibGlobal(callee, name));
+        const hasAliases = this.stdlibGlobalAliases.size > 0;
+        if (ts.isIdentifier(callee)) {
+          if (!hasAliases && !readerFunctions.has(callee.text)) return false;
+          const global = stdlibGlobalNameOf(this, callee);
+          return global !== null && readerFunctions.has(global);
+        }
         if (!ts.isPropertyAccessExpression(callee)) return false;
         const member = callee.name.text;
-        for (const [global, members] of readerGlobals) {
-          if (!this.isStdlibGlobal(callee.expression, global)) continue;
-          if (members !== null && !members.has(member)) return false;
-          if (global !== "JSON") return true;
-          const replacer = node.arguments.nodes[1];
-          return (
-            replacer === undefined ||
-            ts.isArrayLiteralExpression(withoutParenthesesAssertionsNonNull(replacer)) ||
-            withoutParenthesesAssertionsNonNull(replacer).kind === ts.SyntaxKind.NullKeyword
-          );
+        const recv = withoutParenthesesAssertionsNonNull(callee.expression);
+        const recvCouldBeReaderGlobal =
+          hasAliases || !ts.isIdentifier(recv) || readerGlobals.has(recv.text);
+        if (recvCouldBeReaderGlobal) {
+          const global = stdlibGlobalNameOf(this, callee.expression);
+          if (global !== null && readerGlobals.has(global)) {
+            const members = readerGlobals.get(global)!;
+            if (members !== null && !members.has(member)) return false;
+            if (global !== "JSON") return true;
+            const replacer = node.arguments.nodes[1];
+            return (
+              replacer === undefined ||
+              ts.isArrayLiteralExpression(withoutParenthesesAssertionsNonNull(replacer)) ||
+              withoutParenthesesAssertionsNonNull(replacer).kind === ts.SyntaxKind.NullKeyword
+            );
+          }
         }
         if (!utilReaders.has(member)) return false;
         const declaration = this.checker.getResolvedSignature(node)?.declaration;
@@ -16112,6 +16131,68 @@ export class Lowerer {
         if (from === null) keys.add("*");
         else collect(mapped(from));
       };
+      const flowNodes: ts.Node[] = [];
+      const typed: ts.Node[] = [];
+      const contextual: ts.Node[] = [];
+      for (const sf of sourceFiles)
+        ts.walkPreorder(
+          sf,
+          (node) => {
+            if (ts.isAsExpression(node) || ts.isTypeAssertion(node)) {
+              flowNodes.push(node);
+              typed.push(node);
+            } else if (ts.isVariableDeclaration(node) && node.type && node.initializer) {
+              flowNodes.push(node);
+              typed.push(node.name);
+            } else if (initializedBinding(node)) {
+              flowNodes.push(node);
+              typed.push(node.name ?? node);
+            } else if (
+              ts.isBinaryExpression(node) &&
+              assignmentOperators.has(node.operatorToken.kind)
+            ) {
+              flowNodes.push(node);
+              typed.push(node.left);
+            } else if (ts.isReturnStatement(node) && node.expression) {
+              flowNodes.push(node);
+              contextual.push(node.expression);
+            } else if (ts.isYieldExpression(node) && node.expression) {
+              flowNodes.push(node);
+              contextual.push(node.expression);
+            } else if (ts.isThrowStatement(node)) {
+              flowNodes.push(node);
+              typed.push(node.expression);
+            } else if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+              const args = node.arguments?.nodes;
+              if (args !== undefined && args.length > 0) {
+                flowNodes.push(node);
+                for (const arg of args) contextual.push(arg);
+              }
+            } else if (ts.isPropertyAssignment(node)) {
+              flowNodes.push(node);
+              contextual.push(node.initializer);
+            } else if (ts.isShorthandPropertyAssignment(node)) {
+              flowNodes.push(node);
+              contextual.push(node.name);
+            } else if (ts.isArrayLiteralExpression(node)) {
+              let hasElem = false;
+              for (const element of node.elements.nodes) {
+                if (!ts.isSpreadElement(element) && !ts.isOmittedExpression(element)) {
+                  hasElem = true;
+                  contextual.push(element);
+                }
+              }
+              if (hasElem) flowNodes.push(node);
+            } else if (ts.isArrowFunction(node) && !ts.isBlock(node.body)) {
+              flowNodes.push(node);
+              contextual.push(node.body);
+            }
+            return undefined;
+          },
+          KINDS_NATIVE_VIEWS,
+        );
+      if (typed.length > 0) this.checker.prefetchClassCollection(typed, []);
+      if (contextual.length > 0) this.checker.prefetchContextualTypes(contextual);
       const visit = (node: ts.Node): void => {
         if (ts.isAsExpression(node) || ts.isTypeAssertion(node))
           flow(node.expression, typeOrNull(node));
@@ -16142,16 +16223,10 @@ export class Lowerer {
         } else if (ts.isArrowFunction(node) && !ts.isBlock(node.body))
           flow(node.body as ts.Expression, contextualOrNull(node.body as ts.Expression));
       };
-      for (const sf of sourceFiles)
-        ts.walkPreorder(
-          sf,
-          (node) => {
-            // A checker panic hides this conversion: any array.
-            if (!panicSafe(() => (visit(node), true), false)) keys.add("*");
-            return undefined;
-          },
-          KINDS_FLOW_CONVERSIONS,
-        );
+      for (const node of flowNodes) {
+        // A checker panic hides this conversion: any array.
+        if (!panicSafe(() => (visit(node), true), false)) keys.add("*");
+      }
       return keys;
     };
     // A receiver typed `any`, `unknown` or an array of either can be a live
@@ -18426,7 +18501,9 @@ export class Lowerer {
     this.timedPass("planArrayRetypeViews", () => {
       planArrayRetypeViews(this, functions);
     });
-    this.timedPass("viewObservedRecordCopies", () => viewObservedRecordCopies(this, functions));
+    this.timedPass("viewObservedRecordCopies", () =>
+      viewObservedRecordCopies(this, functions, census),
+    );
     this.timedPass("applyHandleProperties", () => applyHandleProperties(this, functions, census));
     this.timedPass("adoptIslandThenables", () => adoptIslandThenables(this, functions, census));
     this.timedPass("shareIslandProcessState", () =>
@@ -19884,7 +19961,10 @@ export class Lowerer {
               nodeIslandsKey: () => this.nodeIslandsReuseKey(),
               loweringKey: () => stored.key,
               ...(this.provenFacts?.fileIdentity !== undefined
-                ? { fileFactsKey: (sf: ts.SourceFile) => this.provenFacts!.fileIdentity!(sf.fileName, sf.text) }
+                ? {
+                    fileFactsKey: (sf: ts.SourceFile) =>
+                      this.provenFacts!.fileIdentity!(sf.fileName, sf.text),
+                  }
                 : {}),
             },
           );
@@ -31087,9 +31167,7 @@ export class Lowerer {
   checkedBuiltinValue(expr: IrExpr): IrExpr {
     const checked =
       expr.kind === "closure" ? this.builtinCheckedValues.get(expr.fnName) : undefined;
-    return checked
-      ? checkedNativeCallableValue(this, checked.fn, checked.display, expr.loc)
-      : expr;
+    return checked ? checkedNativeCallableValue(this, checked.fn, checked.display, expr.loc) : expr;
   }
 
   /** The name and length a builtin function's adapter boxes under: the ones
