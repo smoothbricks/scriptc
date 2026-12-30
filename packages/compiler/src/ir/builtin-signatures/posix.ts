@@ -98,6 +98,7 @@ export const posixSignatures = defineLibFnSignatures({
   "posix.monotonicNs": { argTypes: [], result: BIGINT_T },
   "posix.pwriteSync": { argTypes: [F64, BYTES_U8, F64, F64, BIGINT_T], result: F64 },
   "posix.fsyncRaw": { argTypes: [F64, F64], result: F64 },
+  "posix.mmapReadOnly": { argTypes: [STRING], result: BYTES_U8 },
   "posix.renameNoReplaceRaw": { argTypes: [STRING, STRING], result: F64 },
   "posix.cloneFileRaw": { argTypes: [STRING, STRING], result: F64 },
   "posix.openatRaw": { argTypes: [F64, STRING, F64, F64], result: F64 },

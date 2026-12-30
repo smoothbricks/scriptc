@@ -86,6 +86,7 @@ export const posixNeverThrow: readonly IrLibFn[] = [
   "posix.monotonicNs",
   "posix.pwriteSync",
   "posix.fsyncRaw",
+  "posix.mmapReadOnly",
   "posix.renameNoReplaceRaw",
   "posix.cloneFileRaw",
   "posix.openatRaw",

@@ -1555,6 +1555,7 @@ export const BOUNDED_BIGINT_LIB_CALLS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
  * interface method. */
 export const BOUNDED_POSIX_LIB_CALLS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "posix.fsyncRaw",
+  "posix.mmapReadOnly",
   "posix.unlinkatRaw",
   "posix.mkdiratRaw",
   "posix.openatRaw",
