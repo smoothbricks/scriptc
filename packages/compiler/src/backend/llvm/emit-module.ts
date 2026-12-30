@@ -614,9 +614,18 @@ function nameSitesByOwner(
   fnDefs: TextPart[],
   spill?: (text: string) => TextPart,
 ): Map<string, string> {
+  if (
+    emitter.jsIcSiteCount === 0 &&
+    emitter.jsGroupCount === 0 &&
+    emitter.dynReadIcSites === 0
+  ) {
+    return new Map();
+  }
   const owner = new Map<string, number>();
   const usesOf: (SiteUse[] | undefined)[] = [];
   fnDefs.forEach((part, index) => {
+    const fn = emitter.mod.functions[index];
+    if (fn !== undefined && !emitter.fnHasSite.has(fn.name)) return;
     const uses = siteUses(textOfPart(part));
     if (uses.length === 0) return;
     usesOf[index] = uses;

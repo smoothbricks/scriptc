@@ -462,6 +462,9 @@ export interface BorrowTs7ProgramOptions {
   /** Skip TypeScript `getGlobalDiagnostics` RPC calls (e.g. when the caller
    * already validated the program or requested `--no-check`). Default false. */
   readonly skipGlobalDiagnostics?: boolean;
+  /** Skip TypeScript `getSemanticDiagnostics` RPC calls during preflight when
+   * the caller already validated the program or requested `--no-check`. Default false. */
+  readonly skipSemanticDiagnostics?: boolean;
 }
 
 /** Read the caller's exact Program and Checker without opening a project or owning its lease. */
@@ -488,6 +491,7 @@ export function borrowTs7Program(
       undefined,
       session,
       options?.skipGlobalDiagnostics === true,
+      options?.skipSemanticDiagnostics === true,
     );
   } catch (error) {
     session.close();
@@ -527,6 +531,9 @@ export class Ts7Program {
     /** When true, skip `getGlobalDiagnostics` RPC calls on borrowed `--no-check`
      * or already-validated programs. */
     private readonly skipGlobalDiagnostics = false,
+    /** When true, skip `getSemanticDiagnostics` RPC calls on borrowed `--no-check`
+     * or already-validated programs. */
+    private readonly skipSemanticDiagnostics = false,
   ) {
     this.aliasMembers = host?.aliasMembers ?? new Map();
   }
@@ -606,7 +613,12 @@ export class Ts7Program {
   }
 
   getSemanticDiagnostics(sourceFile?: SourceFile): readonly Diagnostic[] {
+    if (this.skipSemanticDiagnostics) return [];
     return this.project.program.getSemanticDiagnostics(sourceFile?.fileName);
+  }
+
+  get skipsSemanticDiagnostics(): boolean {
+    return this.skipSemanticDiagnostics;
   }
 
   getSuggestionDiagnostics(sourceFile?: SourceFile): readonly Diagnostic[] {
@@ -741,6 +753,14 @@ export function getPreEmitDiagnostics(
 ): readonly Diagnostic[] {
   const config = program.getConfigFileParsingDiagnostics();
   const options = program.getProgramDiagnostics();
+  if (program.skipsSemanticDiagnostics) {
+    return [
+      ...config,
+      ...options,
+      ...program.getGlobalDiagnostics(),
+      ...program.getSyntacticDiagnostics(),
+    ];
+  }
   const all = program.getSourceFileNames();
   if (keep !== undefined) {
     const kept = all.filter((name) => keep(name));

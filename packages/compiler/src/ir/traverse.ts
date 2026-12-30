@@ -4,7 +4,13 @@ import type { IrExpr, IrModule, IrStmt, IrType, SrcLoc } from "./ir.js";
 // and an arrow function: the arrow would be a new closure at every visited
 // node, which the native compiler allocates and releases per node.
 
-function everyOf<T>(children: readonly T[], visit: (child: T) => boolean): boolean {
+function everyExprOf(children: readonly IrExpr[], visit: (child: IrExpr) => boolean): boolean {
+  const length = children.length;
+  for (let i = 0; i < length; i++) if (!visit(children[i]!)) return false;
+  return true;
+}
+
+function everyStmtOf(children: readonly IrStmt[], visit: (child: IrStmt) => boolean): boolean {
   const length = children.length;
   for (let i = 0; i < length; i++) if (!visit(children[i]!)) return false;
   return true;
@@ -60,33 +66,132 @@ export function withStructureSharing<T>(body: () => T): T {
  * holds a node of its input tree. kept2 to kept4 ask about that many
  * children. They are calls, and not comparisons in the caller, to keep the
  * caller's frame small; see mapExprChildren. */
-function kept<A>(a: A, wasA: A): boolean {
+function keptExpr(a: IrExpr | null | undefined, wasA: IrExpr | null | undefined): boolean {
   return shareUnchanged && a === wasA;
 }
 
-function kept2<A, B>(a: A, wasA: A, b: B, wasB: B): boolean {
+function keptExpr2(
+  a: IrExpr | null | undefined,
+  wasA: IrExpr | null | undefined,
+  b: IrExpr | null | undefined,
+  wasB: IrExpr | null | undefined,
+): boolean {
   return shareUnchanged && a === wasA && b === wasB;
 }
 
-function kept3<A, B, C>(a: A, wasA: A, b: B, wasB: B, c: C, wasC: C): boolean {
+function keptExpr3(
+  a: IrExpr | null | undefined,
+  wasA: IrExpr | null | undefined,
+  b: IrExpr | null | undefined,
+  wasB: IrExpr | null | undefined,
+  c: IrExpr | null | undefined,
+  wasC: IrExpr | null | undefined,
+): boolean {
   return shareUnchanged && a === wasA && b === wasB && c === wasC;
 }
 
-function kept4<A, B, C, D>(a: A, wasA: A, b: B, wasB: B, c: C, wasC: C, d: D, wasD: D): boolean {
-  return shareUnchanged && a === wasA && b === wasB && c === wasC && d === wasD;
+function keptExprList(a: readonly IrExpr[], wasA: readonly IrExpr[]): boolean {
+  return shareUnchanged && a === wasA;
+}
+
+function keptStmtList(a: readonly IrStmt[] | null, wasA: readonly IrStmt[] | null): boolean {
+  return shareUnchanged && a === wasA;
+}
+
+function keptExprAndList(
+  a: IrExpr,
+  wasA: IrExpr,
+  list: readonly IrExpr[],
+  wasList: readonly IrExpr[],
+): boolean {
+  return shareUnchanged && a === wasA && list === wasList;
+}
+
+function keptExpr2AndList(
+  a: IrExpr,
+  wasA: IrExpr,
+  b: IrExpr | undefined,
+  wasB: IrExpr | undefined,
+  list: readonly IrExpr[],
+  wasList: readonly IrExpr[],
+): boolean {
+  return shareUnchanged && a === wasA && b === wasB && list === wasList;
+}
+
+function keptExpr3AndList(
+  a: IrExpr,
+  wasA: IrExpr,
+  b: IrExpr | undefined,
+  wasB: IrExpr | undefined,
+  c: IrExpr | undefined,
+  wasC: IrExpr | undefined,
+  list: readonly IrExpr[],
+  wasList: readonly IrExpr[],
+): boolean {
+  return shareUnchanged && a === wasA && b === wasB && c === wasC && list === wasList;
+}
+
+function keptExprAndStmts(
+  a: IrExpr,
+  wasA: IrExpr,
+  block: readonly IrStmt[],
+  wasBlock: readonly IrStmt[],
+): boolean {
+  return shareUnchanged && a === wasA && block === wasBlock;
+}
+
+function keptExprAndStmts2(
+  a: IrExpr,
+  wasA: IrExpr,
+  block: readonly IrStmt[],
+  wasBlock: readonly IrStmt[],
+  block2: readonly IrStmt[] | null,
+  wasBlock2: readonly IrStmt[] | null,
+): boolean {
+  return shareUnchanged && a === wasA && block === wasBlock && block2 === wasBlock2;
+}
+
+function keptStmts3(
+  block: readonly IrStmt[],
+  wasBlock: readonly IrStmt[],
+  block2: readonly IrStmt[] | null,
+  wasBlock2: readonly IrStmt[] | null,
+  block3: readonly IrStmt[] | null,
+  wasBlock3: readonly IrStmt[] | null,
+): boolean {
+  return shareUnchanged && block === wasBlock && block2 === wasBlock2 && block3 === wasBlock3;
+}
+
+function keptFor(
+  first: IrStmt | null,
+  wasFirst: IrStmt | null,
+  cond: IrExpr | null,
+  wasCond: IrExpr | null,
+  last: IrStmt | null,
+  wasLast: IrStmt | null,
+  body: readonly IrStmt[],
+  wasBody: readonly IrStmt[],
+): boolean {
+  return (
+    shareUnchanged &&
+    first === wasFirst &&
+    cond === wasCond &&
+    last === wasLast &&
+    body === wasBody
+  );
 }
 
 /** Maps a child list, returning `children` itself when no child changed. The
  * list a node already holds is then the answer, which lets a rewrite that
  * touches nothing leave the tree alone. */
-function mapOf<T>(children: readonly T[], map: (child: T) => T): T[] {
+function mapExprOf(children: readonly IrExpr[], map: (child: IrExpr) => IrExpr): IrExpr[] {
   const length = children.length;
   if (!shareUnchanged) {
-    const copy: T[] = [];
+    const copy: IrExpr[] = [];
     for (let i = 0; i < length; i++) copy.push(map(children[i]!));
     return copy;
   }
-  let result: T[] | null = null;
+  let result: IrExpr[] | null = null;
   for (let i = 0; i < length; i++) {
     const child = children[i]!;
     const mapped = map(child);
@@ -94,7 +199,25 @@ function mapOf<T>(children: readonly T[], map: (child: T) => T): T[] {
     if (result === null) result = children.slice();
     result[i] = mapped;
   }
-  return result ?? (children as unknown as T[]);
+  return result ?? (children as unknown as IrExpr[]);
+}
+
+function mapStmtOf(children: readonly IrStmt[], map: (child: IrStmt) => IrStmt): IrStmt[] {
+  const length = children.length;
+  if (!shareUnchanged) {
+    const copy: IrStmt[] = [];
+    for (let i = 0; i < length; i++) copy.push(map(children[i]!));
+    return copy;
+  }
+  let result: IrStmt[] | null = null;
+  for (let i = 0; i < length; i++) {
+    const child = children[i]!;
+    const mapped = map(child);
+    if (mapped === child) continue;
+    if (result === null) result = children.slice();
+    result[i] = mapped;
+  }
+  return result ?? (children as unknown as IrStmt[]);
 }
 
 /** mapOf over entries that hold one expression each (record fields, override
@@ -166,7 +289,7 @@ function mapCases(
       copy.push({
         ...entry,
         test: entry.test === null ? null : expr(entry.test),
-        body: mapOf(entry.body, stmt),
+        body: mapStmtOf(entry.body, stmt),
       });
     }
     return copy;
@@ -175,7 +298,7 @@ function mapCases(
   for (let i = 0; i < length; i++) {
     const entry = cases[i]!;
     const test = entry.test === null ? null : expr(entry.test);
-    const body = mapOf(entry.body, stmt);
+    const body = mapStmtOf(entry.body, stmt);
     if (test === entry.test && body === entry.body) continue;
     if (result === null) result = cases.slice();
     result[i] = { ...entry, test, body };
@@ -439,13 +562,13 @@ export function everyExprChild(
     case "varRef":
       return true;
     case "call":
-      return everyOf(node.args, expr);
+      return everyExprOf(node.args, expr);
     case "dynFrom":
       return expr(node.value);
     case "strLit":
       return true;
     case "libCall":
-      return everyOf(node.args, expr);
+      return everyExprOf(node.args, expr);
     case "dynCheck":
       return expr(node.value);
     case "strEq":
@@ -463,13 +586,13 @@ export function everyExprChild(
     case "unitLit":
       return true;
     case "seqExpr":
-      return everyOf(node.stmts, stmt) && expr(node.result);
+      return everyStmtOf(node.stmts, stmt) && expr(node.result);
     case "dynCall":
       return (
         expr(node.callee) &&
         (node.receiver === undefined || expr(node.receiver)) &&
         (node.calleeNameValue === undefined || expr(node.calleeNameValue)) &&
-        everyOf(node.args, expr)
+        everyExprOf(node.args, expr)
       );
     case "dynTest":
       return expr(node.value);
@@ -510,15 +633,15 @@ export function everyExprChild(
     case "chainRecv":
       return true;
     case "strIntrinsic":
-      return expr(node.receiver) && everyOf(node.args, expr);
+      return expr(node.receiver) && everyExprOf(node.args, expr);
     case "regexLit":
       return true;
     case "templateStrings":
       return true;
     case "regexIntrinsic":
-      return expr(node.receiver) && everyOf(node.args, expr);
+      return expr(node.receiver) && everyExprOf(node.args, expr);
     case "arrayLit":
-      return everyOf(node.elems, expr);
+      return everyExprOf(node.elems, expr);
     case "arrayNewLen":
       return expr(node.length);
     case "arrayGet":
@@ -530,26 +653,26 @@ export function everyExprChild(
     case "constCell":
       return expr(node.index);
     case "arrIntrinsic":
-      return expr(node.receiver) && everyOf(node.args, expr);
+      return expr(node.receiver) && everyExprOf(node.args, expr);
     case "bytesNew":
       return node.source === null || expr(node.source);
     case "bytesIntrinsic":
-      return expr(node.receiver) && everyOf(node.args, expr);
+      return expr(node.receiver) && everyExprOf(node.args, expr);
     case "mapNew":
       return node.seed === undefined || everyEntry(node.seed, expr);
     case "mapIntrinsic":
-      return expr(node.receiver) && everyOf(node.args, expr);
+      return expr(node.receiver) && everyExprOf(node.args, expr);
     case "setNew":
       return node.seed === undefined || expr(node.seed);
     case "setIntrinsic":
-      return expr(node.receiver) && everyOf(node.args, expr);
+      return expr(node.receiver) && everyExprOf(node.args, expr);
     case "ffiCall":
-      return everyOf(node.args, expr);
+      return everyExprOf(node.args, expr);
     case "callValue":
       return (
         expr(node.callee) &&
         (node.receiver === undefined || expr(node.receiver)) &&
-        everyOf(node.args, expr)
+        everyExprOf(node.args, expr)
       );
     case "selfRef":
       return true;
@@ -566,11 +689,11 @@ export function everyExprChild(
     case "promiseWithResolvers":
       return true;
     case "new":
-      return everyOf(node.args, expr);
+      return everyExprOf(node.args, expr);
     case "classRef":
       return true;
     case "newValue":
-      return expr(node.callee) && everyOf(node.args, expr);
+      return expr(node.callee) && everyExprOf(node.args, expr);
     case "instanceOfValue":
       return expr(node.value) && expr(node.classValue);
     case "promiseVoidWiden":
@@ -580,7 +703,7 @@ export function everyExprChild(
     case "instanceOf":
       return expr(node.value);
     case "virtualCall":
-      return everyOf(node.args, expr);
+      return everyExprOf(node.args, expr);
     case "recordLit":
       return everyValue(node.fields, expr);
     case "recordClone":
@@ -593,10 +716,10 @@ export function everyExprChild(
       return (
         expr(node.recv) &&
         (node.calleeNameValue === undefined || expr(node.calleeNameValue)) &&
-        everyOf(node.args, expr)
+        everyExprOf(node.args, expr)
       );
     case "dynArrLit":
-      return everyOf(node.elems, expr);
+      return everyExprOf(node.elems, expr);
     case "dynObjLit":
       return node.fields === undefined || everyEntry(node.fields, expr);
     case "dynKeyGet":
@@ -644,7 +767,7 @@ export function everyExprChild(
     case "unionEq":
       return expr(node.left) && expr(node.right);
     case "intrinsic":
-      return everyOf(node.args, expr);
+      return everyExprOf(node.args, expr);
     case "jsonStringify":
       return expr(node.value);
   }
@@ -710,8 +833,8 @@ export function everyStmtChild(
       if (node.kind === "if") {
         return (
           expr(node.cond) &&
-          everyOf(node.then, stmt) &&
-          (node.else_ === null || everyOf(node.else_, stmt))
+          everyStmtOf(node.then, stmt) &&
+          (node.else_ === null || everyStmtOf(node.else_, stmt))
         );
       }
       break;
@@ -737,7 +860,7 @@ export function everyStmtChild(
     case 98 /* b */:
       switch (node.kind) {
         case "block":
-          return everyOf(node.body, stmt);
+          return everyStmtOf(node.body, stmt);
         case "break":
           return true;
         case "bytesSet":
@@ -753,17 +876,17 @@ export function everyStmtChild(
             (node.init === null || stmt(node.init)) &&
             (node.cond === null || expr(node.cond)) &&
             (node.update === null || stmt(node.update)) &&
-            everyOf(node.body, stmt)
+            everyStmtOf(node.body, stmt)
           );
         case "forOf":
-          return expr(node.iterable) && everyOf(node.body, stmt);
+          return expr(node.iterable) && everyStmtOf(node.body, stmt);
       }
       break;
     case 119 /* w */:
-      if (node.kind === "while") return expr(node.cond) && everyOf(node.body, stmt);
+      if (node.kind === "while") return expr(node.cond) && everyStmtOf(node.body, stmt);
       break;
     case 100 /* d */:
-      if (node.kind === "doWhile") return everyOf(node.body, stmt) && expr(node.cond);
+      if (node.kind === "doWhile") return everyStmtOf(node.body, stmt) && expr(node.cond);
       break;
     case 115 /* s */:
       if (node.kind === "switch") {
@@ -772,7 +895,7 @@ export function everyStmtChild(
         for (let i = 0; i < length; i++) {
           const child = node.cases[i]!;
           if (child.test !== null && !expr(child.test)) return false;
-          if (!everyOf(child.body, stmt)) return false;
+          if (!everyStmtOf(child.body, stmt)) return false;
         }
         return true;
       }
@@ -786,9 +909,9 @@ export function everyStmtChild(
           return expr(node.value);
         case "tryCatch":
           return (
-            everyOf(node.tryBody, stmt) &&
-            (node.catchBody === null || everyOf(node.catchBody, stmt)) &&
-            (node.finallyBody === null || everyOf(node.finallyBody, stmt))
+            everyStmtOf(node.tryBody, stmt) &&
+            (node.catchBody === null || everyStmtOf(node.catchBody, stmt)) &&
+            (node.finallyBody === null || everyStmtOf(node.finallyBody, stmt))
           );
       }
       break;
@@ -844,25 +967,25 @@ export function mapExprChildren(
     case "varRef":
       return node;
     case "call": {
-      list = mapOf(node.args, expr);
-      if (kept(list, node.args)) return node;
+      list = mapExprOf(node.args, expr);
+      if (keptExprList(list, node.args)) return node;
       return { ...node, args: list };
     }
     case "dynFrom": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "strLit":
       return node;
     case "libCall": {
-      list = mapOf(node.args, expr);
-      if (kept(list, node.args)) return node;
+      list = mapExprOf(node.args, expr);
+      if (keptExprList(list, node.args)) return node;
       return { ...node, args: list };
     }
     case "dynCheck": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       const rebuilt: IrExpr = { ...node, value: a };
       if (recordLiteralRebuilt !== null) recordLiteralRebuilt(node, rebuilt);
       return rebuilt;
@@ -870,19 +993,19 @@ export function mapExprChildren(
     case "strEq": {
       a = expr(node.left);
       b = expr(node.right);
-      if (kept2(a, node.left, b, node.right)) return node;
+      if (keptExpr2(a, node.left, b, node.right)) return node;
       return { ...node, left: a, right: b };
     }
     case "fieldGet": {
       a = expr(node.obj);
-      if (kept(a, node.obj)) return node;
+      if (keptExpr(a, node.obj)) return node;
       return { ...node, obj: a };
     }
     case "ternary": {
       a = expr(node.cond);
       b = expr(node.then);
       c = expr(node.else_);
-      if (kept3(a, node.cond, b, node.then, c, node.else_)) return node;
+      if (keptExpr3(a, node.cond, b, node.then, c, node.else_)) return node;
       return { ...node, cond: a, then: b, else_: c };
     }
     case "closure":
@@ -894,18 +1017,18 @@ export function mapExprChildren(
     case "unitLit":
       return node;
     case "seqExpr": {
-      block = mapOf(node.stmts, stmt);
+      block = mapStmtOf(node.stmts, stmt);
       a = expr(node.result);
-      if (kept2(block, node.stmts, a, node.result)) return node;
+      if (keptExprAndStmts(a, node.result, block, node.stmts)) return node;
       return { ...node, stmts: block, result: a };
     }
     case "dynCall": {
       a = expr(node.callee);
       optional = node.receiver === undefined ? undefined : expr(node.receiver);
       optional2 = node.calleeNameValue === undefined ? undefined : expr(node.calleeNameValue);
-      list = mapOf(node.args, expr);
+      list = mapExprOf(node.args, expr);
       if (
-        kept4(
+        keptExpr3AndList(
           a,
           node.callee,
           optional,
@@ -925,99 +1048,99 @@ export function mapExprChildren(
     }
     case "dynTest": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "dynScalarEq": {
       a = expr(node.left);
       b = expr(node.right);
-      if (kept2(a, node.left, b, node.right)) return node;
+      if (keptExpr2(a, node.left, b, node.right)) return node;
       return { ...node, left: a, right: b };
     }
     case "upcast":
     case "viewOf":
     case "viewSource": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "bin": {
       a = expr(node.left);
       b = expr(node.right);
-      if (kept2(a, node.left, b, node.right)) return node;
+      if (keptExpr2(a, node.left, b, node.right)) return node;
       return { ...node, left: a, right: b };
     }
     case "moduleNsRef":
       return node;
     case "unary": {
       a = expr(node.operand);
-      if (kept(a, node.operand)) return node;
+      if (keptExpr(a, node.operand)) return node;
       return { ...node, operand: a };
     }
     case "incDec":
       return node;
     case "fieldIncDec": {
       a = expr(node.obj);
-      if (kept(a, node.obj)) return node;
+      if (keptExpr(a, node.obj)) return node;
       return { ...node, obj: a };
     }
     case "assignExpr": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "toBool": {
       a = expr(node.operand);
-      if (kept(a, node.operand)) return node;
+      if (keptExpr(a, node.operand)) return node;
       return { ...node, operand: a };
     }
     case "logical": {
       a = expr(node.left);
       b = expr(node.right);
-      if (kept2(a, node.left, b, node.right)) return node;
+      if (keptExpr2(a, node.left, b, node.right)) return node;
       return { ...node, left: a, right: b };
     }
     case "strConcat": {
       a = expr(node.left);
       b = expr(node.right);
-      if (kept2(a, node.left, b, node.right)) return node;
+      if (keptExpr2(a, node.left, b, node.right)) return node;
       return { ...node, left: a, right: b };
     }
     case "strCmp": {
       a = expr(node.left);
       b = expr(node.right);
-      if (kept2(a, node.left, b, node.right)) return node;
+      if (keptExpr2(a, node.left, b, node.right)) return node;
       return { ...node, left: a, right: b };
     }
     case "toString": {
       a = expr(node.operand);
-      if (kept(a, node.operand)) return node;
+      if (keptExpr(a, node.operand)) return node;
       return { ...node, operand: a };
     }
     case "nullish": {
       a = expr(node.left);
       b = expr(node.right);
-      if (kept2(a, node.left, b, node.right)) return node;
+      if (keptExpr2(a, node.left, b, node.right)) return node;
       return { ...node, left: a, right: b };
     }
     case "orDefault": {
       a = expr(node.left);
       b = expr(node.right);
-      if (kept2(a, node.left, b, node.right)) return node;
+      if (keptExpr2(a, node.left, b, node.right)) return node;
       return { ...node, left: a, right: b };
     }
     case "optChain": {
       a = expr(node.receiver);
       b = expr(node.body);
-      if (kept2(a, node.receiver, b, node.body)) return node;
+      if (keptExpr2(a, node.receiver, b, node.body)) return node;
       return { ...node, receiver: a, body: b };
     }
     case "chainRecv":
       return node;
     case "strIntrinsic": {
       a = expr(node.receiver);
-      list = mapOf(node.args, expr);
-      if (kept2(a, node.receiver, list, node.args)) return node;
+      list = mapExprOf(node.args, expr);
+      if (keptExprAndList(a, node.receiver, list, node.args)) return node;
       return { ...node, receiver: a, args: list };
     }
     case "regexLit":
@@ -1026,173 +1149,173 @@ export function mapExprChildren(
       return node;
     case "regexIntrinsic": {
       a = expr(node.receiver);
-      list = mapOf(node.args, expr);
-      if (kept2(a, node.receiver, list, node.args)) return node;
+      list = mapExprOf(node.args, expr);
+      if (keptExprAndList(a, node.receiver, list, node.args)) return node;
       return { ...node, receiver: a, args: list };
     }
     case "arrayLit": {
-      list = mapOf(node.elems, expr);
-      if (kept(list, node.elems)) return node;
+      list = mapExprOf(node.elems, expr);
+      if (keptExprList(list, node.elems)) return node;
       return { ...node, elems: list };
     }
     case "arrayNewLen": {
       a = expr(node.length);
-      if (kept(a, node.length)) return node;
+      if (keptExpr(a, node.length)) return node;
       return { ...node, length: a };
     }
     case "arrayGet": {
       a = expr(node.arr);
       b = expr(node.index);
-      if (kept2(a, node.arr, b, node.index)) return node;
+      if (keptExpr2(a, node.arr, b, node.index)) return node;
       return { ...node, arr: a, index: b };
     }
     case "arrayHas": {
       a = expr(node.arr);
       b = expr(node.index);
-      if (kept2(a, node.arr, b, node.index)) return node;
+      if (keptExpr2(a, node.arr, b, node.index)) return node;
       return { ...node, arr: a, index: b };
     }
     case "arrayState": {
       a = expr(node.arr);
       b = expr(node.index);
-      if (kept2(a, node.arr, b, node.index)) return node;
+      if (keptExpr2(a, node.arr, b, node.index)) return node;
       return { ...node, arr: a, index: b };
     }
     case "constCell": {
       a = expr(node.index);
-      if (kept(a, node.index)) return node;
+      if (keptExpr(a, node.index)) return node;
       return { ...node, index: a };
     }
     case "arrIntrinsic": {
       a = expr(node.receiver);
-      list = mapOf(node.args, expr);
-      if (kept2(a, node.receiver, list, node.args)) return node;
+      list = mapExprOf(node.args, expr);
+      if (keptExprAndList(a, node.receiver, list, node.args)) return node;
       return { ...node, receiver: a, args: list };
     }
     case "bytesNew": {
       orNull = node.source === null ? null : expr(node.source);
-      if (kept(orNull, node.source)) return node;
+      if (keptExpr(orNull, node.source)) return node;
       return { ...node, source: orNull };
     }
     case "bytesIntrinsic": {
       a = expr(node.receiver);
-      list = mapOf(node.args, expr);
-      if (kept2(a, node.receiver, list, node.args)) return node;
+      list = mapExprOf(node.args, expr);
+      if (keptExprAndList(a, node.receiver, list, node.args)) return node;
       return { ...node, receiver: a, args: list };
     }
     case "mapNew": {
       if (node.seed === undefined) return node;
       const seed = mapKeyValues(node.seed, expr);
-      if (kept(seed, node.seed)) return node;
+      if (shareUnchanged && seed === node.seed) return node;
       return { ...node, seed };
     }
     case "mapIntrinsic": {
       a = expr(node.receiver);
-      list = mapOf(node.args, expr);
-      if (kept2(a, node.receiver, list, node.args)) return node;
+      list = mapExprOf(node.args, expr);
+      if (keptExprAndList(a, node.receiver, list, node.args)) return node;
       return { ...node, receiver: a, args: list };
     }
     case "setNew": {
       if (node.seed === undefined) return node;
       a = expr(node.seed);
-      if (kept(a, node.seed)) return node;
+      if (keptExpr(a, node.seed)) return node;
       return { ...node, seed: a };
     }
     case "setIntrinsic": {
       a = expr(node.receiver);
-      list = mapOf(node.args, expr);
-      if (kept2(a, node.receiver, list, node.args)) return node;
+      list = mapExprOf(node.args, expr);
+      if (keptExprAndList(a, node.receiver, list, node.args)) return node;
       return { ...node, receiver: a, args: list };
     }
     case "ffiCall": {
-      list = mapOf(node.args, expr);
-      if (kept(list, node.args)) return node;
+      list = mapExprOf(node.args, expr);
+      if (keptExprList(list, node.args)) return node;
       return { ...node, args: list };
     }
     case "callValue": {
       a = expr(node.callee);
       if (node.receiver === undefined) {
-        list = mapOf(node.args, expr);
-        if (kept2(a, node.callee, list, node.args)) return node;
+        list = mapExprOf(node.args, expr);
+        if (keptExprAndList(a, node.callee, list, node.args)) return node;
         return { ...node, callee: a, args: list };
       }
       b = expr(node.receiver);
-      list = mapOf(node.args, expr);
-      if (kept3(a, node.callee, b, node.receiver, list, node.args)) return node;
+      list = mapExprOf(node.args, expr);
+      if (keptExpr2AndList(a, node.callee, b, node.receiver, list, node.args)) return node;
       return { ...node, callee: a, receiver: b, args: list };
     }
     case "selfRef":
       return node;
     case "yieldExpr": {
       orNull = node.value === null ? null : expr(node.value);
-      if (kept(orNull, node.value)) return node;
+      if (keptExpr(orNull, node.value)) return node;
       return { ...node, value: orNull };
     }
     case "genResume": {
       a = expr(node.gen);
       orNull = node.arg === null ? null : expr(node.arg);
-      if (kept2(a, node.gen, orNull, node.arg)) return node;
+      if (keptExpr2(a, node.gen, orNull, node.arg)) return node;
       return { ...node, gen: a, arg: orNull };
     }
     case "awaitExpr": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "awaitUnionExpr": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "newPromise": {
       a = expr(node.executor);
-      if (kept(a, node.executor)) return node;
+      if (keptExpr(a, node.executor)) return node;
       return { ...node, executor: a };
     }
     case "promiseWithResolvers":
       return node;
     case "new": {
-      list = mapOf(node.args, expr);
-      if (kept(list, node.args)) return node;
+      list = mapExprOf(node.args, expr);
+      if (keptExprList(list, node.args)) return node;
       return { ...node, args: list };
     }
     case "classRef":
       return node;
     case "newValue": {
       a = expr(node.callee);
-      list = mapOf(node.args, expr);
-      if (kept2(a, node.callee, list, node.args)) return node;
+      list = mapExprOf(node.args, expr);
+      if (keptExprAndList(a, node.callee, list, node.args)) return node;
       return { ...node, callee: a, args: list };
     }
     case "instanceOfValue": {
       a = expr(node.value);
       b = expr(node.classValue);
-      if (kept2(a, node.value, b, node.classValue)) return node;
+      if (keptExpr2(a, node.value, b, node.classValue)) return node;
       return { ...node, value: a, classValue: b };
     }
     case "promiseVoidWiden": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "downcast": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "instanceOf": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "virtualCall": {
-      list = mapOf(node.args, expr);
-      if (kept(list, node.args)) return node;
+      list = mapExprOf(node.args, expr);
+      if (keptExprList(list, node.args)) return node;
       return { ...node, args: list };
     }
     case "recordLit": {
       const fields = mapValues(node.fields, expr);
-      if (kept(fields, node.fields)) return node;
+      if (shareUnchanged && fields === node.fields) return node;
       const rebuilt: IrExpr = { ...node, fields };
       if (recordLiteralRebuilt !== null) recordLiteralRebuilt(node, rebuilt);
       return rebuilt;
@@ -1200,161 +1323,161 @@ export function mapExprChildren(
     case "recordClone": {
       a = expr(node.source);
       const overrides = mapValues(node.overrides, expr);
-      if (kept2(a, node.source, overrides, node.overrides)) return node;
+      if (shareUnchanged && a === node.source && overrides === node.overrides) return node;
       return { ...node, source: a, overrides };
     }
     case "recordGet": {
       a = expr(node.obj);
-      if (kept(a, node.obj)) return node;
+      if (keptExpr(a, node.obj)) return node;
       return { ...node, obj: a };
     }
     case "recordKeyGet": {
       a = expr(node.obj);
       b = expr(node.key);
-      if (kept2(a, node.obj, b, node.key)) return node;
+      if (keptExpr2(a, node.obj, b, node.key)) return node;
       return { ...node, obj: a, key: b };
     }
     case "dynInvoke": {
       a = expr(node.recv);
       optional = node.calleeNameValue === undefined ? undefined : expr(node.calleeNameValue);
-      list = mapOf(node.args, expr);
-      if (kept3(a, node.recv, optional, node.calleeNameValue, list, node.args)) return node;
+      list = mapExprOf(node.args, expr);
+      if (keptExpr2AndList(a, node.recv, optional, node.calleeNameValue, list, node.args)) return node;
       const result: Extract<IrExpr, { kind: "dynInvoke" }> = { ...node, recv: a };
       if (node.calleeNameValue !== undefined) result.calleeNameValue = optional!;
       result.args = list;
       return result;
     }
     case "dynArrLit": {
-      list = mapOf(node.elems, expr);
-      if (kept(list, node.elems)) return node;
+      list = mapExprOf(node.elems, expr);
+      if (keptExprList(list, node.elems)) return node;
       return { ...node, elems: list };
     }
     case "dynObjLit": {
       if (node.fields === undefined) return node;
       const fields = mapKeyValues(node.fields, expr);
-      if (kept(fields, node.fields)) return node;
+      if (shareUnchanged && fields === node.fields) return node;
       return { ...node, fields };
     }
     case "dynKeyGet": {
       a = expr(node.key);
       b = expr(node.value);
-      if (kept2(a, node.key, b, node.value)) return node;
+      if (keptExpr2(a, node.key, b, node.value)) return node;
       return { ...node, key: a, value: b };
     }
     case "dynHasKey": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "dynDestrCheck": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "dynIterN": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "recordOvfKeys": {
       a = expr(node.obj);
-      if (kept(a, node.obj)) return node;
+      if (keptExpr(a, node.obj)) return node;
       return { ...node, obj: a };
     }
     case "recordOvfHas": {
       a = expr(node.obj);
       b = expr(node.key);
-      if (kept2(a, node.obj, b, node.key)) return node;
+      if (keptExpr2(a, node.obj, b, node.key)) return node;
       return { ...node, obj: a, key: b };
     }
     case "recordNullProto": {
       a = expr(node.obj);
-      if (kept(a, node.obj)) return node;
+      if (keptExpr(a, node.obj)) return node;
       return { ...node, obj: a };
     }
     case "recordHas": {
       a = expr(node.obj);
-      if (kept(a, node.obj)) return node;
+      if (keptExpr(a, node.obj)) return node;
       return { ...node, obj: a };
     }
     case "fieldAbsent":
       return node;
     case "unionWrap": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "unionRetype": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "arrayRetype": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "unionFuncEq": {
       a = expr(node.union);
       b = expr(node.func);
-      if (kept2(a, node.union, b, node.func)) return node;
+      if (keptExpr2(a, node.union, b, node.func)) return node;
       return { ...node, union: a, func: b };
     }
     case "caughtTest": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "caughtNarrow": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "caughtCheck": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "caughtToDyn": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "unionNarrow": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "unionDisc": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "unionKeyGet": {
       a = expr(node.key);
       b = expr(node.value);
-      if (kept2(a, node.key, b, node.value)) return node;
+      if (keptExpr2(a, node.key, b, node.value)) return node;
       return { ...node, key: a, value: b };
     }
     case "unionIsTag": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "unionEq": {
       a = expr(node.left);
       b = expr(node.right);
-      if (kept2(a, node.left, b, node.right)) return node;
+      if (keptExpr2(a, node.left, b, node.right)) return node;
       return { ...node, left: a, right: b };
     }
     case "intrinsic": {
-      list = mapOf(node.args, expr);
-      if (kept(list, node.args)) return node;
+      list = mapExprOf(node.args, expr);
+      if (keptExprList(list, node.args)) return node;
       return { ...node, args: list };
     }
     case "jsonStringify": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
   }
@@ -1384,66 +1507,66 @@ export function mapStmtChildren(
   switch (node.kind) {
     case "return": {
       orNull = node.value === null ? null : expr(node.value);
-      if (kept(orNull, node.value)) return node;
+      if (keptExpr(orNull, node.value)) return node;
       return { ...node, value: orNull };
     }
     case "if": {
       a = expr(node.cond);
-      block = mapOf(node.then, stmt);
-      block2 = node.else_ === null ? null : mapOf(node.else_, stmt);
-      if (kept3(a, node.cond, block, node.then, block2, node.else_)) return node;
+      block = mapStmtOf(node.then, stmt);
+      block2 = node.else_ === null ? null : mapStmtOf(node.else_, stmt);
+      if (keptExprAndStmts2(a, node.cond, block, node.then, block2, node.else_)) return node;
       return { ...node, cond: a, then: block, else_: block2 };
     }
     case "varDecl": {
       orNull = node.init === null ? null : expr(node.init);
-      if (kept(orNull, node.init)) return node;
+      if (keptExpr(orNull, node.init)) return node;
       return { ...node, init: orNull };
     }
     case "exprStmt": {
       a = expr(node.expr);
-      if (kept(a, node.expr)) return node;
+      if (keptExpr(a, node.expr)) return node;
       return { ...node, expr: a };
     }
     case "assign": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "block": {
-      block = mapOf(node.body, stmt);
-      if (kept(block, node.body)) return node;
+      block = mapStmtOf(node.body, stmt);
+      if (keptStmtList(block, node.body)) return node;
       return { ...node, body: block };
     }
     case "fieldSet": {
       a = expr(node.obj);
       b = expr(node.value);
-      if (kept2(a, node.obj, b, node.value)) return node;
+      if (keptExpr2(a, node.obj, b, node.value)) return node;
       return { ...node, obj: a, value: b };
     }
     case "while": {
       a = expr(node.cond);
-      block = mapOf(node.body, stmt);
-      if (kept2(a, node.cond, block, node.body)) return node;
+      block = mapStmtOf(node.body, stmt);
+      if (keptExprAndStmts(a, node.cond, block, node.body)) return node;
       return { ...node, cond: a, body: block };
     }
     case "doWhile": {
-      block = mapOf(node.body, stmt);
+      block = mapStmtOf(node.body, stmt);
       a = expr(node.cond);
-      if (kept2(block, node.body, a, node.cond)) return node;
+      if (keptExprAndStmts(a, node.cond, block, node.body)) return node;
       return { ...node, body: block, cond: a };
     }
     case "switch": {
       a = expr(node.disc);
       const cases = mapCases(node.cases, expr, stmt);
-      if (kept2(a, node.disc, cases, node.cases)) return node;
+      if (shareUnchanged && a === node.disc && cases === node.cases) return node;
       return { ...node, disc: a, cases };
     }
     case "for": {
       first = node.init === null ? null : stmt(node.init);
       orNull = node.cond === null ? null : expr(node.cond);
       last = node.update === null ? null : stmt(node.update);
-      block = mapOf(node.body, stmt);
-      if (kept4(first, node.init, orNull, node.cond, last, node.update, block, node.body))
+      block = mapStmtOf(node.body, stmt);
+      if (keptFor(first, node.init, orNull, node.cond, last, node.update, block, node.body))
         return node;
       return { ...node, init: first, cond: orNull, update: last, body: block };
     }
@@ -1451,57 +1574,57 @@ export function mapStmtChildren(
       a = expr(node.arr);
       b = expr(node.index);
       c = expr(node.value);
-      if (kept3(a, node.arr, b, node.index, c, node.value)) return node;
+      if (keptExpr3(a, node.arr, b, node.index, c, node.value)) return node;
       return { ...node, arr: a, index: b, value: c };
     }
     case "arraySetLength": {
       a = expr(node.arr);
       b = expr(node.length);
-      if (kept2(a, node.arr, b, node.length)) return node;
+      if (keptExpr2(a, node.arr, b, node.length)) return node;
       return { ...node, arr: a, length: b };
     }
     case "arraySetUndefined": {
       a = expr(node.arr);
       b = expr(node.index);
-      if (kept2(a, node.arr, b, node.index)) return node;
+      if (keptExpr2(a, node.arr, b, node.index)) return node;
       return { ...node, arr: a, index: b };
     }
     case "arrayDelete": {
       a = expr(node.arr);
       b = expr(node.index);
-      if (kept2(a, node.arr, b, node.index)) return node;
+      if (keptExpr2(a, node.arr, b, node.index)) return node;
       return { ...node, arr: a, index: b };
     }
     case "bytesSet": {
       a = expr(node.arr);
       b = expr(node.index);
       c = expr(node.value);
-      if (kept3(a, node.arr, b, node.index, c, node.value)) return node;
+      if (keptExpr3(a, node.arr, b, node.index, c, node.value)) return node;
       return { ...node, arr: a, index: b, value: c };
     }
     case "forOf": {
       a = expr(node.iterable);
-      block = mapOf(node.body, stmt);
-      if (kept2(a, node.iterable, block, node.body)) return node;
+      block = mapStmtOf(node.body, stmt);
+      if (keptExprAndStmts(a, node.iterable, block, node.body)) return node;
       return { ...node, iterable: a, body: block };
     }
     case "recordSet": {
       a = expr(node.obj);
       b = expr(node.value);
-      if (kept2(a, node.obj, b, node.value)) return node;
+      if (keptExpr2(a, node.obj, b, node.value)) return node;
       return { ...node, obj: a, value: b };
     }
     case "recordKeySet": {
       a = expr(node.obj);
       b = expr(node.key);
       c = expr(node.value);
-      if (kept3(a, node.obj, b, node.key, c, node.value)) return node;
+      if (keptExpr3(a, node.obj, b, node.key, c, node.value)) return node;
       return { ...node, obj: a, key: b, value: c };
     }
     case "recordKeyDelete": {
       a = expr(node.obj);
       b = expr(node.key);
-      if (kept2(a, node.obj, b, node.key)) return node;
+      if (keptExpr2(a, node.obj, b, node.key)) return node;
       return { ...node, obj: a, key: b };
     }
     case "break":
@@ -1510,7 +1633,7 @@ export function mapStmtChildren(
       return node;
     case "throw": {
       a = expr(node.value);
-      if (kept(a, node.value)) return node;
+      if (keptExpr(a, node.value)) return node;
       return { ...node, value: a };
     }
     case "runtimeFence":
@@ -1520,10 +1643,10 @@ export function mapStmtChildren(
     case "rethrow":
       return node;
     case "tryCatch": {
-      block = mapOf(node.tryBody, stmt);
-      block2 = node.catchBody === null ? null : mapOf(node.catchBody, stmt);
-      block3 = node.finallyBody === null ? null : mapOf(node.finallyBody, stmt);
-      if (kept3(block, node.tryBody, block2, node.catchBody, block3, node.finallyBody)) return node;
+      block = mapStmtOf(node.tryBody, stmt);
+      block2 = node.catchBody === null ? null : mapStmtOf(node.catchBody, stmt);
+      block3 = node.finallyBody === null ? null : mapStmtOf(node.finallyBody, stmt);
+      if (keptStmts3(block, node.tryBody, block2, node.catchBody, block3, node.finallyBody)) return node;
       return { ...node, tryBody: block, catchBody: block2, finallyBody: block3 };
     }
   }
@@ -1572,5 +1695,5 @@ export function transformStmt(node: IrStmt, transform: IrTransform): IrStmt {
 export function transformStmtList(body: IrStmt[], transform: IrTransform): IrStmt[] {
   // A rewrite that touches nothing returns the list itself, so the caller's
   // body (and any summary validated against its identity) stays as it was.
-  return mapOf(body, transformation(transform).stmt);
+  return mapStmtOf(body, transformation(transform).stmt);
 }

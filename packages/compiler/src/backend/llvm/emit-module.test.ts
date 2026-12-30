@@ -354,6 +354,7 @@ test("ChunkResult binary codec round-trips every entry table, op arg schema, deb
     adoptCallees: ["adoptA"],
     directAwaitCallees: ["directA"],
     inlineAwaitCallees: ["inlineA"],
+    fnHasSite: ["sc_f_main"],
   };
   const encoded = encodeChunkResult(chunk);
   const decoded = decodeChunkResult(encoded);

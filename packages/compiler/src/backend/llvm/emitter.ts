@@ -2498,6 +2498,8 @@ export class LlEmitter {
    * zero-initialized ScrJsGroup per group, and the key arrays the probes
    * read (scr_js.h). */
   jsGroupCount = 0;
+  /** Emitted function names that allocated at least one numbered IC/group site. */
+  readonly fnHasSite = new Set<string>();
   private readonly jsGroupKeysByName = new Map<string, readonly string[]>();
   private readonly jsGroupKeysByText = new Map<string, string>();
   /** The guard of each group the function being emitted has entered: the
@@ -8813,7 +8815,11 @@ export class LlEmitter {
   }
   emitFunction(fn: IrFunction): string {
     try {
+      const sitesBefore = this.jsIcSiteCount + this.jsGroupCount + this.dynReadIcSites;
       let text = emitFunction(this, fn);
+      if (this.jsIcSiteCount + this.jsGroupCount + this.dynReadIcSites !== sitesBefore) {
+        this.fnHasSite.add(fn.name);
+      }
       if (this.targetOptions.requireProofs !== true && this.targetOptions.sourceOrigins !== true)
         return text;
       const origin = this.sourceOrigin(fn);
@@ -8920,6 +8926,7 @@ export class LlEmitter {
       adoptCallees: [...this.adoptCallees],
       directAwaitCallees: [...this.directAwaitCallees],
       inlineAwaitCallees: [...this.inlineAwaitCallees],
+      fnHasSite: [...this.fnHasSite],
     };
   }
 
@@ -8965,6 +8972,9 @@ export class LlEmitter {
     for (const name of chunk.adoptCallees) this.adoptCallees.add(name);
     for (const name of chunk.directAwaitCallees) this.directAwaitCallees.add(name);
     for (const name of chunk.inlineAwaitCallees) this.inlineAwaitCallees.add(name);
+    if (chunk.fnHasSite !== undefined) {
+      for (const name of chunk.fnHasSite) this.fnHasSite.add(name);
+    }
     return renameChunk(names, tags, debugIds);
   }
 

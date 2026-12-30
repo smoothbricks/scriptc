@@ -152,6 +152,8 @@ export interface ChunkResult {
   readonly adoptCallees: readonly string[];
   readonly directAwaitCallees: readonly string[];
   readonly inlineAwaitCallees: readonly string[];
+  /** Functions in this range that allocated at least one numbered IC/group site. */
+  readonly fnHasSite?: readonly string[];
 }
 
 type Replay = (emitter: LlEmitter, args: readonly unknown[]) => string;
@@ -618,6 +620,7 @@ export function encodeChunkResult(result: ChunkResult): Buffer {
   writeStrArray(w, result.adoptCallees);
   writeStrArray(w, result.directAwaitCallees);
   writeStrArray(w, result.inlineAwaitCallees);
+  writeStrArray(w, result.fnHasSite ?? []);
 
   const entries = result.entries;
   w.length(entries.length);
@@ -713,6 +716,7 @@ export function decodeChunkResult(bytes: Uint8Array): ChunkResult {
   const adoptCallees = readStrArray(r);
   const directAwaitCallees = readStrArray(r);
   const inlineAwaitCallees = readStrArray(r);
+  const fnHasSite = readStrArray(r);
 
   const entryCount = r.length();
   const entries = new Array<JournalEntry>(entryCount);
@@ -788,6 +792,7 @@ export function decodeChunkResult(bytes: Uint8Array): ChunkResult {
     adoptCallees,
     directAwaitCallees,
     inlineAwaitCallees,
+    fnHasSite,
   };
 }
 

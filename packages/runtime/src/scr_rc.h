@@ -5,6 +5,9 @@
 #define SCR_RC_H
 
 #include "scr_core.h"
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 /* ── reference counts ─────────────────────────────────────────────────
  * Every heap object's first member is its `size_t rc` word. On 64-bit

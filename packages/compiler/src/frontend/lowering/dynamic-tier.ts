@@ -90,6 +90,22 @@ interface FunctionFacts {
  * repeated parts the whole statement's span.) */
 function factsOf(fn: IrFunction): FunctionFacts {
   const facts: FunctionFacts = { loopSites: [], calls: [] };
+  const visitExprOut = (child: IrExpr): boolean => {
+    expr(child, false);
+    return true;
+  };
+  const visitStmtOut = (child: IrStmt): boolean => {
+    stmt(child, false);
+    return true;
+  };
+  const visitExprIn = (child: IrExpr): boolean => {
+    expr(child, true);
+    return true;
+  };
+  const visitStmtIn = (child: IrStmt): boolean => {
+    stmt(child, true);
+    return true;
+  };
   const expr = (e: IrExpr, inLoop: boolean): void => {
     if (inLoop) {
       const operation = dynamicOperationOf(e);
@@ -98,27 +114,15 @@ function factsOf(fn: IrFunction): FunctionFacts {
     if (e.kind === "call") facts.calls.push({ callee: e.callee, inLoop });
     everyExprChild(
       e,
-      (child) => {
-        expr(child, inLoop);
-        return true;
-      },
-      (child) => {
-        stmt(child, inLoop);
-        return true;
-      },
+      inLoop ? visitExprIn : visitExprOut,
+      inLoop ? visitStmtIn : visitStmtOut,
     );
   };
   const children = (s: IrStmt, inLoop: boolean): void => {
     everyStmtChild(
       s,
-      (child) => {
-        expr(child, inLoop);
-        return true;
-      },
-      (child) => {
-        stmt(child, inLoop);
-        return true;
-      },
+      inLoop ? visitExprIn : visitExprOut,
+      inLoop ? visitStmtIn : visitStmtOut,
     );
   };
   const stmt = (s: IrStmt, inLoop: boolean): void => {

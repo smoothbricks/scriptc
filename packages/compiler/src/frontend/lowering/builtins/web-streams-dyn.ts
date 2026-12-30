@@ -542,6 +542,16 @@ export function programUsesCompressionStreams(lowerer: Lowerer): boolean {
   if (cached !== undefined) return cached;
   let found = false;
   const files = lowerer.program.getImplementationSourceFiles();
+  if (
+    !files.some(
+      (file) =>
+        ts.sourceTextIncludes(file, "CompressionStream") ||
+        ts.sourceTextIncludes(file, "DecompressionStream"),
+    )
+  ) {
+    lowerer.compressionStreams = false;
+    return false;
+  }
   // The scan asks every identifier for the symbol it reads; one batch
   // answers them before the walk.
   const identifiers: ts.Node[] = [];

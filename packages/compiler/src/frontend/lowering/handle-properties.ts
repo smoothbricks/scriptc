@@ -645,6 +645,7 @@ function handleAdditions(lowerer: Lowerer): HandleAdditions {
   const cryptoSpecifier = (node: ts.Expression | undefined): boolean =>
     node !== undefined && ts.isStringLiteralLike(node) && /^(node:)?crypto$/.test(node.text);
   const usesCrypto = sourceFiles.some((sf) => {
+    if (!ts.sourceTextIncludes(sf, "crypto")) return false;
     let found = false;
     walkFile(sf, (node) => {
       if (found) return false;
@@ -877,6 +878,7 @@ export function programDeletesHandleProperties(lowerer: Lowerer): boolean {
   lowerer.speculativeTypeQueries(() => {
     for (const sf of lowerer.program.getImplementationSourceFiles()) {
       if (sf.isDeclarationFile) continue;
+      if (!ts.sourceTextIncludes(sf, "delete")) continue;
       walkFile(sf, (node) => {
         const target = deleteTarget(lowerer, node);
         const type =

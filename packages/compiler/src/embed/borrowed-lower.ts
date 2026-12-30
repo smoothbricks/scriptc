@@ -143,6 +143,10 @@ interface EmbedLowerRequest {
    * caller already validated the program or passed `--no-check`. Default false
    * preserves all existing CLI/test contracts. */
   readonly skipGlobalDiagnostics?: boolean;
+  /** Skip TypeScript `getSemanticDiagnostics` RPC calls during preflight when the
+   * caller already validated the program or passed `--no-check`. Default false
+   * preserves all existing CLI/test contracts. */
+  readonly skipSemanticDiagnostics?: boolean;
 }
 
 export interface EmbedLowerDiagCause {
@@ -981,6 +985,7 @@ function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) =
 
   const program = borrowTs7Program(req.snapshotId, req.project, query, {
     skipGlobalDiagnostics: req.skipGlobalDiagnostics === true,
+    skipSemanticDiagnostics: req.skipSemanticDiagnostics === true,
   });
   const services = new FrontendServices(() => {
     throw new Error("borrowed lowering does not spawn a ts7 parser");
