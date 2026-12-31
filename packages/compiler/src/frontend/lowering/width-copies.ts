@@ -347,15 +347,16 @@ export function viewObservedRecordCopies(
   // A published type has no view target: readers in other threads have no
   // entry for the value. The IR names the publish call its arguments reach.
   let publishes = false;
+  const publishesVisitor = {
+    stmt: (): boolean => !publishes,
+    expr: (expr: IrExpr): boolean => {
+      if (expr.kind === "intrinsic" && expr.name === "threads.publish") publishes = true;
+      return !publishes;
+    },
+  };
   for (const fn of functions) {
     if (census !== undefined && !census.hasExpr(fn, "intrinsic")) continue;
-    everyStmtList(fn.body, {
-      stmt: () => !publishes,
-      expr: (expr) => {
-        if (expr.kind === "intrinsic" && expr.name === "threads.publish") publishes = true;
-        return !publishes;
-      },
-    });
+    everyStmtList(fn.body, publishesVisitor);
     if (publishes) return 0;
   }
   const scan = new CopyScan(
@@ -1214,6 +1215,9 @@ const RUNTIME_BASE_CONSTRUCTORS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "passthrough.init",
 ]);
 
+/** Constant no-op expression visitor for statement-only scans (avoids per-stmt closures). */
+const ALWAYS_TRUE_EXPR = (_e: IrExpr): boolean => true;
+
 /** What the whole program does to values of each layout. */
 class Observations {
   /** `record:<shape>\0<field>` and `object:<root class>\0<field>` (field
@@ -1236,6 +1240,220 @@ class Observations {
   /** Constructors by function name, and whether each lets `this` out. */
   private readonly constructors = new Map<string, IrFunction>();
   private readonly leaky = new Map<string, boolean>();
+  /** Reusable scratch state for builders() & scan() to avoid per-function/per-stmt closures. */
+  private readonly builderCandidates = new Set<string>();
+  private readonly builderUses = new Map<string, number>();
+  private readonly builderAllowed = new Map<string, number>();
+  private readonly builderOut = new Set<string>();
+  private scanHasBuilders = false;
+  private scanBuilding: string | null = null;
+  private readonly builderDeclareStmt = (s: IrStmt): boolean => {
+    if (s.kind === "varDecl" && s.init !== null) {
+      const init = s.init;
+      if (init.kind === "arrayLit" || init.kind === "recordLit" || init.kind === "arrayNewLen")
+        this.builderCandidates.add(s.localId);
+    }
+    return everyStmtChild(s, ALWAYS_TRUE_EXPR, this.builderDeclareStmt);
+  };
+  private readonly builderExpr = (e: IrExpr): boolean => {
+    const candidates = this.builderCandidates;
+    switch (e.kind) {
+      case "varRef":
+        if (candidates.has(e.localId))
+          this.builderUses.set(e.localId, (this.builderUses.get(e.localId) ?? 0) + 1);
+        break;
+      case "assignExpr":
+      case "incDec":
+        candidates.delete(e.localId);
+        break;
+      case "closure":
+      case "classRef":
+        for (const id of e.captures ?? []) candidates.delete(id);
+        break;
+      case "arrIntrinsic":
+        // A method that answers an array may answer its receiver.
+        if (e.type.kind !== "array") this.allowBuilder(e.receiver);
+        break;
+      case "arrayGet":
+      case "arrayHas":
+      case "arrayState":
+        this.allowBuilder(e.arr);
+        break;
+      case "recordGet":
+      case "recordKeyGet":
+      case "recordHas":
+        this.allowBuilder(e.obj);
+        break;
+    }
+    return everyExprChild(e, this.builderExpr, this.builderStmt);
+  };
+  private readonly builderStmt = (s: IrStmt): boolean => {
+    switch (s.kind) {
+      case "assign":
+        this.builderCandidates.delete(s.localId);
+        break;
+      case "arraySet":
+      case "arraySetLength":
+      case "arraySetUndefined":
+      case "arrayDelete":
+        this.allowBuilder(s.arr);
+        break;
+      case "recordSet":
+      case "recordKeySet":
+      case "recordKeyDelete":
+        this.allowBuilder(s.obj);
+        break;
+      case "return":
+        if (s.value !== null) this.allowBuilder(s.value);
+        break;
+    }
+    return everyStmtChild(s, this.builderExpr, this.builderStmt);
+  };
+  private readonly scanExpr = (e: IrExpr): boolean => {
+    switch (e.kind) {
+      case "bin":
+        if (e.op === "===" || e.op === "!==") {
+          this.compare(e.left.type, e.loc);
+          this.compare(e.right.type, e.loc);
+        }
+        break;
+      case "unionEq":
+        this.compare(e.left.type, e.loc);
+        this.compare(e.right.type, e.loc);
+        break;
+      case "unionFuncEq":
+        this.compare(e.union.type, e.loc);
+        break;
+      case "dynScalarEq":
+        this.untypedIdentity = true;
+        break;
+      case "arrIntrinsic":
+        if (!ARRAY_READS.has(e.method) && !this.isBuilt(e.receiver))
+          this.arrayWrite(e.receiver, e.loc);
+        if (ARRAY_SEARCHES.has(e.method) && e.receiver.type.kind === "array")
+          this.compare(e.receiver.type.elem, e.loc);
+        break;
+      case "mapNew":
+      case "mapIntrinsic": {
+        const type = e.kind === "mapNew" ? e.type : e.receiver.type;
+        if (type.kind === "map") this.compare(type.key, e.loc);
+        break;
+      }
+      case "setNew":
+      case "setIntrinsic": {
+        const type = e.kind === "setNew" ? e.type : e.receiver.type;
+        if (type.kind === "set") this.compare(type.elem, e.loc);
+        break;
+      }
+      case "fieldIncDec": {
+        const key = `object:${this.rootClass(e.className)}\0${e.field}`;
+        if (!this.fieldWrites.has(key)) {
+          this.fieldWrites.set(key, {
+            how: "write",
+            what: `field '${e.field}' of a '${e.className}'`,
+            loc: e.loc,
+          });
+        }
+        break;
+      }
+      case "instanceOf":
+        if (!this.instanceTests.has(e.className)) {
+          this.instanceTests.set(e.className, {
+            how: "identity",
+            what: `'instanceof ${e.className}'`,
+            loc: e.loc,
+          });
+        }
+        break;
+      case "instanceOfValue":
+        // The class is a run-time value: it can be any class.
+        if (!this.instanceTests.has("*")) {
+          this.instanceTests.set("*", {
+            how: "identity",
+            what: "'instanceof' against a class value",
+            loc: e.loc,
+          });
+        }
+        break;
+      case "dynFrom":
+        this.escape(e.value.type, e.loc, "reaches untyped code");
+        break;
+      case "dynCheck":
+        this.escape(e.type, e.loc, "comes from untyped code");
+        break;
+      case "ffiCall":
+        for (const arg of e.args) this.opaque(arg.type, e.loc, "a foreign function");
+        break;
+      case "intrinsic":
+        for (const arg of e.args) this.opaque(arg.type, e.loc, e.name);
+        break;
+      case "libCall":
+        if (!readOnlyRuntimeCall(e.fn))
+          for (const arg of e.args) this.opaque(arg.type, e.loc, e.fn);
+        break;
+    }
+    return everyExprChild(e, this.scanExpr, this.scanStmt);
+  };
+  private readonly scanStmt = (s: IrStmt): boolean => {
+    switch (s.kind) {
+      case "recordSet":
+        if (this.isBuilt(s.obj)) break;
+        {
+          const key = `record:${s.shapeId}\0${s.field}`;
+          if (!this.fieldWrites.has(key)) {
+            this.fieldWrites.set(key, {
+              how: "write",
+              what: `field '${s.field}' of a '${this.fmt({ kind: "record", shapeId: s.shapeId })}'`,
+              loc: s.loc,
+            });
+          }
+        }
+        break;
+      case "recordKeySet":
+      case "recordKeyDelete":
+        if (this.isBuilt(s.obj)) break;
+        {
+          const key = `record:${s.shapeId}\0*`;
+          if (!this.fieldWrites.has(key)) {
+            this.fieldWrites.set(key, {
+              how: "write",
+              what: `a key of a '${this.fmt({ kind: "record", shapeId: s.shapeId })}'`,
+              loc: s.loc,
+            });
+          }
+        }
+        break;
+      case "fieldSet":
+        if (
+          this.scanBuilding === null ||
+          s.obj.kind !== "varRef" ||
+          s.obj.localId !== this.scanBuilding
+        ) {
+          const key = `object:${this.rootClass(s.className)}\0${s.field}`;
+          if (!this.fieldWrites.has(key)) {
+            this.fieldWrites.set(key, {
+              how: "write",
+              what: `field '${s.field}' of a '${s.className}'`,
+              loc: s.loc,
+            });
+          }
+        }
+        break;
+      case "arraySet":
+      case "arraySetLength":
+      case "arraySetUndefined":
+      case "arrayDelete":
+        if (!this.isBuilt(s.arr)) this.arrayWrite(s.arr, s.loc);
+        break;
+      case "switch":
+        this.compare(s.disc.type, s.loc);
+        break;
+      case "throw":
+        this.escape(s.value.type, s.loc, "is thrown");
+        break;
+    }
+    return everyStmtChild(s, this.scanExpr, this.scanStmt);
+  };
 
   constructor(
     private readonly lowerer: Lowerer,
@@ -1452,13 +1670,28 @@ class Observations {
       for (const arm of this.lowerer.unions.get(type.unionId)?.arms ?? []) this.compare(arm, loc);
       return;
     }
-    this.note(this.identity, typeKey(type), "identity", () => `'${this.fmt(type)}' values`, loc);
+    const key = typeKey(type);
+    if (!this.identity.has(key)) {
+      this.identity.set(key, { how: "identity", what: `'${this.fmt(type)}' values`, loc });
+    }
   }
 
   private arrayWrite(arr: IrExpr, loc: SrcLoc): void {
     const type = arr.type;
     if (type.kind !== "array") return;
-    this.note(this.arrayWrites, typeKey(type.elem), "write", () => `a '${this.fmt(type)}'`, loc);
+    const key = typeKey(type.elem);
+    if (!this.arrayWrites.has(key)) {
+      this.arrayWrites.set(key, { how: "write", what: `a '${this.fmt(type)}'`, loc });
+    }
+  }
+
+  private allowBuilder(e: IrExpr): void {
+    if (e.kind === "varRef" && this.builderCandidates.has(e.localId))
+      this.builderAllowed.set(e.localId, (this.builderAllowed.get(e.localId) ?? 0) + 1);
+  }
+
+  private isBuilt(e: IrExpr): boolean {
+    return this.scanHasBuilders && e.kind === "varRef" && this.builderOut.has(e.localId);
   }
 
   /** The locals of `fn` that hold an object the function built and that
@@ -1467,221 +1700,29 @@ class Observations {
    * of element and field reads and writes and as a `return` value. A
    * write to such a local is part of building the object: it can be
    * neither a copy nor copied before it leaves. */
-  private builders(fn: IrFunction): Set<string> {
-    const candidates = new Set<string>();
-    const uses = new Map<string, number>();
-    const allowed = new Map<string, number>();
-    const allow = (e: IrExpr): void => {
-      if (e.kind === "varRef" && candidates.has(e.localId))
-        allowed.set(e.localId, (allowed.get(e.localId) ?? 0) + 1);
-    };
-    const declare = (s: IrStmt): boolean => {
-      if (s.kind === "varDecl" && s.init !== null) {
-        const init = s.init;
-        if (init.kind === "arrayLit" || init.kind === "recordLit" || init.kind === "arrayNewLen")
-          candidates.add(s.localId);
-      }
-      return everyStmtChild(s, () => true, declare);
-    };
-    for (const s of fn.body) declare(s);
-    if (candidates.size === 0) return candidates;
-    const expr = (e: IrExpr): boolean => {
-      switch (e.kind) {
-        case "varRef":
-          if (candidates.has(e.localId)) uses.set(e.localId, (uses.get(e.localId) ?? 0) + 1);
-          break;
-        case "assignExpr":
-        case "incDec":
-          candidates.delete(e.localId);
-          break;
-        case "closure":
-        case "classRef":
-          for (const id of e.captures ?? []) candidates.delete(id);
-          break;
-        case "arrIntrinsic":
-          // A method that answers an array may answer its receiver.
-          if (e.type.kind !== "array") allow(e.receiver);
-          break;
-        case "arrayGet":
-        case "arrayHas":
-        case "arrayState":
-          allow(e.arr);
-          break;
-        case "recordGet":
-        case "recordKeyGet":
-        case "recordHas":
-          allow(e.obj);
-          break;
-      }
-      return everyExprChild(e, expr, stmt);
-    };
-    const stmt = (s: IrStmt): boolean => {
-      switch (s.kind) {
-        case "assign":
-          candidates.delete(s.localId);
-          break;
-        case "arraySet":
-        case "arraySetLength":
-        case "arraySetUndefined":
-        case "arrayDelete":
-          allow(s.arr);
-          break;
-        case "recordSet":
-        case "recordKeySet":
-        case "recordKeyDelete":
-          allow(s.obj);
-          break;
-        case "return":
-          if (s.value !== null) allow(s.value);
-          break;
-      }
-      return everyStmtChild(s, expr, stmt);
-    };
-    for (const s of fn.body) stmt(s);
-    const out = new Set<string>();
-    for (const id of candidates) if ((uses.get(id) ?? 0) === (allowed.get(id) ?? 0)) out.add(id);
-    return out;
+  private fillBuilders(fn: IrFunction): boolean {
+    this.builderCandidates.clear();
+    this.builderOut.clear();
+    for (const s of fn.body) this.builderDeclareStmt(s);
+    if (this.builderCandidates.size === 0) return false;
+    this.builderUses.clear();
+    this.builderAllowed.clear();
+    for (const s of fn.body) this.builderStmt(s);
+    for (const id of this.builderCandidates) {
+      if ((this.builderUses.get(id) ?? 0) === (this.builderAllowed.get(id) ?? 0))
+        this.builderOut.add(id);
+    }
+    return this.builderOut.size > 0;
   }
 
   private scan(fn: IrFunction): void {
-    const builders = this.builders(fn);
-    const builds = (e: IrExpr): boolean => e.kind === "varRef" && builders.has(e.localId);
+    this.scanHasBuilders = this.fillBuilders(fn);
     // A constructor's stores into the object it is building happen before
     // anything can have copied that object, unless the constructor lets
     // `this` out.
     const self = fn.name.endsWith(".constructor") ? fn.params[0]?.localId : undefined;
-    const building = self !== undefined && !this.leaks(fn.name) ? self : null;
-    const expr = (e: IrExpr): boolean => {
-      switch (e.kind) {
-        case "bin":
-          if (e.op === "===" || e.op === "!==") {
-            this.compare(e.left.type, e.loc);
-            this.compare(e.right.type, e.loc);
-          }
-          break;
-        case "unionEq":
-          this.compare(e.left.type, e.loc);
-          this.compare(e.right.type, e.loc);
-          break;
-        case "unionFuncEq":
-          this.compare(e.union.type, e.loc);
-          break;
-        case "dynScalarEq":
-          this.untypedIdentity = true;
-          break;
-        case "arrIntrinsic":
-          if (!ARRAY_READS.has(e.method) && !builds(e.receiver)) this.arrayWrite(e.receiver, e.loc);
-          if (ARRAY_SEARCHES.has(e.method) && e.receiver.type.kind === "array")
-            this.compare(e.receiver.type.elem, e.loc);
-          break;
-        case "mapNew":
-        case "mapIntrinsic": {
-          const type = e.kind === "mapNew" ? e.type : e.receiver.type;
-          if (type.kind === "map") this.compare(type.key, e.loc);
-          break;
-        }
-        case "setNew":
-        case "setIntrinsic": {
-          const type = e.kind === "setNew" ? e.type : e.receiver.type;
-          if (type.kind === "set") this.compare(type.elem, e.loc);
-          break;
-        }
-        case "fieldIncDec":
-          this.note(
-            this.fieldWrites,
-            `object:${this.rootClass(e.className)}\0${e.field}`,
-            "write",
-            () => `field '${e.field}' of a '${e.className}'`,
-            e.loc,
-          );
-          break;
-        case "instanceOf":
-          this.note(
-            this.instanceTests,
-            e.className,
-            "identity",
-            () => `'instanceof ${e.className}'`,
-            e.loc,
-          );
-          break;
-        case "instanceOfValue":
-          // The class is a run-time value: it can be any class.
-          this.note(
-            this.instanceTests,
-            "*",
-            "identity",
-            () => "'instanceof' against a class value",
-            e.loc,
-          );
-          break;
-        case "dynFrom":
-          this.escape(e.value.type, e.loc, "reaches untyped code");
-          break;
-        case "dynCheck":
-          this.escape(e.type, e.loc, "comes from untyped code");
-          break;
-        case "ffiCall":
-          for (const arg of e.args) this.opaque(arg.type, e.loc, "a foreign function");
-          break;
-        case "intrinsic":
-          for (const arg of e.args) this.opaque(arg.type, e.loc, e.name);
-          break;
-        case "libCall":
-          if (!readOnlyRuntimeCall(e.fn))
-            for (const arg of e.args) this.opaque(arg.type, e.loc, e.fn);
-          break;
-      }
-      return everyExprChild(e, expr, stmt);
-    };
-    const stmt = (s: IrStmt): boolean => {
-      switch (s.kind) {
-        case "recordSet":
-          if (builds(s.obj)) break;
-          this.note(
-            this.fieldWrites,
-            `record:${s.shapeId}\0${s.field}`,
-            "write",
-            () => `field '${s.field}' of a '${this.fmt({ kind: "record", shapeId: s.shapeId })}'`,
-            s.loc,
-          );
-          break;
-        case "recordKeySet":
-        case "recordKeyDelete":
-          if (builds(s.obj)) break;
-          this.note(
-            this.fieldWrites,
-            `record:${s.shapeId}\0*`,
-            "write",
-            () => `a key of a '${this.fmt({ kind: "record", shapeId: s.shapeId })}'`,
-            s.loc,
-          );
-          break;
-        case "fieldSet":
-          if (building === null || s.obj.kind !== "varRef" || s.obj.localId !== building)
-            this.note(
-              this.fieldWrites,
-              `object:${this.rootClass(s.className)}\0${s.field}`,
-              "write",
-              () => `field '${s.field}' of a '${s.className}'`,
-              s.loc,
-            );
-          break;
-        case "arraySet":
-        case "arraySetLength":
-        case "arraySetUndefined":
-        case "arrayDelete":
-          if (!builds(s.arr)) this.arrayWrite(s.arr, s.loc);
-          break;
-        case "switch":
-          this.compare(s.disc.type, s.loc);
-          break;
-        case "throw":
-          this.escape(s.value.type, s.loc, "is thrown");
-          break;
-      }
-      return everyStmtChild(s, expr, stmt);
-    };
-    for (const s of fn.body) stmt(s);
+    this.scanBuilding = self !== undefined && !this.leaks(fn.name) ? self : null;
+    for (const s of fn.body) this.scanStmt(s);
   }
 
   /** A typed operand of a runtime call the scan does not know: the call

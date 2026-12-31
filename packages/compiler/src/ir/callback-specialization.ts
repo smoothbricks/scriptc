@@ -72,11 +72,19 @@ function rebindings(
   closureWritten: Map<string, Set<string>>;
 } {
   const scan = nodes?.scan(REBINDING_KINDS);
-  const each = mod.functions.map((fn) => {
-    const own: FunctionRebindings = { ids: new Set(), sites: [] };
-    eachNodeOfKinds(fn, scan, (node) => noteRebinding(fn.name, node, own));
-    return own;
-  });
+  const each: FunctionRebindings[] = new Array(mod.functions.length);
+  let curFnName = "";
+  let curOwn: FunctionRebindings = { ids: new Set(), sites: [] };
+  const visitRebinding = (node: IrExpr | IrStmt): void => {
+    noteRebinding(curFnName, node, curOwn);
+  };
+  for (let i = 0; i < mod.functions.length; i++) {
+    const fn = mod.functions[i]!;
+    curFnName = fn.name;
+    curOwn = { ids: new Set(), sites: [] };
+    eachNodeOfKinds(fn, scan, visitRebinding);
+    each[i] = curOwn;
+  }
   return closeRebindings(mod, each);
 }
 
@@ -91,29 +99,36 @@ function closeRebindings(
   const written = new Map<string, Set<string>>();
   const closureWritten = new Map<string, Set<string>>();
   const sites: { owner: string; fnName: string; captures: string[] }[] = [];
-  mod.functions.forEach((fn, index) => {
+  const functions = new Map<string, IrFunction>();
+  for (let index = 0; index < mod.functions.length; index++) {
+    const fn = mod.functions[index]!;
+    functions.set(fn.name, fn);
     const own = each[index]!;
     written.set(fn.name, own.ids);
-    for (const site of own.sites) sites.push(site);
-  });
-  const functions = new Map(mod.functions.map((fn) => [fn.name, fn]));
+    for (let s = 0; s < own.sites.length; s++) sites.push(own.sites[s]!);
+  }
   for (let changed = true; changed;) {
     changed = false;
-    for (const site of sites) {
+    for (let s = 0; s < sites.length; s++) {
+      const site = sites[s]!;
       const lifted = functions.get(site.fnName)?.captures;
       const inner = written.get(site.fnName);
       const outer = written.get(site.owner);
       if (!lifted || !inner || !outer) continue;
-      site.captures.forEach((id, index) => {
+      for (let index = 0; index < site.captures.length; index++) {
+        const id = site.captures[index]!;
         const capture = lifted[index];
         if (capture && inner.has(capture.localId) && !outer.has(id)) {
           outer.add(id);
-          const set = closureWritten.get(site.owner) ?? new Set<string>();
+          let set = closureWritten.get(site.owner);
+          if (set === undefined) {
+            set = new Set<string>();
+            closureWritten.set(site.owner, set);
+          }
           set.add(id);
-          closureWritten.set(site.owner, set);
           changed = true;
         }
-      });
+      }
     }
   }
   return { written, closureWritten };
@@ -206,51 +221,76 @@ export function specializeCallbackCalls(
   // bindings, and its direct calls of helpers, in walk order. A body the
   // index records is read from it instead.
   const facts = index?.scan(BODY_FACT_KINDS);
-  const each = mod.functions.map((fn) => {
-    const recorded = index?.nodeCount(fn);
-    let nodes = recorded ?? 0;
-    const own: FunctionRebindings = { ids: new Set(), sites: [] };
-    const values = new Map<string, IrExpr[]>();
-    const counts = new Map<string, number>();
-    const calls: (IrExpr & { kind: "call" })[] = [];
-    const record = (id: string, value: IrExpr | null, weight: number): void => {
-      counts.set(id, (counts.get(id) ?? 0) + weight);
-      if (value) {
-        const list = values.get(id);
-        if (list === undefined) values.set(id, [value]);
-        else list.push(value);
-      }
-    };
-    eachNodeOfKinds(fn, recorded === undefined ? undefined : facts, (node, statement) => {
-      if (recorded === undefined) nodes++;
-      noteRebinding(fn.name, node, own);
-      if (statement) {
-        const stmt = node as IrStmt;
-        if (stmt.kind === "varDecl") record(stmt.localId, stmt.init, stmt.init ? 1 : 0);
-        if (stmt.kind === "assign") {
-          if (globalIds.has(stmt.localId)) {
-            const list = globalWrites.get(stmt.localId);
-            if (list === undefined) globalWrites.set(stmt.localId, [stmt.value]);
-            else list.push(stmt.value);
-          }
-          record(stmt.localId, stmt.value, 1);
+  type FnEntry = {
+    fn: IrFunction;
+    nodes: number;
+    own: FunctionRebindings;
+    values: Map<string, IrExpr[]>;
+    counts: Map<string, number>;
+    calls: (IrExpr & { kind: "call" })[];
+  };
+  const each: FnEntry[] = new Array(mod.functions.length);
+  let curFnName = "";
+  let curRecorded: number | undefined = undefined;
+  let curNodes = 0;
+  let curOwn: FunctionRebindings = { ids: new Set(), sites: [] };
+  let curValues = new Map<string, IrExpr[]>();
+  let curCounts = new Map<string, number>();
+  let curCalls: (IrExpr & { kind: "call" })[] = [];
+  const recordCur = (id: string, value: IrExpr | null, weight: number): void => {
+    curCounts.set(id, (curCounts.get(id) ?? 0) + weight);
+    if (value) {
+      const list = curValues.get(id);
+      if (list === undefined) curValues.set(id, [value]);
+      else list.push(value);
+    }
+  };
+  const visitBodyFact = (node: IrExpr | IrStmt, statement: boolean): void => {
+    if (curRecorded === undefined) curNodes++;
+    noteRebinding(curFnName, node, curOwn);
+    if (statement) {
+      const stmt = node as IrStmt;
+      if (stmt.kind === "varDecl") recordCur(stmt.localId, stmt.init, stmt.init ? 1 : 0);
+      else if (stmt.kind === "assign") {
+        if (globalIds.has(stmt.localId)) {
+          const list = globalWrites.get(stmt.localId);
+          if (list === undefined) globalWrites.set(stmt.localId, [stmt.value]);
+          else list.push(stmt.value);
         }
-        if (stmt.kind === "forOf") record(stmt.localId, null, 2);
-        if (stmt.kind === "tryCatch" && stmt.catchLocalId !== null)
-          record(stmt.catchLocalId, null, 2);
-        return;
-      }
-      const expr = node as IrExpr;
-      if (expr.kind === "assignExpr" || expr.kind === "incDec") {
-        record(expr.localId, null, 2);
-        if (globalIds.has(expr.localId)) globalWrites.set(expr.localId, []);
-      }
-      if (expr.kind === "call" && helpers.has(expr.callee)) calls.push(expr);
-      const name = exprFunctionReference(expr);
-      if (name !== undefined) referenced.add(name);
-    });
-    return { fn, nodes: Math.min(nodes, MAX_FUNCTION_NODES + 1), own, values, counts, calls };
-  });
+        recordCur(stmt.localId, stmt.value, 1);
+      } else if (stmt.kind === "forOf") recordCur(stmt.localId, null, 2);
+      else if (stmt.kind === "tryCatch" && stmt.catchLocalId !== null)
+        recordCur(stmt.catchLocalId, null, 2);
+      return;
+    }
+    const expr = node as IrExpr;
+    if (expr.kind === "assignExpr" || expr.kind === "incDec") {
+      recordCur(expr.localId, null, 2);
+      if (globalIds.has(expr.localId)) globalWrites.set(expr.localId, []);
+    }
+    if (expr.kind === "call" && helpers.has(expr.callee)) curCalls.push(expr);
+    const name = exprFunctionReference(expr);
+    if (name !== undefined) referenced.add(name);
+  };
+  for (let i = 0; i < mod.functions.length; i++) {
+    const fn = mod.functions[i]!;
+    curFnName = fn.name;
+    curRecorded = index?.nodeCount(fn);
+    curNodes = curRecorded ?? 0;
+    curOwn = { ids: new Set(), sites: [] };
+    curValues = new Map();
+    curCounts = new Map();
+    curCalls = [];
+    eachNodeOfKinds(fn, curRecorded === undefined ? undefined : facts, visitBodyFact);
+    each[i] = {
+      fn,
+      nodes: Math.min(curNodes, MAX_FUNCTION_NODES + 1),
+      own: curOwn,
+      values: curValues,
+      counts: curCounts,
+      calls: curCalls,
+    };
+  }
   const { written, closureWritten } = closeRebindings(
     mod,
     each.map((entry) => entry.own),

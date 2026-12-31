@@ -561,18 +561,27 @@ main();
   expect(libCalls(mod, "fetch.responseJson")).toBe(1);
 });
 
-test("computed writes on typed arrays, arrays, and typed Records do not poison Response body reads", async () => {
+test("computed writes on typed arrays, generic arrays, BigUint64Array, Object.create(null), and typed Records do not poison Response body reads", async () => {
   const mod = await compileIr(
-    `async function main(k: string, i: number): Promise<void> {
+    `class Box<V> {
+  slots: (V | undefined)[] = [];
+  put(i: number, v: V | undefined): void { this.slots[i] = v; }
+}
+export function unusedU64(u64: BigUint64Array, i: number): void {
+  u64[i] = 1n;
+}
+async function main(k: string, i: number): Promise<void> {
   const buf = new Uint8Array(4);
   buf[i] = 1;
-  const arr: number[] = [0, 1];
-  arr[i] = 2;
+  const box = new Box<number>();
+  box.put(i, 42);
+  const plain: Record<string, unknown> = Object.create(null);
+  plain[k] = 1;
   const rec: Record<string, string> = {};
   rec[k] = "v";
   const res = new Response("hello");
   const ab = await res.arrayBuffer();
-  console.log(ab.byteLength, res.status, buf[0], arr[0], rec[k]);
+  console.log(ab.byteLength, res.status, buf[0], rec[k]);
 }
 main("a", 0);
 `,

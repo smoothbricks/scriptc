@@ -901,6 +901,52 @@ interface FetchAdditions {
   readonly everyName: boolean;
 }
 
+const FETCH_HANDLE_NAMES: ReadonlySet<string> = new Set([
+  "Response",
+  "Request",
+  "Headers",
+  "Body",
+  "Object",
+]);
+
+const NON_FETCH_STDLIB_NAMES: ReadonlySet<string> = new Set([
+  "Array",
+  "ReadonlyArray",
+  "Int8Array",
+  "Uint8Array",
+  "Uint8ClampedArray",
+  "Int16Array",
+  "Uint16Array",
+  "Int32Array",
+  "Uint32Array",
+  "Float16Array",
+  "Float32Array",
+  "Float64Array",
+  "BigInt64Array",
+  "BigUint64Array",
+  "ArrayBuffer",
+  "SharedArrayBuffer",
+  "DataView",
+  "Buffer",
+  "Map",
+  "ReadonlyMap",
+  "Set",
+  "ReadonlySet",
+  "WeakMap",
+  "WeakSet",
+  "Promise",
+  "RegExp",
+  "Date",
+  "Error",
+  "TypeError",
+  "RangeError",
+  "SyntaxError",
+  "ReferenceError",
+  "URIError",
+  "EvalError",
+  "AggregateError",
+]);
+
 /** Whether an IR type could hold a fetch Request, Response or Headers handle
  * at run time. Fetch handles lower to `dyn`, so a typed array (`bytes`),
  * array, class instance, primitive, or record with concrete fields/non-dyn
@@ -929,9 +975,99 @@ function typeMayCarryFetchHandle(
   return false;
 }
 
+/** Checker-level fallback when `mapTypeOf` returns `null` (generic types such
+ * as `(V | undefined)[]` or `BigUint64Array`) or `dyn` (e.g. `DynamicValue[]`).
+ * Standard arrays, typed arrays, collections, and user-declared classes/interfaces
+ * can never hold a fetch handle. */
+function tsTypeMayCarryFetchHandle(
+  lowerer: Lowerer,
+  type: ts.Type | undefined,
+  seen: Set<ts.Type>,
+): boolean {
+  if (type === undefined) return true;
+  if (seen.has(type)) return false;
+  seen.add(type);
+  const flags = type.flags;
+  if (
+    flags &
+    (ts.TypeFlags.Any |
+      ts.TypeFlags.Unknown |
+      ts.TypeFlags.TypeParameter |
+      ts.TypeFlags.NonPrimitive)
+  )
+    return true;
+  if (flags & (ts.TypeFlags.Union | ts.TypeFlags.Intersection))
+    return constituentTypes(type).some((t) => tsTypeMayCarryFetchHandle(lowerer, t, seen));
+  if (
+    flags &
+    (ts.TypeFlags.StringLike |
+      ts.TypeFlags.NumberLike |
+      ts.TypeFlags.BooleanLike |
+      ts.TypeFlags.BigIntLike |
+      ts.TypeFlags.ESSymbolLike |
+      ts.TypeFlags.Void |
+      ts.TypeFlags.Undefined |
+      ts.TypeFlags.Null |
+      ts.TypeFlags.Never)
+  )
+    return false;
+  const sym = type.getAliasSymbol() ?? type.getSymbol();
+  if (sym) {
+    const name = ts.symbolName(sym);
+    if (NON_FETCH_STDLIB_NAMES.has(name)) return false;
+    if (
+      FETCH_HANDLE_NAMES.has(name) &&
+      sym.declarations.some((d) => lowerer.isStdlibFile(ts.getSourceFileOfNode(d)))
+    )
+      return true;
+    if (
+      name !== "Record" &&
+      sym.declarations.length > 0 &&
+      !sym.declarations.some((d) => lowerer.isStdlibFile(ts.getSourceFileOfNode(d)))
+    )
+      return false;
+  }
+  return true;
+}
+
+/** Whether `expr` is syntactically a fresh plain object (`{...}` or a `const`
+ * initialized to `{...}` or `Object.create(...)`): such an object is never a
+ * native fetch Response, Request, or Headers handle. */
+function isFreshPlainObjectBinding(lowerer: Lowerer, expr: ts.Expression): boolean {
+  const node = withoutParentheses(expr);
+  if (ts.isObjectLiteralExpression(node)) return true;
+  if (!ts.isIdentifier(node)) return false;
+  let sym: ts.Symbol | undefined;
+  try {
+    sym = lowerer.checker.getSymbolAtLocation(node);
+  } catch {
+    return false;
+  }
+  const decl = sym?.valueDeclaration;
+  if (!decl || !ts.isVariableDeclaration(decl) || !decl.initializer) return false;
+  if (!ts.isVariableDeclarationList(decl.parent) || (decl.parent.flags & ts.NodeFlags.Const) === 0)
+    return false;
+  const init = withoutParentheses(decl.initializer);
+  if (ts.isObjectLiteralExpression(init)) return true;
+  if (
+    ts.isCallExpression(init) &&
+    ts.isPropertyAccessExpression(init.expression) &&
+    init.expression.name.text === "create" &&
+    staticObjectOf(lowerer, init.expression.expression) === "Object"
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function mayCarryFetchHandle(lowerer: Lowerer, receiver: ts.Expression): boolean {
+  if (isFreshPlainObjectBinding(lowerer, receiver)) return false;
   if (isJsSourceFile(ts.getSourceFileOfNode(receiver))) return true;
-  return typeMayCarryFetchHandle(lowerer, lowerer.mapTypeOf(lowerer.typeOf(receiver)), new Set());
+  const tsType = lowerer.typeOf(receiver);
+  const mapped = lowerer.mapTypeOf(tsType);
+  if (mapped !== null && mapped.kind !== "dyn")
+    return typeMayCarryFetchHandle(lowerer, mapped, new Set());
+  return tsTypeMayCarryFetchHandle(lowerer, tsType, new Set());
 }
 
 /** The own properties the program's sources can add to a fetch handle. A
