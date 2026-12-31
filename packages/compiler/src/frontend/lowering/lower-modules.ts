@@ -684,14 +684,16 @@ export function collectProgram(lowerer: Lowerer, parts: FileParts[]): void {
   collectEnumObjects(lowerer, parts);
   lowerer.collecting = true;
   try {
-    collectVirtualJsMethods(
-      lowerer,
-      parts.map((part) => part.sf),
-    );
-    collectInheritedJsFieldWrites(
-      lowerer,
-      parts.map((part) => part.sf),
-    );
+    if (lowerer.programHasJsFiles) {
+      collectVirtualJsMethods(
+        lowerer,
+        parts.map((part) => part.sf),
+      );
+      collectInheritedJsFieldWrites(
+        lowerer,
+        parts.map((part) => part.sf),
+      );
+    }
     for (const fp of parts)
       for (const decl of fp.classDecls) if (!computed.has(decl)) lowerer.collectClassShape(decl);
     for (const fp of parts) for (const decl of fp.fnDecls) lowerer.collectSignature(decl);
@@ -4244,6 +4246,7 @@ export function collectGlobals(
           // checked slot; mappable authored annotations keep their layout.
           const unannotatedCall = !decl.type && !hasJsTypeAnnotation(decl);
           const callSignature =
+            lowerer.programHasJsFiles &&
             (isJsSourceFile(sf) || unannotatedCall) &&
             decl.initializer &&
             ts.isCallExpression(decl.initializer)

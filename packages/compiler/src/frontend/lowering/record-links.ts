@@ -34,6 +34,7 @@ import {
 } from "../../ir/ir.js";
 import { everyStmtList, transformStmtList } from "../../ir/traverse.js";
 import { keyedHelperName } from "./stable-names.js";
+import type { FunctionCensus } from "./function-census.js";
 import type { Lowerer } from "./lowerer.js";
 import { recordHasOwnHelper, recordKeysArrayCall } from "./lower-calls.js";
 import { callOwn, callOwnOrBuiltin } from "./record-inherited.js";
@@ -236,7 +237,11 @@ export function linkedCopyBranches(
  * and string conversions through helpers left with no other answer return
  * to their plain form. Helpers this registers are completed too, and
  * method calls a link source shadows are refused. */
-export function finalizeRecordLinks(lowerer: Lowerer, functions: IrFunction[]): void {
+export function finalizeRecordLinks(
+  lowerer: Lowerer,
+  functions: IrFunction[],
+  census?: FunctionCensus,
+): void {
   // A finalizer may be the only work (a width copy that can read a target
   // field off its source's kept view, record-sources.ts).
   if (
@@ -246,9 +251,10 @@ export function finalizeRecordLinks(lowerer: Lowerer, functions: IrFunction[]): 
   )
     return;
   const lifted = lowerer.liftedFns.length;
-  const scan = scanModule(lowerer, [...functions, ...lowerer.liftedFns]);
+  const allFunctions = [...functions, ...lowerer.liftedFns];
+  const scan = scanModule(lowerer, allFunctions, census);
   const sourced = scan.sourced;
-  keepObservedLinks(lowerer, scan.exposed, [...functions, ...lowerer.liftedFns]);
+  keepObservedLinks(lowerer, scan.exposed, allFunctions, census);
   if (lowerer.recordLinks.size > 0) {
     const sorted = [...lowerer.recordLinks.entries()].sort(([a], [b]) =>
       a < b ? -1 : a > b ? 1 : 0,
@@ -288,7 +294,7 @@ export function finalizeRecordLinks(lowerer: Lowerer, functions: IrFunction[]): 
   runLinkedHelperFinalizers(lowerer, sourced);
   // The module's functions already hold the helpers lifted before.
   functions.push(...lowerer.liftedFns.slice(lifted));
-  restoreStringConversions(lowerer, functions, answering);
+  restoreStringConversions(lowerer, functions, answering, census);
 }
 
 /** A call of an Object.prototype method by name on a record type runs
@@ -319,12 +325,14 @@ function restoreStringConversions(
   lowerer: Lowerer,
   functions: IrFunction[],
   answering: ReadonlySet<string>,
+  census?: FunctionCensus,
 ): void {
   const restored = new Map(
     [...lowerer.recordStringFallbacks].filter(([helper]) => !answering.has(helper)),
   );
   if (restored.size === 0) return;
   for (const fn of functions) {
+    if (census !== undefined && !census.hasAnyCallee(fn, restored)) continue;
     const calls = !everyStmtList(fn.body, {
       stmt: () => true,
       expr: (e) => e.kind !== "call" || !restored.has(e.callee),
@@ -380,6 +388,7 @@ function keepObservedLinks(
   lowerer: Lowerer,
   exposed: readonly IrType[],
   functions: readonly IrFunction[],
+  census?: FunctionCensus,
 ): void {
   if (lowerer.recordLinks.size === 0) return;
   // A call of an Object.prototype method by name observes the type too
@@ -391,7 +400,8 @@ function keepObservedLinks(
   // A delete of an undeclared key observes the operand's type: the key
   // lives in the record the copy links to, so the link has to stay for the
   // delete to remove it there (scr_record_source_delete, erased-delete.ts).
-  for (const fn of functions)
+  for (const fn of functions) {
+    if (census !== undefined && !census.hasLibFn(fn, "record.sourceDelete")) continue;
     everyStmtList(fn.body, {
       stmt: () => true,
       expr: (e) => {
@@ -401,6 +411,7 @@ function keepObservedLinks(
         return true;
       },
     });
+  }
   const reached = new Set<string>();
   const visit = (t: IrType): void => {
     const key = typeKey(t);
@@ -552,9 +563,21 @@ export const EXPOSING_LIB_CALLS = /^(json|insp|dyn|js)\.|^(child|process)\.send$
 /** One walk over the module: the record types whose values can keep a
  * checked source (keptSourceTypes), and the types of the values it boxes
  * as checked values, serializes or inspects. */
+const RECORD_SOURCE_LIB_FNS: ReadonlySet<string> = new Set([
+  "record.sourceSpread",
+  "record.sourceNote",
+]);
+const SCAN_MODULE_LINK_EXPRS: readonly IrExpr["kind"][] = [
+  "dynCheck",
+  "dynFrom",
+  "jsonStringify",
+  "libCall",
+];
+
 function scanModule(
   lowerer: Lowerer,
   functions: readonly IrFunction[],
+  census?: FunctionCensus,
 ): { sourced: Set<string>; exposed: IrType[] } {
   const sourced = new Set<string>();
   const seen = new Set<string>();
@@ -564,6 +587,16 @@ function scanModule(
   };
   const links = lowerer.recordLinks.size > 0;
   for (const fn of functions) {
+    if (census !== undefined) {
+      if (links) {
+        if (!census.hasAnyExpr(fn, SCAN_MODULE_LINK_EXPRS)) continue;
+      } else if (
+        !census.hasExpr(fn, "dynCheck") &&
+        !census.hasAnyLibFn(fn, RECORD_SOURCE_LIB_FNS)
+      ) {
+        continue;
+      }
+    }
     everyStmtList(fn.body, {
       stmt: () => true,
       expr: (e) => {

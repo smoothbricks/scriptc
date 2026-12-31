@@ -24,6 +24,10 @@ export interface FunctionFacts {
   libFns: ReadonlySet<string>;
   /** The names of the intrinsics the body calls, once each. */
   intrinsics: ReadonlySet<string>;
+  /** Direct `call` callees and `closure` target function names in the body. */
+  callees: ReadonlySet<string>;
+  /** Class names referenced by `fieldGet`, `fieldIncDec`, or `fieldSet`. */
+  fieldClasses: ReadonlySet<string>;
 }
 
 const CHECK_CENSUS = process.env["SCRIPTC_CHECK_FUNCTION_CENSUS"] === "1";
@@ -64,16 +68,65 @@ export class FunctionCensus {
     return this.of(fn).stmtKinds.has(kind);
   }
 
+  /** Whether the body holds a statement of any of `kinds`. */
+  hasAnyStmt(fn: IrFunction, kinds: readonly IrStmt["kind"][]): boolean {
+    const held = this.of(fn).stmtKinds;
+    for (let i = 0; i < kinds.length; i++) if (held.has(kinds[i]!)) return true;
+    return false;
+  }
+
   /** Whether the body calls the `libCall` entry point `name`. */
   hasLibFn(fn: IrFunction, name: string): boolean {
     return this.of(fn).libFns.has(name);
   }
 
-  /** Whether the body calls any of `names` as a `libCall` entry point. */
-  hasAnyLibFn(fn: IrFunction, names: ReadonlySet<string>): boolean {
+  /** Whether the body calls any `libCall` whose name starts with `prefix`. */
+  hasLibFnPrefix(fn: IrFunction, prefix: string): boolean {
     const held = this.of(fn).libFns;
     if (held.size === 0) return false;
-    for (const name of names) if (held.has(name)) return true;
+    for (const name of held) if (name.startsWith(prefix)) return true;
+    return false;
+  }
+
+  /** Whether the body calls any of `names` as a `libCall` entry point. */
+  hasAnyLibFn(
+    fn: IrFunction,
+    names: ReadonlySet<string> | ReadonlyMap<string, unknown>,
+  ): boolean {
+    const held = this.of(fn).libFns;
+    if (held.size === 0) return false;
+    if (held.size <= names.size) {
+      for (const name of held) if (names.has(name)) return true;
+    } else {
+      for (const name of names.keys()) if (held.has(name)) return true;
+    }
+    return false;
+  }
+
+  /** Whether the body calls any of `names` as a direct `call` or `closure`. */
+  hasAnyCallee(
+    fn: IrFunction,
+    names: ReadonlySet<string> | ReadonlyMap<string, unknown>,
+  ): boolean {
+    const held = this.of(fn).callees;
+    if (held.size === 0) return false;
+    if (held.size <= names.size) {
+      for (const name of held) if (names.has(name)) return true;
+    } else {
+      for (const name of names.keys()) if (held.has(name)) return true;
+    }
+    return false;
+  }
+
+  /** Whether the body accesses any class field on a class in `names`. */
+  hasAnyFieldClass(fn: IrFunction, names: ReadonlySet<string>): boolean {
+    const held = this.of(fn).fieldClasses;
+    if (held.size === 0) return false;
+    if (held.size <= names.size) {
+      for (const name of held) if (names.has(name)) return true;
+    } else {
+      for (const name of names) if (held.has(name)) return true;
+    }
     return false;
   }
 
@@ -109,6 +162,8 @@ function scanFacts(statements: IrStmt[]): FunctionFacts {
   let stmtKinds: Set<string> | null = null;
   let libFns: Set<string> | null = null;
   let intrinsics: Set<string> | null = null;
+  let callees: Set<string> | null = null;
+  let fieldClasses: Set<string> | null = null;
   const expr = (node: IrExpr): boolean => {
     if (exprKinds === null) exprKinds = new Set();
     exprKinds.add(node.kind);
@@ -118,12 +173,25 @@ function scanFacts(statements: IrStmt[]): FunctionFacts {
     } else if (node.kind === "intrinsic") {
       if (intrinsics === null) intrinsics = new Set();
       intrinsics.add(node.name);
+    } else if (node.kind === "call") {
+      if (callees === null) callees = new Set();
+      callees.add(node.callee);
+    } else if (node.kind === "closure") {
+      if (callees === null) callees = new Set();
+      callees.add(node.fnName);
+    } else if (node.kind === "fieldGet" || node.kind === "fieldIncDec") {
+      if (fieldClasses === null) fieldClasses = new Set();
+      fieldClasses.add(node.className);
     }
     return everyExprChild(node, expr, stmt);
   };
   const stmt = (node: IrStmt): boolean => {
     if (stmtKinds === null) stmtKinds = new Set();
     stmtKinds.add(node.kind);
+    if (node.kind === "fieldSet") {
+      if (fieldClasses === null) fieldClasses = new Set();
+      fieldClasses.add(node.className);
+    }
     return everyStmtChild(node, expr, stmt);
   };
   for (let i = 0; i < statements.length; i++) stmt(statements[i]!);
@@ -136,6 +204,8 @@ function scanFacts(statements: IrStmt[]): FunctionFacts {
     stmtKinds: stmtKinds ?? EMPTY,
     libFns: libFns ?? EMPTY,
     intrinsics: intrinsics ?? EMPTY,
+    callees: callees ?? EMPTY,
+    fieldClasses: fieldClasses ?? EMPTY,
   };
 }
 
@@ -146,6 +216,8 @@ function sameFacts(left: FunctionFacts, right: FunctionFacts): boolean {
     sameSet(left.exprKinds, right.exprKinds) &&
     sameSet(left.stmtKinds, right.stmtKinds) &&
     sameSet(left.libFns, right.libFns) &&
-    sameSet(left.intrinsics, right.intrinsics)
+    sameSet(left.intrinsics, right.intrinsics) &&
+    sameSet(left.callees, right.callees) &&
+    sameSet(left.fieldClasses, right.fieldClasses)
   );
 }

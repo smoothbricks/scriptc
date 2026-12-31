@@ -154,6 +154,13 @@ export interface ChunkResult {
   readonly inlineAwaitCallees: readonly string[];
   /** Functions in this range that allocated at least one numbered IC/group site. */
   readonly fnHasSite?: readonly string[];
+  /** Parallel per-function mention & suspension scan results computed inside
+   * emit workers so `parkingFunctions` skips re-scanning 400+ MB serially. */
+  readonly fnParkingScan?: readonly {
+    readonly fn: string;
+    readonly parks: boolean;
+    readonly mentions: readonly string[];
+  }[];
 }
 
 type Replay = (emitter: LlEmitter, args: readonly unknown[]) => string;
@@ -621,6 +628,14 @@ export function encodeChunkResult(result: ChunkResult): Buffer {
   writeStrArray(w, result.directAwaitCallees);
   writeStrArray(w, result.inlineAwaitCallees);
   writeStrArray(w, result.fnHasSite ?? []);
+  const parkingScan = result.fnParkingScan ?? [];
+  w.length(parkingScan.length);
+  for (let i = 0; i < parkingScan.length; i++) {
+    const item = parkingScan[i]!;
+    w.str(item.fn);
+    w.bool(item.parks);
+    writeStrArray(w, item.mentions);
+  }
 
   const entries = result.entries;
   w.length(entries.length);
@@ -717,6 +732,18 @@ export function decodeChunkResult(bytes: Uint8Array): ChunkResult {
   const directAwaitCallees = readStrArray(r);
   const inlineAwaitCallees = readStrArray(r);
   const fnHasSite = readStrArray(r);
+  const parkingScanCount = r.length();
+  const fnParkingScan = new Array<{
+    readonly fn: string;
+    readonly parks: boolean;
+    readonly mentions: readonly string[];
+  }>(parkingScanCount);
+  for (let i = 0; i < parkingScanCount; i++) {
+    const fn = r.str();
+    const parks = r.bool();
+    const mentions = readStrArray(r);
+    fnParkingScan[i] = { fn, parks, mentions };
+  }
 
   const entryCount = r.length();
   const entries = new Array<JournalEntry>(entryCount);
@@ -793,6 +820,7 @@ export function decodeChunkResult(bytes: Uint8Array): ChunkResult {
     directAwaitCallees,
     inlineAwaitCallees,
     fnHasSite,
+    ...(fnParkingScan.length > 0 ? { fnParkingScan } : {}),
   };
 }
 
@@ -849,7 +877,15 @@ export function renameChunk(
   debugIds: ReadonlyMap<string, string> = new Map(),
 ): (text: string) => string {
   const prefixes = new Set<string>();
-  for (const name of names.keys()) prefixes.add(name.replace(/\d+$/, ""));
+  const char3Allowed = new Uint8Array(128);
+  for (const name of names.keys()) {
+    const prefix = name.replace(/\d+$/, "");
+    prefixes.add(prefix);
+    if (name.length > 3) {
+      const c3 = name.charCodeAt(3);
+      if (c3 < 128) char3Allowed[c3] = 1;
+    }
+  }
   if (prefixes.size === 0 && tags.size === 0 && debugIds.size === 0) return (text) => text;
   let debugIdTable: (string | undefined)[] | null = null;
   let debugIdMax = -1;
@@ -873,7 +909,7 @@ export function renameChunk(
     }
   }
   return (text) => {
-    let out = prefixes.size === 0 ? text : renameNames(text, names, prefixes);
+    let out = prefixes.size === 0 ? text : renameNames(text, names, prefixes, char3Allowed);
     if (tags.size > 0) out = renameTags(out, tags);
     if (debugIdTable !== null) out = renameDebugIds(out, debugIdTable, debugIdMax);
     return out;
@@ -961,20 +997,25 @@ function renameNames(
   text: string,
   names: ReadonlyMap<string, string>,
   prefixes: ReadonlySet<string>,
+  char3Allowed: Uint8Array,
 ): string {
   const parts: string[] = [];
+  const len = text.length;
   let copied = 0;
   for (let at = text.indexOf("sc_"); at >= 0; at = text.indexOf("sc_", at + 3)) {
+    const nextIdx = at + 3;
+    if (nextIdx >= len) break;
+    const c3 = text.charCodeAt(nextIdx);
+    if (c3 < 128 && char3Allowed[c3] === 0) continue;
     if (at > 0 && isNameChar(text.charCodeAt(at - 1))) continue;
     // The counter prefix ends where the digits start; the number ends at
     // the last digit.
-    let end = at + 3;
-    while (end < text.length && isNameChar(text.charCodeAt(end)) && !isDigit(text.charCodeAt(end)))
-      end++;
-    if (end === text.length || !isDigit(text.charCodeAt(end))) continue;
+    let end = nextIdx;
+    while (end < len && isNameChar(text.charCodeAt(end)) && !isDigit(text.charCodeAt(end))) end++;
+    if (end === len || !isDigit(text.charCodeAt(end))) continue;
     if (!prefixes.has(text.slice(at, end))) continue;
     let last = end;
-    while (last < text.length && isDigit(text.charCodeAt(last))) last++;
+    while (last < len && isDigit(text.charCodeAt(last))) last++;
     const own = names.get(text.slice(at, last));
     if (own === undefined) continue;
     parts.push(text.slice(copied, at), own);
@@ -988,12 +1029,22 @@ function renameNames(
 function renameTags(text: string, tags: ReadonlyMap<number, number>): string {
   const marker = "!tbaa !";
   const parts: string[] = [];
+  const len = text.length;
   let copied = 0;
   for (let at = text.indexOf(marker); at >= 0; at = text.indexOf(marker, at + marker.length)) {
     const start = at + marker.length;
-    let end = start;
-    while (end < text.length && isDigit(text.charCodeAt(end))) end++;
-    const own = tags.get(Number(text.slice(start, end)));
+    if (start >= len) break;
+    const c0 = text.charCodeAt(start);
+    if (c0 < 48 || c0 > 57) continue;
+    let num = c0 - 48;
+    let end = start + 1;
+    while (end < len) {
+      const ch = text.charCodeAt(end);
+      if (ch < 48 || ch > 57) break;
+      num = num * 10 + (ch - 48);
+      end++;
+    }
+    const own = tags.get(num);
     if (own === undefined) continue;
     parts.push(text.slice(copied, start), String(own));
     copied = end;

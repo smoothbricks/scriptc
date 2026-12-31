@@ -1191,3 +1191,157 @@ test("module-scoped changedNames: non-local assigns still invalidate globally", 
     await workspace.dispose();
   }
 }, 300_000);
+
+test("generic methods demanding later-queued generics, lifting closures, and reading shared helpers record and replay", async () => {
+  // Reproduces the live kilnx patterns that failed eager Phase-A replay:
+  // - generic class method calling another generic already queued by a later unit (event:functionDemand)
+  // - generic method lifting a closure and reading a shared helper created by another unit (read:liftedFns)
+  // - generic function declaring record shapes alongside regular units (disagrees:shapes)
+  const workspace = await Workspace.create({
+    "shared.ts": [
+      "export function leaf<T>(v: T): { item: T } {",
+      "  return { item: v };",
+      "}",
+      "export function resolvePartial<T>(x: T, tag: string): { tag: string; payload: T } {",
+      "  const box = { tag, payload: x };",
+      "  return box;",
+      "}",
+      "export class SpanMap {",
+      "  private prefix: string;",
+      "  constructor(prefix: string) {",
+      "    this.prefix = prefix;",
+      "  }",
+      "  spanSync<T>(v: T, items: number[]): { label: string; got: T; sum: number } {",
+      "    const wrapped = leaf(v);",
+      "    const doubled = items.map((n) => n * 2);",
+      "    let sum = 0;",
+      "    for (const d of doubled) sum += d;",
+      "    return { label: this.prefix, got: wrapped.item, sum };",
+      "  }",
+      "}",
+      "",
+    ].join("\n"),
+    "early.ts": [
+      'import { SpanMap, resolvePartial } from "./shared.js";',
+      "export function runEarly(m: SpanMap, n: number): string {",
+      "  const a = m.spanSync(n, [1, 2, 3]);",
+      '  const b = resolvePartial(a.sum, "early");',
+      "  return `${a.label}:${a.got}:${b.tag}:${b.payload}`;",
+      "}",
+      "",
+    ].join("\n"),
+    "late.ts": [
+      'import { leaf, resolvePartial } from "./shared.js";',
+      "export function runLate(n: number): string {",
+      "  const direct = leaf(n);",
+      '  const shaped = resolvePartial(direct.item, "late");',
+      "  const mapped = [4, 5].map((x) => x * 2);",
+      "  return `${shaped.tag}:${shaped.payload}:${mapped.length}`;",
+      "}",
+      "",
+    ].join("\n"),
+    "cli.ts": [
+      'import { SpanMap } from "./shared.js";',
+      'import { runEarly } from "./early.js";',
+      'import { runLate } from "./late.js";',
+      "export function entry(flag: boolean): string {",
+      '  const m = new SpanMap("k");',
+      "  return flag ? `${runEarly(m, 7)}|${runLate(7)}` : runEarly(m, 7);",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": ['import { entry } from "./cli.js";', "console.log(entry(true));", ""].join("\n"),
+  });
+  try {
+    expect(await workspace.build()).toEqual([]);
+    expect(has(workspace.units, "runEarly")).toBe(true);
+    expect(has(workspace.units, "runLate")).toBe(true);
+    const spanInst = workspace.units.find((u) => u.includes(".spanSync%"));
+    const leafInst = workspace.units.find((u) => u.includes(".leaf%"));
+    const shapeInst = workspace.units.find((u) => u.includes(".resolvePartial%"));
+    expect(spanInst).toBeDefined();
+    expect(leafInst).toBeDefined();
+    expect(shapeInst).toBeDefined();
+
+    // Unchanged rebuild replays callers AND all generic instances cleanly.
+    const applied = await workspace.build();
+    expect(has(applied, "runEarly")).toBe(true);
+    expect(has(applied, "runLate")).toBe(true);
+    expect(applied).toContain(spanInst!);
+    expect(applied).toContain(leafInst!);
+    expect(applied).toContain(shapeInst!);
+
+    // 1-file edit to cli.ts keeps early.ts, late.ts, and all generic instances cached!
+    await workspace.edit("cli.ts", 'new SpanMap("k")', 'new SpanMap("k2")');
+    const afterCliEdit = await workspace.build();
+    expect(has(afterCliEdit, "entry")).toBe(false);
+    expect(has(afterCliEdit, "runEarly")).toBe(true);
+    expect(has(afterCliEdit, "runLate")).toBe(true);
+    expect(afterCliEdit).toContain(spanInst!);
+    expect(afterCliEdit).toContain(leafInst!);
+    expect(afterCliEdit).toContain(shapeInst!);
+  } finally {
+    await workspace.dispose();
+  }
+}, 300_000);
+
+test("editing the 0th generic instantiation keeps other callers cached and Phase-C fallback hydrates tsBindings cleanly", async () => {
+  // Exercises two edge cases:
+  // 1. Removing the 0th instantiation of `pickKey` shifts the remaining instance
+  //    from ordinal 1 -> ordinal 0; its unchanged caller must still replay!
+  // 2. Removing a Phase-A unit's call to `tagValue<string>` causes a cached
+  //    generic (`pickAndTag`) whose record had `event:functionDemand(tagValue<string>)`
+  //    to fall back in Phase C and hydrate its `tsBindings` (`T[K]`) cleanly!
+  const workspace = await Workspace.create({
+    "lib.ts": [
+      "export function tagValue<T>(v: T): { tagged: T } {",
+      "  return { tagged: v };",
+      "}",
+      "export function pickAndTag<T extends Record<string, string | number>, K extends keyof T>(",
+      "  obj: T,",
+      "  key: K,",
+      "): T[K] {",
+      "  return tagValue(obj[key]).tagged;",
+      "}",
+      "",
+    ].join("\n"),
+    "other.ts": [
+      'import { pickAndTag } from "./lib.js";',
+      "export function readTitle(rec: { title: string; count: number }): string {",
+      '  return pickAndTag(rec, "title");',
+      "}",
+      "",
+    ].join("\n"),
+    "cli.ts": [
+      'import { pickAndTag, tagValue } from "./lib.js";',
+      'import { readTitle } from "./other.js";',
+      "export function runCli(): string {",
+      '  const a = pickAndTag({ title: "hi", count: 9 }, "count");',
+      '  const b = tagValue("seed").tagged;',
+      '  return `${a}:${b}:${readTitle({ title: "ok", count: 1 })}`;',
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": ['import { runCli } from "./cli.js";', "console.log(runCli());", ""].join("\n"),
+  });
+  try {
+    expect(await workspace.build()).toEqual([]);
+    const applied1 = await workspace.build();
+    expect(has(applied1, "readTitle")).toBe(true);
+
+    // Edit cli.ts to stop calling both `pickAndTag(..., "count")` (0th ordinal)
+    // and `tagValue("seed")` (which supplied `tagValue<string>` in Phase A).
+    await workspace.edit(
+      "cli.ts",
+      '  const a = pickAndTag({ title: "hi", count: 9 }, "count");\n  const b = tagValue("seed").tagged;\n  return `${a}:${b}:${readTitle({ title: "ok", count: 1 })}`;',
+      '  return readTitle({ title: "ok", count: 1 });',
+    );
+    const applied2 = await workspace.build();
+    // `readTitle` in unchanged other.ts STILL replays cleanly, and Phase-C
+    // fallback hydrates `pickAndTag<..., "title">`'s tsBindings for `T[K]`!
+    expect(has(applied2, "readTitle")).toBe(true);
+    expect(has(applied2, "runCli")).toBe(false);
+  } finally {
+    await workspace.dispose();
+  }
+}, 300_000);

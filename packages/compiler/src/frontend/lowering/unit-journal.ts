@@ -922,7 +922,12 @@ function keyedContents(
   const held: HeldContents = {
     extend: () => {
       if (texts.size >= size()) return;
+      let skip = order.length;
       visitKeys((key) => {
+        if (skip > 0) {
+          skip--;
+          if (texts.has(key)) return true;
+        }
         if (!texts.has(key)) {
           texts.set(key, text(key) ?? null);
           order.push(key);

@@ -4623,6 +4623,33 @@ export class LlEmitter {
   }
 
   private mangledFunctions: Map<string, string> | null = null;
+  /** Parallel per-function mention & suspension scan results populated by emit
+   * workers so `parkingFunctions` avoids re-scanning 400+ MB serially. */
+  readonly scannedFnMentions = new Map<
+    string,
+    { readonly parks: boolean; readonly mentions: readonly string[] }
+  >();
+
+  /** Pre-builds the mangled->name lookup table once before forking emit workers
+   * so all workers share it via copy-on-write. */
+  prewarmMangledFunctions(): void {
+    if (this.mangledFunctions !== null) return;
+    this.mangledFunctions = new Map();
+    for (const fn of this.mod.functions) {
+      this.mangledFunctions.set(mangleFunction(fn.name), fn.name);
+      this.mangledFunctions.set(mangleBorrowedFunction(fn.name), fn.name);
+    }
+  }
+
+  /** Scans one emitted function's text inside a worker and records its direct
+   * suspension flag and deduplicated mentioned module functions. */
+  recordFunctionParkingScan(fnName: string, text: string): void {
+    const mentions = new Set<string>();
+    const parks = this.scanFunctionMentionsAndSuspension(text, (callee) => {
+      if (callee !== fnName) mentions.add(callee);
+    });
+    this.scannedFnMentions.set(fnName, { parks, mentions: [...mentions] });
+  }
 
   /** Visit ordinary and borrowed mentions in text order, stopping when the visitor says true. */
   someMentionedFunction(text: string, visit: (callee: string) => boolean): boolean {
@@ -8974,6 +9001,11 @@ export class LlEmitter {
       directAwaitCallees: [...this.directAwaitCallees],
       inlineAwaitCallees: [...this.inlineAwaitCallees],
       fnHasSite: [...this.fnHasSite],
+      fnParkingScan: [...this.scannedFnMentions.entries()].map(([fn, info]) => ({
+        fn,
+        parks: info.parks,
+        mentions: info.mentions,
+      })),
     };
   }
 
@@ -9021,6 +9053,12 @@ export class LlEmitter {
     for (const name of chunk.inlineAwaitCallees) this.inlineAwaitCallees.add(name);
     if (chunk.fnHasSite !== undefined) {
       for (const name of chunk.fnHasSite) this.fnHasSite.add(name);
+    }
+    if (chunk.fnParkingScan !== undefined) {
+      for (let i = 0; i < chunk.fnParkingScan.length; i++) {
+        const entry = chunk.fnParkingScan[i]!;
+        this.scannedFnMentions.set(entry.fn, { parks: entry.parks, mentions: entry.mentions });
+      }
     }
     return renameChunk(names, tags, debugIds);
   }

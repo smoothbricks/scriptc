@@ -44,6 +44,7 @@ import {
   typeKey,
   canDynCheckTo,
 } from "../../ir/ir.js";
+import { IrNodeIndex } from "../../ir/node-index.js";
 import { dynamicFieldStores, type DynamicFieldStores } from "../../ir/int32-slots.js";
 import {
   everyExprChild,
@@ -286,12 +287,19 @@ function collectCopies(
   functions: IrFunction[],
   checked: boolean,
   namedOnly: boolean,
+  census?: FunctionCensus,
 ): WidthCopyFact[] {
   const helpers = new Map<string, IrFunction>();
   for (const fn of functions) if (isConversionHelper(fn.name)) helpers.set(fn.name, fn);
   // A program that interned no conversion helper converts nothing by copy.
   if (helpers.size === 0 && !checked) return [];
-  const scan = new CopyScan(helpers, functions, checked, (id) => lowerer.unions.get(id)?.arms);
+  const scan = new CopyScan(
+    helpers,
+    functions,
+    checked,
+    (id) => lowerer.unions.get(id)?.arms,
+    census,
+  );
   if (namedOnly && !scan.performsNamedCopy()) return [];
   const sites = namedOnly
     ? scan.sites().filter((site) => isNamedCopy(site.kind, site.routed))
@@ -311,7 +319,7 @@ function collectCopies(
       facts.push({ ...fact, observed: null });
       continue;
     }
-    observations ??= new Observations(lowerer, functions);
+    observations ??= new Observations(lowerer, functions, census, true);
     facts.push({ ...fact, observed: observations.of(site) });
   }
   return facts;
@@ -346,18 +354,24 @@ export function viewObservedRecordCopies(
   if (helpers.size === 0) return 0;
   // A published type has no view target: readers in other threads have no
   // entry for the value. The IR names the publish call its arguments reach.
-  let publishes = false;
-  const publishesVisitor = {
-    stmt: (): boolean => !publishes,
-    expr: (expr: IrExpr): boolean => {
-      if (expr.kind === "intrinsic" && expr.name === "threads.publish") publishes = true;
-      return !publishes;
-    },
-  };
-  for (const fn of functions) {
-    if (census !== undefined && !census.hasExpr(fn, "intrinsic")) continue;
-    everyStmtList(fn.body, publishesVisitor);
-    if (publishes) return 0;
+  if (census !== undefined) {
+    const publishIntrinsics = ["threads.publish"];
+    for (const fn of functions) {
+      if (census.hasAnyIntrinsic(fn, publishIntrinsics)) return 0;
+    }
+  } else {
+    let publishes = false;
+    const publishesVisitor = {
+      stmt: (): boolean => !publishes,
+      expr: (expr: IrExpr): boolean => {
+        if (expr.kind === "intrinsic" && expr.name === "threads.publish") publishes = true;
+        return !publishes;
+      },
+    };
+    for (const fn of functions) {
+      everyStmtList(fn.body, publishesVisitor);
+      if (publishes) return 0;
+    }
   }
   const scan = new CopyScan(
     helpers,
@@ -421,7 +435,7 @@ export function viewObservedRecordCopies(
   const widthSources = new Set<string>();
   for (const site of allSites)
     if (site.kind === "width" && site.from.kind === "record") widthSources.add(site.from.shapeId);
-  const observations = new Observations(lowerer, functions);
+  const observations = new Observations(lowerer, functions, census, false);
   const pairOf = (site: CopySite): string => `${typeKey(site.from)}\0${typeKey(site.to)}`;
   const candidates = new Map<string, { target: string; source: string }>();
   for (const site of sites) {
@@ -437,6 +451,7 @@ export function viewObservedRecordCopies(
     if (!viewableRecordPair(lowerer, site.from, site.to)) continue;
     candidates.set(pairOf(site), { target: site.to.shapeId, source: site.from.shapeId });
   }
+  if (candidates.size === 0) return 0;
   // A pair the backend's planner would refuse is not a view: rewriting it
   // would leave a copy behind the conversion and lose its SC6001 warning.
   // The planner's refusal depends on every other planned pair (a source can
@@ -568,12 +583,17 @@ function unionFedShapes(
   functions: readonly IrFunction[],
   census?: FunctionCensus,
 ): Set<string> {
-  const declared = new Map<string, IrType>();
-  for (const fn of functions)
-    for (const local of fn.locals ?? []) declared.set(local.id, local.type);
+  const unionBindings = new Set<string>();
+  for (const fn of functions) {
+    for (const local of fn.locals ?? []) {
+      if (local.type.kind === "union") unionBindings.add(local.id);
+    }
+  }
   // Top-level bindings are globals: their declared types live in the
   // lowerer's global table, not in a function's locals.
-  for (const global of lowerer.globalsList) declared.set(global.id, global.type);
+  for (const global of lowerer.globalsList) {
+    if (global.type.kind === "union") unionBindings.add(global.id);
+  }
   const out = new Set<string>();
   const recordTypeOf = (expr: IrExpr): (IrType & { kind: "record" }) | null => {
     let cur = expr;
@@ -593,7 +613,7 @@ function unionFedShapes(
     return cur.type.kind === "record" ? cur.type : null;
   };
   const note = (expr: IrExpr, localId: string): void => {
-    if (expr.type.kind !== "union" && declared.get(localId)?.kind !== "union") return;
+    if (expr.type.kind !== "union" && !unionBindings.has(localId)) return;
     const record = recordTypeOf(expr);
     if (record !== null) out.add(record.shapeId);
   };
@@ -639,26 +659,37 @@ function extraCarryingShapes(
   for (const site of sites)
     if (site.kind === "width" && site.from.kind === "record" && site.to.kind === "record")
       pairs.push({ from: site.from.shapeId, to: site.to.shapeId });
-  const declared = new Map<string, IrType>();
-  for (const fn of functions)
-    for (const local of fn.locals ?? []) declared.set(local.id, local.type);
-  const binding = (value: IrType, localId: string): void => {
-    const type = declared.get(localId);
-    if (value.kind === "record" && type?.kind === "record")
-      pairs.push({ from: value.shapeId, to: type.shapeId });
-  };
-  const visitor = {
-    stmt: (stmt: IrStmt) => {
-      if (stmt.kind === "varDecl" && stmt.init !== null) binding(stmt.init.type, stmt.localId);
-      else if (stmt.kind === "assign") binding(stmt.value.type, stmt.localId);
-      return true;
-    },
-    expr: () => true,
-  };
+  const recordLocals = new Map<string, string>();
+  const fnsToScan: IrFunction[] = [];
   for (const fn of functions) {
-    if (census !== undefined && !census.hasStmt(fn, "varDecl") && !census.hasStmt(fn, "assign"))
-      continue;
-    everyStmtList(fn.body, visitor);
+    let any = (fn.captures !== undefined && fn.captures.length > 0);
+    for (const local of fn.locals ?? []) {
+      if (local.type.kind === "record") {
+        recordLocals.set(local.id, local.type.shapeId);
+        any = true;
+      }
+    }
+    if (any) fnsToScan.push(fn);
+  }
+  if (recordLocals.size > 0) {
+    const binding = (value: IrType, localId: string): void => {
+      if (value.kind !== "record") return;
+      const toShape = recordLocals.get(localId);
+      if (toShape !== undefined) pairs.push({ from: value.shapeId, to: toShape });
+    };
+    const visitor = {
+      stmt: (stmt: IrStmt) => {
+        if (stmt.kind === "varDecl" && stmt.init !== null) binding(stmt.init.type, stmt.localId);
+        else if (stmt.kind === "assign") binding(stmt.value.type, stmt.localId);
+        return true;
+      },
+      expr: () => true,
+    };
+    for (const fn of fnsToScan) {
+      if (census !== undefined && !census.hasStmt(fn, "varDecl") && !census.hasStmt(fn, "assign"))
+        continue;
+      everyStmtList(fn.body, visitor);
+    }
   }
   const extra = new Set<string>();
   for (let changed = true; changed;) {
@@ -866,8 +897,7 @@ class CopyScan {
       if (this.helpers.has(fn.name)) continue;
       if (
         this.census !== undefined &&
-        !this.census.hasExpr(fn, "call") &&
-        !this.census.hasExpr(fn, "closure") &&
+        !this.census.hasAnyCallee(fn, this.helpers) &&
         (!this.withChecked || !this.census.hasExpr(fn, "dynCheck"))
       )
         continue;
@@ -1218,6 +1248,52 @@ const RUNTIME_BASE_CONSTRUCTORS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
 /** Constant no-op expression visitor for statement-only scans (avoids per-stmt closures). */
 const ALWAYS_TRUE_EXPR = (_e: IrExpr): boolean => true;
 
+const OBS_BUILDER_INIT_EXPRS: readonly IrExpr["kind"][] = [
+  "arrayLit",
+  "recordLit",
+  "arrayNewLen",
+];
+const OBS_BUILDER_WRITE_STMTS: readonly IrStmt["kind"][] = [
+  "recordSet",
+  "recordKeySet",
+  "recordKeyDelete",
+  "arraySet",
+  "arraySetLength",
+  "arraySetUndefined",
+  "arrayDelete",
+];
+const OBS_SCAN_EXPRS: readonly IrExpr["kind"][] = [
+  "bin",
+  "unionEq",
+  "unionFuncEq",
+  "dynScalarEq",
+  "arrIntrinsic",
+  "mapNew",
+  "mapIntrinsic",
+  "setNew",
+  "setIntrinsic",
+  "fieldIncDec",
+  "instanceOf",
+  "instanceOfValue",
+  "dynFrom",
+  "dynCheck",
+  "ffiCall",
+  "intrinsic",
+  "libCall",
+];
+const OBS_SCAN_STMTS: readonly IrStmt["kind"][] = [
+  "recordSet",
+  "recordKeySet",
+  "recordKeyDelete",
+  "fieldSet",
+  "arraySet",
+  "arraySetLength",
+  "arraySetUndefined",
+  "arrayDelete",
+  "switch",
+  "throw",
+];
+
 /** What the whole program does to values of each layout. */
 class Observations {
   /** `record:<shape>\0<field>` and `object:<root class>\0<field>` (field
@@ -1458,20 +1534,31 @@ class Observations {
   constructor(
     private readonly lowerer: Lowerer,
     functions: IrFunction[],
+    private readonly census?: FunctionCensus,
+    private readonly needWhat = true,
   ) {
     // dynamicFieldStores reads a module's functions, and its records and
-    // unions through the two tables.
+    // unions through the two tables. One IrNodeIndex lets it scan CSR kind
+    // buckets instead of re-walking every body 4 times.
     const lowered: IrModule = { irVersion: 17, sourceFile: "", functions, entry: "" };
+    const nodeIndex = new IrNodeIndex(lowered);
     this.stores = dynamicFieldStores(
       lowered,
       new Map(lowerer.shapes.shapes.map((shape) => [shape.id, shape])),
       new Map(lowerer.unions.unions.map((union) => [union.id, union])),
+      nodeIndex,
     );
     for (const fn of functions)
       if (fn.name.endsWith(".constructor")) this.constructors.set(fn.name, fn);
     for (const fn of functions) {
       // A copy helper writes only the object it builds.
       if (isConversionHelper(fn.name) || fn.name.startsWith("%rec.compose.")) continue;
+      if (
+        census !== undefined &&
+        !census.hasAnyExpr(fn, OBS_SCAN_EXPRS) &&
+        !census.hasAnyStmt(fn, OBS_SCAN_STMTS)
+      )
+        continue;
       this.scan(fn);
     }
     if (this.stores.all) this.untypedIdentity = true;
@@ -1627,7 +1714,7 @@ class Observations {
   }
 
   private fmt(type: IrType): string {
-    return typeText(this.lowerer, type);
+    return this.needWhat ? typeText(this.lowerer, type) : "";
   }
 
   /** Records that values of `type`, and of every type reachable inside
@@ -1716,7 +1803,12 @@ class Observations {
   }
 
   private scan(fn: IrFunction): void {
-    this.scanHasBuilders = this.fillBuilders(fn);
+    const needsBuilders =
+      this.census === undefined ||
+      (this.census.hasAnyExpr(fn, OBS_BUILDER_INIT_EXPRS) &&
+        (this.census.hasAnyStmt(fn, OBS_BUILDER_WRITE_STMTS) ||
+          this.census.hasExpr(fn, "arrIntrinsic")));
+    this.scanHasBuilders = needsBuilders && this.fillBuilders(fn);
     // A constructor's stores into the object it is building happen before
     // anything can have copied that object, unless the constructor lets
     // `this` out.
@@ -1881,9 +1973,13 @@ class Observations {
  *   the observation is a fact about a layout, not about one value, and
  *   programs that convert that way and write another value of the layout
  *   behave as they do under Node. */
-export function refuseObservedCopies(lowerer: Lowerer, functions: IrFunction[]): void {
+export function refuseObservedCopies(
+  lowerer: Lowerer,
+  functions: IrFunction[],
+  census?: FunctionCensus,
+): void {
   const refusedArms = new Set<string>();
-  for (const fact of collectCopies(lowerer, functions, false, true)) {
+  for (const fact of collectCopies(lowerer, functions, false, true, census)) {
     const observed = fact.observed;
     if (observed === null) continue;
     if (fact.kind !== "clsWidth") {

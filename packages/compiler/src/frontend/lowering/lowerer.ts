@@ -4269,6 +4269,18 @@ export class Lowerer {
   /** Decoded/recorded generic instance functions by name so `keyOrder.attach`
    * can resolve nodes of replayed generic instances. */
   private readonly recordedInstanceFns = new Map<string, IrFunction>();
+  /** Active generic instance being lowered (used to chain nested hydratable
+   * call-site metadata when a generic body instantiates another generic). */
+  currentGenericInstance: GenericInstance | null = null;
+  /** True when any non-declaration program file is JavaScript (.js/.mjs/.cjs). */
+  programHasJsFiles = false;
+  /** Incremental name index over `implicitFns`, mirroring `liftedFnsByName`. */
+  private readonly implicitFnsByName = new Map<string, IrFunction>();
+  private implicitFnsIndexed = 0;
+  private implicitFnsLast: IrFunction | undefined = undefined;
+  /** Incremental index over pre-collected `GenericFnInfo` by qualified name. */
+  private readonly genericInfoByName = new Map<string, GenericFnInfo>();
+  private genericInfoIndexSig = "";
   genericInstantiationPath: InstantiationPath | null = null;
   /** Historical emit rank of the retained declaration/init body currently
    * lowering, and the earliest such owner that demanded each generic
@@ -7516,33 +7528,126 @@ export class Lowerer {
     return name === undefined ? undefined : this.liftedFnsByName.get(name);
   }
 
+  /** O(1) lookup of an implicit function by name, mirroring `liftedFnNamed`. */
+  implicitFnNamed(name: string | undefined): IrFunction | undefined {
+    const fns = this.implicitFns;
+    if (this.implicitFnsIndexed > 0 && fns[this.implicitFnsIndexed - 1] !== this.implicitFnsLast) {
+      this.implicitFnsByName.clear();
+      this.implicitFnsIndexed = 0;
+    }
+    if (this.implicitFnsIndexed < fns.length) {
+      for (; this.implicitFnsIndexed < fns.length; this.implicitFnsIndexed++) {
+        const fn = fns[this.implicitFnsIndexed]!;
+        if (!this.implicitFnsByName.has(fn.name)) this.implicitFnsByName.set(fn.name, fn);
+      }
+      this.implicitFnsLast = fns[fns.length - 1];
+    }
+    return name === undefined ? undefined : this.implicitFnsByName.get(name);
+  }
+
   /** Looks up a pre-collected `GenericFnInfo` by its qualified name across
    * module-level generic functions, generic bindings, object-literal generics,
-   * and non-generic class generic methods. */
+   * and non-generic class generic methods, using a cached index rebuilt only
+   * when any underlying table grows. */
   private genericInfoByQualified(qualifiedName: string): GenericFnInfo | undefined {
-    for (const info of this.genericFnsBySymbol.values()) {
-      if (info.qualifiedName === qualifiedName) return info;
-    }
-    for (const info of this.bindingGenericFns.values()) {
-      if (info.qualifiedName === qualifiedName) return info;
-    }
-    for (const info of this.objLitGenericFns.values()) {
-      if (info.qualifiedName === qualifiedName) return info;
-    }
-    for (const cls of this.classes.values()) {
-      if (cls.generic) continue;
-      if (cls.genericMethods !== undefined) {
-        for (const info of cls.genericMethods.values()) {
-          if (info.qualifiedName === qualifiedName) return info;
+    const sig = `${this.genericFnsBySymbol.size}:${this.bindingGenericFns.size}:${this.objLitGenericFns.size}:${this.classes.size}`;
+    if (this.genericInfoIndexSig !== sig) {
+      this.genericInfoByName.clear();
+      for (const info of this.genericFnsBySymbol.values()) {
+        if (!this.genericInfoByName.has(info.qualifiedName))
+          this.genericInfoByName.set(info.qualifiedName, info);
+      }
+      for (const info of this.bindingGenericFns.values()) {
+        if (!this.genericInfoByName.has(info.qualifiedName))
+          this.genericInfoByName.set(info.qualifiedName, info);
+      }
+      for (const info of this.objLitGenericFns.values()) {
+        if (!this.genericInfoByName.has(info.qualifiedName))
+          this.genericInfoByName.set(info.qualifiedName, info);
+      }
+      for (const cls of this.classes.values()) {
+        if (cls.generic) continue;
+        if (cls.genericMethods !== undefined) {
+          for (const info of cls.genericMethods.values()) {
+            if (!this.genericInfoByName.has(info.qualifiedName))
+              this.genericInfoByName.set(info.qualifiedName, info);
+          }
+        }
+        if (cls.genericStatics !== undefined) {
+          for (const info of cls.genericStatics.values()) {
+            if (!this.genericInfoByName.has(info.qualifiedName))
+              this.genericInfoByName.set(info.qualifiedName, info);
+          }
         }
       }
-      if (cls.genericStatics !== undefined) {
-        for (const info of cls.genericStatics.values()) {
-          if (info.qualifiedName === qualifiedName) return info;
+      this.genericInfoIndexSig = sig;
+    }
+    return this.genericInfoByName.get(qualifiedName);
+  }
+
+  /** Reconstructs `inst.tsBindings` from a recorded call-site span if a
+   * deferred generic instance fails `recordApplies` in Phase C (`drainInstances`)
+   * and must lower from scratch. */
+  private hydrateGenericInstanceTsBindings(
+    info: GenericFnInfo,
+    inst: GenericInstance,
+    seen = new Set<string>(),
+  ): boolean {
+    if (inst.tsBindings !== undefined) return true;
+    if (inst.site === undefined) {
+      if (inst.hydratable === true) {
+        inst.tsBindings = new Map();
+        return true;
+      }
+      return false;
+    }
+    if (seen.has(inst.name)) return false;
+    seen.add(inst.name);
+    const { file, pos, end, parent } = inst.site;
+    let prevBindings = this.typeParamBindings;
+    let prevTsBindings = this.typeParamTsBindings;
+    let installedParent = false;
+    if (parent !== undefined) {
+      const parentEntry = this.instantiationQueue.find((e) => e.inst.name === parent);
+      if (parentEntry === undefined) return false;
+      if (!this.hydrateGenericInstanceTsBindings(parentEntry.info, parentEntry.inst, seen))
+        return false;
+      this.typeParamBindings = parentEntry.inst.bindings;
+      this.typeParamTsBindings = parentEntry.inst.tsBindings ?? null;
+      installedParent = true;
+    }
+    try {
+      const sf = this.program.getSourceFile(file);
+      if (sf === undefined) return false;
+      let callNode: ts.CallExpression | null = null;
+      const find = (node: ts.Node): void => {
+        if (callNode !== null) return;
+        if (node.pos > pos || node.end < end) return;
+        if (node.pos === pos && node.end === end && ts.isCallExpression(node)) {
+          callNode = node;
+          return;
+        }
+        ts.forEachChild(node, find);
+      };
+      find(sf);
+      if (callNode === null) return false;
+      const rsig = this.checker.getResolvedSignature(callNode);
+      if (rsig === undefined) return false;
+      const tsBindings = new Map<ts.Symbol, ts.Type>();
+      this.inferTypeParamBindings(callNode, info, rsig, tsBindings);
+      if (info.member !== undefined) {
+        for (const tp of info.typeParams) {
+          if (!tsBindings.has(tp)) tsBindings.set(tp, this.checker.getUnknownType());
         }
       }
+      inst.tsBindings = tsBindings;
+      return true;
+    } finally {
+      if (installedParent) {
+        this.typeParamBindings = prevBindings;
+        this.typeParamTsBindings = prevTsBindings;
+      }
     }
-    return undefined;
   }
 
   /** The tables lowering a unit can grow (unit-journal.ts): the
@@ -7560,8 +7665,15 @@ export class Lowerer {
         return hash;
       });
     return [
-      functionTable("implicitFns", this.implicitFns, (fn) =>
-        this.implicitFns.some((other) => other.name === fn),
+      functionTable(
+        "implicitFns",
+        this.implicitFns,
+        (fn) => this.implicitFnNamed(fn) !== undefined,
+        () => {
+          this.implicitFnsByName.clear();
+          this.implicitFnsIndexed = 0;
+          this.implicitFnsLast = undefined;
+        },
       ),
       irDataTable("functionSourceLocs", this.functionSourceLocs),
       mapTable("equalityHelpers", this.equalityHelpers),
@@ -7885,19 +7997,26 @@ export class Lowerer {
           readonly generic: string;
           readonly key: string;
           readonly declFile: string;
-          readonly ordinalZero: boolean;
           readonly params: ParamShape[];
           readonly returnType: IrType;
+          readonly bindings: readonly (IrType | null)[];
           readonly typeArgsText: string;
           readonly boundTypes?: string;
           readonly erased?: true;
+          readonly site?: {
+            readonly file: string;
+            readonly pos: number;
+            readonly end: number;
+            readonly parent?: string;
+          };
+          readonly tsBindingsEmpty?: true;
+          readonly hydratable?: true;
         }
         const serialPreserved = new Map<
           string,
           { info: GenericFnInfo; inst: GenericInstance; key: string }
         >();
-        const hasQueued = (name: string): boolean =>
-          this.instantiationQueue.some((entry) => entry.inst.name === name);
+        const hasQueued = (name: string): boolean => this.genericInstanceKeyByName.has(name);
         const encodeEntry = (entry: {
           info: GenericFnInfo;
           inst: GenericInstance;
@@ -7915,20 +8034,59 @@ export class Lowerer {
           const key = this.genericInstanceKeyByName.get(inst.name);
           if (key === undefined) return null;
           const declFile = ts.getSourceFileOfNode(info.decl).fileName;
+          const bindings: (IrType | null)[] = info.typeParams.map(
+            (tp) => inst.bindings.get(tp) ?? null,
+          );
+          const tsBindingsEmpty =
+            inst.tsBindings !== undefined && inst.tsBindings.size === 0 ? true : undefined;
           const req: GenericInstReq = {
             name: inst.name,
             generic: info.qualifiedName,
             key,
             declFile,
-            ordinalZero: inst.ordinal === 0,
             params: inst.params,
             returnType: inst.returnType,
+            bindings,
             typeArgsText: inst.typeArgsText,
             ...(inst.boundTypes !== undefined ? { boundTypes: inst.boundTypes } : {}),
             ...(inst.erased !== undefined ? { erased: inst.erased } : {}),
+            ...(inst.site !== undefined ? { site: inst.site } : {}),
+            ...(tsBindingsEmpty ? { tsBindingsEmpty: true } : {}),
+            ...(inst.hydratable ? { hydratable: true } : {}),
           };
           const text = JSON.stringify(req);
           return text;
+        };
+        const checkTransitiveAvailability = (
+          entries: readonly string[],
+          visited: Set<string>,
+        ): boolean => {
+          for (let i = 0; i < entries.length; i++) {
+            const req = JSON.parse(entries[i]!) as Partial<GenericInstReq> & {
+              name: string;
+              generic: string;
+              key: string;
+            };
+            if (req.bindings === undefined) return false;
+            if (hasQueued(req.name) || visited.has(req.name)) continue;
+            const info = this.genericInfoByQualified(req.generic);
+            if (info === undefined) return false;
+            const existing = info.instances.get(req.key);
+            if (existing !== undefined && existing.name !== req.name) return false;
+            visited.add(req.name);
+            if (storedGenericInstance !== undefined && this.implicitFnNamed(req.name) === undefined) {
+              const storedInst = storedGenericInstance(req.name, info);
+              if (storedInst === null) return false;
+              const childEntries = storedInst.record.tables["instantiationQueue"];
+              if (
+                childEntries !== undefined &&
+                childEntries.length > 0 &&
+                !checkTransitiveAvailability(childEntries, visited)
+              )
+                return false;
+            }
+          }
+          return true;
         };
         return {
           name: "instantiationQueue",
@@ -7942,27 +8100,8 @@ export class Lowerer {
             }
             return out;
           },
-          agrees: (entries: readonly string[]) => {
-            const pendingCounts = new Map<string, number>();
-            for (const entry of entries) {
-              const req = JSON.parse(entry) as GenericInstReq;
-              if (hasQueued(req.name)) continue;
-              const info = this.genericInfoByQualified(req.generic);
-              if (info === undefined) return false;
-              const existing = info.instances.get(req.key);
-              if (existing !== undefined && existing.name !== req.name) return false;
-              const count = info.instances.size + (pendingCounts.get(req.generic) ?? 0);
-              if ((count === 0) !== req.ordinalZero) return false;
-              pendingCounts.set(req.generic, (pendingCounts.get(req.generic) ?? 0) + 1);
-              if (
-                storedGenericInstance !== undefined &&
-                !this.implicitFns.some((fn) => fn.name === req.name) &&
-                storedGenericInstance(req.name, info) === null
-              )
-                return false;
-            }
-            return true;
-          },
+          agrees: (entries: readonly string[]) =>
+            checkTransitiveAvailability(entries, new Set<string>()),
           holds: (entry: string) => {
             const req = JSON.parse(entry) as GenericInstReq;
             return hasQueued(req.name);
@@ -7992,14 +8131,22 @@ export class Lowerer {
                 this.instantiationQueue.push({ info, inst: existing });
                 continue;
               }
+              const bindings = new Map<ts.Symbol, IrType>();
+              for (let i = 0; i < info.typeParams.length && i < req.bindings.length; i++) {
+                const bound = req.bindings[i];
+                if (bound !== null && bound !== undefined) bindings.set(info.typeParams[i]!, bound);
+              }
               const inst: GenericInstance = {
                 path: { declaration: info.decl, parent: null },
                 name: req.name,
                 ordinal: info.instances.size,
                 params: req.params,
                 returnType: req.returnType,
-                bindings: new Map(),
+                bindings,
+                ...(req.tsBindingsEmpty ? { tsBindings: new Map() } : {}),
                 typeArgsText: req.typeArgsText,
+                ...(req.site !== undefined ? { site: req.site } : {}),
+                ...(req.hydratable ? { hydratable: true } : {}),
                 ...(req.boundTypes !== undefined ? { boundTypes: req.boundTypes } : {}),
                 ...(req.erased !== undefined ? { erased: req.erased } : {}),
               };
@@ -8347,7 +8494,7 @@ export class Lowerer {
           units?.get(name) ??
           this.recordedInstanceFns.get(name) ??
           this.liftedFnNamed(name) ??
-          this.implicitFns.find((fn) => fn.name === name),
+          this.implicitFnNamed(name),
       ),
       sizes("keyOrder.changed", () => this.keyOrder.journalSizes()),
       sizes("deferredModuleInitializers", () =>
@@ -8369,6 +8516,11 @@ export class Lowerer {
     "genericInstanceKeyByName",
     "replayedGenericInstances",
     "recordedInstanceFns",
+    "implicitFnsByName",
+    "implicitFnsIndexed",
+    "implicitFnsLast",
+    "genericInfoByName",
+    "genericInfoIndexSig",
     // Intra-expression tag of freshly lowered builtin collection iterator
     // calls (keyed by the unit's own IrExpr objects; never read across units).
     "builtinCollectionIteratorCalls",
@@ -8992,6 +9144,8 @@ export class Lowerer {
       fixed("erasingDepth", () => this.erasingDepth),
       fixed("instanceResultClass", () => this.instanceResultClass),
       fixed("typeParamTsBindings", () => this.typeParamTsBindings),
+      fixed("currentGenericInstance", () => this.currentGenericInstance),
+      fixed("programHasJsFiles", () => this.programHasJsFiles),
       fixed("implicitParamTypes", () => this.implicitParamTypes),
       fixed("bindingTypedRetry", () => this.bindingTypedRetry),
       fixed("typeThroughBindingsDepth", () => this.typeThroughBindingsDepth),
@@ -13807,61 +13961,70 @@ export class Lowerer {
     )
       return;
     const files = parts.map((part) => part.sf);
+    const calls: (ts.CallExpression | ts.NewExpression)[] = [];
     for (const { sf } of parts) {
       if (sf.isDeclarationFile) continue;
-      ts.walkPreorder(sf, (node) => {
-        if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return undefined;
-        const signature = this.checker.getResolvedSignature(node);
-        const declaration = signature?.declaration;
-        if (signature === undefined || declaration === undefined) return undefined;
-        const declarationFile = ts.getSourceFileOfNode(declaration);
-        if (!declarationFile.isDeclarationFile || this.isStdlibFile(declarationFile))
+      ts.walkPreorder(
+        sf,
+        (node) => {
+          if (
+            (ts.isCallExpression(node) || ts.isNewExpression(node)) &&
+            node.arguments !== undefined &&
+            node.arguments.nodes.length > 0
+          )
+            calls.push(node);
           return undefined;
-        const resolved = signature.getParameters();
-        const args = node.arguments?.nodes ?? [];
-        for (let index = 0; index < args.length; index++) {
-          const argument = args[index]!;
-          if (ts.isSpreadElement(argument)) continue;
-          const declared = resolved[Math.min(index, resolved.length - 1)];
-          if (declared === undefined) continue;
-          const parameter = jsCallArgumentImplementationParameter(argument, this.program, files);
-          if (parameter === null || !ts.isIdentifier(parameter.name)) continue;
-          const symbol = this.checker.getSymbolAtLocation(parameter.name);
-          if (symbol === null || symbol === undefined) continue;
-          if (this.runtimeOptionalBindingTypes.get(symbol)?.kind === "dyn") continue;
-          const argumentType = this.checker.getTypeAtLocation(argument);
-          if (
-            !this.checker.isTypeAssignableTo(argumentType, this.checker.getTypeOfSymbol(declared))
-          )
-            continue;
-          const parameterType = this.checker.getTypeOfSymbol(symbol);
-          if (this.checker.isTypeAssignableTo(argumentType, parameterType)) continue;
-          if (
-            !this.recordLacksRequiredField(
-              this.mapTypeOf(argumentType),
-              this.mapTypeOf(parameterType),
-            )
-          )
-            continue;
-          this.runtimeOptionalBindingTypes.set(symbol, DYN);
-          this.jsWidenedBindings.add(symbol);
-          // A local the body initializes from the parameter carries the
-          // caller's value too (widenLocalsReadingParameter).
-          if (parameter.parent !== undefined)
-            this.widenLocalsReadingParameter(parameter.parent, symbol);
-          // A result the body reads off the parameter answers the value the
-          // caller supplied, so the return slot follows it too
-          // (declaredReturnTypeInner).
-          const owner = parameter.parent;
-          if (
-            owner !== undefined &&
-            ts.isSignatureDeclaration(owner) &&
-            this.returnsValueReadingParameter(owner, symbol)
-          )
-            this.jsWidenedReturnDecls.add(owner);
-        }
-        return undefined;
-      });
+        },
+        KINDS_CALL_OR_NEW,
+      );
+    }
+    if (calls.length === 0) return;
+    this.checker.prefetchResolvedSignatures(calls);
+    for (let c = 0; c < calls.length; c++) {
+      const node = calls[c]!;
+      const signature = this.checker.getResolvedSignature(node);
+      const declaration = signature?.declaration;
+      if (signature === undefined || declaration === undefined) continue;
+      const declarationFile = ts.getSourceFileOfNode(declaration);
+      if (!declarationFile.isDeclarationFile || this.isStdlibFile(declarationFile)) continue;
+      const resolved = signature.getParameters();
+      const args = node.arguments?.nodes ?? [];
+      for (let index = 0; index < args.length; index++) {
+        const argument = args[index]!;
+        if (ts.isSpreadElement(argument)) continue;
+        const declared = resolved[Math.min(index, resolved.length - 1)];
+        if (declared === undefined) continue;
+        const parameter = jsCallArgumentImplementationParameter(argument, this.program, files);
+        if (parameter === null || !ts.isIdentifier(parameter.name)) continue;
+        const symbol = this.checker.getSymbolAtLocation(parameter.name);
+        if (symbol === null || symbol === undefined) continue;
+        if (this.runtimeOptionalBindingTypes.get(symbol)?.kind === "dyn") continue;
+        const argumentType = this.checker.getTypeAtLocation(argument);
+        if (!this.checker.isTypeAssignableTo(argumentType, this.checker.getTypeOfSymbol(declared)))
+          continue;
+        const parameterType = this.checker.getTypeOfSymbol(symbol);
+        if (this.checker.isTypeAssignableTo(argumentType, parameterType)) continue;
+        if (
+          !this.recordLacksRequiredField(this.mapTypeOf(argumentType), this.mapTypeOf(parameterType))
+        )
+          continue;
+        this.runtimeOptionalBindingTypes.set(symbol, DYN);
+        this.jsWidenedBindings.add(symbol);
+        // A local the body initializes from the parameter carries the
+        // caller's value too (widenLocalsReadingParameter).
+        if (parameter.parent !== undefined)
+          this.widenLocalsReadingParameter(parameter.parent, symbol);
+        // A result the body reads off the parameter answers the value the
+        // caller supplied, so the return slot follows it too
+        // (declaredReturnTypeInner).
+        const owner = parameter.parent;
+        if (
+          owner !== undefined &&
+          ts.isSignatureDeclaration(owner) &&
+          this.returnsValueReadingParameter(owner, symbol)
+        )
+          this.jsWidenedReturnDecls.add(owner);
+      }
     }
   }
 
@@ -17267,7 +17430,11 @@ export class Lowerer {
     // The generic arrays each present loop's elements come from.
     const loopSources = new Map<ts.ForOfStatement, readonly ts.Expression[]>();
     const scanSites = new Map<ts.SourceFile, ts.Node[]>();
-    const collectScanSitesForFile = (sf: ts.SourceFile, values: ts.Node[]): ts.Node[] => {
+    const collectScanSitesForFile = (
+      sf: ts.SourceFile,
+      values: ts.Node[],
+      calls: ts.Node[],
+    ): ts.Node[] => {
       const nodes: ts.Node[] = [];
       ts.walkPreorder(
         sf,
@@ -17292,14 +17459,22 @@ export class Lowerer {
           if (ts.isArrayLiteralExpression(node))
             for (const element of node.elements.nodes)
               values.push(ts.isSpreadElement(element) ? element.expression : element);
-          else if (ts.isCallExpression(node) || ts.isNewExpression(node))
-            for (const arg of node.arguments?.nodes ?? [])
-              values.push(ts.isSpreadElement(arg) ? arg.expression : arg);
-          else if (
+          else if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+            const args = node.arguments?.nodes;
+            if (args !== undefined && args.length > 0) {
+              calls.push(node);
+              for (const arg of args)
+                values.push(ts.isSpreadElement(arg) ? arg.expression : arg);
+            }
+            if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression))
+              values.push(node.expression.expression);
+          } else if (
             ts.isBinaryExpression(node) &&
             node.operatorToken.kind === ts.SyntaxKind.EqualsToken
           )
             values.push(node.right);
+          else if (ts.isVariableDeclaration(node) && node.initializer !== undefined)
+            values.push(node.initializer);
           // A for-of loop reads its iterable's array keys.
           if (ts.isForOfStatement(node)) values.push(node.expression);
           // A property read in such a slot reads its declared type through
@@ -17314,14 +17489,18 @@ export class Lowerer {
     };
     {
       const allValues: ts.Node[] = [];
-      for (const sf of sourceFiles) collectScanSitesForFile(sf, allValues);
+      const allCalls: ts.Node[] = [];
+      for (const sf of sourceFiles) collectScanSitesForFile(sf, allValues, allCalls);
+      if (allCalls.length > 0) this.checker.prefetchResolvedSignatures(allCalls);
       if (allValues.length > 0) this.checker.prefetchCollectionTypes(allValues);
     }
     const sitesOf = (sf: ts.SourceFile): ts.Node[] => {
       const cached = scanSites.get(sf);
       if (cached !== undefined) return cached;
       const values: ts.Node[] = [];
-      const nodes = collectScanSitesForFile(sf, values);
+      const calls: ts.Node[] = [];
+      const nodes = collectScanSitesForFile(sf, values, calls);
+      if (calls.length > 0) this.checker.prefetchResolvedSignatures(calls);
       if (values.length > 0) this.checker.prefetchCollectionTypes(values);
       return nodes;
     };
@@ -18605,6 +18784,9 @@ export class Lowerer {
 
   run(): LowerResult {
     const parts = this.splitFiles();
+    this.programHasJsFiles = parts.some(
+      (fp) => isJsSourceFileName(fp.sf.fileName) && !fp.sf.isDeclarationFile,
+    );
     // The held-constructor fact is decided from the program's syntax and
     // symbols before any body lowers, so the marks below are exact: a
     // diagnostic is marked only where lowering actually meets a constructor
@@ -18927,7 +19109,7 @@ export class Lowerer {
     // A record built into a class instance, or a union's arm copied into
     // another union's arm, where the program can tell the copy from the
     // object is refused while a module can still fail.
-    this.timedPass("refuseObservedCopies", () => refuseObservedCopies(this, functions));
+    this.timedPass("refuseObservedCopies", () => refuseObservedCopies(this, functions, census));
     // A view an FFI borrowed-bytes binding returned is second-class: every
     // escape of one is refused here, once every
     // closure is lifted. A program that releases one has view headers a
@@ -18935,7 +19117,7 @@ export class Lowerer {
     const borrowsReleased = this.timedPass("refuseBorrowedViewEscapes", () =>
       refuseBorrowedViewEscapes(this, functions),
     );
-    this.timedPass("finalizeRecordLinks", () => finalizeRecordLinks(this, functions));
+    this.timedPass("finalizeRecordLinks", () => finalizeRecordLinks(this, functions, census));
     this.timedPass("finalizeGeneratorArrays", () => finalizeGeneratorArrays(this, functions));
     // The statics lookup installs before value boxing, so the function
     // values it adds to the entry module are boxed with the rest.
@@ -18954,7 +19136,7 @@ export class Lowerer {
       finalizeFunctionSourceText(this, functions, census),
     );
     if (this.diags.length === 0)
-      this.timedPass("fuseArrayPipelines", () => fuseArrayPipelines(this, functions));
+      this.timedPass("fuseArrayPipelines", () => fuseArrayPipelines(this, functions, census));
     this.timedPass("finalizeClassMethodValues", () => finalizeClassMethodValues(this, functions));
     this.timedPass("finalizePrivateBrands", () => finalizePrivateBrands(this, functions));
     this.timedPass("routeWrapperConsumers", () => routeWrapperConsumers(this, functions, census));
@@ -19253,7 +19435,7 @@ export class Lowerer {
       this.timedPass("promoteJsvals", () => promoteJsvals(module));
       // Untyped class fields that dynamic-tier code updates hold jsvals
       // too (ir/jsval-fields.ts).
-      this.timedPass("promoteJsvalFields", () => promoteJsvalFields(module));
+      this.timedPass("promoteJsvalFields", () => promoteJsvalFields(module, census));
     }
     // Receiver proofs that took `call` and `apply` for the builtins, in a
     // program whose finished module gives a function its own.
@@ -19750,6 +19932,9 @@ export class Lowerer {
     this.libraryBuild = extraRoots !== undefined;
     this.deferredModuleInitializers = new DeferredModuleInitializers();
     const parts = this.splitFiles();
+    this.programHasJsFiles = parts.some(
+      (fp) => isJsSourceFileName(fp.sf.fileName) && !fp.sf.isDeclarationFile,
+    );
     this.narrowing.setFiles(parts.map((fp) => fp.sf));
     this.programSourceFiles = parts.map((fp) => fp.sf);
     this.classHierarchyCache = null;
@@ -19817,10 +20002,12 @@ export class Lowerer {
       // head bindings must be known before parameters and globals are
       // collected, since their storage is fixed there.
       this.speculativeTypeQueries(() => {
-        this.analyzeJsWidenedFields(parts);
-        this.analyzeJsCallArgumentParameters(parts);
+        if (this.programHasJsFiles) {
+          this.analyzeJsWidenedFields(parts);
+          this.analyzeJsCallArgumentParameters(parts);
+        }
         this.analyzeDeclarationTwinCallArguments(parts);
-        this.analyzeJsForInKeyBindings(parts);
+        if (this.programHasJsFiles) this.analyzeJsForInKeyBindings(parts);
       });
       const collectStarted = performance.now();
       this.collectProgram(parts);
@@ -19842,12 +20029,14 @@ export class Lowerer {
         this.analyzeDateJsonResults(parts);
         this.analyzeJsonStringifyBindings(parts);
         this.analyzeGuardedRecordReadGlobals(parts);
-        this.analyzeJsWidenedBindings(parts);
-        this.widenRetypedOperatorBindings(parts);
+        if (this.programHasJsFiles) {
+          this.analyzeJsWidenedBindings(parts);
+          this.widenRetypedOperatorBindings(parts);
+        }
         this.analyzeOpenEnumerations(parts);
       });
       this.emitPhase("scans", scansStarted);
-      widenCjsExportsOfWidenedBindings(this, parts);
+      if (this.programHasJsFiles) widenCjsExportsOfWidenedBindings(this, parts);
       // Decorated classes analyze post-collection here too: the %init seeds
       // lower the decoration calls, whose edges (decorator bodies, construct
       // thunks) reachable emit must see.
@@ -20253,17 +20442,34 @@ export class Lowerer {
             relieveHeapPressure();
           }
         }
+        const instHeld =
+          host !== null && recorded !== null && instLowered < this.instantiationQueue.length
+            ? new HeldTables(host.tables, recorded)
+            : null;
+        const verifyingInst = reuse !== null && reuse.records && unitReuseVerify();
         while (instLowered < this.instantiationQueue.length) {
           const waveEnd = this.instantiationQueue.length;
+          const isInstCacheable = (info: GenericFnInfo, inst: GenericInstance): boolean =>
+            inst.staticFnNames === undefined &&
+            inst.resultClass === undefined &&
+            inst.implicitArgTypes === undefined &&
+            info.functionScoped !== true &&
+            info.captures === undefined &&
+            this.genericInfoByQualified(info.qualifiedName) === info;
           this.checker.prefetchRoots(
-            this.instantiationQueue
-              .slice(instLowered, waveEnd)
-              .flatMap(({ info, inst }) =>
-                this.replayedGenericInstances.has(inst.name) ? [] : functionRoots(info.decl),
-              ),
+            this.instantiationQueue.slice(instLowered, waveEnd).flatMap(({ info, inst }) => {
+              if (this.replayedGenericInstances.has(inst.name)) return [];
+              if (this.implicitFnNamed(inst.name) !== undefined) return [];
+              if (
+                !verifyingInst &&
+                activeGenericLookup !== undefined &&
+                isInstCacheable(info, inst) &&
+                activeGenericLookup(inst.name, info) !== null
+              )
+                return [];
+              return functionRoots(info.decl);
+            }),
           );
-          const instHeld =
-            host !== null && recorded !== null ? new HeldTables(host.tables, recorded) : null;
           while (instLowered < waveEnd) {
             this.settleStreamRequest();
             const { info, inst } = this.instantiationQueue[instLowered++]!;
@@ -20271,7 +20477,7 @@ export class Lowerer {
             // the record (implicitFns): lowering it again would put a second
             // function of the same name in the module. The fresh build lowers
             // the instance only here, so this never matches there.
-            const recordedImplicit = this.implicitFns.find((held) => held.name === inst.name);
+            const recordedImplicit = this.implicitFnNamed(inst.name);
             if (recordedImplicit !== undefined) {
               // The recorded function settles the return type the drain would
               // have inferred from the body, for callers lowered in this build.
@@ -20292,7 +20498,7 @@ export class Lowerer {
               }
               this.withGenericDemandOwner(owner, () =>
                 this.shapes.withDeclaredOrderPriority(ref, () => {
-                  host!.replayEvents(replayed.stored.record.events);
+                  host!.replayEvents(replayed.stored.record.events, inst.ordinal > 0);
                 }),
               );
               if (recorded !== null) {
@@ -20364,24 +20570,43 @@ export class Lowerer {
                   }
                   this.withGenericDemandOwner(owner, () =>
                     this.shapes.withDeclaredOrderPriority(ref, () => {
-                      host.replayEvents(events);
+                      host.replayEvents(events, inst.ordinal > 0);
                     }),
                   );
                 },
               };
-              const cacheable =
-                inst.staticFnNames === undefined &&
-                inst.resultClass === undefined &&
-                inst.implicitArgTypes === undefined &&
-                info.functionScoped !== true &&
-                info.captures === undefined &&
-                this.genericInfoByQualified(info.qualifiedName) === info;
+              const cacheable = isInstCacheable(info, inst);
               let storedInst =
                 cacheable && activeGenericLookup !== undefined
                   ? activeGenericLookup(inst.name, info)
                   : null;
+              if (storedInst !== null) {
+                const shapeEntries = storedInst.record.tables["shapes"];
+                if (shapeEntries !== undefined && shapeEntries.length > 0) {
+                  const wantRank = ref.rank;
+                  let priorityMatch = true;
+                  for (let si = 0; si < shapeEntries.length; si++) {
+                    const op = JSON.parse(shapeEntries[si]!) as {
+                      k?: string;
+                      priority?: readonly number[];
+                      declaredOrder?: readonly string[] | null;
+                    };
+                    if (
+                      (op.k === "declare" || op.k === "intern") &&
+                      op.priority !== undefined &&
+                      (op.priority.length !== wantRank.length ||
+                        op.priority[0] !== wantRank[0] ||
+                        op.priority[1] !== wantRank[1])
+                    ) {
+                      priorityMatch = false;
+                      break;
+                    }
+                  }
+                  if (!priorityMatch) storedInst = null;
+                }
+              }
               let pending: Readonly<Record<string, readonly string[]>> = {};
-              const verifying = reuse !== null && reuse.records && unitReuseVerify();
+              const verifying = verifyingInst;
               if (storedInst !== null && verifying) {
                 if (recordApplies(instHost, storedInst.record).length === 0) {
                   pending = pendingEntries(instHost, storedInst.record);
@@ -20408,6 +20633,17 @@ export class Lowerer {
                   recorded.reasons[`stored:${reason}`] =
                     (recorded.reasons[`stored:${reason}`] ?? 0) + 1;
               }
+              if (inst.tsBindings === undefined) {
+                if (!this.hydrateGenericInstanceTsBindings(info, inst)) {
+                  throw new InternalCompilerError(
+                    `deferred generic instance ${inst.name} failed replay without hydratable tsBindings`,
+                  );
+                }
+                instHeld!.extendTaken();
+              }
+              if (storedInst !== null && !verifying) {
+                this.checker.prefetchRoots(functionRoots(info.decl));
+              }
               const recStarted = performance.now();
               const unit = recordUnit(instHost, inst.name, instHeld!.take());
               recorded.recordMs += performance.now() - recStarted;
@@ -20426,7 +20662,7 @@ export class Lowerer {
                   internLiteralTexts(null);
                 }
                 if (storedInst !== null && verifying) {
-                  verifyStoredUnit(inst.name, storedInst, pending, unit.record, unit.reasons);
+                  verifyStoredUnit(inst.name, storedInst, pending, unit.record, unit.reasons, true);
                 }
                 if (reuse !== null && reuse.records) {
                   reuse.note(inst.name, declFile, null, false, null);
@@ -20455,7 +20691,7 @@ export class Lowerer {
               }
               for (const table of host.tables) if (table.attach !== undefined) table.attach();
               if (storedInst !== null && verifying) {
-                verifyStoredUnit(inst.name, storedInst, pending, unit.record, unit.reasons);
+                verifyStoredUnit(inst.name, storedInst, pending, unit.record, unit.reasons, true);
               }
               captureRecord(inst.name, rec);
               if (reuse !== null && reuse.records) {
@@ -20478,8 +20714,8 @@ export class Lowerer {
               relieveHeapPressure();
             }
           }
-          instHeld?.check();
         }
+        instHeld?.check();
         // Emit-override specialization bodies fire edges of their own
         // (the super-forward chain, closures, generic calls) — lower them
         // exactly like generic instances.
@@ -21326,7 +21562,7 @@ export class Lowerer {
     ownerOf: (name: string) => { owner: GenericDemandOwner; priority: readonly [number, number] },
     storedGenericInstance?: (name: string, info: GenericFnInfo) => StoredRecord | null,
   ): WaveHost & {
-    replayEvents(events: readonly JournalEvent[]): void;
+    replayEvents(events: readonly JournalEvent[], suppressStats?: boolean): void;
     applyDirect(
       targetHost: WaveHost,
       record: UnitRecord,
@@ -21409,7 +21645,7 @@ export class Lowerer {
     const tableByName = new Map(tables.map((t) => [t.name, t]));
     const instTableIndex = tables.findIndex((t) => t.name === "instantiationQueue");
     const hostObj: WaveHost & {
-      replayEvents(events: readonly JournalEvent[]): void;
+      replayEvents(events: readonly JournalEvent[], suppressStats?: boolean): void;
       applyDirect(
         targetHost: WaveHost,
         record: UnitRecord,
@@ -21490,8 +21726,9 @@ export class Lowerer {
         for (let cursor = instBefore; cursor < this.instantiationQueue.length; cursor++) {
           const { info, inst } = this.instantiationQueue[cursor]!;
           if (
+            inst.hydratable === true ||
             this.replayedGenericInstances.has(inst.name) ||
-            this.implicitFns.some((held) => held.name === inst.name)
+            this.implicitFnNamed(inst.name) !== undefined
           )
             continue;
           const storedInst = storedGenericInstance(inst.name, info);
@@ -21528,8 +21765,12 @@ export class Lowerer {
           }),
         );
       },
-      replayEvents: (events) => {
-        for (const event of events) replay(event);
+      replayEvents: (events, suppressStats = false) => {
+        for (const event of events) {
+          if (suppressStats && (event.kind === "statement" || event.kind === "failedStatement"))
+            continue;
+          replay(event);
+        }
       },
       applyDirect: (targetHost, record, stored) => applyRecord(targetHost, record, stored),
     };
@@ -27934,10 +28175,28 @@ export class Lowerer {
    * optional analysis look them up across every body, reached or not;
    * one batch answers both, instead of one request per identifier. */
   private prefetchProgramSymbols(parts: FileParts[]): void {
-    this.checker.prefetchSymbolRoots(
-      parts.map((fp) => fp.sf),
-      true,
-    );
+    const files = parts.map((fp) => fp.sf);
+    this.checker.prefetchSymbolRoots(files, true);
+    // Batch module symbols (SourceFile + import/export moduleSpecifier literals)
+    // once up front so collectProgram, prepareModuleInits, prepareCjsModuleGraph,
+    // and UnitReuse.open hit warm memos instead of per-specifier IPC calls.
+    const moduleNodes: ts.Node[] = [];
+    for (let i = 0; i < files.length; i++) {
+      const sf = files[i]!;
+      moduleNodes.push(sf);
+      const stmts = sf.statements.nodes;
+      for (let j = 0; j < stmts.length; j++) {
+        const stmt = stmts[j]!;
+        if (
+          (ts.isImportDeclaration(stmt) || ts.isExportDeclaration(stmt)) &&
+          stmt.moduleSpecifier !== undefined &&
+          ts.isStringLiteral(stmt.moduleSpecifier)
+        ) {
+          moduleNodes.push(stmt.moduleSpecifier);
+        }
+      }
+    }
+    if (moduleNodes.length > 0) this.checker.prefetchSymbolsAtExact(moduleNodes);
   }
 
   /** Depth of the whole-program analyses that query types across every

@@ -43,6 +43,7 @@ import {
   unreadArgument,
   type SlotSnapshot,
 } from "../array-values.js";
+import type { FunctionCensus } from "../function-census.js";
 import type { Lowerer } from "../lowerer.js";
 
 /** What one interned array-HOF helper computes. Recorded when the helper is
@@ -192,10 +193,15 @@ class CallbackEffects {
   private readonly active = new Set<string>();
   private readonly globals: Map<string, IrGlobal>;
 
-  constructor(functions: readonly IrFunction[], globals: readonly IrGlobal[]) {
+  constructor(
+    functions: readonly IrFunction[],
+    globals: readonly IrGlobal[],
+    census?: FunctionCensus,
+  ) {
     this.fns = new Map(functions.map((fn) => [fn.name, fn]));
     this.globals = new Map(globals.map((g) => [g.id, g]));
     for (const fn of functions) {
+      if (census !== undefined && !census.hasExpr(fn, "closure")) continue;
       everyStmtList(fn.body, {
         expr: (e) => {
           if (e.kind === "closure") {
@@ -675,10 +681,19 @@ interface Plan {
  * A `const` holding a chain that is read once, as the receiver of the next
  * statement's consumer, is folded into that consumer when the rest of that
  * statement is free of effects. */
-export function fuseArrayPipelines(lowerer: Lowerer, functions: IrFunction[]): void {
+export function fuseArrayPipelines(
+  lowerer: Lowerer,
+  functions: IrFunction[],
+  census?: FunctionCensus,
+): void {
   if (lowerer.arrHofInfo.size === 0) return;
-  const pass = new PipelineFusion(lowerer, functions);
-  for (const fn of functions.slice()) pass.run(fn);
+  const candidates =
+    census === undefined
+      ? functions.slice()
+      : functions.filter((fn) => census.hasAnyCallee(fn, lowerer.arrHofInfo));
+  if (candidates.length === 0) return;
+  const pass = new PipelineFusion(lowerer, functions, census);
+  for (const fn of candidates) pass.run(fn);
   functions.push(...pass.added);
 }
 
@@ -686,9 +701,10 @@ class PipelineFusion {
   readonly added: IrFunction[] = [];
   private readonly effects: CallbackEffects;
   private readonly helpers = new Map<string, string>();
-  /** Bindings each function, or a closure it creates, writes after their
-   * declaration. */
-  private readonly written: Map<string, Set<string>>;
+  /** Lazily computed written locals per function (walking only queried
+   * functions and the closures they create, rather than the whole module). */
+  private readonly fnByName: Map<string, IrFunction>;
+  private readonly writtenCache = new Map<string, Set<string>>();
   /** classCaptured's answers by function name. */
   private readonly classCaptures = new Map<string, ReadonlySet<string>>();
   /** Whether a module imports or re-exports the contract types. */
@@ -702,10 +718,11 @@ class PipelineFusion {
   constructor(
     private readonly lowerer: Lowerer,
     functions: readonly IrFunction[],
+    census?: FunctionCensus,
   ) {
-    this.effects = new CallbackEffects(functions, lowerer.globalsList);
-    this.written = writtenLocals({ functions });
-    this.receivers = new AmbientReceiverReaders(new Map(functions.map((fn) => [fn.name, fn])));
+    this.fnByName = new Map(functions.map((fn) => [fn.name, fn]));
+    this.effects = new CallbackEffects(functions, lowerer.globalsList, census);
+    this.receivers = new AmbientReceiverReaders(this.fnByName);
     this.contractTypes = lowerer.moduleOrder.some((sf) =>
       sf.statements.nodes.some(
         (st) =>
@@ -715,6 +732,37 @@ class PipelineFusion {
           st.moduleSpecifier.text === CONTRACT_TYPES_MODULE,
       ),
     );
+  }
+
+  /** Computes locals of `root` written after declaration by `root` or any
+   * closure it transitively creates (matching `writtenLocals` on `root`). */
+  private writtenOf(root: IrFunction): Set<string> {
+    const cached = this.writtenCache.get(root.name);
+    if (cached !== undefined) return cached;
+    const reachable: IrFunction[] = [];
+    const seen = new Set<string>([root.name]);
+    const queue: IrFunction[] = [root];
+    while (queue.length > 0) {
+      const cur = queue.pop()!;
+      reachable.push(cur);
+      everyStmtList(cur.body, {
+        stmt: () => true,
+        expr: (e) => {
+          if (e.kind === "closure" && e.captures.length > 0 && !seen.has(e.fnName)) {
+            const target = this.fnByName.get(e.fnName);
+            if (target !== undefined) {
+              seen.add(e.fnName);
+              queue.push(target);
+            }
+          }
+          return true;
+        },
+      });
+    }
+    const localWritten = writtenLocals({ functions: reachable });
+    const out = localWritten.get(root.name) ?? new Set<string>();
+    this.writtenCache.set(root.name, out);
+    return out;
   }
 
   run(fn: IrFunction): void {
@@ -980,7 +1028,7 @@ class PipelineFusion {
     const inherited = new Set(
       [...(fn.captures ?? []), ...(fn.classCaptures ?? [])].map((c) => c.localId),
     );
-    const written = this.written.get(fn.name);
+    const written = this.writtenOf(fn);
     const classCaptured = this.classCaptured(fn);
     return (arg) => {
       const target = this.closureTarget(arg);

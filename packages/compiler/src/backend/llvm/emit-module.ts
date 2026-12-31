@@ -209,6 +209,8 @@ function emitFunctionsOnWorkers(emitter: LlEmitter, workers: number): string[] |
   // grows the parent's page tables. Pre-warm source line-start tables once so
   // workers and the parent's debug replay share them via copy-on-write.
   emitter.prewarmSourceLocations();
+  const trackParking = !emitter.wasi && functions.some((fn) => fn.async === true);
+  if (trackParking) emitter.prewarmMangledFunctions();
   const starts = emitRangeStarts(functions, Math.min(functions.length, workers), (fn) =>
     emitter.nodeIndex.nodeCount(fn),
   );
@@ -229,7 +231,9 @@ function emitFunctionsOnWorkers(emitter: LlEmitter, workers: number): string[] |
         emitter.locations?.record();
         const texts: string[] = [];
         for (const fn of rangeFunctions(range)) {
-          texts.push(emitter.emitFunction(fn));
+          const def = emitter.emitFunction(fn);
+          if (trackParking) emitter.recordFunctionParkingScan(fn.name, def);
+          texts.push(def);
           relieveHeapPressure();
         }
         writeFileSync(join(dir, `${range}.bin`), encodeChunkResult(emitter.chunkResult()));

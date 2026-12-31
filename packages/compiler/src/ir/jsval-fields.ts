@@ -88,9 +88,14 @@ function discardedSequence(e: IrExpr): e is SeqExpr {
   return e.kind === "seqExpr" && e.generatorDelegate === undefined && e.diverges === undefined;
 }
 
+export interface JsvalFieldCensus {
+  hasAnyFieldClass(fn: IrFunction, names: ReadonlySet<string>): boolean;
+  hasExpr(fn: IrFunction, kind: IrExpr["kind"]): boolean;
+}
+
 /** Give eligible dyn class fields jsval slots. Returns the number of
  * fields (counted once per hierarchy) that now hold jsvals. */
-export function promoteJsvalFields(mod: IrModule): number {
+export function promoteJsvalFields(mod: IrModule, census?: JsvalFieldCensus): number {
   if (mod.lib !== undefined) return 0;
   const classes = mod.classes ?? [];
   if (classes.length === 0) return 0;
@@ -108,10 +113,16 @@ export function promoteJsvalFields(mod: IrModule): number {
 
   const candidates = candidateFields(classes, byName, rootOf, keyOf);
   if (candidates.size === 0) return 0;
+  const candidateRoots = new Set<string>();
+  for (const key of candidates) candidateRoots.add(key.slice(0, key.indexOf("\0")));
+  const candidateClasses = new Set<string>();
+  for (const cls of classes) {
+    if (candidateRoots.has(rootOf(cls.name))) candidateClasses.add(cls.name);
+  }
   // Single pre-pass: drop fields touched by fieldIncDec/unionDisc and extract
   // all candidate fieldGet/fieldSet sites and dynamic-tier boxed-write locals
   // so the fixpoint loop never re-walks the IR.
-  const pre = collectFieldSites(mod, candidates, keyOf);
+  const pre = collectFieldSites(mod, candidates, keyOf, candidateClasses, census);
   if (candidates.size === 0) return 0;
 
   // Dynamic functions that never read/write any candidate field have
@@ -237,12 +248,20 @@ function collectFieldSites(
   mod: IrModule,
   candidates: Set<string>,
   keyOf: (className: string, field: string) => string,
+  candidateClasses: ReadonlySet<string>,
+  census?: JsvalFieldCensus,
 ): CandidateSites {
   const unions = new Map((mod.unions ?? []).map((u) => [u.id, u]));
   const gets: FieldGetSite[] = [];
   const sets: FieldSetSite[] = [];
   const fnsTouchingCandidates = new Set<IrFunction>();
   for (const fn of mod.functions) {
+    if (
+      census !== undefined &&
+      !census.hasAnyFieldClass(fn, candidateClasses) &&
+      !census.hasExpr(fn, "unionDisc")
+    )
+      continue;
     const dynamic = fn.tier === "dynamic";
     const boxedWrites = dynamic ? new Set<string>() : null;
     const pendingVarSets: { key: string; weight: number; localId: string }[] = [];

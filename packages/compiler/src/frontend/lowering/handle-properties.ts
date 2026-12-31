@@ -1653,22 +1653,12 @@ function functionsUseChildProcess(functions: IrFunction[]): boolean {
  * fetch installs the table for the classes it can reach. */
 function functionsUseFetch(functions: IrFunction[], census: FunctionCensus): boolean {
   // The one signal moduleUsesFetch reads for fetch is a libCall whose name
-  // starts with "fetch.", so the walk stops at the first one. The generated
-  // class helpers (`%dyn.class.*`) hold the compiler's own property and
-  // reflection code, never a program call.
-  let found = false;
-  const visitor = {
-    expr: (node: IrExpr): boolean => {
-      if (node.kind === "libCall" && node.fn.startsWith("fetch.")) found = true;
-      return !found;
-    },
-    stmt: (): boolean => !found,
-  };
+  // starts with "fetch.", so the census answers in O(1) per function. The
+  // generated class helpers (`%dyn.class.*`) hold the compiler's own property
+  // and reflection code, never a program call.
   for (const fn of functions) {
     if (fn.name.startsWith("%dyn.class.")) continue;
-    if (!census.hasExpr(fn, "libCall")) continue;
-    everyStmtList(fn.body, visitor);
-    if (found) return true;
+    if (census.hasLibFnPrefix(fn, "fetch.")) return true;
   }
   return false;
 }
@@ -1715,7 +1705,7 @@ export function applyHandleProperties(
       stmt: (): boolean => true,
     };
     for (const fn of functions) {
-      if (!census.hasExpr(fn, "libCall")) continue;
+      if (!census.hasAnyLibFn(fn, renames)) continue;
       renamed = false;
       everyStmtList(fn.body, visitor);
       // The rename below changes a libCall's entry point inside a statement
@@ -1793,6 +1783,12 @@ function containsHandleKind(lowerer: Lowerer, type: IrType): boolean {
  * refuse a value whose graph holds one: a dynamic argument passes through
  * handle.propsGuard, and a typed argument keeps its typed lowering with a
  * handle.propsCheck on a copy of the value first. */
+const GUARDED_CONSOLE_INTRINSICS: readonly string[] = [
+  "console.log",
+  "console.error",
+  "console.trace",
+];
+
 function guardHandleConsumers(
   lowerer: Lowerer,
   functions: IrFunction[],
@@ -1805,7 +1801,11 @@ function guardHandleConsumers(
         expr.name === "console.error" ||
         expr.name === "console.trace"));
   for (const fn of functions) {
-    if (!census.hasExpr(fn, "libCall") && !census.hasExpr(fn, "intrinsic")) continue;
+    if (
+      !census.hasAnyLibFn(fn, GUARDED_CONSUMERS) &&
+      !census.hasAnyIntrinsic(fn, GUARDED_CONSOLE_INTRINSICS)
+    )
+      continue;
     const hasNone = everyStmtList(fn.body, {
       expr: (expr) => !isGuarded(expr),
       stmt: () => true,

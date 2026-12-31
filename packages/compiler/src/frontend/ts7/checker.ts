@@ -416,7 +416,17 @@ export class CheckerFacade {
   prefetchSourceFileStructures(files: readonly SourceFile[]): void {
     this.ensureActive();
     this.markManaged(files);
-    this.prefetchNodes(collectNodes(files, "structure"));
+    const nodes = collectNodes(files, "structure");
+    this.prefetchNodes(nodes);
+    if (!NODE_BATCH_QUERIES) return;
+    this.prefetchResolvedSignatures(
+      nodes.filter(
+        (node) =>
+          node.kind === SyntaxKind.CallExpression ||
+          node.kind === SyntaxKind.NewExpression ||
+          node.kind === SyntaxKind.TaggedTemplateExpression,
+      ),
+    );
   }
 
   /** Batches all checker-hot nodes under many reached roots. Lowering uses
@@ -434,6 +444,7 @@ export class CheckerFacade {
       nodes.filter(
         (node) =>
           node.kind === SyntaxKind.CallExpression ||
+          node.kind === SyntaxKind.NewExpression ||
           node.kind === SyntaxKind.TaggedTemplateExpression,
       ),
     );

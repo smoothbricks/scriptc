@@ -2073,11 +2073,17 @@ export class ClassProtocols {
         armSymbols.set(symbol, classes);
       }
       const contextualNodes: ts.Expression[] = [];
+      const pendingCalls: (ts.CallExpression | ts.NewExpression)[] = [];
       for (const entry of pending) {
         if (entry.contextual !== undefined) contextualNodes.push(entry.contextual);
+        if (entry.call !== undefined && facts.genericObservers.size > 0)
+          pendingCalls.push(entry.call.node);
       }
       if (contextualNodes.length > 0) {
         attempt(() => this.checker.prefetchContextualTypes(contextualNodes));
+      }
+      if (pendingCalls.length > 0) {
+        attempt(() => this.checker.prefetchResolvedSignatures(pendingCalls));
       }
       for (const entry of pending) {
         if (candidates.size === 0) break;

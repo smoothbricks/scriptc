@@ -254,6 +254,21 @@ export interface GenericInstance {
   tsBindings?: Map<ts.Symbol, ts.Type>;
   /** Rendered type arguments ("<number, string>") for diagnostics. */
   typeArgsText: string;
+  /** Call-site span where this instance was created when `tsBindings` can be
+   * hydrated directly via `inferTypeParamBindings` if deferred Phase-C replay
+   * falls back to lowering (undefined for non-CallExpression or filled sites). */
+  site?: {
+    readonly file: string;
+    readonly pos: number;
+    readonly end: number;
+    readonly parent?: string;
+  };
+  /** True when `fillEmptyContainerBindings` modified `tsBindings`, so plain
+   * `inferTypeParamBindings` alone would not reproduce `tsBindings`. */
+  tsBindingsFilled?: true;
+  /** True when this instance was created with an empty `tsBindings` map or a
+   * hydratable call site so replay can be deferred safely to `drainInstances`. */
+  hydratable?: true;
   /** A factory returning one of its local classes through a declared
    * constructor type: that type (by id) and the class value it maps to
    * while the body lowers (Lowerer.instanceResultClass). */
@@ -636,7 +651,7 @@ function chosenBindingsInstance(
     fillEmptyContainerBindings(lowerer, info, declSig, destination, bindings, tsBindings);
   const widened = missing !== undefined && widenMissingArgumentBindings(lowerer, missing, bindings);
   if (!filled && !widened) return null;
-  return instanceForBindings(lowerer, expr, info, declSig, bindings, tsBindings);
+  return instanceForBindings(lowerer, expr, info, declSig, bindings, tsBindings, filled);
 }
 
 /** The destination of a call that passes a FRESH EMPTY container (`[]`,
@@ -875,6 +890,7 @@ function instanceForBindings(
   declSig: ts.Signature,
   bindings: Map<ts.Symbol, IrType>,
   tsBindings: Map<ts.Symbol, ts.Type>,
+  tsBindingsFilled = false,
 ): GenericInstance | null {
   const previous = lowerer.typeParamBindings;
   const previousTs = lowerer.typeParamTsBindings;
@@ -908,6 +924,7 @@ function instanceForBindings(
     {
       extraKey: `${keyed}${named?.key ?? ""}`,
       tsBindings,
+      ...(tsBindingsFilled ? { tsBindingsFilled: true as const } : {}),
       ...(named ? { staticFnNames: named.names } : {}),
     },
   );
@@ -1266,11 +1283,13 @@ function withInstanceScope<T>(
 ): T {
   const prevBindings = lowerer.typeParamBindings;
   const prevTsBindings = lowerer.typeParamTsBindings;
+  const prevGenericInst = lowerer.currentGenericInstance;
   const previousPath = lowerer.genericInstantiationPath;
   const prevContext = lowerer.instantiationContext;
   const prevResultClass = lowerer.instanceResultClass;
   lowerer.typeParamBindings = inst.bindings;
   lowerer.typeParamTsBindings = inst.tsBindings ?? null;
+  lowerer.currentGenericInstance = inst;
   lowerer.genericInstantiationPath = inst.path;
   lowerer.instantiationContext = `instantiating '${info.baseName}' with ${inst.typeArgsText}`;
   lowerer.instanceResultClass = inst.resultClass ?? null;
@@ -1282,6 +1301,7 @@ function withInstanceScope<T>(
     lowerer.localClassInstantiations.pop();
     lowerer.typeParamBindings = prevBindings;
     lowerer.typeParamTsBindings = prevTsBindings;
+    lowerer.currentGenericInstance = prevGenericInst;
     lowerer.genericInstantiationPath = previousPath;
     lowerer.instantiationContext = prevContext;
   }
@@ -1306,6 +1326,7 @@ function internGenericInstance(
      * (memberPatternKey). */
     pinned?: ReadonlySet<ts.Symbol>;
     staticFnNames?: Map<ts.Symbol, string | null>;
+    tsBindingsFilled?: true;
   },
 ): GenericInstance {
   // keyof-constrained instantiations append their literal keys
@@ -1363,6 +1384,23 @@ function internGenericInstance(
       .join(", ");
     // Deep polymorphic recursion renders unbounded types — keep messages sane.
     const typeArgsText = `<${rendered.length > 80 ? rendered.slice(0, 77) + "..." : rendered}>`;
+    const parentInst = lowerer.currentGenericInstance;
+    const parentHydratable = parentInst === null || parentInst.hydratable === true;
+    const site =
+      tsBindings.size > 0 &&
+      !opts?.tsBindingsFilled &&
+      parentHydratable &&
+      lowerer.currentClass?.genericInstance === undefined &&
+      ts.isCallExpression(blame)
+        ? {
+            file: ts.getSourceFileOfNode(blame).fileName,
+            pos: blame.pos,
+            end: blame.end,
+            ...(parentInst !== null ? { parent: parentInst.name } : {}),
+          }
+        : undefined;
+    const hydratable =
+      tsBindings.size === 0 || (site !== undefined && !opts?.tsBindingsFilled);
     inst = {
       path,
       name: keyedHelperName(lowerer, `${info.qualifiedName}%`, key, ""),
@@ -1372,6 +1410,9 @@ function internGenericInstance(
       bindings,
       tsBindings,
       typeArgsText,
+      ...(site !== undefined ? { site } : {}),
+      ...(opts?.tsBindingsFilled ? { tsBindingsFilled: true } : {}),
+      ...(hydratable ? { hydratable: true } : {}),
       ...(opts?.staticFnNames ? { staticFnNames: opts.staticFnNames } : {}),
       ...(signatureHidesTypeArguments(lowerer, info, params, returnType)
         ? { boundTypes: boundTypesKey(info, bindings) }
@@ -1987,7 +2028,9 @@ export function lowerGenericInstance(
   // ts-level bindings (their type arguments widened at the reference),
   // so only the method instantiation's own map installs.
   const prevTsBindings = lowerer.typeParamTsBindings;
+  const prevGenericInst = lowerer.currentGenericInstance;
   lowerer.typeParamTsBindings = inst.tsBindings ?? null;
+  lowerer.currentGenericInstance = inst;
   // Implicit-any instances thread their param bindings through typeOf
   // (the checker reports `any` inside the body — there is no T for
   // mapType to substitute); see the implicit-monomorphization section.
@@ -2189,6 +2232,7 @@ export function lowerGenericInstance(
     lowerer.currentClass = prevClass;
     lowerer.typeParamBindings = prevBindings;
     lowerer.typeParamTsBindings = prevTsBindings;
+    lowerer.currentGenericInstance = prevGenericInst;
     lowerer.implicitParamTypes = prevImplicit;
     lowerer.staticFnNames = prevStaticFnNames;
     lowerer.instantiationContext = prevContext;

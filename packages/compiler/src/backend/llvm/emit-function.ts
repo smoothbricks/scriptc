@@ -3210,8 +3210,18 @@ export function parkingFunctions(emitter: LlEmitter): Set<string> | null {
     callers.add(caller);
   };
   for (const [name, part] of emitter.fnDefText) {
-    const text = textOfPart(part);
     caller = name;
+    const pre = emitter.scannedFnMentions.get(name);
+    if (pre !== undefined) {
+      const mentions = pre.mentions;
+      for (let i = 0; i < mentions.length; i++) collectMention(mentions[i]!);
+      if (pre.parks) {
+        parks.add(name);
+        work.push(name);
+      }
+      continue;
+    }
+    const text = textOfPart(part);
     if (emitter.scanFunctionMentionsAndSuspension(text, collectMention)) {
       parks.add(name);
       work.push(name);

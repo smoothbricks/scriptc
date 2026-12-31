@@ -1916,6 +1916,7 @@ export function verifyStoredUnit(
   pending: Readonly<Record<string, readonly string[]>>,
   lowered: UnitRecord | null,
   reasons: readonly string[],
+  ignoreStatEvents = false,
 ): void {
   const stored = storedRecord.record;
   const fail = (what: string): never => {
@@ -1930,7 +1931,12 @@ export function verifyStoredUnit(
     fn === null ? null : (encodeUnitFunction(fn) ?? "");
   const loweredFn = lowered.fn === null ? null : decodeRecordFunction(lowered.fn);
   if (text(loweredFn) !== text(storedRecord.fn())) fail("function");
-  if (JSON.stringify(lowered.events) !== JSON.stringify(stored.events)) fail("event list");
+  const filterEvents = (events: readonly UnitRecord["events"][number][]) =>
+    ignoreStatEvents
+      ? events.filter((e) => e.kind !== "statement" && e.kind !== "failedStatement")
+      : events;
+  if (JSON.stringify(filterEvents(lowered.events)) !== JSON.stringify(filterEvents(stored.events)))
+    fail("event list");
   // A stored entry the tables hold already is one an earlier unit of this
   // build added: applying the record leaves it as it is.
   if (JSON.stringify(lowered.tables) !== JSON.stringify(pending)) fail("table entries");
