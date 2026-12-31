@@ -664,3 +664,124 @@ test("fragmented length-1 runs group into super-runs and replay bit-for-bit iden
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("composeRunEntry preserves publish.walker definitions across cached runs and super-runs", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-emit-cache-pub-"));
+  const cacheDir = join(dir, "emit-units-v3");
+  try {
+    process.env["SCRIPTC_EMIT_VERIFY"] = "1";
+    const pubLoc = { file: "/virtual/pub.ts", start: 0, end: 5 };
+    const otherLoc = { file: "/virtual/other.ts", start: 0, end: 5 };
+    const nodeTy = { kind: "object" as const, className: "PubNode" };
+    const makePubMod = (bumpVal: number): IrModule => ({
+      irVersion: 17,
+      sourceFile: "/virtual/pub.ts",
+      entry: "%pub.main",
+      functions: [
+        {
+          name: "%pub.helper",
+          params: [{ localId: "root", name: "root", type: nodeTy }],
+          returnType: VOID,
+          locals: [{ id: "root", name: "root", type: nodeTy, mutable: false }],
+          body: [
+            {
+              kind: "exprStmt",
+              expr: {
+                kind: "intrinsic",
+                name: "threads.publish",
+                args: [{ kind: "varRef", localId: "root", type: nodeTy, loc: pubLoc }],
+                type: nodeTy,
+                loc: pubLoc,
+              },
+              loc: pubLoc,
+            },
+          ],
+          loc: pubLoc,
+        },
+        {
+          name: "%other.bump",
+          params: [{ localId: "x", name: "x", type: F64 }],
+          returnType: F64,
+          locals: [{ id: "x", name: "x", type: F64, mutable: false }],
+          body: [
+            {
+              kind: "return",
+              value: {
+                kind: "bin",
+                op: "+",
+                left: { kind: "varRef", localId: "x", type: F64, loc: otherLoc },
+                right: { kind: "numLit", value: bumpVal, type: F64, loc: otherLoc },
+                type: F64,
+                loc: otherLoc,
+              },
+              loc: otherLoc,
+            },
+          ],
+          loc: otherLoc,
+        },
+        {
+          name: "%pub.main",
+          params: [{ localId: "root", name: "root", type: nodeTy }],
+          returnType: F64,
+          locals: [{ id: "root", name: "root", type: nodeTy, mutable: false }],
+          body: [
+            {
+              kind: "exprStmt",
+              expr: {
+                kind: "call",
+                callee: "%pub.helper",
+                args: [{ kind: "varRef", localId: "root", type: nodeTy, loc: pubLoc }],
+                type: VOID,
+                loc: pubLoc,
+              },
+              loc: pubLoc,
+            },
+            {
+              kind: "return",
+              value: {
+                kind: "call",
+                callee: "%other.bump",
+                args: [{ kind: "numLit", value: 1, type: F64, loc: pubLoc }],
+                type: F64,
+                loc: pubLoc,
+              },
+              loc: pubLoc,
+            },
+          ],
+          loc: pubLoc,
+        },
+      ],
+      classes: [
+        {
+          name: "PubNode",
+          fields: [
+            { name: "name", type: STRING },
+            { name: "weight", type: F64 },
+          ],
+          methods: [],
+          loc: pubLoc,
+        },
+      ],
+    });
+
+    const mod1 = makePubMod(1);
+    const uncached1 = emitPlain(mod1);
+    expect(uncached1).toContain("define internal void @sc_pub_");
+    expect(emitCached(mod1, cacheDir)).toBe(uncached1);
+
+    // Edit %other.bump so %pub.helper hits single-fn cache and gets re-composed
+    // into a new run/super-run via composeRunEntry().
+    const mod2 = makePubMod(2);
+    const uncached2 = emitPlain(mod2);
+    const edited2 = emitCached(mod2, cacheDir);
+    expect(edited2).toBe(uncached2);
+    expect(edited2).toContain("define internal void @sc_pub_");
+
+    // Warm hit of the newly composed run/super-run must STILL define @sc_pub_*.
+    const warm2 = emitCached(mod2, cacheDir);
+    expect(warm2).toBe(uncached2);
+    expect(warm2).toContain("define internal void @sc_pub_");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

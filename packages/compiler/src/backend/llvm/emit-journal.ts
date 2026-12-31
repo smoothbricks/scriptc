@@ -305,6 +305,7 @@ const OP_ARG_SCHEMAS = new Map<string, OpArgSchema>([
   ["dyn.jsEntryThunk", OP_ARG.StrTypeArrayType],
   // [IrType, string, SrcLoc]
   ["publish.walker", OP_ARG.TypeStrLoc],
+  ["publish.pinWalker", OP_ARG.TypeStrLoc],
   // [LlValue] / [LlValue, boolean]
   ["lookupAdapter", OP_ARG.LlVal],
   ["connectAdapter", OP_ARG.LlValBool],

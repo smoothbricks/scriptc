@@ -14395,7 +14395,7 @@ for (const op of [
   "walkers.unionJoinHelper",
 ])
   registerContentReplay(op, (emitter, args) => emitter.walkers.replayHelper(op, args));
-for (const op of ["publish.walker", "publish.refusal"])
+for (const op of ["publish.walker", "publish.pinWalker", "publish.refusal"])
   registerContentReplay(op, (emitter, args) => emitter.publishWalkers.replayHelper(op, args));
 
 /** The record types a view plan aliases: every view target and source. */

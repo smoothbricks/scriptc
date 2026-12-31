@@ -131,13 +131,23 @@ export class PublishWalkers {
   constructor(private readonly host: PublishHost) {}
 
   /** Journal replay (emit-journal.ts): builds or finds the walker a chunk
-   * emitter recorded, and answers its name. */
+   * emitter recorded, and answers its name. Re-records the op when replaying
+   * into a composing chunk emitter (e.g. `composeRunEntry`) so composed run
+   * chunks never drop publish/pin/refusal walkers. */
   replayHelper(op: string, args: readonly unknown[]): string {
-    if (op === "publish.walker")
-      return this.walker(args[0] as IrType, args[1] as string, args[2] as SrcLoc, "publish")!;
-    if (op === "publish.pinWalker")
-      return this.walker(args[0] as IrType, args[1] as string, args[2] as SrcLoc, "pin")!;
-    return this.refusal(args[0] as string, args[1] as string);
+    if (op === "publish.walker") {
+      const fn = this.walker(args[0] as IrType, args[1] as string, args[2] as SrcLoc, "publish")!;
+      this.host.journalUsed?.(fn, "publish.walker", args);
+      return fn;
+    }
+    if (op === "publish.pinWalker") {
+      const fn = this.walker(args[0] as IrType, args[1] as string, args[2] as SrcLoc, "pin")!;
+      this.host.journalUsed?.(fn, "publish.pinWalker", args);
+      return fn;
+    }
+    const fn = this.refusal(args[0] as string, args[1] as string);
+    this.host.journalUsed?.(fn, "publish.refusal", args);
+    return fn;
   }
 
   /** The definitions emitted so far (module-level LLVM text). */

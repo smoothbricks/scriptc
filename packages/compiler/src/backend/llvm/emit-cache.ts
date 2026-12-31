@@ -41,8 +41,8 @@ import type { RecordUnionLayout } from "./record-union-abi.js";
 import { resultEntryName } from "./record-results.js";
 
 const EMIT_CACHE_VERSION = "emit-units-v2";
-const EMIT_CACHE_MAGIC = [0x53, 0x43, 0x45, 0x43, 2] as const; // "SCEC" v2
-const SUPER_RUN_MAGIC = [0x53, 0x43, 0x53, 0x52, 2] as const; // "SCSR" v2
+const EMIT_CACHE_MAGIC = [0x53, 0x43, 0x45, 0x43, 3] as const; // "SCEC" v3
+const SUPER_RUN_MAGIC = [0x53, 0x43, 0x53, 0x52, 3] as const; // "SCSR" v3
 const STACKLESS_CACHE_MAGIC = [0x53, 0x43, 0x53, 0x41, 2] as const; // "SCSA" v2
 const SUPER_RUN_MAX = 64;
 
