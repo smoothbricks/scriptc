@@ -901,13 +901,45 @@ interface FetchAdditions {
   readonly everyName: boolean;
 }
 
+/** Whether an IR type could hold a fetch Request, Response or Headers handle
+ * at run time. Fetch handles lower to `dyn`, so a typed array (`bytes`),
+ * array, class instance, primitive, or record with concrete fields/non-dyn
+ * index values can never alias one; `dyn`, empty `{}` / `Object`, `Record<K, any>`,
+ * unmapped/generic types, and unions containing them conservatively can. */
+function typeMayCarryFetchHandle(
+  lowerer: Lowerer,
+  type: IrType | null,
+  seen: Set<string>,
+): boolean {
+  if (type === null || type.kind === "dyn") return true;
+  if (type.kind === "record") {
+    const shape = lowerer.shapes.get(type.shapeId);
+    if (!shape) return true;
+    if (shape.fields.length === 0 && shape.indexValue === undefined) return true;
+    if (shape.indexValue !== undefined && shape.indexValue.kind === "dyn") return true;
+    return false;
+  }
+  if (type.kind === "union") {
+    if (seen.has(type.unionId)) return false;
+    seen.add(type.unionId);
+    const info = lowerer.unions.get(type.unionId);
+    if (!info) return true;
+    return info.arms.some((arm) => typeMayCarryFetchHandle(lowerer, arm, seen));
+  }
+  return false;
+}
+
+function mayCarryFetchHandle(lowerer: Lowerer, receiver: ts.Expression): boolean {
+  if (isJsSourceFile(ts.getSourceFileOfNode(receiver))) return true;
+  return typeMayCarryFetchHandle(lowerer, lowerer.mapTypeOf(lowerer.typeOf(receiver)), new Set());
+}
+
 /** The own properties the program's sources can add to a fetch handle. A
  * fetch Request, Response or Headers value is checked-dynamic in both
  * tiers, so a write onto one names no handle class for the census above to
  * see, and the fetch classes take every name without a grant
- * (scr_dyn_handle_props.c): any write or definition in the program can have
- * landed on one, whatever the tier and whatever the receiver's declared
- * type. */
+ * (scr_dyn_handle_props.c): any write or definition in JS, or in TS through
+ * a receiver whose type may hold a fetch handle, can have landed on one. */
 function fetchAdditions(lowerer: Lowerer): FetchAdditions {
   const known = lowerer.fetchAdditions;
   if (known) return known;
@@ -920,6 +952,9 @@ function fetchAdditions(lowerer: Lowerer): FetchAdditions {
     else everyName = true;
   };
   const target = (access: ts.PropertyAccessExpression | ts.ElementAccessExpression): void => {
+    if (everyName) return;
+    if (ts.isPropertyAccessExpression(access) && written.has(access.name.text)) return;
+    if (!mayCarryFetchHandle(lowerer, access.expression)) return;
     if (ts.isPropertyAccessExpression(access)) written.add(access.name.text);
     else named(access.argumentExpression);
   };
@@ -943,6 +978,7 @@ function fetchAdditions(lowerer: Lowerer): FetchAdditions {
   const memberNamed = (name: string): boolean =>
     name === "defineProperty" || name === "defineProperties" || name === "assign";
   const calls = (node: ts.CallExpression): void => {
+    if (everyName) return;
     const callee = node.expression;
     if (
       !ts.isPropertyAccessExpression(callee) ||
@@ -951,36 +987,39 @@ function fetchAdditions(lowerer: Lowerer): FetchAdditions {
     )
       return;
     const [first, second, ...rest] = node.arguments.nodes;
+    if (first === undefined || !mayCarryFetchHandle(lowerer, first)) return;
     switch (callee.name.text) {
       case "defineProperty":
-        if (first !== undefined && second !== undefined) named(second);
+        if (second !== undefined) named(second);
         break;
       case "defineProperties":
-        if (first !== undefined && second !== undefined) propertiesOf(second);
+        if (second !== undefined) propertiesOf(second);
         break;
       case "assign":
         // The target is not an addition; every source is.
-        if (first !== undefined)
-          for (const value of [second, ...rest]) if (value) propertiesOf(value);
+        for (const value of [second, ...rest]) if (value) propertiesOf(value);
         break;
     }
   };
-  for (const sf of lowerer.program.getImplementationSourceFiles()) {
-    if (sf.isDeclarationFile) continue;
-    walkFile(sf, (node) => {
-      const removed = ts.isDeleteExpression(node) ? deletedAccess(node) : null;
-      if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
-        if (ts.isPropertyAccessExpression(node.left) || ts.isElementAccessExpression(node.left))
-          target(node.left);
-        else destructuredTargets(node.left, target);
-      } else if (removed !== null) {
-        target(removed);
-      } else if (ts.isCallExpression(node)) {
-        calls(node);
-      }
-      return true;
-    });
-  }
+  lowerer.speculativeTypeQueries(() => {
+    for (const sf of lowerer.program.getImplementationSourceFiles()) {
+      if (sf.isDeclarationFile || everyName) continue;
+      walkFile(sf, (node) => {
+        if (everyName) return false;
+        const removed = ts.isDeleteExpression(node) ? deletedAccess(node) : null;
+        if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
+          if (ts.isPropertyAccessExpression(node.left) || ts.isElementAccessExpression(node.left))
+            target(node.left);
+          else destructuredTargets(node.left, target);
+        } else if (removed !== null) {
+          target(removed);
+        } else if (ts.isCallExpression(node)) {
+          calls(node);
+        }
+        return !everyName;
+      });
+    }
+  });
   const frozen = { written, everyName } as FetchAdditions;
   lowerer.fetchAdditions = frozen;
   return frozen;

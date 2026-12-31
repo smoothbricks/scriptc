@@ -709,9 +709,40 @@ const DYN_READ_ONLY = new Set<IrLibFn>([
   "error.ctorOptions",
   "error.new",
   "error.newOptions",
-  // scr_fetch_static reads init properties (method, headers, body, signal) and
-  // builds a fresh Promise<Response>; it never reaches scr_dyn_typed_ref_commit.
+  // AbortController / AbortSignal handle accessors and status predicates
+  // verified against scr_fetch.c: never mutate a typed-ref capsule or reach
+  // scr_dyn_typed_ref_commit. (Abort listeners are compiled module functions
+  // already scanned independently by dynamicFieldStores.)
+  "abort.controllerAbort",
+  "abort.controllerSignal",
+  "abort.signalAborted",
+  "abort.signalIs",
+  "abort.signalOnAbort",
+  "abort.signalReason",
+  "abort.signalThrowIfAborted",
+  // Fetch handle reads, RequestInit/HeadersInit builders, body collectors,
+  // and type predicates verified against scr_fetch.c: none mutates a
+  // caller-supplied typed-ref capsule or reaches scr_dyn_typed_ref_commit.
+  "fetch.headersBuilderAdd",
+  "fetch.headersBuilderNew",
+  "fetch.requestInit",
+  "fetch.responseArrayBuffer",
+  "fetch.responseBlob",
+  "fetch.responseBody",
+  "fetch.responseBodyUsed",
+  "fetch.responseBytes",
+  "fetch.responseHeaders",
+  "fetch.responseJson",
+  "fetch.responseOk",
+  "fetch.responseRedirected",
+  "fetch.responseStatus",
+  "fetch.responseStatusText",
+  "fetch.responseText",
+  "fetch.responseType",
+  "fetch.responseUrl",
   "fetch.start",
+  "fetch.streamIs",
+  "fetch.webIs",
   "fs.utimesSync",
   // Pure OS fs calls verified free of JS execution (no scr_dyn_call,
   // scr_dyn_obj_read_receiver, or scr_dyn_string_coerce_js_held on non-error

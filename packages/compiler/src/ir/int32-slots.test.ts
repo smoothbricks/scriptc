@@ -1813,7 +1813,7 @@ test("nullable string | undefined path in fs.readlinkSyncStr produces zero dynam
   expect(stores.sites).toHaveLength(0);
 });
 
-test("fetch.start with dynamic RequestInit produces zero dynamic stores", () => {
+test("fetch.start, fetch.responseArrayBuffer, and abort.controllerSignal with dynamic handles produce zero dynamic stores", () => {
   const m = mod(
     [],
     [
@@ -1822,8 +1822,14 @@ test("fetch.start with dynamic RequestInit produces zero dynamic stores", () => 
         [
           { id: "target", type: STRING },
           { id: "init", type: DYN },
+          { id: "res", type: DYN },
+          { id: "ctrl", type: DYN },
         ],
-        [libCall("fetch.start", [ref("target", STRING), ref("init", DYN)])],
+        [
+          libCall("fetch.start", [ref("target", STRING), ref("init", DYN)]),
+          libCall("fetch.responseArrayBuffer", [ref("res", DYN)]),
+          libCall("abort.controllerSignal", [ref("ctrl", DYN)]),
+        ],
       ),
     ],
   );

@@ -561,6 +561,28 @@ main();
   expect(libCalls(mod, "fetch.responseJson")).toBe(1);
 });
 
+test("computed writes on typed arrays, arrays, and typed Records do not poison Response body reads", async () => {
+  const mod = await compileIr(
+    `async function main(k: string, i: number): Promise<void> {
+  const buf = new Uint8Array(4);
+  buf[i] = 1;
+  const arr: number[] = [0, 1];
+  arr[i] = 2;
+  const rec: Record<string, string> = {};
+  rec[k] = "v";
+  const res = new Response("hello");
+  const ab = await res.arrayBuffer();
+  console.log(ab.byteLength, res.status, buf[0], arr[0], rec[k]);
+}
+main("a", 0);
+`,
+    "ts",
+  );
+  expect(libCalls(mod, "fetch.responseArrayBuffer")).toBe(1);
+  expect(libCalls(mod, "fetch.responseStatus")).toBe(1);
+  expect(libCalls(mod, "dyn.promiseResolve")).toBe(0);
+});
+
 test("a Response body read the program shadows dispatches through the handle table", async () => {
   // `res.json = fn` adds an own property at run time, which Node answers at
   // the call: the native body read would answer the prototype method and
