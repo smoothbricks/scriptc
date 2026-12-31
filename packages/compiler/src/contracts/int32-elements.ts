@@ -53,7 +53,14 @@ import type {
   SrcLoc,
 } from "../ir/ir.js";
 import { typeKey } from "../ir/ir.js";
-import type { IrNodeIndex } from "../ir/node-index.js";
+import {
+  eachExprOfKinds,
+  type IrKindScan,
+  type IrNodeIndex,
+  type IrNodeKind,
+} from "../ir/node-index.js";
+
+const OPT_CHAIN_KINDS: readonly IrNodeKind[] = ["optChain"];
 import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
 import {
   classCaseSwitchClasses,
@@ -225,12 +232,14 @@ export class Int32ElementContracts {
   private runtimeVirtual: (name: string) => boolean = () => false;
   private exposed: DynamicallyExposedClasses | null = null;
   private readonly getExposed: (() => DynamicallyExposedClasses) | null = null;
+  private readonly optChainScan: IrKindScan | undefined;
 
   constructor(
     private readonly c: ElementContractHost,
     exposed?: DynamicallyExposedClasses | (() => DynamicallyExposedClasses),
   ) {
     this.slots = new Int32Slots(c.classes);
+    this.optChainScan = c.nodes?.scan(OPT_CHAIN_KINDS);
     this.unions = new Map((c.mod.unions ?? []).map((u) => [u.id, u.arms]));
     this.records = new Map((c.mod.records ?? []).map((r) => [r.id, r]));
     for (const cls of c.classes.values()) if (cls.base) push(this.subclasses, cls.base, cls.name);
@@ -745,12 +754,9 @@ export class Int32ElementContracts {
     const chains = new Map<string, IrExpr>();
     const memo = new Map<IrExpr, string[]>();
     // Optional-chain receivers, by chain id, before any read of one.
-    const findChains = (e: IrExpr): boolean => {
+    eachExprOfKinds(fn, this.optChainScan, (e) => {
       if (e.kind === "optChain") chains.set(e.id, e.receiver);
-      return everyExprChild(e, findChains, findChainsIn);
-    };
-    const findChainsIn = (st: IrStmt): boolean => everyStmtChild(st, findChains, findChainsIn);
-    for (const st of fn.body) findChainsIn(st);
+    });
     // Parameters whose callers are not all visible hold opaque arrays.
     const runtimeVirtual = this.runtimeVirtual;
     if (this.valueEscaped.has(fn.name) || runtimeVirtual(fn.name))
@@ -930,7 +936,8 @@ export class Int32ElementContracts {
     const filterBranches =
       exposed !== null && (!exposed.all || plainReceiver) && isClassDispatchHelper(fn.name);
     const intactUnexposed = exposed?.intactUnexposedRoots;
-    const filterGuards = !filterBranches && intactUnexposed !== undefined && intactUnexposed.size > 0;
+    const filterGuards =
+      !filterBranches && intactUnexposed !== undefined && intactUnexposed.size > 0;
     const expr = (e: IrExpr): void => {
       if (filterGuards) {
         const guarded = matchUnexposedCallbackSeq(e, exposed);
@@ -1110,7 +1117,8 @@ export class Int32ElementContracts {
     const stmt = (s: IrStmt): void => {
       if (filterBranches && s.kind === "if") {
         const deadPlain = plainReceiver && isPlainObjectImpossibleGuard(s.cond, "p.0");
-        const branchCls = !deadPlain && !exposed!.all ? typedRefBranchClass(s.cond, c.classes) : null;
+        const branchCls =
+          !deadPlain && !exposed!.all ? typedRefBranchClass(s.cond, c.classes) : null;
         if (deadPlain || (branchCls !== null && !exposed!.classes.has(branchCls))) {
           expr(s.cond);
           if (s.else_) for (const st of s.else_) stmt(st);
@@ -1119,7 +1127,8 @@ export class Int32ElementContracts {
       }
       if (filterBranches && s.kind === "switch") {
         const deadPlainSwitch = plainReceiver && isPlainObjectImpossibleClassCase(s, "p.0");
-        const caseMap = !deadPlainSwitch && !exposed!.all ? classCaseSwitchClasses(s, c.classes) : null;
+        const caseMap =
+          !deadPlainSwitch && !exposed!.all ? classCaseSwitchClasses(s, c.classes) : null;
         if (deadPlainSwitch || caseMap !== null) {
           expr(s.disc);
           for (const cs of s.cases) {
