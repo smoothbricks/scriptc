@@ -1,6 +1,34 @@
 import { BOOL, F64, STRING, typeEquals, VOID } from "./ir.js";
 import type { IrExpr, IrFunction, IrLocal, IrModule, IrStmt, IrType, SrcLoc } from "./ir.js";
+import {
+  type IrKindScan,
+  type IrNodeIndex,
+  type IrNodeKind,
+  lacksKinds,
+  lacksNode,
+} from "./node-index.js";
 import { everyStmtList, transformStmtList, withStructureSharing } from "./traverse.js";
+
+const TABLE_KINDS: readonly IrNodeKind[] = ["arrayLit", "mapNew", "recordLit"];
+
+function isTableCandidate(node: IrExpr | IrStmt): boolean {
+  if (node.kind === "arrayLit") {
+    return (
+      node.elems.length >= TABLE_MIN_ROWS &&
+      (node.spreads?.length ?? 0) === 0 &&
+      node.type.kind === "array"
+    );
+  }
+  if (node.kind === "mapNew") {
+    return (
+      node.seed !== undefined && node.seed.length >= TABLE_MIN_ROWS && node.type.kind === "map"
+    );
+  }
+  if (node.kind === "recordLit") {
+    return node.fields.length >= TABLE_MIN_ROWS && node.type.kind === "record";
+  }
+  return false;
+}
 
 /** A run of rows is built by a loop when it has more rows than one batch of
  * array values holds (the backend stores up to 64 and makes one call): a
@@ -344,20 +372,27 @@ function tableOf(e: IrExpr): Table | null {
  * reads no binding, so there is no evaluation order to change. Rows that are
  * not constants, or that differ in shape from their neighbours, are added
  * one by one in their places, as are runs shorter than TABLE_MIN_ROWS. */
-export function rollLiteralTables(mod: IrModule): IrModule {
+export function rollLiteralTables(mod: IrModule, nodes?: IrNodeIndex): IrModule {
+  const tableScan = nodes?.scan(TABLE_KINDS);
   let changed = false;
   const functions = mod.functions.map((fn) => {
-    const rolled = rollFunction(fn);
+    const rolled = rollFunction(fn, tableScan);
     if (rolled !== fn) changed = true;
     return rolled;
   });
   return changed ? { ...mod, functions } : mod;
 }
 
-function rollFunction(fn: IrFunction): IrFunction {
+function rollFunction(fn: IrFunction, tableScan?: IrKindScan): IrFunction {
   // Most functions hold no literal of that length: look before rebuilding.
-  const none = everyStmtList(fn.body, { stmt: () => true, expr: (e) => tableOf(e) === null });
-  if (none) return fn;
+  if (lacksKinds(fn, tableScan) || lacksNode(fn, tableScan, isTableCandidate)) return fn;
+  if (tableScan === undefined) {
+    const none = everyStmtList(fn.body, {
+      stmt: () => true,
+      expr: (e) => !isTableCandidate(e),
+    });
+    if (none) return fn;
+  }
   const used = new Set(fn.locals.map((local) => local.id));
   const locals: IrLocal[] = [];
   let serial = 0;

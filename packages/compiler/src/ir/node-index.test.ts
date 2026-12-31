@@ -9,7 +9,13 @@ import {
   type IrModule,
   type IrStmt,
 } from "./ir.js";
-import { eachNodeOfKinds, IrNodeIndex, type IrNodeKind } from "./node-index.js";
+import {
+  eachNodeOfKinds,
+  hasMatchingNode,
+  IrNodeIndex,
+  lacksNode,
+  type IrNodeKind,
+} from "./node-index.js";
 import { everyStmtList } from "./traverse.js";
 
 const loc = { file: "node-index.test.ts", start: 0, end: 1 };
@@ -164,4 +170,126 @@ test("IrNodeIndex CSR stops immediately on false and supports re-entrant visit",
     }
   });
   expect(outerSeen).toEqual(outerExpected);
+});
+
+test("IrNodeIndex incremental reuse preserves CSR order, lacksNode/hasMatchingNode, forEachTypedNode, types, and expressionPositions", () => {
+  const fn1 = largeFunction("f1", 12);
+  const fn2 = largeFunction("f2", 15);
+  const fn3 = largeFunction("f3", 10);
+  const mod1: IrModule = {
+    irVersion: 17,
+    sourceFile: "node-index.test.ts",
+    functions: [fn1, fn2, fn3],
+    entry: "f1",
+  };
+  const idx1 = new IrNodeIndex(mod1);
+
+  // Rewrite fn2 only; fn1 and fn3 keep object identity and reuse idx1's segment.
+  const fn2Rewritten = largeFunction("f2", 20);
+  const mod2: IrModule = {
+    ...mod1,
+    functions: [fn1, fn2Rewritten, fn3],
+  };
+  const idx2 = new IrNodeIndex(mod2, idx1);
+  const fresh2 = new IrNodeIndex(mod2);
+
+  // Verify CSR visit matches walk order on both reused and rewritten functions.
+  const scan2 = idx2.scan(["call", "fieldSet", "return"]);
+  for (const fn of mod2.functions) {
+    const expected = collectByWalk(fn, new Set(["call", "fieldSet", "return"]));
+    const actual: (IrExpr | IrStmt)[] = [];
+    eachNodeOfKinds(fn, scan2, (node) => {
+      actual.push(node);
+    });
+    expect(actual).toEqual(expected);
+  }
+
+  // Verify lacksNode / hasMatchingNode without wrapper closures.
+  const callScan = idx2.scan(["call"]);
+  expect(
+    hasMatchingNode(fn2Rewritten, callScan, (n) => n.kind === "call" && n.callee === "fn19"),
+  ).toBe(true);
+  expect(
+    lacksNode(fn2Rewritten, callScan, (n) => n.kind === "call" && n.callee === "fn19"),
+  ).toBe(false);
+  expect(
+    lacksNode(fn1, callScan, (n) => n.kind === "call" && n.callee === "fn19"),
+  ).toBe(true);
+
+  // Verify forEachTypedNode produces identical statement/expression walk order.
+  for (const fn of mod2.functions) {
+    const expectedStmts: IrStmt[] = [];
+    const expectedExprs: IrExpr[] = [];
+    everyStmtList(fn.body, {
+      stmt: (s) => {
+        expectedStmts.push(s);
+        return true;
+      },
+      expr: (e) => {
+        expectedExprs.push(e);
+        return true;
+      },
+    });
+    const actualStmts: IrStmt[] = [];
+    const actualExprs: IrExpr[] = [];
+    const recorded = idx2.forEachTypedNode(
+      fn,
+      (s, ord) => {
+        expect(ord).toBe(actualStmts.length);
+        actualStmts.push(s);
+      },
+      (e, ord) => {
+        expect(ord).toBe(actualExprs.length);
+        actualExprs.push(e);
+      },
+    );
+    expect(recorded).toBe(true);
+    expect(actualStmts).toEqual(expectedStmts);
+    expect(actualExprs).toEqual(expectedExprs);
+  }
+
+  // Verify expressionPositions / expressionsAt agree between incremental idx2 and fresh2.
+  const picked = new Set<IrExpr>();
+  idx2.forEachTypedNode(
+    fn1,
+    () => {},
+    (e, ord) => {
+      if (ord % 7 === 0) picked.add(e);
+    },
+  );
+  idx2.forEachTypedNode(
+    fn2Rewritten,
+    () => {},
+    (e, ord) => {
+      if (ord % 11 === 0) picked.add(e);
+    },
+  );
+  idx2.forEachTypedNode(
+    fn3,
+    () => {},
+    (e, ord) => {
+      if (ord % 9 === 0) picked.add(e);
+    },
+  );
+  const posInc = idx2.expressionPositions(picked);
+  const posFresh = fresh2.expressionPositions(picked);
+  expect(posInc).not.toBeNull();
+  expect(posInc).toEqual(posFresh);
+  expect(idx2.expressionsAt(posInc!)).toEqual(fresh2.expressionsAt(posFresh!));
+
+  // Verify primitive types are still represented in `.types` with fast-skip.
+  const typeKinds = new Set(idx2.types.map((t) => t.kind));
+  expect(typeKinds.has("f64")).toBe(true);
+  expect(typeKinds.has("string")).toBe(true);
+  expect(typeKinds.has("bool")).toBe(true);
+  expect(typeKinds.has("void")).toBe(true);
+
+  // Verify cloneForWorker shares read-only tables and matches queries.
+  const cloned = idx2.cloneForWorker();
+  const clonedScan = cloned.scan(["call", "return"]);
+  const clonedCalls: (IrExpr | IrStmt)[] = [];
+  eachNodeOfKinds(fn2Rewritten, clonedScan, (n) => {
+    clonedCalls.push(n);
+  });
+  expect(clonedCalls).toEqual(collectByWalk(fn2Rewritten, new Set(["call", "return"])));
 });

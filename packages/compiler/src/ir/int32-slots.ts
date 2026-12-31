@@ -37,7 +37,7 @@ import {
   int32ArraySlot,
   int32ArrayStores,
 } from "./int32-arrays.js";
-import { everyExprChild, everyStmtChild, everyStmtList, everyTypeChild } from "./traverse.js";
+import { everyExprChild, everyStmtChild, everyStmtList } from "./traverse.js";
 import { VirtualTargets } from "./virtual-targets.js";
 
 /** Whether `value` is a literal the i32 field slot holds exactly: a signed
@@ -3686,7 +3686,7 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
     }
     slots.addInt32Elements(int32ArraySlot(key));
   }
-  const arrayGroups = arrayKeys.size > 0 ? int32ArrayGroups(mod, arrayKeys) : null;
+  const arrayGroups = arrayKeys.size > 0 ? int32ArrayGroups(mod, arrayKeys, nodes) : null;
   // Functions that read or write a candidate global.
   const globalArrayFunctions = new Set<string>();
   if (arrayGroups)

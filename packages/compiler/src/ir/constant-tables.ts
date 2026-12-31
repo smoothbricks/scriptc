@@ -30,35 +30,24 @@ function literalNumber(expr: IrExpr): number | null {
   return null;
 }
 
-interface ScannedTable {
-  values: readonly number[];
-  node: IrExpr;
+export interface NumericTablesResult {
+  readonly constantNumericTables: ReadonlyMap<string, ConstantNumericTable>;
+  readonly staticArrayTables: ReadonlySet<IrExpr>;
 }
 
-/** Module globals whose only observable uses are primitive indexed reads and
- * length queries. `const` only protects the binding: every other use
- * (including aliases, exports to dynamic code, mutation, and passing or
- * returning the array) disqualifies the table. All functions are inspected,
- * including callbacks, and nested index expressions are checked too.
- *
- * With `readers`, a call of an element-reader helper counts as an indexed
- * read: `%arr.idxOr.<type>` (lowering/array-values.ts) is `a[i]` as
- * `T | undefined`, and its body only tests the element's state and reads
- * it. */
-function scanNumericTables(
-  mod: IrModule,
-  maxElements: number,
-  readers: boolean,
-  nodes?: IrNodeIndex,
-): Map<string, ScannedTable> {
+/** Single-pass computation of both `constantNumericTables` and
+ * `staticArrayTables` over `mod`. Avoids scanning all function bodies twice. */
+export function findNumericTables(mod: IrModule, nodes?: IrNodeIndex): NumericTablesResult {
   const candidates = new Map<
     string,
     {
       values: number[] | null;
       node: IrExpr | null;
       writes: number;
-      reads: number;
-      rejected: boolean;
+      readsBase: number;
+      readsExtra: number;
+      rejectedBase: boolean;
+      rejectedStatic: boolean;
     }
   >();
   for (const global of mod.globals ?? []) {
@@ -67,38 +56,42 @@ function scanNumericTables(
         values: null,
         node: null,
         writes: 0,
-        reads: 0,
-        rejected: false,
+        readsBase: 0,
+        readsExtra: 0,
+        rejectedBase: false,
+        rejectedStatic: false,
       });
     }
   }
-  if (candidates.size === 0) return new Map();
+  if (candidates.size === 0) {
+    return { constantNumericTables: new Map(), staticArrayTables: new Set() };
+  }
   /* The lifted `a[i]` helpers, by their reserved name (`%` cannot begin a
    * source name); their bodies only read the array. */
-  const readerNames = readers
-    ? new Set(
-        mod.functions
-          .filter((fn) => fn.name.startsWith("%arr.idxOr.") && fn.params.length === 2)
-          .map((fn) => fn.name),
-      )
-    : null;
+  const readerNames = new Set<string>();
+  for (const fn of mod.functions) {
+    if (fn.name.startsWith("%arr.idxOr.") && fn.params.length === 2) readerNames.add(fn.name);
+  }
 
-  function candidateFor(expr: IrExpr) {
-    return expr.kind === "varRef" && expr.type.kind === "array" && expr.type.elem.kind === "f64"
-      ? candidates.get(expr.localId)
+  function candidateFor(e: IrExpr) {
+    return e.kind === "varRef" && e.type.kind === "array" && e.type.elem.kind === "f64"
+      ? candidates.get(e.localId)
       : undefined;
   }
 
-  function reject(id: string): void {
+  function rejectBoth(id: string): void {
     const candidate = candidates.get(id);
-    if (candidate) candidate.rejected = true;
+    if (candidate) {
+      candidate.rejectedBase = true;
+      candidate.rejectedStatic = true;
+    }
   }
 
   function expr(node: IrExpr): boolean {
     switch (node.kind) {
       case "closure":
       case "classRef":
-        for (const id of node.captures ?? []) reject(id);
+        for (const id of node.captures ?? []) rejectBoth(id);
         break;
       case "arrIntrinsic": {
         const candidate = candidateFor(node.receiver);
@@ -107,8 +100,9 @@ function scanNumericTables(
           ((node.method === "getNumber" && node.args.length === 1) ||
             (node.method === "length" && node.args.length === 0))
         ) {
-          if (node.method === "getNumber") candidate.reads++;
-          return node.args.every(expr);
+          if (node.method === "getNumber") candidate.readsBase++;
+          for (let i = 0; i < node.args.length; i++) if (!expr(node.args[i]!)) return false;
+          return true;
         }
         break;
       }
@@ -120,18 +114,21 @@ function scanNumericTables(
           // The scan that places the literal counts every indexed read; the
           // constant-data scan leaves these uncounted, so its tables are
           // unchanged.
-          if (readers) candidate.reads++;
+          candidate.readsExtra++;
           return expr(node.index);
         }
         break;
       }
       case "call": {
         const candidate =
-          readerNames !== null && readerNames.has(node.callee) && node.args.length === 2
+          readerNames.has(node.callee) && node.args.length === 2
             ? candidateFor(node.args[0]!)
             : undefined;
         if (candidate) {
-          candidate.reads++;
+          // Without `readers`, `%arr.idxOr.*` rejects the array argument for
+          // constantNumericTables while keeping it eligible for staticArrayTables.
+          candidate.rejectedBase = true;
+          candidate.readsExtra++;
           return expr(node.args[1]!);
         }
         break;
@@ -139,7 +136,7 @@ function scanNumericTables(
       case "varRef":
       case "assignExpr":
       case "incDec":
-        reject(node.localId);
+        rejectBoth(node.localId);
         break;
     }
     return everyExprChild(node, expr, stmt);
@@ -153,12 +150,7 @@ function scanNumericTables(
           candidate.writes++;
           if (candidate.writes === 1) {
             const init = node.value;
-            if (
-              init.kind === "arrayLit" &&
-              !init.spreads?.length &&
-              init.elems.length > 0 &&
-              init.elems.length <= maxElements
-            ) {
+            if (init.kind === "arrayLit" && !init.spreads?.length && init.elems.length > 0) {
               const values: number[] = [];
               for (const elem of init.elems) {
                 const value = literalNumber(elem);
@@ -167,21 +159,29 @@ function scanNumericTables(
               if (values.length === init.elems.length) {
                 candidate.values = values;
                 candidate.node = init;
+                if (init.elems.length > MAX_TABLE_ELEMENTS) candidate.rejectedBase = true;
               }
             }
-            if (candidate.node === null) candidate.rejected = true;
-          } else candidate.rejected = true;
+            if (candidate.node === null) {
+              candidate.rejectedBase = true;
+              candidate.rejectedStatic = true;
+            }
+          } else {
+            candidate.rejectedBase = true;
+            candidate.rejectedStatic = true;
+          }
         }
         break;
       }
       case "varDecl":
       case "forOf":
       case "rethrow":
-        reject(node.localId);
+        rejectBoth(node.localId);
         break;
     }
     return everyStmtChild(node, expr, stmt);
   }
+
   const scan = nodes?.scan(NUMERIC_TABLE_SCAN_KINDS);
   const touchesCandidate = (node: IrExpr | IrStmt): boolean => {
     if (node.kind === "closure" || node.kind === "classRef") {
@@ -192,21 +192,28 @@ function scanNumericTables(
   };
   for (const fn of mod.functions) {
     if (lacksNode(fn, scan, touchesCandidate)) continue;
-    fn.body.every(stmt);
+    for (let i = 0; i < fn.body.length; i++) if (!stmt(fn.body[i]!)) break;
   }
-  const tables = new Map<string, ScannedTable>();
+
+  const constantNumericTables = new Map<string, ConstantNumericTable>();
+  const staticArrayTables = new Set<IrExpr>();
   for (const [id, candidate] of candidates) {
+    if (candidate.writes !== 1 || candidate.values === null || candidate.node === null) continue;
+    if (!candidate.rejectedBase && candidate.readsBase > 0) {
+      constantNumericTables.set(id, {
+        symbol: `sc_const_numbers_${constantNumericTables.size}`,
+        values: candidate.values,
+      });
+    }
     if (
-      !candidate.rejected &&
-      candidate.writes === 1 &&
-      candidate.reads > 0 &&
-      candidate.values !== null &&
-      candidate.node !== null
+      !candidate.rejectedStatic &&
+      candidate.readsBase + candidate.readsExtra > 0 &&
+      candidate.values.length >= MIN_STATIC_ELEMENTS
     ) {
-      tables.set(id, { values: candidate.values, node: candidate.node });
+      staticArrayTables.add(candidate.node);
     }
   }
-  return tables;
+  return { constantNumericTables, staticArrayTables };
 }
 
 /** Find module globals whose only observable uses are primitive indexed
@@ -222,11 +229,7 @@ export function findConstantNumericTables(
   mod: IrModule,
   nodes?: IrNodeIndex,
 ): ReadonlyMap<string, ConstantNumericTable> {
-  const tables = new Map<string, ConstantNumericTable>();
-  for (const [id, table] of scanNumericTables(mod, MAX_TABLE_ELEMENTS, false, nodes)) {
-    tables.set(id, { symbol: `sc_const_numbers_${tables.size}`, values: table.values });
-  }
-  return tables;
+  return findNumericTables(mod, nodes).constantNumericTables;
 }
 
 /** The initializing array literals of the same tables, for the backends that
@@ -236,8 +239,5 @@ export function findConstantNumericTables(
  * literals too large for an array's inline slots qualify: smaller ones are
  * built in place from registers. */
 export function findStaticArrayTables(mod: IrModule, nodes?: IrNodeIndex): ReadonlySet<IrExpr> {
-  const tables = new Set<IrExpr>();
-  for (const table of scanNumericTables(mod, Number.POSITIVE_INFINITY, true, nodes).values())
-    if (table.values.length >= MIN_STATIC_ELEMENTS) tables.add(table.node);
-  return tables;
+  return findNumericTables(mod, nodes).staticArrayTables;
 }

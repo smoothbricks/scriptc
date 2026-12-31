@@ -36,7 +36,7 @@ import { IR_CODEC_LAYOUT } from "../../ir/codec.generated.js";
 import type { IrExpr, IrFunction, IrStmt, IrType } from "../../ir/ir.js";
 import { typeKey } from "../../ir/ir.js";
 import { IR_VERSION } from "../../ir/serialize.js";
-import { everyExpr, everyStmt, everyStmtList, everyTypeChild } from "../../ir/traverse.js";
+import { everyExpr, everyStmt, everyStmtList } from "../../ir/traverse.js";
 import { relieveHeapPressure } from "../../heap-pressure.js";
 import { LlEmitter, type SharedEmitContext } from "./emitter.js";
 import { decodeChunkResult, encodeChunkResult } from "./emit-journal.js";
@@ -228,6 +228,7 @@ interface ProjectedRefs {
   readonly sourceFiles: Set<string>;
   readonly hasJsonStringify: boolean;
   readonly hasLoop: boolean;
+  readonly hasNew: boolean;
   readonly nodeOrdinals: string;
 }
 
@@ -549,17 +550,44 @@ class EmitKeyBuilder {
     records: Set<string>,
     unions: Set<string>,
   ): void {
-    if (t.kind === "object" || t.kind === "classval") {
-      classes.add(t.className);
-    } else if (t.kind === "record") {
-      records.add(t.shapeId);
-    } else if (t.kind === "union") {
-      unions.add(t.unionId);
+    switch (t.kind) {
+      case "object":
+      case "classval":
+        classes.add(t.className);
+        return;
+      case "record":
+        records.add(t.shapeId);
+        return;
+      case "union":
+        unions.add(t.unionId);
+        return;
+      case "array":
+      case "set":
+        this.collectTypeRefs(t.elem, classes, records, unions);
+        return;
+      case "map":
+        this.collectTypeRefs(t.key, classes, records, unions);
+        this.collectTypeRefs(t.value, classes, records, unions);
+        return;
+      case "func": {
+        const params = t.params;
+        for (let i = 0; i < params.length; i++) {
+          this.collectTypeRefs(params[i]!, classes, records, unions);
+        }
+        this.collectTypeRefs(t.ret, classes, records, unions);
+        return;
+      }
+      case "promise":
+        this.collectTypeRefs(t.inner, classes, records, unions);
+        return;
+      case "generator":
+        this.collectTypeRefs(t.yieldT, classes, records, unions);
+        this.collectTypeRefs(t.retT, classes, records, unions);
+        this.collectTypeRefs(t.nextT, classes, records, unions);
+        return;
+      default:
+        return;
     }
-    everyTypeChild(t, (child) => {
-      this.collectTypeRefs(child, classes, records, unions);
-      return true;
-    });
   }
 
   private projectFunctionRefs(fn: IrFunction): ProjectedRefs {
@@ -572,6 +600,7 @@ class EmitKeyBuilder {
     const sourceFiles = new Set<string>();
     let hasJsonStringify = false;
     let hasLoop = false;
+    let hasNew = false;
 
     if (fn.loc.file !== "") sourceFiles.add(fn.loc.file);
     this.collectTypeRefs(fn.returnType, classes, records, unions);
@@ -590,22 +619,22 @@ class EmitKeyBuilder {
     const e = this.emitter;
     const a = this.analyses;
     const freshStores = e.freshFieldStores;
+    const hasFreshStores = freshStores.size > 0;
     const treeMoves = a.treeMoves;
-    const appendedLits = e.appendedArrayLiterals;
-    const staticTables = e.staticArrayTables;
+    const hasTreeMoves = treeMoves !== null && treeMoves.size > 0;
     const provenWrites = e.int32Slots.provenWrites;
+    const hasProvenWrites = provenWrites.size > 0;
     const privateStores = e.publishedTypes?.privateStores ?? null;
-    const ordinalParts: string[] = [];
-    let stmtOrd = 0;
-    let exprOrd = 0;
+    const hasPrivateStores = privateStores !== null && privateStores.size > 0;
+    const stmtOrdinalParts: string[] = [];
+    const exprOrdinalParts: string[] = [];
 
-    const visitStmt = (s: IrStmt): boolean => {
-      const ord = stmtOrd++;
+    const visitStmt = (s: IrStmt, ord: number): void => {
       if (s.loc.file !== "") sourceFiles.add(s.loc.file);
       let flags = 0;
-      if (freshStores.has(s)) flags |= 1;
-      if (privateStores !== null && privateStores.has(s)) flags |= 2;
-      if (flags !== 0) ordinalParts.push(`s${ord}:${flags}`);
+      if (hasFreshStores && freshStores.has(s)) flags |= 1;
+      if (hasPrivateStores && privateStores!.has(s)) flags |= 2;
+      if (flags !== 0) stmtOrdinalParts.push(`s${ord}:${flags}`);
       if (s.kind === "for" || s.kind === "while" || s.kind === "doWhile") {
         hasLoop = true;
       } else if (s.kind === "assign") {
@@ -615,19 +644,19 @@ class EmitKeyBuilder {
       } else if (s.kind === "recordSet") {
         records.add(s.shapeId);
       }
-      return true;
     };
 
-    const visitExpr = (ex: IrExpr): boolean => {
-      const ord = exprOrd++;
+    const visitExpr = (ex: IrExpr, ord: number): void => {
       if (ex.loc.file !== "") sourceFiles.add(ex.loc.file);
       this.collectTypeRefs(ex.type, classes, records, unions);
       let flags = 0;
-      if (treeMoves !== null && treeMoves.has(ex)) flags |= 1;
-      if (appendedLits.has(ex)) flags |= 2;
-      if (staticTables.has(ex)) flags |= 4;
-      if (provenWrites.has(ex)) flags |= 8;
-      if (flags !== 0) ordinalParts.push(`e${ord}:${flags}`);
+      if (hasTreeMoves && treeMoves!.has(ex)) flags |= 1;
+      if (ex.kind === "arrayLit") {
+        if (ex.elems.length === 0 && e.appendedArrayLiterals.has(ex)) flags |= 2;
+        if (ex.elems.length >= 17 && e.staticArrayTables.has(ex)) flags |= 4;
+      }
+      if (hasProvenWrites && provenWrites.has(ex)) flags |= 8;
+      if (flags !== 0) exprOrdinalParts.push(`e${ord}:${flags}`);
       switch (ex.kind) {
         case "call":
           callees.add(ex.callee);
@@ -640,6 +669,7 @@ class EmitKeyBuilder {
           else if (e.fnByName.has(ex.localId)) callees.add(ex.localId);
           break;
         case "new":
+          hasNew = true;
           classes.add(ex.className);
           callees.add(`%${ex.className}.constructor`);
           break;
@@ -680,10 +710,28 @@ class EmitKeyBuilder {
         default:
           break;
       }
-      return true;
     };
 
-    everyStmtList(fn.body, { stmt: visitStmt, expr: visitExpr });
+    if (!e.nodeIndex.forEachTypedNode(fn, visitStmt, visitExpr)) {
+      let stmtOrd = 0;
+      let exprOrd = 0;
+      everyStmtList(fn.body, {
+        stmt: (s) => {
+          visitStmt(s, stmtOrd++);
+          return true;
+        },
+        expr: (ex) => {
+          visitExpr(ex, exprOrd++);
+          return true;
+        },
+      });
+    }
+    const nodeOrdinals =
+      stmtOrdinalParts.length === 0
+        ? exprOrdinalParts.join(",")
+        : exprOrdinalParts.length === 0
+          ? stmtOrdinalParts.join(",")
+          : `${stmtOrdinalParts.join(",")},${exprOrdinalParts.join(",")}`;
     return {
       callees,
       classes,
@@ -694,7 +742,8 @@ class EmitKeyBuilder {
       sourceFiles,
       hasJsonStringify,
       hasLoop,
-      nodeOrdinals: ordinalParts.join(","),
+      hasNew,
+      nodeOrdinals,
     };
   }
 
@@ -1025,7 +1074,7 @@ class EmitKeyBuilder {
     const initBindings = e.initializerBindings.get(fn.name);
     const constCbs = e.constantCallbacks.get(fn.name);
     const treeBorrows = a.treeBorrows?.get(fn.name);
-    const frameEscLocals = e.frameEscapes?.locals(fn);
+    const frameEscLocals = refs.hasNew ? e.frameEscapes?.locals(fn) : undefined;
     const valSlots = e.valueCaptures.slots(fn.name);
     const valPlain = e.valueCaptures.plain(fn);
     const lazyStable = e.lazyCaptures.stableCaptures(fn.name);

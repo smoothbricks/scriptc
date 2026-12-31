@@ -215,9 +215,9 @@ import { heapCensusOf, type HeapCensus } from "./heap-census.js";
 import { exactInteger, narrowInteger, widenInteger, type LlInteger } from "./integer-values.js";
 import { findInitializerBindings } from "../../ir/initializer-bindings.js";
 import {
-  findConstantNumericTables,
-  findStaticArrayTables,
+  findNumericTables,
   type ConstantNumericTable,
+  type NumericTablesResult,
 } from "../../ir/constant-tables.js";
 import { findRetargetedElements, type RetargetedView } from "../../ir/retargeted-arrays.js";
 import {
@@ -1234,7 +1234,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
         : new IrNodeIndex(pruned, unsharedNodes);
   // Large literals build their rows in loops first: every later pass and
   // the emitter then see the loop, not thousands of row expressions.
-  const rolled = rollLiteralTables(pruned);
+  const rolled = rollLiteralTables(pruned, prunedInputNodes);
   // Each proof selectInt32Arrays asks for analyzes a marked module; the
   // emitter of the module it returns reuses the last one. A proof that
   // revised functions analyzed the module of the functions it ended with.
@@ -1305,95 +1305,56 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
     prunedMod.threadInstances === true
       ? prunedMod
       : deferClosedInitializers(prunedMod, prunedNodes, initializerTrace(prunedMod));
-  // One index of the module the passes start from. Each pass skips the
-  // functions the index records without the node kinds it rewrites, and
-  // reads its scans of whole bodies from the index; it walks the functions
-  // an earlier pass rewrote, which the index does not record.
-  const nodes = mod === prunedMod ? prunedNodes : new IrNodeIndex(mod, prunedNodes);
-  rounds.nodes = nodes;
+  // Incremental index refreshed whenever a rewrite pass produces a new
+  // module object: `new IrNodeIndex(next, prev)` walks only the rewritten
+  // functions into a tiny segment and shares unchanged functions by pointer,
+  // keeping every subsequent pass on 100% CSR index hits.
+  let cur = mod;
+  let curNodes = mod === prunedMod ? prunedNodes : new IrNodeIndex(mod, prunedNodes);
+  const run = (next: IrModule): void => {
+    if (next !== cur) {
+      cur = next;
+      curNodes = new IrNodeIndex(cur, curNodes);
+    }
+  };
   let inlineArraysPlan: InlineArrayPlan | undefined;
-  const beforeFreeze = holdCharLocalsAsUnits(
-    dropUnwrittenPropertyBags(
-      dropUnreadObjectKeys(
-        lowerByteSearches(
-          encodeHexAppendLoops(
-            runPairedWhileLoopsAsFor(shareDataViewWindows(mod, nodes), nodes, provenBytesGets),
-            nodes,
-          ),
-          facts,
-          nodes,
-        ),
-        nodes,
-      ),
-      nodes,
-    ),
-    nodes,
+  run(shareDataViewWindows(cur, curNodes));
+  run(runPairedWhileLoopsAsFor(cur, curNodes, provenBytesGets));
+  run(encodeHexAppendLoops(cur, curNodes));
+  run(lowerByteSearches(cur, facts, curNodes));
+  run(dropUnreadObjectKeys(cur, curNodes));
+  run(dropUnwrittenPropertyBags(cur, curNodes));
+  run(holdCharLocalsAsUnits(cur, curNodes));
+  const beforeFreeze = cur;
+  run(freezeInitOnlyGlobals(cur, curNodes));
+  const freezeChanged = cur !== beforeFreeze;
+  run(hoistFinalFieldReads(cur, curNodes));
+  run(resolveSelfCaptures(cur, curNodes));
+  run(copyStableCaptures(cur, curNodes));
+  if (freezeChanged) run(foldConstantGlobals(cur, curNodes));
+  run(dropUnusedConstantGlobals(cur, curNodes));
+  run(dropUnusedClassFields(cur, curNodes));
+  run(inlineExpressionFunctions(cur, curNodes));
+  run(
+    inlineArraysPass(options, cur, curNodes, (plan) => {
+      inlineArraysPlan = plan;
+    }),
   );
-  const afterFreeze = freezeInitOnlyGlobals(beforeFreeze, nodes);
-  const afterCaptures = copyStableCaptures(
-    resolveSelfCaptures(hoistFinalFieldReads(afterFreeze, nodes), nodes),
-    nodes,
-  );
-  const afterSecondFold =
-    afterFreeze === beforeFreeze ? afterCaptures : foldConstantGlobals(afterCaptures, nodes);
-  const passed = versionUnionArmLoops(
-    versionParameters(
-      addRecordResultEntries(
-        scalarizeLiteralResults(
-          scalarizeNumericRecords(
-            specializeCallbackCalls(
-              specializeDirectCallbacks(
-                specializeNumericCalls(
-                  specializeConstantArrayLengths(
-                    specializeTypedArguments(
-                      pairRowSums(
-                        jamRuntimeCountLoops(
-                          jamSaturatingLoops(
-                            inlineArraysPass(
-                              options,
-                              inlineExpressionFunctions(
-                                dropUnusedClassFields(
-                                  dropUnusedConstantGlobals(afterSecondFold, nodes),
-                                  nodes,
-                                ),
-                                nodes,
-                              ),
-                              nodes,
-                              (plan) => {
-                                inlineArraysPlan = plan;
-                              },
-                            ),
-                            nodes,
-                          ),
-                          nodes,
-                        ),
-                        nodes,
-                      ),
-                      mangleFunction,
-                      nodes,
-                    ),
-                    mangleFunction,
-                    nodes,
-                  ),
-                  mangleFunction,
-                  nodes,
-                ),
-                mangleFunction,
-                nodes,
-              ),
-              mangleFunction,
-              nodes,
-            ),
-            nodes,
-          ),
-          nodes,
-        ),
-        nodes,
-      ),
-      nodes,
-    ),
-    nodes,
-  );
+  run(jamSaturatingLoops(cur, curNodes));
+  run(jamRuntimeCountLoops(cur, curNodes));
+  run(pairRowSums(cur, curNodes));
+  run(specializeTypedArguments(cur, mangleFunction, curNodes));
+  run(specializeConstantArrayLengths(cur, mangleFunction, curNodes));
+  run(specializeNumericCalls(cur, mangleFunction, curNodes));
+  run(specializeDirectCallbacks(cur, mangleFunction, curNodes));
+  run(specializeCallbackCalls(cur, mangleFunction, curNodes));
+  run(scalarizeNumericRecords(cur, curNodes));
+  run(scalarizeLiteralResults(cur, curNodes));
+  run(addRecordResultEntries(cur, curNodes));
+  run(versionParameters(cur, curNodes));
+  run(versionUnionArmLoops(cur, curNodes));
+  const passed = cur;
+  rounds.nodes = curNodes;
   timing("llvm-emit-rewrites");
   let emitted = selectInt32Arrays(passed, proven, resultEntryTargets, rounds.nodes);
   let prepared = rounds.last;
@@ -2416,7 +2377,13 @@ export class LlEmitter {
    * jsval entry when it has one. */
   jsEntries = false;
   /** Empty literals that construct with inline slots (appended-array-literals.ts). */
-  appendedArrayLiterals: ReadonlySet<IrExpr> = new Set();
+  private appendedArrayLiteralsValue: ReadonlySet<IrExpr> | undefined;
+  get appendedArrayLiterals(): ReadonlySet<IrExpr> {
+    return (this.appendedArrayLiteralsValue ??= findAppendedArrayLiterals(
+      this.mod,
+      this.nodeIndex,
+    ));
+  }
   /** Emitted LLVM text of every IR function body, by function name: the
    * fiberless-async analysis scans it for suspension entry points. A build of
    * a large program keeps it as UTF-8 bytes, off the V8 heap. */
@@ -2448,7 +2415,15 @@ export class LlEmitter {
   readonly callLifetimes: CallLifetimes;
   /** The locals whose value never leaves its frame (frame-escapes.ts), for
    * class instances with reference fields in frame storage. */
-  frameEscapes: FrameEscapes | null = null;
+  private frameEscapesValue: FrameEscapes | null | undefined;
+  get frameEscapes(): FrameEscapes | null {
+    if (this.frameEscapesValue === undefined) {
+      this.frameEscapesValue = this.stackObjects
+        ? analyzeFrameEscapes(this.mod, this.nodeIndex, this.fnByName)
+        : null;
+    }
+    return this.frameEscapesValue;
+  }
   readonly constantCallbacks: Map<string, Map<string, string>>;
   currentConstantCallbacks: ReadonlyMap<string, string> = new Map();
   /** Lifted closures whose body stays under the transitive inline budget
@@ -2518,10 +2493,18 @@ export class LlEmitter {
    * constructor's analyses. */
   readonly nodeIndex: IrNodeIndex;
   private readonly tdzGlobals = new Map<string, string>();
-  readonly constantNumericTables: ReadonlyMap<string, ConstantNumericTable>;
+  private numericTablesValue: NumericTablesResult | undefined;
+  private ensureNumericTables(): NumericTablesResult {
+    return (this.numericTablesValue ??= findNumericTables(this.mod, this.nodeIndex));
+  }
+  get constantNumericTables(): ReadonlyMap<string, ConstantNumericTable> {
+    return this.ensureNumericTables().constantNumericTables;
+  }
   /** Module-level numeric tables the emitter places in the program image,
    * by their initializing array literal (ir/constant-tables.ts). */
-  readonly staticArrayTables: ReadonlySet<IrExpr>;
+  get staticArrayTables(): ReadonlySet<IrExpr> {
+    return this.ensureNumericTables().staticArrayTables;
+  }
   /** Constant-key reads on checked-dynamic objects, each with its own
    * zero-initialized ScrDynReadIc (scr_runtime.h). */
   dynReadIcSites = 0;
@@ -3338,8 +3321,10 @@ export class LlEmitter {
             ? this.debug
             : LlvmDebugInfo.fromWorkerSnapshot(shared.locationsSnapshot);
       this.locations?.record();
-      this.constantNumericTables = shared.constantNumericTables;
-      this.staticArrayTables = shared.staticArrayTables;
+      this.numericTablesValue = {
+        constantNumericTables: shared.constantNumericTables,
+        staticArrayTables: shared.staticArrayTables,
+      };
       this.untypedIntegrity = shared.untypedIntegrity;
       this.sloppyDynWrites = shared.sloppyDynWrites;
       this.sloppyArrayWrites = shared.sloppyArrayWrites;
@@ -3400,7 +3385,7 @@ export class LlEmitter {
       this.ffiHasForeignCallback = shared.ffiHasForeignCallback;
       this.fnByName = shared.fnByName as Map<string, IrFunction>;
       this.jsEntries = shared.jsEntries;
-      this.appendedArrayLiterals = shared.appendedArrayLiterals;
+      this.appendedArrayLiteralsValue = shared.appendedArrayLiterals;
       this.ffiByName = shared.ffiByName as Map<string, IrFfiImport>;
       this.abortFrames = shared.abortFrames;
       this.freshFieldStores = shared.freshFieldStores;
@@ -3472,7 +3457,7 @@ export class LlEmitter {
       >;
       this.reboundByFunction = shared.reboundByFunction as Map<string, ReadonlySet<string>>;
       this.callLifetimes = shared.callLifetimes;
-      this.frameEscapes =
+      this.frameEscapesValue =
         shared.frameEscapes !== null ? frameEscapesFromSnapshot(shared.frameEscapes) : null;
       this.lendingFacts = shared.lendingFacts;
       this.constantCallbacks = shared.constantCallbacks;
@@ -3640,8 +3625,6 @@ export class LlEmitter {
             );
           })()
         : null);
-    this.constantNumericTables = findConstantNumericTables(mod, this.nodeIndex);
-    this.staticArrayTables = findStaticArrayTables(mod, this.nodeIndex);
     this.untypedIntegrity = mod.untypedIntegrity === true;
     this.sloppyDynWrites = new Set(mod.sloppyDynWrites ?? []);
     this.sloppyArrayWrites = new Set(mod.sloppyArrayWrites ?? []);
@@ -3768,7 +3751,6 @@ export class LlEmitter {
       this.fnByName.set(fn.name, fn);
       if (fn.jsEntry !== undefined) this.jsEntries = true;
     }
-    this.appendedArrayLiterals = findAppendedArrayLiterals(mod, this.nodeIndex);
     for (const entry of mod.ffiImports ?? []) {
       this.ffiByName.set(entry.name, entry);
     }
@@ -4008,7 +3990,6 @@ export class LlEmitter {
       (unionId) => this.nullableUnions.single(unionId) !== null,
       this.nodeIndex,
     );
-    if (this.stackObjects) this.frameEscapes = analyzeFrameEscapes(this.mod, this.nodeIndex);
     if (this.debug === null) {
       const strings = findLentStringParameters(this.fnByName, this.callLifetimes);
       this.lendingFacts = {

@@ -53,16 +53,27 @@ export function findAppendedArrayLiterals(
   module: IrModule,
   index?: IrNodeIndex,
 ): ReadonlySet<IrExpr> {
-  // Bindings are function-scoped by id; module globals are shared.
+  // Bindings are function-scoped by id; module globals are shared. Build each
+  // function's local set lazily only when a scan actually visits nodes in it.
   const localsOf = new Map<string, ReadonlySet<string>>();
-  for (const fn of module.functions) {
-    localsOf.set(
-      fn.name,
-      new Set([...fn.locals.map((local) => local.id), ...fn.params.map((p) => p.localId)]),
-    );
-  }
-  const bindingKey = (fn: string, localId: string): string =>
-    localsOf.get(fn)?.has(localId) ? `${fn}\0${localId}` : localId;
+  let currentFn = module.functions[0];
+  let currentLocals: ReadonlySet<string> | undefined;
+  const getLocals = (): ReadonlySet<string> => {
+    if (currentLocals !== undefined) return currentLocals;
+    const fn = currentFn!;
+    let set = localsOf.get(fn.name);
+    if (set === undefined) {
+      const built = new Set<string>();
+      for (let i = 0; i < fn.locals.length; i++) built.add(fn.locals[i]!.id);
+      for (let i = 0; i < fn.params.length; i++) built.add(fn.params[i]!.localId);
+      localsOf.set(fn.name, built);
+      set = built;
+    }
+    currentLocals = set;
+    return set;
+  };
+  const bindingKey = (fnName: string, localId: string): string =>
+    getLocals().has(localId) ? `${fnName}\0${localId}` : localId;
   const fieldKey = (owner: string, field: string): string => `${owner}.${field}`;
 
   const fieldOf = (e: IrExpr | null): string | null =>
@@ -76,27 +87,33 @@ export function findAppendedArrayLiterals(
   // Bindings that hold a field's array (`const d = this.d; d.push(x)`, and
   // the receiver temporaries the frontend introduces) append to the field.
   const fieldAliases = new Map<string, string[]>();
-  const noteAlias = (fn: string, localId: string, value: IrExpr | null): void => {
+  const noteAlias = (fnName: string, localId: string, value: IrExpr | null): void => {
     const field = fieldOf(value);
     if (field === null) return;
-    const key = bindingKey(fn, localId);
-    fieldAliases.set(key, [...(fieldAliases.get(key) ?? []), field]);
+    const key = bindingKey(fnName, localId);
+    let list = fieldAliases.get(key);
+    if (list === undefined) fieldAliases.set(key, (list = []));
+    list.push(field);
   };
-  const noteTarget = (fn: string, target: IrExpr): void => {
-    if (target.kind === "varRef") appendedBindings.add(bindingKey(fn, target.localId));
+  const noteTarget = (fnName: string, target: IrExpr): void => {
+    if (target.kind === "varRef") appendedBindings.add(bindingKey(fnName, target.localId));
     const field = fieldOf(target);
     if (field !== null) appendedFields.add(field);
   };
   const targets = index?.scan(TARGET_KINDS);
+  const visitTarget = (node: IrExpr | IrStmt): void => {
+    const fnName = currentFn!.name;
+    if (node.kind === "arrIntrinsic" && APPENDING_METHODS.has(node.method))
+      noteTarget(fnName, node.receiver);
+    else if (node.kind === "assignExpr") noteAlias(fnName, node.localId, node.value);
+    else if (node.kind === "arraySet") noteTarget(fnName, node.arr);
+    else if (node.kind === "varDecl") noteAlias(fnName, node.localId, node.init);
+    else if (node.kind === "assign") noteAlias(fnName, node.localId, node.value);
+  };
   for (const fn of module.functions) {
-    eachNodeOfKinds(fn, targets, (node) => {
-      if (node.kind === "arrIntrinsic" && APPENDING_METHODS.has(node.method))
-        noteTarget(fn.name, node.receiver);
-      else if (node.kind === "assignExpr") noteAlias(fn.name, node.localId, node.value);
-      else if (node.kind === "arraySet") noteTarget(fn.name, node.arr);
-      else if (node.kind === "varDecl") noteAlias(fn.name, node.localId, node.init);
-      else if (node.kind === "assign") noteAlias(fn.name, node.localId, node.value);
-    });
+    currentFn = fn;
+    currentLocals = undefined;
+    eachNodeOfKinds(fn, targets, visitTarget);
   }
   for (const binding of appendedBindings)
     for (const field of fieldAliases.get(binding) ?? []) appendedFields.add(field);
@@ -107,18 +124,23 @@ export function findAppendedArrayLiterals(
     if (value && appended && isEmptyLiteral(value)) result.add(value);
   };
   const stores = index?.scan(STORE_KINDS);
+  const visitStore = (node: IrExpr | IrStmt): void => {
+    const fnName = currentFn!.name;
+    if (node.kind === "assignExpr")
+      consider(node.value, appendedBindings.has(bindingKey(fnName, node.localId)));
+    else if (node.kind === "varDecl")
+      consider(node.init, appendedBindings.has(bindingKey(fnName, node.localId)));
+    else if (node.kind === "assign")
+      consider(node.value, appendedBindings.has(bindingKey(fnName, node.localId)));
+    else if (node.kind === "fieldSet")
+      consider(node.value, appendedFields.has(fieldKey(node.className, node.field)));
+    else if (node.kind === "recordSet")
+      consider(node.value, appendedFields.has(fieldKey(node.shapeId, node.field)));
+  };
   for (const fn of module.functions) {
-    const binding = (localId: string): boolean =>
-      appendedBindings.has(bindingKey(fn.name, localId));
-    eachNodeOfKinds(fn, stores, (node) => {
-      if (node.kind === "assignExpr") consider(node.value, binding(node.localId));
-      else if (node.kind === "varDecl") consider(node.init, binding(node.localId));
-      else if (node.kind === "assign") consider(node.value, binding(node.localId));
-      else if (node.kind === "fieldSet")
-        consider(node.value, appendedFields.has(fieldKey(node.className, node.field)));
-      else if (node.kind === "recordSet")
-        consider(node.value, appendedFields.has(fieldKey(node.shapeId, node.field)));
-    });
+    currentFn = fn;
+    currentLocals = undefined;
+    eachNodeOfKinds(fn, stores, visitStore);
   }
   return result;
 }
@@ -219,45 +241,68 @@ function fieldPath(e: IrExpr): boolean {
 
 /** Whether `e` reads, captures or assigns one of `ids` anywhere but at
  * `skip`. */
-function mentions(e: IrExpr, ids: ReadonlySet<string>, skip: IrExpr | null): boolean {
-  if (e === skip) return false;
-  if ((e.kind === "varRef" || e.kind === "incDec" || e.kind === "assignExpr") && ids.has(e.localId))
-    return true;
-  if (e.kind === "closure" && e.captures.some((id) => ids.has(id))) return true;
-  return !everyExprChild(
-    e,
-    (x) => !mentions(x, ids, skip),
-    (s) => !stmtMentions(s, ids, skip),
-  );
+function mentions(root: IrExpr, ids: ReadonlySet<string>, skip: IrExpr | null): boolean {
+  const noMentionExpr = (e: IrExpr): boolean => {
+    if (e === skip) return true;
+    if ((e.kind === "varRef" || e.kind === "incDec" || e.kind === "assignExpr") && ids.has(e.localId))
+      return false;
+    if (e.kind === "closure") {
+      for (let i = 0; i < e.captures.length; i++) if (ids.has(e.captures[i]!)) return false;
+    }
+    return everyExprChild(e, noMentionExpr, noMentionStmt);
+  };
+  const noMentionStmt = (s: IrStmt): boolean => {
+    if ((s.kind === "varDecl" || s.kind === "assign" || s.kind === "forOf") && ids.has(s.localId))
+      return false;
+    return everyStmtChild(s, noMentionExpr, noMentionStmt);
+  };
+  return !noMentionExpr(root);
 }
 
-function stmtMentions(s: IrStmt, ids: ReadonlySet<string>, skip: IrExpr | null): boolean {
-  if ((s.kind === "varDecl" || s.kind === "assign" || s.kind === "forOf") && ids.has(s.localId))
-    return true;
-  return !everyStmtChild(
-    s,
-    (x) => !mentions(x, ids, skip),
-    (t) => !stmtMentions(t, ids, skip),
-  );
+function stmtMentions(root: IrStmt, ids: ReadonlySet<string>, skip: IrExpr | null): boolean {
+  const noMentionExpr = (e: IrExpr): boolean => {
+    if (e === skip) return true;
+    if ((e.kind === "varRef" || e.kind === "incDec" || e.kind === "assignExpr") && ids.has(e.localId))
+      return false;
+    if (e.kind === "closure") {
+      for (let i = 0; i < e.captures.length; i++) if (ids.has(e.captures[i]!)) return false;
+    }
+    return everyExprChild(e, noMentionExpr, noMentionStmt);
+  };
+  const noMentionStmt = (s: IrStmt): boolean => {
+    if ((s.kind === "varDecl" || s.kind === "assign" || s.kind === "forOf") && ids.has(s.localId))
+      return false;
+    return everyStmtChild(s, noMentionExpr, noMentionStmt);
+  };
+  return !noMentionStmt(root);
 }
+
+const alwaysTrue = (): boolean => true;
 
 /** Whether a `break` or `continue` in `s` ends the loop whose body holds it
  * or skips the rest of its iteration: a labeled one anywhere, an unlabeled
  * `continue` outside nested loops, an unlabeled `break` outside nested
  * loops and switches. */
-function leavesIteration(s: IrStmt, nestedLoop: boolean, nestedSwitch: boolean): boolean {
-  if (s.kind === "break") return s.label !== undefined || !(nestedLoop || nestedSwitch);
-  if (s.kind === "continue") return s.label !== undefined || !nestedLoop;
-  const loop =
-    nestedLoop ||
-    s.kind === "for" ||
-    s.kind === "forOf" ||
-    s.kind === "while" ||
-    s.kind === "doWhile";
-  const inSwitch = nestedSwitch || s.kind === "switch";
-  return !everyStmtChild(
-    s,
-    () => true,
-    (t) => !leavesIteration(t, loop, inSwitch),
-  );
+function leavesIteration(root: IrStmt, nestedLoop: boolean, nestedSwitch: boolean): boolean {
+  const noLeave00 = (s: IrStmt): boolean => {
+    if (s.kind === "break" || s.kind === "continue") return false;
+    if (s.kind === "for" || s.kind === "forOf" || s.kind === "while" || s.kind === "doWhile")
+      return everyStmtChild(s, alwaysTrue, noLeave10);
+    if (s.kind === "switch") return everyStmtChild(s, alwaysTrue, noLeave01);
+    return everyStmtChild(s, alwaysTrue, noLeave00);
+  };
+  const noLeave10 = (s: IrStmt): boolean => {
+    if (s.kind === "break" || s.kind === "continue") return s.label === undefined;
+    return everyStmtChild(s, alwaysTrue, noLeave10);
+  };
+  const noLeave01 = (s: IrStmt): boolean => {
+    if (s.kind === "break") return s.label === undefined;
+    if (s.kind === "continue") return false;
+    if (s.kind === "for" || s.kind === "forOf" || s.kind === "while" || s.kind === "doWhile")
+      return everyStmtChild(s, alwaysTrue, noLeave10);
+    return everyStmtChild(s, alwaysTrue, noLeave01);
+  };
+  if (nestedLoop) return !noLeave10(root);
+  if (nestedSwitch) return !noLeave01(root);
+  return !noLeave00(root);
 }

@@ -7,7 +7,7 @@ import {
   type IrNodeKind,
   lacksKinds,
 } from "../ir/node-index.js";
-import { everyExprChild, everyStmtChild, everyTypeChild } from "../ir/traverse.js";
+import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
 import { resultSlotStore } from "./result-slots.js";
 
 const CYCLE_MUTABILITY_KINDS: readonly IrNodeKind[] = [

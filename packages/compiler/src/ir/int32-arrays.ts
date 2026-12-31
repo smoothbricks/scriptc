@@ -568,6 +568,15 @@ export function moduleInt32ArrayCandidates(
   return result;
 }
 
+const ARRAY_GROUP_CALL_KINDS: readonly IrNodeKind[] = ["call"];
+const ARRAY_GROUP_ALL_KINDS: readonly IrNodeKind[] = [
+  "varRef",
+  "assignExpr",
+  "call",
+  "varDecl",
+  "assign",
+];
+
 /** The candidates one array can reach together: a direct call's argument
  * and the parameter it binds hold the same array, so their element facts
  * stand or fall together. `group` maps each of `keys` to its group's keys
@@ -576,6 +585,7 @@ export function moduleInt32ArrayCandidates(
 export function int32ArrayGroups(
   mod: IrModule,
   keys: ReadonlySet<string>,
+  nodes?: IrNodeIndex,
 ): { group: Map<string, string[]>; globalReaders: Map<string, Set<string>> } {
   const parent = new Map<string, string>();
   const root = (key: string): string => {
@@ -586,39 +596,65 @@ export function int32ArrayGroups(
   };
   const globalReaders = new Map<string, Set<string>>();
   const params = new Map(mod.functions.map((fn) => [fn.name, fn.params]));
-  const paramKeys = new Set(
-    mod.functions.flatMap((fn) => fn.params.map((p) => `${fn.name}\0${p.localId}`)),
-  );
-  if ([...keys].some((key) => key.startsWith("\0") || paramKeys.has(key))) {
+  let hasGlobalKey = false;
+  let hasParamKey = false;
+  for (const key of keys) {
+    if (key.startsWith("\0")) hasGlobalKey = true;
+    else {
+      const cut = key.indexOf("\0");
+      const fnParams = cut > 0 ? params.get(key.slice(0, cut)) : undefined;
+      if (fnParams !== undefined) {
+        const localId = key.slice(cut + 1);
+        for (let i = 0; i < fnParams.length; i++) {
+          if (fnParams[i]!.localId === localId) {
+            hasParamKey = true;
+            break;
+          }
+        }
+      }
+    }
+    if (hasGlobalKey && hasParamKey) break;
+  }
+  if (hasGlobalKey || hasParamKey) {
+    const scan = nodes?.scan(hasGlobalKey ? ARRAY_GROUP_ALL_KINDS : ARRAY_GROUP_CALL_KINDS);
+    let currentFnName = "";
+    const touch = (id: string): void => {
+      const key = int32ArrayKey(currentFnName, id);
+      if (!key.startsWith("\0") || !keys.has(key)) return;
+      let set = globalReaders.get(key);
+      if (set === undefined) globalReaders.set(key, (set = new Set<string>()));
+      set.add(currentFnName);
+    };
+    const visitNode = (node: IrExpr | IrStmt): void => {
+      if (node.kind === "call") {
+        if (!hasParamKey) return;
+        const calleeParams = params.get(node.callee);
+        if (calleeParams === undefined) return;
+        const args = node.args;
+        const len = Math.min(args.length, calleeParams.length);
+        for (let i = 0; i < len; i++) {
+          const arg = args[i]!;
+          if (arg.kind !== "varRef") continue;
+          const a = int32ArrayKey(currentFnName, arg.localId);
+          const p = `${node.callee}\0${calleeParams[i]!.localId}`;
+          if (!keys.has(a) || !keys.has(p)) continue;
+          const ra = root(a);
+          const rp = root(p);
+          if (ra !== rp) parent.set(ra, rp);
+        }
+      } else if (
+        hasGlobalKey &&
+        (node.kind === "varRef" ||
+          node.kind === "assignExpr" ||
+          node.kind === "varDecl" ||
+          node.kind === "assign")
+      ) {
+        touch(node.localId);
+      }
+    };
     for (const fn of mod.functions) {
-      const touch = (id: string): void => {
-        const key = int32ArrayKey(fn.name, id);
-        if (!key.startsWith("\0") || !keys.has(key)) return;
-        const set = globalReaders.get(key) ?? new Set<string>();
-        set.add(fn.name);
-        globalReaders.set(key, set);
-      };
-      everyStmtList(fn.body, {
-        expr: (e) => {
-          if (e.kind === "varRef" || e.kind === "assignExpr") touch(e.localId);
-          if (e.kind === "call")
-            e.args.forEach((arg, i) => {
-              const param = params.get(e.callee)?.[i];
-              if (arg.kind !== "varRef" || !param) return;
-              const a = int32ArrayKey(fn.name, arg.localId),
-                p = `${e.callee}\0${param.localId}`;
-              if (!keys.has(a) || !keys.has(p)) return;
-              const ra = root(a),
-                rp = root(p);
-              if (ra !== rp) parent.set(ra, rp);
-            });
-          return true;
-        },
-        stmt: (s) => {
-          if (s.kind === "varDecl" || s.kind === "assign") touch(s.localId);
-          return true;
-        },
-      });
+      currentFnName = fn.name;
+      eachNodeOfKinds(fn, scan, visitNode);
     }
   }
   const members = new Map<string, string[]>();

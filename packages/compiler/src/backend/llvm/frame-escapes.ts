@@ -211,8 +211,12 @@ function summarize(fn: IrFunction): Summary {
   return { root, escaping, uses };
 }
 
-export function analyzeFrameEscapes(mod: IrModule, nodes?: IrNodeIndex): FrameEscapes {
-  const fns = new Map(mod.functions.map((fn) => [fn.name, fn]));
+export function analyzeFrameEscapes(
+  mod: IrModule,
+  nodes?: IrNodeIndex,
+  fnByName?: ReadonlyMap<string, IrFunction>,
+): FrameEscapes {
+  const fns = fnByName ?? new Map(mod.functions.map((fn) => [fn.name, fn]));
   const summaries = new Map<string, Summary>();
   const escapeScan = nodes?.scan(FRAME_ESCAPE_KINDS);
   const summaryOf = (fn: IrFunction): Summary => {

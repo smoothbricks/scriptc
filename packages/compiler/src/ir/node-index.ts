@@ -4,7 +4,7 @@
  * the same nodes in the same order without recursing through the tree. */
 import { InternalCompilerError } from "../errors.js";
 import type { IrExpr, IrFunction, IrModule, IrStmt, IrType } from "./ir.js";
-import { everyStmtList, everyTypeChild } from "./traverse.js";
+import { everyExprChild, everyStmtChild, everyStmtList, everyTypeChild } from "./traverse.js";
 
 /** An expression or statement kind. The two sets of kinds are disjoint. */
 export type IrNodeKind = IrExpr["kind"] | IrStmt["kind"];
@@ -28,6 +28,77 @@ export const LOCAL_BINDING_KINDS: readonly IrNodeKind[] = Object.keys(
 /** The code of a kind no node has: it matches no recorded node. */
 const ABSENT = 255;
 
+/** One immutable segment of walked function bodies.
+ *
+ * Expressions and statements live in separate typed arrays (`exprNodes` and
+ * `stmtNodes`) rather than a combined `(IrExpr | IrStmt)[]` array so native
+ * self-compilation never retags/releases every node through a 125-arm union.
+ * Incremental `new IrNodeIndex(next, previous)` builds a tiny new segment
+ * for only the rewritten functions and shares unchanged functions' segments
+ * by pointer in O(changed functions). */
+interface NodeSegment {
+  readonly exprNodes: IrExpr[];
+  readonly stmtNodes: IrStmt[];
+  /** Kind code per node in walk order. */
+  readonly codes: Uint8Array;
+  /** Index into `exprNodes` (if statement bit == 0) or `stmtNodes` (if 1). */
+  readonly slots: Int32Array;
+  /** Compact CSR index of node positions grouped by kind code. */
+  readonly kindStarts: Int32Array;
+  readonly kindPositions: Int32Array;
+}
+
+const EMPTY_SEGMENT: NodeSegment = {
+  exprNodes: [],
+  stmtNodes: [],
+  codes: new Uint8Array(0),
+  slots: new Int32Array(0),
+  kindStarts: new Int32Array(1),
+  kindPositions: new Int32Array(0),
+};
+
+/** Bitmask index for the most common leaf primitive `IrType` kinds so
+ * `collectTypes()` skips `seenTypes.has(type)` hash lookups on >95% of
+ * expressions while still emitting one representative of each primitive kind. */
+function primitiveTypeBit(kind: IrType["kind"]): number {
+  switch (kind) {
+    case "f64":
+      return 1 << 0;
+    case "string":
+      return 1 << 1;
+    case "bool":
+      return 1 << 2;
+    case "void":
+      return 1 << 3;
+    case "undefinedT":
+      return 1 << 4;
+    case "nullT":
+      return 1 << 5;
+    case "i64":
+      return 1 << 6;
+    case "u64":
+      return 1 << 7;
+    case "dyn":
+      return 1 << 8;
+    case "jsval":
+      return 1 << 9;
+    case "bytes":
+      return 1 << 10;
+    case "bigint":
+      return 1 << 11;
+    case "regex":
+      return 1 << 12;
+    case "date":
+      return 1 << 13;
+    case "symbol":
+      return 1 << 14;
+    case "caught":
+      return 1 << 15;
+    default:
+      return 0;
+  }
+}
+
 /** Every expression and statement of each function body of a module, in
  * the order everyStmtList visits them (a node before its children), with
  * a kind code per node and, per function, the set of kinds present.
@@ -39,14 +110,23 @@ const ABSENT = 255;
 export class IrNodeIndex {
   private mod: IrModule;
   private typeList: IrType[] | undefined;
-  private nodes: (IrExpr | IrStmt)[] = [];
-  private codes: Uint8Array;
+  /** Per function, the segment holding its recorded nodes. */
+  private fnSeg: NodeSegment[];
+  /** Per function, `[fnStart[f], fnEnd[f])` in `fnSeg[f].codes`/`slots`. */
+  private fnStart: Int32Array;
+  private fnEnd: Int32Array;
+  /** Per function, `[fnExprStart[f], fnExprEnd[f])` in `fnSeg[f].exprNodes`. */
+  private fnExprStart: Int32Array;
+  private fnExprEnd: Int32Array;
+  /** Per function, `[fnStmtStart[f], fnStmtEnd[f])` in `fnSeg[f].stmtNodes`. */
+  private fnStmtStart: Int32Array;
+  private fnStmtEnd: Int32Array;
+  /** Non-null when all functions live in one contiguous segment in module order. */
+  private singleSegment: NodeSegment | null;
   private kindCodes = new Map<string, number>();
   /** By function object: an analysis may see a rewritten copy of a
    * function under the same name, whose nodes are not recorded here. */
   private functionIndex = new Map<IrFunction, number>();
-  /** nodes[starts[i]] .. nodes[starts[i + 1] - 1] belong to function i. */
-  private starts: Int32Array;
   /** Per function, eight words of kind-present bits. */
   private present: Uint32Array;
   /** By the kind list (or excluded set) a scan was made from. Split by
@@ -56,11 +136,6 @@ export class IrNodeIndex {
   private expressionScan: IrKindScan | null = null;
   /** By kind code: 1 for statement kinds. */
   private statements = new Uint8Array(256);
-  /** Compact CSR index of node positions grouped by kind code.
-   * kindPositions[kindStarts[c] .. kindStarts[c + 1] - 1] lists every index
-   * `i` where `codes[i] === c`, in strictly ascending (walk) order. */
-  private kindStarts: Int32Array;
-  private kindPositions: Int32Array;
   /** Reusable k-way merge scratch buffers (guarded by `merging` for re-entrancy). */
   private merging = false;
   private readonly mergeLo = new Int32Array(8);
@@ -69,115 +144,206 @@ export class IrNodeIndex {
   private readonly mergeCode = new Uint8Array(8);
 
   /** With `previous`, an index of an earlier module, the functions both
-   * modules hold take the nodes `previous` recorded for them instead of
-   * being walked again. The index then holds the same nodes in the same
-   * order as one built without `previous`. */
+   * modules hold share the segments `previous` recorded for them without
+   * copying or re-walking. Only newly added or rewritten functions are walked
+   * into a compact new segment. */
   constructor(mod: IrModule, previous?: IrNodeIndex, cloneFrom?: IrNodeIndex) {
     this.mod = mod;
     if (cloneFrom !== undefined) {
       this.typeList = cloneFrom.typeList;
-      this.nodes = cloneFrom.nodes;
-      this.codes = cloneFrom.codes;
+      this.fnSeg = cloneFrom.fnSeg;
+      this.fnStart = cloneFrom.fnStart;
+      this.fnEnd = cloneFrom.fnEnd;
+      this.fnExprStart = cloneFrom.fnExprStart;
+      this.fnExprEnd = cloneFrom.fnExprEnd;
+      this.fnStmtStart = cloneFrom.fnStmtStart;
+      this.fnStmtEnd = cloneFrom.fnStmtEnd;
+      this.singleSegment = cloneFrom.singleSegment;
       this.kindCodes = cloneFrom.kindCodes;
       this.functionIndex = cloneFrom.functionIndex;
-      this.starts = cloneFrom.starts;
       this.present = cloneFrom.present;
       this.statements = cloneFrom.statements;
-      this.kindStarts = cloneFrom.kindStarts;
-      this.kindPositions = cloneFrom.kindPositions;
       return;
     }
-    const nodes = this.nodes;
-    const statementKinds = new Set<string>();
-    const visitor = {
-      expr: (node: IrExpr): boolean => {
-        nodes.push(node);
-        return true;
-      },
-      stmt: (node: IrStmt): boolean => {
-        nodes.push(node);
-        statementKinds.add(node.kind);
-        return true;
-      },
-    };
+    const functions = mod.functions;
+    // Fast path: when a pass only updated non-function module tables (globals,
+    // classes, etc.) and left `mod.functions` untouched, share all function
+    // tables directly in O(1).
+    if (previous !== undefined && functions === previous.mod.functions) {
+      this.fnSeg = previous.fnSeg;
+      this.fnStart = previous.fnStart;
+      this.fnEnd = previous.fnEnd;
+      this.fnExprStart = previous.fnExprStart;
+      this.fnExprEnd = previous.fnExprEnd;
+      this.fnStmtStart = previous.fnStmtStart;
+      this.fnStmtEnd = previous.fnStmtEnd;
+      this.singleSegment = previous.singleSegment;
+      this.kindCodes = previous.kindCodes;
+      this.functionIndex = previous.functionIndex;
+      this.present = previous.present;
+      this.statements = previous.statements;
+      return;
+    }
+
     if (previous !== undefined) {
       for (const [kind, code] of previous.kindCodes) this.kindCodes.set(kind, code);
       this.statements.set(previous.statements);
     }
-    const functions = mod.functions;
-    this.starts = new Int32Array(functions.length + 1);
-    // Per function, its position in `previous`, or -1 when it was walked.
-    const reused = new Int32Array(functions.length).fill(-1);
-    for (let f = 0; f < functions.length; f++) {
-      const fn = functions[f]!;
-      this.functionIndex.set(fn, f);
-      this.starts[f] = nodes.length;
-      const p = previous?.functionIndex.get(fn);
-      if (p !== undefined) {
-        reused[f] = p;
-        const end = previous!.starts[p + 1]!;
-        for (let i = previous!.starts[p]!; i < end; i++) nodes.push(previous!.nodes[i]!);
-      } else everyStmtList(fn.body, visitor);
-    }
-    this.starts[functions.length] = nodes.length;
-    const codes = new Uint8Array(nodes.length);
-    const present = new Uint32Array(functions.length * 8);
+
+    const fnCount = functions.length;
+    const fnSeg = new Array<NodeSegment>(fnCount);
+    const fnStart = new Int32Array(fnCount);
+    const fnEnd = new Int32Array(fnCount);
+    const fnExprStart = new Int32Array(fnCount);
+    const fnExprEnd = new Int32Array(fnCount);
+    const fnStmtStart = new Int32Array(fnCount);
+    const fnStmtEnd = new Int32Array(fnCount);
+    const present = new Uint32Array(fnCount * 8);
+
+    const exprNodes: IrExpr[] = [];
+    const stmtNodes: IrStmt[] = [];
+    let bufCap = previous === undefined ? Math.max(256, fnCount * 32) : 256;
+    let codesBuf = new Uint8Array(bufCap);
+    let slotsBuf = new Int32Array(bufCap);
+    let newLen = 0;
+
+    let currentPBase = 0;
     let previousKind = "";
     let previousCode = ABSENT;
-    for (let f = 0; f < functions.length; f++) {
-      const start = this.starts[f]!;
-      const end = this.starts[f + 1]!;
-      const p = reused[f]!;
-      if (p >= 0) {
-        const from = previous!.starts[p]!;
-        codes.set(previous!.codes.subarray(from, from + end - start), start);
-        present.set(previous!.present.subarray(p * 8, p * 8 + 8), f * 8);
-        continue;
+    const kindCodes = this.kindCodes;
+    const statements = this.statements;
+
+    const pushCodeSlot = (code: number, slot: number): void => {
+      if (newLen === bufCap) {
+        const nextCap = bufCap * 2;
+        const nextCodes = new Uint8Array(nextCap);
+        nextCodes.set(codesBuf);
+        const nextSlots = new Int32Array(nextCap);
+        nextSlots.set(slotsBuf);
+        codesBuf = nextCodes;
+        slotsBuf = nextSlots;
+        bufCap = nextCap;
       }
-      for (let i = start; i < end; i++) {
-        const kind = nodes[i]!.kind;
-        if (kind !== previousKind) {
-          let code = this.kindCodes.get(kind);
-          if (code === undefined) {
-            code = this.kindCodes.size;
-            if (code >= ABSENT) throw new InternalCompilerError("more IR node kinds than codes");
-            this.kindCodes.set(kind, code);
-          }
-          previousKind = kind;
-          previousCode = code;
+      codesBuf[newLen] = code;
+      slotsBuf[newLen] = slot;
+      newLen++;
+    };
+
+    const internKind = (kind: string, isStmt: boolean): number => {
+      if (kind !== previousKind) {
+        let code = kindCodes.get(kind);
+        if (code === undefined) {
+          code = kindCodes.size;
+          if (code >= ABSENT) throw new InternalCompilerError("more IR node kinds than codes");
+          kindCodes.set(kind, code);
+          if (isStmt) statements[code] = 1;
         }
-        codes[i] = previousCode;
-        present[f * 8 + (previousCode >>> 5)]! |= 1 << (previousCode & 31);
+        previousKind = kind;
+        previousCode = code;
+      }
+      return previousCode;
+    };
+
+    // One shared recursive (walkExpr, walkStmt) pair across every walked
+    // function avoids allocating a visitor object per function.
+    const walkExpr = (node: IrExpr): boolean => {
+      const slot = exprNodes.length;
+      exprNodes.push(node);
+      const code = internKind(node.kind, false);
+      pushCodeSlot(code, slot);
+      present[currentPBase + (code >>> 5)]! |= 1 << (code & 31);
+      return everyExprChild(node, walkExpr, walkStmt);
+    };
+    const walkStmt = (node: IrStmt): boolean => {
+      const slot = stmtNodes.length;
+      stmtNodes.push(node);
+      const code = internKind(node.kind, true);
+      pushCodeSlot(code, slot);
+      present[currentPBase + (code >>> 5)]! |= 1 << (code & 31);
+      return everyStmtChild(node, walkExpr, walkStmt);
+    };
+
+    const walkedFns: number[] = [];
+    for (let f = 0; f < fnCount; f++) {
+      const fn = functions[f]!;
+      this.functionIndex.set(fn, f);
+      const p = previous?.functionIndex.get(fn);
+      if (p !== undefined) {
+        fnSeg[f] = previous!.fnSeg[p]!;
+        fnStart[f] = previous!.fnStart[p]!;
+        fnEnd[f] = previous!.fnEnd[p]!;
+        fnExprStart[f] = previous!.fnExprStart[p]!;
+        fnExprEnd[f] = previous!.fnExprEnd[p]!;
+        fnStmtStart[f] = previous!.fnStmtStart[p]!;
+        fnStmtEnd[f] = previous!.fnStmtEnd[p]!;
+        const prevPBase = p * 8;
+        const curPBase = f * 8;
+        for (let w = 0; w < 8; w++) present[curPBase + w] = previous!.present[prevPBase + w]!;
+      } else {
+        currentPBase = f * 8;
+        fnStart[f] = newLen;
+        fnExprStart[f] = exprNodes.length;
+        fnStmtStart[f] = stmtNodes.length;
+        const body = fn.body;
+        for (let j = 0; j < body.length; j++) walkStmt(body[j]!);
+        fnEnd[f] = newLen;
+        fnExprEnd[f] = exprNodes.length;
+        fnStmtEnd[f] = stmtNodes.length;
+        walkedFns.push(f);
       }
     }
-    this.codes = codes;
+
+    let newSegment: NodeSegment | null = null;
+    if (walkedFns.length > 0) {
+      if (newLen === 0) {
+        newSegment = EMPTY_SEGMENT;
+      } else {
+        const codes = bufCap > newLen * 2 ? codesBuf.slice(0, newLen) : codesBuf.subarray(0, newLen);
+        const slots = bufCap > newLen * 2 ? slotsBuf.slice(0, newLen) : slotsBuf.subarray(0, newLen);
+        const kindCount = kindCodes.size;
+        const counts = new Int32Array(kindCount);
+        for (let i = 0; i < newLen; i++) {
+          const c = codes[i]!;
+          counts[c] = counts[c]! + 1;
+        }
+        const kindStarts = new Int32Array(kindCount + 1);
+        let offset = 0;
+        for (let c = 0; c < kindCount; c++) {
+          kindStarts[c] = offset;
+          offset += counts[c]!;
+          counts[c] = kindStarts[c]!;
+        }
+        kindStarts[kindCount] = offset;
+        const kindPositions = new Int32Array(newLen);
+        for (let i = 0; i < newLen; i++) {
+          const c = codes[i]!;
+          const at = counts[c]!;
+          counts[c] = at + 1;
+          kindPositions[at] = i;
+        }
+        newSegment = { exprNodes, stmtNodes, codes, slots, kindStarts, kindPositions };
+      }
+      for (let i = 0; i < walkedFns.length; i++) fnSeg[walkedFns[i]!] = newSegment;
+    }
+
+    this.fnSeg = fnSeg;
+    this.fnStart = fnStart;
+    this.fnEnd = fnEnd;
+    this.fnExprStart = fnExprStart;
+    this.fnExprEnd = fnExprEnd;
+    this.fnStmtStart = fnStmtStart;
+    this.fnStmtEnd = fnStmtEnd;
     this.present = present;
-    for (const [kind, code] of this.kindCodes)
-      if (statementKinds.has(kind)) this.statements[code] = 1;
-    const total = nodes.length;
-    const kindCount = this.kindCodes.size;
-    const counts = new Int32Array(kindCount);
-    for (let i = 0; i < total; i++) {
-      const c = codes[i]!;
-      counts[c] = counts[c]! + 1;
-    }
-    const kindStarts = new Int32Array(kindCount + 1);
-    let offset = 0;
-    for (let c = 0; c < kindCount; c++) {
-      kindStarts[c] = offset;
-      offset += counts[c]!;
-      counts[c] = kindStarts[c]!;
-    }
-    kindStarts[kindCount] = offset;
-    const kindPositions = new Int32Array(total);
-    for (let i = 0; i < total; i++) {
-      const c = codes[i]!;
-      const at = counts[c]!;
-      counts[c] = at + 1;
-      kindPositions[at] = i;
-    }
-    this.kindStarts = kindStarts;
-    this.kindPositions = kindPositions;
+    this.singleSegment =
+      walkedFns.length === fnCount
+        ? (newSegment ?? EMPTY_SEGMENT)
+        : walkedFns.length === 0 &&
+            previous !== undefined &&
+            previous.singleSegment !== null &&
+            fnCount === previous.mod.functions.length &&
+            functions.every((fn, i) => fn === previous.mod.functions[i])
+          ? previous.singleSegment
+          : null;
   }
 
   /** Precomputes `typeList` before pinning for worker threads. */
@@ -200,16 +366,35 @@ export class IrNodeIndex {
   private collectTypes(): IrType[] {
     const types: IrType[] = [];
     const seenTypes = new Set<IrType>();
+    let seenPrimitiveMask = 0;
     // A type object's children never change: one visit covers its tree.
+    // Common leaf primitive singleton kinds are deduplicated via bitmask
+    // before touching `seenTypes` or `everyTypeChild`.
     const addType = (type: IrType): boolean => {
+      const bit = primitiveTypeBit(type.kind);
+      if (bit !== 0) {
+        if ((seenPrimitiveMask & bit) !== 0) return true;
+        seenPrimitiveMask |= bit;
+        types.push(type);
+        return true;
+      }
       if (seenTypes.has(type)) return true;
       seenTypes.add(type);
       types.push(type);
       return everyTypeChild(type, addType);
     };
-    const { nodes, codes, statements } = this;
-    for (let i = 0; i < nodes.length; i++)
-      if (statements[codes[i]!] === 0) addType((nodes[i]! as IrExpr).type);
+    if (this.singleSegment !== null) {
+      const exprs = this.singleSegment.exprNodes;
+      for (let i = 0; i < exprs.length; i++) addType(exprs[i]!.type);
+    } else {
+      const { fnSeg, fnExprStart, fnExprEnd } = this;
+      for (let f = 0; f < fnSeg.length; f++) {
+        const exprs = fnSeg[f]!.exprNodes;
+        const start = fnExprStart[f]!;
+        const end = fnExprEnd[f]!;
+        for (let i = start; i < end; i++) addType(exprs[i]!.type);
+      }
+    }
     // The other type slots everyModuleNode visits.
     const mod = this.mod;
     for (const fn of mod.functions) {
@@ -245,25 +430,66 @@ export class IrNodeIndex {
     const positions: number[] = [];
     if (wanted.size === 0) return positions;
     const found = new Set<IrExpr>();
-    const { nodes, codes, statements } = this;
-    for (let i = 0; i < nodes.length; i++) {
-      if (statements[codes[i]!] !== 0) continue;
-      const node = nodes[i]! as IrExpr;
-      if (!wanted.has(node)) continue;
-      if (found.has(node)) return null;
-      found.add(node);
-      positions.push(i);
+    if (this.singleSegment !== null) {
+      const exprs = this.singleSegment.exprNodes;
+      for (let i = 0; i < exprs.length; i++) {
+        const node = exprs[i]!;
+        if (!wanted.has(node)) continue;
+        if (found.has(node)) return null;
+        found.add(node);
+        positions.push(i);
+      }
+    } else {
+      const { fnSeg, fnExprStart, fnExprEnd } = this;
+      let exprOrd = 0;
+      for (let f = 0; f < fnSeg.length; f++) {
+        const exprs = fnSeg[f]!.exprNodes;
+        const start = fnExprStart[f]!;
+        const end = fnExprEnd[f]!;
+        for (let i = start; i < end; i++) {
+          const node = exprs[i]!;
+          if (wanted.has(node)) {
+            if (found.has(node)) return null;
+            found.add(node);
+            positions.push(exprOrd);
+          }
+          exprOrd++;
+        }
+      }
     }
     return found.size === wanted.size ? positions : null;
   }
 
   /** The expressions at `positions` (expressionPositions). */
   expressionsAt(positions: readonly number[]): IrExpr[] {
+    if (positions.length === 0) return [];
+    if (this.singleSegment !== null) {
+      const exprs = this.singleSegment.exprNodes;
+      return positions.map((position) => {
+        const node = exprs[position];
+        if (node === undefined)
+          throw new InternalCompilerError(`no IR expression at index position ${position}`);
+        return node;
+      });
+    }
+    const { fnSeg, fnExprStart, fnExprEnd } = this;
+    const fnCount = fnSeg.length;
+    const prefix = new Int32Array(fnCount + 1);
+    for (let f = 0; f < fnCount; f++) {
+      prefix[f + 1] = prefix[f]! + (fnExprEnd[f]! - fnExprStart[f]!);
+    }
+    const total = prefix[fnCount]!;
     return positions.map((position) => {
-      const code = this.codes[position];
-      if (code === undefined || this.statements[code] !== 0)
+      if (position < 0 || position >= total)
         throw new InternalCompilerError(`no IR expression at index position ${position}`);
-      return this.nodes[position]! as IrExpr;
+      let lo = 0;
+      let hi = fnCount - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >>> 1;
+        if (prefix[mid]! <= position) lo = mid;
+        else hi = mid - 1;
+      }
+      return fnSeg[lo]!.exprNodes[fnExprStart[lo]! + (position - prefix[lo]!)]!;
     });
   }
 
@@ -321,41 +547,81 @@ export class IrNodeIndex {
    * recorded. */
   nodeCount(fn: IrFunction): number | undefined {
     const f = this.functionIndex.get(fn);
-    return f === undefined ? undefined : this.starts[f + 1]! - this.starts[f]!;
+    return f === undefined ? undefined : this.fnEnd[f]! - this.fnStart[f]!;
   }
 
-  /** Calls `note` with each recorded node of `fn` whose kind `scan` names,
-   * in walk order, until it answers false. False (nothing called) when
-   * `fn` is not recorded. */
-  visit(fn: IrFunction, scan: IrKindScan, note: IrNodeNote): boolean {
+  /** Visits every statement of `fn` in walk order, then every expression of
+   * `fn` in walk order, keeping `IrStmt` and `IrExpr` strictly typed without
+   * union boxing. Returns false when `fn` is not recorded. */
+  forEachTypedNode(
+    fn: IrFunction,
+    onStmt: (stmt: IrStmt, ordinal: number) => void,
+    onExpr: (expr: IrExpr, ordinal: number) => void,
+  ): boolean {
     const f = this.functionIndex.get(fn);
     if (f === undefined) return false;
+    const seg = this.fnSeg[f]!;
+    const sStart = this.fnStmtStart[f]!;
+    const sEnd = this.fnStmtEnd[f]!;
+    const stmts = seg.stmtNodes;
+    for (let i = sStart; i < sEnd; i++) onStmt(stmts[i]!, i - sStart);
+    const eStart = this.fnExprStart[f]!;
+    const eEnd = this.fnExprEnd[f]!;
+    const exprs = seg.exprNodes;
+    for (let i = eStart; i < eEnd; i++) onExpr(exprs[i]!, i - eStart);
+    return true;
+  }
+
+  /** Shared CSR/linear range scan backing `visit` (stop on `false`) and
+   * `hasMatchingNode`/`lacksNodeMatch` (stop on `true`) with zero wrapper
+   * closure allocation.
+   * Returns `-1` when `fn` is not recorded, `0` when scan ran to completion,
+   * `1` when stopped early. */
+  private runVisit(
+    fn: IrFunction,
+    scan: IrKindScan,
+    note: IrNodeNote,
+    stopOnTrue: boolean,
+  ): number {
+    const f = this.functionIndex.get(fn);
+    if (f === undefined) return -1;
     const pBase = f * 8;
     const present = this.present;
     const words = scan.words;
     let any = 0;
     for (let w = 0; w < 8; w++) any |= present[pBase + w]! & words[w]!;
-    if (any === 0) return true;
-    const start = this.starts[f]!;
-    const end = this.starts[f + 1]!;
+    if (any === 0) return 0;
+    const seg = this.fnSeg[f]!;
+    const start = this.fnStart[f]!;
+    const end = this.fnEnd[f]!;
     const fnLen = end - start;
     const codeList = scan.codeList;
     const nCodes = codeList.length;
-    const { nodes, statements } = this;
+    const { exprNodes, stmtNodes, slots, codes, kindStarts, kindPositions } = seg;
+    const statements = this.statements;
     // Use CSR kind-position binary search when the function is large enough
     // that jumping directly to matching kind positions beats scanning codes[].
     if (fnLen > 24 && nCodes <= 24) {
-      const { kindStarts, kindPositions } = this;
       if (nCodes === 1) {
         const c = codeList[0]!;
         const isStmt = statements[c] !== 0;
         const kEnd = kindStarts[c + 1]!;
-        for (let lo = lowerBound(kindPositions, kindStarts[c]!, kEnd, start); lo < kEnd; lo++) {
-          const pos = kindPositions[lo]!;
-          if (pos >= end) break;
-          if (note(nodes[pos]!, isStmt) === false) break;
+        if (isStmt) {
+          for (let lo = lowerBound(kindPositions, kindStarts[c]!, kEnd, start); lo < kEnd; lo++) {
+            const pos = kindPositions[lo]!;
+            if (pos >= end) break;
+            const res = note(stmtNodes[slots[pos]!]!, true);
+            if (stopOnTrue ? res === true : res === false) return 1;
+          }
+        } else {
+          for (let lo = lowerBound(kindPositions, kindStarts[c]!, kEnd, start); lo < kEnd; lo++) {
+            const pos = kindPositions[lo]!;
+            if (pos >= end) break;
+            const res = note(exprNodes[slots[pos]!]!, false);
+            if (stopOnTrue ? res === true : res === false) return 1;
+          }
         }
-        return true;
+        return 0;
       }
       // Count how many of the scan's codes are actually present in this function.
       let activeCount = 0;
@@ -373,16 +639,30 @@ export class IrNodeIndex {
       if (activeCount === 1) {
         const isStmt = statements[firstCode] !== 0;
         const kEnd = kindStarts[firstCode + 1]!;
-        for (
-          let lo = lowerBound(kindPositions, kindStarts[firstCode]!, kEnd, start);
-          lo < kEnd;
-          lo++
-        ) {
-          const pos = kindPositions[lo]!;
-          if (pos >= end) break;
-          if (note(nodes[pos]!, isStmt) === false) break;
+        if (isStmt) {
+          for (
+            let lo = lowerBound(kindPositions, kindStarts[firstCode]!, kEnd, start);
+            lo < kEnd;
+            lo++
+          ) {
+            const pos = kindPositions[lo]!;
+            if (pos >= end) break;
+            const res = note(stmtNodes[slots[pos]!]!, true);
+            if (stopOnTrue ? res === true : res === false) return 1;
+          }
+        } else {
+          for (
+            let lo = lowerBound(kindPositions, kindStarts[firstCode]!, kEnd, start);
+            lo < kEnd;
+            lo++
+          ) {
+            const pos = kindPositions[lo]!;
+            if (pos >= end) break;
+            const res = note(exprNodes[slots[pos]!]!, false);
+            if (stopOnTrue ? res === true : res === false) return 1;
+          }
         }
-        return true;
+        return 0;
       }
       if (activeCount === 2 && fnLen > 48) {
         const isStmt0 = statements[firstCode] !== 0;
@@ -398,15 +678,21 @@ export class IrNodeIndex {
             const p = pos0;
             lo0++;
             pos0 = lo0 < lim0 ? kindPositions[lo0]! : end;
-            if (note(nodes[p]!, isStmt0) === false) break;
+            const res = isStmt0
+              ? note(stmtNodes[slots[p]!]!, true)
+              : note(exprNodes[slots[p]!]!, false);
+            if (stopOnTrue ? res === true : res === false) return 1;
           } else {
             const p = pos1;
             lo1++;
             pos1 = lo1 < lim1 ? kindPositions[lo1]! : end;
-            if (note(nodes[p]!, isStmt1) === false) break;
+            const res = isStmt1
+              ? note(stmtNodes[slots[p]!]!, true)
+              : note(exprNodes[slots[p]!]!, false);
+            if (stopOnTrue ? res === true : res === false) return 1;
           }
         }
-        return true;
+        return 0;
       }
       if (activeCount <= 8 && fnLen > activeCount * 24) {
         const reentrant = this.merging;
@@ -442,21 +728,58 @@ export class IrNodeIndex {
             const nextLo = mLo[best]! + 1;
             mLo[best] = nextLo;
             mPos[best] = nextLo < mLim[best]! ? kindPositions[nextLo]! : end;
-            if (note(nodes[bestPos]!, statements[mCode[best]!] !== 0) === false) break;
+            const isStmt = statements[mCode[best]!] !== 0;
+            const res = isStmt
+              ? note(stmtNodes[slots[bestPos]!]!, true)
+              : note(exprNodes[slots[bestPos]!]!, false);
+            if (stopOnTrue ? res === true : res === false) return 1;
           }
         } finally {
           if (!reentrant) this.merging = false;
         }
-        return true;
+        return 0;
       }
     }
-    const codes = this.codes;
     const table = scan.table;
     for (let i = start; i < end; i++) {
       const code = codes[i]!;
-      if (table[code] !== 0 && note(nodes[i]!, statements[code] !== 0) === false) break;
+      if (table[code] !== 0) {
+        const isStmt = statements[code] !== 0;
+        const res = isStmt
+          ? note(stmtNodes[slots[i]!]!, true)
+          : note(exprNodes[slots[i]!]!, false);
+        if (stopOnTrue ? res === true : res === false) return 1;
+      }
     }
-    return true;
+    return 0;
+  }
+
+  /** Calls `note` with each recorded node of `fn` whose kind `scan` names,
+   * in walk order, until it answers false. False (nothing called) when
+   * `fn` is not recorded. */
+  visit(fn: IrFunction, scan: IrKindScan, note: IrNodeNote): boolean {
+    return this.runVisit(fn, scan, note, false) >= 0;
+  }
+
+  /** Whether `fn` is recorded and at least one of its nodes of `scan`'s
+   * kinds satisfies `test` (stopping at the first match, with zero wrapper
+   * closure allocation). */
+  hasMatchingNode(
+    fn: IrFunction,
+    scan: IrKindScan,
+    test: (node: IrExpr | IrStmt, statement: boolean) => boolean,
+  ): boolean {
+    return this.runVisit(fn, scan, test, true) === 1;
+  }
+
+  /** Whether `fn` is recorded and none of its nodes of `scan`'s kinds
+   * satisfies `test`. */
+  lacksNodeMatch(
+    fn: IrFunction,
+    scan: IrKindScan,
+    test: (node: IrExpr | IrStmt, statement: boolean) => boolean,
+  ): boolean {
+    return this.runVisit(fn, scan, test, true) === 0;
   }
 
   /** Whether `fn` is recorded and holds no node of `scan`'s kinds. */
@@ -519,13 +842,17 @@ export function lacksNode(
   scan: IrKindScan | undefined,
   test: (node: IrExpr | IrStmt, statement: boolean) => boolean,
 ): boolean {
-  if (scan === undefined) return false;
-  let found = false;
-  const recorded = scan.index.visit(fn, scan, (node, statement) => {
-    found = test(node, statement);
-    return !found;
-  });
-  return recorded && !found;
+  return scan !== undefined && scan.index.lacksNodeMatch(fn, scan, test);
+}
+
+/** Whether `fn` is recorded by `scan`'s index and at least one node of the
+ * scan's kinds passes `test`. False without a scan. */
+export function hasMatchingNode(
+  fn: IrFunction,
+  scan: IrKindScan | undefined,
+  test: (node: IrExpr | IrStmt, statement: boolean) => boolean,
+): boolean {
+  return scan !== undefined && scan.index.hasMatchingNode(fn, scan, test);
 }
 
 const cachedNodeIndexes = new WeakMap<IrModule, IrNodeIndex>();
