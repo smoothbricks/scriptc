@@ -1,9 +1,11 @@
 import * as ts from "../ts7/adapter.js";
 import { everyStmtList } from "../../ir/traverse.js";
-import type { IrExpr, IrFunction, IrStmt, IrType } from "../../ir/ir.js";
+import { VOID, type IrExpr, type IrFunction, type IrStmt, type IrType } from "../../ir/ir.js";
 import { locOf } from "../program.js";
 import { npmStaticPackageOfPath } from "../npm-static.js";
 import type { Lowerer } from "./lowerer.js";
+import { newFnCtx } from "./function-context.js";
+import type { JournalTable } from "./unit-journal.js";
 import {
   exactClassOfReceiver,
   findMethodOn,
@@ -18,6 +20,17 @@ import { InternalCompilerError } from "../../errors.js";
  * not execute those bodies. Keep its initializer at its source position
  * and lower it only when a reached body observes the binding. Otherwise
  * merely collecting an unused registry would reach every constructor. */
+interface DeferredJournalEntry {
+  readonly key: string;
+  readonly file: string;
+  readonly pos: number;
+  readonly end: number;
+  readonly moduleIndex: number;
+  readonly isRegistry: boolean;
+  readonly initName: string;
+  readonly blocked: boolean;
+}
+
 export class DeferredModuleInitializers {
   private readonly pending = new Map<string, { loc: IrStmt["loc"]; lower: () => IrStmt[] }[]>();
   private readonly registryGlobals = new Set<string>();
@@ -25,12 +38,164 @@ export class DeferredModuleInitializers {
   private readonly deferredKeys = new Set<string>();
   /** The last scan of each function (scanOf). */
   private readonly scans = new Map<IrFunction, FunctionScan>();
+  /** Append-only log of deferred entries added during root-wave for unit journaling. */
+  private readonly journalLog: DeferredJournalEntry[] = [];
 
   /** The sizes of the deferral tables (unit-journal.ts). */
   journalSizes(): number[] {
     let initializers = 0;
     for (const list of this.pending.values()) initializers += list.length;
     return [this.pending.size, initializers, this.registryGlobals.size, this.deferredKeys.size];
+  }
+
+  /** Number of deferred keys already processed by the fixpoint loop. */
+  processedCount(): number {
+    return this.deferredKeys.size;
+  }
+
+  /** Appendable journal table so `%init.<n>` units that defer top-level
+   * constant/registry initializers record and replay cleanly. */
+  journalTable(
+    lowerer: Lowerer,
+    initUnits?: ReadonlyMap<string, IrFunction>,
+  ): JournalTable {
+    const findStatement = (file: string, pos: number, end: number): { sf: ts.SourceFile; stmt: ts.Statement } | null => {
+      const sf = lowerer.program.getSourceFile(file);
+      if (sf === undefined) return null;
+      for (const stmt of sf.statements.nodes) {
+        if (stmt.pos === pos && stmt.end === end) return { sf, stmt };
+      }
+      return null;
+    };
+    return {
+      name: "deferredModuleInitializers",
+      size: () => this.journalLog.length,
+      blocked: (from) => {
+        if (this.deferredKeys.size > 0) return "processed";
+        for (let i = from; i < this.journalLog.length; i++) {
+          if (this.journalLog[i]!.blocked) return "prototype";
+        }
+        return null;
+      },
+      entries: (from) => {
+        const out: string[] = [];
+        for (let i = from; i < this.journalLog.length; i++) {
+          const e = this.journalLog[i]!;
+          out.push(
+            JSON.stringify({
+              key: e.key,
+              file: e.file,
+              pos: e.pos,
+              end: e.end,
+              moduleIndex: e.moduleIndex,
+              isRegistry: e.isRegistry,
+              initName: e.initName,
+            }),
+          );
+        }
+        return out;
+      },
+      agrees: (entries) => {
+        if (this.deferredKeys.size > 0) return false;
+        for (let i = 0; i < entries.length; i++) {
+          const parsed = JSON.parse(entries[i]!) as {
+            key: string;
+            file: string;
+            pos: number;
+            end: number;
+            moduleIndex: number;
+            isRegistry: boolean;
+            initName: string;
+          };
+          if (findStatement(parsed.file, parsed.pos, parsed.end) === null) return false;
+        }
+        return true;
+      },
+      holds: (entry) => {
+        const parsed = JSON.parse(entry) as {
+          key: string;
+          file: string;
+          pos: number;
+          end: number;
+        };
+        const found = findStatement(parsed.file, parsed.pos, parsed.end);
+        if (found === null) return false;
+        const targetLoc = locationKey(locOf(found.stmt));
+        const list = this.pending.get(parsed.key);
+        if (list === undefined) return false;
+        return list.some((item) => locationKey(item.loc) === targetLoc);
+      },
+      apply: (entries) => {
+        for (let i = 0; i < entries.length; i++) {
+          const parsed = JSON.parse(entries[i]!) as {
+            key: string;
+            file: string;
+            pos: number;
+            end: number;
+            moduleIndex: number;
+            isRegistry: boolean;
+            initName: string;
+          };
+          const found = findStatement(parsed.file, parsed.pos, parsed.end);
+          if (found === null) continue;
+          const { sf, stmt } = found;
+          const loc = locOf(stmt);
+          const targetLoc = locationKey(loc);
+          const existing = this.pending.get(parsed.key);
+          if (existing !== undefined && existing.some((item) => locationKey(item.loc) === targetLoc))
+            continue;
+          if (parsed.isRegistry) this.registryGlobals.add(parsed.key);
+          const list = existing ?? [];
+          list.push({
+            loc,
+            lower: () => {
+              const initFn = initUnits?.get(parsed.initName);
+              const ctx = newFnCtx(false, null, null, VOID);
+              ctx.isAsync = lowerer.asyncInitFiles.has(sf);
+              if (initFn !== undefined) ctx.locals = initFn.locals;
+              const previousClass = lowerer.currentClass;
+              lowerer.currentClass = null;
+              lowerer.fnStack.push(ctx);
+              try {
+                return lowerer.shapes.withDeclaredOrderPriority([2, parsed.moduleIndex], () =>
+                  lowerer.lowerStmts([stmt]),
+                );
+              } finally {
+                lowerer.fnStack.pop();
+                lowerer.currentClass = previousClass;
+              }
+            },
+          });
+          this.pending.set(parsed.key, list);
+          this.journalLog.push({
+            key: parsed.key,
+            file: parsed.file,
+            pos: parsed.pos,
+            end: parsed.end,
+            moduleIndex: parsed.moduleIndex,
+            isRegistry: parsed.isRegistry,
+            initName: parsed.initName,
+            blocked: false,
+          });
+        }
+      },
+      truncate: (from) => {
+        while (this.journalLog.length > from) {
+          const popped = this.journalLog.pop()!;
+          const list = this.pending.get(popped.key);
+          if (list !== undefined) {
+            list.pop();
+            if (list.length === 0) this.pending.delete(popped.key);
+          }
+          if (popped.isRegistry) {
+            const stillRegistry = this.journalLog.some(
+              (entry) => entry.key === popped.key && entry.isRegistry,
+            );
+            if (!stillRegistry) this.registryGlobals.delete(popped.key);
+          }
+        }
+      },
+    };
   }
 
   defer(lowerer: Lowerer, statement: ts.Statement): IrStmt | null {
@@ -40,6 +205,7 @@ export class DeferredModuleInitializers {
     )
       return null;
     let key: string;
+    let isRegistry = false;
     if (
       ts.isVariableStatement(statement) &&
       statement.declarationList.declarations.nodes.length === 1
@@ -61,8 +227,10 @@ export class DeferredModuleInitializers {
               propertyName(property.name) !== "__proto__") ||
             ts.isShorthandPropertyAssignment(property),
         )
-      )
+      ) {
         this.registryGlobals.add(key);
+        isRegistry = true;
+      }
     } else if (
       ts.isExpressionStatement(statement) &&
       ts.isBinaryExpression(statement.expression) &&
@@ -119,7 +287,9 @@ export class DeferredModuleInitializers {
       loc: locOf(statement),
     };
     const context = lowerer.ctx;
-    const moduleIndex = [...lowerer.initNameOf.keys()].indexOf(ts.getSourceFileOfNode(statement));
+    const sf = ts.getSourceFileOfNode(statement);
+    const moduleIndex = [...lowerer.initNameOf.keys()].indexOf(sf);
+    const initName = lowerer.initNameOf.get(sf) ?? "";
     const initializers = this.pending.get(key) ?? [];
     initializers.push({
       loc: block.loc,
@@ -138,6 +308,16 @@ export class DeferredModuleInitializers {
       },
     });
     this.pending.set(key, initializers);
+    this.journalLog.push({
+      key,
+      file: sf.fileName,
+      pos: statement.pos,
+      end: statement.end,
+      moduleIndex,
+      isRegistry,
+      initName,
+      blocked: key.startsWith("prototype:") || initName === "",
+    });
     return block;
   }
 

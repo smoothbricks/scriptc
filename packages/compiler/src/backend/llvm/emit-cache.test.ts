@@ -1,0 +1,552 @@
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, test } from "vitest";
+import {
+  F64,
+  STRING,
+  VOID,
+  type IrClassDef,
+  type IrFunction,
+  type IrModule,
+} from "../../ir/ir.js";
+import { emitLlvmModuleParts, LlEmitter } from "./emitter.js";
+import { emitFunctionsWithCache, type EmitCacheStats } from "./emit-cache.js";
+import { textOfPart } from "../../text-parts.js";
+import { compile } from "../../index.js";
+
+const PREV_EMIT_VERIFY = process.env["SCRIPTC_EMIT_VERIFY"];
+
+afterEach(() => {
+  if (PREV_EMIT_VERIFY === undefined) delete process.env["SCRIPTC_EMIT_VERIFY"];
+  else process.env["SCRIPTC_EMIT_VERIFY"] = PREV_EMIT_VERIFY;
+});
+
+function makeMultiFileModule(opts?: {
+  editBetaBody?: boolean;
+  helperMayThrow?: boolean;
+  extraClassField?: boolean;
+  changeHelperReturnToString?: boolean;
+}): IrModule {
+  const fileA = "/virtual/alpha.ts";
+  const fileB = "/virtual/beta.ts";
+  const fileC = "/virtual/gamma.ts";
+  const locA = { file: fileA, start: 0, end: 10 };
+  const locB = { file: fileB, start: 0, end: 10 };
+  const locC = { file: fileC, start: 0, end: 10 };
+
+  const helperRet = opts?.changeHelperReturnToString ? STRING : F64;
+  const helperBody: IrFunction["body"] = opts?.helperMayThrow
+    ? [
+        {
+          kind: "throw",
+          value: { kind: "strLit", value: "boom", type: STRING, loc: locA },
+          loc: locA,
+        },
+      ]
+    : [
+        {
+          kind: "return",
+          value: opts?.changeHelperReturnToString
+            ? { kind: "strLit", value: "ok", type: STRING, loc: locA }
+            : {
+                kind: "bin",
+                op: "+",
+                left: { kind: "varRef", localId: "x", type: F64, loc: locA },
+                right: { kind: "numLit", value: 1, type: F64, loc: locA },
+                type: F64,
+                loc: locA,
+              },
+          loc: locA,
+        },
+      ];
+
+  const alphaHelper: IrFunction = {
+    name: "%m0.helper",
+    params: [{ localId: "x", name: "x", type: F64 }],
+    returnType: helperRet,
+    locals: [{ id: "x", name: "x", type: F64, mutable: false }],
+    body: helperBody,
+    loc: locA,
+  };
+
+  const alphaSecond: IrFunction = {
+    name: "%m0.double",
+    params: [{ localId: "x", name: "x", type: F64 }],
+    returnType: F64,
+    locals: [{ id: "x", name: "x", type: F64, mutable: false }],
+    body: [
+      {
+        kind: "return",
+        value: {
+          kind: "bin",
+          op: "*",
+          left: { kind: "varRef", localId: "x", type: F64, loc: locA },
+          right: { kind: "numLit", value: 2, type: F64, loc: locA },
+          type: F64,
+          loc: locA,
+        },
+        loc: locA,
+      },
+    ],
+    loc: locA,
+  };
+
+  const betaCaller: IrFunction = {
+    name: "%m1.caller",
+    params: [{ localId: "n", name: "n", type: F64 }],
+    returnType: F64,
+    locals: [{ id: "n", name: "n", type: F64, mutable: false }],
+    body: opts?.changeHelperReturnToString
+      ? [
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "call",
+              callee: "%m0.helper",
+              args: [{ kind: "varRef", localId: "n", type: F64, loc: locB }],
+              type: STRING,
+              loc: locB,
+            },
+            loc: locB,
+          },
+          {
+            kind: "return",
+            value: { kind: "numLit", value: 42, type: F64, loc: locB },
+            loc: locB,
+          },
+        ]
+      : [
+          {
+            kind: "return",
+            value: {
+              kind: "bin",
+              op: "+",
+              left: {
+                kind: "call",
+                callee: "%m0.helper",
+                args: [{ kind: "varRef", localId: "n", type: F64, loc: locB }],
+                type: F64,
+                loc: locB,
+              },
+              right: {
+                kind: "numLit",
+                value: opts?.editBetaBody ? 99 : 10,
+                type: F64,
+                loc: locB,
+              },
+              type: F64,
+              loc: locB,
+            },
+            loc: locB,
+          },
+        ],
+    loc: locB,
+  };
+
+  const betaPeer: IrFunction = {
+    name: "%m1.peer",
+    params: [{ localId: "v", name: "v", type: F64 }],
+    returnType: F64,
+    locals: [{ id: "v", name: "v", type: F64, mutable: false }],
+    body: [
+      {
+        kind: "return",
+        value: {
+          kind: "bin",
+          op: "+",
+          left: { kind: "varRef", localId: "v", type: F64, loc: locB },
+          right: { kind: "numLit", value: 7, type: F64, loc: locB },
+          type: F64,
+          loc: locB,
+        },
+        loc: locB,
+      },
+    ],
+    loc: locB,
+  };
+
+  const boxFields: IrClassDef["fields"] = [
+    { name: "val", type: F64 },
+    ...(opts?.extraClassField ? [{ name: "tag", type: STRING }] : []),
+  ];
+  const boxClass: IrClassDef = {
+    name: "Box",
+    fields: boxFields,
+    methods: [],
+    loc: locC,
+  };
+  const boxCtor: IrFunction = {
+    name: "%Box.constructor",
+    params: [
+      { localId: "this", name: "this", type: { kind: "object", className: "Box" } },
+      { localId: "v", name: "v", type: F64 },
+    ],
+    returnType: VOID,
+    locals: [
+      { id: "this", name: "this", type: { kind: "object", className: "Box" }, mutable: false },
+      { id: "v", name: "v", type: F64, mutable: false },
+    ],
+    body: [
+      {
+        kind: "fieldSet",
+        obj: { kind: "varRef", localId: "this", type: { kind: "object", className: "Box" }, loc: locC },
+        className: "Box",
+        field: "val",
+        value: { kind: "varRef", localId: "v", type: F64, loc: locC },
+        loc: locC,
+      },
+    ],
+    loc: locC,
+  };
+  const gammaReadBox: IrFunction = {
+    name: "%m2.readBox",
+    params: [{ localId: "b", name: "b", type: { kind: "object", className: "Box" } }],
+    returnType: F64,
+    locals: [{ id: "b", name: "b", type: { kind: "object", className: "Box" }, mutable: false }],
+    body: [
+      {
+        kind: "return",
+        value: {
+          kind: "fieldGet",
+          obj: { kind: "varRef", localId: "b", type: { kind: "object", className: "Box" }, loc: locC },
+          className: "Box",
+          field: "val",
+          type: F64,
+          loc: locC,
+        },
+        loc: locC,
+      },
+    ],
+    loc: locC,
+  };
+
+  const mainFn: IrFunction = {
+    name: "%main",
+    params: [],
+    returnType: VOID,
+    locals: [
+      { id: "b", name: "b", type: { kind: "object", className: "Box" }, mutable: false },
+    ],
+    body: [
+      {
+        kind: "varDecl",
+        localId: "b",
+        init: {
+          kind: "new",
+          className: "Box",
+          args: [{ kind: "numLit", value: 3, type: F64, loc: locC }],
+          type: { kind: "object", className: "Box" },
+          loc: locC,
+        },
+        loc: locC,
+      },
+      {
+        kind: "exprStmt",
+        expr: {
+          kind: "call",
+          callee: "%m1.caller",
+          args: [
+            {
+              kind: "call",
+              callee: "%m2.readBox",
+              args: [
+                {
+                  kind: "varRef",
+                  localId: "b",
+                  type: { kind: "object", className: "Box" },
+                  loc: locC,
+                },
+              ],
+              type: F64,
+              loc: locC,
+            },
+          ],
+          type: F64,
+          loc: locC,
+        },
+        loc: locC,
+      },
+      {
+        kind: "exprStmt",
+        expr: {
+          kind: "call",
+          callee: "%m0.double",
+          args: [
+            {
+              kind: "call",
+              callee: "%m1.peer",
+              args: [{ kind: "numLit", value: 5, type: F64, loc: locC }],
+              type: F64,
+              loc: locC,
+            },
+          ],
+          type: F64,
+          loc: locC,
+        },
+        loc: locC,
+      },
+    ],
+    loc: locC,
+  };
+
+  return {
+    irVersion: 17,
+    sourceFile: fileC,
+    entry: "%main",
+    classes: [boxClass],
+    functions: [alphaHelper, alphaSecond, betaCaller, betaPeer, boxCtor, gammaReadBox, mainFn],
+  };
+}
+
+function emitPlain(mod: IrModule): string {
+  return emitLlvmModuleParts(mod, { noBodyFold: true }).join("\n");
+}
+
+function emitCached(mod: IrModule, emitCacheDir: string): string {
+  return emitLlvmModuleParts(mod, {
+    noBodyFold: true,
+    emitCacheDir,
+    emitCacheCompilerDigest: "test-compiler-v1",
+  }).join("\n");
+}
+
+test("cold write -> warm 100% hit produces byte-for-byte identical LLVM IR to uncached emission", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-emit-cache-warm-"));
+  const cacheDir = join(dir, "emit-units-v1");
+  try {
+    const mod = makeMultiFileModule();
+    const uncached = emitPlain(mod);
+    const cold = emitCached(mod, cacheDir);
+    expect(cold).toBe(uncached);
+
+    // Entries are grouped per source file (3 files, NOT 7 per-function files).
+    const filesDir = join(cacheDir, "files");
+    expect(readdirSync(filesDir).length).toBe(3);
+
+    // Measure stats directly on a warm emitter: 100% hit via combined runs, 0 misses.
+    let stats: EmitCacheStats | undefined;
+    const warmEmitter = new LlEmitter(mod, {
+      noBodyFold: true,
+      emitCacheDir: cacheDir,
+      emitCacheCompilerDigest: "test-compiler-v1",
+    });
+    const warmDefs = emitFunctionsWithCache(warmEmitter, 2000, (s) => {
+      stats = s;
+    });
+    expect(warmDefs).not.toBeNull();
+    expect(stats).toBeDefined();
+    expect(stats!.misses).toBe(0);
+    expect(stats!.uncacheable).toBe(0);
+    expect(stats!.runHits + stats!.fnHits).toBe(mod.functions.length);
+    // All 3 files have >= 2 contiguous functions -> all hit as combined runs!
+    expect(stats!.runHits).toBe(mod.functions.length);
+
+    // Full warm module emission is byte-for-byte identical to uncached.
+    process.env["SCRIPTC_EMIT_VERIFY"] = "1";
+    const warm = emitCached(mod, cacheDir);
+    expect(warm).toBe(uncached);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("1-function body edit hits all unchanged functions, re-emits only edited function, and matches uncached byte-for-byte", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-emit-cache-edit-"));
+  const cacheDir = join(dir, "emit-units-v1");
+  try {
+    const base = makeMultiFileModule();
+    expect(emitCached(base, cacheDir)).toBe(emitPlain(base));
+
+    const edited = makeMultiFileModule({ editBetaBody: true });
+    const expected = emitPlain(edited);
+    expect(expected).not.toBe(emitPlain(base));
+
+    let stats: EmitCacheStats | undefined;
+    const emitter = new LlEmitter(edited, {
+      noBodyFold: true,
+      emitCacheDir: cacheDir,
+      emitCacheCompilerDigest: "test-compiler-v1",
+    });
+    emitFunctionsWithCache(emitter, 2000, (s) => {
+      stats = s;
+    });
+    expect(stats).toBeDefined();
+    // Only %m1.caller changed: its sibling %m1.peer hits as fnHit, while
+    // alpha.ts (2 fns) and gamma.ts (3 fns) hit as combined runs!
+    expect(stats!.misses).toBe(1);
+    expect(stats!.fnHits).toBe(1);
+    expect(stats!.runHits).toBe(5);
+
+    process.env["SCRIPTC_EMIT_VERIFY"] = "1";
+    expect(emitCached(edited, cacheDir)).toBe(expected);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("callee mayThrow, signature, and class-layout changes invalidate callers and match uncached byte-for-byte", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-emit-cache-inval-"));
+  const cacheDir = join(dir, "emit-units-v1");
+  try {
+    process.env["SCRIPTC_EMIT_VERIFY"] = "1";
+
+    const base = makeMultiFileModule();
+    expect(emitCached(base, cacheDir)).toBe(emitPlain(base));
+
+    // 1. Callee %m0.helper switches from never-throw to may-throw:
+    //    caller %m1.caller must invalidate and emit pending-exception checks!
+    const throwing = makeMultiFileModule({ helperMayThrow: true });
+    let statsThrow: EmitCacheStats | undefined;
+    emitFunctionsWithCache(
+      new LlEmitter(throwing, {
+        noBodyFold: true,
+        emitCacheDir: cacheDir,
+        emitCacheCompilerDigest: "test-compiler-v1",
+      }),
+      2000,
+      (s) => {
+        statsThrow = s;
+      },
+    );
+    expect(statsThrow!.misses).toBeGreaterThanOrEqual(2);
+    expect(emitCached(throwing, cacheDir)).toBe(emitPlain(throwing));
+
+    // 2. Callee %m0.helper changes return signature (f64 -> string):
+    const sigChanged = makeMultiFileModule({ changeHelperReturnToString: true });
+    expect(emitCached(sigChanged, cacheDir)).toBe(emitPlain(sigChanged));
+
+    // 3. Class Box layout adds a reference field (changing layout/traced/constructor):
+    const layoutChanged = makeMultiFileModule({ extraClassField: true });
+    expect(emitCached(layoutChanged, cacheDir)).toBe(emitPlain(layoutChanged));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SCRIPTC_EMIT_VERIFY=1 passes on multi-file async/generic/class/record programs", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-emit-cache-e2e-"));
+  const cacheDir = join(dir, "emit-units-v1");
+  try {
+    process.env["SCRIPTC_EMIT_VERIFY"] = "1";
+    writeFileSync(
+      join(dir, "models.ts"),
+      [
+        "export interface Item<T> {",
+        "  readonly id: number;",
+        "  readonly payload: T;",
+        "}",
+        "export class Counter {",
+        "  private count = 0;",
+        "  constructor(readonly label: string) {}",
+        "  inc(delta: number): number {",
+        "    this.count += delta;",
+        "    return this.count;",
+        "  }",
+        "  summary(): string {",
+        "    return `${this.label}:${this.count}`;",
+        "  }",
+        "}",
+        "export function wrapItem<T>(id: number, payload: T): Item<T> {",
+        "  return { id, payload };",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "async-work.ts"),
+      [
+        'import { Counter, wrapItem } from "./models.js";',
+        "export async function runAsync(n: number): Promise<string> {",
+        "  const c = new Counter('async');",
+        "  const v = await Promise.resolve(c.inc(n));",
+        "  const item = wrapItem(v, c.summary());",
+        "  return `${item.id}=${item.payload}`;",
+        "}",
+        "export function formatSync(x: number): string {",
+        "  return `sync:${x * 3}`;",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "main.ts"),
+      [
+        'import { formatSync, runAsync } from "./async-work.js";',
+        "async function main(): Promise<void> {",
+        "  const out = await runAsync(5);",
+        "  console.log(out, formatSync(4));",
+        "}",
+        "void main();",
+        "",
+      ].join("\n"),
+    );
+
+    const compileToModule = async (): Promise<IrModule> => {
+      const irPath = join(dir, "prog.ir.json");
+      const res = await compile(join(dir, "main.ts"), {
+        outDir: join(dir, "out"),
+        outPath: irPath,
+        outputKind: "ir",
+      });
+      if (!res.ok) {
+        throw new Error(res.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+      }
+      const { deserializeModule } = await import("../../ir/serialize.js");
+      const { readFileSync } = await import("node:fs");
+      return deserializeModule(readFileSync(irPath, "utf8"));
+    };
+
+    const mod1 = await compileToModule();
+    const uncached1 = emitLlvmModuleParts(mod1, { sourceOrigins: true }).map(textOfPart).join("\n");
+    const cold1 = emitLlvmModuleParts(mod1, {
+      sourceOrigins: true,
+      emitCacheDir: cacheDir,
+      emitCacheCompilerDigest: "e2e-v1",
+    })
+      .map(textOfPart)
+      .join("\n");
+    expect(cold1).toBe(uncached1);
+
+    // Warm 100% hit with SCRIPTC_EMIT_VERIFY=1
+    const warm1 = emitLlvmModuleParts(mod1, {
+      sourceOrigins: true,
+      emitCacheDir: cacheDir,
+      emitCacheCompilerDigest: "e2e-v1",
+    })
+      .map(textOfPart)
+      .join("\n");
+    expect(warm1).toBe(uncached1);
+
+    // Edit one function in async-work.ts and verify partial hit + byte-identical output
+    writeFileSync(
+      join(dir, "async-work.ts"),
+      [
+        'import { Counter, wrapItem } from "./models.js";',
+        "export async function runAsync(n: number): Promise<string> {",
+        "  const c = new Counter('async');",
+        "  const v = await Promise.resolve(c.inc(n));",
+        "  const item = wrapItem(v, c.summary());",
+        "  return `${item.id}=${item.payload}`;",
+        "}",
+        "export function formatSync(x: number): string {",
+        "  return `sync:${x * 7}`;",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    const mod2 = await compileToModule();
+    const uncached2 = emitLlvmModuleParts(mod2, { sourceOrigins: true }).map(textOfPart).join("\n");
+    const warm2 = emitLlvmModuleParts(mod2, {
+      sourceOrigins: true,
+      emitCacheDir: cacheDir,
+      emitCacheCompilerDigest: "e2e-v1",
+    })
+      .map(textOfPart)
+      .join("\n");
+    expect(warm2).toBe(uncached2);
+    expect(warm2).not.toBe(uncached1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 120_000);

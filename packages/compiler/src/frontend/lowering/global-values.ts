@@ -673,7 +673,7 @@ export function installsGlobalValues(lowerer: Lowerer, sf: ts.SourceFile): boole
 function programNamesUrlPattern(lowerer: Lowerer): boolean {
   if (lowerer.namesUrlPattern !== undefined) return lowerer.namesUrlPattern;
   let found = false;
-  for (const file of lowerer.program.getSourceFiles()) {
+  for (const file of lowerer.program.getImplementationSourceFiles()) {
     if (file.isDeclarationFile || !isJsSourceFile(file)) continue;
     ts.walkPreorder(file, (node) => {
       if (

@@ -137,6 +137,23 @@ export class LlvmDebugInfo {
     this.source.prewarm(files);
   }
 
+  /** Fresh debug info with the same configuration and empty tables, used
+   * when capturing an isolated chunk's debug requests without disturbing
+   * the parent emitter's node table. */
+  cloneEmpty(): LlvmDebugInfo {
+    return new LlvmDebugInfo(
+      this.sourceFile,
+      this.source,
+      this.pointerBits,
+      this.unions,
+      this.nullableArms,
+      this.sourcePathMap,
+      this.fullVariables,
+      this.originByFunction,
+      this.linkedOrigins,
+    );
+  }
+
   /** Records the requests that add nodes from here on. */
   record(): void {
     this.requests = [];

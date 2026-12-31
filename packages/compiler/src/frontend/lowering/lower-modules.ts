@@ -13,6 +13,7 @@ import { positionTag } from "./structural-positions.js";
 import { EXPERIMENTAL_MODULE } from "../experimental-import.js";
 import { FS_DIR_MODULE } from "../fs-dir-import.js";
 import { dynUndefinedExpr, nodeThrowExpr } from "../../ir/build.js";
+import { typeKey } from "../../ir/ir.js";
 import { everyStmtList, everyTypeChild } from "../../ir/traverse.js";
 import { InternalCompilerError } from "../../errors.js";
 /* Module-graph lowering: splitting each source file into its parts, the
@@ -5745,6 +5746,139 @@ export function lowerFileInit(
     lowerer.fnStack.pop();
     markModuleInitFences(lowerer, sf, fencesBefore);
   }
+}
+
+/** Whether `%init.<n>` for `sf` may be cached and replayed across builds.
+ * Conservative bail-out for rare dynamic global-value installers and shared
+ * Node-island entry registration where whole-program lookup tables vary. */
+export function isInitCacheable(lowerer: Lowerer, sf: ts.SourceFile): boolean {
+  if (installsGlobalValues(lowerer, sf)) return false;
+  if (sf === lowerer.entry && sharedModulePlans(lowerer).length > 0) return false;
+  return true;
+}
+
+/** Inter-module and whole-program header facts read by `lowerFileInit(sf)`
+ * that are not captured by `sf.text` alone. Folded into `FileTable.initFacts`
+ * so a change to a dependency's sync/async status, run-once guard, CJS link
+ * exports, entry wrapper installs, or static-init hooks invalidates `%init`
+ * without invalidating the file's ordinary function units. */
+export function initReuseFactsKey(lowerer: Lowerer, sf: ts.SourceFile): string {
+  const isAsync = lowerer.asyncInitFiles.has(sf);
+  const guardId = lowerer.moduleGuardOf.get(sf) ?? "";
+  const evaluatingId = lowerer.moduleEvaluatingOf.get(sf) ?? "";
+  const modulePromiseId = lowerer.modulePromiseOf.get(sf) ?? "";
+  const cycleRep = lowerer.asyncCycleRepresentativeOf.get(sf)?.fileName ?? "";
+  const cyclePromise = lowerer.asyncCyclePromiseOf.get(sf) ?? "";
+  const isEntry = sf === lowerer.entry;
+  const isWorkerOrFork = lowerer.workerTargets.includes(sf) || lowerer.forkTargets.includes(sf);
+  const createsWrappers =
+    (isEntry || isWorkerOrFork) && (lowerer.createsWrappers ??= programCreatesWrappers(lowerer));
+  const punycodeWarn = isEntry ? lowerer.punycodeLinkWarning().length : 0;
+  const moduleId = lowerer.cjsModuleIdOf.get(sf);
+  const retryMode =
+    moduleId === undefined && guardId !== "" && !isAsync
+      ? importRetryModules(lowerer).has(sf)
+        ? "importRetry"
+        : cjsInitRetriesAfterFailure(lowerer, sf)
+          ? "cjsRetry"
+          : ""
+      : "";
+  const deps: string[] = [];
+  const sfIsCjs = isCjsJsFile(sf, lowerer.program);
+  for (const { dep } of orderedImportsOf(lowerer.program, sf)) {
+    if (dep === null || dep === sf) {
+      deps.push("");
+      continue;
+    }
+    const depAsync = lowerer.asyncInitFiles.has(dep) ? "1" : "0";
+    const depInit = lowerer.initNameOf.get(dep) ?? "";
+    const depCycle = lowerer.asyncCycleRepresentativeOf.get(dep)?.fileName ?? "";
+    const depCyclePromise = lowerer.asyncCyclePromiseOf.get(dep) ?? "";
+    const cjsLink =
+      !sfIsCjs && isCjsJsFile(dep, lowerer.program)
+        ? `|cjs:${lowerer.cjsNamespaceMemberSnapshots.get(dep)?.size ?? 0}:${dep.text.length}:${
+            lowerer.cjsRuntimeExportSnapshotOf(dep)?.id ?? ""
+          }`
+        : "";
+    deps.push(`${dep.fileName}|${depInit}|${depAsync}|${depCycle}|${depCyclePromise}${cjsLink}`);
+  }
+  const entryInitParts: string[] = [];
+  const entryInitSeen = new Set<string>();
+  for (const g of lowerer.varGlobalEntryInits.get(sf) ?? []) {
+    entryInitSeen.add(g.id);
+    entryInitParts.push(`${g.id}:${typeKey(g.type)}:${g.initFlag ?? ""}`);
+  }
+  for (const g of lowerer.globalsList) {
+    if (entryInitSeen.has(g.id) || !g.mutable || g.type.kind !== "dyn") continue;
+    if (g.tdz !== undefined || g.initFlag !== undefined) continue;
+    if (g.source?.scope.file !== sf.fileName) continue;
+    entryInitSeen.add(g.id);
+    entryInitParts.push(`${g.id}:dyn:`);
+  }
+  const classParts: string[] = [];
+  for (const c of lowerer.classes.values()) {
+    const ownedDecl =
+      c.decl != null &&
+      ts.isClassDeclaration(c.decl) &&
+      !c.mixinInstance &&
+      ts.getSourceFileOfNode(c.decl) === sf;
+    const mixinHere = c.mixinInstance?.statics?.sf === sf;
+    if (!ownedDecl && !mixinHere) continue;
+    classParts.push(
+      `${c.def.name}:${lowerer.classInitFlags.has(c.def.name) ? 1 : 0}:${
+        c.decl != null && lowerer.heritageClassChecks.has(c.decl) ? 1 : 0
+      }:${c.callableBase !== undefined ? 1 : 0}:${c.def.baseValueGlobal ?? ""}:${
+        c.runtimeStatics !== undefined ? 1 : 0
+      }:${c.staticFields.length}:${c.staticBlocks?.length ?? 0}:${
+        c.classDecorators !== undefined ? 1 : 0
+      }:${c.legacyMemberDecorations !== undefined ? 1 : 0}:${
+        c.legacyConstructorDecorations !== undefined ? 1 : 0
+      }:${mixinHere ? c.mixinInstance!.statics!.pos : -1}`,
+    );
+  }
+  let deferredStaticCount = 0;
+  for (const symbol of lowerer.deferredCollectors.keys()) {
+    for (const decl of symbol.declarations) {
+      if (
+        ts.isClassDeclaration(decl) &&
+        ts.getSourceFileOfNode(decl) === sf &&
+        hasStaticFieldInitializer(decl)
+      )
+        deferredStaticCount++;
+    }
+  }
+  let cycleInitCount = 0;
+  for (const stmt of lowerer.cycleInitDeclarations.keys()) {
+    if (ts.getSourceFileOfNode(stmt) === sf) cycleInitCount++;
+  }
+  return JSON.stringify([
+    lowerer.initNameOf.get(sf) ?? "",
+    isAsync ? 1 : 0,
+    guardId,
+    evaluatingId,
+    modulePromiseId,
+    cycleRep,
+    cyclePromise,
+    isEntry ? 1 : 0,
+    isWorkerOrFork ? 1 : 0,
+    createsWrappers ? 1 : 0,
+    punycodeWarn,
+    moduleId ?? -1,
+    retryMode,
+    lowerer.cjsExportsThis.get(sf)?.id ?? "",
+    lowerer.cjsExportsObjects.get(sf)?.id ?? "",
+    lowerer.cjsRuntimeWholeExportValueSlotOf(sf)?.id ?? "",
+    lowerer.cjsRuntimeExportSnapshotOf(sf)?.id ?? "",
+    lowerer.jsonInitActions.get(sf)?.length ?? 0,
+    lowerer.npmInitActions.get(sf)?.size ?? 0,
+    lowerer.islandImportActions.get(sf)?.size ?? 0,
+    lowerer.funduleFnStores.get(sf)?.length ?? 0,
+    deferredStaticCount,
+    cycleInitCount,
+    deps,
+    entryInitParts,
+    classParts,
+  ]);
 }
 
 /** Program modules whose evaluation can be requested again after it

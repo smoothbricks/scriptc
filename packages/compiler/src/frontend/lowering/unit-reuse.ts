@@ -136,6 +136,18 @@ export interface UnitReuseHooks {
   /** Optional per-file proven-facts digest folded into each file's text
    * digest so editing facts for one file invalidates only that file's units. */
   fileFactsKey?(sf: ts.SourceFile): string | null;
+  /** Optional per-file init header facts key for `%init.<n>` units: folded
+   * into `FileTable.initFacts` so inter-module init changes (async deps,
+   * guards, entry wrappers, CJS links) invalidate `%init.<n>` without
+   * invalidating the file's ordinary function units. */
+  initFactsKey?(sf: ts.SourceFile): string;
+  /** Optional precomputed content digests for files outside `files` (e.g.
+   * declaration files), keyed by file name. Avoids fetching `.d.ts` ASTs
+   * over RPC when the host already knows their digests. */
+  otherFileDigests?: ReadonlyMap<string, string>;
+  /** Optional precomputed `"<fileName>\n<digest>\n"` lines for files outside
+   * `files`, or null to fall back to `program`. */
+  otherSourceDigests?(): readonly string[] | null;
 }
 
 /** Unit entries in `directory`, each a file at its name. A file entry that
@@ -207,7 +219,7 @@ export function unitReuseVerify(): boolean {
 }
 
 /** The version tags of a program entry and of a file entry. */
-const PROGRAM_MAGIC = "scriptc-units-program-4";
+const PROGRAM_MAGIC = "scriptc-units-program-5";
 const FILE_MAGIC = "scriptc-units-file-5";
 /** 4-byte binary header prefix ("SCUP") so legacy text program entries miss
  * immediately on byte 0 without throwing inside IrReader. */
@@ -313,6 +325,8 @@ interface NamespaceSite {
 interface FileTable {
   readonly path: string;
   readonly text: string;
+  /** Digest of inter-module init header facts for `%init.<n>` reuse. */
+  readonly initFacts: string;
   /** The file entry holding its units' records, or "" when it has none. */
   entry: string;
   readonly declarations: readonly Declaration[];
@@ -1006,10 +1020,12 @@ function fileTable(
   const fileFacts = hooks.fileFactsKey?.(sf) ?? null;
   const textDigest =
     fileFacts === null ? digestOf(sf.text) : digestOf(`${sf.text}\0facts:${fileFacts}`);
+  const initFacts = hooks.initFactsKey !== undefined ? digestOf(hooks.initFactsKey(sf)) : "";
   return {
     table: {
       path: sf.fileName,
       text: textDigest,
+      initFacts,
       entry: "",
       declarations,
       namespaces,
@@ -1142,11 +1158,40 @@ export class UnitReuse {
       for (const edge of file.edges) edges.push(edge);
       digest.update(`${sf.fileName}\n${digestOf(file.global)}\n`);
     }
-    const others = program
-      .getSourceFiles()
-      .filter((sf) => !own.has(sf))
-      .map((sf) => `${sf.fileName}\n${digestOf(sf.text)}\n`)
-      .sort();
+    let others: string[];
+    const precomputedOthers = hooks.otherSourceDigests?.() ?? null;
+    if (precomputedOthers !== null) {
+      others = [...precomputedOthers].sort();
+    } else {
+      const ownNames = new Set(files.map((sf) => sf.fileName));
+      const suppliedDigests = hooks.otherFileDigests ?? program.fileDigests;
+      const canUseNames =
+        typeof program.getSourceFileNames === "function" &&
+        (suppliedDigests !== undefined || program.hasSourceTextHost === true);
+      if (canUseNames) {
+        others = [];
+        for (const name of program.getSourceFileNames()) {
+          if (ownNames.has(name)) continue;
+          const pre = suppliedDigests?.get(name);
+          if (pre !== undefined) {
+            others.push(`${name}\n${pre}\n`);
+            continue;
+          }
+          const text =
+            program.hasSourceTextHost === true
+              ? (program.getSourceText(name) ?? program.getSourceFile(name)?.text)
+              : program.getSourceFile(name)?.text;
+          if (text !== undefined) others.push(`${name}\n${digestOf(text)}\n`);
+        }
+        others.sort();
+      } else {
+        others = program
+          .getSourceFiles()
+          .filter((sf) => !own.has(sf))
+          .map((sf) => `${sf.fileName}\n${digestOf(sf.text)}\n`)
+          .sort();
+      }
+    }
     for (const other of others) digest.update(other);
     const reuse = new UnitReuse(store, digest.digest("hex"), tables, previous, nodes, edges);
     reuse.stats.openMs = performance.now() - started;
@@ -1168,7 +1213,8 @@ export class UnitReuse {
       before === undefined ||
       now === undefined ||
       before.text !== now.text ||
-      before.entry === ""
+      before.entry === "" ||
+      (name.startsWith("%init.") && before.initFacts !== now.initFacts)
     )
       return null;
     let units = this.decoded.get(file);
@@ -1697,6 +1743,7 @@ function encodeProgramEntry(program: string, tables: Map<string, FileTable>): Ui
   for (const table of tables.values()) {
     w.str(table.path);
     w.str(table.text);
+    w.str(table.initFacts);
     w.str(table.entry);
     w.length(table.declarations.length);
     for (let i = 0; i < table.declarations.length; i++) {
@@ -1745,6 +1792,7 @@ function readProgram(store: UnitStore): { program: string; tables: Map<string, F
     for (let t = 0; t < tableCount; t++) {
       const path = r.str();
       const text = r.str();
+      const initFacts = r.str();
       const entry = r.str();
       const declCount = r.length();
       const declarations = new Array<Declaration>(declCount);
@@ -1778,7 +1826,7 @@ function readProgram(store: UnitStore): { program: string; tables: Map<string, F
         const exports = r.str();
         namespaces[i] = { key, names, exports };
       }
-      tables.set(path, { path, text, entry, declarations, namespaces });
+      tables.set(path, { path, text, initFacts, entry, declarations, namespaces });
     }
     return r.done() ? { program, tables } : null;
   } catch {

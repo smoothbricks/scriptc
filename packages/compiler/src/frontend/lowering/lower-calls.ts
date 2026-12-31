@@ -6472,7 +6472,7 @@ function membersWithReceiverReadingValues(lowerer: Lowerer): ReadonlySet<string>
     }
     return names;
   };
-  for (const sf of lowerer.program.getSourceFiles()) {
+  for (const sf of lowerer.program.getImplementationSourceFiles()) {
     if (sf.isDeclarationFile) continue;
     ts.walkPreorder(sf, (node) => {
       if (ts.isObjectLiteralExpression(node)) {

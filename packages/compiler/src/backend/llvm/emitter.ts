@@ -879,6 +879,11 @@ export interface LlvmTargetOptions {
    * cpuCopyBudget by default): lowers the set for a build or a test that
    * wants fewer copies. */
   cpuCopyCapBytes?: number;
+  /** Directory for per-file / per-function LLVM emit caching (`emit-units-v1`).
+   * Unchanged functions replay from cached `ChunkResult`s via `mergeChunk`. */
+  emitCacheDir?: string;
+  /** Compiler build identity digest folded into emit cache keys. */
+  emitCacheCompilerDigest?: string;
 }
 
 /** LlvmTargetOptions.lowRegion for an executable: Linux targets without
@@ -2034,7 +2039,7 @@ export class LlEmitter {
   readonly debug: LlvmDebugInfo | null;
   /** Locations keep source identity through LLVM transformations; unlike
    * full DWARF they never change the lowering or request local variables. */
-  readonly locations: LlvmDebugInfo | null;
+  locations: LlvmDebugInfo | null;
   private nextFieldTag(): number {
     return 2 + this.fieldAliasTags.size * (this.locations !== this.debug ? 4 : 2);
   }
@@ -2203,10 +2208,10 @@ export class LlEmitter {
   /** Type-directed walker functions (JSON serializers, the indent
    * rewriter, union ToString/join) — interned per typeKey/unionId, defs
    * flushed with the shape helpers. */
-  readonly walkers: LlWalkers;
+  walkers: LlWalkers;
   /** The dyn (ScrDyn dyn) helper registry — dyn.ts's interned ports of
    * walkers.ts's dyn slice. */
-  readonly dyn: LlDyn;
+  dyn: LlDyn;
   /** Explicit callback boundary for standalone layout and walker stages. */
   readonly shapeHost: DynHost;
   /** The record view plan's target set (record-views.ts), shared by reference. */
@@ -3100,7 +3105,8 @@ export class LlEmitter {
     this.journal = journal;
     this.journaled =
       journal !== null ||
-      ((options.functionWorkers ?? 1) > 1 && options.forkPrimitives !== undefined);
+      ((options.functionWorkers ?? 1) > 1 && options.forkPrimitives !== undefined) ||
+      (options.emitCacheDir !== undefined && options.emitCacheDir !== "");
     // One walk of every body, which the analyses below read instead of
     // walking the bodies themselves. The functions `previousIndex` (an index
     // of an earlier module) recorded are not walked again.
@@ -4037,6 +4043,7 @@ export class LlEmitter {
       });
       for (const name of plan.classes) this.classMeta.get(name)!.tree = true;
       this.treeMoves = plan.classes.size > 0 ? new Set(plan.moves) : null;
+      this.initialTreeMoves = this.treeMoves === null ? null : new Set(this.treeMoves);
       this.treeBorrows = plan.classes.size > 0 ? new Map(plan.borrows) : null;
       // A class the program marked `implements SingleOwner` asked for this
       // layout, so a rejection is an error here rather than the silent
@@ -4124,6 +4131,7 @@ export class LlEmitter {
     if (arenaShapes !== undefined && viewTargets !== null)
       for (const id of arenaShapes) viewTargets.delete(id);
     this.int32SlotsValue ??= this.joinInt32Slots();
+    this.initialWeakTracesLen = this.weakTraces.length;
   }
 
   /** Computes the int32 slot analysis, or starts it on a forked process.
@@ -9078,13 +9086,14 @@ export class LlEmitter {
     entry: V,
     prefix: string,
     names: Map<string, string>,
-  ): void {
+  ): V {
     let own = into.get(key);
     if (own === undefined) {
       own = { ...entry, sym: this.contentSymbol(prefix, key) };
       into.set(key, own);
     }
     if (own.sym !== entry.sym) names.set(entry.sym, own.sym);
+    return own;
   }
 
   /** Adds a content-named entry a chunk interned, by the family's key. The
@@ -9097,7 +9106,7 @@ export class LlEmitter {
     key: string,
     name: string,
     prefix: string,
-  ): void {
+  ): string {
     let own = into.get(key);
     if (own === undefined) {
       own = this.contentSymbol(prefix, key);
@@ -9107,6 +9116,7 @@ export class LlEmitter {
       throw new InternalCompilerError(
         `llvm emitter bug: ${prefix}${key} is ${name} in a chunk and ${own} here`,
       );
+    return own;
   }
 
   /** Applies a chunk's table entry (EmitJournal.entry) at its place in the
@@ -9123,50 +9133,58 @@ export class LlEmitter {
     switch (table) {
       case "decl":
         this.decls.add(key);
+        this.journal?.entry("decl", key, null);
         return;
-      case "literal":
-        this.addContentEntry(
+      case "literal": {
+        const own = this.addContentEntry(
           this.literals,
           key,
           value as { sym: string; len: number },
           "sc_lit_",
           names,
         );
+        this.journal?.entry("literal", key, own);
         return;
+      }
       case "literalEquality":
         addEntry(this.literalEqualities, key, value as string);
         if (key === "long") this.declare(`declare zeroext i1 @scr_str_eq(ptr, ptr)`);
+        this.journal?.entry("literalEquality", key, value);
         return;
-      case "bigint":
-        {
-          const entry = value as { sym: string; value: string };
-          this.addContentEntry(
-            this.bigintLiterals,
-            key,
-            { sym: entry.sym, value: BigInt(entry.value) },
-            "sc_bigint_",
-            names,
-          );
-        }
+      case "bigint": {
+        const entry = value as { sym: string; value: string };
+        const own = this.addContentEntry(
+          this.bigintLiterals,
+          key,
+          { sym: entry.sym, value: BigInt(entry.value) },
+          "sc_bigint_",
+          names,
+        );
+        this.journal?.entry("bigint", key, { sym: own.sym, value: own.value.toString() });
         return;
-      case "cstr":
-        this.addContentEntry(
+      }
+      case "cstr": {
+        const own = this.addContentEntry(
           this.cstrs,
           key,
           value as { sym: string; len: number },
           "sc_cs_",
           names,
         );
+        this.journal?.entry("cstr", key, own);
         return;
-      case "arrayConst":
-        this.addContentEntry(
+      }
+      case "arrayConst": {
+        const own = this.addContentEntry(
           this.arrayConstData,
           key,
           value as { sym: string; type: "i32" | "double"; values: readonly string[] },
           "sc_arr_const_",
           names,
         );
+        this.journal?.entry("arrayConst", key, own);
         return;
+      }
       case "imageData": {
         let own = this.imageDataSyms.get(key);
         if (own === undefined) {
@@ -9174,6 +9192,7 @@ export class LlEmitter {
           this.imageDataSyms.set(key, own);
         }
         if (own !== value) names.set(value as string, own);
+        this.journal?.entry("imageData", key, own);
         return;
       }
       case "mapOps": {
@@ -9183,6 +9202,7 @@ export class LlEmitter {
           this.mapOpsConsts.set(key, own);
         }
         if (own !== value) names.set(value as string, own);
+        this.journal?.entry("mapOps", key, own);
         return;
       }
       case "methodIdSlot": {
@@ -9192,16 +9212,20 @@ export class LlEmitter {
           this.methodIdSlots.set(key, own);
         }
         if (own !== value) names.set(value as string, own);
+        this.journal?.entry("methodIdSlot", key, own);
         return;
       }
       case "classObj":
         addEntry(this.classObjs, key, value as { nameSym: string; baseNameSym: string | null });
+        this.journal?.entry("classObj", key, value);
         return;
       case "retainWrapper":
         addEntry(this.nullableUnions.retainWrappers, key, value as string);
+        this.journal?.entry("retainWrapper", key, value);
         return;
       case "releaseWrapper":
         addEntry(this.nullableUnions.releaseWrappers, key, value as string);
+        this.journal?.entry("releaseWrapper", key, value);
         return;
       case "unit": {
         let own = this.unitInstances.get(key);
@@ -9210,12 +9234,24 @@ export class LlEmitter {
           this.unitInstances.set(key, own);
         }
         if (own !== value) names.set(value as string, own);
+        this.journal?.entry("unit", key, own);
         return;
       }
-      case "absent":
-        return this.addContentNamed(this.absentInstances, key, value as string, "sc_absent_");
-      case "retype":
-        return this.addContentNamed(this.retypeGuards, key, value as string, "sc_retype_guard_");
+      case "absent": {
+        const own = this.addContentNamed(this.absentInstances, key, value as string, "sc_absent_");
+        this.journal?.entry("absent", key, own);
+        return;
+      }
+      case "retype": {
+        const own = this.addContentNamed(
+          this.retypeGuards,
+          key,
+          value as string,
+          "sc_retype_guard_",
+        );
+        this.journal?.entry("retype", key, own);
+        return;
+      }
       case "slots": {
         // The table holds the reference, `@` and all.
         let own = this.threadSlotsBlocks.get(key);
@@ -9227,20 +9263,42 @@ export class LlEmitter {
           throw new InternalCompilerError(
             `llvm emitter bug: sc_slots_${key} is ${value} in a chunk and ${own} here`,
           );
+        this.journal?.entry("slots", key, own);
         return;
       }
-      case "regex":
-        return this.addContentEntry(this.regexInstances, key, value as never, "sc_re_", names);
-      case "regexReplacer":
-        return this.addContentEntry(this.regexReplacers, key, value as never, "sc_rr_", names);
-      case "templateStrings":
-        return this.addContentEntry(
+      case "regex": {
+        const own = this.addContentEntry(
+          this.regexInstances,
+          key,
+          value as never,
+          "sc_re_",
+          names,
+        );
+        this.journal?.entry("regex", key, own);
+        return;
+      }
+      case "regexReplacer": {
+        const own = this.addContentEntry(
+          this.regexReplacers,
+          key,
+          value as never,
+          "sc_rr_",
+          names,
+        );
+        this.journal?.entry("regexReplacer", key, own);
+        return;
+      }
+      case "templateStrings": {
+        const own = this.addContentEntry(
           this.templateStringsInstances,
           key,
           value as never,
           "sc_tsa_",
           names,
         );
+        this.journal?.entry("templateStrings", key, own);
+        return;
+      }
       case "tag": {
         let own = this.fieldAliasTags.get(key);
         if (own === undefined) {
@@ -9248,11 +9306,193 @@ export class LlEmitter {
           this.fieldAliasTags.set(key, own);
         }
         if (own !== value) tags.set(value as number, own);
+        this.journal?.entry("tag", key, own);
         return;
       }
       default:
         throw new InternalCompilerError(`llvm emitter bug: no journal table ${table}`);
     }
+  }
+
+  /** Resets all per-chunk mutable tables, flags, sets, and helper registries
+   * back to post-constructor state so the emitter can capture isolated
+   * per-function / per-run `ChunkResult`s without re-running whole-module
+   * constructor analyses. */
+  private resetChunkState(): void {
+    this.decls.clear();
+    for (const decl of this.heapCensus?.declarations() ?? []) this.decls.add(decl);
+    this.literals.clear();
+    this.literalEqualities.clear();
+    this.bigintLiterals.clear();
+    this.contentSymbols.clear();
+    this.unitInstances.clear();
+    this.absentInstances.clear();
+    this.retypeGuards.clear();
+    this.regexInstances.clear();
+    this.regexReplacers.clear();
+    this.templateStringsInstances.clear();
+    this.cstrs.clear();
+    this.mapOpsConsts.clear();
+    this.arrayConstData.clear();
+    this.imageDataSyms.clear();
+    this.methodIdSlots.clear();
+    this.classObjs.clear();
+    this.threadSlotsBlocks.clear();
+    this.fieldAliasTags.clear();
+    this.nullableUnions.retainWrappers.clear();
+    this.nullableUnions.releaseWrappers.clear();
+    this.resolveThunks.clear();
+    this.resolveThunkDefs.length = 0;
+    this.typedRefRecipes.clear();
+    this.streamFromArrayAdapters.clear();
+    this.liveDynRefAdapters.clear();
+    this.liveDynUnionRefAdapters.clear();
+    this.dynPromiseAdapters.clear();
+    this.walkers = new LlWalkers(this.shapeHost);
+    this.dyn = new LlDyn(this.shapeHost);
+    this.publishWalkersCache = null;
+    this.publishedNamesSym = null;
+    this.usesCoroutines = false;
+    this.usesTimers = false;
+    this.usesPromises = false;
+    this.usesGenSlots = false;
+    this.needsLoop = false;
+    this.needsUnionNone = false;
+    this.needsNullableAbsent = false;
+    this.needsDynAbsent = false;
+    this.needsOom = false;
+    this.needsBadTag = false;
+    this.needsBadKey = false;
+    this.needsRetainBox = false;
+    this.loopUnrollMask = 0;
+    this.traceStubs.clear();
+    this.rcHelpers?.clear();
+    this.immortalValues.clear();
+    this.immortalValues.add("null");
+    this.immortalValues.add(NULLABLE_NULL);
+    this.fnValues.clear();
+    this.arraySearchKinds.clear();
+    this.recordCloneShapes.clear();
+    this.elfProbeSemaphores.clear();
+    this.awaitCallees.clear();
+    this.adoptCallees.clear();
+    this.directAwaitCallees.clear();
+    this.inlineAwaitCallees.clear();
+    this.fnHasSite.clear();
+    this.scannedFnMentions.clear();
+    this.fnDefText.clear();
+    this.jsIcSiteCount = 0;
+    this.icFileSiteCounts.clear();
+    this.icSiteOffsets.length = 0;
+    this.icSiteGroups.clear();
+    this.icFileSlotSymbols.clear();
+    this.jsGroupCount = 0;
+    this.jsGroupKeysByName.clear();
+    this.jsGroupKeysByText.clear();
+    this.dynReadIcSites = 0;
+    this.speculativeLoopSites = 0;
+    this.cycKinds = 0;
+    this.weakTraces.length = this.initialWeakTracesLen;
+    this.moduleStates.length = 0;
+    if (this.initialTreeMoves !== null) this.treeMoves = new Set(this.initialTreeMoves);
+  }
+
+  /** Prepares this emitter to record a self-contained chunk (one function or
+   * one contiguous run of functions) into a fresh `EmitJournal`. */
+  beginChunkCapture(baseLocations: LlvmDebugInfo | null): void {
+    this.resetChunkState();
+    this.journal = new EmitJournal(() => this.currentFunctionFile);
+    this.locations = baseLocations === null ? null : baseLocations.cloneEmpty();
+    this.locations?.record();
+  }
+
+  /** Restores this emitter to a clean post-constructor state ready to merge
+   * chunks in exact `mod.functions` order. */
+  endChunkCapture(baseLocations: LlvmDebugInfo | null): void {
+    this.resetChunkState();
+    this.journal = null;
+    this.locations = baseLocations;
+  }
+
+  /** Read-only source origin of `fn` (used by emit-cache keys). */
+  sourceOriginOf(fn: IrFunction): string | undefined {
+    return this.sourceOrigin(fn);
+  }
+
+  /** Read-only source text of `file` (used by emit-cache line-table digests). */
+  sourceTextFor(file: string): string | undefined {
+    return this.sourceTextOf?.(file);
+  }
+
+  /** Bitmask of frame-capture membership for `fnName` (bit 0: anchor, bit 1: constructor). */
+  frameCaptureFlags(fnName: string): number {
+    if (!this.stackTraces) return 0;
+    const fc = this.frameCaptures;
+    return (fc.anchors.has(fnName) ? 1 : 0) | (fc.constructors.has(fnName) ? 2 : 0);
+  }
+
+  /** Exposes private read-only analysis structures needed for sound emit-cache
+   * key projection without widening public mutation surfaces. */
+  emitCacheAnalyses(): {
+    readonly immutableFields: ImmutableFields | null;
+    readonly freshBytesFields: ReadonlySet<string>;
+    readonly virtualBorrows: VirtualBorrows;
+    readonly recordViewTargets: ReadonlySet<string> | null;
+    readonly treeMoves: ReadonlySet<IrExpr> | null;
+    readonly treeBorrows: ReadonlyMap<string, ReadonlySet<string>> | null;
+    readonly sourcePathMap: SourcePathMap | undefined;
+    readonly stackGuardTsd: "aarch64" | "x86_64" | null;
+    readonly stacklessGenerators: boolean;
+    readonly stacklessAsyncAllowed: boolean;
+    readonly rcMode: InlineRcMode | undefined;
+    readonly rcHelpersNoinline: boolean;
+    readonly jsonSourceTaint: JsonSourceTaint;
+    readonly multiWriterGlobals: ReadonlySet<string>;
+  } {
+    const taint =
+      this.jsonSourceTaint ?? (this.jsonSourceTaint = computeJsonSourceTaint(this.mod));
+    const writers = this.globalWriters ?? (this.globalWriters = this.computeGlobalWritersMap());
+    const multiWriterGlobals = new Set<string>();
+    for (const [id, fns] of writers) {
+      if (fns.size > 1) multiWriterGlobals.add(id);
+    }
+    return {
+      immutableFields: this.immutableFields,
+      freshBytesFields: this.freshBytesFields,
+      virtualBorrows: this.virtualBorrows,
+      recordViewTargets: this.recordViewTargets,
+      treeMoves: this.initialTreeMoves,
+      treeBorrows: this.treeBorrows,
+      sourcePathMap: this.sourcePathMap,
+      stackGuardTsd: this.stackGuardTsd,
+      stacklessGenerators: this.stacklessGenerators,
+      stacklessAsyncAllowed: this.stacklessAsyncAllowed,
+      rcMode: this.rcMode,
+      rcHelpersNoinline: this.rcHelpersNoinline,
+      jsonSourceTaint: taint,
+      multiWriterGlobals,
+    };
+  }
+
+  private computeGlobalWritersMap(): Map<string, Set<string>> {
+    const writers = new Map<string, Set<string>>();
+    for (const fn of this.mod.functions) {
+      everyStmtList(fn.body, {
+        stmt: (s) => {
+          if (s.kind === "assign" && this.globalById.has(s.localId)) {
+            let set = writers.get(s.localId);
+            if (set === undefined) {
+              set = new Set();
+              writers.set(s.localId, set);
+            }
+            set.add(fn.name);
+          }
+          return true;
+        },
+        expr: () => true,
+      });
+    }
+    return writers;
   }
 
   /** An emitter for a range of this module's functions: the same facts,
@@ -12181,6 +12421,8 @@ export class LlEmitter {
    * the source slot is nulled and the value taken without a retain, since
    * a tree instance has no count to raise. */
   private treeMoves: Set<IrExpr> | null = null;
+  private readonly initialTreeMoves: ReadonlySet<IrExpr> | null = null;
+  private readonly initialWeakTracesLen: number = 0;
   /** The tree locals that hold a borrow (backend/tree-classes.ts): their
    * reads copy no count, and their scopes release nothing. Local ids are
    * unique within a function, so the set is kept per function name. */

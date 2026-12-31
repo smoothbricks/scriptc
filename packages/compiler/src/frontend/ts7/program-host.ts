@@ -465,6 +465,10 @@ export interface BorrowTs7ProgramOptions {
   /** Skip TypeScript `getSemanticDiagnostics` RPC calls during preflight when
    * the caller already validated the program or requested `--no-check`. Default false. */
   readonly skipSemanticDiagnostics?: boolean;
+  /** Optional precomputed content digests by file name supplied by the host
+   * so incremental unit reuse can hash declaration files without fetching
+   * their ASTs over RPC. */
+  readonly fileDigests?: ReadonlyMap<string, string>;
 }
 
 /** Read the caller's exact Program and Checker without opening a project or owning its lease. */
@@ -492,6 +496,7 @@ export function borrowTs7Program(
       session,
       options?.skipGlobalDiagnostics === true,
       options?.skipSemanticDiagnostics === true,
+      options?.fileDigests,
     );
   } catch (error) {
     session.close();
@@ -534,8 +539,16 @@ export class Ts7Program {
     /** When true, skip `getSemanticDiagnostics` RPC calls on borrowed `--no-check`
      * or already-validated programs. */
     private readonly skipSemanticDiagnostics = false,
+    /** Precomputed content digests by file name when supplied by a host. */
+    readonly fileDigests?: ReadonlyMap<string, string>,
   ) {
     this.aliasMembers = host?.aliasMembers ?? new Map();
+  }
+
+  /** Whether this program owns a local Ts7Host that can serve file text
+   * directly without issuing a `getSourceFile` RPC. */
+  get hasSourceTextHost(): boolean {
+    return this.host !== null;
   }
 
   getCompilerOptions(): Ts7CompilerOptions {

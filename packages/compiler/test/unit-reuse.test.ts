@@ -1345,3 +1345,109 @@ test("editing the 0th generic instantiation keeps other callers cached and Phase
     await workspace.dispose();
   }
 }, 300_000);
+
+test("module %init units record and replay on unchanged modules during a 1-file edit with verify", async () => {
+  const workspace = await Workspace.create({
+    "alpha.ts": [
+      "export const ALPHA_BASE = 10;",
+      "export function computeAlpha(x: number): number {",
+      "  return x + ALPHA_BASE;",
+      "}",
+      "",
+    ].join("\n"),
+    "beta.ts": [
+      "export const BETA_OFFSET = 20;",
+      "export function computeBeta(x: number): number {",
+      "  return x * BETA_OFFSET;",
+      "}",
+      "",
+    ].join("\n"),
+    "gamma.ts": [
+      "export const GAMMA_LABEL = 'gamma-v1';",
+      "export function computeGamma(): string {",
+      "  return GAMMA_LABEL;",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { computeAlpha } from "./alpha.js";',
+      'import { computeBeta } from "./beta.js";',
+      'import { computeGamma } from "./gamma.js";',
+      "console.log(computeAlpha(1), computeBeta(2), computeGamma());",
+      "",
+    ].join("\n"),
+  });
+  try {
+    // Build 0: writes declaration tables (and verify pass records units).
+    expect(await workspace.build()).toEqual([]);
+    // Build 1: unchanged rebuild replays every module's %init.<n> unit.
+    const applied1 = await workspace.build();
+    const appliedInits1 = applied1.filter((u) => u.startsWith("%init."));
+    expect(appliedInits1.length).toBeGreaterThanOrEqual(3);
+
+    // Edit only gamma.ts's function body (signature unchanged).
+    await workspace.edit("gamma.ts", "return GAMMA_LABEL;", "return GAMMA_LABEL + '!';");
+    // Build 2: unchanged modules (alpha.ts, beta.ts) STILL replay their %init.<n>
+    // units with SCRIPTC_INCR_VERIFY=1 passing byte-identically against plain lowering!
+    const applied2 = await workspace.build();
+    const appliedInits2 = applied2.filter((u) => u.startsWith("%init."));
+    expect(appliedInits2.length).toBeGreaterThanOrEqual(2);
+    expect(has(applied2, "computeAlpha")).toBe(true);
+    expect(has(applied2, "computeBeta")).toBe(true);
+    expect(has(applied2, "computeGamma")).toBe(false);
+  } finally {
+    await workspace.dispose();
+  }
+}, 300_000);
+
+test("UnitReuse.open uses otherFileDigests without calling program.getSourceFiles()", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-unit-reuse-digests-"));
+  try {
+    const store = directoryUnitStore(join(dir, "units"), "k", true);
+    let getSourceFilesCalled = 0;
+    const dtsPath = join(dir, "ambient.d.ts");
+    const appPath = join(dir, "app.ts");
+    const fakeProgram = {
+      getSourceFileNames: () => [appPath, dtsPath],
+      getSourceFiles: () => {
+        getSourceFilesCalled++;
+        return [];
+      },
+    } as unknown as ts.Program;
+    const fakeFile = {
+      fileName: appPath,
+      text: "export function hi(): number { return 1; }\n",
+      statements: { nodes: [] },
+      isDeclarationFile: false,
+    } as unknown as ts.SourceFile;
+    const fakeNode = { pos: 0, end: 10, kind: 0 } as unknown as ts.Node;
+    const makeHooks = (dtsDigest: string) => ({
+      facts: () => "",
+      exportsOf: () => null,
+      isLocal: () => true,
+      loweringKey: () => "opts",
+      otherFileDigests: new Map<string, string>([[dtsPath, dtsDigest]]),
+    });
+
+    const first = UnitReuse.open(store, fakeProgram, [fakeFile], makeHooks("digest-v1"));
+    expect(getSourceFilesCalled).toBe(0);
+    first.note(
+      "hi",
+      appPath,
+      { name: "hi", fn: null, poisoned: false, events: [], tables: {}, reads: {} },
+      false,
+      [],
+    );
+    first.finish();
+
+    const same = UnitReuse.open(store, fakeProgram, [fakeFile], makeHooks("digest-v1"));
+    expect(getSourceFilesCalled).toBe(0);
+    expect(same.candidate("hi", appPath, fakeNode, [])).not.toBeNull();
+
+    const changedDts = UnitReuse.open(store, fakeProgram, [fakeFile], makeHooks("digest-v2"));
+    expect(getSourceFilesCalled).toBe(0);
+    expect(changedDts.candidate("hi", appPath, fakeNode, [])).toBeNull();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

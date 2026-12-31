@@ -11,7 +11,7 @@
  * Metadata is returned as compact UTF-8 JSON (`scriptcEmbedCopyMeta`), and
  * emitted LLVM IR parts are streamed directly into caller-owned memory
  * (`scriptcEmbedCopyLlvmAt`) with zero intermediate concatenation copies. */
-import { isAbsolute } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { SHARE_ENV } from "node:worker_threads";
 import { externalBytesView } from "@scriptc/experimental";
 import type { Int32 } from "@scriptc/types";
@@ -147,6 +147,10 @@ interface EmbedLowerRequest {
    * caller already validated the program or passed `--no-check`. Default false
    * preserves all existing CLI/test contracts. */
   readonly skipSemanticDiagnostics?: boolean;
+  /** Optional precomputed content digests (fileName -> digest hex) supplied by
+   * the host so incremental unit reuse hashes declaration files without
+   * issuing `getSourceFile` RPCs for every `.d.ts` file. */
+  readonly fileDigests?: Readonly<Record<string, string>>;
 }
 
 export interface EmbedLowerDiagCause {
@@ -983,9 +987,12 @@ function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) =
     return out;
   };
 
+  const fileDigests =
+    req.fileDigests !== undefined ? new Map(Object.entries(req.fileDigests)) : undefined;
   const program = borrowTs7Program(req.snapshotId, req.project, query, {
     skipGlobalDiagnostics: req.skipGlobalDiagnostics === true,
     skipSemanticDiagnostics: req.skipSemanticDiagnostics === true,
+    ...(fileDigests !== undefined ? { fileDigests } : {}),
   });
   const services = new FrontendServices(() => {
     throw new Error("borrowed lowering does not spawn a ts7 parser");
@@ -1176,9 +1183,25 @@ function emitEmbedLowered(build: EmbedBuild, lowered: EmbedLowered): Int32 {
       }
     : undefined;
   const stdlibLibSymbols = stdlibOverrideLibSymbols(req.stdlibOverrides);
+  const unitStoreDir =
+    req.unitStore !== undefined &&
+    req.unitStore !== null &&
+    typeof req.unitStore.directory === "string" &&
+    req.unitStore.directory !== "" &&
+    isAbsolute(req.unitStore.directory)
+      ? req.unitStore.directory
+      : null;
+  const compilerDigest = unitStoreDir !== null ? embedCompilerDigest() : "";
+  const emitCacheDir =
+    unitStoreDir !== null && compilerDigest !== ""
+      ? join(unitStoreDir, "..", "emit-units-v1")
+      : undefined;
   const parts = emitLoweredIr(lowered, {
     ...(emitTiming !== undefined ? { timing: emitTiming } : {}),
     ...(stdlibLibSymbols !== undefined ? { stdlibLibSymbols } : {}),
+    ...(emitCacheDir !== undefined
+      ? { emitCacheDir, emitCacheCompilerDigest: compilerDigest }
+      : {}),
     targetTriple: target.llvmTriple,
     pointerBits: target.pointerBits,
     wasi: isWasm,

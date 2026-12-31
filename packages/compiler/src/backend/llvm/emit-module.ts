@@ -10,6 +10,7 @@ import {
   decodeChunkResult,
   encodeChunkResult,
 } from "./emit-journal.js";
+import { emitFunctionsWithCache } from "./emit-cache.js";
 import { libHostStateType } from "./lib-host-state.js";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -732,6 +733,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   let fnDefsScannedAtEmit = false;
   const fnDefs: TextPart[] =
     (chunks > 1 ? emitFunctionsInChunks(emitter, chunks) : null) ??
+    emitFunctionsWithCache(emitter, workerMinFunctions()) ??
     emitFunctionsOnWorkers(emitter, emitter.targetOptions.functionWorkers ?? 1) ??
     [];
   if (fnDefs.length === 0) {

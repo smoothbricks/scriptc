@@ -32,6 +32,14 @@ import {
   type ScrDiagnostic,
 } from "../../diagnostics/diagnostic.js";
 import { strLit, varRef } from "../../ir/build.js";
+import { isBundledLibraryFile } from "../default-library.js";
+import {
+  ambientDtsPath,
+  isFallbackDtsPath,
+  isNodeTypesPath,
+  overridesDtsPath,
+  tsgoPath,
+} from "../dts-paths.js";
 
 function ffiSourceParams(
   binding: IrFfiImport,
@@ -313,13 +321,59 @@ function libraryCallbackOwnsFile(lowerer: Lowerer, file: ts.SourceFile): boolean
   return !file.isDeclarationFile || (!lowerer.isStdlibFile(file) && !lowerer.isNpmFile(file));
 }
 
+function isStandardAmbientDeclarationPath(lowerer: Lowerer, fileName: string): boolean {
+  const normalized = tsgoPath(fileName);
+  if (
+    normalized === ambientDtsPath() ||
+    normalized === overridesDtsPath() ||
+    isFallbackDtsPath(fileName) ||
+    isNodeTypesPath(fileName)
+  )
+    return true;
+  return isBundledLibraryFile(lowerer.program, fileName);
+}
+
+/** Candidate source files for outbound FFI / library callback declarations:
+ * all implementation files plus non-stdlib declaration files (and excluding
+ * node_modules declaration files for library callbacks), avoiding fetching
+ * hundreds of bundled `.d.ts` ASTs over RPC. */
+function ffiCandidateSourceFiles(
+  lowerer: Lowerer,
+  impl: readonly ts.SourceFile[],
+): readonly ts.SourceFile[] {
+  const seen = new Set<string>();
+  const out: ts.SourceFile[] = [];
+  for (const file of impl) {
+    seen.add(file.fileName);
+    out.push(file);
+  }
+  for (const name of lowerer.program.getSourceFileNames()) {
+    if (seen.has(name)) continue;
+    if (isStandardAmbientDeclarationPath(lowerer, name)) continue;
+    if (
+      lowerer.libraryCallbacks &&
+      (name.includes("/node_modules/") || name.includes("\\node_modules\\"))
+    )
+      continue;
+    const file = lowerer.program.getSourceFile(name);
+    if (file === undefined) continue;
+    if (lowerer.libraryCallbacks && !libraryCallbackOwnsFile(lowerer, file)) continue;
+    seen.add(file.fileName);
+    out.push(file);
+  }
+  return out;
+}
+
 /** Whether the program declares `name` as anything other than a
  * signature-only ambient function: an implemented function, a class or a
  * variable. Such a name is a collision, not unused manifest capacity, and
  * a call of it must keep the implementation the program wrote rather than
  * be dropped (SC5002 says so). */
 function programDeclaresOrdinaryName(lowerer: Lowerer, name: string): boolean {
-  for (const file of lowerer.program.getSourceFiles()) {
+  for (const file of ffiCandidateSourceFiles(
+    lowerer,
+    lowerer.program.getImplementationSourceFiles(),
+  )) {
     if (lowerer.libraryCallbacks && !libraryCallbackOwnsFile(lowerer, file)) continue;
     let found = false;
     ts.walkPreorder(file, (node) => {
@@ -361,7 +415,10 @@ export function validateFfiImports(lowerer: Lowerer): FfiValidationResult {
 
   if (configuredNames.size === 0) return { diagnostics, warnings, symbolsByName, errorSymbols };
 
-  for (const file of lowerer.program.getSourceFiles()) {
+  for (const file of ffiCandidateSourceFiles(
+    lowerer,
+    lowerer.program.getImplementationSourceFiles(),
+  )) {
     if (lowerer.libraryCallbacks && !libraryCallbackOwnsFile(lowerer, file)) continue;
     ts.walkPreorder(file, (node) => {
       if (ts.isFunctionDeclaration(node)) {

@@ -631,6 +631,8 @@ import {
   collectGlobals,
   declSymbolOf,
   defaultExportSymbolOf,
+  initReuseFactsKey,
+  isInitCacheable,
   lowerFileInit,
   lowerDefaultExport,
   buildMain,
@@ -7657,6 +7659,7 @@ export class Lowerer {
   journalTables(
     units?: ReadonlyMap<string, IrFunction>,
     storedGenericInstance?: (name: string, info: GenericFnInfo) => StoredRecord | null,
+    initUnits?: ReadonlyMap<string, IrFunction>,
   ): JournalTable[] {
     const sizes = (name: string, of: () => readonly number[]): JournalTable =>
       checkedTable(name, () => {
@@ -8492,16 +8495,20 @@ export class Lowerer {
       this.keyOrder.journalTable(
         (name) =>
           units?.get(name) ??
+          initUnits?.get(name) ??
           this.recordedInstanceFns.get(name) ??
           this.liftedFnNamed(name) ??
           this.implicitFnNamed(name),
       ),
       sizes("keyOrder.changed", () => this.keyOrder.journalSizes()),
-      sizes("deferredModuleInitializers", () =>
-        this.deferredModuleInitializers === null
-          ? []
-          : this.deferredModuleInitializers.journalSizes(),
-      ),
+      ...(this.deferredModuleInitializers !== null
+        ? [
+            this.deferredModuleInitializers.journalTable(this, initUnits),
+            sizes("deferredModuleInitializers.processed", () => [
+              this.deferredModuleInitializers!.processedCount(),
+            ]),
+          ]
+        : []),
     ];
   }
 
@@ -10331,7 +10338,7 @@ export class Lowerer {
   isNativeProxyTargetSymbol(symbol: ts.Symbol): boolean {
     if (this.nativeProxyTargetSymbolsCache === null) {
       const targets = new Set<ts.Symbol>();
-      for (const sf of this.program.getSourceFiles()) {
+      for (const sf of this.program.getImplementationSourceFiles()) {
         if (sf.isDeclarationFile) continue;
         const visit = (node: ts.Node): void => {
           if (
@@ -10452,7 +10459,7 @@ export class Lowerer {
   private writtenBindings(): ReadonlySet<ts.Symbol> {
     if (this.writtenBindingSymbols !== null) return this.writtenBindingSymbols;
     const written = new Set<ts.Symbol>();
-    for (const sf of this.program.getSourceFiles()) {
+    for (const sf of this.program.getImplementationSourceFiles()) {
       if (sf.isDeclarationFile) continue;
       ts.walkPreorder(sf, (node) => {
         if (!ts.isIdentifier(node) || !isWriteTarget(node)) return undefined;
@@ -20756,61 +20763,6 @@ export class Lowerer {
       }
     };
 
-    // Module inits are the unconditional root wave. Structure prefetch
-    // already covered ordinary top-level expressions, but this full-root
-    // pass also picks up nested/lifted function bodies and the class
-    // declaration-time code that splitFiles hoists out of topStmts.
-    this.checker.prefetchRoots([
-      ...parts.flatMap((fp) => fp.topStmts),
-      ...[...this.classes.values()].flatMap((info) => [
-        ...info.staticFields.map((field) => field.initializer),
-        ...(info.staticBlocks ?? []),
-        ...(info.classDecorators?.nodes ?? []),
-      ]),
-    ]);
-    const rootWaveStarted = performance.now();
-    const slowInits: { file: string; ms: number; stmts: number }[] = [];
-    const rwTiming = this.timingEnabled;
-    parts.forEach((fp, index) => {
-      this.settleStreamRequest();
-      const tf0 = rwTiming ? performance.now() : 0;
-      const priority = [2, index] as const;
-      const owner = demandOwner(priority);
-      initFunctions.push(
-        this.withGenericDemandOwner(owner, () =>
-          this.shapes.withDeclaredOrderPriority(priority, () =>
-            this.withClosureRoot(this.initNameOf.get(fp.sf)!, () =>
-              this.lowerFileInit(fp.sf, fp.topStmts, this.initNameOf.get(fp.sf)!),
-            ),
-          ),
-        ),
-      );
-      if (rwTiming) {
-        const ms = performance.now() - tf0;
-        if (ms >= 200)
-          slowInits.push({ file: fp.sf.fileName, ms: Math.round(ms), stmts: fp.topStmts.length });
-      }
-    });
-    if (rwTiming && slowInits.length > 0) {
-      slowInits.sort((a, b) => b.ms - a.ms);
-      console.error("scriptc root-wave-top " + JSON.stringify(slowInits.slice(0, 15)));
-    }
-    this.emitPhase("root-wave", rootWaveStarted);
-    // LIBRARY mode's extra reachability roots (LowerOptions.libRoots): the
-    // profile-mapped exports are called from outside the graph, so they
-    // seed the worklist beside the init bodies. Each name resolves through
-    // the entry module's export table to the unit that supplies it, so a
-    // re-exported function seeds its own module's unit. Unknown names are
-    // inert (the export-map resolution reports them as SC4002 later).
-    const rootEdge = this.onEdge;
-    for (const root of extraRoots ?? []) {
-      const unit = this.libExportUnit(root);
-      if (unit !== null) rootEdge?.(unit);
-    }
-    const envOverride = this.resolveStdlibEnvOverrides();
-    if (envOverride !== null) {
-      for (const unit of envOverride.targets.values()) rootEdge?.(unit);
-    }
     const shuffle = lowerShuffle();
     const lowerUnitBody = (name: string): IrFunction | null => {
       const unit = units.get(name)!;
@@ -20824,9 +20776,9 @@ export class Lowerer {
       internLiteralTexts(fn);
       return fn;
     };
-    // With a unit store, every unit is recorded as in the serial mode, and
-    // a unit applies the record an earlier build stored for it where that
-    // record still holds (unit-reuse.ts).
+    // Open unit reuse BEFORE root-wave so module `%init.<n>` bodies participate
+    // in incremental reuse alongside regular units and generic instances. All
+    // declaration facts, module order, and init headers are already settled.
     const reuse =
       stored === null
         ? null
@@ -20872,6 +20824,10 @@ export class Lowerer {
                       this.provenFacts!.fileIdentity!(sf.fileName, sf.text),
                   }
                 : {}),
+              initFactsKey: (sf: ts.SourceFile) => initReuseFactsKey(this, sf),
+              ...(this.program.fileDigests !== undefined
+                ? { otherFileDigests: this.program.fileDigests }
+                : {}),
             },
           );
     const genericSourceOf = (info: GenericFnInfo): ts.Node => info.bindingDecl ?? info.decl;
@@ -20903,6 +20859,7 @@ export class Lowerer {
     this.shapes.journaling = recorded !== null;
     const activeGenericLookup =
       reuse !== null || this.recordSource !== null ? storedGenericInstance : undefined;
+    const initByName = new Map<string, IrFunction>();
     const host =
       recorded === null
         ? null
@@ -20915,6 +20872,7 @@ export class Lowerer {
               return { owner: demandOwner(priority), priority };
             },
             activeGenericLookup,
+            initByName,
           );
     const dump = recorded === null ? null : journalDump();
     const fileOfUnit = (name: string): string | null => {
@@ -20971,6 +20929,262 @@ export class Lowerer {
             },
           };
     const recordLines: string[] = [];
+
+    // Module inits are the unconditional root wave. Structure prefetch
+    // already covered ordinary top-level expressions, but this full-root
+    // pass also picks up nested/lifted function bodies and the class
+    // declaration-time code that splitFiles hoists out of topStmts.
+    // Skip prefetching files whose `%init.<n>` unit hits a stored record.
+    const verifyingInit = reuse !== null && reuse.records && unitReuseVerify();
+    const storedInitFor = (sf: ts.SourceFile, initName: string): StoredRecord | null => {
+      if (this.reuseOwn?.has(initName) === true) return null;
+      if (!isInitCacheable(this, sf)) return null;
+      if (this.recordSource !== null) {
+        const record = this.recordSource.get(initName);
+        if (record === undefined) return null;
+        return {
+          record,
+          fn: () => (record.fn === null ? null : decodeRecordFunction(record.fn)),
+        };
+      }
+      if (reuse === null) return null;
+      return reuse.candidate(initName, sf.fileName, sf, []);
+    };
+    const initCandidates: (StoredRecord | null)[] = parts.map((fp) =>
+      host !== null && recorded !== null
+        ? storedInitFor(fp.sf, this.initNameOf.get(fp.sf)!)
+        : null,
+    );
+    const classesBySf = new Map<ts.SourceFile, ClassInfo[]>();
+    for (const info of this.classes.values()) {
+      const declSf = info.decl != null ? ts.getSourceFileOfNode(info.decl) : null;
+      if (declSf !== null) {
+        let list = classesBySf.get(declSf);
+        if (list === undefined) {
+          list = [];
+          classesBySf.set(declSf, list);
+        }
+        list.push(info);
+      }
+    }
+    const initClassRoots = (sf: ts.SourceFile): ts.Node[] => {
+      const list = classesBySf.get(sf);
+      if (list === undefined) return [];
+      const roots: ts.Node[] = [];
+      for (const info of list) {
+        for (const field of info.staticFields) roots.push(field.initializer);
+        if (info.staticBlocks !== undefined) {
+          for (const block of info.staticBlocks) roots.push(block);
+        }
+        if (info.classDecorators !== undefined) {
+          for (const dec of info.classDecorators.nodes) roots.push(dec);
+        }
+      }
+      return roots;
+    };
+    const rootPrefetch: ts.Node[] = [];
+    for (let index = 0; index < parts.length; index++) {
+      if (!verifyingInit && initCandidates[index] !== null) continue;
+      const fp = parts[index]!;
+      for (const stmt of fp.topStmts) rootPrefetch.push(stmt);
+      for (const node of initClassRoots(fp.sf)) rootPrefetch.push(node);
+    }
+    for (const info of this.classes.values()) {
+      if (info.decl != null) continue;
+      for (const field of info.staticFields) rootPrefetch.push(field.initializer);
+      if (info.staticBlocks !== undefined) {
+        for (const block of info.staticBlocks) rootPrefetch.push(block);
+      }
+      if (info.classDecorators !== undefined) {
+        for (const dec of info.classDecorators.nodes) rootPrefetch.push(dec);
+      }
+    }
+    this.checker.prefetchRoots(rootPrefetch);
+    const rootWaveStarted = performance.now();
+    const slowInits: { file: string; ms: number; stmts: number }[] = [];
+    const rwTiming = this.timingEnabled;
+    const initHeld = host !== null && recorded !== null ? new HeldTables(host.tables, recorded) : null;
+    for (let index = 0; index < parts.length; index++) {
+      const fp = parts[index]!;
+      this.settleStreamRequest();
+      const tf0 = rwTiming ? performance.now() : 0;
+      const priority = [2, index] as const;
+      const owner = demandOwner(priority);
+      const initName = this.initNameOf.get(fp.sf)!;
+      if (host !== null && recorded !== null) {
+        const initHost: WaveHost = {
+          tables: host.tables,
+          scalars: host.scalars,
+          lowerRecorded: (unitName, events) => {
+            this.unitEvents = events;
+            const lifted = this.liftedFns.length;
+            const implicit = this.implicitFns.length;
+            const exprClassesBefore = this.exprClasses.length;
+            this.keyOrder.beginUnit();
+            let fn: IrFunction | null = null;
+            try {
+              fn = this.withGenericDemandOwner(owner, () =>
+                this.shapes.withDeclaredOrderPriority(priority, () =>
+                  this.withClosureRoot(initName, () =>
+                    this.lowerFileInit(fp.sf, fp.topStmts, initName),
+                  ),
+                ),
+              );
+              relieveHeapPressure();
+              return { fn, poisoned: false };
+            } finally {
+              this.keyOrder.noteUnit(unitName, [
+                ...(fn === null ? [] : [fn]),
+                ...this.liftedFns.slice(lifted),
+                ...this.implicitFns.slice(implicit),
+              ]);
+              this.layoutKeptNodes.clear();
+              if (this.exprClasses.length > exprClassesBefore) {
+                for (const [sym, ty] of this.localPreservedLayoutTypes) {
+                  this.preservedLayoutTypes.set(sym, ty);
+                }
+              }
+              this.localPreservedLayoutTypes.clear();
+              this.unitEvents = null;
+            }
+          },
+          store: () => {},
+          statementCounts: host.statementCounts,
+          resolves: host.resolves,
+          ...(host.applyTransactions !== undefined
+            ? { applyTransactions: host.applyTransactions }
+            : {}),
+          keep: (_unitName, fn, events) => {
+            if (fn !== null) {
+              initFunctions.push(fn);
+              initByName.set(fn.name, fn);
+            }
+            this.withGenericDemandOwner(owner, () =>
+              this.shapes.withDeclaredOrderPriority(priority, () => {
+                host.replayEvents(events);
+              }),
+            );
+          },
+        };
+        let storedInit = initCandidates[index] ?? null;
+        let pending: Readonly<Record<string, readonly string[]>> = {};
+        if (storedInit !== null && verifyingInit) {
+          if (recordApplies(initHost, storedInit.record).length === 0) {
+            pending = pendingEntries(initHost, storedInit.record);
+          } else {
+            storedInit = null;
+          }
+        } else if (storedInit !== null) {
+          const appliedStarted = performance.now();
+          const reasons = host.applyDirect(initHost, storedInit.record, storedInit.fn);
+          recorded.applyMs += performance.now() - appliedStarted;
+          if (reasons.length === 0) {
+            recorded.units++;
+            recorded.recorded++;
+            recorded.applied++;
+            initHeld!.extendTaken();
+            if (dump !== null) recordLines.push(recordLine(storedInit.record, true));
+            captureRecord(initName, storedInit.record);
+            if (reuse !== null && reuse.records) {
+              reuse.note(initName, fp.sf.fileName, storedInit.record, true, null);
+            }
+            continue;
+          }
+          for (const reason of reasons)
+            recorded.reasons[`stored:${reason}`] =
+              (recorded.reasons[`stored:${reason}`] ?? 0) + 1;
+          // The stored record failed to apply; prefetch this file's roots now.
+          this.checker.prefetchRoots([...fp.topStmts, ...initClassRoots(fp.sf)]);
+        }
+        const recStarted = performance.now();
+        const unit = recordUnit(initHost, initName, initHeld!.take());
+        recorded.recordMs += performance.now() - recStarted;
+        recorded.lowerMs += unit.lowerMs;
+        recorded.units++;
+        const rec = unit.record;
+        if (rec === null) {
+          if (dump !== null)
+            recordLines.push(JSON.stringify({ name: initName, reasons: unit.reasons }));
+          recorded.unrecorded++;
+          for (const reason of unit.reasons)
+            recorded.reasons[reason] = (recorded.reasons[reason] ?? 0) + 1;
+          if (unit.fn !== null) {
+            initFunctions.push(unit.fn);
+            initByName.set(unit.fn.name, unit.fn);
+          }
+          if (storedInit !== null && verifyingInit) {
+            verifyStoredUnit(initName, storedInit, pending, unit.record, unit.reasons);
+          }
+          if (reuse !== null && reuse.records) {
+            reuse.note(initName, fp.sf.fileName, null, false, null);
+          }
+        } else {
+          if (dump !== null) recordLines.push(recordLine(rec));
+          recorded.recorded++;
+          let fn = unit.fn;
+          if (waveReuse === null) {
+            const replacing = performance.now();
+            for (const [tableName, entries] of Object.entries(rec.tables)) {
+              const tableIdx = host.tables.findIndex((t) => t.name === tableName);
+              if (tableIdx < 0) continue;
+              const table = host.tables[tableIdx]!;
+              table.truncate!(unit.before[tableIdx]!);
+              table.apply!(entries);
+            }
+            fn = rec.fn === null ? null : decodeRecordFunction(rec.fn);
+            recorded.replaceMs += performance.now() - replacing;
+          }
+          if (fn !== null) {
+            initFunctions.push(fn);
+            initByName.set(fn.name, fn);
+          }
+          for (const table of host.tables) if (table.attach !== undefined) table.attach();
+          if (storedInit !== null && verifyingInit) {
+            verifyStoredUnit(initName, storedInit, pending, unit.record, unit.reasons);
+          }
+          captureRecord(initName, rec);
+          if (reuse !== null && reuse.records) {
+            reuse.note(initName, fp.sf.fileName, rec, false, unit.files);
+          }
+        }
+      } else {
+        initFunctions.push(
+          this.withGenericDemandOwner(owner, () =>
+            this.shapes.withDeclaredOrderPriority(priority, () =>
+              this.withClosureRoot(initName, () =>
+                this.lowerFileInit(fp.sf, fp.topStmts, initName),
+              ),
+            ),
+          ),
+        );
+      }
+      if (rwTiming) {
+        const ms = performance.now() - tf0;
+        if (ms >= 200)
+          slowInits.push({ file: fp.sf.fileName, ms: Math.round(ms), stmts: fp.topStmts.length });
+      }
+    }
+    initHeld?.check();
+    if (rwTiming && slowInits.length > 0) {
+      slowInits.sort((a, b) => b.ms - a.ms);
+      console.error("scriptc root-wave-top " + JSON.stringify(slowInits.slice(0, 15)));
+    }
+    this.emitPhase("root-wave", rootWaveStarted);
+    // LIBRARY mode's extra reachability roots (LowerOptions.libRoots): the
+    // profile-mapped exports are called from outside the graph, so they
+    // seed the worklist beside the init bodies. Each name resolves through
+    // the entry module's export table to the unit that supplies it, so a
+    // re-exported function seeds its own module's unit. Unknown names are
+    // inert (the export-map resolution reports them as SC4002 later).
+    const rootEdge = this.onEdge;
+    for (const root of extraRoots ?? []) {
+      const unit = this.libExportUnit(root);
+      if (unit !== null) rootEdge?.(unit);
+    }
+    const envOverride = this.resolveStdlibEnvOverrides();
+    if (envOverride !== null) {
+      for (const unit of envOverride.targets.values()) rootEdge?.(unit);
+    }
     const drainUnits = (): void => {
       // The waves of one drain have only checker prefetches between them, so
       // they share the content their units start from (HeldTables).
@@ -21561,6 +21775,7 @@ export class Lowerer {
     lowerUnitBody: (name: string) => IrFunction | null,
     ownerOf: (name: string) => { owner: GenericDemandOwner; priority: readonly [number, number] },
     storedGenericInstance?: (name: string, info: GenericFnInfo) => StoredRecord | null,
+    initUnits?: ReadonlyMap<string, IrFunction>,
   ): WaveHost & {
     replayEvents(events: readonly JournalEvent[], suppressStats?: boolean): void;
     applyDirect(
@@ -21641,7 +21856,7 @@ export class Lowerer {
           break;
       }
     };
-    const tables = this.journalTables(loweredUnits, storedGenericInstance);
+    const tables = this.journalTables(loweredUnits, storedGenericInstance, initUnits);
     const tableByName = new Map(tables.map((t) => [t.name, t]));
     const instTableIndex = tables.findIndex((t) => t.name === "instantiationQueue");
     const hostObj: WaveHost & {
