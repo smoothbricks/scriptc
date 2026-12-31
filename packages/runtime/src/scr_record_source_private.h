@@ -39,6 +39,10 @@ typedef struct {
    * the writes happened; reflection and serialization answer them after the
    * record's own keys. */
   bool extras;
+  /* Inserted while scr_tp_task_active was true (task-pool callback): drained
+   * before scr_collect_cycles() and scr_unpin() so it cannot pin worker cycles
+   * until thread exit. */
+  bool task_local;
 } ScrRecordSource;
 
 /* The table entry of `rec`, or NULL. A record that kept a source has an

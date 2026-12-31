@@ -8761,6 +8761,8 @@ static void scr_record_source_teardown(void) {
   free(table);
 }
 
+static void scr_record_task_drain(void);
+
 /* Inserts the entry of a record the caller just built; the table takes
  * the entry's view. A fresh record has no entry: the previous owner of its
  * address left the table when it was freed (the dispose hook). */
@@ -8782,9 +8784,11 @@ static void scr_record_source_put(const ScrRecordSource *entry) {
     slot = (slot + 1) & mask;
   if (scr_record_sources[slot].rec == SCR_RECORD_SOURCE_DELETED) scr_record_source_deleted--;
   scr_record_sources[slot] = *entry;
+  scr_record_sources[slot].task_local = scr_tp_task_active;
   scr_record_source_count++;
   scr_dispose_note(entry->rec);
   scr_weak_dispose_hook = &scr_dispose_observers;
+  if (scr_tp_task_active) scr_tp_task_drain_hook = &scr_record_task_drain;
 }
 
 /* The own property descriptor of `key` on `source`, or NULL when it has no
@@ -8931,6 +8935,7 @@ typedef struct {
   void *source;
   void (*release)(void *);
   uint32_t pair;
+  bool task_local;
 } ScrRecordLink;
 static SCR_TL ScrRecordLink *scr_record_links;
 static SCR_TL size_t scr_record_link_capacity, scr_record_link_deleted;
@@ -8986,6 +8991,39 @@ static void scr_record_link_reserve(void) {
   free(old);
 }
 
+/* Releases all entries inserted during the current task-pool callback while
+ * scr_pin(ctx) is still active, before scr_collect_cycles() runs. Detaches
+ * each slot before releasing so re-entrant dispose callbacks never double-free. */
+static void scr_record_task_drain(void) {
+  if (scr_record_link_count > 0 && scr_record_links) {
+    for (size_t i = 0; i < scr_record_link_capacity; i++) {
+      ScrRecordLink *link = &scr_record_links[i];
+      if (!link->copy || link->copy == SCR_RECORD_LINK_DELETED || !link->task_local) continue;
+      void *source = link->source;
+      void (*release)(void *) = link->release;
+      *link = (ScrRecordLink){ .copy = SCR_RECORD_LINK_DELETED };
+      scr_record_link_count--;
+      scr_record_link_deleted++;
+      release(source);
+    }
+    if (!scr_record_link_count) scr_dispose_filter_emptied();
+  }
+  if (scr_record_source_count > 0 && scr_record_sources) {
+    for (size_t i = 0; i < scr_record_source_capacity; i++) {
+      ScrRecordSource *entry = &scr_record_sources[i];
+      if (!entry->rec || entry->rec == SCR_RECORD_SOURCE_DELETED || !entry->task_local) continue;
+      ScrDyn *view = entry->view;
+      ScrDyn *capsule = entry->capsule;
+      *entry = (ScrRecordSource){ .rec = SCR_RECORD_SOURCE_DELETED };
+      scr_record_source_count--;
+      scr_record_source_deleted++;
+      scr_dyn_release(view);
+      scr_dyn_release(capsule);
+    }
+    if (!scr_record_source_count) scr_dispose_filter_emptied();
+  }
+}
+
 void scr_record_link(void *copy, void *source, void (*release)(void *), uint32_t pair) {
   if (!copy || !source) {
     if (source) release(source);
@@ -8998,10 +9036,11 @@ void scr_record_link(void *copy, void *source, void (*release)(void *), uint32_t
   while (scr_record_links[slot].copy && scr_record_links[slot].copy != SCR_RECORD_LINK_DELETED)
     slot = (slot + 1) & mask;
   if (scr_record_links[slot].copy == SCR_RECORD_LINK_DELETED) scr_record_link_deleted--;
-  scr_record_links[slot] = (ScrRecordLink){ copy, source, release, pair };
+  scr_record_links[slot] = (ScrRecordLink){ copy, source, release, pair, scr_tp_task_active };
   scr_record_link_count++;
   scr_dispose_note(copy);
   scr_weak_dispose_hook = &scr_dispose_observers;
+  if (scr_tp_task_active) scr_tp_task_drain_hook = &scr_record_task_drain;
 }
 
 uint32_t scr_record_link_pair(const void *copy) {

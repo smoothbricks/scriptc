@@ -302,6 +302,8 @@ typedef struct {
 
 static void scr_tp_bytes_trampoline(uint32_t task_idx, void *raw_ctx, ScrTaskOut *out) {
   const ScrTaskBytesCtx *bctx = (const ScrTaskBytesCtx *)raw_ctx;
+  bool prev_active = scr_tp_task_active;
+  scr_tp_task_active = true;
   ScrBytes *res = ((ScrTaskBytesCb)bctx->cb->fn)(bctx->cb, (double)task_idx, bctx->ctx);
   if (scr_exc_pending()) {
     scr_exc_clear();
@@ -336,12 +338,17 @@ static void scr_tp_bytes_trampoline(uint32_t task_idx, void *raw_ctx, ScrTaskOut
     out->len = 0;
     out->failed = 0;
   }
-  /* Unconditionally drain worker-local cycle buffers BEFORE returning from the
+  scr_tp_task_active = prev_active;
+  /* Release any task-local record-link / record-source side-table edges and
+   * unconditionally drain worker-local cycle buffers BEFORE returning from the
    * task group while the caller's scr_pin(ctx) is still active. Otherwise a
-   * cyclic worker-local object (e.g., LlEmitter) holding references into `ctx`
-   * would remain buffered until a later GC or atexit teardown, after `ctx` has
-   * been unpinned and freed on the caller thread (use-after-free SIGSEGV). */
-  scr_collect_cycles();
+   * cyclic worker-local object (e.g., LlEmitter) pinned by scr_record_links
+   * would survive until atexit teardown, after `ctx` has been unpinned and
+   * freed on the caller thread (use-after-free SIGSEGV). */
+  if (!prev_active) {
+    if (scr_tp_task_drain_hook) scr_tp_task_drain_hook();
+    scr_collect_cycles();
+  }
 }
 
 ScrArr *scr_task_pool_run_bytes(double ntasks_d, double max_workers_d, void *ctx,
@@ -409,6 +416,8 @@ static void scr_tp_u32_trampoline(uint32_t task_idx, void *raw_ctx, ScrTaskOut *
   view.data = uctx->out_data;
   view.external = 1;
 
+  bool prev_active = scr_tp_task_active;
+  scr_tp_task_active = true;
   ((ScrTaskU32Cb)uctx->cb->fn)(uctx->cb, (double)task_idx, uctx->ctx, &view);
   if (scr_exc_pending()) {
     scr_exc_clear();
@@ -416,12 +425,11 @@ static void scr_tp_u32_trampoline(uint32_t task_idx, void *raw_ctx, ScrTaskOut *
   } else {
     out->failed = 0;
   }
-  /* Unconditionally drain worker-local cycle buffers BEFORE returning from the
-   * task group while the caller's scr_pin(ctx) is still active. Otherwise a
-   * cyclic worker-local object (e.g., LlEmitter) holding references into `ctx`
-   * would remain buffered until a later GC or atexit teardown, after `ctx` has
-   * been unpinned and freed on the caller thread (use-after-free SIGSEGV). */
-  scr_collect_cycles();
+  scr_tp_task_active = prev_active;
+  if (!prev_active) {
+    if (scr_tp_task_drain_hook) scr_tp_task_drain_hook();
+    scr_collect_cycles();
+  }
 }
 
 bool scr_task_pool_run_u32(double ntasks_d, double max_workers_d, void *ctx,

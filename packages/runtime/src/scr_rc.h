@@ -826,6 +826,12 @@ extern SCR_TL size_t scr_cyc_live;
 extern SCR_TL size_t scr_cyc_old_freed;
 extern SCR_TL void (*scr_weak_dispose_hook)(void *);
 #endif
+/* Task-pool worker isolation: side tables (scr_record_links, scr_record_sources)
+ * mark entries created during a task-pool callback with scr_tp_task_active and
+ * install scr_tp_task_drain_hook so task-local retained edges are released
+ * BEFORE scr_collect_cycles() and scr_unpin(). */
+extern SCR_TL bool scr_tp_task_active;
+extern SCR_TL void (*scr_tp_task_drain_hook)(void);
 static inline void *scr_cyc_alloc_inline(size_t size, ScrCycType *type) {
   if (size > SIZE_MAX - sizeof(ScrCycHdr)) SCR_OOM_RET(NULL);
   uint32_t id = scr_cyc_type_id(type);

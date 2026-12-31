@@ -160,6 +160,8 @@
 #ifndef SCR_WORKERS /* worker executables keep it in scr_thread_hot */
 SCR_TL void (*scr_weak_dispose_hook)(void *) = NULL;
 #endif
+SCR_TL bool scr_tp_task_active = false;
+SCR_TL void (*scr_tp_task_drain_hook)(void) = NULL;
 
 void scr_weak_dispose(void *object) {
   if (scr_weak_dispose_hook) scr_weak_dispose_hook(object);
