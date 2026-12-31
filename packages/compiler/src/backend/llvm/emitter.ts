@@ -4780,7 +4780,7 @@ export class LlEmitter {
       lendingFacts: this.lendingFacts,
       constantCallbacks: this.constantCallbacks,
       inlineHintClosures: this.inlineHintClosures,
-      receiverReaders: this.receiverReaders,
+      receiverReaders: this.receiverReaders.cloneForWorker(),
       tracedShapes: this.tracedShapes,
       tracedUnions: this.tracedUnions,
       weakCyclic: this.weakCyclic,

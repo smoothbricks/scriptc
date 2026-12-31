@@ -49,8 +49,11 @@ export class IrNodeIndex {
   private starts: Int32Array;
   /** Per function, eight words of kind-present bits. */
   private present: Uint32Array;
-  /** By the kind list (or excluded set) a scan was made from. */
-  private readonly scans = new Map<object, IrKindScan>();
+  /** By the kind list (or excluded set) a scan was made from. Split by
+   * concrete key type so `scr_pin` walks typed keys instead of `dyn` boxes. */
+  private readonly listScans = new Map<readonly IrNodeKind[], IrKindScan>();
+  private readonly exceptScans = new Map<ReadonlySet<string>, IrKindScan>();
+  private expressionScan: IrKindScan | null = null;
   /** By kind code: 1 for statement kinds. */
   private statements = new Uint8Array(256);
   /** Compact CSR index of node positions grouped by kind code.
@@ -267,36 +270,41 @@ export class IrNodeIndex {
   /** A scan for the nodes of `kinds`, for eachNodeOfKinds. Pass a
    * constant list: scans are kept by the list's identity. */
   scan(kinds: readonly IrNodeKind[]): IrKindScan {
-    const known = this.scans.get(kinds);
+    const known = this.listScans.get(kinds);
     if (known !== undefined) return known;
     const codes: number[] = [];
     for (const kind of kinds) {
       const code = this.kindCodes.get(kind);
       if (code !== undefined) codes.push(code);
     }
-    return this.scanOf(kinds, codes);
+    const scan = this.buildScan(codes);
+    this.listScans.set(kinds, scan);
+    return scan;
   }
 
   /** A scan for every expression. */
   expressions(): IrKindScan {
-    const known = this.scans.get(this.statements);
-    if (known !== undefined) return known;
+    if (this.expressionScan !== null) return this.expressionScan;
     const codes: number[] = [];
     for (const code of this.kindCodes.values()) if (this.statements[code] === 0) codes.push(code);
-    return this.scanOf(this.statements, codes);
+    const scan = this.buildScan(codes);
+    this.expressionScan = scan;
+    return scan;
   }
 
   /** A scan for the nodes of every kind but those in `excluded`. Pass a
    * constant set: scans are kept by the set's identity. */
   scanExcept(excluded: ReadonlySet<string>): IrKindScan {
-    const known = this.scans.get(excluded);
+    const known = this.exceptScans.get(excluded);
     if (known !== undefined) return known;
     const codes: number[] = [];
     for (const [kind, code] of this.kindCodes) if (!excluded.has(kind)) codes.push(code);
-    return this.scanOf(excluded, codes);
+    const scan = this.buildScan(codes);
+    this.exceptScans.set(excluded, scan);
+    return scan;
   }
 
-  private scanOf(key: object, codes: readonly number[]): IrKindScan {
+  private buildScan(codes: readonly number[]): IrKindScan {
     const table = new Uint8Array(256);
     const words = new Uint32Array(8);
     const unique: number[] = [];
@@ -306,9 +314,7 @@ export class IrNodeIndex {
       words[code >>> 5]! |= 1 << (code & 31);
       unique.push(code);
     }
-    const scan: IrKindScan = { index: this, table, words, codeList: unique };
-    this.scans.set(key, scan);
-    return scan;
+    return { index: this, table, words, codeList: unique };
   }
 
   /** The number of nodes recorded for `fn`, or undefined when `fn` is not

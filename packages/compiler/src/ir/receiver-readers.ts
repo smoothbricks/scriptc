@@ -219,6 +219,18 @@ export class AmbientReceiverReaders {
    * mutating lazy fields. */
   prewarm(): void {
     this.compute();
+    this.methods();
+  }
+
+  /** Returns a prewarmed copy without the un-cloned `IrNodeIndex` reference so
+   * `scr_pin` never walks main-thread scan caches through `receiverReaders`. */
+  cloneForWorker(): AmbientReceiverReaders {
+    const readers = this.compute();
+    const byMethod = this.methods();
+    const copy = new AmbientReceiverReaders(this.functions);
+    copy.readers = readers;
+    copy.byMethod = byMethod;
+    return copy;
   }
 
   ignores(fn: IrFunction): boolean {
