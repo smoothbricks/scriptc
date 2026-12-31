@@ -870,8 +870,20 @@ export class ShapeRegistry {
   private shapeContents(): HeldContents {
     const texts = new Map<string, string>();
     const at = this.journalLog.length;
+    const startFinalized = this.finalizedRec.length;
     let indexed = 0;
+    const isRetired = (id: string): boolean => {
+      for (const retired of this.retiredRec.values()) if (retired === id) return true;
+      return false;
+    };
+    const isReopenedRecursive = (id: string): boolean => {
+      if (this.pendingRec.has(id) || isRetired(id)) return true;
+      for (let i = startFinalized; i < this.finalizedRec.length; i++)
+        if (this.finalizedRec[i]!.id === id) return true;
+      return false;
+    };
     const explained = (id: string): boolean => {
+      if (isReopenedRecursive(id)) return true;
       const changes = this.journalChanges.get(id);
       return changes !== undefined && changes[changes.length - 1]! >= at;
     };
@@ -883,6 +895,7 @@ export class ShapeRegistry {
       extend: () => {
         for (; indexed < this.shapes.length; indexed++) {
           const shape = this.shapes[indexed]!;
+          if (this.pendingRec.has(shape.id) || isRetired(shape.id)) continue;
           texts.set(shape.id, JSON.stringify(shape));
         }
       },
@@ -1629,23 +1642,36 @@ export class UnionRegistry {
         }
       },
       contents: () => {
-        // A recursive placeholder still pending fills in place when its
-        // outer frame completes, which changes journalSizes.
+        // A recursive placeholder still pending (or retired and reopened by a
+        // later unit) fills in place when its outer frame completes, which
+        // changes journalSizes (revision, recIds, retiredRec, finalizedRec).
         const texts: (string | null)[] = [];
         const indexes = new Map<string, number>();
+        const startFinalized = this.finalizedRec.length;
+        const isRetired = (id: string): boolean => {
+          for (const retired of this.retiredRec.values()) if (retired === id) return true;
+          return false;
+        };
+        const isReopenedRecursive = (id: string): boolean => {
+          if (this.pendingRec.has(id) || isRetired(id)) return true;
+          for (let i = startFinalized; i < this.finalizedRec.length; i++)
+            if (this.finalizedRec[i]!.id === id) return true;
+          return false;
+        };
         const differs = (index: number): boolean => {
           const text = texts[index] ?? null;
-          return (
-            text !== null &&
-            index < this.unions.length &&
-            JSON.stringify(this.unions[index]!) !== text
-          );
+          if (text === null || index >= this.unions.length) return false;
+          const def = this.unions[index]!;
+          if (isReopenedRecursive(def.id)) return false;
+          return JSON.stringify(def) !== text;
         };
         const held: HeldContents = {
           extend: () => {
             for (let index = texts.length; index < this.unions.length; index++) {
               const def = this.unions[index]!;
-              texts.push(this.pendingRec.has(def.id) ? null : JSON.stringify(def));
+              texts.push(
+                this.pendingRec.has(def.id) || isRetired(def.id) ? null : JSON.stringify(def),
+              );
               indexes.set(def.id, index);
             }
           },
