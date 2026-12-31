@@ -10,12 +10,7 @@ import {
   ffiCallbackDummyLl,
   llStrBytes,
 } from "./emitter.js";
-import {
-  type ChunkResult,
-  EmitJournal,
-  decodeChunkResult,
-  encodeChunkResult,
-} from "./emit-journal.js";
+import { type ChunkResult, decodeChunkResult, encodeChunkResult } from "./emit-journal.js";
 import { emitFunctionsWithCache } from "./emit-cache.js";
 import { libHostStateType } from "./lib-host-state.js";
 import { IrReader, IrWriter } from "../../ir/codec.js";
@@ -140,6 +135,8 @@ function emitFunctionsInChunks(emitter: LlEmitter, chunks: number): string[] {
         throw new Error(
           `llvm emitter bug: unclosed journal definitions after ${fn.name}: ${chunk.journal!.unclosed.join(", ")}`,
         );
+      chunk.recordFunctionOwnedRefs(text);
+      chunk.recordFunctionReleaseBurst(fn.name, text);
       return text;
     });
     ranges.push({ chunk, texts });
@@ -282,6 +279,8 @@ function emitRangeWorkerTask(range: number, ctx: EmitRangeWorkerCtx): Uint8Array
     const fn = functions[i]!;
     const def = worker.emitFunction(fn);
     if (ctx.trackParking) worker.recordFunctionParkingScan(fn.name, def);
+    worker.recordFunctionOwnedRefs(def);
+    worker.recordFunctionReleaseBurst(fn.name, def);
     texts[i - start] = def;
     relieveHeapPressure();
   }
@@ -340,6 +339,8 @@ function emitFunctionsOnWorkers(emitter: LlEmitter, workers: number): string[] |
       for (let i = start; i < end; i++) {
         const fn = functions[i]!;
         const def = emitter.emitFunction(fn);
+        emitter.recordFunctionOwnedRefs(def);
+        emitter.recordFunctionReleaseBurst(fn.name, def);
         emitter.fnDefText.set(fn.name, def);
         fnDefs.push(def);
         relieveHeapPressure();
@@ -491,6 +492,7 @@ function writeDefinitions(
   entries: readonly boolean[],
   roots: readonly string[] = [],
   startupSection = false,
+  onFnDefOut?: (fnIndex: number, outIndex: number) => void,
 ): string[] {
   const tierLine = (tier: number) => `${PARTITION_GROUP_END} layout-${tier}`;
   const listed = new Map<number, string[]>();
@@ -577,7 +579,10 @@ function writeDefinitions(
   for (const [k, i] of unlisted.entries()) {
     if (k > 0 || listed.size > 0) out.push("");
     if (entries[i]) out.push(PARTITION_ENTRY_LINE);
-    out.push(groups[i] ?? PARTITION_GROUP_END, fnDefs[i]!);
+    out.push(groups[i] ?? PARTITION_GROUP_END);
+    const outIdx = out.length;
+    out.push(fnDefs[i]!);
+    onFnDefOut?.(i, outIdx);
   }
   return startupSymbols;
 }
@@ -759,22 +764,17 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   const chunks = emitter.targetOptions.functionChunks ?? 1;
   let texts: FunctionTexts | null = null;
   const trackOwnedRefs = emitter.callLifetimes.borrowed.size > 0;
-  const ownedRefPattern = /@(sc_f_[A-Za-z0-9_.-]+)/g;
-  const preScannedOwnedRefs = new Set<string>();
   const recordOwnedRefsInText = (text: string): void => {
-    if (!trackOwnedRefs || !text.includes("@sc_f_")) return;
-    ownedRefPattern.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = ownedRefPattern.exec(text)) !== null) preScannedOwnedRefs.add(match[1]!);
+    if (!trackOwnedRefs) return;
+    emitter.recordFunctionOwnedRefs(text);
   };
-  let fnDefsScannedAtEmit = false;
+  const fnDefsScannedAtEmit = true;
   const fnDefs: TextPart[] =
     (chunks > 1 ? emitFunctionsInChunks(emitter, chunks) : null) ??
     emitFunctionsWithCache(emitter, workerMinFunctions()) ??
     emitFunctionsOnWorkers(emitter, emitter.targetOptions.functionWorkers ?? 1) ??
     [];
   if (fnDefs.length === 0) {
-    fnDefsScannedAtEmit = true;
     // A function's whole text is built once and then held until the file is
     // written; on a very large program that holding is the heap's peak. Past
     // the threshold every text emitted so far and every later one is written
@@ -790,6 +790,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     for (const fn of emitter.mod.functions) {
       const def = emitter.emitFunction(fn);
       recordOwnedRefsInText(def);
+      emitter.recordFunctionReleaseBurst(fn.name, def);
       chars += def.length;
       if (spill && texts === null && chars >= offHeapChars) {
         texts = new FunctionTexts();
@@ -1376,7 +1377,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // spilled `FileTextPart`s are never decoded back off disk.
   if (emitter.callLifetimes.borrowed.size > 0) {
     const referencedOwned = new Set<string>([
-      ...preScannedOwnedRefs,
+      ...emitter.scannedOwnedRefs,
       mangleFunction(emitter.mod.entry),
       ...(emitter.mod.lib?.exports ?? []).map((entry) => mangleFunction(entry.fnName)),
     ]);
@@ -1408,7 +1409,9 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       if (!borrowed) return;
       if (!referencedOwned.has(mangleFunction(fn.name))) return;
       const original = fnDefs[index]!;
-      const text = `${textOfPart(original)}\n${emitter.emitOwnedCallAdapter(fn, borrowed)}`;
+      const adapter = emitter.emitOwnedCallAdapter(fn, borrowed);
+      emitter.recordFunctionReleaseBurst(fn.name, adapter);
+      const text = `${textOfPart(original)}\n${adapter}`;
       const adapted: TextPart = typeof original === "string" ? text : bytesOfText(text);
       fnDefs[index] = adapted;
       emitter.fnDefText.set(fn.name, adapted);
@@ -2032,6 +2035,8 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     );
   }
   if (globals.length > 0) out.push(``);
+  const preAlignedIndices: number[] = [];
+  const cleanRcIndices: number[] = [];
   const startupSymbols = writeDefinitions(
     out,
     emitter.targetOptions.functionLayout,
@@ -2058,7 +2063,17 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       return [part === undefined ? "" : textOfPart(part)];
     }),
     emitter.targetOptions.startupSection === true,
+    (fnIndex, outIndex) => {
+      const fn = emitter.mod.functions[fnIndex]!;
+      if (!emitter.integerClones.members.has(fn.name)) preAlignedIndices.push(outIndex);
+      if (fnDefsScannedAtEmit && !emitter.fnHasReleaseBurst.has(fn.name)) {
+        cleanRcIndices.push(outIndex);
+      }
+    },
   );
+  emitter.rawModuleParts = out;
+  emitter.preAlignedPartIndices = preAlignedIndices;
+  emitter.cleanRcPartIndices = cleanRcIndices;
   if (startupSymbols.length > 0)
     out.push("", `${STARTUP_ORDER_MARKER} ${startupSymbols.join(" ")}`);
   if (fnDefs.length === 0) out.push("");
@@ -4502,7 +4517,20 @@ export function emitParts(emitter: LlEmitter): TextPart[] {
     ? rawParts
     : foldIdenticalBodies(rawParts, emitter.targetOptions.functionWorkers);
   const tLimit0 = timing ? performance.now() : 0;
-  const limited = limitInlineReleases(deduped, emitter.shapeHost.rcMode);
+  let skipRc: boolean[] | undefined;
+  if (
+    emitter.rawModuleParts !== null &&
+    deduped.length === emitter.rawModuleParts.length &&
+    emitter.cleanRcPartIndices.length > 0
+  ) {
+    skipRc = new Array<boolean>(deduped.length).fill(false);
+    const raw = emitter.rawModuleParts;
+    for (let i = 0; i < emitter.cleanRcPartIndices.length; i++) {
+      const idx = emitter.cleanRcPartIndices[i]!;
+      if (deduped[idx] === raw[idx]) skipRc[idx] = true;
+    }
+  }
+  const limited = limitInlineReleases(deduped, emitter.shapeHost.rcMode, skipRc);
   const tTls0 = timing ? performance.now() : 0;
   const parts: TextPart[] = [...limited, ...emitter.disposeObserverGates()];
   if (timing) {

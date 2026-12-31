@@ -2,14 +2,7 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
-import {
-  F64,
-  STRING,
-  VOID,
-  type IrClassDef,
-  type IrFunction,
-  type IrModule,
-} from "../../ir/ir.js";
+import { F64, STRING, VOID, type IrClassDef, type IrFunction, type IrModule } from "../../ir/ir.js";
 import { emitLlvmModuleParts, LlEmitter } from "./emitter.js";
 import { emitFunctionsWithCache, type EmitCacheStats } from "./emit-cache.js";
 import { textOfPart } from "../../text-parts.js";
@@ -190,7 +183,12 @@ function makeMultiFileModule(opts?: {
     body: [
       {
         kind: "fieldSet",
-        obj: { kind: "varRef", localId: "this", type: { kind: "object", className: "Box" }, loc: locC },
+        obj: {
+          kind: "varRef",
+          localId: "this",
+          type: { kind: "object", className: "Box" },
+          loc: locC,
+        },
         className: "Box",
         field: "val",
         value: { kind: "varRef", localId: "v", type: F64, loc: locC },
@@ -209,7 +207,12 @@ function makeMultiFileModule(opts?: {
         kind: "return",
         value: {
           kind: "fieldGet",
-          obj: { kind: "varRef", localId: "b", type: { kind: "object", className: "Box" }, loc: locC },
+          obj: {
+            kind: "varRef",
+            localId: "b",
+            type: { kind: "object", className: "Box" },
+            loc: locC,
+          },
           className: "Box",
           field: "val",
           type: F64,
@@ -225,9 +228,7 @@ function makeMultiFileModule(opts?: {
     name: "%main",
     params: [],
     returnType: VOID,
-    locals: [
-      { id: "b", name: "b", type: { kind: "object", className: "Box" }, mutable: false },
-    ],
+    locals: [{ id: "b", name: "b", type: { kind: "object", className: "Box" }, mutable: false }],
     body: [
       {
         kind: "varDecl",
@@ -463,8 +464,8 @@ test("SCRIPTC_EMIT_VERIFY=1 passes on multi-file async/generic/class/record prog
         "  const item = wrapItem(v, c.summary());",
         "  return `${item.id}=${item.payload}`;",
         "}",
-        "export function formatSync(x: number): string {",
-        "  return `sync:${x * 3}`;",
+        "export function formatSync(x: number, tag: string): string {",
+        "  return `sync:${x * 3}:${tag.length}`;",
         "}",
         "",
       ].join("\n"),
@@ -475,7 +476,7 @@ test("SCRIPTC_EMIT_VERIFY=1 passes on multi-file async/generic/class/record prog
         'import { formatSync, runAsync } from "./async-work.js";',
         "async function main(): Promise<void> {",
         "  const out = await runAsync(5);",
-        "  console.log(out, formatSync(4));",
+        "  console.log(out, formatSync(4, 'ok'));",
         "}",
         "void main();",
         "",
@@ -518,6 +519,12 @@ test("SCRIPTC_EMIT_VERIFY=1 passes on multi-file async/generic/class/record prog
       .join("\n");
     expect(warm1).toBe(uncached1);
 
+    // Persistent analysis caches and stackless coroutine cache were populated.
+    expect(readdirSync(cacheDir)).toContain("call-lifetimes-v1.bin");
+    expect(readdirSync(cacheDir)).toContain("string-lending-v1.bin");
+    expect(readdirSync(cacheDir)).toContain("may-throw-v1.bin");
+    expect(readdirSync(join(cacheDir, "stackless")).length).toBeGreaterThan(0);
+
     // Edit one function in async-work.ts and verify partial hit + byte-identical output
     writeFileSync(
       join(dir, "async-work.ts"),
@@ -529,8 +536,8 @@ test("SCRIPTC_EMIT_VERIFY=1 passes on multi-file async/generic/class/record prog
         "  const item = wrapItem(v, c.summary());",
         "  return `${item.id}=${item.payload}`;",
         "}",
-        "export function formatSync(x: number): string {",
-        "  return `sync:${x * 7}`;",
+        "export function formatSync(x: number, tag: string): string {",
+        "  return `sync:${x * 7}:${tag.length}`;",
         "}",
         "",
       ].join("\n"),
@@ -550,3 +557,110 @@ test("SCRIPTC_EMIT_VERIFY=1 passes on multi-file async/generic/class/record prog
     rmSync(dir, { recursive: true, force: true });
   }
 }, 120_000);
+
+test("fragmented length-1 runs group into super-runs and replay bit-for-bit identical IR", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-emit-cache-super-"));
+  const cacheDir = join(dir, "emit-units-v2");
+  try {
+    const makeFragmented = (editIndex: number): IrModule => {
+      const files = ["/virtual/f0.ts", "/virtual/f1.ts", "/virtual/f2.ts"];
+      const fns: IrFunction[] = [];
+      for (let i = 0; i < 10; i++) {
+        const file = files[i % files.length]!;
+        const loc = { file, start: i * 10, end: i * 10 + 5 };
+        fns.push({
+          name: `%frag.fn${i}`,
+          params: [{ localId: "x", name: "x", type: F64 }],
+          returnType: F64,
+          locals: [{ id: "x", name: "x", type: F64, mutable: false }],
+          body: [
+            {
+              kind: "return",
+              value: {
+                kind: "bin",
+                op: "+",
+                left: { kind: "varRef", localId: "x", type: F64, loc },
+                right: { kind: "numLit", value: i === editIndex ? 999 : i + 1, type: F64, loc },
+                type: F64,
+                loc,
+              },
+              loc,
+            },
+          ],
+          loc,
+        });
+      }
+      const mainLoc = { file: "/virtual/main.ts", start: 0, end: 5 };
+      fns.push({
+        name: "%main",
+        params: [],
+        returnType: VOID,
+        locals: [],
+        body: [
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "call",
+              callee: "%frag.fn0",
+              args: [{ kind: "numLit", value: 1, type: F64, loc: mainLoc }],
+              type: F64,
+              loc: mainLoc,
+            },
+            loc: mainLoc,
+          },
+        ],
+        loc: mainLoc,
+      });
+      return {
+        irVersion: 17,
+        sourceFile: "/virtual/main.ts",
+        entry: "%main",
+        functions: fns,
+      };
+    };
+
+    const base = makeFragmented(-1);
+    const uncachedBase = emitPlain(base);
+    expect(emitCached(base, cacheDir)).toBe(uncachedBase);
+
+    // Super-run file was persisted for the 11 consecutive length-1 runs.
+    expect(readdirSync(join(cacheDir, "super-runs")).length).toBe(1);
+
+    // Warm build hits the super-run in 1 merge with 0 fnHits and 0 misses.
+    process.env["SCRIPTC_EMIT_VERIFY"] = "1";
+    let warmStats: EmitCacheStats | undefined;
+    const warmEmitter = new LlEmitter(base, {
+      noBodyFold: true,
+      emitCacheDir: cacheDir,
+      emitCacheCompilerDigest: "test-compiler-v1",
+    });
+    emitFunctionsWithCache(warmEmitter, 2000, (s) => {
+      warmStats = s;
+    });
+    expect(warmStats!.misses).toBe(0);
+    expect(warmStats!.fnHits).toBe(0);
+    expect(warmStats!.runHits).toBe(base.functions.length);
+    expect(emitCached(base, cacheDir)).toBe(uncachedBase);
+
+    // Editing 1 function in the middle invalidates the super-run, reuses all
+    // 10 unchanged functions via per-file TOC fnHits, emits only 1 miss, and
+    // persists a new super-run matching uncached bit-for-bit.
+    const edited = makeFragmented(5);
+    const uncachedEdited = emitPlain(edited);
+    let editStats: EmitCacheStats | undefined;
+    const editEmitter = new LlEmitter(edited, {
+      noBodyFold: true,
+      emitCacheDir: cacheDir,
+      emitCacheCompilerDigest: "test-compiler-v1",
+    });
+    emitFunctionsWithCache(editEmitter, 2000, (s) => {
+      editStats = s;
+    });
+    expect(editStats!.misses).toBe(1);
+    expect(editStats!.fnHits).toBe(base.functions.length - 1);
+    expect(editStats!.runHits).toBe(0);
+    expect(emitCached(edited, cacheDir)).toBe(uncachedEdited);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

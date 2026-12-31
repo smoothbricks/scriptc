@@ -931,13 +931,53 @@ export const INLINE_DYN_RELEASES_PER_FUNCTION = 256;
  * every site. */
 export const INLINE_STR_RELEASES_PER_FUNCTION = 8;
 
+const RELEASE_CALL_HEAD = "call void @";
+const RELEASE_CALL_PREFIX = `${RELEASE_CALL_HEAD}${inlineRcName("", "release")}`;
+const RELEASE_DYN_CALL = `${inlineRcName("dyn", "release")}(`;
+const RELEASE_STR_CALL = `${inlineRcName("str", "release")}(`;
+
+/** Whether any `define ` body inside `text` exceeds its inline release budget
+ * (`INLINE_DYN_RELEASES_PER_FUNCTION` or, in `release` mode,
+ * `INLINE_STR_RELEASES_PER_FUNCTION`). Used at emit time to mark clean
+ * functions so `limitInlineReleases` skips them in O(1). */
+export function hasInlineReleaseBurst(text: string, mode: InlineRcMode | undefined): boolean {
+  let at = text.indexOf(RELEASE_CALL_PREFIX);
+  if (at < 0) return false;
+  const checkStr = mode === "release";
+  let nextDef = text.startsWith("define ") ? 0 : text.indexOf("\ndefine ");
+  if (nextDef === 0) nextDef = text.indexOf("\ndefine ", 1);
+  let dynCount = 0;
+  let strCount = 0;
+  for (; at >= 0; at = text.indexOf(RELEASE_CALL_PREFIX, at + RELEASE_CALL_PREFIX.length)) {
+    while (nextDef >= 0 && nextDef < at) {
+      dynCount = 0;
+      strCount = 0;
+      nextDef = text.indexOf("\ndefine ", nextDef + 1);
+    }
+    const callAt = at + RELEASE_CALL_HEAD.length;
+    if (text.startsWith(RELEASE_DYN_CALL, callAt)) {
+      dynCount++;
+      if (dynCount > INLINE_DYN_RELEASES_PER_FUNCTION) return true;
+    } else if (checkStr && text.startsWith(RELEASE_STR_CALL, callAt)) {
+      strCount++;
+      if (strCount > INLINE_STR_RELEASES_PER_FUNCTION) return true;
+    }
+  }
+  return false;
+}
+
 /** Apply {@link INLINE_DYN_RELEASES_PER_FUNCTION}, and in `release` emission
  * {@link INLINE_STR_RELEASES_PER_FUNCTION}, to each function of an emitted
  * module, given as parts joined by newlines. A function can span parts
- * (main's lines) and a part can hold several functions. */
+ * (main's lines) and a part can hold several functions.
+ *
+ * When `skipPart` marks a part index `true`, that part is known to consist of
+ * complete self-contained `define` bodies with zero release bursts (already
+ * checked at emit/cache capture time) and is skipped in O(1). */
 export function limitInlineReleases(
   parts: readonly TextPart[],
   mode: InlineRcMode | undefined,
+  skipPart?: readonly boolean[],
 ): TextPart[] {
   const families: readonly ("dyn" | "str")[] = mode === "release" ? ["dyn", "str"] : ["dyn"];
   const limits = families.map((family) =>
@@ -945,8 +985,8 @@ export function limitInlineReleases(
   );
   const calls = families.map((family) => `${inlineRcName(family, "release")}(`);
   const runtimes = families.map((family) => `call void @${INLINE_RC_FAMILIES[family]!.release}(`);
-  const head = "call void @";
-  const prefix = `${head}${inlineRcName("", "release")}`;
+  const head = RELEASE_CALL_HEAD;
+  const prefix = RELEASE_CALL_PREFIX;
   // The function each release site belongs to: the last `define` line
   // before it, counted over the joined text. One walk over each part finds
   // the sites of every family.
@@ -984,7 +1024,14 @@ export function limitInlineReleases(
   // The functions each part's sites can belong to.
   const spans: number[] = [];
   let fn = 0;
-  for (const part of parts) {
+  for (let i = 0; i < parts.length; i++) {
+    if (skipPart !== undefined && skipPart[i] === true) {
+      fn++;
+      spans.push(fn, fn);
+      fn++;
+      continue;
+    }
+    const part = parts[i]!;
     spans.push(fn);
     fn = sites(
       textOfPart(part),
@@ -1011,6 +1058,7 @@ export function limitInlineReleases(
     return (end < 0 ? part.slice(at) : part.slice(at, end)).endsWith(LOOP_SITE);
   };
   return parts.map((part, index) => {
+    if (skipPart !== undefined && skipPart[index] === true) return part;
     const from = spans[2 * index]!;
     if (!touches(from, spans[2 * index + 1]!)) return part;
     const text = textOfPart(part);

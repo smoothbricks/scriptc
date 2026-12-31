@@ -1,6 +1,7 @@
 import type { TargetCpu } from "../target-cpu.js";
 import { loopEntryInlines } from "./loop-entry-versions.js";
-import { alignFunctionEntries } from "./function-alignment.js";
+import { alignFunctionEntries, FUNCTION_ENTRY_ALIGNMENT } from "./function-alignment.js";
+import { StacklessEmitCacheSession } from "./emit-cache.js";
 import type { FunctionLayout } from "./function-layout.js";
 import type { CompilationTiming } from "../../timing.js";
 import { bytesOfText, releaseTextParts, type TextPart, textOfPart } from "../../text-parts.js";
@@ -326,6 +327,9 @@ import {
   findLentStringParameters,
   findRecordFieldProducers,
   type LendingFacts,
+  type LentRecordFields,
+  type LentStringParameters,
+  type RecordFieldProducers,
   type StringSliceSnapshot,
 } from "./string-slices.js";
 import type { StringCursor, StringCursorLoop } from "./string-cursor-loops.js";
@@ -360,10 +364,7 @@ import {
   stableGlobals,
   type ImmutableFields,
 } from "../immutability.js";
-import {
-  spendable,
-  type WorkerFactsSnapshot,
-} from "../../contracts/facts-index.js";
+import { spendable, type WorkerFactsSnapshot } from "../../contracts/facts-index.js";
 import { computeCycleMutability, hierarchyUnitOfClass } from "../cycle-mutability.js";
 import { computePublishedTypes, type PublishedTypes } from "../publication.js";
 import { emitExpr } from "./expr-dispatch.js";
@@ -573,6 +574,7 @@ import {
   recordPrototypeIndex,
   releaseSym,
   retainSym,
+  hasInlineReleaseBurst,
   traceArg,
   vAdapters,
   traceAdapter,
@@ -1223,9 +1225,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   const unshared = unshareNodes(input);
   const unsharedNodes = options.debugSources !== undefined ? undefined : nodeIndexFor(unshared);
   const pruned =
-    options.debugSources !== undefined
-      ? unshared
-      : pruneUnreadPureGlobals(unshared, unsharedNodes);
+    options.debugSources !== undefined ? unshared : pruneUnreadPureGlobals(unshared, unsharedNodes);
   const prunedInputNodes =
     unsharedNodes === undefined
       ? undefined
@@ -1815,6 +1815,38 @@ function countLocalMentions(body: readonly IrStmt[], id: string): number {
   return count;
 }
 
+const WALK_DEF_KINDS: readonly IrNodeKind[] = ["varDecl", "assign"];
+const REBOUND_ASSIGN_KINDS: readonly IrNodeKind[] = ["assign"];
+const EMPTY_STR_SET_EMITTER: ReadonlySet<string> = new Set();
+
+/** Lazily computes `lendingFacts.records` and `lendingFacts.producers` on first
+ * read so builds with no missed string-slice containers pay 0 ms. */
+class LazyLendingFacts implements LendingFacts {
+  private recordsValue: LentRecordFields | null = null;
+  private producersValue: RecordFieldProducers | null = null;
+
+  constructor(
+    readonly strings: LentStringParameters,
+    private readonly fnByName: ReadonlyMap<string, IrFunction>,
+    private readonly callLifetimes: CallLifetimes,
+    private readonly nodeIndex: IrNodeIndex,
+  ) {}
+
+  get records(): LentRecordFields {
+    if (this.recordsValue === null) {
+      this.recordsValue = findLentRecordFields(this.fnByName, this.callLifetimes, this.strings);
+    }
+    return this.recordsValue;
+  }
+
+  get producers(): RecordFieldProducers {
+    if (this.producersValue === null) {
+      this.producersValue = findRecordFieldProducers(this.fnByName, this.nodeIndex);
+    }
+    return this.producersValue;
+  }
+}
+
 export class LlEmitter {
   /** Per-feature state (emitter-state.ts), indexed by each key's slot. */
   readonly moduleStates: unknown[] = [];
@@ -2389,8 +2421,24 @@ export class LlEmitter {
    * a large program keeps it as UTF-8 bytes, off the V8 heap. */
   readonly fnDefText = new Map<string, TextPart>();
   readonly referenceEffects: ReferenceEffects;
-  /** Field-sensitive reference writes (null in debug builds). */
-  referenceWrites: ReferenceWrites | null = null;
+  /** Field-sensitive reference writes (null in debug builds), lazily solved on
+   * first actual query so builds with no unwritten-walk queries or misses skip it. */
+  private referenceWritesValue: ReferenceWrites | null | undefined = undefined;
+  private referenceWritesEnabled = false;
+  get referenceWrites(): ReferenceWrites | null {
+    if (this.referenceWritesValue !== undefined) return this.referenceWritesValue;
+    if (!this.referenceWritesEnabled) return (this.referenceWritesValue = null);
+    return (this.referenceWritesValue = new ReferenceWrites(
+      this.fnByName,
+      this.mod.classes ?? [],
+      (call) => this.optionalArrayReads.get(call) !== null,
+      new Set((this.mod.globals ?? []).map((g) => g.id)),
+      { unions: this.mod.unions, records: this.mod.records },
+      this.immutableFields,
+      this.nodeIndex,
+      this.keepExports ? this.exportedFunctions : undefined,
+    ));
+  }
   readonly borrowedReturnKeyCache = new Map<string, string[]>();
   /** The statement list being emitted and the current index, for blocks
    * whose bindings end with the list (emitBlock and function bodies). */
@@ -2699,6 +2747,18 @@ export class LlEmitter {
   jsGroupCount = 0;
   /** Emitted function names that allocated at least one numbered IC/group site. */
   readonly fnHasSite = new Set<string>();
+  /** Deduplicated `@sc_f_*` owned-entry symbol names seen in emitted function bodies. */
+  readonly scannedOwnedRefs = new Set<string>();
+  /** Function names whose emitted body exceeds the inline release limit. */
+  readonly fnHasReleaseBurst = new Set<string>();
+  /** Per-function emit-cache keys populated by `emitFunctionsWithCache` for
+   * downstream stackless coroutine caching. */
+  emitCacheFnKeys: readonly (string | null)[] | null = null;
+  /** Raw module parts produced by `emitModuleParts` plus indices of pre-aligned
+   * and clean-RC `fnDef` parts so post-emit passes skip untouched parts in O(1). */
+  rawModuleParts: readonly TextPart[] | null = null;
+  preAlignedPartIndices: readonly number[] = [];
+  cleanRcPartIndices: readonly number[] = [];
   private readonly jsGroupKeysByName = new Map<string, readonly string[]>();
   private readonly jsGroupKeysByText = new Map<string, string>();
   /** The guard of each group the function being emitted has entered: the
@@ -3434,7 +3494,8 @@ export class LlEmitter {
         undefined,
         shared.referenceEffects,
       );
-      this.referenceWrites =
+      this.referenceWritesEnabled = shared.referenceWrites !== null;
+      this.referenceWritesValue =
         shared.referenceWrites !== null
           ? new ReferenceWrites(
               this.fnByName,
@@ -3451,10 +3512,7 @@ export class LlEmitter {
       this.inlineArrays = shared.inlineArrays;
       this.prototypeOverrideShapes = shared.prototypeOverrideShapes;
       this.forcedCyclicArrayKinds = shared.forcedCyclicArrayKinds;
-      this.walkBorrowsByFunction = shared.walkBorrowsByFunction as Map<
-        string,
-        ReadonlySet<string>
-      >;
+      this.walkBorrowsByFunction = shared.walkBorrowsByFunction as Map<string, ReadonlySet<string>>;
       this.reboundByFunction = shared.reboundByFunction as Map<string, ReadonlySet<string>>;
       this.callLifetimes = shared.callLifetimes;
       this.frameEscapesValue =
@@ -3789,6 +3847,9 @@ export class LlEmitter {
       ...(this.wasmFreestanding ? { fallibleAlloc: true } : {}),
       ...(this.factsIndex !== null ? { facts: this.factsIndex } : {}),
       ...(this.requireProofs ? { requireProofs: true } : {}),
+      ...(options.emitCacheDir !== undefined && options.emitCacheDir !== ""
+        ? { emitCacheDir: options.emitCacheDir }
+        : {}),
     });
     this.mayThrow = mt.fns;
     const linuxUnwind = options.targetTriple
@@ -3883,17 +3944,8 @@ export class LlEmitter {
       mod.classes ?? [],
       this.nodeIndex,
     );
-    if (this.debug === null)
-      this.referenceWrites = new ReferenceWrites(
-        this.fnByName,
-        mod.classes ?? [],
-        (call) => this.optionalArrayReads.get(call) !== null,
-        new Set((mod.globals ?? []).map((g) => g.id)),
-        { unions: mod.unions, records: mod.records },
-        this.immutableFields,
-        this.nodeIndex,
-        this.keepExports ? this.exportedFunctions : undefined,
-      );
+    this.referenceWritesEnabled = this.debug === null;
+    this.referenceWritesValue = this.debug === null ? undefined : null;
     // Inline array fields (ir/inline-arrays.ts), where the module passes
     // prepared their reads and constructions.
     this.inlineArrays =
@@ -3937,9 +3989,22 @@ export class LlEmitter {
         borrowsWithoutOwning: (e: IrExpr) => this.borrowsWithoutOwning(e),
         nodes: this.nodeIndex,
       };
+      const walkDefScan = this.nodeIndex.scan(WALK_DEF_KINDS);
       for (const fn of this.fnByName.values()) {
+        if (fn.async || fn.generator || fn.captures !== undefined || fn.classCaptures !== undefined)
+          continue;
+        if (this.nodeIndex.lacksKinds(fn, walkDefScan)) continue;
+        let hasPlainLocal = false;
+        for (let i = 0; i < fn.locals.length; i++) {
+          const l = fn.locals[i]!;
+          if (!l.boxed && !l.tdz && this.plainReference(l.type)) {
+            hasPlainLocal = true;
+            break;
+          }
+        }
+        if (!hasPlainLocal) continue;
         const preserving = this.referenceEffects.functions.has(fn.name);
-        if (!preserving && this.referenceWrites === null) continue;
+        if (!preserving && !this.referenceWritesEnabled) continue;
         const walks = findWalkBorrows(fn, preserving ? host : this.unwrittenWalkHost(fn, host));
         if (walks.size === 0) continue;
         this.walkBorrowsByFunction.set(fn.name, walks);
@@ -3951,17 +4016,35 @@ export class LlEmitter {
       }
     }
     if (this.debug === null) {
+      const assignScan = this.nodeIndex.scan(REBOUND_ASSIGN_KINDS);
+      const isReboundRefType = (type: IrType): boolean =>
+        this.plainReference(type) &&
+        type.kind !== "string" &&
+        (type.kind !== "union" || this.nullableUnions.single(type.unionId)?.arm.kind !== "string");
       for (const fn of this.fnByName.values()) {
+        if (
+          fn.async ||
+          fn.generator ||
+          fn.captures !== undefined ||
+          fn.classCaptures !== undefined ||
+          fn.params.length === 0
+        )
+          continue;
+        if (this.nodeIndex.lacksKinds(fn, assignScan)) continue;
+        let hasRefParam = false;
+        for (let i = 0; i < fn.params.length; i++) {
+          if (isReboundRefType(fn.params[i]!.type)) {
+            hasRefParam = true;
+            break;
+          }
+        }
+        if (!hasRefParam) continue;
         // Strings keep the owned parameter: their in-place append
         // (`s = s + x`) needs a uniquely owned binding.
         const rebound = findReboundParameters(
           fn,
-          (type) =>
-            this.plainReference(type) &&
-            type.kind !== "string" &&
-            (type.kind !== "union" ||
-              this.nullableUnions.single(type.unionId)?.arm.kind !== "string"),
-          this.walkBorrowsByFunction.get(fn.name) ?? new Set(),
+          isReboundRefType,
+          this.walkBorrowsByFunction.get(fn.name) ?? EMPTY_STR_SET_EMITTER,
           this.nodeIndex,
         );
         if (rebound.size === 0) continue;
@@ -3973,6 +4056,7 @@ export class LlEmitter {
         walkParameters.set(fn.name, indexes);
       }
     }
+    this.lazyCaptures = new LazyCaptures(this.fnByName, this.nodeIndex);
     this.callLifetimes = analyzeCallLifetimes(
       this.fnByName,
       (className, field) => this.nullableFields.get(className, field) !== null,
@@ -3989,14 +4073,21 @@ export class LlEmitter {
       (wrap) => this.borrowableNullableWrap(wrap) === "ref",
       (unionId) => this.nullableUnions.single(unionId) !== null,
       this.nodeIndex,
+      this.lazyCaptures,
+      options.emitCacheDir,
     );
     if (this.debug === null) {
-      const strings = findLentStringParameters(this.fnByName, this.callLifetimes);
-      this.lendingFacts = {
+      const strings = findLentStringParameters(
+        this.fnByName,
+        this.callLifetimes,
+        options.emitCacheDir,
+      );
+      this.lendingFacts = new LazyLendingFacts(
         strings,
-        records: findLentRecordFields(this.fnByName, this.callLifetimes, strings),
-        producers: findRecordFieldProducers(this.fnByName, this.nodeIndex),
-      };
+        this.fnByName,
+        this.callLifetimes,
+        this.nodeIndex,
+      );
     }
     this.constantCallbacks = findConstantCallbacks(mod, this.callLifetimes, this.nodeIndex);
     this.inlineHintClosures = findInlineHintClosures(mod, this.nodeIndex, this.constantCallbacks);
@@ -4008,7 +4099,6 @@ export class LlEmitter {
       this.stackCallbacks,
       this.nodeIndex,
     );
-    this.lazyCaptures = new LazyCaptures(this.fnByName, this.nodeIndex);
     this.valueCaptures = new ValueCaptures(this.fnByName, this.debug === null, this.nodeIndex);
     // The prototype-bearing shapes the analysis seeds before it starts: a
     // receiver of Object.setPrototypeOf holds the prototype in a hidden slot
@@ -4569,7 +4659,9 @@ export class LlEmitter {
     const opts = this.targetOptions;
     const workerTargetOptions: WorkerTargetOptions = {
       ...(opts.noBodyFold !== undefined ? { noBodyFold: opts.noBodyFold } : {}),
-      ...(opts.unboxRecordUnions !== undefined ? { unboxRecordUnions: opts.unboxRecordUnions } : {}),
+      ...(opts.unboxRecordUnions !== undefined
+        ? { unboxRecordUnions: opts.unboxRecordUnions }
+        : {}),
       ...(opts.targetTriple !== undefined ? { targetTriple: opts.targetTriple } : {}),
       ...(opts.dataLayout !== undefined ? { dataLayout: opts.dataLayout } : {}),
       ...(opts.unwindAbi !== undefined ? { unwindAbi: opts.unwindAbi } : {}),
@@ -4759,7 +4851,11 @@ export class LlEmitter {
       reboundByFunction: this.reboundByFunction,
       callLifetimes: this.callLifetimes,
       frameEscapes: this.frameEscapes?.snapshotForWorker() ?? null,
-      lendingFacts: this.lendingFacts,
+      lendingFacts: {
+        strings: this.lendingFacts.strings,
+        records: this.lendingFacts.records,
+        producers: this.lendingFacts.producers,
+      },
       constantCallbacks: this.constantCallbacks,
       inlineHintClosures: this.inlineHintClosures,
       receiverReaders: this.receiverReaders.cloneForWorker(),
@@ -4983,7 +5079,16 @@ export class LlEmitter {
     this.lastSymbolRenames =
       symbolRenames !== undefined && symbolRenames.size > 0 ? symbolRenames : null;
     const tAlign0 = timing ? performance.now() : 0;
-    const aligned = alignFunctionEntries(folded);
+    let skipAlign: boolean[] | undefined;
+    if (this.rawModuleParts !== null && this.preAlignedPartIndices.length > 0) {
+      skipAlign = new Array<boolean>(folded.length).fill(false);
+      const raw = this.rawModuleParts;
+      for (let i = 0; i < this.preAlignedPartIndices.length; i++) {
+        const idx = this.preAlignedPartIndices[i]!;
+        if (idx < folded.length && folded[idx] === raw[idx]) skipAlign[idx] = true;
+      }
+    }
+    const aligned = alignFunctionEntries(folded, skipAlign);
     if (timing) {
       const tAlign1 = performance.now();
       console.error(
@@ -5317,6 +5422,52 @@ export class LlEmitter {
     this.scannedFnMentions.set(fnName, { parks, mentions: [...mentions] });
   }
 
+  /** Records all `@sc_f_*` owned-entry symbol names referenced in `text`
+   * without regex allocation so cached/worker runs skip scanning 100 MB of
+   * function bodies in `emitModuleParts`. */
+  recordFunctionOwnedRefs(text: string): void {
+    let at = text.indexOf("@sc_f_");
+    if (at < 0) return;
+    const len = text.length;
+    for (; at >= 0;) {
+      let end = at + 6;
+      while (end < len) {
+        const c = text.charCodeAt(end);
+        if (
+          (c >= 48 && c <= 57) ||
+          (c >= 65 && c <= 90) ||
+          (c >= 97 && c <= 122) ||
+          c === 95 ||
+          c === 46 ||
+          c === 45
+        ) {
+          end++;
+        } else {
+          break;
+        }
+      }
+      if (end > at + 6) this.scannedOwnedRefs.add(text.slice(at + 1, end));
+      at = text.indexOf("@sc_f_", end);
+    }
+  }
+
+  /** Records whether `text` exceeds the inline release budget so clean
+   * functions skip the post-emit `limitInlineReleases` scan in O(1). */
+  recordFunctionReleaseBurst(fnName: string, text: string): void {
+    if (hasInlineReleaseBurst(text, this.rcMode)) this.fnHasReleaseBurst.add(fnName);
+  }
+
+  /** Synchronizes stackless async state onto a forked helper emitter used by
+   * `StacklessEmitCacheSession`. */
+  setStacklessState(
+    inlineAwaitable: ReadonlySet<string>,
+    stacklessAsync: ReadonlySet<string>,
+  ): void {
+    this.inlineAwaitable = inlineAwaitable as Set<string>;
+    this.stacklessAsync.clear();
+    for (const name of stacklessAsync) this.stacklessAsync.add(name);
+  }
+
   /** Visit ordinary and borrowed mentions in text order, stopping when the visitor says true. */
   someMentionedFunction(text: string, visit: (callee: string) => boolean): boolean {
     if (this.mangledFunctions === null) {
@@ -5479,6 +5630,14 @@ export class LlEmitter {
       checking = fn.name;
       return !this.someMentionedFunction(text, mentionsParkingCallee);
     };
+    const cacheDir = this.targetOptions.emitCacheDir;
+    const cacheSession =
+      cacheDir !== undefined && cacheDir !== "" && this.emitCacheFnKeys !== null
+        ? new StacklessEmitCacheSession(this, cacheDir, this.emitCacheFnKeys, this.inlineAwaitable)
+        : null;
+    const qualifiesCoro = (fn: IrFunction, text: string): boolean =>
+      qualifies(fn, text, COROUTINE_SUSPENDS);
+
     this.mod.functions.forEach((fn, index) => {
       if (fn.async !== true) return;
       // Worker executables keep their generators' fibers; their async
@@ -5490,10 +5649,14 @@ export class LlEmitter {
       if (fn.generator !== undefined) fiberText = fiberText.replace(YIELD_SUSPENSIONS, "");
       if (!qualifies(fn, fiberText, SUSPENDS)) return;
       this.stacklessAsync.add(fn.name);
-      const coroText = this.emitFunction(fn);
-      if (!qualifies(fn, coroText, COROUTINE_SUSPENDS)) {
-        this.stacklessAsync.delete(fn.name);
-        return;
+      let coroText: string | undefined = cacheSession?.emitOrLoad(fn, index, qualifiesCoro);
+      if (coroText === undefined) {
+        coroText = this.emitFunction(fn);
+        if (!qualifies(fn, coroText, COROUTINE_SUSPENDS)) {
+          this.stacklessAsync.delete(fn.name);
+          return;
+        }
+        this.recordFunctionReleaseBurst(fn.name, coroText);
       }
       // A spilled module keeps the coroutine body on disk with the rest.
       onReplace?.(coroText);
@@ -9562,16 +9725,10 @@ export class LlEmitter {
   emitFunction(fn: IrFunction): string {
     try {
       const sitesBefore =
-        this.jsIcSiteCount +
-        this.jsGroupCount +
-        this.dynReadIcSites +
-        this.speculativeLoopSites;
+        this.jsIcSiteCount + this.jsGroupCount + this.dynReadIcSites + this.speculativeLoopSites;
       let text = emitFunction(this, fn);
       if (
-        this.jsIcSiteCount +
-          this.jsGroupCount +
-          this.dynReadIcSites +
-          this.speculativeLoopSites !==
+        this.jsIcSiteCount + this.jsGroupCount + this.dynReadIcSites + this.speculativeLoopSites !==
         sitesBefore
       ) {
         this.fnHasSite.add(fn.name);
@@ -9677,6 +9834,8 @@ export class LlEmitter {
       directAwaitCallees: [...this.directAwaitCallees],
       inlineAwaitCallees: [...this.inlineAwaitCallees],
       fnHasSite: [...this.fnHasSite],
+      ownedRefs: [...this.scannedOwnedRefs],
+      fnHasReleaseBurst: [...this.fnHasReleaseBurst],
       fnParkingScan: [...this.scannedFnMentions.entries()].map(([fn, info]) => ({
         fn,
         parks: info.parks,
@@ -9730,6 +9889,15 @@ export class LlEmitter {
     if (chunk.fnHasSite !== undefined) {
       for (const name of chunk.fnHasSite) this.fnHasSite.add(name);
     }
+    if (chunk.ownedRefs !== undefined) {
+      for (let i = 0; i < chunk.ownedRefs.length; i++)
+        this.scannedOwnedRefs.add(chunk.ownedRefs[i]!);
+    }
+    if (chunk.fnHasReleaseBurst !== undefined) {
+      for (let i = 0; i < chunk.fnHasReleaseBurst.length; i++) {
+        this.fnHasReleaseBurst.add(chunk.fnHasReleaseBurst[i]!);
+      }
+    }
     if (chunk.fnParkingScan !== undefined) {
       for (let i = 0; i < chunk.fnParkingScan.length; i++) {
         const entry = chunk.fnParkingScan[i]!;
@@ -9745,9 +9913,10 @@ export class LlEmitter {
     return fn;
   }
 
-  /** Adds a content-named constant a chunk interned. Its symbol is this
-   * emitter's own: a digest collision retries in first-use order, which a
-   * chunk alone does not know. */
+  /** Adds a content-named constant a chunk interned. Its symbol is already
+   * content-addressed (`sc_lit_<hash>`, `sc_cs_<hash>`, etc.), so when the
+   * symbol is not yet claimed in this emitter we adopt it in O(1) without
+   * recomputing SHA-256; only a collision falls back to `contentSymbol`. */
   private addContentEntry<V extends { sym: string }>(
     into: Map<string, V>,
     key: string,
@@ -9757,7 +9926,12 @@ export class LlEmitter {
   ): V {
     let own = into.get(key);
     if (own === undefined) {
-      own = { ...entry, sym: this.contentSymbol(prefix, key) };
+      if (!this.contentSymbols.has(entry.sym)) {
+        this.contentSymbols.add(entry.sym);
+        own = entry;
+      } else {
+        own = { ...entry, sym: this.contentSymbol(prefix, key) };
+      }
       into.set(key, own);
     }
     if (own.sym !== entry.sym) names.set(entry.sym, own.sym);
@@ -9777,7 +9951,12 @@ export class LlEmitter {
   ): string {
     let own = into.get(key);
     if (own === undefined) {
-      own = this.contentSymbol(prefix, key);
+      if (!this.contentSymbols.has(name)) {
+        this.contentSymbols.add(name);
+        own = name;
+      } else {
+        own = this.contentSymbol(prefix, key);
+      }
       into.set(key, own);
     }
     if (own !== name)
@@ -9856,7 +10035,13 @@ export class LlEmitter {
       case "imageData": {
         let own = this.imageDataSyms.get(key);
         if (own === undefined) {
-          own = this.contentSymbol("sc_data_", key);
+          const sym = value as string;
+          if (!this.contentSymbols.has(sym)) {
+            this.contentSymbols.add(sym);
+            own = sym;
+          } else {
+            own = this.contentSymbol("sc_data_", key);
+          }
           this.imageDataSyms.set(key, own);
         }
         if (own !== value) names.set(value as string, own);
@@ -9866,7 +10051,13 @@ export class LlEmitter {
       case "mapOps": {
         let own = this.mapOpsConsts.get(key);
         if (own === undefined) {
-          own = this.contentSymbol("sc_map_ops_", key);
+          const sym = value as string;
+          if (!this.contentSymbols.has(sym)) {
+            this.contentSymbols.add(sym);
+            own = sym;
+          } else {
+            own = this.contentSymbol("sc_map_ops_", key);
+          }
           this.mapOpsConsts.set(key, own);
         }
         if (own !== value) names.set(value as string, own);
@@ -9876,7 +10067,13 @@ export class LlEmitter {
       case "methodIdSlot": {
         let own = this.methodIdSlots.get(key);
         if (own === undefined) {
-          own = this.contentSymbol("sc_mid_", key);
+          const sym = value as string;
+          if (!this.contentSymbols.has(sym)) {
+            this.contentSymbols.add(sym);
+            own = sym;
+          } else {
+            own = this.contentSymbol("sc_mid_", key);
+          }
           this.methodIdSlots.set(key, own);
         }
         if (own !== value) names.set(value as string, own);
@@ -9898,7 +10095,13 @@ export class LlEmitter {
       case "unit": {
         let own = this.unitInstances.get(key);
         if (own === undefined) {
-          own = this.contentSymbol("sc_unit_", key);
+          const sym = value as string;
+          if (!this.contentSymbols.has(sym)) {
+            this.contentSymbols.add(sym);
+            own = sym;
+          } else {
+            own = this.contentSymbol("sc_unit_", key);
+          }
           this.unitInstances.set(key, own);
         }
         if (own !== value) names.set(value as string, own);
@@ -9935,24 +10138,12 @@ export class LlEmitter {
         return;
       }
       case "regex": {
-        const own = this.addContentEntry(
-          this.regexInstances,
-          key,
-          value as never,
-          "sc_re_",
-          names,
-        );
+        const own = this.addContentEntry(this.regexInstances, key, value as never, "sc_re_", names);
         this.journal?.entry("regex", key, own);
         return;
       }
       case "regexReplacer": {
-        const own = this.addContentEntry(
-          this.regexReplacers,
-          key,
-          value as never,
-          "sc_rr_",
-          names,
-        );
+        const own = this.addContentEntry(this.regexReplacers, key, value as never, "sc_rr_", names);
         this.journal?.entry("regexReplacer", key, own);
         return;
       }
@@ -10047,6 +10238,8 @@ export class LlEmitter {
     this.directAwaitCallees.clear();
     this.inlineAwaitCallees.clear();
     this.fnHasSite.clear();
+    this.scannedOwnedRefs.clear();
+    this.fnHasReleaseBurst.clear();
     this.scannedFnMentions.clear();
     this.fnDefText.clear();
     this.jsIcSiteCount = 0;
@@ -10117,8 +10310,7 @@ export class LlEmitter {
     readonly jsonSourceTaint: JsonSourceTaint;
     readonly multiWriterGlobals: ReadonlySet<string>;
   } {
-    const taint =
-      this.jsonSourceTaint ?? (this.jsonSourceTaint = computeJsonSourceTaint(this.mod));
+    const taint = this.jsonSourceTaint ?? (this.jsonSourceTaint = computeJsonSourceTaint(this.mod));
     const writers = this.globalWriters ?? (this.globalWriters = this.computeGlobalWritersMap());
     const multiWriterGlobals = new Set<string>();
     for (const [id, fns] of writers) {
@@ -10276,7 +10468,7 @@ export class LlEmitter {
         this.scopes = savedScopes;
         this.frames = savedFrames;
       }
-      return `define internal ${ret} @${symbol}(${params.join(", ")}) ${FN_ATTRS} {\n${B.render()}\n}`;
+      return `define internal ${ret} @${symbol}(${params.join(", ")}) align ${FUNCTION_ENTRY_ALIGNMENT} ${FN_ATTRS} {\n${B.render()}\n}`;
     }
     fn.params.forEach((param, index) => {
       const type = param.byRef !== undefined ? "ptr" : this.llType(param.type);
@@ -10327,7 +10519,7 @@ export class LlEmitter {
         this.scopes = savedScopes;
         this.frames = savedFrames;
       }
-      return `define internal ptr @${symbol}(${params.join(", ")}) ${FN_ATTRS} {\n${B.render()}\n}`;
+      return `define internal ptr @${symbol}(${params.join(", ")}) align ${FUNCTION_ENTRY_ALIGNMENT} ${FN_ATTRS} {\n${B.render()}\n}`;
     }
     if (abi.recordUnion !== undefined) {
       // Box the unboxed register struct for indirect/exported/ordinary ABI callers.
@@ -10362,7 +10554,7 @@ export class LlEmitter {
         this.scopes = savedScopes;
         this.frames = savedFrames;
       }
-      return `define internal ptr @${symbol}(${params.join(", ")}) ${FN_ATTRS} {\n${B.render()}\n}`;
+      return `define internal ptr @${symbol}(${params.join(", ")}) align ${FUNCTION_ENTRY_ALIGNMENT} ${FN_ATTRS} {\n${B.render()}\n}`;
     }
     const callRet = abi.result ? "i32" : abi.uint64Result ? "i64" : ret;
     const call = `call ${callRet} ${entry}`;
@@ -10377,7 +10569,7 @@ export class LlEmitter {
         `  ret ptr %b`,
       );
     } else lines.push(`  %r = ${call}`, `  ret ${ret} %r`);
-    return `define internal ${ret} @${symbol}(${params.join(", ")}) ${FN_ATTRS} {\nentry:\n${lines.join("\n")}\n}`;
+    return `define internal ${ret} @${symbol}(${params.join(", ")}) align ${FUNCTION_ENTRY_ALIGNMENT} ${FN_ATTRS} {\nentry:\n${lines.join("\n")}\n}`;
   }
 
   /** The SCALAR_UNION_RESULT pair of a `%ScrUnion` box of `type`. */
@@ -10571,7 +10763,7 @@ export class LlEmitter {
       kept.size > 0 ? `${mangleBorrowedFunction(fn.name)}.virtual` : mangleFunction(fn.name);
     if (unwinding) this.declare(`declare i32 @__gcc_personality_v0(...)`);
     const personality = unwinding ? ` ${UNWIND_PERSONALITY}` : "";
-    return `define internal ${ret} @${symbol}(${params.join(", ")}) ${FN_ATTRS}${personality} {\n${B.render()}\n}`;
+    return `define internal ${ret} @${symbol}(${params.join(", ")}) align ${FUNCTION_ENTRY_ALIGNMENT} ${FN_ATTRS}${personality} {\n${B.render()}\n}`;
   }
   canBorrowCallArgument(value: IrExpr): boolean {
     return canBorrowCallArgument(this, value);

@@ -42,7 +42,12 @@ import {
   type IrUnionDef,
 } from "../../ir/ir.js";
 import type { Int32Slots } from "../../ir/int32-slots.js";
-import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "../../ir/node-index.js";
+import {
+  eachNodeOfKinds,
+  type IrKindScan,
+  type IrNodeIndex,
+  type IrNodeKind,
+} from "../../ir/node-index.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "../../ir/traverse.js";
 import { mangleLocal, mangleRecordNew } from "../mangle.js";
 import type { PublishedTypes } from "../publication.js";
@@ -60,6 +65,7 @@ const MAX_BOOL_BITS = 32;
 const MAX_PTR_LANES = 4;
 const MAX_TOTAL_SLOTS = 8;
 const CALL_OR_CLOSURE_KINDS: readonly IrNodeKind[] = ["closure", "call"];
+const TRY_CATCH_KINDS: readonly IrNodeKind[] = ["tryCatch"];
 
 export interface RecordUnionFieldLoc {
   readonly name: string;
@@ -182,7 +188,12 @@ export function buildRecordUnionLayout(
     }
     recordArmCount++;
 
-    const ordered: { name: string; type: IrType; kind: RecordUnionFieldLoc["kind"]; constStr?: string }[] = [];
+    const ordered: {
+      name: string;
+      type: IrType;
+      kind: RecordUnionFieldLoc["kind"];
+      constStr?: string;
+    }[] = [];
     let bools = 0;
     let scalar64 = 0;
     let ptrs = 0;
@@ -367,8 +378,24 @@ export function isFreshRecordUnionExpr(
     }
     case "ternary":
       return (
-        isFreshRecordUnionExpr(expr.then, layout, recordsById, producers, unboxedLocals, unboxedParams, freshReturnableParams) &&
-        isFreshRecordUnionExpr(expr.else_, layout, recordsById, producers, unboxedLocals, unboxedParams, freshReturnableParams)
+        isFreshRecordUnionExpr(
+          expr.then,
+          layout,
+          recordsById,
+          producers,
+          unboxedLocals,
+          unboxedParams,
+          freshReturnableParams,
+        ) &&
+        isFreshRecordUnionExpr(
+          expr.else_,
+          layout,
+          recordsById,
+          producers,
+          unboxedLocals,
+          unboxedParams,
+          freshReturnableParams,
+        )
       );
     case "call":
       return producers.get(expr.callee)?.unionId === layout.unionId;
@@ -740,7 +767,18 @@ export function findUnboxedRecordUnionLocals(
   return { locals, written };
 }
 
-function hasFinally(fn: IrFunction): boolean {
+function hasFinally(fn: IrFunction, tryCatchScan?: IrKindScan): boolean {
+  if (tryCatchScan !== undefined) {
+    let found = false;
+    eachNodeOfKinds(fn, tryCatchScan, (node) => {
+      if (node.kind === "tryCatch" && node.finallyBody !== null) {
+        found = true;
+        return false;
+      }
+      return true;
+    });
+    return found;
+  }
   let found = false;
   everyStmtList(fn.body, {
     expr: () => true,
@@ -799,14 +837,10 @@ export function attachRecordUnionAbis(
   const producers = new Map<string, RecordUnionLayout>();
   const paramConsumers = new Map<string, (RecordUnionLayout | null)[]>();
   const paramFns: IrFunction[] = [];
+  const tryCatchScan = nodes?.scan(TRY_CATCH_KINDS);
 
   for (const fn of mod.functions) {
-    if (
-      fn.async ||
-      fn.generator ||
-      fn.captures !== undefined ||
-      fn.classCaptures !== undefined
-    ) {
+    if (fn.async || fn.generator || fn.captures !== undefined || fn.classCaptures !== undefined) {
       continue;
     }
     const isCalled = int32Slots.called.has(fn.name);
@@ -849,7 +883,7 @@ export function attachRecordUnionAbis(
     if (existing?.union || existing?.result || existing?.uint64Result) continue;
     const layout = layouts.get(fn.returnType.unionId);
     if (!layout) continue;
-    if (layout.hasPtrs && hasFinally(fn)) continue;
+    if (layout.hasPtrs && hasFinally(fn, tryCatchScan)) continue;
     candidates.push({ fn, layout });
     producers.set(fn.name, layout);
   }
@@ -956,7 +990,15 @@ export function attachRecordUnionAbis(
             returns++;
             return (
               s.value !== null &&
-              isFreshRecordUnionExpr(s.value, retLayout, recordsById, producers, freshLocals, paramMap, freshRet)
+              isFreshRecordUnionExpr(
+                s.value,
+                retLayout,
+                recordsById,
+                producers,
+                freshLocals,
+                paramMap,
+                freshRet,
+              )
             );
           },
         });
@@ -1368,7 +1410,9 @@ export function unboxRecordUnion(
         }
         if (maskVal !== null) {
           const next = B.tmp();
-          B.line(`${next} = insertvalue ${layout.llType} ${agg}, i32 ${maskVal}, ${layout.boolsIndex}`);
+          B.line(
+            `${next} = insertvalue ${layout.llType} ${agg}, i32 ${maskVal}, ${layout.boolsIndex}`,
+          );
           agg = next;
         }
       }

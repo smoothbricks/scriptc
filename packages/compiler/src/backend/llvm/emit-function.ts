@@ -28,6 +28,7 @@ import { planJsGroups } from "../../ir/js-groups.js";
 import { COLUMN_LOAN_SUFFIX } from "./region-groups.js";
 import { jsImmediates } from "./jsval.js";
 import { textOfPart } from "../../text-parts.js";
+import { FUNCTION_ENTRY_ALIGNMENT } from "./function-alignment.js";
 import { BlockBuilder } from "./blocks.js";
 import { emitCoroFrameAlloc, emitCoroFrameFree } from "./alloc.js";
 import { findSplitStreams, type IndexedSplitLoop, type StringSplit } from "./split-loops.js";
@@ -542,10 +543,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       eachNodeOfKinds(fn, reassignScan, (node, isStmt) => {
         if (!isStmt) {
           const e = node as IrExpr;
-          if (
-            (e.kind === "assignExpr" || e.kind === "incDec") &&
-            currentParameters.has(e.localId)
-          )
+          if ((e.kind === "assignExpr" || e.kind === "incDec") && currentParameters.has(e.localId))
             reassignedParams.add(e.localId);
         } else {
           const s = node as IrStmt;
@@ -2008,7 +2006,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     emitter.declare(`declare i32 @__gcc_personality_v0(...)`);
     emitter.declare(UNWIND_RESUME_DECLARATION);
   }
-  let body = `define internal ${ret} @${symbol}${int32Abi ? INT32_ABI_SUFFIX : ""}(${params.join(", ")}) ${attrs}${personality}${debug} { ; ${llvmCommentText(fn.name)}\n${B.render()}\n}`;
+  let body = `define internal ${ret} @${symbol}${int32Abi ? INT32_ABI_SUFFIX : ""}(${params.join(", ")}) align ${FUNCTION_ENTRY_ALIGNMENT} ${attrs}${personality}${debug} { ; ${llvmCommentText(fn.name)}\n${B.render()}\n}`;
   if (int32Abi) body += "\n" + emitter.emitInt32AbiWrapper(fn, symbol, int32Abi);
   if (emitter.keepExports && emitter.exportedFunctions.has(fn.name)) {
     let entry: (sym: string) => string;
@@ -2154,7 +2152,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         );
       }
       entry = (sym) =>
-        `\ndefine ${extRet} @${sym}(${extParams.join(", ")}) ${FN_ATTRS}${wasmExportAttr(fn.name)} {\nentry:\n${lines.join("\n")}\n}`;
+        `\ndefine ${extRet} @${sym}(${extParams.join(", ")}) align ${FUNCTION_ENTRY_ALIGNMENT} ${FN_ATTRS}${wasmExportAttr(fn.name)} {\nentry:\n${lines.join("\n")}\n}`;
     } else {
       const targetSym = `${symbol}${int32Abi ? INT32_ABI_SUFFIX : ""}`;
       const { lines, block } = lend(
@@ -2229,7 +2227,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         );
       }
       entry = (sym) =>
-        `\ndefine ${extRet} @${sym}(${extParams.join(", ")}) ${FN_ATTRS}${wasmExportAttr(fn.name)} {\nentry:\n${lines.join("\n")}\n}`;
+        `\ndefine ${extRet} @${sym}(${extParams.join(", ")}) align ${FUNCTION_ENTRY_ALIGNMENT} ${FN_ATTRS}${wasmExportAttr(fn.name)} {\nentry:\n${lines.join("\n")}\n}`;
     }
     body += entry(extSym);
     // The loan name exists only on an object whose own lowering proved that
@@ -2342,7 +2340,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         }
         intoLines.push(`  ret void`);
       }
-      body += `\ndefine void @"${fn.name}${EXPORT_INTO_SUFFIX}"(${intoExtParams.join(", ")}) ${FN_ATTRS} {\nentry:\n${intoLines.join("\n")}\n}`;
+      body += `\ndefine void @"${fn.name}${EXPORT_INTO_SUFFIX}"(${intoExtParams.join(", ")}) align ${FUNCTION_ENTRY_ALIGNMENT} ${FN_ATTRS} {\nentry:\n${intoLines.join("\n")}\n}`;
     } else if (
       emitter.exportIntoFunctions.has(fn.name) &&
       fn.returnType.kind === "union" &&
@@ -2368,7 +2366,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     const returned =
       fn.returnType.kind === "object" ? emitter.classMeta.get(fn.returnType.className) : undefined;
     if (returned !== undefined && returned.def.runtime !== true)
-      body += `\ndefine void @"${fn.name}.retire"(ptr %instance) ${FN_ATTRS} {\nentry:\n  call void ${releaseSym(emitter.shapeHost, fn.returnType)}(ptr %instance)\n  ret void\n}`;
+      body += `\ndefine void @"${fn.name}.retire"(ptr %instance) align ${FUNCTION_ENTRY_ALIGNMENT} ${FN_ATTRS} {\nentry:\n  call void ${releaseSym(emitter.shapeHost, fn.returnType)}(ptr %instance)\n  ret void\n}`;
   }
   if (emitter.integerClones.members.has(fn.name)) {
     const cloneHost = emitter.integerCloneHost();
@@ -2509,7 +2507,7 @@ function emitRecordUnionExportInto(
     emitter.scopes = savedScopes;
     emitter.frames = savedFrames;
   }
-  return `\ndefine void @"${fn.name}${EXPORT_INTO_SUFFIX}"(${[...extParams, "ptr %dst"].join(", ")}) ${FN_ATTRS} {\n${B.render()}\n}`;
+  return `\ndefine void @"${fn.name}${EXPORT_INTO_SUFFIX}"(${[...extParams, "ptr %dst"].join(", ")}) align ${FUNCTION_ENTRY_ALIGNMENT} ${FN_ATTRS} {\n${B.render()}\n}`;
 }
 
 /** Per-generator-function machinery — the async scaffolding's lazy
@@ -3195,46 +3193,100 @@ export function parkingFunctions(emitter: LlEmitter): Set<string> | null {
   if (hasTestSubDecl) {
     for (const part of emitter.fnDefText.values()) if (testSub(textOfPart(part))) return null;
   }
-  // Reverse mention edges, then propagate "may park" to every mentioner. Each
-  // function's text is decoded and scanned ONCE for both suspension calls and
-  // module-function mentions.
-  const mentionedBy = new Map<string, Set<string>>();
-  const parks = new Set<string>();
-  const work: string[] = [];
+  // Reverse mention edges stored in compact CSR Int32Arrays, then propagate
+  // "may park" to every mentioner. Each function's text is decoded and scanned
+  // ONCE for both suspension calls and module-function mentions.
+  const fnCount = emitter.fnDefText.size;
+  const idByName = new Map<string, number>();
+  const namesById: string[] = new Array<string>(fnCount);
+  let nextId = 0;
+  for (const name of emitter.fnDefText.keys()) {
+    idByName.set(name, nextId);
+    namesById[nextId] = name;
+    nextId++;
+  }
+  const parksBits = new Uint8Array(fnCount);
+  const work = new Int32Array(fnCount);
+  let workTail = 0;
+  const inDegree = new Int32Array(fnCount);
+  let edgeCap = Math.max(64, fnCount * 2);
+  let edgeCallee = new Int32Array(edgeCap);
+  let edgeCaller = new Int32Array(edgeCap);
+  let edgeCount = 0;
+  const seenStamp = new Int32Array(fnCount);
+  seenStamp.fill(-1);
 
-  let caller = "";
-  const collectMention = (callee: string): void => {
-    if (callee === caller) return;
-    let callers = mentionedBy.get(callee);
-    if (callers === undefined) mentionedBy.set(callee, (callers = new Set()));
-    callers.add(caller);
+  let callerId = 0;
+  const pushEdge = (calleeId: number): void => {
+    if (calleeId === callerId || seenStamp[calleeId] === callerId) return;
+    seenStamp[calleeId] = callerId;
+    if (edgeCount === edgeCap) {
+      edgeCap *= 2;
+      const nextCallee = new Int32Array(edgeCap);
+      nextCallee.set(edgeCallee);
+      edgeCallee = nextCallee;
+      const nextCaller = new Int32Array(edgeCap);
+      nextCaller.set(edgeCaller);
+      edgeCaller = nextCaller;
+    }
+    edgeCallee[edgeCount] = calleeId;
+    edgeCaller[edgeCount] = callerId;
+    edgeCount++;
+    inDegree[calleeId] = inDegree[calleeId]! + 1;
   };
+  const collectMention = (callee: string): void => {
+    const calleeId = idByName.get(callee);
+    if (calleeId !== undefined) pushEdge(calleeId);
+  };
+
   for (const [name, part] of emitter.fnDefText) {
-    caller = name;
+    callerId = idByName.get(name)!;
     const pre = emitter.scannedFnMentions.get(name);
     if (pre !== undefined) {
       const mentions = pre.mentions;
-      for (let i = 0; i < mentions.length; i++) collectMention(mentions[i]!);
-      if (pre.parks) {
-        parks.add(name);
-        work.push(name);
+      for (let i = 0; i < mentions.length; i++) {
+        const calleeId = idByName.get(mentions[i]!);
+        if (calleeId !== undefined) pushEdge(calleeId);
+      }
+      if (pre.parks && parksBits[callerId] === 0) {
+        parksBits[callerId] = 1;
+        work[workTail++] = callerId;
       }
       continue;
     }
     const text = textOfPart(part);
     if (emitter.scanFunctionMentionsAndSuspension(text, collectMention)) {
-      parks.add(name);
-      work.push(name);
+      if (parksBits[callerId] === 0) {
+        parksBits[callerId] = 1;
+        work[workTail++] = callerId;
+      }
     }
   }
-  while (work.length > 0) {
-    const callers = mentionedBy.get(work.pop()!);
-    if (callers === undefined) continue;
-    for (const caller of callers) {
-      if (parks.has(caller)) continue;
-      parks.add(caller);
-      work.push(caller);
+  const offsets = new Int32Array(fnCount + 1);
+  for (let i = 0; i < fnCount; i++) offsets[i + 1] = offsets[i]! + inDegree[i]!;
+  const adj = new Int32Array(edgeCount);
+  const cursor = new Int32Array(fnCount);
+  cursor.set(offsets.subarray(0, fnCount));
+  for (let i = 0; i < edgeCount; i++) {
+    const callee = edgeCallee[i]!;
+    const pos = cursor[callee]!;
+    adj[pos] = edgeCaller[i]!;
+    cursor[callee] = pos + 1;
+  }
+  for (let head = 0; head < workTail; head++) {
+    const callee = work[head]!;
+    const start = offsets[callee]!;
+    const end = offsets[callee + 1]!;
+    for (let i = start; i < end; i++) {
+      const caller = adj[i]!;
+      if (parksBits[caller] !== 0) continue;
+      parksBits[caller] = 1;
+      work[workTail++] = caller;
     }
+  }
+  const parks = new Set<string>();
+  for (let i = 0; i < fnCount; i++) {
+    if (parksBits[i] !== 0) parks.add(namesById[i]!);
   }
   return parks;
 }

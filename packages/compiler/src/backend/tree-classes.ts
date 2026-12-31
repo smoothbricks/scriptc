@@ -162,22 +162,26 @@ export function planTreeClasses(mod: IrModule, facts: TreeClassFacts): TreeClass
       if (facts.borrowed.get(`%${name}.constructor`)?.has(0) !== true)
         reject("its constructor body owns this");
     }
+    if (reasons.length > 0) {
+      finish();
+      continue;
+    }
 
     // ── Analysis A: every type in the module that mentions the class ────
     for (const slot of mentioned().slots.get(name) ?? []) {
       const shape = treeShape(slot.type, name, unions);
       if (shape === null) {
         reject(
-          `${slot.where} holds it in a type that is neither the class nor null, undefined or it`,
+          `${slotWhere(slot)} holds it in a type that is neither the class nor null, undefined or it`,
         );
         continue;
       }
       if (shape === "nullable" && traced.unions.has(unionIdOf(slot.type))) {
-        reject(`${slot.where} boxes it in a union that can reach a cycle`);
+        reject(`${slotWhere(slot)} boxes it in a union that can reach a cycle`);
         continue;
       }
       if (!treeSlot(slot, name))
-        reject(`${slot.where} lets a reference escape the tree discipline`);
+        reject(`${slotWhere(slot)} lets a reference escape the tree discipline`);
     }
     if (reasons.length > 0) {
       finish();
@@ -205,13 +209,20 @@ export function planTreeClasses(mod: IrModule, facts: TreeClassFacts): TreeClass
 }
 
 /** The position a type occupies in the module. Only the slots in
- * `treeSlot` may mention a tree class. */
+ * `treeSlot` may mention a tree class. `where` parts stay unjoined until a
+ * rejection actually formats a diagnostic message. */
 interface TypeSlot {
   type: IrType;
-  where: string;
+  subject: string;
+  role: string;
+  detail: string;
   slot: "expr" | "classField" | "recordField" | "global" | "param" | "local" | "result" | "capture";
   /** The class declaring a classField slot. */
   owner?: string;
+}
+
+function slotWhere(slot: TypeSlot): string {
+  return slot.subject + slot.role + slot.detail;
 }
 
 function treeSlot(slot: TypeSlot, name: string): boolean {
@@ -893,14 +904,14 @@ function indexMentions(
   const slots = new Map<string, TypeSlot[]>();
   const functions = new Map<string, IrFunction[]>();
   let holder: IrFunction | null = null;
-  // `where` arrives in parts and is joined only for a slot that mentions a
-  // class: most of a module's slots are expressions that mention none.
+  // `where` parts stay unjoined until a class is actually rejected.
   const add: AddSlot = (type, subject, role, detail, slot, owner) => {
     const names = classes.of(type);
     if (names.size === 0) return;
-    const where = subject + role + detail;
     const entry: TypeSlot =
-      owner === undefined ? { type, where, slot } : { type, where, slot, owner };
+      owner === undefined
+        ? { type, subject, role, detail, slot }
+        : { type, subject, role, detail, slot, owner };
     for (const name of names) {
       const list = slots.get(name);
       if (list === undefined) slots.set(name, [entry]);

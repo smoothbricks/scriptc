@@ -10,7 +10,12 @@ import {
 } from "../../ir/ir.js";
 import type { IrLibFn } from "../../ir/builtin-signatures.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
-import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "../../ir/node-index.js";
+import {
+  eachNodeOfKinds,
+  type IrKindScan,
+  type IrNodeIndex,
+  type IrNodeKind,
+} from "../../ir/node-index.js";
 import { borrowsMapMutationReceiver, borrowsMapReadInputs } from "./map-read-lifetimes.js";
 import { VirtualTargets } from "../../ir/virtual-targets.js";
 import { preservesRegexInputs } from "./reference-effects.js";
@@ -267,7 +272,7 @@ export class ReferenceWrites {
   /** Some function value comes from outside the module's closures. */
   private foreignFunctionValues = false;
   private current: IrFunction | null = null;
-  private currentBoxed = new Set<string>();
+  private currentBoxed: ReadonlySet<string> = EMPTY_STRING_SET;
   private currentLocals = new Set<string>();
   private currentPrivateArrays: ReadonlySet<string> = new Set();
   private constructors: ReadonlySet<string> = new Set();
@@ -322,9 +327,19 @@ export class ReferenceWrites {
     this.virtualTargets = new VirtualTargets(classes);
     const constructors = new Set(classes.map((cls) => `%${cls.name}.constructor`));
     this.constructors = constructors;
-    this.freshConstructors = [...functions.values()].every((fn) =>
-      this.onlySuperCalls(fn, constructors),
-    );
+    const callScan = nodes?.scan(CALL_KINDS);
+    if (constructors.size === 0) {
+      this.freshConstructors = true;
+    } else {
+      let fresh = true;
+      for (const fn of functions.values()) {
+        if (!this.onlySuperCalls(fn, constructors, callScan)) {
+          fresh = false;
+          break;
+        }
+      }
+      this.freshConstructors = fresh;
+    }
     // Foreign callers can pass closures absent from the module, including
     // to an export which also has known internal call sites.
     this.foreignFunctionValues = externalEntries !== undefined && externalEntries.size > 0;
@@ -360,10 +375,14 @@ export class ReferenceWrites {
 
   /** Every direct call of a constructor in `fn` is a `super` call from a
    * constructor on its own `this`. */
-  private onlySuperCalls(fn: IrFunction, constructors: ReadonlySet<string>): boolean {
+  private onlySuperCalls(
+    fn: IrFunction,
+    constructors: ReadonlySet<string>,
+    callScan?: IrKindScan,
+  ): boolean {
     const thisId = constructors.has(fn.name) ? fn.params[0]?.localId : undefined;
     let only = true;
-    eachNodeOfKinds(fn, this.nodes?.scan(CALL_KINDS), (node) => {
+    eachNodeOfKinds(fn, callScan ?? this.nodes?.scan(CALL_KINDS), (node) => {
       if (node.kind === "call" && constructors.has(node.callee)) {
         const self = node.args[0];
         if (thisId === undefined || !self || !isThisRef(self, thisId)) only = false;
@@ -407,52 +426,88 @@ export class ReferenceWrites {
       edges: Set<string>;
     }
     const nodes = new Map<string, Node>();
+    const nodeIndex = this.nodes;
+    const privateArrayInitScan = nodeIndex?.scan(PRIVATE_ARRAY_INIT_KINDS);
+    const privateArrayMutScan = nodeIndex?.scan(PRIVATE_ARRAY_MUT_KINDS);
+    const privateArrayScan = nodeIndex?.scan(PRIVATE_ARRAY_KINDS);
+
+    // Reusable state & callbacks across all functions (zero per-fn closure allocs).
+    let curNode!: Node;
+    let curThisId: string | null = null;
+    let curBoxed: ReadonlySet<string> = EMPTY_STRING_SET;
+    let curPrivates: ReadonlySet<string> = EMPTY_STRING_SET;
+    let curFn!: IrFunction;
+
+    const sink: WriteSink = {
+      add: (k) => {
+        // Interned for queries; a callee's locals are private to it.
+        const id = this.key(k);
+        if (!k.startsWith("l:")) curNode.local.add(id);
+      },
+      all: () => {
+        curNode.local.add(0);
+      },
+      call: (callee, fresh) => {
+        if (callee === ANY_FUNCTION) {
+          curNode.edges.add(ANY_FUNCTION);
+          return true;
+        }
+        if (!this.functions.has(callee)) return false;
+        curNode.edges.add(
+          fresh && this.freshConstructors && constructors.has(callee) ? `${callee}#ext` : callee,
+        );
+        return true;
+      },
+    };
+    const visitExprFlat = (e: IrExpr): void => {
+      this.nodeWrites(e, sink, curBoxed, curFn, constructors);
+      if (e.kind === "closure") this.functionValues.add(e.fnName);
+      else if (
+        e.type?.kind === "func" &&
+        !FUNCTION_MOVES.has(e.kind) &&
+        !(e.kind === "libCall" && e.fn === "error.nodeThrow")
+      )
+        this.foreignFunctionValues = true;
+    };
+    const visitStmtFlat = (s: IrStmt): void => {
+      if (curThisId !== null && s.kind === "fieldSet" && isThisRef(s.obj, curThisId)) {
+        // A store into the fresh `this`: no outside borrow can reach it.
+      } else this.stmtWrites(s, sink, curBoxed, curPrivates);
+    };
+    const fallbackExpr = (e: IrExpr): boolean => {
+      visitExprFlat(e);
+      return everyExprChild(e, fallbackExpr, fallbackStmt);
+    };
+    const fallbackStmt = (s: IrStmt): boolean => {
+      visitStmtFlat(s);
+      return everyStmtChild(s, fallbackExpr, fallbackStmt);
+    };
+
     const scan = (fn: IrFunction, external: boolean): Node => {
       const node: Node = { local: new Set(), edges: new Set() };
       if (fn.async || fn.generator) {
         node.local.add(0);
         return node;
       }
-      const thisId = external && constructors.has(fn.name) ? (fn.params[0]?.localId ?? null) : null;
-      const boxed = boxedLocals(fn);
-      const privates = privateArrays(fn, boxed, this.nodes);
-      const sink: WriteSink = {
-        add: (k) => {
-          // Interned for queries; a callee's locals are private to it.
-          const id = this.key(k);
-          if (!k.startsWith("l:")) node.local.add(id);
-        },
-        all: () => node.local.add(0),
-        call: (callee, fresh) => {
-          if (callee === ANY_FUNCTION) {
-            node.edges.add(ANY_FUNCTION);
-            return true;
-          }
-          if (!this.functions.has(callee)) return false;
-          node.edges.add(
-            fresh && this.freshConstructors && constructors.has(callee) ? `${callee}#ext` : callee,
-          );
-          return true;
-        },
-      };
-      const expr = (e: IrExpr): boolean => {
-        this.nodeWrites(e, sink, boxed, fn, constructors);
-        if (e.kind === "closure") this.functionValues.add(e.fnName);
-        else if (
-          e.type?.kind === "func" &&
-          !FUNCTION_MOVES.has(e.kind) &&
-          !(e.kind === "libCall" && e.fn === "error.nodeThrow")
-        )
-          this.foreignFunctionValues = true;
-        return everyExprChild(e, expr, stmt);
-      };
-      const stmt = (s: IrStmt): boolean => {
-        if (thisId !== null && s.kind === "fieldSet" && isThisRef(s.obj, thisId)) {
-          // A store into the fresh `this`: no outside borrow can reach it.
-        } else this.stmtWrites(s, sink, boxed, privates);
-        return everyStmtChild(s, expr, stmt);
-      };
-      fn.body.every(stmt);
+      curNode = node;
+      curFn = fn;
+      curThisId = external && constructors.has(fn.name) ? (fn.params[0]?.localId ?? null) : null;
+      curBoxed = boxedLocals(fn);
+      if (
+        nodeIndex !== undefined &&
+        (nodeIndex.lacksKinds(fn, privateArrayInitScan!) ||
+          nodeIndex.lacksKinds(fn, privateArrayMutScan!))
+      ) {
+        curPrivates = EMPTY_STRING_SET;
+      } else {
+        curPrivates = privateArrays(fn, curBoxed, nodeIndex, privateArrayScan);
+      }
+      if (
+        nodeIndex === undefined ||
+        !nodeIndex.forEachTypedNode(fn, visitStmtFlat, visitExprFlat)
+      ) {
+        fn.body.every(fallbackStmt);
+      }
       return node;
     };
     for (const fn of this.functions.values()) {
@@ -1153,6 +1208,14 @@ const PRIVATE_ARRAY_METHODS = new Set(["length", "push"]);
 const CALL_KINDS: readonly IrNodeKind[] = ["call"];
 const CALL_SITE_KINDS: readonly IrNodeKind[] = ["call", "new", "virtualCall", "closure"];
 const DEFINITION_KINDS: readonly IrNodeKind[] = ["assignExpr", "incDec", "varDecl", "assign"];
+const PRIVATE_ARRAY_INIT_KINDS: readonly IrNodeKind[] = ["arrayLit", "arrayNewLen"];
+const PRIVATE_ARRAY_MUT_KINDS: readonly IrNodeKind[] = [
+  "arraySet",
+  "arraySetUndefined",
+  "arrayDelete",
+  "arraySetLength",
+];
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 
 /** The nodes privateArrays reads. */
 const PRIVATE_ARRAY_KINDS: readonly IrNodeKind[] = [
@@ -1188,13 +1251,16 @@ function privateArrays(
   fn: IrFunction,
   boxed: ReadonlySet<string>,
   nodes: IrNodeIndex | undefined,
+  scan?: IrKindScan,
 ): ReadonlySet<string> {
-  if (fn.async || fn.generator) return new Set();
+  if (fn.async || fn.generator) return EMPTY_STRING_SET;
   const candidates = new Set<string>();
-  for (const local of fn.locals)
+  for (let i = 0; i < fn.locals.length; i++) {
+    const local = fn.locals[i]!;
     if (local.type.kind === "array" && !local.boxed && !boxed.has(local.id))
       candidates.add(local.id);
-  if (candidates.size === 0) return candidates;
+  }
+  if (candidates.size === 0) return EMPTY_STRING_SET;
   const declarations = new Map<string, number>();
   const rejected = new Set<string>();
   // Permitted positions per varRef node (lowering may share one node
@@ -1204,7 +1270,7 @@ function privateArrays(
     if (e.kind === "varRef" && candidates.has(e.localId))
       permitted.set(e, (permitted.get(e) ?? 0) + 1);
   };
-  eachNodeOfKinds(fn, nodes?.scan(PRIVATE_ARRAY_KINDS), (node) => {
+  eachNodeOfKinds(fn, scan ?? nodes?.scan(PRIVATE_ARRAY_KINDS), (node) => {
     switch (node.kind) {
       case "varRef": {
         const left = permitted.get(node) ?? 0;
@@ -1255,12 +1321,26 @@ function privateArrays(
 
 /** Locals living in boxes: declared boxed or captured from an enclosing
  * function. */
-function boxedLocals(fn: IrFunction): Set<string> {
-  const out = new Set<string>();
-  for (const local of fn.locals) if (local.boxed) out.add(local.id);
-  for (const c of fn.captures ?? []) out.add(c.localId);
-  for (const c of fn.classCaptures ?? []) out.add(c.localId);
-  return out;
+function boxedLocals(fn: IrFunction): ReadonlySet<string> {
+  let out: Set<string> | null = null;
+  for (let i = 0; i < fn.locals.length; i++) {
+    const local = fn.locals[i]!;
+    if (local.boxed) {
+      if (out === null) out = new Set();
+      out.add(local.id);
+    }
+  }
+  const caps = fn.captures;
+  if (caps !== undefined) {
+    if (out === null) out = new Set();
+    for (let i = 0; i < caps.length; i++) out.add(caps[i]!.localId);
+  }
+  const classCaps = fn.classCaptures;
+  if (classCaps !== undefined) {
+    if (out === null) out = new Set();
+    for (let i = 0; i < classCaps.length; i++) out.add(classCaps[i]!.localId);
+  }
+  return out ?? EMPTY_STRING_SET;
 }
 
 /** The closure bodies a function value can be, when it flows only from

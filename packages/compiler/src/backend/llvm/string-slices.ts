@@ -1,3 +1,5 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   type IrExpr,
   type IrFunction,
@@ -5,6 +7,7 @@ import {
   type IrStrIntrinsicMethod,
 } from "../../ir/ir.js";
 import type { IrLibFn } from "../../ir/builtin-signatures.js";
+import { IrReader, IrWriter, functionDigestCached } from "../../ir/codec.js";
 import {
   eachNodeOfKinds,
   lacksKinds,
@@ -328,6 +331,8 @@ const NO_LENDING_FACTS: LendingFacts = {
   records: new Map(),
   producers: new Map(),
 };
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const EMPTY_CONTAINERS: Map<string, RecordContainer> = new Map();
 
 interface LendingScan {
   /** Slice operands of lending consumers, excluding any node also reached
@@ -388,7 +393,7 @@ function scanLending(
   function callArgs(value: IrExpr & { kind: "call" }, stored: ReadonlySet<number> | null): void {
     scan.callees.add(value.callee);
     const strings = facts.strings.get(value.callee);
-    const recordParams = facts.records.get(value.callee);
+    const recordParams = records.size > 0 ? facts.records.get(value.callee) : undefined;
     value.args.forEach((arg, index) => {
       if (stored !== null && stored.has(index)) return;
       const kept = recordParams?.get(index);
@@ -460,6 +465,163 @@ function scanLending(
   return scan;
 }
 
+interface StringParamForward {
+  readonly paramIdx: number;
+  readonly callee: string;
+  readonly argIdx: number;
+}
+
+interface StringLendingSummary {
+  readonly escaped: readonly number[];
+  readonly forwards: readonly StringParamForward[];
+}
+
+const STRING_LENDING_MAGIC = [0x53, 0x43, 0x53, 0x4c, 1] as const; // "SCSL" v1
+const EMPTY_LENT_STRINGS: LentStringParameters = new Map();
+const stringLendingMemo = new WeakMap<IrFunction, StringLendingSummary>();
+
+function summarizeStringParamLending(fn: IrFunction): StringLendingSummary {
+  const cached = stringLendingMemo.get(fn);
+  if (cached !== undefined) return cached;
+  const paramIdxById = new Map<string, number>();
+  for (let i = 0; i < fn.params.length; i++) {
+    const p = fn.params[i]!;
+    if (p.type.kind === "string") paramIdxById.set(p.localId, i);
+  }
+  const escapedSet = new Set<number>();
+  const forwardSeen = new Set<string>();
+  const forwards: StringParamForward[] = [];
+
+  const lent = (value: IrExpr): boolean => {
+    if (value.kind === "varRef" && paramIdxById.has(value.localId)) return true;
+    return expr(value);
+  };
+  const expr = (value: IrExpr): boolean => {
+    if (value.kind === "varRef") {
+      const idx = paramIdxById.get(value.localId);
+      if (idx !== undefined) escapedSet.add(idx);
+      return true;
+    }
+    if (value.kind === "closure" || value.kind === "classRef") {
+      const caps = value.captures;
+      if (caps !== undefined) {
+        for (let i = 0; i < caps.length; i++) {
+          const idx = paramIdxById.get(caps[i]!);
+          if (idx !== undefined) escapedSet.add(idx);
+        }
+      }
+      return true;
+    }
+    if (value.kind === "call") {
+      const args = value.args;
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i]!;
+        if (arg.kind === "varRef") {
+          const pIdx = paramIdxById.get(arg.localId);
+          if (pIdx !== undefined) {
+            const key = `${pIdx}\0${value.callee}\0${i}`;
+            if (!forwardSeen.has(key)) {
+              forwardSeen.add(key);
+              forwards.push({ paramIdx: pIdx, callee: value.callee, argIdx: i });
+            }
+          }
+        } else {
+          expr(arg);
+        }
+      }
+      return true;
+    }
+    const operands = lentOperands(value, EMPTY_LENT_STRINGS);
+    if (operands.length === 0) return everyExprChild(value, expr, stmt);
+    return everyExprChild(
+      value,
+      (child) => (operands.includes(child) ? lent(child) : expr(child)),
+      stmt,
+    );
+  };
+  const stmt = (value: IrStmt): boolean => {
+    if (value.kind === "switch" && value.disc.type.kind === "string") {
+      lent(value.disc);
+      for (let i = 0; i < value.cases.length; i++) {
+        const entry = value.cases[i]!;
+        if (entry.test !== null) expr(entry.test);
+        for (let j = 0; j < entry.body.length; j++) stmt(entry.body[j]!);
+      }
+      return true;
+    }
+    return everyStmtChild(value, expr, stmt);
+  };
+  for (let i = 0; i < fn.body.length; i++) stmt(fn.body[i]!);
+  const escaped: number[] = [];
+  for (const idx of escapedSet) escaped.push(idx);
+  const summary: StringLendingSummary = { escaped, forwards };
+  stringLendingMemo.set(fn, summary);
+  return summary;
+}
+
+function readStringLendingCache(cachePath: string): Map<string, StringLendingSummary> {
+  const out = new Map<string, StringLendingSummary>();
+  if (!existsSync(cachePath)) return out;
+  try {
+    const buf = readFileSync(cachePath);
+    if (buf.length < STRING_LENDING_MAGIC.length) return out;
+    for (let i = 0; i < STRING_LENDING_MAGIC.length; i++) {
+      if (buf[i] !== STRING_LENDING_MAGIC[i]) return out;
+    }
+    const r = new IrReader(buf);
+    for (let i = 0; i < STRING_LENDING_MAGIC.length; i++) r.byte();
+    const count = r.length();
+    for (let i = 0; i < count; i++) {
+      const digest = r.str();
+      const escLen = r.length();
+      const escaped: number[] = new Array<number>(escLen);
+      for (let j = 0; j < escLen; j++) escaped[j] = r.length();
+      const fwdLen = r.length();
+      const forwards: StringParamForward[] = new Array<StringParamForward>(fwdLen);
+      for (let j = 0; j < fwdLen; j++) {
+        const paramIdx = r.length();
+        const callee = r.str();
+        const argIdx = r.length();
+        forwards[j] = { paramIdx, callee, argIdx };
+      }
+      out.set(digest, { escaped, forwards });
+    }
+    return r.done() ? out : new Map();
+  } catch {
+    return new Map();
+  }
+}
+
+function writeStringLendingCache(
+  cachePath: string,
+  cacheDir: string,
+  entries: ReadonlyMap<string, StringLendingSummary>,
+): void {
+  try {
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    const w = new IrWriter();
+    for (let i = 0; i < STRING_LENDING_MAGIC.length; i++) w.byte(STRING_LENDING_MAGIC[i]!);
+    w.length(entries.size);
+    for (const [digest, summary] of entries) {
+      w.str(digest);
+      w.length(summary.escaped.length);
+      for (let i = 0; i < summary.escaped.length; i++) w.length(summary.escaped[i]!);
+      w.length(summary.forwards.length);
+      for (let i = 0; i < summary.forwards.length; i++) {
+        const f = summary.forwards[i]!;
+        w.length(f.paramIdx);
+        w.str(f.callee);
+        w.length(f.argIdx);
+      }
+    }
+    const stage = `${cachePath}.${process.pid}.tmp`;
+    writeFileSync(stage, w.finish());
+    renameSync(stage, cachePath);
+  } catch {
+    // Cache write failure is non-fatal.
+  }
+}
+
 /** String parameters that every body reads only in lending positions,
  * including lent arguments of other such parameters: a caller may pass a
  * scratch slice to them. Start from every borrowed (unchanged) string
@@ -469,43 +631,103 @@ function scanLending(
 export function findLentStringParameters(
   functions: ReadonlyMap<string, IrFunction>,
   lifetimes: CallLifetimes,
+  emitCacheDir?: string,
 ): Map<string, Set<number>> {
+  const useDiskCache = emitCacheDir !== undefined && emitCacheDir !== "";
+  const cachePath = useDiskCache ? join(emitCacheDir, "string-lending-v1.bin") : "";
+  const diskCache = useDiskCache ? readStringLendingCache(cachePath) : null;
+  const liveEntries = useDiskCache ? new Map<string, StringLendingSummary>() : null;
+  let dirty = false;
+
   const lent = new Map<string, Set<number>>();
+  const summaries = new Map<string, StringLendingSummary>();
+
   for (const fn of functions.values()) {
     if (fn.async || fn.generator) continue;
     // Borrowed parameters are the unchanged ones nothing redeclares.
     const stable = lifetimes.borrowed.get(fn.name);
-    const indexes = new Set<number>();
-    fn.params.forEach((param, index) => {
-      if (param.type.kind === "string" && stable?.has(index)) indexes.add(index);
-    });
-    if (indexes.size > 0) lent.set(fn.name, indexes);
+    if (stable === undefined || stable.size === 0) continue;
+    let indexes: Set<number> | null = null;
+    for (let i = 0; i < fn.params.length; i++) {
+      if (fn.params[i]!.type.kind === "string" && stable.has(i)) {
+        if (indexes === null) indexes = new Set<number>();
+        indexes.add(i);
+      }
+    }
+    if (indexes === null) continue;
+
+    let summary: StringLendingSummary | undefined = stringLendingMemo.get(fn);
+    if (summary === undefined) {
+      if (diskCache !== null) {
+        const digest = functionDigestCached(fn);
+        summary = diskCache.get(digest);
+        if (summary !== undefined) {
+          stringLendingMemo.set(fn, summary);
+        } else {
+          summary = summarizeStringParamLending(fn);
+          dirty = true;
+        }
+        liveEntries!.set(digest, summary);
+      } else {
+        summary = summarizeStringParamLending(fn);
+      }
+    } else if (liveEntries !== null) {
+      const digest = functionDigestCached(fn);
+      if (!diskCache!.has(digest)) dirty = true;
+      liveEntries.set(digest, summary);
+    }
+
+    for (let i = 0; i < summary.escaped.length; i++) indexes.delete(summary.escaped[i]!);
+    if (indexes.size > 0) {
+      lent.set(fn.name, indexes);
+      summaries.set(fn.name, summary);
+    }
   }
-  const callers = new Map<string, Set<string>>();
-  const pending = new Set(lent.keys());
-  while (pending.size > 0) {
-    const name = pending.values().next().value as string;
-    pending.delete(name);
-    const indexes = lent.get(name);
-    const fn = functions.get(name);
-    if (!indexes || !fn) continue;
-    const ids = new Set([...indexes].map((index) => fn.params[index]!.localId));
-    const scan = scanLending(fn, ids, new Map(), { ...NO_LENDING_FACTS, strings: lent });
-    for (const callee of scan.callees) {
-      let set = callers.get(callee);
-      if (!set) callers.set(callee, (set = new Set()));
-      set.add(name);
+
+  // Pure graph propagation over forwarded string parameters (zero IR re-walks).
+  const reverseEdges = new Map<string, { readonly fn: string; readonly paramIdx: number }[]>();
+  const queue: { readonly fn: string; readonly paramIdx: number }[] = [];
+
+  for (const [fnName, indexes] of lent) {
+    const summary = summaries.get(fnName)!;
+    const forwards = summary.forwards;
+    for (let i = 0; i < forwards.length; i++) {
+      const f = forwards[i]!;
+      if (!indexes.has(f.paramIdx)) continue;
+      const calleeLent = lent.get(f.callee);
+      if (calleeLent === undefined || !calleeLent.has(f.argIdx)) {
+        indexes.delete(f.paramIdx);
+        queue.push({ fn: fnName, paramIdx: f.paramIdx });
+      } else {
+        const key = `${f.callee}\0${f.argIdx}`;
+        let list = reverseEdges.get(key);
+        if (list === undefined) {
+          list = [];
+          reverseEdges.set(key, list);
+        }
+        list.push({ fn: fnName, paramIdx: f.paramIdx });
+      }
     }
-    let changed = false;
-    for (const index of [...indexes]) {
-      if (!scan.invalid.has(fn.params[index]!.localId)) continue;
-      indexes.delete(index);
-      changed = true;
+    if (indexes.size === 0) lent.delete(fnName);
+  }
+
+  for (let head = 0; head < queue.length; head++) {
+    const item = queue[head]!;
+    const key = `${item.fn}\0${item.paramIdx}`;
+    const callers = reverseEdges.get(key);
+    if (callers === undefined) continue;
+    for (let i = 0; i < callers.length; i++) {
+      const caller = callers[i]!;
+      const callerSet = lent.get(caller.fn);
+      if (callerSet === undefined || !callerSet.has(caller.paramIdx)) continue;
+      callerSet.delete(caller.paramIdx);
+      if (callerSet.size === 0) lent.delete(caller.fn);
+      queue.push(caller);
     }
-    if (!changed) continue;
-    if (indexes.size === 0) lent.delete(name);
-    const affected = callers.get(name);
-    if (affected) for (const caller of affected) if (lent.has(caller)) pending.add(caller);
+  }
+
+  if (useDiskCache && dirty && liveEntries !== null) {
+    writeStringLendingCache(cachePath, emitCacheDir, liveEntries);
   }
   return lent;
 }
@@ -623,7 +845,7 @@ function findRecordContainers(
   fn: IrFunction,
   bindings: ReadonlySet<string> | undefined,
   slices: ReadonlySet<string>,
-  producers: RecordFieldProducers,
+  facts: LendingFacts,
   nodes?: IrNodeIndex,
 ): Map<string, RecordContainer> {
   const containers = new Map<string, RecordContainer>();
@@ -638,7 +860,7 @@ function findRecordContainers(
         if (!field.overflow && field.value.kind === "varRef" && slices.has(field.value.localId))
           stored.set(field.value, { field: field.name, slice: field.value.localId });
     } else if (init.kind === "call") {
-      const fields = producers.get(init.callee);
+      const fields = facts.producers.get(init.callee);
       init.args.forEach((arg, index) => {
         const field = fields?.get(index);
         if (field !== undefined && arg.kind === "varRef" && slices.has(arg.localId))
@@ -688,19 +910,17 @@ export function findScratchStringSlices(
         locals.set(stmt.localId, stmt.init);
     });
   }
-  const containers = findRecordContainers(
-    fn,
-    bindings,
-    new Set(locals.keys()),
-    facts.producers,
-    nodes,
-  );
+  const localKeys = locals.size > 0 ? new Set(locals.keys()) : EMPTY_STRING_SET;
+  const containers =
+    locals.size > 0
+      ? findRecordContainers(fn, bindings, localKeys, facts, nodes)
+      : EMPTY_CONTAINERS;
   const scan = scanLending(
     fn,
-    new Set(locals.keys()),
+    localKeys,
     locals,
     facts,
-    new Set(containers.keys()),
+    containers.size > 0 ? new Set(containers.keys()) : EMPTY_STRING_SET,
     containers,
   );
   for (const [record, container] of containers)

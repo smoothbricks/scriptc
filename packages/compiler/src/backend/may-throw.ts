@@ -1,6 +1,9 @@
 /* Cheap whole-module may-throw analysis (see computeMayThrow). Pure function
  * of the IR module; the emitter consults the result to place unwind checks. */
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { IrExpr, IrStmt, IrModule, IrType, SrcLoc } from "../ir/ir.js";
+import { IrReader, IrWriter, functionDigestCached } from "../ir/codec.js";
 import {
   isFfiCallbackParam,
   isRefCounted,
@@ -172,6 +175,9 @@ export function computeMayThrow(
     /** Precomputed bytes-header mutators from a full module when `mod` is a
      * scoped subgraph (may be supplied lazily as a thunk). */
     bytesHeaderMutators?: ReadonlySet<string> | (() => ReadonlySet<string>);
+    /** Optional emit-cache directory for persisting pure per-function local
+     * may-throw summaries across incremental builds. */
+    emitCacheDir?: string;
   } = {},
 ): {
   fns: Set<string>;
@@ -357,14 +363,53 @@ export function computeMayThrow(
     }
     return bytesHeaderMutatorsSet;
   };
+  const useLocalCache =
+    options.emitCacheDir !== undefined &&
+    options.emitCacheDir !== "" &&
+    !explain &&
+    !fallibleAlloc &&
+    endsStep === undefined &&
+    options.facts === undefined &&
+    published === null &&
+    mod.workers !== true &&
+    mod.bytesHeadersMutable !== true &&
+    mod.bytesViewsRegistry !== true &&
+    !strictProofs &&
+    !manifestHasRetainedCallback &&
+    tdzGlobals.size === 0;
+  const localCachePath = useLocalCache ? join(options.emitCacheDir!, "may-throw-v1.bin") : "";
+  const localCache = useLocalCache ? readMayThrowCache(localCachePath) : null;
+  const liveLocalCache = useLocalCache ? new Map<string, CachedLocalMayThrow>() : null;
+  let localCacheDirty = false;
   for (const fn of mod.functions) {
+    if (localCache !== null) {
+      const digest = functionDigestCached(fn);
+      const hit = localCache.get(digest);
+      if (hit !== undefined) {
+        const f: Facts = { throws: hit.throws, callees: [], callsValue: hit.callsValue };
+        for (let ci = 0; ci < hit.rawCallees.length; ci++) {
+          const callee = hit.rawCallees[ci]!;
+          if (!asyncFns.has(callee) && !genFns.has(callee)) f.callees.push(callee);
+        }
+        for (let cli = 0; cli < hit.closures.length; cli++) closureTargets.add(hit.closures[cli]!);
+        if (terminations?.polls.has(fn.name)) f.throws = true;
+        if (stackChecks?.has(fn.name)) f.throws = true;
+        facts.set(fn.name, f);
+        liveLocalCache!.set(digest, hit);
+        continue;
+      }
+    }
+    let fnLocalCacheable = localCache !== null;
+    const rawCalleesForCache: string[] | null = localCache !== null ? [] : null;
+    const closuresForCache: string[] | null = localCache !== null ? [] : null;
     const fnIsCheckFree = isCheckFree(fn.name);
     let fnHeadersMutableCache: boolean | undefined;
-    const isFnHeadersMutable = (): boolean =>
-      (fnHeadersMutableCache ??=
+    const isFnHeadersMutable = (): boolean => {
+      fnLocalCacheable = false;
+      return (fnHeadersMutableCache ??=
         mod.bytesHeadersMutable === true || getBytesHeaderMutators().has(fn.name));
-    const fnCheckFree =
-      !mod.workers && fnIsCheckFree && (strictProofs || !isFnHeadersMutable());
+    };
+    const fnCheckFree = !mod.workers && fnIsCheckFree && (strictProofs || !isFnHeadersMutable());
     const fnFacts = options.facts?.functionFor(fn) ?? null;
     const attestedAccesses =
       fnFacts !== null && options.facts !== undefined
@@ -414,6 +459,7 @@ export function computeMayThrow(
     };
     let knownUint64Locals: Set<string> | null = null;
     const getKnownUint64Locals = (): Set<string> => {
+      fnLocalCacheable = false;
       if (knownUint64Locals !== null) return knownUint64Locals;
       const declared = new Set<string>();
       for (const local of fn.locals) {
@@ -438,6 +484,7 @@ export function computeMayThrow(
     };
     let fnRanges: IntegerRanges | null = null;
     const getFnRanges = (): IntegerRanges => {
+      fnLocalCacheable = false;
       if (fnRanges !== null) return fnRanges;
       const slotFacts = options.int32Slots?.facts(fn.name);
       const params = new Map<string, IntegerRange>(slotFacts?.params ?? []);
@@ -513,8 +560,25 @@ export function computeMayThrow(
     // Capture locals carry the same flag as the declaring binding.
     // Every TDZ global counts for both reads and writes; the module's set is
     // shared by every function.
-    const tdzLocals = new Set(fn.locals.filter((l) => l.tdz).map((l) => l.id));
-    const mutableTdzLocals = new Set(fn.locals.filter((l) => l.tdz && l.mutable).map((l) => l.id));
+    let tdzLocals: ReadonlySet<string> = EMPTY_MT_SET;
+    let mutableTdzLocals: ReadonlySet<string> = EMPTY_MT_SET;
+    {
+      let tdzSet: Set<string> | null = null;
+      let mutTdzSet: Set<string> | null = null;
+      for (let li = 0; li < fn.locals.length; li++) {
+        const l = fn.locals[li]!;
+        if (l.tdz) {
+          if (tdzSet === null) tdzSet = new Set();
+          tdzSet.add(l.id);
+          if (l.mutable) {
+            if (mutTdzSet === null) mutTdzSet = new Set();
+            mutTdzSet.add(l.id);
+          }
+        }
+      }
+      if (tdzSet !== null) tdzLocals = tdzSet;
+      if (mutTdzSet !== null) mutableTdzLocals = mutTdzSet;
+    }
     const boxedLocals = fallibleAlloc
       ? new Set(fn.locals.filter((l) => l.boxed && !l.stackCell).map((l) => l.id))
       : null;
@@ -547,6 +611,7 @@ export function computeMayThrow(
           break;
         case "dynCheck":
         case "caughtCheck":
+          fnLocalCacheable = false;
           // A checked cast throws (catchably) on validation failure —
           // seeds the fixpoint exactly like a `throw` statement. A dynCheck
           // whose target holds a function (the target itself, or a member,
@@ -680,6 +745,7 @@ export function computeMayThrow(
           if (rec.mode !== "value") f.throws = true;
           break;
         case "recordKeySet": {
+          fnLocalCacheable = false;
           if (fallibleAlloc) {
             f.throws = true;
             break;
@@ -689,7 +755,8 @@ export function computeMayThrow(
           // that path throws the catchable TypeError. A SIGNATURE-FREE
           // shape's write throws on a key MISS (scr_record_key_miss).
           // Overflow shapes with typed value slots never do.
-          const shape = (mod.records ?? []).find((r) => r.id === rec.shapeId);
+          recordsById ??= new Map((mod.records ?? []).map((record) => [record.id, record]));
+          const shape = recordsById.get(rec.shapeId);
           if (
             rec.overflowOnly !== true &&
             shape &&
@@ -724,6 +791,7 @@ export function computeMayThrow(
             f.throws = true;
           break;
         case "libCall":
+          if (rec.fn.startsWith("bigint.")) fnLocalCacheable = false;
           if (
             fallibleAlloc &&
             isRefCounted(rec.type) &&
@@ -835,6 +903,7 @@ export function computeMayThrow(
           if (MAY_THROW_LIB_FNS.has(rec.fn)) f.throws = true;
           break;
         case "ffiCall":
+          fnLocalCacheable = false;
           // A native callback may run arbitrary scriptc code. With retained
           // descriptors any manifest binding may pump a previously stored
           // callback, so every FFI call is conservatively a checkpoint.
@@ -842,6 +911,7 @@ export function computeMayThrow(
             f.throws = true;
           break;
         case "bytesNew": {
+          fnLocalCacheable = false;
           if (fallibleAlloc) {
             f.throws = true;
             break;
@@ -861,6 +931,7 @@ export function computeMayThrow(
           break;
         }
         case "bytesIntrinsic": {
+          fnLocalCacheable = false;
           // Numeric DataView and Buffer read/write operations throw catchable
           // RangeErrors unless both their offset bounds are proven (covered by
           // CheckFree, and attested or locally proven under strict proofs) and,
@@ -964,16 +1035,22 @@ export function computeMayThrow(
             rec.args[0]!.args[0]!.type.elem !== "f32" &&
             rec.args[0]!.args[0]!.type.elem !== "f64" &&
             boundsDischarged(rec.args[0]!)
-          )
+          ) {
+            fnLocalCacheable = false;
             break;
+          }
+          if (rawCalleesForCache !== null && guarded === 0) rawCalleesForCache.push(callee);
           if (!asyncFns.has(callee) && !genFns.has(callee)) f.callees.push(callee);
           break;
         }
         case "new":
           if (fallibleAlloc) f.throws = true;
+          if (rawCalleesForCache !== null && guarded === 0)
+            rawCalleesForCache.push(`%${rec.className}.constructor`);
           f.callees.push(`%${rec.className}.constructor`);
           break;
         case "newValue": {
+          fnLocalCacheable = false;
           if (fallibleAlloc) f.throws = true;
           // Construction through a class VALUE reaches the static class's
           // constructor or any strict descendant's — a sound (slightly
@@ -988,6 +1065,7 @@ export function computeMayThrow(
           break;
         }
         case "virtualCall": {
+          fnLocalCacheable = false;
           // Resolve the reachable implementations in the receiver class's
           // hierarchy (falling back to all classes implementing the method
           // name only for unknown/interface receivers or runtime classes).
@@ -1006,6 +1084,7 @@ export function computeMayThrow(
           break;
         case "closure":
           if (capturedFns !== null && capturedFns.has(rec.fnName)) f.throws = true;
+          if (closuresForCache !== null) closuresForCache.push(rec.fnName);
           closureTargets.add(rec.fnName);
           break;
       }
@@ -1066,6 +1145,20 @@ export function computeMayThrow(
       return true;
     };
     fn.body.every(walkStmt);
+    if (fnLocalCacheable && liveLocalCache !== null) {
+      const digest = functionDigestCached(fn);
+      const dedupCallees =
+        rawCalleesForCache!.length > 1 ? [...new Set(rawCalleesForCache)] : rawCalleesForCache!;
+      const dedupClosures =
+        closuresForCache!.length > 1 ? [...new Set(closuresForCache)] : closuresForCache!;
+      liveLocalCache.set(digest, {
+        throws: f.throws,
+        rawCallees: dedupCallees,
+        callsValue: f.callsValue,
+        closures: dedupClosures,
+      });
+      localCacheDirty = true;
+    }
     // A worker can be terminated at any of its polls: the noncatchable
     // stop unwinds like an exception from every function that polls.
     if (terminations?.polls.has(fn.name)) {
@@ -1151,6 +1244,9 @@ export function computeMayThrow(
           );
       cls = def.base;
     }
+  }
+  if (useLocalCache && localCacheDirty && liveLocalCache !== null) {
+    writeMayThrowCache(localCachePath, options.emitCacheDir!, liveLocalCache);
   }
   return {
     fns: may,
@@ -1265,7 +1361,96 @@ function breaksTo(
 
 /** Statements no execution reaches: those after a statement that cannot
  * complete normally in the same statement list. */
+const EMPTY_MT_SET: ReadonlySet<string> = new Set();
+const EMPTY_STMT_SET: Set<IrStmt> = new Set();
+const MAY_THROW_CACHE_MAGIC = [0x53, 0x43, 0x4d, 0x54, 1] as const; // "SCMT" v1
+
+interface CachedLocalMayThrow {
+  readonly throws: boolean;
+  readonly rawCallees: readonly string[];
+  readonly callsValue: boolean;
+  readonly closures: readonly string[];
+}
+
+function readMayThrowCache(cachePath: string): Map<string, CachedLocalMayThrow> {
+  const out = new Map<string, CachedLocalMayThrow>();
+  if (!existsSync(cachePath)) return out;
+  try {
+    const buf = readFileSync(cachePath);
+    if (buf.length < MAY_THROW_CACHE_MAGIC.length) return out;
+    for (let i = 0; i < MAY_THROW_CACHE_MAGIC.length; i++) {
+      if (buf[i] !== MAY_THROW_CACHE_MAGIC[i]) return out;
+    }
+    const r = new IrReader(buf);
+    for (let i = 0; i < MAY_THROW_CACHE_MAGIC.length; i++) r.byte();
+    const count = r.length();
+    for (let i = 0; i < count; i++) {
+      const digest = r.str();
+      const flags = r.byte();
+      const cLen = r.length();
+      const rawCallees: string[] = new Array<string>(cLen);
+      for (let j = 0; j < cLen; j++) rawCallees[j] = r.str();
+      const clLen = r.length();
+      const closures: string[] = new Array<string>(clLen);
+      for (let j = 0; j < clLen; j++) closures[j] = r.str();
+      out.set(digest, {
+        throws: (flags & 1) !== 0,
+        callsValue: (flags & 2) !== 0,
+        rawCallees,
+        closures,
+      });
+    }
+    return r.done() ? out : new Map();
+  } catch {
+    return new Map();
+  }
+}
+
+function writeMayThrowCache(
+  cachePath: string,
+  cacheDir: string,
+  entries: ReadonlyMap<string, CachedLocalMayThrow>,
+): void {
+  try {
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    const w = new IrWriter();
+    for (let i = 0; i < MAY_THROW_CACHE_MAGIC.length; i++) w.byte(MAY_THROW_CACHE_MAGIC[i]!);
+    w.length(entries.size);
+    for (const [digest, entry] of entries) {
+      w.str(digest);
+      w.byte((entry.throws ? 1 : 0) | (entry.callsValue ? 2 : 0));
+      w.length(entry.rawCallees.length);
+      for (let i = 0; i < entry.rawCallees.length; i++) w.str(entry.rawCallees[i]!);
+      w.length(entry.closures.length);
+      for (let i = 0; i < entry.closures.length; i++) w.str(entry.closures[i]!);
+    }
+    const stage = `${cachePath}.${process.pid}.tmp`;
+    writeFileSync(stage, w.finish());
+    renameSync(stage, cachePath);
+  } catch {
+    // Cache write failure is non-fatal.
+  }
+}
+
+function hasNestedStmtList(s: IrStmt): boolean {
+  switch (s.kind) {
+    case "if":
+    case "block":
+    case "while":
+    case "doWhile":
+    case "for":
+    case "forOf":
+    case "switch":
+    case "tryCatch":
+      return true;
+    default:
+      return false;
+  }
+}
+
 export function unreachableStatements(body: readonly IrStmt[]): Set<IrStmt> {
+  if (body.length === 0) return EMPTY_STMT_SET;
+  if (body.length === 1 && !hasNestedStmtList(body[0]!)) return EMPTY_STMT_SET;
   const dead = new Set<IrStmt>();
   const { statement } = completion();
   const list = (stmts: readonly IrStmt[]): void => {

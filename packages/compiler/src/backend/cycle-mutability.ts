@@ -189,50 +189,98 @@ export function computeCycleMutability(
       e.name !== "slots.get" &&
       e.name !== "slots.has");
 
+  const classesByUnit = new Map<string, (typeof classes)[number][]>();
+  for (let i = 0; i < classes.length; i++) {
+    const c = classes[i]!;
+    const unit = unitOfClass(c.name);
+    let list = classesByUnit.get(unit);
+    if (list === undefined) {
+      list = [];
+      classesByUnit.set(unit, list);
+    }
+    list.push(c);
+  }
+
   // Types that can become checked-dynamic values: mark their whole closure.
   const exposedTypes = new Set<string>();
+  const exposeStack: IrType[] = [];
   const expose = (root: IrType): void => {
-    const stack: IrType[] = [root];
-    while (stack.length > 0) {
-      const t = stack.pop()!;
+    const rk = root.kind;
+    if (
+      rk === "f64" ||
+      rk === "string" ||
+      rk === "bool" ||
+      rk === "void" ||
+      rk === "i64" ||
+      rk === "u64" ||
+      rk === "bigint" ||
+      rk === "date" ||
+      rk === "bytes" ||
+      rk === "dyn" ||
+      rk === "undefinedT" ||
+      rk === "nullT" ||
+      rk === "regex" ||
+      rk === "symbol"
+    )
+      return;
+    if (rk === "object" || rk === "classval") {
+      if (exposedTypes.has(unitOfClass(root.className))) return;
+    } else if (rk === "record") {
+      if (exposedTypes.has(`record:${root.shapeId}`)) return;
+    } else if (rk === "union") {
+      if (exposedTypes.has(`union:${root.unionId}`)) return;
+    }
+    exposeStack.push(root);
+    while (exposeStack.length > 0) {
+      const t = exposeStack.pop()!;
       if (t.kind === "object" || t.kind === "classval") {
         const unit = unitOfClass(t.className);
         if (exposedTypes.has(unit)) continue;
         exposedTypes.add(unit);
         result.units.add(unit);
-        for (const c of classes)
-          if (unitOfClass(c.name) === unit) for (const f of c.fields) stack.push(f.type);
+        const unitClasses = classesByUnit.get(unit);
+        if (unitClasses !== undefined) {
+          for (let ci = 0; ci < unitClasses.length; ci++) {
+            const fields = unitClasses[ci]!.fields;
+            for (let fi = 0; fi < fields.length; fi++) exposeStack.push(fields[fi]!.type);
+          }
+        }
       } else if (t.kind === "record") {
         const unit = `record:${t.shapeId}`;
         if (exposedTypes.has(unit)) continue;
         exposedTypes.add(unit);
         result.units.add(unit);
         const shape = recordsById.get(t.shapeId);
-        for (const f of shape?.fields ?? []) stack.push(f.type);
-        if (shape?.indexValue !== undefined) stack.push(shape.indexValue);
+        if (shape !== undefined) {
+          for (let fi = 0; fi < shape.fields.length; fi++) exposeStack.push(shape.fields[fi]!.type);
+          if (shape.indexValue !== undefined) exposeStack.push(shape.indexValue);
+        }
       } else if (t.kind === "union") {
         const key = `union:${t.unionId}`;
         if (exposedTypes.has(key)) continue;
         exposedTypes.add(key);
-        for (const arm of unionsById.get(t.unionId)?.arms ?? []) stack.push(arm);
+        const arms = unionsById.get(t.unionId)?.arms;
+        if (arms !== undefined) {
+          for (let ai = 0; ai < arms.length; ai++) exposeStack.push(arms[ai]!);
+        }
       } else {
         switch (t.kind) {
           case "array":
           case "set":
-            stack.push(t.elem);
+            exposeStack.push(t.elem);
             break;
           case "map":
-            stack.push(t.key, t.value);
+            exposeStack.push(t.key, t.value);
             break;
           case "func":
-            for (let i = 0; i < t.params.length; i++) stack.push(t.params[i]!);
-            stack.push(t.ret);
+            for (let i = 0; i < t.params.length; i++) exposeStack.push(t.params[i]!);
+            exposeStack.push(t.ret);
             break;
           case "promise":
-            stack.push(t.inner);
+            exposeStack.push(t.inner);
             break;
           case "generator":
-            stack.push(t.yieldT, t.retT, t.nextT);
+            exposeStack.push(t.yieldT, t.retT, t.nextT);
             break;
           default:
             break;
@@ -291,15 +339,37 @@ export function computeCycleMutability(
     return found;
   };
   const checkedTypes = new Set<string>();
+  const checkStack: IrType[] = [];
   const checkInto = (root: IrType): void => {
-    const stack: IrType[] = [root];
-    while (stack.length > 0) {
-      const t = stack.pop()!;
+    const rk = root.kind;
+    if (
+      rk === "f64" ||
+      rk === "string" ||
+      rk === "bool" ||
+      rk === "void" ||
+      rk === "i64" ||
+      rk === "u64" ||
+      rk === "bigint" ||
+      rk === "date" ||
+      rk === "bytes" ||
+      rk === "dyn" ||
+      rk === "undefinedT" ||
+      rk === "nullT" ||
+      rk === "regex" ||
+      rk === "symbol" ||
+      rk === "object" ||
+      rk === "classval"
+    )
+      return;
+    checkStack.push(root);
+    while (checkStack.length > 0) {
+      const t = checkStack.pop()!;
       const k = typeKey(t);
       if (checkedTypes.has(k)) continue;
       checkedTypes.add(k);
       if (t.kind === "record" && reachesItself(t.shapeId)) result.units.add(`record:${t.shapeId}`);
-      stack.push(...children(t));
+      const kids = children(t);
+      for (let i = 0; i < kids.length; i++) checkStack.push(kids[i]!);
     }
   };
 

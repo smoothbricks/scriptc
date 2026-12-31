@@ -6,6 +6,13 @@ import { bytesOfText, isFileTextPart, type TextPart, textOfPart } from "../../te
  * the alignment, and the timing, they had before the change. */
 export const FUNCTION_ENTRY_ALIGNMENT = 64;
 
+function hasAlignAfterParen(text: string, pos: number, lineEnd: number): boolean {
+  if (pos + 8 > lineEnd) return false;
+  if (!text.startsWith(" align ", pos)) return false;
+  const c = text.charCodeAt(pos + 7);
+  return c >= 48 && c <= 57;
+}
+
 /** `text` with the entry alignment added to each of its function definitions,
  * after the parameter list (where LLVM's grammar puts it, ahead of the
  * attribute group and the personality). A definition that already names an
@@ -28,8 +35,7 @@ export function alignFunctionText(text: string): string {
         const c = text.charCodeAt(i);
         if (c === 40 /* ( */) depth++;
         else if (c === 41 /* ) */ && --depth === 0) {
-          const rest = text.slice(i + 1, lineEnd);
-          if (!/^ align \d+/.test(rest)) {
+          if (!hasAlignAfterParen(text, i + 1, lineEnd)) {
             pieces.push(text.slice(cursor, i + 1), ` align ${FUNCTION_ENTRY_ALIGNMENT}`);
             cursor = i + 1;
             changed = true;
@@ -49,12 +55,14 @@ export function alignFunctionText(text: string): string {
 /** Adds the entry alignment to every function definition in `parts`. A file
  * part is skipped: the module's own function texts are aligned as they are
  * written to their file (`FunctionTexts.add`), so the text it names has the
- * alignment already. */
-export function alignFunctionEntries(parts: TextPart[]): TextPart[] {
+ * alignment already. When `skipPart` marks a part index `true`, that part is
+ * already aligned at emit time and skipped in O(1). */
+export function alignFunctionEntries(parts: TextPart[], skipPart?: readonly boolean[]): TextPart[] {
   // Replace in place: the self-compiled compiler emits hundreds of
   // megabytes of definitions, and mapping into a second array would keep
   // every original string alive beside its aligned copy until the pass ends.
   for (let i = 0; i < parts.length; i++) {
+    if (skipPart !== undefined && skipPart[i] === true) continue;
     const part = parts[i]!;
     if (isFileTextPart(part)) continue;
     const text = textOfPart(part);

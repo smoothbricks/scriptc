@@ -564,6 +564,19 @@ export function functionDigest(fn: IrFunction): string {
   return `json:${bytesDigest(Buffer.from(JSON.stringify(fn), "utf8"))}`;
 }
 
+const cachedFunctionDigests = new WeakMap<IrFunction, string>();
+
+/** Memoized `functionDigest(fn)` for immutable post-prepare `IrFunction`s
+ * (backend analyses and emit cache). Callers that mutate `fn` in place must
+ * continue to call `functionDigest(fn)` directly. */
+export function functionDigestCached(fn: IrFunction): string {
+  const cached = cachedFunctionDigests.get(fn);
+  if (cached !== undefined) return cached;
+  const digest = functionDigest(fn);
+  cachedFunctionDigests.set(fn, digest);
+  return digest;
+}
+
 /** Two 32-bit multiply-xor lanes over `bytes`, FNV-1a's and one with
  * another offset and MurmurHash2's multiplier, and the byte count. */
 function bytesDigest(bytes: Uint8Array): string {

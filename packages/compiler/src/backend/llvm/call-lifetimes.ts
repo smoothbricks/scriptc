@@ -1,10 +1,16 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
+  STRING,
   isRefCounted,
+  isUnitType,
   type IrExpr,
   type IrFunction,
   type IrLocal,
   type IrStmt,
+  type SrcLoc,
 } from "../../ir/ir.js";
+import { IrReader, IrWriter, functionDigestCached } from "../../ir/codec.js";
 import {
   eachNodeOfKinds,
   type IrKindScan,
@@ -473,6 +479,236 @@ function collectUses(
  * serialized or reused after a compiler transformation. Parameter facts
  * cover synchronous bodies without environments only; closure bodies get
  * local facts alone. */
+/** Dep-recorded persistent cache for per-function `collectUses` +
+ * `consumedParams` summaries (`<emitCacheDir>/call-lifetimes-v1.bin`).
+ * Each entry records the exact external predicate answers observed during
+ * `collectUses`; on warm builds, replaying those tiny checks proves soundness
+ * without re-walking unchanged function bodies. */
+const CALL_LIFETIMES_MAGIC = [0x53, 0x43, 0x43, 0x4c, 1] as const; // "SCCL" v1
+const DUMMY_LOC: SrcLoc = { file: "", start: 0, end: 0 };
+
+interface PredicateDep {
+  /** 0=nullableField, 1=inlineClassField, 2=inlineRecordField, 3=recordDynCopy, 4=nullableUnion, 5=pointerWrap */
+  readonly kind: number;
+  readonly a: string;
+  readonly b: string;
+  readonly tag: number;
+  readonly ans: boolean;
+}
+
+interface CachedCallLifetimeEntry {
+  readonly registerReturn: boolean;
+  readonly deps: readonly PredicateDep[];
+  readonly uses: Uses;
+  readonly consumedParams: readonly number[];
+  readonly hasConsumed: boolean;
+}
+
+function depsMatch(
+  deps: readonly PredicateDep[],
+  nullableField: NullableFieldTest,
+  inlineField: InlineFieldTest,
+  recordDynCopy: RecordDynCopyTest,
+  pointerWrap: PointerWrapTest,
+  nullableUnion: NullableUnionTest,
+): boolean {
+  for (let i = 0; i < deps.length; i++) {
+    const dep = deps[i]!;
+    let actual: boolean;
+    switch (dep.kind) {
+      case 0:
+        actual = nullableField(dep.a, dep.b);
+        break;
+      case 1:
+        actual = inlineField.classField(dep.a, dep.b);
+        break;
+      case 2:
+        actual = inlineField.record(dep.a, dep.b);
+        break;
+      case 3:
+        actual = recordDynCopy(dep.a);
+        break;
+      case 4:
+        actual = nullableUnion(dep.a);
+        break;
+      case 5: {
+        const probe: IrExpr & { kind: "unionWrap" } = {
+          kind: "unionWrap",
+          unionId: dep.a,
+          tag: dep.tag,
+          value: { kind: "varRef", localId: "", type: STRING, loc: DUMMY_LOC },
+          type: { kind: "union", unionId: dep.a },
+          loc: DUMMY_LOC,
+        };
+        actual = pointerWrap(probe);
+        break;
+      }
+      default:
+        return false;
+    }
+    if (actual !== dep.ans) return false;
+  }
+  return true;
+}
+
+function writeStringSet(w: IrWriter, set: ReadonlySet<string>): void {
+  w.length(set.size);
+  for (const s of set) w.str(s);
+}
+
+function readStringSet(r: IrReader): Set<string> {
+  const len = r.length();
+  const out = new Set<string>();
+  for (let i = 0; i < len; i++) out.add(r.str());
+  return out;
+}
+
+function writeForwardsMap(w: IrWriter, map: ReadonlyMap<string, readonly ForwardedUse[]>): void {
+  w.length(map.size);
+  for (const [id, list] of map) {
+    w.str(id);
+    w.length(list.length);
+    for (let i = 0; i < list.length; i++) {
+      const u = list[i]!;
+      w.str(u.callee);
+      w.length(u.index);
+      w.bool(u.wrapped);
+    }
+  }
+}
+
+function readForwardsMap(r: IrReader): Map<string, ForwardedUse[]> {
+  const size = r.length();
+  const out = new Map<string, ForwardedUse[]>();
+  for (let i = 0; i < size; i++) {
+    const id = r.str();
+    const len = r.length();
+    const list: ForwardedUse[] = new Array<ForwardedUse>(len);
+    for (let j = 0; j < len; j++) {
+      const callee = r.str();
+      const index = r.length();
+      const wrapped = r.bool();
+      list[j] = { callee, index, wrapped };
+    }
+    out.set(id, list);
+  }
+  return out;
+}
+
+function readCallLifetimesCache(cachePath: string): Map<string, CachedCallLifetimeEntry> {
+  const out = new Map<string, CachedCallLifetimeEntry>();
+  if (!existsSync(cachePath)) return out;
+  try {
+    const buf = readFileSync(cachePath);
+    if (buf.length < CALL_LIFETIMES_MAGIC.length) return out;
+    for (let i = 0; i < CALL_LIFETIMES_MAGIC.length; i++) {
+      if (buf[i] !== CALL_LIFETIMES_MAGIC[i]) return out;
+    }
+    const r = new IrReader(buf);
+    for (let i = 0; i < CALL_LIFETIMES_MAGIC.length; i++) r.byte();
+    const count = r.length();
+    for (let i = 0; i < count; i++) {
+      const digest = r.str();
+      const registerReturn = r.bool();
+      const hasConsumed = r.bool();
+      const depLen = r.length();
+      const deps: PredicateDep[] = new Array<PredicateDep>(depLen);
+      for (let j = 0; j < depLen; j++) {
+        const kind = r.byte();
+        const a = r.str();
+        const b = kind <= 2 ? r.str() : "";
+        const tag = kind === 5 ? r.length() : 0;
+        const ans = r.bool();
+        deps[j] = { kind, a, b, tag, ans };
+      }
+      const invalid = readStringSet(r);
+      const written = readStringSet(r);
+      const declSize = r.length();
+      const declarations = new Map<string, number>();
+      for (let j = 0; j < declSize; j++) {
+        const id = r.str();
+        declarations.set(id, r.length());
+      }
+      const forwards = readForwardsMap(r);
+      const payloadKept = readStringSet(r);
+      const payloadForwards = readForwardsMap(r);
+      const copiesSize = r.length();
+      const copies = new Map<string, string[]>();
+      for (let j = 0; j < copiesSize; j++) {
+        const id = r.str();
+        const len = r.length();
+        const list: string[] = new Array<string>(len);
+        for (let k = 0; k < len; k++) list[k] = r.str();
+        copies.set(id, list);
+      }
+      const consLen = r.length();
+      const consumedParams: number[] = new Array<number>(consLen);
+      for (let j = 0; j < consLen; j++) consumedParams[j] = r.length();
+      out.set(digest, {
+        registerReturn,
+        deps,
+        uses: { invalid, written, declarations, forwards, payloadKept, payloadForwards, copies },
+        consumedParams,
+        hasConsumed,
+      });
+    }
+    return r.done() ? out : new Map();
+  } catch {
+    return new Map();
+  }
+}
+
+function writeCallLifetimesCache(
+  cachePath: string,
+  cacheDir: string,
+  entries: ReadonlyMap<string, CachedCallLifetimeEntry>,
+): void {
+  try {
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    const w = new IrWriter();
+    for (let i = 0; i < CALL_LIFETIMES_MAGIC.length; i++) w.byte(CALL_LIFETIMES_MAGIC[i]!);
+    w.length(entries.size);
+    for (const [digest, entry] of entries) {
+      w.str(digest);
+      w.bool(entry.registerReturn);
+      w.bool(entry.hasConsumed);
+      w.length(entry.deps.length);
+      for (let i = 0; i < entry.deps.length; i++) {
+        const dep = entry.deps[i]!;
+        w.byte(dep.kind);
+        w.str(dep.a);
+        if (dep.kind <= 2) w.str(dep.b);
+        if (dep.kind === 5) w.length(dep.tag);
+        w.bool(dep.ans);
+      }
+      const u = entry.uses;
+      writeStringSet(w, u.invalid);
+      writeStringSet(w, u.written);
+      w.length(u.declarations.size);
+      for (const [id, n] of u.declarations) {
+        w.str(id);
+        w.length(n);
+      }
+      writeForwardsMap(w, u.forwards);
+      writeStringSet(w, u.payloadKept);
+      writeForwardsMap(w, u.payloadForwards);
+      w.length(u.copies.size);
+      for (const [id, list] of u.copies) {
+        w.str(id);
+        w.length(list.length);
+        for (let j = 0; j < list.length; j++) w.str(list[j]!);
+      }
+      w.length(entry.consumedParams.length);
+      for (let i = 0; i < entry.consumedParams.length; i++) w.length(entry.consumedParams[i]!);
+    }
+    const stage = `${cachePath}.${process.pid}.tmp`;
+    writeFileSync(stage, w.finish());
+    renameSync(stage, cachePath);
+  } catch {
+    // Cache write failure is non-fatal.
+  }
+}
+
 export function analyzeCallLifetimes(
   functions: ReadonlyMap<string, IrFunction>,
   nullableField: NullableFieldTest = () => false,
@@ -487,10 +723,17 @@ export function analyzeCallLifetimes(
   pointerWrap: PointerWrapTest = () => false,
   nullableUnion: NullableUnionTest = () => false,
   nodeIndex?: IrNodeIndex,
+  existingLazyCaptures?: LazyCaptures,
+  emitCacheDir?: string,
 ): CallLifetimes {
   const usesByFunction = new Map<string, Uses>();
-  const lazyCaptures = new LazyCaptures(functions, nodeIndex);
+  const lazyCaptures = existingLazyCaptures ?? new LazyCaptures(functions, nodeIndex);
   const varRefScan = nodeIndex?.scan(VAR_REF_KINDS);
+  const useDiskCache = emitCacheDir !== undefined && emitCacheDir !== "" && !verifiesLastUses;
+  const cachePath = useDiskCache ? join(emitCacheDir, "call-lifetimes-v1.bin") : "";
+  const diskCache = useDiskCache ? readCallLifetimesCache(cachePath) : null;
+  const liveEntries = useDiskCache ? new Map<string, CachedCallLifetimeEntry>() : null;
+  let cacheDirty = false;
   const nodes = new Map<string, Parameter[]>();
   /** Union parameters that keep their payload in place too, which a
    * pointer-wrapped argument needs (ForwardedUse.wrapped). */
@@ -516,17 +759,138 @@ export function analyzeCallLifetimes(
       scratchLocals.set(local.id, local);
     }
   };
+
+  // Reusable recording wrappers so cache misses capture exact predicate deps.
+  let activeDeps: PredicateDep[] | null = null;
+  let activeDepKeys: Set<string> | null = null;
+  let depCacheable = true;
+  const recNullableField: NullableFieldTest = (className, field) => {
+    const ans = nullableField(className, field);
+    if (activeDeps !== null) {
+      const key = `0\0${className}\0${field}`;
+      if (!activeDepKeys!.has(key)) {
+        activeDepKeys!.add(key);
+        activeDeps.push({ kind: 0, a: className, b: field, tag: 0, ans });
+      }
+    }
+    return ans;
+  };
+  const recInlineField: InlineFieldTest = {
+    classField: (className, field) => {
+      const ans = inlineField.classField(className, field);
+      if (activeDeps !== null) {
+        const key = `1\0${className}\0${field}`;
+        if (!activeDepKeys!.has(key)) {
+          activeDepKeys!.add(key);
+          activeDeps.push({ kind: 1, a: className, b: field, tag: 0, ans });
+        }
+      }
+      return ans;
+    },
+    record: (shapeId, field) => {
+      const ans = inlineField.record(shapeId, field);
+      if (activeDeps !== null) {
+        const key = `2\0${shapeId}\0${field}`;
+        if (!activeDepKeys!.has(key)) {
+          activeDepKeys!.add(key);
+          activeDeps.push({ kind: 2, a: shapeId, b: field, tag: 0, ans });
+        }
+      }
+      return ans;
+    },
+  };
+  const recRecordDynCopy: RecordDynCopyTest = (shapeId) => {
+    const ans = recordDynCopy(shapeId);
+    if (activeDeps !== null) {
+      const key = `3\0${shapeId}`;
+      if (!activeDepKeys!.has(key)) {
+        activeDepKeys!.add(key);
+        activeDeps.push({ kind: 3, a: shapeId, b: "", tag: 0, ans });
+      }
+    }
+    return ans;
+  };
+  const recNullableUnion: NullableUnionTest = (unionId) => {
+    const ans = nullableUnion(unionId);
+    if (activeDeps !== null) {
+      const key = `4\0${unionId}`;
+      if (!activeDepKeys!.has(key)) {
+        activeDepKeys!.add(key);
+        activeDeps.push({ kind: 4, a: unionId, b: "", tag: 0, ans });
+      }
+    }
+    return ans;
+  };
+  const recPointerWrap: PointerWrapTest = (wrap) => {
+    const ans = pointerWrap(wrap);
+    if (activeDeps !== null) {
+      if (isUnitType(wrap.value.type) || !isRefCounted(wrap.value.type)) {
+        if (ans) depCacheable = false;
+      } else {
+        const key = `5\0${wrap.unionId}\0${wrap.tag}`;
+        if (!activeDepKeys!.has(key)) {
+          activeDepKeys!.add(key);
+          activeDeps.push({ kind: 5, a: wrap.unionId, b: "", tag: wrap.tag, ans });
+        }
+      }
+    }
+    return ans;
+  };
+
   for (const fn of functions.values()) {
     if (fn.generator !== undefined && fn.classCaptures === undefined) {
-      const uses = collectUses(
-        fn,
-        nullableField,
-        false,
-        inlineField,
-        recordDynCopy,
-        pointerWrap,
-        nullableUnion,
-      );
+      let uses: Uses | null = null;
+      let digest = "";
+      if (diskCache !== null) {
+        digest = functionDigestCached(fn);
+        const hit = diskCache.get(digest);
+        if (
+          hit !== undefined &&
+          !hit.registerReturn &&
+          depsMatch(hit.deps, nullableField, inlineField, recordDynCopy, pointerWrap, nullableUnion)
+        ) {
+          uses = hit.uses;
+          liveEntries!.set(digest, hit);
+        }
+      }
+      if (uses === null) {
+        if (diskCache !== null) {
+          activeDeps = [];
+          activeDepKeys = new Set();
+          depCacheable = true;
+          uses = collectUses(
+            fn,
+            recNullableField,
+            false,
+            recInlineField,
+            recRecordDynCopy,
+            recPointerWrap,
+            recNullableUnion,
+          );
+          if (depCacheable) {
+            liveEntries!.set(digest, {
+              registerReturn: false,
+              deps: activeDeps,
+              uses,
+              consumedParams: [],
+              hasConsumed: false,
+            });
+            cacheDirty = true;
+          }
+          activeDeps = null;
+          activeDepKeys = null;
+        } else {
+          uses = collectUses(
+            fn,
+            nullableField,
+            false,
+            inlineField,
+            recordDynCopy,
+            pointerWrap,
+            nullableUnion,
+          );
+        }
+      }
       fillLocals(fn);
       let stable: Set<string> | null = null;
       const fnParams = fn.params;
@@ -549,20 +913,74 @@ export function analyzeCallLifetimes(
       continue;
     }
     if (fn.async || fn.generator) continue;
-    const uses = collectUses(
-      fn,
-      nullableField,
-      registerReturns.has(fn.name),
-      inlineField,
-      recordDynCopy,
-      pointerWrap,
-      nullableUnion,
-    );
+    const isRegRet = registerReturns.has(fn.name);
+    const needsConsumed = fn.classCaptures === undefined && fn.captures === undefined;
+    let uses: Uses | null = null;
+    let cachedConsumed: readonly number[] | null = null;
+    let digest = "";
+    if (diskCache !== null) {
+      digest = functionDigestCached(fn);
+      const hit = diskCache.get(digest);
+      if (
+        hit !== undefined &&
+        hit.registerReturn === isRegRet &&
+        (!needsConsumed || hit.hasConsumed) &&
+        depsMatch(hit.deps, nullableField, inlineField, recordDynCopy, pointerWrap, nullableUnion)
+      ) {
+        uses = hit.uses;
+        cachedConsumed = hit.consumedParams;
+        liveEntries!.set(digest, hit);
+      }
+    }
+    let collectedDeps: PredicateDep[] | null = null;
+    let collectedCacheable = false;
+    if (uses === null) {
+      if (diskCache !== null) {
+        activeDeps = [];
+        activeDepKeys = new Set();
+        depCacheable = true;
+        uses = collectUses(
+          fn,
+          recNullableField,
+          isRegRet,
+          recInlineField,
+          recRecordDynCopy,
+          recPointerWrap,
+          recNullableUnion,
+        );
+        collectedDeps = activeDeps;
+        collectedCacheable = depCacheable;
+        activeDeps = null;
+        activeDepKeys = null;
+      } else {
+        uses = collectUses(
+          fn,
+          nullableField,
+          isRegRet,
+          inlineField,
+          recordDynCopy,
+          pointerWrap,
+          nullableUnion,
+        );
+      }
+    }
     usesByFunction.set(fn.name, uses);
     // Class-capturing bodies get only local facts (computed below from
     // their uses; class captures are already invalid). Binding and
     // parameter facts stay limited to plain functions and closures.
-    if (fn.classCaptures !== undefined) continue;
+    if (fn.classCaptures !== undefined) {
+      if (diskCache !== null && collectedDeps !== null && collectedCacheable) {
+        liveEntries!.set(digest, {
+          registerReturn: isRegRet,
+          deps: collectedDeps,
+          uses,
+          consumedParams: [],
+          hasConsumed: false,
+        });
+        cacheDirty = true;
+      }
+      continue;
+    }
     fillLocals(fn);
     const fnLocals = fn.locals;
     const fnParams = fn.params;
@@ -603,37 +1021,99 @@ export function analyzeCallLifetimes(
         }
       }
       if (borrowed !== null) result.borrowed.set(fn.name, borrowed);
+      if (diskCache !== null && collectedDeps !== null && collectedCacheable) {
+        liveEntries!.set(digest, {
+          registerReturn: isRegRet,
+          deps: collectedDeps,
+          uses,
+          consumedParams: [],
+          hasConsumed: false,
+        });
+        cacheDirty = true;
+      }
       continue;
     }
     const walks = walkParameters.get(fn.name);
-    let borrowed: Set<number> | null = walks !== undefined && walks.size > 0 ? new Set<number>(walks) : null;
+    let borrowed: Set<number> | null =
+      walks !== undefined && walks.size > 0 ? new Set<number>(walks) : null;
     // A captured parameter that nothing rebinds keeps its entry value; its
     // environment box takes a reference of its own when it is created.
     const unchangedCaptures = lazyCaptures.parameters(fn);
-    // One walk of the body answers every parameter's last use (consumedParameter).
-    let lastUses: BodyLastUses | undefined;
-    const bodyLastUses = (): BodyLastUses => (lastUses ??= new BodyLastUses(fn.body));
-    for (let index = 0; index < fnParams.length; index++) {
-      const param = fnParams[index]!;
-      const local = scratchLocals.get(param.localId);
-      if (
-        local &&
-        !param.owned &&
-        param.byRef === undefined &&
-        isRefCounted(param.type) &&
-        ((!local.boxed && !local.tdz && !uses.written.has(local.id)) ||
-          unchangedCaptures.has(local.id)) &&
-        !uses.declarations.has(local.id)
-      ) {
-        if (borrowed === null) borrowed = new Set<number>();
-        borrowed.add(index);
+    if (cachedConsumed !== null) {
+      const consumedSet = cachedConsumed.length > 0 ? new Set<number>(cachedConsumed) : null;
+      for (let index = 0; index < fnParams.length; index++) {
+        const param = fnParams[index]!;
+        const local = scratchLocals.get(param.localId);
         if (
-          !walks?.has(index) &&
-          !unchangedCaptures.has(local.id) &&
-          param.name !== "this" &&
-          consumedParameter(fn, param.localId, bodyLastUses, varRefScan)
-        )
-          consumed.push({ fn: fn.name, index });
+          local &&
+          !param.owned &&
+          param.byRef === undefined &&
+          isRefCounted(param.type) &&
+          ((!local.boxed && !local.tdz && !uses.written.has(local.id)) ||
+            unchangedCaptures.has(local.id)) &&
+          !uses.declarations.has(local.id)
+        ) {
+          if (borrowed === null) borrowed = new Set<number>();
+          borrowed.add(index);
+          if (
+            !walks?.has(index) &&
+            !unchangedCaptures.has(local.id) &&
+            param.name !== "this" &&
+            consumedSet !== null &&
+            consumedSet.has(index)
+          )
+            consumed.push({ fn: fn.name, index });
+        }
+      }
+    } else {
+      // One walk of the body answers every parameter's last use (consumedParameter).
+      let lastUses: BodyLastUses | undefined;
+      const bodyLastUses = (): BodyLastUses => (lastUses ??= new BodyLastUses(fn.body));
+      const computedConsumed: number[] = [];
+      for (let index = 0; index < fnParams.length; index++) {
+        const param = fnParams[index]!;
+        const local = scratchLocals.get(param.localId);
+        if (
+          local &&
+          !param.owned &&
+          param.byRef === undefined &&
+          isRefCounted(param.type) &&
+          ((!local.boxed && !local.tdz && !uses.written.has(local.id)) ||
+            unchangedCaptures.has(local.id)) &&
+          !uses.declarations.has(local.id)
+        ) {
+          if (borrowed === null) borrowed = new Set<number>();
+          borrowed.add(index);
+          const eligiblePlainConsumed =
+            !local.boxed && !local.tdz && !uses.written.has(local.id) && param.name !== "this";
+          if (diskCache !== null && eligiblePlainConsumed) {
+            // Compute independent of `walks`/`unchangedCaptures` so the cached
+            // summary stays valid even if `walks` changes on a later build.
+            if (consumedParameter(fn, param.localId, bodyLastUses, varRefScan)) {
+              computedConsumed.push(index);
+              if (!walks?.has(index) && !unchangedCaptures.has(local.id)) {
+                consumed.push({ fn: fn.name, index });
+              }
+            }
+          } else if (
+            !walks?.has(index) &&
+            !unchangedCaptures.has(local.id) &&
+            param.name !== "this" &&
+            consumedParameter(fn, param.localId, bodyLastUses, varRefScan)
+          ) {
+            consumed.push({ fn: fn.name, index });
+          }
+        }
+      }
+      if (diskCache !== null && collectedDeps !== null && collectedCacheable) {
+        liveEntries!.set(digest, {
+          registerReturn: isRegRet,
+          deps: collectedDeps,
+          uses,
+          consumedParams: computedConsumed,
+          hasConsumed: true,
+        });
+        cacheDirty = true;
       }
     }
     if (borrowed !== null && borrowed.size > 0) result.borrowed.set(fn.name, borrowed);
@@ -789,6 +1269,9 @@ export function analyzeCallLifetimes(
     if (!borrowed) continue;
     borrowed.delete(index);
     if (borrowed.size === 0) result.borrowed.delete(fn);
+  }
+  if (useDiskCache && cacheDirty && liveEntries !== null) {
+    writeCallLifetimesCache(cachePath, emitCacheDir, liveEntries);
   }
   return result;
 }

@@ -1,42 +1,37 @@
-/* Per-file / per-function LLVM emit cache (`emit-units-v1`).
+/* Per-file / per-function LLVM emit cache (`emit-units-v2`).
  *
  * Reuses the existing `EmitJournal` + `encodeChunkResult` / `decodeChunkResult`
  * + `LlEmitter.mergeChunk` + `renameChunk` machinery to skip re-emitting
  * unchanged IR functions across incremental builds while guaranteeing
  * byte-for-byte identical LLVM IR output.
  *
- * Storage is grouped per source file (`<emitCacheDir>/files/<fileDigest>.bin`,
- * mirroring `embed-units-v1` so a 732-file project stores ~732 files rather
- * than ~18,661). Each file entry holds:
- * - `fns`: per-function `(emitKeyHex, defText, chunkBytes)` so editing 1
- *   function in a file still hits every other unchanged function in that file;
- * - `runs`: combined contiguous-run `(combinedKeyHex, defs[], chunkBytes)` for
- *   contiguous runs of >= 2 functions from the same file in `mod.functions`
- *   order, so untouched files replay in 1 `mergeChunk` call per run.
- *
- * Soundness rests on a conservative 3-layer per-function key:
- * - Layer 1 (`globalEmitBasisHash`): compiler digest + format version + target/
- *   ABI/mode options + module-wide scalar flags/sets on `LlEmitter`.
- * - Layer 2 (own IR + origin): `functionDigest(fn)` + source origin + frame
- *   names/captures + proof facts identity + line-start text digest for every
- *   referenced source file when `stackPositions` or `locations` are active.
- * - Layer 3 (projected analysis slice): every `LlEmitter` analysis fact for
- *   `fn`, node-ordinal sets within `fn`, and memoized hashes of all direct
- *   callees' ABIs/flags, referenced virtual methods, referenced globals, and
- *   transitively referenced classes, record shapes, and unions.
+ * Storage layout under `<emitCacheDir>`:
+ * - `files/<fileDigest>.bin`: TOC-indexed per-source-file cache (`emit-units-v2`).
+ *   The compact TOC at the front records byte offsets/lengths of both `runs`
+ *   (contiguous runs of >= 2 functions from one file) and `fns` (per-function
+ *   entries). On a run hit, ONLY that run's raw payload slice is decoded (zero
+ *   individual `fns` decoded!). On a partial edit write, untouched entries copy
+ *   their raw payload slices straight through without re-encoding.
+ * - `super-runs/<combinedKeyHex>.bin`: chunked super-runs grouping consecutive
+ *   fragmented length-1 cacheable runs (up to `SUPER_RUN_MAX` functions) so
+ *   interleaved/synthetic helpers replay in ~60-120 `mergeChunk` calls instead
+ *   of thousands of individual merges.
+ * - `stackless/<coroKeyHex>.bin`: cached stackless coroutine bodies for
+ *   qualifying async functions (`selectStacklessAsync`), keyed by the function's
+ *   emit key plus each callee's `(inlineAwaitable, stacklessAsync)` bits.
  *
  * `SCRIPTC_EMIT_VERIFY=1` re-emits every cache hit fresh and asserts exact
  * byte-for-byte parity of both the emitted LLVM definition and `ChunkResult`. */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { blake3Hex } from "../../blake3.js";
 import { InternalCompilerError } from "../../errors.js";
-import { IrReader, IrWriter, functionDigest } from "../../ir/codec.js";
+import { IrReader, IrWriter, functionDigestCached } from "../../ir/codec.js";
 import { IR_CODEC_LAYOUT } from "../../ir/codec.generated.js";
 import type { IrExpr, IrFunction, IrStmt, IrType } from "../../ir/ir.js";
 import { typeKey } from "../../ir/ir.js";
 import { IR_VERSION } from "../../ir/serialize.js";
-import { everyExpr, everyStmt, everyStmtList } from "../../ir/traverse.js";
+import { everyStmtList } from "../../ir/traverse.js";
 import { relieveHeapPressure } from "../../heap-pressure.js";
 import { LlEmitter, type SharedEmitContext } from "./emitter.js";
 import { decodeChunkResult, encodeChunkResult } from "./emit-journal.js";
@@ -45,8 +40,11 @@ import type { Int32Abi } from "./int32-abi.js";
 import type { RecordUnionLayout } from "./record-union-abi.js";
 import { resultEntryName } from "./record-results.js";
 
-const EMIT_CACHE_VERSION = "emit-units-v1";
-const EMIT_CACHE_MAGIC = [0x53, 0x43, 0x45, 0x43, 1] as const;
+const EMIT_CACHE_VERSION = "emit-units-v2";
+const EMIT_CACHE_MAGIC = [0x53, 0x43, 0x45, 0x43, 2] as const; // "SCEC" v2
+const SUPER_RUN_MAGIC = [0x53, 0x43, 0x53, 0x52, 2] as const; // "SCSR" v2
+const STACKLESS_CACHE_MAGIC = [0x53, 0x43, 0x53, 0x41, 2] as const; // "SCSA" v2
+const SUPER_RUN_MAX = 64;
 
 interface CachedFnEntry {
   readonly keyHex: string;
@@ -60,9 +58,25 @@ interface CachedRunEntry {
   readonly chunkBytes: Uint8Array;
 }
 
+interface FnTocEntry {
+  readonly keyHex: string;
+  readonly off: number;
+  readonly len: number;
+}
+
+interface RunTocEntry {
+  readonly defCount: number;
+  readonly off: number;
+  readonly len: number;
+}
+
 interface CachedFileData {
-  readonly fns: Map<string, CachedFnEntry>;
-  readonly runs: Map<string, CachedRunEntry>;
+  readonly rawBuf: Buffer | null;
+  readonly payloadBase: number;
+  readonly fnToc: Map<string, FnTocEntry>;
+  readonly runToc: Map<string, RunTocEntry>;
+  readonly decodedFns: Map<string, CachedFnEntry>;
+  readonly decodedRuns: Map<string, CachedRunEntry>;
 }
 
 interface ContiguousRun {
@@ -73,49 +87,247 @@ interface ContiguousRun {
   readonly combinedKeyHex: string;
 }
 
+interface SuperRunGroup {
+  readonly startRun: number;
+  readonly endRun: number;
+  readonly startFn: number;
+  readonly endFn: number;
+  readonly combinedKeyHex: string;
+}
+
+function emptyCachedFileData(): CachedFileData {
+  return {
+    rawBuf: null,
+    payloadBase: 0,
+    fnToc: new Map(),
+    runToc: new Map(),
+    decodedFns: new Map(),
+    decodedRuns: new Map(),
+  };
+}
+
+/** Reusable binary key writer feeding `blake3Hex(Uint8Array)` directly with
+ * zero `JSON.stringify`, zero temporary object literals, and zero allocations
+ * for empty or singleton sets. */
+class KeyWriter {
+  private buf = new Uint8Array(4096);
+  private pos = 0;
+  private readonly strScratch: string[] = [];
+  private readonly numScratch: number[] = [];
+
+  reset(): void {
+    this.pos = 0;
+  }
+
+  private ensure(extra: number): void {
+    const needed = this.pos + extra;
+    if (needed <= this.buf.length) return;
+    let cap = this.buf.length * 2;
+    while (cap < needed) cap *= 2;
+    const grown = new Uint8Array(cap);
+    grown.set(this.buf.subarray(0, this.pos));
+    this.buf = grown;
+  }
+
+  u8(v: number): void {
+    this.ensure(1);
+    this.buf[this.pos++] = v & 0xff;
+  }
+
+  bool(v: boolean): void {
+    this.ensure(1);
+    this.buf[this.pos++] = v ? 1 : 0;
+  }
+
+  u32(v: number): void {
+    this.ensure(4);
+    const u = v >>> 0;
+    const b = this.buf;
+    const p = this.pos;
+    b[p] = u & 0xff;
+    b[p + 1] = (u >>> 8) & 0xff;
+    b[p + 2] = (u >>> 16) & 0xff;
+    b[p + 3] = (u >>> 24) & 0xff;
+    this.pos = p + 4;
+  }
+
+  i32(v: number): void {
+    this.u32(v | 0);
+  }
+
+  str(s: string): void {
+    const len = s.length;
+    if (len === 0) {
+      this.u32(0);
+      return;
+    }
+    // Fast ASCII path (99.9% of identifiers, hashes, type keys).
+    this.ensure(4 + len * 3);
+    const pLen = this.pos;
+    let p = pLen + 4;
+    const b = this.buf;
+    let ascii = true;
+    for (let i = 0; i < len; i++) {
+      const c = s.charCodeAt(i);
+      if (c >= 0x80) {
+        ascii = false;
+        break;
+      }
+      b[p++] = c;
+    }
+    if (ascii) {
+      const byteLen = p - (pLen + 4);
+      b[pLen] = byteLen & 0xff;
+      b[pLen + 1] = (byteLen >>> 8) & 0xff;
+      b[pLen + 2] = (byteLen >>> 16) & 0xff;
+      b[pLen + 3] = (byteLen >>> 24) & 0xff;
+      this.pos = p;
+      return;
+    }
+    const utf8 = Buffer.from(s, "utf8");
+    const byteLen = utf8.length;
+    this.ensure(4 + byteLen);
+    const b2 = this.buf;
+    b2[pLen] = byteLen & 0xff;
+    b2[pLen + 1] = (byteLen >>> 8) & 0xff;
+    b2[pLen + 2] = (byteLen >>> 16) & 0xff;
+    b2[pLen + 3] = (byteLen >>> 24) & 0xff;
+    b2.set(utf8, pLen + 4);
+    this.pos = pLen + 4 + byteLen;
+  }
+
+  strArray(arr: readonly string[]): void {
+    const n = arr.length;
+    this.u32(n);
+    for (let i = 0; i < n; i++) this.str(arr[i]!);
+  }
+
+  sortedStrSet(set: ReadonlySet<string> | undefined): void {
+    if (set === undefined || set.size === 0) {
+      this.u32(0);
+      return;
+    }
+    if (set.size === 1) {
+      this.u32(1);
+      for (const s of set) this.str(s);
+      return;
+    }
+    const scratch = this.strScratch;
+    scratch.length = 0;
+    for (const s of set) scratch.push(s);
+    scratch.sort();
+    this.u32(scratch.length);
+    for (let i = 0; i < scratch.length; i++) this.str(scratch[i]!);
+    scratch.length = 0;
+  }
+
+  sortedNumSet(set: ReadonlySet<number> | undefined): void {
+    if (set === undefined || set.size === 0) {
+      this.u32(0);
+      return;
+    }
+    if (set.size === 1) {
+      this.u32(1);
+      for (const n of set) this.i32(n);
+      return;
+    }
+    const scratch = this.numScratch;
+    scratch.length = 0;
+    for (const n of set) scratch.push(n);
+    scratch.sort((a, b) => a - b);
+    this.u32(scratch.length);
+    for (let i = 0; i < scratch.length; i++) this.i32(scratch[i]!);
+    scratch.length = 0;
+  }
+
+  sortedStrMap(map: ReadonlyMap<string, string> | undefined): void {
+    if (map === undefined || map.size === 0) {
+      this.u32(0);
+      return;
+    }
+    if (map.size === 1) {
+      this.u32(1);
+      for (const [k, v] of map) {
+        this.str(k);
+        this.str(v);
+      }
+      return;
+    }
+    const scratch = this.strScratch;
+    scratch.length = 0;
+    for (const k of map.keys()) scratch.push(k);
+    scratch.sort();
+    this.u32(scratch.length);
+    for (let i = 0; i < scratch.length; i++) {
+      const k = scratch[i]!;
+      this.str(k);
+      this.str(map.get(k)!);
+    }
+    scratch.length = 0;
+  }
+
+  digestHex(): string {
+    return blake3Hex(this.buf.subarray(0, this.pos));
+  }
+}
+
+const keyWriterPool: KeyWriter[] = [];
+
+function acquireKeyWriter(): KeyWriter {
+  const kw = keyWriterPool.pop() ?? new KeyWriter();
+  kw.reset();
+  return kw;
+}
+
+function releaseKeyWriter(kw: KeyWriter): void {
+  if (keyWriterPool.length < 16) keyWriterPool.push(kw);
+}
+
 function sortedStrings(set: ReadonlySet<string>): string[] {
   const out: string[] = [];
   for (const s of set) out.push(s);
-  out.sort();
+  if (out.length > 1) out.sort();
   return out;
 }
 
-function sortedNumbers(set: ReadonlySet<number>): number[] {
-  const out: number[] = [];
-  for (const n of set) out.push(n);
-  out.sort((a, b) => a - b);
-  return out;
-}
-
-function sortedStringMapEntries(map: ReadonlyMap<string, string>): readonly (readonly [string, string])[] {
-  const keys: string[] = [];
-  for (const k of map.keys()) keys.push(k);
-  keys.sort();
-  const out: (readonly [string, string])[] = [];
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i]!;
-    out.push([k, map.get(k)!]);
+function writeRecordUnionLayout(kw: KeyWriter, layout: RecordUnionLayout | null | undefined): void {
+  if (layout === undefined || layout === null) {
+    kw.u8(0);
+    return;
   }
-  return out;
+  kw.u8(1);
+  kw.str(layout.llType);
+  kw.bool(layout.hasPtrs);
+  kw.u32(layout.arms.length);
+  kw.str(layout.unionId);
 }
 
-function recordUnionLayoutKey(layout: RecordUnionLayout | null | undefined): string {
-  if (layout === undefined || layout === null) return "";
-  return `${layout.llType}|${layout.hasPtrs ? 1 : 0}|${layout.arms.length}|${layout.unionId}`;
-}
-
-function int32AbiKey(abi: Int32Abi | undefined): string {
-  if (abi === undefined) return "";
-  const params = abi.params.map((b) => (b ? "1" : "0")).join("");
-  const u64Params =
-    abi.uint64Params === undefined ? "" : abi.uint64Params.map((b) => (b ? "1" : "0")).join("");
-  const ruParams =
-    abi.recordUnionParams === undefined
-      ? ""
-      : abi.recordUnionParams.map((l) => recordUnionLayoutKey(l)).join(",");
-  return `${params}|${abi.result ? 1 : 0}|${abi.union ? 1 : 0}|${u64Params}|${
-    abi.uint64Result === true ? 1 : 0
-  }|${recordUnionLayoutKey(abi.recordUnion)}|${ruParams}`;
+function writeInt32Abi(kw: KeyWriter, abi: Int32Abi | undefined): void {
+  if (abi === undefined) {
+    kw.u8(0);
+    return;
+  }
+  kw.u8(1);
+  kw.u32(abi.params.length);
+  for (let i = 0; i < abi.params.length; i++) kw.bool(abi.params[i] === true);
+  kw.bool(abi.result === true);
+  kw.bool(abi.union === true);
+  const u64Params = abi.uint64Params;
+  if (u64Params === undefined) {
+    kw.u32(0);
+  } else {
+    kw.u32(u64Params.length);
+    for (let i = 0; i < u64Params.length; i++) kw.bool(u64Params[i] === true);
+  }
+  kw.bool(abi.uint64Result === true);
+  writeRecordUnionLayout(kw, abi.recordUnion);
+  const ruParams = abi.recordUnionParams;
+  if (ruParams === undefined) {
+    kw.u32(0);
+  } else {
+    kw.u32(ruParams.length);
+    for (let i = 0; i < ruParams.length; i++) writeRecordUnionLayout(kw, ruParams[i]);
+  }
 }
 
 function fileCachePath(cacheDir: string, fileKey: string): string {
@@ -123,81 +335,322 @@ function fileCachePath(cacheDir: string, fileKey: string): string {
   return join(cacheDir, "files", `${blake3Hex(name)}.bin`);
 }
 
-function encodeCachedFile(data: CachedFileData): Uint8Array {
+function superRunCachePath(cacheDir: string, combinedKeyHex: string): string {
+  return join(cacheDir, "super-runs", `${combinedKeyHex}.bin`);
+}
+
+function stacklessCachePath(cacheDir: string, coroKeyHex: string): string {
+  return join(cacheDir, "stackless", `${coroKeyHex}.bin`);
+}
+
+function encodeFnPayload(entry: CachedFnEntry): Uint8Array {
   const w = new IrWriter();
-  for (let i = 0; i < EMIT_CACHE_MAGIC.length; i++) w.byte(EMIT_CACHE_MAGIC[i]!);
-  w.length(data.fns.size);
-  for (const [fnName, entry] of data.fns) {
-    w.str(fnName);
-    w.str(entry.keyHex);
-    w.str(entry.defText);
-    w.blob(entry.chunkBytes);
-  }
-  w.length(data.runs.size);
-  for (const entry of data.runs.values()) {
-    w.str(entry.combinedKeyHex);
-    w.length(entry.defs.length);
-    for (let i = 0; i < entry.defs.length; i++) w.str(entry.defs[i]!);
-    w.blob(entry.chunkBytes);
-  }
+  w.str(entry.defText);
+  w.blob(entry.chunkBytes);
   return w.finish();
 }
 
-function decodeCachedFile(bytes: Uint8Array): CachedFileData | null {
-  if (bytes.length < EMIT_CACHE_MAGIC.length) return null;
-  for (let i = 0; i < EMIT_CACHE_MAGIC.length; i++) {
-    if (bytes[i] !== EMIT_CACHE_MAGIC[i]) return null;
-  }
+function decodeFnPayload(keyHex: string, slice: Buffer): CachedFnEntry | null {
   try {
-    const buf = Buffer.isBuffer(bytes)
-      ? bytes
-      : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const r = new IrReader(buf);
-    for (let i = 0; i < EMIT_CACHE_MAGIC.length; i++) r.byte();
-    const fnCount = r.length();
-    const fns = new Map<string, CachedFnEntry>();
-    for (let i = 0; i < fnCount; i++) {
-      const fnName = r.str();
-      const keyHex = r.str();
-      const defText = r.str();
-      const chunkBytes = r.blob();
-      fns.set(fnName, { keyHex, defText, chunkBytes });
-    }
-    const runCount = r.length();
-    const runs = new Map<string, CachedRunEntry>();
-    for (let i = 0; i < runCount; i++) {
-      const combinedKeyHex = r.str();
-      const defCount = r.length();
-      const defs = new Array<string>(defCount);
-      for (let j = 0; j < defCount; j++) defs[j] = r.str();
-      const chunkBytes = r.blob();
-      runs.set(combinedKeyHex, { combinedKeyHex, defs, chunkBytes });
-    }
-    return r.done() ? { fns, runs } : null;
+    const r = new IrReader(slice);
+    const defText = r.str();
+    const chunkBytes = r.blob();
+    return r.done() ? { keyHex, defText, chunkBytes } : null;
   } catch {
     return null;
   }
+}
+
+function encodeRunPayload(entry: CachedRunEntry): Uint8Array {
+  const w = new IrWriter();
+  w.length(entry.defs.length);
+  for (let i = 0; i < entry.defs.length; i++) w.str(entry.defs[i]!);
+  w.blob(entry.chunkBytes);
+  return w.finish();
+}
+
+function decodeRunPayload(combinedKeyHex: string, slice: Buffer): CachedRunEntry | null {
+  try {
+    const r = new IrReader(slice);
+    const defCount = r.length();
+    const defs: string[] = new Array<string>(defCount);
+    for (let i = 0; i < defCount; i++) defs[i] = r.str();
+    const chunkBytes = r.blob();
+    return r.done() ? { combinedKeyHex, defs, chunkBytes } : null;
+  } catch {
+    return null;
+  }
+}
+
+function getRunFromFile(
+  data: CachedFileData,
+  combinedKeyHex: string,
+  expectedDefCount: number,
+): CachedRunEntry | undefined {
+  const decoded = data.decodedRuns.get(combinedKeyHex);
+  if (decoded !== undefined) {
+    return decoded.defs.length === expectedDefCount ? decoded : undefined;
+  }
+  const toc = data.runToc.get(combinedKeyHex);
+  if (toc === undefined || toc.defCount !== expectedDefCount || data.rawBuf === null) {
+    return undefined;
+  }
+  const start = data.payloadBase + toc.off;
+  const end = start + toc.len;
+  if (end > data.rawBuf.length) return undefined;
+  const entry = decodeRunPayload(combinedKeyHex, data.rawBuf.subarray(start, end));
+  if (entry === null || entry.defs.length !== expectedDefCount) return undefined;
+  data.decodedRuns.set(combinedKeyHex, entry);
+  return entry;
+}
+
+function getFnFromFile(
+  data: CachedFileData,
+  fnName: string,
+  expectedKeyHex: string,
+): CachedFnEntry | undefined {
+  const decoded = data.decodedFns.get(fnName);
+  if (decoded !== undefined) {
+    return decoded.keyHex === expectedKeyHex ? decoded : undefined;
+  }
+  const toc = data.fnToc.get(fnName);
+  if (toc === undefined || toc.keyHex !== expectedKeyHex || data.rawBuf === null) {
+    return undefined;
+  }
+  const start = data.payloadBase + toc.off;
+  const end = start + toc.len;
+  if (end > data.rawBuf.length) return undefined;
+  const entry = decodeFnPayload(expectedKeyHex, data.rawBuf.subarray(start, end));
+  if (entry === null) return undefined;
+  data.decodedFns.set(fnName, entry);
+  return entry;
+}
+
+function decodeCachedFileToc(bytes: Buffer): CachedFileData | null {
+  const headerLen = EMIT_CACHE_MAGIC.length + 4;
+  if (bytes.length < headerLen) return null;
+  for (let i = 0; i < EMIT_CACHE_MAGIC.length; i++) {
+    if (bytes[i] !== EMIT_CACHE_MAGIC[i]) return null;
+  }
+  const tocLen = bytes.readUInt32LE(EMIT_CACHE_MAGIC.length);
+  const payloadBase = headerLen + tocLen;
+  if (payloadBase > bytes.length) return null;
+  try {
+    const r = new IrReader(bytes.subarray(headerLen, payloadBase));
+    const runCount = r.length();
+    const runToc = new Map<string, RunTocEntry>();
+    for (let i = 0; i < runCount; i++) {
+      const combinedKeyHex = r.str();
+      const defCount = r.length();
+      const off = r.length();
+      const len = r.length();
+      if (payloadBase + off + len > bytes.length) return null;
+      runToc.set(combinedKeyHex, { defCount, off, len });
+    }
+    const fnCount = r.length();
+    const fnToc = new Map<string, FnTocEntry>();
+    for (let i = 0; i < fnCount; i++) {
+      const fnName = r.str();
+      const keyHex = r.str();
+      const off = r.length();
+      const len = r.length();
+      if (payloadBase + off + len > bytes.length) return null;
+      fnToc.set(fnName, { keyHex, off, len });
+    }
+    if (!r.done()) return null;
+    return {
+      rawBuf: bytes,
+      payloadBase,
+      fnToc,
+      runToc,
+      decodedFns: new Map(),
+      decodedRuns: new Map(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function encodeCachedFileV2(
+  data: CachedFileData,
+  liveFns: ReadonlySet<string> | undefined,
+  liveRuns: ReadonlySet<string> | undefined,
+): Uint8Array {
+  const payloadBlobs: Uint8Array[] = [];
+  let payloadSize = 0;
+
+  const runRecords: {
+    readonly combinedKeyHex: string;
+    readonly defCount: number;
+    readonly off: number;
+    readonly len: number;
+  }[] = [];
+  if (liveRuns !== undefined) {
+    for (const runKey of liveRuns) {
+      const decoded = data.decodedRuns.get(runKey);
+      if (decoded !== undefined) {
+        const blob = encodeRunPayload(decoded);
+        runRecords.push({
+          combinedKeyHex: runKey,
+          defCount: decoded.defs.length,
+          off: payloadSize,
+          len: blob.length,
+        });
+        payloadBlobs.push(blob);
+        payloadSize += blob.length;
+      } else {
+        const toc = data.runToc.get(runKey);
+        if (toc !== undefined && data.rawBuf !== null) {
+          const slice = data.rawBuf.subarray(
+            data.payloadBase + toc.off,
+            data.payloadBase + toc.off + toc.len,
+          );
+          runRecords.push({
+            combinedKeyHex: runKey,
+            defCount: toc.defCount,
+            off: payloadSize,
+            len: slice.length,
+          });
+          payloadBlobs.push(slice);
+          payloadSize += slice.length;
+        }
+      }
+    }
+  }
+
+  const fnRecords: {
+    readonly fnName: string;
+    readonly keyHex: string;
+    readonly off: number;
+    readonly len: number;
+  }[] = [];
+  if (liveFns !== undefined) {
+    for (const fnName of liveFns) {
+      const decoded = data.decodedFns.get(fnName);
+      if (decoded !== undefined) {
+        const blob = encodeFnPayload(decoded);
+        fnRecords.push({
+          fnName,
+          keyHex: decoded.keyHex,
+          off: payloadSize,
+          len: blob.length,
+        });
+        payloadBlobs.push(blob);
+        payloadSize += blob.length;
+      } else {
+        const toc = data.fnToc.get(fnName);
+        if (toc !== undefined && data.rawBuf !== null) {
+          const slice = data.rawBuf.subarray(
+            data.payloadBase + toc.off,
+            data.payloadBase + toc.off + toc.len,
+          );
+          fnRecords.push({
+            fnName,
+            keyHex: toc.keyHex,
+            off: payloadSize,
+            len: slice.length,
+          });
+          payloadBlobs.push(slice);
+          payloadSize += slice.length;
+        }
+      }
+    }
+  }
+
+  const tocW = new IrWriter();
+  tocW.length(runRecords.length);
+  for (let i = 0; i < runRecords.length; i++) {
+    const rec = runRecords[i]!;
+    tocW.str(rec.combinedKeyHex);
+    tocW.length(rec.defCount);
+    tocW.length(rec.off);
+    tocW.length(rec.len);
+  }
+  tocW.length(fnRecords.length);
+  for (let i = 0; i < fnRecords.length; i++) {
+    const rec = fnRecords[i]!;
+    tocW.str(rec.fnName);
+    tocW.str(rec.keyHex);
+    tocW.length(rec.off);
+    tocW.length(rec.len);
+  }
+  const tocBytes = tocW.finish();
+  const headerLen = EMIT_CACHE_MAGIC.length + 4;
+  const out = Buffer.allocUnsafe(headerLen + tocBytes.length + payloadSize);
+  for (let i = 0; i < EMIT_CACHE_MAGIC.length; i++) out[i] = EMIT_CACHE_MAGIC[i]!;
+  out.writeUInt32LE(tocBytes.length, EMIT_CACHE_MAGIC.length);
+  out.set(tocBytes, headerLen);
+  let cursor = headerLen + tocBytes.length;
+  for (let i = 0; i < payloadBlobs.length; i++) {
+    const blob = payloadBlobs[i]!;
+    out.set(blob, cursor);
+    cursor += blob.length;
+  }
+  return out;
 }
 
 function readCachedFile(cacheDir: string, fileKey: string): CachedFileData | null {
   const path = fileCachePath(cacheDir, fileKey);
   if (!existsSync(path)) return null;
   try {
-    return decodeCachedFile(readFileSync(path));
+    return decodeCachedFileToc(readFileSync(path));
   } catch {
     return null;
   }
 }
 
-function writeCachedFile(cacheDir: string, fileKey: string, data: CachedFileData): void {
+function writeCachedFile(
+  cacheDir: string,
+  fileKey: string,
+  data: CachedFileData,
+  liveFns: ReadonlySet<string> | undefined,
+  liveRuns: ReadonlySet<string> | undefined,
+): void {
   const path = fileCachePath(cacheDir, fileKey);
   try {
     mkdirSync(join(cacheDir, "files"), { recursive: true, mode: 0o700 });
     const stage = `${path}.${process.pid}.tmp`;
-    writeFileSync(stage, encodeCachedFile(data));
+    writeFileSync(stage, encodeCachedFileV2(data, liveFns, liveRuns));
     renameSync(stage, path);
   } catch {
     // A failed cache write only costs the next build its reuse.
+  }
+}
+
+function readSuperRun(
+  cacheDir: string,
+  combinedKeyHex: string,
+  expectedDefCount: number,
+): CachedRunEntry | null {
+  const path = superRunCachePath(cacheDir, combinedKeyHex);
+  if (!existsSync(path)) return null;
+  try {
+    const buf = readFileSync(path);
+    if (buf.length < SUPER_RUN_MAGIC.length) return null;
+    for (let i = 0; i < SUPER_RUN_MAGIC.length; i++) {
+      if (buf[i] !== SUPER_RUN_MAGIC[i]) return null;
+    }
+    const entry = decodeRunPayload(combinedKeyHex, buf.subarray(SUPER_RUN_MAGIC.length));
+    if (entry === null || entry.defs.length !== expectedDefCount) return null;
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+function writeSuperRun(cacheDir: string, entry: CachedRunEntry): void {
+  const path = superRunCachePath(cacheDir, entry.combinedKeyHex);
+  try {
+    mkdirSync(join(cacheDir, "super-runs"), { recursive: true, mode: 0o700 });
+    const payload = encodeRunPayload(entry);
+    const out = Buffer.allocUnsafe(SUPER_RUN_MAGIC.length + payload.length);
+    for (let i = 0; i < SUPER_RUN_MAGIC.length; i++) out[i] = SUPER_RUN_MAGIC[i]!;
+    out.set(payload, SUPER_RUN_MAGIC.length);
+    const stage = `${path}.${process.pid}.tmp`;
+    writeFileSync(stage, out);
+    renameSync(stage, path);
+  } catch {
+    // Non-fatal.
   }
 }
 
@@ -218,18 +671,250 @@ export function emitCacheEligible(emitter: LlEmitter): boolean {
   return true;
 }
 
-interface ProjectedRefs {
-  readonly callees: Set<string>;
-  readonly classes: Set<string>;
-  readonly records: Set<string>;
-  readonly unions: Set<string>;
-  readonly globals: Set<string>;
-  readonly virtuals: Set<string>;
-  readonly sourceFiles: Set<string>;
+/** Pure AST-only reference summary of an immutable post-prepare `IrFunction`,
+ * memoized in a `WeakMap` across cache builds and stackless key computation. */
+interface StaticFunctionRefs {
+  readonly callees: readonly string[];
+  readonly classes: readonly string[];
+  readonly records: readonly string[];
+  readonly unions: readonly string[];
+  readonly virtuals: readonly string[];
+  readonly sourceFiles: readonly string[];
+  readonly assignIds: readonly string[];
+  readonly varRefIds: readonly string[];
   readonly hasJsonStringify: boolean;
   readonly hasLoop: boolean;
   readonly hasNew: boolean;
-  readonly nodeOrdinals: string;
+  readonly hasEmptyArrayLit: boolean;
+  readonly hasLargeArrayLit: boolean;
+}
+
+const staticRefsCache = new WeakMap<IrFunction, StaticFunctionRefs>();
+
+// Module-level reusable scratch sets for `computeStaticFunctionRefs` (zero per-fn Set allocs).
+const scratchCallees = new Set<string>();
+const scratchClasses = new Set<string>();
+const scratchRecords = new Set<string>();
+const scratchUnions = new Set<string>();
+const scratchVirtuals = new Set<string>();
+const scratchSourceFiles = new Set<string>();
+const scratchAssignIds = new Set<string>();
+const scratchVarRefIds = new Set<string>();
+
+function isPrimitiveTypeKind(kind: IrType["kind"]): boolean {
+  return (
+    kind === "f64" ||
+    kind === "string" ||
+    kind === "bool" ||
+    kind === "void" ||
+    kind === "i64" ||
+    kind === "u64" ||
+    kind === "bigint" ||
+    kind === "date" ||
+    kind === "bytes" ||
+    kind === "dyn" ||
+    kind === "regex" ||
+    kind === "symbol" ||
+    kind === "undefinedT" ||
+    kind === "nullT" ||
+    kind === "caught"
+  );
+}
+
+function collectTypeRefsInto(
+  t: IrType,
+  classes: Set<string>,
+  records: Set<string>,
+  unions: Set<string>,
+): void {
+  const kind = t.kind;
+  if (isPrimitiveTypeKind(kind)) return;
+  switch (kind) {
+    case "object":
+    case "classval":
+      classes.add(t.className);
+      return;
+    case "record":
+      records.add(t.shapeId);
+      return;
+    case "union":
+      unions.add(t.unionId);
+      return;
+    case "array":
+    case "set":
+      collectTypeRefsInto(t.elem, classes, records, unions);
+      return;
+    case "map":
+      collectTypeRefsInto(t.key, classes, records, unions);
+      collectTypeRefsInto(t.value, classes, records, unions);
+      return;
+    case "func": {
+      const params = t.params;
+      for (let i = 0; i < params.length; i++) {
+        collectTypeRefsInto(params[i]!, classes, records, unions);
+      }
+      collectTypeRefsInto(t.ret, classes, records, unions);
+      return;
+    }
+    case "promise":
+      collectTypeRefsInto(t.inner, classes, records, unions);
+      return;
+    case "generator":
+      collectTypeRefsInto(t.yieldT, classes, records, unions);
+      collectTypeRefsInto(t.retT, classes, records, unions);
+      collectTypeRefsInto(t.nextT, classes, records, unions);
+      return;
+    default:
+      return;
+  }
+}
+
+function setToSortedArray(set: ReadonlySet<string>): readonly string[] {
+  if (set.size === 0) return EMPTY_STR_ARRAY;
+  const out: string[] = [];
+  for (const s of set) out.push(s);
+  if (out.length > 1) out.sort();
+  return out;
+}
+
+const EMPTY_STR_ARRAY: readonly string[] = [];
+
+// Reusable mutable flags for static AST scan (zero per-fn closure allocs).
+let staticScanHasJsonStringify = false;
+let staticScanHasLoop = false;
+let staticScanHasNew = false;
+let staticScanHasEmptyArrayLit = false;
+let staticScanHasLargeArrayLit = false;
+
+function staticVisitStmt(s: IrStmt): void {
+  if (s.loc.file !== "") scratchSourceFiles.add(s.loc.file);
+  const k = s.kind;
+  if (k === "for" || k === "while" || k === "doWhile") {
+    staticScanHasLoop = true;
+  } else if (k === "assign") {
+    scratchAssignIds.add(s.localId);
+  } else if (k === "fieldSet") {
+    scratchClasses.add(s.className);
+  } else if (k === "recordSet") {
+    scratchRecords.add(s.shapeId);
+  }
+}
+
+function staticVisitExpr(ex: IrExpr): void {
+  if (ex.loc.file !== "") scratchSourceFiles.add(ex.loc.file);
+  if (!isPrimitiveTypeKind(ex.type.kind)) {
+    collectTypeRefsInto(ex.type, scratchClasses, scratchRecords, scratchUnions);
+  }
+  switch (ex.kind) {
+    case "call":
+      scratchCallees.add(ex.callee);
+      break;
+    case "closure":
+      scratchCallees.add(ex.fnName);
+      break;
+    case "varRef":
+      scratchVarRefIds.add(ex.localId);
+      break;
+    case "new":
+      staticScanHasNew = true;
+      scratchClasses.add(ex.className);
+      scratchCallees.add(`%${ex.className}.constructor`);
+      break;
+    case "fieldGet":
+    case "instanceOf":
+    case "classRef":
+      scratchClasses.add(ex.className);
+      break;
+    case "virtualCall":
+      scratchClasses.add(ex.className);
+      scratchVirtuals.add(`${ex.className}\0${ex.method}`);
+      break;
+    case "recordGet":
+      scratchRecords.add(ex.shapeId);
+      break;
+    case "unionWrap":
+    case "unionNarrow":
+    case "unionIsTag":
+    case "unionDisc":
+      scratchUnions.add(ex.unionId);
+      break;
+    case "arrayLit":
+      if (ex.elems.length === 0) staticScanHasEmptyArrayLit = true;
+      else if (ex.elems.length >= 17) staticScanHasLargeArrayLit = true;
+      break;
+    case "jsonStringify":
+      staticScanHasJsonStringify = true;
+      break;
+    case "libCall":
+      if (ex.fn === "json.stringify") staticScanHasJsonStringify = true;
+      break;
+    default:
+      break;
+  }
+}
+
+function getStaticFunctionRefs(emitter: LlEmitter, fn: IrFunction): StaticFunctionRefs {
+  const cached = staticRefsCache.get(fn);
+  if (cached !== undefined) return cached;
+
+  scratchCallees.clear();
+  scratchClasses.clear();
+  scratchRecords.clear();
+  scratchUnions.clear();
+  scratchVirtuals.clear();
+  scratchSourceFiles.clear();
+  scratchAssignIds.clear();
+  scratchVarRefIds.clear();
+  staticScanHasJsonStringify = false;
+  staticScanHasLoop = false;
+  staticScanHasNew = false;
+  staticScanHasEmptyArrayLit = false;
+  staticScanHasLargeArrayLit = false;
+
+  if (fn.loc.file !== "") scratchSourceFiles.add(fn.loc.file);
+  collectTypeRefsInto(fn.returnType, scratchClasses, scratchRecords, scratchUnions);
+  for (let i = 0; i < fn.params.length; i++) {
+    collectTypeRefsInto(fn.params[i]!.type, scratchClasses, scratchRecords, scratchUnions);
+  }
+  for (let i = 0; i < fn.locals.length; i++) {
+    collectTypeRefsInto(fn.locals[i]!.type, scratchClasses, scratchRecords, scratchUnions);
+  }
+  if (fn.captures !== undefined) {
+    for (let i = 0; i < fn.captures.length; i++) {
+      collectTypeRefsInto(fn.captures[i]!.type, scratchClasses, scratchRecords, scratchUnions);
+    }
+  }
+
+  if (!emitter.nodeIndex.forEachTypedNode(fn, staticVisitStmt, staticVisitExpr)) {
+    everyStmtList(fn.body, {
+      stmt: (s) => {
+        staticVisitStmt(s);
+        return true;
+      },
+      expr: (ex) => {
+        staticVisitExpr(ex);
+        return true;
+      },
+    });
+  }
+
+  const refs: StaticFunctionRefs = {
+    callees: setToSortedArray(scratchCallees),
+    classes: setToSortedArray(scratchClasses),
+    records: setToSortedArray(scratchRecords),
+    unions: setToSortedArray(scratchUnions),
+    virtuals: setToSortedArray(scratchVirtuals),
+    sourceFiles: setToSortedArray(scratchSourceFiles),
+    assignIds: setToSortedArray(scratchAssignIds),
+    varRefIds: setToSortedArray(scratchVarRefIds),
+    hasJsonStringify: staticScanHasJsonStringify,
+    hasLoop: staticScanHasLoop,
+    hasNew: staticScanHasNew,
+    hasEmptyArrayLit: staticScanHasEmptyArrayLit,
+    hasLargeArrayLit: staticScanHasLargeArrayLit,
+  };
+  staticRefsCache.set(fn, refs);
+  return refs;
 }
 
 class EmitKeyBuilder {
@@ -253,6 +938,23 @@ class EmitKeyBuilder {
   private readonly int32ArraysByFn: Map<string, string[]>;
   private readonly checkedInt32ArraysByFn: Map<string, string[]>;
 
+  // Dynamic node-ordinal flags hoisted once per module.
+  private readonly hasFreshStores: boolean;
+  private readonly hasTreeMoves: boolean;
+  private readonly hasProvenWrites: boolean;
+  private readonly hasPrivateStores: boolean;
+  private readonly hasAppendedArrayLits: boolean;
+  private readonly hasStaticArrayTables: boolean;
+  private readonly hasAnyStmtOrExprDynamicFlags: boolean;
+
+  // Reusable buffers for dynamic node-ordinal scans and keyFor scratch.
+  private readonly stmtOrdinalParts: string[] = [];
+  private readonly exprOrdinalParts: string[] = [];
+  private readonly dynCalleesScratch: string[] = [];
+  private readonly dynGlobalsScratch: string[] = [];
+  private readonly onOrdinalStmt: (s: IrStmt, ord: number) => void;
+  private readonly onOrdinalExpr: (ex: IrExpr, ord: number) => void;
+
   constructor(
     private readonly emitter: LlEmitter,
     trackParking: boolean,
@@ -266,6 +968,49 @@ class EmitKeyBuilder {
     this.checkedInt32ArraysByFn = EmitKeyBuilder.indexFnPrefixedSet(
       emitter.int32Slots.checkedInt32Arrays,
     );
+
+    const freshStores = emitter.freshFieldStores;
+    const treeMoves = this.analyses.treeMoves;
+    const provenWrites = emitter.int32Slots.provenWrites;
+    const privateStores = emitter.publishedTypes?.privateStores ?? null;
+    const appendedArrays = emitter.appendedArrayLiterals;
+    const staticArrays = emitter.staticArrayTables;
+
+    this.hasFreshStores = freshStores.size > 0;
+    this.hasTreeMoves = treeMoves !== null && treeMoves.size > 0;
+    this.hasProvenWrites = provenWrites.size > 0;
+    this.hasPrivateStores = privateStores !== null && privateStores.size > 0;
+    this.hasAppendedArrayLits = appendedArrays.size > 0;
+    this.hasStaticArrayTables = staticArrays.size > 0;
+    this.hasAnyStmtOrExprDynamicFlags =
+      this.hasFreshStores || this.hasTreeMoves || this.hasProvenWrites || this.hasPrivateStores;
+
+    const stmtParts = this.stmtOrdinalParts;
+    const exprParts = this.exprOrdinalParts;
+    const hFresh = this.hasFreshStores;
+    const hPriv = this.hasPrivateStores;
+    const hTree = this.hasTreeMoves;
+    const hProv = this.hasProvenWrites;
+    const hApp = this.hasAppendedArrayLits;
+    const hStat = this.hasStaticArrayTables;
+
+    this.onOrdinalStmt = (s: IrStmt, ord: number): void => {
+      let flags = 0;
+      if (hFresh && freshStores.has(s)) flags |= 1;
+      if (hPriv && privateStores!.has(s)) flags |= 2;
+      if (flags !== 0) stmtParts.push(`s${ord}:${flags}`);
+    };
+    this.onOrdinalExpr = (ex: IrExpr, ord: number): void => {
+      let flags = 0;
+      if (hTree && treeMoves!.has(ex)) flags |= 1;
+      if (ex.kind === "arrayLit") {
+        if (hApp && ex.elems.length === 0 && appendedArrays.has(ex)) flags |= 2;
+        if (hStat && ex.elems.length >= 17 && staticArrays.has(ex)) flags |= 4;
+      }
+      if (hProv && provenWrites.has(ex)) flags |= 8;
+      if (flags !== 0) exprParts.push(`e${ord}:${flags}`);
+    };
+
     this.globalBasisHash = this.computeGlobalBasisHash();
   }
 
@@ -292,218 +1037,256 @@ class EmitKeyBuilder {
     const o = e.targetOptions;
     const m = e.mod;
     const a = this.analyses;
-    const parts: string[] = [];
-    const pushVal = (k: string, v: string): void => {
-      parts.push(`${k}=${v}`);
-    };
-    const pushBool = (k: string, v: boolean): void => {
-      parts.push(v ? `${k}=1` : `${k}=0`);
-    };
-    const pushStrs = (k: string, xs: readonly string[]): void => {
-      parts.push(`${k}=[${xs.length}:${xs.join(",")}]`);
-    };
-
-    pushVal("v", String(EMIT_CACHE_VERSION));
-    pushVal("compiler", o.emitCacheCompilerDigest ?? "");
-    pushVal("irVersion", String(IR_VERSION));
-    pushVal("irLayout", String(IR_CODEC_LAYOUT));
-    pushVal("targetTriple", e.targetTriple);
-    pushVal("dataLayout", o.dataLayout ?? "");
-    pushVal("pointerBits", String(o.pointerBits ?? 64));
-    pushBool("wasi", e.wasi);
-    pushBool("wasmSimd", e.wasmSimd);
-    pushBool("wasmFreestanding", e.wasmFreestanding);
-    pushBool("wasmBoundsChecks", e.wasmBoundsChecks);
-    pushBool("unwindAbiOpt", o.unwindAbi === true);
-    pushBool("rareExceptions", o.rareExceptions === true);
-    pushBool("lowRegion", o.lowRegion === true);
-    pushVal("targetCpu", e.targetCpu ?? "");
-    pushBool("keepExports", e.keepExports);
-    pushBool("ltoExports", e.ltoExports);
-    pushVal("exportInit", e.exportInit ?? "");
-    pushBool("supportClosure", e.supportClosure);
-    pushBool("omitMain", e.omitMain);
-    pushBool("emitLibraryIdentity", e.emitLibraryIdentity);
-    pushBool("runtimeAbiMarker", e.runtimeAbiMarker);
-    pushBool("objectAudit", o.objectAudit !== false);
-    pushVal("rcMode", a.rcMode ?? "");
-    pushBool("rcHelpersNoinline", a.rcHelpersNoinline);
-    pushBool("sanitizeAttributes", e.sanitizeAttributes);
-    pushBool("detachedExit", e.detachedExit);
-    pushBool("stdoutBuffering", e.stdoutBuffering);
-    pushBool("profileGuided", o.profileGuided === true);
-    pushBool("unboxRecordUnions", o.unboxRecordUnions !== false);
-    pushBool("sourceOrigins", o.sourceOrigins === true);
-    pushVal("artifactOrigins", String(o.artifactOrigins ?? false));
-    pushBool("conversionTrace", e.conversionTrace);
-    pushBool("requireProofs", e.requireProofs);
-    pushStrs("boxedUnions", o.boxedUnions !== undefined ? sortedStrings(o.boxedUnions) : []);
-    if (e.stdlibLibSymbols !== null) {
-      const entries = sortedStringMapEntries(e.stdlibLibSymbols);
-      const flat: string[] = [];
-      for (const [k, v] of entries) flat.push(`${k}=${v}`);
-      pushStrs("stdlibLibSymbols", flat);
-    }
-    if (a.sourcePathMap !== undefined) {
-      const flat: string[] = [];
-      for (const entry of a.sourcePathMap.filePrefixMap) {
-        flat.push(`${entry.folder}->${entry.prefix}`);
-      }
-      pushStrs("sourcePathMap", flat);
-    }
-    pushVal("sourceFile", m.sourceFile);
-    pushVal("entry", m.entry);
-    pushBool("workers", m.workers === true);
-    pushBool("workerThreads", m.workerThreads === true);
-    pushBool("threadInstances", m.threadInstances === true);
-    pushBool("declBoundary", m.declBoundary === true);
-    pushBool("bytesHeadersMutable", m.bytesHeadersMutable === true);
-    pushBool("untypedIntegrity", e.untypedIntegrity);
-    pushBool("nodeIsland", m.nodeIsland !== undefined);
-    if (m.lib !== undefined) {
-      const lib = m.lib;
-      pushVal(
-        "lib.profile",
-        `${lib.profileName}|${lib.prefix}|${lib.initSymbol}|${lib.sinkRegisterSymbol}|${lib.collectSymbol ?? ""}|${lib.resultResetSymbol ?? ""}|${lib.callbackRegisterSymbol ?? ""}`,
-      );
-      if (lib.hostOperations !== undefined) pushStrs("lib.hostOps", lib.hostOperations);
-      if (lib.hostLoop !== undefined) {
-        const hl = lib.hostLoop;
-        pushVal(
-          "lib.hostLoop",
-          `${hl.initSymbol}|${hl.stepSymbol}|${hl.nextDeadlineSymbol}|${hl.pollFdsSymbol}|${hl.waitHandlesSymbol ?? ""}|${hl.shutdownSymbol}|${hl.opResolveSymbol ?? ""}|${hl.opRejectSymbol ?? ""}|${hl.opCancelSymbol ?? ""}`,
-        );
-      }
-      if (lib.identity !== undefined) {
-        pushVal(
-          "lib.id",
-          `${lib.identity.buildIdSymbol}|${lib.identity.abiVersionSymbol}|${lib.identity.buildId}|${lib.identity.abiVersion}`,
-        );
-      }
-      const exps: string[] = [];
-      for (const ex of lib.exports) {
-        exps.push(
-          `${ex.symbol}:${ex.fnName}(${ex.params.join(",")})->${ex.returns}:${ex.async === true ? "1" : "0"}:${ex.inboundBytesTrap ?? ""}:${ex.inboundIntTrap ?? ""}:${ex.inboundCstringTrap ?? ""}`,
-        );
-      }
-      pushStrs("lib.exports", exps);
-      const traps: string[] = [];
-      for (const tr of lib.trapOverlays)
-        traps.push(`${tr.code}:${tr.teaching ?? ""}:${tr.remediation ?? ""}`);
-      pushStrs("lib.traps", traps);
-      if (lib.callbacks !== undefined) {
-        const cbs: string[] = [];
-        for (const cb of lib.callbacks) cbs.push(`${cb.name}:${cb.params.join(",")}:${cb.returns}`);
-        pushStrs("lib.callbacks", cbs);
-      }
-    }
-    pushVal("runtimeFeatures", JSON.stringify(e.runtimeFeatures));
-    pushVal("sizeType", e.sizeType);
-    pushBool("ffiExtendNarrowIntegers", e.ffiExtendNarrowIntegers);
-    pushBool("inlineTrunc", e.inlineTrunc);
-    pushVal("compactRefBase", e.compactRefBase.toString());
-    pushBool("compactRegion", e.compactRegion);
-    pushBool("windowRefs", e.windowRefs);
-    pushBool("executableTls", e.executableTls);
-    pushBool("threadLocalCode", e.threadLocalCode);
-    pushVal("stackGuardTsd", a.stackGuardTsd ?? "");
-    pushBool("stacklessGenerators", a.stacklessGenerators);
-    pushBool("stacklessAsyncAllowed", a.stacklessAsyncAllowed);
-    pushBool("stackTraces", e.stackTraces);
-    pushBool("positionedFrames", e.positionedFrames);
-    pushBool("stackPositions", e.stackPositions);
-    pushBool("abortFrames", e.abortFrames);
-    pushBool("mockTimers", e.mockTimers);
-    pushBool("indirectMayThrow", e.indirectMayThrow);
-    pushBool("liveViewsReadOnly", e.liveViewsReadOnly);
-    pushBool("jsEntries", e.jsEntries);
-    pushBool("ffiHasRetainedCallback", e.ffiHasRetainedCallback);
-    pushBool("ffiHasForeignCallback", e.ffiHasForeignCallback);
-    pushBool("trackParking", this.trackParking);
-    pushStrs("sloppyDynWrites", sortedStrings(e.sloppyDynWrites));
-    pushStrs("sloppyArrayWrites", sortedStrings(e.sloppyArrayWrites));
-    pushStrs("foreignElementKeys", sortedStrings(e.foreignElementKeys));
-    const retargeted: string[] = [];
-    for (const [key, views] of e.retargetedElements) {
-      const vStrs: string[] = [];
-      for (const vw of views) vStrs.push(`${vw.unionId}:${vw.tag}`);
-      retargeted.push(`${key}=${vStrs.join(";")}`);
-    }
-    retargeted.sort();
-    pushStrs("retargetedElements", retargeted);
-    const forcedCyclic = sortedNumbers(e.forcedCyclicArrayKinds).map((n) => String(n));
-    pushStrs("forcedCyclicArrayKinds", forcedCyclic);
-    pushStrs("prototypeOverrideShapes", sortedStrings(e.prototypeOverrideShapes));
-    pushStrs("immortalGlobals", sortedStrings(e.immortalGlobals));
-    pushStrs("programLifetime", sortedStrings(e.programLifetime));
-    pushStrs("exportedFunctions", sortedStrings(e.exportedFunctions));
-    pushStrs("columnLoans", sortedStrings(e.columnLoans));
-    pushStrs("exportIntoFunctions", sortedStrings(e.exportIntoFunctions));
-    const errIvs: string[] = [];
-    for (const iv of e.errorIntervals) errIvs.push(`${iv.kind}:${iv.pre}:${iv.post}:${iv.lib}`);
-    pushStrs("errorIntervals", errIvs);
-    if (e.emitterInterval !== null) {
-      pushVal("emitterInterval", `${e.emitterInterval.pre}:${e.emitterInterval.post}`);
-    }
-    const strIvs: string[] = [];
-    for (const iv of e.streamIntervals) strIvs.push(`${iv.vt}:${iv.pre}:${iv.post}:${iv.lib}`);
-    pushStrs("streamIntervals", strIvs);
-    pushStrs("mayThrowMethods", sortedStrings(e.mayThrowMethods));
-    if (m.recordLinks !== undefined) {
-      const rls: string[] = [];
-      for (const rl of m.recordLinks) rls.push(`${rl.pair}:${rl.from}->${rl.to}:${rl.compose}`);
-      pushStrs("recordLinks", rls);
-    }
-    if (m.ffiImports !== undefined) {
-      const fis: string[] = [];
-      for (const fi of m.ffiImports) {
-        const retDesc =
-          typeof fi.returns === "string"
-            ? fi.returns
-            : `borrowedBytes:${fi.returns.borrowedBytes}`;
-        const pDescs: string[] = [];
-        for (const p of fi.params) {
-          if (typeof p === "string") pDescs.push(p);
-          else if ("context" in p) pDescs.push(`ctx:${p.context}`);
-          else if ("release" in p.callback) pDescs.push(`rel:${p.callback.release}`);
-          else pDescs.push(`cb:${p.callback.id}:${p.callback.returns}`);
+    const kw = acquireKeyWriter();
+    try {
+      kw.str(EMIT_CACHE_VERSION);
+      kw.str(o.emitCacheCompilerDigest ?? "");
+      kw.i32(IR_VERSION);
+      kw.str(String(IR_CODEC_LAYOUT));
+      kw.str(e.targetTriple);
+      kw.str(o.dataLayout ?? "");
+      kw.i32(o.pointerBits ?? 64);
+      kw.bool(e.wasi);
+      kw.bool(e.wasmSimd);
+      kw.bool(e.wasmFreestanding);
+      kw.bool(e.wasmBoundsChecks);
+      kw.bool(o.unwindAbi === true);
+      kw.bool(o.rareExceptions === true);
+      kw.bool(o.lowRegion === true);
+      kw.str(e.targetCpu ?? "");
+      kw.bool(e.keepExports);
+      kw.bool(e.ltoExports);
+      kw.str(e.exportInit ?? "");
+      kw.bool(e.supportClosure);
+      kw.bool(e.omitMain);
+      kw.bool(e.emitLibraryIdentity);
+      kw.bool(e.runtimeAbiMarker);
+      kw.bool(o.objectAudit !== false);
+      kw.str(a.rcMode ?? "");
+      kw.bool(a.rcHelpersNoinline);
+      kw.bool(e.sanitizeAttributes);
+      kw.bool(e.detachedExit);
+      kw.bool(e.stdoutBuffering);
+      kw.bool(o.profileGuided === true);
+      kw.bool(o.unboxRecordUnions !== false);
+      kw.bool(o.sourceOrigins === true);
+      kw.str(String(o.artifactOrigins ?? false));
+      kw.bool(e.conversionTrace);
+      kw.bool(e.requireProofs);
+      kw.sortedStrSet(o.boxedUnions);
+      kw.sortedStrMap(e.stdlibLibSymbols ?? undefined);
+      if (a.sourcePathMap !== undefined) {
+        kw.u32(a.sourcePathMap.filePrefixMap.length);
+        for (let i = 0; i < a.sourcePathMap.filePrefixMap.length; i++) {
+          const entry = a.sourcePathMap.filePrefixMap[i]!;
+          kw.str(entry.folder);
+          kw.str(entry.prefix);
         }
-        fis.push(
-          `${fi.name}=${fi.symbol}|${fi.wasmModule ?? ""}|${fi.library ?? ""}|${fi.callbackOperation ?? ""}|${fi.callbackTarget ?? ""}|(${pDescs.join(",")})->${retDesc}`,
+      } else {
+        kw.u32(0);
+      }
+      kw.str(m.sourceFile);
+      kw.str(m.entry);
+      kw.bool(m.workers === true);
+      kw.bool(m.workerThreads === true);
+      kw.bool(m.threadInstances === true);
+      kw.bool(m.declBoundary === true);
+      kw.bool(m.bytesHeadersMutable === true);
+      kw.bool(e.untypedIntegrity);
+      kw.bool(m.nodeIsland !== undefined);
+      if (m.lib !== undefined) {
+        const lib = m.lib;
+        kw.u8(1);
+        kw.str(lib.profileName);
+        kw.str(lib.prefix);
+        kw.str(lib.initSymbol);
+        kw.str(lib.sinkRegisterSymbol);
+        kw.str(lib.collectSymbol ?? "");
+        kw.str(lib.resultResetSymbol ?? "");
+        kw.str(lib.callbackRegisterSymbol ?? "");
+        kw.strArray(lib.hostOperations ?? EMPTY_STR_ARRAY);
+        if (lib.hostLoop !== undefined) {
+          const hl = lib.hostLoop;
+          kw.u8(1);
+          kw.str(hl.initSymbol);
+          kw.str(hl.stepSymbol);
+          kw.str(hl.nextDeadlineSymbol);
+          kw.str(hl.pollFdsSymbol);
+          kw.str(hl.waitHandlesSymbol ?? "");
+          kw.str(hl.shutdownSymbol);
+          kw.str(hl.opResolveSymbol ?? "");
+          kw.str(hl.opRejectSymbol ?? "");
+          kw.str(hl.opCancelSymbol ?? "");
+        } else {
+          kw.u8(0);
+        }
+        if (lib.identity !== undefined) {
+          kw.u8(1);
+          kw.str(lib.identity.buildIdSymbol);
+          kw.str(lib.identity.abiVersionSymbol);
+          kw.str(lib.identity.buildId);
+          kw.i32(lib.identity.abiVersion);
+        } else {
+          kw.u8(0);
+        }
+        kw.u32(lib.exports.length);
+        for (let i = 0; i < lib.exports.length; i++) {
+          const ex = lib.exports[i]!;
+          kw.str(ex.symbol);
+          kw.str(ex.fnName);
+          kw.strArray(ex.params);
+          kw.str(ex.returns);
+          kw.bool(ex.async === true);
+          kw.str(ex.inboundBytesTrap ?? "");
+          kw.str(ex.inboundIntTrap ?? "");
+          kw.str(ex.inboundCstringTrap ?? "");
+        }
+        kw.u32(lib.trapOverlays.length);
+        for (let i = 0; i < lib.trapOverlays.length; i++) {
+          const tr = lib.trapOverlays[i]!;
+          kw.str(tr.code);
+          kw.str(tr.teaching ?? "");
+          kw.str(tr.remediation ?? "");
+        }
+        const cbs = lib.callbacks ?? [];
+        kw.u32(cbs.length);
+        for (let i = 0; i < cbs.length; i++) {
+          const cb = cbs[i]!;
+          kw.str(cb.name);
+          kw.strArray(cb.params);
+          kw.str(cb.returns);
+        }
+      } else {
+        kw.u8(0);
+      }
+      kw.str(JSON.stringify(e.runtimeFeatures));
+      kw.str(e.sizeType);
+      kw.bool(e.ffiExtendNarrowIntegers);
+      kw.bool(e.inlineTrunc);
+      kw.str(e.compactRefBase.toString());
+      kw.bool(e.compactRegion);
+      kw.bool(e.windowRefs);
+      kw.bool(e.executableTls);
+      kw.bool(e.threadLocalCode);
+      kw.str(a.stackGuardTsd ?? "");
+      kw.bool(a.stacklessGenerators);
+      kw.bool(a.stacklessAsyncAllowed);
+      kw.bool(e.stackTraces);
+      kw.bool(e.positionedFrames);
+      kw.bool(e.stackPositions);
+      kw.bool(e.abortFrames);
+      kw.bool(e.mockTimers);
+      kw.bool(e.indirectMayThrow);
+      kw.bool(e.liveViewsReadOnly);
+      kw.bool(e.jsEntries);
+      kw.bool(e.ffiHasRetainedCallback);
+      kw.bool(e.ffiHasForeignCallback);
+      kw.bool(this.trackParking);
+      kw.sortedStrSet(e.sloppyDynWrites);
+      kw.sortedStrSet(e.sloppyArrayWrites);
+      kw.sortedStrSet(e.foreignElementKeys);
+      const retargeted: string[] = [];
+      for (const [key, views] of e.retargetedElements) {
+        const vStrs: string[] = [];
+        for (const vw of views) vStrs.push(`${vw.unionId}:${vw.tag}`);
+        retargeted.push(`${key}=${vStrs.join(";")}`);
+      }
+      if (retargeted.length > 1) retargeted.sort();
+      kw.strArray(retargeted);
+      kw.sortedNumSet(e.forcedCyclicArrayKinds);
+      kw.sortedStrSet(e.prototypeOverrideShapes);
+      kw.sortedStrSet(e.immortalGlobals);
+      kw.sortedStrSet(e.programLifetime);
+      kw.sortedStrSet(e.exportedFunctions);
+      kw.sortedStrSet(e.columnLoans);
+      kw.sortedStrSet(e.exportIntoFunctions);
+      kw.u32(e.errorIntervals.length);
+      for (let i = 0; i < e.errorIntervals.length; i++) {
+        const iv = e.errorIntervals[i]!;
+        kw.i32(iv.kind);
+        kw.i32(iv.pre);
+        kw.i32(iv.post);
+        kw.str(iv.lib);
+      }
+      if (e.emitterInterval !== null) {
+        kw.u8(1);
+        kw.i32(e.emitterInterval.pre);
+        kw.i32(e.emitterInterval.post);
+      } else {
+        kw.u8(0);
+      }
+      kw.u32(e.streamIntervals.length);
+      for (let i = 0; i < e.streamIntervals.length; i++) {
+        const iv = e.streamIntervals[i]!;
+        kw.str(iv.vt);
+        kw.i32(iv.pre);
+        kw.i32(iv.post);
+        kw.str(iv.lib);
+      }
+      kw.sortedStrSet(e.mayThrowMethods);
+      const rls = m.recordLinks ?? [];
+      kw.u32(rls.length);
+      for (let i = 0; i < rls.length; i++) {
+        const rl = rls[i]!;
+        kw.i32(rl.pair);
+        kw.str(rl.from);
+        kw.str(rl.to);
+        kw.str(rl.compose);
+      }
+      const fis = m.ffiImports ?? [];
+      kw.u32(fis.length);
+      for (let i = 0; i < fis.length; i++) {
+        const fi = fis[i]!;
+        kw.str(fi.name);
+        kw.str(fi.symbol);
+        kw.str(fi.wasmModule ?? "");
+        kw.str(fi.library ?? "");
+        kw.str(fi.callbackOperation ?? "");
+        kw.str(fi.callbackTarget ?? "");
+        kw.str(
+          typeof fi.returns === "string" ? fi.returns : `borrowedBytes:${fi.returns.borrowedBytes}`,
         );
+        kw.u32(fi.params.length);
+        for (let j = 0; j < fi.params.length; j++) {
+          const p = fi.params[j]!;
+          if (typeof p === "string") kw.str(p);
+          else if ("context" in p) kw.str(`ctx:${p.context}`);
+          else if ("release" in p.callback) kw.str(`rel:${p.callback.release}`);
+          else kw.str(`cb:${p.callback.id}:${p.callback.returns}`);
+        }
       }
-      pushStrs("ffiImports", fis);
-    }
-    if (m.writtenSources !== undefined) {
-      const wss: string[] = [];
-      for (const ws of m.writtenSources) {
-        wss.push(`${ws.file}:${blake3Hex(ws.text)}:${ws.edits.join(",")}`);
+      const wss = m.writtenSources ?? [];
+      kw.u32(wss.length);
+      for (let i = 0; i < wss.length; i++) {
+        const ws = wss[i]!;
+        kw.str(ws.file);
+        kw.str(blake3Hex(ws.text));
+        kw.u32(ws.edits.length);
+        for (let j = 0; j < ws.edits.length; j++) kw.i32(ws.edits[j]!);
       }
-      pushStrs("writtenSources", wss);
+      kw.bool(a.jsonSourceTaint.hasSourcedStore);
+      if (e.publishedTypes !== null) {
+        kw.u8(1);
+        kw.sortedStrSet(e.publishedTypes.containers);
+        kw.sortedStrSet(e.publishedTypes.frozenArrays);
+      } else {
+        kw.u8(0);
+      }
+      if (e.arenas !== null) {
+        kw.u8(1);
+        kw.bool(e.arenas.allClosed);
+        kw.sortedStrSet(e.arenas.shapes);
+        kw.sortedStrSet(e.arenas.classes);
+      } else {
+        kw.u8(0);
+      }
+      kw.sortedStrSet(e.shapeHost.lentShapes);
+      kw.sortedStrSet(e.shapeHost.lentClasses);
+      kw.sortedStrSet(a.recordViewTargets ?? undefined);
+      return kw.digestHex();
+    } finally {
+      releaseKeyWriter(kw);
     }
-    pushBool("jsonHasSourcedStore", a.jsonSourceTaint.hasSourcedStore);
-    if (e.publishedTypes !== null) {
-      pushStrs("pubContainers", sortedStrings(e.publishedTypes.containers));
-      pushStrs("pubFrozenArrays", sortedStrings(e.publishedTypes.frozenArrays));
-    }
-    if (e.arenas !== null) {
-      pushBool("arenasAllClosed", e.arenas.allClosed);
-      pushStrs("arenasShapes", sortedStrings(e.arenas.shapes));
-      pushStrs("arenasClasses", sortedStrings(e.arenas.classes));
-    }
-    pushStrs(
-      "lentShapes",
-      e.shapeHost.lentShapes !== undefined ? sortedStrings(e.shapeHost.lentShapes) : [],
-    );
-    pushStrs(
-      "lentClasses",
-      e.shapeHost.lentClasses !== undefined ? sortedStrings(e.shapeHost.lentClasses) : [],
-    );
-    pushStrs(
-      "recordViewTargets",
-      a.recordViewTargets !== null ? sortedStrings(a.recordViewTargets) : [],
-    );
-    return blake3Hex(parts.join("\0"));
   }
 
   private functionDigestOf(fn: IrFunction): string | null {
@@ -511,7 +1294,7 @@ class EmitKeyBuilder {
     if (cached !== undefined) return cached;
     let d: string | null;
     try {
-      d = functionDigest(fn);
+      d = functionDigestCached(fn);
     } catch {
       d = null;
     }
@@ -544,220 +1327,77 @@ class EmitKeyBuilder {
     return id;
   }
 
-  private collectTypeRefs(
-    t: IrType,
-    classes: Set<string>,
-    records: Set<string>,
-    unions: Set<string>,
-  ): void {
-    switch (t.kind) {
-      case "object":
-      case "classval":
-        classes.add(t.className);
-        return;
-      case "record":
-        records.add(t.shapeId);
-        return;
-      case "union":
-        unions.add(t.unionId);
-        return;
-      case "array":
-      case "set":
-        this.collectTypeRefs(t.elem, classes, records, unions);
-        return;
-      case "map":
-        this.collectTypeRefs(t.key, classes, records, unions);
-        this.collectTypeRefs(t.value, classes, records, unions);
-        return;
-      case "func": {
-        const params = t.params;
-        for (let i = 0; i < params.length; i++) {
-          this.collectTypeRefs(params[i]!, classes, records, unions);
-        }
-        this.collectTypeRefs(t.ret, classes, records, unions);
-        return;
-      }
-      case "promise":
-        this.collectTypeRefs(t.inner, classes, records, unions);
-        return;
-      case "generator":
-        this.collectTypeRefs(t.yieldT, classes, records, unions);
-        this.collectTypeRefs(t.retT, classes, records, unions);
-        this.collectTypeRefs(t.nextT, classes, records, unions);
-        return;
-      default:
-        return;
-    }
-  }
-
-  private projectFunctionRefs(fn: IrFunction): ProjectedRefs {
-    const callees = new Set<string>();
-    const classes = new Set<string>();
-    const records = new Set<string>();
-    const unions = new Set<string>();
-    const globals = new Set<string>();
-    const virtuals = new Set<string>();
-    const sourceFiles = new Set<string>();
-    let hasJsonStringify = false;
-    let hasLoop = false;
-    let hasNew = false;
-
-    if (fn.loc.file !== "") sourceFiles.add(fn.loc.file);
-    this.collectTypeRefs(fn.returnType, classes, records, unions);
-    for (let i = 0; i < fn.params.length; i++) {
-      this.collectTypeRefs(fn.params[i]!.type, classes, records, unions);
-    }
-    for (let i = 0; i < fn.locals.length; i++) {
-      this.collectTypeRefs(fn.locals[i]!.type, classes, records, unions);
-    }
-    if (fn.captures !== undefined) {
-      for (let i = 0; i < fn.captures.length; i++) {
-        this.collectTypeRefs(fn.captures[i]!.type, classes, records, unions);
-      }
-    }
-
-    const e = this.emitter;
-    const a = this.analyses;
-    const freshStores = e.freshFieldStores;
-    const hasFreshStores = freshStores.size > 0;
-    const treeMoves = a.treeMoves;
-    const hasTreeMoves = treeMoves !== null && treeMoves.size > 0;
-    const provenWrites = e.int32Slots.provenWrites;
-    const hasProvenWrites = provenWrites.size > 0;
-    const privateStores = e.publishedTypes?.privateStores ?? null;
-    const hasPrivateStores = privateStores !== null && privateStores.size > 0;
-    const stmtOrdinalParts: string[] = [];
-    const exprOrdinalParts: string[] = [];
-
-    const visitStmt = (s: IrStmt, ord: number): void => {
-      if (s.loc.file !== "") sourceFiles.add(s.loc.file);
-      let flags = 0;
-      if (hasFreshStores && freshStores.has(s)) flags |= 1;
-      if (hasPrivateStores && privateStores!.has(s)) flags |= 2;
-      if (flags !== 0) stmtOrdinalParts.push(`s${ord}:${flags}`);
-      if (s.kind === "for" || s.kind === "while" || s.kind === "doWhile") {
-        hasLoop = true;
-      } else if (s.kind === "assign") {
-        if (e.globalById.has(s.localId)) globals.add(s.localId);
-      } else if (s.kind === "fieldSet") {
-        classes.add(s.className);
-      } else if (s.kind === "recordSet") {
-        records.add(s.shapeId);
-      }
-    };
-
-    const visitExpr = (ex: IrExpr, ord: number): void => {
-      if (ex.loc.file !== "") sourceFiles.add(ex.loc.file);
-      this.collectTypeRefs(ex.type, classes, records, unions);
-      let flags = 0;
-      if (hasTreeMoves && treeMoves!.has(ex)) flags |= 1;
-      if (ex.kind === "arrayLit") {
-        if (ex.elems.length === 0 && e.appendedArrayLiterals.has(ex)) flags |= 2;
-        if (ex.elems.length >= 17 && e.staticArrayTables.has(ex)) flags |= 4;
-      }
-      if (hasProvenWrites && provenWrites.has(ex)) flags |= 8;
-      if (flags !== 0) exprOrdinalParts.push(`e${ord}:${flags}`);
-      switch (ex.kind) {
-        case "call":
-          callees.add(ex.callee);
-          break;
-        case "closure":
-          callees.add(ex.fnName);
-          break;
-        case "varRef":
-          if (e.globalById.has(ex.localId)) globals.add(ex.localId);
-          else if (e.fnByName.has(ex.localId)) callees.add(ex.localId);
-          break;
-        case "new":
-          hasNew = true;
-          classes.add(ex.className);
-          callees.add(`%${ex.className}.constructor`);
-          break;
-        case "fieldGet":
-          classes.add(ex.className);
-          break;
-        case "virtualCall":
-          classes.add(ex.className);
-          virtuals.add(`${ex.className}\0${ex.method}`);
-          break;
-        case "instanceOf":
-          classes.add(ex.className);
-          break;
-        case "classRef":
-          classes.add(ex.className);
-          break;
-        case "recordGet":
-          records.add(ex.shapeId);
-          break;
-        case "unionWrap":
-          unions.add(ex.unionId);
-          break;
-        case "unionNarrow":
-          unions.add(ex.unionId);
-          break;
-        case "unionIsTag":
-          unions.add(ex.unionId);
-          break;
-        case "unionDisc":
-          unions.add(ex.unionId);
-          break;
-        case "jsonStringify":
-          hasJsonStringify = true;
-          break;
-        case "libCall":
-          if (ex.fn === "json.stringify") hasJsonStringify = true;
-          break;
-        default:
-          break;
-      }
-    };
-
-    if (!e.nodeIndex.forEachTypedNode(fn, visitStmt, visitExpr)) {
+  private computeNodeOrdinals(fn: IrFunction, refs: StaticFunctionRefs): string {
+    const needsOrdinalWalk =
+      this.hasAnyStmtOrExprDynamicFlags ||
+      (refs.hasEmptyArrayLit && this.hasAppendedArrayLits) ||
+      (refs.hasLargeArrayLit && this.hasStaticArrayTables);
+    if (!needsOrdinalWalk) return "";
+    const stmtParts = this.stmtOrdinalParts;
+    const exprParts = this.exprOrdinalParts;
+    stmtParts.length = 0;
+    exprParts.length = 0;
+    if (!this.emitter.nodeIndex.forEachTypedNode(fn, this.onOrdinalStmt, this.onOrdinalExpr)) {
       let stmtOrd = 0;
       let exprOrd = 0;
       everyStmtList(fn.body, {
         stmt: (s) => {
-          visitStmt(s, stmtOrd++);
+          this.onOrdinalStmt(s, stmtOrd++);
           return true;
         },
         expr: (ex) => {
-          visitExpr(ex, exprOrd++);
+          this.onOrdinalExpr(ex, exprOrd++);
           return true;
         },
       });
     }
-    const nodeOrdinals =
-      stmtOrdinalParts.length === 0
-        ? exprOrdinalParts.join(",")
-        : exprOrdinalParts.length === 0
-          ? stmtOrdinalParts.join(",")
-          : `${stmtOrdinalParts.join(",")},${exprOrdinalParts.join(",")}`;
-    return {
-      callees,
-      classes,
-      records,
-      unions,
-      globals,
-      virtuals,
-      sourceFiles,
-      hasJsonStringify,
-      hasLoop,
-      hasNew,
-      nodeOrdinals,
-    };
+    if (stmtParts.length === 0 && exprParts.length === 0) return "";
+    const res =
+      stmtParts.length === 0
+        ? exprParts.join(",")
+        : exprParts.length === 0
+          ? stmtParts.join(",")
+          : `${stmtParts.join(",")},${exprParts.join(",")}`;
+    stmtParts.length = 0;
+    exprParts.length = 0;
+    return res;
   }
 
   private typeHash(t: IrType): string {
+    if (isPrimitiveTypeKind(t.kind)) return typeKey(t);
     const classes = new Set<string>();
     const records = new Set<string>();
     const unions = new Set<string>();
-    this.collectTypeRefs(t, classes, records, unions);
+    collectTypeRefsInto(t, classes, records, unions);
     if (classes.size === 0 && records.size === 0 && unions.size === 0) return typeKey(t);
-    const parts: string[] = [typeKey(t)];
-    for (const c of sortedStrings(classes)) parts.push(`c:${c}=${this.classHash(c)}`);
-    for (const r of sortedStrings(records)) parts.push(`r:${r}=${this.recordHash(r)}`);
-    for (const u of sortedStrings(unions)) parts.push(`u:${u}=${this.unionHash(u)}`);
-    return blake3Hex(parts.join("\n"));
+    const kw = acquireKeyWriter();
+    try {
+      kw.str(typeKey(t));
+      const cArr = sortedStrings(classes);
+      kw.u32(cArr.length);
+      for (let i = 0; i < cArr.length; i++) {
+        const c = cArr[i]!;
+        kw.str(c);
+        kw.str(this.classHash(c));
+      }
+      const rArr = sortedStrings(records);
+      kw.u32(rArr.length);
+      for (let i = 0; i < rArr.length; i++) {
+        const r = rArr[i]!;
+        kw.str(r);
+        kw.str(this.recordHash(r));
+      }
+      const uArr = sortedStrings(unions);
+      kw.u32(uArr.length);
+      for (let i = 0; i < uArr.length; i++) {
+        const u = uArr[i]!;
+        kw.str(u);
+        kw.str(this.unionHash(u));
+      }
+      return kw.digestHex();
+    } finally {
+      releaseKeyWriter(kw);
+    }
   }
 
   private classHash(className: string): string {
@@ -774,63 +1414,67 @@ class EmitKeyBuilder {
       return "missing";
     }
     const def = meta.def;
-    const fieldHashes: string[] = [];
+    const baseHash = def.base ? this.classHash(def.base) : "";
+    const arrayElemHash = def.arrayElem !== undefined ? this.typeHash(def.arrayElem) : "";
+    const fieldTypeHashes: string[] = new Array<string>(def.fields.length);
     for (let i = 0; i < def.fields.length; i++) {
-      const f = def.fields[i]!;
-      const fInt32 = e.int32Slots.isField(className, f.name) ? 1 : 0;
-      const fFinal = e.finalFields.isFinal(className, f.name) ? 1 : 0;
-      const fImm = a.immutableFields?.classField(className, f.name) === true ? 1 : 0;
-      const fFreshBytes = a.freshBytesFields.has(`${className}\0${f.name}`) ? 1 : 0;
-      const fNullable = e.nullableFields.get(className, f.name) !== null ? 1 : 0;
-      const fInlineUnion = e.inlineUnions.classField(className, f.name) ? 1 : 0;
-      const fCompressed = meta.compressed[i] === true ? 1 : 0;
-      fieldHashes.push(
-        `${f.name}:${this.typeHash(f.type)}:${fInt32}${fFinal}${fImm}${fFreshBytes}${fNullable}${fInlineUnion}${fCompressed}`,
-      );
+      fieldTypeHashes[i] = this.typeHash(def.fields[i]!.type);
     }
-    const vtableParts: string[] = [];
-    const rootSlots = meta.root.slots;
-    for (let i = 0; i < rootSlots.length; i++) {
-      const slot = rootSlots[i]!;
-      const vBorrows = a.virtualBorrows.slot(meta.root.def.name, i);
-      const targets = e.virtualTargets.targets(className, slot.method) ?? [];
-      const targetParts: string[] = [];
-      for (let t = 0; t < targets.length; t++) {
-        const impl = targets[t]!;
-        targetParts.push(`${impl}:${e.mayThrow.has(impl) ? 1 : 0}`);
+    const kw = acquireKeyWriter();
+    try {
+      kw.str(className);
+      kw.str(baseHash);
+      kw.bool(def.runtime === true);
+      kw.i32(meta.pre);
+      kw.i32(meta.post);
+      kw.bool(meta.compact);
+      kw.bool(meta.tree);
+      kw.bool(meta.idInRc);
+      kw.bool(meta.threadSlot);
+      kw.str(arrayElemHash);
+      kw.bool(e.tracedShapes.has(`object:${className}`));
+      kw.bool(e.publishedTypes?.classGuarded(className) === true);
+      kw.strArray(e.shapeHost.classSubtypes(className));
+      kw.strArray(e.shapeHost.classHolders(className));
+      const inlineTail = e.inlineArrays.classes.get(className);
+      kw.str(inlineTail !== undefined ? JSON.stringify(inlineTail) : "");
+      kw.bool(def.localCaptures !== undefined);
+      kw.u32(def.fields.length);
+      for (let i = 0; i < def.fields.length; i++) {
+        const f = def.fields[i]!;
+        kw.str(f.name);
+        kw.str(fieldTypeHashes[i]!);
+        const bits =
+          (e.int32Slots.isField(className, f.name) ? 1 : 0) |
+          (e.finalFields.isFinal(className, f.name) ? 2 : 0) |
+          (a.immutableFields?.classField(className, f.name) === true ? 4 : 0) |
+          (a.freshBytesFields.has(`${className}\0${f.name}`) ? 8 : 0) |
+          (e.nullableFields.get(className, f.name) !== null ? 16 : 0) |
+          (e.inlineUnions.classField(className, f.name) ? 32 : 0) |
+          (meta.compressed[i] === true ? 64 : 0);
+        kw.u8(bits);
       }
-      vtableParts.push(
-        `${slot.method}=${sortedNumbers(vBorrows).join(",")}|${targetParts.join(",")}`,
-      );
+      const rootSlots = meta.root.slots;
+      kw.u32(rootSlots.length);
+      for (let i = 0; i < rootSlots.length; i++) {
+        const slot = rootSlots[i]!;
+        kw.str(slot.method);
+        kw.sortedNumSet(a.virtualBorrows.slot(meta.root.def.name, i));
+        const targets = e.virtualTargets.targets(className, slot.method) ?? EMPTY_STR_ARRAY;
+        kw.u32(targets.length);
+        for (let t = 0; t < targets.length; t++) {
+          const impl = targets[t]!;
+          kw.str(impl);
+          kw.bool(e.mayThrow.has(impl));
+        }
+      }
+      const hash = kw.digestHex();
+      this.activeClasses.delete(className);
+      this.classHashMemo.set(className, hash);
+      return hash;
+    } finally {
+      releaseKeyWriter(kw);
     }
-    const subtypes = e.shapeHost.classSubtypes(className);
-    const holders = e.shapeHost.classHolders(className);
-    const inlineTail = e.inlineArrays.classes.get(className);
-    const hash = blake3Hex(
-      JSON.stringify({
-        name: className,
-        base: def.base ? this.classHash(def.base) : "",
-        runtime: def.runtime === true,
-        pre: meta.pre,
-        post: meta.post,
-        compact: meta.compact,
-        tree: meta.tree,
-        idInRc: meta.idInRc,
-        threadSlot: meta.threadSlot,
-        arrayElem: def.arrayElem !== undefined ? this.typeHash(def.arrayElem) : "",
-        traced: e.tracedShapes.has(`object:${className}`),
-        published: e.publishedTypes?.classGuarded(className) === true,
-        subtypes,
-        holders,
-        inlineTail: inlineTail ?? null,
-        localCaptures: def.localCaptures !== undefined,
-        fields: fieldHashes,
-        vtable: vtableParts,
-      }),
-    );
-    this.activeClasses.delete(className);
-    this.classHashMemo.set(className, hash);
-    return hash;
   }
 
   private recordHash(shapeId: string): string {
@@ -846,38 +1490,46 @@ class EmitKeyBuilder {
       this.recordHashMemo.set(shapeId, "missing");
       return "missing";
     }
-    const views = e.shapeHost.recordViews;
-    const fieldParts: string[] = [];
+    const indexHash = shape.indexValue !== undefined ? this.typeHash(shape.indexValue) : "";
+    const fieldTypeHashes: string[] = new Array<string>(shape.fields.length);
     for (let i = 0; i < shape.fields.length; i++) {
-      const f = shape.fields[i]!;
-      const fImm = a.immutableFields?.recordField(shapeId, f.name) === true ? 1 : 0;
-      const fInline = e.recordFieldInline(shapeId, f.name) ? 1 : 0;
-      const fPartialMissing = views?.partialMissing(shapeId, f.name) === true ? 1 : 0;
-      fieldParts.push(
-        `${f.name}:${f.optional === true ? 1 : 0}:${this.typeHash(f.type)}:${fImm}${fInline}${fPartialMissing}`,
-      );
+      fieldTypeHashes[i] = this.typeHash(shape.fields[i]!.type);
     }
-    const hash = blake3Hex(
-      JSON.stringify({
-        id: shapeId,
-        tuple: shape.tuple === true,
-        freezable: shape.freezable === true,
-        indexValue: shape.indexValue !== undefined ? this.typeHash(shape.indexValue) : "",
-        traced: e.tracedShapes.has(`record:${shapeId}`),
-        shapeNumber: e.nullableUnions.shapeNumber(shapeId),
-        published: e.publishedTypes?.recordGuarded(shapeId) === true,
-        protoOverride: e.prototypeOverrideShapes.has(shapeId),
-        viewTarget: a.recordViewTargets?.has(shapeId) === true,
-        viewSources: views !== undefined ? views.sources(shapeId) : [],
-        partialTarget: views?.partialTargets.has(shapeId) === true,
-        partialSource: views?.partialSources.has(shapeId) === true,
-        markedView: views?.marked.has(shapeId) === true,
-        fields: fieldParts,
-      }),
-    );
-    this.activeRecords.delete(shapeId);
-    this.recordHashMemo.set(shapeId, hash);
-    return hash;
+    const views = e.shapeHost.recordViews;
+    const kw = acquireKeyWriter();
+    try {
+      kw.str(shapeId);
+      kw.bool(shape.tuple === true);
+      kw.bool(shape.freezable === true);
+      kw.str(indexHash);
+      kw.bool(e.tracedShapes.has(`record:${shapeId}`));
+      kw.i32(e.nullableUnions.shapeNumber(shapeId));
+      kw.bool(e.publishedTypes?.recordGuarded(shapeId) === true);
+      kw.bool(e.prototypeOverrideShapes.has(shapeId));
+      kw.bool(a.recordViewTargets?.has(shapeId) === true);
+      kw.strArray(views !== undefined ? views.sources(shapeId) : EMPTY_STR_ARRAY);
+      kw.bool(views?.partialTargets.has(shapeId) === true);
+      kw.bool(views?.partialSources.has(shapeId) === true);
+      kw.bool(views?.marked.has(shapeId) === true);
+      kw.u32(shape.fields.length);
+      for (let i = 0; i < shape.fields.length; i++) {
+        const f = shape.fields[i]!;
+        kw.str(f.name);
+        kw.str(fieldTypeHashes[i]!);
+        const bits =
+          (f.optional === true ? 1 : 0) |
+          (a.immutableFields?.recordField(shapeId, f.name) === true ? 2 : 0) |
+          (e.recordFieldInline(shapeId, f.name) ? 4 : 0) |
+          (views?.partialMissing(shapeId, f.name) === true ? 8 : 0);
+        kw.u8(bits);
+      }
+      const hash = kw.digestHex();
+      this.activeRecords.delete(shapeId);
+      this.recordHashMemo.set(shapeId, hash);
+      return hash;
+    } finally {
+      releaseKeyWriter(kw);
+    }
   }
 
   private unionHash(unionId: string): string {
@@ -892,23 +1544,25 @@ class EmitKeyBuilder {
       this.unionHashMemo.set(unionId, "missing");
       return "missing";
     }
-    const arms: string[] = [];
-    for (let i = 0; i < def.arms.length; i++) arms.push(this.typeHash(def.arms[i]!));
+    const armHashes: string[] = new Array<string>(def.arms.length);
+    for (let i = 0; i < def.arms.length; i++) armHashes[i] = this.typeHash(def.arms[i]!);
     const single = e.nullableUnions.single(unionId);
-    const hash = blake3Hex(
-      JSON.stringify({
-        id: unionId,
-        arms,
-        traced: e.tracedUnions.has(unionId),
-        nullable: e.nullableUnions.has(unionId),
-        single: single !== null ? typeKey(single.arm) : "",
-        boxed: e.boxedUnionsById.has(unionId),
-        recordUnion: recordUnionLayoutKey(e.recordUnionLayouts.get(unionId)),
-      }),
-    );
-    this.activeUnions.delete(unionId);
-    this.unionHashMemo.set(unionId, hash);
-    return hash;
+    const kw = acquireKeyWriter();
+    try {
+      kw.str(unionId);
+      kw.strArray(armHashes);
+      kw.bool(e.tracedUnions.has(unionId));
+      kw.bool(e.nullableUnions.has(unionId));
+      kw.str(single !== null ? typeKey(single.arm) : "");
+      kw.bool(e.boxedUnionsById.has(unionId));
+      writeRecordUnionLayout(kw, e.recordUnionLayouts.get(unionId));
+      const hash = kw.digestHex();
+      this.activeUnions.delete(unionId);
+      this.unionHashMemo.set(unionId, hash);
+      return hash;
+    } finally {
+      releaseKeyWriter(kw);
+    }
   }
 
   private globalHash(globalId: string): string {
@@ -921,28 +1575,36 @@ class EmitKeyBuilder {
       this.globalHashMemo.set(globalId, "missing");
       return "missing";
     }
+    const typeH = this.typeHash(g.type);
     const u64 = e.uint64Globals.get(globalId);
     const constTable = e.constantNumericTables.get(globalId);
-    const hash = blake3Hex(
-      JSON.stringify({
-        id: globalId,
-        name: g.name,
-        type: this.typeHash(g.type),
-        mutable: g.mutable,
-        tdz: g.tdz === true,
-        initFlag: g.initFlag ?? "",
-        stable: e.stableGlobals.has(globalId),
-        immortal: e.immortalGlobals.has(globalId),
-        u64: u64 === undefined ? "none" : u64 === null ? "dyn" : u64.toString(),
-        int32Global: e.int32Slots.facts("").locals?.(globalId) !== null && e.int32Slots.facts("").locals?.(globalId) !== undefined,
-        int32Array: e.int32Slots.int32Arrays.has(`\0${globalId}`),
-        constTable: constTable !== undefined ? constTable.values.length : -1,
-        multiWriter: a.multiWriterGlobals.has(globalId),
-        jsonSourced: a.jsonSourceTaint.global.has(globalId),
-      }),
-    );
-    this.globalHashMemo.set(globalId, hash);
-    return hash;
+    const int32Global =
+      e.int32Slots.facts("").locals?.(globalId) !== null &&
+      e.int32Slots.facts("").locals?.(globalId) !== undefined;
+    const kw = acquireKeyWriter();
+    try {
+      kw.str(globalId);
+      kw.str(g.name);
+      kw.str(typeH);
+      const flags =
+        (g.mutable ? 1 : 0) |
+        (g.tdz === true ? 2 : 0) |
+        (e.stableGlobals.has(globalId) ? 4 : 0) |
+        (e.immortalGlobals.has(globalId) ? 8 : 0) |
+        (int32Global ? 16 : 0) |
+        (e.int32Slots.int32Arrays.has(`\0${globalId}`) ? 32 : 0) |
+        (a.multiWriterGlobals.has(globalId) ? 64 : 0) |
+        (a.jsonSourceTaint.global.has(globalId) ? 128 : 0);
+      kw.u8(flags);
+      kw.str(g.initFlag ?? "");
+      kw.str(u64 === undefined ? "none" : u64 === null ? "dyn" : u64.toString());
+      kw.i32(constTable !== undefined ? constTable.values.length : -1);
+      const hash = kw.digestHex();
+      this.globalHashMemo.set(globalId, hash);
+      return hash;
+    } finally {
+      releaseKeyWriter(kw);
+    }
   }
 
   private calleeHash(calleeName: string): string {
@@ -955,66 +1617,75 @@ class EmitKeyBuilder {
       this.calleeHashMemo.set(calleeName, "external");
       return "external";
     }
-    const paramParts: string[] = [];
+    const paramTypeHashes: string[] = new Array<string>(fn.params.length);
     for (let i = 0; i < fn.params.length; i++) {
-      const p = fn.params[i]!;
-      paramParts.push(
-        `${this.typeHash(p.type)}:${p.byRef ?? ""}:${p.constLength ?? -1}`,
-      );
+      paramTypeHashes[i] = this.typeHash(fn.params[i]!.type);
     }
-    const captureParts: string[] = [];
+    const retHash = this.typeHash(fn.returnType);
+    const captureHashes: string[] =
+      fn.captures !== undefined ? new Array<string>(fn.captures.length) : [];
     if (fn.captures !== undefined) {
       for (let i = 0; i < fn.captures.length; i++) {
-        captureParts.push(this.typeHash(fn.captures[i]!.type));
+        captureHashes[i] = this.typeHash(fn.captures[i]!.type);
       }
     }
-    const borrowed = e.callLifetimes.borrowed.get(calleeName);
-    const projected = e.callLifetimes.parameters.get(calleeName);
-    const lentStrings = e.lendingFacts.strings.get(calleeName);
-    const valSlots = e.valueCaptures.slots(calleeName);
-    const lazyStable = e.lazyCaptures.stableCaptures(calleeName);
-    const constCbs = e.constantCallbacks.get(calleeName);
-    const resultEntry = e.fnByName.has(resultEntryName(calleeName));
     const calleeInt32Ret = e.int32Slots.facts(calleeName).call?.(calleeName);
-    const calleeBodyCalls = this.allLoopInlineBodyCalls.get(calleeName);
-    const hash = blake3Hex(
-      JSON.stringify({
-        name: calleeName,
-        params: paramParts,
-        ret: this.typeHash(fn.returnType),
-        captures: captureParts,
-        async: fn.async === true,
-        generator: fn.generator !== undefined,
-        jsEntry: fn.jsEntry !== undefined,
-        tier: fn.tier ?? "",
-        mayThrow: e.mayThrow.has(calleeName),
-        unwindAbi: e.unwindAbi.has(calleeName),
-        borrowedReturn: e.borrowedReturns.has(calleeName),
-        bytesHeaderMutator: e.bytesHeaderMutators.has(calleeName),
-        int32Abi: int32AbiKey(e.int32Abis.get(calleeName)),
-        int32Ret: calleeInt32Ret !== undefined && calleeInt32Ret !== null ? `${calleeInt32Ret.min}..${calleeInt32Ret.max}` : "",
-        borrowed: borrowed !== undefined ? sortedNumbers(borrowed) : [],
-        projected: projected !== undefined ? sortedNumbers(projected) : [],
-        refEffects: e.referenceEffects.functions.has(calleeName),
-        loopInlineTarget: this.allLoopInlineTargets.has(calleeName),
-        loopInlineBodyCalls: calleeBodyCalls !== undefined ? sortedStrings(calleeBodyCalls) : [],
-        inlineHint: e.inlineHintClosures.has(calleeName),
-        lentStrings: lentStrings !== undefined ? sortedNumbers(lentStrings) : [],
-        valSlots: sortedNumbers(valSlots),
-        lazyStable: sortedStrings(lazyStable),
-        constCbs: constCbs !== undefined ? sortedStringMapEntries(constCbs) : [],
-        integerClone: e.integerClones.members.has(calleeName),
-        resultEntry,
-        recordUnionProd: recordUnionLayoutKey(e.recordUnionProducers.get(calleeName)),
-        checkFree: e.checkFreeFunctions.has(calleeName),
-        exported: e.exportedFunctions.has(calleeName),
-        columnLoan: e.columnLoans.has(calleeName),
-        exportInto: e.exportIntoFunctions.has(calleeName),
-        jsonReturns: a.jsonSourceTaint.returns.has(calleeName),
-      }),
-    );
-    this.calleeHashMemo.set(calleeName, hash);
-    return hash;
+    const kw = acquireKeyWriter();
+    try {
+      kw.str(calleeName);
+      kw.u32(fn.params.length);
+      for (let i = 0; i < fn.params.length; i++) {
+        const p = fn.params[i]!;
+        kw.str(paramTypeHashes[i]!);
+        kw.str(p.byRef ?? "");
+        kw.i32(p.constLength ?? -1);
+      }
+      kw.str(retHash);
+      kw.strArray(captureHashes);
+      kw.str(fn.tier ?? "");
+      const bits1 =
+        (fn.async === true ? 1 : 0) |
+        (fn.generator !== undefined ? 2 : 0) |
+        (fn.jsEntry !== undefined ? 4 : 0) |
+        (e.mayThrow.has(calleeName) ? 8 : 0) |
+        (e.unwindAbi.has(calleeName) ? 16 : 0) |
+        (e.borrowedReturns.has(calleeName) ? 32 : 0) |
+        (e.bytesHeaderMutators.has(calleeName) ? 64 : 0) |
+        (e.referenceEffects.functions.has(calleeName) ? 128 : 0);
+      kw.u8(bits1);
+      const bits2 =
+        (this.allLoopInlineTargets.has(calleeName) ? 1 : 0) |
+        (e.inlineHintClosures.has(calleeName) ? 2 : 0) |
+        (e.integerClones.members.has(calleeName) ? 4 : 0) |
+        (e.fnByName.has(resultEntryName(calleeName)) ? 8 : 0) |
+        (e.checkFreeFunctions.has(calleeName) ? 16 : 0) |
+        (e.exportedFunctions.has(calleeName) ? 32 : 0) |
+        (e.columnLoans.has(calleeName) ? 64 : 0) |
+        (e.exportIntoFunctions.has(calleeName) ? 128 : 0);
+      kw.u8(bits2);
+      kw.bool(a.jsonSourceTaint.returns.has(calleeName));
+      writeInt32Abi(kw, e.int32Abis.get(calleeName));
+      if (calleeInt32Ret !== undefined && calleeInt32Ret !== null) {
+        kw.u8(1);
+        kw.i32(calleeInt32Ret.min);
+        kw.i32(calleeInt32Ret.max);
+      } else {
+        kw.u8(0);
+      }
+      kw.sortedNumSet(e.callLifetimes.borrowed.get(calleeName));
+      kw.sortedNumSet(e.callLifetimes.parameters.get(calleeName));
+      kw.sortedStrSet(this.allLoopInlineBodyCalls.get(calleeName));
+      kw.sortedNumSet(e.lendingFacts.strings.get(calleeName));
+      kw.sortedNumSet(e.valueCaptures.slots(calleeName));
+      kw.sortedStrSet(e.lazyCaptures.stableCaptures(calleeName));
+      kw.sortedStrMap(e.constantCallbacks.get(calleeName));
+      writeRecordUnionLayout(kw, e.recordUnionProducers.get(calleeName));
+      const hash = kw.digestHex();
+      this.calleeHashMemo.set(calleeName, hash);
+      return hash;
+    } finally {
+      releaseKeyWriter(kw);
+    }
   }
 
   /** Computes the conservative 3-layer emit key for `fn`, or null when `fn`
@@ -1028,152 +1699,245 @@ class EmitKeyBuilder {
     if (ownDigest === null) return null;
 
     const a = this.analyses;
-    const refs = this.projectFunctionRefs(fn);
+    const refs = getStaticFunctionRefs(e, fn);
+    const nodeOrdinals = this.computeNodeOrdinals(fn, refs);
 
-    // Layer 2: own IR + origin + frame names + proof facts + line-start tables.
-    const origin =
-      e.targetOptions.sourceOrigins === true || e.targetOptions.artifactOrigins !== undefined
-        ? (e.sourceOriginOf(fn) ?? "")
-        : "";
-    const frameName = e.stackTraces ? (e.frameNameOf(fn) ?? "") : "";
-    const frameFlags = e.frameCaptureFlags(fn.name);
-    const factsId = this.factsIdentityOf(fn.loc.file);
-    const sourceDigests: string[] = [];
-    if (this.needsSourceLineTables) {
-      for (const file of sortedStrings(refs.sourceFiles)) {
-        sourceDigests.push(`${file}=${this.sourceDigestOf(file)}`);
+    // Resolve dynamic varRef/assign globals & function-value callees into scratch arrays.
+    const extraCallees = this.dynCalleesScratch;
+    const globalsList = this.dynGlobalsScratch;
+    extraCallees.length = 0;
+    globalsList.length = 0;
+    const assignIds = refs.assignIds;
+    for (let i = 0; i < assignIds.length; i++) {
+      const id = assignIds[i]!;
+      if (e.globalById.has(id)) globalsList.push(id);
+    }
+    const varRefIds = refs.varRefIds;
+    for (let i = 0; i < varRefIds.length; i++) {
+      const id = varRefIds[i]!;
+      if (e.globalById.has(id)) {
+        if (!globalsList.includes(id)) globalsList.push(id);
+      } else if (e.fnByName.has(id)) {
+        if (!refs.callees.includes(id)) extraCallees.push(id);
       }
     }
-
-    // Layer 3: projected analysis slice for `fn` + referenced callees/types/globals.
-    const int32Facts = e.int32Slots.facts(fn.name);
-    const int32Params: string[] = [];
-    if (int32Facts.params !== undefined) {
-      for (const [k, range] of int32Facts.params) {
-        int32Params.push(`${k}:${range.min}..${range.max}`);
-      }
-      int32Params.sort();
+    if (globalsList.length > 1) globalsList.sort();
+    let allCallees: readonly string[];
+    if (extraCallees.length === 0) {
+      allCallees = refs.callees;
+    } else {
+      const merged: string[] = [...refs.callees, ...extraCallees];
+      merged.sort();
+      allCallees = merged;
     }
-    const fnInt32Arrays = this.int32ArraysByFn.get(fn.name) ?? [];
-    const fnCheckedInt32Arrays = this.checkedInt32ArraysByFn.get(fn.name) ?? [];
 
-    const borrowed = e.callLifetimes.borrowed.get(fn.name);
-    const bindings = e.callLifetimes.bindings.get(fn.name);
-    const projectedParams = e.callLifetimes.parameters.get(fn.name);
-    const projectedLocals = e.callLifetimes.projectedLocals.get(fn.name);
-    const stableLocals = e.callLifetimes.locals.get(fn.name);
-    const genParams = e.callLifetimes.generatorParameters.get(fn.name);
-    const copiedLocals = e.callLifetimes.copiedLocals.get(fn.name);
-    const copiedEntries: string[] = [];
-    if (copiedLocals !== undefined) {
-      for (const [k, v] of copiedLocals) copiedEntries.push(`${k}=${v.join(",")}`);
-      copiedEntries.sort();
-    }
-    const walkBorrows = e.walkBorrowsByFunction.get(fn.name);
-    const rebound = e.reboundByFunction.get(fn.name);
-    const initBindings = e.initializerBindings.get(fn.name);
-    const constCbs = e.constantCallbacks.get(fn.name);
-    const treeBorrows = a.treeBorrows?.get(fn.name);
-    const frameEscLocals = refs.hasNew ? e.frameEscapes?.locals(fn) : undefined;
-    const valSlots = e.valueCaptures.slots(fn.name);
-    const valPlain = e.valueCaptures.plain(fn);
-    const lazyStable = e.lazyCaptures.stableCaptures(fn.name);
-    const lazyParams = e.lazyCaptures.parameters(fn);
-    const lentStrs = e.lendingFacts.strings.get(fn.name);
-    const ownInt32Ret = int32Facts.call?.(fn.name);
-    const ownBodyCalls = this.allLoopInlineBodyCalls.get(fn.name);
-
-    const calleeParts: string[] = [];
-    for (const c of sortedStrings(refs.callees)) {
-      let entry = `${c}=${this.calleeHash(c)}`;
-      if (refs.hasLoop) {
+    // Precompute sub-hashes before acquiring outer KeyWriter (or acquire after).
+    const specInlinable = refs.hasLoop ? e.speculationContext().inlinable : undefined;
+    const calleeHashes: string[] = new Array<string>(allCallees.length);
+    const calleeInlineDigests: string[] | null =
+      specInlinable !== undefined ? new Array<string>(allCallees.length) : null;
+    for (let i = 0; i < allCallees.length; i++) {
+      const c = allCallees[i]!;
+      calleeHashes[i] = this.calleeHash(c);
+      if (calleeInlineDigests !== null) {
         const calleeFn = e.fnByName.get(c);
-        if (calleeFn !== undefined && e.speculationContext().inlinable?.(c) !== undefined) {
-          entry += `|inl:${this.functionDigestOf(calleeFn) ?? ""}`;
-        }
+        calleeInlineDigests[i] =
+          calleeFn !== undefined && specInlinable!(c) !== undefined
+            ? (this.functionDigestOf(calleeFn) ?? "")
+            : "";
       }
-      calleeParts.push(entry);
     }
-    const classParts: string[] = [];
-    for (const c of sortedStrings(refs.classes)) classParts.push(`${c}=${this.classHash(c)}`);
-    const recordParts: string[] = [];
-    for (const r of sortedStrings(refs.records)) recordParts.push(`${r}=${this.recordHash(r)}`);
-    const unionParts: string[] = [];
-    for (const u of sortedStrings(refs.unions)) unionParts.push(`${u}=${this.unionHash(u)}`);
-    const globalParts: string[] = [];
-    for (const g of sortedStrings(refs.globals)) globalParts.push(`${g}=${this.globalHash(g)}`);
-    const virtualParts: string[] = [];
-    for (const v of sortedStrings(refs.virtuals)) {
+    const classHashes: string[] = new Array<string>(refs.classes.length);
+    for (let i = 0; i < refs.classes.length; i++) classHashes[i] = this.classHash(refs.classes[i]!);
+    const recordHashes: string[] = new Array<string>(refs.records.length);
+    for (let i = 0; i < refs.records.length; i++)
+      recordHashes[i] = this.recordHash(refs.records[i]!);
+    const unionHashes: string[] = new Array<string>(refs.unions.length);
+    for (let i = 0; i < refs.unions.length; i++) unionHashes[i] = this.unionHash(refs.unions[i]!);
+    const globalHashes: string[] = new Array<string>(globalsList.length);
+    for (let i = 0; i < globalsList.length; i++) globalHashes[i] = this.globalHash(globalsList[i]!);
+
+    const virtualTargetsHashes: (readonly string[])[] = new Array<readonly string[]>(
+      refs.virtuals.length,
+    );
+    for (let i = 0; i < refs.virtuals.length; i++) {
+      const v = refs.virtuals[i]!;
       const sep = v.indexOf("\0");
       const cls = v.slice(0, sep);
       const method = v.slice(sep + 1);
-      const targets = e.virtualTargets.targets(cls, method) ?? [];
-      const tHashes: string[] = [];
-      for (let i = 0; i < targets.length; i++) tHashes.push(this.calleeHash(targets[i]!));
-      virtualParts.push(`${cls}.${method}=${tHashes.join(",")}`);
+      const targets = e.virtualTargets.targets(cls, method) ?? EMPTY_STR_ARRAY;
+      if (targets.length === 0) {
+        virtualTargetsHashes[i] = EMPTY_STR_ARRAY;
+      } else {
+        const th: string[] = new Array<string>(targets.length);
+        for (let j = 0; j < targets.length; j++) th[j] = this.calleeHash(targets[j]!);
+        virtualTargetsHashes[i] = th;
+      }
     }
 
-    const jsonLocal = refs.hasJsonStringify ? a.jsonSourceTaint.local.get(fn.name) : undefined;
-    const jsonParams = refs.hasJsonStringify ? a.jsonSourceTaint.params.get(fn.name) : undefined;
+    const kw = acquireKeyWriter();
+    try {
+      // Layer 1 & 2
+      kw.str(this.globalBasisHash);
+      kw.str(ownDigest);
+      const origin =
+        e.targetOptions.sourceOrigins === true || e.targetOptions.artifactOrigins !== undefined
+          ? (e.sourceOriginOf(fn) ?? "")
+          : "";
+      kw.str(origin);
+      kw.str(e.stackTraces ? (e.frameNameOf(fn) ?? "") : "");
+      kw.u8(e.frameCaptureFlags(fn.name));
+      kw.str(this.factsIdentityOf(fn.loc.file));
+      if (this.needsSourceLineTables) {
+        kw.u32(refs.sourceFiles.length);
+        for (let i = 0; i < refs.sourceFiles.length; i++) {
+          const file = refs.sourceFiles[i]!;
+          kw.str(file);
+          kw.str(this.sourceDigestOf(file));
+        }
+      } else {
+        kw.u32(0);
+      }
+      kw.str(nodeOrdinals);
 
-    const payload = JSON.stringify({
-      g: this.globalBasisHash,
-      ir: ownDigest,
-      origin,
-      frameName,
-      frameFlags,
-      factsId,
-      sourceDigests,
-      nodeOrdinals: refs.nodeOrdinals,
-      own: {
-        mayThrow: e.mayThrow.has(fn.name),
-        unwindAbi: e.unwindAbi.has(fn.name),
-        stackCheck: e.stackChecks?.has(fn.name) === true,
-        workerPoll: e.workerEntryPolls?.has(fn.name) === true,
-        unframed: e.unframedFunctions.has(fn.name),
-        checkFree: e.checkFreeFunctions.has(fn.name),
-        bytesHeaderMutator: e.bytesHeaderMutators.has(fn.name),
-        borrowedReturn: e.borrowedReturns.has(fn.name),
-        inlineHint: e.inlineHintClosures.has(fn.name),
-        ctor: e.constructorFunctions.has(fn.name),
-        int32Abi: int32AbiKey(e.int32Abis.get(fn.name)),
-        int32Ret: ownInt32Ret !== undefined && ownInt32Ret !== null ? `${ownInt32Ret.min}..${ownInt32Ret.max}` : "",
-        int32Params,
-        fnInt32Arrays,
-        fnCheckedInt32Arrays,
-        borrowed: borrowed !== undefined ? sortedNumbers(borrowed) : [],
-        bindings: bindings !== undefined ? sortedStrings(bindings) : [],
-        projectedParams: projectedParams !== undefined ? sortedNumbers(projectedParams) : [],
-        projectedLocals: projectedLocals !== undefined ? sortedStrings(projectedLocals) : [],
-        stableLocals: stableLocals !== undefined ? sortedStrings(stableLocals) : [],
-        genParams: genParams !== undefined ? sortedStrings(genParams) : [],
-        copiedEntries,
-        walkBorrows: walkBorrows !== undefined ? sortedStrings(walkBorrows) : [],
-        rebound: rebound !== undefined ? sortedStrings(rebound) : [],
-        initBindings: initBindings ?? [],
-        constCbs: constCbs !== undefined ? sortedStringMapEntries(constCbs) : [],
-        treeBorrows: treeBorrows !== undefined ? sortedStrings(treeBorrows) : [],
-        frameEscLocals: frameEscLocals !== undefined ? sortedStrings(frameEscLocals) : [],
-        valSlots: sortedNumbers(valSlots),
-        valPlain: sortedStrings(valPlain),
-        lazyStable: sortedStrings(lazyStable),
-        lazyParams: sortedStrings(lazyParams),
-        lentStrs: lentStrs !== undefined ? sortedNumbers(lentStrs) : [],
-        refEffects: e.referenceEffects.functions.has(fn.name),
-        loopInlineTarget: this.allLoopInlineTargets.has(fn.name),
-        loopInlineBodyCalls: ownBodyCalls !== undefined ? sortedStrings(ownBodyCalls) : [],
-        jsonForced: refs.hasJsonStringify ? a.jsonSourceTaint.forced.has(fn.name) : false,
-        jsonLocal: jsonLocal !== undefined ? sortedStrings(jsonLocal) : [],
-        jsonParams: jsonParams !== undefined ? sortedNumbers(jsonParams) : [],
-      },
-      callees: calleeParts,
-      classes: classParts,
-      records: recordParts,
-      unions: unionParts,
-      globals: globalParts,
-      virtuals: virtualParts,
-    });
-    return blake3Hex(payload);
+      // Layer 3: own analysis facts
+      const ownBits1 =
+        (e.mayThrow.has(fn.name) ? 1 : 0) |
+        (e.unwindAbi.has(fn.name) ? 2 : 0) |
+        (e.stackChecks?.has(fn.name) === true ? 4 : 0) |
+        (e.workerEntryPolls?.has(fn.name) === true ? 8 : 0) |
+        (e.unframedFunctions.has(fn.name) ? 16 : 0) |
+        (e.checkFreeFunctions.has(fn.name) ? 32 : 0) |
+        (e.bytesHeaderMutators.has(fn.name) ? 64 : 0) |
+        (e.borrowedReturns.has(fn.name) ? 128 : 0);
+      kw.u8(ownBits1);
+      const ownBits2 =
+        (e.inlineHintClosures.has(fn.name) ? 1 : 0) |
+        (e.constructorFunctions.has(fn.name) ? 2 : 0) |
+        (e.referenceEffects.functions.has(fn.name) ? 4 : 0) |
+        (this.allLoopInlineTargets.has(fn.name) ? 8 : 0) |
+        (refs.hasJsonStringify && a.jsonSourceTaint.forced.has(fn.name) ? 16 : 0);
+      kw.u8(ownBits2);
+
+      writeInt32Abi(kw, e.int32Abis.get(fn.name));
+      const int32Facts = e.int32Slots.facts(fn.name);
+      const ownInt32Ret = int32Facts.call?.(fn.name);
+      if (ownInt32Ret !== undefined && ownInt32Ret !== null) {
+        kw.u8(1);
+        kw.i32(ownInt32Ret.min);
+        kw.i32(ownInt32Ret.max);
+      } else {
+        kw.u8(0);
+      }
+      if (int32Facts.params !== undefined && int32Facts.params.size > 0) {
+        const pKeys: string[] = [];
+        for (const k of int32Facts.params.keys()) pKeys.push(k);
+        if (pKeys.length > 1) pKeys.sort();
+        kw.u32(pKeys.length);
+        for (let i = 0; i < pKeys.length; i++) {
+          const k = pKeys[i]!;
+          const r = int32Facts.params.get(k)!;
+          kw.str(k);
+          kw.i32(r.min);
+          kw.i32(r.max);
+        }
+      } else {
+        kw.u32(0);
+      }
+      kw.strArray(this.int32ArraysByFn.get(fn.name) ?? EMPTY_STR_ARRAY);
+      kw.strArray(this.checkedInt32ArraysByFn.get(fn.name) ?? EMPTY_STR_ARRAY);
+
+      kw.sortedNumSet(e.callLifetimes.borrowed.get(fn.name));
+      kw.sortedStrSet(e.callLifetimes.bindings.get(fn.name));
+      kw.sortedNumSet(e.callLifetimes.parameters.get(fn.name));
+      kw.sortedStrSet(e.callLifetimes.projectedLocals.get(fn.name));
+      kw.sortedStrSet(e.callLifetimes.locals.get(fn.name));
+      kw.sortedStrSet(e.callLifetimes.generatorParameters.get(fn.name));
+      const copiedLocals = e.callLifetimes.copiedLocals.get(fn.name);
+      if (copiedLocals !== undefined && copiedLocals.size > 0) {
+        const cKeys: string[] = [];
+        for (const k of copiedLocals.keys()) cKeys.push(k);
+        if (cKeys.length > 1) cKeys.sort();
+        kw.u32(cKeys.length);
+        for (let i = 0; i < cKeys.length; i++) {
+          const k = cKeys[i]!;
+          kw.str(k);
+          kw.strArray(copiedLocals.get(k)!);
+        }
+      } else {
+        kw.u32(0);
+      }
+      kw.sortedStrSet(e.walkBorrowsByFunction.get(fn.name));
+      kw.sortedStrSet(e.reboundByFunction.get(fn.name));
+      const initBindings = e.initializerBindings.get(fn.name);
+      if (initBindings !== undefined && initBindings.length > 0) {
+        kw.u32(initBindings.length);
+        for (let i = 0; i < initBindings.length; i++) {
+          const g = initBindings[i]!;
+          kw.str(g.id);
+          kw.str(g.name);
+          kw.str(typeKey(g.type));
+          kw.bool(g.mutable);
+          kw.bool(g.tdz === true);
+          kw.str(g.initFlag ?? "");
+        }
+      } else {
+        kw.u32(0);
+      }
+      kw.sortedStrMap(e.constantCallbacks.get(fn.name));
+      kw.sortedStrSet(a.treeBorrows?.get(fn.name));
+      kw.sortedStrSet(refs.hasNew ? e.frameEscapes?.locals(fn) : undefined);
+      kw.sortedNumSet(e.valueCaptures.slots(fn.name));
+      kw.sortedStrSet(e.valueCaptures.plain(fn));
+      kw.sortedStrSet(e.lazyCaptures.stableCaptures(fn.name));
+      kw.sortedStrSet(e.lazyCaptures.parameters(fn));
+      kw.sortedNumSet(e.lendingFacts.strings.get(fn.name));
+      kw.sortedStrSet(this.allLoopInlineBodyCalls.get(fn.name));
+      if (refs.hasJsonStringify) {
+        kw.sortedStrSet(a.jsonSourceTaint.local.get(fn.name));
+        kw.sortedNumSet(a.jsonSourceTaint.params.get(fn.name));
+      } else {
+        kw.u32(0);
+        kw.u32(0);
+      }
+
+      // Referenced callees, types, globals, virtuals
+      kw.u32(allCallees.length);
+      for (let i = 0; i < allCallees.length; i++) {
+        kw.str(allCallees[i]!);
+        kw.str(calleeHashes[i]!);
+        if (calleeInlineDigests !== null) kw.str(calleeInlineDigests[i]!);
+      }
+      kw.u32(refs.classes.length);
+      for (let i = 0; i < refs.classes.length; i++) {
+        kw.str(refs.classes[i]!);
+        kw.str(classHashes[i]!);
+      }
+      kw.u32(refs.records.length);
+      for (let i = 0; i < refs.records.length; i++) {
+        kw.str(refs.records[i]!);
+        kw.str(recordHashes[i]!);
+      }
+      kw.u32(refs.unions.length);
+      for (let i = 0; i < refs.unions.length; i++) {
+        kw.str(refs.unions[i]!);
+        kw.str(unionHashes[i]!);
+      }
+      kw.u32(globalsList.length);
+      for (let i = 0; i < globalsList.length; i++) {
+        kw.str(globalsList[i]!);
+        kw.str(globalHashes[i]!);
+      }
+      kw.u32(refs.virtuals.length);
+      for (let i = 0; i < refs.virtuals.length; i++) {
+        kw.str(refs.virtuals[i]!);
+        kw.strArray(virtualTargetsHashes[i]!);
+      }
+
+      return kw.digestHex();
+    } finally {
+      releaseKeyWriter(kw);
+    }
   }
 }
 
@@ -1214,7 +1978,8 @@ function assertVerifyParity(
 }
 
 /** Emits a single function into a self-contained `(defText, chunkBytes)` pair
- * using `emitter`'s chunk-capture mode. */
+ * using `emitter`'s chunk-capture mode. Always records owned-entry refs and
+ * inline release bursts so cached hits skip post-emit 100 MB text scans. */
 function captureSingleFunction(
   emitter: LlEmitter,
   fn: IrFunction,
@@ -1230,6 +1995,8 @@ function captureSingleFunction(
       `llvm emitter bug: unclosed journal definitions after ${fn.name}: ${emitter.journal!.unclosed.join(", ")}`,
     );
   if (trackParking) emitter.recordFunctionParkingScan(fn.name, defText);
+  emitter.recordFunctionOwnedRefs(defText);
+  emitter.recordFunctionReleaseBurst(fn.name, defText);
   const chunkBytes = encodeChunkResult(emitter.chunkResult());
   return { defText, chunkBytes };
 }
@@ -1243,7 +2010,7 @@ function composeRunEntry(
   baseLocations: LlEmitter["locations"],
 ): CachedRunEntry {
   emitter.beginChunkCapture(baseLocations);
-  const defs = new Array<string>(entries.length);
+  const defs: string[] = new Array<string>(entries.length);
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
     const rename = emitter.mergeChunk(decodeChunkResult(entry.chunkBytes));
@@ -1270,14 +2037,21 @@ function encodeWorkerMissPacket(
 
 function decodeWorkerMissPacket(
   bytes: Uint8Array,
-): readonly { readonly fnIndex: number; readonly defText: string; readonly chunkBytes: Uint8Array }[] {
+): readonly {
+  readonly fnIndex: number;
+  readonly defText: string;
+  readonly chunkBytes: Uint8Array;
+}[] {
   const buf = Buffer.isBuffer(bytes)
     ? bytes
     : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const r = new IrReader(buf);
   const count = r.length();
-  const out: { readonly fnIndex: number; readonly defText: string; readonly chunkBytes: Uint8Array }[] =
-    new Array(count);
+  const out: {
+    readonly fnIndex: number;
+    readonly defText: string;
+    readonly chunkBytes: Uint8Array;
+  }[] = new Array(count);
   for (let i = 0; i < count; i++) {
     const fnIndex = r.num();
     const defText = r.str();
@@ -1306,7 +2080,12 @@ function emitCacheMissWorkerTask(range: number, ctx: EmitCacheMissCtx): Uint8Arr
   for (let i = start; i < end; i++) {
     const fnIdx = ctx.missIndices[i]!;
     slice[i - start] = fnIdx;
-    const captured = captureSingleFunction(worker, functions[fnIdx]!, baseLocations, ctx.trackParking);
+    const captured = captureSingleFunction(
+      worker,
+      functions[fnIdx]!,
+      baseLocations,
+      ctx.trackParking,
+    );
     defs[i - start] = captured.defText;
     chunks[i - start] = captured.chunkBytes;
     relieveHeapPressure();
@@ -1362,7 +2141,10 @@ function emitMissedFunctionsOnWorkers(
       const end = starts[range + 1]!;
       for (let i = start; i < end; i++) {
         const idx = missIndices[i]!;
-        results.set(idx, captureSingleFunction(emitter, functions[idx]!, baseLocations, trackParking));
+        results.set(
+          idx,
+          captureSingleFunction(emitter, functions[idx]!, baseLocations, trackParking),
+        );
       }
     }
   }
@@ -1404,12 +2186,13 @@ export function emitFunctionsWithCache(
   for (let i = 0; i < functions.length; i++) {
     fnKeys[i] = keyBuilder.keyFor(functions[i]!);
   }
+  emitter.emitCacheFnKeys = fnKeys;
   const keyMs = performance.now() - tKey0;
 
   // Partition `mod.functions` into maximal contiguous runs sharing one source
   // file and cacheability so every `mergeChunk` replays in exact `mod.functions` order.
   const runs: ContiguousRun[] = [];
-  for (let i = 0; i < functions.length; ) {
+  for (let i = 0; i < functions.length;) {
     const key = fnKeys[i]!;
     const fileKey = functions[i]!.loc.file;
     if (key === null) {
@@ -1421,40 +2204,107 @@ export function emitFunctionsWithCache(
     while (end < functions.length && fnKeys[end] !== null && functions[end]!.loc.file === fileKey) {
       end++;
     }
-    const combinedKeyHex =
-      end - i >= 2
-        ? blake3Hex(
-            functions
-              .slice(i, end)
-              .map((fn, offset) => `${fn.name}\0${fnKeys[i + offset]!}`)
-              .join("\n"),
-          )
-        : "";
+    let combinedKeyHex = "";
+    if (end - i >= 2) {
+      const kw = acquireKeyWriter();
+      try {
+        for (let k = i; k < end; k++) {
+          kw.str(functions[k]!.name);
+          kw.str(fnKeys[k]!);
+        }
+        combinedKeyHex = kw.digestHex();
+      } finally {
+        releaseKeyWriter(kw);
+      }
+    }
     runs.push({ fileKey, start: i, end, cacheable: true, combinedKeyHex });
     i = end;
   }
 
-  // Load each referenced file's cache entry at most once.
+  // Group consecutive fragmented length-1 cacheable runs into super-run windows
+  // of up to `SUPER_RUN_MAX` functions so interleaved/synthetic functions replay
+  // in 1 `mergeChunk` per window rather than thousands of individual merges.
+  const superRuns: SuperRunGroup[] = [];
+  const superRunByStartRun = new Map<number, SuperRunGroup>();
+  const runCoveredBySuperHit = new Uint8Array(runs.length);
+  const superRunHits = new Map<number, CachedRunEntry>();
+
+  for (let r = 0; r < runs.length;) {
+    const run = runs[r]!;
+    if (!run.cacheable || run.end - run.start !== 1) {
+      r++;
+      continue;
+    }
+    let endR = r + 1;
+    while (
+      endR < runs.length &&
+      endR - r < SUPER_RUN_MAX &&
+      runs[endR]!.cacheable &&
+      runs[endR]!.end - runs[endR]!.start === 1
+    ) {
+      endR++;
+    }
+    if (endR - r >= 2) {
+      const startFn = runs[r]!.start;
+      const endFn = runs[endR - 1]!.end;
+      const kw = acquireKeyWriter();
+      let combinedKeyHex: string;
+      try {
+        kw.str("super-v2");
+        for (let k = startFn; k < endFn; k++) {
+          kw.str(functions[k]!.name);
+          kw.str(fnKeys[k]!);
+        }
+        combinedKeyHex = kw.digestHex();
+      } finally {
+        releaseKeyWriter(kw);
+      }
+      const group: SuperRunGroup = {
+        startRun: r,
+        endRun: endR,
+        startFn,
+        endFn,
+        combinedKeyHex,
+      };
+      superRuns.push(group);
+      superRunByStartRun.set(r, group);
+    }
+    r = endR;
+  }
+
+  // Read super-runs first, then load each remaining referenced file's TOC at most once.
   const tRead0 = performance.now();
+  let runHitFnCount = 0;
+  for (let s = 0; s < superRuns.length; s++) {
+    const group = superRuns[s]!;
+    const hit = readSuperRun(cacheDir, group.combinedKeyHex, group.endFn - group.startFn);
+    if (hit !== null) {
+      superRunHits.set(group.startRun, hit);
+      runHitFnCount += group.endFn - group.startFn;
+      for (let r = group.startRun; r < group.endRun; r++) runCoveredBySuperHit[r] = 1;
+    }
+  }
+
   const loadedFiles = new Map<string, CachedFileData>();
   const dirtyFiles = new Set<string>();
   for (let r = 0; r < runs.length; r++) {
+    if (runCoveredBySuperHit[r] === 1) continue;
     const run = runs[r]!;
     if (!run.cacheable || loadedFiles.has(run.fileKey)) continue;
     const loaded = readCachedFile(cacheDir, run.fileKey);
-    loadedFiles.set(run.fileKey, loaded ?? { fns: new Map(), runs: new Map() });
+    loadedFiles.set(run.fileKey, loaded ?? emptyCachedFileData());
   }
   const readMs = performance.now() - tRead0;
 
-  // Classify every run and function as run-hit, fn-hit, or miss.
+  // Classify every remaining run and function as run-hit, fn-hit, or miss.
   const runHits = new Map<number, CachedRunEntry>();
   const fnHits = new Map<number, CachedFnEntry>();
   const missIndices: number[] = [];
-  let runHitFnCount = 0;
   let fnHitCount = 0;
   let uncacheableCount = 0;
 
   for (let r = 0; r < runs.length; r++) {
+    if (runCoveredBySuperHit[r] === 1) continue;
     const run = runs[r]!;
     if (!run.cacheable) {
       uncacheableCount += run.end - run.start;
@@ -1463,8 +2313,8 @@ export function emitFunctionsWithCache(
     }
     const fileData = loadedFiles.get(run.fileKey)!;
     if (run.end - run.start >= 2) {
-      const hitRun = fileData.runs.get(run.combinedKeyHex);
-      if (hitRun !== undefined && hitRun.defs.length === run.end - run.start) {
+      const hitRun = getRunFromFile(fileData, run.combinedKeyHex, run.end - run.start);
+      if (hitRun !== undefined) {
         runHits.set(r, hitRun);
         runHitFnCount += run.end - run.start;
         continue;
@@ -1472,8 +2322,8 @@ export function emitFunctionsWithCache(
     }
     for (let i = run.start; i < run.end; i++) {
       const fn = functions[i]!;
-      const cached = fileData.fns.get(fn.name);
-      if (cached !== undefined && cached.keyHex === fnKeys[i]!) {
+      const cached = getFnFromFile(fileData, fn.name, fnKeys[i]!);
+      if (cached !== undefined) {
         fnHits.set(i, cached);
         fnHitCount++;
       } else {
@@ -1486,15 +2336,15 @@ export function emitFunctionsWithCache(
   // BEFORE merging anything into `emitter`.
   const tEmit0 = performance.now();
   const baseLocations = emitter.locations;
-  const freshCaptured = new Map<number, { readonly defText: string; readonly chunkBytes: Uint8Array }>();
+  const freshCaptured = new Map<
+    number,
+    { readonly defText: string; readonly chunkBytes: Uint8Array }
+  >();
 
   if (missIndices.length > 0) {
     const workers = emitter.targetOptions.functionWorkers ?? 1;
     const workerResults =
-      !verify &&
-      missIndices.length >= workerMinFns &&
-      workers >= 2 &&
-      parallelWorkersAvailable()
+      !verify && missIndices.length >= workerMinFns && workers >= 2 && parallelWorkersAvailable()
         ? emitMissedFunctionsOnWorkers(emitter, missIndices, workers, baseLocations, trackParking)
         : null;
     if (workerResults !== null) {
@@ -1513,6 +2363,7 @@ export function emitFunctionsWithCache(
 
   // Update per-file cache entries & compose combined run chunks for dirty runs.
   for (let r = 0; r < runs.length; r++) {
+    if (runCoveredBySuperHit[r] === 1) continue;
     const run = runs[r]!;
     if (!run.cacheable || runHits.has(r)) continue;
     const fileData = loadedFiles.get(run.fileKey)!;
@@ -1530,21 +2381,72 @@ export function emitFunctionsWithCache(
         defText: fresh.defText,
         chunkBytes: fresh.chunkBytes,
       };
-      fileData.fns.set(fn.name, entry);
+      fileData.decodedFns.set(fn.name, entry);
       dirtyFiles.add(run.fileKey);
       runEntries.push(entry);
     }
     if (run.end - run.start >= 2) {
       const composed = composeRunEntry(emitter, run.combinedKeyHex, runEntries, baseLocations);
-      fileData.runs.set(run.combinedKeyHex, composed);
+      fileData.decodedRuns.set(run.combinedKeyHex, composed);
       runHits.set(r, composed);
       dirtyFiles.add(run.fileKey);
     }
   }
 
+  // Compose newly-built super-runs so they replay in 1 merge and persist to disk.
+  const dirtySuperRuns: CachedRunEntry[] = [];
+  for (let s = 0; s < superRuns.length; s++) {
+    const group = superRuns[s]!;
+    if (superRunHits.has(group.startRun)) continue;
+    const entries: CachedFnEntry[] = new Array<CachedFnEntry>(group.endFn - group.startFn);
+    for (let idx = group.startFn; idx < group.endFn; idx++) {
+      const hit = fnHits.get(idx);
+      if (hit !== undefined) {
+        entries[idx - group.startFn] = hit;
+      } else {
+        const fresh = freshCaptured.get(idx)!;
+        entries[idx - group.startFn] = {
+          keyHex: fnKeys[idx]!,
+          defText: fresh.defText,
+          chunkBytes: fresh.chunkBytes,
+        };
+      }
+    }
+    const composed = composeRunEntry(emitter, group.combinedKeyHex, entries, baseLocations);
+    superRunHits.set(group.startRun, composed);
+    dirtySuperRuns.push(composed);
+  }
+
   // SCRIPTC_EMIT_VERIFY=1: re-emit every hit fresh and assert exact byte-for-byte parity.
   if (verify) {
+    for (let s = 0; s < superRuns.length; s++) {
+      const group = superRuns[s]!;
+      if (runCoveredBySuperHit[group.startRun] !== 1) continue;
+      const hitRun = superRunHits.get(group.startRun)!;
+      emitter.beginChunkCapture(baseLocations);
+      const freshDefs: string[] = [];
+      for (let i = group.startFn; i < group.endFn; i++) {
+        const fn = functions[i]!;
+        const def = emitter.emitFunction(fn);
+        if (trackParking) emitter.recordFunctionParkingScan(fn.name, def);
+        emitter.recordFunctionOwnedRefs(def);
+        emitter.recordFunctionReleaseBurst(fn.name, def);
+        freshDefs.push(def);
+      }
+      const freshChunk = encodeChunkResult(emitter.chunkResult());
+      for (let j = 0; j < freshDefs.length; j++) {
+        const fn = functions[group.startFn + j]!;
+        assertVerifyParity(
+          `super-run:${fn.name}`,
+          hitRun.defs[j]!,
+          j === 0 ? hitRun.chunkBytes : freshChunk,
+          freshDefs[j]!,
+          freshChunk,
+        );
+      }
+    }
     for (let r = 0; r < runs.length; r++) {
+      if (runCoveredBySuperHit[r] === 1) continue;
       const run = runs[r]!;
       if (!run.cacheable) continue;
       const hitRun = runHits.get(r);
@@ -1555,6 +2457,8 @@ export function emitFunctionsWithCache(
           const fn = functions[i]!;
           const def = emitter.emitFunction(fn);
           if (trackParking) emitter.recordFunctionParkingScan(fn.name, def);
+          emitter.recordFunctionOwnedRefs(def);
+          emitter.recordFunctionReleaseBurst(fn.name, def);
           freshDefs.push(def);
         }
         const freshChunk = encodeChunkResult(emitter.chunkResult());
@@ -1587,7 +2491,22 @@ export function emitFunctionsWithCache(
   // Replay all runs and functions into `emitter` in exact `mod.functions` order.
   const tMerge0 = performance.now();
   const fnDefs: string[] = new Array<string>(functions.length);
-  for (let r = 0; r < runs.length; r++) {
+  for (let r = 0; r < runs.length;) {
+    const superGroup = superRunByStartRun.get(r);
+    if (superGroup !== undefined) {
+      const hitSuper = superRunHits.get(r);
+      if (hitSuper !== undefined) {
+        const rename = emitter.mergeChunk(decodeChunkResult(hitSuper.chunkBytes));
+        for (let offset = 0; offset < hitSuper.defs.length; offset++) {
+          const idx = superGroup.startFn + offset;
+          const def = rename(hitSuper.defs[offset]!);
+          emitter.fnDefText.set(functions[idx]!.name, def);
+          fnDefs[idx] = def;
+        }
+        r = superGroup.endRun;
+        continue;
+      }
+    }
     const run = runs[r]!;
     const hitRun = runHits.get(r);
     if (hitRun !== undefined) {
@@ -1598,6 +2517,7 @@ export function emitFunctionsWithCache(
         emitter.fnDefText.set(functions[idx]!.name, def);
         fnDefs[idx] = def;
       }
+      r++;
       continue;
     }
     for (let i = run.start; i < run.end; i++) {
@@ -1617,11 +2537,11 @@ export function emitFunctionsWithCache(
       emitter.fnDefText.set(functions[i]!.name, def);
       fnDefs[i] = def;
     }
+    r++;
   }
   const mergeMs = performance.now() - tMerge0;
 
-  // Persist dirty per-file cache entries atomically, pruning stale functions
-  // and runs no longer present in the current build so cache files stay bounded.
+  // Persist dirty per-file cache entries and newly composed super-runs atomically.
   const tWrite0 = performance.now();
   if (dirtyFiles.size > 0) {
     const liveFnsByFile = new Map<string, Set<string>>();
@@ -1647,18 +2567,17 @@ export function emitFunctionsWithCache(
     for (const fileKey of dirtyFiles) {
       const data = loadedFiles.get(fileKey);
       if (data === undefined) continue;
-      const liveFns = liveFnsByFile.get(fileKey);
-      const liveRuns = liveRunsByFile.get(fileKey);
-      const prunedFns = new Map<string, CachedFnEntry>();
-      if (liveFns !== undefined) {
-        for (const [k, v] of data.fns) if (liveFns.has(k)) prunedFns.set(k, v);
-      }
-      const prunedRuns = new Map<string, CachedRunEntry>();
-      if (liveRuns !== undefined) {
-        for (const [k, v] of data.runs) if (liveRuns.has(k)) prunedRuns.set(k, v);
-      }
-      writeCachedFile(cacheDir, fileKey, { fns: prunedFns, runs: prunedRuns });
+      writeCachedFile(
+        cacheDir,
+        fileKey,
+        data,
+        liveFnsByFile.get(fileKey),
+        liveRunsByFile.get(fileKey),
+      );
     }
+  }
+  for (let i = 0; i < dirtySuperRuns.length; i++) {
+    writeSuperRun(cacheDir, dirtySuperRuns[i]!);
   }
   const writeMs = performance.now() - tWrite0;
 
@@ -1679,4 +2598,151 @@ export function emitFunctionsWithCache(
     console.error(`scriptc emit-cache ${JSON.stringify(stats)}`);
   }
   return fnDefs;
+}
+
+interface CachedStacklessEntry {
+  readonly defText: string;
+  readonly chunkBytes: Uint8Array;
+}
+
+function readStacklessEntry(cacheDir: string, coroKeyHex: string): CachedStacklessEntry | null {
+  const path = stacklessCachePath(cacheDir, coroKeyHex);
+  if (!existsSync(path)) return null;
+  try {
+    const buf = readFileSync(path);
+    if (buf.length < STACKLESS_CACHE_MAGIC.length) return null;
+    for (let i = 0; i < STACKLESS_CACHE_MAGIC.length; i++) {
+      if (buf[i] !== STACKLESS_CACHE_MAGIC[i]) return null;
+    }
+    const r = new IrReader(buf.subarray(STACKLESS_CACHE_MAGIC.length));
+    const defText = r.str();
+    const chunkBytes = r.blob();
+    return r.done() ? { defText, chunkBytes } : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStacklessEntry(
+  cacheDir: string,
+  coroKeyHex: string,
+  entry: CachedStacklessEntry,
+): void {
+  const path = stacklessCachePath(cacheDir, coroKeyHex);
+  try {
+    mkdirSync(join(cacheDir, "stackless"), { recursive: true, mode: 0o700 });
+    const w = new IrWriter();
+    for (let i = 0; i < STACKLESS_CACHE_MAGIC.length; i++) w.byte(STACKLESS_CACHE_MAGIC[i]!);
+    w.str(entry.defText);
+    w.blob(entry.chunkBytes);
+    const stage = `${path}.${process.pid}.tmp`;
+    writeFileSync(stage, w.finish());
+    renameSync(stage, path);
+  } catch {
+    // Non-fatal.
+  }
+}
+
+/** Computes the sound cache key for a stackless coroutine body of `fn`:
+ * combines `fn`'s emit key with the `(inlineAwaitable, stacklessAsync)` bits
+ * of every callee referenced by `fn`. */
+function stacklessCoroKey(
+  emitter: LlEmitter,
+  fn: IrFunction,
+  baseFnKey: string,
+  inlineAwaitable: ReadonlySet<string>,
+  stacklessAsync: ReadonlySet<string>,
+): string {
+  const refs = getStaticFunctionRefs(emitter, fn);
+  const kw = acquireKeyWriter();
+  try {
+    kw.str("stackless-v2");
+    kw.str(baseFnKey);
+    kw.u32(refs.callees.length);
+    for (let i = 0; i < refs.callees.length; i++) {
+      const callee = refs.callees[i]!;
+      kw.str(callee);
+      const bits = (inlineAwaitable.has(callee) ? 1 : 0) | (stacklessAsync.has(callee) ? 2 : 0);
+      kw.u8(bits);
+    }
+    return kw.digestHex();
+  } finally {
+    releaseKeyWriter(kw);
+  }
+}
+
+/** Lazy session for emitting and caching stackless coroutine bodies during
+ * `selectStacklessAsync`. Forking the helper worker emitter is deferred until
+ * the first stackless cache miss so 100%-hit incremental builds pay zero setup. */
+export class StacklessEmitCacheSession {
+  private helper: LlEmitter | null = null;
+  private baseLocations: LlEmitter["locations"] = null;
+  private readonly verify = process.env["SCRIPTC_EMIT_VERIFY"] === "1";
+
+  constructor(
+    private readonly emitter: LlEmitter,
+    private readonly cacheDir: string,
+    private readonly fnKeys: readonly (string | null)[],
+    private readonly inlineAwaitable: ReadonlySet<string>,
+  ) {}
+
+  private getHelper(): LlEmitter {
+    if (this.helper === null) {
+      const shared = this.emitter.prewarmForWorkers();
+      this.helper = LlEmitter.forkForWorker(shared);
+      this.baseLocations = this.helper.locations;
+      this.helper.setStacklessState(this.inlineAwaitable, this.emitter.stacklessAsync);
+    }
+    return this.helper;
+  }
+
+  private captureCoro(fn: IrFunction): CachedStacklessEntry {
+    const helper = this.getHelper();
+    helper.setStacklessState(this.inlineAwaitable, this.emitter.stacklessAsync);
+    helper.beginChunkCapture(this.baseLocations);
+    const defText = helper.emitFunction(fn);
+    helper.recordFunctionOwnedRefs(defText);
+    helper.recordFunctionReleaseBurst(fn.name, defText);
+    const chunkBytes = encodeChunkResult(helper.chunkResult());
+    return { defText, chunkBytes };
+  }
+
+  /** Attempts to load or capture+cache the stackless coroutine body for `fn`.
+   * Returns `undefined` when `fn` is uncacheable or fails `qualifies` (so the
+   * caller falls back to its direct emission path with exact parity). */
+  emitOrLoad(
+    fn: IrFunction,
+    fnIndex: number,
+    qualifies: (fn: IrFunction, text: string) => boolean,
+  ): string | undefined {
+    const baseFnKey = this.fnKeys[fnIndex];
+    if (baseFnKey === undefined || baseFnKey === null) return undefined;
+    const coroKeyHex = stacklessCoroKey(
+      this.emitter,
+      fn,
+      baseFnKey,
+      this.inlineAwaitable,
+      this.emitter.stacklessAsync,
+    );
+    const hit = readStacklessEntry(this.cacheDir, coroKeyHex);
+    if (hit !== null) {
+      if (this.verify) {
+        const fresh = this.captureCoro(fn);
+        assertVerifyParity(
+          `stackless:${fn.name}`,
+          hit.defText,
+          hit.chunkBytes,
+          fresh.defText,
+          fresh.chunkBytes,
+        );
+      }
+      const rename = this.emitter.mergeChunk(decodeChunkResult(hit.chunkBytes));
+      return rename(hit.defText);
+    }
+    const fresh = this.captureCoro(fn);
+    if (!qualifies(fn, fresh.defText)) return undefined;
+    writeStacklessEntry(this.cacheDir, coroKeyHex, fresh);
+    const rename = this.emitter.mergeChunk(decodeChunkResult(fresh.chunkBytes));
+    return rename(fresh.defText);
+  }
 }

@@ -154,6 +154,13 @@ export interface ChunkResult {
   readonly inlineAwaitCallees: readonly string[];
   /** Functions in this range that allocated at least one numbered IC/group site. */
   readonly fnHasSite?: readonly string[];
+  /** Deduplicated `@sc_f_*` owned-entry symbol names referenced inside this
+   * range's emitted function bodies so `emitModuleParts` skips re-scanning
+   * cached/worker function text for owned-entry adapters. */
+  readonly ownedRefs?: readonly string[];
+  /** Functions in this range whose emitted body exceeds the inline release
+   * budget (`limitInlineReleases`), so clean functions skip the post-emit scan. */
+  readonly fnHasReleaseBurst?: readonly string[];
   /** Parallel per-function mention & suspension scan results computed inside
    * emit workers so `parkingFunctions` skips re-scanning 400+ MB serially. */
   readonly fnParkingScan?: readonly {
@@ -188,8 +195,8 @@ export function registeredReplayOps(): IterableIterator<string> {
   return replays.keys();
 }
 
-/** Binary header for ChunkResult encodings: "SCCR" + format version 1. */
-const CHUNK_MAGIC = [0x53, 0x43, 0x43, 0x52, 1] as const;
+/** Binary header for ChunkResult encodings: "SCCR" + format version 2. */
+const CHUNK_MAGIC = [0x53, 0x43, 0x43, 0x52, 2] as const;
 
 const OP_ARG = {
   None: 0,
@@ -628,6 +635,8 @@ export function encodeChunkResult(result: ChunkResult): Buffer {
   writeStrArray(w, result.directAwaitCallees);
   writeStrArray(w, result.inlineAwaitCallees);
   writeStrArray(w, result.fnHasSite ?? []);
+  writeStrArray(w, result.ownedRefs ?? []);
+  writeStrArray(w, result.fnHasReleaseBurst ?? []);
   const parkingScan = result.fnParkingScan ?? [];
   w.length(parkingScan.length);
   for (let i = 0; i < parkingScan.length; i++) {
@@ -732,6 +741,8 @@ export function decodeChunkResult(bytes: Uint8Array): ChunkResult {
   const directAwaitCallees = readStrArray(r);
   const inlineAwaitCallees = readStrArray(r);
   const fnHasSite = readStrArray(r);
+  const ownedRefs = readStrArray(r);
+  const fnHasReleaseBurst = readStrArray(r);
   const parkingScanCount = r.length();
   const fnParkingScan = new Array<{
     readonly fn: string;
@@ -820,6 +831,8 @@ export function decodeChunkResult(bytes: Uint8Array): ChunkResult {
     directAwaitCallees,
     inlineAwaitCallees,
     fnHasSite,
+    ...(ownedRefs.length > 0 ? { ownedRefs } : {}),
+    ...(fnHasReleaseBurst.length > 0 ? { fnHasReleaseBurst } : {}),
     ...(fnParkingScan.length > 0 ? { fnParkingScan } : {}),
   };
 }
