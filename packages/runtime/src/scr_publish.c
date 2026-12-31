@@ -447,7 +447,11 @@ void scr_pub_dyn_fn(void *v, ScrPub *ctx) {
     }
     case SCR_DYN_FUNC: why = "Cannot publish a function"; break;
     case SCR_DYN_SYMBOL: why = "Cannot publish a symbol"; break;
-    default: why = "Cannot publish this value"; break;
+    default:
+      why = "Cannot publish this value";
+      if (scr_getenv("SCRIPTC_PUBLISH_TRACE"))
+        fprintf(stderr, "scriptc: publish refused dyn kind=%d\n", (int)d->kind);
+      break;
     }
   }
 #undef SCR_PUB_ADD
