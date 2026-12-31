@@ -327,9 +327,7 @@ import {
   findLentStringParameters,
   findRecordFieldProducers,
   type LendingFacts,
-  type LentRecordFields,
   type LentStringParameters,
-  type RecordFieldProducers,
   type StringSliceSnapshot,
 } from "./string-slices.js";
 import type { StringCursor, StringCursorLoop } from "./string-cursor-loops.js";
@@ -1818,34 +1816,11 @@ function countLocalMentions(body: readonly IrStmt[], id: string): number {
 const WALK_DEF_KINDS: readonly IrNodeKind[] = ["varDecl", "assign"];
 const REBOUND_ASSIGN_KINDS: readonly IrNodeKind[] = ["assign"];
 const EMPTY_STR_SET_EMITTER: ReadonlySet<string> = new Set();
-
-/** Lazily computes `lendingFacts.records` and `lendingFacts.producers` on first
- * read so builds with no missed string-slice containers pay 0 ms. */
-class LazyLendingFacts implements LendingFacts {
-  private recordsValue: LentRecordFields | null = null;
-  private producersValue: RecordFieldProducers | null = null;
-
-  constructor(
-    readonly strings: LentStringParameters,
-    private readonly fnByName: ReadonlyMap<string, IrFunction>,
-    private readonly callLifetimes: CallLifetimes,
-    private readonly nodeIndex: IrNodeIndex,
-  ) {}
-
-  get records(): LentRecordFields {
-    if (this.recordsValue === null) {
-      this.recordsValue = findLentRecordFields(this.fnByName, this.callLifetimes, this.strings);
-    }
-    return this.recordsValue;
-  }
-
-  get producers(): RecordFieldProducers {
-    if (this.producersValue === null) {
-      this.producersValue = findRecordFieldProducers(this.fnByName, this.nodeIndex);
-    }
-    return this.producersValue;
-  }
-}
+const EMPTY_LENDING_FACTS: LendingFacts = {
+  strings: new Map(),
+  records: new Map(),
+  producers: new Map(),
+};
 
 export class LlEmitter {
   /** Per-feature state (emitter-state.ts), indexed by each key's slot. */
@@ -1868,9 +1843,25 @@ export class LlEmitter {
   readonly stringSlices = new Map<string, StringSliceSnapshot>();
   /** Slices written into stack buffers (findScratchStringSlices). */
   scratchStringSlices: ReadonlySet<IrExpr> = new Set();
+  /** Lent string parameters (always populated in non-debug builds, cached on
+   * disk). Read directly by `emit-cache.ts` without materializing record
+   * lending facts. */
+  lendingStrings: LentStringParameters = EMPTY_LENDING_FACTS.strings;
+  private lendingFactsValue: LendingFacts | null = null;
+  private lendingFactsLazy = false;
   /** String parameters, record fields and record producers a caller may
-   * lend scratch slices to. */
-  lendingFacts: LendingFacts = { strings: new Map(), records: new Map(), producers: new Map() };
+   * lend scratch slices to. Materialized lazily as a plain static `LendingFacts`
+   * record (never a class implementing the interface, keeping `LendingFacts`
+   * static and publishable to emit workers). */
+  get lendingFacts(): LendingFacts {
+    if (this.lendingFactsValue !== null) return this.lendingFactsValue;
+    if (!this.lendingFactsLazy) return EMPTY_LENDING_FACTS;
+    return (this.lendingFactsValue = {
+      strings: this.lendingStrings,
+      records: findLentRecordFields(this.fnByName, this.callLifetimes, this.lendingStrings),
+      producers: findRecordFieldProducers(this.fnByName, this.nodeIndex),
+    });
+  }
   localStackUnions = new Map<string, IrExpr & { kind: "unionWrap" }>();
   localStackObjects = new Map<string, StackObjectSource>();
   reassignedStackObjects = new Set<string>();
@@ -3517,7 +3508,9 @@ export class LlEmitter {
       this.callLifetimes = shared.callLifetimes;
       this.frameEscapesValue =
         shared.frameEscapes !== null ? frameEscapesFromSnapshot(shared.frameEscapes) : null;
-      this.lendingFacts = shared.lendingFacts;
+      this.lendingStrings = shared.lendingFacts.strings;
+      this.lendingFactsValue = shared.lendingFacts;
+      this.lendingFactsLazy = false;
       this.constantCallbacks = shared.constantCallbacks;
       this.inlineHintClosures = shared.inlineHintClosures;
       this.stackCallbacks = new StackCallbacks(this.fnByName);
@@ -4077,17 +4070,13 @@ export class LlEmitter {
       options.emitCacheDir,
     );
     if (this.debug === null) {
-      const strings = findLentStringParameters(
+      this.lendingStrings = findLentStringParameters(
         this.fnByName,
         this.callLifetimes,
         options.emitCacheDir,
       );
-      this.lendingFacts = new LazyLendingFacts(
-        strings,
-        this.fnByName,
-        this.callLifetimes,
-        this.nodeIndex,
-      );
+      this.lendingFactsValue = null;
+      this.lendingFactsLazy = true;
     }
     this.constantCallbacks = findConstantCallbacks(mod, this.callLifetimes, this.nodeIndex);
     this.inlineHintClosures = findInlineHintClosures(mod, this.nodeIndex, this.constantCallbacks);
@@ -4851,11 +4840,7 @@ export class LlEmitter {
       reboundByFunction: this.reboundByFunction,
       callLifetimes: this.callLifetimes,
       frameEscapes: this.frameEscapes?.snapshotForWorker() ?? null,
-      lendingFacts: {
-        strings: this.lendingFacts.strings,
-        records: this.lendingFacts.records,
-        producers: this.lendingFacts.producers,
-      },
+      lendingFacts: this.lendingFacts,
       constantCallbacks: this.constantCallbacks,
       inlineHintClosures: this.inlineHintClosures,
       receiverReaders: this.receiverReaders.cloneForWorker(),

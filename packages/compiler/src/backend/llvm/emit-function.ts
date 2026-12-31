@@ -77,6 +77,7 @@ const REASSIGN_PARAM_KINDS: readonly IrNodeKind[] = [
   "varDecl",
   "tryCatch",
 ];
+const STR_INTRINSIC_KINDS: readonly IrNodeKind[] = ["strIntrinsic"];
 const EMPTY_STRING_SET = new Set<string>();
 const EMPTY_STMT_SET: ReadonlySet<IrStmt> = new Set<IrStmt>();
 const EMPTY_CONST_CALLBACKS: ReadonlyMap<string, string> = new Map<string, string>();
@@ -732,7 +733,10 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       ? findScalarStringSlices(fn, emitter.callLifetimes, emitter.nodeIndex)
       : new Map();
   emitter.scratchStringSlices =
-    emitter.debug === null
+    emitter.debug === null &&
+    !fn.async &&
+    !fn.generator &&
+    !emitter.nodeIndex.lacksKinds(fn, emitter.nodeIndex.scan(STR_INTRINSIC_KINDS))
       ? findScratchStringSlices(
           fn,
           emitter.callLifetimes,

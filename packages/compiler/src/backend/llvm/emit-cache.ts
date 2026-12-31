@@ -1675,7 +1675,7 @@ class EmitKeyBuilder {
       kw.sortedNumSet(e.callLifetimes.borrowed.get(calleeName));
       kw.sortedNumSet(e.callLifetimes.parameters.get(calleeName));
       kw.sortedStrSet(this.allLoopInlineBodyCalls.get(calleeName));
-      kw.sortedNumSet(e.lendingFacts.strings.get(calleeName));
+      kw.sortedNumSet(e.lendingStrings.get(calleeName));
       kw.sortedNumSet(e.valueCaptures.slots(calleeName));
       kw.sortedStrSet(e.lazyCaptures.stableCaptures(calleeName));
       kw.sortedStrMap(e.constantCallbacks.get(calleeName));
@@ -1891,7 +1891,7 @@ class EmitKeyBuilder {
       kw.sortedStrSet(e.valueCaptures.plain(fn));
       kw.sortedStrSet(e.lazyCaptures.stableCaptures(fn.name));
       kw.sortedStrSet(e.lazyCaptures.parameters(fn));
-      kw.sortedNumSet(e.lendingFacts.strings.get(fn.name));
+      kw.sortedNumSet(e.lendingStrings.get(fn.name));
       kw.sortedStrSet(this.allLoopInlineBodyCalls.get(fn.name));
       if (refs.hasJsonStringify) {
         kw.sortedStrSet(a.jsonSourceTaint.local.get(fn.name));
