@@ -529,6 +529,7 @@ function detectAutoPackages(
       (!installedFile || declaredForFile !== null) &&
       // Any spelling of a call (`require (`, a comment before the paren):
       // the syntax scan below decides.
+      sourceTextIncludes(sf, "require") &&
       sourceTextMatches(sf, /\brequire\b/)
     ) {
       const topLevel = new Set(edges.map((e) => `${e.spec}@${e.loc.start}`));

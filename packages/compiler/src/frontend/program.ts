@@ -1328,7 +1328,11 @@ const WEB_STREAM_GLOBAL_WORD =
  * a comment or string also counts, which only adds the declarations. */
 function programNamesWebStreams7(program: ts.Program): boolean {
   for (const sf of program.getImplementationSourceFiles())
-    if (ts.sourceTextMatches(sf, WEB_STREAM_GLOBAL_WORD)) return true;
+    if (
+      (ts.sourceTextIncludes(sf, "Stream") || ts.sourceTextIncludes(sf, "QueuingStrategy")) &&
+      ts.sourceTextMatches(sf, WEB_STREAM_GLOBAL_WORD)
+    )
+      return true;
   return false;
 }
 
@@ -1683,7 +1687,8 @@ const TEMPORAL_LIB = "lib.esnext.temporal.d.ts";
  * slice. */
 function programNamesTemporal7(program: ts.Program): boolean {
   for (const sf of program.getImplementationSourceFiles())
-    if (ts.sourceTextMatches(sf, TEMPORAL_WORD)) return true;
+    if (ts.sourceTextIncludes(sf, TEMPORAL_GLOBAL) && ts.sourceTextMatches(sf, TEMPORAL_WORD))
+      return true;
   return false;
 }
 

@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-
 export type CompilationTiming = (phase: string, detail?: Record<string, unknown>) => void;
 
 /** The start of a timing and its latest phase, as `Date.now()` values. */
@@ -23,20 +21,9 @@ let peakRssBytes = 0;
 /** The process's peak resident set size in bytes: the kernel's high-water
  * mark (`VmHWM`) when it reports one, else the largest sampled value. */
 function readPeakRssBytes(): number {
-  const rss = process.memoryUsage().rss;
-  if (rss > peakRssBytes) peakRssBytes = rss;
-  if (process.platform === "linux") {
-    try {
-      const status = readFileSync("/proc/self/status", "utf8");
-      const match = /^VmHWM:\s+(\d+) kB$/m.exec(status);
-      if (match !== null) {
-        const highWater = Number(match[1]) * 1024;
-        if (highWater > peakRssBytes) peakRssBytes = highWater;
-      }
-    } catch {
-      // /proc is unavailable: the sampled maximum stands.
-    }
-  }
+  const maxRssKb = process.resourceUsage().maxRSS;
+  const maxRssBytes = maxRssKb * 1024;
+  if (maxRssBytes > peakRssBytes) peakRssBytes = maxRssBytes;
   return peakRssBytes;
 }
 

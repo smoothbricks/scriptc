@@ -1637,7 +1637,11 @@ export function boundedNode(rec: IrExpr | IrStmt): boolean {
       if (rec.fn === "error.newOptions") return rec.args.every(primitiveDynArgument);
       // String and number library calls over primitives cannot reach a user
       // callback or conversion.
-      if (rec.fn.startsWith("string.") || rec.fn.startsWith("num."))
+      if (
+        rec.fn.startsWith("string.") ||
+        rec.fn.startsWith("num.") ||
+        rec.fn.startsWith("number.")
+      )
         return rec.args.every(primitiveArgument);
       // A callback-free process write is not bounded: the runtime's stdio
       // hook hands the chunk to the stream's CURRENT write method, which a

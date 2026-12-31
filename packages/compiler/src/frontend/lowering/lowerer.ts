@@ -15540,7 +15540,10 @@ export class Lowerer {
         // element type; a unit ARM of the source's element type is a value
         // the positions can hold.
         if (isUnitType(part) && !arm) return;
-        if (!arms.some((a) => typeEquals(a, part))) arms.push(part);
+        for (let ai = 0; ai < arms.length; ai++) {
+          if (typeEquals(arms[ai]!, part)) return;
+        }
+        arms.push(part);
       };
       for (const lit of leaves) {
         for (const el of lit.elements.nodes) {

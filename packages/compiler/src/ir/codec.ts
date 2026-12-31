@@ -75,6 +75,9 @@ export class IrWriter {
    * (`keys`). False once one held a key its type does not declare, or its
    * keys in another order than the declaration's. */
   inOrder = true;
+  /** True during content digesting (`functionDigest`), where string-table
+   * interning and file-set tracking are unnecessary overhead. */
+  digestOnly = false;
 
   /** Notes an object's own keys against its type's declared fields. The
    * decoder builds an object with its fields in declaration order, so an
@@ -149,12 +152,14 @@ export class IrWriter {
   }
 
   str(value: string): void {
-    const known = this.strings.get(value);
-    if (known !== undefined) {
-      this.length(known + 1);
-      return;
+    if (!this.digestOnly) {
+      const known = this.strings.get(value);
+      if (known !== undefined) {
+        this.length(known + 1);
+        return;
+      }
+      this.strings.set(value, this.strings.size);
     }
-    this.strings.set(value, this.strings.size);
     this.length(0);
     const len = value.length;
     let ascii = true;
@@ -197,8 +202,8 @@ export class IrWriter {
 
   /** A string field named `file`: a source file the encoding names. */
   file(value: string): void {
-    const mapped = relocateFile(value, this.fileRoots);
-    this.files.add(mapped);
+    const mapped = this.fileRoots.length === 0 ? value : relocateFile(value, this.fileRoots);
+    if (!this.digestOnly) this.files.add(mapped);
     this.str(mapped);
   }
 
@@ -218,9 +223,10 @@ export class IrWriter {
   /** Starts a new encoding in the same buffer. */
   reset(): void {
     this.size = 0;
-    this.strings.clear();
-    this.files.clear();
+    if (this.strings.size > 0) this.strings.clear();
+    if (this.files.size > 0) this.files.clear();
     this.inOrder = true;
+    this.digestOnly = false;
     this.refused = null;
   }
 
@@ -394,9 +400,11 @@ export function encodeFunctionStrings(fn: IrFunction): {
 export function functionDigest(fn: IrFunction): string {
   const w = inOrderWriter;
   w.reset();
-  // functionDigest ignores object key order; disabling w.inOrder skips
-  // Object.keys(v) allocations across every encoded IR node.
+  // functionDigest ignores object key order and needs neither string-table
+  // interning nor file-set tracking; disabling both skips Object.keys(v)
+  // allocations and per-string Map hashing across every encoded IR node.
   w.inOrder = false;
+  w.digestOnly = true;
   encodeIrFunction(w, fn);
   if (w.refused === null) return bytesDigest(w.finish());
   return `json:${bytesDigest(Buffer.from(JSON.stringify(fn), "utf8"))}`;

@@ -151,9 +151,12 @@ class Discovery {
 
   scanFile(sf: ts.SourceFile): void {
     const paths =
-      ts.sourceTextIncludes(sf, ".wasm") || ts.sourceTextMatches(sf, SHARED_LIBRARY_PATH);
+      ts.sourceTextIncludes(sf, ".wasm") ||
+      (ts.sourceTextIncludes(sf, ".so") && ts.sourceTextMatches(sf, SHARED_LIBRARY_PATH));
     const base64 = ts.sourceTextIncludes(sf, BASE64_MAGIC);
-    const bytes = ts.sourceTextMatches(sf, BYTES_MAGIC);
+    const bytes =
+      (ts.sourceTextIncludes(sf, "97") || ts.sourceTextIncludes(sf, "61")) &&
+      ts.sourceTextMatches(sf, BYTES_MAGIC);
     if (!paths && !base64 && !bytes) return;
     const file = sf.fileName;
     const lineOf = (node: ts.Node): number =>

@@ -29,7 +29,12 @@ export function programMayDefineThenables(lowerer: Lowerer): boolean {
     const pattern = /(^|[^.\w$])then\s*[(<]|\bthen\s*:|['"`]then['"`]|(^|[^\w$])then\s*=(?![=>])/m;
     lowerer.thenablesMayBeDefined = lowerer.program
       .getImplementationSourceFiles()
-      .some((sf) => !sf.isDeclarationFile && ts.sourceTextMatches(sf, pattern));
+      .some(
+        (sf) =>
+          !sf.isDeclarationFile &&
+          ts.sourceTextIncludes(sf, "then") &&
+          ts.sourceTextMatches(sf, pattern),
+      );
   }
   return lowerer.thenablesMayBeDefined;
 }

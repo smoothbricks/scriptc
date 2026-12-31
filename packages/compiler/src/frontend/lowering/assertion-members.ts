@@ -129,7 +129,7 @@ export function extendAssertedRecordMembers(
   for (const sf of files) {
     if (sf.isDeclarationFile) continue;
     // Cheap text gate: the form needs an intersection with a type literal.
-    if (!ts.sourceTextMatches(sf, /&\s*\{/)) continue;
+    if (!ts.sourceTextIncludes(sf, "&") || !ts.sourceTextMatches(sf, /&\s*\{/)) continue;
     ts.walkPreorder(
       sf,
       (node) => {
