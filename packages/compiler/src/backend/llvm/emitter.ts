@@ -9579,9 +9579,19 @@ export class LlEmitter {
   }
   emitFunction(fn: IrFunction): string {
     try {
-      const sitesBefore = this.jsIcSiteCount + this.jsGroupCount + this.dynReadIcSites;
+      const sitesBefore =
+        this.jsIcSiteCount +
+        this.jsGroupCount +
+        this.dynReadIcSites +
+        this.speculativeLoopSites;
       let text = emitFunction(this, fn);
-      if (this.jsIcSiteCount + this.jsGroupCount + this.dynReadIcSites !== sitesBefore) {
+      if (
+        this.jsIcSiteCount +
+          this.jsGroupCount +
+          this.dynReadIcSites +
+          this.speculativeLoopSites !==
+        sitesBefore
+      ) {
         this.fnHasSite.add(fn.name);
       }
       if (this.targetOptions.requireProofs !== true && this.targetOptions.sourceOrigins !== true)
@@ -13645,9 +13655,6 @@ export class LlEmitter {
   speculativeLoopSite(): string {
     const name = `@sc_spec_bails_${this.speculativeLoopSites++}`;
     this.journal?.site(name, "speculativeLoopSite");
-    this.journal?.opened("speculativeLoopSite");
-    this.declare(`${name} = internal global i8 0`);
-    this.journal?.built();
     return name;
   }
 

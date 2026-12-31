@@ -1069,18 +1069,19 @@ export function buildModuleIndexSidecar(
     globalNameIdxs[i] = internStr(g.name);
     let flags = g.flags | (globalExtraFlagsBySymbol.get(g.name) ?? 0);
     let fileIdx = globalFileBySymbol.get(g.name) ?? NO_FILE_IDX;
-    // Per-function owner-renamed IC/group globals (`sc_js_ic.<fnSym>.<k>`,
-    // `sc_dyn_read_ic.<fnSym>.<k>`, `sc_js_group.<fnSym>.<k>`) inherit their
+    // Per-function owner-renamed IC/group/spec-bail globals
+    // (`sc_js_ic.<fnSym>.<k>`, `sc_dyn_read_ic.<fnSym>.<k>`,
+    // `sc_js_group.<fnSym>.<k>`, `sc_spec_bails.<fnSym>.<k>`) inherit their
     // owning function's source file.
-    if (
+    const isIcSite =
       g.name.startsWith("sc_js_ic_") ||
       g.name.startsWith("sc_js_ic.") ||
       g.name.startsWith("sc_dyn_read_ic_") ||
       g.name.startsWith("sc_dyn_read_ic.") ||
       g.name.startsWith("sc_js_group_") ||
-      g.name.startsWith("sc_js_group.")
-    ) {
-      flags |= GLOBAL_FLAG_IC_SITE;
+      g.name.startsWith("sc_js_group.");
+    if (isIcSite || g.name.startsWith("sc_spec_bails.")) {
+      if (isIcSite) flags |= GLOBAL_FLAG_IC_SITE;
       if (fileIdx === NO_FILE_IDX) {
         const dot1 = g.name.indexOf(".");
         const dot2 = dot1 >= 0 ? g.name.lastIndexOf(".") : -1;

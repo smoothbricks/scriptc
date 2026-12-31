@@ -63,10 +63,15 @@ test("splits generated LLVM functions and promotes only private cross-shard defi
   expect(actual!.publicSymbols).toEqual(["public_value", "public_entry"]);
   expect(actual!.shards[0]!.name).toBe("program-globals.ll");
   expect(actual!.shards[0]!.source()).toContain("@hidden_value = hidden global i64 7");
+  const leftShard = actual!.shards.slice(1).find((s) => s.source().includes("define hidden i64 @left("))!;
+  expect(leftShard).toBeDefined();
+  expect(leftShard.source()).toContain("@hidden_value = external hidden global i64");
+  // Unrelated shards that never reference @hidden_value must not declare it.
   expect(
     actual!.shards
       .slice(1)
-      .every((shard) => shard.source().includes("@hidden_value = external hidden global i64")),
+      .filter((s) => s !== leftShard)
+      .every((s) => !s.source().includes("@hidden_value")),
   ).toBe(true);
   expect(
     actual!.shards.some(
@@ -84,9 +89,9 @@ test("thread-local definitions and declarations preserve their storage model acr
   );
   const split = splitLlvmProgram(tls, { minimumBytes: 0, targetBytes: 64 * 1024 })!;
   expect(split.shards[0]!.source()).toContain("@hidden_value = hidden thread_local global i64 7");
-  for (const shard of split.shards.slice(1)) {
-    expect(shard.source()).toContain("@hidden_value = external hidden thread_local global i64");
-  }
+  const leftShard = split.shards.slice(1).find((s) => s.source().includes("define hidden i64 @left("))!;
+  expect(leftShard).toBeDefined();
+  expect(leftShard.source()).toContain("@hidden_value = external hidden thread_local global i64");
 });
 
 const PADDING = Array.from(
@@ -125,8 +130,9 @@ test("private unnamed_addr lookup tables are promoted like internal globals", as
   expect(split).not.toBeNull();
   const [globals, ...functions] = split.shards;
   expect(globals!.source()).toContain('@table = hidden unnamed_addr constant [2 x i8] c"\\01\\02"');
+  // Unreferenced in function shards: none of them should declare it.
   for (const shard of functions)
-    expect(shard.source()).toContain("@table = external hidden constant [2 x i8]");
+    expect(shard.source()).not.toContain("@table");
   expect(split.promotedSymbols).toContain("table");
   await compileShards(split.shards);
 });
@@ -146,8 +152,11 @@ test("aggregate initializers over several lines stay whole in the globals shard"
   expect(globals!.source()).toContain(
     "@vt = hidden constant [2 x { i64, ptr }] [\n  { i64, ptr } { i64 1, ptr @left },\n  { i64, ptr } { i64 2, ptr @right }\n]",
   );
+  // Globals shard declares only the functions its initializers reference.
+  expect(globals!.source()).toContain("declare hidden i64 @left()");
+  expect(globals!.source()).toContain("declare hidden i64 @right()");
+  expect(globals!.source()).not.toContain("@pad_0");
   for (const shard of functions) {
-    expect(shard.source()).toContain("@vt = external hidden constant [2 x { i64, ptr }]");
     expect(shard.source()).not.toContain("{ i64, ptr } { i64 1");
   }
   expect(split.promotedSymbols).toEqual(expect.arrayContaining(["regex", "vt"]));
@@ -163,8 +172,60 @@ test("globals after the attributes and metadata join the globals shard", async (
   const [globals, ...functions] = split.shards;
   expect(globals!.source()).toContain("@flag = hidden constant i1 true");
   for (const shard of functions)
-    expect(shard.source()).toContain("@flag = external hidden constant i1");
+    expect(shard.source()).not.toContain("@flag");
   await compileShards(split.shards);
+});
+
+test("single-shard constants localize into their owning shard and editing one leaves other shards byte-identical", async () => {
+  const buildProgram = (litSym: string, litBytes: string): string => {
+    const fns = Array.from({ length: 80 }, (_, i) =>
+      i === 0
+        ? `define internal ptr @pad_0() align 64 #0 {\nentry:\n  ; ${"x".repeat(2048)}\n  %p = getelementptr inbounds i8, ptr @${litSym}, i64 0\n  %s = getelementptr inbounds i8, ptr @sc_lit_shared, i64 0\n  ret ptr %p\n}\n`
+        : i === 1
+          ? `define internal ptr @pad_1() align 64 #0 {\nentry:\n  ; ${"x".repeat(2048)}\n  %s = getelementptr inbounds i8, ptr @sc_lit_shared, i64 0\n  ret ptr %s\n}\n`
+          : `define internal i64 @pad_${i}() align 64 #0 {\nentry:\n  ; ${"x".repeat(2048)}\n  ret i64 ${i}\n}\n`,
+    ).join("\n");
+    return `%Pair = type { i64, i64 }
+@${litSym} = internal constant [6 x i8] c"${litBytes}\\00"
+@sc_lit_shared = internal constant [7 x i8] c"shared\\00"
+@hidden_value = internal global i64 7
+${fns}
+define i64 @public_entry() align 64 #0 {
+entry:
+  %v = load i64, ptr @hidden_value
+  ret i64 %v
+}
+attributes #0 = { sanitize_address }
+`;
+  };
+  const splitA = splitLlvmProgram(buildProgram("sc_lit_111", "hello"), {
+    minimumBytes: 0,
+    targetBytes: 64 * 1024,
+  })!;
+  const splitB = splitLlvmProgram(buildProgram("sc_lit_222", "world"), {
+    minimumBytes: 0,
+    targetBytes: 64 * 1024,
+  })!;
+  expect(splitA.shards.length).toBe(splitB.shards.length);
+  // Single-shard constant stays internal inside @pad_0's shard, not in program-globals.ll.
+  expect(splitA.shards[0]!.source()).not.toContain("@sc_lit_111");
+  expect(splitA.promotedSymbols).not.toContain("sc_lit_111");
+  const ownerA = splitA.shards.slice(1).find((s) => s.source().includes("define hidden ptr @pad_0("))!;
+  expect(ownerA.source()).toContain('@sc_lit_111 = internal constant [6 x i8] c"hello\\00"');
+  // Editing @sc_lit_111 -> @sc_lit_222 changes ONLY @pad_0's shard; every other shard
+  // (including program-globals.ll) is byte-identical!
+  let changedShards = 0;
+  for (let i = 0; i < splitA.shards.length; i++) {
+    const a = splitA.shards[i]!.source();
+    const b = splitB.shards[i]!.source();
+    if (a !== b) {
+      changedShards++;
+      expect(splitA.shards[i]!.name).toBe(ownerA.name);
+    }
+  }
+  expect(changedShards).toBe(1);
+  await compileShards(splitA.shards);
+  await compileShards(splitB.shards);
 });
 
 test("a module split from its file has the shards of the same module split in memory", async () => {

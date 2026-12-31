@@ -584,7 +584,16 @@ function writeDefinitions(
 
 /** The per-site globals the emitter numbers from module-wide counters as it
  * emits (inline caches, dyn read caches, guard groups), as `@<prefix><n>`. */
-const SITE_PREFIXES = ["@sc_js_ic_", "@sc_dyn_read_ic_", "@sc_js_group_"] as const;
+const SITE_PREFIXES = [
+  "@sc_js_ic_",
+  "@sc_dyn_read_ic_",
+  "@sc_js_group_",
+  "@sc_spec_bails_",
+] as const;
+
+function cmpSym(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 /** One use of a numbered site in a function's text. */
 interface SiteUse {
@@ -649,7 +658,8 @@ function nameSitesByOwner(
   if (
     emitter.jsIcSiteCount === 0 &&
     emitter.jsGroupCount === 0 &&
-    emitter.dynReadIcSites === 0
+    emitter.dynReadIcSites === 0 &&
+    emitter.speculativeLoopSites === 0
   ) {
     return new Map();
   }
@@ -1652,7 +1662,9 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
         );
     }
     if (emitter.jsIcTableMode)
-      for (const [group] of emitter.icFileSiteCounts)
+      for (const [group] of [...emitter.icFileSiteCounts].sort((a, b) =>
+        cmpSym(emitter.icFileSlot(a[0]), emitter.icFileSlot(b[0])),
+      ))
         out.push(`@${emitter.icFileSlot(group)} = internal thread_local global ptr null`);
     for (const sema of emitter.elfProbeSemaphores)
       out.push(`@${sema} = internal global i16 0, section ".probes", align 2`);
@@ -1660,7 +1672,9 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       out.push(
         `@${site(`sc_js_group_${n}`)} = internal ${codeTl}global [${JS_GROUP_WORDS} x i64] zeroinitializer`,
       );
-    for (const [name, keys] of emitter.jsGroupKeysTable)
+    for (let n = 0; n < emitter.speculativeLoopSites; n++)
+      out.push(`@${site(`sc_spec_bails_${n}`)} = internal global i8 0`);
+    for (const [name, keys] of [...emitter.jsGroupKeysTable].sort((a, b) => cmpSym(a[0], b[0])))
       out.push(
         `${name} = internal constant [${keys.length} x ptr] [${keys.map((key) => `ptr ${key}`).join(", ")}]`,
       );
@@ -1738,7 +1752,9 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       // @sc_ic_key or populate the thread's table pointers: initialize the
       // process-wide key once atomically (on POSIX) and allocate this thread's
       // per-file tables idempotently before module initializers run.
-      const entries = [...emitter.icFileSiteCounts];
+      const entries = [...emitter.icFileSiteCounts].sort((a, b) =>
+        cmpSym(emitter.icFileSlot(a[0]), emitter.icFileSlot(b[0])),
+      );
       const firstSlot = emitter.icFileSlot(entries[0]![0]);
       if (!emitter.targetWindows) {
         out.push(
@@ -1796,7 +1812,9 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     }
   }
   if (nodeIslandModulesCall !== null) out.push(...nodeIslandModulesCall.globals);
-  for (const table of emitter.constantNumericTables.values()) {
+  for (const table of [...emitter.constantNumericTables.values()].sort((a, b) =>
+    cmpSym(a.symbol, b.symbol),
+  )) {
     const n = table.values.length;
     let tableTmp = 0;
     const tableIndex = exactIndexLines("%i", String(n), "i64", () => `%ix${tableTmp++}`);
@@ -1819,23 +1837,26 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       ``,
     );
   }
-  for (const [text, lit] of emitter.literals) {
+  for (const [text, lit] of [...emitter.literals].sort((a, b) => cmpSym(a[1].sym, b[1].sym))) {
     // Immortal interned ScrStr: { rc = SIZE_MAX, len, cap = len, bytes\0 } —
     // the runtime ABI’s static table, retain/release skip rc == SIZE_MAX.
     // 64-bit (little-endian) targets split the capacity word: the high
     // half carries the precomputed Map key hash (SCR_STR_HASH_CACHE).
     // Bit 31 marks all-ASCII literals (SCR_STR_ASCII_BIT) on every target.
+    // Immortal strings are never mutated by scr_string.c or scr_map.c, so
+    // emitting them as `internal constant` enables read-only placement and
+    // per-shard localization in ThinLTO / LLVM sharding.
     const capWord =
       emitter.sizeType === "i64"
         ? literalCapWord(wtf8Bytes(text))
         : literalCapWord32(wtf8Bytes(text));
     out.push(
-      `@${lit.sym} = internal global { ${emitter.sizeType}, ${emitter.sizeType}, ${emitter.sizeType}, [${lit.len + 1} x i8] } ` +
+      `@${lit.sym} = internal constant { ${emitter.sizeType}, ${emitter.sizeType}, ${emitter.sizeType}, [${lit.len + 1} x i8] } ` +
         `{ ${emitter.sizeType} -1, ${emitter.sizeType} ${lit.len}, ${emitter.sizeType} ${capWord}, [${lit.len + 1} x i8] c"${llStrBytes(text)}" }`,
     );
   }
   if (emitter.literals.size > 0) out.push(``);
-  for (const lit of emitter.bigintLiterals.values()) {
+  for (const lit of [...emitter.bigintLiterals.values()].sort((a, b) => cmpSym(a.sym, b.sym))) {
     // Immortal ScrBigInt: { rc = SIZE_MAX, len, sign, cap, limbs } with
     // pointer-sized little-endian limbs (scr_bigint.c); zero keeps one
     // zero limb so limb 0 is always readable.
@@ -1850,12 +1871,12 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     if (len === 0) limbs.push(`${size} 0`);
     const sign = lit.value < 0n ? -1 : lit.value > 0n ? 1 : 0;
     out.push(
-      `@${lit.sym} = internal global { ${size}, ${size}, i32, i32, [${limbs.length} x ${size}] } ` +
+      `@${lit.sym} = internal constant { ${size}, ${size}, i32, i32, [${limbs.length} x ${size}] } ` +
         `{ ${size} -1, ${size} ${len}, i32 ${sign}, i32 ${limbs.length}, [${limbs.length} x ${size}] [${limbs.join(", ")}] }`,
     );
   }
   if (emitter.bigintLiterals.size > 0) out.push(``);
-  for (const [key, sym] of emitter.unitInstances) {
+  for (const [key, sym] of [...emitter.unitInstances].sort((a, b) => cmpSym(a[1], b[1]))) {
     // One immortal instance per unit-armed (union, tag): tag set, payload
     // slot and RC entry points zero — retain/release/collector all skip
     // rc == SIZE_MAX, so these never join the RC audit or a trace walk.
@@ -1865,7 +1886,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     );
   }
   if (emitter.unitInstances.size > 0) out.push(``);
-  for (const [unionId, sym] of emitter.retypeGuards) {
+  for (const [unionId, sym] of [...emitter.retypeGuards].sort((a, b) => cmpSym(a[1], b[1]))) {
     // Thread-local like module globals: a thread's cast caches hold only
     // its own boxes. Never written, the flag folds to false.
     out.push(
@@ -1873,7 +1894,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     );
   }
   if (emitter.retypeGuards.size > 0) out.push(``);
-  for (const [unionId, sym] of emitter.absentInstances) {
+  for (const [unionId, sym] of [...emitter.absentInstances].sort((a, b) => cmpSym(a[1], b[1]))) {
     // One immortal ABSENT field-slot instance per undefined-armed union:
     // the undefined arm's tag with payload 1 (ordinary unit instances
     // carry 0). Every tag reader sees undefined; recordHas and the
@@ -1909,7 +1930,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       const bytes = unitKeyBytes(symbol);
       const capWord = S === "i64" ? literalCapWord(bytes) : literalCapWord32(bytes);
       out.push(
-        `${symbol} = internal global { ${S}, ${S}, ${S}, [${bytes.length + 1} x i8] } ` +
+        `${symbol} = internal constant { ${S}, ${S}, ${S}, [${bytes.length + 1} x i8] } ` +
           `{ ${S} -1, ${S} ${bytes.length}, ${S} ${capWord}, [${bytes.length + 1} x i8] c"${llvmBytes(bytes)}" } ; unit key`,
       );
     }
@@ -1926,7 +1947,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       ``,
     );
   }
-  for (const [key, re] of emitter.regexInstances) {
+  for (const [key, re] of [...emitter.regexInstances].sort((a, b) => cmpSym(a[1].sym, b[1].sym))) {
     // One immortal ScrRegex per (pattern, flags) literal, pointing at
     // the interned source/flags strings. The bc and translated-program
     // slots start null (lazy compile, cached by the runtime) — a mutable
@@ -1939,7 +1960,9 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   if (emitter.regexInstances.size > 0) out.push(``);
   for (const code of regexMatchers.values()) out.push(...code.lines, ``);
   for (const code of regexReplacers) out.push(...code.lines, ``);
-  for (const [, inst] of emitter.templateStringsInstances) {
+  for (const [, inst] of [...emitter.templateStringsInstances].sort((a, b) =>
+    cmpSym(a[1].sym, b[1].sym),
+  )) {
     // One immortal ScrArr per tagged-template site: a data global of
     // interned cooked-string literals, and the ScrArr header over it
     // (rc == SIZE_MAX, len == cap == filled, SCR_ELEM_STR = 2, no REF entry
@@ -1960,12 +1983,12 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     );
   }
   if (emitter.templateStringsInstances.size > 0) out.push(``);
-  for (const [text, c] of emitter.cstrs) {
+  for (const [text, c] of [...emitter.cstrs].sort((a, b) => cmpSym(a[1].sym, b[1].sym))) {
     // NUL-terminated byte-array constants for scr_jb_puts and indentation.
     out.push(`@${c.sym} = internal constant [${c.len + 1} x i8] c"${llStrBytes(text)}"`);
   }
   if (emitter.cstrs.size > 0) out.push(``);
-  for (const [body, sym] of emitter.mapOpsConsts) {
+  for (const [body, sym] of [...emitter.mapOpsConsts].sort((a, b) => cmpSym(a[1], b[1]))) {
     // A ScrMapOps, or a ScrMapIdentityOps (promise keys) with one more field.
     const fields = body
       .split(", ")
@@ -1974,7 +1997,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     out.push(`@${sym} = internal constant { ${fields} } { ${body} }`);
   }
   if (emitter.mapOpsConsts.size > 0) out.push(``);
-  for (const c of emitter.arrayConstData.values()) {
+  for (const c of [...emitter.arrayConstData.values()].sort((a, b) => cmpSym(a.sym, b.sym))) {
     // A static table's data is the array's own storage, and ScrArr's slot
     // field is 64-bit: keep the block aligned even for i32 elements. The
     // header is initialized here too, like a tagged template's: it is a
@@ -1991,9 +2014,11 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     );
   }
   if (emitter.arrayConstData.size > 0) out.push(``);
-  for (const [definition, sym] of emitter.imageDataSyms) out.push(`@${sym} = ${definition}`);
+  for (const [definition, sym] of [...emitter.imageDataSyms].sort((a, b) => cmpSym(a[1], b[1])))
+    out.push(`@${sym} = ${definition}`);
   if (emitter.imageDataSyms.size > 0) out.push(``);
-  for (const sym of emitter.methodIdSlots.values()) out.push(`@${sym} = internal global i32 -1`);
+  for (const sym of [...emitter.methodIdSlots.values()].sort(cmpSym))
+    out.push(`@${sym} = internal global i32 -1`);
   if (emitter.methodIdSlots.size > 0) out.push(``);
 
   for (const line of ffiCallbacks.globals) out.push(line);

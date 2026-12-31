@@ -2403,7 +2403,7 @@ export class LlDyn {
     const sources = host.recordViews!.sources(targetId);
     const target = host.recordsById.get(targetId)!;
     if (table === undefined) {
-      table = `@sc_rv_${this.recordViewTables.size}`;
+      table = `@${host.contentSymbol("sc_rv_", targetId)}`;
       this.recordViewTables.set(targetId, table);
       const S = this.S;
       const entries = sources.map((sourceId, k) => {

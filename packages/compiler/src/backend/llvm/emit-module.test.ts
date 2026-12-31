@@ -17,6 +17,11 @@ import {
   registeredReplayOps,
 } from "./emit-journal.js";
 import { textOfPart } from "../../text-parts.js";
+import {
+  buildModuleIndexSidecar,
+  decodeModuleIndexSidecar,
+  GLOBAL_FLAG_CONSTANT,
+} from "./module-index-sidecar.js";
 
 const loc = { file: "large-metadata.ts", start: 0, end: 0 };
 
@@ -428,3 +433,49 @@ function expectLargeFieldAliasTable(emitter: LlEmitter): void {
   expect(last).toBeGreaterThan(middle);
   expect(lines.filter((line) => line.startsWith("!"))).toHaveLength(1 + tags * 2);
 }
+
+test("interned string literals emit as sorted internal constants with GLOBAL_FLAG_CONSTANT in SCMF01", () => {
+  const modA = emptyModule();
+  const emitterA = new LlEmitter(modA, {});
+  // Intern in order alpha, beta, gamma.
+  const symAlpha = emitterA.internLiteral("alpha");
+  const symBeta = emitterA.internLiteral("beta");
+  const symGamma = emitterA.internLiteral("gamma");
+  emitterA.cstr("cs_one");
+  emitterA.cstr("cs_two");
+  const partsA = emitterA.emitParts();
+  const textA = partsA.map(textOfPart).join("\n");
+
+  // Intern in reverse order gamma, beta, alpha: emitted globals must appear in
+  // the exact same sorted symbol order.
+  const modB = emptyModule();
+  const emitterB = new LlEmitter(modB, {});
+  emitterB.internLiteral("gamma");
+  emitterB.internLiteral("beta");
+  emitterB.internLiteral("alpha");
+  emitterB.cstr("cs_two");
+  emitterB.cstr("cs_one");
+  const textB = emitterB.emitParts().map(textOfPart).join("\n");
+
+  expect(textA).toContain(`${symAlpha} = internal constant `);
+  expect(textA).toContain(`${symBeta} = internal constant `);
+  expect(textA).toContain(`${symGamma} = internal constant `);
+  expect(textA).not.toMatch(/^@sc_lit_\d+ = internal global /m);
+
+  const litLinesA = textA.split("\n").filter((l) => l.startsWith("@sc_lit_"));
+  const litLinesB = textB.split("\n").filter((l) => l.startsWith("@sc_lit_"));
+  expect(litLinesA).toEqual(litLinesB);
+  expect(litLinesA).toHaveLength(3);
+
+  const csLinesA = textA.split("\n").filter((l) => l.startsWith("@sc_cs_"));
+  const csLinesB = textB.split("\n").filter((l) => l.startsWith("@sc_cs_"));
+  expect(csLinesA).toEqual(csLinesB);
+
+  const sidecar = decodeModuleIndexSidecar(buildModuleIndexSidecar(emitterA, partsA));
+  for (const sym of [symAlpha, symBeta, symGamma]) {
+    const name = sym.slice(1);
+    const entry = sidecar.globals.find((g) => g.name === name);
+    expect(entry, `missing global ${name} in sidecar`).toBeDefined();
+    expect(entry!.flags & GLOBAL_FLAG_CONSTANT).toBe(GLOBAL_FLAG_CONSTANT);
+  }
+});

@@ -68,16 +68,90 @@ interface FunctionDef {
   declaration: string;
   symbol: string;
   promoted: boolean;
+  /** Unquoted `@<symbol>` names referenced in this function's header/body. */
+  refs: readonly string[];
 }
 
 /** Reads the text between two byte offsets of the module file. */
 type RangeReader = (start: number, end: number) => string;
 
 interface GlobalDef {
+  /** Definition as originally emitted (retaining `internal`/`private`). */
+  originalLine: string;
+  /** Promoted definition (`hidden` when `promoted` is true). */
   line: string;
   declaration: string | null;
   symbol: string;
   promoted: boolean;
+  constant: boolean;
+  threadLocal: boolean;
+  /** Unquoted `@<symbol>` names referenced in this global's initializer. */
+  refs: readonly string[];
+}
+
+function cmpSym(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function isLlvmSymStart(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 45 ||
+    code === 36 ||
+    code === 46
+  );
+}
+
+function isLlvmSymChar(code: number): boolean {
+  return isLlvmSymStart(code) || (code >= 48 && code <= 57);
+}
+
+/** Collects every unquoted `@<symbol>` name appearing in `text`, ignoring
+ * double-quoted strings and `;` line comments. */
+function scanSymbolRefs(text: string, out: Set<string>): void {
+  let quoted = false;
+  const len = text.length;
+  for (let i = 0; i < len; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 10 /* \n */) {
+      quoted = false;
+    } else if (c === 34 /* " */) {
+      quoted = !quoted;
+    } else if (quoted) {
+      continue;
+    } else if (c === 59 /* ; */) {
+      const nl = text.indexOf("\n", i + 1);
+      if (nl < 0) break;
+      i = nl;
+    } else if (c === 64 /* @ */ && i + 1 < len && isLlvmSymStart(text.charCodeAt(i + 1))) {
+      let end = i + 2;
+      while (end < len && isLlvmSymChar(text.charCodeAt(end))) end++;
+      out.add(text.slice(i + 1, end));
+      i = end - 1;
+    }
+  }
+}
+
+/** Collects unquoted `@<symbol>` names from a single line slice of `buf`. */
+function scanSymbolRefsLineBytes(buf: Buffer, start: number, end: number, out: Set<string>): void {
+  let quoted = false;
+  for (let i = start; i < end; i++) {
+    const c = buf[i]!;
+    if (c === 34 /* " */) {
+      quoted = !quoted;
+    } else if (quoted) {
+      continue;
+    } else if (c === 59 /* ; */) {
+      break;
+    } else if (c === 64 /* @ */ && i + 1 < end && isLlvmSymStart(buf[i + 1]!)) {
+      let symEnd = i + 2;
+      while (symEnd < end && isLlvmSymChar(buf[symEnd]!)) symEnd++;
+      out.add(buf.toString("utf8", i + 1, symEnd));
+      i = symEnd - 1;
+    }
+  }
 }
 
 function symbolOf(spelling: string): string | null {
@@ -124,6 +198,8 @@ function functionDefAt(
   while (end < lines.length && lines[end] !== "}") end++;
   if (end >= lines.length) return null;
   const source = [header.line, ...lines.slice(start + 1, end + 1)].join("\n");
+  const refSet = new Set<string>();
+  scanSymbolRefs(source, refSet);
   return {
     def: {
       bytes: Buffer.byteLength(source),
@@ -131,6 +207,7 @@ function functionDefAt(
       declaration: header.declaration,
       symbol: header.symbol,
       promoted: header.promoted,
+      refs: [...refSet],
     },
     end,
   };
@@ -168,11 +245,17 @@ function globalDef(line: string): GlobalDef | null {
   }
   if (typeEnd < 0) return null;
   const type = rest.slice(0, typeEnd);
+  const refSet = new Set<string>();
+  scanSymbolRefs(rest.slice(typeEnd + 1), refSet);
   return {
+    originalLine: line,
     line: promoted ? line.replace(`${match[1]} = ${match[2]}`, `${match[1]} = hidden `) : line,
     declaration: `${match[1]} = external ${promoted ? "hidden " : ""}${threadLocal}${match[5]} ${type}`,
     symbol,
     promoted,
+    constant: match[5] === "constant",
+    threadLocal: match[3] !== undefined,
+    refs: [...refSet],
   };
 }
 
@@ -328,14 +411,17 @@ export function splitLlvmProgramFile(
   const sourceBytes = statSync(path).size;
   if (sourceBytes < minimumBytes) return null;
   const reader = new ModuleReader();
-  // The definition being read: its header and where its body starts.
-  let current: { header: NonNullable<ReturnType<typeof functionHeader>>; body: number } | null =
-    null;
+  // The definition being read: its header, body start, and referenced symbols.
+  let current: {
+    header: NonNullable<ReturnType<typeof functionHeader>>;
+    body: number;
+    refs: Set<string>;
+  } | null = null;
   const onLine = (bytes: Buffer, start: number, end: number, offset: number): void => {
     if (current !== null) {
       // Only the closing brace ends a definition; its body is not decoded.
       if (end - start === 1 && bytes[start] === 0x7d) {
-        const { header, body } = current;
+        const { header, body, refs } = current;
         const bodyEnd = offset + 1;
         reader.parts.functions.push({
           bytes: Buffer.byteLength(header.line) + 1 + (bodyEnd - body),
@@ -343,8 +429,11 @@ export function splitLlvmProgramFile(
           declaration: header.declaration,
           symbol: header.symbol,
           promoted: header.promoted,
+          refs: [...refs],
         });
         current = null;
+      } else {
+        scanSymbolRefsLineBytes(bytes, start, end, current.refs);
       }
       return;
     }
@@ -352,7 +441,11 @@ export function splitLlvmProgramFile(
     if (line.startsWith("define ")) {
       const header = functionHeader(line);
       if (header === null || !reader.startFunction()) reader.failed = true;
-      else current = { header, body: offset + (end - start) + 1 };
+      else {
+        const refs = new Set<string>();
+        scanSymbolRefs(header.line, refs);
+        current = { header, body: offset + (end - start) + 1, refs };
+      }
     } else reader.line(line);
   };
   const fd = openSync(path, "r");
@@ -464,37 +557,118 @@ function shardModule(
   const { preamble, globals, functions, trailer } = parts;
   const targetBytes = Math.max(64 * 1024, options.targetBytes ?? DEFAULT_TARGET_BYTES);
   if (functions.length < 2) return null;
-  const globalDecls = globals.flatMap((global) =>
-    global.declaration === null ? [] : [global.declaration],
-  );
   // Each shard names the compilation units it carries after itself.
   const tail = (shard: string): string =>
     trailer.length === 0 ? "" : `\n${shardDebugUnits(trailer, shard).join("\n")}`;
-  // Every shard repeats declarations and metadata. Bound that shared text
+  // Every shard repeats preamble and metadata. Bound that shared text
   // before materializing sources: function size alone can otherwise turn a
   // large debug module into many times its original size. Coarsen stable
   // power-of-two buckets, retaining the canonical path when even two would
   // exceed the budget. Small modules allow one target-sized shared budget.
-  const sharedBytes =
-    [...preamble, ...globalDecls].reduce((bytes, line) => bytes + Buffer.byteLength(line) + 1, 0) +
-    Buffer.byteLength(tail("program-globals.ll")) +
-    functions.reduce((bytes, fn) => bytes + Buffer.byteLength(fn.declaration) + 1, 0);
+  const sharedBytes = Math.max(
+    1,
+    preamble.reduce((bytes, line) => bytes + Buffer.byteLength(line) + 1, 0) +
+      Buffer.byteLength(tail("program-globals.ll")),
+  );
   const bucketLimit = Math.floor(Math.max(sourceBytes, DEFAULT_TARGET_BYTES) / sharedBytes) - 1;
   if (bucketLimit < 2) return null;
   const chunks = chunksOf(functions, targetBytes, 2 ** Math.floor(Math.log2(bucketLimit)));
   if (chunks.length < 2) return null;
+
+  const trailerRefs = new Set<string>();
+  for (const line of trailer) scanSymbolRefs(line, trailerRefs);
+
+  // Place any internal/private non-TLS constant global referenced by only one
+  // function shard directly into that shard (unpromoted), mirroring
+  // partition.cpp so editing a single string literal never invalidates
+  // `program-globals.ll` or any unrelated function shard.
+  const globalBySymbol = new Map<string, number>();
+  for (let i = 0; i < globals.length; i++) globalBySymbol.set(globals[i]!.symbol, i);
+  const UNSEEN = -2;
+  const GLOBALS_SHARD = -1;
+  const owner = new Int32Array(globals.length).fill(UNSEEN);
+  for (let gi = 0; gi < globals.length; gi++) {
+    const g = globals[gi]!;
+    if (!g.promoted || !g.constant || g.threadLocal || trailerRefs.has(g.symbol)) {
+      owner[gi] = GLOBALS_SHARD;
+    }
+  }
+  const mergeOwner = (gi: number, shard: number): boolean => {
+    const cur = owner[gi]!;
+    if (cur === GLOBALS_SHARD || cur === shard) return false;
+    owner[gi] = cur === UNSEEN ? shard : GLOBALS_SHARD;
+    return true;
+  };
+  for (let si = 0; si < chunks.length; si++) {
+    const fns = chunks[si]!.functions;
+    for (let fi = 0; fi < fns.length; fi++) {
+      const refs = fns[fi]!.refs;
+      for (let r = 0; r < refs.length; r++) {
+        const gi = globalBySymbol.get(refs[r]!);
+        if (gi !== undefined) mergeOwner(gi, si);
+      }
+    }
+  }
+  for (let changed = true; changed;) {
+    changed = false;
+    for (let gi = 0; gi < globals.length; gi++) {
+      const o = owner[gi]!;
+      if (o === UNSEEN) continue;
+      const refs = globals[gi]!.refs;
+      for (let r = 0; r < refs.length; r++) {
+        const target = globalBySymbol.get(refs[r]!);
+        if (target !== undefined && mergeOwner(target, o)) changed = true;
+      }
+    }
+  }
+  const shardGlobals: GlobalDef[][] = Array.from({ length: chunks.length }, () => []);
+  const globalsInGlobalShard: GlobalDef[] = [];
+  for (let gi = 0; gi < globals.length; gi++) {
+    const o = owner[gi]!;
+    if (o >= 0) shardGlobals[o]!.push(globals[gi]!);
+    else globalsInGlobalShard.push(globals[gi]!);
+  }
+  for (const list of shardGlobals) list.sort((a, b) => cmpSym(a.symbol, b.symbol));
+  globalsInGlobalShard.sort((a, b) => cmpSym(a.symbol, b.symbol));
+
+  const fnBySymbol = new Map<string, FunctionDef>();
+  for (const fn of functions) fnBySymbol.set(fn.symbol, fn);
+  const sharedGlobalBySymbol = new Map<string, GlobalDef>();
+  for (const g of globalsInGlobalShard) sharedGlobalBySymbol.set(g.symbol, g);
+
   // A shard's source is assembled when it is read; a module split from a
-  // file reads its function bodies from there each time.
-  const functionShards = chunks.map(({ bucket, functions: chunk }): LlvmProgramShard => {
-    const owned = new Set(chunk);
+  // file reads its function bodies from there each time. Each shard declares
+  // ONLY the external globals and functions its owned definitions reference,
+  // sorted by symbol name so unrelated edits leave the shard byte-identical.
+  const functionShards = chunks.map(({ bucket, functions: chunk }, si): LlvmProgramShard => {
+    const ownedFnSymbols = new Set<string>();
+    for (const fn of chunk) ownedFnSymbols.add(fn.symbol);
+    const localGlobals = shardGlobals[si]!;
     const name = `program-f${bucket.toString().padStart(3, "0")}.ll`;
     return {
       name,
       source: () => {
-        const declarations = functions.filter((fn) => !owned.has(fn)).map((fn) => fn.declaration);
+        const needed = new Set<string>(trailerRefs);
+        for (const fn of chunk) for (const ref of fn.refs) needed.add(ref);
+        for (const g of localGlobals) for (const ref of g.refs) needed.add(ref);
+        const neededGlobalDecls: string[] = [];
+        const neededFnDecls: string[] = [];
+        const neededGlobalSyms: string[] = [];
+        const neededFnSyms: string[] = [];
+        for (const sym of needed) {
+          const g = sharedGlobalBySymbol.get(sym);
+          if (g !== undefined && g.declaration !== null) neededGlobalSyms.push(sym);
+          else if (!ownedFnSymbols.has(sym) && fnBySymbol.has(sym)) neededFnSyms.push(sym);
+        }
+        neededGlobalSyms.sort(cmpSym);
+        neededFnSyms.sort(cmpSym);
+        for (const sym of neededGlobalSyms)
+          neededGlobalDecls.push(sharedGlobalBySymbol.get(sym)!.declaration!);
+        for (const sym of neededFnSyms) neededFnDecls.push(fnBySymbol.get(sym)!.declaration);
         return withRangeReader(path, (read) =>
           [
-            [...preamble, ...globalDecls, ...declarations, ""].join("\n"),
+            [...preamble, ...neededGlobalDecls, ...neededFnDecls, ""].join("\n"),
+            ...localGlobals.map((g) => g.originalLine),
             ...chunk.map((fn) => fn.text(read)),
             tail(name),
           ].join("\n"),
@@ -502,26 +676,32 @@ function shardModule(
       },
     };
   });
-  // Global initializer changes are common (literal text, generated tables)
-  // and should not invalidate an otherwise unrelated function bucket. Keep
-  // all module storage in one dedicated shard that declares every function.
+  // Keep shared/mutable/public module storage in one dedicated shard that
+  // declares ONLY the functions its global initializers (or trailer) name.
   const globalShard: LlvmProgramShard = {
     name: "program-globals.ll",
-    source: () =>
-      [
-        [...preamble, ...functions.map((fn) => fn.declaration), ""].join("\n"),
-        ...globals.map((global) => global.line),
+    source: () => {
+      const needed = new Set<string>(trailerRefs);
+      for (const g of globalsInGlobalShard) for (const ref of g.refs) needed.add(ref);
+      const neededFnSyms: string[] = [];
+      for (const sym of needed) if (fnBySymbol.has(sym)) neededFnSyms.push(sym);
+      neededFnSyms.sort(cmpSym);
+      const neededFnDecls = neededFnSyms.map((sym) => fnBySymbol.get(sym)!.declaration);
+      return [
+        [...preamble, ...neededFnDecls, ""].join("\n"),
+        ...globalsInGlobalShard.map((g) => g.line),
         tail("program-globals.ll"),
-      ].join("\n"),
+      ].join("\n");
+    },
   };
   return {
     shards: [globalShard, ...functionShards],
     promotedSymbols: [
-      ...globals.filter((global) => global.promoted).map((global) => global.symbol),
+      ...globalsInGlobalShard.filter((g) => g.promoted).map((g) => g.symbol),
       ...functions.filter((fn) => fn.promoted).map((fn) => fn.symbol),
     ],
     publicSymbols: [
-      ...globals.filter((global) => !global.promoted).map((global) => global.symbol),
+      ...globalsInGlobalShard.filter((g) => !g.promoted).map((g) => g.symbol),
       ...functions.filter((fn) => !fn.promoted).map((fn) => fn.symbol),
     ],
   };
