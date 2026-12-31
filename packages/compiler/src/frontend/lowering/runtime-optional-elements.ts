@@ -76,6 +76,16 @@ export interface ElementStateHost {
   /** The callee's parameter symbol filled by argument `index`, when the
    * call has a known signature and that is not a rest parameter. */
   parameterAt?(call: ts.CallExpression | ts.NewExpression, index: number): ts.Symbol | null;
+  /** Optional front-facts hook invoked when a call in `siteFile` passes a
+   * capture array into a parameter declared in another file (`paramFile`).
+   * Returns a stable structural key for `parameter` (folding the directed
+   * edge into `outboundByFile`), or null when the parameter cannot be
+   * uniquely indexed. */
+  noteCrossFileParamCapture?(
+    siteFile: string,
+    paramFile: string,
+    parameter: ts.Symbol,
+  ): string | null;
   /** `node` is a dynamic value (`any`, `unknown`, `unknown[]`): when it is
    * a live view of a native array, a store through it writes that array's
    * storage. */
@@ -169,11 +179,15 @@ export interface ElementStatesGlobalSeed {
 
 /** Snapshot of program-wide array-element facts captured after full scans. */
 export interface ElementStatesGlobalSnapshot extends ElementStatesGlobalSeed {
-  /** For each global fact name, the distinct contributing file names (capped at 4;
-   * length < 4 gives the exact contributor set so sole/subset removal is detectable). */
+  /** For each global fact name, the distinct contributing file names (capped at 9;
+   * length <= FRONT_FACTS_MAX_DIRTY_FILES gives the exact contributor set). */
   readonly factOwners: readonly { readonly fact: string; readonly files: readonly string[] }[];
-  /** Files that participated in cross-file capture parameterContents transfer. */
-  readonly crossFileParamFiles: readonly string[];
+  /** Callee target files (`paramFile` only, not caller `siteFile`) that receive
+   * an indexed cross-file capture `parameterContents` transfer. */
+  readonly crossFileParamTargetFiles: readonly string[];
+  /** Files (`siteFile` and `paramFile`) involved in cross-file capture
+   * `parameterContents` transfer whose parameter could not be uniquely keyed. */
+  readonly unindexedParamCrossFiles: readonly string[];
 }
 
 export class ArrayElementStates {
@@ -190,10 +204,12 @@ export class ArrayElementStates {
    * viewed native arrays then hold as undefined or foreign elements. */
   private viewValues = false;
   private viewKeys: ReadonlySet<string> | null = null;
-  /** Distinct contributing files per global fact (capped at 4 entries). */
+  /** Distinct contributing files per global fact (capped at 9 entries). */
   private readonly factOwners = new Map<string, string[]>();
-  /** Files involved in cross-file capture parameterContents propagation. */
-  private readonly crossFileParamFiles = new Set<string>();
+  /** Target files (`paramFile` only) receiving indexed cross-file capture edges. */
+  private readonly crossFileParamTargetFiles = new Set<string>();
+  /** Files involved in unindexed cross-file capture parameterContents edges. */
+  private readonly unindexedParamCrossFiles = new Set<string>();
   /** Facts of arrays owned by one storage slot. */
   private readonly undefinedOwners = new Set<ts.Symbol>();
   private readonly holeyOwners = new Set<ts.Symbol>();
@@ -283,7 +299,8 @@ export class ArrayElementStates {
       viewValues: this.viewValues,
       viewKeys: this.viewKeys === null ? null : [...this.viewKeys].sort(),
       factOwners,
-      crossFileParamFiles: [...this.crossFileParamFiles].sort(),
+      crossFileParamTargetFiles: [...this.crossFileParamTargetFiles].sort(),
+      unindexedParamCrossFiles: [...this.unindexedParamCrossFiles].sort(),
     };
   }
 
@@ -1227,8 +1244,14 @@ export class ArrayElementStates {
           const siteFile = ts.getSourceFileOfNode(node).fileName;
           const paramFile = ts.getSourceFileOfNode(paramDecl).fileName;
           if (siteFile !== paramFile) {
-            this.crossFileParamFiles.add(siteFile);
-            this.crossFileParamFiles.add(paramFile);
+            const paramKey =
+              this.host.noteCrossFileParamCapture?.(siteFile, paramFile, parameter) ?? null;
+            if (paramKey !== null) {
+              this.crossFileParamTargetFiles.add(paramFile);
+            } else {
+              this.unindexedParamCrossFiles.add(siteFile);
+              this.unindexedParamCrossFiles.add(paramFile);
+            }
           }
         }
         if (!known.undefined) {

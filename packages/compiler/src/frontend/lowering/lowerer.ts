@@ -17373,6 +17373,22 @@ export class Lowerer {
           ? parameter
           : null;
       },
+      noteCrossFileParamCapture:
+        declIndex === null
+          ? undefined
+          : (siteFile, _paramFile, parameter) => {
+              const paramKey = declIndex.symToKey.get(parameter);
+              if (paramKey === undefined) return null;
+              if (outboundByFile !== null) {
+                let set = outboundByFile.get(siteFile);
+                if (set === undefined) {
+                  set = new Set();
+                  outboundByFile.set(siteFile, set);
+                }
+                set.add(`paramCapture:${paramKey}`);
+              }
+              return paramKey;
+            },
       arrayKeys: arrayKeysOf,
       instanceTyped: (node) => {
         const type = checkerTypes.get(node) ?? typeOrNull(node);
@@ -18995,32 +19011,47 @@ export class Lowerer {
     for (const id of nestedFields.keys()) activeRecordClasses.add(id);
     const recordFlowCrossFiles = recordFlows.activeCrossFileFiles(activeRecordClasses);
     let recordFlowExternalInteraction = false;
-    if (seed !== undefined && activeRecordClasses.size > 0) {
-      // Any optionalFields/returnFields in dirty files touching a module-level or
-      // external symbol could interact with RecordFlowClasses across files.
-      for (const sym of optionalFields.keys()) {
-        if (seed.optionalFields.has(sym)) continue;
-        const d = sym.valueDeclaration ?? sym.declarations[0];
-        if (d === undefined || !inScopeFiles.has(ts.getSourceFileOfNode(d))) {
-          recordFlowExternalInteraction = true;
-          break;
-        }
-        if (declIndex !== null && declIndex.symToKey.has(sym)) {
-          recordFlowExternalInteraction = true;
-          break;
-        }
-      }
-      if (!recordFlowExternalInteraction) {
-        for (const sym of returnFields.keys()) {
-          if (seed.returnFields.has(sym)) continue;
+    if (seed !== undefined) {
+      if (recordFlowCrossFiles.size > 0) {
+        recordFlowExternalInteraction = true;
+      } else if (activeRecordClasses.size > 0) {
+        // Any optionalFields/returnFields in dirty files touching an external
+        // symbol (or a non-leaf module-level symbol) could interact with
+        // RecordFlowClasses across files.
+        for (const sym of optionalFields.keys()) {
+          if (seed.optionalFields.has(sym)) continue;
           const d = sym.valueDeclaration ?? sym.declarations[0];
           if (d === undefined || !inScopeFiles.has(ts.getSourceFileOfNode(d))) {
             recordFlowExternalInteraction = true;
             break;
           }
-          if (declIndex !== null && declIndex.symToKey.has(sym)) {
+          const dFile = ts.getSourceFileOfNode(d).fileName;
+          if (
+            declIndex !== null &&
+            declIndex.symToKey.has(sym) &&
+            seed.dirtyLeafFiles?.has(dFile) !== true
+          ) {
             recordFlowExternalInteraction = true;
             break;
+          }
+        }
+        if (!recordFlowExternalInteraction) {
+          for (const sym of returnFields.keys()) {
+            if (seed.returnFields.has(sym)) continue;
+            const d = sym.valueDeclaration ?? sym.declarations[0];
+            if (d === undefined || !inScopeFiles.has(ts.getSourceFileOfNode(d))) {
+              recordFlowExternalInteraction = true;
+              break;
+            }
+            const dFile = ts.getSourceFileOfNode(d).fileName;
+            if (
+              declIndex !== null &&
+              declIndex.symToKey.has(sym) &&
+              seed.dirtyLeafFiles?.has(dFile) !== true
+            ) {
+              recordFlowExternalInteraction = true;
+              break;
+            }
           }
         }
       }
@@ -21043,7 +21074,8 @@ export class Lowerer {
             ...prevFrontFacts.nanCodedCrossFiles,
             ...prevFrontFacts.recordFlowCrossFiles,
             ...prevFrontFacts.ownedPrivateFieldFiles,
-            ...prevFrontFacts.elementStates.crossFileParamFiles,
+            ...prevFrontFacts.elementStates.crossFileParamTargetFiles,
+            ...prevFrontFacts.elementStates.unindexedParamCrossFiles,
           ]);
     const ensureFilesScanned = (files: readonly (ts.SourceFile | null | undefined)[]): boolean => {
       if (scannedFiles === null || frontSeedForLazy === null || frontDeclIndex === null)

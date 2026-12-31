@@ -207,9 +207,10 @@ export class RecordFlowClasses {
     return out;
   }
 
-  /** All source file paths containing any slot belonging to a class in `activeClasses`
-   * (or any class that spans >1 file). Used by front-facts-v1 to detect cross-file
-   * record-flow participation. */
+  /** All source file paths containing any slot belonging to a cross-file class
+   * (`files.size > 1`) that is either active (has optional-field widening) or open
+   * (escapes/mixes dynamically). Closed, non-active cross-file record classes
+   * carry no widening side effects and do not trigger front-facts fallbacks. */
   activeCrossFileFiles(activeClasses: ReadonlySet<number>): Set<string> {
     const out = new Set<string>();
     const filesByRoot = new Map<number, Set<string>>();
@@ -226,7 +227,7 @@ export class RecordFlowClasses {
       set.add(file);
     }
     for (const [root, files] of filesByRoot) {
-      if (activeClasses.has(root) || files.size > 1) {
+      if (files.size > 1 && (activeClasses.has(root) || this.open[root])) {
         for (const f of files) out.add(f);
       }
     }

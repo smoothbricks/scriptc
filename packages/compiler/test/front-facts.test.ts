@@ -245,7 +245,8 @@ test("front-facts-v1 binary codec round-trips every section faithfully", () => {
       viewValues: false,
       viewKeys: ["f64", "string"],
       factOwners: [{ fact: "u:f64", files: ["/app/a.ts"] }],
-      crossFileParamFiles: [],
+      crossFileParamTargetFiles: ["/app/b.ts"],
+      unindexedParamCrossFiles: [],
     },
     optionalElementKeys: ["f64"],
     foreignElementKeys: [],
@@ -724,6 +725,79 @@ test("zero-export leaf entry file top-level edits stay scoped with byte-identica
     await ws.edit("main.ts", "const extra = runHelper(5) + 10;", "export const extra = runHelper(5) + 10;");
     const exportedEdit = await ws.buildInspectAndVerify();
     expect(exportedEdit.stats.mode).toBe("surface-miss");
+  } finally {
+    await ws.dispose();
+  }
+});
+
+test("zero-export leaf calling imported helper with regex capture and closed record stays scoped, and falls back when adding new capture-tainted call", async () => {
+  const ws = await FrontFactsWorkspace.create({
+    "helper.ts": [
+      "export interface Config { label: string; count: number }",
+      "export function inspectCapture(parts: string[]): string {",
+      '  return (parts[1] ?? "none") + ":" + parts.length;',
+      "}",
+      "export function inspectOther(parts: string[]): string {",
+      '  return (parts[1] ?? "fallback") + "!";',
+      "}",
+      "export function formatConfig(cfg: Config): string {",
+      '  return cfg.label + "#" + cfg.count;',
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { formatConfig, inspectCapture, inspectOther } from "./helper.js";',
+      "function run(): string {",
+      '  const m = /(foo)(bar)?/.exec("foo");',
+      '  const cap = m !== null ? inspectCapture(m) : "miss";',
+      '  const plain = inspectOther(["a", "b"]);',
+      '  const fmt = formatConfig({ label: "v1", count: 1 });',
+      '  return cap + "|" + plain + "|" + fmt;',
+      "}",
+      "console.log(run());",
+      "",
+    ].join("\n"),
+  });
+  try {
+    // Warm up front-facts + unit records.
+    await ws.buildReuseOnly();
+    await ws.buildReuseOnly();
+
+    // 1. Edit leaf main.ts (still passes regex capture to inspectCapture and closed
+    //    object literal to formatConfig): must stay mode="scoped" scanning 1 file!
+    await ws.edit(
+      "main.ts",
+      'const fmt = formatConfig({ label: "v1", count: 1 });',
+      'const fmt = formatConfig({ label: "v2", count: 2 });',
+    );
+    const scoped = await ws.buildInspectAndVerify();
+    expect(scoped.stats.mode).toBe("scoped");
+    expect(scoped.stats.dirtyFiles).toBe(1);
+    expect(scoped.stats.scannedFiles).toBe(1);
+    expect(scoped.stats.lazyScannedFiles).toBe(0);
+
+    // 2. Run SCRIPTC_INCR_VERIFY=1 directly on another dirty leaf edit to prove
+    //    exact oracle parity against full scans!
+    await ws.edit(
+      "main.ts",
+      'const fmt = formatConfig({ label: "v2", count: 2 });',
+      'const fmt = formatConfig({ label: "v3", count: 3 });',
+    );
+    const verified = await ws.buildReuseOnly(true);
+    expect(verified?.mode).toBe("scoped");
+    expect(verified?.verified).toBe(true);
+    expect(verified?.dirtyFiles).toBe(1);
+
+    // 3. Adding a NEW capture-tainted call to a different imported param (inspectOther)
+    //    MUST change main.ts's outboundCrossFileDigest and fall back soundly!
+    await ws.edit(
+      "main.ts",
+      'const plain = inspectOther(["a", "b"]);',
+      'const plain = m !== null ? inspectOther(m) : "miss";',
+    );
+    const newCapture = await ws.buildInspectAndVerify();
+    expect(newCapture.stats.mode).toBe("fallback");
+    expect(newCapture.stats.reason).toContain("outbound-changed:");
   } finally {
     await ws.dispose();
   }

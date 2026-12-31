@@ -73,7 +73,7 @@ const FRONT_FACTS_PREFIX_0 = 0x53;
 const FRONT_FACTS_PREFIX_1 = 0x43;
 const FRONT_FACTS_PREFIX_2 = 0x46;
 const FRONT_FACTS_PREFIX_3 = 0x46;
-const FRONT_FACTS_MAGIC = "scriptc-front-facts-v1";
+const FRONT_FACTS_MAGIC = "scriptc-front-facts-v2";
 
 /** Maximum number of dirty files eligible for scoped-dirty prefetch + scans. */
 export const FRONT_FACTS_MAX_DIRTY_FILES = 16;
@@ -253,13 +253,35 @@ export class FrontDeclIndex {
       const key = `gfn:${info.qualifiedName}`;
       registerSym(key, symbol, file);
       registerNode(key, info.decl, file);
+      const params = info.decl.parameters.nodes;
+      for (let i = 0; i < params.length; i++) {
+        const p = params[i]!;
+        if (ts.isIdentifier(p.name)) {
+          const pSym = lowerer.checker.getSymbolAtLocation(p.name);
+          if (pSym !== undefined) registerSym(`${key}#p${i}`, pSym, file);
+        }
+      }
     }
 
     // 3. Classes: methods, static methods, static fields, generic class methods
     for (const info of lowerer.classes.values()) {
       const cName = info.def.name;
       const cFile = info.decl != null ? ts.getSourceFileOfNode(info.decl).fileName : "";
-      if (info.decl != null) registerNode(`cls:${cName}`, info.decl, cFile);
+      if (info.decl != null) {
+        registerNode(`cls:${cName}`, info.decl, cFile);
+        for (const member of info.decl.members.nodes) {
+          if (ts.isConstructorDeclaration(member) && member.body !== undefined) {
+            const params = member.parameters.nodes;
+            for (let i = 0; i < params.length; i++) {
+              const p = params[i]!;
+              if (ts.isIdentifier(p.name)) {
+                const pSym = lowerer.checker.getSymbolAtLocation(p.name);
+                if (pSym !== undefined) registerSym(`cls:${cName}#ctor#p${i}`, pSym, cFile);
+              }
+            }
+          }
+        }
+      }
       for (const { mName, member } of lowerer.classMethodMembers(info, true)) {
         const mFile = ts.getSourceFileOfNode(member).fileName;
         const key = `cm:${cName}:${mName}`;
@@ -331,6 +353,14 @@ export class FrontDeclIndex {
           registerNode(key, member, file);
           const sym = lowerer.checker.getSymbolAtLocation(member.name);
           if (sym !== undefined) registerSym(key, sym, file);
+          const params = member.parameters.nodes;
+          for (let i = 0; i < params.length; i++) {
+            const p = params[i]!;
+            if (ts.isIdentifier(p.name)) {
+              const pSym = lowerer.checker.getSymbolAtLocation(p.name);
+              if (pSym !== undefined) registerSym(`${key}#p${i}`, pSym, file);
+            }
+          }
         }
       }
     }
@@ -350,7 +380,16 @@ export class FrontDeclIndex {
           (ts.isArrowFunction(declNode.initializer) ||
             ts.isFunctionExpression(declNode.initializer))
         ) {
-          registerNode(`vinit:${global.id}`, declNode.initializer, file);
+          const vKey = `vinit:${global.id}`;
+          registerNode(vKey, declNode.initializer, file);
+          const params = declNode.initializer.parameters.nodes;
+          for (let i = 0; i < params.length; i++) {
+            const p = params[i]!;
+            if (ts.isIdentifier(p.name)) {
+              const pSym = lowerer.checker.getSymbolAtLocation(p.name);
+              if (pSym !== undefined) registerSym(`${vKey}#p${i}`, pSym, file);
+            }
+          }
         }
       }
     }
@@ -598,6 +637,9 @@ export interface RuntimeOptionalScanSeed {
   /** All program parts (so `functionDeclBySymbol` knows declarations across files
    * without walking unchanged file bodies). */
   readonly allParts: readonly FileParts[];
+  /** Zero-importer leaf files among the dirty set (no unchanged file can import
+   * or reference symbols declared in these files). */
+  readonly dirtyLeafFiles?: ReadonlySet<string>;
 }
 
 /* ── Pure-AST digests (ZERO checker RPCs) ──────────────────────────────── */
@@ -1657,6 +1699,7 @@ export function replayFrontFactsGlobalState(
     optionalElementKeys: snapshot.optionalElementKeys,
     genericBuilderNodes,
     allParts,
+    ...(dirtyLeafFiles !== undefined ? { dirtyLeafFiles } : {}),
   };
 }
 
@@ -1675,7 +1718,8 @@ export function checkDirtyPreScanSafety(
   const nanCross = new Set(prev.nanCodedCrossFiles);
   const rfCross = new Set(prev.recordFlowCrossFiles);
   const ownedPriv = new Set(prev.ownedPrivateFieldFiles);
-  const paramCross = new Set(prev.elementStates.crossFileParamFiles);
+  const paramTargetCross = new Set(prev.elementStates.crossFileParamTargetFiles);
+  const paramUnindexedCross = new Set(prev.elementStates.unindexedParamCrossFiles);
 
   // Check if all known contributors of any global element fact are dirty (removal risk).
   // factOwners caps at FRONT_FACTS_MAX_DIRTY_FILES + 1 (9): if length <= FRONT_FACTS_MAX_DIRTY_FILES,
@@ -1707,7 +1751,9 @@ export function checkDirtyPreScanSafety(
     if (nanCross.has(path)) return `nan-coded-cross:${path}`;
     if (rfCross.has(path)) return `record-flow-cross:${path}`;
     if (ownedPriv.has(path)) return `owned-private-field:${path}`;
-    if (paramCross.has(path)) return `param-capture-cross:${path}`;
+    if (paramUnindexedCross.has(path) || paramTargetCross.has(path)) {
+      return `param-capture-cross:${path}`;
+    }
     if (prev.hasAnyOwnedPrivateField) {
       const nowExposure = fileOwnershipExposureDigest(sf);
       if (nowExposure !== prevEntry.ownershipExposureDigest) {
@@ -1772,7 +1818,7 @@ export function checkDirtyPostScanSafety(
   const prevForeign = new Set(prev.foreignElementKeys);
   for (const k of lowerer.foreignElementKeys)
     if (!prevForeign.has(k)) return `grew-foreignKey:${k}`;
-  if (nowElem.crossFileParamFiles.length > 0) return "dirty-param-capture-cross";
+  if (nowElem.unindexedParamCrossFiles.length > 0) return "dirty-param-capture-cross";
 
   // Check if dirty scan added any new genericBuilder not already in prev.
   const prevBuilders = new Set(prev.genericBuilderDeclKeys);
@@ -2356,7 +2402,8 @@ export function encodeFrontFacts(snap: FrontFactsSnapshot): Buffer {
     body.str(owner.fact);
     writeStrArray(body, owner.files);
   }
-  writeStrArray(body, es.crossFileParamFiles);
+  writeStrArray(body, es.crossFileParamTargetFiles);
+  writeStrArray(body, es.unindexedParamCrossFiles);
 
   writeStrArray(body, snap.optionalElementKeys);
   writeStrArray(body, snap.foreignElementKeys);
@@ -2559,7 +2606,8 @@ export function decodeFrontFacts(bytes: Uint8Array | null): FrontFactsSnapshot |
       const files = readStrArray(r);
       factOwners.push({ fact, files });
     }
-    const crossFileParamFiles = readStrArray(r);
+    const crossFileParamTargetFiles = readStrArray(r);
+    const unindexedParamCrossFiles = readStrArray(r);
     const elementStates: ElementStatesGlobalSnapshot = {
       undefinedKeys,
       holeyKeys,
@@ -2569,7 +2617,8 @@ export function decodeFrontFacts(bytes: Uint8Array | null): FrontFactsSnapshot |
       viewValues,
       viewKeys,
       factOwners,
-      crossFileParamFiles,
+      crossFileParamTargetFiles,
+      unindexedParamCrossFiles,
     };
 
     const optionalElementKeys = readStrArray(r);
