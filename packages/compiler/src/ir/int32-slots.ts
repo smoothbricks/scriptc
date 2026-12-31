@@ -24,7 +24,7 @@ import {
   moduleFunctionReferences,
 } from "./function-references.js";
 import {
-  eachNodeOfKinds,
+  eachTypedNodeOfKinds,
   type IrKindScan,
   type IrNodeIndex,
   type IrNodeKind,
@@ -318,11 +318,21 @@ export class Int32Slots {
   }
   /** The range a parameter fact currently asserts, if it has one. */
   paramRange(fnName: string, localId: string): IntegerRange | null {
-    return this.facts(fnName).params?.get(localId) ?? null;
+    const params = this.paramFacts.get(fnName);
+    if (params === undefined) return null;
+    const range = params.get(localId);
+    if (range === undefined) return null;
+    return this.nonNegative.size > 0 && this.nonNegative.has(`param:${fnName}\0${localId}`)
+      ? NON_NEGATIVE_INT32_RANGE
+      : range;
   }
   /** The range a result fact currently asserts, if it has one. */
   returnRange(fnName: string): IntegerRange | null {
-    return this.facts(fnName).call?.(fnName) ?? null;
+    if (!this.returns.has(fnName)) return null;
+    return (
+      this.returnRanges.get(fnName) ??
+      (this.nonNegative.has(`ret:${fnName}`) ? NON_NEGATIVE_INT32_RANGE : INT32_RANGE)
+    );
   }
   /** Replace a parameter fact with a narrower proven range. */
   narrowParam(fnName: string, localId: string, range: IntegerRange): void {
@@ -1046,6 +1056,17 @@ const CENSUS_KINDS: readonly IrNodeKind[] = [
   "forOf",
   "tryCatch",
 ];
+const CENSUS_KINDS_NO_VARREF: readonly IrNodeKind[] = [
+  "call",
+  "new",
+  "fieldGet",
+  "fieldIncDec",
+  "closure",
+  "classRef",
+  "incDec",
+  "forOf",
+  "tryCatch",
+];
 const DECLARATION_KINDS: readonly IrNodeKind[] = ["varDecl"];
 const CANDIDATE_WRITE_KINDS: readonly IrNodeKind[] = [
   "assign",
@@ -1093,11 +1114,19 @@ function walkFunction(
 ): void {
   if (scan !== undefined) {
     if (scan.index.lacksKinds(fn, scan)) return;
-    eachNodeOfKinds(fn, scan, (node, statement) => {
-      if (statement) visit.stmt?.(node as IrStmt);
-      else visit.expr?.(node as IrExpr);
-    });
-    return;
+    const onExpr = visit.expr;
+    const onStmt = visit.stmt;
+    let ok: boolean;
+    if (onExpr !== undefined && onStmt !== undefined) {
+      ok = scan.index.visitTyped(fn, scan, onExpr, onStmt);
+    } else if (onExpr !== undefined) {
+      ok = scan.index.visitExprs(fn, scan, onExpr);
+    } else if (onStmt !== undefined) {
+      ok = scan.index.visitStmts(fn, scan, onStmt);
+    } else {
+      return;
+    }
+    if (ok) return;
   }
   const expr = (e: IrExpr): boolean => {
     visit.expr?.(e);
@@ -3771,7 +3800,7 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
 
   /* ── functions: escapes, parameter and return candidates ── */
   const functions = new Map(mod.functions.map((fn) => [fn.name, fn]));
-  const calls = functionCallFacts(mod, classes, subtree, nodes);
+  const calls = functionCallFacts(mod, classes, subtree, nodes, inputs.exposed);
   const escaped = new Set([...calls.valueEscaped, ...calls.virtualTargets]);
   const virtual = calls.runtimeVirtual;
 
@@ -3821,18 +3850,38 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
   // Bindings written by `++`/`--` or bound by for-of and catch: a module
   // global among them is no candidate.
   const unstableGlobals = new Set<string>();
+  const numericGlobalIds = new Set<string>();
+  for (const g of mod.globals ?? []) {
+    if (g.type.kind === "f64" && !g.tdz && g.initFlag === undefined) numericGlobalIds.add(g.id);
+  }
   const censusScan = nodes?.scan(CENSUS_KINDS);
+  const censusNoVarRefScan = nodes?.scan(CENSUS_KINDS_NO_VARREF);
+  const readBox: { set: Set<string> | null } = { set: null };
+  const takeRead = (): Set<string> | null => readBox.set;
   for (const fn of mod.functions) {
+    let fnBoxedIds: Set<string> | null = null;
     for (const local of fn.locals)
       if (local.boxed) {
         const key = boxKey(fn.name, local.id);
         boxMembers.add(key);
         if (local.type.kind !== "f64" || local.tdz) unstableBoxes.add(key);
+        else {
+          if (fnBoxedIds === null) fnBoxedIds = new Set<string>();
+          fnBoxedIds.add(local.id);
+        }
       }
+    for (const capture of fn.captures ?? []) {
+      if (capture.type.kind === "f64") {
+        if (fnBoxedIds === null) fnBoxedIds = new Set<string>();
+        fnBoxedIds.add(capture.localId);
+      }
+    }
     for (const capture of fn.classCaptures ?? [])
       unstableBoxes.add(boxKey(fn.name, capture.localId));
-    const read = new Set<string>();
-    walkFunction(fn, censusScan, {
+    readBox.set = null;
+    const fnCensusScan =
+      numericGlobalIds.size === 0 && fnBoxedIds === null ? censusNoVarRefScan : censusScan;
+    walkFunction(fn, fnCensusScan, {
       expr: (e) => {
         if (e.kind === "call") {
           called.add(e.callee);
@@ -3859,8 +3908,15 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
           arityChecked(functions.get(constructor), e.args.length, 1);
           // Constructors return nothing: this only records their callers.
           reads(`ret:${constructor}`, fn.name);
-        } else if (e.kind === "varRef") read.add(e.localId);
-        else if (e.kind === "fieldGet") {
+        } else if (e.kind === "varRef") {
+          if (
+            numericGlobalIds.has(e.localId) ||
+            (fnBoxedIds !== null && fnBoxedIds.has(e.localId))
+          ) {
+            if (readBox.set === null) readBox.set = new Set<string>();
+            readBox.set.add(e.localId);
+          }
+        } else if (e.kind === "fieldGet") {
           const family = slots.family(e.className, e.field);
           if (family) reads(`field:${family}`, fn.name);
         } else if (e.kind === "fieldIncDec") {
@@ -3896,7 +3952,8 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
         }
       },
     });
-    if (read.size > 0) boxedReads.push([fn, read]);
+    const read = takeRead();
+    if (read !== null && read.size > 0) boxedReads.push([fn, read]);
   }
 
   // Only functions some IR call reaches directly get parameter facts: one
@@ -4076,38 +4133,43 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
     const box = (localId: string): boolean => slots.hasBox(slots.boxGroup(fn.name, localId));
     const returns = slots.hasReturn(fn.name);
     let found = false;
-    eachNodeOfKinds(fn, candidateWrites, (node) => {
-      switch (node.kind) {
-        case "assign":
-          found = box(node.localId) || slots.hasGlobal(node.localId);
-          break;
-        case "varDecl":
-          found = node.init !== null && box(node.localId);
-          break;
-        case "fieldSet": {
-          const family = slots.family(node.className, node.field);
-          found = !!family && slots.hasFamily(family);
-          break;
+    eachTypedNodeOfKinds(
+      fn,
+      candidateWrites,
+      (e) => {
+        switch (e.kind) {
+          case "call":
+            found = candidateArgs(functions.get(e.callee), e.args.length, 0);
+            break;
+          case "new":
+            found = candidateArgs(functions.get(`%${e.className}.constructor`), e.args.length, 1);
+            break;
+          case "assignExpr":
+            found = box(e.localId) || slots.hasGlobal(e.localId);
+            break;
         }
-        case "return":
-          found = returns;
-          break;
-        case "call":
-          found = candidateArgs(functions.get(node.callee), node.args.length, 0);
-          break;
-        case "new":
-          found = candidateArgs(
-            functions.get(`%${node.className}.constructor`),
-            node.args.length,
-            1,
-          );
-          break;
-        case "assignExpr":
-          found = box(node.localId) || slots.hasGlobal(node.localId);
-          break;
-      }
-      return !found;
-    });
+        return !found;
+      },
+      (s) => {
+        switch (s.kind) {
+          case "assign":
+            found = box(s.localId) || slots.hasGlobal(s.localId);
+            break;
+          case "varDecl":
+            found = s.init !== null && box(s.localId);
+            break;
+          case "fieldSet": {
+            const family = slots.family(s.className, s.field);
+            found = !!family && slots.hasFamily(family);
+            break;
+          }
+          case "return":
+            found = returns;
+            break;
+        }
+        return !found;
+      },
+    );
     return found;
   };
   // Candidates dropped without checked stores, and the revision of the
@@ -4150,8 +4212,10 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
   for (let head = 0; head < queue.length; head++) {
     const fn = functions.get(queue[head]!)!;
     queued.delete(fn.name);
-    const params = slots.facts(fn.name).params;
-    if (params) for (const id of params.keys()) reads(`param:${fn.name}\0${id}`, fn.name);
+    for (let i = 0; i < fn.params.length; i++) {
+      const id = fn.params[i]!.localId;
+      if (slots.hasParam(fn.name, id)) reads(`param:${fn.name}\0${id}`, fn.name);
+    }
     // Range facts are consulted only at writes into candidate slots; slots
     // are only ever dropped, so a body without such a write needs none.
     const candidate = hasCandidateWrite(fn);
@@ -4709,16 +4773,40 @@ function narrowSlotRanges(
     });
     return { writes: slotWrites(fn, ranges, functions, slotWriteScan), sound };
   };
-  const writesByFunction = new Map(lastWrites);
-  const join = (): Map<string, IntegerRange | null> => {
-    const joined = new Map<string, IntegerRange | null>();
-    for (const writes of writesByFunction.values())
-      for (const [key, range] of writes) {
-        if (!proven.has(key) && !revivable.has(key)) continue;
-        const previous = joined.get(key);
-        joined.set(key, previous === undefined ? range : joinRanges(previous, range));
+  const writesByFunction = new Map<string, ReadonlyMap<string, IntegerRange | null>>(lastWrites);
+  // Inverted slot -> writer-functions index and incrementally maintained
+  // joined ranges so each round only re-joins slots whose writers changed.
+  const writersOfSlot = new Map<string, Set<string>>();
+  const joined = new Map<string, IntegerRange | null>();
+  for (const [fnName, writes] of writesByFunction) {
+    for (const [key, range] of writes) {
+      if (!proven.has(key) && !revivable.has(key)) continue;
+      let writers = writersOfSlot.get(key);
+      if (writers === undefined) {
+        writers = new Set<string>();
+        writersOfSlot.set(key, writers);
       }
-    return joined;
+      writers.add(fnName);
+      const previous = joined.get(key);
+      joined.set(key, previous === undefined ? range : joinRanges(previous, range));
+    }
+  }
+  const rejoinSlots = (touched: ReadonlySet<string>): void => {
+    for (const key of touched) {
+      const writers = writersOfSlot.get(key);
+      if (writers === undefined || writers.size === 0) {
+        joined.delete(key);
+        continue;
+      }
+      let acc: IntegerRange | null | undefined = undefined;
+      for (const writerName of writers) {
+        const range = writesByFunction.get(writerName)!.get(key)!;
+        acc = acc === undefined ? range : joinRanges(acc, range);
+        if (acc === null) break;
+      }
+      if (acc === undefined) joined.delete(key);
+      else joined.set(key, acc);
+    }
   };
   // The ranges every function was last analyzed under.
   let analyzed: Map<string, IntegerRange> = new Map(proven);
@@ -4735,10 +4823,10 @@ function narrowSlotRanges(
   // value (a revived result's from int32), so recursion that shifts its
   // argument (`f(d - 1)`) cannot walk a bound down one step per round.
   const narrowed = (
-    joined: ReadonlyMap<string, IntegerRange | null>,
+    currentJoined: ReadonlyMap<string, IntegerRange | null>,
   ): Map<string, IntegerRange> => {
     const next = new Map(verified);
-    for (const [key, range] of joined) {
+    for (const [key, range] of currentJoined) {
       const current = verified.get(key);
       if (!current || fixed.has(key) || !range || !rangeWithin(range, current)) continue;
       const original = proven.get(key) ?? INT32_RANGE;
@@ -4749,7 +4837,7 @@ function narrowSlotRanges(
     }
     return next;
   };
-  let assumed = dirty.size > 0 ? new Map(proven) : narrowed(join());
+  let assumed = dirty.size > 0 ? new Map(proven) : narrowed(joined);
   for (let round = 0; round < NARROW_ROUNDS; round++) {
     for (const [key, range] of assumed) {
       const before = analyzed.get(key);
@@ -4759,17 +4847,36 @@ function narrowSlotRanges(
     for (const key of analyzed.keys())
       if (!assumed.has(key)) for (const name of readersOfKey(key)) dirty.add(name);
     const observedNow = new Set<string>();
+    const touchedSlots = new Set<string>();
     for (const name of dirty) {
       const fn = functions.get(name);
       if (!fn) continue;
       const observed = observe(fn, assumed);
       if (!observed.sound) return;
+      const prevWrites = writesByFunction.get(name);
+      if (prevWrites !== undefined) {
+        for (const key of prevWrites.keys()) {
+          if (!proven.has(key) && !revivable.has(key)) continue;
+          writersOfSlot.get(key)?.delete(name);
+          touchedSlots.add(key);
+        }
+      }
       writesByFunction.set(name, observed.writes);
+      for (const key of observed.writes.keys()) {
+        if (!proven.has(key) && !revivable.has(key)) continue;
+        let writers = writersOfSlot.get(key);
+        if (writers === undefined) {
+          writers = new Set<string>();
+          writersOfSlot.set(key, writers);
+        }
+        writers.add(name);
+        touchedSlots.add(key);
+      }
       observedNow.add(name);
     }
     dirty.clear();
     analyzed = assumed;
-    const joined = join();
+    if (touchedSlots.size > 0) rejoinSlots(touchedSlots);
     let inductive = true;
     const next = new Map(assumed);
     for (const [key, range] of assumed) {

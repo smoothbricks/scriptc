@@ -4,7 +4,12 @@ import {
   moduleFunctionReferences,
 } from "./function-references.js";
 import { F64, type IrExpr, type IrFunction, type IrModule, type IrStmt } from "./ir.js";
-import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "./node-index.js";
+import {
+  eachExprOfKinds,
+  eachTypedNodeOfKinds,
+  type IrNodeIndex,
+  type IrNodeKind,
+} from "./node-index.js";
 
 const ARRAY_CANDIDATE_SCAN_KINDS: readonly IrNodeKind[] = [
   ...FUNCTION_REFERENCE_KINDS,
@@ -14,6 +19,11 @@ const ARRAY_CANDIDATE_SCAN_KINDS: readonly IrNodeKind[] = [
   "assignExpr",
   "varDecl",
   "assign",
+];
+
+const ARRAY_CANDIDATE_SCAN_KINDS_NO_GLOBALS: readonly IrNodeKind[] = [
+  ...FUNCTION_REFERENCE_KINDS,
+  "call",
 ];
 
 type SwitchCase = Extract<IrStmt, { kind: "switch" }>["cases"][number];
@@ -287,6 +297,7 @@ export function int32ArrayCandidates(
 ): Set<string> {
   const result = new Set<string>();
   if (fn.async || fn.generator) {
+    if (shared.globals.size === 0) return result;
     // Globals read here leave the candidates.
     for (const id of shared.globals) result.add(id);
     everyStmtList(fn.body, {
@@ -476,32 +487,78 @@ export function moduleInt32ArrayCandidates(
   // member reads can reach any global by name).
   const reached = new Set(moduleFunctionReferences(mod));
   const calls: { caller: string; call: IrExpr & { kind: "call" } }[] = [];
+  const callersOfCallee = new Map<string, Set<string>>();
   const globalsIn = new Map<string, Set<string>>();
+  const fnsUsingGlobal = new Map<string, Set<string>>();
   let namespaces = false;
-  const scan = nodes?.scan(ARRAY_CANDIDATE_SCAN_KINDS);
-  for (const fn of mod.functions) {
-    const used = new Set<string>();
-    const note = (id: string): void => {
-      if (globals.has(id)) used.add(id);
-    };
-    eachNodeOfKinds(fn, scan, (node, statement) => {
-      if (statement) {
-        const s = node as IrStmt;
-        if (s.kind === "varDecl" || s.kind === "assign") note(s.localId);
-        return;
+  if (globals.size === 0) {
+    const scan = nodes?.scan(ARRAY_CANDIDATE_SCAN_KINDS_NO_GLOBALS);
+    for (const fn of mod.functions) {
+      eachExprOfKinds(fn, scan, (e) => {
+        const name = exprFunctionReference(e);
+        if (name !== undefined) reached.add(name);
+        if (e.kind === "call" && arrayParams.has(e.callee)) {
+          calls.push({ caller: fn.name, call: e });
+          let set = callersOfCallee.get(e.callee);
+          if (set === undefined) {
+            set = new Set<string>();
+            callersOfCallee.set(e.callee, set);
+          }
+          set.add(fn.name);
+        }
+      });
+    }
+  } else {
+    const scan = nodes?.scan(ARRAY_CANDIDATE_SCAN_KINDS);
+    const usedBox: { set: Set<string> | null } = { set: null };
+    const takeUsed = (): Set<string> | null => usedBox.set;
+    for (const fn of mod.functions) {
+      usedBox.set = null;
+      const note = (id: string): void => {
+        if (!globals.has(id)) return;
+        if (usedBox.set === null) usedBox.set = new Set<string>();
+        usedBox.set.add(id);
+      };
+      eachTypedNodeOfKinds(
+        fn,
+        scan,
+        (e) => {
+          const name = exprFunctionReference(e);
+          if (name !== undefined) reached.add(name);
+          if (e.kind === "moduleNsRef") namespaces = true;
+          if (e.kind === "call" && arrayParams.has(e.callee)) {
+            calls.push({ caller: fn.name, call: e });
+            let set = callersOfCallee.get(e.callee);
+            if (set === undefined) {
+              set = new Set<string>();
+              callersOfCallee.set(e.callee, set);
+            }
+            set.add(fn.name);
+          }
+          if (e.kind === "varRef" || e.kind === "assignExpr") note(e.localId);
+        },
+        (s) => {
+          if (s.kind === "varDecl" || s.kind === "assign") note(s.localId);
+        },
+      );
+      const used = takeUsed();
+      if (used !== null && used.size > 0) {
+        globalsIn.set(fn.name, used);
+        for (const id of used) {
+          let fns = fnsUsingGlobal.get(id);
+          if (fns === undefined) {
+            fns = new Set<string>();
+            fnsUsingGlobal.set(id, fns);
+          }
+          fns.add(fn.name);
+        }
       }
-      const e = node as IrExpr;
-      const name = exprFunctionReference(e);
-      if (name !== undefined) reached.add(name);
-      if (e.kind === "moduleNsRef") namespaces = true;
-      if (e.kind === "call" && arrayParams.has(e.callee)) calls.push({ caller: fn.name, call: e });
-      if (e.kind === "varRef" || e.kind === "assignExpr") note(e.localId);
-    });
-    if (used.size > 0) globalsIn.set(fn.name, used);
+    }
   }
   if (namespaces) {
     globals = new Set();
     globalsIn.clear();
+    fnsUsingGlobal.clear();
   }
   const paramIds = new Map<string, string[]>();
   let params = new Set<string>();
@@ -517,33 +574,79 @@ export function moduleInt32ArrayCandidates(
       if (kept(key)) params.add(key);
     }
   }
+  // Only functions that have a number[] local/param or reference a candidate
+  // global can produce candidates or disqualify globals.
+  const fnByName = new Map<string, IrFunction>();
+  const relevantFns: IrFunction[] = [];
+  for (let i = 0; i < mod.functions.length; i++) {
+    const fn = mod.functions[i]!;
+    let relevant = globalsIn.has(fn.name);
+    if (!relevant && !fn.async && !fn.generator) {
+      for (let j = 0; j < fn.locals.length; j++) {
+        const l = fn.locals[j]!;
+        if (l.type.kind === "array" && l.type.elem.kind === "f64" && !l.boxed && !l.tdz) {
+          relevant = true;
+          break;
+        }
+      }
+    }
+    if (relevant) {
+      fnByName.set(fn.name, fn);
+      relevantFns.push(fn);
+    }
+  }
+  const writtenByFn = new Map<string, Set<string>>();
+  let dirtyFns: Set<string> | null = null;
   for (;;) {
     const current = params;
-    const written = new Set<string>();
-    const liveGlobals = new Set(globals);
-    result.clear();
-    for (const fn of mod.functions) {
+    const paramAt = (callee: string, index: number): boolean => {
+      const id = paramIds.get(callee)?.[index];
+      return id !== undefined && current.has(`${callee}\0${id}`);
+    };
+    const visitFn = (fn: IrFunction): void => {
       const shared: SharedCandidates = {
         params: current,
         globals: liveIn(globalsIn.get(fn.name), globals),
-        paramAt: (callee, index) => {
-          const id = paramIds.get(callee)?.[index];
-          return id !== undefined && current.has(`${callee}\0${id}`);
-        },
+        paramAt,
       };
-      const candidates = int32ArrayCandidates(fn, readers, shared, written);
-      for (const id of shared.globals) if (!candidates.has(id)) liveGlobals.delete(id);
+      const fnWritten = shared.globals.size > 0 ? new Set<string>() : undefined;
+      const candidates = int32ArrayCandidates(fn, readers, shared, fnWritten);
+      if (fnWritten !== undefined && fnWritten.size > 0) writtenByFn.set(fn.name, fnWritten);
+      else writtenByFn.delete(fn.name);
       for (const id of candidates)
         if (!shared.globals.has(id) && !kept(`${fn.name}\0${id}`)) candidates.delete(id);
       if (candidates.size > 0) result.set(fn.name, candidates);
+      else result.delete(fn.name);
+    };
+    if (dirtyFns === null) {
+      result.clear();
+      for (let i = 0; i < relevantFns.length; i++) visitFn(relevantFns[i]!);
+    } else {
+      for (const name of dirtyFns) {
+        const fn = fnByName.get(name);
+        if (fn !== undefined) visitFn(fn);
+      }
     }
-    for (const id of liveGlobals) if (!written.has(id)) liveGlobals.delete(id);
-    const live = new Set(
-      [...current].filter((key) => {
-        const cut = key.indexOf("\0");
-        return result.get(key.slice(0, cut))?.has(key.slice(cut + 1)) === true;
-      }),
-    );
+    const liveGlobals = new Set<string>();
+    for (const id of globals) {
+      const users = fnsUsingGlobal.get(id);
+      if (users === undefined || users.size === 0) continue;
+      let ok = true;
+      let anyWritten = false;
+      for (const fnName of users) {
+        if (!result.get(fnName)?.has(id)) {
+          ok = false;
+          break;
+        }
+        if (writtenByFn.get(fnName)?.has(id)) anyWritten = true;
+      }
+      if (ok && anyWritten) liveGlobals.add(id);
+    }
+    const live = new Set<string>();
+    for (const key of current) {
+      const cut = key.indexOf("\0");
+      if (result.get(key.slice(0, cut))?.has(key.slice(cut + 1)) === true) live.add(key);
+    }
     // A parameter needs a candidate at that position of every call; a call
     // with fewer arguments passes undefined.
     for (const { caller, call } of calls) {
@@ -562,6 +665,20 @@ export function moduleInt32ArrayCandidates(
       });
     }
     if (live.size === current.size && liveGlobals.size === globals.size) break;
+    const nextDirty = new Set<string>();
+    for (const key of current) {
+      if (live.has(key)) continue;
+      const owner = key.slice(0, key.indexOf("\0"));
+      nextDirty.add(owner);
+      const callers = callersOfCallee.get(owner);
+      if (callers !== undefined) for (const caller of callers) nextDirty.add(caller);
+    }
+    for (const id of globals) {
+      if (liveGlobals.has(id)) continue;
+      const users = fnsUsingGlobal.get(id);
+      if (users !== undefined) for (const u of users) nextDirty.add(u);
+    }
+    dirtyFns = nextDirty;
     params = live;
     globals = liveGlobals;
   }
@@ -625,36 +742,34 @@ export function int32ArrayGroups(
       if (set === undefined) globalReaders.set(key, (set = new Set<string>()));
       set.add(currentFnName);
     };
-    const visitNode = (node: IrExpr | IrStmt): void => {
-      if (node.kind === "call") {
+    const onExpr = (e: IrExpr): void => {
+      if (e.kind === "call") {
         if (!hasParamKey) return;
-        const calleeParams = params.get(node.callee);
+        const calleeParams = params.get(e.callee);
         if (calleeParams === undefined) return;
-        const args = node.args;
+        const args = e.args;
         const len = Math.min(args.length, calleeParams.length);
         for (let i = 0; i < len; i++) {
           const arg = args[i]!;
           if (arg.kind !== "varRef") continue;
           const a = int32ArrayKey(currentFnName, arg.localId);
-          const p = `${node.callee}\0${calleeParams[i]!.localId}`;
+          const p = `${e.callee}\0${calleeParams[i]!.localId}`;
           if (!keys.has(a) || !keys.has(p)) continue;
           const ra = root(a);
           const rp = root(p);
           if (ra !== rp) parent.set(ra, rp);
         }
-      } else if (
-        hasGlobalKey &&
-        (node.kind === "varRef" ||
-          node.kind === "assignExpr" ||
-          node.kind === "varDecl" ||
-          node.kind === "assign")
-      ) {
-        touch(node.localId);
+      } else if (hasGlobalKey && (e.kind === "varRef" || e.kind === "assignExpr")) {
+        touch(e.localId);
       }
+    };
+    const onStmt = (s: IrStmt): void => {
+      if (hasGlobalKey && (s.kind === "varDecl" || s.kind === "assign")) touch(s.localId);
     };
     for (const fn of mod.functions) {
       currentFnName = fn.name;
-      eachNodeOfKinds(fn, scan, visitNode);
+      if (hasGlobalKey) eachTypedNodeOfKinds(fn, scan, onExpr, onStmt);
+      else eachExprOfKinds(fn, scan, onExpr);
     }
   }
   const members = new Map<string, string[]>();
