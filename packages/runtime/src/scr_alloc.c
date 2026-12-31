@@ -14,6 +14,9 @@
 #include <errno.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
+#endif
+#if defined(__linux__)
+#include <sys/mman.h>
 #elif defined(__APPLE__) && !defined(SCR_HEAP_SANITIZER)
 #include <malloc/malloc.h>
 #include <sys/mman.h>
