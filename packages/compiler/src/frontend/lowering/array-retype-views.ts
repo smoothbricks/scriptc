@@ -25,6 +25,7 @@ import {
   type IrUnionDef,
 } from "../../ir/ir.js";
 import { everyStmtList, transformStmtList } from "../../ir/traverse.js";
+import type { FunctionCensus } from "./function-census.js";
 import type { Lowerer } from "./lowerer.js";
 
 /** The arm set a shape union's release dispatch covers. Two views with the
@@ -59,6 +60,7 @@ const MUTATING_ARRAY_METHODS: ReadonlySet<string> = new Set([
 function writtenElementKeys(
   functions: readonly IrFunction[],
   skip: ReadonlySet<string>,
+  census?: FunctionCensus,
 ): Set<string> {
   const keys = new Set<string>();
   const note = (type: IrType): void => {
@@ -66,26 +68,32 @@ function writtenElementKeys(
   };
   for (const fn of functions) {
     if (skip.has(fn.name)) continue;
+    const hasArraySet = census === undefined || census.hasStmt(fn, "arraySet");
+    const hasArrIntrinsic = census === undefined || census.hasExpr(fn, "arrIntrinsic");
+    if (!hasArraySet && !hasArrIntrinsic) continue;
     /* A local an array literal fills is a new array the program built here:
      * its element stores are that array, not a write through a name another
      * conversion shares. */
     const literals = new Set<string>();
-    const assigned = new Set<string>();
-    everyStmtList(fn.body, {
-      stmt: (stmt) => {
-        if (stmt.kind === "varDecl" && stmt.init !== null && stmt.init.kind === "arrayLit")
-          literals.add(stmt.localId);
-        if (stmt.kind === "assign") assigned.add(stmt.localId);
-        return true;
-      },
-      expr: () => true,
-    });
-    /* A local that a later assignment can point at another array keeps no
-     * exemption: its stores can reach an array the program shares. */
-    for (const id of assigned) literals.delete(id);
+    if (hasArraySet) {
+      const assigned = new Set<string>();
+      everyStmtList(fn.body, {
+        stmt: (stmt) => {
+          if (stmt.kind === "varDecl" && stmt.init !== null && stmt.init.kind === "arrayLit")
+            literals.add(stmt.localId);
+          if (stmt.kind === "assign") assigned.add(stmt.localId);
+          return true;
+        },
+        expr: () => true,
+      });
+      /* A local that a later assignment can point at another array keeps no
+       * exemption: its stores can reach an array the program shares. */
+      for (const id of assigned) literals.delete(id);
+    }
     everyStmtList(fn.body, {
       stmt: (stmt) => {
         if (
+          hasArraySet &&
           stmt.kind === "arraySet" &&
           !(stmt.arr.kind === "varRef" && literals.has(stmt.arr.localId))
         )
@@ -93,7 +101,7 @@ function writtenElementKeys(
         return true;
       },
       expr: (e) => {
-        if (e.kind === "arrIntrinsic" && MUTATING_ARRAY_METHODS.has(e.method))
+        if (hasArrIntrinsic && e.kind === "arrIntrinsic" && MUTATING_ARRAY_METHODS.has(e.method))
           note(e.receiver.type);
         return true;
       },
@@ -105,9 +113,14 @@ function writtenElementKeys(
 /** Puts the copy back into every arrayRetype whose element type is also
  * retyped to a different arm set elsewhere in the program. Returns the
  * number of conversions kept as copies. */
-export function planArrayRetypeViews(lowerer: Lowerer, functions: IrFunction[]): number {
+export function planArrayRetypeViews(
+  lowerer: Lowerer,
+  functions: IrFunction[],
+  census?: FunctionCensus,
+): number {
   const nodes: { expr: IrExpr & { kind: "arrayRetype" }; elem: string; signature: string }[] = [];
-  for (const fn of functions)
+  for (const fn of functions) {
+    if (census !== undefined && !census.hasExpr(fn, "arrayRetype")) continue;
     everyStmtList(fn.body, {
       stmt: () => true,
       expr: (e) => {
@@ -120,6 +133,7 @@ export function planArrayRetypeViews(lowerer: Lowerer, functions: IrFunction[]):
         return true;
       },
     });
+  }
   if (nodes.length === 0) return 0;
   const signatures = new Map<string, Set<string>>();
   for (const node of nodes) {
@@ -133,9 +147,14 @@ export function planArrayRetypeViews(lowerer: Lowerer, functions: IrFunction[]):
   // does not describe, and a live narrow name would then read it with that
   // arm's layout: the conversion copies instead. A wide view that only reads,
   // or stores the narrow arm alone, keeps the source array's identity.
-  const written = writtenElementKeys(functions, new Set(nodes.map((node) => node.expr.fallback)));
+  const written = writtenElementKeys(
+    functions,
+    new Set(nodes.map((node) => node.expr.fallback)),
+    census,
+  );
   let copies = 0;
   for (const fn of functions) {
+    if (census !== undefined && !census.hasExpr(fn, "arrayRetype")) continue;
     fn.body = transformStmtList(fn.body, {
       stmt: (stmt) => stmt,
       expr: (expr) => {

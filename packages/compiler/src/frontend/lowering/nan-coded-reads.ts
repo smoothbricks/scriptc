@@ -309,6 +309,10 @@ export class NanCodedReads {
   private readonly returns = new Map<ts.Symbol, ReturnSlot>();
   /** Identifiers by text across the analyzed files. */
   private readonly names = new Map<string, ts.Identifier[]>();
+  /** Identifiers grouped by source file and text so local-binding checks
+   * (`stableReceiver`, `nonNegativeCounter`) never scan identifiers from
+   * unrelated files. */
+  private readonly namesByFile = new Map<ts.SourceFile, Map<string, ts.Identifier[]>>();
   /** The identifiers of each name, grouped by the symbol they resolve to
    * (referencesOf), once `names` is complete. */
   private readonly references = new Map<string, Map<ts.Symbol, ts.Identifier[]>>();
@@ -395,6 +399,8 @@ export class NanCodedReads {
     for (const sf of this.files) {
       if (sf.isDeclarationFile) continue;
       const js = isJsSourceFile(sf);
+      const fileNames = new Map<string, ts.Identifier[]>();
+      this.namesByFile.set(sf, fileNames);
       ts.walkPreorder(
         sf,
         (node) => {
@@ -402,6 +408,9 @@ export class NanCodedReads {
             const list = this.names.get(node.text);
             if (list) list.push(node);
             else this.names.set(node.text, [node]);
+            const fileList = fileNames.get(node.text);
+            if (fileList) fileList.push(node);
+            else fileNames.set(node.text, [node]);
             return;
           }
           if (ts.isElementAccessExpression(node) && this.isReadCandidate(node)) {
@@ -795,7 +804,10 @@ export class NanCodedReads {
       name = decl.name;
     else return false;
     if (this.host.bytesElemOf(name) === null) return false;
-    for (const id of this.names.get(name.text) ?? []) {
+    const sf = ts.getSourceFileOfNode(decl);
+    const owner = this.containingFunction(decl);
+    for (const id of this.namesByFile.get(sf)?.get(name.text) ?? []) {
+      if (owner !== undefined && (id.pos < owner.pos || id.end > owner.end)) continue;
       if (id === name || this.symbolOf(id) !== symbol) continue;
       if (this.writeOf(id) !== "read") return false;
     }
@@ -856,8 +868,10 @@ export class NanCodedReads {
     )
       return false;
     const name = decl.name;
+    const sf = ts.getSourceFileOfNode(decl);
     const owner = this.containingFunction(decl);
-    for (const id of this.names.get(name.text) ?? []) {
+    for (const id of this.namesByFile.get(sf)?.get(name.text) ?? []) {
+      if (owner !== undefined && (id.pos < owner.pos || id.end > owner.end)) continue;
       if (id === name || this.symbolOf(id) !== symbol) continue;
       let n: ts.Node = id;
       let p = n.parent;

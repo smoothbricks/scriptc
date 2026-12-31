@@ -18983,7 +18983,7 @@ export class Lowerer {
     // One shared array carries one element-ops descriptor: an element type
     // retyped to two different union arm sets keeps its copies instead.
     this.timedPass("planArrayRetypeViews", () => {
-      planArrayRetypeViews(this, functions);
+      planArrayRetypeViews(this, functions, census);
     });
     this.timedPass("viewObservedRecordCopies", () =>
       viewObservedRecordCopies(this, functions, census),

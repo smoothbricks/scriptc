@@ -1470,6 +1470,8 @@ export class ClassProtocols {
       target: () => ts.Type | undefined;
       /** The node whose contextual type `target` answers. */
       contextual?: ts.Expression;
+      /** The node whose type `target` answers (assignment LHS). */
+      targetNode?: ts.Node;
       assertion?: true;
       /** The call the expression is an argument of, and its position. */
       call: { node: ts.CallExpression | ts.NewExpression; index: number } | undefined;
@@ -1650,6 +1652,7 @@ export class ClassProtocols {
         sites.push({
           source: node.right,
           target: () => this.checker.getTypeAtLocation(left),
+          targetNode: left,
           call: undefined,
         });
       } else if ((ts.isAsExpression(node) || ts.isTypeAssertion(node)) && !accessedInPlace(node)) {
@@ -1678,10 +1681,13 @@ export class ClassProtocols {
     const containerNodes = observedContainers.map((expr) => this.flowSourceNode(expr));
     const looseNodes = looseArguments.map((expr) => this.flowSourceNode(expr));
     const writeNodes = writes.map((w) => this.flowSourceNode(w.receiver));
+    const targetNodes: ts.Node[] = [];
+    for (const site of sites) if (site.targetNode !== undefined) targetNodes.push(site.targetNode);
     attempt(() =>
       this.checker.prefetchClassCollection(
         [
           ...sourceNodes,
+          ...targetNodes,
           ...callbackParams.map((param) => param.name),
           ...observedNodes,
           ...containerNodes,
@@ -1802,6 +1808,7 @@ export class ClassProtocols {
           : { sourceType, target: site.target, contextual: site.contextual, call: site.call },
       );
     }
+    const structuralCallbacks: { fn: ts.SignatureDeclaration; index: number; declared: ts.Type }[] = [];
     for (const { fn, index, name } of callbackParams) {
       attempt(() => {
         // Only structural declared types can lose identity; the contextual
@@ -1809,18 +1816,30 @@ export class ClassProtocols {
         const declared = this.checker.getTypeAtLocation(name);
         const parts = declared.isUnionType() ? ts.constituentTypes(declared) : [declared];
         if (!parts.some((part) => this.isStructuralTarget(part))) return;
-        const context = this.checker.getContextualType(fn as ts.Expression);
-        if (context === undefined) return;
-        for (const signature of this.checker.getCallSignatures(context)) {
-          const parameter = signature.getParameters()[index];
-          if (parameter === undefined) continue;
-          pending.push({
-            sourceType: this.checker.getTypeOfSymbol(parameter),
-            target: () => declared,
-            call: undefined,
-          });
-        }
+        structuralCallbacks.push({ fn, index, declared });
       });
+    }
+    if (structuralCallbacks.length > 0) {
+      attempt(() =>
+        this.checker.prefetchContextualTypes(
+          structuralCallbacks.map((cb) => cb.fn as ts.Expression),
+        ),
+      );
+      for (const { fn, index, declared } of structuralCallbacks) {
+        attempt(() => {
+          const context = this.checker.getContextualType(fn as ts.Expression);
+          if (context === undefined) return;
+          for (const signature of this.checker.getCallSignatures(context)) {
+            const parameter = signature.getParameters()[index];
+            if (parameter === undefined) continue;
+            pending.push({
+              sourceType: this.checker.getTypeOfSymbol(parameter),
+              target: () => declared,
+              call: undefined,
+            });
+          }
+        });
+      }
     }
     // Whether each marked interface can keep its values native: every flow
     // site supplies a class instance (or another value of the same
@@ -1959,6 +1978,13 @@ export class ClassProtocols {
           if (classSymbol !== undefined) classes.add(classSymbol);
         }
         armSymbols.set(symbol, classes);
+      }
+      const contextualNodes: ts.Expression[] = [];
+      for (const entry of pending) {
+        if (entry.contextual !== undefined) contextualNodes.push(entry.contextual);
+      }
+      if (contextualNodes.length > 0) {
+        attempt(() => this.checker.prefetchContextualTypes(contextualNodes));
       }
       for (const entry of pending) {
         if (candidates.size === 0) break;

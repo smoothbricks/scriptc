@@ -1511,6 +1511,13 @@ export const BOUNDED_BYTES_METHODS: ReadonlySet<string> = new Set([
   "equals",
   "compareBuf",
   "toArray",
+  "bufferView",
+  "dataViewNew",
+  "setFrom",
+  "copy",
+  "swap16",
+  "swap32",
+  "swap64",
 ]);
 
 /** These typed BigInt operations take already-converted operands. The native
@@ -1597,6 +1604,7 @@ function primitiveArgument(arg: IrExpr): boolean {
 }
 
 function primitiveDynArgument(arg: IrExpr): boolean {
+  if (arg.kind === "libCall" && (arg.fn === "dyn.undef" || arg.fn === "dyn.null")) return true;
   if (arg.kind !== "dynFrom") return false;
   const kind = arg.value.type.kind;
   return kind === "string" || kind === "f64" || kind === "bool" || kind === "undefinedT";
@@ -1626,7 +1634,21 @@ export function boundedNode(rec: IrExpr | IrStmt): boolean {
         rec.fn === "arrayBuffer.is" ||
         rec.fn === "sharedArrayBuffer.is" ||
         rec.fn === "arrayBuffer.isView" ||
-        rec.fn === "dyn.dataViewIs"
+        rec.fn === "dyn.dataViewIs" ||
+        rec.fn === "dyn.undef" ||
+        rec.fn === "dyn.null"
+      ) {
+        return true;
+      }
+      // `new TypedArray(buf.buffer, off?, len?)` / `new DataView(buf.buffer, off?, len?)`:
+      // when arg 0 is a proven ArrayBuffer (`<bytes>.buffer`) and optional offset/length
+      // are primitive or undefined, `scr_array_buffer_view*` only checks bounds and
+      // allocates a view header — it never runs Symbol.iterator or user ToNumber hooks.
+      if (
+        rec.fn.startsWith("arrayBuffer.view") &&
+        rec.args[0]?.kind === "bytesIntrinsic" &&
+        rec.args[0].method === "buffer" &&
+        rec.args.slice(1).every(primitiveDynArgument)
       ) {
         return true;
       }

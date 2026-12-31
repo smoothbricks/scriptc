@@ -767,6 +767,89 @@ test("numeric-length bytesNew stays bounded and creates no spurious stack-check 
   expect(computeMayThrow(mod, { stackChecks: true }).stackChecks!.size).toBeGreaterThan(0);
 });
 
+test("typed-array views over <bytes>.buffer and storage copies stay bounded for stack checks", () => {
+  const bytesU32: IrExpr = {
+    kind: "bytesNew",
+    source: value,
+    type: { kind: "bytes", elem: "u32" },
+    loc,
+  };
+  const bytesU8: IrExpr = {
+    kind: "bytesNew",
+    source: value,
+    type: { kind: "bytes", elem: "u8" },
+    loc,
+  };
+  const rawBuffer: IrExpr = {
+    kind: "bytesIntrinsic",
+    method: "buffer",
+    receiver: bytesU32,
+    args: [],
+    type: DYN,
+    loc,
+  };
+  const dynUndef: IrExpr = { kind: "libCall", fn: "dyn.undef", args: [], type: DYN, loc };
+  const dynVal: IrExpr = { kind: "varRef", localId: "d", type: DYN, loc };
+  const viewFromBuffer: IrExpr = {
+    kind: "libCall",
+    fn: "arrayBuffer.viewU8",
+    args: [rawBuffer, dynUndef, dynUndef],
+    type: { kind: "bytes", elem: "u8" },
+    loc,
+  };
+  const bufferViewIntrinsic: IrExpr = {
+    kind: "bytesIntrinsic",
+    method: "bufferView",
+    receiver: bytesU32,
+    args: [],
+    type: { kind: "bytes", elem: "u8" },
+    loc,
+  };
+  const setFromIntrinsic: IrExpr = {
+    kind: "bytesIntrinsic",
+    method: "setFrom",
+    receiver: bytesU8,
+    args: [bytesU8],
+    type: VOID,
+    loc,
+  };
+  const viewFromDyn: IrExpr = {
+    kind: "libCall",
+    fn: "arrayBuffer.viewU8",
+    args: [dynVal, dynUndef, dynUndef],
+    type: { kind: "bytes", elem: "u8" },
+    loc,
+  };
+  const viewWithDynOffset: IrExpr = {
+    kind: "libCall",
+    fn: "arrayBuffer.viewU8",
+    args: [rawBuffer, dynVal, dynUndef],
+    type: { kind: "bytes", elem: "u8" },
+    loc,
+  };
+  const mod: IrModule = {
+    ...moduleWith(
+      fn(
+        "%Arena.constructor",
+        [exprStmt(viewFromBuffer), exprStmt(bufferViewIntrinsic), exprStmt(setFromIntrinsic)],
+        [],
+      ),
+      fn("createArena", [exprStmt({ kind: "new", className: "Arena", args: [], type: DYN, loc })], []),
+      fn("%Cache.grow", [exprStmt({ kind: "call", callee: "createArena", args: [], type: DYN, loc })], []),
+    ),
+    classes: [
+      { name: "Arena", fields: [], methods: [], loc },
+      { name: "Cache", fields: [], methods: ["grow"], loc },
+    ],
+  };
+  expect([...computeMayThrow(mod, { stackChecks: true }).stackChecks!]).toEqual([]);
+  // A non-buffer dynamic source may run Symbol.iterator; a dynamic offset may run valueOf.
+  mod.functions[0]!.body = [exprStmt(viewFromDyn)];
+  expect(computeMayThrow(mod, { stackChecks: true }).stackChecks!.size).toBeGreaterThan(0);
+  mod.functions[0]!.body = [exprStmt(viewWithDynOffset)];
+  expect(computeMayThrow(mod, { stackChecks: true }).stackChecks!.size).toBeGreaterThan(0);
+});
+
 test("throw-only, storage and primitive library operations stay bounded in workers", () => {
   const text: IrExpr = { kind: "strLit", value: "a", type: STRING, loc };
   const nodeThrow: IrExpr = {
