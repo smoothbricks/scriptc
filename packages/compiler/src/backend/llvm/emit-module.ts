@@ -3,7 +3,13 @@ import { loopUnrollMetadataForMask } from "./periodic-guards.js";
 import { relieveHeapPressure } from "../../heap-pressure.js";
 import { emitWasmModules } from "./wasm-modules.js";
 import { weakTraceTable } from "./alloc.js";
-import { DYN_ABSENT, type LlEmitter, ffiCallbackDummyLl, llStrBytes } from "./emitter.js";
+import {
+  DYN_ABSENT,
+  LlEmitter,
+  type SharedEmitContext,
+  ffiCallbackDummyLl,
+  llStrBytes,
+} from "./emitter.js";
 import {
   type ChunkResult,
   EmitJournal,
@@ -12,9 +18,8 @@ import {
 } from "./emit-journal.js";
 import { emitFunctionsWithCache } from "./emit-cache.js";
 import { libHostStateType } from "./lib-host-state.js";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { IrReader, IrWriter } from "../../ir/codec.js";
+import { parallelWorkersAvailable, runWorkerBytes } from "./parallel-workers.js";
 import { JS_GROUP_WORDS } from "./js-groups.js";
 import { JS_IC_WORDS } from "./js-ic.js";
 import {
@@ -193,138 +198,117 @@ export function emitRangeStarts(
   return starts;
 }
 
-/** The function bodies emitted on forked worker processes, `workers` at a
- * time: the function list splits into contiguous ranges of about equal
- * estimated cost (emitRangeStarts), each emitted in its own process, which
- * inherits this emitter as it is at the fork and records a journal
- * (emit-journal.ts). A new range starts whenever a worker ends, and ranges
- * merge in function order, so the text is the serial text. A range whose
- * worker fails is emitted here when its turn comes. Null without fork
- * primitives (Node, Windows, inside a worker) or when the module is small. */
-function emitFunctionsOnWorkers(emitter: LlEmitter, workers: number): string[] | null {
-  const fork = emitter.targetOptions.forkPrimitives;
-  const functions = emitter.mod.functions;
-  if (fork === undefined || workers < 2) return null;
-  if (functions.length < workerMinFunctions()) return null;
-  // One cost-balanced range per worker, all forked upfront before any merge
-  // grows the parent's page tables. Pre-warm source line-start tables once so
-  // workers and the parent's debug replay share them via copy-on-write.
-  emitter.prewarmSourceLocations();
-  const trackParking = !emitter.wasi && functions.some((fn) => fn.async === true);
-  if (trackParking) emitter.prewarmMangledFunctions();
-  const starts = emitRangeStarts(functions, Math.min(functions.length, workers), (fn) =>
-    emitter.nodeIndex.nodeCount(fn),
-  );
-  const count = starts.length - 1;
-  const rangeFunctions = (range: number): readonly IrFunction[] =>
-    functions.slice(starts[range], starts[range + 1]);
-  const dir = mkdtempSync(join(tmpdir(), "scriptc-emit-"));
-  const pids: number[] = [];
-  // The workers not yet reaped, by pid, with their ranges.
-  const running = new Map<number, number>();
-  const start = (range: number): void => {
-    const pid = fork.fork();
-    if (pid === 0) {
-      let code = 1;
-      try {
-        if (workerFailureRequested(range)) throw new Error("requested worker failure");
-        emitter.journal = new EmitJournal(() => emitter.currentFunctionFile);
-        emitter.locations?.record();
-        const texts: string[] = [];
-        for (const fn of rangeFunctions(range)) {
-          const def = emitter.emitFunction(fn);
-          if (trackParking) emitter.recordFunctionParkingScan(fn.name, def);
-          texts.push(def);
-          relieveHeapPressure();
-        }
-        writeFileSync(join(dir, `${range}.bin`), encodeChunkResult(emitter.chunkResult()));
-        // Function text never holds NUL, so it separates the functions.
-        writeFileSync(join(dir, `${range}.ll`), texts.join("\0"));
-        code = 0;
-      } catch {
-        // The parent emits the range itself.
-      }
-      fork.exit(code);
-    }
-    pids.push(pid);
-    if (pid > 0) running.set(pid, range);
-  };
-  const fnDefs: string[] = [];
-  const tWorkers0 = Date.now();
-  let tReadMs = 0;
-  let tMergeMs = 0;
-  let tRenameMs = 0;
-  // Ended ranges by index, with what their workers wrote (null when a worker
-  // failed), waiting to merge in function order.
-  const ended = new Map<number, { result: ChunkResult; texts: string[] } | null>();
-  // Reaps a worker and starts the next range in its place. A worker's journal
-  // records requests, not table contents, so its range's text doesn't depend
-  // on what merged before it forked.
-  const reap = (pid: number, range: number): void => {
-    const status = pid > 0 ? fork.wait(pid) : -1;
-    running.delete(pid);
-    if (pids.length < count) start(pids.length);
-    const tr0 = Date.now();
-    ended.set(range, status === 0 ? readRange(dir, range) : null);
-    tReadMs += Date.now() - tr0;
-  };
-  try {
-    for (let range = 0; range < Math.min(workers, count); range++) start(range);
-    for (let range = 0; range < count; range++) {
-      // Until this range's worker ends, reap whichever worker ends first, so
-      // that `workers` keep running while ranges merge in order. A child
-      // that isn't a worker (or no `exited`) waits for this range's worker.
-      while (!ended.has(range)) {
-        const pid = pids[range]!;
-        const first = pid > 0 && fork.exited !== undefined ? fork.exited() : pid;
-        const other = running.get(first);
-        if (first !== pid && other !== undefined) reap(first, other);
-        else reap(pid, range);
-      }
-      // A failed range's worker, or one whose files are missing, left null:
-      // this process emits that range itself.
-      const merged = ended.get(range) ?? null;
-      ended.delete(range);
-      const slice = rangeFunctions(range);
-      if (merged !== null && merged.texts.length === slice.length) {
-        const tm0 = Date.now();
-        const rename = emitter.mergeChunk(merged.result);
-        const tm1 = Date.now();
-        tMergeMs += tm1 - tm0;
-        slice.forEach((fn, index) => {
-          const def = rename(merged.texts[index]!);
-          emitter.fnDefText.set(fn.name, def);
-          fnDefs.push(def);
-        });
-        tRenameMs += Date.now() - tm1;
-      } else
-        for (const fn of slice) {
-          const def = emitter.emitFunction(fn);
-          emitter.fnDefText.set(fn.name, def);
-          fnDefs.push(def);
-          relieveHeapPressure();
-        }
-    }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-  if (process.env["SCRIPTC_TIMING"] === "1") {
-    console.error(
-      `scriptc emit-workers ${JSON.stringify({ total_ms: Date.now() - tWorkers0, read_ms: tReadMs, merge_ms: tMergeMs, rename_ms: tRenameMs, ranges: count, fns: functions.length })}`,
-    );
-  }
-  return fnDefs;
+interface EmitRangeWorkerCtx {
+  readonly shared: SharedEmitContext;
+  readonly starts: readonly number[];
+  readonly trackParking: boolean;
 }
 
-/** A worker's range result, or null when its files are missing. */
-function readRange(dir: string, range: number): { result: ChunkResult; texts: string[] } | null {
+function encodeEmitRangePacket(chunkBytes: Uint8Array, texts: readonly string[]): Uint8Array {
+  const w = new IrWriter();
+  w.blob(chunkBytes);
+  w.length(texts.length);
+  for (let i = 0; i < texts.length; i++) w.str(texts[i]!);
+  return w.finish();
+}
+
+function decodeEmitRangePacket(bytes: Uint8Array): { result: ChunkResult; texts: string[] } | null {
   try {
-    const result = decodeChunkResult(readFileSync(join(dir, `${range}.bin`)));
-    const texts = readFileSync(join(dir, `${range}.ll`), "utf8").split("\0");
+    const buf = Buffer.isBuffer(bytes)
+      ? bytes
+      : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const r = new IrReader(buf);
+    const result = decodeChunkResult(r.blob());
+    const count = r.length();
+    const texts: string[] = new Array(count);
+    for (let i = 0; i < count; i++) texts[i] = r.str();
     return { result, texts };
   } catch {
     return null;
   }
+}
+
+function emitRangeWorkerTask(range: number, ctx: EmitRangeWorkerCtx): Uint8Array {
+  if (workerFailureRequested(range)) throw new Error("requested worker failure");
+  const worker = LlEmitter.forkForWorker(ctx.shared);
+  const functions = ctx.shared.mod.functions;
+  const start = ctx.starts[range]!;
+  const end = ctx.starts[range + 1]!;
+  const texts: string[] = new Array(end - start);
+  for (let i = start; i < end; i++) {
+    const fn = functions[i]!;
+    const def = worker.emitFunction(fn);
+    if (ctx.trackParking) worker.recordFunctionParkingScan(fn.name, def);
+    texts[i - start] = def;
+    relieveHeapPressure();
+  }
+  return encodeEmitRangePacket(encodeChunkResult(worker.chunkResult()), texts);
+}
+
+/** The function bodies emitted on persistent worker threads, `workers` at a
+ * time: the function list splits into contiguous ranges of about equal
+ * estimated cost (emitRangeStarts), each emitted by a lightweight worker
+ * emitter (`LlEmitter.forkForWorker`) sharing prewarmed read-only analyses by
+ * pointer and returning an in-memory binary packet (zero temp-dir disk I/O).
+ * Ranges merge in function order, so the text is the serial text. A range
+ * whose worker fails is emitted here when its turn comes. Null when worker
+ * threads are unavailable or when the module is small. */
+function emitFunctionsOnWorkers(emitter: LlEmitter, workers: number): string[] | null {
+  const functions = emitter.mod.functions;
+  if (!parallelWorkersAvailable() || workers < 2) return null;
+  if (functions.length < workerMinFunctions()) return null;
+  const tWorkers0 = Date.now();
+  const trackParking = !emitter.wasi && functions.some((fn) => fn.async === true);
+  const shared = emitter.prewarmForWorkers();
+  const starts = emitRangeStarts(functions, Math.min(functions.length, workers), (fn) =>
+    emitter.nodeIndex.nodeCount(fn),
+  );
+  const count = starts.length - 1;
+  const ctx: EmitRangeWorkerCtx = { shared, starts, trackParking };
+  const ran = runWorkerBytes(count, workers, ctx, emitRangeWorkerTask);
+  if (ran === null) return null;
+  const fnDefs: string[] = [];
+  let tDecodeMs = 0;
+  let tMergeMs = 0;
+  let tRenameMs = 0;
+  for (let range = 0; range < count; range++) {
+    const start = starts[range]!;
+    const end = starts[range + 1]!;
+    const expectedLen = end - start;
+    let merged: { result: ChunkResult; texts: string[] } | null = null;
+    if (ran.status[range] === 0) {
+      const td0 = Date.now();
+      merged = decodeEmitRangePacket(ran.buffers[range]!);
+      tDecodeMs += Date.now() - td0;
+    }
+    if (merged !== null && merged.texts.length === expectedLen) {
+      const tm0 = Date.now();
+      const rename = emitter.mergeChunk(merged.result);
+      const tm1 = Date.now();
+      tMergeMs += tm1 - tm0;
+      for (let i = 0; i < expectedLen; i++) {
+        const fn = functions[start + i]!;
+        const def = rename(merged.texts[i]!);
+        emitter.fnDefText.set(fn.name, def);
+        fnDefs.push(def);
+      }
+      tRenameMs += Date.now() - tm1;
+    } else {
+      for (let i = start; i < end; i++) {
+        const fn = functions[i]!;
+        const def = emitter.emitFunction(fn);
+        emitter.fnDefText.set(fn.name, def);
+        fnDefs.push(def);
+        relieveHeapPressure();
+      }
+    }
+  }
+  if (process.env["SCRIPTC_TIMING"] === "1") {
+    console.error(
+      `scriptc emit-workers ${JSON.stringify({ total_ms: Date.now() - tWorkers0, decode_ms: tDecodeMs, merge_ms: tMergeMs, rename_ms: tRenameMs, ranges: count, fns: functions.length })}`,
+    );
+  }
+  return fnDefs;
 }
 
 /** The attribute groups of the emitted functions: #0 for every function,
@@ -2193,11 +2177,24 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       // library. An object that carries its support closure owns its runtime
       // instance instead, so its initializer also stamps the intervals first,
       // as main does; both are stores a repeat call makes again unchanged.
+      const usesTaskPool =
+        emitter.decls.has(
+          "declare ptr @scr_task_pool_run_bytes(double, double, ptr, ptr, ptr, ptr)",
+        ) ||
+        emitter.decls.has(
+          "declare zeroext i1 @scr_task_pool_run_u32(double, double, ptr, ptr, ptr, ptr)",
+        );
+      const registerTaskPoolInit =
+        usesTaskPool && emitter.mod.workers === true && emitter.threadLocalCode && !emitter.wasi;
+      const exportInitSym = exportInitSymbol(emitter.mod, emitter.exportInit);
       const owned = emitter.wasmFreestanding
         ? [
             `  call void @${entryMayThrow ? "__scriptc_wasm_run_init" : "__scriptc_wasm_ensure_init"}()`,
           ]
         : [
+            ...(registerTaskPoolInit
+              ? [`  call void @scr_task_pool_set_thread_init(ptr @${exportInitSym})`]
+              : []),
             ...(emitter.stackChecks?.size ? [`  call void @scr_stack_guard_init()`] : []),
             ...(emitter.jsIcTableMode && emitter.icFileSiteCounts.size > 0
               ? [`  call void @sc_ic_init_thread()`]
@@ -2208,8 +2205,9 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       const exportInitAttr = emitter.wasmFreestanding
         ? ` "wasm-export-name"="${emitter.exportInit}"`
         : "";
+      if (registerTaskPoolInit) out.push(`declare void @scr_task_pool_set_thread_init(ptr)`);
       out.push(
-        `define i32 @${exportInitSymbol(emitter.mod, emitter.exportInit)}() ${FN_ATTRS}${exportInitAttr} {`,
+        `define i32 @${exportInitSym}() ${FN_ATTRS}${exportInitAttr} {`,
         `entry:`,
         ...owned,
         ...(entryMayThrow && emitter.wasmFreestanding
@@ -2532,10 +2530,40 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   for (const line of functionAttributes(emitter, hasNoInlineRecordClone)) out.push(line);
   out.push(``);
   if (emitter.mod.workers) {
+    const usesTaskPool =
+      emitter.decls.has(
+        "declare ptr @scr_task_pool_run_bytes(double, double, ptr, ptr, ptr, ptr)",
+      ) ||
+      emitter.decls.has(
+        "declare zeroext i1 @scr_task_pool_run_u32(double, double, ptr, ptr, ptr, ptr)",
+      );
+    const registerTaskPoolInit = usesTaskPool && emitter.threadLocalCode && !emitter.wasi;
+    const syncModuleInits = registerTaskPoolInit
+      ? emitter.mod.functions
+          .filter(
+            (fn) =>
+              /^%init\.\d+$/.test(fn.name) && fn.async !== true && fn.params.length === 0,
+          )
+          .map((fn) => `  call void @${mangleFunction(fn.name)}() noinline`)
+      : [];
     out.push(
       `declare void @scr_context_cleanup()`,
       `declare i32 @scr_worker_argc()`,
       `declare ptr @scr_worker_argv()`,
+      ...(registerTaskPoolInit
+        ? [
+            `declare void @scr_task_pool_set_thread_init(ptr)`,
+            `define internal i32 @sc_task_pool_thread_init() ${FN_ATTRS} {`,
+            `entry:`,
+            `  call void @scr_init()`,
+            ...(emitter.stackChecks?.size ? [`  call void @scr_stack_guard_init()`] : []),
+            ...icTableInit,
+            ...stamps,
+            ...syncModuleInits,
+            `  ret i32 0`,
+            `}`,
+          ]
+        : []),
       `define i32 @sc_worker_entry(i32 %root) ${FN_ATTRS} {`,
       `entry:`,
       `  %argc = call i32 @scr_worker_argc()`,
@@ -2552,6 +2580,9 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       // exist.
       ...(emitter.jsIcTableMode && emitter.icFileSiteCounts.size > 0 && !emitter.targetWindows
         ? [`  %ic.key = call i32 @pthread_key_create(ptr @sc_ic_key, ptr @sc_ic_free_blocks)`]
+        : []),
+      ...(registerTaskPoolInit
+        ? [`  call void @scr_task_pool_set_thread_init(ptr @sc_task_pool_thread_init)`]
         : []),
       `  %result = call i32 @sc_context_entry(i32 %argc, ptr %argv)`,
       `  call void @scr_context_cleanup()`,
@@ -4404,11 +4435,7 @@ export function emitParts(emitter: LlEmitter): TextPart[] {
   const tFold0 = timing ? performance.now() : 0;
   const deduped = emitter.targetOptions.noBodyFold
     ? rawParts
-    : foldIdenticalBodies(
-        rawParts,
-        emitter.targetOptions.forkPrimitives,
-        emitter.targetOptions.functionWorkers,
-      );
+    : foldIdenticalBodies(rawParts, emitter.targetOptions.functionWorkers);
   const tLimit0 = timing ? performance.now() : 0;
   const limited = limitInlineReleases(deduped, emitter.shapeHost.rcMode);
   const tTls0 = timing ? performance.now() : 0;

@@ -4,10 +4,8 @@ import type { IrExpr, IrModule, IrStmt } from "../../ir/ir.js";
 import { eachStringField } from "../../ir/fields.generated.js";
 import { eachNodeOfKinds, type IrNodeIndex } from "../../ir/node-index.js";
 import { InternalCompilerError } from "../../errors.js";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { ForkPrimitives } from "./emitter.js";
+import { IrReader, IrWriter } from "../../ir/codec.js";
+import { parallelWorkersAvailable, runWorkerBytes } from "./parallel-workers.js";
 import { flatText, bytesOfPart, bytesOfText, type TextPart, textOfPart } from "../../text-parts.js";
 
 /** The kinds of every recorded node, for eachNodeOfKinds over whole bodies. */
@@ -426,11 +424,238 @@ function dummyValue(type: string): string {
  * pending and the call's dummy result: the pending-flag contract those
  * call sites were emitted for, whichever lowering emitted them. Calls of
  * these functions that emitDirectCall lowered are invokes already. */
-export function bridgePlainUnwindCalls(
-  parts: TextPart[],
-  fork?: ForkPrimitives,
-  workers?: number,
-): TextPart[] {
+interface UnwindWorkerCtx {
+  readonly partChunks: readonly (readonly string[])[];
+  readonly ranges: readonly { readonly start: number; readonly end: number }[];
+  readonly raisers: ReadonlySet<string>;
+  readonly resumers: ReadonlySet<string>;
+}
+
+function scanPartViolationsWith(
+  chunks: readonly string[],
+  raisers: ReadonlySet<string>,
+  outViolations: Set<string>,
+): void {
+  for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+    const chunk = chunks[cIdx]!;
+    for (let at = chunk.indexOf("@"); at >= 0; ) {
+      let end = at + 1;
+      while (end < chunk.length && isNameCode(chunk.charCodeAt(end))) end++;
+      const next = chunk.indexOf("@", end);
+      if (end === at + 1) {
+        at = next;
+        continue;
+      }
+      const name = chunk.slice(at + 1, end);
+      if (raisers.has(name)) {
+        const start = chunk.lastIndexOf("\n", at) + 1;
+        const line = chunk.slice(start, at);
+        if (
+          !line.startsWith("define ") &&
+          !(/(?:call|invoke) [^@]*$/.test(line) && chunk.charAt(end) === "(")
+        )
+          outViolations.add(flatText(name));
+      }
+      at = next;
+    }
+  }
+}
+
+function rewritePartChunks(
+  chunks: readonly string[],
+  raisers: ReadonlySet<string>,
+  resumers: ReadonlySet<string>,
+  idPrefix: string,
+  counterRef: { n: number },
+  flags: { personality: boolean; resumes: boolean },
+): string | null {
+  let anyChanged = false;
+  const rewritten: string[] = new Array(chunks.length);
+  for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+    const chunk = chunks[cIdx]!;
+    if (!DEFINE_NAME.test(chunk) || !chunk.includes("call ")) {
+      rewritten[cIdx] = chunk;
+      continue;
+    }
+    let bridged = false;
+    const marks: { start: number; end: number; line: string }[] = [];
+    eachCallLine(chunk, (start, end) => {
+      if (bridged) return;
+      const line = chunk.slice(start, end);
+      const m = PLAIN_CALL.exec(line);
+      const callee = m === null ? undefined : (m[4] ?? m[7]);
+      if (m !== null && callee !== undefined && raisers.has(callee)) {
+        bridged = true;
+        return;
+      }
+      if (!CALL_LINE.test(line)) return;
+      const marked = markNounwind(line);
+      if (marked !== line) marks.push({ start, end, line: marked });
+    });
+    if (!bridged) {
+      if (marks.length === 0) {
+        rewritten[cIdx] = chunk;
+        continue;
+      }
+      const pieces: string[] = [];
+      let from = 0;
+      for (const mark of marks) {
+        pieces.push(chunk.slice(from, mark.start), mark.line);
+        from = mark.end;
+      }
+      pieces.push(chunk.slice(from));
+      const nextChunk = pieces.join("");
+      rewritten[cIdx] = nextChunk;
+      if (nextChunk !== chunk) anyChanged = true;
+      continue;
+    }
+    const lines = chunk.split("\n");
+    const resume = resumers.has(DEFINE_NAME.exec(chunk)![1]!);
+    const result: string[] = [];
+    const moved = new Map<string, string>();
+    let block = "";
+    let changed = false;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      const label = /^([\w.$-]+):/.exec(line);
+      if (label !== null) block = label[1]!;
+      const m = PLAIN_CALL.exec(line);
+      const callee = m === null ? undefined : (m[4] ?? m[7]);
+      if (m === null || callee === undefined || !raisers.has(callee)) {
+        const marked = CALL_LINE.test(line) ? markNounwind(line) : line;
+        changed ||= marked !== line;
+        result.push(marked);
+        continue;
+      }
+      const close = argumentsEnd(line, line.indexOf(`@${callee}(`) + callee.length + 1);
+      const head = line.slice(line.indexOf("call ") + 5, close + 1);
+      const tail = line.slice(close + 1);
+      const meta = /,\s*!/.exec(tail);
+      const attrs = (
+        meta === null ? tail.replace(/;.*$/, "") : tail.slice(0, meta.index)
+      ).trimEnd();
+      const dbg = meta === null ? "" : tail.slice(meta.index).replace(/\s;.*$/, "");
+      const n = `${idPrefix}${counterRef.n++}`;
+      if (block === "") {
+        result.splice(1, 0, "entry.ub:");
+        block = "entry.ub";
+      }
+      const indent = m[1] ?? m[5] ?? "  ";
+      const ok = `ub.ok.${n}`;
+      const pad = `ub.lp.${n}`;
+      if (resume) {
+        const assign = m[2] !== undefined ? `${m[2]} = ` : "";
+        result.push(
+          `${indent}${assign}invoke ${head}${attrs} to label %${ok} unwind label %${pad}${dbg}`,
+        );
+        result.push(
+          `${pad}:`,
+          `${indent}%ub.v.${n} = landingpad { ptr, i32 } cleanup`,
+          `${indent}%ub.e.${n} = extractvalue { ptr, i32 } %ub.v.${n}, 0`,
+          `${indent}call void @scr_unwind_resume(ptr %ub.e.${n})`,
+          `${indent}unreachable`,
+        );
+        flags.resumes = true;
+        result.push(`${ok}:`);
+      } else if (m[2] !== undefined) {
+        const type = (m[3] ?? "").replace(RETURN_ATTRIBUTES, "").trim();
+        const normal = `ub.n.${n}`;
+        result.push(
+          `${indent}${m[2]}.ub = invoke ${head}${attrs} to label %${normal} unwind label %${pad}${dbg}`,
+        );
+        result.push(`${normal}:`, `${indent}br label %${ok}`);
+        result.push(
+          `${pad}:`,
+          `${indent}%ub.v.${n} = landingpad { ptr, i32 } cleanup`,
+          `${indent}br label %${ok}`,
+        );
+        result.push(
+          `${ok}:`,
+          `${indent}${m[2]} = phi ${type} [ ${m[2]}.ub, %${normal} ], [ ${dummyValue(type)}, %${pad} ]`,
+        );
+      } else {
+        result.push(`${indent}invoke ${head}${attrs} to label %${ok} unwind label %${pad}${dbg}`);
+        result.push(
+          `${pad}:`,
+          `${indent}%ub.v.${n} = landingpad { ptr, i32 } cleanup`,
+          `${indent}br label %${ok}`,
+        );
+        result.push(`${ok}:`);
+      }
+      moved.set(block, ok);
+      changed = true;
+    }
+    if (!changed) {
+      rewritten[cIdx] = chunk;
+      continue;
+    }
+    if (moved.size === 0) {
+      const nextChunk = result.join("\n");
+      rewritten[cIdx] = nextChunk;
+      if (nextChunk !== chunk) anyChanged = true;
+      continue;
+    }
+    flags.personality = true;
+    const header = result[0]!;
+    const brace = header.lastIndexOf(" {");
+    if (!header.includes("personality") && brace >= 0) {
+      const dbg = header.slice(0, brace).search(/\s!dbg !\d+$/);
+      const at = dbg >= 0 ? dbg : brace;
+      result[0] = `${header.slice(0, at)} ${UNWIND_PERSONALITY}${header.slice(at)}`;
+    }
+    if (moved.size > 0)
+      for (let i = 0; i < result.length; i++) {
+        const line = result[i]!;
+        if (!line.includes(" phi ")) continue;
+        result[i] = line.replace(/, %([\w.$-]+) \]/g, (all, name: string) => {
+          const to = moved.get(name);
+          return to === undefined ? all : `, %${to} ]`;
+        });
+      }
+    const nextChunk = result.join("\n");
+    rewritten[cIdx] = nextChunk;
+    if (nextChunk !== chunk) anyChanged = true;
+  }
+  return anyChanged ? rewritten.join("\n") : null;
+}
+
+function unwindWorkerTask(w: number, ctx: UnwindWorkerCtx): Uint8Array {
+  const { start, end } = ctx.ranges[w]!;
+  const flags = { personality: false, resumes: false };
+  const localViolations = new Set<string>();
+  const changedIdx: number[] = [];
+  const changedTexts: string[] = [];
+  for (let p = start; p < end; p++) {
+    const chunks = ctx.partChunks[p]!;
+    scanPartViolationsWith(chunks, ctx.raisers, localViolations);
+    const counterRef = { n: 0 };
+    const rewrittenText = rewritePartChunks(
+      chunks,
+      ctx.raisers,
+      ctx.resumers,
+      `p${p}_`,
+      counterRef,
+      flags,
+    );
+    if (rewrittenText !== null) {
+      changedIdx.push(p);
+      changedTexts.push(rewrittenText);
+    }
+  }
+  const writer = new IrWriter();
+  writer.bool(flags.personality);
+  writer.bool(flags.resumes);
+  writer.length(localViolations.size);
+  for (const v of localViolations) writer.str(v);
+  writer.length(changedIdx.length);
+  for (let k = 0; k < changedIdx.length; k++) {
+    writer.num(changedIdx[k]!);
+    writer.str(changedTexts[k]!);
+  }
+  return writer.finish();
+}
+
+export function bridgePlainUnwindCalls(parts: TextPart[], workers?: number): TextPart[] {
   const raisers = new Set<string>();
   const invoked = new Set<string>();
   const testsFlag = new Set<string>();
@@ -496,32 +721,6 @@ export function bridgePlainUnwindCalls(
   }
   for (const name of invoked) if (!raisers.has(name) && testsFlag.has(name)) violations.add(name);
   if (violations.size > 0) throw new UnwindAbiViolation(violations);
-  const scanPartViolations = (p: number, outViolations: Set<string>): void => {
-    const chunks = partChunks[p]!;
-    for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
-      const chunk = chunks[cIdx]!;
-      for (let at = chunk.indexOf("@"); at >= 0; ) {
-        let end = at + 1;
-        while (end < chunk.length && isNameCode(chunk.charCodeAt(end))) end++;
-        const next = chunk.indexOf("@", end);
-        if (end === at + 1) {
-          at = next;
-          continue;
-        }
-        const name = chunk.slice(at + 1, end);
-        if (raisers.has(name)) {
-          const start = chunk.lastIndexOf("\n", at) + 1;
-          const line = chunk.slice(start, at);
-          if (
-            !line.startsWith("define ") &&
-            !(/(?:call|invoke) [^@]*$/.test(line) && chunk.charAt(end) === "(")
-          )
-            outViolations.add(flatText(name));
-        }
-        at = next;
-      }
-    }
-  };
   let personality = false;
   let resumes = false;
   const rewritePart = (
@@ -531,148 +730,15 @@ export function bridgePlainUnwindCalls(
     counterRef: { n: number },
     flags: { personality: boolean; resumes: boolean },
   ): TextPart => {
-    const chunks = partChunks[p]!;
-    const rewritten = chunks.map((chunk) => {
-      if (!DEFINE_NAME.test(chunk) || !chunk.includes("call ")) return chunk;
-      // A function without a plain call of a raising function only marks
-      // its calls nounwind: rewrite just its call lines.
-      let bridged = false;
-      const marks: { start: number; end: number; line: string }[] = [];
-      eachCallLine(chunk, (start, end) => {
-        if (bridged) return;
-        const line = chunk.slice(start, end);
-        const m = PLAIN_CALL.exec(line);
-        const callee = m === null ? undefined : (m[4] ?? m[7]);
-        if (m !== null && callee !== undefined && raisers.has(callee)) {
-          bridged = true;
-          return;
-        }
-        if (!CALL_LINE.test(line)) return;
-        const marked = markNounwind(line);
-        if (marked !== line) marks.push({ start, end, line: marked });
-      });
-      if (!bridged) {
-        if (marks.length === 0) return chunk;
-        const pieces: string[] = [];
-        let from = 0;
-        for (const mark of marks) {
-          pieces.push(chunk.slice(from, mark.start), mark.line);
-          from = mark.end;
-        }
-        pieces.push(chunk.slice(from));
-        return pieces.join("");
-      }
-      const lines = chunk.split("\n");
-      const resume = resumers.has(DEFINE_NAME.exec(chunk)![1]!);
-      const result: string[] = [];
-      // The label a block's terminator now follows, for phi operands.
-      const moved = new Map<string, string>();
-      let block = "";
-      let changed = false;
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i]!;
-        const label = /^([\w.$-]+):/.exec(line);
-        if (label !== null) block = label[1]!;
-        const m = PLAIN_CALL.exec(line);
-        const callee = m === null ? undefined : (m[4] ?? m[7]);
-        if (m === null || callee === undefined || !raisers.has(callee)) {
-          const marked = CALL_LINE.test(line) ? markNounwind(line) : line;
-          changed ||= marked !== line;
-          result.push(marked);
-          continue;
-        }
-        // The call's text from its callee to the end of the argument list.
-        const close = argumentsEnd(line, line.indexOf(`@${callee}(`) + callee.length + 1);
-        const head = line.slice(line.indexOf("call ") + 5, close + 1);
-        const tail = line.slice(close + 1);
-        const meta = /,\s*!/.exec(tail);
-        const attrs = (
-          meta === null ? tail.replace(/;.*$/, "") : tail.slice(0, meta.index)
-        ).trimEnd();
-        const dbg = meta === null ? "" : tail.slice(meta.index).replace(/\s;.*$/, "");
-        const n = `${idPrefix}${counterRef.n++}`;
-        if (block === "") {
-          result.splice(1, 0, "entry.ub:");
-          block = "entry.ub";
-        }
-        const indent = m[1] ?? m[5] ?? "  ";
-        const ok = `ub.ok.${n}`;
-        const pad = `ub.lp.${n}`;
-        if (resume) {
-          // The wrapper holds nothing to release: the unwind goes on to
-          // its caller's landing pad.
-          const assign = m[2] !== undefined ? `${m[2]} = ` : "";
-          result.push(
-            `${indent}${assign}invoke ${head}${attrs} to label %${ok} unwind label %${pad}${dbg}`,
-          );
-          result.push(
-            `${pad}:`,
-            `${indent}%ub.v.${n} = landingpad { ptr, i32 } cleanup`,
-            `${indent}%ub.e.${n} = extractvalue { ptr, i32 } %ub.v.${n}, 0`,
-            `${indent}call void @scr_unwind_resume(ptr %ub.e.${n})`,
-            `${indent}unreachable`,
-          );
-          flags.resumes = true;
-          result.push(`${ok}:`);
-        } else if (m[2] !== undefined) {
-          const type = (m[3] ?? "").replace(RETURN_ATTRIBUTES, "").trim();
-          const normal = `ub.n.${n}`;
-          result.push(
-            `${indent}${m[2]}.ub = invoke ${head}${attrs} to label %${normal} unwind label %${pad}${dbg}`,
-          );
-          result.push(`${normal}:`, `${indent}br label %${ok}`);
-          result.push(
-            `${pad}:`,
-            `${indent}%ub.v.${n} = landingpad { ptr, i32 } cleanup`,
-            `${indent}br label %${ok}`,
-          );
-          result.push(
-            `${ok}:`,
-            `${indent}${m[2]} = phi ${type} [ ${m[2]}.ub, %${normal} ], [ ${dummyValue(type)}, %${pad} ]`,
-          );
-        } else {
-          result.push(`${indent}invoke ${head}${attrs} to label %${ok} unwind label %${pad}${dbg}`);
-          result.push(
-            `${pad}:`,
-            `${indent}%ub.v.${n} = landingpad { ptr, i32 } cleanup`,
-            `${indent}br label %${ok}`,
-          );
-          result.push(`${ok}:`);
-        }
-        moved.set(block, ok);
-        changed = true;
-      }
-      if (!changed) return chunk;
-      if (moved.size === 0) return result.join("\n");
-      flags.personality = true;
-      const header = result[0]!;
-      const brace = header.lastIndexOf(" {");
-      if (!header.includes("personality") && brace >= 0) {
-        // Before the function's metadata attachments (`!dbg`), if any.
-        const dbg = header.slice(0, brace).search(/\s!dbg !\d+$/);
-        const at = dbg >= 0 ? dbg : brace;
-        result[0] = `${header.slice(0, at)} ${UNWIND_PERSONALITY}${header.slice(at)}`;
-      }
-      // A split block's successors now come from its last part.
-      if (moved.size > 0)
-        for (let i = 0; i < result.length; i++) {
-          const line = result[i]!;
-          if (!line.includes(" phi ")) continue;
-          result[i] = line.replace(/, %([\w.$-]+) \]/g, (all, name: string) => {
-            const to = moved.get(name);
-            return to === undefined ? all : `, %${to} ]`;
-          });
-        }
-      return result.join("\n");
-    });
-    if (rewritten.every((chunk, i) => chunk === chunks[i])) return part;
-    const text = rewritten.join("\n");
+    const text = rewritePartChunks(partChunks[p]!, raisers, resumers, idPrefix, counterRef, flags);
+    if (text === null) return part;
     return typeof part === "string" ? text : bytesOfText(text);
   };
   let out: TextPart[];
-  const useWorkers = fork !== undefined && workers !== undefined && workers >= 2 && parts.length >= 64;
+  const useWorkers = parallelWorkersAvailable() && workers !== undefined && workers >= 2 && parts.length >= 64;
   if (!useWorkers) {
-    for (let p = 0; p < partChunks.length; p++) scanPartViolations(p, violations);
+    for (let p = 0; p < partChunks.length; p++)
+      scanPartViolationsWith(partChunks[p]!, raisers, violations);
     if (violations.size > 0) throw new UnwindAbiViolation(violations);
     const counterRef = { n: 0 };
     const flags = { personality: false, resumes: false };
@@ -706,90 +772,45 @@ export function bridgePlainUnwindCalls(
       rStart = rEnd;
     }
     out = [...parts];
-    const dir = mkdtempSync(join(tmpdir(), "scriptc-unwind-"));
-    try {
-      const pids: number[] = [];
-      for (let w = 0; w < ranges.length; w++) {
+    const ctx: UnwindWorkerCtx = { partChunks, ranges, raisers, resumers };
+    const ran = runWorkerBytes(ranges.length, wCount, ctx, unwindWorkerTask);
+    for (let w = 0; w < ranges.length; w++) {
+      let ok = false;
+      if (ran !== null && ran.status[w] === 0) {
+        try {
+          const raw = ran.buffers[w]!;
+          const buf = Buffer.isBuffer(raw)
+            ? raw
+            : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+          const reader = new IrReader(buf);
+          const pFlag = reader.bool();
+          const rFlag = reader.bool();
+          const vCount = reader.length();
+          for (let k = 0; k < vCount; k++) violations.add(reader.str());
+          const cCount = reader.length();
+          for (let k = 0; k < cCount; k++) {
+            const p = reader.num();
+            const text = reader.str();
+            out[p] = typeof parts[p]! === "string" ? text : bytesOfText(text);
+          }
+          if (pFlag) personality = true;
+          if (rFlag) resumes = true;
+          ok = true;
+        } catch {
+          ok = false;
+        }
+      }
+      if (!ok) {
         const { start, end } = ranges[w]!;
-        const pid = fork.fork();
-        if (pid === 0) {
-          let code = 1;
-          try {
-            const flags = { personality: false, resumes: false };
-            const localViolations = new Set<string>();
-            const changedIdx: number[] = [];
-            const changedTexts: string[] = [];
-            for (let p = start; p < end; p++) {
-              scanPartViolations(p, localViolations);
-              const counterRef = { n: 0 };
-              const next = rewritePart(parts[p]!, p, `p${p}_`, counterRef, flags);
-              if (next !== parts[p]!) {
-                changedIdx.push(p);
-                changedTexts.push(textOfPart(next));
-              }
-            }
-            const meta = JSON.stringify({
-              personality: flags.personality,
-              resumes: flags.resumes,
-              indices: changedIdx,
-              violations: [...localViolations],
-            });
-            writeFileSync(join(dir, `${w}.json`), meta);
-            if (changedTexts.length > 0)
-              writeFileSync(join(dir, `${w}.ll`), changedTexts.join("\0"));
-            code = 0;
-          } catch {
-            // Parent falls back for this range.
-          }
-          fork.exit(code);
+        const flags = { personality: false, resumes: false };
+        for (let p = start; p < end; p++) {
+          scanPartViolationsWith(partChunks[p]!, raisers, violations);
+          const counterRef = { n: 0 };
+          out[p] = rewritePart(parts[p]!, p, `p${p}_`, counterRef, flags);
         }
-        pids.push(pid);
+        if (flags.personality) personality = true;
+        if (flags.resumes) resumes = true;
       }
-      for (let w = 0; w < ranges.length; w++) {
-        const pid = pids[w]!;
-        const status = pid > 0 ? fork.wait(pid) : -1;
-        let ok = false;
-        if (status === 0) {
-          try {
-            const meta = JSON.parse(readFileSync(join(dir, `${w}.json`), "utf8")) as {
-              personality: boolean;
-              resumes: boolean;
-              indices: number[];
-              violations: string[];
-            };
-            for (const v of meta.violations) violations.add(v);
-            if (meta.personality) personality = true;
-            if (meta.resumes) resumes = true;
-            if (meta.indices.length > 0) {
-              const texts = readFileSync(join(dir, `${w}.ll`), "utf8").split("\0");
-              if (texts.length === meta.indices.length) {
-                for (let k = 0; k < meta.indices.length; k++) {
-                  const p = meta.indices[k]!;
-                  out[p] = typeof parts[p]! === "string" ? texts[k]! : bytesOfText(texts[k]!);
-                }
-                ok = true;
-              }
-            } else {
-              ok = true;
-            }
-          } catch {
-            ok = false;
-          }
-        }
-        if (!ok) {
-          const { start, end } = ranges[w]!;
-          const flags = { personality: false, resumes: false };
-          for (let p = start; p < end; p++) {
-            scanPartViolations(p, violations);
-            const counterRef = { n: 0 };
-            out[p] = rewritePart(parts[p]!, p, `p${p}_`, counterRef, flags);
-          }
-          if (flags.personality) personality = true;
-          if (flags.resumes) resumes = true;
-        }
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
     }
     if (violations.size > 0) throw new UnwindAbiViolation(violations);
   }

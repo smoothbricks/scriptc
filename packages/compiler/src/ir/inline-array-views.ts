@@ -888,7 +888,13 @@ class ViewAnalysis {
           break;
         case "intrinsic":
           // Printing reads its arguments; publishing freezes them.
-          if (!e.name.startsWith("console.") && e.name !== "threads.publish")
+          if (
+            !e.name.startsWith("console.") &&
+            e.name !== "threads.publish" &&
+            e.name !== "threads.pin" &&
+            e.name !== "threads.unpin" &&
+            e.name !== "threads.taskPoolAvailable"
+          )
             for (const a of e.args) report(a, e.loc, `'${e.name}'`);
           break;
         default:

@@ -52,6 +52,27 @@ const EMPTY_SUMMARY: Summary = {
   uses: new Map(),
 };
 
+export interface FrameEscapesSnapshot {
+  readonly localsByFn: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly parameterStays: ReadonlyMap<string, boolean>;
+}
+
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+
+export function frameEscapesFromSnapshot(snapshot: FrameEscapesSnapshot): FrameEscapes {
+  return {
+    locals(fn: IrFunction): ReadonlySet<string> {
+      return snapshot.localsByFn.get(fn.name) ?? EMPTY_STRING_SET;
+    },
+    parameterStays(callee: string, index: number): boolean {
+      return snapshot.parameterStays.get(`${callee}#${index}`) === true;
+    },
+    snapshotForWorker(): FrameEscapesSnapshot {
+      return snapshot;
+    },
+  };
+}
+
 export interface FrameEscapes {
   /** The reference locals of `fn` whose value never leaves its frame:
    * never assigned after its declaration, captured only by closures that
@@ -60,6 +81,9 @@ export interface FrameEscapes {
   /** Whether argument `index` of a call of `callee` stays in the callee's
    * frame. */
   parameterStays(callee: string, index: number): boolean;
+  /** Precomputes all function locals & parameter stays into plain read-only
+   * maps (zero closures, zero lazy mutation, safe for `scr_pin`). */
+  snapshotForWorker(): FrameEscapesSnapshot;
 }
 
 function suspends(fn: IrFunction): boolean {
@@ -260,26 +284,43 @@ export function analyzeFrameEscapes(mod: IrModule, nodes?: IrNodeIndex): FrameEs
     return true;
   };
   const locals = new Map<string, ReadonlySet<string>>();
+  const computeLocals = (fn: IrFunction): ReadonlySet<string> => {
+    let kept = locals.get(fn.name);
+    if (kept === undefined) {
+      const set = new Set<string>();
+      if (!suspends(fn) && fn.locals.some((local) => refType(local.type))) {
+        const summary = summaryOf(fn);
+        for (const local of fn.locals) {
+          if (!refType(local.type)) continue;
+          const r = summary.root.get(local.id) ?? local.id;
+          if (!summary.escaping.has(r) && allStay(summary.uses.get(r) ?? NO_USES))
+            set.add(local.id);
+        }
+      }
+      locals.set(fn.name, (kept = set));
+    }
+    return kept;
+  };
   return {
     parameterStays(callee: string, index: number): boolean {
       return allStay([{ fn: callee, index, id: "" }]);
     },
-    locals(fn: IrFunction): ReadonlySet<string> {
-      let kept = locals.get(fn.name);
-      if (kept === undefined) {
-        const set = new Set<string>();
-        if (!suspends(fn) && fn.locals.some((local) => refType(local.type))) {
-          const summary = summaryOf(fn);
-          for (const local of fn.locals) {
-            if (!refType(local.type)) continue;
-            const r = summary.root.get(local.id) ?? local.id;
-            if (!summary.escaping.has(r) && allStay(summary.uses.get(r) ?? NO_USES))
-              set.add(local.id);
+    locals: computeLocals,
+    snapshotForWorker(): FrameEscapesSnapshot {
+      const paramMap = new Map<string, boolean>();
+      for (const fn of mod.functions) {
+        computeLocals(fn);
+        if (!suspends(fn)) {
+          for (let i = 0; i < fn.params.length; i++) {
+            if (refType(fn.params[i]!.type)) {
+              if (allStay([{ fn: fn.name, index: i, id: "" }])) {
+                paramMap.set(`${fn.name}#${i}`, true);
+              }
+            }
           }
         }
-        locals.set(fn.name, (kept = set));
       }
-      return kept;
+      return { localsByFn: locals, parameterStays: paramMap };
     },
   };
 }

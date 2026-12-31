@@ -221,25 +221,48 @@ const PRESERVING_ARRAY_METHODS = new Set([
  * as constructors are invoked only through `new` and `super`.
  *
  * Facts belong to one finalized module and one emission. */
+export interface ReferenceWritesSnapshot {
+  readonly keys: ReadonlyMap<string, number>;
+  readonly roots: ReadonlyMap<string, string>;
+  readonly fieldOwners: ReadonlyMap<string, IrClassDef>;
+  readonly classes: ReadonlyMap<string, IrClassDef>;
+  readonly virtualTargets: VirtualTargets;
+  readonly summaries: ReadonlyMap<string, Writes>;
+  readonly words: number;
+  readonly heapAll: Uint32Array;
+  readonly freshConstructors: boolean;
+  readonly unions: ReadonlyMap<string, IrUnionDef>;
+  readonly records: ReadonlyMap<string, IrRecordShape>;
+  readonly functionValues: ReadonlySet<string>;
+  readonly foreignFunctionValues: boolean;
+  readonly constructors: ReadonlySet<string>;
+  readonly globals: ReadonlySet<string>;
+  readonly immutable: ImmutableFields | null;
+  readonly callTargetsSites: ReadonlyMap<string, { caller: IrFunction; args: readonly IrExpr[] }[]>;
+  readonly callTargetsOpaque: ReadonlySet<string>;
+  readonly callTargetsParams: ReadonlyMap<string, Set<string> | null>;
+  readonly callTargetsCreators: ReadonlyMap<string, IrFunction[]>;
+}
+
 export class ReferenceWrites {
-  private readonly keys = new Map<string, number>();
-  private readonly roots = new Map<string, string>();
-  private readonly fieldOwners = new Map<string, IrClassDef>();
-  private readonly classes = new Map<string, IrClassDef>();
-  private readonly virtualTargets: VirtualTargets;
-  private readonly summaries = new Map<string, Writes>();
+  private keys = new Map<string, number>();
+  private roots = new Map<string, string>();
+  private fieldOwners = new Map<string, IrClassDef>();
+  private classes = new Map<string, IrClassDef>();
+  private virtualTargets: VirtualTargets;
+  private summaries = new Map<string, Writes>();
   private readonly exprCache = new Map<IrExpr, Writes>();
   private readonly stmtCache = new Map<IrStmt, Writes>();
   private words = 0;
   /** The unknown heap write alone. */
   heapAll: Uint32Array = new Uint32Array(1).fill(1);
   /** Constructors only ever run on fresh objects. */
-  private readonly freshConstructors: boolean;
-  private readonly unions: ReadonlyMap<string, IrUnionDef>;
-  private readonly records: ReadonlyMap<string, IrRecordShape>;
+  private freshConstructors: boolean;
+  private unions: ReadonlyMap<string, IrUnionDef>;
+  private records: ReadonlyMap<string, IrRecordShape>;
   private readonly inertJson = new Map<string, boolean>();
   /** Closure bodies an indirect call can reach. */
-  private readonly functionValues = new Set<string>();
+  private functionValues = new Set<string>();
   private callTargets!: CallTargets;
   /** Some function value comes from outside the module's closures. */
   private foreignFunctionValues = false;
@@ -265,7 +288,33 @@ export class ReferenceWrites {
     /** The module's node index, read instead of walking the bodies. */
     private readonly nodes?: IrNodeIndex,
     externalEntries?: ReadonlySet<string>,
+    snapshot?: ReferenceWritesSnapshot,
   ) {
+    if (snapshot !== undefined) {
+      this.keys = new Map(snapshot.keys);
+      this.roots = new Map(snapshot.roots);
+      this.fieldOwners = new Map(snapshot.fieldOwners);
+      this.classes = new Map(snapshot.classes);
+      this.virtualTargets = snapshot.virtualTargets.cloneForWorker();
+      this.summaries = snapshot.summaries as Map<string, Writes>;
+      this.words = snapshot.words;
+      this.heapAll = snapshot.heapAll;
+      this.freshConstructors = snapshot.freshConstructors;
+      this.unions = snapshot.unions;
+      this.records = snapshot.records;
+      this.functionValues = snapshot.functionValues as Set<string>;
+      this.foreignFunctionValues = snapshot.foreignFunctionValues;
+      this.constructors = snapshot.constructors;
+      this.callTargets = CallTargets.fromWorkerSnapshot(
+        functions,
+        nodes,
+        snapshot.callTargetsSites,
+        snapshot.callTargetsOpaque,
+        snapshot.callTargetsParams,
+        snapshot.callTargetsCreators,
+      );
+      return;
+    }
     this.key(HEAP_KEY);
     this.unions = new Map((types.unions ?? []).map((u) => [u.id, u]));
     this.records = new Map((types.records ?? []).map((r) => [r.id, r]));
@@ -281,6 +330,32 @@ export class ReferenceWrites {
     this.foreignFunctionValues = externalEntries !== undefined && externalEntries.size > 0;
     this.callTargets = new CallTargets(functions, this.virtualTargets, nodes, externalEntries);
     this.solve(constructors);
+  }
+
+  /** Plain-data read-only snapshot (zero closures, safe for `scr_pin`). */
+  snapshotForWorker(): ReferenceWritesSnapshot {
+    return {
+      keys: this.keys,
+      roots: this.roots,
+      fieldOwners: this.fieldOwners,
+      classes: this.classes,
+      virtualTargets: this.virtualTargets,
+      summaries: this.summaries,
+      words: this.words,
+      heapAll: this.heapAll,
+      freshConstructors: this.freshConstructors,
+      unions: this.unions,
+      records: this.records,
+      functionValues: this.functionValues,
+      foreignFunctionValues: this.foreignFunctionValues,
+      constructors: this.constructors,
+      globals: this.globals,
+      immutable: this.immutable,
+      callTargetsSites: this.callTargets.snapshotSites(),
+      callTargetsOpaque: this.callTargets.snapshotOpaque(),
+      callTargetsParams: this.callTargets.snapshotParams(),
+      callTargetsCreators: this.callTargets.snapshotCreators(),
+    };
   }
 
   /** Every direct call of a constructor in `fn` is a `super` call from a
@@ -534,6 +609,9 @@ export class ReferenceWrites {
         if (
           e.name !== "module.tdzCheck" &&
           e.name !== "threads.publish" &&
+          e.name !== "threads.pin" &&
+          e.name !== "threads.unpin" &&
+          e.name !== "threads.taskPoolAvailable" &&
           !e.name.startsWith("itable.") &&
           e.name !== "slots.get" &&
           e.name !== "slots.has" &&
@@ -1192,19 +1270,20 @@ function boxedLocals(fn: IrFunction): Set<string> {
  * position collects the targets every direct, virtual and `new` call site
  * passes, to a fixpoint. */
 class CallTargets {
-  private readonly sites = new Map<string, { caller: IrFunction; args: readonly IrExpr[] }[]>();
-  private readonly opaque = new Set<string>();
-  private readonly params = new Map<string, Set<string> | null>();
+  private sites = new Map<string, { caller: IrFunction; args: readonly IrExpr[] }[]>();
+  private opaque = new Set<string>();
+  private params = new Map<string, Set<string> | null>();
   private readonly definitions = new Map<IrFunction, Map<string, IrExpr | null>>();
   /** Functions creating each closure body. */
-  private readonly creators = new Map<string, IrFunction[]>();
+  private creators = new Map<string, IrFunction[]>();
 
   constructor(
     private readonly functions: ReadonlyMap<string, IrFunction>,
-    virtualTargets: VirtualTargets,
+    virtualTargets: VirtualTargets | null,
     private readonly nodes: IrNodeIndex | undefined,
     externalEntries?: ReadonlySet<string>,
   ) {
+    if (virtualTargets === null) return;
     if (externalEntries) for (const name of externalEntries) this.opaque.add(name);
     const site = (callee: string, caller: IrFunction, args: readonly IrExpr[]): void => {
       let list = this.sites.get(callee);
@@ -1264,6 +1343,34 @@ class CallTargets {
         }
       }
     }
+  }
+
+  snapshotSites(): ReadonlyMap<string, { caller: IrFunction; args: readonly IrExpr[] }[]> {
+    return this.sites;
+  }
+  snapshotOpaque(): ReadonlySet<string> {
+    return this.opaque;
+  }
+  snapshotParams(): ReadonlyMap<string, Set<string> | null> {
+    return this.params;
+  }
+  snapshotCreators(): ReadonlyMap<string, IrFunction[]> {
+    return this.creators;
+  }
+  static fromWorkerSnapshot(
+    functions: ReadonlyMap<string, IrFunction>,
+    nodes: IrNodeIndex | undefined,
+    sites: ReadonlyMap<string, { caller: IrFunction; args: readonly IrExpr[] }[]>,
+    opaque: ReadonlySet<string>,
+    params: ReadonlyMap<string, Set<string> | null>,
+    creators: ReadonlyMap<string, IrFunction[]>,
+  ): CallTargets {
+    const copy = new CallTargets(functions, null, nodes);
+    copy.sites = sites as Map<string, { caller: IrFunction; args: readonly IrExpr[] }[]>;
+    copy.opaque = opaque as Set<string>;
+    copy.params = params as Map<string, Set<string> | null>;
+    copy.creators = creators as Map<string, IrFunction[]>;
+    return copy;
   }
 
   of(callee: IrExpr, fn: IrFunction): readonly string[] | null {

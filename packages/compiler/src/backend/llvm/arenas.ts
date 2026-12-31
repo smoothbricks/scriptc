@@ -51,6 +51,77 @@ export function arenasRequested(): boolean {
   return process.env["SCRIPTC_ARENAS"] !== "0";
 }
 
+export interface RegionGroupsSnapshot {
+  roots: Set<Node>;
+  calls: Set<Node>;
+  drops: Map<Node, string | null>;
+  reachable: Set<string>;
+  closed: Set<Node>;
+  rootLocals: Map<Node, Set<string>>;
+  rootFunction: Map<Node, IrFunction>;
+  fresh: Set<string>;
+  leakFree: Set<string>;
+  allocates: Set<string>;
+  loan: ReadonlyMap<string, ReadonlySet<number>>;
+}
+
+/** Plain-data read-only snapshot of `ArenaPlan` omitting `groups.holders`
+ * (zero closures, safe for `scr_pin` across worker threads). */
+export interface ArenaPlanSnapshot {
+  groups: RegionGroupsSnapshot;
+  sites: RegionSites;
+  shapes: Set<string>;
+  classes: Set<string>;
+  allClosed: boolean;
+}
+
+export function snapshotArenaPlanForWorker(plan: ArenaPlan): ArenaPlanSnapshot {
+  const g = plan.groups;
+  return {
+    groups: {
+      roots: g.roots,
+      calls: g.calls,
+      drops: g.drops,
+      reachable: g.reachable,
+      closed: g.closed,
+      rootLocals: g.rootLocals,
+      rootFunction: g.rootFunction,
+      fresh: g.fresh,
+      leakFree: g.leakFree,
+      allocates: g.allocates,
+      loan: g.loan,
+    },
+    sites: plan.sites,
+    shapes: plan.shapes,
+    classes: plan.classes,
+    allClosed: plan.allClosed,
+  };
+}
+
+export function arenaPlanFromWorkerSnapshot(snap: ArenaPlanSnapshot): ArenaPlan {
+  const g = snap.groups;
+  return {
+    groups: {
+      roots: g.roots,
+      calls: g.calls,
+      drops: g.drops,
+      reachable: g.reachable,
+      closed: g.closed,
+      rootLocals: g.rootLocals,
+      rootFunction: g.rootFunction,
+      fresh: g.fresh,
+      leakFree: g.leakFree,
+      allocates: g.allocates,
+      holders: () => new Set(),
+      loan: g.loan,
+    },
+    sites: snap.sites,
+    shapes: snap.shapes,
+    classes: snap.classes,
+    allClosed: snap.allClosed,
+  };
+}
+
 export interface ArenaPlan {
   groups: RegionGroups;
   sites: RegionSites;

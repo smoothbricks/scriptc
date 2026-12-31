@@ -44,30 +44,6 @@
       "returns": "i32"
     },
     {
-      "name": "scriptcEmbedFork",
-      "symbol": "scriptc_embed_fork",
-      "params": [],
-      "returns": "i32"
-    },
-    {
-      "name": "scriptcEmbedExit",
-      "symbol": "scriptc_embed_exit",
-      "params": ["i32"],
-      "returns": "void"
-    },
-    {
-      "name": "scriptcEmbedWait",
-      "symbol": "scriptc_embed_wait",
-      "params": ["i32"],
-      "returns": "i32"
-    },
-    {
-      "name": "scriptcEmbedExited",
-      "symbol": "scriptc_embed_exited",
-      "params": [],
-      "returns": "i32"
-    },
-    {
       "name": "scriptcEmbedRuntimeDigestCopy",
       "symbol": "scriptc_embed_runtime_digest_copy",
       "params": ["mutable-bytes", "i32"],

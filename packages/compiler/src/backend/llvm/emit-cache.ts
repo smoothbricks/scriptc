@@ -27,8 +27,7 @@
  *
  * `SCRIPTC_EMIT_VERIFY=1` re-emits every cache hit fresh and asserts exact
  * byte-for-byte parity of both the emitted LLVM definition and `ChunkResult`. */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { blake3Hex } from "../../blake3.js";
 import { InternalCompilerError } from "../../errors.js";
@@ -39,8 +38,9 @@ import { typeKey } from "../../ir/ir.js";
 import { IR_VERSION } from "../../ir/serialize.js";
 import { everyExpr, everyStmt, everyStmtList, everyTypeChild } from "../../ir/traverse.js";
 import { relieveHeapPressure } from "../../heap-pressure.js";
-import type { LlEmitter } from "./emitter.js";
+import { LlEmitter, type SharedEmitContext } from "./emitter.js";
 import { decodeChunkResult, encodeChunkResult } from "./emit-journal.js";
+import { parallelWorkersAvailable, runWorkerBytes } from "./parallel-workers.js";
 import type { Int32Abi } from "./int32-abi.js";
 import type { RecordUnionLayout } from "./record-union-abi.js";
 import { resultEntryName } from "./record-results.js";
@@ -1238,8 +1238,36 @@ function decodeWorkerMissPacket(
   return out;
 }
 
-/** Emits a large batch of missed function indices on forked worker processes.
- * Returns a map from `mod.functions` index to captured `(defText, chunkBytes)`. */
+interface EmitCacheMissCtx {
+  readonly shared: SharedEmitContext;
+  readonly missIndices: readonly number[];
+  readonly starts: readonly number[];
+  readonly trackParking: boolean;
+}
+
+function emitCacheMissWorkerTask(range: number, ctx: EmitCacheMissCtx): Uint8Array {
+  const worker = LlEmitter.forkForWorker(ctx.shared);
+  const baseLocations = worker.locations;
+  const functions = ctx.shared.mod.functions;
+  const start = ctx.starts[range]!;
+  const end = ctx.starts[range + 1]!;
+  const slice: number[] = new Array(end - start);
+  const defs: string[] = new Array(end - start);
+  const chunks: Uint8Array[] = new Array(end - start);
+  for (let i = start; i < end; i++) {
+    const fnIdx = ctx.missIndices[i]!;
+    slice[i - start] = fnIdx;
+    const captured = captureSingleFunction(worker, functions[fnIdx]!, baseLocations, ctx.trackParking);
+    defs[i - start] = captured.defText;
+    chunks[i - start] = captured.chunkBytes;
+    relieveHeapPressure();
+  }
+  return encodeWorkerMissPacket(slice, defs, chunks);
+}
+
+/** Emits a large batch of missed function indices on persistent worker threads
+ * (in-memory packets, zero temp-dir disk I/O). Returns a map from
+ * `mod.functions` index to captured `(defText, chunkBytes)`. */
 function emitMissedFunctionsOnWorkers(
   emitter: LlEmitter,
   missIndices: readonly number[],
@@ -1247,11 +1275,9 @@ function emitMissedFunctionsOnWorkers(
   baseLocations: LlEmitter["locations"],
   trackParking: boolean,
 ): Map<number, { readonly defText: string; readonly chunkBytes: Uint8Array }> | null {
-  const fork = emitter.targetOptions.forkPrimitives;
-  if (fork === undefined || workers < 2 || missIndices.length === 0) return null;
+  if (!parallelWorkersAvailable() || workers < 2 || missIndices.length === 0) return null;
   const functions = emitter.mod.functions;
   const count = Math.min(workers, missIndices.length);
-  // Partition missed indices evenly by estimated emission cost.
   const costs = missIndices.map((idx) => (emitter.nodeIndex.nodeCount(functions[idx]!) ?? 0) + 22);
   let totalCost = 0;
   for (let i = 0; i < costs.length; i++) totalCost += costs[i]!;
@@ -1263,59 +1289,35 @@ function emitMissedFunctionsOnWorkers(
   }
   starts.push(missIndices.length);
   const rangeCount = starts.length - 1;
-  const dir = mkdtempSync(join(tmpdir(), "scriptc-emit-cache-"));
-  const pids: number[] = [];
+  const shared = emitter.prewarmForWorkers();
+  const ctx: EmitCacheMissCtx = { shared, missIndices, starts, trackParking };
+  const ran = runWorkerBytes(rangeCount, workers, ctx, emitCacheMissWorkerTask);
+  if (ran === null) return null;
   const results = new Map<number, { readonly defText: string; readonly chunkBytes: Uint8Array }>();
-  try {
-    for (let range = 0; range < rangeCount; range++) {
-      const slice = missIndices.slice(starts[range], starts[range + 1]);
-      const pid = fork.fork();
-      if (pid === 0) {
-        let code = 1;
-        try {
-          const defs: string[] = [];
-          const chunks: Uint8Array[] = [];
-          for (let i = 0; i < slice.length; i++) {
-            const fn = functions[slice[i]!]!;
-            const captured = captureSingleFunction(emitter, fn, baseLocations, trackParking);
-            defs.push(captured.defText);
-            chunks.push(captured.chunkBytes);
-            relieveHeapPressure();
-          }
-          writeFileSync(join(dir, `${range}.bin`), encodeWorkerMissPacket(slice, defs, chunks));
-          code = 0;
-        } catch {
-          // Parent falls back to emitting this range in-process.
+  for (let range = 0; range < rangeCount; range++) {
+    let ok = false;
+    if (ran.status[range] === 0) {
+      try {
+        const packet = decodeWorkerMissPacket(ran.buffers[range]!);
+        for (let i = 0; i < packet.length; i++) {
+          const item = packet[i]!;
+          results.set(item.fnIndex, { defText: item.defText, chunkBytes: item.chunkBytes });
         }
-        fork.exit(code);
+        ok = true;
+      } catch {
+        ok = false;
       }
-      pids.push(pid);
     }
-    for (let range = 0; range < rangeCount; range++) {
-      const pid = pids[range]!;
-      const status = pid > 0 ? fork.wait(pid) : -1;
-      if (status === 0) {
-        try {
-          const packet = decodeWorkerMissPacket(readFileSync(join(dir, `${range}.bin`)));
-          for (let i = 0; i < packet.length; i++) {
-            const item = packet[i]!;
-            results.set(item.fnIndex, { defText: item.defText, chunkBytes: item.chunkBytes });
-          }
-          continue;
-        } catch {
-          // Fall through to in-process emission for this range.
-        }
-      }
-      const slice = missIndices.slice(starts[range], starts[range + 1]);
-      for (let i = 0; i < slice.length; i++) {
-        const idx = slice[i]!;
+    if (!ok) {
+      const start = starts[range]!;
+      const end = starts[range + 1]!;
+      for (let i = start; i < end; i++) {
+        const idx = missIndices[i]!;
         results.set(idx, captureSingleFunction(emitter, functions[idx]!, baseLocations, trackParking));
       }
     }
-    return results;
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
   }
+  return results;
 }
 
 export interface EmitCacheStats {
@@ -1443,7 +1445,7 @@ export function emitFunctionsWithCache(
       !verify &&
       missIndices.length >= workerMinFns &&
       workers >= 2 &&
-      emitter.targetOptions.forkPrimitives !== undefined
+      parallelWorkersAvailable()
         ? emitMissedFunctionsOnWorkers(emitter, missIndices, workers, baseLocations, trackParking)
         : null;
     if (workerResults !== null) {

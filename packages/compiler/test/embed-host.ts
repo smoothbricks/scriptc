@@ -327,10 +327,6 @@ export class EmbedTestHost {
       },
       scriptcEmbedFactsModuleCopy: (dst: Uint8Array, length: Int32): Int32 =>
         answer(this.factsReply, dst, length),
-      scriptcEmbedFork: (): Int32 => -1,
-      scriptcEmbedExit: (_code: Int32): void => {},
-      scriptcEmbedWait: (_pid: Int32): Int32 => -1,
-      scriptcEmbedExited: (): Int32 => -1,
       scriptcEmbedRuntimeDigestCopy: (dst: Uint8Array, cap: Int32): Int32 =>
         answer(Buffer.from("0".repeat(64), "utf8"), dst, cap),
       scriptcEmbedCompilerDigestCopy: (dst: Uint8Array, cap: Int32): Int32 =>

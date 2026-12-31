@@ -1074,12 +1074,24 @@ enum {
   SCR_PUB_COMPACT = 0x200,
 };
 void scr_publish(void *root, ScrPubFn fn);
+/* Scoped read-only graph pin (scr_publish.c): walks `root` with `fn` like
+ * scr_publish, priming string hashes / ASCII flags and temporarily marking
+ * every reachable object with rc == SIZE_MAX / SCR_RC_IMMORTAL /
+ * SCR_RC_COMPACT_PUBLISHED so worker threads can read the graph concurrently
+ * without atomic RC traffic or lazy read-side mutations. Unlike scr_publish,
+ * objects are NOT made permanently immortal (RC audit / LSan keep tracking
+ * them), and scr_unpin(h) restores every logged rc and cycle-buffer state.
+ * Throws TypeError (leaving the graph unchanged) and returns NULL on refusal. */
+typedef struct ScrPinHandle ScrPinHandle;
+ScrPinHandle *scr_pin(void *root, ScrPubFn fn);
+void scr_unpin(ScrPinHandle *h);
 void scr_pub_push(ScrPub *ctx, void *v, ScrPubFn fn);
 bool scr_pub_mark(ScrPub *ctx, void *obj, bool cyc, int kind);
 void scr_pub_refuse(ScrPub *ctx, const char *message);
 void scr_pub_refuse_at(ScrPub *ctx, const char *message, const char *detail);
 void scr_pub_str_fn(void *v, ScrPub *ctx);
 void scr_pub_leaf_fn(void *v, ScrPub *ctx);
+void scr_pub_bytes_fn(void *v, ScrPub *ctx);
 void scr_pub_dyn_fn(void *v, ScrPub *ctx);
 void scr_pub_arr(void *v, ScrPub *ctx, ScrPubFn elem);
 /* Whether this walk already validated this array's slots against the element

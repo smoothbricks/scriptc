@@ -37,10 +37,7 @@
  * shapes are not special-cased: their bodies fold only when they are
  * instruction-identical, which is exactly when sharing is sound.
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { ForkPrimitives } from "./emitter.js";
+import { parallelWorkersAvailable, runWorkerBytes, runWorkerU32 } from "./parallel-workers.js";
 import { type TextPart, isFileTextPart, releaseTextParts, textOfPart } from "../../text-parts.js";
 
 type EntityKind = "function" | "global" | "type";
@@ -876,18 +873,51 @@ export function foldSymbolIdenticalBodies(
   return parts === null ? source : parts.join("");
 }
 
+interface SymCoarseKeyCtx {
+  readonly source: string;
+  readonly foldableFns: readonly Entity[];
+  readonly ranges: readonly { readonly start: number; readonly end: number }[];
+}
+
+function symCoarseKeyTask(w: number, ctx: SymCoarseKeyCtx, out: Uint32Array): void {
+  const r = ctx.ranges[w]!;
+  for (let idx = r.start; idx < r.end; idx++) {
+    out[idx] = coarseKey(ctx.source, ctx.foldableFns[idx]!);
+  }
+}
+
+interface SymRenameCtx {
+  readonly source: string;
+  readonly workSpans: readonly { readonly start: number; readonly end: number }[];
+  readonly ranges: readonly { readonly start: number; readonly end: number }[];
+  readonly renamed: ReadonlyMap<string, string>;
+}
+
+function symRenameTask(w: number, ctx: SymRenameCtx): Uint8Array {
+  const r = ctx.ranges[w]!;
+  const pieces: string[] = [];
+  for (let i = r.start; i < r.end; i++) {
+    const span = ctx.workSpans[i]!;
+    pieces.push(renameSymbols(ctx.source.slice(span.start, span.end), ctx.renamed));
+  }
+  const joined = pieces.join("");
+  const byteLen = Buffer.byteLength(joined, "utf8");
+  const out = new Uint8Array(byteLen);
+  if (byteLen > 0) Buffer.from(out.buffer, out.byteOffset, out.byteLength).write(joined, 0, "utf8");
+  return out;
+}
+
 function foldSymbolIdenticalBodiesPartsInternal(
   source: string,
   debug = false,
   identity?: ReadonlyMap<string, string>,
   addressObserved?: ReadonlySet<string>,
   descriptorTraces?: ReadonlyMap<string, string>,
-  fork?: ForkPrimitives,
   workers?: number,
   renamedOut?: Map<string, string>,
 ): string[] | null {
   if (debug) return null;
-  const parallelKeys = fork !== undefined && workers !== undefined && workers >= 2;
+  const parallelKeys = parallelWorkersAvailable() && workers !== undefined && workers >= 2;
   const entities = scanDefinitions(source, !parallelKeys);
   if (entities.length === 0) return null;
   if (parallelKeys) {
@@ -916,49 +946,14 @@ function foldSymbolIdenticalBodiesPartsInternal(
       }
       if (rStart < foldableFns.length) ranges.push({ start: rStart, end: foldableFns.length });
       if (ranges.length >= 2) {
-        const kDir = mkdtempSync(join(tmpdir(), "scriptc-symkey-"));
-        try {
-          const pids: number[] = [];
-          let failed = false;
-          for (let w = 0; w < ranges.length; w++) {
-            const r = ranges[w]!;
-            const outFile = join(kDir, `k${w}.bin`);
-            const pid = fork!.fork();
-            if (pid < 0) {
-              failed = true;
-              break;
-            }
-            if (pid === 0) {
-              try {
-                const local = new Uint32Array(r.end - r.start);
-                for (let idx = r.start; idx < r.end; idx++) {
-                  local[idx - r.start] = coarseKey(source, foldableFns[idx]!);
-                }
-                writeFileSync(outFile, new Uint8Array(local.buffer, local.byteOffset, local.byteLength));
-                fork!.exit(0);
-              } catch {
-                fork!.exit(1);
-              }
-            }
-            pids.push(pid);
+        const keysOut = new Uint32Array(foldableFns.length);
+        const ctx: SymCoarseKeyCtx = { source, foldableFns, ranges };
+        const ok = runWorkerU32(ranges.length, kwCount, ctx, keysOut, symCoarseKeyTask);
+        if (ok === true) {
+          for (let idx = 0; idx < foldableFns.length; idx++) {
+            foldableFns[idx]!.key = keysOut[idx]!;
           }
-          let allOk = !failed;
-          for (const pid of pids) {
-            if (fork!.wait(pid) !== 0) allOk = false;
-          }
-          if (allOk) {
-            for (let w = 0; w < ranges.length; w++) {
-              const r = ranges[w]!;
-              const raw = readFileSync(join(kDir, `k${w}.bin`));
-              const view = new Uint32Array(raw.buffer, raw.byteOffset, raw.byteLength >>> 2);
-              for (let idx = r.start; idx < r.end; idx++) {
-                foldableFns[idx]!.key = view[idx - r.start]!;
-              }
-            }
-            keysDone = true;
-          }
-        } finally {
-          rmSync(kDir, { recursive: true, force: true });
+          keysDone = true;
         }
       }
     }
@@ -1097,7 +1092,7 @@ function foldSymbolIdenticalBodiesPartsInternal(
   }
   if (at < source.length) keptSpans.push({ start: at, end: source.length });
   const useWorkers =
-    fork !== undefined && workers !== undefined && workers >= 2 && source.length >= 4 * 1024 * 1024;
+    parallelWorkersAvailable() && workers !== undefined && workers >= 2 && source.length >= 4 * 1024 * 1024;
   if (!useWorkers) {
     const outParts: string[] = [];
     for (const span of keptSpans)
@@ -1140,54 +1135,28 @@ function foldSymbolIdenticalBodiesPartsInternal(
     ranges.push({ start: rStart, end: rEnd });
     rStart = rEnd;
   }
-  const dir = mkdtempSync(join(tmpdir(), "scriptc-symfold-"));
+  const renameCtx: SymRenameCtx = { source, workSpans, ranges, renamed };
+  const ran = runWorkerBytes(ranges.length, wCount, renameCtx, symRenameTask);
+  if (ran === null) {
+    const outParts: string[] = [];
+    for (const span of workSpans)
+      outParts.push(renameSymbols(source.slice(span.start, span.end), renamed));
+    return outParts;
+  }
   const outParts: string[] = new Array(ranges.length);
-  try {
-    const pids: number[] = [];
-    for (let w = 0; w < ranges.length; w++) {
+  for (let w = 0; w < ranges.length; w++) {
+    if (ran.status[w] === 0) {
+      const raw = ran.buffers[w]!;
+      outParts[w] = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString("utf8");
+    } else {
       const { start, end } = ranges[w]!;
-      const pid = fork.fork();
-      if (pid === 0) {
-        let code = 1;
-        try {
-          const pieces: string[] = [];
-          for (let i = start; i < end; i++) {
-            const span = workSpans[i]!;
-            pieces.push(renameSymbols(source.slice(span.start, span.end), renamed));
-          }
-          writeFileSync(join(dir, `${w}.ll`), pieces.join(""));
-          code = 0;
-        } catch {
-          // Parent falls back for this range.
-        }
-        fork.exit(code);
+      const pieces: string[] = [];
+      for (let i = start; i < end; i++) {
+        const span = workSpans[i]!;
+        pieces.push(renameSymbols(source.slice(span.start, span.end), renamed));
       }
-      pids.push(pid);
+      outParts[w] = pieces.join("");
     }
-    for (let w = 0; w < ranges.length; w++) {
-      const pid = pids[w]!;
-      const status = pid > 0 ? fork.wait(pid) : -1;
-      let ok = false;
-      if (status === 0) {
-        try {
-          outParts[w] = readFileSync(join(dir, `${w}.ll`), "utf8");
-          ok = true;
-        } catch {
-          ok = false;
-        }
-      }
-      if (!ok) {
-        const { start, end } = ranges[w]!;
-        const pieces: string[] = [];
-        for (let i = start; i < end; i++) {
-          const span = workSpans[i]!;
-          pieces.push(renameSymbols(source.slice(span.start, span.end), renamed));
-        }
-        outParts[w] = pieces.join("");
-      }
-    }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
   }
   return outParts;
 }
@@ -1200,7 +1169,6 @@ export function foldSymbolIdenticalBodyParts(
   identity?: ReadonlyMap<string, string>,
   addressObserved?: ReadonlySet<string>,
   descriptorTraces?: ReadonlyMap<string, string>,
-  fork?: ForkPrimitives,
   workers?: number,
   renamedOut?: Map<string, string>,
 ): TextPart[] {
@@ -1222,7 +1190,6 @@ export function foldSymbolIdenticalBodyParts(
     identity,
     addressObserved,
     descriptorTraces,
-    fork,
     workers,
     renamedOut,
   );

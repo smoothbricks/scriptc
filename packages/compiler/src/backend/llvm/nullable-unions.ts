@@ -171,11 +171,11 @@ export function isPayloadTag(nullable: PointerUnion, tag: number): boolean {
  * pure function of the module, so serialized-IR and in-memory emission
  * agree. */
 export class NullableUnions {
-  private readonly byId = new Map<string, PointerUnion>();
+  private byId = new Map<string, PointerUnion>();
   /** Tagged record shapes (arms of a shape union) by their module-wide
    * shape number (2 and up: 0 and 1 are the unit encodings' pseudo
    * numbers, never stored). */
-  private readonly shapeNumbers = new Map<string, number>();
+  private shapeNumbers = new Map<string, number>();
   /** NULL-skipping retain wrappers requested so far: symbol → inner retain
    * call target. The emitter defines each once. */
   readonly retainWrappers = new Map<string, string>();
@@ -186,25 +186,25 @@ export class NullableUnions {
    * function check traps the mismatch, so the box uses an emitted thunk. */
   readonly releaseWrappers = new Map<string, string>();
   /** Some nullable union encodes `null` with NULLABLE_NULL. */
-  readonly usesNullSentinel: boolean = false;
+  usesNullSentinel: boolean = false;
   /** The classes whose instances a value of the NULLABLE_NULL sentinel
    * stands for: the reference arm of a two-unit-arm nullable union
    * (`C | null | undefined`), whose values reach the arm's own retain and
    * release entry points as the sentinel, never as an instance. A class with
    * a lifetime region has no header word to test immortality in, so its
    * bodies must skip the sentinel explicitly. */
-  private readonly sentinelClasses = new Set<string>();
+  private sentinelClasses = new Set<string>();
   /** Some Map or Set is keyed by a string-key union (stringKey): the
    * module defines the two key strings its unit arms are stored as
    * (string-union-keys.ts). */
-  readonly usesUnitKeys: boolean;
+  usesUnitKeys: boolean;
   /** The shape union whose release and trace helpers each shape union
    * uses: the first one over the same record arms; likewise for class
    * unions over the same classes. */
-  private readonly helperOwners = new Map<string, string>();
+  private helperOwners = new Map<string, string>();
   /** The standalone classes that are arms of a class union, which keep
    * their class id in their header only for that (taggedClasses). */
-  private readonly tagged = new Set<string>();
+  private tagged = new Set<string>();
 
   /** `shapes`: allow shape and class unions (debug builds keep boxes,
    * whose debug-info layouts describe every arm). `classIds`: the target
@@ -212,12 +212,16 @@ export class NullableUnions {
    * unions read their arm from. `kept`: unions that stay boxes whatever
    * their arms (LlvmTargetOptions.boxedUnions). */
   constructor(
-    mod: IrModule,
+    mod: IrModule | null,
     shapes = true,
     nodes?: IrNodeIndex,
     classIds = true,
     kept: ReadonlySet<string> = new Set(),
   ) {
+    if (mod === null) {
+      this.usesUnitKeys = false;
+      return;
+    }
     const emitted = new Set<string>();
     for (const cls of mod.classes ?? []) if (!cls.runtime) emitted.add(cls.name);
     const records = new Set<string>();
@@ -273,6 +277,20 @@ export class NullableUnions {
       owners.set(key, owner);
       this.helperOwners.set(nullable.unionId, owner);
     }
+  }
+
+  /** Lightweight per-worker clone sharing all immutable lookup tables by
+   * reference, with fresh empty `retainWrappers` and `releaseWrappers`. */
+  cloneForWorker(): NullableUnions {
+    const copy = new NullableUnions(null);
+    copy.byId = this.byId;
+    copy.shapeNumbers = this.shapeNumbers;
+    copy.usesNullSentinel = this.usesNullSentinel;
+    copy.sentinelClasses = this.sentinelClasses;
+    copy.usesUnitKeys = this.usesUnitKeys;
+    copy.helperOwners = this.helperOwners;
+    copy.tagged = this.tagged;
+    return copy;
   }
 
   /** Standalone classes (no base, no subclass) that are arms of a class

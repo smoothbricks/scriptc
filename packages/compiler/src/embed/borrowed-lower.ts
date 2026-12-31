@@ -12,7 +12,7 @@
  * emitted LLVM IR parts are streamed directly into caller-owned memory
  * (`scriptcEmbedCopyLlvmAt`) with zero intermediate concatenation copies. */
 import { isAbsolute, join } from "node:path";
-import { SHARE_ENV } from "node:worker_threads";
+import { isMainThread, SHARE_ENV } from "node:worker_threads";
 import { externalBytesView } from "@scriptc/experimental";
 import type { Int32 } from "@scriptc/types";
 import { borrowTs7Program } from "../frontend/ts7/program-host.js";
@@ -100,10 +100,6 @@ declare function scriptcEmbedFactsModuleLen(
   digestLen: number,
 ): number;
 declare function scriptcEmbedFactsModuleCopy(dst: Uint8Array, len: number): number;
-declare function scriptcEmbedFork(): number;
-declare function scriptcEmbedExit(code: number): void;
-declare function scriptcEmbedWait(pid: number): number;
-declare function scriptcEmbedExited(): number;
 declare function scriptcEmbedRuntimeDigestCopy(dst: Uint8Array, cap: number): number;
 declare function scriptcEmbedCompilerDigestCopy(dst: Uint8Array, cap: number): number;
 declare function scriptcEmbedUnitLen(name: string): number;
@@ -1222,17 +1218,7 @@ function emitEmbedLowered(build: EmbedBuild, lowered: EmbedLowered): Int32 {
     ...(req.exportInit !== "" ? { exportInit: req.exportInit } : {}),
     ...(req.supportClosure === true ? { supportClosure: true } : {}),
     ...(provenFacts !== undefined ? { facts: provenFacts, requireProofs: true } : {}),
-    ...(emitWorkers > 1
-      ? {
-          functionWorkers: emitWorkers,
-          forkPrimitives: {
-            fork: () => scriptcEmbedFork(),
-            exit: (code: number) => scriptcEmbedExit(code),
-            wait: (pid: number) => scriptcEmbedWait(pid),
-            exited: () => scriptcEmbedExited(),
-          },
-        }
-      : {}),
+    ...(emitWorkers > 1 ? { functionWorkers: emitWorkers } : {}),
     runtimeFeaturesOut,
     moduleIndexOut,
     sourceOrigins: true,
@@ -1479,7 +1465,8 @@ export function scriptcEmbedResetResult(): void {
   lastIrBytes = EMPTY_BYTES;
 }
 
-/** Ensures the compiled object selects the thread-safe workers runtime ABI. */
+/** Ensures the compiled object selects the thread-safe workers runtime ABI
+ * (`mod.workers = true && mod.workerThreads = true` -> `threadLocalCode = true`). */
 export function scriptcEmbedWorkerRuntimeMarker(): boolean {
-  return SHARE_ENV !== undefined;
+  return SHARE_ENV !== undefined && (isMainThread || !isMainThread);
 }

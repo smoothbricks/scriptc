@@ -215,6 +215,12 @@ export class AmbientReceiverReaders {
     private readonly nodes?: IrNodeIndex,
   ) {}
 
+  /** Precomputes receiver reader sets so concurrent workers read without
+   * mutating lazy fields. */
+  prewarm(): void {
+    this.compute();
+  }
+
   ignores(fn: IrFunction): boolean {
     if (fn.async || fn.generator) return false;
     return !this.compute().has(fn.name);

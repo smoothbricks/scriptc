@@ -52,6 +52,8 @@ export const BASE_RUNTIME_SOURCES = [
   "scr_slots.c",
   // Parallel loops (@scriptc/experimental); it links only into programs that call them.
   "scr_parallel.c",
+  // Persistent MPMC script-capable worker pool (@scriptc/threads).
+  "scr_task_pool.c",
   "scr_alloc.c",
   // crypto.getCipherInfo's table; it links only into programs that call it.
   "scr_cipher_info.c",

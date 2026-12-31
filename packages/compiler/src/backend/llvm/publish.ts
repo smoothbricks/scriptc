@@ -121,6 +121,8 @@ const RUNTIME_WALKERS = {
   dyn: "@scr_pub_dyn_fn",
 } as const;
 
+export type PublishMode = "publish" | "pin";
+
 export class PublishWalkers {
   private readonly walkers = new Map<string, string | null>();
   private readonly defsOut: string[] = [];
@@ -132,13 +134,23 @@ export class PublishWalkers {
    * emitter recorded, and answers its name. */
   replayHelper(op: string, args: readonly unknown[]): string {
     if (op === "publish.walker")
-      return this.walker(args[0] as IrType, args[1] as string, args[2] as SrcLoc)!;
+      return this.walker(args[0] as IrType, args[1] as string, args[2] as SrcLoc, "publish")!;
+    if (op === "publish.pinWalker")
+      return this.walker(args[0] as IrType, args[1] as string, args[2] as SrcLoc, "pin")!;
     return this.refusal(args[0] as string, args[1] as string);
   }
 
   /** The definitions emitted so far (module-level LLVM text). */
   defs(): string[] {
     return this.defsOut;
+  }
+
+  /** The pin-mode walker symbol for `t` (pins ScrBytes rather than refusing
+   * them), recorded in the chunk journal when chunk-emitting. */
+  pinWalker(t: IrType, path: string, loc: SrcLoc): string | null {
+    const fn = this.walker(t, path, loc, "pin");
+    if (fn !== null) this.host.journalUsed?.(fn, "publish.pinWalker", [t, path, loc]);
+    return fn;
   }
 
   /** Lines publishing the value `v` (an LLVM ptr of static type `t`), or
@@ -150,7 +162,7 @@ export class PublishWalkers {
       this.host.declare(`declare void @scr_publish_refuse(ptr)`);
       return [`  call void @scr_publish_refuse(ptr ${this.host.cstr(refusalMessage(root))})`];
     }
-    const fn = this.walker(t, "the published value", loc);
+    const fn = this.walker(t, "the published value", loc, "publish");
     if (fn === null) return [];
     this.host.journalUsed?.(fn, "publish.walker", [t, "the published value", loc]);
     this.host.declare(`declare void @scr_publish(ptr, ptr)`);
@@ -158,9 +170,9 @@ export class PublishWalkers {
   }
 
   /** The walker symbol for values of type `t` (null: nothing to walk). */
-  walker(t: IrType, path: string, loc: SrcLoc): string | null {
+  walker(t: IrType, path: string, loc: SrcLoc, mode: PublishMode = "publish"): string | null {
     const arm = this.host.nullableArm(t);
-    if (arm !== null) return this.walker(arm, path, loc);
+    if (arm !== null) return this.walker(arm, path, loc, mode);
     switch (t.kind) {
       case "f64":
       case "bool":
@@ -175,6 +187,12 @@ export class PublishWalkers {
         this.host.declare(`declare void ${sym}(ptr, ptr)`);
         return sym;
       }
+      case "bytes":
+        if (mode === "pin") {
+          this.host.declare(`declare void @scr_pub_bytes_fn(ptr, ptr)`);
+          return "@scr_pub_bytes_fn";
+        }
+        return this.refusal(refusalMessage(t), `${typeKey(t)} at ${path}`);
       case "object":
       case "record":
       case "array":
@@ -185,13 +203,17 @@ export class PublishWalkers {
       default:
         return this.refusal(refusalMessage(t), `${typeKey(t)} at ${path}`);
     }
-    const key = typeKey(t);
+    const baseKey = typeKey(t);
+    const key = mode === "pin" ? `pin:${baseKey}` : baseKey;
     const known = this.walkers.get(key);
     if (known !== undefined) return known;
-    const sym = `@${this.host.contentSymbol("sc_pub_", `walker:${key}`)}`;
+    const sym = `@${this.host.contentSymbol(
+      mode === "pin" ? "sc_pin_" : "sc_pub_",
+      mode === "pin" ? `pin:${baseKey}` : `walker:${baseKey}`,
+    )}`;
     this.walkers.set(key, sym);
-    this.host.journalOpened?.("publish.walker");
-    const body = this.body(t, sym, path, loc);
+    this.host.journalOpened?.(mode === "pin" ? "publish.pinWalker" : "publish.walker");
+    const body = this.body(t, sym, path, loc, mode);
     this.defsOut.push(...body, ``);
     this.host.journalBuilt?.();
     return sym;
@@ -302,12 +324,18 @@ export class PublishWalkers {
   }
 
   /** `define` lines for the walker `sym` of `t`. */
-  private body(t: IrType, sym: string, path: string, loc: SrcLoc): string[] {
+  private body(
+    t: IrType,
+    sym: string,
+    path: string,
+    loc: SrcLoc,
+    mode: PublishMode,
+  ): string[] {
     this.declareRuntime();
-    const head = `define internal void ${sym}(ptr %o, ptr %ctx) ${FN_ATTRS} { ; publish ${llvmComment(typeKey(t))}`;
+    const head = `define internal void ${sym}(ptr %o, ptr %ctx) ${FN_ATTRS} { ; ${mode} ${llvmComment(typeKey(t))}`;
     switch (t.kind) {
       case "array": {
-        const walker = this.walker(t.elem, `${path}[element]`, loc);
+        const walker = this.walker(t.elem, `${path}[element]`, loc, mode);
         if (scalarRefusal(t.elem)) throw new LlvmUnsupportedError(`publish of ${typeKey(t)}`, loc);
         const checked = this.checkedArrayBody(t.elem, walker, sym);
         if (checked !== null) return [head, checked, `}`];
@@ -323,8 +351,8 @@ export class PublishWalkers {
       case "map":
       case "set": {
         const keyType = t.kind === "map" ? t.key : t.elem;
-        const k = this.walker(keyType, `${path}[key]`, loc);
-        const v = t.kind === "map" ? this.walker(t.value, `${path}[value]`, loc) : null;
+        const k = this.walker(keyType, `${path}[key]`, loc, mode);
+        const v = t.kind === "map" ? this.walker(t.value, `${path}[value]`, loc, mode) : null;
         if (scalarRefusal(keyType) || (t.kind === "map" && scalarRefusal(t.value)))
           throw new LlvmUnsupportedError(`publish of ${typeKey(t)}`, loc);
         this.host.declare(`declare void @scr_pub_map(ptr, ptr, ptr, ptr)`);
@@ -341,7 +369,7 @@ export class PublishWalkers {
         if (!def) throw new LlvmUnsupportedError(`publish of an unknown union ${t.unionId}`, loc);
         const arms = def.arms.map((arm, tag) => ({
           tag,
-          fn: this.walker(arm, `${path} (as ${typeKey(arm)})`, loc),
+          fn: this.walker(arm, `${path} (as ${typeKey(arm)})`, loc, mode),
         }));
         // Union arms are boxed pointers or plain scalars; a date arm would
         // hold time-value bits that no walker may push.
@@ -433,6 +461,7 @@ export class PublishWalkers {
           members,
           path,
           loc,
+          mode,
           false,
           false,
           undefined,
@@ -440,7 +469,7 @@ export class PublishWalkers {
         );
       }
       case "object":
-        return this.classBody(t.className, head, path, loc);
+        return this.classBody(t.className, head, path, loc, mode);
       default:
         throw new LlvmUnsupportedError(`publish of ${typeKey(t)}`, loc);
     }
@@ -448,15 +477,27 @@ export class PublishWalkers {
 
   /** A class walker: the class itself, or a dispatch over every class of
    * its subtree when it belongs to a hierarchy. */
-  private classBody(className: string, head: string, path: string, loc: SrcLoc): string[] {
+  private classBody(
+    className: string,
+    head: string,
+    path: string,
+    loc: SrcLoc,
+    mode: PublishMode,
+  ): string[] {
     const info = this.host.classInfo(className);
-    if (!info.hierarchy) return this.concreteClassBody(info, head, path, loc);
+    if (!info.hierarchy) return this.concreteClassBody(info, head, path, loc, mode);
     const members = this.host.classesInInterval(info.pre, info.post);
     const cases = members.map((name) => {
       const sub = this.host.classInfo(name);
-      const sym = `@${this.host.contentSymbol("sc_pub_", `class:${name}`)}`;
-      const subHead = `define internal void ${sym}(ptr %o, ptr %ctx) ${FN_ATTRS} { ; publish class ${llvmComment(name)}`;
-      this.defsOut.push(...this.concreteClassBody(sub, subHead, `${path} (a ${name})`, loc), ``);
+      const sym = `@${this.host.contentSymbol(
+        mode === "pin" ? "sc_pin_" : "sc_pub_",
+        mode === "pin" ? `pin-class:${name}` : `class:${name}`,
+      )}`;
+      const subHead = `define internal void ${sym}(ptr %o, ptr %ctx) ${FN_ATTRS} { ; ${mode} class ${llvmComment(name)}`;
+      this.defsOut.push(
+        ...this.concreteClassBody(sub, subHead, `${path} (a ${name})`, loc, mode),
+        ``,
+      );
       return { pre: sub.pre, sym, name };
     });
     const lines = [
@@ -498,6 +539,7 @@ export class PublishWalkers {
     head: string,
     path: string,
     loc: SrcLoc,
+    mode: PublishMode,
   ): string[] {
     if (info.runtimeRooted) {
       const refuse = this.refusal(
@@ -515,6 +557,7 @@ export class PublishWalkers {
       info.fields,
       path,
       loc,
+      mode,
       info.idInRc,
       info.compact,
       info.tail,
@@ -674,6 +717,7 @@ export class PublishWalkers {
     members: PublishClassInfo["fields"],
     path: string,
     loc: SrcLoc,
+    mode: PublishMode,
     classId = false,
     compact = false,
     tail?: PublishClassInfo["tail"],
@@ -697,7 +741,7 @@ export class PublishWalkers {
     lines.push(...this.markLines(traced, PUB_KIND_OBJECT, classId, compact), `walk:`);
     let n = 0;
     for (const member of members) {
-      const fn = this.walker(member.type, `${path}.${member.name}`, loc);
+      const fn = this.walker(member.type, `${path}.${member.name}`, loc, mode);
       if (fn === null) continue;
       if (scalarRefusal(member.type)) {
         // A scalar field (a date) always holds a value: refuse.
@@ -719,7 +763,7 @@ export class PublishWalkers {
       n++;
     }
     const tailFn =
-      tail === undefined ? null : this.walker(tail.elem, `${path}.${tail.name}[]`, loc);
+      tail === undefined ? null : this.walker(tail.elem, `${path}.${tail.name}[]`, loc, mode);
     if (tail !== undefined && tailFn !== null) {
       // Each element of an inline array field, as a 32-bit reference.
       lines.push(

@@ -634,8 +634,14 @@ export function computeMayThrow(
           // Error (SC2020): the call leaves an exception pending, which the
           // emitter tests for right after it.
           if (rec.name === "console.trace") f.throws = true;
-          // publish() throws on an unpublishable dyn value.
-          if (rec.name === "threads.publish") f.throws = true;
+          // publish() / pinGraph() / runParallel*() throw on an unpublishable value.
+          if (
+            rec.name === "threads.publish" ||
+            rec.name === "threads.pin" ||
+            rec.name === "threads.runParallelBytes" ||
+            rec.name === "threads.runParallelU32"
+          )
+            f.throws = true;
           // An InternTable array key longer than a table accepts.
           if (
             (rec.name === "itable.find" || rec.name === "itable.insert") &&

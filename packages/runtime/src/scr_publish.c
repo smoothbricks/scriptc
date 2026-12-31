@@ -211,6 +211,15 @@ void scr_pub_str_fn(void *v, ScrPub *ctx) {
 /* Objects without references (bigints): only the count. */
 void scr_pub_leaf_fn(void *v, ScrPub *ctx) { (void)scr_pub_mark(ctx, v, false, SCR_PUB_KIND_LEAF); }
 
+/* Typed arrays / Buffer (used by scr_pin; scr_publish refuses bytes). */
+void scr_pub_bytes_fn(void *v, ScrPub *ctx) {
+  ScrBytes *b = v;
+  if (!b || b->rc == SIZE_MAX || ctx->refusal) return;
+  if (!scr_pub_mark(ctx, b, false, SCR_PUB_KIND_LEAF)) return;
+  if (b->backing) scr_pub_push(ctx, b->backing, scr_pub_bytes_fn);
+  if (b->properties) scr_pub_push(ctx, b->properties, scr_pub_dyn_fn);
+}
+
 static void scr_pub_slot(ScrPub *ctx, uint64_t slot, ScrPubFn fn) {
   void *p = (void *)(uintptr_t)slot;
   if (fn) scr_pub_push(ctx, p, fn);
@@ -314,7 +323,9 @@ void scr_pub_arr(void *v, ScrPub *ctx, ScrPubFn elem) {
     scr_pub_cref_elems(a, ctx, elem);
     return;
   }
-  ScrPubFn fn = a->elem == SCR_ELEM_STR ? scr_pub_str_fn : a->elem == SCR_ELEM_REF ? elem : NULL;
+  ScrPubFn fn = a->elem == SCR_ELEM_STR ? scr_pub_str_fn
+      : (a->elem == SCR_ELEM_REF || a->elem == SCR_ELEM_ARR || a->elem == SCR_ELEM_BYTES) ? elem
+      : NULL;
   if (!fn) return;
   /* String and reference elements have 8-byte slots. */
   size_t dense = a->len < a->cap ? a->len : a->cap;
@@ -507,6 +518,147 @@ static bool scr_pub_keep_ok(size_t bytes) {
   return true;
 }
 
+/* Restores every logged rc word in reverse order (so `big` pops LIFO).
+ * When `in_place` is true (immediate refusal rollback before scr_cyc_pub_fill),
+ * cycle candidates return to their exact prior buffer slots and scr_cyc_pub_fill
+ * closes any remaining holes. When `in_place` is false (scr_unpin, after
+ * scr_cyc_pub_fill already compacted the buffers and other allocations may have
+ * run), cycle collection is suspended across the restore and each previously
+ * buffered candidate is safely re-buffered via scr_cyc_on_release. */
+static void scr_pub_rollback(const ScrPubLog *log, size_t logged, const size_t *big, size_t nbig,
+                             bool taken, bool in_place) {
+  if (!in_place) scr_cyc_suspend();
+  for (size_t i = logged; i-- > 0;) {
+    const ScrPubLog *e = &log[i];
+    void *obj = scr_pub_log_obj(e);
+    uint32_t buf = e->buf & ~SCR_PUB_LOG_COUNT;
+    if (e->buf & SCR_PUB_LOG_COUNT) {
+      SCR_RC_COUNT(obj) = (ScrRcCount)e->rc;
+    } else {
+      size_t rc = e->rc;
+#if SIZE_MAX > UINT32_MAX
+      if (e->rc == SCR_PUB_RC_LIFETIME) rc = (size_t)1 << 63;
+      else if (e->rc == SCR_PUB_RC_BIG) rc = big[--nbig];
+#else
+      (void)big;
+      (void)nbig;
+#endif
+      *(size_t *)obj = rc;
+    }
+    if (buf) {
+      if (in_place) scr_cyc_pub_restore(obj, buf - 1);
+      else scr_cyc_on_release(obj);
+    }
+  }
+  if (in_place) {
+    if (taken) scr_cyc_pub_fill();
+  } else {
+    scr_cyc_resume();
+  }
+}
+
+struct ScrPinHandle {
+  ScrPubLog *log;
+  size_t logged;
+  size_t *big;
+  size_t nbig;
+  size_t taken;
+};
+
+static ScrPinHandle scr_pin_empty = {NULL, 0, NULL, 0, 0};
+
+ScrPinHandle *scr_pin(void *root, ScrPubFn fn) {
+  if (!root || !fn || SCR_RC_PUBLISHED(root)) return &scr_pin_empty;
+  ScrPub ctx;
+  if (scr_pub_keep.stack) {
+    ctx.stack = scr_pub_keep.stack;
+    ctx.cap = scr_pub_keep.cap;
+    scr_pub_keep.stack = NULL;
+  } else {
+    ctx.stack = ctx.stack_inline;
+    ctx.cap = SCR_PUB_INLINE;
+  }
+  ctx.len = 0;
+  ctx.log = ctx.log_inline;
+  ctx.log_cap = SCR_PUB_INLINE;
+  ctx.logged = 0;
+  ctx.big = NULL;
+  ctx.nbig = ctx.big_cap = 0;
+#ifdef SCR_RC_AUDIT
+  ctx.kinds = NULL;
+  ctx.kinds_cap = 0;
+#endif
+  ctx.taken = 0;
+  ctx.dyns = 0;
+  ctx.refusal = NULL;
+  ctx.validated = NULL;
+  ctx.nvalidated = ctx.validated_cap = 0;
+
+  scr_pub_push(&ctx, root, fn);
+  while (ctx.len > 0 && !ctx.refusal) {
+    ctx.len--;
+    ctx.stack[ctx.len].fn(ctx.stack[ctx.len].v, &ctx);
+  }
+
+  ScrPinHandle *out = NULL;
+  if (ctx.refusal) {
+    scr_pub_rollback(ctx.log, ctx.logged, ctx.big, ctx.nbig, ctx.taken != 0, true);
+    if (ctx.log != ctx.log_inline) free(ctx.log);
+    free(ctx.big);
+    scr_throw_error_msg(SCR_ERR_TYPE, ctx.refusal, strlen(ctx.refusal));
+  } else {
+    if (ctx.taken) scr_cyc_pub_fill();
+    if (ctx.dyns) {
+      for (size_t i = 0; i < ctx.logged; i++) {
+        if (ctx.log[i].obj & SCR_PUB_DYN) {
+          ScrDyn *d = scr_pub_log_obj(&ctx.log[i]);
+          /* Move off thread-local hidden layouts before sharing with workers. */
+          if (d->kind == SCR_DYN_OBJ) scr_dyn_to_dictionary(d);
+        }
+      }
+    }
+    if (ctx.logged == 0) {
+      if (ctx.log != ctx.log_inline) free(ctx.log);
+      free(ctx.big);
+      out = &scr_pin_empty;
+    } else {
+      out = malloc(sizeof *out);
+      if (!out) scr_trap("scriptc: out of memory\n");
+      if (ctx.log == ctx.log_inline) {
+        out->log = malloc(ctx.logged * sizeof *out->log);
+        if (!out->log) scr_trap("scriptc: out of memory\n");
+        memcpy(out->log, ctx.log, ctx.logged * sizeof *out->log);
+      } else {
+        out->log = ctx.log;
+      }
+      out->logged = ctx.logged;
+      out->big = ctx.big;
+      out->nbig = ctx.nbig;
+      out->taken = ctx.taken;
+    }
+  }
+
+  if (ctx.stack != ctx.stack_inline) {
+    if (!scr_pub_keep.stack && scr_pub_keep_ok(ctx.cap * sizeof *ctx.stack)) {
+      scr_pub_keep.stack = ctx.stack;
+      scr_pub_keep.cap = ctx.cap;
+    } else free(ctx.stack);
+  }
+  free(ctx.validated);
+#ifdef SCR_RC_AUDIT
+  free(ctx.kinds);
+#endif
+  return out;
+}
+
+void scr_unpin(ScrPinHandle *h) {
+  if (!h || h == &scr_pin_empty) return;
+  scr_pub_rollback(h->log, h->logged, h->big, h->nbig, h->taken != 0, false);
+  free(h->log);
+  free(h->big);
+  free(h);
+}
+
 void scr_publish(void *root, ScrPubFn fn) {
   if (!root || SCR_RC_PUBLISHED(root)) return;
   ScrPub ctx;
@@ -552,23 +704,7 @@ void scr_publish(void *root, ScrPubFn fn) {
     ctx.stack[ctx.len].fn(ctx.stack[ctx.len].v, &ctx);
   }
   if (ctx.refusal) {
-    for (size_t i = ctx.logged; i-- > 0;) {
-      const ScrPubLog *e = &ctx.log[i];
-      void *obj = scr_pub_log_obj(e);
-      uint32_t buf = e->buf & ~SCR_PUB_LOG_COUNT;
-      if (e->buf & SCR_PUB_LOG_COUNT) {
-        SCR_RC_COUNT(obj) = (ScrRcCount)e->rc;
-      } else {
-        size_t rc = e->rc;
-#if SIZE_MAX > UINT32_MAX
-        if (e->rc == SCR_PUB_RC_LIFETIME) rc = (size_t)1 << 63;
-        else if (e->rc == SCR_PUB_RC_BIG) rc = ctx.big[--ctx.nbig];
-#endif
-        *(size_t *)obj = rc;
-      }
-      if (buf) scr_cyc_pub_restore(obj, buf - 1);
-    }
-    if (ctx.taken) scr_cyc_pub_fill();
+    scr_pub_rollback(ctx.log, ctx.logged, ctx.big, ctx.nbig, ctx.taken != 0, true);
     scr_throw_error_msg(SCR_ERR_TYPE, ctx.refusal, strlen(ctx.refusal));
   } else {
     if (trace) t1 = scr_hrtime_ns();

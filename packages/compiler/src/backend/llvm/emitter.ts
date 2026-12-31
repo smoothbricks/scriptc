@@ -5,7 +5,12 @@ import type { FunctionLayout } from "./function-layout.js";
 import type { CompilationTiming } from "../../timing.js";
 import { bytesOfText, releaseTextParts, type TextPart, textOfPart } from "../../text-parts.js";
 import { relieveHeapPressure } from "../../heap-pressure.js";
-import { analyzeFrameEscapes, type FrameEscapes } from "./frame-escapes.js";
+import {
+  analyzeFrameEscapes,
+  frameEscapesFromSnapshot,
+  type FrameEscapes,
+  type FrameEscapesSnapshot,
+} from "./frame-escapes.js";
 import { wasmBoundsChecks } from "./wasm-modules.js";
 import { emitJsBoxedSelfAdd, emitJsMovedSelfAdd, jsImmediates, jsTruthy } from "./jsval.js";
 import { JsIcSites } from "../../ir/js-ic.js";
@@ -139,7 +144,11 @@ import {
   everyStmtChild,
   everyStmtList,
 } from "../../ir/traverse.js";
-import { SourceLocations, type SourcePosition } from "../source-locations.js";
+import {
+  SourceLocations,
+  type SourceLocationsSnapshot,
+  type SourcePosition,
+} from "../source-locations.js";
 import { NEVER_THROW_LIB_FNS } from "../../ir/builtin-never-throw.js";
 import {
   INT32_RANGE,
@@ -274,7 +283,11 @@ import {
   storeInlineUnion,
   unionBoxBits,
 } from "./inline-unions.js";
-import { OptionalArrayReads, type LocalArrayRead } from "./local-array-reads.js";
+import {
+  OptionalArrayReads,
+  type ArrayReadShape,
+  type LocalArrayRead,
+} from "./local-array-reads.js";
 import { borrowsCheckedNarrow, CheckedNarrows } from "./checked-narrows.js";
 import {
   emitDenseArraySet,
@@ -296,9 +309,9 @@ import {
 } from "../../ir/node-index.js";
 import { lastUseRead, returnMoveReads } from "./local-extents.js";
 import { findReboundParameters } from "./rebound-parameters.js";
-import { ReferenceEffects } from "./reference-effects.js";
-import { ReferenceWrites, type Writes } from "./reference-writes.js";
-import { LlvmDebugInfo } from "./debug-info.js";
+import { ReferenceEffects, type ReferenceEffectsSnapshot } from "./reference-effects.js";
+import { ReferenceWrites, type ReferenceWritesSnapshot, type Writes } from "./reference-writes.js";
+import { LlvmDebugInfo, type DebugInfoWorkerSnapshot } from "./debug-info.js";
 import { StackCallbacks } from "./stack-callbacks.js";
 import {
   appendingLoopLength,
@@ -347,7 +360,10 @@ import {
   stableGlobals,
   type ImmutableFields,
 } from "../immutability.js";
-import { spendable } from "../../contracts/facts-index.js";
+import {
+  spendable,
+  type WorkerFactsSnapshot,
+} from "../../contracts/facts-index.js";
 import { computeCycleMutability, hierarchyUnitOfClass } from "../cycle-mutability.js";
 import { computePublishedTypes, type PublishedTypes } from "../publication.js";
 import { emitExpr } from "./expr-dispatch.js";
@@ -475,9 +491,12 @@ import {
   arenaAware,
   arenaCurrentAddress,
   arenaNewSym,
+  arenaPlanFromWorkerSnapshot,
   arenasRequested,
   planArenas,
+  snapshotArenaPlanForWorker,
   type ArenaPlan,
+  type ArenaPlanSnapshot,
 } from "./arenas.js";
 import { lentNewSym, SCR_EXC_TERMINATE } from "./lent-region.js";
 import { columnLoanExports } from "./region-groups.js";
@@ -494,8 +513,10 @@ import {
   absentTrapLines,
   PARTIAL_DECLINE_TEXT,
   planRecordViews,
+  recordViewsFromSnapshot,
   scanRecordViewSites,
   type RecordViews,
+  type RecordViewsSnapshot,
   recordViewFieldPtr,
   recordViewTest,
 } from "./record-views.js";
@@ -574,9 +595,7 @@ import {
   emitParts,
   initBodySymbols,
   helperDefs,
-  workerMinFunctions,
 } from "./emit-module.js";
-import { forkedAnalysis } from "./forked-analysis.js";
 import { foldSymbolIdenticalBodyParts } from "./symbol-fold.js";
 import { buildModuleIndexSidecar } from "./module-index-sidecar.js";
 import {
@@ -596,6 +615,7 @@ import {
   emitWasiFulfill,
   fiberlessAsyncFunctions,
   parkingFunctions,
+  versionedNames,
 } from "./emit-function.js";
 import {
   analyzeBorrowedReturns,
@@ -670,18 +690,170 @@ export interface LlScopeEntry {
   unboxedRecordUnion?: RecordUnionLayout;
 }
 
-/** Process primitives for forked emission workers. */
-export interface ForkPrimitives {
-  /** 0 in the worker, the worker's pid in the parent, -1 on failure. */
-  fork(): number;
-  /** Ends the worker without running exit handlers. */
-  exit(code: number): void;
-  /** The worker's exit status, 128 plus a signal number, or -1. */
-  wait(pid: number): number;
-  /** The pid of a child process that has ended, waiting for one if none
-   * has, or -1, without reaping it. Without it, workers are waited for in
-   * order. */
-  exited?(): number;
+/** Plain-data subset of `LlvmTargetOptions` (all callback/host-only fields
+ * omitted at the type level so `scr_pin` generates zero refusal walkers). */
+export type WorkerTargetOptions = Omit<
+  LlvmTargetOptions,
+  "facts" | "positionSourceLoader" | "timing"
+>;
+
+/** Plain-data read-only snapshot of an `LlEmitter`'s whole-program analyses
+ * (zero closures, zero mutable per-chunk tables), safe to pin with `scr_pin`
+ * and share by pointer across worker threads via `LlEmitter.forkForWorker`. */
+export interface SharedEmitContext {
+  readonly mod: IrModule;
+  readonly workerTargetOptions: WorkerTargetOptions;
+  readonly nodeIndex: IrNodeIndex;
+  readonly initializerBindings: ReturnType<typeof findInitializerBindings>;
+  readonly writtenPositions: SourceLocationsSnapshot | null;
+  readonly positionSources: ReadonlyMap<string, string> | null;
+  readonly debugSnapshot: DebugInfoWorkerSnapshot | null;
+  readonly locationsSnapshot: DebugInfoWorkerSnapshot | null;
+  readonly factsSnapshot: WorkerFactsSnapshot | null;
+  readonly int32Slots: Int32Slots;
+  readonly int32Versioned: ReadonlySet<string>;
+  readonly runtimeFeatures: RuntimeFeatures;
+  readonly jsonSourceTaint: JsonSourceTaint;
+  readonly globalWriters: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly mangledFunctions: ReadonlyMap<string, string>;
+  readonly frameCaptures: {
+    readonly anchors: ReadonlySet<string>;
+    readonly constructors: ReadonlySet<string>;
+  };
+  readonly memberFrameNames: ReadonlyMap<string, string>;
+  readonly closureNameEntries: readonly { entry: string; name: string }[];
+  readonly closureNameByEntry: ReadonlyMap<string, string>;
+  readonly closureSourceRows: readonly { entry: string; text: string }[];
+  readonly jsIcSites: JsIcSites;
+  readonly nullableUnions: NullableUnions;
+  readonly heapCensus: HeapCensus | null;
+  readonly globalById: ReadonlyMap<string, NonNullable<IrModule["globals"]>[number]>;
+  readonly globalTypes: ReadonlyMap<string, IrType>;
+  readonly tdzGlobals: ReadonlyMap<string, string>;
+  readonly stableGlobals: ReadonlySet<string>;
+  readonly constantNumericTables: ReadonlyMap<string, ConstantNumericTable>;
+  readonly staticArrayTables: ReadonlySet<IrExpr>;
+  readonly untypedIntegrity: boolean;
+  readonly sloppyDynWrites: ReadonlySet<string>;
+  readonly sloppyArrayWrites: ReadonlySet<string>;
+  readonly liveViewsReadOnly: boolean;
+  readonly foreignElementKeys: ReadonlySet<string>;
+  readonly retargetedElements: ReadonlyMap<string, readonly RetargetedView[]>;
+  readonly int32Abis: ReadonlyMap<string, Int32Abi>;
+  readonly recordUnionLayouts: ReadonlyMap<string, RecordUnionLayout>;
+  readonly recordUnionProducers: ReadonlyMap<string, RecordUnionLayout>;
+  readonly recordUnionParamConsumers: ReadonlyMap<string, readonly (RecordUnionLayout | null)[]>;
+  readonly integerClones: IntegerClones;
+  readonly immortalGlobals: ReadonlySet<string>;
+  readonly uint64Globals: ReadonlyMap<string, bigint | null>;
+  readonly programLifetime: ReadonlySet<string>;
+  readonly finalFields: FinalFields;
+  readonly inlineArrays: InlineArrayPlan;
+  readonly sizeType: "i32" | "i64";
+  readonly ffiExtendNarrowIntegers: boolean;
+  readonly wasi: boolean;
+  readonly wasmSimd: boolean;
+  readonly stacklessGenerators: boolean;
+  readonly stacklessAsyncAllowed: boolean;
+  readonly stackObjects: boolean;
+  readonly inlineTrunc: boolean;
+  readonly compactRefBase: bigint;
+  readonly executableTls: boolean;
+  readonly threadLocalCode: boolean;
+  readonly stackGuardTsd: "aarch64" | "x86_64" | null;
+  readonly emitLibraryIdentity: boolean;
+  readonly runtimeAbiMarker: boolean;
+  readonly keepExports: boolean;
+  readonly stdlibLibSymbols: ReadonlyMap<string, string> | null;
+  readonly ltoExports: boolean;
+  readonly wasmFreestanding: boolean;
+  readonly exportInit: string | null;
+  readonly supportClosure: boolean;
+  readonly omitMain: boolean;
+  readonly exportedFunctions: ReadonlySet<string>;
+  readonly columnLoans: ReadonlySet<string>;
+  readonly exportIntoFunctions: ReadonlySet<string>;
+  readonly checkFreeFunctions: ReadonlySet<string>;
+  readonly requireProofs: boolean;
+  readonly detachedExit: boolean;
+  readonly stdoutBuffering: boolean;
+  readonly nodeIslandModuleData: Uint8Array | null;
+  readonly targetCpu: TargetCpu | undefined;
+  readonly targetTriple: string;
+  readonly sanitizeAttributes: boolean;
+  readonly cpuDispatch: boolean;
+  readonly cpuCopyFunctions: ReadonlySet<string> | undefined;
+  readonly cpuCopyCapBytes: number | undefined;
+  readonly keepCopyBodiesOutOfLine: boolean;
+  readonly cpuCopies: CpuCopies | null;
+  readonly wasmBoundsChecks: boolean;
+  readonly hasRcHelpers: boolean;
+  readonly rcMode: InlineRcMode | undefined;
+  readonly rcHelpersNoinline: boolean;
+  readonly cycleBufOffset: number;
+  readonly ffiByName: ReadonlyMap<string, IrFfiImport>;
+  readonly ffiCallbackAdapters: ReadonlyMap<string, FfiCallbackAdapter>;
+  readonly ffiHasRetainedCallback: boolean;
+  readonly ffiHasForeignCallback: boolean;
+  readonly fnByName: ReadonlyMap<string, IrFunction>;
+  readonly jsEntries: boolean;
+  readonly appendedArrayLiterals: ReadonlySet<IrExpr>;
+  readonly abortFrames: boolean;
+  readonly freshFieldStores: ReadonlySet<IrStmt>;
+  readonly publishedTypes: PublishedTypes | null;
+  readonly virtualTargets: VirtualTargets;
+  readonly bytesHeaderMutators: ReadonlySet<string>;
+  readonly currentBytesHeadersMutable: boolean;
+  readonly mayThrow: ReadonlySet<string>;
+  readonly unwindAbi: ReadonlySet<string>;
+  readonly workerEntryPolls: ReadonlySet<string> | null;
+  readonly stackChecks: ReadonlySet<string> | null;
+  readonly loopInlining: LoopInlining;
+  readonly unframedFunctions: ReadonlySet<string>;
+  readonly immutableFields: ImmutableFields | null;
+  readonly freshBytesFields: ReadonlySet<string>;
+  readonly constructorFunctions: ReadonlySet<string>;
+  readonly indirectMayThrow: boolean;
+  readonly mayThrowMethods: ReadonlySet<string>;
+  readonly unionsById: ReadonlyMap<string, IrUnionDef>;
+  readonly boxedUnionsById: ReadonlyMap<string, IrUnionDef>;
+  readonly recordsById: ReadonlyMap<string, IrRecordShape>;
+  readonly optionalArrayReadShapes: Map<string, ArrayReadShape>;
+  readonly referenceEffects: ReferenceEffectsSnapshot;
+  readonly referenceWrites: ReferenceWritesSnapshot | null;
+  readonly prototypeOverrideShapes: ReadonlySet<string>;
+  readonly forcedCyclicArrayKinds: ReadonlySet<number>;
+  readonly walkBorrowsByFunction: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly reboundByFunction: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly callLifetimes: CallLifetimes;
+  readonly frameEscapes: FrameEscapesSnapshot | null;
+  readonly lendingFacts: LendingFacts;
+  readonly constantCallbacks: Map<string, Map<string, string>>;
+  readonly inlineHintClosures: ReadonlySet<string>;
+  readonly receiverReaders: AmbientReceiverReaders;
+  readonly tracedShapes: ReadonlySet<string>;
+  readonly tracedUnions: ReadonlySet<string>;
+  readonly weakCyclic: ReadonlySet<string> | null;
+  readonly recordViews: RecordViewsSnapshot | null;
+  readonly classMeta: ReadonlyMap<string, LlClassMeta>;
+  readonly compactRegion: boolean;
+  readonly windowRefs: boolean;
+  readonly errorIntervals: readonly { kind: number; pre: number; post: number; lib: string }[];
+  readonly emitterInterval: { pre: number; post: number } | null;
+  readonly streamIntervals: readonly { vt: string; pre: number; post: number; lib: string }[];
+  readonly virtualBorrows: VirtualBorrows;
+  readonly borrowedReturns: ReadonlySet<string>;
+  readonly initialTreeMoves: ReadonlySet<IrExpr> | null;
+  readonly treeBorrows: ReadonlyMap<string, ReadonlySet<string>> | null;
+  readonly arenas: ArenaPlanSnapshot | null;
+  readonly lentShapes: ReadonlySet<string> | undefined;
+  readonly lentClasses: ReadonlySet<string> | undefined;
+  readonly mockTimers: boolean;
+  readonly stackTraces: boolean;
+  readonly positionedFrames: boolean;
+  readonly stackPositions: boolean;
+  readonly conversionTrace: boolean;
+  readonly sourcePathMap: SourcePathMap | undefined;
 }
 
 export interface LlvmTargetOptions {
@@ -713,9 +885,8 @@ export interface LlvmTargetOptions {
    * debug-info.ts for debug metadata). The output is the same as one
    * emitter's. */
   functionChunks?: number;
-  /** Emit the function bodies of a large module on this many forked worker
-   * processes at a time (emit-module.ts), forked with `forkPrimitives`. The
-   * output is the same as one emitter's. */
+  /** Emit the function bodies of a large module on this many persistent worker
+   * threads at a time (emit-module.ts). The output is the same as one emitter's. */
   functionWorkers?: number;
   /** The function-text characters a module may hold as strings before each
    * function's text is kept as UTF-8 bytes, off the V8 heap (emit-module.ts).
@@ -725,9 +896,6 @@ export interface LlvmTargetOptions {
    * pipeline and inlines by it, so a closure body otherwise forced inline is
    * left to the profile's inliner instead. */
   profileGuided?: boolean;
-  /** The host's process primitives, where it can fork (the native
-   * compiler's). */
-  forkPrimitives?: ForkPrimitives | undefined;
   /** Functions to write first, by tier (function-layout.ts). */
   functionLayout?: FunctionLayout;
   /** Marks emission's serial steps: `llvm-emit-rewrites` after the module
@@ -2525,6 +2693,7 @@ export class LlEmitter {
    * the collector traces, so these shapes are traced (shapes.ts
    * recordPrototypeIndex). */
   readonly prototypeOverrideShapes: ReadonlySet<string>;
+  private weakCyclic: ReadonlySet<string> | null = null;
   /** The types traced only for the weak analysis whose trace visits
    * something (ShapeHost.weakOnly): the entries of scr_weak_traces. */
   readonly weakTraces: WeakTrace[] = [];
@@ -3111,13 +3280,267 @@ export class LlEmitter {
     int32Analysis: Int32SlotAnalysis | null = null,
     previousIndex?: IrNodeIndex,
     preparedInlineArrays?: InlineArrayPlan,
+    shared?: SharedEmitContext,
   ) {
     this.targetOptions = options;
     this.journal = journal;
     this.journaled =
       journal !== null ||
-      ((options.functionWorkers ?? 1) > 1 && options.forkPrimitives !== undefined) ||
+      (options.functionWorkers ?? 1) > 1 ||
       (options.emitCacheDir !== undefined && options.emitCacheDir !== "");
+    if (shared !== undefined) {
+      this.nodeIndex = shared.nodeIndex.cloneForWorker();
+      this.initializerBindings = shared.initializerBindings;
+      this.writtenPositions =
+        shared.writtenPositions !== null
+          ? SourceLocations.fromWorkerSnapshot(shared.writtenPositions)
+          : null;
+      this.factsIndex =
+        shared.factsSnapshot !== null ? FactsIndex.fromWorkerSnapshot(shared.factsSnapshot) : null;
+      this.int32SlotsValue = shared.int32Slots.cloneForWorker();
+      this.int32Versioned = new Set(shared.int32Versioned);
+      this.runtimeFeaturesValue = shared.runtimeFeatures;
+      this.jsonSourceTaint = shared.jsonSourceTaint;
+      this.globalWriters = shared.globalWriters as Map<string, Set<string>>;
+      this.mangledFunctions = shared.mangledFunctions as Map<string, string>;
+      this.frameCapturesValue = shared.frameCaptures;
+      this.memberFrameNamesValue = shared.memberFrameNames;
+      this.closureNameEntries = shared.closureNameEntries;
+      this.closureNameByEntry = shared.closureNameByEntry as Map<string, string>;
+      this.closureSourceRows = shared.closureSourceRows;
+      this.jsIcSitesMemo = shared.jsIcSites.cloneForWorker();
+      this.sanitizeAttributes = shared.sanitizeAttributes;
+      this.positionedFrames = shared.positionedFrames;
+      this.stackTraces = shared.stackTraces;
+      this.stackPositions = shared.stackPositions;
+      const posSources = shared.positionSources;
+      this.sourceTextOf = posSources === null ? undefined : (file) => posSources.get(file);
+      const writtenPos = this.writtenPositions;
+      this.positionOf =
+        this.stackPositions && writtenPos !== null
+          ? (loc: SrcLoc) => writtenPos.position(loc)
+          : null;
+      this.sourcePathMap = shared.sourcePathMap;
+      this.conversionTrace = shared.conversionTrace;
+      this.nullableUnions = shared.nullableUnions.cloneForWorker();
+      this.heapCensus = shared.heapCensus;
+      for (const decl of this.heapCensus?.declarations() ?? []) this.declare(decl);
+      this.mockTimers = shared.mockTimers;
+      this.debug =
+        shared.debugSnapshot !== null
+          ? LlvmDebugInfo.fromWorkerSnapshot(shared.debugSnapshot)
+          : null;
+      this.globalById = shared.globalById;
+      this.locations =
+        shared.locationsSnapshot === null
+          ? null
+          : shared.locationsSnapshot === shared.debugSnapshot
+            ? this.debug
+            : LlvmDebugInfo.fromWorkerSnapshot(shared.locationsSnapshot);
+      this.locations?.record();
+      this.constantNumericTables = shared.constantNumericTables;
+      this.staticArrayTables = shared.staticArrayTables;
+      this.untypedIntegrity = shared.untypedIntegrity;
+      this.sloppyDynWrites = shared.sloppyDynWrites;
+      this.sloppyArrayWrites = shared.sloppyArrayWrites;
+      this.liveViewsReadOnly = shared.liveViewsReadOnly;
+      this.foreignElementKeys = shared.foreignElementKeys;
+      this.retargetedElements = shared.retargetedElements;
+      this.int32Abis = shared.int32Abis;
+      for (const [k, v] of shared.recordUnionLayouts) this.recordUnionLayouts.set(k, v);
+      for (const [k, v] of shared.recordUnionProducers) this.recordUnionProducers.set(k, v);
+      for (const [k, v] of shared.recordUnionParamConsumers)
+        this.recordUnionParamConsumers.set(k, v);
+      this.immortalGlobals = shared.immortalGlobals;
+      this.uint64Globals = shared.uint64Globals;
+      this.programLifetime = shared.programLifetime;
+      this.finalFields = shared.finalFields;
+      this.sizeType = shared.sizeType;
+      this.ffiExtendNarrowIntegers = shared.ffiExtendNarrowIntegers;
+      this.wasi = shared.wasi;
+      this.wasmSimd = shared.wasmSimd;
+      this.stacklessGenerators = shared.stacklessGenerators;
+      this.stackObjects = shared.stackObjects;
+      this.inlineTrunc = shared.inlineTrunc;
+      this.compactRefBase = shared.compactRefBase;
+      this.executableTls = shared.executableTls;
+      this.threadLocalCode = shared.threadLocalCode;
+      this.stackGuardTsd = shared.stackGuardTsd;
+      this.emitLibraryIdentity = shared.emitLibraryIdentity;
+      this.runtimeAbiMarker = shared.runtimeAbiMarker;
+      this.keepExports = shared.keepExports;
+      this.stdlibLibSymbols = shared.stdlibLibSymbols;
+      this.ltoExports = shared.ltoExports;
+      this.wasmFreestanding = shared.wasmFreestanding;
+      this.exportInit = shared.exportInit;
+      this.supportClosure = shared.supportClosure;
+      this.omitMain = shared.omitMain;
+      this.exportedFunctions = shared.exportedFunctions;
+      this.columnLoans = shared.columnLoans;
+      this.exportIntoFunctions = shared.exportIntoFunctions;
+      this.checkFreeFunctions = shared.checkFreeFunctions;
+      this.requireProofs = shared.requireProofs;
+      this.detachedExit = shared.detachedExit;
+      this.stdoutBuffering = shared.stdoutBuffering;
+      this.nodeIslandModuleData = shared.nodeIslandModuleData;
+      this.targetCpu = shared.targetCpu;
+      this.targetTriple = shared.targetTriple;
+      this.cpuDispatch = shared.cpuDispatch;
+      this.cpuCopyFunctions = shared.cpuCopyFunctions;
+      this.cpuCopyCapBytes = shared.cpuCopyCapBytes;
+      this.keepCopyBodiesOutOfLine = shared.keepCopyBodiesOutOfLine;
+      this.cpuCopies = shared.cpuCopies;
+      this.wasmBoundsChecks = shared.wasmBoundsChecks;
+      this.rcHelpers = shared.hasRcHelpers ? new Set() : null;
+      this.rcMode = shared.rcMode;
+      this.rcHelpersNoinline = shared.rcHelpersNoinline;
+      this.cycleBufOffset = shared.cycleBufOffset;
+      this.ffiCallbackAdapters = shared.ffiCallbackAdapters as Map<string, FfiCallbackAdapter>;
+      this.ffiHasRetainedCallback = shared.ffiHasRetainedCallback;
+      this.ffiHasForeignCallback = shared.ffiHasForeignCallback;
+      this.fnByName = shared.fnByName as Map<string, IrFunction>;
+      this.jsEntries = shared.jsEntries;
+      this.appendedArrayLiterals = shared.appendedArrayLiterals;
+      this.ffiByName = shared.ffiByName as Map<string, IrFfiImport>;
+      this.abortFrames = shared.abortFrames;
+      this.freshFieldStores = shared.freshFieldStores;
+      this.publishedTypes = shared.publishedTypes;
+      this.virtualTargets = shared.virtualTargets.cloneForWorker();
+      this.bytesHeaderMutators = shared.bytesHeaderMutators;
+      this.currentBytesHeadersMutable = shared.currentBytesHeadersMutable;
+      this.mayThrow = shared.mayThrow as Set<string>;
+      this.unwindAbi = shared.unwindAbi as Set<string>;
+      this.workerEntryPolls = shared.workerEntryPolls;
+      this.stackChecks = shared.stackChecks;
+      this.loopInlining = shared.loopInlining;
+      this.stacklessAsyncAllowed = shared.stacklessAsyncAllowed;
+      this.unframedFunctions = shared.unframedFunctions;
+      this.immutableFields = shared.immutableFields;
+      this.freshBytesFields = shared.freshBytesFields;
+      this.constructorFunctions = shared.constructorFunctions;
+      this.indirectMayThrow = shared.indirectMayThrow;
+      this.mayThrowMethods = shared.mayThrowMethods as Set<string>;
+      this.unionsById = shared.unionsById as Map<string, IrUnionDef>;
+      this.boxedUnionsById = shared.boxedUnionsById as Map<string, IrUnionDef>;
+      this.immortalValues.add("null");
+      this.immortalValues.add(NULLABLE_NULL);
+      this.nullableFields = new NullableRefFields(mod.classes ?? [], this.boxedUnionsById);
+      this.inlineUnions = new InlineUnionFields(this.boxedUnionsById, mod.classes ?? []);
+      this.recordsById = shared.recordsById as Map<string, IrRecordShape>;
+      this.optionalArrayReads = new OptionalArrayReads(
+        this.fnByName,
+        this.unionsById,
+        (id) => this.nullableUnions.single(id) !== null,
+        shared.optionalArrayReadShapes,
+      );
+      this.unionSources = {
+        unions: this.boxedUnionsById,
+        receiverUnions: this.unionsById,
+        nullableField: (e) => this.nullableFieldGet(e) !== null,
+        inlineField: (e) => this.inlineFieldGet(e),
+        arrayRead: (e) => this.optionalArrayReads.get(e) !== null,
+        scalarCall: (e) => this.scalarResultCall(e) || matchSafeBytesRead(e) !== null,
+      };
+      this.checkedNarrows = new CheckedNarrows(this.fnByName);
+      this.referenceEffects = new ReferenceEffects(
+        null,
+        (call) => this.optionalArrayReads.get(call) !== null,
+        undefined,
+        undefined,
+        shared.referenceEffects,
+      );
+      this.referenceWrites =
+        shared.referenceWrites !== null
+          ? new ReferenceWrites(
+              this.fnByName,
+              [],
+              (call) => this.optionalArrayReads.get(call) !== null,
+              shared.referenceWrites.globals,
+              {},
+              shared.referenceWrites.immutable,
+              this.nodeIndex,
+              undefined,
+              shared.referenceWrites,
+            )
+          : null;
+      this.inlineArrays = shared.inlineArrays;
+      this.prototypeOverrideShapes = shared.prototypeOverrideShapes;
+      this.forcedCyclicArrayKinds = shared.forcedCyclicArrayKinds;
+      this.walkBorrowsByFunction = shared.walkBorrowsByFunction as Map<
+        string,
+        ReadonlySet<string>
+      >;
+      this.reboundByFunction = shared.reboundByFunction as Map<string, ReadonlySet<string>>;
+      this.callLifetimes = shared.callLifetimes;
+      this.frameEscapes =
+        shared.frameEscapes !== null ? frameEscapesFromSnapshot(shared.frameEscapes) : null;
+      this.lendingFacts = shared.lendingFacts;
+      this.constantCallbacks = shared.constantCallbacks;
+      this.inlineHintClosures = shared.inlineHintClosures;
+      this.stackCallbacks = new StackCallbacks(this.fnByName);
+      this.receiverReaders = shared.receiverReaders;
+      this.stackCaptures = new StackCaptures(
+        this.fnByName,
+        this.callLifetimes,
+        this.stackCallbacks,
+        this.nodeIndex,
+      );
+      this.lazyCaptures = new LazyCaptures(this.fnByName, this.nodeIndex);
+      this.valueCaptures = new ValueCaptures(this.fnByName, this.debug === null, this.nodeIndex);
+      this.tracedShapes = shared.tracedShapes as Set<string>;
+      this.tracedUnions = shared.tracedUnions as Set<string>;
+      this.weakCyclic = shared.weakCyclic;
+      this.shapeHost = this.buildShapeHost(mod, options, shared.weakCyclic);
+      if (shared.recordViews !== null) {
+        const views = recordViewsFromSnapshot(shared.recordViews);
+        this.shapeHost.recordViews = views;
+        this.recordViewTargets = views.targets as Set<string>;
+      }
+      this.cloneReferences = this.sizeType === "i64" ? this.recordCloneReferences() : undefined;
+      this.integerClones = shared.integerClones;
+      this.walkers = new LlWalkers(this.shapeHost);
+      this.dyn = new LlDyn(this.shapeHost);
+      this.globalTypes = shared.globalTypes as Map<string, IrType>;
+      this.tdzGlobals = shared.tdzGlobals as Map<string, string>;
+      this.stableGlobals = shared.stableGlobals;
+      this.classMeta = shared.classMeta as Map<string, LlClassMeta>;
+      if (mod.lifetimeRegions === true) {
+        this.regions = new LifetimeRegions(
+          this.shapeHost,
+          mod,
+          this.classMeta,
+          (meta) => programLifetimeClass(this.shapeHost, meta),
+          this.nullableFields,
+        );
+        const regions = this.regions;
+        this.shapeHost.regions = {
+          rcBody: (fnName, ret, comment, nullSentinel) =>
+            regions.countBody(fnName, ret, comment, nullSentinel),
+          newAlloc: (className, sizeOf) => regions.allocLines(className, sizeOf),
+          classDefinitions: (cls, sizeOf) => regions.classDefs(cls, sizeOf),
+        };
+      }
+      this.compactRegion = shared.compactRegion;
+      this.windowRefs = shared.windowRefs;
+      this.errorIntervals = [...shared.errorIntervals];
+      this.emitterInterval = shared.emitterInterval;
+      this.streamIntervals = [...shared.streamIntervals];
+      this.virtualBorrows = shared.virtualBorrows;
+      this.borrowedReturns = shared.borrowedReturns as Set<string>;
+      this.initialTreeMoves = shared.initialTreeMoves;
+      this.treeMoves = shared.initialTreeMoves !== null ? new Set(shared.initialTreeMoves) : null;
+      this.treeBorrows = shared.treeBorrows as Map<string, ReadonlySet<string>> | null;
+      this.arenas = shared.arenas !== null ? arenaPlanFromWorkerSnapshot(shared.arenas) : null;
+      if (this.arenas !== null) {
+        this.shapeHost.arenaShapes = this.arenas.shapes;
+        this.shapeHost.arenaClasses = this.arenas.classes;
+        this.shapeHost.arenasClosed = this.arenas.allClosed;
+      }
+      if (shared.lentShapes !== undefined) this.shapeHost.lentShapes = shared.lentShapes;
+      if (shared.lentClasses !== undefined) this.shapeHost.lentClasses = shared.lentClasses;
+      this.initialWeakTracesLen = 0;
+      return;
+    }
     // One walk of every body, which the analyses below read instead of
     // walking the bodies themselves. The functions `previousIndex` (an index
     // of an earlier module) recorded are not walked again.
@@ -3628,6 +4051,7 @@ export class LlEmitter {
             this.forcedCyclicArrayKinds,
           )
         : null;
+    this.weakCyclic = weakCyclic;
     const cyclic = weakCyclic;
     // A shape union's value is whichever record it holds, and the collector
     // visits it as that record: when one arm carries a collector header,
@@ -3657,153 +4081,7 @@ export class LlEmitter {
       this.tracedShapes,
       this.tracedUnions,
     );
-    this.shapeHost = {
-      ...((mod.recordLinks?.length ?? 0) > 0
-        ? { recordSourcesGate: RECORD_KEPT_GATE, recordLinks: mod.recordLinks }
-        : {}),
-      // Journal hooks only on emitters that can emit ranges (chunk
-      // emitters, and emitters whose workers take a journal after the
-      // fork), so the host's optional calls cost nothing otherwise.
-      journalAllocated: !this.journaled
-        ? undefined
-        : (name, op, args) => this.journal?.allocated(name, op, args),
-      journalBuilt: !this.journaled ? undefined : () => this.journal?.built(),
-      journalOpened: !this.journaled ? undefined : (op) => this.journal?.opened(op),
-      contentSymbol: (prefix, text) => this.contentSymbol(prefix, text),
-      checkArrayElem:
-        this.retargetedElements.size === 0
-          ? undefined
-          : (B, value, elem) => this.checkRetargetedElem(B, value, elem),
-      journalUsed: !this.journaled
-        ? undefined
-        : (name, op, args) => this.journal?.used(name, op, args),
-      journalEntry: !this.journaled
-        ? undefined
-        : (table, key, value) => this.journal?.entry(table, key, value),
-      compactArrayElem: (elem) => this.compactArrayElem(elem),
-      jsEntryClosures: () => this.jsEntryClosures(),
-      boxedViews: () => this.boxedViews(),
-      compactRegion: () => this.compactRegion,
-      sizeType: this.sizeType,
-      cycleBufOffset: this.cycleBufOffset,
-      tracedShapes: this.tracedShapes,
-      tracedUnions: this.tracedUnions,
-      traceStubs: this.traceStubs,
-      forcedCyclicArrayKinds: this.forcedCyclicArrayKinds,
-      prototypeOverrideShapes: this.prototypeOverrideShapes,
-      ...(cyclic !== null
-        ? {
-            weakOnly: {
-              cyclic,
-              trace: (type: string, trace: string) => {
-                this.weakTraces.push({ type, trace });
-              },
-            },
-          }
-        : {}),
-      nullableUnions: this.nullableUnions,
-      inlineUnions: this.inlineUnions,
-      unionNoneRef: () => this.unionNoneRef(),
-      recordsById: this.recordsById,
-      recordCloneShapes: this.recordCloneShapes,
-      objectAudit: options.objectAudit !== false,
-      inlineAlloc: inlineAllocSupported({
-        pointerBits: options.pointerBits,
-        wasi: options.wasi,
-        targetTriple: options.targetTriple,
-        threadInstances: mod.threadInstances === true,
-      }),
-      ...(this.wasmFreestanding ? { fallibleAlloc: true } : {}),
-      // Worker programs keep one allocator per script thread: the inline
-      // paths address its thread-local state. This follows the runtime
-      // units' mode, not threadLocalCode: a worker-mode allocator defines
-      // only the thread-local block.
-      threadLocalAlloc: mod.workers === true,
-      threadLocalCode: this.threadLocalCode,
-      // Linux executables find a block's owner in the chunk map, which
-      // indexes the low 32 GiB by address; a window with a base has none.
-      windowMap: options.lowRegion === true && compactRefBaseOf(options.targetTriple) === 0n,
-      rcHelpers: this.rcHelpers,
-      ...(this.rcMode !== undefined ? { rcMode: this.rcMode } : {}),
-      ...(this.rcHelpersNoinline ? { rcHelpersNoinline: true } : {}),
-      nextCycKind: () => FIRST_EMITTED_CYC_KIND + this.cycKinds++,
-      ...(youngNurseryRequested() && mod.lib === undefined ? { youngNursery: true } : {}),
-      unionsById: this.unionsById,
-      declare: (decl) => this.declare(decl),
-      needOom: () => this.needOom(),
-      needBadTag: () => this.needBadTag(),
-      mayHoldForeign: (elem) => this.mayHoldForeign(elem),
-      internLiteral: (text) => this.internLiteral(text),
-      cstr: (text) => this.cstr(text),
-      mapOps: (operands) => this.mapOps(operands),
-      unitInstanceRef: (unionId, tag) => this.unitInstanceRef(unionId, tag),
-      retypeGuardRef: (unionId) => this.retypeGuardRef(unionId),
-      fieldAbsentTestIn: (B, value, unionId) => this.fieldAbsentTestIn(B, value, unionId),
-      normalizeAbsentFieldIn: (B, value, t) => this.normalizeAbsentFieldIn(B, value, t),
-      absentInstanceRef: (unionId) => this.absentInstanceRef(unionId),
-      keepLoopLive: () => {
-        this.usesTimers = true;
-      },
-      dynAbsentRef: () => this.dynAbsentRef(),
-      liveDynRefAdapter: (type) => this.liveDynRefAdapter(type),
-      usesDynBuiltinStream: () => this.usesDynBuiltinStream,
-      nodeIslands: () => this.nodeIslands,
-      jsObjectModel: () => jsObjectModelFact(this.runtimeFeatures),
-      checkedCollectionNew: (type) => checkedCollectionNewCall(this, type),
-      liveDynUnionRefAdapter: (type) => this.liveDynUnionRefAdapter(type),
-      declBoundary: () => this.mod.declBoundary === true,
-      // A library's archive carries the adoption unit too
-      // (libraryArchiveFeatures): a checked cast must keep the object Node
-      // shares instead of copying it.
-      declAdopt: () => this.runtimeFeatures.declAdopt,
-      dynPromiseAdapter: (type) => this.dynPromiseAdapter(type),
-      isErrorClass: (name) => this.classMeta.get(name)?.root.def.name === "%Error",
-      classRootOf: (name) => this.classMeta.get(name)?.root.def.name,
-      releasesNothing: (t) => {
-        if (t.kind !== "object" || (this.shapeHost.regions ?? null) !== null) return false;
-        const meta = this.classMeta.get(t.className);
-        return meta !== undefined && programLifetimeClass(this.shapeHost, meta);
-      },
-      classSubtypes: (name) => this.classSubtypes(name),
-      classHolders: (name) => this.classHolders(name),
-      classMembership: (B, object, staticClassName, className) =>
-        emitClassMembership(
-          this,
-          object,
-          staticClassName,
-          className,
-          `a ${staticClassName} capsule holds a ${className}`,
-          B,
-        ),
-      classValueSubtypes: (name) => {
-        // A classval may name a class with no lowering at all: a JS
-        // instance field initializer's per-evaluation class expression
-        // whose private-brand refusal SC1090 is deferred to a runtime
-        // fence keeps its inert-but-valid `classval` storage (the
-        // validator allows it, and every class value is the
-        // class-independent ScrClassObj *). No such class can be
-        // constructed or subclassed, so no subtype converts into it and
-        // the runtime class check rejects every value — the same answer
-        // a registered class with no subtypes gives.
-        const meta = this.classMeta.get(name);
-        if (meta === undefined) return [];
-        const target = meta.def;
-        return this.classSubtypes(name).filter(
-          (sub) =>
-            sub !== target.name &&
-            classValueAbiEquals(this.classMetaOf(sub).def, target, this.fnByName),
-        );
-      },
-      pendingTestLines: (dest) => this.pendingTestLines(dest),
-      closureNames: () => this.closureNames(),
-      closureSources: () => this.closureSources(),
-      threadLocalState: this.threadLocalCode,
-      pendingBailReleaseLines: (type, value) => this.pendingBailReleaseLines(type, value),
-      virtualEntry: (implFn) => this.virtualEntry(implFn),
-      programLifetime: this.programLifetime,
-      regionAliasTag: (word) => this.memoryAliasAttachment(`region.${word}`),
-      heapCensus: this.heapCensus,
-    };
+    this.shapeHost = this.buildShapeHost(mod, options, cyclic);
     // An instance of a class that extends Array is an array: a slot of its
     // element array type can hold it, and the collector visits it there as
     // an array, which has a collector header when its element ops trace
@@ -4141,14 +4419,412 @@ export class LlEmitter {
     const viewTargets = this.recordViewTargets;
     if (arenaShapes !== undefined && viewTargets !== null)
       for (const id of arenaShapes) viewTargets.delete(id);
-    this.int32SlotsValue ??= this.joinInt32Slots();
     this.initialWeakTracesLen = this.weakTraces.length;
   }
 
-  /** Computes the int32 slot analysis, or starts it on a forked process.
-   * Dev builds read its result only near the end of the constructor
-   * (int32Abis is empty with debug info), so for a large module the
-   * process computes it while the constructor runs the other analyses. */
+  private buildShapeHost(
+    mod: IrModule,
+    options: LlvmTargetOptions,
+    cyclic: ReadonlySet<string> | null,
+  ): DynHost {
+    return {
+      ...((mod.recordLinks?.length ?? 0) > 0
+        ? { recordSourcesGate: RECORD_KEPT_GATE, recordLinks: mod.recordLinks }
+        : {}),
+      journalAllocated: !this.journaled
+        ? undefined
+        : (name, op, args) => this.journal?.allocated(name, op, args),
+      journalBuilt: !this.journaled ? undefined : () => this.journal?.built(),
+      journalOpened: !this.journaled ? undefined : (op) => this.journal?.opened(op),
+      contentSymbol: (prefix, text) => this.contentSymbol(prefix, text),
+      checkArrayElem:
+        this.retargetedElements.size === 0
+          ? undefined
+          : (B, value, elem) => this.checkRetargetedElem(B, value, elem),
+      journalUsed: !this.journaled
+        ? undefined
+        : (name, op, args) => this.journal?.used(name, op, args),
+      journalEntry: !this.journaled
+        ? undefined
+        : (table, key, value) => this.journal?.entry(table, key, value),
+      compactArrayElem: (elem) => this.compactArrayElem(elem),
+      jsEntryClosures: () => this.jsEntryClosures(),
+      boxedViews: () => this.boxedViews(),
+      compactRegion: () => this.compactRegion,
+      sizeType: this.sizeType,
+      cycleBufOffset: this.cycleBufOffset,
+      tracedShapes: this.tracedShapes,
+      tracedUnions: this.tracedUnions,
+      traceStubs: this.traceStubs,
+      forcedCyclicArrayKinds: this.forcedCyclicArrayKinds,
+      prototypeOverrideShapes: this.prototypeOverrideShapes,
+      ...(cyclic !== null
+        ? {
+            weakOnly: {
+              cyclic,
+              trace: (type: string, trace: string) => {
+                this.weakTraces.push({ type, trace });
+              },
+            },
+          }
+        : {}),
+      nullableUnions: this.nullableUnions,
+      inlineUnions: this.inlineUnions,
+      unionNoneRef: () => this.unionNoneRef(),
+      recordsById: this.recordsById,
+      recordCloneShapes: this.recordCloneShapes,
+      objectAudit: options.objectAudit !== false,
+      inlineAlloc: inlineAllocSupported({
+        pointerBits: options.pointerBits,
+        wasi: options.wasi,
+        targetTriple: options.targetTriple,
+        threadInstances: mod.threadInstances === true,
+      }),
+      ...(this.wasmFreestanding ? { fallibleAlloc: true } : {}),
+      threadLocalAlloc: mod.workers === true,
+      threadLocalCode: this.threadLocalCode,
+      windowMap: options.lowRegion === true && compactRefBaseOf(options.targetTriple) === 0n,
+      rcHelpers: this.rcHelpers,
+      ...(this.rcMode !== undefined ? { rcMode: this.rcMode } : {}),
+      ...(this.rcHelpersNoinline ? { rcHelpersNoinline: true } : {}),
+      nextCycKind: () => FIRST_EMITTED_CYC_KIND + this.cycKinds++,
+      ...(youngNurseryRequested() && mod.lib === undefined ? { youngNursery: true } : {}),
+      unionsById: this.unionsById,
+      declare: (decl) => this.declare(decl),
+      needOom: () => this.needOom(),
+      needBadTag: () => this.needBadTag(),
+      mayHoldForeign: (elem) => this.mayHoldForeign(elem),
+      internLiteral: (text) => this.internLiteral(text),
+      cstr: (text) => this.cstr(text),
+      mapOps: (operands) => this.mapOps(operands),
+      unitInstanceRef: (unionId, tag) => this.unitInstanceRef(unionId, tag),
+      retypeGuardRef: (unionId) => this.retypeGuardRef(unionId),
+      fieldAbsentTestIn: (B, value, unionId) => this.fieldAbsentTestIn(B, value, unionId),
+      normalizeAbsentFieldIn: (B, value, t) => this.normalizeAbsentFieldIn(B, value, t),
+      absentInstanceRef: (unionId) => this.absentInstanceRef(unionId),
+      keepLoopLive: () => {
+        this.usesTimers = true;
+      },
+      dynAbsentRef: () => this.dynAbsentRef(),
+      liveDynRefAdapter: (type) => this.liveDynRefAdapter(type),
+      usesDynBuiltinStream: () => this.usesDynBuiltinStream,
+      nodeIslands: () => this.nodeIslands,
+      jsObjectModel: () => jsObjectModelFact(this.runtimeFeatures),
+      checkedCollectionNew: (type) => checkedCollectionNewCall(this, type),
+      liveDynUnionRefAdapter: (type) => this.liveDynUnionRefAdapter(type),
+      declBoundary: () => this.mod.declBoundary === true,
+      declAdopt: () => this.runtimeFeatures.declAdopt,
+      dynPromiseAdapter: (type) => this.dynPromiseAdapter(type),
+      isErrorClass: (name) => this.classMeta.get(name)?.root.def.name === "%Error",
+      classRootOf: (name) => this.classMeta.get(name)?.root.def.name,
+      releasesNothing: (t) => {
+        if (t.kind !== "object" || (this.shapeHost.regions ?? null) !== null) return false;
+        const meta = this.classMeta.get(t.className);
+        return meta !== undefined && programLifetimeClass(this.shapeHost, meta);
+      },
+      classSubtypes: (name) => this.classSubtypes(name),
+      classHolders: (name) => this.classHolders(name),
+      classMembership: (B, object, staticClassName, className) =>
+        emitClassMembership(
+          this,
+          object,
+          staticClassName,
+          className,
+          `a ${staticClassName} capsule holds a ${className}`,
+          B,
+        ),
+      classValueSubtypes: (name) => {
+        const meta = this.classMeta.get(name);
+        if (meta === undefined) return [];
+        const target = meta.def;
+        return this.classSubtypes(name).filter(
+          (sub) =>
+            sub !== target.name &&
+            classValueAbiEquals(this.classMetaOf(sub).def, target, this.fnByName),
+        );
+      },
+      pendingTestLines: (dest) => this.pendingTestLines(dest),
+      closureNames: () => this.closureNames(),
+      closureSources: () => this.closureSources(),
+      threadLocalState: this.threadLocalCode,
+      pendingBailReleaseLines: (type, value) => this.pendingBailReleaseLines(type, value),
+      virtualEntry: (implFn) => this.virtualEntry(implFn),
+      programLifetime: this.programLifetime,
+      regionAliasTag: (word) => this.memoryAliasAttachment(`region.${word}`),
+      heapCensus: this.heapCensus,
+    };
+  }
+
+  /** Prewarms all lazy whole-program caches and returns a closure-free
+   * `SharedEmitContext` suitable for `scr_pin` + `LlEmitter.forkForWorker`. */
+  prewarmForWorkers(): SharedEmitContext {
+    const runtimeFeatures = this.runtimeFeatures;
+    const int32Slots = this.int32Slots;
+    const int32Versioned = (this.int32Versioned ??= versionedNames(this.mod));
+    const jsonSourceTaint = (this.jsonSourceTaint ??= computeJsonSourceTaint(this.mod));
+    const globalWriters = (this.globalWriters ??= this.computeGlobalWritersMap());
+    this.prewarmMangledFunctions();
+    this.prewarmSourceLocations();
+    const frameCaptures = this.frameCaptures;
+    const memberFrameNames = this.memberFrameNames;
+    const closureNameEntries = this.closureNames();
+    const closureSourceRows = this.closureSources();
+    const jsIcSites = this.jsIcSites;
+    this.nodeIndex.prewarmForWorkers();
+    this.receiverReaders.prewarm();
+    const factsSnapshot =
+      this.factsIndex !== null ? this.factsIndex.snapshotForWorkers(this.mod.functions) : null;
+    const writtenPositions = this.writtenPositions?.snapshotForWorkers() ?? null;
+    const debugSnapshot = this.debug?.snapshotForWorker() ?? null;
+    const locationsSnapshot =
+      this.locations === null
+        ? null
+        : this.locations === this.debug
+          ? debugSnapshot
+          : this.locations.snapshotForWorker();
+    // Strip all callback/mutable-out fields from targetOptions so workerTargetOptions
+    // is 100% plain data with zero closures.
+    const opts = this.targetOptions;
+    const workerTargetOptions: WorkerTargetOptions = {
+      ...(opts.noBodyFold !== undefined ? { noBodyFold: opts.noBodyFold } : {}),
+      ...(opts.unboxRecordUnions !== undefined ? { unboxRecordUnions: opts.unboxRecordUnions } : {}),
+      ...(opts.targetTriple !== undefined ? { targetTriple: opts.targetTriple } : {}),
+      ...(opts.dataLayout !== undefined ? { dataLayout: opts.dataLayout } : {}),
+      ...(opts.unwindAbi !== undefined ? { unwindAbi: opts.unwindAbi } : {}),
+      ...(opts.startupSection !== undefined ? { startupSection: opts.startupSection } : {}),
+      ...(opts.unwindExcluded !== undefined ? { unwindExcluded: opts.unwindExcluded } : {}),
+      functionChunks: 1,
+      functionWorkers: 1,
+      ...(opts.offHeapTextChars !== undefined ? { offHeapTextChars: opts.offHeapTextChars } : {}),
+      ...(opts.profileGuided !== undefined ? { profileGuided: opts.profileGuided } : {}),
+      ...(opts.debugInfo !== undefined ? { debugInfo: opts.debugInfo } : {}),
+      ...(opts.sourcePathMap !== undefined ? { sourcePathMap: opts.sourcePathMap } : {}),
+      ...(opts.sourceOrigins !== undefined ? { sourceOrigins: opts.sourceOrigins } : {}),
+      ...(opts.artifactOrigins !== undefined ? { artifactOrigins: opts.artifactOrigins } : {}),
+      ...(opts.conversionTrace !== undefined ? { conversionTrace: opts.conversionTrace } : {}),
+      ...(opts.pointerBits !== undefined ? { pointerBits: opts.pointerBits } : {}),
+      ...(opts.boxedUnions !== undefined ? { boxedUnions: opts.boxedUnions } : {}),
+      ...(opts.wasi !== undefined ? { wasi: opts.wasi } : {}),
+      ...(opts.wasmSimd !== undefined ? { wasmSimd: opts.wasmSimd } : {}),
+      ...(opts.wasmFreestanding !== undefined ? { wasmFreestanding: opts.wasmFreestanding } : {}),
+      ...(opts.emitLibraryIdentity !== undefined
+        ? { emitLibraryIdentity: opts.emitLibraryIdentity }
+        : {}),
+      ...(opts.runtimeAbiMarker !== undefined ? { runtimeAbiMarker: opts.runtimeAbiMarker } : {}),
+      ...(opts.keepExports !== undefined ? { keepExports: opts.keepExports } : {}),
+      ...(opts.ltoExports !== undefined ? { ltoExports: opts.ltoExports } : {}),
+      ...(opts.exportInit !== undefined ? { exportInit: opts.exportInit } : {}),
+      ...(opts.supportClosure !== undefined ? { supportClosure: opts.supportClosure } : {}),
+      ...(opts.omitMain !== undefined ? { omitMain: opts.omitMain } : {}),
+      ...(opts.objectAudit !== undefined ? { objectAudit: opts.objectAudit } : {}),
+      ...(opts.sanitizeAttributes !== undefined
+        ? { sanitizeAttributes: opts.sanitizeAttributes }
+        : {}),
+      ...(opts.inlineRc !== undefined ? { inlineRc: opts.inlineRc } : {}),
+      ...(opts.rcHelpersNoinline !== undefined
+        ? { rcHelpersNoinline: opts.rcHelpersNoinline }
+        : {}),
+      ...(opts.lowRegion !== undefined ? { lowRegion: opts.lowRegion } : {}),
+      ...(opts.detachedExit !== undefined ? { detachedExit: opts.detachedExit } : {}),
+      ...(opts.stdoutBuffering !== undefined ? { stdoutBuffering: opts.stdoutBuffering } : {}),
+      ...(opts.rareExceptions !== undefined ? { rareExceptions: opts.rareExceptions } : {}),
+      ...(opts.targetCpu !== undefined ? { targetCpu: opts.targetCpu } : {}),
+      ...(opts.cpuDispatch !== undefined ? { cpuDispatch: opts.cpuDispatch } : {}),
+      ...(opts.wasmBoundsChecks !== undefined ? { wasmBoundsChecks: opts.wasmBoundsChecks } : {}),
+      ...(opts.requireProofs !== undefined ? { requireProofs: opts.requireProofs } : {}),
+      ...(opts.stdlibLibSymbols !== undefined ? { stdlibLibSymbols: opts.stdlibLibSymbols } : {}),
+    };
+    // Pre-materialize any position sources referenced by module functions into a plain map.
+    let positionSources: ReadonlyMap<string, string> | null = null;
+    if (opts.positionSources !== undefined) {
+      positionSources = opts.positionSources;
+    } else if (this.sourceTextOf !== undefined) {
+      const map = new Map<string, string>();
+      if (this.mod.sourceFile !== "") {
+        const text = this.sourceTextOf(this.mod.sourceFile);
+        if (text !== undefined) map.set(this.mod.sourceFile, text);
+      }
+      for (let i = 0; i < this.mod.functions.length; i++) {
+        const file = this.mod.functions[i]!.loc.file;
+        if (file !== "" && !map.has(file)) {
+          const text = this.sourceTextOf(file);
+          if (text !== undefined) map.set(file, text);
+        }
+      }
+      positionSources = map;
+    }
+    return {
+      mod: this.mod,
+      workerTargetOptions,
+      nodeIndex: this.nodeIndex,
+      initializerBindings: this.initializerBindings,
+      writtenPositions,
+      positionSources,
+      debugSnapshot,
+      locationsSnapshot,
+      factsSnapshot,
+      int32Slots,
+      int32Versioned,
+      runtimeFeatures,
+      jsonSourceTaint,
+      globalWriters,
+      mangledFunctions: this.mangledFunctions!,
+      frameCaptures,
+      memberFrameNames,
+      closureNameEntries,
+      closureNameByEntry: this.closureNameByEntry!,
+      closureSourceRows,
+      jsIcSites,
+      nullableUnions: this.nullableUnions.cloneForWorker(),
+      heapCensus: this.heapCensus,
+      globalById: this.globalById,
+      globalTypes: this.globalTypes,
+      tdzGlobals: this.tdzGlobals,
+      stableGlobals: this.stableGlobals,
+      constantNumericTables: this.constantNumericTables,
+      staticArrayTables: this.staticArrayTables,
+      untypedIntegrity: this.untypedIntegrity,
+      sloppyDynWrites: this.sloppyDynWrites,
+      sloppyArrayWrites: this.sloppyArrayWrites,
+      liveViewsReadOnly: this.liveViewsReadOnly,
+      foreignElementKeys: this.foreignElementKeys,
+      retargetedElements: this.retargetedElements,
+      int32Abis: this.int32Abis,
+      recordUnionLayouts: this.recordUnionLayouts,
+      recordUnionProducers: this.recordUnionProducers,
+      recordUnionParamConsumers: this.recordUnionParamConsumers,
+      integerClones: this.integerClones,
+      immortalGlobals: this.immortalGlobals,
+      uint64Globals: this.uint64Globals,
+      programLifetime: this.programLifetime,
+      finalFields: this.finalFields,
+      inlineArrays: this.inlineArrays,
+      sizeType: this.sizeType,
+      ffiExtendNarrowIntegers: this.ffiExtendNarrowIntegers,
+      wasi: this.wasi,
+      wasmSimd: this.wasmSimd,
+      stacklessGenerators: this.stacklessGenerators,
+      stacklessAsyncAllowed: this.stacklessAsyncAllowed,
+      stackObjects: this.stackObjects,
+      inlineTrunc: this.inlineTrunc,
+      compactRefBase: this.compactRefBase,
+      executableTls: this.executableTls,
+      threadLocalCode: this.threadLocalCode,
+      stackGuardTsd: this.stackGuardTsd,
+      emitLibraryIdentity: this.emitLibraryIdentity,
+      runtimeAbiMarker: this.runtimeAbiMarker,
+      keepExports: this.keepExports,
+      stdlibLibSymbols: this.stdlibLibSymbols,
+      ltoExports: this.ltoExports,
+      wasmFreestanding: this.wasmFreestanding,
+      exportInit: this.exportInit,
+      supportClosure: this.supportClosure,
+      omitMain: this.omitMain,
+      exportedFunctions: this.exportedFunctions,
+      columnLoans: this.columnLoans,
+      exportIntoFunctions: this.exportIntoFunctions,
+      checkFreeFunctions: this.checkFreeFunctions,
+      requireProofs: this.requireProofs,
+      detachedExit: this.detachedExit,
+      stdoutBuffering: this.stdoutBuffering,
+      nodeIslandModuleData: this.nodeIslandModuleData,
+      targetCpu: this.targetCpu,
+      targetTriple: this.targetTriple,
+      sanitizeAttributes: this.sanitizeAttributes,
+      cpuDispatch: this.cpuDispatch,
+      cpuCopyFunctions: this.cpuCopyFunctions,
+      cpuCopyCapBytes: this.cpuCopyCapBytes,
+      keepCopyBodiesOutOfLine: this.keepCopyBodiesOutOfLine,
+      cpuCopies: this.cpuCopies,
+      wasmBoundsChecks: this.wasmBoundsChecks,
+      hasRcHelpers: this.rcHelpers !== null,
+      rcMode: this.rcMode,
+      rcHelpersNoinline: this.rcHelpersNoinline,
+      cycleBufOffset: this.cycleBufOffset,
+      ffiByName: this.ffiByName,
+      ffiCallbackAdapters: this.ffiCallbackAdapters,
+      ffiHasRetainedCallback: this.ffiHasRetainedCallback,
+      ffiHasForeignCallback: this.ffiHasForeignCallback,
+      fnByName: this.fnByName,
+      jsEntries: this.jsEntries,
+      appendedArrayLiterals: this.appendedArrayLiterals,
+      abortFrames: this.abortFrames,
+      freshFieldStores: this.freshFieldStores,
+      publishedTypes: this.publishedTypes,
+      virtualTargets: this.virtualTargets,
+      bytesHeaderMutators: this.bytesHeaderMutators,
+      currentBytesHeadersMutable: this.currentBytesHeadersMutable,
+      mayThrow: this.mayThrow,
+      unwindAbi: this.unwindAbi,
+      workerEntryPolls: this.workerEntryPolls,
+      stackChecks: this.stackChecks,
+      loopInlining: this.loopInlining,
+      unframedFunctions: this.unframedFunctions,
+      immutableFields: this.immutableFields,
+      freshBytesFields: this.freshBytesFields,
+      constructorFunctions: this.constructorFunctions,
+      indirectMayThrow: this.indirectMayThrow,
+      mayThrowMethods: this.mayThrowMethods,
+      unionsById: this.unionsById,
+      boxedUnionsById: this.boxedUnionsById,
+      recordsById: this.recordsById,
+      optionalArrayReadShapes: this.optionalArrayReads.snapshotShapes(),
+      referenceEffects: this.referenceEffects.snapshotForWorker(),
+      referenceWrites: this.referenceWrites?.snapshotForWorker() ?? null,
+      prototypeOverrideShapes: this.prototypeOverrideShapes,
+      forcedCyclicArrayKinds: this.forcedCyclicArrayKinds,
+      walkBorrowsByFunction: this.walkBorrowsByFunction,
+      reboundByFunction: this.reboundByFunction,
+      callLifetimes: this.callLifetimes,
+      frameEscapes: this.frameEscapes?.snapshotForWorker() ?? null,
+      lendingFacts: this.lendingFacts,
+      constantCallbacks: this.constantCallbacks,
+      inlineHintClosures: this.inlineHintClosures,
+      receiverReaders: this.receiverReaders,
+      tracedShapes: this.tracedShapes,
+      tracedUnions: this.tracedUnions,
+      weakCyclic: this.weakCyclic,
+      recordViews: this.shapeHost.recordViews?.snapshot ?? null,
+      classMeta: this.classMeta,
+      compactRegion: this.compactRegion,
+      windowRefs: this.windowRefs,
+      errorIntervals: this.errorIntervals,
+      emitterInterval: this.emitterInterval,
+      streamIntervals: this.streamIntervals,
+      virtualBorrows: this.virtualBorrows,
+      borrowedReturns: this.borrowedReturns,
+      initialTreeMoves: this.initialTreeMoves,
+      treeBorrows: this.treeBorrows,
+      arenas: this.arenas !== null ? snapshotArenaPlanForWorker(this.arenas) : null,
+      lentShapes: this.shapeHost.lentShapes,
+      lentClasses: this.shapeHost.lentClasses,
+      mockTimers: this.mockTimers,
+      stackTraces: this.stackTraces,
+      positionedFrames: this.positionedFrames,
+      stackPositions: this.stackPositions,
+      conversionTrace: this.conversionTrace,
+      sourcePathMap: this.sourcePathMap,
+    };
+  }
+
+  /** Constructs a lightweight per-worker `LlEmitter` sharing all whole-program
+   * analyses from `shared` by pointer, with fresh per-chunk tables, journal,
+   * `LlWalkers`, `LlDyn`, `shapeHost`, `moduleStates`, and scratch maps. */
+  static forkForWorker(shared: SharedEmitContext): LlEmitter {
+    let worker: LlEmitter | null = null;
+    worker = new LlEmitter(
+      shared.mod,
+      shared.workerTargetOptions,
+      new EmitJournal(() => worker?.currentFunctionFile ?? ""),
+      null,
+      undefined,
+      undefined,
+      shared,
+    );
+    return worker;
+  }
+
+  /** Computes the int32 slot analysis synchronously. */
   private startInt32Slots(dynamicStores: DynamicFieldStores): void {
     const mod = this.mod;
     const nodes = this.nodeIndex;
@@ -4156,37 +4832,18 @@ export class LlEmitter {
       this.targetOptions.debugSources === undefined
         ? provenBytesGetsResolver(mod, this.factsIndex)
         : undefined;
-    const analyze = (): Int32Slots =>
-      analyzeInt32Slots(mod, {
-        dynamicStores,
-        initializerBindings: this.initializerBindings,
-        nodes,
-        ...(provenBytesGets === undefined ? {} : { provenBytesGets }),
-      });
-    const fork = this.targetOptions.forkPrimitives;
-    if (
-      fork === undefined ||
-      this.targetOptions.debugSources === undefined ||
-      (this.targetOptions.functionWorkers ?? 1) < 2 ||
-      mod.functions.length < workerMinFunctions()
-    ) {
-      this.int32SlotsValue = analyze();
-      return;
-    }
-    this.int32SlotsJoin = forkedAnalysis(
-      fork,
-      analyze,
-      (slots) => slots.encode(nodes),
-      (text) => Int32Slots.decode(text, mod, nodes),
-    );
+    this.int32SlotsValue = analyzeInt32Slots(mod, {
+      dynamicStores,
+      initializerBindings: this.initializerBindings,
+      nodes,
+      ...(provenBytesGets === undefined ? {} : { provenBytesGets }),
+    });
   }
 
   private joinInt32Slots(): Int32Slots {
-    const join = this.int32SlotsJoin;
-    if (join === undefined)
+    if (this.int32SlotsValue === undefined)
       throw new InternalCompilerError("llvm emitter bug: int32 slots read before analysis");
-    this.int32SlotsJoin = undefined;
-    return join();
+    return this.int32SlotsValue;
   }
 
   /** The borrowed parameters of a hierarchy's vtable slot (empty: owned). */
@@ -4270,11 +4927,7 @@ export class LlEmitter {
     const tBridge0 = timing ? performance.now() : 0;
     const bridged =
       this.unwindAbi.size > 0
-        ? bridgePlainUnwindCalls(
-            parts,
-            this.targetOptions.forkPrimitives,
-            this.targetOptions.functionWorkers,
-          )
+        ? bridgePlainUnwindCalls(parts, this.targetOptions.functionWorkers)
         : parts;
     const tBridge1 = timing ? performance.now() : 0;
     // The CPU-copy passes read whole functions across a part, so a build that
@@ -4342,7 +4995,6 @@ export class LlEmitter {
       serializedIdentity,
       addressObserved,
       descriptorTraces,
-      this.targetOptions.forkPrimitives,
       this.targetOptions.functionWorkers,
       symbolRenames,
     );
@@ -10991,6 +11643,11 @@ export class LlEmitter {
 
   emitIntrinsicExpr(e: ExprOf<"intrinsic">): LlValue {
     if (e.name === "threads.publish") return this.emitPublish(e);
+    if (e.name === "threads.pin") return this.emitPinGraph(e);
+    if (e.name === "threads.unpin") return this.emitUnpinGraph(e);
+    if (e.name === "threads.taskPoolAvailable") return this.emitTaskPoolAvailable(e);
+    if (e.name === "threads.runParallelBytes") return this.emitRunParallelBytes(e);
+    if (e.name === "threads.runParallelU32") return this.emitRunParallelU32(e);
     if (e.name === "experimental.comptimeHoleU32") return this.emitComptimeHoleU32(e);
     if (
       e.name === "experimental.popcnt32" ||
@@ -11823,6 +12480,98 @@ export class LlEmitter {
     if (!isRefCounted(value.type)) return { name: value.name, type: e.type };
     this.toFrame(value);
     return this.own({ name: value.name, type: e.type });
+  }
+
+  /** `pinGraph(value)` (@scriptc/threads): scoped read-only pin returning an
+   * opaque ScrPinHandle* encoded in f64 pointer bits. */
+  private emitPinGraph(e: ExprOf<"intrinsic">): LlValue {
+    const value = this.emitExpr(e.args[0]!);
+    if (this.B.isTerminated()) return { name: "0.0", type: e.type };
+    if (this.llType(value.type) !== "ptr") return { name: "0.0", type: e.type };
+    const fn = this.publishWalkers.pinWalker(value.type, "the pinned value", e.loc);
+    if (fn === null) return { name: "0.0", type: e.type };
+    this.declare(`declare ptr @scr_pin(ptr, ptr)`);
+    const B = this.B;
+    const handle = B.tmp(),
+      bits = B.tmp(),
+      out = B.tmp();
+    B.line(`${handle} = call ptr @scr_pin(ptr ${value.name}, ptr ${fn})`);
+    this.emitPendingCheck();
+    B.line(`${bits} = ptrtoint ptr ${handle} to i64`);
+    B.line(`${out} = bitcast i64 ${bits} to double`);
+    return { name: out, type: e.type };
+  }
+
+  /** `unpinGraph(handle)` (@scriptc/threads): restores all RC words pinned by
+   * the matching `pinGraph(value)`. */
+  private emitUnpinGraph(e: ExprOf<"intrinsic">): LlValue {
+    const handle = this.emitExpr(e.args[0]!);
+    if (this.B.isTerminated()) return { name: "", type: e.type };
+    this.declare(`declare void @scr_unpin(ptr)`);
+    const B = this.B;
+    const bits = B.tmp(),
+      ptr = B.tmp();
+    B.line(`${bits} = bitcast double ${handle.name} to i64`);
+    B.line(`${ptr} = inttoptr i64 ${bits} to ptr`);
+    B.line(`call void @scr_unpin(ptr ${ptr})`);
+    return { name: "", type: e.type };
+  }
+
+  /** `hasTaskPool` (@scriptc/threads): true in SCR_WORKERS native builds. */
+  private emitTaskPoolAvailable(e: ExprOf<"intrinsic">): LlValue {
+    this.declare(`declare zeroext i1 @scr_task_pool_available()`);
+    const ok = this.B.tmp();
+    this.B.line(`${ok} = call zeroext i1 @scr_task_pool_available()`);
+    return { name: ok, type: e.type };
+  }
+
+  /** `runParallelBytes(ntasks, maxWorkers, ctx, status, cb)` (@scriptc/threads). */
+  private emitRunParallelBytes(e: ExprOf<"intrinsic">): LlValue {
+    const B = this.B;
+    const args = e.args.map((arg) => this.emitExpr(arg));
+    if (B.isTerminated()) return { name: "", type: e.type };
+    const ntasks = args[0]!;
+    const maxWorkers = args[1]!;
+    const ctx = args[2]!;
+    const status = args[3]!;
+    const cb = args[4]!;
+    const ctxIsPtr = this.llType(ctx.type) === "ptr";
+    const ctxPtr = ctxIsPtr ? ctx.name : "null";
+    const pinFn = ctxIsPtr
+      ? this.publishWalkers.pinWalker(ctx.type, "parallel task context", e.loc)
+      : null;
+    this.declare(`declare ptr @scr_task_pool_run_bytes(double, double, ptr, ptr, ptr, ptr)`);
+    const arr = B.tmp();
+    B.line(
+      `${arr} = call ptr @scr_task_pool_run_bytes(double ${ntasks.name}, double ${maxWorkers.name}, ptr ${ctxPtr}, ptr ${pinFn ?? "null"}, ptr ${cb.name}, ptr ${status.name})`,
+    );
+    const owned = this.own({ name: arr, type: e.type });
+    this.emitPendingCheck();
+    return owned;
+  }
+
+  /** `runParallelU32(ntasks, maxWorkers, ctx, out, cb)` (@scriptc/threads). */
+  private emitRunParallelU32(e: ExprOf<"intrinsic">): LlValue {
+    const B = this.B;
+    const args = e.args.map((arg) => this.emitExpr(arg));
+    if (B.isTerminated()) return { name: "", type: e.type };
+    const ntasks = args[0]!;
+    const maxWorkers = args[1]!;
+    const ctx = args[2]!;
+    const out = args[3]!;
+    const cb = args[4]!;
+    const ctxIsPtr = this.llType(ctx.type) === "ptr";
+    const ctxPtr = ctxIsPtr ? ctx.name : "null";
+    const pinFn = ctxIsPtr
+      ? this.publishWalkers.pinWalker(ctx.type, "parallel task context", e.loc)
+      : null;
+    this.declare(`declare zeroext i1 @scr_task_pool_run_u32(double, double, ptr, ptr, ptr, ptr)`);
+    const ok = B.tmp();
+    B.line(
+      `${ok} = call zeroext i1 @scr_task_pool_run_u32(double ${ntasks.name}, double ${maxWorkers.name}, ptr ${ctxPtr}, ptr ${pinFn ?? "null"}, ptr ${out.name}, ptr ${cb.name})`,
+    );
+    this.emitPendingCheck({ name: ok, type: e.type });
+    return { name: ok, type: e.type };
   }
 
   /** Branches on "`obj` is published" (rc == SIZE_MAX, or a count of

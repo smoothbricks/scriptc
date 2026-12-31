@@ -185,17 +185,13 @@ test("debug builds emitted in ranges merge into the text one emitter gives", asy
       const serial = text(emitLlvmModuleSource(deserializeModule(ir), options));
       expect(serial, program.entry).toContain("!DILocation");
 
-      // A fork that fails leaves every range to the merging emitter.
+      // Worker-task mode (both full parallel workers and partial/total fallback).
       process.env["SCRIPTC_EMIT_WORKER_FUNCTIONS"] = "1";
-      const forkPrimitives = {
-        fork: (): number => -1,
-        exit: (): void => {},
-        wait: (): number => -1,
-      };
+      process.env["SCRIPTC_FORCE_WORKER_TASKS"] = "1";
       for (const variant of [
         { functionChunks: 2 },
         { functionChunks: 5 },
-        { functionWorkers: 4, forkPrimitives },
+        { functionWorkers: 4 },
       ] satisfies LlvmTargetOptions[]) {
         const emitted = text(
           emitLlvmModuleSource(deserializeModule(ir), { ...options, ...variant }),
@@ -207,10 +203,22 @@ test("debug builds emitted in ranges merge into the text one emitter gives", asy
         const referenced = new Set([...emitted.matchAll(/(![0-9]+)\b/g)].map((m) => m[1]));
         expect([...referenced].filter((id) => !defined.has(id))).toEqual([]);
       }
+      // Also verify SCRIPTC_EMIT_WORKER_FAIL fallback matches serial byte-for-byte.
+      for (const failMode of ["0", "all"]) {
+        process.env["SCRIPTC_EMIT_WORKER_FAIL"] = failMode;
+        const emitted = text(
+          emitLlvmModuleSource(deserializeModule(ir), { ...options, functionWorkers: 4 }),
+        );
+        expect(emitted === serial, `${program.entry} fail=${failMode}`).toBe(true);
+      }
+      delete process.env["SCRIPTC_EMIT_WORKER_FAIL"];
+      delete process.env["SCRIPTC_FORCE_WORKER_TASKS"];
       if (minFunctions === undefined) delete process.env["SCRIPTC_EMIT_WORKER_FUNCTIONS"];
       else process.env["SCRIPTC_EMIT_WORKER_FUNCTIONS"] = minFunctions;
     }
   } finally {
+    delete process.env["SCRIPTC_EMIT_WORKER_FAIL"];
+    delete process.env["SCRIPTC_FORCE_WORKER_TASKS"];
     if (minFunctions === undefined) delete process.env["SCRIPTC_EMIT_WORKER_FUNCTIONS"];
     else process.env["SCRIPTC_EMIT_WORKER_FUNCTIONS"] = minFunctions;
     await rm(dir, { recursive: true, force: true });

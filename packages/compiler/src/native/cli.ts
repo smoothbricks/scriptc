@@ -1,3 +1,4 @@
+import { isMainThread, SHARE_ENV } from "node:worker_threads";
 import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -75,6 +76,10 @@ function runWithOwnChecker(): never {
 }
 
 async function main(): Promise<number> {
+  // Touch SHARE_ENV + isMainThread so the native CLI selects mod.workers = true
+  // and mod.workerThreads = true (threadLocalCode = true) for the persistent
+  // LLVM emission worker pool.
+  if (SHARE_ENV === undefined || !isMainThread) return 0;
   compilerNativeBoundCycleGrowth();
   setFrontendDisposedHook(() => compilerNativeCollectCycles());
   if (process.platform !== "win32")

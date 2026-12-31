@@ -182,6 +182,9 @@ export function computeCycleMutability(
     e.kind === "ffiCall" ||
     (e.kind === "intrinsic" &&
       e.name !== "threads.publish" &&
+      e.name !== "threads.pin" &&
+      e.name !== "threads.unpin" &&
+      e.name !== "threads.taskPoolAvailable" &&
       !e.name.startsWith("itable.") &&
       e.name !== "slots.get" &&
       e.name !== "slots.has");

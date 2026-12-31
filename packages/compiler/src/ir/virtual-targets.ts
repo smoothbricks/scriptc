@@ -6,11 +6,12 @@ import type { IrClassDef } from "./ir.js";
  * override in its subtree. Runtime classes keep their dispatch out of view,
  * so they answer null. */
 export class VirtualTargets {
-  private readonly classes = new Map<string, IrClassDef>();
-  private readonly children = new Map<string, IrClassDef[]>();
+  private classes = new Map<string, IrClassDef>();
+  private children = new Map<string, IrClassDef[]>();
   readonly #cache = new Map<string, readonly string[] | null>();
 
-  constructor(classes: readonly IrClassDef[]) {
+  constructor(classes: readonly IrClassDef[] | null) {
+    if (classes === null) return;
     for (const cls of classes) this.classes.set(cls.name, cls);
     for (const cls of classes) {
       if (cls.base === undefined) continue;
@@ -18,6 +19,15 @@ export class VirtualTargets {
       if (!list) this.children.set(cls.base, (list = []));
       list.push(cls);
     }
+  }
+
+  /** Lightweight worker clone sharing read-only `classes`/`children` maps
+   * with a fresh private cache. */
+  cloneForWorker(): VirtualTargets {
+    const copy = new VirtualTargets(null);
+    copy.classes = this.classes;
+    copy.children = this.children;
+    return copy;
   }
 
   targets(className: string, method: string): readonly string[] | null {

@@ -976,11 +976,13 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
     // scriptc delivers published graphs by reference.
     if (member === "sharesPublishedGraphs")
       return { kind: "boolLit", value: true, type: BOOL, loc };
-    if (member === "publish")
+    if (member === "hasTaskPool")
+      return { kind: "intrinsic", name: "threads.taskPoolAvailable", args: [], type: BOOL, loc };
+    if (member !== null)
       lowerer.noLowering(
-        "publish (@scriptc/threads) as a value",
+        `${member} (@scriptc/threads) as a value`,
         expr,
-        "call publish(value) directly",
+        `call ${member}(...) directly`,
       );
     const nodeApi = nodeApiBindingOf(lowerer.program, expr);
     if (nodeApi === "namespace")

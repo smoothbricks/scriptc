@@ -338,7 +338,12 @@ function otherUses(
         reason = `${e.className} is used as a value`;
       else if (
         (e.kind === "libCall" && (readsArguments(e) || e.fn === "worker.new")) ||
-        (e.kind === "intrinsic" && (e.name.startsWith("console.") || e.name === "threads.publish"))
+        (e.kind === "intrinsic" &&
+          (e.name.startsWith("console.") ||
+            e.name === "threads.publish" ||
+            e.name === "threads.pin" ||
+            e.name === "threads.unpin" ||
+            e.name === "threads.taskPoolAvailable"))
       )
         for (const a of e.args) readOnly.add(a);
       else if (

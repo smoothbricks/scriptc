@@ -5,7 +5,14 @@ import * as ts from "./ts7/adapter.js";
 
 export const THREADS_MODULE = "@scriptc/threads";
 
-export type ThreadsMember = "publish" | "sharesPublishedGraphs";
+export type ThreadsMember =
+  | "publish"
+  | "sharesPublishedGraphs"
+  | "hasTaskPool"
+  | "pinGraph"
+  | "unpinGraph"
+  | "runParallelBytes"
+  | "runParallelU32";
 
 /** The @scriptc/threads export an identifier is a named-import binding of. */
 export function threadsImportOf(program: ts.Program, ident: ts.Identifier): ThreadsMember | null {
@@ -21,5 +28,13 @@ export function threadsImportOf(program: ts.Program, ident: ts.Identifier): Thre
   )
     return null;
   const member = decl.propertyName?.text ?? decl.name.text;
-  return member === "publish" || member === "sharesPublishedGraphs" ? member : null;
+  return member === "publish" ||
+    member === "sharesPublishedGraphs" ||
+    member === "hasTaskPool" ||
+    member === "pinGraph" ||
+    member === "unpinGraph" ||
+    member === "runParallelBytes" ||
+    member === "runParallelU32"
+    ? member
+    : null;
 }

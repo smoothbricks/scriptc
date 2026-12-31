@@ -23,10 +23,8 @@
  * partition: their addresses are observable, and the canonical body would
  * otherwise see a different function. */
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { ForkPrimitives } from "./emitter.js";
+import { IrReader, IrWriter } from "../../ir/codec.js";
+import { parallelWorkersAvailable, runWorkerBytes, runWorkerU32 } from "./parallel-workers.js";
 import {
   bytesOfText,
   isFileTextPart,
@@ -316,11 +314,159 @@ function wrapper(header: string, ret: string, canonical: string): string {
  * shape with a different header path keeps its own helper. Works part by part:
  * a spilled module's parts are file-backed, and joining them would both lose
  * their release references and exceed the engine's string limit. */
-export function canonicalizeShapeText(
-  parts: readonly TextPart[],
-  fork?: ForkPrimitives,
-  workers?: number,
-): TextPart[] {
+interface CanonWorkerCtx {
+  readonly texts: readonly string[];
+  readonly ranges: readonly { readonly start: number; readonly end: number }[];
+  readonly removals: ReadonlyMap<number, readonly { readonly start: number; readonly end: number }[]>;
+  readonly renamed: ReadonlyMap<string, string>;
+  readonly droppedIds: ReadonlySet<string>;
+  readonly canonical: ReadonlyMap<string, string>;
+}
+
+function rewriteShapeTextOne(index: number, ctx: CanonWorkerCtx): string {
+  let text = ctx.texts[index]!;
+  const ranges = ctx.removals.get(index);
+  if (ranges !== undefined) {
+    const sortedRanges = ranges.length > 1 ? [...ranges].sort((a, b) => a.start - b.start) : ranges;
+    const keptPieces: string[] = [];
+    let cursor = 0;
+    for (const range of sortedRanges) {
+      if (range.start > cursor) keptPieces.push(text.slice(cursor, range.start));
+      cursor = Math.max(cursor, range.end);
+    }
+    if (cursor < text.length) keptPieces.push(text.slice(cursor));
+    text = keptPieces.join("");
+  }
+  const renameRetains = ctx.renamed.size !== 0 && text.includes("@sc_rretain_");
+  const hasRs = (ctx.droppedIds.size !== 0 || ctx.canonical.size !== 0) && text.includes("%sc_rs_");
+  if (!hasRs && !renameRetains) return text;
+  let next = text;
+  if (hasRs && ctx.droppedIds.size !== 0) next = dropTypeLines(next, ctx.droppedIds);
+  if (renameRetains) next = rewriteSigilMap(next, 64 /* @ */, "", "@", ctx.renamed);
+  if (hasRs && ctx.canonical.size !== 0)
+    next = rewriteSigilMap(next, 37 /* % */, "sc_rs_", "%sc_rs_", ctx.canonical);
+  return next.includes("\n\n\n") ? next.replace(/\n{3,}/g, "\n\n") : next;
+}
+
+function canonWorkerTask(w: number, ctx: CanonWorkerCtx): Uint8Array {
+  const r = ctx.ranges[w]!;
+  const writer = new IrWriter();
+  writer.length(r.end - r.start);
+  for (let idx = r.start; idx < r.end; idx++) {
+    writer.str(rewriteShapeTextOne(idx, ctx));
+  }
+  return writer.finish();
+}
+
+interface DedupeDef {
+  readonly index: number;
+  readonly text: string;
+  readonly end: number;
+  readonly header: string;
+  readonly symbol: string;
+  readonly masked: string;
+}
+
+interface CoarseHashWorkerCtx {
+  readonly defs: readonly DedupeDef[];
+  readonly ranges: readonly { readonly start: number; readonly end: number }[];
+  readonly canonicalType: ReadonlyMap<string, string>;
+  readonly bySymbol: ReadonlyMap<string, DedupeDef>;
+}
+
+function computeCoarseHash(
+  def: DedupeDef,
+  canonicalType: ReadonlyMap<string, string>,
+  bySymbol: ReadonlyMap<string, DedupeDef>,
+  out: Uint32Array,
+  base: number,
+): void {
+  const nl = def.text.indexOf("\n");
+  const step =
+    canonicalTypes(def.masked, canonicalType) +
+    "\n" +
+    canonicalTypes(def.text.slice(nl + 1, def.end), canonicalType);
+  const n = step.length;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  let i = 0;
+  while (i < n) {
+    const c = step.charCodeAt(i);
+    if (c === 59 /* ; */) {
+      const nl2 = step.indexOf("\n", i + 1);
+      const stop = nl2 < 0 ? n : nl2 + 1;
+      for (let k = i; k < stop; k++) {
+        const ch = step.charCodeAt(k);
+        h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ ch, 0x85ebca6b) >>> 0;
+      }
+      i = stop;
+      continue;
+    }
+    if (c === 34 /* " */) {
+      h1 = Math.imul(h1 ^ 34, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ 34, 0x85ebca6b) >>> 0;
+      i++;
+      while (i < n) {
+        const q = step.charCodeAt(i);
+        h1 = Math.imul(h1 ^ q, 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ q, 0x85ebca6b) >>> 0;
+        if (q === 92 /* \ */ && i + 1 < n) {
+          const q2 = step.charCodeAt(i + 1);
+          h1 = Math.imul(h1 ^ q2, 0x01000193) >>> 0;
+          h2 = Math.imul(h2 ^ q2, 0x85ebca6b) >>> 0;
+          i += 2;
+          continue;
+        }
+        i++;
+        if (q === 34) break;
+      }
+      continue;
+    }
+    if (c === 64 /* @ */) {
+      const end = symEnd(step, i + 1);
+      if (end > i + 1) {
+        const name = step.slice(i + 1, end);
+        if (bySymbol.has(name)) {
+          if (name === def.symbol || step.charCodeAt(end) !== 40 /* ( */) {
+            out[base] = 1;
+            out[base + 1] = 0;
+            out[base + 2] = 0;
+            return;
+          }
+          h1 = Math.imul(h1 ^ 64, 0x01000193) >>> 0;
+          h1 = Math.imul(h1 ^ 35, 0x01000193) >>> 0;
+          h2 = Math.imul(h2 ^ 64, 0x85ebca6b) >>> 0;
+          h2 = Math.imul(h2 ^ 35, 0x85ebca6b) >>> 0;
+          i = end;
+          continue;
+        }
+      }
+      for (let k = i; k < end; k++) {
+        const ch = step.charCodeAt(k);
+        h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ ch, 0x85ebca6b) >>> 0;
+      }
+      i = end;
+      continue;
+    }
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ c, 0x85ebca6b) >>> 0;
+    i++;
+  }
+  out[base] = 0;
+  out[base + 1] = h1;
+  out[base + 2] = h2;
+}
+
+function coarseHashWorkerTask(w: number, ctx: CoarseHashWorkerCtx, out: Uint32Array): void {
+  const r = ctx.ranges[w]!;
+  for (let idx = r.start; idx < r.end; idx++) {
+    computeCoarseHash(ctx.defs[idx]!, ctx.canonicalType, ctx.bySymbol, out, idx * 3);
+  }
+}
+
+export function canonicalizeShapeText(parts: readonly TextPart[], workers?: number): TextPart[] {
   const texts: string[] = [];
   let pieces: string[] = [];
   const emitChunk = (): void => {
@@ -472,34 +618,19 @@ export function canonicalizeShapeText(
     return texts;
   }
 
-  const rewriteOne = (index: number): string => {
-    let text = texts[index]!;
-    const ranges = removals.get(index);
-    if (ranges !== undefined) {
-      const sortedRanges = ranges.length > 1 ? [...ranges].sort((a, b) => a.start - b.start) : ranges;
-      const keptPieces: string[] = [];
-      let cursor = 0;
-      for (const range of sortedRanges) {
-        if (range.start > cursor) keptPieces.push(text.slice(cursor, range.start));
-        cursor = Math.max(cursor, range.end);
-      }
-      if (cursor < text.length) keptPieces.push(text.slice(cursor));
-      text = keptPieces.join("");
-    }
-    const renameRetains = renamed.size !== 0 && text.includes("@sc_rretain_");
-    const hasRs = (droppedIds.size !== 0 || canonical.size !== 0) && text.includes("%sc_rs_");
-    if (!hasRs && !renameRetains) return text;
-    let next = text;
-    if (hasRs && droppedIds.size !== 0) next = dropTypeLines(next, droppedIds);
-    if (renameRetains) next = rewriteSigilMap(next, 64 /* @ */, "", "@", renamed);
-    if (hasRs && canonical.size !== 0) next = rewriteSigilMap(next, 37 /* % */, "sc_rs_", "%sc_rs_", canonical);
-    return next.includes("\n\n\n") ? next.replace(/\n{3,}/g, "\n\n") : next;
+  const baseCtx: CanonWorkerCtx = {
+    texts,
+    ranges: [],
+    removals,
+    renamed,
+    droppedIds,
+    canonical,
   };
 
   let totalChars = 0;
   for (let i = 0; i < texts.length; i++) totalChars += texts[i]!.length;
   const maxW = Math.min(workers ?? 1, 32, texts.length);
-  if (fork !== undefined && maxW >= 2 && totalChars >= 512 * 1024) {
+  if (parallelWorkersAvailable() && maxW >= 2 && totalChars >= 512 * 1024) {
     const ranges: { start: number; end: number }[] = [];
     const target = Math.ceil(totalChars / maxW);
     let curStart = 0;
@@ -514,64 +645,48 @@ export function canonicalizeShapeText(
     }
     if (curStart < texts.length) ranges.push({ start: curStart, end: texts.length });
     if (ranges.length >= 2) {
-      const dir = mkdtempSync(join(tmpdir(), "scriptc-canon-"));
-      try {
-        const pids: number[] = [];
-        let forkFailed = false;
+      const ctx: CanonWorkerCtx = {
+        texts,
+        ranges,
+        removals,
+        renamed,
+        droppedIds,
+        canonical,
+      };
+      const ran = runWorkerBytes(ranges.length, maxW, ctx, canonWorkerTask);
+      if (ran !== null) {
+        const out: TextPart[] = new Array(texts.length);
         for (let w = 0; w < ranges.length; w++) {
           const r = ranges[w]!;
-          const outFile = join(dir, `w${w}.bin`);
-          const pid = fork.fork();
-          if (pid < 0) {
-            forkFailed = true;
-            break;
-          }
-          if (pid === 0) {
+          let ok = false;
+          if (ran.status[w] === 0) {
             try {
-              const chunks: Uint8Array[] = [];
-              const lenBuf = Buffer.allocUnsafe(4);
-              for (let idx = r.start; idx < r.end; idx++) {
-                const rewritten = rewriteOne(idx);
-                const bytes = Buffer.from(rewritten, "utf8");
-                lenBuf.writeUInt32LE(bytes.length, 0);
-                chunks.push(Buffer.from(lenBuf), bytes);
+              const raw = ran.buffers[w]!;
+              const buf = Buffer.isBuffer(raw)
+                ? raw
+                : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+              const reader = new IrReader(buf);
+              const count = reader.length();
+              if (count === r.end - r.start) {
+                for (let idx = r.start; idx < r.end; idx++) out[idx] = reader.str();
+                ok = true;
               }
-              writeFileSync(outFile, Buffer.concat(chunks));
-              fork.exit(0);
             } catch {
-              fork.exit(1);
+              ok = false;
             }
           }
-          pids.push(pid);
-        }
-        let allOk = !forkFailed;
-        for (const pid of pids) {
-          if (fork.wait(pid) !== 0) allOk = false;
-        }
-        if (allOk) {
-          const out: TextPart[] = new Array(texts.length);
-          for (let w = 0; w < ranges.length; w++) {
-            const r = ranges[w]!;
-            const buf = readFileSync(join(dir, `w${w}.bin`));
-            let off = 0;
-            for (let idx = r.start; idx < r.end; idx++) {
-              const len = buf.readUInt32LE(off);
-              off += 4;
-              out[idx] = buf.toString("utf8", off, off + len);
-              off += len;
-            }
+          if (!ok) {
+            for (let idx = r.start; idx < r.end; idx++) out[idx] = rewriteShapeTextOne(idx, baseCtx);
           }
-          return out;
         }
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
+        return out;
       }
     }
   }
 
   const out: TextPart[] = new Array(texts.length);
   for (let index = 0; index < texts.length; index++) {
-    out[index] = rewriteOne(index);
+    out[index] = rewriteShapeTextOne(index, baseCtx);
   }
   return out;
 }
@@ -579,7 +694,6 @@ export function canonicalizeShapeText(
 /** The parts with duplicate function bodies replaced by wrappers. */
 export function foldIdenticalBodies(
   rawParts: readonly TextPart[],
-  fork?: ForkPrimitives,
   workers?: number,
 ): TextPart[] {
   // Measure without decoding: above the bound the build streams its parts, and
@@ -595,7 +709,7 @@ export function foldIdenticalBodies(
   if (length > MAX_FOLD_CHARS) return [...rawParts];
   // One shared retain and one struct type per lowered layout first, so the
   // bodies of monomorphized instances become textually equal.
-  const parts = canonicalizeShapeText(rawParts, fork, workers);
+  const parts = canonicalizeShapeText(rawParts, workers);
   // Named types next: structurally identical definitions are interchangeable.
   const typeTexts = new Map<string, string>();
   for (const part of parts) {
@@ -656,150 +770,29 @@ export function foldIdenticalBodies(
         .map((d) => JSON.stringify(d.text.slice(0, 40)))
         .join("|")}\n`,
     );
-  // Coarse masked-skeleton hash for a single def: writes [opaque(0|1), h1, h2].
-  // Two defs can only be equivalent after @ref class substitution if they have
-  // the exact same skeleton once internal @ref names are masked to "@#".
-  const coarseOf = (def: (typeof defs)[number], out: Uint32Array, base: number): void => {
-    const nl = def.text.indexOf("\n");
-    const step =
-      canonicalTypes(def.masked, canonicalType) +
-      "\n" +
-      canonicalTypes(def.text.slice(nl + 1, def.end), canonicalType);
-    const n = step.length;
-    let h1 = 0x811c9dc5;
-    let h2 = 0x9e3779b9;
-    let i = 0;
-    while (i < n) {
-      const c = step.charCodeAt(i);
-      if (c === 59 /* ; */) {
-        const nl2 = step.indexOf("\n", i + 1);
-        const stop = nl2 < 0 ? n : nl2 + 1;
-        for (let k = i; k < stop; k++) {
-          const ch = step.charCodeAt(k);
-          h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
-          h2 = Math.imul(h2 ^ ch, 0x85ebca6b) >>> 0;
-        }
-        i = stop;
-        continue;
-      }
-      if (c === 34 /* " */) {
-        h1 = Math.imul(h1 ^ 34, 0x01000193) >>> 0;
-        h2 = Math.imul(h2 ^ 34, 0x85ebca6b) >>> 0;
-        i++;
-        while (i < n) {
-          const q = step.charCodeAt(i);
-          h1 = Math.imul(h1 ^ q, 0x01000193) >>> 0;
-          h2 = Math.imul(h2 ^ q, 0x85ebca6b) >>> 0;
-          if (q === 92 /* \ */ && i + 1 < n) {
-            const q2 = step.charCodeAt(i + 1);
-            h1 = Math.imul(h1 ^ q2, 0x01000193) >>> 0;
-            h2 = Math.imul(h2 ^ q2, 0x85ebca6b) >>> 0;
-            i += 2;
-            continue;
-          }
-          i++;
-          if (q === 34) break;
-        }
-        continue;
-      }
-      if (c === 64 /* @ */) {
-        const end = symEnd(step, i + 1);
-        if (end > i + 1) {
-          const name = step.slice(i + 1, end);
-          if (bySymbol.has(name)) {
-            if (name === def.symbol || step.charCodeAt(end) !== 40 /* ( */) {
-              out[base] = 1;
-              out[base + 1] = 0;
-              out[base + 2] = 0;
-              return;
-            }
-            h1 = Math.imul(h1 ^ 64, 0x01000193) >>> 0;
-            h1 = Math.imul(h1 ^ 35, 0x01000193) >>> 0;
-            h2 = Math.imul(h2 ^ 64, 0x85ebca6b) >>> 0;
-            h2 = Math.imul(h2 ^ 35, 0x85ebca6b) >>> 0;
-            i = end;
-            continue;
-          }
-        }
-        for (let k = i; k < end; k++) {
-          const ch = step.charCodeAt(k);
-          h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
-          h2 = Math.imul(h2 ^ ch, 0x85ebca6b) >>> 0;
-        }
-        i = end;
-        continue;
-      }
-      h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
-      h2 = Math.imul(h2 ^ c, 0x85ebca6b) >>> 0;
-      i++;
-    }
-    out[base] = 0;
-    out[base + 1] = h1;
-    out[base + 2] = h2;
-  };
-
   let coarseBuf: Uint32Array | null = null;
   const maxCoarseW = Math.min(workers ?? 1, 32, Math.floor(defs.length / 16));
-  if (fork !== undefined && maxCoarseW >= 2 && defs.length >= 256) {
-    const dir = mkdtempSync(join(tmpdir(), "scriptc-dedupe-hash-"));
-    try {
-      const ranges: { start: number; end: number }[] = [];
-      let totalChars = 0;
-      for (const def of defs) totalChars += def.end;
-      const target = Math.ceil(totalChars / maxCoarseW);
-      let rStart = 0;
-      let acc = 0;
-      for (let i = 0; i < defs.length; i++) {
-        acc += defs[i]!.end;
-        if (acc >= target && ranges.length + 1 < maxCoarseW) {
-          ranges.push({ start: rStart, end: i + 1 });
-          rStart = i + 1;
-          acc = 0;
-        }
+  if (parallelWorkersAvailable() && maxCoarseW >= 2 && defs.length >= 256) {
+    const ranges: { start: number; end: number }[] = [];
+    let totalChars = 0;
+    for (const def of defs) totalChars += def.end;
+    const target = Math.ceil(totalChars / maxCoarseW);
+    let rStart = 0;
+    let acc = 0;
+    for (let i = 0; i < defs.length; i++) {
+      acc += defs[i]!.end;
+      if (acc >= target && ranges.length + 1 < maxCoarseW) {
+        ranges.push({ start: rStart, end: i + 1 });
+        rStart = i + 1;
+        acc = 0;
       }
-      if (rStart < defs.length) ranges.push({ start: rStart, end: defs.length });
-      if (ranges.length >= 2) {
-        const pids: number[] = [];
-        let failed = false;
-        for (let w = 0; w < ranges.length; w++) {
-          const r = ranges[w]!;
-          const outFile = join(dir, `h${w}.bin`);
-          const pid = fork.fork();
-          if (pid < 0) {
-            failed = true;
-            break;
-          }
-          if (pid === 0) {
-            try {
-              const local = new Uint32Array((r.end - r.start) * 3);
-              for (let idx = r.start; idx < r.end; idx++) {
-                coarseOf(defs[idx]!, local, (idx - r.start) * 3);
-              }
-              writeFileSync(outFile, new Uint8Array(local.buffer, local.byteOffset, local.byteLength));
-              fork.exit(0);
-            } catch {
-              fork.exit(1);
-            }
-          }
-          pids.push(pid);
-        }
-        let allOk = !failed;
-        for (const pid of pids) {
-          if (fork.wait(pid) !== 0) allOk = false;
-        }
-        if (allOk) {
-          const merged = new Uint32Array(defs.length * 3);
-          for (let w = 0; w < ranges.length; w++) {
-            const r = ranges[w]!;
-            const raw = readFileSync(join(dir, `h${w}.bin`));
-            const view = new Uint32Array(raw.buffer, raw.byteOffset, raw.byteLength >>> 2);
-            merged.set(view, r.start * 3);
-          }
-          coarseBuf = merged;
-        }
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
+    }
+    if (rStart < defs.length) ranges.push({ start: rStart, end: defs.length });
+    if (ranges.length >= 2) {
+      const merged = new Uint32Array(defs.length * 3);
+      const ctx: CoarseHashWorkerCtx = { defs, ranges, canonicalType, bySymbol };
+      const ok = runWorkerU32(ranges.length, maxCoarseW, ctx, merged, coarseHashWorkerTask);
+      if (ok === true) coarseBuf = merged;
     }
   }
 

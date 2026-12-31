@@ -135,6 +135,34 @@ export interface RecordViews {
    * conversion therefore cannot succeed: the literal leaves a field
    * unwritten that cannot hold `undefined`. In source order. */
   readonly declinedPartials: readonly DeclinedPartial[];
+  /** Plain-data tables behind the closure accessors (zero closures, safe for
+   * `scr_pin` in worker threads). */
+  readonly snapshot?: RecordViewsSnapshot;
+}
+
+export interface RecordViewsSnapshot {
+  readonly targets: ReadonlySet<string>;
+  readonly sources: ReadonlyMap<string, readonly string[]>;
+  readonly partials: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly partialTargets: ReadonlySet<string>;
+  readonly missing: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly partialSources: ReadonlySet<string>;
+  readonly marked: ReadonlySet<string>;
+  readonly declinedPartials: readonly DeclinedPartial[];
+}
+
+export function recordViewsFromSnapshot(s: RecordViewsSnapshot): RecordViews {
+  return {
+    targets: s.targets,
+    sources: (target) => s.sources.get(target) ?? [],
+    partial: (target, source) => s.partials.get(target)?.has(source) === true,
+    partialTargets: s.partialTargets,
+    partialMissing: (target, field) => s.missing.get(target)?.has(field) === true,
+    partialSources: s.partialSources,
+    marked: s.marked,
+    declinedPartials: s.declinedPartials,
+    snapshot: s,
+  };
 }
 
 /** Why a partial record assertion's target cannot be a view of its literal. */
@@ -435,16 +463,18 @@ export function planRecordViews(mod: IrModule, options: ViewOptions): RecordView
   for (const id of targets) if (shapes.get(id)?.freezable === true) marked.add(id);
   const partialSources = new Set<string>();
   for (const list of partials.values()) for (const source of list) partialSources.add(source);
-  return {
+  const partialTargets = new Set(partials.keys());
+  const snapshot: RecordViewsSnapshot = {
     targets,
-    sources: (target) => sources.get(target) ?? [],
-    partial: (target, source) => partials.get(target)?.has(source) === true,
-    partialTargets: new Set(partials.keys()),
-    partialMissing: (target, field) => missing.get(target)?.has(field) === true,
+    sources,
+    partials,
+    partialTargets,
+    missing,
     partialSources,
     marked,
     declinedPartials,
   };
+  return recordViewsFromSnapshot(snapshot);
 }
 
 /** Whether a checked conversion into `type` accepts `undefined`. */

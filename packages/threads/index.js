@@ -12,6 +12,45 @@
  * (scriptc builds); false under Node.js, which clones them. */
 export const sharesPublishedGraphs = false;
 
+/** True when the runtime provides a multi-threaded script-capable worker pool
+ * (scriptc SCR_WORKERS native builds); false under Node.js and WASI. */
+export const hasTaskPool = false;
+
+export function pinGraph(_value) {
+  return 0;
+}
+
+export function unpinGraph(_handle) {}
+
+export function runParallelBytes(ntasks, _maxWorkers, ctx, status, fn) {
+  const count = ntasks > 0 ? Math.floor(ntasks) : 0;
+  const results = new Array(count);
+  for (let i = 0; i < count; i++) {
+    try {
+      const out = fn(i, ctx);
+      status[i] = 0;
+      results[i] = out;
+    } catch {
+      status[i] = 1;
+      results[i] = new Uint8Array(0);
+    }
+  }
+  return results;
+}
+
+export function runParallelU32(ntasks, _maxWorkers, ctx, out, fn) {
+  const count = ntasks > 0 ? Math.floor(ntasks) : 0;
+  let ok = true;
+  for (let i = 0; i < count; i++) {
+    try {
+      fn(i, ctx, out);
+    } catch {
+      ok = false;
+    }
+  }
+  return ok;
+}
+
 const published = new WeakSet();
 
 function refuseMutation(kind) {

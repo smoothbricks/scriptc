@@ -72,7 +72,7 @@ export function findArrayPreservingFunctions(
   return new ReferenceEffects(functions, (call) => reads.get(call) !== null).functions;
 }
 
-interface ArrayReadShape {
+export interface ArrayReadShape {
   type: IrType;
   element: IrType;
   presentTag: number;
@@ -278,17 +278,27 @@ function arrayReadShape(
  * Recognizing a helper once avoids rescanning its body for every read site.
  * Only operands vary between uses; payload ownership is proved separately. */
 export class OptionalArrayReads {
-  private readonly shapes = new Map<string, ArrayReadShape>();
+  private shapes = new Map<string, ArrayReadShape>();
 
   constructor(
     private readonly functions: ReadonlyMap<string, IrFunction>,
     private readonly unions: ReadonlyMap<string, IrUnionDef>,
     private readonly nullable?: NullablePointerUnion,
+    precomputedShapes?: Map<string, ArrayReadShape>,
   ) {
+    if (precomputedShapes !== undefined) {
+      this.shapes = precomputedShapes;
+      return;
+    }
     for (const fn of functions.values()) {
       const shape = arrayReadShape(fn, unions, nullable, functions);
       if (shape) this.shapes.set(fn.name, shape);
     }
+  }
+
+  /** Plain-data read-only shapes map (zero closures, safe for `scr_pin`). */
+  snapshotShapes(): Map<string, ArrayReadShape> {
+    return this.shapes;
   }
 
   get(call: IrExpr): LocalArrayRead | null {

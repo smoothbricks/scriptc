@@ -6,6 +6,15 @@ export interface SourcePosition {
   column: number;
 }
 
+/** Plain-data read-only snapshot of prewarmed `SourceLocations` (zero closures,
+ * safe for `scr_pin` across worker threads). */
+export interface SourceLocationsSnapshot {
+  readonly sources: ReadonlyMap<string, string>;
+  readonly starts: ReadonlyMap<string, number[] | null>;
+  readonly loaded: ReadonlyMap<string, string | null>;
+  readonly written: ReadonlyMap<string, IrWrittenSource>;
+}
+
 /** The UTF-16 offsets at which each line of `text` starts. */
 function lineStarts(text: string): number[] {
   const starts = [0];
@@ -107,6 +116,29 @@ export class SourceLocations {
    * replays share them via copy-on-write without recomputing `lineStarts`. */
   prewarm(files: Iterable<string>): void {
     for (const file of files) if (file !== "") this.startsOf(file);
+  }
+
+  /** Returns a plain-data worker snapshot sharing the prewarmed `sources`,
+   * `starts`, `loaded`, and `written` tables with zero closures (safe for
+   * `scr_pin` and concurrent worker reads). */
+  snapshotForWorkers(): SourceLocationsSnapshot {
+    return {
+      sources: this.sources,
+      starts: this.starts,
+      loaded: this.loaded,
+      written: this.written,
+    };
+  }
+
+  /** Reconstructs a worker-local `SourceLocations` from a pinned snapshot,
+   * sharing prewarmed `number[]` line-start arrays by pointer while keeping
+   * the worker's `starts` map isolated. */
+  static fromWorkerSnapshot(snap: SourceLocationsSnapshot): SourceLocations {
+    const copy = new SourceLocations(snap.sources, undefined);
+    for (const [k, v] of snap.starts) copy.starts.set(k, v);
+    for (const [k, v] of snap.loaded) copy.loaded.set(k, v);
+    for (const [k, v] of snap.written) copy.written.set(k, v);
+    return copy;
   }
 
   private startsOf(file: string): number[] | null {

@@ -1710,7 +1710,13 @@ class SourceAnalysis {
           break;
         case "intrinsic":
           // Printing reads its arguments; publishing freezes them.
-          if (e.name.startsWith("console.") || e.name === "threads.publish") {
+          if (
+            e.name.startsWith("console.") ||
+            e.name === "threads.publish" ||
+            e.name === "threads.pin" ||
+            e.name === "threads.unpin" ||
+            e.name === "threads.taskPoolAvailable"
+          ) {
             for (const a of e.args) if (a.kind === "dynFrom") readSinks.add(a);
           } else for (const a of e.args) escape(a, e.loc, `'${e.name}'`);
           break;

@@ -134,7 +134,7 @@ const FALLBACK_PLACEMENT_ATTR = '"scriptc-fallback"';
 
 /** The functions whose body `versionLoopBoundParameters` split into a copy
  * and a fallback: each of them now holds the parameter test and two calls. */
-function versionedNames(mod: IrModule): Set<string> {
+export function versionedNames(mod: IrModule): Set<string> {
   const names = new Set<string>();
   for (const fn of mod.functions) {
     const at = fn.name.indexOf(INT32_FALLBACK_SUFFIX);

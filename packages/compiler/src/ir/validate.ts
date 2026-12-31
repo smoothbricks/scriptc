@@ -4432,6 +4432,53 @@ function validateFunction(
       }
       return;
     }
+    if (e.name === "threads.pin") {
+      if (e.args.length !== 1) err("threads.pin takes exactly one argument", e.loc);
+      for (const a of e.args) checkExpr(a);
+      if (e.type.kind !== "f64") err("threads.pin must have type f64", e.loc);
+      return;
+    }
+    if (e.name === "threads.unpin") {
+      if (e.args.length !== 1) err("threads.unpin takes exactly one argument", e.loc);
+      for (const a of e.args) checkExpr(a);
+      if (e.args[0]?.type.kind !== "f64") err("threads.unpin argument must be f64", e.loc);
+      if (e.type.kind !== "void") err("threads.unpin must have type void", e.loc);
+      return;
+    }
+    if (e.name === "threads.taskPoolAvailable") {
+      if (e.args.length !== 0) err("threads.taskPoolAvailable takes no arguments", e.loc);
+      if (e.type.kind !== "bool") err("threads.taskPoolAvailable must have type bool", e.loc);
+      return;
+    }
+    if (e.name === "threads.runParallelBytes") {
+      if (e.args.length !== 5) err("threads.runParallelBytes takes exactly five arguments", e.loc);
+      for (const a of e.args) checkExpr(a);
+      if (e.args[0]?.type.kind !== "f64" || e.args[1]?.type.kind !== "f64")
+        err("threads.runParallelBytes ntasks and maxWorkers must be f64", e.loc);
+      if (e.args[3]?.type.kind !== "bytes" || e.args[3].type.elem !== "u32")
+        err("threads.runParallelBytes status must be Uint32Array", e.loc);
+      if (e.args[4]?.type.kind !== "func")
+        err("threads.runParallelBytes callback must be a function", e.loc);
+      if (
+        e.type.kind !== "array" ||
+        e.type.elem.kind !== "bytes" ||
+        e.type.elem.elem !== "u8"
+      )
+        err("threads.runParallelBytes must have type Uint8Array[]", e.loc);
+      return;
+    }
+    if (e.name === "threads.runParallelU32") {
+      if (e.args.length !== 5) err("threads.runParallelU32 takes exactly five arguments", e.loc);
+      for (const a of e.args) checkExpr(a);
+      if (e.args[0]?.type.kind !== "f64" || e.args[1]?.type.kind !== "f64")
+        err("threads.runParallelU32 ntasks and maxWorkers must be f64", e.loc);
+      if (e.args[3]?.type.kind !== "bytes" || e.args[3].type.elem !== "u32")
+        err("threads.runParallelU32 out must be Uint32Array", e.loc);
+      if (e.args[4]?.type.kind !== "func")
+        err("threads.runParallelU32 callback must be a function", e.loc);
+      if (e.type.kind !== "bool") err("threads.runParallelU32 must have type bool", e.loc);
+      return;
+    }
     if (e.name === "experimental.comptimeHoleU32") {
       if (e.args.length !== 2)
         err("experimental.comptimeHoleU32 takes exactly two arguments", e.loc);

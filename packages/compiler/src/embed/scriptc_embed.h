@@ -166,7 +166,9 @@ extern int32_t scriptc_embed_unit_put(
     const uint8_t *name_ptr, size_t name_len,
     const uint8_t *bytes_ptr, size_t bytes_size, int32_t len);
 
-/* Optional POSIX fork primitives for multi-worker LLVM IR emission (return -1 to run in-process). */
+/* Deprecated no-op POSIX fork declarations kept only for source compatibility
+ * with older embedder hosts until Track C2 removes them; libscriptc_embed.a no
+ * longer imports or calls fork(). */
 extern int32_t scriptc_embed_fork(void);
 extern void scriptc_embed_exit(int32_t code);
 extern int32_t scriptc_embed_wait(int32_t pid);

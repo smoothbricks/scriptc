@@ -98,12 +98,19 @@ function isClassDispatch(stmt: IrStmt): stmt is IrStmt & { kind: "switch" } {
 
 /** Classifies the helpers of a module once. */
 export class JsIcSites {
-  private readonly fns: ReadonlyMap<string, IrFunction>;
+  private fns: ReadonlyMap<string, IrFunction>;
   private readonly sites = new Map<string, JsIcSite | null>();
   private readonly identities = new Map<string, boolean>();
 
-  constructor(mod: Pick<IrModule, "functions">) {
-    this.fns = new Map(mod.functions.map((fn) => [fn.name, fn]));
+  constructor(mod: Pick<IrModule, "functions"> | null) {
+    this.fns = mod === null ? new Map() : new Map(mod.functions.map((fn) => [fn.name, fn]));
+  }
+
+  /** Lightweight worker clone sharing `fns` with fresh private memos. */
+  cloneForWorker(): JsIcSites {
+    const copy = new JsIcSites(null);
+    copy.fns = this.fns;
+    return copy;
   }
 
   /** The cache site a direct call to `callee` is, or null. */

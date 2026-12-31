@@ -29,8 +29,12 @@ export class ImmutableFields {
 
   constructor(
     private readonly mutability: CycleMutability,
-    private readonly unitOfClass: (className: string) => string,
+    private readonly unitByClass: ReadonlyMap<string, string>,
   ) {}
+
+  private unitNameOf(className: string): string {
+    return this.unitByClass.get(className) ?? `object:${className}`;
+  }
 
   /** Marks record shapes whose values alias each other (the target and the
    * sources of a planned view). Their fields are never borrowed. */
@@ -40,12 +44,12 @@ export class ImmutableFields {
 
   /** `obj.field` on a class instance is construction-only. */
   classField(className: string, field: string): boolean {
-    return this.unit(this.unitOfClass(className), field);
+    return this.unit(this.unitNameOf(className), field);
   }
 
   /** Canonical inheritance-root key for a class field. */
   classFieldKey(className: string, field: string): string {
-    return fieldKey(this.unitOfClass(className), field);
+    return fieldKey(this.unitNameOf(className), field);
   }
 
   /** `obj.field` on a record is never written after the literal. A shape
@@ -81,9 +85,11 @@ export function computeImmutableFields(
     roots.set(name, cur);
     return cur;
   };
-  const unitOfClass = (name: string): string => `object:${rootOf(name)}`;
+  const unitByClass = new Map<string, string>();
+  for (const cls of mod.classes ?? []) unitByClass.set(cls.name, `object:${rootOf(cls.name)}`);
+  const unitOfClass = (name: string): string => unitByClass.get(name) ?? `object:${rootOf(name)}`;
   const mutability = precomputed ?? computeCycleMutability(mod, unitOfClass, stores);
-  return mutability.all ? null : new ImmutableFields(mutability, unitOfClass);
+  return mutability.all ? null : new ImmutableFields(mutability, unitByClass);
 }
 
 /** Whether `e` allocates a brand-new typed array with its own unshared backing

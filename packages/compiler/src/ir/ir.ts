@@ -4774,6 +4774,14 @@ export type IrExpr =
         /* @scriptc/threads publish(value): one argument, the result is the
          * same value (and type); its graph becomes immortal and immutable. */
         | "threads.publish"
+        /* @scriptc/threads pinGraph(value) / unpinGraph(handle) /
+         * hasTaskPool / runParallelBytes / runParallelU32: scoped read-only
+         * graph pin and persistent MPMC script-capable worker pool. */
+        | "threads.pin"
+        | "threads.unpin"
+        | "threads.taskPoolAvailable"
+        | "threads.runParallelBytes"
+        | "threads.runParallelU32"
         /* @scriptc/experimental comptimeHoleU32(tagLo, tagHi): emits an ARM64
          * `movz`/`movk` 32-bit immediate hole for copy-and-patch stencils, or
          * the packed u32 constant on non-ARM64 targets. */

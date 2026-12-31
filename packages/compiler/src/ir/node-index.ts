@@ -37,27 +37,27 @@ const ABSENT = 255;
  * later module; no pass rewrites a recorded body in place, and a function
  * a pass rewrote is a new object, which the passes after it walk. */
 export class IrNodeIndex {
-  private readonly mod: IrModule;
+  private mod: IrModule;
   private typeList: IrType[] | undefined;
-  private readonly nodes: (IrExpr | IrStmt)[] = [];
-  private readonly codes: Uint8Array;
-  private readonly kindCodes = new Map<string, number>();
+  private nodes: (IrExpr | IrStmt)[] = [];
+  private codes: Uint8Array;
+  private kindCodes = new Map<string, number>();
   /** By function object: an analysis may see a rewritten copy of a
    * function under the same name, whose nodes are not recorded here. */
-  private readonly functionIndex = new Map<IrFunction, number>();
+  private functionIndex = new Map<IrFunction, number>();
   /** nodes[starts[i]] .. nodes[starts[i + 1] - 1] belong to function i. */
-  private readonly starts: Int32Array;
+  private starts: Int32Array;
   /** Per function, eight words of kind-present bits. */
-  private readonly present: Uint32Array;
+  private present: Uint32Array;
   /** By the kind list (or excluded set) a scan was made from. */
   private readonly scans = new Map<object, IrKindScan>();
   /** By kind code: 1 for statement kinds. */
-  private readonly statements = new Uint8Array(256);
+  private statements = new Uint8Array(256);
   /** Compact CSR index of node positions grouped by kind code.
    * kindPositions[kindStarts[c] .. kindStarts[c + 1] - 1] lists every index
    * `i` where `codes[i] === c`, in strictly ascending (walk) order. */
-  private readonly kindStarts: Int32Array;
-  private readonly kindPositions: Int32Array;
+  private kindStarts: Int32Array;
+  private kindPositions: Int32Array;
   /** Reusable k-way merge scratch buffers (guarded by `merging` for re-entrancy). */
   private merging = false;
   private readonly mergeLo = new Int32Array(8);
@@ -69,7 +69,16 @@ export class IrNodeIndex {
    * modules hold take the nodes `previous` recorded for them instead of
    * being walked again. The index then holds the same nodes in the same
    * order as one built without `previous`. */
-  constructor(mod: IrModule, previous?: IrNodeIndex) {
+  constructor(mod: IrModule | null, previous?: IrNodeIndex) {
+    if (mod === null) {
+      this.mod = null!;
+      this.codes = new Uint8Array(0);
+      this.starts = new Int32Array(0);
+      this.present = new Uint32Array(0);
+      this.kindStarts = new Int32Array(0);
+      this.kindPositions = new Int32Array(0);
+      return;
+    }
     this.mod = mod;
     const nodes = this.nodes;
     const statementKinds = new Set<string>();
@@ -162,6 +171,29 @@ export class IrNodeIndex {
     }
     this.kindStarts = kindStarts;
     this.kindPositions = kindPositions;
+  }
+
+  /** Precomputes `typeList` before pinning for worker threads. */
+  prewarmForWorkers(): void {
+    void this.types;
+  }
+
+  /** Lightweight worker clone sharing all read-only index tables by pointer,
+   * with fresh per-worker `scans` memo and k-way merge scratch arrays. */
+  cloneForWorker(): IrNodeIndex {
+    const copy = new IrNodeIndex(null);
+    copy.mod = this.mod;
+    copy.typeList = this.typeList;
+    copy.nodes = this.nodes;
+    copy.codes = this.codes;
+    copy.kindCodes = this.kindCodes;
+    copy.functionIndex = this.functionIndex;
+    copy.starts = this.starts;
+    copy.present = this.present;
+    copy.statements = this.statements;
+    copy.kindStarts = this.kindStarts;
+    copy.kindPositions = this.kindPositions;
+    return copy;
   }
 
   /** Every type object the typed module traversal (everyModuleNode)

@@ -84,6 +84,7 @@
  * by a program that formats floats through them. */
 #include "scr_float_digits.h"
 #include "scr_bytes.h"
+#include "scr_task_pool.h"
 #include "scr_inspect.h"
 #include "scr_zlib.h"
 #include "scr_net.h"

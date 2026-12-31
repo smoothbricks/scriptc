@@ -14,11 +14,7 @@ import type {
   CompileLibraryOptions,
   CompileRequestOptions,
 } from "../compile-types.js";
-import {
-  emitLlvmModuleParts,
-  type ForkPrimitives,
-  lowRegionTarget,
-} from "../backend/llvm/emitter.js";
+import { emitLlvmModuleParts, lowRegionTarget } from "../backend/llvm/emitter.js";
 import { stdlibOverrideLibSymbols } from "../stdlib-overrides.js";
 import { initBodySymbols } from "../backend/llvm/emit-module.js";
 import { moduleLibAsyncSurface } from "../library/ir-policy.js";
@@ -857,7 +853,6 @@ export function prepareNativeExecutable(
           sanitizeAttributes: options.sanitize === true,
           lowRegion: lowRegionTarget(toolchain.target.platform, options.sanitize === true),
           functionWorkers: borrowed ? 1 : emitWorkers(),
-          forkPrimitives: borrowed ? undefined : emitForkPrimitives(),
           timing,
           ...inlineRcOption(options.optimization, options.sanitize === true),
           ...(options.detachedExit === true && outputKind === "exe" ? { detachedExit: true } : {}),
@@ -1122,24 +1117,11 @@ export function prepareNativeLibrary(
   return { ok: true, input, publish };
 }
 
-/** Worker processes that emit function bodies at a time: up to eight, one
+/** Worker threads that emit function bodies at a time: up to eight, one
  * per available core (SCRIPTC_EMIT_WORKERS sets the count; 0 or 1 emits in
  * this process). */
 function emitWorkers(): number {
   const configured = process.env["SCRIPTC_EMIT_WORKERS"];
   const value = configured === undefined ? Math.min(8, availableParallelism()) : Number(configured);
   return Number.isFinite(value) && value > 1 ? Math.floor(value) : 1;
-}
-
-/** The process primitives emission workers fork with, unless the host
- * cannot fork or this process is a worker itself. */
-function emitForkPrimitives(): ForkPrimitives | undefined {
-  const primitives = processFork.primitives;
-  if (primitives === null || processFork.worker) return undefined;
-  return {
-    fork: () => primitives.fork(),
-    exit: (code) => primitives.exit(code),
-    wait: (pid) => primitives.wait(pid),
-    exited: () => primitives.exited(),
-  };
 }

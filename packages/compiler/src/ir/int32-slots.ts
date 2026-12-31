@@ -130,48 +130,73 @@ const fieldNameSets = new WeakMap<Int32Slots, Map<string, ReadonlySet<string>>>(
 
 export class Int32Slots {
   /** Field families (topmost declaring class and field) stored as i32. */
-  private readonly fields = new Set<string>();
+  private fields = new Set<string>();
   private readonly familyOf = new Map<string, string | null>();
-  private readonly paramFacts = new Map<string, Map<string, IntegerRange>>();
-  private readonly returns = new Set<string>();
+  private paramFacts = new Map<string, Map<string, IntegerRange>>();
+  private returns = new Set<string>();
   /** Results narrowed below their level (narrowSlotRanges). */
-  private readonly returnRanges = new Map<string, IntegerRange>();
+  private returnRanges = new Map<string, IntegerRange>();
   /** Captured-binding groups (one shared box) that hold an int32, and the
    * group of each `function\0local` member. */
-  private readonly boxes = new Set<string>();
-  private readonly boxGroupOf = new Map<string, string>();
+  private boxes = new Set<string>();
+  private boxGroupOf = new Map<string, string>();
   /** Field write values proven int32 by the final analysis. */
-  readonly provenWrites = new Set<IrExpr>();
+  provenWrites = new Set<IrExpr>();
   /** Functions some IR `call` or `new` reaches directly. */
-  readonly called = new Set<string>();
+  called = new Set<string>();
   /** Disqualified candidates and the first reason, for tests. */
-  readonly reasons = new Map<string, string>();
+  reasons = new Map<string, string>();
   /** Slots an Int32 contract pins (`field:`, `param:`, `ret:`, `box:` keys):
    * the contract check proved every write, so they are never dropped. */
-  private readonly pinned = new Set<string>();
+  private pinned = new Set<string>();
   /** Int32 contract locals (`function\0localId`) and globals (`\0id`). */
-  private readonly int32Locals = new Set<string>();
+  private int32Locals = new Set<string>();
   /** Module globals of type number whose every write the fixpoint proved
    * an int32 (`global:` keys). */
-  private readonly globals = new Set<string>();
+  private globals = new Set<string>();
   /** Number-array slots whose arrays hold only int32 elements (Int32[]
    * contracts, IrContracts.int32Elements keys). */
-  private readonly int32Elements = new Set<string>();
+  private int32Elements = new Set<string>();
   /** Drops the analysis attempted on pinned slots. The contract check and
    * this analysis use the same range proofs, so this stays empty. */
-  readonly pinViolations: string[] = [];
+  pinViolations: string[] = [];
   /** Parameter, return and box candidates (`param:`, `ret:`, `box:` keys)
    * still assumed to hold only non-negative int32s. The optimistic fixpoint
    * starts every unpinned candidate here and demotes it to int32 when a
    * write is an int32 that may be negative: `(x * 31 + n) % m` only proves
    * a result when x and n are known not to be negative. */
-  private readonly nonNegative = new Set<string>();
+  private nonNegative = new Set<string>();
 
   /** The module functions each virtual call can run. */
-  private readonly dispatch: VirtualTargets;
+  private dispatch: VirtualTargets;
 
   constructor(private readonly classes: ReadonlyMap<string, IrClassDef> = new Map()) {
     this.dispatch = new VirtualTargets([...classes.values()]);
+  }
+
+  /** Lightweight worker clone sharing all read-only sets/maps by pointer,
+   * with fresh per-worker `familyOf` and `dispatch` caches. */
+  cloneForWorker(): Int32Slots {
+    const copy = new Int32Slots(this.classes);
+    copy.fields = this.fields;
+    copy.paramFacts = this.paramFacts;
+    copy.returns = this.returns;
+    copy.returnRanges = this.returnRanges;
+    copy.boxes = this.boxes;
+    copy.boxGroupOf = this.boxGroupOf;
+    copy.provenWrites = this.provenWrites;
+    copy.called = this.called;
+    copy.reasons = this.reasons;
+    copy.pinned = this.pinned;
+    copy.int32Locals = this.int32Locals;
+    copy.globals = this.globals;
+    copy.int32Elements = this.int32Elements;
+    copy.pinViolations = this.pinViolations;
+    copy.nonNegative = this.nonNegative;
+    copy.int32Arrays = this.int32Arrays;
+    copy.checkedInt32Arrays = this.checkedInt32Arrays;
+    copy.dispatch = this.dispatch.cloneForWorker();
+    return copy;
   }
 
   /** The names of every field the class def holds (own and inherited). */
@@ -350,7 +375,7 @@ export class Int32Slots {
    * parameters as `function\0local`, globals as `\0global`): the module's
    * int32 array candidates whose every stored element, through every
    * binding that can hold the same array, the fixpoint proved an int32. */
-  readonly int32Arrays = new Set<string>();
+  int32Arrays = new Set<string>();
   /** Local number arrays that may hold int32 slots with checked stores: the
    * candidates whose element stores the fixpoint proved exact integers but
    * not int32s, allocated only by fills that may be long. A fill of at least
@@ -359,7 +384,7 @@ export class Int32Slots {
    * accesses test the array's kind (once per innermost loop where they can,
    * backend/llvm/int32-kind-loops.ts), and a store that is not an int32
    * widens it first (scr_arr_widen_i32). */
-  readonly checkedInt32Arrays = new Set<string>();
+  checkedInt32Arrays = new Set<string>();
   /** Whether every present element of the number array `arr` evaluates to
    * (read inside `fnName`) is an int32. */
   hasInt32Elements(fnName: string, arr: IrExpr): boolean {

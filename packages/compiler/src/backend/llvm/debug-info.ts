@@ -11,7 +11,11 @@ import {
   type IrUnionDef,
   type SrcLoc,
 } from "../../ir/ir.js";
-import type { SourceLocations, SourcePosition } from "../source-locations.js";
+import {
+  SourceLocations,
+  type SourceLocationsSnapshot,
+  type SourcePosition,
+} from "../source-locations.js";
 import { mangleFunction } from "../mangle.js";
 
 /** A request a range emitter made of its debug info that added nodes
@@ -37,6 +41,19 @@ export type DebugRequest =
       readonly fn: string;
       readonly result: string;
     };
+
+/** Plain-data worker snapshot of LlvmDebugInfo configuration (zero closures). */
+export interface DebugInfoWorkerSnapshot {
+  readonly sourceFile: string;
+  readonly source: SourceLocationsSnapshot;
+  readonly pointerBits: number;
+  readonly unions: readonly IrUnionDef[];
+  readonly nullableArms: ReadonlyMap<string, IrType>;
+  readonly sourcePathMap: SourcePathMap | undefined;
+  readonly fullVariables: boolean;
+  readonly originByFunction: ReadonlyMap<string, string> | undefined;
+  readonly linkedOrigins: boolean;
+}
 
 /** DWARF describes source bindings at their actual native storage locations.
  *
@@ -151,6 +168,35 @@ export class LlvmDebugInfo {
       this.fullVariables,
       this.originByFunction,
       this.linkedOrigins,
+    );
+  }
+
+  /** Plain-data snapshot (with closure-free `SourceLocations`) for workers. */
+  snapshotForWorker(): DebugInfoWorkerSnapshot {
+    return {
+      sourceFile: this.sourceFile,
+      source: this.source.snapshotForWorkers(),
+      pointerBits: this.pointerBits,
+      unions: this.unions,
+      nullableArms: this.nullableArms,
+      sourcePathMap: this.sourcePathMap,
+      fullVariables: this.fullVariables,
+      originByFunction: this.originByFunction,
+      linkedOrigins: this.linkedOrigins,
+    };
+  }
+
+  static fromWorkerSnapshot(s: DebugInfoWorkerSnapshot): LlvmDebugInfo {
+    return new LlvmDebugInfo(
+      s.sourceFile,
+      SourceLocations.fromWorkerSnapshot(s.source),
+      s.pointerBits,
+      s.unions,
+      s.nullableArms,
+      s.sourcePathMap,
+      s.fullVariables,
+      s.originByFunction,
+      s.linkedOrigins,
     );
   }
 

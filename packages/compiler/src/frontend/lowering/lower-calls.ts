@@ -2086,13 +2086,73 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
       const rf = sym ? httpClientFnBindingOf(lowerer, sym) : undefined;
       if (rf) return lowerHttpClientFnCall(lowerer, expr, rf, loc);
     }
-    if (threadsImportOf(lowerer.program, named) === "publish") {
+    const threadsMember = threadsImportOf(lowerer.program, named);
+    if (threadsMember === "publish") {
       // @scriptc/threads publish(value): the same value, its graph made
       // immortal and immutable (backend/llvm/publish.ts).
       if (expr.arguments.nodes.length !== 1 || ts.isSpreadElement(expr.arguments.nodes[0]!))
         lowerer.noLowering(`publish with ${expr.arguments.nodes.length} arguments`, expr);
       const value = lowerer.lowerExpr(expr.arguments.nodes[0]!);
       return { kind: "intrinsic", name: "threads.publish", args: [value], type: value.type, loc };
+    }
+    if (threadsMember === "pinGraph") {
+      if (expr.arguments.nodes.length !== 1 || ts.isSpreadElement(expr.arguments.nodes[0]!))
+        lowerer.noLowering(`pinGraph with ${expr.arguments.nodes.length} arguments`, expr);
+      const value = lowerer.lowerExpr(expr.arguments.nodes[0]!);
+      return { kind: "intrinsic", name: "threads.pin", args: [value], type: F64, loc };
+    }
+    if (threadsMember === "unpinGraph") {
+      if (expr.arguments.nodes.length !== 1 || ts.isSpreadElement(expr.arguments.nodes[0]!))
+        lowerer.noLowering(`unpinGraph with ${expr.arguments.nodes.length} arguments`, expr);
+      const handle = lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, F64);
+      return { kind: "intrinsic", name: "threads.unpin", args: [handle], type: VOID, loc };
+    }
+    if (threadsMember === "runParallelBytes") {
+      if (
+        expr.arguments.nodes.length !== 5 ||
+        expr.arguments.nodes.some((a) => ts.isSpreadElement(a))
+      )
+        lowerer.noLowering(`runParallelBytes requires 5 arguments`, expr);
+      const ntasks = lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, F64);
+      const maxWorkers = lowerer.lowerExprExpecting(expr.arguments.nodes[1]!, F64);
+      const ctx = lowerer.lowerExpr(expr.arguments.nodes[2]!);
+      const u32Type = { kind: "bytes", elem: "u32" } as const;
+      const u8Type = { kind: "bytes", elem: "u8" } as const;
+      const status = lowerer.lowerExprExpecting(expr.arguments.nodes[3]!, u32Type);
+      const cb = lowerer.lowerExprExpecting(
+        expr.arguments.nodes[4]!,
+        funcOf([F64, ctx.type], u8Type),
+      );
+      return {
+        kind: "intrinsic",
+        name: "threads.runParallelBytes",
+        args: [ntasks, maxWorkers, ctx, status, cb],
+        type: arrayOf(u8Type),
+        loc,
+      };
+    }
+    if (threadsMember === "runParallelU32") {
+      if (
+        expr.arguments.nodes.length !== 5 ||
+        expr.arguments.nodes.some((a) => ts.isSpreadElement(a))
+      )
+        lowerer.noLowering(`runParallelU32 requires 5 arguments`, expr);
+      const ntasks = lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, F64);
+      const maxWorkers = lowerer.lowerExprExpecting(expr.arguments.nodes[1]!, F64);
+      const ctx = lowerer.lowerExpr(expr.arguments.nodes[2]!);
+      const u32Type = { kind: "bytes", elem: "u32" } as const;
+      const out = lowerer.lowerExprExpecting(expr.arguments.nodes[3]!, u32Type);
+      const cb = lowerer.lowerExprExpecting(
+        expr.arguments.nodes[4]!,
+        funcOf([F64, ctx.type, u32Type], VOID),
+      );
+      return {
+        kind: "intrinsic",
+        name: "threads.runParallelU32",
+        args: [ntasks, maxWorkers, ctx, out, cb],
+        type: BOOL,
+        loc,
+      };
     }
     const expMember = experimentalImportOf(lowerer.program, named);
     if (expMember === "comptimeHoleU32") {

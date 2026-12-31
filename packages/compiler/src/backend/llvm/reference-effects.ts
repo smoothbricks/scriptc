@@ -301,19 +301,31 @@ function statementPreservesEdges(s: IrStmt, privateLocals?: ReadonlySet<string>)
  * callbacks and suspension stay conservative, including inside recursion.
  * Facts belong to one finalized module, never serialized or reused after a
  * transform. Scan bodies once and propagate rejections through reverse edges. */
+export interface ReferenceEffectsSnapshot {
+  readonly functions: Set<string>;
+  readonly virtualTargets: VirtualTargets | null;
+}
+
 export class ReferenceEffects {
-  readonly functions = new Set<string>();
+  functions = new Set<string>();
   private readonly expressions = new Map<IrExpr, boolean>();
 
-  private readonly virtualTargets: VirtualTargets | null;
+  private virtualTargets: VirtualTargets | null;
 
   constructor(
-    functions: ReadonlyMap<string, IrFunction>,
+    functions: ReadonlyMap<string, IrFunction> | null,
     private readonly intrinsicCall: (call: Call) => boolean,
     classes?: readonly IrClassDef[],
     nodes?: IrNodeIndex,
+    snapshot?: ReferenceEffectsSnapshot,
   ) {
+    if (snapshot !== undefined) {
+      this.functions = snapshot.functions;
+      this.virtualTargets = snapshot.virtualTargets?.cloneForWorker() ?? null;
+      return;
+    }
     this.virtualTargets = classes ? new VirtualTargets(classes) : null;
+    if (functions === null) return;
     const callers = new Map<string, Set<string>>();
     const unsafe: string[] = [];
     const dependOn = (callee: string, caller: string): boolean => {
@@ -375,6 +387,11 @@ export class ReferenceEffects {
         if (this.functions.delete(caller)) unsafe.push(caller);
       }
     }
+  }
+
+  /** Plain-data read-only snapshot (zero closures, safe for `scr_pin`). */
+  snapshotForWorker(): ReferenceEffectsSnapshot {
+    return { functions: this.functions, virtualTargets: this.virtualTargets };
   }
 
   preserves(value: IrExpr): boolean {
