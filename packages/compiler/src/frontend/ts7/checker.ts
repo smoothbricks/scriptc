@@ -213,7 +213,22 @@ const DEFERRED_BODY_OWNERS = new Set<SyntaxKind>([
   SyntaxKind.SetAccessor,
 ]);
 
-type PrefetchWalk = "all" | "runtime" | "structure" | "reachable";
+/** Top-level executable statement kinds deferred during `"headers"` prefetch
+ * until `%init` actually misses `unit-reuse` (`prefetchRoots`). */
+const TOP_LEVEL_EXEC_STMT_KINDS = new Set<SyntaxKind>([
+  SyntaxKind.ExpressionStatement,
+  SyntaxKind.IfStatement,
+  SyntaxKind.ForStatement,
+  SyntaxKind.ForOfStatement,
+  SyntaxKind.ForInStatement,
+  SyntaxKind.WhileStatement,
+  SyntaxKind.DoStatement,
+  SyntaxKind.SwitchStatement,
+  SyntaxKind.TryStatement,
+  SyntaxKind.Block,
+]);
+
+type PrefetchWalk = "all" | "runtime" | "structure" | "headers" | "reachable";
 
 function isClassLikeKind(kind: SyntaxKind): boolean {
   return kind === SyntaxKind.ClassDeclaration || kind === SyntaxKind.ClassExpression;
@@ -228,15 +243,37 @@ function isDeferredExecutableRoot(node: Node, walk: PrefetchWalk): boolean {
   const parent = node.parent;
   if (parent === undefined) return false;
   if (DEFERRED_BODY_OWNERS.has(parent.kind) && parent.body === node) {
-    // Structure collection defers every function-like body. A reached
+    // Structure/header collection defers every function-like body. A reached
     // outer body still eagerly lowers nested closures/functions, but class
     // methods remain independent reachability units.
-    return walk === "structure" || isClassMember(parent);
+    return walk === "structure" || walk === "headers" || isClassMember(parent);
   }
   // Parameter defaults execute on function entry, not while its signature
   // is collected. Keep an unreachable declaration's default cold too.
   if (parent.kind === SyntaxKind.Parameter && parent.initializer === node) {
-    return walk === "structure" || isClassMember(parent.parent);
+    return walk === "structure" || walk === "headers" || isClassMember(parent.parent);
+  }
+  if (walk === "headers") {
+    // Variable and property initializers (including static fields) belong to
+    // %init or constructors; keep decl.name and decl.type in the header wave
+    // and defer initializers until %init misses unit-reuse (prefetchRoots).
+    if (
+      (parent.kind === SyntaxKind.VariableDeclaration ||
+        parent.kind === SyntaxKind.PropertyDeclaration) &&
+      parent.initializer === node
+    ) {
+      return true;
+    }
+    // Top-level executable statements and static blocks execute in %init;
+    // defer them to prefetchRoots when %init misses unit-reuse.
+    if (
+      node.kind === SyntaxKind.ClassStaticBlockDeclaration ||
+      ((parent.kind === SyntaxKind.SourceFile || parent.kind === SyntaxKind.ModuleBlock) &&
+        TOP_LEVEL_EXEC_STMT_KINDS.has(node.kind))
+    ) {
+      return true;
+    }
+    return false;
   }
   // Instance field initializers execute in the constructor. Static fields
   // remain declaration-time code and therefore stay in the structure wave.
@@ -285,6 +322,8 @@ function collectNodes(roots: readonly Node[], walk: PrefetchWalk = "all"): Node[
 
 export class CheckerFacade {
   private readonly cache = new CheckerCache();
+  /** Files whose declaration-header structure wave has already run. */
+  private readonly prefetchedStructures = new Set<SourceFile>();
   /** Batch methods the server answered as unknown. Lowering asks those
    * node by node from then on, without a failed request per prefetch. */
   private readonly unknownBatchMethods = new Set<string>();
@@ -299,7 +338,11 @@ export class CheckerFacade {
     private readonly options: { autoPrefetch?: boolean; project?: Project } = {},
   ) {
     const cache = this.cache;
-    raw.project.onDispose(() => cache.dispose());
+    const prefetchedStructures = this.prefetchedStructures;
+    raw.project.onDispose(() => {
+      cache.dispose();
+      prefetchedStructures.clear();
+    });
   }
 
   private ensureActive(): void {
@@ -322,6 +365,7 @@ export class CheckerFacade {
    * and snapshot disposal even when callers retain the facade. */
   dispose(): void {
     this.cache.dispose();
+    this.prefetchedStructures.clear();
   }
 
   /** 5.9.3's type.getCallSignatures(). */
@@ -408,25 +452,26 @@ export class CheckerFacade {
     this.prefetchSymbolNodes(collectNodes([sf]), false, false);
   }
 
-  /** Batches the non-body structure of many files as ONE logical wave.
-   * Top-level executable statements, class field initializers/static blocks,
-   * and every declaration header are included; function/method/constructor
-   * bodies wait for reachability. Calling this also opts the files out of
-   * accidental whole-file first-miss prefetch. */
+  /** Batches the declaration headers of many files as ONE logical wave.
+   * Declaration names, parameter lists, heritage clauses, and signatures
+   * are included; function/method/constructor bodies, variable/property
+   * initializers, static blocks, and top-level executable statements wait
+   * for reachability (`prefetchRoots`) so untouched `%init` units that hit
+   * `unit-reuse` pay zero batch queries. Already-prefetched files are
+   * skipped in O(1), and calling this opts the files out of accidental
+   * whole-file first-miss prefetch. */
   prefetchSourceFileStructures(files: readonly SourceFile[]): void {
     this.ensureActive();
-    this.markManaged(files);
-    const nodes = collectNodes(files, "structure");
+    const pending: SourceFile[] = [];
+    for (const sf of files) {
+      if (this.prefetchedStructures.has(sf)) continue;
+      this.prefetchedStructures.add(sf);
+      pending.push(sf);
+    }
+    if (pending.length === 0) return;
+    this.markManaged(pending);
+    const nodes = collectNodes(pending, "headers");
     this.prefetchNodes(nodes);
-    if (!NODE_BATCH_QUERIES) return;
-    this.prefetchResolvedSignatures(
-      nodes.filter(
-        (node) =>
-          node.kind === SyntaxKind.CallExpression ||
-          node.kind === SyntaxKind.NewExpression ||
-          node.kind === SyntaxKind.TaggedTemplateExpression,
-      ),
-    );
   }
 
   /** Batches all checker-hot nodes under many reached roots. Lowering uses

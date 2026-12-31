@@ -28,7 +28,7 @@ import {
   NODE_OFFSET_PARENT,
   NODE_OFFSET_DATA,
 } from "./ast-schema.generated.js";
-import { nodeAtSpan, walkPreorder } from "./ast.js";
+import { nodeAtSpan, walkPreorder, walkPreorderNodes } from "./ast.js";
 import { tsgoExecutable } from "./rpc-api.js";
 import { Ts7RpcClient } from "./rpc-client.js";
 import { spawnTs7Wire } from "./rpc-process.js";
@@ -822,4 +822,66 @@ test("sourceTextMatches/RangeMatches fast paths match RegExp semantics and repor
   } finally {
     observeSourceText(prev);
   }
+});
+
+test("walkPreorderNodes matches walkPreorder order, skip, stop, kinds filter, and re-entrancy", () => {
+  const { file } = decoded.get("main.ts")!;
+  const expected: number[] = [];
+  walkPreorder(file.root, (node) => {
+    expected.push(node.index);
+    return node.kind === AstKind.ClassDeclaration ? "skip" : undefined;
+  });
+  const actual: number[] = [];
+  walkPreorderNodes(file.root, (node) => {
+    actual.push(node.index);
+    return node.kind === AstKind.ClassDeclaration ? "skip" : undefined;
+  });
+  expect(actual).toEqual(expected);
+
+  const prefix: number[] = [];
+  walkPreorderNodes(file.root, (node) => {
+    prefix.push(node.index);
+    if (prefix.length === 7) return "stop";
+    return node.kind === AstKind.ClassDeclaration ? "skip" : undefined;
+  });
+  expect(prefix).toEqual(expected.slice(0, 7));
+
+  const kinds = new Set<SyntaxKind>([SyntaxKind.Identifier, SyntaxKind.ClassDeclaration]);
+  const expectedKinds: number[] = [];
+  walkPreorder(
+    file.root,
+    (node) => {
+      expectedKinds.push(node.index);
+      return node.kind === AstKind.ClassDeclaration ? "skip" : undefined;
+    },
+    kinds,
+  );
+  const actualKinds: number[] = [];
+  walkPreorderNodes(
+    file.root,
+    (node) => {
+      actualKinds.push(node.index);
+      return node.kind === AstKind.ClassDeclaration ? "skip" : undefined;
+    },
+    kinds,
+  );
+  expect(actualKinds).toEqual(expectedKinds);
+
+  // Re-entrant walkPreorder preserves outer depths even when nested walks run inside cb.
+  const outerDepths: [number, number][] = [];
+  const plainDepths: [number, number][] = [];
+  walkPreorder(file.root, (node, depth) => {
+    plainDepths.push([node.index, depth]);
+  });
+  walkPreorder(file.root, (node, depth) => {
+    outerDepths.push([node.index, depth]);
+    if (node.kind === AstKind.ClassDeclaration) {
+      const inner: [number, number][] = [];
+      walkPreorder(node, (child, innerDepth) => {
+        inner.push([child.index, innerDepth]);
+      });
+      expect(inner[0]).toEqual([node.index, 0]);
+    }
+  });
+  expect(outerDepths).toEqual(plainDepths);
 });

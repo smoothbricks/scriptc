@@ -190,8 +190,12 @@ export function walkPreorder(
     if (any === 0) return;
   }
   // Re-entrant flat Int32Array stack for subtree ends (zero per-call heap alloc).
+  // Hoist module globals into locals so the hot loop avoids per-iteration TLS
+  // lookups (`_tlv_get_addr` on macOS native builds).
   const openBase = gOpenTop;
   let openTop = openBase;
+  let stack = gOpenStack;
+  let stackLen = stack.length;
   let index = start;
   try {
     while (index < stop) {
@@ -208,7 +212,7 @@ export function walkPreorder(
         index = ends[index]!;
         continue;
       }
-      while (openTop > openBase && gOpenStack[openTop - 1]! <= index) openTop--;
+      while (openTop > openBase && stack[openTop - 1]! <= index) openTop--;
       const matches =
         kinds === undefined
           ? true
@@ -219,21 +223,123 @@ export function walkPreorder(
         gOpenTop = openTop;
         const verdict = cb(file.node(index), openTop - openBase);
         if (verdict === "stop") return;
+        // Reload in case cb re-entered walkPreorder and grew gOpenStack.
+        stack = gOpenStack;
+        stackLen = stack.length;
         if (verdict === "skip") {
           index = ends[index]!;
           continue;
         }
       }
-      if (openTop >= gOpenStack.length) {
-        const grown = new Int32Array(gOpenStack.length * 2);
-        grown.set(gOpenStack);
+      if (openTop >= stackLen) {
+        const grown = new Int32Array(stackLen * 2);
+        grown.set(stack);
         gOpenStack = grown;
+        stack = grown;
+        stackLen = grown.length;
       }
-      gOpenStack[openTop++] = ends[index]!;
+      stack[openTop++] = ends[index]!;
       index++;
     }
   } finally {
     gOpenTop = openBase;
+  }
+}
+
+/** Preorder walk over a subtree without tracking node depth. Prefer this over
+ * `walkPreorder` when the callback does not inspect `depth`: it skips the
+ * ancestor end-stack and avoids all module-global TLS accesses in the loop. */
+export function walkPreorderNodes(
+  root: Node,
+  cb: (node: Node) => void | "skip" | "stop",
+  kinds?: ReadonlySet<SyntaxKind>,
+): void {
+  const file = root.file;
+  const tree = file.wire.preorder();
+  if (tree === null) {
+    walkLinkedPreorderNodes(root, cb, kinds);
+    return;
+  }
+  const nodeKinds = tree.kinds;
+  const ends = tree.ends;
+  const start = root.index;
+  const stop = ends[start]!;
+  if (tree.hasSwappedJsDocTags) {
+    for (let i = start; i < stop; i++) {
+      const k = nodeKinds[i]!;
+      if (
+        (k === AstKind.JSDocParameterTag || k === AstKind.JSDocPropertyTag) &&
+        file.wire.swappedJsDocTagChildren(i) !== null
+      ) {
+        walkLinkedPreorderNodes(root, cb, kinds);
+        return;
+      }
+    }
+  }
+  const mask = kinds === undefined ? null : kindMaskOf(kinds);
+  if (mask !== null && start === 1) {
+    const present = tree.presentKinds;
+    let any = 0;
+    for (let w = 0; w < PREORDER_KIND_WORDS; w++) any |= present[w]! & mask[w]!;
+    if (any === 0) return;
+  }
+  let index = start;
+  while (index < stop) {
+    const kind = nodeKinds[index]!;
+    if (kind === PREORDER_LIST) {
+      index++;
+      continue;
+    }
+    if (
+      kind === AstKind.JSDoc &&
+      index !== start &&
+      nodeKinds[file.wire.parent(index)] !== PREORDER_LIST
+    ) {
+      index = ends[index]!;
+      continue;
+    }
+    const matches =
+      kinds === undefined
+        ? true
+        : mask !== null
+          ? kind < PREORDER_KIND_WORDS * 32 && (mask[kind >>> 5]! & (1 << (kind & 31))) !== 0
+          : kinds.has(kind);
+    if (matches) {
+      const verdict = cb(file.node(index));
+      if (verdict === "stop") return;
+      if (verdict === "skip") {
+        index = ends[index]!;
+        continue;
+      }
+    }
+    index++;
+  }
+}
+
+/** walkPreorderNodes through the sibling and parent links, with an explicit
+ * stack and no depth tracking. */
+function walkLinkedPreorderNodes(
+  root: Node,
+  cb: (node: Node) => void | "skip" | "stop",
+  kinds?: ReadonlySet<SyntaxKind>,
+): void {
+  const file = root.file;
+  const stack: number[] = [root.index];
+  while (stack.length > 0) {
+    const index = stack.pop()!;
+    const node =
+      kinds === undefined || kinds.has(file.wire.kind(index)) ? file.node(index) : undefined;
+    const verdict = node === undefined ? undefined : cb(node);
+    if (verdict === "stop") return;
+    if (verdict === "skip") continue;
+    const first = stack.length;
+    if (kinds === undefined) node!.appendChildIndices(stack);
+    else file.wire.appendChildIndices(index, stack);
+    for (let left = first, right = stack.length - 1; left < right; left++, right--) {
+      const tmp = stack[left]!;
+      stack[left] = stack[right]!;
+      stack[right] = tmp;
+    }
   }
 }
 

@@ -925,3 +925,75 @@ test("autoPrefetch: false degrades to per-call queries (the escape hatch works)"
   for (const n of nodes) facade.getTypeAtLocation(n);
   expect(counts["getTypeAtLocation"]).toBe(20);
 });
+
+test("prefetchSourceFileStructures deduplicates repeat files and defers top-level initializers and statements", () => {
+  const w = buildTwoWorlds(
+    {
+      "first.ts": `
+export function compute(x: number): number { return x + 1; }
+export const SCHEMA = { a: compute(1), b: compute(2) };
+export class Widget {
+  static count = compute(3);
+  static { compute(4); }
+  value = compute(5);
+}
+if (SCHEMA.a > 0) {
+  compute(6);
+}
+`,
+      "second.ts": `
+export const OTHER = 123;
+`,
+    },
+    host,
+  );
+  worlds.push(w);
+  const { proxy, counts, calls } = countingChecker(w.p7.project.checker);
+  const facade = new CheckerFacade(proxy);
+  const first = w.p7.getSourceFile(w.files[0]!)!;
+  const second = w.p7.getSourceFile(w.files[1]!)!;
+
+  const varDecl = first.statements.nodes.find(ad.isVariableStatement)!.declarationList.declarations
+    .nodes[0]!;
+  const schemaName = varDecl.name;
+  const schemaInit = varDecl.initializer!;
+  const widget = first.statements.nodes.find(ad.isClassDeclaration)!;
+  const staticFieldInit = widget.members.nodes.find(ad.isPropertyDeclaration)!.initializer!;
+  const staticBlock = widget.members.nodes.find(
+    (m) => m.kind === ad.SyntaxKind.ClassStaticBlockDeclaration,
+  )!;
+  const topIf = first.statements.nodes.find(ad.isIfStatement)!;
+  const inside = (node: Node, root: Node): boolean =>
+    node.getStart() >= root.getStart() && node.end <= root.end;
+
+  facade.prefetchSourceFileStructures([first]);
+  const queriedTypes = (calls["getTypeAtLocation"] ?? []).flatMap(([nodes]) =>
+    Array.isArray(nodes) ? nodes : [nodes],
+  ) as Node[];
+  // Declaration name stays in the header wave; initializers, static blocks, and top-level stmts wait for prefetchRoots.
+  expect(queriedTypes).toContain(schemaName);
+  for (const deferred of [schemaInit, staticFieldInit, staticBlock, topIf]) {
+    expect(queriedTypes.some((n) => inside(n, deferred))).toBe(false);
+  }
+  expect(counts["getResolvedSignatures"] ?? 0).toBe(0);
+
+  // Repeat call for the same file is an O(1) no-op (zero additional checker requests).
+  const afterFirst = { ...counts };
+  facade.prefetchSourceFileStructures([first, first]);
+  expect(counts).toEqual(afterFirst);
+
+  // Mixed [already-prefetched, unseen] only fetches the unseen file.
+  const callsBeforeSecond = (calls["getTypeAtLocation"] ?? []).length;
+  facade.prefetchSourceFileStructures([first, second]);
+  expect((calls["getTypeAtLocation"] ?? []).length).toBe(callsBeforeSecond + 1);
+  const secondTypes = calls["getTypeAtLocation"]!.at(-1)![0] as Node[];
+  expect(secondTypes.every((n) => n.getSourceFile() === second)).toBe(true);
+
+  // Calling prefetchRoots for a missed %init fetches the deferred initializers and top-level statements.
+  facade.prefetchRoots([schemaInit, staticFieldInit, staticBlock, topIf]);
+  const initTypes = calls["getTypeAtLocation"]!.at(-1)![0] as Node[];
+  expect(initTypes.some((n) => inside(n, schemaInit))).toBe(true);
+  expect(initTypes.some((n) => inside(n, staticFieldInit))).toBe(true);
+  expect(initTypes.some((n) => inside(n, staticBlock))).toBe(true);
+  expect(initTypes.some((n) => inside(n, topIf))).toBe(true);
+});

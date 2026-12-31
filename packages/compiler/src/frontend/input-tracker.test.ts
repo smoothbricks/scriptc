@@ -17,14 +17,18 @@ import {
   clearVirtualSources,
   trackedAccessibleEntries,
   trackedDirectoryExists,
+  trackedExists,
   trackedFileExists,
   trackedHostFact,
   markFrontendInputsUnstable,
   observeFrontendInputs,
+  trackedReadBytes,
   trackedReadFile,
   trackedReadSource,
+  trackedRealpath,
   trackedWholeText,
   validFrontendInputSnapshot,
+  withBorrowedFsCache,
 } from "./input-tracker.js";
 import { observedSourceText, rewrittenSourceText, TOKEN_SPAN } from "./ts7/ast-node.js";
 
@@ -1151,4 +1155,89 @@ test("SCRIPTC_SOURCE_OVERLAY replaces source text in place while keeping real pa
     else process.env["SCRIPTC_SOURCE_OVERLAY"] = prev;
   }
   expect(trackedReadFile(file)).toBe("export const v = 1;\n");
+});
+
+test("withBorrowedFsCache memoizes untracked FS probes, supports invalidation and nesting, and clears on exit", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-borrowed-fs-"));
+  scratch.push(dir);
+  const sub = join(dir, "sub");
+  await mkdir(sub);
+  const file = join(dir, "a.ts");
+  const missing = join(dir, "missing.ts");
+  await writeFile(file, "export const a = 1;\n");
+
+  const reads = vi.mocked(fs.readFileSync);
+  reads.mockClear();
+
+  withBorrowedFsCache(() => {
+    expect(trackedFileExists(file)).toBe(true);
+    expect(trackedExists(file)).toBe(true);
+    expect(trackedDirectoryExists(sub)).toBe(true);
+    expect(trackedFileExists(missing)).toBe(false);
+    expect(trackedRealpath(file)).toBe(fs.realpathSync.native(file));
+    expect(trackedRealpath(missing)).toBeNull();
+    expect(trackedReadSource(file)).toBe("export const a = 1;\n");
+    expect(trackedReadSource(missing)).toBeNull();
+    expect(new TextDecoder().decode(trackedReadBytes(file)!)).toBe("export const a = 1;\n");
+    expect(trackedReadBytes(missing)).toBeNull();
+    expect(trackedAccessibleEntries(dir)).toEqual({ files: ["a.ts"], directories: ["sub"] });
+
+    // Mutate disk while inside the borrowed scope — cached entries must serve memoized answers.
+    fs.writeFileSync(file, "export const a = 2;\n");
+    fs.writeFileSync(missing, "export const m = 1;\n");
+    const readsBeforeHit = reads.mock.calls.length;
+
+    // Nested withBorrowedFsCache shares the outer memo and does not clear it on inner exit.
+    withBorrowedFsCache(() => {
+      expect(trackedReadSource(file)).toBe("export const a = 1;\n");
+      expect(new TextDecoder().decode(trackedReadBytes(file)!)).toBe("export const a = 1;\n");
+      expect(trackedFileExists(missing)).toBe(false);
+      expect(trackedRealpath(missing)).toBeNull();
+      expect(trackedAccessibleEntries(dir)).toEqual({ files: ["a.ts"], directories: ["sub"] });
+    });
+    expect(reads.mock.calls.length).toBe(readsBeforeHit);
+
+    // Outer memo is still live after inner exit.
+    expect(trackedReadSource(file)).toBe("export const a = 1;\n");
+    expect(reads.mock.calls.length).toBe(readsBeforeHit);
+
+    // Explicit path invalidation refreshes the affected path and its parent directory listing.
+    invalidateTrackedPath(missing);
+    expect(trackedFileExists(missing)).toBe(true);
+    expect(trackedReadSource(missing)).toBe("export const m = 1;\n");
+    expect(trackedAccessibleEntries(dir)).toEqual({
+      files: ["a.ts", "missing.ts"],
+      directories: ["sub"],
+    });
+
+    // Full invalidation refreshes remaining paths.
+    invalidateTrackedFilesystem();
+    expect(trackedReadSource(file)).toBe("export const a = 2;\n");
+  });
+
+  // Exiting the outermost scope clears the cache so subsequent reads observe disk edits immediately.
+  await writeFile(file, "export const a = 3;\n");
+  expect(trackedReadSource(file)).toBe("export const a = 3;\n");
+
+  // Throwing inside withBorrowedFsCache still clears the cache in finally.
+  expect(() =>
+    withBorrowedFsCache(() => {
+      expect(trackedReadSource(file)).toBe("export const a = 3;\n");
+      fs.writeFileSync(file, "export const a = 4;\n");
+      expect(trackedReadSource(file)).toBe("export const a = 3;\n");
+      throw new Error("boom");
+    }),
+  ).toThrow("boom");
+  expect(trackedReadSource(file)).toBe("export const a = 4;\n");
+
+  // When a FrontendInputTracker is active, it owns caching and probe recording (not the borrowed cache).
+  const tracker = new FrontendInputTracker();
+  withBorrowedFsCache(() => {
+    tracker.runSynchronous(() => {
+      expect(trackedReadSource(file)).toBe("export const a = 4;\n");
+      expect(trackedFileExists(missing)).toBe(true);
+    });
+  });
+  expect(tracker.snapshot().probes.some((p) => p.op === "file" && p.path === file)).toBe(true);
+  expect(tracker.snapshot().probes.some((p) => p.op === "kind" && p.path === missing)).toBe(true);
 });

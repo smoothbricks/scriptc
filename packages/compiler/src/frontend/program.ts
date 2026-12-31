@@ -3570,7 +3570,7 @@ function splitRequireBindings7(
   if (names.size === 0) return out;
   // Exactly one write in the whole file: the assignment itself.
   const writes = new Map<ts.Symbol, number>();
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (!ts.isIdentifier(node) || !names.has(node.text)) return undefined;
     const parent = node.parent;
     const symbol =
@@ -3894,7 +3894,7 @@ export function bindingEarlyUse7(
     // Iterative walk (walkPreorder): a statement's subtree can be
     // pathologically deep (the binderBinaryExpressionStress chains), and
     // this scan must survive it so the nesting fence can answer later.
-    ts.walkPreorder(root, (n) => {
+    ts.walkPreorderNodes(root, (n) => {
       if (ts.isIdentifier(n)) {
         const sym = ts.isShorthandPropertyAssignment(n.parent)
           ? checker.getShorthandAssignmentValueSymbol(n.parent)
@@ -4095,7 +4095,7 @@ export function requireBindingEarlyUse7(
       if (ts.isArrowFunction(e) || ts.isFunctionExpression(e)) stored.add(e);
     };
     for (const s of stmts.slice(0, k)) {
-      ts.walkPreorder(s, (node) => {
+      ts.walkPreorderNodes(s, (node) => {
         if ((ts.isCallExpression(node) || ts.isNewExpression(node)) && laterJob(node.expression)) {
           for (const arg of node.arguments?.nodes ?? []) callbacks(arg);
         }
@@ -4196,7 +4196,7 @@ export function requireBindingEarlyUse7(
     reachKey(null);
   };
   const scan = (root: ts.Node): void => {
-    ts.walkPreorder(root, (n) => {
+    ts.walkPreorderNodes(root, (n) => {
       if (hit !== null) return "stop";
       if (n !== root && stored.has(n)) {
         if (ts.isClassExpression(n) || ts.isClassDeclaration(n)) {
@@ -4468,7 +4468,7 @@ function nestedBareRequiresOf7(sf: ts.SourceFile): ts.CallExpression[] {
   // Iterative walk (walkPreorder): this sweep sees every JS file whole,
   // including pathologically deep expression chains that must live to be
   // fenced by name, not crash a recursive visit.
-  ts.walkPreorder(sf, (n) => {
+  ts.walkPreorderNodes(sf, (n) => {
     if (
       ts.isExpressionStatement(n) &&
       !ts.isSourceFile(n.parent) &&
@@ -4490,7 +4490,7 @@ function nestedBareRequiresOf7(sf: ts.SourceFile): ts.CallExpression[] {
  * lowering fence and is not an edge. */
 function inlineRequiresOf7(sf: ts.SourceFile): ts.CallExpression[] {
   const out: ts.CallExpression[] = [];
-  ts.walkPreorder(sf, (n) => {
+  ts.walkPreorderNodes(sf, (n) => {
     if (!ts.isCallExpression(n) || requireSpecOf7(n) === null) return;
     let outer: ts.Node = n;
     while (
@@ -4972,7 +4972,7 @@ function voidCallResultReadDiags7(
   const calleeNodes: ts.Node[] = [];
   for (const sf of files) {
     if (sf.isDeclarationFile) continue;
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (!ts.isCallExpression(node)) return undefined;
       callNodes.push(node);
       const callee = node.expression;
@@ -4987,7 +4987,7 @@ function voidCallResultReadDiags7(
     if (sf.isDeclarationFile) continue;
     if (prefetchTypeQueries !== undefined) {
       const calls: ts.Node[] = [];
-      ts.walkPreorder(sf, (node) => {
+      ts.walkPreorderNodes(sf, (node) => {
         if (ts.isCallExpression(node)) calls.push(node);
         return undefined;
       });
@@ -5193,7 +5193,7 @@ function exportedCreateRequireUseReason7(program: ts.Program, symbol: ts.Symbol)
   const checker = program.getTypeChecker();
   for (const sf of program.getImplementationSourceFiles()) {
     const locals: ts.Symbol[] = [];
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (!ts.isImportSpecifier(node)) return;
       const local = checker.getSymbolAtLocation(node.name);
       if (local === undefined || (local.flags & ts.SymbolFlags.Alias) === 0) return;
@@ -5201,7 +5201,7 @@ function exportedCreateRequireUseReason7(program: ts.Program, symbol: ts.Symbol)
     });
     if (locals.length === 0) continue;
     let reason: string | null = null;
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (reason !== null || !ts.isIdentifier(node)) return;
       if (ts.isImportSpecifier(node.parent) && node.parent.name === node) return;
       if (inTypePosition7(node)) return;
@@ -5297,7 +5297,7 @@ function npmStaticModuleImportReason7(
         // sites are not the static edges this package compilation needs.
         reason = "its createRequire result escapes (static requires need literal specifiers)";
     };
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (
         reason ||
         !ts.isIdentifier(node) ||
@@ -5363,7 +5363,7 @@ function npmStaticModuleImportReason7(
         const sym = checker.getSymbolAtLocation(decl.name);
         const name = decl.name.text;
         checker.prefetchSymbolNodesExact(identifierOccurrences7(sf, name));
-        ts.walkPreorder(sf, (ref) => {
+        ts.walkPreorderNodes(sf, (ref) => {
           if (!ts.isIdentifier(ref) || ref.text !== name || ref === decl.name) return;
           if (isExportSpecifierReference7(ref)) return;
           // A shorthand `{ load }` reads the variable through its property
@@ -5464,7 +5464,7 @@ function nodeEsmSyntaxMarker7(sf: ts.SourceFile): ts.Node | null {
   }
 
   let found: ts.Node | null = null;
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword) {
       found = node;
       return "stop";
@@ -5909,7 +5909,7 @@ function topLevelInertness7(program: ts.Program): (stmt: ts.Statement) => ts.Nod
    * calls must not smuggle a callback the builtin could invoke. */
   const containsFunctionLike = (n: ts.Node): boolean => {
     let found = false;
-    ts.walkPreorder(n, (c) => {
+    ts.walkPreorderNodes(n, (c) => {
       if (ts.isFunctionLike(c) || ts.isClassExpression(c) || ts.isClassDeclaration(c)) {
         found = true;
         return "stop";
@@ -6085,7 +6085,7 @@ function chainRoot7(e: ts.Expression): ts.Expression {
  * warmed in one exact symbol batch before the semantic walk. */
 function identifierOccurrences7(root: ts.Node, text: string): ts.Identifier[] {
   const out: ts.Identifier[] = [];
-  ts.walkPreorder(root, (node) => {
+  ts.walkPreorderNodes(root, (node) => {
     if (ts.isIdentifier(node) && node.text === text) out.push(node);
     return undefined;
   });
@@ -6192,7 +6192,7 @@ export function makeCycleAdmission(
     const cached = bindingUses.get(sf);
     if (cached !== undefined) return cached;
     const uses = new Map<string, ts.Identifier[]>();
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (ts.isImportDeclaration(node)) return "skip";
       if (ts.isIdentifier(node)) {
         const references = uses.get(node.text);
@@ -6446,7 +6446,7 @@ function cjsCycleAdmission7(
       cjsExportAssignmentOf(tail)?.kind === "table"
     )
       settled.add(tail);
-    ts.walkPreorder(m, (n) => {
+    ts.walkPreorderNodes(m, (n) => {
       if (stray !== null) return "stop";
       if (ts.isStatement(n) && settled.has(n)) return "skip";
       let use: ts.Expression | null = null;
@@ -6611,7 +6611,7 @@ function publishedAlias7(use: ts.Node, decl: ts.Node | undefined): boolean {
     }
   }
   let kept = false;
-  ts.walkPreorder(sf, (n) => {
+  ts.walkPreorderNodes(sf, (n) => {
     if (kept) return "stop";
     if (!ts.isIdentifier(n) || n === alias || n.text !== alias.text) return undefined;
     const p = n.parent;
@@ -6976,7 +6976,7 @@ function exportedMemberCallIsExact7(
     if (requirePos !== undefined && assignPos !== undefined && assignPos > requirePos) return true;
   }
   let body: ts.Node | undefined;
-  ts.walkPreorder(target, (n) => {
+  ts.walkPreorderNodes(target, (n) => {
     if (body !== undefined) return "stop";
     if (
       ts.isFunctionDeclaration(n) &&
@@ -7171,7 +7171,7 @@ function functionExportRead7(id: ts.Identifier, dep: ts.SourceFile): boolean {
   )
     return false;
   let rebound = false;
-  ts.walkPreorder(dep, (n) => {
+  ts.walkPreorderNodes(dep, (n) => {
     if (rebound) return "stop";
     if (
       (ts.isBinaryExpression(n) &&
@@ -7211,7 +7211,7 @@ export function exactCycleMembers(program: ts.Program): ReadonlySet<ts.SourceFil
  * contains `await` or `for await`. */
 function hasTopLevelAwait7(sf: ts.SourceFile): boolean {
   let found = false;
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (found) return "stop";
     if (node !== sf && ts.isFunctionLike(node)) return "skip";
     if (
@@ -7502,7 +7502,7 @@ function computeCycleEarlyBindings7(
         }
       }
       const refs: ts.Identifier[] = [];
-      ts.walkPreorder(sf, (node) => {
+      ts.walkPreorderNodes(sf, (node) => {
         if (ts.isImportDeclaration(node)) return "skip";
         if (ts.isIdentifier(node) && (names.has(node.text) || local.has(node.text)))
           refs.push(node);
@@ -7775,7 +7775,7 @@ function cycleReachedDeferredReferences7(
   }
   const idents: ts.Identifier[] = [];
   for (const sf of evaluation) {
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (ts.isImportDeclaration(node)) return "skip";
       if (ts.isIdentifier(node) && names.has(node.text)) idents.push(node);
       return undefined;
@@ -7806,7 +7806,7 @@ function cycleReachedDeferredReferences7(
     work.push(unit);
   };
   const visit = (root: ts.Node): void => {
-    ts.walkPreorder(root, (node) => {
+    ts.walkPreorderNodes(root, (node) => {
       if (node !== root && stored.has(node)) {
         for (const part of immediate.get(node) ?? []) visit(part);
         return "skip";
@@ -7985,7 +7985,7 @@ function moduleEarlyBindingsOf7(
   // Resolve every identifier that could name a candidate or a stored
   // callable in one batch.
   const idents: ts.Identifier[] = [];
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (ts.isImportDeclaration(node)) return "skip";
     if (ts.isIdentifier(node) && (candidateNames.has(node.text) || storedBy.has(node.text)))
       idents.push(node);
@@ -8020,7 +8020,7 @@ function moduleEarlyBindingsOf7(
         }
       }
     };
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (
         (ts.isCallExpression(node) || ts.isNewExpression(node)) &&
         laterJobCallee7(checker, node.expression)
@@ -8048,7 +8048,7 @@ function moduleEarlyBindingsOf7(
   const reachedRefs = new Map<ts.Symbol, ts.Identifier>();
   const work: ts.Node[] = [];
   const visit = (root: ts.Node): void => {
-    ts.walkPreorder(root, (node) => {
+    ts.walkPreorderNodes(root, (node) => {
       if (node !== root && stored.has(node)) {
         for (const part of immediate.get(node) ?? []) visit(part);
         return "skip";
@@ -8168,7 +8168,7 @@ function returnsOnlyClosuresOver7(
     return false;
   const paramName = param.name.text;
   let deferred = true;
-  ts.walkPreorder(body, (node) => {
+  ts.walkPreorderNodes(body, (node) => {
     if (!deferred) return "stop";
     if (ts.isFunctionLike(node) || ts.isClassExpression(node) || ts.isClassDeclaration(node)) {
       let child: ts.Node = node;
@@ -8176,7 +8176,7 @@ function returnsOnlyClosuresOver7(
       const returned = ts.isReturnStatement(child.parent) && child.parent.expression === child;
       const uses = (part: ts.Node): boolean => {
         let found = false;
-        ts.walkPreorder(part, (inner) => {
+        ts.walkPreorderNodes(part, (inner) => {
           if (ts.isIdentifier(inner) && inner.text === paramName) found = true;
           return found ? "stop" : undefined;
         });
@@ -9998,7 +9998,7 @@ export function blockCommentSpansOf(sf: ts.SourceFile): readonly (readonly [numb
   };
   let triviaFrom = -1;
   let triviaTo = -1;
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     const start = ts.tokenStartOfNode(node);
     if (node.pos < 0 || node.pos >= start) return;
     // Nodes that share a first token share a trivia span; scan it once.
@@ -11956,7 +11956,7 @@ export function npmStaticLoadableFiles(
       if (canonicalBuiltinModule(spec) !== null) return;
       add(resolveImport7(program, sf, spec, kind) ?? npmStaticDepSf7(program, sf, spec, kind));
     };
-    ts.walkPreorder(sf, (n) => {
+    ts.walkPreorderNodes(sf, (n) => {
       if (computed) return "stop";
       if (ts.isCallExpression(n)) {
         const isImport = n.expression.kind === ts.SyntaxKind.ImportKeyword;
@@ -12044,7 +12044,8 @@ const cjsExportAssignments = new WeakMap<ts.Statement, CjsExportAssignment>();
 export function cjsExportAssignmentOf(stmt: ts.Statement): CjsExportAssignment | null {
   if (ts.isExpressionStatement(stmt)) {
     const e = stmt.expression;
-    if (!ts.isBinaryExpression(e) || e.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return null;
+    if (!ts.isBinaryExpression(e) || e.operatorToken.kind !== ts.SyntaxKind.EqualsToken)
+      return null;
   } else if (ts.isVariableStatement(stmt)) {
     const decls = stmt.declarationList.declarations.nodes;
     if (decls.length !== 1) return null;
@@ -12377,7 +12378,7 @@ function assignsExportMember(expr: ts.Expression, name: string): boolean {
  * all (`this` is declined for a different reason). */
 function readsExportMember(node: ts.Node, name: string): boolean {
   let found = false;
-  ts.walkPreorder(node, (n) => {
+  ts.walkPreorderNodes(node, (n) => {
     if (found) return "stop";
     if (n !== node && ts.isFunctionLike(n)) return "skip";
     if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.name) && n.name.text === name) {
@@ -12723,7 +12724,7 @@ function parameterPropertyOrderSuppressed(
   const name = ts.sourceTextRange(sf, pos, d.end ?? pos);
   // The innermost class around the read, and its constructor's parameters.
   let owner: ts.Node | null = null;
-  ts.walkPreorder(
+  ts.walkPreorderNodes(
     sf,
     (node) => {
       if (ts.tokenStartOfNode(node) > pos || node.end <= pos) return "skip";

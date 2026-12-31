@@ -781,23 +781,91 @@ function borrowedPackageJson(path: string): string | null | undefined {
   if (basename(path) !== "package.json") return undefined;
   return activeFrontendTracker()?.readPackageJson?.(path);
 }
+interface BorrowedFsCache {
+  readonly realpath: Map<string, string | null>;
+  readonly kind: Map<string, FrontendPathKind>;
+  readonly read: Map<string, string | null>;
+  readonly bytes: Map<string, Uint8Array | null>;
+  readonly listing: Map<string, CachedListing | null>;
+}
+
+let borrowedFsCache: BorrowedFsCache | null = null;
+let borrowedFsDepth = 0;
+
+function forgetBorrowedFsPath(cache: BorrowedFsCache, path: string): void {
+  cache.kind.delete(path);
+  cache.read.delete(path);
+  cache.bytes.delete(path);
+  cache.realpath.delete(path);
+  cache.listing.delete(path);
+  cache.listing.delete(dirname(path));
+}
+
+function clearBorrowedFsCache(cache: BorrowedFsCache): void {
+  cache.kind.clear();
+  cache.read.clear();
+  cache.bytes.clear();
+  cache.realpath.clear();
+  cache.listing.clear();
+}
+
+/** Runs `fn` with a per-call filesystem memo used ONLY when no
+ * `FrontendInputTracker` is active (such as borrowed frontend mode).
+ * Re-entrant calls share the outermost memo; exiting the outermost call
+ * clears and releases every cached entry in `finally` so nothing leaks
+ * across builds. */
+export function withBorrowedFsCache<T>(fn: () => T): T {
+  if (borrowedFsDepth === 0) {
+    borrowedFsCache = {
+      realpath: new Map<string, string | null>(),
+      kind: new Map<string, FrontendPathKind>(),
+      read: new Map<string, string | null>(),
+      bytes: new Map<string, Uint8Array | null>(),
+      listing: new Map<string, CachedListing | null>(),
+    };
+  }
+  borrowedFsDepth++;
+  try {
+    return fn();
+  } finally {
+    borrowedFsDepth--;
+    if (borrowedFsDepth === 0 && borrowedFsCache !== null) {
+      clearBorrowedFsCache(borrowedFsCache);
+      borrowedFsCache = null;
+    }
+  }
+}
+
 function kindOf(path: string, tracked: boolean): FrontendPathKind {
   const manifest = borrowedPackageJson(path);
   if (manifest !== undefined) return manifest === null ? "missing" : "file";
   const tracker = activeFrontendTracker();
-  const cached = tracker?.kindFor(path);
-  if (cached !== undefined) return cached;
-  const kind = pathKind(path);
-  tracker?.rememberKind(path, kind);
-  if (tracked) record({ op: "kind", path, kind });
-  return kind;
+  if (tracker !== undefined) {
+    const cached = tracker.kindFor(path);
+    if (cached !== undefined) return cached;
+    const kind = pathKind(path);
+    tracker.rememberKind(path, kind);
+    if (tracked) record({ op: "kind", path, kind });
+    return kind;
+  }
+  const borrowed = borrowedFsCache;
+  if (borrowed !== null) {
+    const cached = borrowed.kind.get(path);
+    if (cached !== undefined) return cached;
+    const kind = pathKind(path);
+    borrowed.kind.set(path, kind);
+    return kind;
+  }
+  return pathKind(path);
 }
 
 /** Drops the running frontend's cached answer for `path` after the compile
  * itself wrote it (a generated source, a cache file): the next probe reads
  * the filesystem again. No-op outside a frontend run. */
 export function invalidateTrackedPath(path: string): void {
-  activeFrontendTracker()?.forget(resolve(path));
+  const resolved = resolve(path);
+  activeFrontendTracker()?.forget(resolved);
+  if (borrowedFsCache !== null) forgetBorrowedFsPath(borrowedFsCache, resolved);
 }
 
 /** Drops every cached answer after the compile wrote files it may later probe.
@@ -806,6 +874,7 @@ export function invalidateTrackedPath(path: string): void {
  * outside a frontend run. */
 export function invalidateTrackedFilesystem(): void {
   activeFrontendTracker()?.forgetAll();
+  if (borrowedFsCache !== null) clearBorrowedFsCache(borrowedFsCache);
 }
 
 // Source text the frontend reads raw (call-site text in messages, comptime
@@ -859,6 +928,7 @@ export function setVirtualSource(path: string, text: string): void {
   // A virtual source answers for a path the compile may have probed as a
   // real file (or as missing) before it was registered.
   activeFrontendTracker()?.forget(path);
+  if (borrowedFsCache !== null) forgetBorrowedFsPath(borrowedFsCache, path);
 }
 
 export function isVirtualSource(path: string): boolean {
@@ -963,7 +1033,28 @@ export function trackedReadSource(path: string): string | null {
   const overlaid = envSourceOverlayText(path);
   if (overlaid !== undefined) return overlaid;
   const tracker = activeFrontendTracker();
-  const cached = tracker?.readFor(path);
+  if (tracker === undefined) {
+    const borrowed = borrowedFsCache;
+    if (borrowed !== null) {
+      const cached = borrowed.read.get(path);
+      if (cached !== undefined) return cached;
+      try {
+        const text = readFileSync(path, "utf8");
+        borrowed.read.set(path, text);
+        return text;
+      } catch {
+        borrowed.read.set(path, null);
+        return null;
+      }
+    }
+    try {
+      const { text } = readWithIdentity(path);
+      return text;
+    } catch {
+      return null;
+    }
+  }
+  const cached = tracker.readFor(path);
   // A read of a file that had changed too shortly before it has no identity,
   // and a later read of the same bytes is what records one: the compile has
   // to look again for that, so only reads whose identity stands for their
@@ -972,15 +1063,15 @@ export function trackedReadSource(path: string): string | null {
     return cached === null ? null : cached.text;
   try {
     const { text, identity } = readWithIdentity(path);
-    const known = identity === null ? undefined : tracker?.knownDigest(path, identity);
+    const known = identity === null ? undefined : tracker.knownDigest(path, identity);
     const digest = known ?? frontendSourceDigest(text);
-    tracker?.rememberRead(path, { text, identity, digest });
+    tracker.rememberRead(path, { text, identity, digest });
     record(
       identity === null ? { op: "file", path, digest } : { op: "file", path, digest, identity },
     );
     return text;
   } catch {
-    tracker?.rememberRead(path, null);
+    tracker.rememberRead(path, null);
     record({ op: "read-error", path });
     return null;
   }
@@ -996,15 +1087,35 @@ export function trackedReadBytes(path: string): Uint8Array | null {
   const overlaid = envSourceOverlayText(path);
   if (overlaid !== undefined) return new TextEncoder().encode(overlaid);
   const tracker = activeFrontendTracker();
-  const cached = tracker?.bytesFor(path);
+  if (tracker === undefined) {
+    const borrowed = borrowedFsCache;
+    if (borrowed !== null) {
+      const cached = borrowed.bytes.get(path);
+      if (cached !== undefined) return cached;
+      try {
+        const bytes = new Uint8Array(readFileSync(path));
+        borrowed.bytes.set(path, bytes);
+        return bytes;
+      } catch {
+        borrowed.bytes.set(path, null);
+        return null;
+      }
+    }
+    try {
+      return new Uint8Array(readFileSync(path));
+    } catch {
+      return null;
+    }
+  }
+  const cached = tracker.bytesFor(path);
   if (cached !== undefined) return cached;
   try {
     const bytes = new Uint8Array(readFileSync(path));
-    tracker?.rememberBytes(path, bytes);
+    tracker.rememberBytes(path, bytes);
     record({ op: "bytes", path, digest: createHash("sha256").update(bytes).digest("hex") });
     return bytes;
   } catch {
-    tracker?.rememberBytes(path, null);
+    tracker.rememberBytes(path, null);
     record({ op: "read-error", path });
     return null;
   }
@@ -1035,15 +1146,35 @@ export function trackedRealpath(path: string): string | null {
   path = resolve(path);
   if (virtualSources.has(path)) return path;
   const tracker = activeFrontendTracker();
-  const cached = tracker?.realpathFor(path);
+  if (tracker === undefined) {
+    const borrowed = borrowedFsCache;
+    if (borrowed !== null) {
+      const cached = borrowed.realpath.get(path);
+      if (cached !== undefined) return cached;
+      try {
+        const target = systemRealpath(path);
+        borrowed.realpath.set(path, target);
+        return target;
+      } catch {
+        borrowed.realpath.set(path, null);
+        return null;
+      }
+    }
+    try {
+      return systemRealpath(path);
+    } catch {
+      return null;
+    }
+  }
+  const cached = tracker.realpathFor(path);
   if (cached !== undefined) return cached;
   try {
     const target = systemRealpath(path);
-    tracker?.rememberRealpath(path, target);
+    tracker.rememberRealpath(path, target);
     record({ op: "realpath", path, target });
     return target;
   } catch {
-    tracker?.rememberRealpath(path, null);
+    tracker.rememberRealpath(path, null);
     record({ op: "realpath", path, target: null });
     return null;
   }
@@ -1054,7 +1185,13 @@ export function trackedAccessibleEntries(
 ): { files: string[]; directories: string[] } | null {
   path = resolve(path);
   const tracker = activeFrontendTracker();
-  const cached = tracker?.listingFor(path);
+  const borrowed = tracker === undefined ? borrowedFsCache : null;
+  const cached =
+    tracker !== undefined
+      ? tracker.listingFor(path)
+      : borrowed !== null
+        ? borrowed.listing.get(path)
+        : undefined;
   let files: string[];
   let directories: string[];
   if (cached === undefined) {
@@ -1068,14 +1205,22 @@ export function trackedAccessibleEntries(
       }
       files.sort();
       directories.sort();
-      record({ op: "entries", path, files: [...files], directories });
-      tracker?.rememberListing(path, { files: [...files], directories: [...directories] });
+      if (tracker !== undefined) {
+        record({ op: "entries", path, files: [...files], directories });
+        tracker.rememberListing(path, { files: [...files], directories: [...directories] });
+      } else if (borrowed !== null) {
+        borrowed.listing.set(path, { files: [...files], directories: [...directories] });
+      }
     } catch {
       // Enumeration can fail even while the path remains a directory. Preserve
       // the failed operation itself so a permission/ACL repair invalidates the
       // cached frontend rather than replaying only the unchanged path kind.
-      tracker?.rememberListing(path, null);
-      record({ op: "entries-error", path });
+      if (tracker !== undefined) {
+        tracker.rememberListing(path, null);
+        record({ op: "entries-error", path });
+      } else if (borrowed !== null) {
+        borrowed.listing.set(path, null);
+      }
       return null;
     }
   } else if (cached === null) {

@@ -75,7 +75,7 @@ import {
 import type { LowerOptions, LowerResult } from "./lowering/lowerer.js";
 import { lowerSharded } from "./lowering/sharded-build.js";
 import type { FrontendServices } from "./services.js";
-import { markFrontendInputsUnstable } from "./input-tracker.js";
+import { markFrontendInputsUnstable, withBorrowedFsCache } from "./input-tracker.js";
 import { resetDeclBoundaryOrigins } from "./decl-projection.js";
 import { resetDeclOriginVersions } from "./lowering/decl-origin.js";
 import type { Ladder, LadderRung } from "./npm-static-ladder.js";
@@ -771,44 +771,50 @@ export function borrowFrontend(
 ): BorrowedFrontend {
   return {
     readPackageJson: project.readPackageJson,
-    create: (entryPath) => {
-      const entry = program.getSourceFile(entryPath);
-      if (entry === undefined)
-        throw new Error(`entry is not in the supplied TypeScript program: ${entryPath}`);
-      markFrontendInputsUnstable("the caller supplied the TypeScript program");
-      resetShapeOverlay();
-      configurePackageShims(entry.fileName);
-      configureTypePatches(entry.fileName, (path, text, kind) => services.parse(path, text, kind));
-      resetDeclBoundaryOrigins();
-      resetDeclOriginVersions();
-      const noPackages: string[] = [];
-      setNpmStaticPackages(noPackages);
-      setProgramDefines(undefined);
-      const release = borrowModuleResolution(program, resolveModule);
-      const load: ProgramLoader = () => {
-        setProjectRealm(entry.fileName);
-        setProjectPathMappings(project.paths);
-        return {
-          program,
-          entry,
-          moduleOrder: [],
-          configDiags: [],
-          externalTypes: new Map(),
-          externalTypeSpecifiersByFile: new Map(),
-          projectWorld: () => program,
-          projectCheckJs: program.getCompilerOptions().checkJs ?? false,
-          parameterPropertiesFirst: project.parameterPropertiesFirst,
-          services,
-          dispose: release,
+    create: (entryPath) =>
+      withBorrowedFsCache(() => {
+        const entry = program.getSourceFile(entryPath);
+        if (entry === undefined)
+          throw new Error(`entry is not in the supplied TypeScript program: ${entryPath}`);
+        markFrontendInputsUnstable("the caller supplied the TypeScript program");
+        resetShapeOverlay();
+        configurePackageShims(entry.fileName);
+        configureTypePatches(entry.fileName, (path, text, kind) =>
+          services.parse(path, text, kind),
+        );
+        resetDeclBoundaryOrigins();
+        resetDeclOriginVersions();
+        const noPackages: string[] = [];
+        setNpmStaticPackages(noPackages);
+        setProgramDefines(undefined);
+        const release = borrowModuleResolution(program, resolveModule);
+        const load: ProgramLoader = () => {
+          setProjectRealm(entry.fileName);
+          setProjectPathMappings(project.paths);
+          return {
+            program,
+            entry,
+            moduleOrder: [],
+            configDiags: [],
+            externalTypes: new Map(),
+            externalTypeSpecifiersByFile: new Map(),
+            projectWorld: () => program,
+            projectCheckJs: program.getCompilerOptions().checkJs ?? false,
+            parameterPropertiesFirst: project.parameterPropertiesFirst,
+            services,
+            dispose: release,
+          };
         };
-      };
-      try {
-        return loadFrontend(entry.fileName, load);
-      } catch (error) {
-        release();
-        throw error;
-      }
-    },
+        try {
+          const fe = loadFrontend(entry.fileName, load);
+          const lower = fe.lower;
+          fe.lower = (opts, valid) => withBorrowedFsCache(() => lower(opts, valid));
+          return fe;
+        } catch (error) {
+          release();
+          throw error;
+        }
+      }),
   };
 }
 export function runFrontend(
