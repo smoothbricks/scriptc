@@ -1,13 +1,11 @@
 import { extendContractsForClones } from "./clone-contracts.js";
 import type { IrExpr, IrFunction, IrModule, IrStmt } from "./ir.js";
 import { numLit } from "./build.js";
-import {
-  everyExprChild,
-  everyStmtChild,
-  everyStmtList,
-  transformStmtList,
-} from "./traverse.js";
-import { type IrNodeIndex } from "./node-index.js";
+import { everyExprChild, everyStmtChild, everyStmtList, transformStmtList } from "./traverse.js";
+import { lacksExprMatch, lacksKinds, type IrNodeIndex, type IrNodeKind } from "./node-index.js";
+
+const LOOP_KINDS: readonly IrNodeKind[] = ["for", "while", "doWhile", "forOf"];
+const CALL_KINDS: readonly IrNodeKind[] = ["call"];
 
 /** Largest body (IR nodes) a clone is made from. */
 const MAX_FUNCTION_NODES = 800;
@@ -44,8 +42,8 @@ function countNodes(fn: IrFunction, index?: IrNodeIndex): number {
 /** The calls in `fn` that sit inside a loop. A call that repeats saves the
  * callee's length reads on every pass; a call that runs once per program run
  * saves a load and a compare and pays for a second copy of the callee. */
-function callsInLoops(fn: IrFunction): Set<IrExpr> {
-  const found = new Set<IrExpr>();
+function callsInLoops(fn: IrFunction): Set<Extract<IrExpr, { kind: "call" }>> {
+  const found = new Set<Extract<IrExpr, { kind: "call" }>>();
   let loopDepth = 0;
   const visitExpr = (node: IrExpr): boolean => {
     if (loopDepth > 0 && node.kind === "call") found.add(node);
@@ -64,16 +62,6 @@ function callsInLoops(fn: IrFunction): Set<IrExpr> {
   };
   for (let i = 0; i < fn.body.length; i++) visitStmt(fn.body[i]!);
   return found;
-}
-
-/** Calls `visit` on `node` and every expression below it. */
-function walkExpr(node: IrExpr, visit: (node: IrExpr) => void): void {
-  const onExpr = (e: IrExpr): boolean => {
-    visit(e);
-    return everyExprChild(e, onExpr, onStmt);
-  };
-  const onStmt = (s: IrStmt): boolean => everyStmtChild(s, onExpr, onStmt);
-  onExpr(node);
 }
 
 function walkStmt(node: IrStmt, visit: (node: IrExpr) => void): void {
@@ -379,6 +367,20 @@ export function specializeConstantArrayLengths(
   index?: IrNodeIndex,
 ): IrModule {
   if (mod.lib) return mod;
+  const hasArrayParamFns = new Set<string>();
+  for (let i = 0; i < mod.functions.length; i++) {
+    const fn = mod.functions[i]!;
+    for (let p = 0; p < fn.params.length; p++) {
+      const param = fn.params[p]!;
+      if (param.type.kind === "array" && !param.owned && param.constLength === undefined) {
+        hasArrayParamFns.add(fn.name);
+        break;
+      }
+    }
+  }
+  if (hasArrayParamFns.size === 0) return mod;
+  const loopScan = index?.scan(LOOP_KINDS);
+  const callScan = index?.scan(CALL_KINDS);
   const functions = new Map(mod.functions.map((fn) => [fn.name, fn]));
   const globals = new Map((mod.globals ?? []).map((global) => [global.id, global]));
   const names = new Set(mod.functions.map((fn) => symbolName(fn.name)));
@@ -540,6 +542,13 @@ export function specializeConstantArrayLengths(
           clone = { ...candidate, name };
           cloneCounts.set(target.name, count + 1);
           functions.set(name, clone);
+          for (let p = 0; p < clone.params.length; p++) {
+            const param = clone.params[p]!;
+            if (param.type.kind === "array" && !param.owned && param.constLength === undefined) {
+              hasArrayParamFns.add(name);
+              break;
+            }
+          }
           sourceOf.set(name, sourceOf.get(target.name) ?? target.name);
           pending.push(clone);
         }
@@ -570,16 +579,17 @@ export function specializeConstantArrayLengths(
   }
 
   function rewriteFunction(fn: IrFunction): IrFunction {
+    if (
+      lacksKinds(fn, loopScan) ||
+      lacksExprMatch(fn, callScan, (e) => e.kind === "call" && hasArrayParamFns.has(e.callee))
+    )
+      return fn;
     const candidates: Extract<IrExpr, { kind: "call" }>[] = [];
     const looped = callsInLoops(fn);
-    everyStmtList(fn.body, {
-      stmt: () => true,
-      expr: (node) => {
-        if (node.kind === "call" && looped.has(node) && specializeCall(node, fn) !== node)
-          candidates.push(node);
-        return true;
-      },
-    });
+    for (const node of looped) {
+      if (hasArrayParamFns.has(node.callee) && specializeCall(node, fn) !== node)
+        candidates.push(node);
+    }
     if (!candidates.length) return fn;
     const byNode = new Map<IrExpr, IrExpr>();
     for (const call of candidates) byNode.set(call, specializeCall(call, fn));

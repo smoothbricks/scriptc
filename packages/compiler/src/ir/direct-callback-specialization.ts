@@ -20,7 +20,13 @@ import {
   type IrStmt,
   type IrType,
 } from "./ir.js";
-import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "./node-index.js";
+import {
+  eachNodeOfKinds,
+  eachTypedNodeOfKinds,
+  lacksExprMatch,
+  type IrNodeIndex,
+  type IrNodeKind,
+} from "./node-index.js";
 import { AmbientReceiverReaders } from "./receiver-readers.js";
 import { reparseExpr, reparseStmt } from "./serialize.js";
 import {
@@ -100,6 +106,10 @@ const SCAN_KINDS: readonly IrNodeKind[] = [
   "for",
   "forOf",
 ];
+const CALL_VALUE_KINDS: readonly IrNodeKind[] = ["callValue"];
+const CALL_KINDS: readonly IrNodeKind[] = ["call"];
+const SELF_REF_KINDS: readonly IrNodeKind[] = ["selfRef"];
+const CLOSURE_CLASSREF_KINDS: readonly IrNodeKind[] = ["closure", "classRef"];
 
 function isPureLiteral(expr: IrExpr): boolean {
   return (
@@ -276,6 +286,18 @@ export function specializeDirectCallbacks(
   symbolName: (name: string) => string = (name) => name,
   index?: IrNodeIndex,
 ): IrModule {
+  const callValueScan = index?.scan(CALL_VALUE_KINDS);
+  if (callValueScan !== undefined) {
+    let anyCallValue = false;
+    for (let i = 0; i < mod.functions.length; i++) {
+      if (!index!.lacksKinds(mod.functions[i]!, callValueScan)) {
+        anyCallValue = true;
+        break;
+      }
+    }
+    if (!anyCallValue) return mod;
+  }
+
   const functions = new Map<string, IrFunction>();
   for (const fn of mod.functions) functions.set(fn.name, fn);
 
@@ -309,82 +331,145 @@ export function specializeDirectCallbacks(
   let totalNodes = 0;
 
   const scan = index?.scan(SCAN_KINDS);
+  const callScan = index?.scan(CALL_KINDS);
+  const selfRefScan = index?.scan(SELF_REF_KINDS);
+  const closureClassRefScan = index?.scan(CLOSURE_CLASSREF_KINDS);
+  const fnScratch: {
+    ownerMutable: Set<string> | null;
+    declCount: Map<string, number> | null;
+    declInit: Map<string, IrExpr> | null;
+    loopFreshened: Set<string> | null;
+    classCaptured: Set<string> | null;
+  } = {
+    ownerMutable: null,
+    declCount: null,
+    declInit: null,
+    loopFreshened: null,
+    classCaptured: null,
+  };
+  const takeFnScratch = () => ({
+    ownerMutable: fnScratch.ownerMutable,
+    declCount: fnScratch.declCount,
+    declInit: fnScratch.declInit,
+    loopFreshened: fnScratch.loopFreshened,
+    classCaptured: fnScratch.classCaptured,
+  });
   for (const fn of mod.functions) {
     const nodes = countNodes(fn, index);
     nodesOf.set(fn.name, nodes);
     totalNodes += nodes;
 
+    let hasFuncLocal = false;
+    for (let i = 0; i < fn.locals.length; i++) {
+      const l = fn.locals[i]!;
+      if (l.type.kind === "func" && !l.boxed && !l.tdz) {
+        hasFuncLocal = true;
+        break;
+      }
+    }
+    if (index !== undefined && !hasFuncLocal && index.lacksKinds(fn, closureClassRefScan!)) {
+      if (!index.lacksKinds(fn, selfRefScan!)) hasSelfRef.add(fn.name);
+      if (!index.lacksKinds(fn, callScan!)) hasCalls.add(fn.name);
+      if (!index.lacksKinds(fn, callValueScan!)) hasCallValues.add(fn.name);
+      continue;
+    }
+
     const paramIds = new Set(fn.params.map((p) => p.localId));
-    const fnLocals = new Map(fn.locals.map((l) => [l.id, l]));
+    const fnLocals = hasFuncLocal ? new Map(fn.locals.map((l) => [l.id, l])) : null;
     const rebound = written.get(fn.name);
-    const fnOwnerMutable = new Set<string>(rebound);
-    const declCount = new Map<string, number>();
-    const declInit = new Map<string, IrExpr>();
-    const fnLoopFreshened = new Set<string>();
-    const fnClassCaptured = new Set<string>();
+    fnScratch.ownerMutable = rebound && rebound.size > 0 ? new Set<string>(rebound) : null;
+    const addOwnerMutable = (id: string): void => {
+      if (fnScratch.ownerMutable === null) fnScratch.ownerMutable = new Set<string>();
+      fnScratch.ownerMutable.add(id);
+    };
+    fnScratch.declCount = null;
+    fnScratch.declInit = null;
+    fnScratch.loopFreshened = null;
+    fnScratch.classCaptured = null;
     let fnHasCall = false;
     let fnHasCallValue = false;
 
-    eachNodeOfKinds(fn, scan, (node, statement) => {
-      if (statement) {
-        const stmt = node as IrStmt;
+    eachTypedNodeOfKinds(
+      fn,
+      scan,
+      (expr) => {
+        if (expr.kind === "selfRef") hasSelfRef.add(fn.name);
+        else if (expr.kind === "call") fnHasCall = true;
+        else if (expr.kind === "callValue") fnHasCallValue = true;
+        else if (expr.kind === "closure" && expr.captures.length > 0) {
+          closureSites.push({ owner: fn.name, fnName: expr.fnName, captures: expr.captures });
+        } else if (expr.kind === "classRef" && expr.captures !== undefined) {
+          if (fnScratch.classCaptured === null) fnScratch.classCaptured = new Set<string>();
+          for (const id of expr.captures) fnScratch.classCaptured.add(id);
+        }
+      },
+      (stmt) => {
         if (stmt.kind === "varDecl") {
-          const count = (declCount.get(stmt.localId) ?? 0) + 1;
-          declCount.set(stmt.localId, count);
-          if (count === 1 && stmt.init !== null) declInit.set(stmt.localId, stmt.init);
-          else {
-            declInit.delete(stmt.localId);
-            fnOwnerMutable.add(stmt.localId);
+          if (fnScratch.declCount === null) fnScratch.declCount = new Map<string, number>();
+          const count = (fnScratch.declCount.get(stmt.localId) ?? 0) + 1;
+          fnScratch.declCount.set(stmt.localId, count);
+          if (count === 1 && stmt.init !== null) {
+            if (hasFuncLocal) {
+              if (fnScratch.declInit === null) fnScratch.declInit = new Map<string, IrExpr>();
+              fnScratch.declInit.set(stmt.localId, stmt.init);
+            }
+          } else {
+            fnScratch.declInit?.delete(stmt.localId);
+            addOwnerMutable(stmt.localId);
           }
-          if (paramIds.has(stmt.localId)) fnOwnerMutable.add(stmt.localId);
+          if (paramIds.has(stmt.localId)) addOwnerMutable(stmt.localId);
         } else if (stmt.kind === "rethrow") {
-          fnOwnerMutable.add(stmt.localId);
+          addOwnerMutable(stmt.localId);
         } else if (stmt.kind === "for" && stmt.init !== null) {
           const inits = stmt.init.kind === "block" ? stmt.init.body : [stmt.init];
           for (const init of inits) {
             if (init.kind === "varDecl") {
-              fnLoopFreshened.add(init.localId);
-              fnOwnerMutable.add(init.localId);
+              if (fnScratch.loopFreshened === null) fnScratch.loopFreshened = new Set<string>();
+              fnScratch.loopFreshened.add(init.localId);
+              addOwnerMutable(init.localId);
             }
           }
         } else if (stmt.kind === "forOf") {
-          fnLoopFreshened.add(stmt.localId);
-          fnOwnerMutable.add(stmt.localId);
+          if (fnScratch.loopFreshened === null) fnScratch.loopFreshened = new Set<string>();
+          fnScratch.loopFreshened.add(stmt.localId);
+          addOwnerMutable(stmt.localId);
         }
-        return;
-      }
-      const expr = node as IrExpr;
-      if (expr.kind === "selfRef") hasSelfRef.add(fn.name);
-      else if (expr.kind === "call") fnHasCall = true;
-      else if (expr.kind === "callValue") fnHasCallValue = true;
-      else if (expr.kind === "closure" && expr.captures.length > 0) {
-        closureSites.push({ owner: fn.name, fnName: expr.fnName, captures: expr.captures });
-      } else if (expr.kind === "classRef" && expr.captures !== undefined) {
-        for (const id of expr.captures) fnClassCaptured.add(id);
-      }
-    });
+      },
+    );
 
     if (fnHasCall) hasCalls.add(fn.name);
     if (fnHasCallValue) hasCallValues.add(fn.name);
-    if (fnLoopFreshened.size > 0) loopFreshened.set(fn.name, fnLoopFreshened);
-    if (fnOwnerMutable.size > 0) ownerMutable.set(fn.name, fnOwnerMutable);
-    if (fnClassCaptured.size > 0) classCaptured.set(fn.name, fnClassCaptured);
+    const {
+      loopFreshened: finalLoopFreshened,
+      ownerMutable: finalOwnerMutable,
+      classCaptured: finalClassCaptured,
+      declInit: finalDeclInit,
+      declCount: finalDeclCount,
+    } = takeFnScratch();
+    if (finalLoopFreshened !== null && finalLoopFreshened.size > 0)
+      loopFreshened.set(fn.name, finalLoopFreshened);
+    if (finalOwnerMutable !== null && finalOwnerMutable.size > 0)
+      ownerMutable.set(fn.name, finalOwnerMutable);
+    if (finalClassCaptured !== null && finalClassCaptured.size > 0)
+      classCaptured.set(fn.name, finalClassCaptured);
 
-    const single = new Map<string, IrExpr>();
-    for (const [id, init] of declInit) {
-      if (paramIds.has(id)) continue;
-      if (declCount.get(id) !== 1) continue;
-      if (rebound?.has(id)) continue;
-      const local = fnLocals.get(id);
-      if (!local || local.type.kind !== "func" || local.boxed || local.tdz) continue;
-      if (
-        (init.kind === "closure" && !init.adapts) ||
-        (init.kind === "call" && adapters.has(init.callee) && init.args.length === 1)
-      ) {
-        single.set(id, init);
+    if (finalDeclInit !== null && finalDeclCount !== null && fnLocals !== null) {
+      const single = new Map<string, IrExpr>();
+      for (const [id, init] of finalDeclInit) {
+        if (paramIds.has(id)) continue;
+        if (finalDeclCount.get(id) !== 1) continue;
+        if (rebound?.has(id)) continue;
+        const local = fnLocals.get(id);
+        if (!local || local.type.kind !== "func" || local.boxed || local.tdz) continue;
+        if (
+          (init.kind === "closure" && !init.adapts) ||
+          (init.kind === "call" && adapters.has(init.callee) && init.args.length === 1)
+        ) {
+          single.set(id, init);
+        }
       }
+      if (single.size > 0) localDefs.set(fn.name, single);
     }
-    if (single.size > 0) localDefs.set(fn.name, single);
   }
 
   // Compute every binding of each function that ANY closure it creates
@@ -1416,6 +1501,12 @@ export function specializeDirectCallbacks(
 
   const functionsOut: IrFunction[] = mod.functions.map((fn) => {
     if (!hasCalls.has(fn.name) && !hasCallValues.has(fn.name)) return fn;
+    if (
+      !hasCallValues.has(fn.name) &&
+      (candidates.size === 0 ||
+        lacksExprMatch(fn, callScan, (e) => e.kind === "call" && candidates.has(e.callee)))
+    )
+      return fn;
     const rewritten = rewriteBody(fn, emptyContext, emptyDirect, emptyLineage, false);
     if (!rewritten || !rewritten.changed) return fn;
     anyChanged = true;

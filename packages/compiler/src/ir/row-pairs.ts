@@ -9,9 +9,10 @@ import {
 } from "./ir.js";
 import { everyExpr, everyExprChild, mapExprChildren, transformStmtList } from "./traverse.js";
 import { PRODUCT_COUNTER_BOUND } from "./integer-loops.js";
-import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind, lacksKinds } from "./node-index.js";
+import { eachStmtOfKinds, type IrNodeIndex, type IrNodeKind, lacksKinds } from "./node-index.js";
 
 const FOR_KINDS: readonly IrNodeKind[] = ["for"];
+const BYTES_SET_KINDS: readonly IrNodeKind[] = ["bytesSet"];
 
 /** Inner-loop expressions above this many nodes keep the loop as written. */
 const MAX_TERM_NODES = 64;
@@ -508,13 +509,14 @@ function pairRows(
  * loops without walking its body. */
 export function pairRowSums(mod: IrModule, nodes?: IrNodeIndex): IrModule {
   const loops = nodes?.scan(FOR_KINDS);
+  const bytesSets = nodes?.scan(BYTES_SET_KINDS);
   let changed = false;
   const functions = mod.functions.map((fn): IrFunction => {
-    if (fn.async || fn.generator || lacksKinds(fn, loops)) return fn;
+    if (fn.async || fn.generator || lacksKinds(fn, loops) || lacksKinds(fn, bytesSets)) return fn;
     const locals = new Map(fn.locals.map((local) => [local.id, local]));
     // Most bodies hold no row sum: find one before copying the body.
     let found = false;
-    eachNodeOfKinds(fn, loops, (node) => {
+    eachStmtOfKinds(fn, loops, (node) => {
       if (node.kind === "for" && matchRowSum(node, locals) !== null) found = true;
       return !found;
     });

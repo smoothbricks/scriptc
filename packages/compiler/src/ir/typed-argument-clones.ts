@@ -15,9 +15,24 @@ import {
 } from "./ir.js";
 import type { IrLibFn } from "./builtin-signatures.js";
 import { numLit, strLit, varRef } from "./build.js";
-import { everyStmtList, mapExprChildren, mapStmtChildren, transformStmtList } from "./traverse.js";
+import {
+  everyExprChild,
+  everyStmtChild,
+  everyStmtList,
+  mapExprChildren,
+  mapStmtChildren,
+  transformStmtList,
+} from "./traverse.js";
 import { reparseExpr, reparseStmt } from "./serialize.js";
-import { type IrNodeIndex } from "./node-index.js";
+import {
+  eachExprOfKinds,
+  lacksExprMatch,
+  type IrNodeIndex,
+  type IrNodeKind,
+} from "./node-index.js";
+
+const CALL_KINDS: readonly IrNodeKind[] = ["call"];
+const DYN_CHECK_KINDS: readonly IrNodeKind[] = ["dynCheck"];
 
 /** Largest body (IR nodes) a clone is made from. */
 const MAX_FUNCTION_NODES = 300;
@@ -93,34 +108,23 @@ function operandParam(operand: IrExpr, params: ReadonlyMap<string, number>): num
   return several ? null : found;
 }
 
-/** Calls `visit` on `node` and every expression below it. */
+/** Calls `visit` on `node` and every expression below it without cloning. */
 function walkExpr(node: IrExpr, visit: (node: IrExpr) => void): void {
-  visit(node);
-  mapExprChildren(
-    node,
-    (child) => {
-      walkExpr(child, visit);
-      return child;
-    },
-    (statement) => {
-      walkStmt(statement, visit);
-      return statement;
-    },
-  );
+  const onExpr = (e: IrExpr): boolean => {
+    visit(e);
+    return everyExprChild(e, onExpr, onStmt);
+  };
+  const onStmt = (s: IrStmt): boolean => everyStmtChild(s, onExpr, onStmt);
+  onExpr(node);
 }
 
 function walkStmt(node: IrStmt, visit: (node: IrExpr) => void): void {
-  mapStmtChildren(
-    node,
-    (child) => {
-      walkExpr(child, visit);
-      return child;
-    },
-    (child) => {
-      walkStmt(child, visit);
-      return child;
-    },
-  );
+  const onExpr = (e: IrExpr): boolean => {
+    visit(e);
+    return everyExprChild(e, onExpr, onStmt);
+  };
+  const onStmt = (s: IrStmt): boolean => everyStmtChild(s, onExpr, onStmt);
+  onStmt(node);
 }
 
 /** The key a dynamic operation reads: a constant the helper names, the
@@ -182,16 +186,13 @@ function operationOf(node: IrExpr, params: ReadonlyMap<string, number>): Propert
  * which answers undefined as JavaScript does, so a clone — whose read is a
  * typed one — would change the program's answer. Calls that pass one of
  * these shapes keep the original function. */
-function partialAssertionTargets(mod: IrModule): Set<string> {
+function partialAssertionTargets(mod: IrModule, index?: IrNodeIndex): Set<string> {
   const targets = new Set<string>();
+  const scan = index?.scan(DYN_CHECK_KINDS);
   for (const fn of mod.functions)
-    everyStmtList(fn.body, {
-      stmt: () => true,
-      expr: (expr) => {
-        if (expr.kind === "dynCheck" && expr.partialView === true && expr.type.kind === "record")
-          targets.add(expr.type.shapeId);
-        return true;
-      },
+    eachExprOfKinds(fn, scan, (expr) => {
+      if (expr.kind === "dynCheck" && expr.partialView === true && expr.type.kind === "record")
+        targets.add(expr.type.shapeId);
     });
   return targets;
 }
@@ -235,37 +236,17 @@ function receiverLocals(fn: IrFunction, paramIndex: number): Set<string> | null 
   // A write can sit at any depth of an expression, so every expression
   // below a statement is walked: an assignment the clone would leave in
   // place stores a dynamic value into the record-typed local.
-  const scanExpr = (node: IrExpr): void => {
+  const scanExpr = (node: IrExpr): boolean => {
     if (node.kind === "assignExpr" || node.kind === "incDec") note(node.localId, null);
-    mapExprChildren(
-      node,
-      (child) => {
-        scanExpr(child);
-        return child;
-      },
-      (child) => {
-        scan(child);
-        return child;
-      },
-    );
+    return everyExprChild(node, scanExpr, scan);
   };
-  const scan = (statement: IrStmt): void => {
+  const scan = (statement: IrStmt): boolean => {
     if (statement.kind === "varDecl") note(statement.localId, statement.init);
     else if (statement.kind === "assign") note(statement.localId, statement.value);
     else if (statement.kind === "forOf") note(statement.localId, null);
     else if (statement.kind === "tryCatch" && statement.catchLocalId !== null)
       note(statement.catchLocalId, null);
-    mapStmtChildren(
-      statement,
-      (child) => {
-        scanExpr(child);
-        return child;
-      },
-      (child) => {
-        scan(child);
-        return child;
-      },
-    );
+    return everyStmtChild(statement, scanExpr, scan);
   };
   for (const statement of fn.body) scan(statement);
   const members = new Set<string>([param.localId]);
@@ -630,37 +611,17 @@ function buildClone(
       const note = (name: string): void => {
         counts.set(name, (counts.get(name) ?? 0) + 1);
       };
-      const scanExpr = (node: IrExpr): void => {
+      const scanExpr = (node: IrExpr): boolean => {
         if (node.kind === "varRef" || node.kind === "assignExpr" || node.kind === "incDec")
           note(node.localId);
         else if (node.kind === "closure") for (const captured of node.captures) note(captured);
-        mapExprChildren(
-          node,
-          (child) => {
-            scanExpr(child);
-            return child;
-          },
-          (child) => {
-            scan(child);
-            return child;
-          },
-        );
+        return everyExprChild(node, scanExpr, scan);
       };
-      const scan = (statement: IrStmt): void => {
+      const scan = (statement: IrStmt): boolean => {
         if (statement.kind === "assign" || statement.kind === "forOf") note(statement.localId);
         else if (statement.kind === "tryCatch" && statement.catchLocalId !== null)
           note(statement.catchLocalId);
-        mapStmtChildren(
-          statement,
-          (child) => {
-            scanExpr(child);
-            return child;
-          },
-          (child) => {
-            scan(child);
-            return child;
-          },
-        );
+        return everyStmtChild(statement, scanExpr, scan);
       };
       for (const statement of origin.body) scan(statement);
       mentions = counts;
@@ -835,11 +796,24 @@ export function specializeTypedArguments(
     sloppyWrites: new Set(mod.sloppyDynWrites ?? []),
   };
   if (!context.helpers.size || !context.records.size) return mod;
+  const dynParamFns = new Set<string>();
+  for (let i = 0; i < mod.functions.length; i++) {
+    const fn = mod.functions[i]!;
+    for (let p = 0; p < fn.params.length; p++) {
+      const param = fn.params[p]!;
+      if (param.type.kind === "dyn" && !param.owned) {
+        dynParamFns.add(fn.name);
+        break;
+      }
+    }
+  }
+  if (dynParamFns.size === 0) return mod;
+  const callScan = index?.scan(CALL_KINDS);
   let moduleNodes = 0;
   for (const fn of mod.functions) moduleNodes += countNodes(fn, index);
   let budget = Math.max(MIN_CLONED_NODES, moduleNodes * CLONED_NODE_FRACTION);
   const names = new Set(mod.functions.map((fn) => symbolName(fn.name)));
-  const partialTargets = partialAssertionTargets(mod);
+  const partialTargets = partialAssertionTargets(mod, index);
   const cloneCounts = new Map<string, number>();
   const clones = new Map<string, IrFunction | null>();
   const pending: IrFunction[] = [];
@@ -926,19 +900,13 @@ export function specializeTypedArguments(
   }
 
   function rewriteFunction(fn: IrFunction): IrFunction {
-    let found = false;
+    if (lacksExprMatch(fn, callScan, (e) => e.kind === "call" && dynParamFns.has(e.callee)))
+      return fn;
     const candidates: CallExpr[] = [];
-    everyStmtList(fn.body, {
-      stmt: () => true,
-      expr: (expr) => {
-        if (expr.kind === "call" && qualifies(expr)) {
-          found = true;
-          candidates.push(expr);
-        }
-        return true;
-      },
+    eachExprOfKinds(fn, callScan, (expr) => {
+      if (expr.kind === "call" && qualifies(expr)) candidates.push(expr);
     });
-    if (!found) return fn;
+    if (candidates.length === 0) return fn;
     const byNode = new Map<IrExpr, CallExpr>();
     for (const call of candidates) {
       const rewritten = specializeCall(call);

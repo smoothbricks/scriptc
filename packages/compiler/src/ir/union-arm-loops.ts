@@ -51,6 +51,16 @@ import {
  * `nodes`, an index of `mod`, lets the pass skip the functions that hold no
  * `unionNarrow` at all. */
 const NARROW_KINDS: readonly IrNodeKind[] = ["unionNarrow"];
+const LOOP_KINDS: readonly IrNodeKind[] = ["for", "while", "doWhile"];
+const ELEMENT_ACCESS_KINDS: readonly IrNodeKind[] = [
+  "bytesIntrinsic",
+  "arrIntrinsic",
+  "bytesSet",
+  "arrayGet",
+  "arraySet",
+  "arrayHas",
+  "arrayState",
+];
 
 /** The nodes the copies of one versioned loop may hold, all arms together. */
 const MAX_VERSION_COST = 480;
@@ -68,9 +78,20 @@ export function versionUnionArmLoops(mod: IrModule, nodes?: IrNodeIndex): IrModu
   if ((mod.unions?.length ?? 0) === 0) return mod;
   const unions = new Map((mod.unions ?? []).map((u) => [u.id, u]));
   const scan = nodes?.scan(NARROW_KINDS);
+  const loopScan = nodes?.scan(LOOP_KINDS);
+  const accessScan = nodes?.scan(ELEMENT_ACCESS_KINDS);
   let changed = false;
   const functions = mod.functions.map((fn) => {
-    if (lacksKinds(fn, scan)) return fn;
+    if (lacksKinds(fn, scan) || lacksKinds(fn, loopScan) || lacksKinds(fn, accessScan)) return fn;
+    let hasUnionLocal = false;
+    for (let i = 0; i < fn.locals.length; i++) {
+      const l = fn.locals[i]!;
+      if (l.type.kind === "union" && l.boxed !== true && l.tdz !== true) {
+        hasUnionLocal = true;
+        break;
+      }
+    }
+    if (!hasUnionLocal) return fn;
     const next = rewriteFunction(fn, unions);
     if (next !== fn) changed = true;
     return next;

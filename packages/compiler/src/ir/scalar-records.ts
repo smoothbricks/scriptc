@@ -16,7 +16,7 @@ import {
   everyStmtList,
   transformStmtList,
 } from "./traverse.js";
-import { type IrNodeIndex, type IrNodeKind, lacksNode } from "./node-index.js";
+import { type IrNodeIndex, type IrNodeKind, lacksExprMatch, lacksStmtMatch } from "./node-index.js";
 
 const MAX_FIELDS = 4;
 const MAX_CALLEE_NODES = 256;
@@ -191,7 +191,16 @@ export function scalarizeNumericRecords(mod: IrModule, nodes?: IrNodeIndex): IrM
   const globalIds = new Set((mod.globals ?? []).map((g) => g.id));
   const functions = mod.functions.map((fn): IrFunction => {
     if (fn.async || fn.generator) return fn;
-    if (lacksNode(fn, callScan, (node) => node.kind === "call" && producers.has(node.callee)))
+    let hasRecordLocal = false;
+    for (let i = 0; i < fn.locals.length; i++) {
+      const l = fn.locals[i]!;
+      if (!l.mutable && !l.boxed && !l.tdz && l.type.kind === "record") {
+        hasRecordLocal = true;
+        break;
+      }
+    }
+    if (!hasRecordLocal) return fn;
+    if (lacksExprMatch(fn, callScan, (e) => e.kind === "call" && producers.has(e.callee)))
       return fn;
     const locals = new Map(fn.locals.map((l) => [l.id, l]));
     const used = new Set(locals.keys());
@@ -573,15 +582,24 @@ export function scalarizeLiteralResults(mod: IrModule, nodes?: IrNodeIndex): IrM
   const declarations = nodes?.scan(DECLARATION_KINDS);
   const functions = mod.functions.map((fn): IrFunction => {
     if (fn.async || fn.generator) return fn;
+    let hasRecordLocal = false;
+    for (let i = 0; i < fn.locals.length; i++) {
+      const l = fn.locals[i]!;
+      if (!l.mutable && !l.boxed && !l.tdz && l.type.kind === "record") {
+        hasRecordLocal = true;
+        break;
+      }
+    }
+    if (!hasRecordLocal) return fn;
     if (
-      lacksNode(
+      lacksStmtMatch(
         fn,
         declarations,
-        (node) =>
-          node.kind === "varDecl" &&
-          node.init?.kind === "call" &&
-          node.init.callee !== fn.name &&
-          producers.has(node.init.callee),
+        (s) =>
+          s.kind === "varDecl" &&
+          s.init?.kind === "call" &&
+          s.init.callee !== fn.name &&
+          producers.has(s.init.callee),
       )
     )
       return fn;

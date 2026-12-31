@@ -8,7 +8,7 @@ import {
   type IrStmt,
   type IrType,
 } from "./ir.js";
-import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind, lacksKinds } from "./node-index.js";
+import { eachStmtOfKinds, type IrNodeIndex, type IrNodeKind, lacksKinds } from "./node-index.js";
 import { everyStmtList, transformExpr, transformStmtList } from "./traverse.js";
 
 const FOR_KINDS: readonly IrNodeKind[] = ["for"];
@@ -463,7 +463,7 @@ export function jamRuntimeCountLoops(mod: IrModule, nodes?: IrNodeIndex): IrModu
     if (fn.async || fn.generator || lacksKinds(fn, loops)) return fn;
     const locals = new Map(fn.locals.map((local) => [local.id, local]));
     let found = false;
-    eachNodeOfKinds(fn, loops, (node) => {
+    eachStmtOfKinds(fn, loops, (node) => {
       if (node.kind === "for" && matchJam(node, locals) !== null) found = true;
       return !found;
     });

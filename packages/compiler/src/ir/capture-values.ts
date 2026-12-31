@@ -6,8 +6,12 @@ import {
   type IrModule,
   type IrStmt,
 } from "./ir.js";
-import { exprFunctionReference, moduleFunctionReferences } from "./function-references.js";
-import type { IrNodeIndex } from "./node-index.js";
+import {
+  exprFunctionReference,
+  FUNCTION_REFERENCE_KINDS,
+  moduleFunctionReferences,
+} from "./function-references.js";
+import type { IrKindScan, IrNodeIndex, IrNodeKind } from "./node-index.js";
 import { AmbientReceiverReaders } from "./receiver-readers.js";
 import { reparseStmt } from "./serialize.js";
 import {
@@ -72,6 +76,9 @@ import {
  * per loop iteration) fills its own fresh box, so environments created in
  * different iterations keep seeing their own value. `nodes`, an index of
  * `mod`, serves the receiver analysis (AmbientReceiverReaders). */
+const CAPTURE_RELEVANT_KINDS: readonly IrNodeKind[] = ["closure", "classRef", "callValue"];
+const REF_SCAN_KINDS: readonly IrNodeKind[] = ["call", ...FUNCTION_REFERENCE_KINDS];
+
 export function copyStableCaptures(mod: IrModule, nodes?: IrNodeIndex): IrModule {
   const flow = new CaptureFlow(mod.functions, true, nodes);
   let changed = false;
@@ -81,8 +88,10 @@ export function copyStableCaptures(mod: IrModule, nodes?: IrNodeIndex): IrModule
     return next;
   });
   if (!changed) return mod;
+  const clones = flow.directClones();
+  if (clones.size === 0) return { ...mod, functions };
   const rewritten = new Map(functions.map((fn) => [fn.name, fn]));
-  for (const [name, clone] of flow.directClones()) {
+  for (const [name, clone] of clones) {
     const { captures: _captures, ...plain } = rewritten.get(name)!;
     // Analyses key facts by node identity: the copy gets its own nodes.
     functions.push({ ...plain, name: clone, body: plain.body.map(reparseStmt) });
@@ -105,7 +114,6 @@ export function copyStableCaptures(mod: IrModule, nodes?: IrNodeIndex): IrModule
       },
     });
   });
-  const clones = flow.directClones();
   return {
     ...mod,
     functions: functions
@@ -285,6 +293,9 @@ export class CaptureFlow {
   private readonly directMemo = new Map<string, boolean>();
   /** Environment-free bodies called directly, and their copies' names. */
   private readonly clones = new Map<string, string>();
+  private readonly nodes: IrNodeIndex | undefined;
+  private readonly captureRelevantScan: IrKindScan | undefined;
+  private readonly refScan: IrKindScan | undefined;
 
   /** With `scan` false, each body's facts are collected when a question
    * first needs them, and only unchanged() may be asked: the other
@@ -292,10 +303,25 @@ export class CaptureFlow {
    * `nodes`, an index of the functions' module, serves the receiver
    * analysis. */
   constructor(functions: readonly IrFunction[], scan = true, nodes?: IrNodeIndex) {
+    this.nodes = nodes;
+    this.captureRelevantScan = nodes?.scan(CAPTURE_RELEVANT_KINDS);
+    this.refScan = nodes?.scan(REF_SCAN_KINDS);
     for (const fn of functions) this.functions.set(fn.name, fn);
     this.receivers = new AmbientReceiverReaders(this.functions, nodes);
-    // Creation sites are collected while scanning each body.
-    if (scan) for (const fn of functions) this.factsOf(fn);
+    // Creation sites are collected while scanning each body; functions with
+    // no closures, classRefs, callValues, boxed locals, or captures cannot
+    // create sites or be rewritten and need no FunctionFacts allocation.
+    if (scan) for (const fn of functions) if (!this.canSkip(fn)) this.factsOf(fn);
+  }
+
+  private canSkip(fn: IrFunction): boolean {
+    if (this.captureRelevantScan === undefined) return false;
+    if (!this.nodes!.lacksKinds(fn, this.captureRelevantScan)) return false;
+    if (fn.captures !== undefined && fn.captures.length > 0) return false;
+    for (let i = 0; i < fn.locals.length; i++) {
+      if (fn.locals[i]!.boxed === true) return false;
+    }
+    return true;
   }
 
   directClones(): ReadonlyMap<string, string> {
@@ -305,6 +331,19 @@ export class CaptureFlow {
   /** The functions the body of `fn`, one of the functions this flow was
    * made from, names (FunctionFacts.references). */
   references(fn: IrFunction): ReadonlySet<string> {
+    const known = this.facts.get(fn.name);
+    if (known !== undefined) return known.references;
+    if (this.refScan !== undefined) {
+      const refs = new Set<string>();
+      if (
+        this.nodes!.visitExprs(fn, this.refScan, (e) => {
+          const name = e.kind === "call" ? e.callee : exprFunctionReference(e);
+          if (name !== undefined) refs.add(name);
+        })
+      ) {
+        return refs;
+      }
+    }
     return this.factsOf(fn).references;
   }
 
@@ -489,17 +528,10 @@ export class CaptureFlow {
       if (!facts.captureIndex.has(c.localId)) facts.captureIndex.set(c.localId, index);
     });
     this.facts.set(fn.name, facts);
-    const capturesIn = (e: IrExpr): Set<string> => {
-      const ids = new Set<string>();
-      const visitExpr = (node: IrExpr): boolean => {
-        if (node.kind === "closure" || node.kind === "classRef")
-          for (const id of node.captures ?? []) ids.add(id);
-        return everyExprChild(node, visitExpr, visitStmt);
-      };
-      const visitStmt = (node: IrStmt): boolean => everyStmtChild(node, visitExpr, visitStmt);
-      visitExpr(e);
-      return ids;
-    };
+    // Track captured ids seen inside active varDecl initializers during the
+    // single bottom-up pass so nested initializers never re-walk O(depth^2).
+    const capturedStack: string[] = [];
+    let varDeclDepth = 0;
     // One pass over runs of empty declarations and closure assignments:
     // each empty declaration pairs with the first later assignment of its
     // binding in the same run.
@@ -512,9 +544,12 @@ export class CaptureFlow {
         else pending.clear();
       }
     };
-    const declare = (s: IrStmt & { kind: "varDecl" }, splittable: boolean): void => {
+    const declare = (
+      s: IrStmt & { kind: "varDecl" },
+      splittable: boolean,
+      initialized: boolean,
+    ): void => {
       const entry = facts.declarations.get(s.localId);
-      const initialized = s.init !== null && !capturesIn(s.init).has(s.localId);
       const literal = s.init === null ? null : plainLiteral(constantNumber(s.init));
       if (entry === undefined)
         facts.declarations.set(s.localId, {
@@ -550,15 +585,20 @@ export class CaptureFlow {
           let list = this.sites.get(e.fnName);
           if (list === undefined) this.sites.set(e.fnName, (list = []));
           list.push({ owner: fn.name, captures: e.captures, adapts: e.adapts === true });
-          e.captures.forEach((source, index) => {
+          for (let index = 0; index < e.captures.length; index++) {
+            const source = e.captures[index]!;
             let edges = facts.edges.get(source);
             if (edges === undefined) facts.edges.set(source, (edges = []));
             edges.push({ target: e.fnName, index, source });
-          });
+            if (varDeclDepth > 0) capturedStack.push(source);
+          }
           break;
         }
         case "classRef":
-          for (const id of e.captures ?? []) facts.classCaptured.add(id);
+          for (const id of e.captures ?? []) {
+            facts.classCaptured.add(id);
+            if (varDeclDepth > 0) capturedStack.push(id);
+          }
           break;
         case "callValue":
           if (e.receiver === undefined && e.callee.kind === "varRef")
@@ -593,9 +633,26 @@ export class CaptureFlow {
     };
     const stmt = (s: IrStmt, split: boolean): boolean => {
       switch (s.kind) {
-        case "varDecl":
-          declare(s, split);
-          return s.init === null || expr(s.init);
+        case "varDecl": {
+          if (s.init === null) {
+            declare(s, split, false);
+            return true;
+          }
+          varDeclDepth++;
+          const mark = capturedStack.length;
+          expr(s.init);
+          let selfCaptured = false;
+          for (let i = mark; i < capturedStack.length; i++) {
+            if (capturedStack[i] === s.localId) {
+              selfCaptured = true;
+              break;
+            }
+          }
+          varDeclDepth--;
+          if (varDeclDepth === 0) capturedStack.length = 0;
+          declare(s, split, !selfCaptured);
+          return true;
+        }
         case "assign":
         case "rethrow":
           write(s.localId);
@@ -729,6 +786,7 @@ export class CaptureFlow {
   }
 
   rewrite(fn: IrFunction): IrFunction {
+    if (this.canSkip(fn)) return fn;
     const facts = this.factsOf(fn);
     const reads = new Map<string, string>();
     const splits = new Map<string, string>();
