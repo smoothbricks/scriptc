@@ -498,7 +498,7 @@ export function capturePreScansState(lowerer: Lowerer): PreScansSnapshot {
  * mutations, and all `scans`-populated maps/sets). */
 export function restorePreScansState(lowerer: Lowerer, pre: PreScansSnapshot): void {
   lowerer.shapes.rollbackScansCheckpoint();
-  lowerer.unions.truncateTo(pre.unionsCount);
+  lowerer.unions.rollbackScansCheckpoint();
   for (const entry of pre.fnSigs) {
     for (let i = 0; i < entry.paramTypes.length; i++) {
       entry.sig.params[i]!.type = entry.paramTypes[i]!;

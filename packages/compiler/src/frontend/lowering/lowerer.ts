@@ -20486,6 +20486,7 @@ export class Lowerer {
           prevFrontFacts.postHeaderDigest === frontPostHeaderDigest
         ) {
           this.shapes.beginScansCheckpoint();
+          this.unions.beginScansCheckpoint();
           const seed = replayFrontFactsGlobalState(
             this,
             prevFrontFacts,
@@ -20596,6 +20597,7 @@ export class Lowerer {
                 frontStats.verified = true;
               } else {
                 this.shapes.commitScansCheckpoint();
+                this.unions.commitScansCheckpoint();
               }
             }
           }

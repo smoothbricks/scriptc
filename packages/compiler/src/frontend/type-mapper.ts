@@ -1714,6 +1714,7 @@ export class UnionRegistry {
         id = retired;
         this.retiredRec.delete(t);
         const def = this.byId.get(id)!;
+        this.saveDefForScansCheckpoint(id, def);
         def.arms.length = 0;
         delete def.discriminant;
         this.bumpUnionVersion(id);
@@ -1818,6 +1819,7 @@ export class UnionRegistry {
     if (this.pendingRec.has(id)) {
       walkRecursiveChanged(PROGRESS_UNION, t);
       const def = this.byId.get(id)!;
+      this.saveDefForScansCheckpoint(id, def);
       def.arms.push(...arms);
       if (discriminant) def.discriminant = discriminant;
       this.bumpUnionVersion(id);
@@ -1865,6 +1867,94 @@ export class UnionRegistry {
       this.armTags.delete(def.id);
       this.bumpUnionVersion(def.id);
     }
+  }
+
+  private scansCheckpoint: {
+    readonly unionsCount: number;
+    readonly revision: number;
+    readonly recIds: Map<ts.Type, string>;
+    readonly retiredRec: Map<ts.Type, string>;
+    readonly pendingRec: Set<string>;
+    readonly finalizedRecLen: number;
+    readonly failedRecursive: Map<ts.Type, Set<boolean>>;
+    readonly pendingCollectionKeys: Set<string>;
+    readonly byKey: Map<string, string>;
+    readonly savedDefs: Map<string, { arms: IrType[]; discriminant: IrUnionDiscriminant | undefined }>;
+  } | null = null;
+
+  private saveDefForScansCheckpoint(id: string, def: IrUnionDef): void {
+    const cp = this.scansCheckpoint;
+    if (cp === null || cp.savedDefs.has(id)) return;
+    const idx = this.unions.indexOf(def);
+    if (idx < 0 || idx >= cp.unionsCount) return;
+    cp.savedDefs.set(id, {
+      arms: def.arms.slice(),
+      discriminant: def.discriminant,
+    });
+  }
+
+  /** Captures full UnionRegistry state (including recursive placeholder/retired
+   * tables and pre-scans IrUnionDef contents) so front-facts-v1 rollback leaves
+   * zero stale retiredRec/recIds or mutated pre-scans unions. */
+  beginScansCheckpoint(): void {
+    const failedCopy = new Map<ts.Type, Set<boolean>>();
+    for (const [k, v] of this.failedRecursive) failedCopy.set(k, new Set(v));
+    this.scansCheckpoint = {
+      unionsCount: this.unions.length,
+      revision: this.revision,
+      recIds: new Map(this.recIds),
+      retiredRec: new Map(this.retiredRec),
+      pendingRec: new Set(this.pendingRec),
+      finalizedRecLen: this.finalizedRec.length,
+      failedRecursive: failedCopy,
+      pendingCollectionKeys: new Set(this.pendingCollectionKeys),
+      byKey: new Map(this.byKey),
+      savedDefs: new Map(),
+    };
+  }
+
+  /** Reverts every union addition and recursive-union mutation since
+   * beginScansCheckpoint(). */
+  rollbackScansCheckpoint(): void {
+    const cp = this.scansCheckpoint;
+    if (cp === null) return;
+    this.scansCheckpoint = null;
+    while (this.unions.length > cp.unionsCount) {
+      const def = this.unions.pop()!;
+      this.byId.delete(def.id);
+      this.keyedNameKeys.delete(def.id);
+      this.armTags.delete(def.id);
+      this.bumpUnionVersion(def.id);
+    }
+    for (const [id, saved] of cp.savedDefs) {
+      const def = this.byId.get(id);
+      if (def === undefined) continue;
+      def.arms.length = 0;
+      def.arms.push(...saved.arms);
+      if (saved.discriminant !== undefined) def.discriminant = saved.discriminant;
+      else delete def.discriminant;
+      this.armTags.delete(id);
+      this.bumpUnionVersion(id);
+    }
+    this.revision = cp.revision;
+    this.recIds.clear();
+    for (const [k, v] of cp.recIds) this.recIds.set(k, v);
+    this.retiredRec.clear();
+    for (const [k, v] of cp.retiredRec) this.retiredRec.set(k, v);
+    this.pendingRec.clear();
+    for (const v of cp.pendingRec) this.pendingRec.add(v);
+    this.finalizedRec.length = cp.finalizedRecLen;
+    this.failedRecursive.clear();
+    for (const [k, v] of cp.failedRecursive) this.failedRecursive.set(k, v);
+    this.pendingCollectionKeys.clear();
+    for (const v of cp.pendingCollectionKeys) this.pendingCollectionKeys.add(v);
+    this.byKey.clear();
+    for (const [k, v] of cp.byKey) this.byKey.set(k, v);
+  }
+
+  /** Discards the active scans checkpoint while keeping all union mutations. */
+  commitScansCheckpoint(): void {
+    this.scansCheckpoint = null;
   }
 
   /** Index large arm lists once. Exact equality still resolves type-key

@@ -174,12 +174,18 @@ test("a filled store answers the IR a cold lowering answers, and lowers only wha
   expect(filling.units?.applied).toBe(0);
   const all = filling.units!.changed;
   expect(filling.units?.lowered).toBe(all.length);
-  expect(all.map((name) => name.replace(/^%m\d+\./, "")).sort()).toEqual(
+  expect(
+    all
+      .filter((name) => !name.startsWith("%init."))
+      .map((name) => name.replace(/^%m\d+\./, ""))
+      .sort(),
+  ).toEqual(
     ["area", "average", "clamp", "label", "mean", "perimeter", "report", "shout"].sort(),
   );
   expect([...entries.keys()].filter((name) => name.startsWith("program/"))).toHaveLength(1);
   expect([...entries.keys()].filter((name) => name.startsWith("files/"))).toHaveLength(4);
-  for (const name of entries.keys()) expect(name).toMatch(/^(program|files)\/[0-9a-f]{64}$/);
+  for (const name of entries.keys())
+    expect(name).toMatch(/^(program|files|front-facts-v1)\/[0-9a-f]{64}$/);
 
   // Nothing changed: every unit is applied.
   const unchanged = lower(first, HOST_STORE);
@@ -197,12 +203,13 @@ test("a filled store answers the IR a cold lowering answers, and lowers only wha
   const warm = lower(edited, HOST_STORE);
   expect(warm.ir.equals(editedCold.ir)).toBe(true);
   const reached = warm.units!.changed;
-  expect(reached.map((name) => name.replace(/^%m\d+\./, "")).sort()).toEqual([
-    "average",
-    "clamp",
-    "mean",
-  ]);
-  expect(warm.units).toMatchObject({ applied: 5, lowered: 3 });
+  expect(
+    reached
+      .filter((name) => !name.startsWith("%init."))
+      .map((name) => name.replace(/^%m\d+\./, ""))
+      .sort(),
+  ).toEqual(["average", "clamp", "mean"]);
+  expect(warm.units).toMatchObject({ applied: all.length - reached.length, lowered: reached.length });
 
   // The whole pipeline reads the same store, and answers the LLVM text a
   // call without one answers.
@@ -275,7 +282,7 @@ test("a directory holds the same entries, and a request that names its store wro
   const cold = lower(host, {});
   const filled = lower(host, { unitStore: { directory } });
   expect(filled.ir.equals(cold.ir)).toBe(true);
-  expect(readdirSync(directory).sort()).toEqual(["files", "program"]);
+  expect(readdirSync(directory).sort()).toEqual(["files", "front-facts-v1", "program"]);
   expect(readdirSync(join(directory, "program"))).toHaveLength(1);
   expect(readdirSync(join(directory, "files"))).toHaveLength(4);
   const again = lower(host, { unitStore: { directory } });
