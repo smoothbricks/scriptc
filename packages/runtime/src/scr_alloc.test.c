@@ -7,6 +7,10 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#if defined(__APPLE__) || defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #ifdef SCR_SA_TEST
 /* Reserves the window without requiring it (scr_alloc.c). */
@@ -1761,6 +1765,98 @@ static void check_large_blocks(void) {
     for (size_t k = 0; k < ODD; k++) assert(b[i][k] == 0);
   }
   for (size_t i = 0; i < NB; i++) scr_mem_free(b[i]);
+
+  /* Large classes below 2 * page (640 B .. 24 KiB on macOS 16 KiB pages):
+   * 1) Partial-chunk trim: keep 1 live anchor block, free a contiguous multi-page
+   *    run, call scr_heap_trim(), verify anchor is intact and recycled blocks
+   *    (including holes and page-straddlers) read back as zero from calloc.
+   * 2) Whole-chunk trim: free the anchor too and call scr_heap_trim(), verifying
+   *    RSS / resident pages actually drop on macOS and Linux via mincore/rss. */
+  static const size_t sub2pg_sizes[] = {640, 1024, 4096, 12288, 16384, 24576};
+  for (size_t s = 0; s < sizeof sub2pg_sizes / sizeof sub2pg_sizes[0]; s++) {
+    size_t sz = sub2pg_sizes[s];
+    size_t count = ((size_t)6 << 20) / sz; /* > 1 full 4 MiB chunk */
+    if (count < 64) count = 64;
+    unsigned char **ptrs = malloc(count * sizeof *ptrs);
+    assert(ptrs);
+    for (size_t i = 0; i < count; i++) {
+      ptrs[i] = scr_mem_alloc_ref(sz);
+      assert(ptrs[i] && in_window(ptrs[i]));
+      fill(ptrs[i], sz, (unsigned char)(0x30 + (i & 0x3f)));
+    }
+    /* Keep index 0 and index count - 1 live (anchors in first and last chunks),
+     * free all middle blocks -> triggers both full-chunk return (middle chunks)
+     * and page-level holes/straddlers (first and last chunks). */
+    for (size_t i = 1; i + 1 < count; i++) scr_mem_free(ptrs[i]);
+    scr_heap_trim();
+    verify(ptrs[0], sz, 0x30);
+    verify(ptrs[count - 1], sz, (unsigned char)(0x30 + ((count - 1) & 0x3f)));
+
+    /* Reallocate via calloc: every byte must be zero (holes, unlinked straddlers,
+     * trimmed blocks, and freshly taken spare chunks). */
+    for (size_t i = 1; i + 1 < count; i++) {
+      ptrs[i] = scr_mem_calloc_ref(sz);
+      assert(ptrs[i] && in_window(ptrs[i]));
+      /* Check first, middle, and last bytes plus page boundaries. */
+      assert(ptrs[i][0] == 0 && ptrs[i][sz / 2] == 0 && ptrs[i][sz - 1] == 0);
+      for (size_t off = 0; off < sz; off += 4096) assert(ptrs[i][off] == 0);
+      fill(ptrs[i], sz, 0x5c);
+    }
+    verify(ptrs[0], sz, 0x30);
+    verify(ptrs[count - 1], sz, (unsigned char)(0x30 + ((count - 1) & 0x3f)));
+
+    /* Free everything (including anchors) and trim: every chunk of this class
+     * becomes 100% free and returns its pages to the OS. */
+    for (size_t i = 0; i < count; i++) scr_mem_free(ptrs[i]);
+    scr_heap_trim();
+    free(ptrs);
+  }
+#if defined(__APPLE__) || defined(__linux__)
+  /* Direct RSS / resident-page proof for macOS 16 KiB pages (and Linux 4 KiB):
+   * allocate 32 MiB of 2048 B blocks (sz < 2 * page), dirty every page, free
+   * all blocks, call scr_heap_trim(), and verify via mincore() that the
+   * previously-resident chunk pages were actually returned to the OS. */
+  {
+    long pg_l = sysconf(_SC_PAGESIZE);
+    size_t pg = pg_l > 0 ? (size_t)pg_l : 4096;
+    const size_t sz = 2048;
+    const size_t count = ((size_t)16 << 20) / sz;
+    unsigned char **ptrs = malloc(count * sizeof *ptrs);
+    assert(ptrs);
+    for (size_t i = 0; i < count; i++) {
+      ptrs[i] = scr_mem_alloc_ref(sz);
+      assert(ptrs[i] && in_window(ptrs[i]));
+      fill(ptrs[i], sz, 0x7e);
+    }
+    /* Pick one chunk that holds our blocks and measure resident pages before/after trim. */
+    uintptr_t chunk_addr = (uintptr_t)ptrs[count / 2] & ~(uintptr_t)(SCR_SA_CHUNK - 1);
+    size_t npages = SCR_SA_CHUNK / pg;
+#ifdef __APPLE__
+    char *vec = calloc(npages, 1);
+#else
+    unsigned char *vec = calloc(npages, 1);
+#endif
+    assert(vec);
+    assert(mincore((void *)chunk_addr, SCR_SA_CHUNK, vec) == 0);
+    size_t res_before = 0;
+    for (size_t p = 0; p < npages; p++)
+      if (vec[p] & 1) res_before++;
+    assert(res_before > npages / 2);
+
+    for (size_t i = 0; i < count; i++) scr_mem_free(ptrs[i]);
+    scr_heap_trim();
+
+    memset(vec, 0, npages);
+    assert(mincore((void *)chunk_addr, SCR_SA_CHUNK, vec) == 0);
+    size_t res_after = 0;
+    for (size_t p = 0; p < npages; p++)
+      if (vec[p] & 1) res_after++;
+    assert(res_after < npages / 8);
+
+    free(vec);
+    free(ptrs);
+  }
+#endif
 }
 
 /* process.memoryUsage's heap figures count the window's large blocks and

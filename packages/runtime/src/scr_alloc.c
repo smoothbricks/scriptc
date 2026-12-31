@@ -145,7 +145,7 @@ void *scr_sys_realloc(void *p, size_t n) {
  * deliberately keeps global (abi.localize_runtime), leaking it from every
  * localized library archive. */
 #ifdef SCR_WORKERS
-_Thread_local ScrThreadHot scr_thread_hot = {{.tag = SCR_SA_TAG_NONE}};
+_Thread_local ScrThreadHot scr_thread_hot = {.sa = {.tag = SCR_SA_TAG_NONE}};
 #else
 ScrSaState scr_sa = {.tag = SCR_SA_TAG_NONE};
 #endif
@@ -154,6 +154,7 @@ ScrSaState scr_sa = {.tag = SCR_SA_TAG_NONE};
 uint16_t scr_sa_chunks[SCR_SA_WINDOW_CHUNKS] = {0};
 uint16_t scr_sa_chunk_map[SCR_SA_MAP_CHUNKS] = {0};
 uintptr_t scr_sa_slice_span = 0; /* the classes' slices (scr_rc.h) */
+#if SCR_SMALL_ALLOC
 /* The map index of the window's first chunk, or SIZE_MAX while the window
  * does not lie below SCR_SA_MAP_CHUNKS chunks (not reserved, or placed
  * higher): the map then stays empty. */
@@ -164,13 +165,16 @@ static inline void scr_sa_chunk_set(size_t i, uint16_t v) {
   __atomic_store_n(&scr_sa_chunks[i], v, __ATOMIC_RELAXED);
   if (scr_sa_map_first != SIZE_MAX) __atomic_store_n(&scr_sa_chunk_map[scr_sa_map_first + i], v, __ATOMIC_RELAXED);
 }
+#endif
 
+#ifdef SCR_WORKERS
 /* The calling thread holds no arena: an empty state, whose tag matches no
  * chunk entry. */
 static inline void scr_sa_clear(void) {
   memset(&scr_sa, 0, sizeof scr_sa);
   scr_sa.tag = SCR_SA_TAG_NONE;
 }
+#endif
 
 /* Counts a worker's large blocks (scr_sa_thread_large_note, below). */
 #if defined(SCR_WORKERS) && defined(__GLIBC__) && !defined(SCR_LIB)
@@ -993,7 +997,7 @@ static size_t scr_sa_window_chunks; /* the chunks it holds, set before the start
 static size_t scr_sa_window_top;    /* chunks handed out from the top (atomic) */
 static bool scr_sa_window_refused;
 static char scr_sa_window_lock; /* the reservation and the spare chunks */
-#ifdef SCR_SA_TRIM
+#ifdef SCR_SA_CAN_RETURN_PAGES
 static uint16_t scr_sa_spare[SCR_SA_WINDOW_CHUNKS]; /* chunk indices returned whole */
 static size_t scr_sa_nspare;
 #endif
@@ -1149,7 +1153,7 @@ static char *scr_sa_chunk_take(size_t n, uint16_t owner) {
   char *w = __atomic_load_n(&scr_sa_window, __ATOMIC_ACQUIRE);
   if (!w) return NULL;
   size_t i = SIZE_MAX;
-#ifdef SCR_SA_TRIM
+#ifdef SCR_SA_CAN_RETURN_PAGES
   if (n == 1 && __atomic_load_n(&scr_sa_nspare, __ATOMIC_RELAXED)) {
     scr_sa_window_lock_take();
     if (scr_sa_nspare) i = scr_sa_spare[--scr_sa_nspare];
@@ -1181,7 +1185,7 @@ static char *scr_sa_class_chunk_take(unsigned c) {
   return scr_sa_chunk_take(1, (uint16_t)(scr_sa.tag | c));
 }
 
-#ifdef SCR_SA_TRIM
+#ifdef SCR_SA_CAN_RETURN_PAGES
 /* Returns chunk p, whose pages went back already, for any owner to take.
  * The spare list has room for every chunk of the window. */
 static void scr_sa_chunk_give(char *p) {
@@ -1282,12 +1286,56 @@ static inline unsigned scr_sa_large_class(size_t n) {
   return k * 4 + (unsigned)((n - base + step - 1) / step) - 1;
 }
 
+#ifdef SCR_SA_CAN_RETURN_PAGES
+typedef struct {
+  char *lo, *hi;
+} ScrSaRun;
+typedef struct {
+  ScrSaRun *runs; /* zeroed regions left to carve, carved from the end */
+  size_t n, cap;
+  char *bump, *lim; /* the frontier while a region is carved (lim != NULL) */
+} ScrSaHoles;
+typedef struct {
+  void **ptrs; /* free large blocks whose start page went back and end page stayed */
+  size_t n, cap;
+} ScrSaLargeUnlinked;
+
+static bool scr_sa_push_run(ScrSaHoles *h, char *lo, char *hi) {
+  if (h->n == h->cap) {
+    size_t cap = h->cap ? 2 * h->cap : 64;
+    ScrSaRun *runs = realloc(h->runs, cap * sizeof *runs);
+    if (!runs) return false;
+    h->runs = runs;
+    h->cap = cap;
+  }
+  h->runs[h->n++] = (ScrSaRun){lo, hi};
+  return true;
+}
+
+static bool scr_sa_push_unlinked(ScrSaLargeUnlinked *u, void *p) {
+  if (u->n == u->cap) {
+    size_t cap = u->cap ? 2 * u->cap : 32;
+    void **ptrs = realloc(u->ptrs, cap * sizeof *ptrs);
+    if (!ptrs) return false;
+    u->ptrs = ptrs;
+    u->cap = cap;
+  }
+  u->ptrs[u->n++] = p;
+  return true;
+}
+#endif
+
 /* Per arena and large class: free blocks whose pages are all present, free
- * blocks whose pages past the first went back (scr_sa_large_trim), and the
- * carve frontier in the class's current chunk. */
+ * blocks whose interior pages went back (scr_sa_large_trim), zeroed holes and
+ * straddling unlinked blocks from page-level returns, and the carve frontier
+ * in the class's current chunk. */
 typedef struct {
   ScrSaBlock *free[SCR_SA_NLARGE], *trimmed[SCR_SA_NLARGE];
   char *bump[SCR_SA_NLARGE], *lim[SCR_SA_NLARGE];
+#ifdef SCR_SA_CAN_RETURN_PAGES
+  ScrSaHoles holes[SCR_SA_NLARGE];
+  ScrSaLargeUnlinked unlinked[SCR_SA_NLARGE];
+#endif
   size_t carved; /* bytes carved, every class (atomic; scr_sa_carved) */
 } ScrSaLarge;
 static ScrSaLarge scr_sa_large[SCR_SA_ARENAS];
@@ -1462,32 +1510,10 @@ static void scr_sa_large_stats(size_t *held, size_t *idle) {
   }
 }
 
-/* Returns the pages of the calling thread's free large blocks, past each
- * block's first page (which keeps the free-list link). */
+/* Returns the pages of the calling thread's free large blocks and runs
+ * (defined below once ScrSaMarks is in scope). */
 static void scr_sa_runs_trim(void);
-static void scr_sa_large_trim(void) {
-#ifdef SCR_SA_CAN_RETURN_PAGES
-  scr_sa_runs_trim();
-  if (!scr_sa.span) return;
-  ScrSaLarge *l = &scr_sa_large[SCR_SA_ARENA_NOW];
-  long page = sysconf(_SC_PAGESIZE);
-  uintptr_t pg = page > 0 ? (uintptr_t)page : 4096;
-  for (unsigned c = 0; c < SCR_SA_NLARGE; c++) {
-    size_t sz = scr_sa_large_size(c);
-    if (sz < 2 * pg) {
-      continue;
-    }
-    while (l->free[c]) {
-      ScrSaBlock *b = l->free[c];
-      l->free[c] = b->next;
-      char *lo = (char *)(((uintptr_t)b + pg) & ~(pg - 1)), *hi = (char *)(((uintptr_t)b + sz) & ~(pg - 1));
-      scr_sa_pages_return(lo, hi);
-      b->next = l->trimmed[c];
-      l->trimmed[c] = b;
-    }
-  }
-#endif
-}
+static size_t scr_sa_large_trim(void);
 
 /* The bytes class c of the calling thread's arena has carved, up to its
  * frontier `top` in its current chunk. */
@@ -1497,10 +1523,10 @@ static size_t scr_sa_class_carved(unsigned c, const char *top) {
   return (size_t)(k->chunks - 1) * scr_sa_chunk_bytes(scr_sa_class_size(c)) + (size_t)(top - k->start);
 }
 
-/* The chunks of class c of the calling thread's arena, in address order,
- * into `out` (room for SCR_SA_WINDOW_CHUNKS); their count. */
-static size_t scr_sa_class_chunks(unsigned c, uint32_t *out) {
-  unsigned owner = scr_sa.tag | c;
+#ifdef SCR_SA_CAN_RETURN_PAGES
+/* The chunks of `owner` in address order, into `out` (room for
+ * SCR_SA_WINDOW_CHUNKS); their count. */
+static size_t scr_sa_owner_chunks(unsigned owner, uint32_t *out) {
   size_t top = __atomic_load_n(&scr_sa_window_top, __ATOMIC_RELAXED), n = 0;
   if (top > scr_sa_window_chunks) top = scr_sa_window_chunks;
   for (size_t i = 0; i < top; i++)
@@ -1508,10 +1534,10 @@ static size_t scr_sa_class_chunks(unsigned c, uint32_t *out) {
   return n;
 }
 
-#ifdef SCR_SA_CAN_RETURN_PAGES
-/* The free blocks of class c, marked in one bitmap per chunk of the class
+/* The free blocks of a class, marked in one bitmap per chunk of the class
  * (`chunks`, in address order): a block's bit is word (slot * words + k / 64)
- * for its index k in its chunk. Shared by the exit trim and scr_heap_trim. */
+ * for its index k in its chunk. Shared by the exit trim, large-class trim,
+ * and scr_heap_trim. */
 typedef struct {
   uint32_t *chunks;  /* chunk indices, in address order */
   size_t n;          /* chunks */
@@ -1520,17 +1546,16 @@ typedef struct {
   uint16_t *slot;    /* chunk index -> its position in `chunks` + 1 */
 } ScrSaMarks;
 
-/* Sets up `m` for class c of the calling thread's arena; false when it has
- * no chunks or the bitmaps cannot be mapped. */
-static bool scr_sa_marks_open(ScrSaMarks *m, unsigned c) {
+/* Sets up `m` for chunks tagged `owner` with blocks of `sz` bytes; false
+ * when there are no chunks or the bitmaps cannot be mapped. */
+static bool scr_sa_marks_open_owner(ScrSaMarks *m, unsigned owner, size_t sz) {
   memset(m, 0, sizeof *m);
-  size_t sz = scr_sa_class_size(c);
   size_t idx = SCR_SA_WINDOW_CHUNKS * sizeof *m->chunks, map = SCR_SA_WINDOW_CHUNKS * sizeof *m->slot;
   char *meta = mmap(NULL, idx + map, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
   if (meta == MAP_FAILED) return false;
   m->chunks = (uint32_t *)meta;
   m->slot = (uint16_t *)(meta + idx);
-  m->n = scr_sa_class_chunks(c, m->chunks);
+  m->n = scr_sa_owner_chunks(owner, m->chunks);
   m->words = (SCR_SA_CHUNK / sz + 63) / 64;
   if (m->n) {
     m->bits = mmap(NULL, m->n * m->words * 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -1542,6 +1567,11 @@ static bool scr_sa_marks_open(ScrSaMarks *m, unsigned c) {
   }
   for (size_t j = 0; j < m->n; j++) m->slot[m->chunks[j]] = (uint16_t)(j + 1);
   return true;
+}
+
+/* Sets up `m` for small class c of the calling thread's arena. */
+static bool scr_sa_marks_open(ScrSaMarks *m, unsigned c) {
+  return scr_sa_marks_open_owner(m, scr_sa.tag | c, scr_sa_class_size(c));
 }
 
 static void scr_sa_marks_close(ScrSaMarks *m) {
@@ -1633,6 +1663,146 @@ static size_t scr_sa_marks_return(ScrSaMarks *m, unsigned c, char *top, size_t p
   }
   return returned;
 }
+
+/* Returns the pages of the calling thread's free large blocks and runs across
+ * ALL large classes (including sz < 2 * page, such as 640 B .. 28 KiB on
+ * macOS 16 KiB pages):
+ * - completely empty chunks go back to scr_sa_spare with all pages returned;
+ * - in partially free chunks, every completely-free page run is returned,
+ *   wholly-contained blocks move to l->holes[c] (zeroed carve regions),
+ *   straddling blocks starting on a returned page move to l->unlinked[c]
+ *   (avoiding intrusive b->next writes onto returned pages), and remaining
+ *   blocks starting on kept pages stay on l->trimmed[c]. */
+static size_t scr_sa_large_trim(void) {
+  scr_sa_runs_trim();
+  if (!scr_sa.span) return 0;
+  ScrSaLarge *l = &scr_sa_large[SCR_SA_ARENA_NOW];
+  long page = sysconf(_SC_PAGESIZE);
+  uintptr_t pg = page > 0 ? (uintptr_t)page : 4096;
+  size_t returned = 0;
+  for (unsigned c = 0; c < SCR_SA_NLARGE; c++) {
+    if (!l->free[c]) continue;
+    size_t sz = scr_sa_large_size(c);
+    ScrSaMarks m;
+    if (!scr_sa_marks_open_owner(&m, SCR_SA_LARGE_TAG | scr_sa.tag | c, sz)) {
+      if (sz >= 2 * pg) {
+        while (l->free[c]) {
+          ScrSaBlock *b = l->free[c];
+          l->free[c] = b->next;
+          char *lo = (char *)(((uintptr_t)b + pg) & ~(pg - 1));
+          char *hi = (char *)(((uintptr_t)b + sz) & ~(pg - 1));
+          if (hi > lo) {
+            scr_sa_pages_return(lo, hi);
+            returned += (size_t)(hi - lo);
+          }
+          b->next = l->trimmed[c];
+          l->trimmed[c] = b;
+        }
+      }
+      continue;
+    }
+    uint64_t mask;
+    for (ScrSaBlock *b = l->free[c]; b; b = b->next) {
+      uint64_t *word = scr_sa_mark(&m, b, sz, &mask);
+      if (word) *word |= mask;
+    }
+    for (ScrSaBlock *b = l->trimmed[c]; b; b = b->next) {
+      uint64_t *word = scr_sa_mark(&m, b, sz, &mask);
+      if (word) *word |= mask;
+    }
+    ScrSaLargeUnlinked *u = &l->unlinked[c];
+    for (size_t i = 0; i < u->n; i++) {
+      uint64_t *word = scr_sa_mark(&m, u->ptrs[i], sz, &mask);
+      if (word) *word |= mask;
+    }
+    u->n = 0;
+    ScrSaHoles *h = &l->holes[c];
+    for (size_t r = 0; r < h->n; r++) {
+      for (char *q = h->runs[r].lo; q + sz <= h->runs[r].hi; q += sz) {
+        uint64_t *word = scr_sa_mark(&m, q, sz, &mask);
+        if (word) *word |= mask;
+      }
+    }
+    h->n = 0;
+    l->free[c] = NULL;
+    l->trimmed[c] = NULL;
+
+    char *current = l->lim[c] ? scr_sa_chunk_of(l->lim[c] - 1) : NULL;
+    ScrSaBlock *trimmed_head = NULL, **trimmed_tail = &trimmed_head;
+    for (size_t j = 0; j < m.n; j++) {
+      char *start = scr_sa_window + ((size_t)m.chunks[j] << SCR_SA_CHUNK_SHIFT);
+      char *ctop = start == current ? l->bump[c] : start + scr_sa_chunk_bytes(sz);
+      size_t nblocks = (size_t)(ctop - start) / sz;
+      if (!nblocks) continue;
+      uint64_t *bits = &m.bits[j * m.words];
+      size_t full_words = nblocks / 64;
+      uint64_t tail_mask = (nblocks % 64) ? (((uint64_t)1 << (nblocks % 64)) - 1) : 0;
+      bool all_free = true;
+      for (size_t w = 0; w < full_words && all_free; w++) all_free = (bits[w] == ~UINT64_C(0));
+      if (all_free && tail_mask) all_free = ((bits[full_words] & tail_mask) == tail_mask);
+      if (all_free) {
+        char *end = (char *)(((uintptr_t)ctop + pg - 1) & ~(pg - 1));
+        if (end > start + SCR_SA_CHUNK) end = start + SCR_SA_CHUNK;
+        scr_sa_pages_return(start, end);
+        returned += (size_t)(end - start);
+        if (start == current) {
+          l->bump[c] = NULL;
+          l->lim[c] = NULL;
+        }
+        scr_sa_chunk_give(start);
+        __atomic_fetch_sub(&l->carved, nblocks * sz, __ATOMIC_RELAXED);
+        continue;
+      }
+      uintptr_t first = ((uintptr_t)start + pg - 1) & ~(pg - 1);
+      uintptr_t last = ((uintptr_t)ctop + pg - 1) & ~(pg - 1);
+      if (last > (uintptr_t)(start + SCR_SA_CHUNK)) last = (uintptr_t)(start + SCR_SA_CHUNK);
+      char *run = NULL;
+      for (uintptr_t p = first; p <= last; p += pg) {
+        bool empty = false;
+        if (p < last) {
+          size_t k0 = (size_t)((char *)p - start) / sz;
+          size_t k1 = (size_t)((char *)p + pg - 1 - start) / sz;
+          if (k1 >= nblocks) k1 = nblocks - 1;
+          empty = true;
+          for (size_t k = k0; k <= k1 && empty; k++) empty = ((bits[k / 64] >> (k % 64)) & 1) != 0;
+        }
+        if (empty && !run) run = (char *)p;
+        if (!empty && run) {
+          scr_sa_pages_return(run, (char *)p);
+          returned += (size_t)((char *)p - run);
+          char *lo = start + ((size_t)(run - start) + sz - 1) / sz * sz;
+          char *hi = start + ((size_t)((char *)p - start) / sz) * sz;
+          if (hi > ctop) hi = ctop;
+          if (hi > lo) {
+            (void)scr_sa_push_run(h, lo, hi);
+            for (char *q = lo; q < hi; q += sz) {
+              size_t k = (size_t)(q - start) / sz;
+              bits[k / 64] &= ~((uint64_t)1 << (k % 64));
+            }
+          }
+          if (hi < (char *)p && hi >= run && hi < ctop) {
+            (void)scr_sa_push_unlinked(u, hi);
+            size_t k = (size_t)(hi - start) / sz;
+            bits[k / 64] &= ~((uint64_t)1 << (k % 64));
+          }
+          run = NULL;
+        }
+      }
+      for (size_t w = 0; w < m.words; w++)
+        for (uint64_t x = bits[w]; x; x &= x - 1) {
+          ScrSaBlock *b = (ScrSaBlock *)(start + (w * 64 + (size_t)__builtin_ctzll(x)) * sz);
+          *trimmed_tail = b;
+          trimmed_tail = &b->next;
+        }
+    }
+    *trimmed_tail = NULL;
+    l->trimmed[c] = trimmed_head;
+    scr_sa_marks_close(&m);
+  }
+  return returned;
+}
+#else
+static size_t scr_sa_large_trim(void) { return 0; }
 #endif
 
 /* The next bump limit of class c in its chunk [k->start, end), whose limit
@@ -1718,6 +1888,7 @@ static char *scr_sa_extend(unsigned c, ScrSaCarve *k, char *lim, char *end) {
  * (`ahead`), which did both already. */
 static void scr_sa_open(unsigned c, ScrSaCarve *k, char *chunk, bool ahead) {
   (void)c;
+  (void)ahead;
   k->start = chunk;
   k->chunks++;
 #ifdef SCR_SA_THP
@@ -1852,14 +2023,6 @@ static bool scr_sa_reserve(void) {
  * SCR_SA_TRIM_MIN, or whose arena holds less than that in free blocks,
  * leaves the arena as it is. */
 #define SCR_SA_TRIM_MIN ((size_t)16 << 20)
-typedef struct {
-  char *lo, *hi;
-} ScrSaRun;
-typedef struct {
-  ScrSaRun *runs; /* zeroed regions left to carve, carved from the end */
-  size_t n, cap;
-  char *bump, *lim; /* the frontier while a region is carved (lim != NULL) */
-} ScrSaHoles;
 static ScrSaHoles scr_sa_holes[SCR_SA_ARENAS][SCR_SA_NCLASS];
 
 /* Bytes carved from the calling thread's chunks: up to each frontier. */
@@ -1891,18 +2054,6 @@ static void scr_sa_next_hole(unsigned c, size_t sz) {
     scr_sa.lim[c] = h->lim;
     h->bump = h->lim = NULL;
   }
-}
-
-static bool scr_sa_push_run(ScrSaHoles *h, char *lo, char *hi) {
-  if (h->n == h->cap) {
-    size_t cap = h->cap ? 2 * h->cap : 64;
-    ScrSaRun *runs = realloc(h->runs, cap * sizeof *runs);
-    if (!runs) return false;
-    h->runs = runs;
-    h->cap = cap;
-  }
-  h->runs[h->n++] = (ScrSaRun){lo, hi};
-  return true;
 }
 
 /* With SCR_SA_STATS=1: carved, free and returned bytes of the parking thread. */
@@ -1963,25 +2114,32 @@ static void scr_sa_trim_class(unsigned c, size_t page) {
  * claimed its arena: a short-lived thread reusing the arena's free blocks
  * leaves them for the next one. */
 static bool scr_sa_trim_worth(void) {
-  return scr_sa_carved() - scr_sa_claim_carved[scr_sa_arena] >= SCR_SA_TRIM_MIN;
+  size_t carved = scr_sa_carved();
+  size_t claim = scr_sa_claim_carved[scr_sa_arena];
+  return carved > claim && carved - claim >= SCR_SA_TRIM_MIN;
 }
 
-/* Returns the free pages of the calling thread's arena (see above). */
-static bool scr_sa_trim(void) {
+/* Returns the free pages of the calling thread's arena (see above). When
+ * `force` is true (explicit scr_heap_trim), skips the SCR_SA_TRIM_MIN gate
+ * so explicit phase trims always return freed small/large/run pages. */
+static bool scr_sa_trim_arena(bool force) {
   scr_sa_drain_remote();
-  size_t free_bytes = __atomic_load_n(&scr_sa_dirty_chunks, __ATOMIC_RELAXED) << SCR_SA_CHUNK_SHIFT;
-  for (unsigned c = 0; c < SCR_SA_NCLASS && free_bytes < SCR_SA_TRIM_MIN; c++) {
-    size_t n = 0, sz = scr_sa_class_size(c);
-    for (ScrSaBlock *b = scr_sa.free[c]; b && n * sz < SCR_SA_TRIM_MIN; b = b->next) n++;
-    free_bytes += n * sz;
-    if (free_bytes >= SCR_SA_TRIM_MIN) break;
-  }
-  for (unsigned c = 0; c < SCR_SA_NLARGE && free_bytes < SCR_SA_TRIM_MIN; c++)
-    for (ScrSaBlock *b = scr_sa_large[scr_sa_arena].free[c]; b && free_bytes < SCR_SA_TRIM_MIN; b = b->next)
-      free_bytes += scr_sa_large_size(c);
   const char *stats = scr_getenv("SCR_SA_STATS");
   const char *off = scr_getenv("SCR_SA_TRIM");
-  bool trim = free_bytes >= SCR_SA_TRIM_MIN && !(off && off[0] == '0');
+  bool trim = !(off && off[0] == '0');
+  if (trim && !force) {
+    size_t free_bytes = __atomic_load_n(&scr_sa_dirty_chunks, __ATOMIC_RELAXED) << SCR_SA_CHUNK_SHIFT;
+    for (unsigned c = 0; c < SCR_SA_NCLASS && free_bytes < SCR_SA_TRIM_MIN; c++) {
+      size_t n = 0, sz = scr_sa_class_size(c);
+      for (ScrSaBlock *b = scr_sa.free[c]; b && n * sz < SCR_SA_TRIM_MIN; b = b->next) n++;
+      free_bytes += n * sz;
+      if (free_bytes >= SCR_SA_TRIM_MIN) break;
+    }
+    for (unsigned c = 0; c < SCR_SA_NLARGE && free_bytes < SCR_SA_TRIM_MIN; c++)
+      for (ScrSaBlock *b = scr_sa_large[scr_sa_arena].free[c]; b && free_bytes < SCR_SA_TRIM_MIN; b = b->next)
+        free_bytes += scr_sa_large_size(c);
+    trim = free_bytes >= SCR_SA_TRIM_MIN;
+  }
   memset(scr_sa_trim_stats, 0, sizeof scr_sa_trim_stats);
   if (!trim && stats && stats[0] == '1')
     for (unsigned c = 0; c < SCR_SA_NCLASS; c++) {
@@ -1992,22 +2150,25 @@ static bool scr_sa_trim(void) {
     }
   if (trim) {
     long page = sysconf(_SC_PAGESIZE);
-    for (unsigned c = 0; c < SCR_SA_NCLASS; c++)
-      if (scr_sa.lim[c]) scr_sa_trim_class(c, page > 0 ? (size_t)page : 4096);
+    if (!scr_sa_keep) {
+      for (unsigned c = 0; c < SCR_SA_NCLASS; c++)
+        if (scr_sa.lim[c]) scr_sa_trim_class(c, page > 0 ? (size_t)page : 4096);
+    }
+    scr_sa_trim_stats[2] += scr_sa_large_trim();
   }
-  /* Large blocks: the window's and the system allocator's free pages too. */
-  if (trim) scr_sa_large_trim();
 #if defined(__GLIBC__)
   if (trim) (void)malloc_trim(0);
 #elif defined(__APPLE__) && !defined(SCR_HEAP_SANITIZER)
   if (trim) malloc_zone_pressure_relief(NULL, 0);
 #endif
   if (stats && stats[0] == '1')
-    fprintf(stderr, "scr_sa: park arena %d trim %d carved %zu MB free %zu MB returned %zu MB\n",
-            scr_sa_arena, (int)trim, scr_sa_trim_stats[0] >> 20, scr_sa_trim_stats[1] >> 20,
-            scr_sa_trim_stats[2] >> 20);
+    fprintf(stderr, "scr_sa: %s arena %d trim %d carved %zu MB free %zu MB returned %zu MB\n",
+            force ? "explicit" : "park", scr_sa_arena, (int)trim, scr_sa_trim_stats[0] >> 20,
+            scr_sa_trim_stats[1] >> 20, scr_sa_trim_stats[2] >> 20);
   return trim;
 }
+
+static bool scr_sa_trim(void) { return scr_sa_trim_arena(false); }
 
 /* Discarding a worker's memory (Linux). Script objects stay on the thread
  * that allocated them: other threads reach one only through a message or an
@@ -2334,6 +2495,7 @@ static void scr_sa_discard(ScrSaKeep *k) {
       sys_blocks++;
       scr_sys_free(p);
     }
+  if (!k->poison) returned += scr_sa_large_trim();
   for (unsigned c = 0; c < SCR_SA_NCLASS; c++) {
     char *lo = k->start[c], *top = scr_sa.bump[c], *lim = scr_sa.lim[c];
     char *bump = k->front_bump[c], *limit = k->front_lim[c];
@@ -2616,7 +2778,10 @@ static size_t scr_sa_idle_carved;
 static void scr_sa_idle_trim(void) {
   if (scr_sa_arena < 0) return;
   size_t carved = scr_sa_carved();
-  if (carved - scr_sa_idle_carved < SCR_SA_TRIM_MIN) return;
+  if (carved <= scr_sa_idle_carved || carved - scr_sa_idle_carved < SCR_SA_TRIM_MIN) {
+    if (carved < scr_sa_idle_carved) scr_sa_idle_carved = carved;
+    return;
+  }
   scr_sa_trim();
   scr_sa_idle_carved = scr_sa_carved();
 }
@@ -3034,6 +3199,24 @@ static void *scr_sa_large_take(size_t n, bool zero) {
       if (end > hi) memset((void *)hi, 0, (size_t)(end - hi));
     }
     return b;
+  }
+  ScrSaLargeUnlinked *u = &l->unlinked[c];
+  if (u->n) {
+    void *p = u->ptrs[--u->n];
+    __atomic_fetch_add(&scr_sa_large_live, scr_sa_large_size(c), __ATOMIC_RELAXED);
+    if (zero) memset(p, 0, n);
+    return p;
+  }
+  ScrSaHoles *h = &l->holes[c];
+  if (h->n) {
+    size_t hsz = scr_sa_large_size(c);
+    ScrSaRun *r = &h->runs[h->n - 1];
+    char *hq = r->lo;
+    r->lo += hsz;
+    if ((size_t)(r->hi - r->lo) < hsz) h->n--;
+    /* Returned pages read as zero, and bytes were already counted in l->carved. */
+    __atomic_fetch_add(&scr_sa_large_live, hsz, __ATOMIC_RELAXED);
+    return hq;
   }
 #endif
   size_t sz = scr_sa_large_size(c);
@@ -3673,18 +3856,36 @@ static void scr_sa_return_free_pages(unsigned c, size_t page) {
 
 void scr_heap_trim(void) {
 #ifdef SCR_SA_TRIM
-  /* A worker runtime returns the calling thread's arena pages as a parking
-   * thread does; the arena stays the thread's own. */
+  /* Explicit trim: release small-class frontiers and return all free pages
+   * of the calling thread's arena without waiting for the automatic
+   * SCR_SA_TRIM_MIN heuristic. */
   bool trimmed = false;
-  if (scr_sa_arena >= 0 && scr_sa_trim_worth()) {
-    trimmed = scr_sa_trim();
+  if (scr_sa_arena >= 0) {
+    scr_sa_release_frontiers();
+    trimmed = scr_sa_trim_arena(true);
   }
 #elif SCR_SMALL_ALLOC && !defined(SCR_WORKERS) && defined(SCR_SA_CAN_RETURN_PAGES)
   if (scr_sa.span) {
     long page = sysconf(_SC_PAGESIZE);
-    for (unsigned c = 0; c < SCR_SA_NCLASS; c++)
-      if (scr_sa.lim[c]) scr_sa_return_free_pages(c, page > 0 ? (size_t)page : 4096);
-    scr_sa_large_trim();
+    size_t pg = page > 0 ? (size_t)page : 4096;
+    for (unsigned c = 0; c < SCR_SA_NCLASS; c++) {
+      if (!scr_sa.lim[c]) continue;
+      const ScrSaCarve *k = &scr_sa_carve[0][c];
+      if (k->start) {
+        char *end = k->start + SCR_SA_CHUNK;
+        char *from = (char *)(((uintptr_t)scr_sa.bump[c] + pg - 1) & ~(pg - 1));
+#ifdef SCR_SA_THP
+        const uintptr_t ahead = SCR_SA_HUGE_PAGE;
+#else
+        const uintptr_t ahead = pg;
+#endif
+        char *to = (char *)((((uintptr_t)scr_sa.lim[c] + ahead - 1) & ~(ahead - 1)) + ahead);
+        if (to > end) to = end;
+        if (to > from) scr_mem_release_ahead(from, to);
+      }
+      scr_sa_return_free_pages(c, pg);
+    }
+    (void)scr_sa_large_trim();
   }
 #endif
 #if defined(__GLIBC__) && !defined(SCR_HEAP_SANITIZER)
