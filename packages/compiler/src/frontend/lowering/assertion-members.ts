@@ -166,7 +166,8 @@ export function extendAssertedRecordMembers(
     if (extra.length === 0) continue;
     lowerer.shapes.extendShape(shapeId, extra);
     if (options?.onExtension !== undefined) {
-      const contributors = [...(additionFiles.get(shapeId) ?? [])].sort();
+      const fileSet = additionFiles.get(shapeId);
+      const contributors: string[] = fileSet !== undefined ? Array.from(fileSet).sort() : [];
       options.onExtension(shapeId, extra, contributors);
     }
   }

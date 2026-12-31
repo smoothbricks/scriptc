@@ -1461,9 +1461,18 @@ export function emitFunctionsWithCache(
     }
     for (let i = run.start; i < run.end; i++) {
       const hit = fnHits.get(i);
-      const entry = hit ?? freshCaptured.get(i)!;
-      const rename = emitter.mergeChunk(decodeChunkResult(entry.chunkBytes));
-      const def = rename(entry.defText);
+      let chunkBytes: Uint8Array;
+      let defText: string;
+      if (hit !== undefined) {
+        chunkBytes = hit.chunkBytes;
+        defText = hit.defText;
+      } else {
+        const fresh = freshCaptured.get(i)!;
+        chunkBytes = fresh.chunkBytes;
+        defText = fresh.defText;
+      }
+      const rename = emitter.mergeChunk(decodeChunkResult(chunkBytes));
+      const def = rename(defText);
       emitter.fnDefText.set(functions[i]!.name, def);
       fnDefs[i] = def;
     }
