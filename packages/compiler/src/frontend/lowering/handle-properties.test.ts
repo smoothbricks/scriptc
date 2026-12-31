@@ -561,14 +561,21 @@ main();
   expect(libCalls(mod, "fetch.responseJson")).toBe(1);
 });
 
-test("computed writes on typed arrays, generic arrays, BigUint64Array, Object.create(null), and typed Records do not poison Response body reads", async () => {
+test("computed writes on typed arrays, generic arrays, BigUint64Array, Object.create(null), typed/recursive/generic Records do not poison Response body reads", async () => {
   const mod = await compileIr(
-    `class Box<V> {
+    `type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+class Box<V> {
   slots: (V | undefined)[] = [];
   put(i: number, v: V | undefined): void { this.slots[i] = v; }
 }
 export function unusedU64(u64: BigUint64Array, i: number): void {
   u64[i] = 1n;
+}
+function mergeGeneric<T>(out: Record<string, T>, k: string, v: T): void {
+  out[k] = v;
+}
+function writeJson(out: Record<string, JsonValue>, k: string, v: JsonValue): void {
+  out[k] = v;
 }
 async function main(k: string, i: number): Promise<void> {
   const buf = new Uint8Array(4);
@@ -578,10 +585,14 @@ async function main(k: string, i: number): Promise<void> {
   const plain: Record<string, unknown> = Object.create(null);
   plain[k] = 1;
   const rec: Record<string, string> = {};
-  rec[k] = "v";
+  mergeGeneric(rec, k, "v");
+  let jsonRec: Record<string, JsonValue> | undefined;
+  jsonRec = {};
+  writeJson(jsonRec, k, "x");
+  jsonRec[k] = 1;
   const res = new Response("hello");
   const ab = await res.arrayBuffer();
-  console.log(ab.byteLength, res.status, buf[0], rec[k]);
+  console.log(ab.byteLength, res.status, buf[0], rec[k], jsonRec[k]);
 }
 main("a", 0);
 `,
@@ -590,6 +601,23 @@ main("a", 0);
   expect(libCalls(mod, "fetch.responseArrayBuffer")).toBe(1);
   expect(libCalls(mod, "fetch.responseStatus")).toBe(1);
   expect(libCalls(mod, "dyn.promiseResolve")).toBe(0);
+});
+
+test("computed write through Record<string, any> conservatively routes Response body reads dynamically", async () => {
+  const mod = await compileIr(
+    `function writeAny(target: Record<string, any>, k: string, fn: () => Promise<string>): void {
+  target[k] = fn;
+}
+async function main(k: string): Promise<void> {
+  const res = new Response("hello");
+  writeAny(res as unknown as Record<string, any>, k, async () => "own");
+  console.log(await res.text());
+}
+main("text");
+`,
+    "ts",
+  );
+  expect(libCalls(mod, "fetch.responseText")).toBe(0);
 });
 
 test("a Response body read the program shadows dispatches through the handle table", async () => {

@@ -1020,12 +1020,29 @@ function tsTypeMayCarryFetchHandle(
       sym.declarations.some((d) => lowerer.isStdlibFile(ts.getSourceFileOfNode(d)))
     )
       return true;
+    if (name === "Record") {
+      const aliasArgs = type.getAliasTypeArguments();
+      if (aliasArgs.length >= 2) {
+        const val = aliasArgs[1]!;
+        return (val.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+      }
+      return true;
+    }
+    if (name === "Readonly" || name === "Partial" || name === "Required") {
+      const aliasArgs = type.getAliasTypeArguments();
+      if (aliasArgs.length >= 1) return tsTypeMayCarryFetchHandle(lowerer, aliasArgs[0], seen);
+    }
     if (
-      name !== "Record" &&
       sym.declarations.length > 0 &&
       !sym.declarations.some((d) => lowerer.isStdlibFile(ts.getSourceFileOfNode(d)))
     )
       return false;
+  }
+  const indexInfos = lowerer.checker.getIndexInfosOfType(type);
+  if (indexInfos.length > 0) {
+    return indexInfos.some(
+      (info) => (info.type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0,
+    );
   }
   return true;
 }
@@ -1064,10 +1081,11 @@ function mayCarryFetchHandle(lowerer: Lowerer, receiver: ts.Expression): boolean
   if (isFreshPlainObjectBinding(lowerer, receiver)) return false;
   if (isJsSourceFile(ts.getSourceFileOfNode(receiver))) return true;
   const tsType = lowerer.typeOf(receiver);
+  if (!tsTypeMayCarryFetchHandle(lowerer, tsType, new Set())) return false;
   const mapped = lowerer.mapTypeOf(tsType);
   if (mapped !== null && mapped.kind !== "dyn")
     return typeMayCarryFetchHandle(lowerer, mapped, new Set());
-  return tsTypeMayCarryFetchHandle(lowerer, tsType, new Set());
+  return true;
 }
 
 /** The own properties the program's sources can add to a fetch handle. A
@@ -1137,8 +1155,9 @@ function fetchAdditions(lowerer: Lowerer): FetchAdditions {
         break;
     }
   };
+  const files = lowerer.moduleOrder.length > 0 ? lowerer.moduleOrder : [lowerer.entry];
   lowerer.speculativeTypeQueries(() => {
-    for (const sf of lowerer.program.getImplementationSourceFiles()) {
+    for (const sf of files) {
       if (sf.isDeclarationFile || everyName) continue;
       walkFile(sf, (node) => {
         if (everyName) return false;
@@ -1267,9 +1286,8 @@ export const TYPED_HANDLE_KINDS: ReadonlySet<string> = new Set(["date", "regex",
 function programHasJsSource(lowerer: Lowerer): boolean {
   let known = lowerer.handleJsSources;
   if (known === undefined) {
-    known = lowerer.program
-      .getImplementationSourceFiles()
-      .some((sf) => !sf.isDeclarationFile && isJsSourceFile(sf));
+    const files = lowerer.moduleOrder.length > 0 ? lowerer.moduleOrder : [lowerer.entry];
+    known = files.some((sf) => !sf.isDeclarationFile && isJsSourceFile(sf));
     lowerer.handleJsSources = known;
   }
   return known;
