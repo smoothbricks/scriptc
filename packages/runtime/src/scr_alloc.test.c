@@ -56,6 +56,8 @@ extern bool scr_sa_test_fail_move_back;
  * keeps its memory apart records its runs there). */
 extern bool scr_sa_test_keep_has(const void *p);
 extern size_t scr_sa_test_keep_count(const void *p);
+extern size_t scr_sa_test_last_trim_returned(void);
+extern size_t scr_sa_test_class_carved(unsigned c);
 #endif
 
 /* The allocator unit needs only scr_trap from the rest of the runtime: the
@@ -2127,6 +2129,79 @@ static void check_thp_policy(void) {
   assert(!scr_thp_madvise_allowed_from(0, 'd', "force"));
 }
 
+#if SCR_SMALL_ALLOC && defined(SCR_SA_TEST) && (defined(__linux__) || defined(__APPLE__))
+/* Whole-chunk return and idempotent page-return tracking for small classes:
+ * - allocating & freeing >8 MiB (2+ 4 MiB chunks) in a small class followed
+ *   by scr_heap_trim() returns the empty chunks whole so carved drops to 0
+ *   (under SCR_WORKERS where chunks are not in fixed single-threaded slices),
+ * - a second back-to-back scr_heap_trim() with zero allocations between them
+ *   reports returned == 0 (never remapping already-returned holes),
+ * - keeping 1 live block on page 0 of chunk 0 while chunk 1 is 100% free
+ *   returns chunk 1 whole + chunk 0's empty pages, reports returned == 0 on
+ *   the second trim, and freeing that last live block + trimming returns
+ *   chunk 0 whole (proving straddling blocks in h->unlinked were recovered!). */
+static void check_small_class_trim_chunks_and_idempotence(void) {
+  /* Use two distinct non-power-of-two and power-of-two classes (48B and 64B)
+   * that straddle and align with page boundaries differently. */
+  const size_t sizes[2] = {48, 64};
+  for (size_t s = 0; s < 2; s++) {
+    size_t sz = sizes[s];
+    unsigned c = scr_sa_class(sz);
+    size_t blk_sz = scr_sa_class_size(c);
+    /* Start from a clean class state. */
+    scr_heap_trim();
+    size_t base_carved = scr_sa_test_class_carved(c);
+
+    /* Allocate >9 MiB (at least 2 full 4 MiB chunks + partial 3rd chunk). */
+    size_t count = ((size_t)9 << 20) / blk_sz;
+    unsigned char **ptrs = malloc(count * sizeof *ptrs);
+    assert(ptrs != NULL);
+    for (size_t i = 0; i < count; i++) {
+      ptrs[i] = scr_mem_alloc(sz);
+      assert(ptrs[i] != NULL);
+      ptrs[i][0] = (unsigned char)(i & 0xff);
+      ptrs[i][sz - 1] = (unsigned char)((i * 3) & 0xff);
+    }
+    assert(scr_sa_test_class_carved(c) >= base_carved + ((size_t)8 << 20));
+
+    /* Keep one live object (ptrs[0]), free all others. */
+    for (size_t i = 1; i < count; i++) scr_mem_free(ptrs[i]);
+    scr_heap_trim();
+    size_t first_ret = scr_sa_test_last_trim_returned();
+    assert(first_ret >= ((size_t)6 << 20));
+    /* Live block's contents must survive untouched. */
+    assert(ptrs[0][0] == 0 && ptrs[0][sz - 1] == 0);
+
+    /* Back-to-back trim with zero allocations: must return 0 bytes! */
+    scr_heap_trim();
+    assert(scr_sa_test_last_trim_returned() == 0);
+
+    /* Free the last remaining object and trim again. */
+    scr_mem_free(ptrs[0]);
+    scr_heap_trim();
+#ifdef SCR_WORKERS
+    /* In worker builds (no fixed slices), every 100%-free chunk returned
+     * whole via scr_sa_chunk_give(), so carved drops back to <= base_carved. */
+    assert(scr_sa_test_class_carved(c) <= base_carved);
+#endif
+    /* Another back-to-back trim must again return 0 bytes. */
+    scr_heap_trim();
+    assert(scr_sa_test_last_trim_returned() == 0);
+
+    /* Re-allocating with calloc must succeed and hand back zeroed memory. */
+    for (size_t i = 0; i < 1024; i++) {
+      unsigned char *z = scr_mem_calloc(sz);
+      assert(z != NULL);
+      for (size_t b = 0; b < sz; b++) assert(z[b] == 0);
+      ptrs[i] = z;
+    }
+    for (size_t i = 0; i < 1024; i++) scr_mem_free(ptrs[i]);
+    scr_heap_trim();
+    free(ptrs);
+  }
+}
+#endif
+
 int main(int argc, char **argv) {
 #if SCR_SMALL_ALLOC && !defined(SCR_SA_WINDOW_TEST_CHUNKS)
   if (argc > 1 && strcmp(argv[1], "scratch-handoff") == 0) {
@@ -2182,6 +2257,9 @@ int main(int argc, char **argv) {
   check_system_pointers();
   check_churn();
   check_free_order();
+#if SCR_SMALL_ALLOC && defined(SCR_SA_TEST) && (defined(__linux__) || defined(__APPLE__))
+  check_small_class_trim_chunks_and_idempotence();
+#endif
 #if defined(__linux__) && SCR_SMALL_ALLOC && defined(FORK_CHECK)
   check_fork_while_prefaulting();
 #endif

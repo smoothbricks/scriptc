@@ -1294,6 +1294,8 @@ typedef struct {
   ScrSaRun *runs; /* zeroed regions left to carve, carved from the end */
   size_t n, cap;
   char *bump, *lim; /* the frontier while a region is carved (lim != NULL) */
+  void **unlinked;  /* free blocks straddling returned/kept page edges */
+  size_t nunlinked, cap_unlinked;
 } ScrSaHoles;
 typedef struct {
   void **ptrs; /* free large blocks whose start page went back and end page stayed */
@@ -1543,6 +1545,7 @@ typedef struct {
   size_t n;          /* chunks */
   size_t words;      /* bitmap words per chunk */
   uint64_t *bits;
+  uint64_t *dirty;   /* blocks from free lists (may reside on dirty pages) */
   uint16_t *slot;    /* chunk index -> its position in `chunks` + 1 */
 } ScrSaMarks;
 
@@ -1558,8 +1561,9 @@ static bool scr_sa_marks_open_owner(ScrSaMarks *m, unsigned owner, size_t sz) {
   m->n = scr_sa_owner_chunks(owner, m->chunks);
   m->words = (SCR_SA_CHUNK / sz + 63) / 64;
   if (m->n) {
-    m->bits = mmap(NULL, m->n * m->words * 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    m->bits = mmap(NULL, m->n * m->words * 8 * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (m->bits == MAP_FAILED) m->bits = NULL;
+    else m->dirty = m->bits + m->n * m->words;
   }
   if (!m->bits) {
     (void)munmap(meta, idx + map);
@@ -1575,7 +1579,7 @@ static bool scr_sa_marks_open(ScrSaMarks *m, unsigned c) {
 }
 
 static void scr_sa_marks_close(ScrSaMarks *m) {
-  if (m->bits) (void)munmap(m->bits, m->n * m->words * 8);
+  if (m->bits) (void)munmap(m->bits, m->n * m->words * 8 * 2);
   (void)munmap(m->chunks, SCR_SA_WINDOW_CHUNKS * (sizeof *m->chunks + sizeof *m->slot));
 }
 
@@ -1610,56 +1614,152 @@ static void scr_sa_marks_relink(const ScrSaMarks *m, unsigned c) {
   scr_sa.free[c] = head;
 }
 
-/* For each chunk of the marks, returns (MADV_DONTNEED) the whole pages below
- * its frontier whose blocks are all marked, and unmarks the blocks that
- * overlap them; `top` is the class's frontier in its current chunk. Each run
- * of returned pages goes to `found` (the lowest and highest whole block in
- * it) when it is not NULL; the bytes returned are the result. */
+/* For each chunk of the marks:
+ * - if every carved block in the chunk is free (and the chunk is not part of
+ *   a dedicated single-threaded slice), returns its pages in one call and
+ *   hands the whole chunk back via scr_sa_chunk_give(), decrementing
+ *   carve->chunks (matching scr_sa_large_trim);
+ * - otherwise, returns only the newly-emptied whole pages below its frontier
+ *   (pages overlapping at least one dirty free-list block in m->dirty),
+ *   never re-mapping pages that were already returned in prior trims, and
+ *   coalesces contiguous empty pages into zeroed carve runs (`found`) and
+ *   straddling-block records (`unlinked`). Returns newly returned bytes. */
 static size_t scr_sa_marks_return(ScrSaMarks *m, unsigned c, char *top, size_t page,
-                                  bool (*found)(void *, char *, char *), void *ctx) {
+                                  bool (*found)(void *, char *, char *),
+                                  bool (*unlinked)(void *, void *), void *ctx) {
   size_t sz = scr_sa_class_size(c), returned = 0;
-  char *current = scr_sa_carve[SCR_SA_ARENA_NOW][c].start;
+  ScrSaCarve *carve = &scr_sa_carve[SCR_SA_ARENA_NOW][c];
+  char *current = carve->start;
+  char *ahead = carve->next;
+  bool current_returned = false;
+  char *last_surviving = NULL;
   for (size_t j = 0; j < m->n; j++) {
     char *start = scr_sa_window + ((size_t)m->chunks[j] << SCR_SA_CHUNK_SHIFT);
+    if (start == ahead) continue;
     char *ctop = start == current ? top : start + scr_sa_chunk_bytes(sz);
     size_t nblocks = (size_t)(ctop - start) / sz;
-    if (!nblocks) continue;
+    if (!nblocks) {
+      bool can_give = start == current;
+#ifndef SCR_WORKERS
+      if ((uintptr_t)(start - scr_sa_window) < scr_sa_slice_span) can_give = false;
+#endif
+      if (can_give) {
+        scr_mem_release_ahead(start, start + SCR_SA_CHUNK);
+        scr_sa_chunk_give(start);
+        carve->chunks--;
+        current_returned = true;
+        continue;
+      }
+      last_surviving = start;
+      continue;
+    }
     uint64_t *bits = &m->bits[j * m->words];
+    const uint64_t *dirty = &m->dirty[j * m->words];
 #define SCR_SA_BIT(k) ((bits[(k) / 64] >> ((k) % 64)) & 1)
+#define SCR_SA_DIRTY(k) ((dirty[(k) / 64] >> ((k) % 64)) & 1)
+    bool can_give = true;
+#ifndef SCR_WORKERS
+    if ((uintptr_t)(start - scr_sa_window) < scr_sa_slice_span) can_give = false;
+#endif
+    if (can_give) {
+      size_t full_words = nblocks / 64;
+      uint64_t tail_mask = (nblocks % 64) ? (((uint64_t)1 << (nblocks % 64)) - 1) : 0;
+      bool all_free = true;
+      for (size_t w = 0; w < full_words && all_free; w++) all_free = (bits[w] == ~UINT64_C(0));
+      if (all_free && tail_mask) all_free = ((bits[full_words] & tail_mask) == tail_mask);
+      if (all_free) {
+        uintptr_t pfirst = (uintptr_t)start;
+        uintptr_t plast = ((uintptr_t)ctop + page - 1) & ~(uintptr_t)(page - 1);
+        if (plast > (uintptr_t)(start + SCR_SA_CHUNK)) plast = (uintptr_t)(start + SCR_SA_CHUNK);
+        for (uintptr_t pg = pfirst; pg < plast; pg += page) {
+          size_t k0 = (size_t)((char *)pg - start) / sz;
+          size_t k1 = (size_t)((char *)pg + page - 1 - start) / sz;
+          if (k1 >= nblocks) k1 = nblocks - 1;
+          for (size_t k = k0; k <= k1; k++) {
+            if (SCR_SA_DIRTY(k)) {
+              returned += page;
+              break;
+            }
+          }
+        }
+        scr_mem_release_ahead(start, start + SCR_SA_CHUNK);
+        scr_sa_chunk_give(start);
+        carve->chunks--;
+        memset(bits, 0, m->words * sizeof *bits);
+        if (start == current) current_returned = true;
+        continue;
+      }
+    }
+    last_surviving = start;
     uintptr_t first = ((uintptr_t)start + page - 1) & ~(uintptr_t)(page - 1);
     uintptr_t last = (uintptr_t)ctop & ~(uintptr_t)(page - 1);
-    char *run = NULL;
+    char *empty_run = NULL;
+    char *dirty_run = NULL;
     for (uintptr_t pg = first; pg <= last; pg += page) {
       bool empty = false;
+      bool needs_return = false;
       if (pg < last) {
         size_t k0 = (size_t)((char *)pg - start) / sz;
         size_t k1 = (size_t)((char *)pg + page - 1 - start) / sz;
         if (k1 >= nblocks) k1 = nblocks - 1;
         empty = true;
-        for (size_t k = k0; k <= k1 && empty; k++) empty = SCR_SA_BIT(k);
+        for (size_t k = k0; k <= k1 && empty; k++) {
+          if (!SCR_SA_BIT(k)) empty = false;
+          else if (SCR_SA_DIRTY(k)) needs_return = true;
+        }
       }
-      if (empty && !run) run = (char *)pg;
-      if (!empty && run) {
-        scr_sa_pages_return(run, (char *)pg);
-        returned += (size_t)((char *)pg - run);
+      if (empty && needs_return && !dirty_run) dirty_run = (char *)pg;
+      if (!(empty && needs_return) && dirty_run) {
+        scr_sa_pages_return(dirty_run, (char *)pg);
+        returned += (size_t)((char *)pg - dirty_run);
+        dirty_run = NULL;
+      }
+      if (empty && !empty_run) empty_run = (char *)pg;
+      if (!empty && empty_run) {
         /* Blocks wholly inside the returned pages leave the free list. */
-        char *lo = start + ((size_t)(run - start) + sz - 1) / sz * sz;
+        char *lo = start + ((size_t)(empty_run - start) + sz - 1) / sz * sz;
         char *hi = start + ((size_t)((char *)pg - start) / sz) * sz;
         if (hi > lo && found) (void)found(ctx, lo, hi);
         for (char *q = lo; q < hi; q += sz) {
           size_t k = (size_t)(q - start) / sz;
           bits[k / 64] &= ~((uint64_t)1 << (k % 64));
         }
+        /* A block starting before empty_run and ending inside empty_run is
+         * kept off the free list when unlinked straddlers are tracked, so
+         * allocating it cannot fault empty_run back in and subsequent trims
+         * see empty_run as cleanly returned. */
+        if (unlinked && lo > empty_run) {
+          size_t k = (size_t)(lo - start) / sz - 1;
+          if (unlinked(ctx, start + k * sz)) bits[k / 64] &= ~((uint64_t)1 << (k % 64));
+        }
         /* A block starting in the returned pages but ending on a kept one is
-         * dropped: relinking it would fault its page back in. */
-        if (hi < (char *)pg && hi >= run) {
+         * kept off the free list: relinking it would fault its page back in. */
+        if (hi < (char *)pg && hi >= empty_run) {
           size_t k = (size_t)(hi - start) / sz;
           bits[k / 64] &= ~((uint64_t)1 << (k % 64));
+          if (unlinked) (void)unlinked(ctx, hi);
         }
-        run = NULL;
+        empty_run = NULL;
       }
     }
 #undef SCR_SA_BIT
+#undef SCR_SA_DIRTY
+  }
+  if (current_returned) {
+    if (carve->chunks == 0) {
+      carve->start = NULL;
+      scr_sa.bump[c] = NULL;
+      scr_sa.lim[c] = NULL;
+      if (carve->next) {
+        scr_mem_release_ahead(carve->next, carve->next + SCR_SA_CHUNK);
+        scr_sa_chunk_give(carve->next);
+        carve->next = NULL;
+      }
+    } else if (last_surviving) {
+      carve->start = last_surviving;
+      scr_sa.bump[c] = last_surviving + scr_sa_chunk_bytes(sz);
+      scr_sa.lim[c] = last_surviving + SCR_SA_CHUNK;
+    }
   }
   return returned;
 }
@@ -1701,14 +1801,21 @@ static size_t scr_sa_large_trim(void) {
       }
       continue;
     }
+    size_t stride = m.n * m.words;
     uint64_t mask;
     for (ScrSaBlock *b = l->free[c]; b; b = b->next) {
       uint64_t *word = scr_sa_mark(&m, b, sz, &mask);
-      if (word) *word |= mask;
+      if (word) {
+        *word |= mask;
+        *(word + stride) |= mask;
+      }
     }
     for (ScrSaBlock *b = l->trimmed[c]; b; b = b->next) {
       uint64_t *word = scr_sa_mark(&m, b, sz, &mask);
-      if (word) *word |= mask;
+      if (word) {
+        *word |= mask;
+        *(word + stride) |= mask;
+      }
     }
     ScrSaLargeUnlinked *u = &l->unlinked[c];
     for (size_t i = 0; i < u->n; i++) {
@@ -1735,16 +1842,28 @@ static size_t scr_sa_large_trim(void) {
       size_t nblocks = (size_t)(ctop - start) / sz;
       if (!nblocks) continue;
       uint64_t *bits = &m.bits[j * m.words];
+      const uint64_t *dirty = &m.dirty[j * m.words];
       size_t full_words = nblocks / 64;
       uint64_t tail_mask = (nblocks % 64) ? (((uint64_t)1 << (nblocks % 64)) - 1) : 0;
       bool all_free = true;
       for (size_t w = 0; w < full_words && all_free; w++) all_free = (bits[w] == ~UINT64_C(0));
       if (all_free && tail_mask) all_free = ((bits[full_words] & tail_mask) == tail_mask);
       if (all_free) {
-        char *end = (char *)(((uintptr_t)ctop + pg - 1) & ~(pg - 1));
-        if (end > start + SCR_SA_CHUNK) end = start + SCR_SA_CHUNK;
-        scr_sa_pages_return(start, end);
-        returned += (size_t)(end - start);
+        uintptr_t pfirst = (uintptr_t)start;
+        uintptr_t plast = ((uintptr_t)ctop + pg - 1) & ~(pg - 1);
+        if (plast > (uintptr_t)(start + SCR_SA_CHUNK)) plast = (uintptr_t)(start + SCR_SA_CHUNK);
+        for (uintptr_t p = pfirst; p < plast; p += pg) {
+          size_t k0 = (size_t)((char *)p - start) / sz;
+          size_t k1 = (size_t)((char *)p + pg - 1 - start) / sz;
+          if (k1 >= nblocks) k1 = nblocks - 1;
+          for (size_t k = k0; k <= k1; k++) {
+            if (((dirty[k / 64] >> (k % 64)) & 1) != 0) {
+              returned += (size_t)pg;
+              break;
+            }
+          }
+        }
+        scr_sa_pages_return(start, start + SCR_SA_CHUNK);
         if (start == current) {
           l->bump[c] = NULL;
           l->lim[c] = NULL;
@@ -1757,19 +1876,28 @@ static size_t scr_sa_large_trim(void) {
       uintptr_t last = ((uintptr_t)ctop + pg - 1) & ~(pg - 1);
       if (last > (uintptr_t)(start + SCR_SA_CHUNK)) last = (uintptr_t)(start + SCR_SA_CHUNK);
       char *run = NULL;
+      char *dirty_run = NULL;
       for (uintptr_t p = first; p <= last; p += pg) {
         bool empty = false;
+        bool needs_return = false;
         if (p < last) {
           size_t k0 = (size_t)((char *)p - start) / sz;
           size_t k1 = (size_t)((char *)p + pg - 1 - start) / sz;
           if (k1 >= nblocks) k1 = nblocks - 1;
           empty = true;
-          for (size_t k = k0; k <= k1 && empty; k++) empty = ((bits[k / 64] >> (k % 64)) & 1) != 0;
+          for (size_t k = k0; k <= k1 && empty; k++) {
+            if (((bits[k / 64] >> (k % 64)) & 1) == 0) empty = false;
+            else if (((dirty[k / 64] >> (k % 64)) & 1) != 0) needs_return = true;
+          }
+        }
+        if (empty && needs_return && !dirty_run) dirty_run = (char *)p;
+        if (!(empty && needs_return) && dirty_run) {
+          scr_sa_pages_return(dirty_run, (char *)p);
+          returned += (size_t)((char *)p - dirty_run);
+          dirty_run = NULL;
         }
         if (empty && !run) run = (char *)p;
         if (!empty && run) {
-          scr_sa_pages_return(run, (char *)p);
-          returned += (size_t)((char *)p - run);
           char *lo = start + ((size_t)(run - start) + sz - 1) / sz * sz;
           char *hi = start + ((size_t)((char *)p - start) / sz) * sz;
           if (hi > ctop) hi = ctop;
@@ -2063,10 +2191,27 @@ static bool scr_sa_hole_found(void *ctx, char *lo, char *hi) {
   return scr_sa_push_run((ScrSaHoles *)ctx, lo, hi);
 }
 
+static bool scr_sa_hole_unlinked(void *ctx, void *p) {
+  ScrSaHoles *h = (ScrSaHoles *)ctx;
+  if (h->nunlinked == h->cap_unlinked) {
+    size_t cap = h->cap_unlinked ? 2 * h->cap_unlinked : 32;
+    void **ptrs = realloc(h->unlinked, cap * sizeof *ptrs);
+    if (!ptrs) return false;
+    h->unlinked = ptrs;
+    h->cap_unlinked = cap;
+  }
+  h->unlinked[h->nunlinked++] = p;
+  return true;
+}
+
 /* Returns the pages of class c that hold only free blocks (see above). */
 static void scr_sa_trim_class(unsigned c, size_t page) {
   ScrSaHoles *h = &scr_sa_holes[scr_sa_arena][c];
   size_t sz = scr_sa_class_size(c);
+  if (!scr_sa.free[c]) {
+    scr_sa_trim_stats[0] += scr_sa_class_carved(c, h->lim ? h->bump : scr_sa.bump[c]);
+    return;
+  }
   /* Close the region being carved: its rest is still zero. */
   if (h->lim) {
     char *lo = scr_sa.bump[c], *hi = scr_sa.lim[c];
@@ -2079,24 +2224,34 @@ static void scr_sa_trim_class(unsigned c, size_t page) {
   if (!scr_sa_class_carved(c, top)) return;
   ScrSaMarks m;
   if (!scr_sa_marks_open(&m, c)) return;
+  size_t stride = m.n * m.words;
   size_t nfree = 0;
   uint64_t mask;
   for (ScrSaBlock *b = scr_sa.free[c]; b; b = b->next) {
     uint64_t *word = scr_sa_mark(&m, b, sz, &mask);
-    if (word) *word |= mask;
+    if (word) {
+      *word |= mask;
+      *(word + stride) |= mask;
+    }
     nfree++;
   }
-  /* Uncarved zeroed regions count as free; they are rebuilt below. */
+  /* Uncarved zeroed regions and unlinked straddlers count as free, NOT dirty:
+   * their pages were already returned in prior trims and must not be remapped. */
   for (size_t r = 0; r < h->n; r++) {
     for (char *q = h->runs[r].lo; q + sz <= h->runs[r].hi; q += sz) {
       uint64_t *word = scr_sa_mark(&m, q, sz, &mask);
       if (word) *word |= mask;
     }
   }
+  for (size_t u = 0; u < h->nunlinked; u++) {
+    uint64_t *word = scr_sa_mark(&m, h->unlinked[u], sz, &mask);
+    if (word) *word |= mask;
+  }
   scr_sa_trim_stats[0] += scr_sa_class_carved(c, top);
   scr_sa_trim_stats[1] += nfree * sz;
   h->n = 0;
-  scr_sa_trim_stats[2] += scr_sa_marks_return(&m, c, top, page, scr_sa_hole_found, h);
+  h->nunlinked = 0;
+  scr_sa_trim_stats[2] += scr_sa_marks_return(&m, c, top, page, scr_sa_hole_found, scr_sa_hole_unlinked, h);
   /* The remaining free blocks, in address order. */
   scr_sa_marks_relink(&m, c);
   scr_sa_marks_close(&m);
@@ -2870,7 +3025,7 @@ void scr_sa_thread_park(void) {
 #endif
 }
 
-#if defined(SCR_SA_TRIM) && defined(SCR_SA_CAN_RETURN_PAGES)
+#if defined(SCR_SA_TRIM) && defined(SCR_SA_CAN_RETURN_PAGES) && (defined(SCR_SA_THP) || defined(SCR_SA_PREFAULT))
 /* Returns the pages past each class's frontier that a parking thread leaves
  * faulted in but never carved: the rest of the huge page the frontier is in
  * (huge pages fault in whole) and the steps faulted ahead of it. The
@@ -2925,7 +3080,7 @@ static void scr_sa_park_arena(void) {
     return;
   }
   if (k) scr_sa_keep_merge(k);
-#ifdef SCR_SA_CAN_RETURN_PAGES
+#if defined(SCR_SA_CAN_RETURN_PAGES) && (defined(SCR_SA_THP) || defined(SCR_SA_PREFAULT))
   scr_sa_release_frontiers();
 #endif
   if (scr_sa_trim_worth()) {
@@ -3772,6 +3927,7 @@ void scr_heap_stats(double *total, double *used) {
       idle += (size_t)(scr_sa.lim[c] - scr_sa.bump[c]);
     }
     for (size_t i = 0; i < h->n; i++) idle += (size_t)(h->runs[i].hi - h->runs[i].lo);
+    idle += h->nunlinked * sz;
 #endif
     held += scr_sa_class_carved(c, top);
     for (const ScrSaBlock *b = scr_sa.free[c]; b; b = b->next) idle += sz;
@@ -3828,6 +3984,25 @@ void scr_heap_stats(double *total, double *used) {
 #if defined(__GLIBC__) && !defined(SCR_HEAP_SANITIZER)
 #include <malloc.h>
 #endif
+#ifdef SCR_SA_TEST
+static _Thread_local size_t scr_sa_test_returned_bytes;
+size_t scr_sa_test_last_trim_returned(void) { return scr_sa_test_returned_bytes; }
+size_t scr_sa_test_class_carved(unsigned c) {
+#if SCR_SMALL_ALLOC
+  if (!scr_sa.lim[c]) return 0;
+#ifdef SCR_SA_TRIM
+  const ScrSaHoles *h = &scr_sa_holes[scr_sa_arena][c];
+  return scr_sa_class_carved(c, h->lim ? h->bump : scr_sa.bump[c]);
+#else
+  return scr_sa_class_carved(c, scr_sa.bump[c]);
+#endif
+#else
+  (void)c;
+  return 0;
+#endif
+}
+#endif
+
 #if SCR_SMALL_ALLOC && !defined(SCR_WORKERS) && defined(SCR_SA_CAN_RETURN_PAGES)
 #include <sys/mman.h>
 #include <unistd.h>
@@ -3837,39 +4012,54 @@ void scr_heap_stats(double *total, double *used) {
  * relinks the class's other free blocks in address order. A block wholly
  * inside a returned page leaves the free list: the class carves new blocks
  * past its frontier instead. */
-static void scr_sa_return_free_pages(unsigned c, size_t page) {
+static size_t scr_sa_return_free_pages(unsigned c, size_t page) {
   size_t sz = scr_sa_class_size(c);
   char *top = scr_sa.bump[c];
-  if (!scr_sa_class_carved(c, top) || !scr_sa.free[c]) return;
+  if (!scr_sa_class_carved(c, top) || !scr_sa.free[c]) return 0;
   ScrSaMarks m;
-  if (!scr_sa_marks_open(&m, c)) return;
+  if (!scr_sa_marks_open(&m, c)) return 0;
+  size_t stride = m.n * m.words;
   uint64_t mask;
   for (ScrSaBlock *b = scr_sa.free[c]; b; b = b->next) {
     uint64_t *word = scr_sa_mark(&m, b, sz, &mask);
-    if (word) *word |= mask;
+    if (word) {
+      *word |= mask;
+      *(word + stride) |= mask;
+    }
   }
-  (void)scr_sa_marks_return(&m, c, top, page, NULL, NULL);
+  size_t returned = scr_sa_marks_return(&m, c, top, page, NULL, NULL, NULL);
   scr_sa_marks_relink(&m, c);
   scr_sa_marks_close(&m);
+  return returned;
 }
 #endif
 
 void scr_heap_trim(void) {
+#ifdef SCR_SA_TEST
+  scr_sa_test_returned_bytes = 0;
+#endif
 #ifdef SCR_SA_TRIM
   /* Explicit trim: release small-class frontiers and return all free pages
    * of the calling thread's arena without waiting for the automatic
    * SCR_SA_TRIM_MIN heuristic. */
   bool trimmed = false;
   if (scr_sa_arena >= 0) {
+#if defined(SCR_SA_THP) || defined(SCR_SA_PREFAULT)
     scr_sa_release_frontiers();
+#endif
     trimmed = scr_sa_trim_arena(true);
+#ifdef SCR_SA_TEST
+    scr_sa_test_returned_bytes = scr_sa_trim_stats[2];
+#endif
   }
 #elif SCR_SMALL_ALLOC && !defined(SCR_WORKERS) && defined(SCR_SA_CAN_RETURN_PAGES)
   if (scr_sa.span) {
     long page = sysconf(_SC_PAGESIZE);
     size_t pg = page > 0 ? (size_t)page : 4096;
+    size_t returned = 0;
     for (unsigned c = 0; c < SCR_SA_NCLASS; c++) {
       if (!scr_sa.lim[c]) continue;
+#if defined(SCR_SA_THP) || defined(SCR_SA_PREFAULT)
       const ScrSaCarve *k = &scr_sa_carve[0][c];
       if (k->start) {
         char *end = k->start + SCR_SA_CHUNK;
@@ -3883,9 +4073,15 @@ void scr_heap_trim(void) {
         if (to > end) to = end;
         if (to > from) scr_mem_release_ahead(from, to);
       }
-      scr_sa_return_free_pages(c, pg);
+#endif
+      returned += scr_sa_return_free_pages(c, pg);
     }
-    (void)scr_sa_large_trim();
+    returned += scr_sa_large_trim();
+#ifdef SCR_SA_TEST
+    scr_sa_test_returned_bytes = returned;
+#else
+    (void)returned;
+#endif
   }
 #endif
 #if defined(__GLIBC__) && !defined(SCR_HEAP_SANITIZER)
