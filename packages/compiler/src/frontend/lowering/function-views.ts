@@ -529,6 +529,7 @@ export class FunctionViews {
         const test = this.quietly(lowerer, () => this.throughBoundaryHelper(lowerer, helper));
         if (test === null) continue;
         this.addHelperTest(lowerer, helper, "", test);
+        fnCensus.forget(helper);
         const recipe = lowerer.arrHofRecipes.get(name);
         if (recipe !== undefined) {
           const key = typeKey(callback.type);
@@ -576,6 +577,7 @@ export class FunctionViews {
         loc,
       });
       install(widening);
+      fnCensus.forget(widening.factory);
       // The test hands the untyped callable behind the view the wide
       // call's whole argument list, so a variadic function stored in the
       // slot reaches it with every argument there.
@@ -698,7 +700,10 @@ export class FunctionViews {
         },
         stmt: () => !calls,
       });
-      if (calls) fn.body = transformStmtList(fn.body, { expr: through, stmt: (stmt) => stmt });
+      if (calls) {
+        fn.body = transformStmtList(fn.body, { expr: through, stmt: (stmt) => stmt });
+        census?.forget(fn);
+      }
     }
   }
 

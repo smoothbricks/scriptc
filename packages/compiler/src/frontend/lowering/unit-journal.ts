@@ -493,6 +493,15 @@ export interface RecordedUnit {
   readonly files: readonly string[] | null;
 }
 
+/** Per-wave cache of `table.digest(key, size)` answers across consecutive
+ * `applyRecord` hits, keyed by `JournalTable` and guarded by `table.size()`.
+ * Invalidated per table whenever `table.apply` or `table.truncate` runs, and
+ * cleared whenever a unit lowers (`recordUnit`) or `beforeLower` runs. */
+export type DigestCache = Map<
+  JournalTable,
+  { size: number; entries: Map<string, string | null> }
+>;
+
 /** Cached lookup structures over a `WaveHost`'s `tables` array, avoiding
  * repeated O(tables.length) scans and plain-object dynamic key lookups on
  * every recorded/applied unit. */
@@ -500,7 +509,11 @@ interface TableIndex {
   readonly byName: ReadonlyMap<string, JournalTable>;
   readonly indexByName: ReadonlyMap<string, number>;
   readonly withAttach: readonly JournalTable[];
-  readonly withDigest: readonly { readonly index: number; readonly table: JournalTable }[];
+  readonly withDigest: readonly {
+    readonly index: number;
+    readonly table: JournalTable;
+    readonly keyFilter: "shapes" | "unions" | "recordLinks" | "any";
+  }[];
   readonly withContents: readonly number[];
 }
 
@@ -512,14 +525,28 @@ function tableIndexOf(tables: readonly JournalTable[]): TableIndex {
   const byName = new Map<string, JournalTable>();
   const indexByName = new Map<string, number>();
   const withAttach: JournalTable[] = [];
-  const withDigest: { readonly index: number; readonly table: JournalTable }[] = [];
+  const withDigest: {
+    readonly index: number;
+    readonly table: JournalTable;
+    readonly keyFilter: "shapes" | "unions" | "recordLinks" | "any";
+  }[] = [];
   const withContents: number[] = [];
   for (let i = 0; i < tables.length; i++) {
     const table = tables[i]!;
     byName.set(table.name, table);
     indexByName.set(table.name, i);
     if (table.attach !== undefined) withAttach.push(table);
-    if (table.digest !== undefined) withDigest.push({ index: i, table });
+    if (table.digest !== undefined) {
+      const keyFilter =
+        table.name === "shapes"
+          ? "shapes"
+          : table.name === "unions"
+            ? "unions"
+            : table.name === "recordLinks"
+              ? "recordLinks"
+              : "any";
+      withDigest.push({ index: i, table, keyFilter });
+    }
     if (table.contents !== undefined) withContents.push(i);
   }
   cached = { byName, indexByName, withAttach, withDigest, withContents };
@@ -647,10 +674,18 @@ export function recordUnit(
   }
   const reads: Record<string, (readonly [string, string])[]> = {};
   if (reasons.length === 0 && names.size > 0)
-    for (const { index, table } of tableIdx.withDigest) {
+    for (const { index, table, keyFilter } of tableIdx.withDigest) {
       const read: (readonly [string, string])[] = [];
+      const limit = before[index]!;
       for (const key of names) {
-        const digest = table.digest!(key, before[index]!);
+        if (keyFilter === "shapes") {
+          if (key.charCodeAt(0) !== 114 /* r */ || key.length !== 13) continue;
+        } else if (keyFilter === "unions") {
+          if (key.charCodeAt(0) !== 117 /* u */ || key.length !== 13) continue;
+        } else if (keyFilter === "recordLinks") {
+          if (key.charCodeAt(0) !== 37 /* % */ || !key.startsWith("%rec.compose.")) continue;
+        }
+        const digest = table.digest!(key, limit);
         if (digest !== null) read.push([key, digest]);
       }
       if (read.length > 0) reads[table.name] = read;
@@ -690,6 +725,7 @@ export function lowerWaveRecorded(
   stats.waves++;
   const tables = host.tables;
   const contents = held ?? new HeldTables(tables, stats);
+  const digestCache: DigestCache = new Map();
   let started = 0;
   for (const name of wave) {
     started = performance.now();
@@ -702,12 +738,12 @@ export function lowerWaveRecorded(
     if (stored !== null && reuse!.verify) {
       // Verify mode lowers the units whose stored record would apply and
       // checks the record they lower to.
-      if (recordApplies(host, stored.record).length === 0)
+      if (recordApplies(host, stored.record, digestCache).length === 0)
         pending = pendingEntries(host, stored.record);
       else stored = null;
     } else if (stored !== null) {
       started = performance.now();
-      const reasons = applyRecord(host, stored.record, stored.fn);
+      const reasons = applyRecord(host, stored.record, stored.fn, digestCache);
       stats.applyMs += performance.now() - started;
       if (reasons.length === 0) {
         stats.units++;
@@ -721,7 +757,11 @@ export function lowerWaveRecorded(
       for (const reason of reasons)
         stats.reasons[`stored:${reason}`] = (stats.reasons[`stored:${reason}`] ?? 0) + 1;
     }
-    if (reuse?.beforeLower?.(name) === true) contents.extendTaken();
+    if (reuse?.beforeLower?.(name) === true) {
+      contents.extendTaken();
+      digestCache.clear();
+    }
+    digestCache.clear();
     started = performance.now();
     const unit = recordUnit(host, name, contents.take());
     stats.recordMs += performance.now() - started;
@@ -842,18 +882,24 @@ export function applyRecord(
   host: WaveHost,
   record: UnitRecord,
   stored?: () => IrFunction | null,
+  digestCache?: DigestCache,
 ): string[] {
-  const reasons = recordApplies(host, record);
+  const reasons = recordApplies(host, record, digestCache);
   if (reasons.length > 0) return reasons;
   const idx = tableIndexOf(host.tables);
   const runTransactions =
     host.applyTransactions !== undefined &&
     (host.transactionTable === undefined || record.tables[host.transactionTable] !== undefined);
   const before = runTransactions ? host.tables.map((table) => table.size()) : null;
-  for (const [name, entries] of Object.entries(record.tables)) {
-    idx.byName.get(name)!.apply!(entries);
+  for (const name in record.tables) {
+    const entries = record.tables[name]!;
+    const table = idx.byName.get(name);
+    if (table === undefined || table.apply === undefined) continue;
+    table.apply(entries);
+    if (digestCache !== undefined) digestCache.delete(table);
   }
   if (runTransactions && before !== null) {
+    if (digestCache !== undefined) digestCache.clear();
     const txReasons = host.applyTransactions!(record, before, host.tables);
     if (txReasons.length > 0) {
       for (let i = host.tables.length - 1; i >= 0; i--) {
@@ -887,7 +933,8 @@ export function pendingEntries(
 ): Record<string, readonly string[]> {
   const idx = tableIndexOf(host.tables);
   const out: Record<string, readonly string[]> = {};
-  for (const [name, entries] of Object.entries(record.tables)) {
+  for (const name in record.tables) {
+    const entries = record.tables[name]!;
     const table = idx.byName.get(name);
     if (table === undefined) continue;
     const pending = entries.filter((entry) => table.holds?.(entry) !== true);
@@ -898,10 +945,15 @@ export function pendingEntries(
 
 /** Why `record` does not apply at its unit's turn (applyRecord), or no
  * reasons when it does. */
-export function recordApplies(host: WaveHost, record: UnitRecord): string[] {
+export function recordApplies(
+  host: WaveHost,
+  record: UnitRecord,
+  digestCache?: DigestCache,
+): string[] {
   const idx = tableIndexOf(host.tables);
   let unknownTable: string | null = null;
-  for (const [name, entries] of Object.entries(record.tables)) {
+  for (const name in record.tables) {
+    const entries = record.tables[name]!;
     const table = idx.byName.get(name);
     if (table === undefined) {
       if (unknownTable === null) unknownTable = name;
@@ -916,7 +968,8 @@ export function recordApplies(host: WaveHost, record: UnitRecord): string[] {
     if (!host.resolves(event, record)) return [`event:${event.kind}`];
   }
   let unknownRead: string | null = null;
-  for (const [name, reads] of Object.entries(record.reads)) {
+  for (const name in record.reads) {
+    const reads = record.reads[name]!;
     const table = idx.byName.get(name);
     if (table === undefined) {
       if (unknownRead === null) unknownRead = name;
@@ -924,9 +977,32 @@ export function recordApplies(host: WaveHost, record: UnitRecord): string[] {
     }
     if (table.digest === undefined) return [`unknown read:${name}`];
     const size = table.size();
+    let tableCache: Map<string, string | null> | undefined;
+    if (digestCache !== undefined) {
+      let bucket = digestCache.get(table);
+      if (bucket === undefined || bucket.size !== size) {
+        bucket = { size, entries: new Map() };
+        digestCache.set(table, bucket);
+      }
+      tableCache = bucket.entries;
+    }
     for (let i = 0; i < reads.length; i++) {
-      const [key, digest] = reads[i]!;
-      if (table.digest(key, size) !== digest) return [`read:${name}`];
+      const pair = reads[i]!;
+      const key = pair[0];
+      const digest = pair[1];
+      let actual: string | null;
+      if (tableCache !== undefined) {
+        const cached = tableCache.get(key);
+        if (cached !== undefined) {
+          actual = cached;
+        } else {
+          actual = table.digest(key, size);
+          tableCache.set(key, actual);
+        }
+      } else {
+        actual = table.digest(key, size);
+      }
+      if (actual !== digest) return [`read:${name}`];
     }
   }
   if (unknownRead !== null) return [`unknown read:${unknownRead}`];
@@ -1030,6 +1106,7 @@ export function mapTable(name: string, map: Map<string, string>): JournalTable {
     parseJsonStringFast,
     (value) => value,
     (value) => value,
+    (held, encoded) => parseJsonStringFast(encoded) === held,
   );
 }
 
@@ -1042,6 +1119,7 @@ export function countTable(name: string, map: Map<string, number>): JournalTable
     (text) => Number(text),
     null,
     (value) => value,
+    (held, encoded) => String(held) === encoded,
   );
 }
 
@@ -1074,6 +1152,7 @@ export function codecTable<V>(
   decode: (text: string) => V,
   nameOf: ((value: V) => string) | null = null,
   content: (value: V) => string | number | null = encode,
+  agreesValue?: (held: V, encoded: string) => boolean,
 ): JournalTable {
   let lastEntries: readonly string[] | null = null;
   let lastParsed: { key: string; split: number }[] | null = null;
@@ -1099,10 +1178,14 @@ export function codecTable<V>(
         const key = parseJsonStringFast(entry.slice(0, split));
         parsed[i] = { key, split };
         const held = map.get(key);
-        if (held !== undefined && encode(held) !== entry.slice(split + 1)) {
-          lastEntries = null;
-          lastParsed = null;
-          return false;
+        if (held !== undefined) {
+          const raw = entry.slice(split + 1);
+          const same = agreesValue !== undefined ? agreesValue(held, raw) : encode(held) === raw;
+          if (!same) {
+            lastEntries = null;
+            lastParsed = null;
+            return false;
+          }
         }
       }
       lastEntries = entries;
@@ -1309,7 +1392,6 @@ export function functionTable(
     name,
     size: () => functions.length,
     digest: (key, before) => {
-      if (!has(key)) return null;
       const index = indexOf(key);
       if (index === undefined || index >= before) return null;
       return digestCached(functions[index]!);
@@ -1328,15 +1410,22 @@ export function functionTable(
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i]!;
         const quickName = extractUnitFunctionName(entry);
-        if (quickName !== null && has(quickName)) {
-          const index = indexOf(quickName);
-          if (index === undefined || encodeCached(functions[index]!) !== entry) {
+        if (quickName !== null) {
+          const existingIdx = indexOf(quickName);
+          if (existingIdx !== undefined) {
+            if (encodeCached(functions[existingIdx]!) !== entry) {
+              lastEntries = null;
+              lastDecoded = null;
+              return false;
+            }
+            decoded[i] = null;
+            continue;
+          }
+          if (has(quickName)) {
             lastEntries = null;
             lastDecoded = null;
             return false;
           }
-          decoded[i] = null;
-          continue;
         }
         const fn = decodeUnitFunction(entry);
         decoded[i] = fn;
@@ -1363,24 +1452,29 @@ export function functionTable(
         const pre = cached !== null ? cached[i] : undefined;
         if (pre === null) {
           const quickName = extractUnitFunctionName(entry);
-          if (quickName !== null && has(quickName)) continue;
+          if (quickName !== null && (indexOf(quickName) !== undefined || has(quickName))) continue;
         }
         const fn = pre !== undefined && pre !== null ? pre : decodeUnitFunction(entry);
-        if (!has(fn.name)) {
+        if (indexOf(fn.name) === undefined && !has(fn.name)) {
           markFunctionUnshared(fn);
           encodedMemo.set(fn, entry);
+          const pos = functions.length;
           functions.push(fn);
+          if (indexed === pos) {
+            indexes.set(fn.name, pos);
+            indexed = pos + 1;
+          }
         }
       }
-      changed();
     },
     truncate: (from) => {
+      const shrank = functions.length > from;
       while (functions.length > from) {
         const popped = functions.pop()!;
         encodedMemo.delete(popped);
         digestMemo.delete(popped);
       }
-      changed();
+      if (shrank) changed();
     },
     // Held functions reuse `digestCached(fn)` + O(1) structural header snapshots
     // instead of re-encoding and hashing every lifted/implicit function on every wave.

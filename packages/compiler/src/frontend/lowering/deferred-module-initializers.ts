@@ -58,12 +58,28 @@ export class DeferredModuleInitializers {
     return this.deferredKeys.size;
   }
 
+  /** Drops the cached scan of `fn` when a pass mutated its body inside an
+   * unchanged statement list (e.g. a bag initializer gaining a prototype or
+   * class-identity helpers settling). */
+  forget(fn: IrFunction): void {
+    this.scans.delete(fn);
+  }
+
   /** Appendable journal table so `%init.<n>` units that defer top-level
    * constant/registry initializers record and replay cleanly. */
   journalTable(
     lowerer: Lowerer,
     initUnits?: ReadonlyMap<string, IrFunction>,
   ): JournalTable {
+    interface ParsedDeferredEntry {
+      key: string;
+      file: string;
+      pos: number;
+      end: number;
+      moduleIndex: number;
+      isRegistry: boolean;
+      initName: string;
+    }
     const findStatement = (file: string, pos: number, end: number): { sf: ts.SourceFile; stmt: ts.Statement } | null => {
       const sf = lowerer.program.getSourceFile(file);
       if (sf === undefined) return null;
@@ -72,6 +88,8 @@ export class DeferredModuleInitializers {
       }
       return null;
     };
+    let lastEntries: readonly string[] | null = null;
+    let lastParsed: ParsedDeferredEntry[] | null = null;
     return {
       name: "deferredModuleInitializers",
       size: () => this.journalLog.length,
@@ -101,19 +119,23 @@ export class DeferredModuleInitializers {
         return out;
       },
       agrees: (entries) => {
-        if (this.deferredKeys.size > 0) return false;
-        for (let i = 0; i < entries.length; i++) {
-          const parsed = JSON.parse(entries[i]!) as {
-            key: string;
-            file: string;
-            pos: number;
-            end: number;
-            moduleIndex: number;
-            isRegistry: boolean;
-            initName: string;
-          };
-          if (findStatement(parsed.file, parsed.pos, parsed.end) === null) return false;
+        if (this.deferredKeys.size > 0) {
+          lastEntries = null;
+          lastParsed = null;
+          return false;
         }
+        const parsedList = new Array<ParsedDeferredEntry>(entries.length);
+        for (let i = 0; i < entries.length; i++) {
+          const parsed = JSON.parse(entries[i]!) as ParsedDeferredEntry;
+          parsedList[i] = parsed;
+          if (findStatement(parsed.file, parsed.pos, parsed.end) === null) {
+            lastEntries = null;
+            lastParsed = null;
+            return false;
+          }
+        }
+        lastEntries = entries;
+        lastParsed = parsedList;
         return true;
       },
       holds: (entry) => {
@@ -131,16 +153,12 @@ export class DeferredModuleInitializers {
         return list.some((item) => locationKey(item.loc) === targetLoc);
       },
       apply: (entries) => {
+        const cached = entries === lastEntries ? lastParsed : null;
+        lastEntries = null;
+        lastParsed = null;
         for (let i = 0; i < entries.length; i++) {
-          const parsed = JSON.parse(entries[i]!) as {
-            key: string;
-            file: string;
-            pos: number;
-            end: number;
-            moduleIndex: number;
-            isRegistry: boolean;
-            initName: string;
-          };
+          const parsed =
+            cached !== null ? cached[i]! : (JSON.parse(entries[i]!) as ParsedDeferredEntry);
           const found = findStatement(parsed.file, parsed.pos, parsed.end);
           if (found === null) continue;
           const { sf, stmt } = found;
@@ -359,19 +377,36 @@ export class DeferredModuleInitializers {
       }
     }
     if (mustClearScans) this.scans.clear();
-    // Class and prototype keys follow the classes IR types reach, and passes
-    // change those inside statements they keep (a bag initializer gains a
-    // prototype). While only bindings are pending, the scans of unchanged
-    // statement lists are reused; SCRIPTC_CHECK_DEFERRED_SCANS=1 checks each
-    // such pass against fresh scans.
-    const bindingsOnly = ![...this.pending.keys()].some(
-      (key) => key.startsWith("class:") || key.startsWith("prototype:"),
+    // Reuse cached scans for unchanged functions even when `class:` or
+    // `prototype:` keys are pending. Passes that mutate a body inside an
+    // unchanged statement list (bag initializers gaining a prototype,
+    // class-identity helpers settling, placeholder filling) call `forget(fn)`,
+    // and functions referencing record/union types invalidate whenever
+    // `shapes.revision` or `unions.revision` advances.
+    let hasClassOrProto = false;
+    for (const key of this.pending.keys()) {
+      if (key.startsWith("class:") || key.startsWith("prototype:")) {
+        hasClassOrProto = true;
+        break;
+      }
+    }
+    const bindingsOnly = !hasClassOrProto;
+    const shapesRevision = lowerer.shapes?.revision ?? 0;
+    const unionsRevision = lowerer.unions?.revision ?? 0;
+    const scans = functions.map((fn) =>
+      this.scanOf(lowerer, fn, bindingsOnly, shapesRevision, unionsRevision),
     );
-    const scans = functions.map((fn) => this.scanOf(lowerer, fn, bindingsOnly));
     const demanded = this.demanded(lowerer, functions, scans);
-    if (CHECK_SCANS && bindingsOnly) {
+    if (CHECK_SCANS) {
       const fresh = functions.map((fn) =>
-        scanFunction(lowerer, fn, this.deferredKeys, true),
+        scanFunction(
+          lowerer,
+          fn,
+          this.scannedGlobalIds,
+          bindingsOnly,
+          shapesRevision,
+          unionsRevision,
+        ),
       );
       const expected = this.demanded(lowerer, functions, fresh);
       const blocks = (list: readonly FunctionScan[]): PlaceholderBlock[] =>
@@ -488,24 +523,41 @@ export class DeferredModuleInitializers {
   }
 
   /** What `fn` references that can demand an initializer, in the order a
-   * walk of it meets them. While only bindings are pending (`reuse`), a
-   * function's scan is reused while its statement list is the same array
-   * with the same length and the same first and last statements: passes that
-   * change a body either replace its list or add statements to it, and this
-   * pass forgets the scan of a function whose placeholder it fills. */
-  private scanOf(lowerer: Lowerer, fn: IrFunction, reuse: boolean): FunctionScan {
+   * walk of it meets them. A function's scan is reused while its statement
+   * list is the same array with the same length and boundary statements,
+   * provided it already captured class/prototype references whenever any
+   * `class:`/`prototype:` key is pending (and shape/union revisions have not
+   * changed for bodies referencing indirect record/union types). */
+  private scanOf(
+    lowerer: Lowerer,
+    fn: IrFunction,
+    bindingsOnly: boolean,
+    shapesRevision: number,
+    unionsRevision: number,
+  ): FunctionScan {
     const cached = this.scans.get(fn);
     if (
-      reuse &&
       cached !== undefined &&
       cached.statements === fn.body &&
       cached.length === fn.body.length &&
       cached.first === fn.body[0] &&
-      cached.last === fn.body[fn.body.length - 1]
+      cached.last === fn.body[fn.body.length - 1] &&
+      (bindingsOnly ||
+        (cached.includesClasses &&
+          (!cached.hasIndirectTypes ||
+            (cached.shapesRevision === shapesRevision &&
+              cached.unionsRevision === unionsRevision))))
     ) {
       return cached;
     }
-    const scan = scanFunction(lowerer, fn, this.scannedGlobalIds, reuse);
+    const scan = scanFunction(
+      lowerer,
+      fn,
+      this.scannedGlobalIds,
+      bindingsOnly,
+      shapesRevision,
+      unionsRevision,
+    );
     this.scans.set(fn, scan);
     return scan;
   }
@@ -526,6 +578,14 @@ interface FunctionScan {
   length: number;
   first: IrStmt | undefined;
   last: IrStmt | undefined;
+  /** True when the scan collected class/prototype type events and class-data
+   * helper calls (i.e. ran with `bindingsOnly === false`). */
+  includesClasses: boolean;
+  /** True when `typeScanner` traversed a `record` or `union` type whose
+   * registry entry could later mutate in place. */
+  hasIndirectTypes: boolean;
+  shapesRevision: number;
+  unionsRevision: number;
   /** References of the parameter and return types. */
   signature: ScanEvent[];
   /** References of the body's expressions. */
@@ -551,19 +611,34 @@ function scanFunction(
   fn: IrFunction,
   trackedGlobals: ReadonlySet<string>,
   bindingsOnly = false,
+  shapesRevision = 0,
+  unionsRevision = 0,
 ): FunctionScan {
   const signature: ScanEvent[] = [];
+  let hasIndirectTypes = false;
   if (!bindingsOnly) {
-    const typeEvents = typeScanner(lowerer, signature);
+    const sigState = { hasIndirectTypes: false };
+    const typeEvents = typeScanner(lowerer, signature, sigState);
     for (const param of fn.params) typeEvents(param.type);
     typeEvents(fn.returnType);
+    if (sigState.hasIndirectTypes) hasIndirectTypes = true;
   }
-  const { body, placeholders } = scanStatements(fn.body, lowerer, trackedGlobals, bindingsOnly);
+  const { body, placeholders, hasIndirectTypes: bodyIndirect } = scanStatements(
+    fn.body,
+    lowerer,
+    trackedGlobals,
+    bindingsOnly,
+  );
+  if (bodyIndirect) hasIndirectTypes = true;
   return {
     statements: fn.body,
     length: fn.body.length,
     first: fn.body[0],
     last: fn.body[fn.body.length - 1],
+    includesClasses: !bindingsOnly,
+    hasIndirectTypes,
+    shapesRevision,
+    unionsRevision,
     signature,
     body,
     placeholders,
@@ -571,7 +646,11 @@ function scanFunction(
 }
 
 /** Records, once each, the classes the types it is given reach. */
-function typeScanner(lowerer: Lowerer, events: ScanEvent[]): (type: IrType) => void {
+function typeScanner(
+  lowerer: Lowerer,
+  events: ScanEvent[],
+  state?: { hasIndirectTypes: boolean },
+): (type: IrType) => void {
   const seen = new Set<IrType>();
   const classes = new Set<string>();
   const visit = (type: IrType): void => {
@@ -584,8 +663,11 @@ function typeScanner(lowerer: Lowerer, events: ScanEvent[]): (type: IrType) => v
         events.push({ kind: type.kind, className: type.className });
       }
     } else if (type.kind === "array") visit(type.elem);
-    else if (type.kind === "union") lowerer.unions.get(type.unionId)?.arms.forEach(visit);
-    else if (type.kind === "record") {
+    else if (type.kind === "union") {
+      if (state !== undefined) state.hasIndirectTypes = true;
+      lowerer.unions.get(type.unionId)?.arms.forEach(visit);
+    } else if (type.kind === "record") {
+      if (state !== undefined) state.hasIndirectTypes = true;
       const shape = lowerer.shapes.get(type.shapeId);
       shape?.fields.forEach((field) => visit(field.type));
       if (shape?.indexValue) visit(shape.indexValue);
@@ -604,10 +686,11 @@ function scanStatements(
   lowerer?: Lowerer,
   deferred?: ReadonlySet<string>,
   bindingsOnly = false,
-): { body: ScanEvent[]; placeholders: PlaceholderBlock[] } {
+): { body: ScanEvent[]; placeholders: PlaceholderBlock[]; hasIndirectTypes: boolean } {
   const body: ScanEvent[] = [];
   const placeholders: PlaceholderBlock[] = [];
-  const typeEvents = lowerer && !bindingsOnly ? typeScanner(lowerer, body) : null;
+  const typeState = { hasIndirectTypes: false };
+  const typeEvents = lowerer && !bindingsOnly ? typeScanner(lowerer, body, typeState) : null;
   const trackReads = lowerer !== undefined && deferred !== undefined;
   const reads = new Set<string>();
   const observe = (id: string): void => {
@@ -636,7 +719,7 @@ function scanStatements(
       return true;
     },
   });
-  return { body, placeholders };
+  return { body, placeholders, hasIndirectTypes: typeState.hasIndirectTypes };
 }
 
 /** A use that needs the binding initialized: a plain read, an update

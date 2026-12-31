@@ -1211,6 +1211,7 @@ export class UnitReuse {
     file: string,
     source: ts.Node | null,
     owners: readonly ts.Node[],
+    extraDecls?: readonly { readonly file: string | null; readonly name: string }[],
   ): StoredRecord | null {
     if (this.previous === null || source === null) return null;
     const before = this.previous.get(file);
@@ -1263,6 +1264,15 @@ export class UnitReuse {
         for (const spelled of names) if (this.changedGlobal.has(spelled)) return null;
       if (fileChanged !== undefined && fileChanged.size > 0)
         for (const spelled of names) if (fileChanged.has(spelled)) return null;
+    }
+    if (extraDecls !== undefined) {
+      for (let i = 0; i < extraDecls.length; i++) {
+        const dep = extraDecls[i]!;
+        if (this.changedGlobal.has(dep.name)) return null;
+        if (fileChanged !== undefined && fileChanged.has(dep.name)) return null;
+        if (dep.file !== null && this.changedByFile.get(dep.file)?.has(dep.name) === true)
+          return null;
+      }
     }
     return storedRecord(stored);
   }

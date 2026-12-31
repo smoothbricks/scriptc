@@ -435,6 +435,49 @@ export function viewObservedRecordCopies(
     });
     return 0;
   }
+  const widthSources = new Set<string>();
+  for (const site of allSites)
+    if (site.kind === "width" && site.from.kind === "record") widthSources.add(site.from.shapeId);
+  const multiRecordUnionShapes = new Set<string>();
+  for (const union of lowerer.unions.unions) {
+    let recordCount = 0;
+    for (let i = 0; i < union.arms.length; i++) {
+      if (union.arms[i]!.kind === "record") recordCount++;
+    }
+    if (recordCount > 1) {
+      for (let i = 0; i < union.arms.length; i++) {
+        const arm = union.arms[i]!;
+        if (arm.kind === "record") multiRecordUnionShapes.add(arm.shapeId);
+      }
+    }
+  }
+  // Filter to structurally viewable record pairs BEFORE running the expensive
+  // whole-program `extraCarryingShapes`, `unionFedShapes`, `unionWrapped`, and
+  // `Observations` (which constructs an `IrNodeIndex`) walks.
+  const viewableCache = new Map<string, boolean>();
+  const pairOf = (site: CopySite): string => `${typeKey(site.from)}\0${typeKey(site.to)}`;
+  const eligibleSites: CopySite[] = [];
+  for (const site of sites) {
+    if (!site.aliasable) continue;
+    if (site.from.kind !== "record" || site.to.kind !== "record") continue;
+    if (widthSources.has(site.to.shapeId)) continue;
+    const key = pairOf(site);
+    let ok = viewableCache.get(key);
+    if (ok === undefined) {
+      ok = viewableRecordPair(lowerer, site.from, site.to, multiRecordUnionShapes);
+      viewableCache.set(key, ok);
+    }
+    if (!ok) continue;
+    eligibleSites.push(site);
+  }
+  if (eligibleSites.length === 0) {
+    reusableCopyScans.set(lowerer, {
+      functions: [...functions],
+      bodies: functions.map((fn) => fn.body),
+      scan,
+    });
+    return 0;
+  }
   // Shapes whose values may carry properties their shape does not declare:
   // the target of a narrowing copy keeps the source's other properties
   // beside it, and a conversion of such a value keeps them again. A view of
@@ -469,26 +512,40 @@ export function viewObservedRecordCopies(
     if (census !== undefined && !census.hasExpr(fn, "unionWrap")) continue;
     everyStmtList(fn.body, unionWrapVisitor);
   }
-  const widthSources = new Set<string>();
-  for (const site of allSites)
-    if (site.kind === "width" && site.from.kind === "record") widthSources.add(site.from.shapeId);
-  const observations = new Observations(lowerer, functions, census, false);
-  const pairOf = (site: CopySite): string => `${typeKey(site.from)}\0${typeKey(site.to)}`;
-  const candidates = new Map<string, { target: string; source: string }>();
-  for (const site of sites) {
-    if (!site.aliasable || observations.of(site) === null) continue;
+  const survivingSites: CopySite[] = [];
+  for (const site of eligibleSites) {
     if (site.from.kind !== "record" || site.to.kind !== "record") continue;
     if (extraCarrying.has(site.from.shapeId)) continue;
     if (unionFed.has(site.from.shapeId)) continue;
-    if (widthSources.has(site.to.shapeId)) continue;
     const fromFields = lowerer.shapes.get(site.from.shapeId)?.fields ?? [];
     const toNames = new Set((lowerer.shapes.get(site.to.shapeId)?.fields ?? []).map((f) => f.name));
     const drops = fromFields.some((field) => !toNames.has(field.name));
     if (drops && unionWrapped.has(site.from.shapeId)) continue;
-    if (!viewableRecordPair(lowerer, site.from, site.to)) continue;
+    survivingSites.push(site);
+  }
+  if (survivingSites.length === 0) {
+    reusableCopyScans.set(lowerer, {
+      functions: [...functions],
+      bodies: functions.map((fn) => fn.body),
+      scan,
+    });
+    return 0;
+  }
+  const observations = new Observations(lowerer, functions, census, false);
+  const candidates = new Map<string, { target: string; source: string }>();
+  for (const site of survivingSites) {
+    if (observations.of(site) === null) continue;
+    if (site.from.kind !== "record" || site.to.kind !== "record") continue;
     candidates.set(pairOf(site), { target: site.to.shapeId, source: site.from.shapeId });
   }
-  if (candidates.size === 0) return 0;
+  if (candidates.size === 0) {
+    reusableCopyScans.set(lowerer, {
+      functions: [...functions],
+      bodies: functions.map((fn) => fn.body),
+      scan,
+    });
+    return 0;
+  }
   // A pair the backend's planner would refuse is not a view: rewriting it
   // would leave a copy behind the conversion and lose its SC6001 warning.
   // The planner's refusal depends on every other planned pair (a source can
@@ -563,7 +620,12 @@ function collectionSlot(slot: string): boolean {
  * shapes are plain, neither may be frozen, and the target is not an arm of
  * a shape union (the backend declines views there, and the frontend cannot
  * see published types, so those programs keep their copies). */
-function viewableRecordPair(lowerer: Lowerer, from: IrType, to: IrType): boolean {
+function viewableRecordPair(
+  lowerer: Lowerer,
+  from: IrType,
+  to: IrType,
+  multiRecordUnionShapes?: ReadonlySet<string>,
+): boolean {
   if (from.kind !== "record" || to.kind !== "record") return false;
   const source = lowerer.shapes.get(from.shapeId);
   const target = lowerer.shapes.get(to.shapeId);
@@ -605,13 +667,17 @@ function viewableRecordPair(lowerer: Lowerer, from: IrType, to: IrType): boolean
   // (the backend's shape union): the target keeps that encoding and cannot
   // carry a view. A single record arm beside a unit arm (`T | null`) does
   // not, so it stays viewable.
-  for (const union of lowerer.unions.unions) {
-    const recordArms = union.arms.filter((arm) => arm.kind === "record");
-    if (
-      recordArms.length > 1 &&
-      recordArms.some((arm) => arm.kind === "record" && arm.shapeId === to.shapeId)
-    )
-      return false;
+  if (multiRecordUnionShapes !== undefined) {
+    if (multiRecordUnionShapes.has(to.shapeId)) return false;
+  } else {
+    for (const union of lowerer.unions.unions) {
+      const recordArms = union.arms.filter((arm) => arm.kind === "record");
+      if (
+        recordArms.length > 1 &&
+        recordArms.some((arm) => arm.kind === "record" && arm.shapeId === to.shapeId)
+      )
+        return false;
+    }
   }
   return canDynCheckTo(
     to,
@@ -676,14 +742,40 @@ function unionFedShapes(
       return true;
     },
   };
+  const stmtOnlyWalk = (stmts: readonly IrStmt[]): void => {
+    for (let i = 0; i < stmts.length; i++) {
+      const stmt = stmts[i]!;
+      if (stmt.kind === "varDecl" && stmt.init !== null) note(stmt.init, stmt.localId);
+      else if (stmt.kind === "assign") note(stmt.value, stmt.localId);
+      else if (stmt.kind === "block") stmtOnlyWalk(stmt.body);
+      else if (stmt.kind === "if") {
+        stmtOnlyWalk(stmt.then);
+        if (stmt.else_ !== null) stmtOnlyWalk(stmt.else_);
+      } else if (stmt.kind === "for") {
+        if (stmt.init !== null) stmtOnlyWalk([stmt.init]);
+        if (stmt.update !== null) stmtOnlyWalk([stmt.update]);
+        stmtOnlyWalk(stmt.body);
+      } else if (stmt.kind === "forOf" || stmt.kind === "while" || stmt.kind === "doWhile") {
+        stmtOnlyWalk(stmt.body);
+      } else if (stmt.kind === "switch") {
+        for (let c = 0; c < stmt.cases.length; c++) stmtOnlyWalk(stmt.cases[c]!.body);
+      } else if (stmt.kind === "tryCatch") {
+        stmtOnlyWalk(stmt.tryBody);
+        if (stmt.catchBody !== null) stmtOnlyWalk(stmt.catchBody);
+        if (stmt.finallyBody !== null) stmtOnlyWalk(stmt.finallyBody);
+      }
+    }
+  };
   for (const fn of functions) {
-    if (
-      census !== undefined &&
-      !census.hasStmt(fn, "varDecl") &&
-      !census.hasStmt(fn, "assign") &&
-      !census.hasExpr(fn, "unionWrap")
-    )
-      continue;
+    if (census !== undefined) {
+      const hasWrap = census.hasExpr(fn, "unionWrap");
+      const hasDeclOrAssign = census.hasStmt(fn, "varDecl") || census.hasStmt(fn, "assign");
+      if (!hasWrap && !hasDeclOrAssign) continue;
+      if (!hasWrap && !census.hasExpr(fn, "seqExpr")) {
+        stmtOnlyWalk(fn.body);
+        continue;
+      }
+    }
     everyStmtList(fn.body, visitor);
   }
   return out;
@@ -730,9 +822,38 @@ function extraCarryingShapes(
       },
       expr: () => true,
     };
+    const stmtOnlyWalk = (stmts: readonly IrStmt[]): void => {
+      for (let i = 0; i < stmts.length; i++) {
+        const stmt = stmts[i]!;
+        if (stmt.kind === "varDecl" && stmt.init !== null) binding(stmt.init.type, stmt.localId);
+        else if (stmt.kind === "assign") binding(stmt.value.type, stmt.localId);
+        else if (stmt.kind === "block") stmtOnlyWalk(stmt.body);
+        else if (stmt.kind === "if") {
+          stmtOnlyWalk(stmt.then);
+          if (stmt.else_ !== null) stmtOnlyWalk(stmt.else_);
+        } else if (stmt.kind === "for") {
+          if (stmt.init !== null) stmtOnlyWalk([stmt.init]);
+          if (stmt.update !== null) stmtOnlyWalk([stmt.update]);
+          stmtOnlyWalk(stmt.body);
+        } else if (stmt.kind === "forOf" || stmt.kind === "while" || stmt.kind === "doWhile") {
+          stmtOnlyWalk(stmt.body);
+        } else if (stmt.kind === "switch") {
+          for (let c = 0; c < stmt.cases.length; c++) stmtOnlyWalk(stmt.cases[c]!.body);
+        } else if (stmt.kind === "tryCatch") {
+          stmtOnlyWalk(stmt.tryBody);
+          if (stmt.catchBody !== null) stmtOnlyWalk(stmt.catchBody);
+          if (stmt.finallyBody !== null) stmtOnlyWalk(stmt.finallyBody);
+        }
+      }
+    };
     for (const fn of fnsToScan) {
-      if (census !== undefined && !census.hasStmt(fn, "varDecl") && !census.hasStmt(fn, "assign"))
-        continue;
+      if (census !== undefined) {
+        if (!census.hasStmt(fn, "varDecl") && !census.hasStmt(fn, "assign")) continue;
+        if (!census.hasExpr(fn, "seqExpr")) {
+          stmtOnlyWalk(fn.body);
+          continue;
+        }
+      }
       everyStmtList(fn.body, visitor);
     }
   }

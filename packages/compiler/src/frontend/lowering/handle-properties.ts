@@ -387,18 +387,34 @@ function mayCarryCryptoHandle(lowerer: Lowerer, node: ts.Node): boolean {
   return typeCarriesClass(lowerer, lowerer.typeOf(node), CRYPTO_HANDLE_CLASSES, true);
 }
 
+function sourceMayMentionCryptoHandle(sf: ts.SourceFile): boolean {
+  return (
+    ts.sourceTextIncludes(sf, "Cipher") ||
+    ts.sourceTextIncludes(sf, "Decipher") ||
+    ts.sourceTextIncludes(sf, "DiffieHellman") ||
+    ts.sourceTextIncludes(sf, "ECDH")
+  );
+}
+
 /** Whether a site in the program builds a crypto handle class: the type of
  * the call or `new` that builds it names the class. */
 function buildsCryptoHandle(lowerer: Lowerer, files: readonly ts.SourceFile[]): boolean {
+  // None of the five crypto handle classes (`Cipheriv`, `Decipheriv`,
+  // `DiffieHellman`, `DiffieHellmanGroup`, `ECDH`) or their factory names can
+  // appear as a static return type unless at least one source file mentions
+  // one of these four stems (computed `crypto[k]()` types as `any`, which
+  // `opaque = false` below already rejects).
+  if (!files.some(sourceMayMentionCryptoHandle)) return false;
   for (const sf of files) {
     let built = false;
     walkFile(sf, (node) => {
       if (
-        !built &&
         (ts.isCallExpression(node) || ts.isNewExpression(node)) &&
         typeCarriesClass(lowerer, lowerer.typeOf(node), CRYPTO_HANDLE_CLASSES, false)
-      )
+      ) {
         built = true;
+        return false;
+      }
       return true;
     });
     if (built) return true;
@@ -865,6 +881,36 @@ function typeMayBeHandle(type: IrType): boolean {
   return type.kind === "dyn" || TYPED_HANDLE_KINDS.has(type.kind);
 }
 
+function isIdentCharCode(c: number): boolean {
+  return (
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    (c >= 48 && c <= 57) ||
+    c === 95 /* _ */ ||
+    c === 36 /* $ */
+  );
+}
+
+/** Fast text pre-filter for `programDeletesHandleProperties`: returns true
+ * only when `sf` contains `deleteProperty` or a standalone `delete` keyword
+ * token (skipping `.delete(...)` method calls on Map/Set and identifiers like
+ * `deleted`, which otherwise force full-AST walks on almost every file). */
+function sourceMayHaveDeleteOp(sf: ts.SourceFile): boolean {
+  if (!ts.sourceTextIncludes(sf, "delete")) return false;
+  const text = sf.text;
+  const len = text.length;
+  let idx = text.indexOf("delete");
+  while (idx >= 0) {
+    const after = idx + 6;
+    if (text.startsWith("Property", after)) return true;
+    const prev = idx > 0 ? text.charCodeAt(idx - 1) : 0;
+    const next = after < len ? text.charCodeAt(after) : 0;
+    if (prev !== 46 /* . */ && !isIdentCharCode(prev) && !isIdentCharCode(next)) return true;
+    idx = text.indexOf("delete", after);
+  }
+  return false;
+}
+
 /** Whether the program deletes a key of a handle, or Reflect.deleteProperty
  * reaches a value that may be one at run time. Those programs install the
  * handle property table for its delete hook alone: a handle the program
@@ -877,7 +923,7 @@ export function programDeletesHandleProperties(lowerer: Lowerer): boolean {
   lowerer.speculativeTypeQueries(() => {
     for (const sf of lowerer.program.getImplementationSourceFiles()) {
       if (sf.isDeclarationFile) continue;
-      if (!ts.sourceTextIncludes(sf, "delete")) continue;
+      if (!sourceMayHaveDeleteOp(sf)) continue;
       walkFile(sf, (node) => {
         const target = deleteTarget(lowerer, node);
         const type =
@@ -1650,15 +1696,20 @@ function functionsUseChildProcess(functions: IrFunction[], census: FunctionCensu
   for (let i = 0; i < functions.length; i++) {
     const fn = functions[i]!;
     if (fn.name.startsWith("%dyn.class.")) continue;
-    if (
-      census.hasChildProcessType(fn) ||
-      census.hasAnyLibFn(fn, CHILD_PROCESS_LIB_FNS) ||
-      census.hasLibFnPrefix(fn, "child.") ||
-      census.hasLibFnPrefix(fn, "cp.") ||
-      census.hasLibFnPrefix(fn, "spawnRes.") ||
-      census.hasLibFnPrefix(fn, "writer.")
-    )
-      return true;
+    const facts = census.of(fn);
+    if (facts.hasChildProcessType) return true;
+    const libFns = facts.libFns;
+    if (libFns.size === 0) continue;
+    for (const name of libFns) {
+      if (
+        CHILD_PROCESS_LIB_FNS.has(name) ||
+        name.startsWith("child.") ||
+        name.startsWith("cp.") ||
+        name.startsWith("spawnRes.") ||
+        name.startsWith("writer.")
+      )
+        return true;
+    }
   }
   return false;
 }
@@ -1696,8 +1747,8 @@ export function applyHandleProperties(
   // The census answers the other half: whether the program adds properties
   // to children at all (a spawn program that never does installs nothing).
   const child =
-    (lowerer.writesOntoChildren || childAdditions(lowerer).any) &&
-    functionsUseChildProcess(functions, census);
+    functionsUseChildProcess(functions, census) &&
+    (lowerer.writesOntoChildren || childAdditions(lowerer).any);
   // A fetch value's expando writes are untyped, so the census above cannot
   // see them: any program that uses fetch asks for the table.
   const handle = programAddsHandleProperties(lowerer) || functionsUseFetch(functions, census);

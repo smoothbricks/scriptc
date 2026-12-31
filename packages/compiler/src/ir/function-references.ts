@@ -73,6 +73,29 @@ export function isClassMemberName(name: string, classNames: ReadonlySet<string>)
   return false;
 }
 
+/** Subset of `FunctionCensus` used by `withoutUnreachedFunctions` to avoid
+ * walking bodies that cannot reference any removable function. */
+export interface FunctionRefCensus {
+  calleesOf(fn: IrFunction): ReadonlySet<string>;
+  percentStrLitsOf(fn: IrFunction): ReadonlySet<string>;
+  hasAnyExpr(fn: IrFunction, kinds: readonly IrExpr["kind"][]): boolean;
+}
+
+const NON_CALL_REF_KINDS: readonly IrExpr["kind"][] = [
+  "arrayRetype",
+  "strLit",
+  "orDefault",
+  "viewOf",
+  "viewSource",
+];
+
+const NON_CALL_NON_STR_REF_KINDS: readonly IrExpr["kind"][] = [
+  "arrayRetype",
+  "orDefault",
+  "viewOf",
+  "viewSource",
+];
+
 /** `mod` without the functions of `removable` that nothing reaches. A
  * function is reached through a call, a function reference
  * (exprFunctionReference), a closure's jsval entry, the module's metadata
@@ -84,13 +107,22 @@ export function isClassMemberName(name: string, classNames: ReadonlySet<string>)
  * convention: a caller passes the functions lowering generated, whose only
  * uses are the ones above. Returns `mod` itself when every removable
  * function is reached. */
-export function withoutUnreachedFunctions(mod: IrModule, removable: ReadonlySet<string>): IrModule {
+export function withoutUnreachedFunctions(
+  mod: IrModule,
+  removable: ReadonlySet<string>,
+  census?: FunctionRefCensus,
+): IrModule {
   const classNames = new Set<string>();
   for (const cls of mod.classes ?? []) classNames.add(cls.name);
   const candidates = new Map<string, IrFunction>();
-  for (const fn of mod.functions)
-    if (removable.has(fn.name) && !isClassMemberName(fn.name, classNames))
+  let allCandidatesPercent = true;
+  for (const fn of mod.functions) {
+    if (removable.has(fn.name) && !isClassMemberName(fn.name, classNames)) {
       candidates.set(fn.name, fn);
+      if (allCandidatesPercent && fn.name.charCodeAt(0) !== 37 /* % */)
+        allCandidatesPercent = false;
+    }
+  }
   if (candidates.size === 0) return mod;
   const reached = new Set<string>();
   const pending: IrFunction[] = [];
@@ -101,30 +133,65 @@ export function withoutUnreachedFunctions(mod: IrModule, removable: ReadonlySet<
     reached.add(name);
     pending.push(fn);
   };
+  // Shared visitors hoisted once per call (zero per-function closure allocations).
+  const fullVisitor = {
+    expr: (expr: IrExpr): boolean => {
+      if (expr.kind === "call") reach(expr.callee);
+      // An identity array conversion calls its fallback helper only where
+      // the backend cannot share the array; the helper must stay in the
+      // module for that case.
+      else if (expr.kind === "arrayRetype") reach(expr.fallback);
+      else if (expr.kind === "strLit") reach(expr.value);
+      else {
+        const referenced = exprFunctionReference(expr);
+        if (referenced !== undefined) reach(referenced);
+      }
+      return true;
+    },
+    stmt: (): boolean => true,
+  };
+  const extraVisitor = {
+    expr: (expr: IrExpr): boolean => {
+      if (expr.kind === "arrayRetype") reach(expr.fallback);
+      else if (!allCandidatesPercent && expr.kind === "strLit") reach(expr.value);
+      else if (expr.kind === "orDefault") {
+        if (expr.retag !== undefined) reach(expr.retag);
+      } else if (expr.kind === "viewOf" || expr.kind === "viewSource") {
+        if (expr.adapter !== null) reach(expr.adapter);
+      }
+      return true;
+    },
+    stmt: (): boolean => true,
+  };
+  const walkKinds = allCandidatesPercent ? NON_CALL_NON_STR_REF_KINDS : NON_CALL_REF_KINDS;
   const scan = (fn: IrFunction): void => {
     if (fn.jsEntry !== undefined) reach(fn.jsEntry);
-    everyStmtList(fn.body, {
-      expr: (expr) => {
-        if (expr.kind === "call") reach(expr.callee);
-        // An identity array conversion calls its fallback helper only where
-        // the backend cannot share the array; the helper must stay in the
-        // module for that case.
-        else if (expr.kind === "arrayRetype") reach(expr.fallback);
-        else if (expr.kind === "strLit") reach(expr.value);
-        else {
-          const referenced = exprFunctionReference(expr);
-          if (referenced !== undefined) reach(referenced);
-        }
-        return true;
-      },
-      stmt: () => true,
-    });
+    if (census !== undefined) {
+      const callees = census.calleesOf(fn);
+      if (callees.size > 0) for (const name of callees) reach(name);
+      if (allCandidatesPercent) {
+        const pctStrs = census.percentStrLitsOf(fn);
+        if (pctStrs.size > 0) for (const name of pctStrs) reach(name);
+      }
+      if (!census.hasAnyExpr(fn, walkKinds)) return;
+      everyStmtList(fn.body, extraVisitor);
+      return;
+    }
+    everyStmtList(fn.body, fullVisitor);
   };
   for (const name of metadataReferences(mod, false)) reach(name);
   for (const property of ERROR_READER_PROPERTIES) reach(errorReaderName(property));
   reach(CLASS_NORMALIZER);
-  for (const fn of mod.functions) if (!candidates.has(fn.name)) scan(fn);
-  for (let fn = pending.pop(); fn !== undefined; fn = pending.pop()) scan(fn);
+  if (reached.size === candidates.size) return mod;
+  for (const fn of mod.functions) {
+    if (candidates.has(fn.name)) continue;
+    scan(fn);
+    if (reached.size === candidates.size) return mod;
+  }
+  for (let fn = pending.pop(); fn !== undefined; fn = pending.pop()) {
+    scan(fn);
+    if (reached.size === candidates.size) return mod;
+  }
   if (reached.size === candidates.size) return mod;
   return {
     ...mod,

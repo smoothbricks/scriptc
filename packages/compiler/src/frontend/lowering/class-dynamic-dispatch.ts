@@ -4076,10 +4076,20 @@ export class ClassDynamicDispatch {
               loc: existingInit.loc,
             };
             // The initializer is a statement of the property bag helpers;
-            // their reused site summaries do not see an edit inside it.
-            if (this.propertyBag) this.sites.forget(this.propertyBag);
-            for (const fn of this.typedPropertyBags.values()) this.sites.forget(fn);
-            for (const fn of this.exactPropertyBags.values()) this.sites.forget(fn);
+            // their reused site summaries and deferred scans do not see an
+            // edit inside it.
+            if (this.propertyBag) {
+              this.sites.forget(this.propertyBag);
+              lowerer.deferredModuleInitializers?.forget(this.propertyBag);
+            }
+            for (const fn of this.typedPropertyBags.values()) {
+              this.sites.forget(fn);
+              lowerer.deferredModuleInitializers?.forget(fn);
+            }
+            for (const fn of this.exactPropertyBags.values()) {
+              this.sites.forget(fn);
+              lowerer.deferredModuleInitializers?.forget(fn);
+            }
             changed = true;
           }
         }

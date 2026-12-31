@@ -1,4 +1,5 @@
 import { expect, test } from "vitest";
+import { FunctionCensus } from "../frontend/lowering/function-census.js";
 import {
   BOOL,
   DYN,
@@ -194,4 +195,37 @@ test("jsval operators are dynamic operations and jsval conversions are boundarie
   ]);
   sum.tier = "dynamic";
   expect(validateModule(moduleOf(sum))).toEqual([]);
+});
+
+test("assignLegacyTiers with FunctionCensus matches un-gated classification across all dynamic op classes", () => {
+  const mkSuite = (): IrFunction[] => [
+    fn("staticMover", dynParam),
+    fn("staticBoundary", { kind: "libCall", fn: "js.fromDyn", args: [dynParam], type: JSVAL, loc }),
+    fn("staticKindTest", { kind: "libCall", fn: "dyn.typedRefIs", args: [dynParam], type: BOOL, loc }),
+    fn("staticLogical", {
+      kind: "logical",
+      op: "&&",
+      left: { kind: "boolLit", value: true, type: BOOL, loc },
+      right: { kind: "boolLit", value: false, type: BOOL, loc },
+      type: BOOL,
+      loc,
+    }),
+    fn("dynKeyGetFn", keyGet),
+    fn("dynLogicalFn", { kind: "logical", op: "||", left: dynParam, right: dynParam, type: DYN, loc }),
+    fn("dynLibFn", { kind: "libCall", fn: "dyn.add", args: [dynParam, dynParam], type: DYN, loc }),
+    fn("jsLibFn", { kind: "libCall", fn: "js.add", args: [dynParam, dynParam], type: JSVAL, loc }),
+    fn("dynHelperFn", {
+      kind: "call",
+      callee: "%dyn.class.property.1",
+      args: [dynParam],
+      type: DYN,
+      loc,
+    }),
+  ];
+  const unGated = mkSuite();
+  const gated = mkSuite();
+  const expected = assignLegacyTiers(unGated);
+  const actual = assignLegacyTiers(gated, new FunctionCensus());
+  expect(actual).toEqual(expected);
+  expect(gated.map(functionTier)).toEqual(unGated.map(functionTier));
 });
