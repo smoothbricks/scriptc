@@ -8090,16 +8090,38 @@ export class Lowerer {
           const text = JSON.stringify(req);
           return text;
         };
+        const parsedReqCache = new Map<
+          string,
+          Partial<GenericInstReq> & {
+            name: string;
+            generic: string;
+            key: string;
+          }
+        >();
+        const parseReq = (
+          entry: string,
+        ): Partial<GenericInstReq> & {
+          name: string;
+          generic: string;
+          key: string;
+        } => {
+          let parsed = parsedReqCache.get(entry);
+          if (parsed === undefined) {
+            parsed = JSON.parse(entry) as Partial<GenericInstReq> & {
+              name: string;
+              generic: string;
+              key: string;
+            };
+            parsedReqCache.set(entry, parsed);
+          }
+          return parsed;
+        };
         const checkTransitiveAvailability = (
           entries: readonly string[],
           visited: Set<string>,
         ): boolean => {
           for (let i = 0; i < entries.length; i++) {
-            const req = JSON.parse(entries[i]!) as Partial<GenericInstReq> & {
-              name: string;
-              generic: string;
-              key: string;
-            };
+            const req = parseReq(entries[i]!);
             if (req.bindings === undefined) return false;
             if (hasQueued(req.name) || visited.has(req.name)) continue;
             const info = this.genericInfoByQualified(req.generic);
@@ -8135,13 +8157,10 @@ export class Lowerer {
           },
           agrees: (entries: readonly string[]) =>
             checkTransitiveAvailability(entries, new Set<string>()),
-          holds: (entry: string) => {
-            const req = JSON.parse(entry) as GenericInstReq;
-            return hasQueued(req.name);
-          },
+          holds: (entry: string) => hasQueued(parseReq(entry).name),
           apply: (entries: readonly string[]) => {
             for (const entry of entries) {
-              const req = JSON.parse(entry) as GenericInstReq;
+              const req = parseReq(entry) as GenericInstReq;
               if (hasQueued(req.name)) {
                 serialPreserved.delete(req.name);
                 continue;
@@ -21902,11 +21921,25 @@ export class Lowerer {
         const wave = queue.splice(0);
         shuffle?.(wave);
         // A unit whose stored record applies is not lowered, so the checker
-        // work its roots would prefetch is not needed for it. The record is
-        // checked again at the unit's turn, where it must still hold.
-        const waveToLower = wave.filter(
-          (name) => unitReuseVerify() || storedRecord(name) === null,
-        );
+        // work its roots would prefetch is not needed for it. Pass the resolved
+        // StoredRecord handles into lowerWaveRecorded so it does not re-walk
+        // spelledNames; recordApplies still checks live table state at turn time.
+        const verifying = unitReuseVerify();
+        const prefetchedStored =
+          host !== null && recorded !== null && waveReuse !== null && !verifying
+            ? new Map<string, StoredRecord | null>()
+            : null;
+        const waveToLower: string[] = [];
+        for (let i = 0; i < wave.length; i++) {
+          const name = wave[i]!;
+          if (verifying) {
+            waveToLower.push(name);
+            continue;
+          }
+          const rec = storedRecord(name);
+          if (prefetchedStored !== null) prefetchedStored.set(name, rec);
+          if (rec === null) waveToLower.push(name);
+        }
         if (
           ensureFilesScanned(
             waveToLower.map((name) => {
@@ -21926,6 +21959,7 @@ export class Lowerer {
             dump === null ? null : recordLines,
             waveReuse,
             held,
+            prefetchedStored,
           );
           continue;
         }
@@ -21965,35 +21999,78 @@ export class Lowerer {
     // Units in declaration order, so the passes below meet functions, and the
     // classes they collect, in an order that does not depend on lowering order.
     // A sharded pass takes the same order from its shards' merge.
-    const unitsInOrder = (): IrFunction[] =>
-      shardRetention !== null
-        ? shardRetention.merge().map((unit) => unit.fn)
-        : [...loweredUnits]
-            .sort(([left], [right]) => units.get(left)!.order - units.get(right)!.order)
-            .map(([, fn]) => fn);
+    let cachedUnitsCount = -1;
+    let cachedUnitsOrdered: IrFunction[] = [];
+    const unitsInOrder = (): IrFunction[] => {
+      if (shardRetention !== null) return shardRetention.merge().map((unit) => unit.fn);
+      if (cachedUnitsCount === loweredUnits.size) return cachedUnitsOrdered;
+      cachedUnitsCount = loweredUnits.size;
+      cachedUnitsOrdered = [...loweredUnits]
+        .sort(([left], [right]) => units.get(left)!.order - units.get(right)!.order)
+        .map(([, fn]) => fn);
+      return cachedUnitsOrdered;
+    };
+    let cachedLiftedLen = -1;
+    let cachedLiftedLast: IrFunction | undefined = undefined;
+    let cachedLiftedSorted: IrFunction[] = [];
+    const liftedSorted = (): IrFunction[] => {
+      const len = this.liftedFns.length;
+      const last = len > 0 ? this.liftedFns[len - 1] : undefined;
+      if (len === cachedLiftedLen && last === cachedLiftedLast) return cachedLiftedSorted;
+      cachedLiftedLen = len;
+      cachedLiftedLast = last;
+      cachedLiftedSorted = byName(this.liftedFns);
+      return cachedLiftedSorted;
+    };
+    let cachedImplicitLen = -1;
+    let cachedImplicitLast: IrFunction | undefined = undefined;
+    let cachedImplicitSorted: IrFunction[] = [];
+    const implicitSorted = (): IrFunction[] => {
+      const len = this.implicitFns.length;
+      const last = len > 0 ? this.implicitFns[len - 1] : undefined;
+      if (len === cachedImplicitLen && last === cachedImplicitLast) return cachedImplicitSorted;
+      cachedImplicitLen = len;
+      cachedImplicitLast = last;
+      cachedImplicitSorted = byName(this.implicitFns);
+      return cachedImplicitSorted;
+    };
     for (;;) {
       this.settleStreamRequest();
       drainInstances();
       const declared = unitsInOrder();
-      const initializerChanged = this.deferredModuleInitializers.process(
-        this,
-        [
-          ...declared,
-          ...initFunctions,
-          ...instanceFunctions,
-          ...byName(this.liftedFns),
-          ...byName(this.implicitFns),
-        ],
-        (fn) => classDispatch.sites.forget(fn),
-      );
-      const dispatchStarted = performance.now();
-      const dispatchChanged = classDispatch.process(this, [
+      const initLen = initFunctions.length;
+      const instLen = instanceFunctions.length;
+      const liftedBefore = this.liftedFns.length;
+      const implicitBefore = this.implicitFns.length;
+      let allFunctions = [
         ...declared,
         ...initFunctions,
         ...instanceFunctions,
-        ...byName(this.liftedFns),
-        ...byName(this.implicitFns),
-      ]);
+        ...liftedSorted(),
+        ...implicitSorted(),
+      ];
+      const initializerChanged = this.deferredModuleInitializers.process(
+        this,
+        allFunctions,
+        (fn) => classDispatch.sites.forget(fn),
+      );
+      if (
+        initializerChanged &&
+        (initFunctions.length !== initLen ||
+          instanceFunctions.length !== instLen ||
+          this.liftedFns.length !== liftedBefore ||
+          this.implicitFns.length !== implicitBefore)
+      ) {
+        allFunctions = [
+          ...declared,
+          ...initFunctions,
+          ...instanceFunctions,
+          ...liftedSorted(),
+          ...implicitSorted(),
+        ];
+      }
+      const dispatchStarted = performance.now();
+      const dispatchChanged = classDispatch.process(this, allFunctions);
       classDynamicDispatchMs += performance.now() - dispatchStarted;
       // `x.constructor` helpers answer from the class graph, which the
       // bodies lowered since may have grown (class-instance-constructor.ts).
@@ -22571,12 +22648,20 @@ export class Lowerer {
       }
       return instances.get(name);
     };
+    const instEntryNameCache = new Map<string, string>();
     const recordQueuesInstance = (record: UnitRecord | undefined, name: string): boolean => {
       const entries = record?.tables["instantiationQueue"];
       if (entries === undefined) return false;
+      const simpleName = !name.includes('"') && !name.includes("\\");
       for (let i = 0; i < entries.length; i++) {
-        const parsed = JSON.parse(entries[i]!) as { name: string };
-        if (parsed.name === name) return true;
+        const entry = entries[i]!;
+        if (simpleName && !entry.includes(name)) continue;
+        let parsedName = instEntryNameCache.get(entry);
+        if (parsedName === undefined) {
+          parsedName = (JSON.parse(entry) as { name: string }).name;
+          instEntryNameCache.set(entry, parsedName);
+        }
+        if (parsedName === name) return true;
       }
       return false;
     };

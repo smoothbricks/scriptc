@@ -1,5 +1,6 @@
 import * as ts from "../ts7/adapter.js";
 import { everyStmtList } from "../../ir/traverse.js";
+import { unmarkFunctionUnshared } from "../../ir/unshare.js";
 import { VOID, type IrExpr, type IrFunction, type IrStmt, type IrType } from "../../ir/ir.js";
 import { locOf } from "../program.js";
 import { npmStaticPackageOfPath } from "../npm-static.js";
@@ -36,6 +37,10 @@ export class DeferredModuleInitializers {
   private readonly registryGlobals = new Set<string>();
   /** Every key ever deferred, pending or materialized. */
   private readonly deferredKeys = new Set<string>();
+  /** Module global IDs recorded in cached `FunctionScan`s so adding a new
+   * deferred key for an already-known global does not invalidate all scans. */
+  private readonly scannedGlobalIds = new Set<string>();
+  private scannedGlobalsCount = 0;
   /** The last scan of each function (scanOf). */
   private readonly scans = new Map<IrFunction, FunctionScan>();
   /** Append-only log of deferred entries added during root-wave for unit journaling. */
@@ -330,12 +335,30 @@ export class DeferredModuleInitializers {
     filled?: (fn: IrFunction) => void,
   ): boolean {
     if (this.pending.size === 0) return false;
-    // Scans keep only the reads of deferred bindings.
+    const globalsList = lowerer.globalsList;
+    const prevGlobalsCount = this.scannedGlobalsCount;
+    if (globalsList !== undefined) {
+      for (let i = prevGlobalsCount; i < globalsList.length; i++) {
+        this.scannedGlobalIds.add(globalsList[i]!.id);
+      }
+      this.scannedGlobalsCount = globalsList.length;
+    }
+    // Cached scans record every module-global read present in `scannedGlobalIds`
+    // at scan time; only invalidate if a newly deferred binding key was not
+    // among the globals already tracked when cached scans ran.
+    let mustClearScans = false;
     for (const key of this.pending.keys()) {
       if (this.deferredKeys.has(key)) continue;
       this.deferredKeys.add(key);
-      this.scans.clear();
+      if (!key.startsWith("class:") && !key.startsWith("prototype:")) {
+        const wasKnown = this.scannedGlobalIds.has(key);
+        if (!wasKnown) this.scannedGlobalIds.add(key);
+        if (this.scans.size > 0 && (!wasKnown || prevGlobalsCount !== this.scannedGlobalsCount)) {
+          mustClearScans = true;
+        }
+      }
     }
+    if (mustClearScans) this.scans.clear();
     // Class and prototype keys follow the classes IR types reach, and passes
     // change those inside statements they keep (a bag initializer gains a
     // prototype). While only bindings are pending, the scans of unchanged
@@ -347,7 +370,9 @@ export class DeferredModuleInitializers {
     const scans = functions.map((fn) => this.scanOf(lowerer, fn, bindingsOnly));
     const demanded = this.demanded(lowerer, functions, scans);
     if (CHECK_SCANS && bindingsOnly) {
-      const fresh = functions.map((fn) => scanFunction(lowerer, fn, this.deferredKeys));
+      const fresh = functions.map((fn) =>
+        scanFunction(lowerer, fn, this.deferredKeys, true),
+      );
       const expected = this.demanded(lowerer, functions, fresh);
       const blocks = (list: readonly FunctionScan[]): PlaceholderBlock[] =>
         list.flatMap((scan) => scan.placeholders.filter((block) => block.body.length === 0));
@@ -393,6 +418,7 @@ export class DeferredModuleInitializers {
         // These bodies changed inside unchanged statement lists.
         for (const fn of holders) {
           this.scans.delete(fn);
+          unmarkFunctionUnshared(fn);
           filled?.(fn);
         }
         // An inserted body can introduce a placeholder needed by another
@@ -479,7 +505,7 @@ export class DeferredModuleInitializers {
     ) {
       return cached;
     }
-    const scan = scanFunction(lowerer, fn, this.deferredKeys);
+    const scan = scanFunction(lowerer, fn, this.scannedGlobalIds, reuse);
     this.scans.set(fn, scan);
     return scan;
   }
@@ -523,13 +549,16 @@ function locationKey(loc: IrStmt["loc"]): string {
 function scanFunction(
   lowerer: Lowerer,
   fn: IrFunction,
-  deferred: ReadonlySet<string>,
+  trackedGlobals: ReadonlySet<string>,
+  bindingsOnly = false,
 ): FunctionScan {
   const signature: ScanEvent[] = [];
-  const typeEvents = typeScanner(lowerer, signature);
-  for (const param of fn.params) typeEvents(param.type);
-  typeEvents(fn.returnType);
-  const { body, placeholders } = scanStatements(fn.body, lowerer, deferred);
+  if (!bindingsOnly) {
+    const typeEvents = typeScanner(lowerer, signature);
+    for (const param of fn.params) typeEvents(param.type);
+    typeEvents(fn.returnType);
+  }
+  const { body, placeholders } = scanStatements(fn.body, lowerer, trackedGlobals, bindingsOnly);
   return {
     statements: fn.body,
     length: fn.body.length,
@@ -574,10 +603,12 @@ function scanStatements(
   statements: IrStmt[],
   lowerer?: Lowerer,
   deferred?: ReadonlySet<string>,
+  bindingsOnly = false,
 ): { body: ScanEvent[]; placeholders: PlaceholderBlock[] } {
   const body: ScanEvent[] = [];
   const placeholders: PlaceholderBlock[] = [];
-  const typeEvents = lowerer ? typeScanner(lowerer, body) : null;
+  const typeEvents = lowerer && !bindingsOnly ? typeScanner(lowerer, body) : null;
+  const trackReads = lowerer !== undefined && deferred !== undefined;
   const reads = new Set<string>();
   const observe = (id: string): void => {
     if (deferred!.has(id) && !reads.has(id)) {
@@ -588,15 +619,16 @@ function scanStatements(
   everyStmtList(statements, {
     stmt: (statement) => {
       if (statement.kind === "block" && statement.body.length === 0) placeholders.push(statement);
-      if (typeEvents !== null && statement.kind === "assign") observe(statement.localId);
+      if (trackReads && statement.kind === "assign") observe(statement.localId);
       return true;
     },
     expr: (expr) => {
-      if (typeEvents === null) return true;
-      typeEvents(expr.type);
+      if (!trackReads) return true;
+      if (typeEvents !== null) typeEvents(expr.type);
       if (observesBinding(expr)) observe(expr.localId);
       // Every call, as the helpers are visited from a stack in call order.
       if (
+        !bindingsOnly &&
         expr.kind === "call" &&
         CLASS_HELPER_PREFIXES.some((prefix) => expr.callee.startsWith(prefix))
       )

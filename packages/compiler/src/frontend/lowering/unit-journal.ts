@@ -27,6 +27,7 @@ import { InternalCompilerError } from "../../errors.js";
 import { decodeFunctionBinary, encodeFunctionStrings, functionDigest } from "../../ir/codec.js";
 import type { IrFunction } from "../../ir/ir.js";
 import { deserializeFunction, encodeFunction } from "../../ir/serialize.js";
+import { markFunctionUnshared } from "../../ir/unshare.js";
 import { invalidateTrackedPath } from "../input-tracker.js";
 
 /** A function as table entries hold it, or null when it does not encode.
@@ -37,7 +38,24 @@ export function encodeUnitFunction(fn: IrFunction): string | null {
 
 /** A function from its entry encoding (encodeUnitFunction). */
 export function decodeUnitFunction(text: string): IrFunction {
-  return deserializeFunction(text);
+  const fn = deserializeFunction(text);
+  markFunctionUnshared(fn);
+  return fn;
+}
+
+/** Fast prefix extraction of `fn.name` from an `encodeUnitFunction` JSON string
+ * (`{"name":"...",...}`) without deserializing the full IR body. Returns null
+ * if the prefix is not a plain unescaped name field (caller falls back to
+ * `decodeUnitFunction`). */
+function extractUnitFunctionName(text: string): string | null {
+  if (!text.startsWith('{"name":"')) return null;
+  const start = 9;
+  for (let i = start; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch === 0x5c /* \\ */) return null;
+    if (ch === 0x22 /* " */) return text.slice(start, i);
+  }
+  return null;
 }
 
 /** A unit's function as its record holds it: the binary IR encoding, or
@@ -61,9 +79,10 @@ export function encodeRecordFunction(fn: IrFunction): {
 
 /** A function from its record encoding (encodeRecordFunction). */
 export function decodeRecordFunction(fn: RecordFunction): IrFunction {
-  return typeof fn === "string"
-    ? decodeUnitFunction(fn)
-    : decodeFunctionBinary(Buffer.from(fn.buffer, fn.byteOffset, fn.byteLength));
+  if (typeof fn === "string") return decodeUnitFunction(fn);
+  const decoded = decodeFunctionBinary(Buffer.from(fn.buffer, fn.byteOffset, fn.byteLength));
+  markFunctionUnshared(decoded);
+  return decoded;
 }
 
 /** `record` as a JSON line, with a binary function in base64, marked when
@@ -663,6 +682,7 @@ export function lowerWaveRecorded(
   lines: string[] | null = null,
   reuse: WaveReuse | null = null,
   held: HeldTables | null = null,
+  prefetchedStored: ReadonlyMap<string, StoredRecord | null> | null = null,
 ): void {
   stats.waves++;
   const tables = host.tables;
@@ -670,7 +690,10 @@ export function lowerWaveRecorded(
   let started = 0;
   for (const name of wave) {
     started = performance.now();
-    let stored = reuse?.stored(name) ?? null;
+    let stored =
+      prefetchedStored !== null && prefetchedStored.has(name)
+        ? (prefetchedStored.get(name) ?? null)
+        : (reuse?.stored(name) ?? null);
     stats.storedMs += performance.now() - started;
     let pending: Readonly<Record<string, readonly string[]>> = {};
     if (stored !== null && reuse!.verify) {
@@ -1259,7 +1282,7 @@ export function functionTable(
     return lookup(key);
   };
   let lastEntries: readonly string[] | null = null;
-  let lastDecoded: IrFunction[] | null = null;
+  let lastDecoded: (IrFunction | null)[] | null = null;
   const encodedMemo = new Map<IrFunction, string | null>();
   const digestMemo = new Map<IrFunction, string | null>();
   const encodeCached = (fn: IrFunction): string | null => {
@@ -1296,9 +1319,20 @@ export function functionTable(
       return out;
     },
     agrees: (entries) => {
-      const decoded = new Array<IrFunction>(entries.length);
+      const decoded = new Array<IrFunction | null>(entries.length);
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i]!;
+        const quickName = extractUnitFunctionName(entry);
+        if (quickName !== null && has(quickName)) {
+          const index = indexOf(quickName);
+          if (index === undefined || encodeCached(functions[index]!) !== entry) {
+            lastEntries = null;
+            lastDecoded = null;
+            return false;
+          }
+          decoded[i] = null;
+          continue;
+        }
         const fn = decodeUnitFunction(entry);
         decoded[i] = fn;
         if (has(fn.name)) {
@@ -1314,14 +1348,24 @@ export function functionTable(
       lastDecoded = decoded;
       return true;
     },
-    holds: (entry) => has(decodeUnitFunction(entry).name),
+    holds: (entry) => has(extractUnitFunctionName(entry) ?? decodeUnitFunction(entry).name),
     apply: (entries) => {
       const cached = entries === lastEntries ? lastDecoded : null;
       lastEntries = null;
       lastDecoded = null;
       for (let i = 0; i < entries.length; i++) {
-        const fn = cached !== null ? cached[i]! : decodeUnitFunction(entries[i]!);
-        if (!has(fn.name)) functions.push(fn);
+        const entry = entries[i]!;
+        const pre = cached !== null ? cached[i] : undefined;
+        if (pre === null) {
+          const quickName = extractUnitFunctionName(entry);
+          if (quickName !== null && has(quickName)) continue;
+        }
+        const fn = pre !== undefined && pre !== null ? pre : decodeUnitFunction(entry);
+        if (!has(fn.name)) {
+          markFunctionUnshared(fn);
+          encodedMemo.set(fn, entry);
+          functions.push(fn);
+        }
       }
       changed();
     },
