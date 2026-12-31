@@ -621,7 +621,8 @@ function shardModule(
       }
     }
   }
-  const shardGlobals: GlobalDef[][] = Array.from({ length: chunks.length }, () => []);
+  const shardGlobals: GlobalDef[][] = [];
+  for (let i = 0; i < chunks.length; i++) shardGlobals.push([]);
   const globalsInGlobalShard: GlobalDef[] = [];
   for (let gi = 0; gi < globals.length; gi++) {
     const o = owner[gi]!;
