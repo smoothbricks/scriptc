@@ -31,9 +31,7 @@ import {
   mangleVtInstance,
 } from "../mangle.js";
 import {
-  type IrFunction,
   type IrGlobal,
-  type IrModule,
   type IrNodeIslandModules,
   type IrStmt,
   type IrType,
