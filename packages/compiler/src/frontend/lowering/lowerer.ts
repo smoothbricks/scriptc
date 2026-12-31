@@ -430,6 +430,7 @@ import {
   encodeFrontFacts,
   fileSurfaceDigest,
   fileTextDigest,
+  isZeroImporterLeafModule,
   replayFrontFactsGlobalState,
   restorePreScansState,
   type FrontFactsFileEntry,
@@ -6728,6 +6729,7 @@ export class Lowerer {
    * the one way %main's single init call is not the entry's only one, so a
    * failed entry evaluation must stay retryable. */
   readonly entryReachedByProgram: boolean;
+  readonly moduleEdges: ReadonlyMap<ts.SourceFile, readonly CycleEdge[]> | undefined;
   /** LIBRARY mode (LowerOptions.libRoots): the embedder calls the init entry
    * once per instance, so a failed initializer is not retried here. */
   libraryBuild = false;
@@ -8662,6 +8664,7 @@ export class Lowerer {
     // load's module edges, and the library-mode setting that turns the retry
     // wrapper off: both fixed before any unit lowers.
     "entryReachedByProgram",
+    "moduleEdges",
     "libraryBuild",
     "ffiBindingSymbols",
     "ffiErrorSymbols",
@@ -9997,6 +10000,7 @@ export class Lowerer {
     this.ffiErrorSymbols = mode.ffiErrorSymbols ?? null;
     this.ffiImports = mode.ffiImports ?? [];
     this.forkTargets = mode.forkTargets ?? [];
+    this.moduleEdges = mode.moduleEdges;
     this.entryReachedByProgram = [...(mode.moduleEdges?.values() ?? [])].some((edges) =>
       edges.some((edge) => edge.dep.fileName === entry.fileName),
     );
@@ -20266,6 +20270,7 @@ export class Lowerer {
       : "";
     const dirtyParts: FileParts[] = [];
     const dirtyFileSet = new Set<string>();
+    const dirtyLeafFiles = new Set<string>();
     let canScopePrefetch = false;
     if (frontFactsEligible) {
       const suppliedDigests = this.program.fileDigests;
@@ -20309,14 +20314,24 @@ export class Lowerer {
           let surfaceOk = true;
           for (const fp of dirtyParts) {
             const prevEntry = prevByPath.get(fp.sf.fileName);
-            if (
-              prevEntry === undefined ||
-              fileSurfaceDigest(fp.sf) !== prevEntry.surfaceDigest
-            ) {
+            if (prevEntry === undefined) {
               surfaceOk = false;
               frontStats.mode = "surface-miss";
               frontStats.reason = `surface:${fp.sf.fileName}`;
               break;
+            }
+            if (fileSurfaceDigest(fp.sf) !== prevEntry.surfaceDigest) {
+              if (
+                !this.libraryBuild &&
+                isZeroImporterLeafModule(fp.sf, parts, this.moduleEdges, this.program)
+              ) {
+                dirtyLeafFiles.add(fp.sf.fileName);
+              } else {
+                surfaceOk = false;
+                frontStats.mode = "surface-miss";
+                frontStats.reason = `surface:${fp.sf.fileName}`;
+                break;
+              }
             }
           }
           if (surfaceOk) {
@@ -20324,6 +20339,7 @@ export class Lowerer {
               prevFrontFacts,
               dirtyParts.map((fp) => fp.sf),
               dirtyFileSet,
+              dirtyLeafFiles,
             );
             if (preReason === null) {
               canScopePrefetch = true;
@@ -20481,6 +20497,8 @@ export class Lowerer {
           preHeaderDigest,
           this.nodeIslandsReuseKey(),
           this.define !== undefined ? changesEnvironmentByComputedName(this) : null,
+          this.shapes.shapes,
+          this.unions.unions,
         );
         if (
           canScopePrefetch &&
@@ -20495,6 +20513,7 @@ export class Lowerer {
             frontDeclIndex,
             parts,
             dirtyFileSet,
+            dirtyLeafFiles,
           );
           if (seed === null) {
             restorePreScansState(this, frontPreScans);
@@ -20550,6 +20569,7 @@ export class Lowerer {
                       dirtyFileSet,
                       dirtyExtensions,
                       dirtyCapture,
+                      dirtyLeafFiles,
                     );
               if (postReason === null) {
                 scannedFiles = new Set(dirtyParts.map((fp) => fp.sf));
@@ -22083,6 +22103,13 @@ export class Lowerer {
         for (const fp of parts) {
           const prevEntry = prevByPath.get(fp.sf.fileName);
           if (prevEntry === undefined) continue;
+          // Zero-importer leaf files that bypassed surfaceDigest/ownPostScanDigest
+          // keep their baseline snapshot entry untouched so subsequent builds
+          // re-scan them rather than replaying stale own-file scan deltas.
+          if (dirtyLeafFiles.has(fp.sf.fileName)) {
+            updatedFiles.push(prevEntry);
+            continue;
+          }
           const nowText = fileTextDigests.get(fp.sf.fileName) ?? prevEntry.textDigest;
           updatedFiles.push(
             nowText === prevEntry.textDigest ? prevEntry : { ...prevEntry, textDigest: nowText },

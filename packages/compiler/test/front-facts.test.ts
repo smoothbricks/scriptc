@@ -663,3 +663,68 @@ test("adding and removing files invalidates front-facts-v1 and prunes stale entr
     await ws.dispose();
   }
 });
+
+test("zero-export leaf entry file top-level edits stay scoped with byte-identical IR", async () => {
+  const ws = await FrontFactsWorkspace.create({
+    "lib.ts": [
+      "export function compute(x: number): number {",
+      "  return x * 3 + 1;",
+      "}",
+      "export function greet(name: string): string {",
+      '  return "hi " + name;',
+      "}",
+      "",
+    ].join("\n"),
+    "helper.ts": [
+      'import { compute } from "./lib.js";',
+      "export function runHelper(n: number): number {",
+      "  let acc = 0;",
+      "  for (let i = 0; i < n; i++) acc += compute(i);",
+      "  return acc;",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { greet } from "./lib.js";',
+      'import { runHelper } from "./helper.js";',
+      "function localBanner(tag: string) {",
+      '  return "[" + tag + "] " + greet("world");',
+      "}",
+      'const label = localBanner("v1");',
+      "console.log(label, runHelper(4));",
+      "",
+    ].join("\n"),
+  });
+  try {
+    await ws.buildReuseOnly();
+    await ws.buildReuseOnly();
+
+    // Edit top-level statements AND unannotated local function in zero-export leaf main.ts:
+    // previously hit surface-miss; must stay mode="scoped" scanning only 1 file with byte-identical IR!
+    await ws.edit(
+      "main.ts",
+      'const label = localBanner("v1");\nconsole.log(label, runHelper(4));',
+      'const label = localBanner("v2");\nconst extra = runHelper(5) + 10;\nconsole.log(label, extra);',
+    );
+    const leafEdit = await ws.buildInspectAndVerify();
+    expect(leafEdit.stats.mode).toBe("scoped");
+    expect(leafEdit.stats.dirtyFiles).toBe(1);
+    expect(leafEdit.stats.scannedFiles).toBe(1);
+    expect(leafEdit.verifyStats.mode).toBe("scoped");
+    expect(leafEdit.verifyStats.verified).toBe(true);
+
+    // Second edit to leaf file still stays scoped and byte-identical.
+    await ws.edit("main.ts", 'return "[" + tag + "] " + greet("world");', 'return "<" + tag + "> " + greet("leaf");');
+    const leafEdit2 = await ws.buildInspectAndVerify();
+    expect(leafEdit2.stats.mode).toBe("scoped");
+    expect(leafEdit2.stats.dirtyFiles).toBe(1);
+    expect(leafEdit2.stats.scannedFiles).toBe(1);
+
+    // Adding an export turns main.ts into a non-leaf module -> must fall back via surface-miss.
+    await ws.edit("main.ts", "const extra = runHelper(5) + 10;", "export const extra = runHelper(5) + 10;");
+    const exportedEdit = await ws.buildInspectAndVerify();
+    expect(exportedEdit.stats.mode).toBe("surface-miss");
+  } finally {
+    await ws.dispose();
+  }
+});

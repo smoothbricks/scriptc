@@ -61,6 +61,7 @@ import { IrReader, IrWriter } from "../../ir/codec.js";
 import { IR_CODEC_LAYOUT, decodeIrType, encodeIrType } from "../../ir/codec.generated.js";
 import { IR_VERSION } from "../../ir/serialize.js";
 import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
+import { resolveImport, type CycleEdge } from "../program.js";
 import type { FnSig } from "./call-signatures.js";
 import type { ClassInfo, ClassMethodSignature } from "./lower-classes.js";
 import type { FileParts } from "./lower-modules.js";
@@ -684,6 +685,97 @@ export function fileSurfaceDigest(sf: ts.SourceFile): string {
   return hash.digest("hex");
 }
 
+const LEAF_IMPORT_CALL_KINDS = new Set<ts.SyntaxKind>([ts.SyntaxKind.CallExpression]);
+
+/** Whether `sf` is a zero-export, non-ambient ES module whose top-level scope
+ * is isolated from every other file in the program (pure-AST, zero checker RPCs). */
+export function isZeroExportModule(sf: ts.SourceFile): boolean {
+  if (sf.isDeclarationFile) return false;
+  if (sf.text.includes("module.exports") || sf.text.includes("exports.")) return false;
+  let isModule = false;
+  for (const stmt of sf.statements.nodes) {
+    if (ts.isImportDeclaration(stmt) || ts.isImportEqualsDeclaration(stmt)) {
+      isModule = true;
+      continue;
+    }
+    if (ts.isExportDeclaration(stmt)) {
+      if (
+        stmt.moduleSpecifier === undefined &&
+        stmt.exportClause !== undefined &&
+        ts.isNamedExports(stmt.exportClause) &&
+        stmt.exportClause.elements.nodes.length === 0
+      ) {
+        isModule = true;
+        continue;
+      }
+      return false;
+    }
+    if (ts.isExportAssignment(stmt) || ts.isModuleDeclaration(stmt)) return false;
+    const mods = ts.canHaveModifiers(stmt) ? ts.getModifiers(stmt) : undefined;
+    if (mods !== undefined) {
+      for (const m of mods) {
+        if (m.kind === ts.SyntaxKind.ExportKeyword || m.kind === ts.SyntaxKind.DeclareKeyword) {
+          return false;
+        }
+      }
+    }
+  }
+  return isModule;
+}
+
+/** Whether `sf` has zero exports and zero importers across `parts` (checking
+ * both static/require `moduleEdges` and any dynamic `import(...)` in other
+ * files). Edits to a leaf module's own top-level statements cannot change any
+ * other file's types during `collect` or `scans`; outbound cross-file effects
+ * and post-collection shape/union tables remain verified in full. */
+export function isZeroImporterLeafModule(
+  sf: ts.SourceFile,
+  parts: readonly FileParts[],
+  moduleEdges: ReadonlyMap<ts.SourceFile, readonly CycleEdge[]> | undefined,
+  program: ts.Program,
+): boolean {
+  if (moduleEdges === undefined) return false;
+  if (!isZeroExportModule(sf)) return false;
+  const targetPath = sf.fileName;
+  for (const [from, list] of moduleEdges) {
+    if (from.fileName === targetPath) continue;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i]!.dep.fileName === targetPath) return false;
+    }
+  }
+  for (let i = 0; i < parts.length; i++) {
+    const other = parts[i]!.sf;
+    if (other.fileName === targetPath) continue;
+    if (!other.text.includes("import(")) continue;
+    let mayImport = false;
+    ts.walkPreorder(
+      other,
+      (node) => {
+        if (mayImport) return "stop";
+        if (
+          ts.isCallExpression(node) &&
+          node.expression.kind === ts.SyntaxKind.ImportKeyword
+        ) {
+          const arg = node.arguments.nodes[0];
+          if (arg === undefined || !ts.isStringLiteralLike(arg)) {
+            mayImport = true;
+            return "stop";
+          }
+          const dep = resolveImport(program, other, arg.text);
+          if (dep !== null && dep.fileName === targetPath) {
+            mayImport = true;
+            return "stop";
+          }
+        }
+        return undefined;
+      },
+      LEAF_IMPORT_CALL_KINDS,
+    );
+    if (mayImport) return false;
+  }
+  return true;
+}
+
 const OWNERSHIP_EXPOSURE_KINDS = new Set<ts.SyntaxKind>([
   ts.SyntaxKind.SpreadAssignment,
   ts.SyntaxKind.ForInStatement,
@@ -814,18 +906,46 @@ export function computePreHeaderDigest(
   return hash.digest("hex");
 }
 
-/** Computes the post-collection header digest (includes `nodeIslandsKey` and
- * `computedEnvironmentWrite`). */
+/** Computes the post-collection header digest (includes `nodeIslandsKey`,
+ * `computedEnvironmentWrite`, and the post-`collectProgram` shape/union tables
+ * so any leaf-module edit that alters pre-`scans` shape or union IDs falls back
+ * cleanly). */
 export function computePostHeaderDigest(
   preHeaderDigest: string,
   nodeIslandsKey: string,
   computedEnvironmentWrite: boolean | null,
+  shapes?: readonly IrRecordShape[],
+  unions?: readonly IrUnionDef[],
 ): string {
   const hash = createHash("sha256");
   hash.update(preHeaderDigest);
   hash.update(`\nislands=${nodeIslandsKey}\n`);
   if (computedEnvironmentWrite !== null) {
     hash.update(`computedEnv=${computedEnvironmentWrite ? "1" : "0"}\n`);
+  }
+  if (shapes !== undefined) {
+    hash.update(`shapes=${shapes.length}\n`);
+    for (let i = 0; i < shapes.length; i++) {
+      const s = shapes[i]!;
+      hash.update(`${s.id}:`);
+      for (let j = 0; j < s.fields.length; j++) {
+        const f = s.fields[j]!;
+        hash.update(`${f.name}=${typeKey(f.type)},`);
+      }
+      if (s.tuple) hash.update("T");
+      if (s.indexValue !== undefined) hash.update(`I=${typeKey(s.indexValue)}`);
+      if (s.declaredOrder !== undefined) hash.update(`O=${s.declaredOrder.join(",")}`);
+      hash.update("\n");
+    }
+  }
+  if (unions !== undefined) {
+    hash.update(`unions=${unions.length}\n`);
+    for (let i = 0; i < unions.length; i++) {
+      const u = unions[i]!;
+      hash.update(`${u.id}:`);
+      for (let j = 0; j < u.arms.length; j++) hash.update(`${typeKey(u.arms[j]!)},`);
+      hash.update("\n");
+    }
   }
   return hash.digest("hex");
 }
@@ -1302,6 +1422,7 @@ export function replayFrontFactsGlobalState(
   declIndex: FrontDeclIndex,
   allParts: readonly FileParts[],
   dirtyFileSet: ReadonlySet<string>,
+  dirtyLeafFiles?: ReadonlySet<string>,
 ): RuntimeOptionalScanSeed | null {
   // 1. Replay interned unions & shapes (verifying exact IDs)
   for (const u of snapshot.internedUnions) {
@@ -1462,7 +1583,9 @@ export function replayFrontFactsGlobalState(
   const optionalParams = new Map<ts.Symbol, Set<number>>();
   for (const item of w.optionalParamFnKeys) {
     // Include ALL optionalParams (even for functions declared in dirty files,
-    // since an unchanged caller in U may have passed an optional arg into D!).
+    // since an unchanged caller in U may have passed an optional arg into D!),
+    // except for zero-importer leaf files which no unchanged file can call.
+    if (dirtyLeafFiles?.has(item.file) === true) continue;
     const sym = declIndex.keyToSym.get(item.declKey);
     if (sym === undefined) return null;
     optionalParams.set(sym, new Set(item.indices));
@@ -1544,6 +1667,7 @@ export function checkDirtyPreScanSafety(
   prev: FrontFactsSnapshot,
   dirtyFiles: readonly ts.SourceFile[],
   dirtyFileSet: ReadonlySet<string>,
+  dirtyLeafFiles?: ReadonlySet<string>,
 ): string | null {
   const prevByPath = new Map<string, FrontFactsFileEntry>();
   for (const f of prev.files) prevByPath.set(f.path, f);
@@ -1590,9 +1714,11 @@ export function checkDirtyPreScanSafety(
         return `ownership-exposure:${path}`;
       }
     }
-    const nowRegex = fileRegexCaptureDigest(sf);
-    if (nowRegex !== prevEntry.regexCaptureExportDigest) {
-      return `regex-capture:${path}`;
+    if (dirtyLeafFiles?.has(path) !== true) {
+      const nowRegex = fileRegexCaptureDigest(sf);
+      if (nowRegex !== prevEntry.regexCaptureExportDigest) {
+        return `regex-capture:${path}`;
+      }
     }
   }
   return null;
@@ -1609,6 +1735,7 @@ export function checkDirtyPostScanSafety(
   dirtyFileSet: ReadonlySet<string>,
   dirtyShapeExtensions: readonly FrontFactsShapeExtension[],
   capture: RuntimeOptionalScanCapture,
+  dirtyLeafFiles?: ReadonlySet<string>,
 ): string | null {
   if (capture.nanCodedExternalInteraction) return "dirty-nan-coded-external";
   if (capture.recordFlowExternalInteraction) return "dirty-record-flow-external";
@@ -1675,9 +1802,11 @@ export function checkDirtyPostScanSafety(
     if (nowOutbound !== prevEntry.outboundCrossFileDigest) {
       return `outbound-changed:${path}`;
     }
-    const nowOwn = dirtyExtracted.ownPostScanDigests.get(path) ?? "";
-    if (nowOwn !== prevEntry.ownPostScanDigest) {
-      return `own-post-scan-changed:${path}`;
+    if (dirtyLeafFiles?.has(path) !== true) {
+      const nowOwn = dirtyExtracted.ownPostScanDigests.get(path) ?? "";
+      if (nowOwn !== prevEntry.ownPostScanDigest) {
+        return `own-post-scan-changed:${path}`;
+      }
     }
   }
 
