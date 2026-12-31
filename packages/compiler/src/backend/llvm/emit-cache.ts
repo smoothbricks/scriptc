@@ -2193,9 +2193,9 @@ export function emitFunctionsWithCache(
   // file and cacheability so every `mergeChunk` replays in exact `mod.functions` order.
   const runs: ContiguousRun[] = [];
   for (let i = 0; i < functions.length;) {
-    const key = fnKeys[i]!;
+    const key = fnKeys[i];
     const fileKey = functions[i]!.loc.file;
-    if (key === null) {
+    if (key === null || key === undefined) {
       runs.push({ fileKey, start: i, end: i + 1, cacheable: false, combinedKeyHex: "" });
       i++;
       continue;

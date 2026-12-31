@@ -4800,7 +4800,8 @@ function narrowSlotRanges(
       }
       let acc: IntegerRange | null | undefined = undefined;
       for (const writerName of writers) {
-        const range = writesByFunction.get(writerName)!.get(key)!;
+        const range = writesByFunction.get(writerName)?.get(key);
+        if (range === undefined) continue;
         acc = acc === undefined ? range : joinRanges(acc, range);
         if (acc === null) break;
       }
