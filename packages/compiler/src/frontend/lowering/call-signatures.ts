@@ -1661,8 +1661,7 @@ function appendArgumentsParameter(
       ts.isFunctionExpression(node) ||
       ts.isFunctionDeclaration(node) ||
       ts.isMethodDeclaration(node)
-    ) ||
-    !bodyReadsArguments(node)
+    )
   )
     return;
   const typed = !isJsSourceFile(ts.getSourceFileOfNode(node));
@@ -1685,6 +1684,7 @@ function appendArgumentsParameter(
   // second trailing array is appended: the variadic value's ABI the
   // checked-dynamic layer fills carries one.
   if (shapes.some((s) => s.mode === "dynRest")) return;
+  if (!bodyReadsArguments(node)) return;
   // The array is a copy of the call's arguments, so a sloppy-mode function
   // whose `arguments` would alias its parameters keeps the refusal, typed
   // or not.

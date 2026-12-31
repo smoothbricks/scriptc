@@ -956,12 +956,12 @@ test("transitive generic calls (generic calling generic) record, replay, and inv
     expect(applied).toContain(outerInst!);
     expect(applied).toContain(innerInst!);
 
-    // Editing inner generic invalidates inner, outer, and consumer (consumer
-    // must re-lower because its transitive generic closure changed), while
-    // keeping unrelated units cached.
+    // Editing inner generic invalidates inner and outer generic instances while
+    // keeping hydratable caller `runConsumer` and unrelated units cached (with
+    // byte-identical IR verified against a cold build).
     await workspace.edit("inner.ts", "return { item: x };", "const item = x;\n  return { item };");
     const afterInnerEdit = await workspace.build();
-    expect(has(afterInnerEdit, "runConsumer")).toBe(false);
+    expect(has(afterInnerEdit, "runConsumer")).toBe(true);
     expect(afterInnerEdit).not.toContain(outerInst!);
     expect(afterInnerEdit).not.toContain(innerInst!);
     expect(has(afterInnerEdit, "unrelated")).toBe(true);

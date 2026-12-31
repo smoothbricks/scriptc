@@ -8129,6 +8129,7 @@ export class Lowerer {
           for (let i = 0; i < entries.length; i++) {
             const req = parseReq(entries[i]!);
             if (req.bindings === undefined) return false;
+            if (req.hydratable === true) continue;
             if (hasQueued(req.name) || visited.has(req.name)) continue;
             const info = this.genericInfoByQualified(req.generic);
             if (info === undefined) return false;
@@ -8395,7 +8396,6 @@ export class Lowerer {
       checkedTable("observedInstalledMembers", () => this.observedInstalledMembers.size),
       checkedTable("replacedSymbolMethods", () => this.replacedSymbolMethods.size),
       checkedTable("openInterfaceMethodContracts", () => this.openInterfaceMethodContracts.size),
-      checkedTable("protocolOwnedBindings", () => this.protocolOwnedBindings.size),
       checkedTable("receiverFreeCallbackFields", () => this.receiverFreeCallbackFields.size),
       checkedTable("reprototypedClasses", () => this.reprototypedClasses.decls.size),
       checkedTable("virtualJsMethods", () => this.virtualJsMethods.size),
@@ -8439,7 +8439,7 @@ export class Lowerer {
       checkedTable("threadSlotKeys", () => this.threadSlotKeys.size),
       checkedTable("recordMethodCalls", () => this.recordMethodCalls.length),
       checkedTable("recordSourceDeletes", () => this.recordSourceDeletes.length),
-      checkedTable("objectMethodNames", () => this.objectMethodNames.size),
+      mapTable("objectMethodNames", this.objectMethodNames),
       checkedTable("heldFunctionNames", () => this.heldFunctionNames.size),
       checkedTable("forkTargetIdByPath", () => this.forkTargetIdByPath.size),
       checkedTable("nsBlocks", () => this.nsBlocks.size),
@@ -8508,11 +8508,9 @@ export class Lowerer {
       checkedTable("collectingClassDeclarations", () => this.collectingClassDeclarations.size),
       checkedTable("genericClassInstances", () => this.genericClassInstances.length),
       checkedTable("mainPrelude", () => this.mainPrelude.length),
-      checkedTable("structuralFnInfos", () => this.structuralFnInfos.size),
       checkedTable("preservedLayoutTypes", () => this.preservedLayoutTypes.size),
       checkedTable("dynStatCalls", () => this.dynStatCalls.size),
       checkedTable("dynPromptReads", () => this.dynPromptReads.size),
-      checkedTable("boundAliasInstances", () => this.boundAliasInstances.size),
       checkedTable("pinnedTypeParams", () => this.pinnedTypeParams.length),
       checkedTable("castGlobalAliases", () => this.castGlobalAliases.size),
       checkedTable("methodAccessSites", () => this.methodAccessSites.size),
@@ -8583,6 +8581,10 @@ export class Lowerer {
     "implicitFnsLast",
     "genericInfoByName",
     "genericInfoIndexSig",
+    // Pure deterministic memoization caches with zero cross-unit mutation side effects.
+    "protocolOwnedBindings",
+    "structuralFnInfos",
+    "boundAliasInstances",
     // Intra-expression tag of freshly lowered builtin collection iterator
     // calls (keyed by the unit's own IrExpr objects; never read across units).
     "builtinCollectionIteratorCalls",
@@ -21143,12 +21145,37 @@ export class Lowerer {
     let instLowered = 0;
     let clsInstLowered = 0;
     let specLowered = 0;
+    const clearBoundAliasInstances = (
+      tsBindings: Map<ts.Symbol, ts.Type> | null | undefined,
+    ): void => {
+      if (tsBindings === null || tsBindings === undefined || this.boundAliasInstances.size === 0)
+        return;
+      for (const [key, entries] of this.boundAliasInstances) {
+        let write = 0;
+        for (let i = 0; i < entries.length; i++) {
+          if (entries[i]!.tsBindings !== tsBindings) {
+            entries[write++] = entries[i]!;
+          }
+        }
+        if (write === 0) this.boundAliasInstances.delete(key);
+        else if (write < entries.length) entries.length = write;
+      }
+    };
     const drainInstances = (): void => {
+      let instHeld: HeldTables | null =
+        host !== null && recorded !== null && instLowered < this.instantiationQueue.length
+          ? new HeldTables(host.tables, recorded)
+          : null;
+      const verifyingInst = reuse !== null && reuse.records && unitReuseVerify();
       while (
         instLowered < this.instantiationQueue.length ||
         clsInstLowered < this.genericClassInstances.length ||
         specLowered < this.emitSpecQueue.length
       ) {
+        if (clsInstLowered < this.genericClassInstances.length && instHeld !== null) {
+          instHeld.check();
+          instHeld = null;
+        }
         while (clsInstLowered < this.genericClassInstances.length) {
           const waveEnd = this.genericClassInstances.length;
           const clsWave = this.genericClassInstances.slice(clsInstLowered, waveEnd);
@@ -21178,11 +21205,9 @@ export class Lowerer {
             relieveHeapPressure();
           }
         }
-        const instHeld =
-          host !== null && recorded !== null && instLowered < this.instantiationQueue.length
-            ? new HeldTables(host.tables, recorded)
-            : null;
-        const verifyingInst = reuse !== null && reuse.records && unitReuseVerify();
+        if (instHeld === null && host !== null && recorded !== null && instLowered < this.instantiationQueue.length) {
+          instHeld = new HeldTables(host.tables, recorded);
+        }
         while (instLowered < this.instantiationQueue.length) {
           const waveEnd = this.instantiationQueue.length;
           const isInstCacheable = (info: GenericFnInfo, inst: GenericInstance): boolean =>
@@ -21305,6 +21330,9 @@ export class Lowerer {
                 store: () => {},
                 statementCounts: host.statementCounts,
                 resolves: host.resolves,
+                ...(host.transactionTable !== undefined
+                  ? { transactionTable: host.transactionTable }
+                  : {}),
                 ...(host.applyTransactions !== undefined
                   ? { applyTransactions: host.applyTransactions }
                   : {}),
@@ -21464,10 +21492,13 @@ export class Lowerer {
             }
           }
         }
-        instHeld?.check();
         // Emit-override specialization bodies fire edges of their own
         // (the super-forward chain, closures, generic calls) — lower them
         // exactly like generic instances.
+        if (specLowered < this.emitSpecQueue.length && instHeld !== null) {
+          instHeld.check();
+          instHeld = null;
+        }
         while (specLowered < this.emitSpecQueue.length) {
           const waveEnd = this.emitSpecQueue.length;
           // A wave's specializations lower by class and event, not in the
@@ -21506,6 +21537,13 @@ export class Lowerer {
               if (!(e instanceof PoisonError)) throw e;
             }
           }
+        }
+      }
+      instHeld?.check();
+      if (this.boundAliasInstances.size > 0 && this.typeParamTsBindings === null) {
+        for (let i = 0; i < instLowered; i++) {
+          const tsBindings = this.instantiationQueue[i]!.inst.tsBindings;
+          if (tsBindings !== undefined) clearBoundAliasInstances(tsBindings);
         }
       }
     };
@@ -21821,6 +21859,9 @@ export class Lowerer {
           store: () => {},
           statementCounts: host.statementCounts,
           resolves: host.resolves,
+          ...(host.transactionTable !== undefined
+            ? { transactionTable: host.transactionTable }
+            : {}),
           ...(host.applyTransactions !== undefined
             ? { applyTransactions: host.applyTransactions }
             : {}),
@@ -22823,6 +22864,7 @@ export class Lowerer {
             return true;
         }
       },
+      transactionTable: "instantiationQueue",
       applyTransactions: (_record, before) => {
         if (storedGenericInstance === undefined || instTableIndex < 0) return [];
         const instBefore = before[instTableIndex]!;

@@ -24,7 +24,7 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { InternalCompilerError } from "../../errors.js";
-import { decodeFunctionBinary, encodeFunctionStrings, functionDigest } from "../../ir/codec.js";
+import { decodeFunctionBinary, encodeFunctionStrings } from "../../ir/codec.js";
 import type { IrFunction } from "../../ir/ir.js";
 import { deserializeFunction, encodeFunction } from "../../ir/serialize.js";
 import { markFunctionUnshared } from "../../ir/unshare.js";
@@ -356,6 +356,9 @@ export interface WaveHost {
   /** Whether `event` names something this process holds (or `record` is
    * about to add). */
   resolves(event: JournalEvent, record?: UnitRecord): boolean;
+  /** When set, `applyTransactions` is only consulted (and table sizes
+   * snapshotted) for records whose `record.tables` contains this table name. */
+  readonly transactionTable?: string;
   /** Optional transactional hook run after `record.tables` have been applied
    * and before `keep`: resolves and applies any transitive cached generic
    * instance records demanded by `record`. Returning non-empty reasons
@@ -843,13 +846,15 @@ export function applyRecord(
   const reasons = recordApplies(host, record);
   if (reasons.length > 0) return reasons;
   const idx = tableIndexOf(host.tables);
-  const before =
-    host.applyTransactions !== undefined ? host.tables.map((table) => table.size()) : null;
+  const runTransactions =
+    host.applyTransactions !== undefined &&
+    (host.transactionTable === undefined || record.tables[host.transactionTable] !== undefined);
+  const before = runTransactions ? host.tables.map((table) => table.size()) : null;
   for (const [name, entries] of Object.entries(record.tables)) {
     idx.byName.get(name)!.apply!(entries);
   }
-  if (host.applyTransactions !== undefined && before !== null) {
-    const txReasons = host.applyTransactions(record, before, host.tables);
+  if (runTransactions && before !== null) {
+    const txReasons = host.applyTransactions!(record, before, host.tables);
     if (txReasons.length > 0) {
       for (let i = host.tables.length - 1; i >= 0; i--) {
         const table = host.tables[i]!;
@@ -1377,22 +1382,77 @@ export function functionTable(
       }
       changed();
     },
-    // Held functions are their content digests (heldFunction).
+    // Held functions reuse `digestCached(fn)` + O(1) structural header snapshots
+    // instead of re-encoding and hashing every lifted/implicit function on every wave.
     contents: () => {
-      const texts: (string | null)[] = [];
+      interface HeldFnSnap {
+        fn: IrFunction;
+        digest: string | null;
+        body: readonly unknown[];
+        bodyLen: number;
+        localsLen: number;
+        paramsLen: number;
+        returnType: IrFunction["returnType"];
+      }
+      const snaps: HeldFnSnap[] = [];
       const indexes = new Map<string, number>();
-      const differs = (index: number): boolean =>
-        index < functions.length && heldFunction(functions[index]!) !== texts[index];
+      const verifyDeep = process.env["SCRIPTC_INCR_VERIFY"] === "1";
+      const freshDigest = (fn: IrFunction): string | null => {
+        const text = encodeUnitFunction(fn);
+        return text === null ? null : contentDigest(text);
+      };
+      const captureSnap = (fn: IrFunction, forceFresh: boolean): HeldFnSnap => {
+        let digest: string | null;
+        if (forceFresh) {
+          encodedMemo.delete(fn);
+          digestMemo.delete(fn);
+          digest = digestCached(fn);
+        } else if (verifyDeep) {
+          digest = freshDigest(fn);
+        } else {
+          digest = digestCached(fn);
+        }
+        return {
+          fn,
+          digest,
+          body: fn.body,
+          bodyLen: fn.body.length,
+          localsLen: fn.locals.length,
+          paramsLen: fn.params.length,
+          returnType: fn.returnType,
+        };
+      };
+      const differs = (index: number): boolean => {
+        if (index >= functions.length) return false;
+        const fn = functions[index]!;
+        const snap = snaps[index]!;
+        if (
+          fn !== snap.fn ||
+          fn.body !== snap.body ||
+          fn.body.length !== snap.bodyLen ||
+          fn.locals.length !== snap.localsLen ||
+          fn.params.length !== snap.paramsLen ||
+          fn.returnType !== snap.returnType
+        ) {
+          encodedMemo.delete(fn);
+          digestMemo.delete(fn);
+          return digestCached(fn) !== snap.digest;
+        }
+        if (verifyDeep) {
+          return freshDigest(fn) !== snap.digest;
+        }
+        return false;
+      };
       const held: HeldContents = {
         extend: () => {
-          for (let index = texts.length; index < functions.length; index++) {
+          for (let index = snaps.length; index < functions.length; index++) {
             const fn = functions[index]!;
-            texts.push(heldFunction(fn));
+            snaps.push(captureSnap(fn, false));
             indexes.set(fn.name, index);
           }
         },
         changed: () => {
-          for (let index = 0; index < texts.length; index++)
+          for (let index = 0; index < snaps.length; index++)
             if (differs(index)) return functions[index]!.name;
           return null;
         },
@@ -1406,8 +1466,9 @@ export function functionTable(
         refresh: (keys) => {
           for (const key of keys) {
             const index = indexes.get(key);
-            if (index !== undefined && index < functions.length)
-              texts[index] = heldFunction(functions[index]!);
+            if (index !== undefined && index < functions.length) {
+              snaps[index] = captureSnap(functions[index]!, true);
+            }
           }
         },
       };
@@ -1415,17 +1476,6 @@ export function functionTable(
       return held;
     },
   };
-}
-
-/** The content a function table holds of `fn` (HeldContents): its digest
- * (functionDigest), or its entry encoding when the binary encoder cannot
- * write it. */
-function heldFunction(fn: IrFunction): string | null {
-  try {
-    return functionDigest(fn);
-  } catch {
-    return encodeUnitFunction(fn);
-  }
 }
 
 /** A table whose growth leaves the unit without a record. */

@@ -512,9 +512,16 @@ export class ShapeRegistry {
   /** Monotonic per-shape mutation counter so `journalTable().digest` can
    * cache shape content digests across thousands of reused units. */
   private readonly shapeVersions = new Map<string, number>();
+  /** Monotonic per-shape in-place content mutation counter for `shapeContents()`
+   * (bumped only when an existing shape's content actually changes, not when
+   * `truncate` pops a newly-interned shape or reverts a no-op order offer). */
+  private readonly shapeContentVersions = new Map<string, number>();
 
-  private bumpShapeVersion(id: string): void {
+  private bumpShapeVersion(id: string, contentChanged = true): void {
     this.shapeVersions.set(id, (this.shapeVersions.get(id) ?? 0) + 1);
+    if (contentChanged) {
+      this.shapeContentVersions.set(id, (this.shapeContentVersions.get(id) ?? 0) + 1);
+    }
   }
 
   /** The interned shapes as a table a unit's record carries
@@ -863,12 +870,13 @@ export class ShapeRegistry {
     }
   }
 
-  /** The content of the interned shapes (JournalTable.contents): a change
-   * no entry carries is one no record can make again, so it leaves its unit
-   * without a record. A change the journal holds is carried by the unit's
-   * entries, so it does not. */
+  /** The content of the interned shapes (JournalTable.contents): tracks
+   * monotonic per-entry version counters instead of `JSON.stringify`ing every
+   * shape on every wave. A change no entry carries is one no record can make
+   * again, so it leaves its unit without a record; a change the journal holds
+   * is carried by the unit's entries, so it does not. */
   private shapeContents(): HeldContents {
-    const texts = new Map<string, string>();
+    const versions = new Map<string, number>();
     const at = this.journalLog.length;
     const startFinalized = this.finalizedRec.length;
     let indexed = 0;
@@ -887,35 +895,34 @@ export class ShapeRegistry {
       const changes = this.journalChanges.get(id);
       return changes !== undefined && changes[changes.length - 1]! >= at;
     };
-    const differs = (id: string, text: string): boolean => {
-      const shape = this.byId.get(id);
-      return shape === undefined || JSON.stringify(shape) !== text;
+    const differs = (id: string, version: number): boolean => {
+      if (!this.byId.has(id)) return true;
+      return (this.shapeContentVersions.get(id) ?? 0) !== version;
     };
     return {
       extend: () => {
         for (; indexed < this.shapes.length; indexed++) {
           const shape = this.shapes[indexed]!;
           if (this.pendingRec.has(shape.id) || isRetired(shape.id)) continue;
-          texts.set(shape.id, JSON.stringify(shape));
+          versions.set(shape.id, this.shapeContentVersions.get(shape.id) ?? 0);
         }
       },
       changed: () => {
-        for (const [id, text] of texts) if (differs(id, text) && !explained(id)) return id;
+        for (const [id, version] of versions) if (differs(id, version) && !explained(id)) return id;
         return null;
       },
       changedAmong: (keys) => {
         for (const key of keys) {
-          const text = texts.get(key);
-          if (text === undefined) continue;
-          if (differs(key, text) && !explained(key)) return key;
+          const version = versions.get(key);
+          if (version === undefined) continue;
+          if (differs(key, version) && !explained(key)) return key;
         }
         return null;
       },
       refresh: (keys) => {
         for (const key of keys) {
-          const shape = this.byId.get(key);
-          if (shape === undefined) texts.delete(key);
-          else texts.set(key, JSON.stringify(shape));
+          if (!this.byId.has(key)) versions.delete(key);
+          else versions.set(key, this.shapeContentVersions.get(key) ?? 0);
         }
       },
     };
@@ -984,7 +991,8 @@ export class ShapeRegistry {
     else this.declaredOrderCandidates.set(shape.id, [candidate]);
     const previous = this.declaredOrderPriority.get(shape.id);
     const previousOrder = shape.declaredOrder;
-    if (previous === undefined || comparePriority(previous, priority) > 0) {
+    const adopted = previous === undefined || comparePriority(previous, priority) > 0;
+    if (adopted) {
       shape.declaredOrder = this.withExtendedNames(shape.id, declaredOrder);
       this.declaredOrderPriority.set(shape.id, priority);
       this.bumpShapeVersion(shape.id);
@@ -1003,11 +1011,13 @@ export class ShapeRegistry {
         const list = this.declaredOrderCandidates.get(shape.id);
         if (list !== undefined && list[list.length - 1] === candidate) list.pop();
         this.candidateCount--;
-        if (previousOrder === undefined) delete shape.declaredOrder;
-        else shape.declaredOrder = previousOrder;
-        if (previous === undefined) this.declaredOrderPriority.delete(shape.id);
-        else this.declaredOrderPriority.set(shape.id, previous);
-        this.bumpShapeVersion(shape.id);
+        if (adopted) {
+          if (previousOrder === undefined) delete shape.declaredOrder;
+          else shape.declaredOrder = previousOrder;
+          if (previous === undefined) this.declaredOrderPriority.delete(shape.id);
+          else this.declaredOrderPriority.set(shape.id, previous);
+          this.bumpShapeVersion(shape.id);
+        }
         this.forgetJournal(shape.id);
       },
     );
@@ -1083,6 +1093,7 @@ export class ShapeRegistry {
         const shape = this.byId.get(id)!;
         shape.fields = [];
         delete shape.indexValue;
+        this.bumpShapeVersion(id);
       } else {
         id = recursivePlaceholderName(this, "r", describe(), (name) => this.byId.has(name));
         const shape: IrRecordShape = { id, fields: [] };
@@ -1133,6 +1144,7 @@ export class ShapeRegistry {
     // declared-order change naming a shape nothing interned. The widened
     // layout has the source shape's field names, so it keeps their order.
     if (declaredOrder !== undefined) shape.declaredOrder = declaredOrder.slice();
+    this.bumpShapeVersion(id);
     this.revision++;
     const key = this.keyOf(fields, tuple, indexValue);
     if (!this.byKey.has(key)) this.byKey.set(key, id);
@@ -1142,6 +1154,7 @@ export class ShapeRegistry {
    * recurs leaves the registry as it found it. */
   discardPlaceholder(id: string): void {
     if (!this.byId.delete(id)) return;
+    this.bumpShapeVersion(id);
     const index = this.shapes.findIndex((shape) => shape.id === id);
     if (index >= 0) this.shapes.splice(index, 1);
   }
@@ -1302,7 +1315,7 @@ export class ShapeRegistry {
             this.declaredOrderPriority.delete(id!);
           }
           this.journalBorn.delete(id!);
-          this.bumpShapeVersion(id!);
+          this.bumpShapeVersion(id!, false);
           this.forgetJournal(id!);
         },
       );
@@ -1343,6 +1356,7 @@ export class ShapeRegistry {
     shape.fields = [...shape.fields, { name: KEY_ORDER_FIELD, type: F64 }].sort((a, b) =>
       a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
     );
+    this.bumpShapeVersion(shapeId);
     this.revision++;
     const key = this.keyOf(shape.fields, false, shape.indexValue);
     if (!this.byKey.has(key)) this.byKey.set(key, shapeId);
@@ -1637,7 +1651,7 @@ export class UnionRegistry {
           this.byKey.delete(unionKey(def.arms, def.discriminant));
           this.byId.delete(def.id);
           this.keyedNameKeys.delete(def.id);
-          this.bumpUnionVersion(def.id);
+          this.bumpUnionVersion(def.id, false);
           digestCache.delete(def.id);
         }
       },
@@ -1645,7 +1659,10 @@ export class UnionRegistry {
         // A recursive placeholder still pending (or retired and reopened by a
         // later unit) fills in place when its outer frame completes, which
         // changes journalSizes (revision, recIds, retiredRec, finalizedRec).
-        const texts: (string | null)[] = [];
+        // Track monotonic per-entry content version counters (-1 for pending/retired)
+        // instead of `JSON.stringify`ing every union on every wave.
+        const versions: number[] = [];
+        const ids: string[] = [];
         const indexes = new Map<string, number>();
         const startFinalized = this.finalizedRec.length;
         const isRetired = (id: string): boolean => {
@@ -1659,24 +1676,27 @@ export class UnionRegistry {
           return false;
         };
         const differs = (index: number): boolean => {
-          const text = texts[index] ?? null;
-          if (text === null || index >= this.unions.length) return false;
+          const version = versions[index] ?? -1;
+          if (version < 0 || index >= this.unions.length) return false;
           const def = this.unions[index]!;
           if (isReopenedRecursive(def.id)) return false;
-          return JSON.stringify(def) !== text;
+          return def.id !== ids[index] || (this.unionContentVersions.get(def.id) ?? 0) !== version;
         };
         const held: HeldContents = {
           extend: () => {
-            for (let index = texts.length; index < this.unions.length; index++) {
+            for (let index = versions.length; index < this.unions.length; index++) {
               const def = this.unions[index]!;
-              texts.push(
-                this.pendingRec.has(def.id) || isRetired(def.id) ? null : JSON.stringify(def),
+              ids.push(def.id);
+              versions.push(
+                this.pendingRec.has(def.id) || isRetired(def.id)
+                  ? -1
+                  : (this.unionContentVersions.get(def.id) ?? 0),
               );
               indexes.set(def.id, index);
             }
           },
           changed: () => {
-            for (let index = 0; index < texts.length; index++)
+            for (let index = 0; index < versions.length; index++)
               if (differs(index)) return this.unions[index]!.id;
             return null;
           },
@@ -1693,9 +1713,12 @@ export class UnionRegistry {
               if (
                 index !== undefined &&
                 index < this.unions.length &&
-                (texts[index] ?? null) !== null
-              )
-                texts[index] = JSON.stringify(this.unions[index]!);
+                (versions[index] ?? -1) >= 0
+              ) {
+                const def = this.unions[index]!;
+                ids[index] = def.id;
+                versions[index] = this.unionContentVersions.get(def.id) ?? 0;
+              }
             }
           },
         };
@@ -1716,9 +1739,13 @@ export class UnionRegistry {
   private readonly recIds = new Map<ts.Type, string>();
   private readonly pendingRec = new Set<string>();
   private readonly unionVersions = new Map<string, number>();
+  private readonly unionContentVersions = new Map<string, number>();
 
-  private bumpUnionVersion(id: string): void {
+  private bumpUnionVersion(id: string, contentChanged = true): void {
     this.unionVersions.set(id, (this.unionVersions.get(id) ?? 0) + 1);
+    if (contentChanged) {
+      this.unionContentVersions.set(id, (this.unionContentVersions.get(id) ?? 0) + 1);
+    }
   }
   /** Pending recursive union placeholders provisionally accepted as a Map key
    * or Set element while their outer union frame is still mapping. Validated

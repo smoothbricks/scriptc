@@ -43,6 +43,17 @@ function walkArgumentsScope(roots: readonly ts.Node[], read: (node: ts.Node) => 
   }
 }
 
+const sourceFileMentionsArguments = new WeakMap<ts.SourceFile, boolean>();
+
+function fileMentionsArguments(sf: ts.SourceFile): boolean {
+  let hit = sourceFileMentionsArguments.get(sf);
+  if (hit === undefined) {
+    hit = sf.text.includes("arguments");
+    sourceFileMentionsArguments.set(sf, hit);
+  }
+  return hit;
+}
+
 /** Does this function read its own `arguments`? That includes the parameter
  * default initializers, which run in the function's scope before its body, and
  * the computed property names of nested plain functions and methods, which are
@@ -50,6 +61,7 @@ function walkArgumentsScope(roots: readonly ts.Node[], read: (node: ts.Node) => 
  * theirs; arrows inherit the enclosing one. */
 export function bodyReadsArguments(fn: ts.Node): boolean {
   if (fn.body === undefined) return false;
+  if (!fileMentionsArguments(ts.getSourceFileOfNode(fn))) return false;
   const parameters = fn.parameters?.nodes ?? [];
   let found = false;
   walkArgumentsScope([...parameters, fn.body], (node) => {

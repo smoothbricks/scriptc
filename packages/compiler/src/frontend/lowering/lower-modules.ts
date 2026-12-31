@@ -2918,14 +2918,15 @@ export function widenCjsExportsOfWidenedBindings(
  * (cjsNamespaceSnapshotImportStmts), and a flag keeps that first snapshot
  * when several modules import the same dependency. */
 function registerCjsNamespaceSnapshotGlobals(lowerer: Lowerer, parts: FileParts[]): void {
+  if (!lowerer.programHasJsFiles) return;
   const deps = new Set<ts.SourceFile>();
   for (const fp of parts) {
     const sf = fp.sf;
     if (sf.isDeclarationFile) continue;
-    ts.forEachChild(sf, (node) => {
-      if (!ts.isImportDeclaration(node) || !ts.isStringLiteral(node.moduleSpecifier)) return;
+    for (const node of sf.statements.nodes) {
+      if (!ts.isImportDeclaration(node) || !ts.isStringLiteral(node.moduleSpecifier)) continue;
       const bindings = node.importClause?.namedBindings;
-      if (bindings === undefined || !ts.isNamespaceImport(bindings)) return;
+      if (bindings === undefined || !ts.isNamespaceImport(bindings)) continue;
       const dep = lowerer.facts.importedModule(sf, node.moduleSpecifier.text);
       if (
         dep !== null &&
@@ -2934,7 +2935,7 @@ function registerCjsNamespaceSnapshotGlobals(lowerer: Lowerer, parts: FileParts[
         isCjsJsFile(dep, lowerer.program)
       )
         deps.add(dep);
-    });
+    }
   }
   for (const dep of deps) {
     if (lowerer.cjsNamespaceMemberSnapshots.has(dep)) continue;
@@ -3481,7 +3482,9 @@ export function collectGlobals(
     // statements continue into the main registration below, which also
     // owns the special forms — requires, aliases, promisify).
     if (!ts.isVariableStatement(stmt)) {
-      collectNestedVarGlobals(lowerer, sf, stmt, tag);
+      if (fileMentionsVar(sf) && statementCanHoldNestedVar(stmt)) {
+        collectNestedVarGlobals(lowerer, sf, stmt, tag);
+      }
       continue;
     }
     // tsc's interop bindings and its then-dead helper declarations own no
@@ -4986,12 +4989,42 @@ function registerRequireDeclBindings(
  * scope). Registration mirrors the main path's identifier story:
  * JS-unmappable types register nothing (per-site fences own the
  * references), everything else gets a mutable global. */
+const sourceFileMentionsVar = new WeakMap<ts.SourceFile, boolean>();
+
+function fileMentionsVar(sf: ts.SourceFile): boolean {
+  let hit = sourceFileMentionsVar.get(sf);
+  if (hit === undefined) {
+    hit = sf.text.includes("var");
+    sourceFileMentionsVar.set(sf, hit);
+  }
+  return hit;
+}
+
+function statementCanHoldNestedVar(stmt: ts.Statement): boolean {
+  switch (stmt.kind) {
+    case ts.SyntaxKind.ImportDeclaration:
+    case ts.SyntaxKind.ExportDeclaration:
+    case ts.SyntaxKind.InterfaceDeclaration:
+    case ts.SyntaxKind.TypeAliasDeclaration:
+    case ts.SyntaxKind.ExpressionStatement:
+    case ts.SyntaxKind.EnumDeclaration:
+    case ts.SyntaxKind.EmptyStatement:
+    case ts.SyntaxKind.FunctionDeclaration:
+    case ts.SyntaxKind.ClassDeclaration:
+    case ts.SyntaxKind.ModuleDeclaration:
+      return false;
+    default:
+      return true;
+  }
+}
+
 function collectNestedVarGlobals(
   lowerer: Lowerer,
   sf: ts.SourceFile,
   stmt: ts.Statement,
   tag: string,
 ): void {
+  if (!fileMentionsVar(sf) || !statementCanHoldNestedVar(stmt)) return;
   const lists: ts.VariableDeclarationList[] = [];
   // Iterative walk (walkPreorder): this sweep sees every non-var top-level
   // statement whole — the binderBinaryExpressionStress bare ~6500-term
