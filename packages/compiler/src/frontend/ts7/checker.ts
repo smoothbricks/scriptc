@@ -955,6 +955,15 @@ export class CheckerFacade {
     return result ?? type;
   }
 
+  getBaseConstraintOfType(type: Type): Type | undefined {
+    this.ensureActive();
+    const cached = this.cache.baseConstraintOfType.get(type);
+    if (cached !== undefined) return cached === ABSENT ? undefined : cached;
+    const result = this.raw.getBaseConstraintOfType(type);
+    this.cache.baseConstraintOfType.set(type, result ?? ABSENT);
+    return result;
+  }
+
   getPropertiesOfType(type: Type): readonly Ts7Symbol[] {
     this.ensureActive();
     let props = this.cache.propertiesOfType.get(type);

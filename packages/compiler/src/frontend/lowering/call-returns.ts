@@ -40,8 +40,6 @@ interface Environment {
   readonly arguments: ReadonlyMap<ts.Symbol, BoundArgument>;
 }
 
-const byFunction = new WeakMap<ts.Node, readonly ts.Expression[]>();
-
 /** The most analysis steps one program's capture queries may take before the
  * walk answers "may be a capture array". An unmodelled write could have
  * stored one, so a capped answer only widens the checks a program keeps. */
@@ -310,7 +308,7 @@ class CaptureReturns {
     // their own facts.
     if (visited.has(key)) return false;
     visited.add(key);
-    const result = returnExpressions(fn).some((value) =>
+    const result = this.returnExpressions(fn).some((value) =>
       this.valueMayBeCapture(value, env, visited),
     );
     if (result) this.carried.add(key);
@@ -396,14 +394,22 @@ class CaptureReturns {
     }
     return { arguments: bound };
   }
+
+  private readonly returnsByFunction = new Map<ts.Node, readonly ts.Expression[]>();
+
+  private returnExpressions(fn: ts.FunctionLikeDeclaration): readonly ts.Expression[] {
+    const cached = this.returnsByFunction.get(fn);
+    if (cached !== undefined) return cached;
+    const values = collectReturnExpressions(fn);
+    this.returnsByFunction.set(fn, values);
+    return values;
+  }
 }
 
 /** Every expression the function can return: its return statements, and an
  * expression-bodied arrow's body. Nested functions and classes return their
  * own values. */
-function returnExpressions(fn: ts.FunctionLikeDeclaration): readonly ts.Expression[] {
-  const cached = byFunction.get(fn);
-  if (cached !== undefined) return cached;
+function collectReturnExpressions(fn: ts.FunctionLikeDeclaration): readonly ts.Expression[] {
   const body = fn.body;
   const values: ts.Expression[] = [];
   if (body === undefined) {
@@ -422,7 +428,6 @@ function returnExpressions(fn: ts.FunctionLikeDeclaration): readonly ts.Expressi
     };
     visit(body);
   }
-  byFunction.set(fn, values);
   return values;
 }
 

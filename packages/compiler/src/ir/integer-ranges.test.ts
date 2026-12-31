@@ -2080,3 +2080,17 @@ test("a seeded loop range narrows to a fact the function already proved", () => 
     analyzeLoopSubtreeRanges(loop, entry, new Set(), locals, { proven }).get(increment),
   ).toEqual({ min: -2147483647, max: 2147483647 });
 });
+
+test("async functions prove pure literals and bitwise expressions without tracking local flow", () => {
+  const zero = num(0);
+  const masked = bin("|", ref("x"), num(0));
+  const localRead = ref("x");
+  const asyncFn: IrFunction = {
+    ...fn([assign(num(1)), observe(zero), observe(masked), observe(localRead)]),
+    async: true,
+  };
+  const ranges = analyzeIntegerRanges(asyncFn);
+  expect(ranges.get(zero)).toEqual({ min: 0, max: 0 });
+  expect(ranges.get(masked)).toEqual(INT32);
+  expect(ranges.get(localRead)).toBeNull();
+});

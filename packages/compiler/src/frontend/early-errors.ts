@@ -82,7 +82,7 @@ export function earlyErrorDiagnostics7(
   // Prologue answers, per statement list, for this run only: a body's prologue
   // is asked about once for every assignment in its scope whose target needs
   // its strictness, and answering reads the directive's text as written.
-  const prologues = new WeakMap<readonly ts.Statement[], boolean>();
+  const prologues = new Map<readonly ts.Statement[], boolean>();
   const isStrict: IsStrictCode = (sf, node) => isStrictCode(sf, node, isModuleCode, prologues);
   // PrivateBoundNames per class, for this run only.
   const privateNames = new Map<ts.ClassLikeDeclaration, Set<string>>();
@@ -706,7 +706,7 @@ function isStrictCode(
   sf: ts.SourceFile,
   node: ts.Node,
   isModuleCode: (sf: ts.SourceFile) => boolean,
-  prologues: WeakMap<readonly ts.Statement[], boolean>,
+  prologues: Map<readonly ts.Statement[], boolean>,
 ): boolean {
   if (isModuleCode(sf)) return true;
   for (let n: ts.Node | undefined = node.parent; n !== undefined; n = n.parent) {
@@ -731,7 +731,7 @@ function isStrictCode(
  * which walks back over the comments before it. */
 function hasUseStrictPrologue(
   statements: readonly ts.Statement[],
-  prologues: WeakMap<readonly ts.Statement[], boolean>,
+  prologues: Map<readonly ts.Statement[], boolean>,
 ): boolean {
   const known = prologues.get(statements);
   if (known !== undefined) return known;

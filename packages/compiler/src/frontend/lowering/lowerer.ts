@@ -4928,6 +4928,15 @@ export class Lowerer {
   fetchAdditions:
     | { readonly written: ReadonlySet<string>; readonly everyName: boolean }
     | undefined = undefined;
+  /** Per-declaration memo for lenient `dyn as RecordT` cast bindings (dyn-cast-bindings.ts). */
+  readonly lenientCastStorageByDecl = new Map<
+    ts.VariableDeclaration,
+    { readonly source: IrLocal; readonly record: IrLocal | null; readonly fits: IrLocal | null }
+  >();
+  readonly lenientCastBindingCache = new Map<
+    ts.VariableDeclaration,
+    { readonly tier: string; readonly value: boolean }
+  >();
   /** Bindings whose unchecked string arithmetic can produce either a number
    * (NaN for an absent read) or a string. Preserve that result union at bare
    * reads instead of applying the checker-bare string narrowing adapter. */
@@ -8391,6 +8400,9 @@ export class Lowerer {
     // whether one is computed): a program fact derived from the sources and
     // recomputed when asked.
     "fetchAdditions",
+    // Per-declaration memos for lenient `dyn as RecordT` cast bindings (dyn-cast-bindings.ts).
+    "lenientCastStorageByDecl",
+    "lenientCastBindingCache",
     // Function-local classes by the class node they extend, built on first
     // use from the class graph.
     "localSubclassIndex",

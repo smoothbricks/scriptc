@@ -467,23 +467,28 @@ export function analyzeIntegerRangeFacts(
   const ranges = new Map<IrExpr, IntegerRange | null>();
   const loopRanges = new Map<IrStmt, Map<string, IntegerRange>>();
   let finiteU32Inputs: Set<IrExpr> | undefined;
-  if (fn.async || fn.generator) return { ranges, loopRanges };
+  const isSuspended = fn.async === true || fn.generator !== undefined;
   const captures = new Set(
     [...(fn.captures ?? []), ...(fn.classCaptures ?? [])].map((c) => c.localId),
   );
-  const eligible = new Set(
-    fn.locals
-      .filter((l) => l.type.kind === "f64" && !l.boxed && !l.tdz && !captures.has(l.id))
-      .map((l) => l.id),
-  );
-  const loopLocals = new Map(fn.locals.filter((l) => !captures.has(l.id)).map((l) => [l.id, l]));
+  const eligible = isSuspended
+    ? new Set<string>()
+    : new Set(
+        fn.locals
+          .filter((l) => l.type.kind === "f64" && !l.boxed && !l.tdz && !captures.has(l.id))
+          .map((l) => l.id),
+      );
+  const loopLocals = isSuspended
+    ? new Map<string, IrLocal>()
+    : new Map(fn.locals.filter((l) => !captures.has(l.id)).map((l) => [l.id, l]));
   // With narrowed reads, the values written to union locals (an element
   // read held before it is narrowed), or null for a local some other write
   // (assignExpr, for-of, catch, capture) reaches.
-  const unionWrites = slots.narrowedReads ? unionLocalWrites(fn, captures) : null;
+  const unionWrites = !isSuspended && slots.narrowedReads ? unionLocalWrites(fn, captures) : null;
   // A captured binding has no local dataflow: only a proof that covers
   // every write of the shared box anywhere applies to its reads.
   const boxedRange = (localId: string): IntegerRange | null => {
+    if (isSuspended) return null;
     const boxed = eligible.has(localId) ? null : (slots.boxed?.(localId) ?? null);
     return boxed ?? slots.locals?.(localId) ?? null;
   };
@@ -1679,7 +1684,7 @@ export function analyzeIntegerRangeFacts(
     }
   }
   const entry: Facts = new Map();
-  if (slots.params) for (const [id, range] of slots.params) set(entry, id, range);
+  if (!isSuspended && slots.params) for (const [id, range] of slots.params) set(entry, id, range);
   body(fn.body, entry);
   return { ranges, loopRanges, finiteU32Inputs };
 }

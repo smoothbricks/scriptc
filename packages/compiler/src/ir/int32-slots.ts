@@ -743,6 +743,11 @@ const DYN_READ_ONLY = new Set<IrLibFn>([
   "fetch.start",
   "fetch.streamIs",
   "fetch.webIs",
+  // Verified read-only URL helpers (scr_url.c: scr_url_checked_to_path only
+  // reads URL handle or string; scr_url_create_object_url only reads Blob/File
+  // handle; zero property lookups or caller mutations).
+  "url.createObjectURL",
+  "url.fileURLToPathChecked",
   "fs.utimesSync",
   // Pure OS fs calls verified free of JS execution (no scr_dyn_call,
   // scr_dyn_obj_read_receiver, or scr_dyn_string_coerce_js_held on non-error
@@ -1197,6 +1202,7 @@ export function dynamicFieldStores(
   const { plainReceiverHelpers, deadKeyHelpers, isFreshPlainDynObject } = plainDispatch;
   // Primitive null/undefined cannot hold a live class capsule (scr_fs_* rejects
   // them with TypeError before inspecting any object properties).
+  const isNullishType = (t: IrType): boolean => t.kind === "undefinedT" || t.kind === "nullT";
   const isStringOrNullishType = (t: IrType): boolean =>
     t.kind === "string" || t.kind === "undefinedT" || t.kind === "nullT";
   const isStringOrBytesU8OrNullishType = (t: IrType): boolean =>
@@ -1263,6 +1269,8 @@ export function dynamicFieldStores(
           exprMatchesType(expr.right, fn, leaf, depth + 1)
         );
       case "libCall":
+        if (expr.fn === "dyn.undef") return leaf({ kind: "undefinedT" });
+        if (expr.fn === "dyn.null") return leaf({ kind: "nullT" });
         return (
           (expr.fn === "js.toDyn" || expr.fn === "js.fromDyn") &&
           exprMatchesType(expr.args[0], fn, leaf, depth + 1)
@@ -1323,6 +1331,37 @@ export function dynamicFieldStores(
     }
     return false;
   };
+  // Verified against scr_url.c (url_options_windows / url_checked_file_input):
+  // when `options` is undefined/null, no property reads or JS getters run, and
+  // the path/url argument is only accepted as a string or native URL handle.
+  const isReadOnlyUrlCall = (expr: IrExpr & { kind: "libCall" }, fn: IrFunction): boolean => {
+    if (
+      expr.fn === "url.fileURLToPathOptions" ||
+      expr.fn === "url.fileURLToPathBuffer" ||
+      expr.fn === "url.pathToFileURLChecked"
+    ) {
+      return expr.args[1] === undefined || exprMatchesType(expr.args[1], fn, isNullishType);
+    }
+    return false;
+  };
+  // Verified against scr_zlib.c / scr_zlib_stream.c: when `opts` is undefined/null,
+  // scr_zlib_options_parse_held returns default options without reading or writing
+  // any object properties (even for SCR_Z_DEFLATERAW).
+  const isReadOnlyZlibCall = (expr: IrExpr & { kind: "libCall" }, fn: IrFunction): boolean => {
+    if (expr.fn === "zlib.syncOpts" || expr.fn === "zlib.infoSync") {
+      return expr.args[2] === undefined || exprMatchesType(expr.args[2], fn, isNullishType);
+    }
+    if (expr.fn === "zlib.syncOptsDyn" || expr.fn === "zlib.infoSyncDyn") {
+      return (
+        exprMatchesType(expr.args[1], fn, isStringOrBytesU8OrNullishType) &&
+        (expr.args[2] === undefined || exprMatchesType(expr.args[2], fn, isNullishType))
+      );
+    }
+    if (expr.fn === "zlib.streamNew") {
+      return expr.args[1] === undefined || exprMatchesType(expr.args[1], fn, isNullishType);
+    }
+    return false;
+  };
   const scan = nodes?.scan(LIB_CALL_KINDS);
   for (const fn of mod.functions) {
     if (unprovableAll) break;
@@ -1333,6 +1372,8 @@ export function dynamicFieldStores(
         e.kind === "libCall" &&
         !DYN_READ_ONLY.has(e.fn) &&
         !isReadOnlyFsCall(e, fn) &&
+        !isReadOnlyUrlCall(e, fn) &&
+        !isReadOnlyZlibCall(e, fn) &&
         !mutatesOnlyFreshPlainDynObject(e, fn) &&
         !compiledCallee(e.args[DYN_CALLS_ARGUMENT.get(e.fn) ?? -1]) &&
         e.args.some((a) => dynish(a.type))

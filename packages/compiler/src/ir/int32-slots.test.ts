@@ -1837,3 +1837,59 @@ test("fetch.start, fetch.responseArrayBuffer, and abort.controllerSignal with dy
   expect(stores.all).toBe(false);
   expect(stores.sites).toHaveLength(0);
 });
+
+test("url.fileURLToPathOptions and zlib.syncOpts with nullish options produce zero dynamic stores, while arbitrary options remain conservative", () => {
+  const dynUndef: IrExpr = { loc, kind: "libCall", fn: "dyn.undef", args: [], type: DYN };
+  const bytesT: IrType = { kind: "bytes", elem: "u8" };
+  const cleanMod = mod(
+    [],
+    [
+      fn(
+        "cleanHelpers",
+        [
+          { id: "urlVal", type: DYN },
+          { id: "buf", type: bytesT },
+        ],
+        [
+          libCall("url.fileURLToPathOptions", [ref("urlVal", DYN), dynUndef]),
+          libCall("url.fileURLToPathChecked", [ref("urlVal", DYN)]),
+          libCall("zlib.syncOpts", [num(11), ref("buf", bytesT), dynUndef]),
+          libCall("zlib.streamNew", [num(3), dynUndef]),
+        ],
+      ),
+    ],
+  );
+  const cleanStores = dynamicFieldStores(cleanMod);
+  expect(cleanStores.all).toBe(false);
+  expect(cleanStores.sites).toHaveLength(0);
+
+  const dynOptsMod = mod(
+    [],
+    [
+      fn(
+        "dynZlibOpts",
+        [
+          { id: "buf", type: bytesT },
+          { id: "opts", type: DYN },
+        ],
+        [libCall("zlib.syncOpts", [num(5), ref("buf", bytesT), ref("opts", DYN)])],
+      ),
+    ],
+  );
+  expect(dynamicFieldStores(dynOptsMod).all).toBe(true);
+
+  const dynUrlOptsMod = mod(
+    [],
+    [
+      fn(
+        "dynUrlOpts",
+        [
+          { id: "urlVal", type: DYN },
+          { id: "opts", type: DYN },
+        ],
+        [libCall("url.fileURLToPathOptions", [ref("urlVal", DYN), ref("opts", DYN)])],
+      ),
+    ],
+  );
+  expect(dynamicFieldStores(dynUrlOptsMod).all).toBe(true);
+});

@@ -249,6 +249,10 @@ export class AstWireFile {
   readonly parseOptionsKey: string;
   /** The source file's 64-bit node ID on protocol 10 (TypeScript 7.1.2), or "" on older protocols. */
   readonly sourceFileId: string;
+  /** Per-file memo of flattened semantic children by wire node index (used by ast.ts nodeAtSpan). */
+  semanticChildrenCache:
+    | Map<number, { readonly nodes: readonly number[]; readonly ordered: boolean }>
+    | undefined = undefined;
   /** The response's protocol: PROTOCOL_VERSION or PROTOCOL_VERSION_7_0. */
   readonly protocol: number;
   private readonly strings: number;

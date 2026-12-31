@@ -35,6 +35,7 @@ export class CheckerCache {
   readonly neverTypeAnswer = new Map<Type, boolean>();
   readonly assignableTypes = new Map<Type, Map<Type, boolean>>();
   readonly nonNullableType = new Map<Type, Type | undefined>();
+  readonly baseConstraintOfType = new Map<Type, Type | Absent>();
   readonly propertiesOfType = new Map<Type, readonly Ts7Symbol[]>();
   readonly propertyOfType = new Map<Type, Map<string, Ts7Symbol | Absent>>();
   readonly indexInfosOfType = new Map<Type, readonly IndexInfo[]>();
@@ -83,6 +84,7 @@ export class CheckerCache {
     this.neverTypeAnswer.clear();
     this.assignableTypes.clear();
     this.nonNullableType.clear();
+    this.baseConstraintOfType.clear();
     this.propertiesOfType.clear();
     this.propertyOfType.clear();
     this.indexInfosOfType.clear();

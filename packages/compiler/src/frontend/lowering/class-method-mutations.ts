@@ -1031,6 +1031,14 @@ export function collectClassMethodMutations(
   // signature). `seen` stops recursive dictionary types.
   const functionFree = (type: ts.Type, seen: Set<ts.Type> = new Set()): boolean => {
     if (type.isUnionType()) return ts.constituentTypes(type).every((t) => functionFree(t, seen));
+    if (type.isIntersectionType())
+      return ts.constituentTypes(type).some((t) => functionFree(t, seen));
+    if ((type.flags & ts.TypeFlags.TypeParameter) !== 0) {
+      if (seen.has(type)) return false;
+      seen.add(type);
+      const constraint = lowerer.checker.getBaseConstraintOfType(type);
+      return constraint !== undefined && functionFree(constraint, seen);
+    }
     if (
       (type.flags &
         (ts.TypeFlags.StringLike |

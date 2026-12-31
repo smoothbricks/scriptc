@@ -14,7 +14,7 @@ import type { Lowerer } from "./lowerer.js";
  * there the claim is checked when the cast runs. */
 export function lenientDynCastBinding(lowerer: Lowerer, decl: ts.VariableDeclaration): boolean {
   if (lowerer.tierMode !== "auto") return false;
-  const cached = lenientCache.get(decl);
+  const cached = lowerer.lenientCastBindingCache.get(decl);
   if (cached !== undefined && cached.tier === lowerer.tierMode) return cached.value;
   if (!ts.isIdentifier(decl.name) || decl.type !== undefined || decl.initializer === undefined)
     return false;
@@ -78,7 +78,7 @@ export function lenientDynCastBinding(lowerer: Lowerer, decl: ts.VariableDeclara
     return undefined;
   });
   const value = safe && uses > 0;
-  lenientCache.set(decl, { tier: lowerer.tierMode, value });
+  lowerer.lenientCastBindingCache.set(decl, { tier: lowerer.tierMode, value });
   return value;
 }
 
@@ -93,16 +93,12 @@ export interface LenientCastStorage {
   readonly fits: IrLocal | null;
 }
 
-/** Storage by declaration, written by the declaration's lowering and read
- * by the member reads of the same unit (the gate keeps every use in the
- * declaring scope). */
-const storageByDecl = new WeakMap<ts.VariableDeclaration, LenientCastStorage>();
-
 export function recordLenientCastStorage(
+  lowerer: Lowerer,
   decl: ts.VariableDeclaration,
   storage: LenientCastStorage,
 ): void {
-  storageByDecl.set(decl, storage);
+  lowerer.lenientCastStorageByDecl.set(decl, storage);
 }
 
 /** The storage of the binding `expression` names, or null for any other
@@ -122,7 +118,7 @@ export function lenientCastStorageOf(
   }
   for (const decl of symbol?.declarations ?? []) {
     if (!ts.isVariableDeclaration(decl)) continue;
-    const storage = storageByDecl.get(decl);
+    const storage = lowerer.lenientCastStorageByDecl.get(decl);
     if (storage !== undefined) return storage;
   }
   return null;
@@ -156,10 +152,6 @@ export function boxesLive(type: IrType): boolean {
     isDynTypedRefType(type)
   );
 }
-
-/** Per-declaration memo of the gate's answer: a member read asks it for
- * every access, and the gate walks the source file. */
-const lenientCache = new WeakMap<ts.VariableDeclaration, { tier: string; value: boolean }>();
 
 /** Whether `expression` names a binding a cast-erased dynamic value
  * initialized ([lenientDynCastBinding]): a member read through it answers

@@ -8779,12 +8779,12 @@ function lenientCastBindingStatements(
           loc,
         };
   if (!fresh) {
-    recordLenientCastStorage(decl, { source, record: null, fits: null });
+    recordLenientCastStorage(lowerer, decl, { source, record: null, fits: null });
     return [{ kind: "varDecl", localId: source.id, init: operand, loc }, storeBinding];
   }
   const record = lowerer.declareHiddenLocal("%castRecord", target, true);
   const fits = lowerer.declareHiddenLocal("%castFits", BOOL, true);
-  recordLenientCastStorage(decl, { source, record, fits });
+  recordLenientCastStorage(lowerer, decl, { source, record, fits });
   return [
     { kind: "varDecl", localId: source.id, init: operand, loc },
     storeBinding,

@@ -278,17 +278,11 @@ interface SemanticChildren {
   readonly ordered: boolean;
 }
 
-/** The semantic children of every wire node a span lookup descends
- * through, cached per file: one nodeAtSpan call per lifted closure would
- * otherwise walk the whole statement list from its first child at every
- * call. */
-const semanticChildrenByFile = new WeakMap<AstWireFile, Map<number, SemanticChildren>>();
-
 function semanticChildrenOf(wire: AstWireFile, index: number): SemanticChildren {
-  let byIndex = semanticChildrenByFile.get(wire);
+  let byIndex = wire.semanticChildrenCache;
   if (byIndex === undefined) {
     byIndex = new Map();
-    semanticChildrenByFile.set(wire, byIndex);
+    wire.semanticChildrenCache = byIndex;
   }
   const cached = byIndex.get(index);
   if (cached !== undefined) return cached;
