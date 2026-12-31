@@ -972,8 +972,8 @@ static void scr_sa_large_note(void *p, size_t n) {
 #else
 #define SCR_SA_ARENAS 1u
 #endif
-/* Exited workers return memory (Linux; see scr_sa_trim below). */
-#if defined(SCR_WORKERS) && defined(__linux__) && defined(MADV_DONTNEED)
+/* Exited workers return memory (see scr_sa_trim below). */
+#if defined(SCR_WORKERS) && defined(SCR_SA_CAN_RETURN_PAGES)
 #define SCR_SA_TRIM 1
 #endif
 #ifdef SCR_SA_WINDOW_TEST_CHUNKS
@@ -1737,7 +1737,7 @@ static void scr_sa_open(unsigned c, ScrSaCarve *k, char *chunk, bool ahead) {
 #ifdef SCR_WORKERS
 #include <pthread.h>
 #include <stdatomic.h>
-#if defined(__linux__) && defined(MADV_DONTNEED)
+#ifdef SCR_SA_TRIM
 #include <stdio.h>
 #include <time.h>
 #include <unistd.h>
@@ -1967,10 +1967,10 @@ static bool scr_sa_trim_worth(void) {
 }
 
 /* Returns the free pages of the calling thread's arena (see above). */
-static void scr_sa_trim(void) {
+static bool scr_sa_trim(void) {
   scr_sa_drain_remote();
-  size_t free_bytes = 0;
-  for (unsigned c = 0; c < SCR_SA_NCLASS; c++) {
+  size_t free_bytes = __atomic_load_n(&scr_sa_dirty_chunks, __ATOMIC_RELAXED) << SCR_SA_CHUNK_SHIFT;
+  for (unsigned c = 0; c < SCR_SA_NCLASS && free_bytes < SCR_SA_TRIM_MIN; c++) {
     size_t n = 0, sz = scr_sa_class_size(c);
     for (ScrSaBlock *b = scr_sa.free[c]; b && n * sz < SCR_SA_TRIM_MIN; b = b->next) n++;
     free_bytes += n * sz;
@@ -1999,11 +1999,14 @@ static void scr_sa_trim(void) {
   if (trim) scr_sa_large_trim();
 #if defined(__GLIBC__)
   if (trim) (void)malloc_trim(0);
+#elif defined(__APPLE__) && !defined(SCR_HEAP_SANITIZER)
+  if (trim) malloc_zone_pressure_relief(NULL, 0);
 #endif
   if (stats && stats[0] == '1')
     fprintf(stderr, "scr_sa: park arena %d trim %d carved %zu MB free %zu MB returned %zu MB\n",
             scr_sa_arena, (int)trim, scr_sa_trim_stats[0] >> 20, scr_sa_trim_stats[1] >> 20,
             scr_sa_trim_stats[2] >> 20);
+  return trim;
 }
 
 /* Discarding a worker's memory (Linux). Script objects stay on the thread
@@ -2327,11 +2330,9 @@ static void scr_sa_discard(ScrSaKeep *k) {
         }
         continue;
       }
-#if defined(__GLIBC__)
-      sys_bytes += malloc_usable_size(p);
-#endif
+      sys_bytes += scr_sys_usable_size(p);
       sys_blocks++;
-      free(p);
+      scr_sys_free(p);
     }
   for (unsigned c = 0; c < SCR_SA_NCLASS; c++) {
     char *lo = k->start[c], *top = scr_sa.bump[c], *lim = scr_sa.lim[c];
@@ -2376,7 +2377,7 @@ static void scr_sa_discard(ScrSaKeep *k) {
         char *end = opened ? fend : (char *)(((uintptr_t)lim + page - 1) & ~(page - 1));
         if (end > fend) end = fend;
         if (end > first) {
-          (void)madvise(first, (size_t)(end - first), MADV_DONTNEED);
+          scr_sa_pages_return(first, end);
           returned += (size_t)(end - first);
         }
       }
@@ -2408,6 +2409,8 @@ static void scr_sa_discard(ScrSaKeep *k) {
     }
 #if defined(__GLIBC__)
   if (sys_blocks) (void)malloc_trim(0);
+#elif defined(__APPLE__) && !defined(SCR_HEAP_SANITIZER)
+  if (sys_blocks) malloc_zone_pressure_relief(NULL, 0);
 #endif
   const char *stats = scr_getenv("SCR_SA_STATS");
   if (stats && stats[0] == '1')
@@ -2702,7 +2705,7 @@ void scr_sa_thread_park(void) {
 #endif
 }
 
-#if defined(SCR_SA_TRIM) && defined(MADV_DONTNEED)
+#if defined(SCR_SA_TRIM) && defined(SCR_SA_CAN_RETURN_PAGES)
 /* Returns the pages past each class's frontier that a parking thread leaves
  * faulted in but never carved: the rest of the huge page the frontier is in
  * (huge pages fault in whole) and the steps faulted ahead of it. The
@@ -2757,7 +2760,7 @@ static void scr_sa_park_arena(void) {
     return;
   }
   if (k) scr_sa_keep_merge(k);
-#ifdef MADV_DONTNEED
+#ifdef SCR_SA_CAN_RETURN_PAGES
   scr_sa_release_frontiers();
 #endif
   if (scr_sa_trim_worth()) {
@@ -3672,9 +3675,9 @@ void scr_heap_trim(void) {
 #ifdef SCR_SA_TRIM
   /* A worker runtime returns the calling thread's arena pages as a parking
    * thread does; the arena stays the thread's own. */
+  bool trimmed = false;
   if (scr_sa_arena >= 0 && scr_sa_trim_worth()) {
-    scr_sa_trim();
-    return;
+    trimmed = scr_sa_trim();
   }
 #elif SCR_SMALL_ALLOC && !defined(SCR_WORKERS) && defined(SCR_SA_CAN_RETURN_PAGES)
   if (scr_sa.span) {
@@ -3686,7 +3689,17 @@ void scr_heap_trim(void) {
 #endif
 #if defined(__GLIBC__) && !defined(SCR_HEAP_SANITIZER)
   /* Large blocks: the system allocator's free pages too. */
+#ifdef SCR_SA_TRIM
+  if (!trimmed) (void)malloc_trim(0);
+#else
   (void)malloc_trim(0);
+#endif
+#elif defined(__APPLE__) && !defined(SCR_HEAP_SANITIZER)
+#ifdef SCR_SA_TRIM
+  if (!trimmed) malloc_zone_pressure_relief(NULL, 0);
+#else
+  malloc_zone_pressure_relief(NULL, 0);
+#endif
 #endif
 }
 
@@ -3814,7 +3827,7 @@ static void scr_plr_thread_end(void *unused) {
     if (poison) {
       (void)mprotect(c, size, PROT_NONE);
     } else {
-      (void)madvise(c, size, MADV_DONTNEED); /* reads as zero again */
+      scr_sa_pages_return(c, c + size); /* reads as zero again */
       if (size == SCR_PLR_CHUNK) {
         pthread_mutex_lock(&scr_plr_free_lock);
         if (scr_plr_nfree == scr_plr_free_cap) {

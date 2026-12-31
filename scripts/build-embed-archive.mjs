@@ -153,6 +153,19 @@ int32_t scriptc_embed_compiler_digest_copy(uint8_t *dst_ptr, size_t dst_size, in
   return copy_digest(SCRIPTC_EMBED_COMPILER_DIGEST_BYTES,
                      sizeof(SCRIPTC_EMBED_COMPILER_DIGEST_BYTES) - 1, dst_ptr, dst_size, cap);
 }
+
+void scr_collect_cycles_phase(void);
+void scr_cyc_set_growth_cap(long cap);
+void scr_cyc_set_nursery_threshold(long threshold);
+
+void scriptc_embed_collect_cycles(void) {
+  scr_collect_cycles_phase();
+}
+
+__attribute__((constructor)) static void scriptc_embed_configure_cycle_collector(void) {
+  scr_cyc_set_nursery_threshold(1024);
+  scr_cyc_set_growth_cap(2);
+}
 `,
   );
   const ccArgs = ["-std=c11", "-O2", "-fno-sanitize=undefined", "-Wall", "-Wextra", "-Werror"];

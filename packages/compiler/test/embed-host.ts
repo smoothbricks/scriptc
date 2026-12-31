@@ -343,6 +343,7 @@ export class EmbedTestHost {
         this.unitEntries.set(name, bytes.slice(0, length));
         return 0;
       },
+      scriptcEmbedCollectCycles: (): void => {},
     });
   }
 

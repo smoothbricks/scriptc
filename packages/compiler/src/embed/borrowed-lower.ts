@@ -32,6 +32,7 @@ import { configureTypePatches } from "../frontend/type-patches/layer.js";
 import { resetDeclBoundaryOrigins } from "../frontend/decl-projection.js";
 import { resetDeclOriginVersions } from "../frontend/lowering/decl-origin.js";
 import { markFrontendInputsUnstable } from "../frontend/input-tracker.js";
+import { frontendDisposed, setFrontendDisposedHook } from "../frontend/dispose-hook.js";
 import { FrontendServices } from "../frontend/services.js";
 import { lowRegionTarget } from "../backend/llvm/emitter.js";
 import { lowerToIr, type LoweredUnits, type LoweringUnits } from "../phases/lower.js";
@@ -119,6 +120,16 @@ declare function scriptcEmbedCompilerDigestCopy(dst: Uint8Array, cap: number): n
 declare function scriptcEmbedUnitLen(name: string): number;
 declare function scriptcEmbedUnitCopy(dst: Uint8Array, len: number): number;
 declare function scriptcEmbedUnitPut(name: string, bytes: Uint8Array, len: number): number;
+declare function scriptcEmbedCollectCycles(): void;
+
+let embedDisposedHookInstalled = false;
+function ensureEmbedDisposedHook(): void {
+  if (embedDisposedHookInstalled) return;
+  embedDisposedHookInstalled = true;
+  setFrontendDisposedHook(() => {
+    scriptcEmbedCollectCycles();
+  });
+}
 
 /** Where a request keeps lowered units between calls: a directory, by its
  * absolute path, or the host's own storage behind the unit callbacks.
@@ -1178,6 +1189,7 @@ function embedUnits(req: EmbedLowerRequest): LoweringUnits | string | undefined 
  * answers `next` of its result while the frontend is alive. A refusal is
  * stored as the call's result instead. */
 function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) => number): Int32 {
+  ensureEmbedDisposedHook();
   const { req, provenFacts } = build;
   const units = embedUnits(req);
   if (typeof units === "string") return setEmbedError(units);
@@ -1217,6 +1229,8 @@ function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) =
     throw new Error("borrowed lowering does not spawn a ts7 parser");
   });
   const pathBuf = new Uint8Array(65536);
+  let loweredResult: EmbedLowered | null = null;
+  let failureCode: Int32 | null = null;
   try {
     const resolveBorrowedModule: BorrowedModuleResolver = (from, spec, kind) => {
       const n = scriptcEmbedResolveModule(from.fileName, spec, kind, pathBuf, pathBuf.length);
@@ -1290,22 +1304,22 @@ function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) =
       if (!lowered.ok) {
         const load = (f: string): string | undefined => program.getSourceFile(f)?.text;
         if (lowered.step === "preflight")
-          return setEmbedScrDiagnostics(lowered.diagnostics, undefined, load);
-        if (lowered.step === "lowering")
-          return setEmbedScrDiagnostics(lowered.diagnostics, lowered.sourceTexts, load);
-        if (lowered.step === "validation")
-          return setEmbedDiagnostics(
+          failureCode = setEmbedScrDiagnostics(lowered.diagnostics, undefined, load);
+        else if (lowered.step === "lowering")
+          failureCode = setEmbedScrDiagnostics(lowered.diagnostics, lowered.sourceTexts, load);
+        else if (lowered.step === "validation")
+          failureCode = setEmbedDiagnostics(
             lowered.errors.map((v) => ({ code: "SC9001", message: v.message })),
           );
-        return setEmbedScrDiagnostics(
-          lowered.diagnostics,
-          lowered.sourceTexts,
-          load,
-          lowered.writtenSources,
-        );
-      }
-      return (
-        next({
+        else
+          failureCode = setEmbedScrDiagnostics(
+            lowered.diagnostics,
+            lowered.sourceTexts,
+            load,
+            lowered.writtenSources,
+          );
+      } else {
+        loweredResult = {
           module: lowered.module,
           sourceTexts: lowered.sourceTexts,
           units: lowered.units,
@@ -1313,15 +1327,18 @@ function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) =
           lowerMs: lowered.times.lowered - tLower0,
           validateMs: lowered.times.validated - lowered.times.lowered,
           contractsMs: lowered.times.checked - lowered.times.validated,
-        }) | 0
-      );
+        };
+      }
     } finally {
       fe.dispose();
     }
   } finally {
     program.dispose();
     services.close();
+    frontendDisposed();
   }
+  if (failureCode !== null) return failureCode;
+  return next(loweredResult!) | 0;
 }
 
 /** The options the lowering phase lowers a build's program with. */
@@ -1674,12 +1691,20 @@ export function scriptcEmbedCopyIrAt(dst: Uint8Array, offset: Int32, cap: Int32)
 }
 
 export function scriptcEmbedResetResult(): void {
+  const hadResult =
+    lastMetaBytes.length > 0 ||
+    lastLlvmParts.length > 0 ||
+    lastIrIndexBytes.length > 0 ||
+    lastIrBytes.length > 0;
   lastResponseVo1 = false;
   lastMetaBytes = EMPTY_BYTES;
   lastLlvmParts = EMPTY_STRS;
   lastLlvmTotalBytes = 0;
   lastIrIndexBytes = EMPTY_BYTES;
   lastIrBytes = EMPTY_BYTES;
+  if (hadResult) {
+    scriptcEmbedCollectCycles();
+  }
 }
 
 /** Ensures the compiled object selects the thread-safe workers runtime ABI

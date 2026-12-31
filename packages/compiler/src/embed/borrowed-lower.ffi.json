@@ -72,6 +72,12 @@
       "symbol": "scriptc_embed_unit_put",
       "params": ["string", "bytes", "i32"],
       "returns": "i32"
+    },
+    {
+      "name": "scriptcEmbedCollectCycles",
+      "symbol": "scriptc_embed_collect_cycles",
+      "params": [],
+      "returns": "void"
     }
   ]
 }
