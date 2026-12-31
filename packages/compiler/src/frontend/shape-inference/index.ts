@@ -134,6 +134,12 @@ export function resetShapeOverlay(): void {
   inferredFactChecks = 0;
 }
 
+/** Clears all transient shape-inference and overlay caches between sessions. */
+export function clearShapeInferenceCaches(): void {
+  resetShapeOverlay();
+  beginShapeOverlayBuild();
+}
+
 /** Whether the overlay runs. While it is new it is opt-in
  * (SCRIPTC_SHAPE_OVERLAY=1); `--no-shape-overlay` (the `shapeOverlay:
  * false` build option) sets the variable to 0 for the build. */

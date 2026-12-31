@@ -893,6 +893,11 @@ export function lowerLambda(
  * time (lowerLambda's catch). */
 const typedRetryFirstAttempts = new Map<ts.Node, ScrDiagnostic[]>();
 
+/** Clears transient lambda retry diagnostics between sessions. */
+export function resetTypedRetryFirstAttempts(): void {
+  typedRetryFirstAttempts.clear();
+}
+
 function lowerLambdaTyped(
   lowerer: Lowerer,
   node: Parameters<typeof lowerLambda>[1],

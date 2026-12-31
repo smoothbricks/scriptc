@@ -23,14 +23,30 @@ import {
   type ProgramLoader,
 } from "../frontend/pipeline.js";
 import { borrowModuleResolution, type BorrowedModuleResolver } from "../frontend/program.js";
-import { setNpmStaticPackages, setProgramDefines } from "../frontend/npm-static.js";
+import {
+  clearNpmStaticCaches,
+  setNpmStaticPackages,
+  setProgramDefines,
+} from "../frontend/npm-static.js";
 import { setStdlibModuleRedirects } from "../frontend/builtin-modules.js";
-import { setProjectPathMappings, setProjectRealm } from "../frontend/resolve.js";
-import { resetShapeOverlay } from "../frontend/shape-inference/index.js";
+import {
+  clearResolveCaches,
+  setProjectPathMappings,
+  setProjectRealm,
+} from "../frontend/resolve.js";
+import {
+  clearShapeInferenceCaches,
+  resetShapeOverlay,
+} from "../frontend/shape-inference/index.js";
 import { configurePackageShims } from "../frontend/package-shims.js";
 import { configureTypePatches } from "../frontend/type-patches/layer.js";
 import { resetDeclBoundaryOrigins } from "../frontend/decl-projection.js";
 import { resetDeclOriginVersions } from "../frontend/lowering/decl-origin.js";
+import { resetIslandSubclasses } from "../node-islands/boundary.js";
+import { resetTypedRetryFirstAttempts } from "../frontend/lowering/lower-functions.js";
+import { resetVoidInitializerCasts } from "../frontend/js-void-initializers.js";
+import { clearLibDiagnosticsCaches } from "../frontend/ts7/lib-diagnostics.js";
+import { clearScriptcConditionCache } from "../frontend/scriptc-condition.js";
 import { markFrontendInputsUnstable } from "../frontend/input-tracker.js";
 import { frontendDisposed, setFrontendDisposedHook } from "../frontend/dispose-hook.js";
 import { FrontendServices } from "../frontend/services.js";
@@ -1693,6 +1709,23 @@ export function scriptcEmbedCopyIrAt(dst: Uint8Array, offset: Int32, cap: Int32)
   return total | 0;
 }
 
+/** Clears transient module-level frontend/lowering caches that would otherwise
+ * pin 16 KiB pages across `scriptcEmbedLowerBorrowed` calls. Called before
+ * `scriptcEmbedCollectCycles()` so cycle collection and `scr_heap_trim()` can
+ * return all freed pages immediately. */
+export function resetEmbedSessionCaches(): void {
+  resetIslandSubclasses();
+  resetTypedRetryFirstAttempts();
+  clearResolveCaches();
+  resetVoidInitializerCasts();
+  clearNpmStaticCaches();
+  clearLibDiagnosticsCaches();
+  clearScriptcConditionCache();
+  clearShapeInferenceCaches();
+  resetDeclOriginVersions();
+  resetDeclBoundaryOrigins();
+}
+
 export function scriptcEmbedResetResult(): void {
   const hadResult =
     lastMetaBytes.length > 0 ||
@@ -1705,6 +1738,7 @@ export function scriptcEmbedResetResult(): void {
   lastLlvmTotalBytes = 0;
   lastIrIndexBytes = EMPTY_BYTES;
   lastIrBytes = EMPTY_BYTES;
+  resetEmbedSessionCaches();
   if (hadResult) {
     scriptcEmbedCollectCycles();
   }

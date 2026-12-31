@@ -123,6 +123,11 @@ export function scriptcConditionManifest(
  * load's imports. */
 const servedManifests = new Map<string, { source: string; modes: string; served: string | null }>();
 
+/** Clears cached manifest rewrites between sessions. */
+export function clearScriptcConditionCache(): void {
+  servedManifests.clear();
+}
+
 /** scriptcConditionManifest for the package.json at `path` whose text is
  * `source`, or null for any other file. */
 export function scriptcConditionManifestAt(

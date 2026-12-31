@@ -826,6 +826,26 @@ export function clearProgramBuiltinAliasCache(): void {
   programAliasCache.clear();
 }
 
+/** Clears all transient npm-static caches between sessions so freed strings
+ * and AST-adjacent metadata do not pin pages across embed calls. */
+export function clearNpmStaticCaches(): void {
+  offenders.clear();
+  rewriteCache.clear();
+  liveExportFiles.clear();
+  accessorExportFiles.clear();
+  lexerNames.clear();
+  typeExportTypedefs.clear();
+  fileDegrades.clear();
+  realpathProbed.clear();
+  aliasNames.clear();
+  transformedPkgTexts.clear();
+  untypedPkgCache.clear();
+  esmPkgCache.clear();
+  programAliasCache.clear();
+  definedSourceCache.clear();
+  clearVirtualSources();
+}
+
 let activeDefines: Defines | undefined;
 const definedSourceCache = new Map<string, string | null>();
 

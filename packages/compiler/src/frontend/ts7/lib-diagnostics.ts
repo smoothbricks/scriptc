@@ -736,6 +736,12 @@ function contentKey(checker: string, options: unknown, libs: readonly string[]):
  * without module files, which share most of their files. */
 const contentDigests = new Map<string, string>();
 
+/** Clears transient file identity and content digest caches between sessions. */
+export function clearLibDiagnosticsCaches(): void {
+  identities.clear();
+  contentDigests.clear();
+}
+
 function contentDigest(name: string): string {
   const identity = JSON.stringify(fileIdentity(name));
   let digest = contentDigests.get(identity);

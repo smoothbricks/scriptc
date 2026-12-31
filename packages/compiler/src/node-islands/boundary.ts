@@ -236,6 +236,11 @@ export function markIslandSubclass(decl: ts.ClassDeclaration): void {
   islandSubclassDecls.add(decl);
 }
 
+/** Clears transient island subclass AST node references between sessions. */
+export function resetIslandSubclasses(): void {
+  islandSubclassDecls.clear();
+}
+
 /** How many island subclasses are registered: a registry that only grows, so
  * a memo of isForeignType's answers holds while this is unchanged (see
  * Lowerer.foreignType). */
