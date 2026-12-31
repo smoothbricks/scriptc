@@ -17375,10 +17375,14 @@ export class Lowerer {
           ? parameter
           : null;
       },
-      noteCrossFileParamCapture:
-        declIndex === null
-          ? undefined
-          : (siteFile, _paramFile, parameter) => {
+      ...(declIndex === null
+        ? {}
+        : {
+            noteCrossFileParamCapture: (
+              siteFile: string,
+              _paramFile: string,
+              parameter: ts.Symbol,
+            ): string | null => {
               const paramKey = declIndex.symToKey.get(parameter);
               if (paramKey === undefined) return null;
               if (outboundByFile !== null) {
@@ -17391,6 +17395,7 @@ export class Lowerer {
               }
               return paramKey;
             },
+          }),
       arrayKeys: arrayKeysOf,
       instanceTyped: (node) => {
         const type = checkerTypes.get(node) ?? typeOrNull(node);
