@@ -89,3 +89,89 @@ test("clear drops every census, for a pass that rewrites nodes in place", () => 
   expect(census.hasExpr(first, "strLit")).toBe(true);
   expect(census.hasExpr(second, "strLit")).toBe(true);
 });
+
+test("bitmask words cover all expression and statement code ranges, dynamic markers, and percent string literals", () => {
+  // Exercise codes across all 4 32-bit words:
+  // w0 (0..31): varRef (0), call (4), strLit (27)
+  // w1 (32..63): libCall (36), logical (37), ffiCall (40)
+  // w2 (64..95): numLit (81), promiseWithResolvers (95)
+  // w3 (96..126): yieldExpr (99), return (100), exprStmt (108), genBindBarrier (126)
+  const fn = fnOf([
+    {
+      kind: "exprStmt",
+      expr: {
+        kind: "call",
+        callee: "%dyn.class.get.1",
+        args: [
+          { kind: "strLit", value: "%lifted.target", type: STRING, loc },
+          { kind: "strLit", value: "plain", type: STRING, loc },
+          {
+            kind: "logical",
+            op: "||",
+            left: { kind: "varRef", localId: "x", type: { kind: "dyn" }, loc },
+            right: { kind: "varRef", localId: "y", type: { kind: "dyn" }, loc },
+            type: { kind: "dyn" },
+            loc,
+          },
+          { kind: "ffiCall", import: "c_fn", args: [], type: F64, loc },
+          { kind: "promiseWithResolvers", type: F64, loc },
+          { kind: "yieldExpr", value: num(1), type: F64, loc },
+        ],
+        type: F64,
+        loc,
+      },
+      loc,
+    },
+    { kind: "genBindBarrier", loc },
+    ret(num(0)),
+  ]);
+  const census = new FunctionCensus();
+  expect(census.hasExpr(fn, "varRef")).toBe(true);
+  expect(census.hasExpr(fn, "call")).toBe(true);
+  expect(census.hasExpr(fn, "strLit")).toBe(true);
+  expect(census.hasExpr(fn, "logical")).toBe(true);
+  expect(census.hasExpr(fn, "ffiCall")).toBe(true);
+  expect(census.hasExpr(fn, "numLit")).toBe(true);
+  expect(census.hasExpr(fn, "promiseWithResolvers")).toBe(true);
+  expect(census.hasExpr(fn, "yieldExpr")).toBe(true);
+  expect(census.hasExpr(fn, "dynCall")).toBe(false);
+  expect(census.hasStmt(fn, "return")).toBe(true);
+  expect(census.hasStmt(fn, "exprStmt")).toBe(true);
+  expect(census.hasStmt(fn, "genBindBarrier")).toBe(true);
+  expect(census.hasStmt(fn, "while")).toBe(false);
+  expect(census.hasAnyExpr(fn, ["dynCall", "yieldExpr"])).toBe(true);
+  expect(census.hasAnyExpr(fn, ["dynCall", "dynInvoke"])).toBe(false);
+  expect(census.hasAnyStmt(fn, ["while", "genBindBarrier"])).toBe(true);
+  expect(census.hasAnyStmt(fn, ["while", "for"])).toBe(false);
+  expect(census.hasDynLogical(fn)).toBe(true);
+  expect(census.hasDynHelperCall(fn)).toBe(true);
+  expect([...census.percentStrLitsOf(fn)]).toEqual(["%lifted.target"]);
+  expect([...census.calleesOf(fn)]).toEqual(["%dyn.class.get.1"]);
+
+  // A bool logical and a plain call do not trigger dynamic markers.
+  const staticFn = fnOf([
+    {
+      kind: "exprStmt",
+      expr: {
+        kind: "call",
+        callee: "helper",
+        args: [
+          {
+            kind: "logical",
+            op: "&&",
+            left: { kind: "boolLit", value: true, type: BOOL, loc },
+            right: { kind: "boolLit", value: false, type: BOOL, loc },
+            type: BOOL,
+            loc,
+          },
+        ],
+        type: F64,
+        loc,
+      },
+      loc,
+    },
+  ]);
+  expect(census.hasDynLogical(staticFn)).toBe(false);
+  expect(census.hasDynHelperCall(staticFn)).toBe(false);
+  expect(census.percentStrLitsOf(staticFn).size).toBe(0);
+});

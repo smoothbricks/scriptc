@@ -42,6 +42,7 @@ import { numLit, strLit, varRef } from "../../ir/build.js";
 import { dynamicOperationOf } from "../../ir/tiers.js";
 import { everyStmtList } from "../../ir/traverse.js";
 import { isClassCallback } from "./class-callbacks.js";
+import type { FunctionCensus } from "./function-census.js";
 import type { Lowerer } from "./lowerer.js";
 
 const PROTOCOL_PREFIX = "%dyn.class.protocol.";
@@ -264,6 +265,7 @@ function finalReturn(fn: IrFunction): (IrStmt & { kind: "return" }) | null {
 export function retireStaticProtocolFallbacks(
   functions: readonly IrFunction[],
   lowerer: Lowerer,
+  census?: FunctionCensus,
 ): number {
   const boxed = closedDynamicSources(functions, lowerer);
   if (boxed === null || boxed.size === 0) return 0;
@@ -329,6 +331,7 @@ export function retireStaticProtocolFallbacks(
     const loc = last.loc;
     const receiver = fn.params[0]!;
     last.value = unitReadTypeError(varRef(receiver.localId, DYN, loc), method, fn.returnType, loc);
+    census?.forget(fn);
     // A probe reads the member before the arguments for their effect order.
     // Its non-arm path is the same unit receiver, so it throws the same
     // TypeError there and no argument runs first.
@@ -336,13 +339,15 @@ export function retireStaticProtocolFallbacks(
     if (probe !== undefined) {
       const probeReturn = finalReturn(probe);
       const probeReceiver = probe.params[0];
-      if (probeReturn !== null && probeReceiver !== undefined && probeReceiver.type.kind === "dyn")
+      if (probeReturn !== null && probeReceiver !== undefined && probeReceiver.type.kind === "dyn") {
         probeReturn.value = unitReadTypeError(
           varRef(probeReceiver.localId, DYN, probeReturn.loc),
           method,
           probe.returnType,
           probeReturn.loc,
         );
+        census?.forget(probe);
+      }
     }
   }
   return candidates.length;

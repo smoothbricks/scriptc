@@ -80,6 +80,7 @@ import {
   everyTypeChild,
   transformStmtList,
 } from "../../ir/traverse.js";
+import type { FunctionCensus } from "./function-census.js";
 import type { Lowerer } from "./lowerer.js";
 import type { JournalTable } from "./unit-journal.js";
 import * as ts from "../ts7/adapter.js";
@@ -368,9 +369,9 @@ export class KeyOrderNotes {
   private readonly journalLog: (string | null)[] = [];
   /** Why an entry cannot be applied, for the entries that cannot. */
   private readonly journalWhy = new Map<number, string>();
-  /** The entries a record added, waiting for the functions this build keeps
-   * (apply, attach). */
-  private pendingAttach: string[] = [];
+  /** The parsed non-observe note entries a record added, waiting for the
+   * functions this build keeps (apply, attach). */
+  private pendingAttach: JournalNoteOp[] = [];
 
   /** Starts collecting the notes the next unit's lowering attaches
    * (noteUnit). */
@@ -466,7 +467,7 @@ export class KeyOrderNotes {
               appliedAt.set(idx, { observedAdded: op.s });
             }
           } else {
-            this.pendingAttach.push(entry);
+            this.pendingAttach.push(op);
             appliedAt.set(idx, { wasPending: true });
           }
           this.journalLog.push(entry);
@@ -496,8 +497,8 @@ export class KeyOrderNotes {
     const entries = this.pendingAttach;
     this.pendingAttach = [];
     const walks = new Map<string, (IrExpr | IrStmt)[]>();
-    for (const entry of entries) {
-      const op = JSON.parse(entry) as JournalNoteOp;
+    for (let i = 0; i < entries.length; i++) {
+      const op = entries[i]!;
       if (op.k === "observe") continue;
       let nodes = walks.get(op.f);
       if (nodes === undefined) {
@@ -870,7 +871,11 @@ function primitiveOnly(type: ts.Type): boolean {
  * witnesses. Runs once retained reachability has settled the historical
  * tables and derived metadata, before the order-snapshotting helper bodies
  * rebuild. */
-export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunction[]): void {
+export function applyKeyOrderWitnesses(
+  lowerer: Lowerer,
+  fns: readonly IrFunction[],
+  census?: FunctionCensus,
+): void {
   const notes = lowerer.keyOrder;
   const shapes = lowerer.shapes;
   const facts = new Map<string, ShapeFacts>();
@@ -896,7 +901,12 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
   };
   /** Partial record assertions: the literal a partial view keeps, and the
    * asserted shape whose key-order table the literal's own order indexes. */
-  const viewPairs: { literal: IrExpr & { kind: "recordLit" }; target: string; loc: SrcLoc }[] = [];
+  const viewPairs: {
+    literal: IrExpr & { kind: "recordLit" };
+    target: string;
+    loc: SrcLoc;
+    fn: IrFunction | null;
+  }[] = [];
   /** Partial-view target shapes: their runtime values may enumerate keys
    * in the order writes added them, so a spread copies the value's own
    * source rather than reading the shape's table. */
@@ -1227,7 +1237,7 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
               );
               factsOf(targetId).site ??= literal.loc;
               viewTargets.add(targetId);
-              viewPairs.push({ literal, target: targetId, loc: e.loc });
+              viewPairs.push({ literal, target: targetId, loc: e.loc, fn: currentFn });
             }
             return;
           }
@@ -1460,8 +1470,8 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
   // reflective surfaces below (and the two helper finalizers in
   // lower-calls.ts, which consult keptSourceShapes) stay static there, as
   // they did before this pass.
-  keepSourceProbes(lowerer, notes, probeSites, keptWidths.size > 0 || keptClones.size > 0);
-  keepRecordClones(lowerer, cloneSites, keptClones);
+  keepSourceProbes(lowerer, notes, probeSites, keptWidths.size > 0 || keptClones.size > 0, census);
+  keepRecordClones(lowerer, cloneSites, keptClones, census);
 
   // ── scope ───────────────────────────────────────────────────────────
   // Only plain declared-field shapes with a table take part.
@@ -1501,8 +1511,8 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
     });
   });
   if (!interesting) {
-    keepDeclaredMerges(lowerer, notes, mergeSites, keptMerges, new Set());
-    keepWidthSpreads(notes, widthSites, keptWidths, new Set());
+    keepDeclaredMerges(lowerer, notes, mergeSites, keptMerges, new Set(), census);
+    keepWidthSpreads(notes, widthSites, keptWidths, new Set(), census);
     return;
   }
 
@@ -2144,8 +2154,8 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
   // Ordered spreads carry their source's order over (see above).
   let orderedResults = 0;
   const rewritten = new Set<IrExpr>();
-  keepDeclaredMerges(lowerer, notes, mergeSites, keptMerges, rewritten);
-  keepWidthSpreads(notes, widthSites, keptWidths, rewritten);
+  keepDeclaredMerges(lowerer, notes, mergeSites, keptMerges, rewritten, census);
+  keepWidthSpreads(notes, widthSites, keptWidths, rewritten, census);
   for (const [segments, sites] of leadingSpreads) {
     const first = segments[0];
     if (!orderedSpreads.has(segments) || first?.kind !== "spread" || first.value === undefined)
@@ -2180,6 +2190,7 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
         },
       );
       wrapper.result = { kind: "varRef", localId, type: literal.type, loc };
+      census?.forget(fn);
     }
   }
   // A spread of a value a kept declared merge built carries that value's
@@ -2220,6 +2231,7 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
         },
       );
       wrapper.result = { kind: "varRef", localId, type: literal.type, loc };
+      census?.forget(fn);
     }
   }
 
@@ -2566,6 +2578,8 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
   /** The statements a spread literal's sequence evaluates first: the
    * spread value's binding, then its fields. */
   const prologues = new Map<IrExpr, readonly IrStmt[]>();
+  let siteFn: IrFunction | null = null;
+  const litOwners = new Map<IrExpr, IrFunction>();
   const siteOf = (e: IrExpr): boolean => {
     if (e.kind === "seqExpr" && e.result.kind === "recordLit") prologues.set(e.result, e.stmts);
     // A kept width spread's literal now initializes its own declaration, but
@@ -2577,6 +2591,7 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
       const list = sites.get(e.type.shapeId) ?? [];
       list.push(e);
       sites.set(e.type.shapeId, list);
+      if (siteFn !== null) litOwners.set(e, siteFn);
     }
     return everyExprChild(e, siteOf, siteStmt);
   };
@@ -2584,10 +2599,12 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
   /** The function each literal with a prologue is built in. */
   const owners = new Map<IrExpr, IrFunction>();
   for (const fn of fns) {
+    siteFn = fn;
     const before = new Set(prologues.keys());
     for (const st of fn.body) siteStmt(st);
     for (const lit of prologues.keys()) if (!before.has(lit)) owners.set(lit, fn);
   }
+  siteFn = null;
   /** Where a literal evaluated its spread of `source`: the declaration the
    * spread segment names, in the literal's own prologue. */
   const spreadBinding = (
@@ -2828,6 +2845,8 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
       value = { kind: "varRef", localId, type: F64, loc: lit.loc };
     }
     lit.fields.push({ name: KEY_ORDER_FIELD, value });
+    const litFn = fn ?? litOwners.get(lit);
+    if (litFn !== undefined) census?.forget(litFn);
   }
   const replacements = new Map<IrFunction, Map<IrStmt, IrStmt>>();
   for (const { st, fn } of writeSites) {
@@ -2941,7 +2960,7 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
   // keeps the compile-time refusal.
   const pairsBySource = new Map<
     string,
-    { literal: IrExpr & { kind: "recordLit" }; target: string; loc: SrcLoc }[]
+    { literal: IrExpr & { kind: "recordLit" }; target: string; loc: SrcLoc; fn: IrFunction | null }[]
   >();
   const sourceEligible = new Map<string, boolean>();
   for (const pair of viewPairs) {
@@ -3020,6 +3039,7 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
         name: KEY_ORDER_FIELD,
         value: { kind: "numLit", value: index, type: F64, loc: pair.loc },
       });
+      if (pair.fn !== null) census?.forget(pair.fn);
     }
   }
 }
@@ -3047,6 +3067,7 @@ function keepDeclaredMerges(
   }[],
   kept: ReadonlySet<IrExpr>,
   rewritten: Set<IrExpr>,
+  census?: FunctionCensus,
 ): void {
   let site = 0;
   for (const { wrapper, note, fn } of sites) {
@@ -3130,6 +3151,7 @@ function keepDeclaredMerges(
       loc,
     });
     wrapper.stmts = stmts;
+    census?.forget(fn);
   }
 }
 
@@ -3299,6 +3321,7 @@ function keepWidthSpreads(
   sites: readonly (LeadingSpread & { note: WidthNote })[],
   kept: ReadonlySet<IrExpr>,
   rewritten: Set<IrExpr>,
+  census?: FunctionCensus,
 ): void {
   let index = 0;
   for (const { wrapper, literal, fn, note } of sites) {
@@ -3359,6 +3382,7 @@ function keepWidthSpreads(
       },
     );
     wrapper.result = built;
+    census?.forget(fn);
   }
 }
 
@@ -3422,6 +3446,7 @@ function keepSourceProbes(
   notes: KeyOrderNotes,
   sites: readonly { node: IrExpr; fn: IrFunction }[],
   possible: boolean,
+  census?: FunctionCensus,
 ): void {
   if (!possible) return;
   let index = 0;
@@ -3458,7 +3483,10 @@ function keepSourceProbes(
     };
     replacementsIn(byFn, fn).set(node, replacement);
   }
-  for (const [fn, replacements] of byFn) replaceThroughParents(fn, replacements);
+  for (const [fn, replacements] of byFn) {
+    replaceThroughParents(fn, replacements);
+    census?.forget(fn);
+  }
 }
 
 /** Same-shape `{ ...r, k: v }` clones: Node's copy holds every own key of
@@ -3480,6 +3508,7 @@ function keepRecordClones(
   lowerer: Lowerer,
   sites: readonly { node: IrExpr; fn: IrFunction }[],
   kept: ReadonlySet<IrExpr>,
+  census?: FunctionCensus,
 ): void {
   let index = 0;
   const byFn = new Map<IrFunction, Map<IrExpr, IrExpr>>();
@@ -3591,7 +3620,10 @@ function keepRecordClones(
     };
     replacementsIn(byFn, fn).set(node, replacement);
   }
-  for (const [fn, replacements] of byFn) replaceThroughParents(fn, replacements);
+  for (const [fn, replacements] of byFn) {
+    replaceThroughParents(fn, replacements);
+    census?.forget(fn);
+  }
 }
 
 /** `if (key is a declared field) keys[key] = undefined`: appends a declared

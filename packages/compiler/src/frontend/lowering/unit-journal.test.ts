@@ -592,3 +592,111 @@ test("applyRecord rolls back all tables when applyTransactions returns reasons",
   expect([...helpers]).toEqual([["existing", "%h.0"]]);
   expect(kept).toEqual([]);
 });
+
+test("lowerWaveRecorded memoizes table.digest across applied hits and invalidates per-table on apply or lower", () => {
+  const entries = new Map<string, string>([["%k", "v1"]]);
+  let digestCalls = 0;
+  let otherDigestCalls = 0;
+  const tableA = {
+    name: "tableA",
+    size: () => entries.size,
+    digest: (key: string) => {
+      if (key === "%k") digestCalls++;
+      const v = entries.get(key);
+      return v === undefined ? null : contentDigest(v);
+    },
+    agrees: () => true,
+    apply: (added: readonly string[]) => {
+      for (const item of added) {
+        const [k, v] = JSON.parse(item) as [string, string];
+        entries.set(k, v);
+      }
+    },
+  };
+  const other = new Map<string, string>([["%o", "ov1"]]);
+  const tableB = {
+    name: "tableB",
+    size: () => other.size,
+    digest: (key: string) => {
+      if (key === "%o") otherDigestCalls++;
+      const v = other.get(key);
+      return v === undefined ? null : contentDigest(v);
+    },
+    agrees: () => true,
+    apply: (added: readonly string[]) => {
+      for (const item of added) {
+        const [k, v] = JSON.parse(item) as [string, string];
+        other.set(k, v);
+      }
+    },
+  };
+  const subject: WaveHost = {
+    tables: [tableA, tableB],
+    scalars: [],
+    lowerRecorded: (name) => {
+      if (name === "u4") entries.set("%k", "v2");
+      return { fn: fn(`%${name}`), poisoned: false };
+    },
+    store: () => {},
+    statementCounts: () => ({ total: 0, failed: 0, other: 0 }),
+    resolves: () => true,
+    keep: () => {},
+  };
+  const d1 = contentDigest("v1");
+  const dOther = contentDigest("ov1");
+  const mkRec = (name: string, tables: Record<string, readonly string[]> = {}): UnitRecord => ({
+    name,
+    fn: null,
+    poisoned: false,
+    events: [],
+    tables,
+    reads: { tableA: [["%k", d1]], tableB: [["%o", dOther]] },
+  });
+  const stored = new Map<string, UnitRecord>([
+    ["u1", mkRec("u1")],
+    ["u2", mkRec("u2")],
+    // u3 writes to tableA only, invalidating tableA's digest cache but not tableB's.
+    ["u3", mkRec("u3", { tableA: [JSON.stringify(["%added", "x"])] })],
+    // u3b reads both after tableA mutated.
+    ["u3b", mkRec("u3b")],
+    // u5 tries to apply after u4 lowered and mutated %k -> must miss digest check!
+    ["u5", mkRec("u5")],
+  ]);
+  const reuse: WaveReuse = {
+    stored: (name) => {
+      const rec = stored.get(name);
+      return rec === undefined ? null : { record: rec, fn: () => null };
+    },
+    verify: false,
+    check: () => {},
+    note: () => {},
+  };
+  const stats = waveStats();
+  lowerWaveRecorded(subject, ["u1", "u2", "u3", "u3b", "u4", "u5"], stats, null, reuse);
+  // u1, u2, u3, u3b all applied; u4 lowered and mutated %k -> u5 failed read:tableA and lowered.
+  expect(stats.applied).toBe(4);
+  expect(stats.reasons["stored:read:tableA"]).toBe(1);
+  // tableB was never mutated during u1..u3b, so only 1 digest call for u1..u3b + 1 for u5 after u4 lowered.
+  expect(otherDigestCalls).toBeLessThanOrEqual(2);
+  // tableA was computed on u1, cached on u2 & u3, invalidated by u3's apply, recomputed on u3b, and recomputed on u5.
+  expect(digestCalls).toBe(3);
+});
+
+test("functionTable does not invoke changed on append-only apply, only on truncate", () => {
+  const functions = [fn("%a")];
+  let changedCalls = 0;
+  const table = functionTable(
+    "lifted",
+    functions,
+    (name) => functions.some((f) => f.name === name),
+    () => {
+      changedCalls++;
+    },
+  );
+  table.apply!([encodeUnitFunction(fn("%b"))!]);
+  expect(changedCalls).toBe(0);
+  expect(table.digest!("%b", 2)).toBe(contentDigest(encodeUnitFunction(fn("%b"))!));
+  table.truncate!(1);
+  expect(changedCalls).toBe(1);
+  expect(table.digest!("%b", 2)).toBeNull();
+});

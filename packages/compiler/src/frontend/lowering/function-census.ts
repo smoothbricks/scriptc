@@ -1,39 +1,137 @@
 import { InternalCompilerError } from "../../errors.js";
 import type { IrExpr, IrFunction, IrStmt, IrType } from "../../ir/ir.js";
-import { everyExprChild, everyStmtChild, everyTypeChild } from "../../ir/traverse.js";
+import { irExprKindCode, irStmtKindCode } from "../../ir/node-index.js";
+import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 
 const EMPTY: ReadonlySet<string> = new Set();
+
+/** Compiled 4-word bitmask for a `hasAnyExpr` / `hasAnyStmt` kind list. */
+interface KindMask {
+  readonly w0: number;
+  readonly w1: number;
+  readonly w2: number;
+  readonly w3: number;
+  readonly hasOverflow: boolean;
+}
 
 /** What one function's body holds, collected once for the module-finish
  * passes. Each of them looks for a rare node kind or library entry point and
  * otherwise walks every function of the program to find nothing; with this
- * census they read a set instead. A kind the census does not list is a kind
- * the body does not contain: the walk visits every statement and every
- * expression, and a rewrite that changes a body replaces it (or is forgotten
- * explicitly), exactly as for DispatchSites. */
+ * census they read a bitmask or set instead. A kind the census does not mark
+ * is a kind the body does not contain: the walk visits every statement and
+ * every expression, and a rewrite that changes a body replaces it (or is
+ * forgotten explicitly), exactly as for DispatchSites. */
 export interface FunctionFacts {
   statements: IrStmt[];
   length: number;
   first: IrStmt | undefined;
   last: IrStmt | undefined;
-  /** The kinds of the expressions in the body, once each. */
-  exprKinds: ReadonlySet<string>;
-  /** The kinds of the statements in the body, once each. */
-  stmtKinds: ReadonlySet<string>;
+  /** 128-bit bitset of `irExprKindCode` (`0..99`) and `irStmtKindCode` (`100..126`). */
+  w0: number;
+  w1: number;
+  w2: number;
+  w3: number;
+  /** Fallback sets for unknown/overflow kind codes (`>= 128`), null in normal IR. */
+  extraExprKinds: ReadonlySet<string> | null;
+  extraStmtKinds: ReadonlySet<string> | null;
   /** The `libCall` entry points the body names, once each. */
   libFns: ReadonlySet<string>;
   /** The names of the intrinsics the body calls, once each. */
   intrinsics: ReadonlySet<string>;
   /** Direct `call` callees and `closure` target function names in the body. */
   callees: ReadonlySet<string>;
+  /** String literals in the body starting with `%` (for function-reference pruning). */
+  percentStrLits: ReadonlySet<string>;
   /** Class names referenced by `fieldGet`, `fieldIncDec`, or `fieldSet`. */
   fieldClasses: ReadonlySet<string>;
   /** Whether any type in the function's signature, locals, or body reaches a
    * child_process handle/result type (`child`, `childStream`, `childWriter`, `spawnRes`). */
   hasChildProcessType: boolean;
+  /** Whether the body holds a `logical` expression with `type.kind === "dyn"`. */
+  hasDynLogical: boolean;
+  /** Whether the body holds a direct `call` to a `%dyn.*` helper. */
+  hasDynHelperCall: boolean;
 }
 
 const CHECK_CENSUS = process.env["SCRIPTC_CHECK_FUNCTION_CENSUS"] === "1";
+
+function hasBit(facts: FunctionFacts, code: number): boolean {
+  const bit = 1 << (code & 31);
+  switch (code >>> 5) {
+    case 0:
+      return (facts.w0 & bit) !== 0;
+    case 1:
+      return (facts.w1 & bit) !== 0;
+    case 2:
+      return (facts.w2 & bit) !== 0;
+    case 3:
+      return (facts.w3 & bit) !== 0;
+    default:
+      return false;
+  }
+}
+
+function buildExprMask(kinds: readonly IrExpr["kind"][]): KindMask {
+  let w0 = 0;
+  let w1 = 0;
+  let w2 = 0;
+  let w3 = 0;
+  let hasOverflow = false;
+  for (let i = 0; i < kinds.length; i++) {
+    const code = irExprKindCode(kinds[i]!);
+    if (code >= 0 && code < 128) {
+      const bit = 1 << (code & 31);
+      switch (code >>> 5) {
+        case 0:
+          w0 |= bit;
+          break;
+        case 1:
+          w1 |= bit;
+          break;
+        case 2:
+          w2 |= bit;
+          break;
+        case 3:
+          w3 |= bit;
+          break;
+      }
+    } else {
+      hasOverflow = true;
+    }
+  }
+  return { w0, w1, w2, w3, hasOverflow };
+}
+
+function buildStmtMask(kinds: readonly IrStmt["kind"][]): KindMask {
+  let w0 = 0;
+  let w1 = 0;
+  let w2 = 0;
+  let w3 = 0;
+  let hasOverflow = false;
+  for (let i = 0; i < kinds.length; i++) {
+    const code = irStmtKindCode(kinds[i]!);
+    if (code >= 0 && code < 128) {
+      const bit = 1 << (code & 31);
+      switch (code >>> 5) {
+        case 0:
+          w0 |= bit;
+          break;
+        case 1:
+          w1 |= bit;
+          break;
+        case 2:
+          w2 |= bit;
+          break;
+        case 3:
+          w3 |= bit;
+          break;
+      }
+    } else {
+      hasOverflow = true;
+    }
+  }
+  return { w0, w1, w2, w3, hasOverflow };
+}
 
 /** The function bodies of one module-finish pass, scanned on first use. A
  * census is reused while the function's statement list is the same array
@@ -42,6 +140,8 @@ const CHECK_CENSUS = process.env["SCRIPTC_CHECK_FUNCTION_CENSUS"] === "1";
  * inside an unchanged list reports it with `forget` (or `clear`). */
 export class FunctionCensus {
   private readonly facts = new Map<IrFunction, FunctionFacts>();
+  private readonly exprMaskCache = new Map<readonly IrExpr["kind"][], KindMask>();
+  private readonly stmtMaskCache = new Map<readonly IrStmt["kind"][], KindMask>();
 
   of(fn: IrFunction): FunctionFacts {
     const cached = this.facts.get(fn);
@@ -63,24 +163,94 @@ export class FunctionCensus {
 
   /** Whether the body holds an expression of `kind`. */
   hasExpr(fn: IrFunction, kind: IrExpr["kind"]): boolean {
-    return this.of(fn).exprKinds.has(kind);
+    const facts = this.of(fn);
+    const code = irExprKindCode(kind);
+    if (code >= 0 && code < 128) return hasBit(facts, code);
+    return facts.extraExprKinds !== null && facts.extraExprKinds.has(kind);
   }
 
   /** Whether the body holds a statement of `kind`. */
   hasStmt(fn: IrFunction, kind: IrStmt["kind"]): boolean {
-    return this.of(fn).stmtKinds.has(kind);
+    const facts = this.of(fn);
+    const code = irStmtKindCode(kind);
+    if (code >= 0 && code < 128) return hasBit(facts, code);
+    return facts.extraStmtKinds !== null && facts.extraStmtKinds.has(kind);
   }
 
   /** Whether the body holds a statement of any of `kinds`. */
   hasAnyStmt(fn: IrFunction, kinds: readonly IrStmt["kind"][]): boolean {
-    const held = this.of(fn).stmtKinds;
-    for (let i = 0; i < kinds.length; i++) if (held.has(kinds[i]!)) return true;
+    const facts = this.of(fn);
+    let mask = this.stmtMaskCache.get(kinds);
+    if (mask === undefined) {
+      mask = buildStmtMask(kinds);
+      this.stmtMaskCache.set(kinds, mask);
+    }
+    if (
+      (facts.w0 & mask.w0) !== 0 ||
+      (facts.w1 & mask.w1) !== 0 ||
+      (facts.w2 & mask.w2) !== 0 ||
+      (facts.w3 & mask.w3) !== 0
+    )
+      return true;
+    if (mask.hasOverflow && facts.extraStmtKinds !== null) {
+      for (let i = 0; i < kinds.length; i++) {
+        if (facts.extraStmtKinds.has(kinds[i]!)) return true;
+      }
+    }
+    return false;
+  }
+
+  /** Whether the body holds an expression of any of `kinds`. */
+  hasAnyExpr(fn: IrFunction, kinds: readonly IrExpr["kind"][]): boolean {
+    const facts = this.of(fn);
+    let mask = this.exprMaskCache.get(kinds);
+    if (mask === undefined) {
+      mask = buildExprMask(kinds);
+      this.exprMaskCache.set(kinds, mask);
+    }
+    if (
+      (facts.w0 & mask.w0) !== 0 ||
+      (facts.w1 & mask.w1) !== 0 ||
+      (facts.w2 & mask.w2) !== 0 ||
+      (facts.w3 & mask.w3) !== 0
+    )
+      return true;
+    if (mask.hasOverflow && facts.extraExprKinds !== null) {
+      for (let i = 0; i < kinds.length; i++) {
+        if (facts.extraExprKinds.has(kinds[i]!)) return true;
+      }
+    }
     return false;
   }
 
   /** Whether the body calls the `libCall` entry point `name`. */
   hasLibFn(fn: IrFunction, name: string): boolean {
     return this.of(fn).libFns.has(name);
+  }
+
+  /** The `libCall` entry points the body names. */
+  libFnsOf(fn: IrFunction): ReadonlySet<string> {
+    return this.of(fn).libFns;
+  }
+
+  /** Direct `call` callees and `closure` target function names in the body. */
+  calleesOf(fn: IrFunction): ReadonlySet<string> {
+    return this.of(fn).callees;
+  }
+
+  /** String literals in the body starting with `%`. */
+  percentStrLitsOf(fn: IrFunction): ReadonlySet<string> {
+    return this.of(fn).percentStrLits;
+  }
+
+  /** Whether the body holds a `logical` expression over `dyn`. */
+  hasDynLogical(fn: IrFunction): boolean {
+    return this.of(fn).hasDynLogical;
+  }
+
+  /** Whether the body calls a generated `%dyn.*` helper directly. */
+  hasDynHelperCall(fn: IrFunction): boolean {
+    return this.of(fn).hasDynHelperCall;
   }
 
   /** Whether the body calls any `libCall` whose name starts with `prefix`. */
@@ -155,14 +325,7 @@ export class FunctionCensus {
   hasAnyIntrinsic(fn: IrFunction, names: readonly string[]): boolean {
     const held = this.of(fn).intrinsics;
     if (held.size === 0) return false;
-    for (const name of names) if (held.has(name)) return true;
-    return false;
-  }
-
-  /** Whether the body holds an expression of any of `kinds`. */
-  hasAnyExpr(fn: IrFunction, kinds: readonly IrExpr["kind"][]): boolean {
-    const held = this.of(fn).exprKinds;
-    for (const kind of kinds) if (held.has(kind)) return true;
+    for (let i = 0; i < names.length; i++) if (held.has(names[i]!)) return true;
     return false;
   }
 
@@ -183,6 +346,7 @@ export class FunctionCensus {
   }
 }
 
+/** Direct zero-closure structural check for child_process handle/result types. */
 function typeHasChildProcess(type: IrType): boolean {
   switch (type.kind) {
     case "child":
@@ -190,69 +354,184 @@ function typeHasChildProcess(type: IrType): boolean {
     case "childWriter":
     case "spawnRes":
       return true;
-    case "f64":
-    case "bool":
-    case "string":
-    case "void":
-    case "dyn":
-    case "bytes":
-    case "regex":
-    case "bigint":
-    case "symbol":
-    case "record":
-    case "union":
-    case "object":
-    case "classval":
-    case "moduleNs":
-      return false;
-    default: {
-      let found = false;
-      const check = (t: IrType): boolean => {
-        if (
-          t.kind === "child" ||
-          t.kind === "childStream" ||
-          t.kind === "childWriter" ||
-          t.kind === "spawnRes"
-        ) {
-          found = true;
-          return false;
-        }
-        return everyTypeChild(t, check);
-      };
-      everyTypeChild(type, check);
-      return found;
+    case "array":
+    case "set":
+      return typeHasChildProcess(type.elem);
+    case "map":
+      return typeHasChildProcess(type.key) || typeHasChildProcess(type.value);
+    case "promise":
+      return typeHasChildProcess(type.inner);
+    case "generator":
+      return (
+        typeHasChildProcess(type.yieldT) ||
+        typeHasChildProcess(type.retT) ||
+        typeHasChildProcess(type.nextT)
+      );
+    case "func": {
+      const params = type.params;
+      for (let i = 0; i < params.length; i++) {
+        if (typeHasChildProcess(params[i]!)) return true;
+      }
+      return typeHasChildProcess(type.ret);
     }
+    default:
+      return false;
   }
 }
 
-function scanFacts(fn: IrFunction): FunctionFacts {
+// Reusable module-level scratch state for zero-closure scanning. Every object
+// reference is cleared to `null` before `scanFacts` returns.
+let scanActive = false;
+let sW0 = 0;
+let sW1 = 0;
+let sW2 = 0;
+let sW3 = 0;
+let sExtraExprKinds: Set<string> | null = null;
+let sExtraStmtKinds: Set<string> | null = null;
+let sLibFns: Set<string> | null = null;
+let sIntrinsics: Set<string> | null = null;
+let sCallees: Set<string> | null = null;
+let sPercentStrLits: Set<string> | null = null;
+let sFieldClasses: Set<string> | null = null;
+let sHasChildProcessType = false;
+let sHasDynLogical = false;
+let sHasDynHelperCall = false;
+
+function scanExprShared(node: IrExpr): boolean {
+  const code = irExprKindCode(node.kind);
+  if (code >= 0 && code < 128) {
+    const bit = 1 << (code & 31);
+    switch (code >>> 5) {
+      case 0:
+        sW0 |= bit;
+        break;
+      case 1:
+        sW1 |= bit;
+        break;
+      case 2:
+        sW2 |= bit;
+        break;
+      case 3:
+        sW3 |= bit;
+        break;
+    }
+  } else {
+    if (sExtraExprKinds === null) sExtraExprKinds = new Set();
+    sExtraExprKinds.add(node.kind);
+  }
+  if (!sHasChildProcessType && typeHasChildProcess(node.type)) sHasChildProcessType = true;
+  if (node.kind === "libCall") {
+    if (sLibFns === null) sLibFns = new Set();
+    sLibFns.add(node.fn);
+  } else if (node.kind === "intrinsic") {
+    if (sIntrinsics === null) sIntrinsics = new Set();
+    sIntrinsics.add(node.name);
+  } else if (node.kind === "call") {
+    if (sCallees === null) sCallees = new Set();
+    sCallees.add(node.callee);
+    if (
+      !sHasDynHelperCall &&
+      node.callee.length > 5 &&
+      node.callee.charCodeAt(0) === 37 /* % */ &&
+      node.callee.startsWith("%dyn.")
+    ) {
+      sHasDynHelperCall = true;
+    }
+  } else if (node.kind === "closure") {
+    if (sCallees === null) sCallees = new Set();
+    sCallees.add(node.fnName);
+  } else if (node.kind === "strLit") {
+    if (node.value.length > 0 && node.value.charCodeAt(0) === 37 /* % */) {
+      if (sPercentStrLits === null) sPercentStrLits = new Set();
+      sPercentStrLits.add(node.value);
+    }
+  } else if (node.kind === "logical") {
+    if (!sHasDynLogical && node.type.kind === "dyn") sHasDynLogical = true;
+  } else if (node.kind === "fieldGet" || node.kind === "fieldIncDec") {
+    if (sFieldClasses === null) sFieldClasses = new Set();
+    sFieldClasses.add(node.className);
+  }
+  return everyExprChild(node, scanExprShared, scanStmtShared);
+}
+
+function scanStmtShared(node: IrStmt): boolean {
+  const code = irStmtKindCode(node.kind);
+  if (code >= 0 && code < 128) {
+    const bit = 1 << (code & 31);
+    switch (code >>> 5) {
+      case 0:
+        sW0 |= bit;
+        break;
+      case 1:
+        sW1 |= bit;
+        break;
+      case 2:
+        sW2 |= bit;
+        break;
+      case 3:
+        sW3 |= bit;
+        break;
+    }
+  } else {
+    if (sExtraStmtKinds === null) sExtraStmtKinds = new Set();
+    sExtraStmtKinds.add(node.kind);
+  }
+  if (node.kind === "fieldSet") {
+    if (sFieldClasses === null) sFieldClasses = new Set();
+    sFieldClasses.add(node.className);
+  }
+  return everyStmtChild(node, scanExprShared, scanStmtShared);
+}
+
+function headerHasChildProcessType(fn: IrFunction): boolean {
+  if (typeHasChildProcess(fn.returnType)) return true;
+  for (let i = 0; i < fn.params.length; i++) {
+    if (typeHasChildProcess(fn.params[i]!.type)) return true;
+  }
+  for (let i = 0; i < fn.locals.length; i++) {
+    if (typeHasChildProcess(fn.locals[i]!.type)) return true;
+  }
+  return false;
+}
+
+function scanFactsReentrant(fn: IrFunction): FunctionFacts {
   const statements = fn.body;
-  let exprKinds: Set<string> | null = null;
-  let stmtKinds: Set<string> | null = null;
+  let w0 = 0;
+  let w1 = 0;
+  let w2 = 0;
+  let w3 = 0;
+  let extraExprKinds: Set<string> | null = null;
+  let extraStmtKinds: Set<string> | null = null;
   let libFns: Set<string> | null = null;
   let intrinsics: Set<string> | null = null;
   let callees: Set<string> | null = null;
+  let percentStrLits: Set<string> | null = null;
   let fieldClasses: Set<string> | null = null;
-  let hasChildProcessType = typeHasChildProcess(fn.returnType);
-  if (!hasChildProcessType) {
-    for (let i = 0; i < fn.params.length; i++) {
-      if (typeHasChildProcess(fn.params[i]!.type)) {
-        hasChildProcessType = true;
-        break;
-      }
-    }
-  }
-  if (!hasChildProcessType) {
-    for (let i = 0; i < fn.locals.length; i++) {
-      if (typeHasChildProcess(fn.locals[i]!.type)) {
-        hasChildProcessType = true;
-        break;
-      }
-    }
-  }
+  let hasChildProcessType = headerHasChildProcessType(fn);
+  let hasDynLogical = false;
+  let hasDynHelperCall = false;
   const expr = (node: IrExpr): boolean => {
-    if (exprKinds === null) exprKinds = new Set();
-    exprKinds.add(node.kind);
+    const code = irExprKindCode(node.kind);
+    if (code >= 0 && code < 128) {
+      const bit = 1 << (code & 31);
+      switch (code >>> 5) {
+        case 0:
+          w0 |= bit;
+          break;
+        case 1:
+          w1 |= bit;
+          break;
+        case 2:
+          w2 |= bit;
+          break;
+        case 3:
+          w3 |= bit;
+          break;
+      }
+    } else {
+      if (extraExprKinds === null) extraExprKinds = new Set();
+      extraExprKinds.add(node.kind);
+    }
     if (!hasChildProcessType && typeHasChildProcess(node.type)) hasChildProcessType = true;
     if (node.kind === "libCall") {
       if (libFns === null) libFns = new Set();
@@ -263,9 +542,24 @@ function scanFacts(fn: IrFunction): FunctionFacts {
     } else if (node.kind === "call") {
       if (callees === null) callees = new Set();
       callees.add(node.callee);
+      if (
+        !hasDynHelperCall &&
+        node.callee.length > 5 &&
+        node.callee.charCodeAt(0) === 37 /* % */ &&
+        node.callee.startsWith("%dyn.")
+      ) {
+        hasDynHelperCall = true;
+      }
     } else if (node.kind === "closure") {
       if (callees === null) callees = new Set();
       callees.add(node.fnName);
+    } else if (node.kind === "strLit") {
+      if (node.value.length > 0 && node.value.charCodeAt(0) === 37 /* % */) {
+        if (percentStrLits === null) percentStrLits = new Set();
+        percentStrLits.add(node.value);
+      }
+    } else if (node.kind === "logical") {
+      if (!hasDynLogical && node.type.kind === "dyn") hasDynLogical = true;
     } else if (node.kind === "fieldGet" || node.kind === "fieldIncDec") {
       if (fieldClasses === null) fieldClasses = new Set();
       fieldClasses.add(node.className);
@@ -273,8 +567,27 @@ function scanFacts(fn: IrFunction): FunctionFacts {
     return everyExprChild(node, expr, stmt);
   };
   const stmt = (node: IrStmt): boolean => {
-    if (stmtKinds === null) stmtKinds = new Set();
-    stmtKinds.add(node.kind);
+    const code = irStmtKindCode(node.kind);
+    if (code >= 0 && code < 128) {
+      const bit = 1 << (code & 31);
+      switch (code >>> 5) {
+        case 0:
+          w0 |= bit;
+          break;
+        case 1:
+          w1 |= bit;
+          break;
+        case 2:
+          w2 |= bit;
+          break;
+        case 3:
+          w3 |= bit;
+          break;
+      }
+    } else {
+      if (extraStmtKinds === null) extraStmtKinds = new Set();
+      extraStmtKinds.add(node.kind);
+    }
     if (node.kind === "fieldSet") {
       if (fieldClasses === null) fieldClasses = new Set();
       fieldClasses.add(node.className);
@@ -287,26 +600,102 @@ function scanFacts(fn: IrFunction): FunctionFacts {
     length: statements.length,
     first: statements[0],
     last: statements[statements.length - 1],
-    exprKinds: exprKinds ?? EMPTY,
-    stmtKinds: stmtKinds ?? EMPTY,
+    w0,
+    w1,
+    w2,
+    w3,
+    extraExprKinds,
+    extraStmtKinds,
     libFns: libFns ?? EMPTY,
     intrinsics: intrinsics ?? EMPTY,
     callees: callees ?? EMPTY,
+    percentStrLits: percentStrLits ?? EMPTY,
     fieldClasses: fieldClasses ?? EMPTY,
     hasChildProcessType,
+    hasDynLogical,
+    hasDynHelperCall,
   };
 }
 
+function scanFacts(fn: IrFunction): FunctionFacts {
+  if (scanActive) return scanFactsReentrant(fn);
+  scanActive = true;
+  sW0 = 0;
+  sW1 = 0;
+  sW2 = 0;
+  sW3 = 0;
+  sExtraExprKinds = null;
+  sExtraStmtKinds = null;
+  sLibFns = null;
+  sIntrinsics = null;
+  sCallees = null;
+  sPercentStrLits = null;
+  sFieldClasses = null;
+  sHasChildProcessType = headerHasChildProcessType(fn);
+  sHasDynLogical = false;
+  sHasDynHelperCall = false;
+  const statements = fn.body;
+  try {
+    for (let i = 0; i < statements.length; i++) scanStmtShared(statements[i]!);
+    return {
+      statements,
+      length: statements.length,
+      first: statements[0],
+      last: statements[statements.length - 1],
+      w0: sW0,
+      w1: sW1,
+      w2: sW2,
+      w3: sW3,
+      extraExprKinds: sExtraExprKinds,
+      extraStmtKinds: sExtraStmtKinds,
+      libFns: sLibFns ?? EMPTY,
+      intrinsics: sIntrinsics ?? EMPTY,
+      callees: sCallees ?? EMPTY,
+      percentStrLits: sPercentStrLits ?? EMPTY,
+      fieldClasses: sFieldClasses ?? EMPTY,
+      hasChildProcessType: sHasChildProcessType,
+      hasDynLogical: sHasDynLogical,
+      hasDynHelperCall: sHasDynHelperCall,
+    };
+  } finally {
+    sExtraExprKinds = null;
+    sExtraStmtKinds = null;
+    sLibFns = null;
+    sIntrinsics = null;
+    sCallees = null;
+    sPercentStrLits = null;
+    sFieldClasses = null;
+    scanActive = false;
+  }
+}
+
+function sameNullableSet(a: ReadonlySet<string> | null, b: ReadonlySet<string> | null): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || a.size !== b.size) return false;
+  for (const item of a) if (!b.has(item)) return false;
+  return true;
+}
+
 function sameFacts(left: FunctionFacts, right: FunctionFacts): boolean {
-  const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean =>
-    a.size === b.size && [...a].every((item) => b.has(item));
+  const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean => {
+    if (a.size !== b.size) return false;
+    for (const item of a) if (!b.has(item)) return false;
+    return true;
+  };
   return (
+    left.w0 === right.w0 &&
+    left.w1 === right.w1 &&
+    left.w2 === right.w2 &&
+    left.w3 === right.w3 &&
     left.hasChildProcessType === right.hasChildProcessType &&
-    sameSet(left.exprKinds, right.exprKinds) &&
-    sameSet(left.stmtKinds, right.stmtKinds) &&
+    left.hasDynLogical === right.hasDynLogical &&
+    left.hasDynHelperCall === right.hasDynHelperCall &&
+    sameNullableSet(left.extraExprKinds, right.extraExprKinds) &&
+    sameNullableSet(left.extraStmtKinds, right.extraStmtKinds) &&
     sameSet(left.libFns, right.libFns) &&
     sameSet(left.intrinsics, right.intrinsics) &&
     sameSet(left.callees, right.callees) &&
+    sameSet(left.percentStrLits, right.percentStrLits) &&
     sameSet(left.fieldClasses, right.fieldClasses)
   );
 }

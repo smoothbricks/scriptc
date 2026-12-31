@@ -215,3 +215,72 @@ test("an update or an assignment of the binding demands its initializer", () => 
   expect(unused.body).toEqual([]);
   expect(pending.has("unused")).toBe(true);
 });
+
+test("reuses scans of unchanged bodies even when class and prototype keys are pending, and invalidates on forget or shape revision", () => {
+  const { initializers, pending } = fixture();
+  const shape = { id: "r000000000001", fields: [{ name: "a", type: F64 }] };
+  const shapes = {
+    revision: 0,
+    get: (id: string) => (id === shape.id ? shape : undefined),
+  };
+  const unions = {
+    revision: 0,
+    get: () => undefined,
+  };
+  const widgetClass = { def: { name: "Widget" }, base: null };
+  const lowerer = {
+    classes: new Map([["Widget", widgetClass]]),
+    shapes,
+    unions,
+  } as unknown as Lowerer;
+  const classLoc = { ...loc, start: 2, end: 3 };
+  const protoLoc = { ...loc, start: 4, end: 5 };
+  const classBlock = block(classLoc);
+  const protoBlock = block(protoLoc);
+  const plainFn = fn("plain", [value(1)]);
+  const recordFn = fn("withRecord", [
+    {
+      kind: "exprStmt",
+      expr: { kind: "varRef", localId: "r", type: { kind: "record", shapeId: shape.id }, loc },
+      loc,
+    },
+  ]);
+  const functions = [fn("init", [classBlock, protoBlock]), plainFn, recordFn];
+  pending.set("class:Widget", [{ loc: classLoc, lower: () => [value(10)] }]);
+  pending.set("prototype:Widget", [{ loc: protoLoc, lower: () => [value(11)] }]);
+
+  expect(initializers.process(lowerer, functions)).toBe(false);
+  const walk = vi.spyOn(traversal, "everyStmtList");
+  try {
+    // Second wave with class/prototype keys still pending: zero re-walks!
+    expect(initializers.process(lowerer, functions)).toBe(false);
+    expect(walk).not.toHaveBeenCalled();
+
+    // Mutate plainFn in place inside an unchanged body array and report with forget():
+    // only plainFn is re-walked.
+    (plainFn.body[0] as Extract<IrStmt, { kind: "exprStmt" }>).expr = {
+      kind: "varRef",
+      localId: "w",
+      type: { kind: "classval", className: "Widget" },
+      loc,
+    };
+    initializers.forget(plainFn);
+    expect(initializers.process(lowerer, functions)).toBe(true);
+    expect(walk.mock.calls.filter(([body]) => body === recordFn.body)).toHaveLength(0);
+    expect(walk.mock.calls.filter(([body]) => body === plainFn.body)).toHaveLength(1);
+    expect(classBlock.body).toEqual([value(10)]);
+    expect(protoBlock.body).toEqual([]);
+
+    // Now advance shapes.revision so the record field points to a Widget instance:
+    // recordFn (which references an indirect record type) re-scans and demands prototype:Widget!
+    walk.mockClear();
+    shape.fields.push({ name: "w", type: { kind: "object", className: "Widget" } as never });
+    shapes.revision++;
+    expect(initializers.process(lowerer, functions)).toBe(true);
+    expect(walk.mock.calls.filter(([body]) => body === recordFn.body)).toHaveLength(1);
+    expect(walk.mock.calls.filter(([body]) => body === plainFn.body)).toHaveLength(0);
+    expect(protoBlock.body).toEqual([value(11)]);
+  } finally {
+    walk.mockRestore();
+  }
+});

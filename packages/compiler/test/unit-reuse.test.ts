@@ -1451,3 +1451,86 @@ test("UnitReuse.open uses otherFileDigests without calling program.getSourceFile
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("generic class instantiations record, replay, and invalidate cleanly when type-argument classes change", async () => {
+  const workspace = await Workspace.create({
+    "box.ts": `export class Box<T> {
+  value: T;
+  tag: number = 1;
+  constructor(value: T) {
+    this.value = value;
+  }
+  get(): T {
+    return this.value;
+  }
+}
+`,
+    "item.ts": `export class Item {
+  score: number;
+  constructor(score: number) {
+    this.score = score;
+  }
+  read(): number {
+    return this.score;
+  }
+}
+`,
+    "main.ts": `import { Box } from "./box.js";
+import { Item } from "./item.js";
+function useBox(): number {
+  const b = new Box<Item>(new Item(7));
+  return b.get().read() + b.tag;
+}
+function other(): number {
+  return 10;
+}
+console.log(useBox() + other());
+`,
+  });
+  try {
+    // Build 0 (table seed) + Build 1 (record generic class members)
+    await workspace.build();
+    await workspace.build();
+    // Build 2: edit an unrelated function in main.ts — generic class Box<Item>
+    // constructor and get() must replay from unit-reuse store cleanly!
+    await workspace.write(
+      "main.ts",
+      `import { Box } from "./box.js";
+import { Item } from "./item.js";
+function useBox(): number {
+  const b = new Box<Item>(new Item(7));
+  return b.get().read() + b.tag;
+}
+function other(): number {
+  return 20;
+}
+console.log(useBox() + other());
+`,
+    );
+    const applied2 = await workspace.build();
+    expect(applied2.some((u) => u.includes("Box%") && u.endsWith(".constructor"))).toBe(true);
+    expect(applied2.some((u) => u.includes("Box%") && u.endsWith(".get"))).toBe(true);
+
+    // Build 3: change Item's layout (add a field) — Box<Item> must invalidate
+    // cleanly via extraNames and match plain lowering bit-for-bit!
+    await workspace.write(
+      "item.ts",
+      `export class Item {
+  score: number;
+  bonus: number = 3;
+  constructor(score: number) {
+    this.score = score;
+  }
+  read(): number {
+    return this.score + this.bonus;
+  }
+}
+`,
+    );
+    const applied3 = await workspace.build();
+    expect(applied3.some((u) => u.includes("Box%") && u.endsWith(".constructor"))).toBe(false);
+    expect(applied3.some((u) => u.includes("Box%") && u.endsWith(".get"))).toBe(false);
+  } finally {
+    await workspace.dispose();
+  }
+}, 300_000);

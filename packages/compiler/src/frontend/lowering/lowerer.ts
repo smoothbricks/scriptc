@@ -56,6 +56,7 @@ import {
   setTable,
   waveStats,
   writeRecords,
+  type DigestCache,
   type JournalEvent,
   type JournalScalar,
   type JournalTable,
@@ -7427,8 +7428,7 @@ export class Lowerer {
    * first, so once lowering finishes its locations are replaced by one that
    * names no site. */
   shareHelper(helper: IrFunction | string): void {
-    if (typeof helper === "string") this.sharedHelperNames.add(helper);
-    else this.sharedHelpers.add(helper);
+    this.sharedHelperNames.add(typeof helper === "string" ? helper : helper.name);
   }
   /** Gives each shared helper (those marked by shareHelper, and those
    * interned by key in the helper tables) one location for all its nodes:
@@ -7832,16 +7832,51 @@ export class Lowerer {
       mapOfSetsTable("interfaceMethodDispatches", this.interfaceMethodDispatches),
       (() => {
         const base = irDataTable("recordLinks", this.recordLinks);
+        let composeIndex = new Map<
+          string,
+          { index: number; link: IrRecordLink; digest: string }
+        >();
+        let indexed = 0;
+        const syncCompose = (): void => {
+          if (indexed > this.recordLinks.size) {
+            composeIndex = new Map();
+            indexed = 0;
+          }
+          if (indexed === this.recordLinks.size) return;
+          let i = 0;
+          for (const link of this.recordLinks.values()) {
+            if (i >= indexed) {
+              composeIndex.set(link.compose, {
+                index: i,
+                link,
+                digest: contentDigest(JSON.stringify(link)),
+              });
+            }
+            i++;
+          }
+          indexed = i;
+        };
         return {
           ...base,
+          truncate: (from: number) => {
+            base.truncate!(from);
+            composeIndex = new Map();
+            indexed = 0;
+          },
           digest: (key: string, before: number): string | null => {
             if (!key.startsWith("%rec.compose.")) return null;
-            let index = 0;
-            for (const link of this.recordLinks.values()) {
-              if (index++ >= before) break;
-              if (link.compose === key) return contentDigest(JSON.stringify(link));
+            syncCompose();
+            const entry = composeIndex.get(key);
+            if (entry === undefined || entry.index >= before) return null;
+            const current = this.recordLinks.get(`${entry.link.from}:${entry.link.to}`);
+            if (current !== entry.link) {
+              composeIndex = new Map();
+              indexed = 0;
+              syncCompose();
+              const fresh = composeIndex.get(key);
+              return fresh !== undefined && fresh.index < before ? fresh.digest : null;
             }
-            return null;
+            return entry.digest;
           },
         };
       })(),
@@ -7854,10 +7889,22 @@ export class Lowerer {
             compose: site.link.compose,
             fn: site.projection.name,
           });
-        const hasSite = (key: string, fn: string): boolean =>
-          this.recordLinkSites.some(
-            (site) => `${site.link.from}:${site.link.to}` === key && site.projection.name === fn,
-          );
+        const siteKeys = new Set<string>();
+        let siteIndexed = 0;
+        const syncSites = (): void => {
+          if (siteIndexed > this.recordLinkSites.length) {
+            siteKeys.clear();
+            siteIndexed = 0;
+          }
+          for (; siteIndexed < this.recordLinkSites.length; siteIndexed++) {
+            const site = this.recordLinkSites[siteIndexed]!;
+            siteKeys.add(`${site.link.from}:${site.link.to}\0${site.projection.name}`);
+          }
+        };
+        const hasSite = (key: string, fn: string): boolean => {
+          syncSites();
+          return siteKeys.has(`${key}\0${fn}`);
+        };
         return {
           name: "recordLinkSites",
           size: () => this.recordLinkSites.length,
@@ -7878,10 +7925,14 @@ export class Lowerer {
                   `recordLinkSites record names unknown link ${key} or projection ${fn}`,
                 );
               this.recordLinkSites.push({ link, projection });
+              siteKeys.add(`${key}\0${fn}`);
+              siteIndexed = this.recordLinkSites.length;
             }
           },
           truncate: (from: number) => {
             this.recordLinkSites.length = from;
+            siteKeys.clear();
+            siteIndexed = 0;
           },
           contents: () => {
             const texts: string[] = [];
@@ -7939,10 +7990,22 @@ export class Lowerer {
       (() => {
         const encodeHelper = (helper: LinkedHelper): string =>
           JSON.stringify({ fn: helper.fn.name, shapeId: helper.shapeId, kind: helper.kind });
-        const hasHelper = (fn: string, shapeId: string, kind: LinkedHelper["kind"]): boolean =>
-          this.linkedHelpers.some(
-            (helper) => helper.fn.name === fn && helper.shapeId === shapeId && helper.kind === kind,
-          );
+        const helperKeys = new Set<string>();
+        let helperIndexed = 0;
+        const syncHelpers = (): void => {
+          if (helperIndexed > this.linkedHelpers.length) {
+            helperKeys.clear();
+            helperIndexed = 0;
+          }
+          for (; helperIndexed < this.linkedHelpers.length; helperIndexed++) {
+            const helper = this.linkedHelpers[helperIndexed]!;
+            helperKeys.add(`${helper.fn.name}\0${helper.shapeId}\0${helper.kind}`);
+          }
+        };
+        const hasHelper = (fn: string, shapeId: string, kind: LinkedHelper["kind"]): boolean => {
+          syncHelpers();
+          return helperKeys.has(`${fn}\0${shapeId}\0${kind}`);
+        };
         return {
           name: "linkedHelpers",
           size: () => this.linkedHelpers.length,
@@ -7970,10 +8033,14 @@ export class Lowerer {
                   `linkedHelpers record names unknown lifted function ${fn}`,
                 );
               this.linkedHelpers.push({ fn: lifted, shapeId, kind });
+              helperKeys.add(`${fn}\0${shapeId}\0${kind}`);
+              helperIndexed = this.linkedHelpers.length;
             }
           },
           truncate: (from: number) => {
             this.linkedHelpers.length = from;
+            helperKeys.clear();
+            helperIndexed = 0;
           },
           contents: () => {
             const texts: string[] = [];
@@ -19297,7 +19364,12 @@ export class Lowerer {
           classDispatch.process(this, [...functions, ...this.liftedFns, ...this.implicitFns]);
         // `x.constructor` helpers answer from the class graph, which the
         // bodies lowered since may have grown (class-instance-constructor.ts).
-        if (settleClassIdentityHelpers(this, (fn) => classDispatch.sites.forget(fn)))
+        if (
+          settleClassIdentityHelpers(this, (fn) => {
+            classDispatch.sites.forget(fn);
+            this.deferredModuleInitializers?.forget(fn);
+          })
+        )
           dispatchChanged = true;
         // Every signature adapter the waves above built is in liftedFns
         // now; a widening adapter learns the views it must look through.
@@ -19390,11 +19462,13 @@ export class Lowerer {
     library = false,
     bodies?: FinishedBodies,
     dispatch?: ClassDynamicDispatch,
+    sharedCensus?: FunctionCensus,
   ): LowerResult {
     // One census of the functions' node kinds serves every finish pass below
     // that looks for a rare kind: they skip a function that cannot hold one
-    // instead of walking it.
-    const census = new FunctionCensus();
+    // instead of walking it. When `emitReachable` already built a census for
+    // `functionViews.finish`, reuse it directly.
+    const census = sharedCensus ?? new FunctionCensus();
     // Whether the program uses workers is final now.
     this.timedPass("settleLoaderShareEnv", () => settleLoaderShareEnv(this, functions));
     // Every instance of every generic value is known now (the
@@ -19658,15 +19732,15 @@ export class Lowerer {
           : foldRecordSourceTests(this, module.functions);
       if (preFolded !== null) {
         module.recordSourcesFolded = preFolded;
-        module.functions = withoutUnreachedFunctions(module, lifted).functions;
+        module.functions = withoutUnreachedFunctions(module, lifted, census).functions;
       } else {
         const beforePrune = module.functions.length;
-        module.functions = withoutUnreachedFunctions(module, lifted).functions;
+        module.functions = withoutUnreachedFunctions(module, lifted, census).functions;
         if (!library && !this.recordSourcesPossible && module.functions.length < beforePrune) {
           const folded = foldRecordSourceTests(this, module.functions);
           if (folded !== null) {
             module.recordSourcesFolded = folded;
-            module.functions = withoutUnreachedFunctions(module, lifted).functions;
+            module.functions = withoutUnreachedFunctions(module, lifted, census).functions;
           }
         }
       }
@@ -19676,14 +19750,16 @@ export class Lowerer {
       // channels keep their full declared table.
       if (module.ffiImports !== undefined && !this.libraryCallbacks) {
         const usedFfi = new Set<string>();
+        const ffiVisitor = {
+          stmt: (): boolean => true,
+          expr: (e: IrExpr): boolean => {
+            if (e.kind === "ffiCall") usedFfi.add(e.import);
+            return true;
+          },
+        };
         for (const fn of module.functions) {
-          everyStmtList(fn.body, {
-            stmt: () => true,
-            expr: (e) => {
-              if (e.kind === "ffiCall") usedFfi.add(e.import);
-              return true;
-            },
-          });
+          if (!census.hasExpr(fn, "ffiCall")) continue;
+          everyStmtList(fn.body, ffiVisitor);
         }
         for (const entry of module.ffiImports) {
           if (
@@ -19706,7 +19782,7 @@ export class Lowerer {
       for (const fn of module.functions) {
         // A hidden local is declared inside an expression sequence.
         if (!census.hasExpr(fn, "seqExpr")) continue;
-        ownEscapingLocals(fn);
+        if (ownEscapingLocals(fn)) census.forget(fn);
       }
     }
     if (module) sanitizeUnregisteredClassTypes(module, (name) => this.classes.has(name));
@@ -19738,7 +19814,7 @@ export class Lowerer {
     // Execution tiers from the final bodies (ir/tiers.ts). Assigned with or
     // without a module: coverage reports the dynamic tier of programs that
     // still have blockers.
-    this.dynamicFunctions = assignLegacyTiers(functions);
+    this.dynamicFunctions = assignLegacyTiers(functions, census);
     if (this.dynamicFunctions.length > 0)
       this.dynamicBodies = functions.filter((fn) => fn.tier === "dynamic");
     // Dynamic-tier functions compute with jsval values (ir/jsval.ts). The
@@ -21173,28 +21249,178 @@ export class Lowerer {
     };
     const drainInstances = (): void => {
       let instHeld: HeldTables | null =
-        host !== null && recorded !== null && instLowered < this.instantiationQueue.length
+        host !== null &&
+        recorded !== null &&
+        (instLowered < this.instantiationQueue.length ||
+          clsInstLowered < this.genericClassInstances.length)
           ? new HeldTables(host.tables, recorded)
           : null;
+      const instDigestCache: DigestCache = new Map();
       const verifyingInst = reuse !== null && reuse.records && unitReuseVerify();
+      const isClsInstCacheable = (info: ClassInfo): boolean =>
+        info.decl !== null &&
+        info.localClass === undefined &&
+        info.mixinInstance === undefined &&
+        !info.extendsArray &&
+        !info.generic &&
+        (info.installedMethods === undefined || info.installedMethods.size === 0) &&
+        (info.staticMethods === undefined || info.staticMethods.size === 0) &&
+        info.throwingSetters.length === 0 &&
+        !isJsSourceFile(ts.getSourceFileOfNode(info.decl));
+      const genericClassExtraDecls = (
+        info: ClassInfo,
+      ): readonly { readonly file: string | null; readonly name: string }[] => {
+        const out: { readonly file: string | null; readonly name: string }[] = [];
+        const seenDeps = new Set<string>();
+        const seenShapes = new Set<string>();
+        const seenUnions = new Set<string>();
+        const addDep = (file: string | null, name: string): void => {
+          const key = `${file ?? ""}\0${name}`;
+          if (seenDeps.has(key)) return;
+          seenDeps.add(key);
+          out.push({ file, name });
+        };
+        const addClass = (className: string): void => {
+          const clsInfo = this.classes.get(className);
+          const clsFile =
+            clsInfo?.decl != null ? ts.getSourceFileOfNode(clsInfo.decl).fileName : null;
+          const declName = clsInfo?.decl?.name;
+          if (declName !== undefined && ts.isIdentifier(declName)) addDep(clsFile, declName.text);
+          const pct = className.indexOf("%");
+          const base = pct > 0 ? className.slice(0, pct) : className;
+          const dot = base.lastIndexOf(".");
+          const shortName = dot >= 0 && dot + 1 < base.length ? base.slice(dot + 1) : base;
+          addDep(clsFile, shortName);
+          addDep(clsFile, className);
+        };
+        const visitType = (t: IrType): void => {
+          switch (t.kind) {
+            case "object":
+            case "classval":
+              addClass(t.className);
+              break;
+            case "array":
+            case "set":
+              visitType(t.elem);
+              break;
+            case "map":
+              visitType(t.key);
+              visitType(t.value);
+              break;
+            case "promise":
+              visitType(t.inner);
+              break;
+            case "generator":
+              visitType(t.yieldT);
+              visitType(t.retT);
+              visitType(t.nextT);
+              break;
+            case "func":
+              for (let i = 0; i < t.params.length; i++) visitType(t.params[i]!);
+              visitType(t.ret);
+              break;
+            case "record": {
+              if (seenShapes.has(t.shapeId)) break;
+              seenShapes.add(t.shapeId);
+              const shape = this.shapes.get(t.shapeId);
+              if (shape !== undefined) {
+                for (let i = 0; i < shape.fields.length; i++) visitType(shape.fields[i]!.type);
+                if (shape.indexValue !== undefined) visitType(shape.indexValue);
+              }
+              break;
+            }
+            case "union": {
+              if (seenUnions.has(t.unionId)) break;
+              seenUnions.add(t.unionId);
+              const arms = this.unions.get(t.unionId)?.arms;
+              if (arms !== undefined) {
+                for (let i = 0; i < arms.length; i++) visitType(arms[i]!);
+              }
+              break;
+            }
+          }
+        };
+        for (let cur: ClassInfo | null = info; cur !== null; cur = cur.base) {
+          addClass(cur.def.name);
+          if (cur.genericInstance !== undefined) {
+            for (const bound of cur.genericInstance.bindings.values()) visitType(bound);
+          }
+          for (const field of cur.def.fields) visitType(field.type);
+        }
+        return out;
+      };
+      const shapePriorityMatches = (
+        record: UnitRecord,
+        wantRank: readonly number[],
+      ): boolean => {
+        const shapeEntries = record.tables["shapes"];
+        if (shapeEntries === undefined || shapeEntries.length === 0) return true;
+        for (let si = 0; si < shapeEntries.length; si++) {
+          const op = JSON.parse(shapeEntries[si]!) as {
+            k?: string;
+            priority?: readonly number[];
+          };
+          if (
+            (op.k === "declare" || op.k === "intern") &&
+            op.priority !== undefined &&
+            (op.priority.length !== wantRank.length ||
+              op.priority[0] !== wantRank[0] ||
+              op.priority[1] !== wantRank[1])
+          ) {
+            return false;
+          }
+        }
+        return true;
+      };
       while (
         instLowered < this.instantiationQueue.length ||
         clsInstLowered < this.genericClassInstances.length ||
         specLowered < this.emitSpecQueue.length
       ) {
-        if (clsInstLowered < this.genericClassInstances.length && instHeld !== null) {
-          instHeld.check();
-          instHeld = null;
-        }
         while (clsInstLowered < this.genericClassInstances.length) {
           const waveEnd = this.genericClassInstances.length;
           const clsWave = this.genericClassInstances.slice(clsInstLowered, waveEnd);
-          ensureFilesScanned(
-            clsWave.map((info) =>
-              info.decl != null ? ts.getSourceFileOfNode(info.decl) : null,
-            ),
-          );
-          this.checker.prefetchRoots(clsWave.flatMap(classMemberRoots));
+          const clsWaveToLower = clsWave.filter((info) => {
+            if (
+              verifyingInst ||
+              host === null ||
+              recorded === null ||
+              activeClassMemberLookup === undefined ||
+              !isClsInstCacheable(info)
+            )
+              return true;
+            const decl = info.decl;
+            if (decl === null) return true;
+            const extraDecls = genericClassExtraDecls(info);
+            const className = info.def.name;
+            if (
+              activeClassMemberLookup(
+                `%${className}.constructor`,
+                info,
+                decl,
+                extraDecls,
+              ) === null
+            )
+              return true;
+            for (const { mName, member } of this.classMethodMembers(info)) {
+              if (
+                activeClassMemberLookup(`%${className}.${mName}`, info, member, extraDecls) === null
+              )
+                return true;
+            }
+            return false;
+          });
+          if (
+            ensureFilesScanned(
+              clsWaveToLower.map((info) =>
+                info.decl != null ? ts.getSourceFileOfNode(info.decl) : null,
+              ),
+            )
+          ) {
+            instHeld?.extendTaken();
+            instDigestCache.clear();
+          }
+          this.checker.prefetchRoots(clsWaveToLower.flatMap(classMemberRoots));
           while (clsInstLowered < waveEnd) {
             this.settleStreamRequest();
             const info = this.genericClassInstances[clsInstLowered++]!;
@@ -21204,6 +21430,216 @@ export class Lowerer {
               rank: [4, instanceMetadataOrder++],
             };
             this.genericClassDemandPriority.set(info, ref);
+            const clsDecl = info.decl;
+            if (host !== null && recorded !== null && clsDecl !== null && isClsInstCacheable(info)) {
+              if (instHeld === null) instHeld = new HeldTables(host.tables, recorded);
+              const declSf = ts.getSourceFileOfNode(clsDecl);
+              const declFile = declSf.fileName;
+              const className = info.def.name;
+              const extraDecls = genericClassExtraDecls(info);
+              const memberSpecs: {
+                readonly unitName: string;
+                readonly source: ts.Node;
+                readonly lower: () => IrFunction | null;
+              }[] = [
+                {
+                  unitName: `%${className}.constructor`,
+                  source: clsDecl,
+                  lower: () => this.lowerClassCtor(info),
+                },
+              ];
+              for (const { mName, member } of this.classMethodMembers(info)) {
+                memberSpecs.push({
+                  unitName: `%${className}.${mName}`,
+                  source: member,
+                  lower: () => this.lowerClassMethodMember(info, member, undefined),
+                });
+              }
+              for (let mi = 0; mi < memberSpecs.length; mi++) {
+                const spec = memberSpecs[mi]!;
+                const memberHost: WaveHost = {
+                  tables: host.tables,
+                  scalars: host.scalars,
+                  lowerRecorded: (unitName, events) => {
+                    this.unitEvents = events;
+                    const lifted = this.liftedFns.length;
+                    const implicit = this.implicitFns.length;
+                    const exprClassesBefore = this.exprClasses.length;
+                    this.keyOrder.beginUnit();
+                    let fn: IrFunction | null = null;
+                    try {
+                      fn = this.withGenericDemandOwner(owner, () =>
+                        this.shapes.withDeclaredOrderPriority(ref, () =>
+                          this.withClosureRoot(className, spec.lower),
+                        ),
+                      );
+                      relieveHeapPressure();
+                      return { fn, poisoned: false };
+                    } catch (e) {
+                      if (!(e instanceof PoisonError)) throw e;
+                      return { fn: null, poisoned: true };
+                    } finally {
+                      this.keyOrder.noteUnit(unitName, [
+                        ...(fn === null ? [] : [fn]),
+                        ...this.liftedFns.slice(lifted),
+                        ...this.implicitFns.slice(implicit),
+                      ]);
+                      this.layoutKeptNodes.clear();
+                      if (this.exprClasses.length > exprClassesBefore) {
+                        for (const [sym, ty] of this.localPreservedLayoutTypes) {
+                          this.preservedLayoutTypes.set(sym, ty);
+                        }
+                      }
+                      this.localPreservedLayoutTypes.clear();
+                      this.unitEvents = null;
+                    }
+                  },
+                  store: () => {},
+                  statementCounts: host.statementCounts,
+                  resolves: host.resolves,
+                  ...(host.transactionTable !== undefined
+                    ? { transactionTable: host.transactionTable }
+                    : {}),
+                  ...(host.applyTransactions !== undefined
+                    ? { applyTransactions: host.applyTransactions }
+                    : {}),
+                  keep: (_unitName, fn, events) => {
+                    if (fn !== null) {
+                      this.recordedInstanceFns.set(spec.unitName, fn);
+                      instanceFunctions.push(fn);
+                      internLiteralTexts(null);
+                    }
+                    this.withGenericDemandOwner(owner, () =>
+                      this.shapes.withDeclaredOrderPriority(ref, () => {
+                        host.replayEvents(events, false);
+                      }),
+                    );
+                  },
+                };
+                let storedMember =
+                  activeClassMemberLookup !== undefined
+                    ? activeClassMemberLookup(spec.unitName, info, spec.source, extraDecls)
+                    : null;
+                if (
+                  storedMember !== null &&
+                  !shapePriorityMatches(storedMember.record, ref.rank)
+                ) {
+                  storedMember = null;
+                }
+                let pending: Readonly<Record<string, readonly string[]>> = {};
+                if (storedMember !== null && verifyingInst) {
+                  if (recordApplies(memberHost, storedMember.record, instDigestCache).length === 0) {
+                    pending = pendingEntries(memberHost, storedMember.record);
+                  } else {
+                    storedMember = null;
+                  }
+                } else if (storedMember !== null) {
+                  const appliedStarted = performance.now();
+                  const reasons = host.applyDirect(
+                    memberHost,
+                    storedMember.record,
+                    storedMember.fn,
+                    instDigestCache,
+                  );
+                  recorded.applyMs += performance.now() - appliedStarted;
+                  if (reasons.length === 0) {
+                    recorded.units++;
+                    recorded.recorded++;
+                    recorded.applied++;
+                    instHeld.extendTaken();
+                    if (dump !== null) recordLines.push(recordLine(storedMember.record, true));
+                    captureRecord(spec.unitName, storedMember.record);
+                    if (reuse !== null && reuse.records) {
+                      reuse.note(spec.unitName, declFile, storedMember.record, true, null);
+                    }
+                    continue;
+                  }
+                  for (const reason of reasons)
+                    recorded.reasons[`stored:${reason}`] =
+                      (recorded.reasons[`stored:${reason}`] ?? 0) + 1;
+                }
+                if (storedMember !== null && !verifyingInst) {
+                  if (ensureFilesScanned([declSf])) {
+                    instHeld.extendTaken();
+                  }
+                  this.checker.prefetchRoots(classMemberRoots(info));
+                }
+                instDigestCache.clear();
+                const recStarted = performance.now();
+                const unit = recordUnit(memberHost, spec.unitName, instHeld.take());
+                recorded.recordMs += performance.now() - recStarted;
+                recorded.lowerMs += unit.lowerMs;
+                recorded.units++;
+                const rec = unit.record;
+                if (rec === null) {
+                  if (dump !== null)
+                    recordLines.push(JSON.stringify({ name: spec.unitName, reasons: unit.reasons }));
+                  recorded.unrecorded++;
+                  for (const reason of unit.reasons)
+                    recorded.reasons[reason] = (recorded.reasons[reason] ?? 0) + 1;
+                  if (unit.fn !== null) {
+                    this.recordedInstanceFns.set(spec.unitName, unit.fn);
+                    instanceFunctions.push(unit.fn);
+                    internLiteralTexts(null);
+                  }
+                  if (storedMember !== null && verifyingInst) {
+                    verifyStoredUnit(
+                      spec.unitName,
+                      storedMember,
+                      pending,
+                      unit.record,
+                      unit.reasons,
+                      true,
+                    );
+                  }
+                  if (reuse !== null && reuse.records) {
+                    reuse.note(spec.unitName, declFile, null, false, null);
+                  }
+                  continue;
+                }
+                if (dump !== null) recordLines.push(recordLine(rec));
+                recorded.recorded++;
+                let fn = unit.fn;
+                if (waveReuse === null) {
+                  const replacing = performance.now();
+                  for (const [tableName, entries] of Object.entries(rec.tables)) {
+                    const tableIdx = host.tables.findIndex((t) => t.name === tableName);
+                    if (tableIdx < 0) continue;
+                    const table = host.tables[tableIdx]!;
+                    table.truncate!(unit.before[tableIdx]!);
+                    table.apply!(entries);
+                  }
+                  fn = rec.fn === null ? null : decodeRecordFunction(rec.fn);
+                  recorded.replaceMs += performance.now() - replacing;
+                }
+                if (fn !== null) {
+                  this.recordedInstanceFns.set(spec.unitName, fn);
+                  instanceFunctions.push(fn);
+                  internLiteralTexts(null);
+                }
+                for (const table of host.tables) if (table.attach !== undefined) table.attach();
+                if (storedMember !== null && verifyingInst) {
+                  verifyStoredUnit(
+                    spec.unitName,
+                    storedMember,
+                    pending,
+                    unit.record,
+                    unit.reasons,
+                    true,
+                  );
+                }
+                captureRecord(spec.unitName, rec);
+                if (reuse !== null && reuse.records) {
+                  reuse.note(spec.unitName, declFile, rec, false, unit.files);
+                }
+              }
+              continue;
+            }
+            if (instHeld !== null) {
+              instHeld.check();
+              instHeld = null;
+            }
+            instDigestCache.clear();
             instanceFunctions.push(
               ...this.withGenericDemandOwner(owner, () =>
                 this.shapes.withDeclaredOrderPriority(ref, () =>
@@ -21392,14 +21828,19 @@ export class Lowerer {
               let pending: Readonly<Record<string, readonly string[]>> = {};
               const verifying = verifyingInst;
               if (storedInst !== null && verifying) {
-                if (recordApplies(instHost, storedInst.record).length === 0) {
+                if (recordApplies(instHost, storedInst.record, instDigestCache).length === 0) {
                   pending = pendingEntries(instHost, storedInst.record);
                 } else {
                   storedInst = null;
                 }
               } else if (storedInst !== null) {
                 const appliedStarted = performance.now();
-                const reasons = host.applyDirect(instHost, storedInst.record, storedInst.fn);
+                const reasons = host.applyDirect(
+                  instHost,
+                  storedInst.record,
+                  storedInst.fn,
+                  instDigestCache,
+                );
                 recorded.applyMs += performance.now() - appliedStarted;
                 if (reasons.length === 0) {
                   recorded.units++;
@@ -21431,6 +21872,7 @@ export class Lowerer {
                 }
                 this.checker.prefetchRoots(functionRoots(info.decl));
               }
+              instDigestCache.clear();
               const recStarted = performance.now();
               const unit = recordUnit(instHost, inst.name, instHeld!.take());
               recorded.recordMs += performance.now() - recStarted;
@@ -21642,6 +22084,29 @@ export class Lowerer {
       const declFile = ts.getSourceFileOfNode(info.decl).fileName;
       return reuse.candidate(name, declFile, genericSourceOf(info), genericOwnersOf(info));
     };
+    const storedGenericClassMember = (
+      name: string,
+      info: ClassInfo,
+      source: ts.Node,
+      extraDecls: readonly { readonly file: string | null; readonly name: string }[],
+    ): StoredRecord | null => {
+      if (this.reuseOwn?.has(name) === true) return null;
+      if (this.recordSource !== null) {
+        const record = this.recordSource.get(name);
+        if (record === undefined) return null;
+        return {
+          record,
+          fn: () => (record.fn === null ? null : decodeRecordFunction(record.fn)),
+        };
+      }
+      if (reuse === null || info.decl === null) return null;
+      const declFile = ts.getSourceFileOfNode(info.decl).fileName;
+      const owners: ts.Node[] = [];
+      for (let cur: ClassInfo | null = info; cur !== null; cur = cur.base) {
+        if (cur.decl !== null) owners.push(cur.decl);
+      }
+      return reuse.candidate(name, declFile, source, owners, extraDecls);
+    };
     const recorded =
       journalMode() === "serial" ||
       (reuse !== null && reuse.records) ||
@@ -21654,6 +22119,8 @@ export class Lowerer {
     this.shapes.journaling = recorded !== null;
     const activeGenericLookup =
       reuse !== null || this.recordSource !== null ? storedGenericInstance : undefined;
+    const activeClassMemberLookup =
+      reuse !== null || this.recordSource !== null ? storedGenericClassMember : undefined;
     const initByName = new Map<string, IrFunction>();
     const host =
       recorded === null
@@ -22170,9 +22637,10 @@ export class Lowerer {
       classDynamicDispatchMs += performance.now() - dispatchStarted;
       // `x.constructor` helpers answer from the class graph, which the
       // bodies lowered since may have grown (class-instance-constructor.ts).
-      const identityChanged = settleClassIdentityHelpers(this, (fn) =>
-        classDispatch.sites.forget(fn),
-      );
+      const identityChanged = settleClassIdentityHelpers(this, (fn) => {
+        classDispatch.sites.forget(fn);
+        this.deferredModuleInitializers?.forget(fn);
+      });
       // Every signature adapter built so far is in liftedFns; a widening
       // adapter learns the views it must look through (function-views.ts).
       const viewsChanged = functionViews.process(this);
@@ -22201,13 +22669,20 @@ export class Lowerer {
     // The adapters finalize built are looked through as well; this adds
     // adapters and boxing helpers only, which no other worklist reads.
     functionViews.process(this);
-    functionViews.finish(this, [
-      ...unitsInOrder(),
-      ...initFunctions,
-      ...instanceFunctions,
-      ...this.liftedFns,
-      ...this.implicitFns,
-    ]);
+    // Share ONE FunctionCensus across `functionViews.finish` and `finishModule`,
+    // forgetting any function bodies mutated in place in between.
+    const census = new FunctionCensus();
+    functionViews.finish(
+      this,
+      [
+        ...unitsInOrder(),
+        ...initFunctions,
+        ...instanceFunctions,
+        ...this.liftedFns,
+        ...this.implicitFns,
+      ],
+      census,
+    );
     if (this.coverageReached) {
       // A report without the remainder pass: no later pass counts and
       // reports the bodies of the declarations this program reaches whose
@@ -22323,7 +22798,7 @@ export class Lowerer {
     // the key-order pass, which reads the fact (a same-shape copy of a kept
     // record keeps its keys; the `"k" in r` sites answer through the view).
     if (programKeepsRecordSources(this, keyOrderFunctions)) this.recordSourcesPossible = true;
-    applyKeyOrderWitnesses(this, keyOrderFunctions);
+    applyKeyOrderWitnesses(this, keyOrderFunctions, census);
     // A declared spread merge that kept the copy's own order holds a source
     // view too, so the captures that consult one must be active for it.
     if (this.keyOrder.keptDeclaredMerges > 0) this.recordSourcesPossible = true;
@@ -22331,7 +22806,7 @@ export class Lowerer {
     // captures that consult a kept source must be active for it too.
     if (this.keyOrder.keptWidthSpreads > 0) this.recordSourcesPossible = true;
     observeRecordLiteralRebuilds(null);
-    runShapeOrderHelperFinalizers(this);
+    runShapeOrderHelperFinalizers(this, census);
     this.settleSharedHelperLocations([
       ...orderedUnits,
       ...initFunctions,
@@ -22354,10 +22829,11 @@ export class Lowerer {
     // checked fallback unreachable; retiring it keeps its dispatch static
     // (static-protocol-fallbacks.ts). A library's callers are outside the
     // program, so its fallbacks stay.
-    if (extraRoots === undefined) retireStaticProtocolFallbacks(functions, this);
+    if (extraRoots === undefined) retireStaticProtocolFallbacks(functions, this, census);
     if (envOverride !== null) {
       this.validateStdlibEnvOverrides(functions, envOverride.targets);
       rewriteStdlibEnvLibCalls(functions, envOverride.targets, envOverride.sourceFile.fileName);
+      census.clear();
     }
     if (this.regexGroupResults) for (const fn of functions) foldRegexSpanReads(this, fn);
     // The worklist can leave a virtual site with a single implementation.
@@ -22383,7 +22859,7 @@ export class Lowerer {
       writeFileSync(changedDump, JSON.stringify(changedUnits));
     const finishStarted = performance.now();
     const finished = withStructureSharing(() =>
-      this.finishModule(functions, extraRoots !== undefined, bodies, classDispatch),
+      this.finishModule(functions, extraRoots !== undefined, bodies, classDispatch, census),
     );
     this.emitPhase("finish-module", finishStarted);
     if (reuse === null) return { reachable, result: finished };
@@ -22721,6 +23197,7 @@ export class Lowerer {
       targetHost: WaveHost,
       record: UnitRecord,
       stored?: () => IrFunction | null,
+      digestCache?: DigestCache,
     ): string[];
   } {
     const scalars = this.journalScalars();
@@ -22812,6 +23289,7 @@ export class Lowerer {
         targetHost: WaveHost,
         record: UnitRecord,
         stored?: () => IrFunction | null,
+        digestCache?: DigestCache,
       ): string[];
     } = {
       tables,
@@ -22935,7 +23413,8 @@ export class Lowerer {
           replay(event);
         }
       },
-      applyDirect: (targetHost, record, stored) => applyRecord(targetHost, record, stored),
+      applyDirect: (targetHost, record, stored, digestCache) =>
+        applyRecord(targetHost, record, stored, digestCache),
     };
     return hostObj;
   }

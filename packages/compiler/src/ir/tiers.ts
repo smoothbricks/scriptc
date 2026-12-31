@@ -45,6 +45,27 @@ import type { IrExpr, IrFunction, SrcLoc } from "./ir.js";
 import type { IrLibFn } from "./builtin-signatures.js";
 import { everyStmtList, type IrVisitor } from "./traverse.js";
 
+/** Subset of `FunctionCensus` used by `assignLegacyTiers` to skip static
+ * functions in O(1) without walking their bodies. */
+export interface LegacyTierCensus {
+  hasAnyExpr(fn: IrFunction, kinds: readonly IrExpr["kind"][]): boolean;
+  hasDynLogical(fn: IrFunction): boolean;
+  hasDynHelperCall(fn: IrFunction): boolean;
+  libFnsOf(fn: IrFunction): ReadonlySet<string>;
+}
+
+const DYNAMIC_EXPR_KINDS: readonly IrExpr["kind"][] = [
+  "dynCall",
+  "dynInvoke",
+  "dynObjLit",
+  "dynArrLit",
+  "dynKeyGet",
+  "dynHasKey",
+  "dynScalarEq",
+  "dynDestrCheck",
+  "dynIterN",
+];
+
 export type IrTier = "static" | "dynamic";
 
 export function functionTier(fn: IrFunction): IrTier {
@@ -161,11 +182,33 @@ export interface DynamicFunction {
   operationLoc: SrcLoc;
 }
 
+function mayHaveDynamicOperation(fn: IrFunction, census: LegacyTierCensus): boolean {
+  if (
+    census.hasAnyExpr(fn, DYNAMIC_EXPR_KINDS) ||
+    census.hasDynLogical(fn) ||
+    census.hasDynHelperCall(fn)
+  )
+    return true;
+  const libFns = census.libFnsOf(fn);
+  if (libFns.size > 0) {
+    for (const name of libFns) {
+      if (name.startsWith("js.") && !JS_BOUNDARY.has(name as IrLibFn)) return true;
+      if (name.startsWith("dyn.") && !DYN_KIND_TESTS.has(name as IrLibFn)) return true;
+    }
+  }
+  return false;
+}
+
 /** Assign every function its tier from its body (see the header). Returns
  * the dynamic functions in module order. */
-export function assignLegacyTiers(functions: readonly IrFunction[]): DynamicFunction[] {
+export function assignLegacyTiers(
+  functions: readonly IrFunction[],
+  census?: LegacyTierCensus,
+): DynamicFunction[] {
   const dynamic: DynamicFunction[] = [];
-  for (const fn of functions) {
+  for (let i = 0; i < functions.length; i++) {
+    const fn = functions[i]!;
+    if (census !== undefined && !mayHaveDynamicOperation(fn, census)) continue;
     const site = firstDynamicOperation(fn);
     if (site === null) continue;
     fn.tier = "dynamic";

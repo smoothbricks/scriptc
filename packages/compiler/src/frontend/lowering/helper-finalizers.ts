@@ -11,6 +11,7 @@
  * optional field on these descriptors MUST be omitted rather than `null`. */
 
 import type { IrType, SrcLoc } from "../../ir/ir.js";
+import type { FunctionCensus } from "./function-census.js";
 import type { Lowerer } from "./lowerer.js";
 import type { AbsentSourceField } from "./record-sources.js";
 import {
@@ -189,7 +190,10 @@ export function runLinkedHelperFinalizers(lowerer: Lowerer, sourced: ReadonlySet
 
 /** Runs every registered `shapeOrderHelperFinalizers` descriptor against the
  * module's lifted functions. */
-export function runShapeOrderHelperFinalizers(lowerer: Lowerer): void {
+export function runShapeOrderHelperFinalizers(
+  lowerer: Lowerer,
+  census?: FunctionCensus,
+): void {
   for (const desc of lowerer.shapeOrderHelperFinalizers.values()) {
     switch (desc.kind) {
       case "recordKeys":
@@ -225,6 +229,10 @@ export function runShapeOrderHelperFinalizers(lowerer: Lowerer): void {
       case "spreadFixedSource":
         finalizeSpreadFixedSourceHelper(lowerer, desc);
         break;
+    }
+    if (census !== undefined) {
+      const fn = lowerer.liftedFnNamed(desc.fnName);
+      if (fn !== undefined) census.forget(fn);
     }
   }
 }
