@@ -278,195 +278,16 @@ async function build() {
   // The instrumented units' functions, which SCRIPTC_RUNTIME_PROFILE_FUNCTIONS
   // names a file for; the refresh script keeps only their records.
   const profiledFunctions = new Set();
-  const parallel = async (items, task) => {
-    const width = Math.max(1, Math.min(8, availableParallelism()));
-    return parallelMap(items, width, task);
+  const parseBuildCores = () => {
+    const raw = Number.parseInt(process.env.NIX_BUILD_CORES ?? "", 10);
+    if (Number.isInteger(raw) && raw > 0) return raw;
+    return availableParallelism();
   };
+  const buildWidth = Math.max(1, parseBuildCores());
+  const parallel = async (items, task) => parallelMap(items, buildWidth, task);
   // Archive members are named by basename, so a source in a subdirectory
   // (brotli's dec/ and enc/ share file names) is named after its path.
   const objectName = (source) => source.replaceAll("/", "-").replace(/\.c$/, ".o");
-  const archive = async (id, sources, sourceRoot, flags) => {
-    process.stdout.write(`building ${packageManifest.name} ${id} archive\n`);
-    const root = join(stagedOutputRoot, "vendor", id);
-    const objectRoot = join(root, "objects");
-    await parallel(sources, async (source) =>
-      compile(
-        join(sourceRoot, source),
-        join(objectRoot, objectName(source)),
-        unalignedVendorSources.has(source)
-          ? flags.filter((flag) => !codeAlignment.includes(flag))
-          : flags,
-      ),
-    );
-    const output = join(root, `libscriptc-${id}.a`);
-    await createDeterministicArchive(
-      archiver,
-      output,
-      sources.map((source) => join(objectRoot, objectName(source))),
-      archiverArgs,
-    );
-    await rm(objectRoot, { recursive: true, force: true });
-    return {
-      id,
-      path: artifactPath(output),
-      sha256: await sha256(output),
-      size: (await stat(output)).size,
-    };
-  };
-  // ICU (Intl over ICU4C): the C++ units ICU's own source lists name, plus the
-  // C++ standard library they need, merged INTO the archive so the final link
-  // stays a plain C link with the pack's own `-lm`. Four things distinguish it
-  // from every other vendored archive:
-  //  - It is C++, so this pack's C driver cannot compile it: the TUs (and the
-  //    standard library they use) build with Zig's C++ driver for the PACK'S
-  //    OWN target. That target is the point. In C++ mode, glibc 2.38+ headers
-  //    redirect strtol/strtoul to the C23 __isoc23_* names, and a host
-  //    libstdc++ binds those names too, so a host-compiled C++ archive would
-  //    raise the glibc floor above the pack's. Zig's bundled libc++ and
-  //    libc++abi compile from the toolchain's own sources for the target and
-  //    bind the target's names only; the pack's forbidden-artifact check
-  //    proves it.
-  //  - ICU requires RTTI (typeid and dynamic_cast in its source), so -fno-rtti
-  //    is not available; -fno-exceptions is, and ICU, libc++, and libc++abi
-  //    all build so. That also means libc++abi's Itanium personality routine
-  //    (cxa_personality.cpp) is out: it is the one unit that needs exceptions,
-  //    and nothing can throw into it.
-  //  - Symbol renaming stays ON (the `_78` suffixes), which is what lets the
-  //    zero-cost gate prove that non-Intl binaries link no ICU symbol.
-  //  - Only a pack that opts in with `icu: true` ships the unit and this
-  //    archive; the compiler refuses Intl in every other pack (SC3002).
-  // packages/compiler/src/backend/vendor-archives.ts (ensureIcuArchive)
-  // builds the same archive on the source-build path.
-  const icuArchive = async () => {
-    process.stdout.write(`building ${packageManifest.name} icu archive\n`);
-    // The tarball extracts to `icu/source/...` with ICU's LICENSE beside it.
-    const icu = join(await icuSourceRoot(), "source");
-    const root = join(stagedOutputRoot, "vendor", "icu");
-    const objectRoot = join(root, "objects");
-    const libDir = await zigLibDir();
-    // Zig spells the target its own way (`aarch64-macos.14.0`, not the
-    // compiler's `arm64-apple-macosx14.0.0`), so a platform gives it its own
-    // arguments.
-    const cxx = ["zig", "c++", ...(config.zigTargetArgs ?? config.targetArgs)];
-    const optimize = ["-Os"];
-    const commonFlags = [
-      "-std=c++17",
-      ...optimize,
-      "-fno-exceptions",
-      ...(matrix.target.object_format === "elf" ? ["-fno-addrsig"] : []),
-      "-ffunction-sections",
-      "-fdata-sections",
-    ];
-    // ICU includes <tzfile.h> under U_PLATFORM_IS_DARWIN_BASED, and Zig's
-    // bundled macOS libc headers do not carry it; the macOS SDK's include
-    // directory has the file. It joins the search path with -idirafter, so
-    // only a header Zig does not provide comes from the SDK, and the
-    // toolchain stays Zig's own for everything else.
-    const icuSystemIncludes = async () => {
-      if (!matrix.target.llvm_triple.includes("-apple-")) return [];
-      const sdk =
-        process.env.SDKROOT ??
-        (await run("xcrun", ["--show-sdk-path"], { encoding: "utf8" })).stdout.trim();
-      return ["-idirafter", join(sdk, "usr", "include")];
-    };
-    const icuFlags = [
-      ...commonFlags,
-      "-DU_STATIC_IMPLEMENTATION",
-      "-DU_ATTRIBUTE_DEPRECATED=",
-      "-DNDEBUG",
-      "-Wno-deprecated-declarations",
-      "-I",
-      join(icu, "common"),
-      "-I",
-      join(icu, "i18n"),
-      ...(await icuSystemIncludes()),
-    ];
-    // libc++ 20 sources need C++20 (`constinit`, ranges) and libc++'s
-    // charconv reads a header from `libcxx/libc`.
-    const cxxLibraryFlags = [
-      "-std=c++23",
-      ...optimize,
-      "-fno-exceptions",
-      ...(matrix.target.object_format === "elf" ? ["-fno-addrsig"] : []),
-      "-ffunction-sections",
-      "-fdata-sections",
-      "-I",
-      join(libDir, "libcxx", "include"),
-      "-I",
-      join(libDir, "libcxx", "src"),
-      "-I",
-      join(libDir, "libcxx", "libc"),
-      "-I",
-      join(libDir, "libcxxabi", "include"),
-      "-D_LIBCPP_BUILDING_LIBRARY",
-      "-D_LIBCXXABI_BUILDING_LIBRARY",
-      "-DLIBCXX_BUILDING_LIBCXXABI",
-      "-Wno-unknown-warning-option",
-    ];
-    const cxxLibraryUnits = async (subdirectory, memberPrefix, skip) => {
-      const sources = (await readdir(join(libDir, subdirectory, "src")))
-        .filter((name) => name.endsWith(".cpp") && !skip.has(name))
-        .sort();
-      return sources.map((source) => ({
-        path: join(libDir, subdirectory, "src", source),
-        member: `${memberPrefix}${source}`,
-        flags: cxxLibraryFlags,
-      }));
-    };
-    const units = [
-      ...icuSourceList(await readFile(join(icu, "common", "sources.txt"), "utf8")).map(
-        (source) => ({
-          path: join(icu, "common", source),
-          member: `common-${source}`,
-          flags: icuFlags,
-          define: "U_COMMON_IMPLEMENTATION",
-        }),
-      ),
-      {
-        path: join(icu, "stubdata", "stubdata.cpp"),
-        member: "stubdata-stubdata.cpp",
-        flags: icuFlags,
-        define: "U_COMMON_IMPLEMENTATION",
-      },
-      ...icuSourceList(await readFile(join(icu, "i18n", "sources.txt"), "utf8")).map((source) => ({
-        path: join(icu, "i18n", source),
-        member: `i18n-${source}`,
-        flags: icuFlags,
-        define: "U_I18N_IMPLEMENTATION",
-      })),
-      ...(await cxxLibraryUnits("libcxx", "cxx-libcxx-", new Set())),
-      ...(await cxxLibraryUnits("libcxxabi", "cxx-libcxxabi-", new Set(["cxa_personality.cpp"]))),
-    ];
-    // Member order is fixed by the source lists (parallel() preserves it),
-    // so the archive's bytes depend only on the inputs.
-    const objects = await parallel(units, async (unit) => {
-      const output = join(objectRoot, unit.member.replace(/\.cpp$/, ".o"));
-      await mkdir(dirname(output), { recursive: true });
-      await run(cxx[0], [
-        ...cxx.slice(1),
-        ...sourcePathFlags,
-        ...unwindTailFlags,
-        ...unit.flags,
-        ...(unit.define === undefined ? [] : [`-D${unit.define}`]),
-        "-g0",
-        "-c",
-        unit.path,
-        "-o",
-        output,
-      ]);
-      await endUnwindTable(output);
-      return output;
-    });
-    const output = join(root, "libscriptc-icu.a");
-    await createDeterministicArchive(archiver, output, objects, archiverArgs);
-    await rm(objectRoot, { recursive: true, force: true });
-    return {
-      id: "icu",
-      path: artifactPath(output),
-      sha256: await sha256(output),
-      size: (await stat(output)).size,
-    };
-  };
 
   await rm(buildRoot, { recursive: true, force: true });
   try {
@@ -526,6 +347,15 @@ async function build() {
         ? [["speed", matrix.flavors.release]]
         : []),
     ];
+    // Pre-resolve the ICU source root once before parallel compilation so
+    // concurrent flavor/unit/variant jobs never race on ensureIcuSources().
+    const resolvedIcuRoot = hasIcu ? await icuSourceRoot() : null;
+    // Flatten every (flavor, unit, variant) compilation into one shared worker
+    // pool sized to all available cores (NIX_BUILD_CORES / availableParallelism),
+    // while reconstructing `flavors[flavor]` and `profileMatches` in exact
+    // deterministic declaration order.
+    const flavorStates = [];
+    const runtimeCompileJobs = [];
     for (const [flavor, flavorSpec] of flavorPlan) {
       process.stdout.write(`building ${packageManifest.name} ${flavor} runtime\n`);
       const flavorCompileLevel = flavor === "speed" ? "-O3" : flavorSpec.optimization;
@@ -559,156 +389,181 @@ async function build() {
                 : []),
             ]
           : [];
-      const profileMatches = [];
-      const units = await parallel(
-        flavorSpec.runtime_units ?? matrix.runtime_units,
-        async (unit) => {
-          const variants = [];
-          for (const baseVariant of unit.variants) {
-            const variant = {
-              ...baseVariant,
-              defines: [
-                ...(flavorSpec.defines ?? []),
-                ...(systemOnlyData ? ["SCR_INTL_SYSTEM_DATA"] : []),
-                ...(icuFromSystem ? ["SCR_INTL_ICU_SYSTEM_LIBRARY"] : []),
-                ...baseVariant.defines,
-              ],
-            };
-            const unitSource = variant.source ?? unit.source;
-            // The exception ABI's unwinder and the island diagnostic
-            // report's backtrace keep their tables; every other runtime
-            // unit drops them in the release and speed flavors.
-            const unitKeepsUnwind = keepsUnwindTable(unit.source);
-            const unitUnwindTables = unwindTables || unitKeepsUnwind;
-            const unitDropUnwindTables = dropUnwindTables && !unitKeepsUnwind;
-            const output = join(
-              stagedOutputRoot,
-              flavor,
-              "runtime",
-              variant.id,
-              unit.source.replace(/\.c$/, ".o"),
-            );
-            // The vendor include roots each unit compiles against, from the
-            // table the relocated-header check reads too.
-            const includeFlags = [];
-            for (const key of unitVendorIncludes(unit.source)) {
-              const dirs =
-                key === "quickjs"
-                  ? [quickjs]
-                  : key === "mbedtls"
-                    ? [join(mbedtls, "include")]
-                    : key === "zlib"
-                      ? [zlib]
-                      : key === "brotli"
-                        ? [join(brotli, "include")]
-                        : key === "zstd"
-                          ? [zstd]
-                          : key === "sqlite"
-                            ? [sqlite]
-                            : key === "icu"
-                              ? [
-                                  // ICU's C API headers come straight from
-                                  // the fetched release: the core ones in
-                                  // source/common/unicode/*.h, the format
-                                  // ones (udat.h, unumberformatter.h) in
-                                  // source/i18n/unicode/*.h.
-                                  join(await icuSourceRoot(), "source", "common"),
-                                  join(await icuSourceRoot(), "source", "i18n"),
-                                ]
-                              : (() => {
-                                  throw new Error(`unknown vendor include root ${key}`);
-                                })();
-              for (const dir of dirs) includeFlags.push("-I", dir);
-            }
-            // Worker variants link only into executables, whose own TLS block
-            // holds every runtime thread-local: on ELF the initial-exec model
-            // makes each access one %fs-relative load, where the default
-            // general-dynamic model compiles to a __tls_get_addr call (the
-            // linker relaxes the call away, but the callers already spilled
-            // their registers around it).
-            const tlsFlags =
-              variant.defines.includes("SCR_WORKERS") && matrix.target.object_format === "elf"
-                ? ["-ftls-model=initial-exec"]
-                : [];
-            const unitFlags = [
-              ...commonFlags,
-              flavorCompileLevel,
-              ...debugFlags,
-              ...variant.defines.map((define) => `-D${define}`),
-              // Debug flavors keep the process stack budget for their fibers.
-              // Their bodies are unoptimized, their frames larger, and every
-              // async body stays a fiber (a stackless body needs the
-              // optimized form), so a top-level-await module's synchronous
-              // import graph still evaluates on a fiber and needs the depth
-              // Node's main stack gives it.
-              ...(flavorCompileLevel === "-O0" ? ["-DSCR_FIBER_STACK=(8*1024*1024)"] : []),
-              ...tlsFlags,
-              ...includeFlags,
-              // Zero-initialized small locals and, on Linux, stack-clash probes.
-              ...runtimeHardeningFlags(config, {
-                optimized: flavorCompileLevel !== "-O0",
-                ...hardeningSupport,
-              }),
-            ];
-            if (flavor === "speed") await mkdir(dirname(output), { recursive: true });
-            let unitBuild = false;
-            if (
-              flavor === "speed" &&
-              (unitBuild = await buildRuntimeUnit({
-                helper: unitHelper,
-                compileBitcode: (optimized) =>
-                  run(compiler, [
-                    ...compilerArgs,
-                    ...sourcePathFlags,
-                    ...(unitUnwindTables ? unwindTailFlags : []),
-                    ...unitFlags,
-                    "-g0",
-                    ...(unitProfiles ? ["-Xclang", "-disable-llvm-passes"] : []),
-                    "-emit-llvm",
-                    "-c",
-                    join(runtimeSrc, unitSource),
-                    "-o",
-                    optimized,
-                  ]),
-                helperArgs: !unitProfiles
-                  ? []
-                  : speedProfile === null ||
-                      (speedProfile.unpack && unprofiledUnits.has(unit.source))
-                    ? ["--opt-level", "3"]
-                    : speedProfile.args,
-                object: output,
-                triple: matrix.target.llvm_triple,
-                tag: unit.source.replace(/\.c$/, ""),
-                sections:
-                  matrix.executable_section_elimination.compile_flags.includes(
-                    "-ffunction-sections",
-                  ),
-              }))
-            ) {
-              if (unitUnwindTables) await endUnwindTable(output);
-              else await stripUnwindTables(output);
-              if (unitBuild.profile !== undefined) profileMatches.push(unitBuild.profile);
-              for (const name of unitBuild.functions ?? []) profiledFunctions.add(name);
-            } else {
-              await compile(join(runtimeSrc, unitSource), output, unitFlags, unitUnwindTables);
-              if (unitDropUnwindTables) await stripUnwindTables(output);
-            }
-            const built = {
-              id: variant.id,
-              when: variant.when,
-              defines: variant.defines,
-              path: artifactPath(output),
-              sha256: await sha256(output),
-              size: (await stat(output)).size,
-            };
-            variants.push(built);
-          }
-          return { source: unit.source, predicate: unit.predicate, variants };
-        },
-      );
+      const rawUnits = flavorSpec.runtime_units ?? matrix.runtime_units;
+      const unitsOut = rawUnits.map((unit) => ({
+        source: unit.source,
+        predicate: unit.predicate,
+        variants: new Array(unit.variants.length),
+      }));
+      const profileSlots = [];
+      flavorStates.push({ flavor, flavorSpec, unitsOut, profileSlots });
+      for (let unitIdx = 0; unitIdx < rawUnits.length; unitIdx++) {
+        const unit = rawUnits[unitIdx];
+        const unitKeepsUnwind = keepsUnwindTable(unit.source);
+        const unitUnwindTables = unwindTables || unitKeepsUnwind;
+        const unitDropUnwindTables = dropUnwindTables && !unitKeepsUnwind;
+        // The vendor include roots each unit compiles against, from the
+        // table the relocated-header check reads too.
+        const includeFlags = [];
+        for (const key of unitVendorIncludes(unit.source)) {
+          const dirs =
+            key === "quickjs"
+              ? [quickjs]
+              : key === "mbedtls"
+                ? [join(mbedtls, "include")]
+                : key === "zlib"
+                  ? [zlib]
+                  : key === "brotli"
+                    ? [join(brotli, "include")]
+                    : key === "zstd"
+                      ? [zstd]
+                      : key === "sqlite"
+                        ? [sqlite]
+                        : key === "icu"
+                          ? [
+                              // ICU's C API headers come straight from
+                              // the fetched release: the core ones in
+                              // source/common/unicode/*.h, the format
+                              // ones (udat.h, unumberformatter.h) in
+                              // source/i18n/unicode/*.h.
+                              join(resolvedIcuRoot, "source", "common"),
+                              join(resolvedIcuRoot, "source", "i18n"),
+                            ]
+                          : (() => {
+                              throw new Error(`unknown vendor include root ${key}`);
+                            })();
+          for (const dir of dirs) includeFlags.push("-I", dir);
+        }
+        for (let variantIdx = 0; variantIdx < unit.variants.length; variantIdx++) {
+          const baseVariant = unit.variants[variantIdx];
+          const variant = {
+            ...baseVariant,
+            defines: [
+              ...(flavorSpec.defines ?? []),
+              ...(systemOnlyData ? ["SCR_INTL_SYSTEM_DATA"] : []),
+              ...(icuFromSystem ? ["SCR_INTL_ICU_SYSTEM_LIBRARY"] : []),
+              ...baseVariant.defines,
+            ],
+          };
+          const unitSource = variant.source ?? unit.source;
+          const output = join(
+            stagedOutputRoot,
+            flavor,
+            "runtime",
+            variant.id,
+            unit.source.replace(/\.c$/, ".o"),
+          );
+          // Worker variants link only into executables, whose own TLS block
+          // holds every runtime thread-local: on ELF the initial-exec model
+          // makes each access one %fs-relative load, where the default
+          // general-dynamic model compiles to a __tls_get_addr call (the
+          // linker relaxes the call away, but the callers already spilled
+          // their registers around it).
+          const tlsFlags =
+            variant.defines.includes("SCR_WORKERS") && matrix.target.object_format === "elf"
+              ? ["-ftls-model=initial-exec"]
+              : [];
+          const unitFlags = [
+            ...commonFlags,
+            flavorCompileLevel,
+            ...debugFlags,
+            ...variant.defines.map((define) => `-D${define}`),
+            // Debug flavors keep the process stack budget for their fibers.
+            // Their bodies are unoptimized, their frames larger, and every
+            // async body stays a fiber (a stackless body needs the
+            // optimized form), so a top-level-await module's synchronous
+            // import graph still evaluates on a fiber and needs the depth
+            // Node's main stack gives it.
+            ...(flavorCompileLevel === "-O0" ? ["-DSCR_FIBER_STACK=(8*1024*1024)"] : []),
+            ...tlsFlags,
+            ...includeFlags,
+            // Zero-initialized small locals and, on Linux, stack-clash probes.
+            ...runtimeHardeningFlags(config, {
+              optimized: flavorCompileLevel !== "-O0",
+              ...hardeningSupport,
+            }),
+          ];
+          const profileSlot = profileSlots.length;
+          profileSlots.push(undefined);
+          runtimeCompileJobs.push({
+            flavor,
+            unit,
+            unitSource,
+            variant,
+            output,
+            unitFlags,
+            unitUnwindTables,
+            unitDropUnwindTables,
+            unitsOut,
+            unitIdx,
+            variantIdx,
+            profileSlots,
+            profileSlot,
+          });
+        }
+      }
+    }
+    await parallel(runtimeCompileJobs, async (job) => {
+      if (job.flavor === "speed") await mkdir(dirname(job.output), { recursive: true });
+      let unitBuild = false;
+      if (
+        job.flavor === "speed" &&
+        (unitBuild = await buildRuntimeUnit({
+          helper: unitHelper,
+          compileBitcode: (optimized) =>
+            run(compiler, [
+              ...compilerArgs,
+              ...sourcePathFlags,
+              ...(job.unitUnwindTables ? unwindTailFlags : []),
+              ...job.unitFlags,
+              "-g0",
+              ...(unitProfiles ? ["-Xclang", "-disable-llvm-passes"] : []),
+              "-emit-llvm",
+              "-c",
+              join(runtimeSrc, job.unitSource),
+              "-o",
+              optimized,
+            ]),
+          helperArgs: !unitProfiles
+            ? []
+            : speedProfile === null ||
+                (speedProfile.unpack && unprofiledUnits.has(job.unit.source))
+              ? ["--opt-level", "3"]
+              : speedProfile.args,
+          object: job.output,
+          triple: matrix.target.llvm_triple,
+          tag: job.unit.source.replace(/\.c$/, ""),
+          sections:
+            matrix.executable_section_elimination.compile_flags.includes("-ffunction-sections"),
+        }))
+      ) {
+        if (job.unitUnwindTables) await endUnwindTable(job.output);
+        else await stripUnwindTables(job.output);
+        if (unitBuild.profile !== undefined) job.profileSlots[job.profileSlot] = unitBuild.profile;
+        for (const name of unitBuild.functions ?? []) profiledFunctions.add(name);
+      } else {
+        await compile(
+          join(runtimeSrc, job.unitSource),
+          job.output,
+          job.unitFlags,
+          job.unitUnwindTables,
+        );
+        if (job.unitDropUnwindTables) await stripUnwindTables(job.output);
+      }
+      job.unitsOut[job.unitIdx].variants[job.variantIdx] = {
+        id: job.variant.id,
+        when: job.variant.when,
+        defines: job.variant.defines,
+        path: artifactPath(job.output),
+        sha256: await sha256(job.output),
+        size: (await stat(job.output)).size,
+      };
+    });
+    for (const { flavor, flavorSpec, unitsOut, profileSlots } of flavorStates) {
+      const profileMatches = profileSlots.filter((entry) => entry !== undefined);
       flavors[flavor] = {
         optimization: flavorSpec.optimization,
-        runtime_units: units,
+        runtime_units: unitsOut,
         // How the committed runtime profile matched the units it guided
         // (scripts/refresh-runtime-profile.mjs refreshes it).
         ...(profileMatches.length === 0
@@ -742,51 +597,6 @@ async function build() {
       ...codeAlignment,
       ...(config.runtimeDefines ?? []).map((define) => `-D${define}`),
     ];
-    // ML-KEM (mlkem-native): the C backend compiled once per parameter
-    // set; the multilevel build keeps the shared code in the 768 object and
-    // prefixes the level-dependent symbols.
-    const mlkemArchive = async () => {
-      process.stdout.write(`building ${packageManifest.name} mlkem archive\n`);
-      const root = join(stagedOutputRoot, "vendor", "mlkem");
-      const objectRoot = join(root, "objects");
-      const flags = [
-        ...vendorTarget,
-        "-std=c11",
-        "-O2",
-        "-I",
-        mlkem,
-        "-I",
-        join(mlkem, "src"),
-        ...vendorHardening,
-      ];
-      const levels = [
-        { set: 512, name: "mlkem512", define: "MLK_CONFIG_MULTILEVEL_NO_SHARED" },
-        { set: 768, name: "mlkem768", define: "MLK_CONFIG_MULTILEVEL_WITH_SHARED" },
-        { set: 1024, name: "mlkem1024", define: "MLK_CONFIG_MULTILEVEL_NO_SHARED" },
-      ];
-      await parallel(levels, async (level) =>
-        compile(join(mlkem, "mlkem_native.c"), join(objectRoot, `${level.name}.o`), [
-          ...flags,
-          `-DMLK_CONFIG_PARAMETER_SET=${level.set}`,
-          "-DMLK_CONFIG_MULTILEVEL_BUILD",
-          `-D${level.define}`,
-        ]),
-      );
-      const output = join(root, "libscriptc-mlkem.a");
-      await createDeterministicArchive(
-        archiver,
-        output,
-        levels.map((level) => join(objectRoot, `${level.name}.o`)),
-        archiverArgs,
-      );
-      await rm(objectRoot, { recursive: true, force: true });
-      return {
-        id: "mlkem",
-        path: artifactPath(output),
-        sha256: await sha256(output),
-        size: (await stat(output)).size,
-      };
-    };
     // zlib, brotli, zstd and mbedtls parse untrusted input and get every
     // protection; libregexp keeps its flags (see hardening.mjs).
     const vendorHardening = runtimeHardeningFlags(config, {
@@ -795,101 +605,281 @@ async function build() {
       ...hardeningSupport,
     });
     const requestedArchives = new Set(matrix.archives.map((entry) => entry.id));
-    const archives =
-      config.vendorArchives === false
-        ? []
-        : [
-            ...(requestedArchives.has("libregexp")
-              ? [
-                  await archive("libregexp", lreSources, quickjs, [
-                    ...vendorTarget,
-                    // Section elimination keeps only the libunicode tables a
-                    // program reaches: the URL host parser's NFC links the
-                    // normalization tables without the regex property ones.
-                    ...matrix.executable_section_elimination.compile_flags,
-                    "-std=c11",
-                    "-Os",
-                    // scriptc's lre_check_timeout always answers 0, so the
-                    // per-opcode poll in lre_exec only costs a decrement.
-                    // The standalone harnesses keep it for their deadlines.
-                    "-DSCR_LRE_NO_TIMEOUT=1",
-                    "-I",
-                    quickjs,
-                  ]),
-                ]
-              : []),
-            ...(requestedArchives.has("zlib")
-              ? [
-                  await archive("zlib", zlibBuild.sources, zlib, [
-                    ...vendorTarget,
-                    "-std=c11",
-                    "-O3",
-                    ...zlibBuild.defines.map((define) => `-D${define}`),
-                    "-I",
-                    zlib,
-                    ...vendorHardening,
-                  ]),
-                ]
-              : []),
-            ...(requestedArchives.has("brotli")
-              ? [
-                  await archive("brotli", brotliSources, brotli, [
-                    ...vendorTarget,
-                    "-std=c11",
-                    "-Os",
-                    "-I",
-                    join(brotli, "include"),
-                    ...vendorHardening,
-                  ]),
-                ]
-              : []),
-            ...(requestedArchives.has("zstd")
-              ? [
-                  await archive("zstd", zstdBuild.sources, zstd, [
-                    ...vendorTarget,
-                    "-std=c11",
-                    "-O3",
-                    ...zstdBuild.defines.map((define) => `-D${define}`),
-                    ...zstdBuild.compileFlags,
-                    ...vendorHardening,
-                    ...codeAlignment,
-                    "-I",
-                    zstd,
-                  ]),
-                ]
-              : []),
-            ...(requestedArchives.has("sqlite")
-              ? [
-                  await archive("sqlite", sqliteBuild.sources, sqlite, [
-                    ...vendorTarget,
-                    "-std=c11",
-                    // Node builds the amalgamation at -O2.
-                    "-O2",
-                    ...sqliteBuild.defines.map((define) => `-D${define}`),
-                    ...sqliteBuild.compileFlags,
-                    ...vendorHardening,
-                    "-I",
-                    sqlite,
-                  ]),
-                ]
-              : []),
-            ...(requestedArchives.has("icu") ? [await icuArchive()] : []),
-            ...(requestedArchives.has("mlkem") ? [await mlkemArchive()] : []),
-            ...(requestedArchives.has("mbedtls")
-              ? [
-                  await archive("mbedtls", mbedtlsSources, join(mbedtls, "library"), [
-                    ...vendorTarget,
-                    "-std=c11",
-                    "-Os",
-                    "-I",
-                    join(mbedtls, "include"),
-                    "-I",
-                    join(mbedtls, "library"),
-                    ...vendorHardening,
-                  ]),
-                ]
-              : []),
-          ];
+    // Flatten every vendor archive's C/C++ compile units into one shared
+    // all-core queue so single-TU heavyweights (sqlite3.c, mlkem 3 levels)
+    // run alongside zlib/brotli/zstd/icu/mbedtls with zero 1-core tails.
+    const buildAllVendorArchives = async () => {
+      if (config.vendorArchives === false) return [];
+      const plans = [];
+      const compileTasks = [];
+      const addStandardArchive = (id, sources, sourceRoot, flags) => {
+        process.stdout.write(`building ${packageManifest.name} ${id} archive\n`);
+        const root = join(stagedOutputRoot, "vendor", id);
+        const objectRoot = join(root, "objects");
+        const objects = sources.map((source) => join(objectRoot, objectName(source)));
+        for (let i = 0; i < sources.length; i++) {
+          const source = sources[i];
+          const output = objects[i];
+          const effectiveFlags = unalignedVendorSources.has(source)
+            ? flags.filter((flag) => !codeAlignment.includes(flag))
+            : flags;
+          compileTasks.push(() => compile(join(sourceRoot, source), output, effectiveFlags));
+        }
+        plans.push({ id, root, objectRoot, objects });
+      };
+      // Schedule sqlite first in the flat queue because sqlite3.c is the
+      // longest single-TU compile — starting it at t=0 avoids tail latency.
+      if (requestedArchives.has("sqlite")) {
+        addStandardArchive("sqlite", sqliteBuild.sources, sqlite, [
+          ...vendorTarget,
+          "-std=c11",
+          // Node builds the amalgamation at -O2.
+          "-O2",
+          ...sqliteBuild.defines.map((define) => `-D${define}`),
+          ...sqliteBuild.compileFlags,
+          ...vendorHardening,
+          "-I",
+          sqlite,
+        ]);
+      }
+      if (requestedArchives.has("libregexp")) {
+        addStandardArchive("libregexp", lreSources, quickjs, [
+          ...vendorTarget,
+          // Section elimination keeps only the libunicode tables a
+          // program reaches: the URL host parser's NFC links the
+          // normalization tables without the regex property ones.
+          ...matrix.executable_section_elimination.compile_flags,
+          "-std=c11",
+          "-Os",
+          // scriptc's lre_check_timeout always answers 0, so the
+          // per-opcode poll in lre_exec only costs a decrement.
+          // The standalone harnesses keep it for their deadlines.
+          "-DSCR_LRE_NO_TIMEOUT=1",
+          "-I",
+          quickjs,
+        ]);
+      }
+      if (requestedArchives.has("zlib")) {
+        addStandardArchive("zlib", zlibBuild.sources, zlib, [
+          ...vendorTarget,
+          "-std=c11",
+          "-O3",
+          ...zlibBuild.defines.map((define) => `-D${define}`),
+          "-I",
+          zlib,
+          ...vendorHardening,
+        ]);
+      }
+      if (requestedArchives.has("brotli")) {
+        addStandardArchive("brotli", brotliSources, brotli, [
+          ...vendorTarget,
+          "-std=c11",
+          "-Os",
+          "-I",
+          join(brotli, "include"),
+          ...vendorHardening,
+        ]);
+      }
+      if (requestedArchives.has("zstd")) {
+        addStandardArchive("zstd", zstdBuild.sources, zstd, [
+          ...vendorTarget,
+          "-std=c11",
+          "-O3",
+          ...zstdBuild.defines.map((define) => `-D${define}`),
+          ...zstdBuild.compileFlags,
+          ...vendorHardening,
+          ...codeAlignment,
+          "-I",
+          zstd,
+        ]);
+      }
+      if (requestedArchives.has("icu")) {
+        process.stdout.write(`building ${packageManifest.name} icu archive\n`);
+        const icu = join(resolvedIcuRoot ?? (await icuSourceRoot()), "source");
+        const root = join(stagedOutputRoot, "vendor", "icu");
+        const objectRoot = join(root, "objects");
+        const libDir = await zigLibDir();
+        const cxx = ["zig", "c++", ...(config.zigTargetArgs ?? config.targetArgs)];
+        const optimize = ["-Os"];
+        const commonCxxFlags = [
+          "-std=c++17",
+          ...optimize,
+          "-fno-exceptions",
+          ...(matrix.target.object_format === "elf" ? ["-fno-addrsig"] : []),
+          "-ffunction-sections",
+          "-fdata-sections",
+        ];
+        const icuSystemIncludes = async () => {
+          if (!matrix.target.llvm_triple.includes("-apple-")) return [];
+          const sdk =
+            process.env.SDKROOT ??
+            (await run("xcrun", ["--show-sdk-path"], { encoding: "utf8" })).stdout.trim();
+          return ["-idirafter", join(sdk, "usr", "include")];
+        };
+        const icuFlags = [
+          ...commonCxxFlags,
+          "-DU_STATIC_IMPLEMENTATION",
+          "-DU_ATTRIBUTE_DEPRECATED=",
+          "-DNDEBUG",
+          "-Wno-deprecated-declarations",
+          "-I",
+          join(icu, "common"),
+          "-I",
+          join(icu, "i18n"),
+          ...(await icuSystemIncludes()),
+        ];
+        const cxxLibraryFlags = [
+          "-std=c++23",
+          ...optimize,
+          "-fno-exceptions",
+          ...(matrix.target.object_format === "elf" ? ["-fno-addrsig"] : []),
+          "-ffunction-sections",
+          "-fdata-sections",
+          "-I",
+          join(libDir, "libcxx", "include"),
+          "-I",
+          join(libDir, "libcxx", "src"),
+          "-I",
+          join(libDir, "libcxx", "libc"),
+          "-I",
+          join(libDir, "libcxxabi", "include"),
+          "-D_LIBCPP_BUILDING_LIBRARY",
+          "-D_LIBCXXABI_BUILDING_LIBRARY",
+          "-DLIBCXX_BUILDING_LIBCXXABI",
+          "-Wno-unknown-warning-option",
+        ];
+        const cxxLibraryUnits = async (subdirectory, memberPrefix, skip) => {
+          const sources = (await readdir(join(libDir, subdirectory, "src")))
+            .filter((name) => name.endsWith(".cpp") && !skip.has(name))
+            .sort();
+          return sources.map((source) => ({
+            path: join(libDir, subdirectory, "src", source),
+            member: `${memberPrefix}${source}`,
+            flags: cxxLibraryFlags,
+          }));
+        };
+        const icuUnits = [
+          ...icuSourceList(await readFile(join(icu, "common", "sources.txt"), "utf8")).map(
+            (source) => ({
+              path: join(icu, "common", source),
+              member: `common-${source}`,
+              flags: icuFlags,
+              define: "U_COMMON_IMPLEMENTATION",
+            }),
+          ),
+          {
+            path: join(icu, "stubdata", "stubdata.cpp"),
+            member: "stubdata-stubdata.cpp",
+            flags: icuFlags,
+            define: "U_COMMON_IMPLEMENTATION",
+          },
+          ...icuSourceList(await readFile(join(icu, "i18n", "sources.txt"), "utf8")).map(
+            (source) => ({
+              path: join(icu, "i18n", source),
+              member: `i18n-${source}`,
+              flags: icuFlags,
+              define: "U_I18N_IMPLEMENTATION",
+            }),
+          ),
+          ...(await cxxLibraryUnits("libcxx", "cxx-libcxx-", new Set())),
+          ...(await cxxLibraryUnits("libcxxabi", "cxx-libcxxabi-", new Set(["cxa_personality.cpp"]))),
+        ];
+        const objects = icuUnits.map((unit) => join(objectRoot, unit.member.replace(/\.cpp$/, ".o")));
+        for (let i = 0; i < icuUnits.length; i++) {
+          const unit = icuUnits[i];
+          const output = objects[i];
+          compileTasks.push(async () => {
+            await mkdir(dirname(output), { recursive: true });
+            await run(cxx[0], [
+              ...cxx.slice(1),
+              ...sourcePathFlags,
+              ...unwindTailFlags,
+              ...unit.flags,
+              ...(unit.define === undefined ? [] : [`-D${unit.define}`]),
+              "-g0",
+              "-c",
+              unit.path,
+              "-o",
+              output,
+            ]);
+            await endUnwindTable(output);
+          });
+        }
+        plans.push({ id: "icu", root, objectRoot, objects });
+      }
+      if (requestedArchives.has("mlkem")) {
+        process.stdout.write(`building ${packageManifest.name} mlkem archive\n`);
+        const root = join(stagedOutputRoot, "vendor", "mlkem");
+        const objectRoot = join(root, "objects");
+        const flags = [
+          ...vendorTarget,
+          "-std=c11",
+          "-O2",
+          "-I",
+          mlkem,
+          "-I",
+          join(mlkem, "src"),
+          ...vendorHardening,
+        ];
+        const levels = [
+          { set: 512, name: "mlkem512", define: "MLK_CONFIG_MULTILEVEL_NO_SHARED" },
+          { set: 768, name: "mlkem768", define: "MLK_CONFIG_MULTILEVEL_WITH_SHARED" },
+          { set: 1024, name: "mlkem1024", define: "MLK_CONFIG_MULTILEVEL_NO_SHARED" },
+        ];
+        const objects = levels.map((level) => join(objectRoot, `${level.name}.o`));
+        for (let i = 0; i < levels.length; i++) {
+          const level = levels[i];
+          const output = objects[i];
+          compileTasks.push(() =>
+            compile(join(mlkem, "mlkem_native.c"), output, [
+              ...flags,
+              `-DMLK_CONFIG_PARAMETER_SET=${level.set}`,
+              "-DMLK_CONFIG_MULTILEVEL_BUILD",
+              `-D${level.define}`,
+            ]),
+          );
+        }
+        plans.push({ id: "mlkem", root, objectRoot, objects });
+      }
+      if (requestedArchives.has("mbedtls")) {
+        addStandardArchive("mbedtls", mbedtlsSources, join(mbedtls, "library"), [
+          ...vendorTarget,
+          "-std=c11",
+          "-Os",
+          "-I",
+          join(mbedtls, "include"),
+          "-I",
+          join(mbedtls, "library"),
+          ...vendorHardening,
+        ]);
+      }
+      await parallel(compileTasks, (task) => task());
+      const builtById = new Map();
+      await parallel(plans, async ({ id, root, objectRoot, objects }) => {
+        const output = join(root, `libscriptc-${id}.a`);
+        await createDeterministicArchive(archiver, output, objects, archiverArgs);
+        await rm(objectRoot, { recursive: true, force: true });
+        builtById.set(id, {
+          id,
+          path: artifactPath(output),
+          sha256: await sha256(output),
+          size: (await stat(output)).size,
+        });
+      });
+      // Preserve the exact deterministic manifest archive order.
+      const manifestOrder = [
+        "libregexp",
+        "zlib",
+        "brotli",
+        "zstd",
+        "sqlite",
+        "icu",
+        "mlkem",
+        "mbedtls",
+      ];
+      return manifestOrder.filter((id) => builtById.has(id)).map((id) => builtById.get(id));
+    };
+    const archives = await buildAllVendorArchives();
     // ICU's data is a RUN-time input, not a link input: the executable loads
     // icudt78l.dat from beside itself (or ICU_DATA). `data` tells the
     // compiler where the pack keeps it, so every Intl build installs it

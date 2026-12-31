@@ -37,6 +37,10 @@ static void scr_map_oom(void) {
   scr_trap("scriptc: out of memory\n");
 }
 
+static void scr_map_trap_published(void) {
+  scr_trap("scriptc: cannot mutate published/pinned Map or Set\n");
+}
+
 /* ── key normalization + hashing (SameValueZero) ───────────────────────
  * -0 normalizes to +0 (JS Map stores the +0 key: [...m.keys()] shows 0
  * after set(-0)) and every NaN collapses to one canonical bit pattern, so
@@ -1316,6 +1320,7 @@ static void scr_map_append(ScrMap *m, uint64_t hash, uint64_t key, uint64_t val,
  * append (allocation, growth, key ownership) stays shared. */
 static inline __attribute__((always_inline)) void scr_map_set_with(
     ScrMap *m, uint64_t hash, uint64_t key, uint64_t val, ScrMapLookup lookup) {
+  if (__builtin_expect(m->rc == SIZE_MAX, 0)) scr_map_trap_published();
   hash = hash ? hash : 1;
   size_t slot = SCR_MAP_EMPTY, e;
   if (m->nbuckets == 0) {
@@ -1396,6 +1401,7 @@ static inline bool scr_map_append_grows_index(const ScrMap *m) {
  * decides whether the key is new also overwrites a key that is already
  * present. */
 static void scr_map_set_f64_slot(ScrMap *m, uint64_t key, uint64_t val) {
+  if (__builtin_expect(m->rc == SIZE_MAX, 0)) scr_map_trap_published();
   double k = scr_map_slot_to_f64(key);
   size_t slot;
   if (!m->ndense && scr_map_append_grows_index(m) &&

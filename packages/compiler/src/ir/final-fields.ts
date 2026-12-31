@@ -62,6 +62,15 @@ export class FinalFields {
     return this.finals.size;
   }
 
+  /** Per-worker shallow clone with a fresh `familyOf` cache (safe to share
+   * read-only `classes` across `scr_pin` worker threads without mutating a
+   * shared `familyOf` map). */
+  cloneForWorker(): FinalFields {
+    const copy = new FinalFields(this.classes);
+    for (const family of this.finals) copy.finals.add(family);
+    return copy;
+  }
+
   /* ── construction (analyzeFinalFields only) ── */
   add(family: string): void {
     this.finals.add(family);

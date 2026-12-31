@@ -296,13 +296,13 @@ export class ReferenceWrites {
       this.fieldOwners = new Map(snapshot.fieldOwners);
       this.classes = new Map(snapshot.classes);
       this.virtualTargets = snapshot.virtualTargets.cloneForWorker();
-      this.summaries = snapshot.summaries as Map<string, Writes>;
+      this.summaries = new Map(snapshot.summaries);
       this.words = snapshot.words;
       this.heapAll = snapshot.heapAll;
       this.freshConstructors = snapshot.freshConstructors;
       this.unions = snapshot.unions;
       this.records = snapshot.records;
-      this.functionValues = snapshot.functionValues as Set<string>;
+      this.functionValues = new Set(snapshot.functionValues);
       this.foreignFunctionValues = snapshot.foreignFunctionValues;
       this.constructors = snapshot.constructors;
       this.callTargets = CallTargets.fromWorkerSnapshot(
@@ -339,7 +339,7 @@ export class ReferenceWrites {
       roots: this.roots,
       fieldOwners: this.fieldOwners,
       classes: this.classes,
-      virtualTargets: this.virtualTargets,
+      virtualTargets: this.virtualTargets.cloneForWorker(),
       summaries: this.summaries,
       words: this.words,
       heapAll: this.heapAll,

@@ -391,7 +391,10 @@ export class ReferenceEffects {
 
   /** Plain-data read-only snapshot (zero closures, safe for `scr_pin`). */
   snapshotForWorker(): ReferenceEffectsSnapshot {
-    return { functions: this.functions, virtualTargets: this.virtualTargets };
+    return {
+      functions: this.functions,
+      virtualTargets: this.virtualTargets?.cloneForWorker() ?? null,
+    };
   }
 
   preserves(value: IrExpr): boolean {

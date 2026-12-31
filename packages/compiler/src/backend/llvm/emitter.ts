@@ -3354,7 +3354,7 @@ export class LlEmitter {
       this.immortalGlobals = shared.immortalGlobals;
       this.uint64Globals = shared.uint64Globals;
       this.programLifetime = shared.programLifetime;
-      this.finalFields = shared.finalFields;
+      this.finalFields = shared.finalFields.cloneForWorker();
       this.sizeType = shared.sizeType;
       this.ffiExtendNarrowIntegers = shared.ffiExtendNarrowIntegers;
       this.wasi = shared.wasi;
@@ -4697,7 +4697,7 @@ export class LlEmitter {
       immortalGlobals: this.immortalGlobals,
       uint64Globals: this.uint64Globals,
       programLifetime: this.programLifetime,
-      finalFields: this.finalFields,
+      finalFields: this.finalFields.cloneForWorker(),
       inlineArrays: this.inlineArrays,
       sizeType: this.sizeType,
       ffiExtendNarrowIntegers: this.ffiExtendNarrowIntegers,
