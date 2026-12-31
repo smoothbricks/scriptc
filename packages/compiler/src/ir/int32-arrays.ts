@@ -250,10 +250,12 @@ const PURE_INDEX_KINDS: ReadonlySet<string> = new Set([
   "arrayState",
 ]);
 
+const NEVER_STMT = (): boolean => false;
+
 /** Whether evaluating an index runs no code (no call, accessor or
  * conversion): plain reads, literals and their operators only. */
 function pureIndex(e: IrExpr): boolean {
-  return PURE_INDEX_KINDS.has(e.kind) && everyExprChild(e, pureIndex, () => false);
+  return PURE_INDEX_KINDS.has(e.kind) && everyExprChild(e, pureIndex, NEVER_STMT);
 }
 
 /** The parameters and globals a module's functions share as candidates,

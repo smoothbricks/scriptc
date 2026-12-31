@@ -385,8 +385,10 @@ interface LiteralProducer {
  * node in it only views a binding, so evaluating it in its own statement
  * shortens no lifetime. A message argument of a throw counts as nothing: it
  * lives until the throw, which ends the evaluation anyway. */
+const NEVER_STMT = (): boolean => false;
+
 function viewsOnly(value: IrExpr): boolean {
-  if (!isRefCounted(value.type)) return everyExprChild(value, viewsOnly, () => false);
+  if (!isRefCounted(value.type)) return everyExprChild(value, viewsOnly, NEVER_STMT);
   switch (value.kind) {
     case "varRef":
       return true;
@@ -405,7 +407,7 @@ function viewsOnly(value: IrExpr): boolean {
  * takes it); everything under it must hold no temporary (viewsOnly), as
  * scalarTemporaries requires for the numeric pass. */
 function ownedTemporaries(value: IrExpr): boolean {
-  return everyExprChild(value, viewsOnly, () => false);
+  return everyExprChild(value, viewsOnly, NEVER_STMT);
 }
 
 const LITERAL_FIELD_KINDS: ReadonlySet<string> = new Set(["f64", "bool", "string"]);

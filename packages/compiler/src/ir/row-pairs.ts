@@ -239,12 +239,13 @@ function pairRows(
   // Element reads that do not depend on the row are read once per column
   // and shared by both rows.
   const sharedReads: IrExpr[] = [];
+  const alwaysTrueStmt = (): boolean => true;
   const collect = (e: IrExpr): boolean => {
     if (e.kind === "bytesIntrinsic" && e.method === "get" && !readsLocal(e, match.row)) {
       sharedReads.push(e);
       return true;
     }
-    return everyExprChild(e, collect, () => true);
+    return everyExprChild(e, collect, alwaysTrueStmt);
   };
   collect(match.term);
   /** Both rows' additions at the column `columnAt()`: its shared element

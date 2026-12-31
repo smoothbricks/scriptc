@@ -230,25 +230,71 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
   // merges straight into the enclosing map with no redundant second walk (avoiding O(2^d) nested loop walks).
   const failed: Set<string>[] = [];
   const continues: State[][] = [];
-  const writesMemo = new WeakMap<IrExpr | IrStmt, ReadonlySet<string>>();
-  const memoWritesIn = (node: IrExpr | IrStmt): ReadonlySet<string> => {
-    const hit = writesMemo.get(node);
-    if (hit !== undefined) return hit;
-    const out = new Set<string>();
-    const addFrom = (child: IrExpr | IrStmt): boolean => {
-      for (const id of memoWritesIn(child)) out.add(id);
-      return true;
-    };
-    if ("type" in node) {
-      if (node.kind === "assignExpr" || node.kind === "incDec") out.add(node.localId);
-      everyExprChild(node, addFrom, addFrom);
-    } else {
-      if (node.kind === "assign" || node.kind === "forOf" || node.kind === "varDecl")
-        out.add(node.localId);
-      else if (node.kind === "tryCatch" && node.catchLocalId !== null) out.add(node.catchLocalId);
-      everyStmtChild(node, addFrom, addFrom);
+  const EMPTY_WRITES: ReadonlySet<string> = new Set();
+  const exprWritesMemo = new Map<IrExpr, ReadonlySet<string>>();
+  const stmtWritesMemo = new Map<IrStmt, ReadonlySet<string>>();
+  let activeWriteOut: Set<string> | null = null;
+  let activeWriteSingle: ReadonlySet<string> | null = null;
+  const mergeWriteSet = (sub: ReadonlySet<string>): void => {
+    if (sub.size === 0) return;
+    if (activeWriteOut !== null) {
+      for (const id of sub) activeWriteOut.add(id);
+    } else if (activeWriteSingle === null) {
+      activeWriteSingle = sub;
+    } else if (activeWriteSingle !== sub) {
+      const merged = new Set<string>(activeWriteSingle);
+      for (const id of sub) merged.add(id);
+      activeWriteOut = merged;
+      activeWriteSingle = null;
     }
-    writesMemo.set(node, out);
+  };
+  const visitExprWrites = (child: IrExpr): boolean => {
+    const savedOut = activeWriteOut;
+    const savedSingle = activeWriteSingle;
+    const sub = memoWritesExpr(child);
+    activeWriteOut = savedOut;
+    activeWriteSingle = savedSingle;
+    mergeWriteSet(sub);
+    return true;
+  };
+  const visitStmtWrites = (child: IrStmt): boolean => {
+    const savedOut = activeWriteOut;
+    const savedSingle = activeWriteSingle;
+    const sub = memoWritesStmt(child);
+    activeWriteOut = savedOut;
+    activeWriteSingle = savedSingle;
+    mergeWriteSet(sub);
+    return true;
+  };
+  const memoWritesExpr = (node: IrExpr): ReadonlySet<string> => {
+    const hit = exprWritesMemo.get(node);
+    if (hit !== undefined) return hit;
+    activeWriteOut = null;
+    activeWriteSingle = null;
+    if (node.kind === "assignExpr" || node.kind === "incDec") {
+      activeWriteOut = new Set<string>();
+      activeWriteOut.add(node.localId);
+    }
+    everyExprChild(node, visitExprWrites, visitStmtWrites);
+    const out: ReadonlySet<string> = activeWriteOut ?? activeWriteSingle ?? EMPTY_WRITES;
+    exprWritesMemo.set(node, out);
+    return out;
+  };
+  const memoWritesStmt = (node: IrStmt): ReadonlySet<string> => {
+    const hit = stmtWritesMemo.get(node);
+    if (hit !== undefined) return hit;
+    activeWriteOut = null;
+    activeWriteSingle = null;
+    if (node.kind === "assign" || node.kind === "forOf" || node.kind === "varDecl") {
+      activeWriteOut = new Set<string>();
+      activeWriteOut.add(node.localId);
+    } else if (node.kind === "tryCatch" && node.catchLocalId !== null) {
+      activeWriteOut = new Set<string>();
+      activeWriteOut.add(node.catchLocalId);
+    }
+    everyStmtChild(node, visitExprWrites, visitStmtWrites);
+    const out: ReadonlySet<string> = activeWriteOut ?? activeWriteSingle ?? EMPTY_WRITES;
+    stmtWritesMemo.set(node, out);
     return out;
   };
   const visitStack: Map<IrExpr, boolean>[] = [];
@@ -378,7 +424,7 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
     }
     if (cond.kind === "bin" && ["<", "<=", ">", ">="].includes(cond.op)) {
       const after = walkExpr(cond.right, walkExpr(cond.left, state));
-      const written = new Set([...memoWritesIn(cond.left), ...memoWritesIn(cond.right)]);
+      const written = new Set([...memoWritesExpr(cond.left), ...memoWritesExpr(cond.right)]);
       return {
         yes: compareFacts(after, cond, true, written),
         no: compareFacts(after, cond, false, written),
@@ -427,7 +473,7 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
       }
       default: {
         // A write inside a larger expression is not followed: nothing about the local survives it.
-        const written = memoWritesIn(e);
+        const written = memoWritesExpr(e);
         for (const id of written) for (const v of failed) v.add(id);
         const before = kill(state, written);
         everyExprChild(
@@ -459,7 +505,7 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
         return true;
       },
     );
-    const written = memoWritesIn(s);
+    const written = memoWritesStmt(s);
     for (const id of written) for (const v of failed) v.add(id);
     return kill(state, written);
   };
@@ -493,7 +539,7 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
       if (after === null) return null;
       entry = after;
     }
-    const written = s.kind === "for" ? memoWritesIn({ ...s, init: null }) : memoWritesIn(s);
+    const written = s.kind === "for" ? memoWritesStmt({ ...s, init: null }) : memoWritesStmt(s);
     let candidates = new Set([...entry.nonneg, ...entry.int].filter((id) => written.has(id)));
     for (;;) {
       const head: State = { nonneg: new Set(), int: new Set(), lt: new Map() };
@@ -583,7 +629,7 @@ export function provenCharCodeReads(fn: IrFunction): Map<IrExpr, IntegerRange> {
             return true;
           },
         );
-        return kill(after, memoWritesIn(s));
+        return kill(after, memoWritesStmt(s));
       }
     }
   };

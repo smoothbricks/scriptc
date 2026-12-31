@@ -586,6 +586,8 @@ const DYN_READ_ONLY = new Set<IrLibFn>([
   // enterWith keeps the store's value in a new context table and drops the
   // table it replaces.
   "als.enterWith",
+  "arrayBuffer.is",
+  "arrayBuffer.isView",
   "arrayBuffer.new",
   "arrayBuffer.viewF16",
   "arrayBuffer.viewF32",
@@ -804,6 +806,7 @@ const DYN_READ_ONLY = new Set<IrLibFn>([
   // converted with dyn.toStringCoerce's helpers; any other value is
   // converted the same way and used as the template.
   "regex.replaceCallback",
+  "sharedArrayBuffer.is",
   "sharedArrayBuffer.new",
   "text.decodeStream",
   // TextEncoder.encode's input conversion: "" for undefined, else ToString
