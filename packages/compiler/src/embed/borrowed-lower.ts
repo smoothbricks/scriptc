@@ -1230,7 +1230,8 @@ function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) =
   });
   const pathBuf = new Uint8Array(65536);
   let loweredResult: EmbedLowered | null = null;
-  let failureCode: Int32 | null = null;
+  let hasFailure = false;
+  let failureCode: Int32 = 0;
   try {
     const resolveBorrowedModule: BorrowedModuleResolver = (from, spec, kind) => {
       const n = scriptcEmbedResolveModule(from.fileName, spec, kind, pathBuf, pathBuf.length);
@@ -1302,6 +1303,7 @@ function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) =
         units,
       });
       if (!lowered.ok) {
+        hasFailure = true;
         const load = (f: string): string | undefined => program.getSourceFile(f)?.text;
         if (lowered.step === "preflight")
           failureCode = setEmbedScrDiagnostics(lowered.diagnostics, undefined, load);
@@ -1337,7 +1339,7 @@ function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) =
     services.close();
     frontendDisposed();
   }
-  if (failureCode !== null) return failureCode;
+  if (hasFailure) return failureCode;
   return next(loweredResult!) | 0;
 }
 
