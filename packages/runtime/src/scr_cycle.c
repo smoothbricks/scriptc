@@ -2477,6 +2477,7 @@ static SCR_CYC_COMPACT void scr_cyc_doom_components(void) {
 }
 
 SCR_TL void (*scr_cyc_pass_hook)(void) = NULL;
+SCR_TL size_t (*scr_cyc_weak_sweep_hook)(void) = NULL;
 
 static size_t scr_cyc_pass(unsigned gen_limit, bool routed) {
   if (scr_collecting) return 0;
@@ -2721,6 +2722,7 @@ size_t scr_cyc_collect_set(const ScrCycSet *set, unsigned gen) {
 }
 
 void scr_collect_cycles(void) {
+  if (scr_collecting) return;
   /* The full pass, run to a fixpoint. A teardown's releases can drop the
    * last reference to a further cycle, so one pass does not always drain
    * everything reclaimable — and the callers that matter (program exit,
@@ -2728,13 +2730,25 @@ void scr_collect_cycles(void) {
    * want nothing reclaimable left behind. Only a pass that freed something
    * can have buffered anything new, so a pass that comes up empty ends
    * this; and since each repeat needs a strictly smaller live heap to
-   * continue, it terminates. */
+   * continue, it terminates.
+   *
+   * After old-gen trial deletion settles, scr_cyc_weak_sweep_hook (when
+   * installed) forces an unconditional ephemeron WeakMap sweep regardless
+   * of scr_weak_judge_due()'s growth backoff. Unlinking dead weak entries
+   * can drop external references to further cycles or keys, so we alternate
+   * cycle passes and weak sweeps to a bounded fixpoint. */
 #ifdef SCR_YIN
   /* The nursery first: afterwards no young object is left (a teardown
    * never allocates one), so the passes see every object. */
   scr_yin_collect();
 #endif
-  while (scr_cyc_pass(SCR_CYC_OLD, false) && scr_cyc_buffered()) {
+  for (unsigned round = 0; round < 8; round++) {
+    if (round == 0 || scr_cyc_buffered()) {
+      while (scr_cyc_pass(SCR_CYC_OLD, false) && scr_cyc_buffered()) {
+      }
+    }
+    size_t weak_reclaimed = scr_cyc_weak_sweep_hook ? scr_cyc_weak_sweep_hook() : 0;
+    if (weak_reclaimed == 0 && !scr_cyc_buffered()) break;
   }
 }
 

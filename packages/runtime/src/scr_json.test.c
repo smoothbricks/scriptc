@@ -260,6 +260,66 @@ static void weak_entries_held_by_their_values(ScrDyn *witness) {
   scr_dyn_release(map);
 }
 
+/* Phase-boundary full collection (scr_collect_cycles_phase) must reclaim
+ * dead ephemeron entries AND cycles hung off them even after earlier live
+ * allocations drove scr_weak_judge_due() into its idle / max-shift backoff
+ * (where scr_weak_pass_hook returns immediately without judging). */
+static void weak_phase_sweep_reclaims_idle_ephemeron_cycles(ScrDyn *witness) {
+  size_t idle = witness->rc;
+  ScrDyn *map = scr_weak_map_new(scr_dyn_undefined());
+
+  /* Allocate live ephemeron entries past 4x SCR_WEAK_JUDGE_FLOOR so
+   * scr_weak_judge_due() fires repeatedly while everything is live, sees 0
+   * dead entries, and sets scr_weak_judge_idle = true & shift = 2. */
+  enum { LIVE_N = 10000 };
+  ScrDyn **keys = malloc(LIVE_N * sizeof *keys);
+  assert(keys != NULL);
+  for (size_t i = 0; i < LIVE_N; i++) {
+    ScrDyn *k = scr_dyn_new_obj();
+    ScrDyn *v = holder(k, witness);
+    put(map, k, v);
+    scr_dyn_release(v);
+    keys[i] = k;
+  }
+  assert(witness->rc == idle + LIVE_N);
+
+  /* Also build a multi-hop ephemeron <-> cycle chain:
+   *   map[k1] = { k1, cycle(a <-> b -> k2) }
+   *   map[k2] = { k2, witness }
+   * Reclaiming k2 requires: weak sweep unlinks k1 -> cycle pass frees a<->b
+   * -> second weak sweep unlinks k2! */
+  ScrDyn *k1 = scr_dyn_new_obj();
+  ScrDyn *k2 = scr_dyn_new_obj();
+  ScrDyn *a = scr_dyn_new_obj();
+  ScrDyn *b = scr_dyn_new_obj();
+  scr_dyn_obj_set(a, "b", 1, scr_dyn_retain(b));
+  scr_dyn_obj_set(b, "a", 1, scr_dyn_retain(a));
+  scr_dyn_obj_set(b, "k2", 2, scr_dyn_retain(k2));
+  ScrDyn *v1 = holder(k1, witness);
+  scr_dyn_obj_set(v1, "cyc", 3, a);
+  scr_dyn_release(b);
+  put(map, k1, v1);
+  scr_dyn_release(v1);
+  ScrDyn *v2 = holder(k2, witness);
+  put(map, k2, v2);
+  scr_dyn_release(v2);
+  assert(witness->rc == idle + LIVE_N + 2);
+
+  /* Drop all external references to the keys; the long-lived WeakMap stays
+   * alive, just like module-level WeakMaps across compiler phases. */
+  for (size_t i = 0; i < LIVE_N; i++) scr_dyn_release(keys[i]);
+  free(keys);
+  scr_dyn_release(k1);
+  scr_dyn_release(k2);
+  /* Ephemeron entries are still pinned until the phase sweep runs. */
+  assert(witness->rc == idle + LIVE_N + 2);
+
+  scr_collect_cycles_phase();
+  assert(witness->rc == idle);
+
+  scr_dyn_release(map);
+}
+
 size_t scr_cyc_pass_at(unsigned gen);
 
 static void count_trace_visit(void *ptr, void *ctx) {
@@ -3186,6 +3246,7 @@ int main(void) {
   scr_dyn_release(key);
   weak_entries_held_by_their_values(first);
   weak_collection_freed_by_drain(first);
+  weak_phase_sweep_reclaims_idle_ephemeron_cycles(first);
   scr_dyn_release(first);
   assert(!scr_exc_pending());
   puts("checked storage and weak metadata lifetime checks passed");
