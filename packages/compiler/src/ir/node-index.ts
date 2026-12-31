@@ -69,17 +69,21 @@ export class IrNodeIndex {
    * modules hold take the nodes `previous` recorded for them instead of
    * being walked again. The index then holds the same nodes in the same
    * order as one built without `previous`. */
-  constructor(mod: IrModule | null, previous?: IrNodeIndex) {
-    if (mod === null) {
-      this.mod = null!;
-      this.codes = new Uint8Array(0);
-      this.starts = new Int32Array(0);
-      this.present = new Uint32Array(0);
-      this.kindStarts = new Int32Array(0);
-      this.kindPositions = new Int32Array(0);
+  constructor(mod: IrModule, previous?: IrNodeIndex, cloneFrom?: IrNodeIndex) {
+    this.mod = mod;
+    if (cloneFrom !== undefined) {
+      this.typeList = cloneFrom.typeList;
+      this.nodes = cloneFrom.nodes;
+      this.codes = cloneFrom.codes;
+      this.kindCodes = cloneFrom.kindCodes;
+      this.functionIndex = cloneFrom.functionIndex;
+      this.starts = cloneFrom.starts;
+      this.present = cloneFrom.present;
+      this.statements = cloneFrom.statements;
+      this.kindStarts = cloneFrom.kindStarts;
+      this.kindPositions = cloneFrom.kindPositions;
       return;
     }
-    this.mod = mod;
     const nodes = this.nodes;
     const statementKinds = new Set<string>();
     const visitor = {
@@ -181,19 +185,7 @@ export class IrNodeIndex {
   /** Lightweight worker clone sharing all read-only index tables by pointer,
    * with fresh per-worker `scans` memo and k-way merge scratch arrays. */
   cloneForWorker(): IrNodeIndex {
-    const copy = new IrNodeIndex(null);
-    copy.mod = this.mod;
-    copy.typeList = this.typeList;
-    copy.nodes = this.nodes;
-    copy.codes = this.codes;
-    copy.kindCodes = this.kindCodes;
-    copy.functionIndex = this.functionIndex;
-    copy.starts = this.starts;
-    copy.present = this.present;
-    copy.statements = this.statements;
-    copy.kindStarts = this.kindStarts;
-    copy.kindPositions = this.kindPositions;
-    return copy;
+    return new IrNodeIndex(this.mod, undefined, this);
   }
 
   /** Every type object the typed module traversal (everyModuleNode)
