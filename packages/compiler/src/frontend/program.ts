@@ -12039,7 +12039,7 @@ export type CjsExportAssignment =
 /** The immutable classification of CJS export statements, memoized: only
  * matched export statements enter the WeakMap so ordinary non-export
  * statements never register dispose observers. */
-const cjsExportAssignments = new WeakMap<ts.Statement, CjsExportAssignment>();
+let cjsExportAssignments = new WeakMap<ts.Statement, CjsExportAssignment>();
 
 export function cjsExportAssignmentOf(stmt: ts.Statement): CjsExportAssignment | null {
   if (ts.isExpressionStatement(stmt)) {
@@ -12129,7 +12129,13 @@ interface CjsExportTableFacts {
   readonly replacesExports: boolean;
 }
 
-const cjsExportTableFacts = new WeakMap<ts.SourceFile, CjsExportTableFacts>();
+let cjsExportTableFacts = new WeakMap<ts.SourceFile, CjsExportTableFacts>();
+
+/** Releases WeakMap-cached CJS export classifications between embed sessions. */
+export function clearCjsExportCaches(): void {
+  cjsExportAssignments = new WeakMap<ts.Statement, CjsExportAssignment>();
+  cjsExportTableFacts = new WeakMap<ts.SourceFile, CjsExportTableFacts>();
+}
 
 function cjsExportTableFactsOf(sf: ts.SourceFile): CjsExportTableFacts {
   const cached = cjsExportTableFacts.get(sf);

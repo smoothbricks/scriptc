@@ -21,7 +21,12 @@ export interface BindingSourceFacts {
   unknown: boolean;
 }
 
-const byFile = new WeakMap<ts.SourceFile, Map<ts.Symbol, BindingSourceFacts>>();
+let byFile = new WeakMap<ts.SourceFile, Map<ts.Symbol, BindingSourceFacts>>();
+
+/** Releases cached per-file binding source facts between embed sessions. */
+export function clearBindingSourceCaches(): void {
+  byFile = new WeakMap<ts.SourceFile, Map<ts.Symbol, BindingSourceFacts>>();
+}
 
 /** The values the local binding `ident` names can hold, or null when it is
  * not a single-identifier variable declaration (a parameter, a destructured

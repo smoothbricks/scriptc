@@ -920,10 +920,19 @@ function cleanupForValue(
   return out;
 }
 
-const valueExportBindingsByFile = new WeakMap<
+let valueExportBindingsByFile = new WeakMap<
   ts.SourceFile,
   { readonly checker: ts.TypeChecker; readonly symbols: ReadonlySet<ts.Symbol> }
 >();
+
+/** Releases cached per-file value export bindings (and their CheckerFacade ref)
+ * between embed sessions. */
+export function clearValueExportBindingCaches(): void {
+  valueExportBindingsByFile = new WeakMap<
+    ts.SourceFile,
+    { readonly checker: ts.TypeChecker; readonly symbols: ReadonlySet<ts.Symbol> }
+  >();
+}
 
 let valueExportSpecifierReads = 0;
 

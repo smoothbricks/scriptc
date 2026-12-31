@@ -71,7 +71,12 @@ import { IR_VERSION } from "../ir/serialize.js";
 import { IR_CODEC_LAYOUT } from "../ir/codec.generated.js";
 import { initBodySymbols } from "../backend/llvm/emit-module.js";
 import { clearDtsPathCaches, setDeclarationRoot } from "../frontend/dts-paths.js";
-import { invalidateNodeIndex } from "../ir/node-index.js";
+import { clearNodeIndexCaches, invalidateNodeIndex } from "../ir/node-index.js";
+import { clearCjsExportCaches } from "../frontend/program.js";
+import { clearBindingSourceCaches } from "../frontend/lowering/binding-sources.js";
+import { clearBuiltinMemberReaderCaches } from "../frontend/lowering/builtin-member-readers.js";
+import { clearValueExportBindingCaches } from "../frontend/lowering/lower-stmts.js";
+import { clearWidthCopyCaches } from "../frontend/lowering/width-copies.js";
 import { loadFfiProfile, type FfiFunction } from "../ffi/ffi-manifest.js";
 import { NATIVE_TARGETS, selectNativeTarget, type NativeTargetSpec } from "../backend/targets.js";
 import { LIB_RUNTIME_SOURCES } from "../backend/native/runtime-sources.js";
@@ -1735,6 +1740,12 @@ export function resetEmbedSessionCaches(): void {
   clearProvenanceRegistry();
   clearWorkspaceRegistryCaches();
   clearDtsPathCaches();
+  clearCjsExportCaches();
+  clearBindingSourceCaches();
+  clearBuiltinMemberReaderCaches();
+  clearValueExportBindingCaches();
+  clearWidthCopyCaches();
+  clearNodeIndexCaches();
   resetDeclOriginVersions();
   resetDeclBoundaryOrigins();
 }

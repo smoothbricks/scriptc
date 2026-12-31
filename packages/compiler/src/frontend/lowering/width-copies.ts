@@ -282,7 +282,7 @@ function isNamedCopy(kind: WidthCopyKind, routed: boolean): boolean {
 /** Reusable `CopyScan` from `viewObservedRecordCopies` when it performed zero
  * rewrites, shared with `collectWidthCopies` when the function list and bodies
  * are unchanged. */
-const reusableCopyScans = new WeakMap<
+let reusableCopyScans = new WeakMap<
   Lowerer,
   {
     readonly functions: readonly IrFunction[];
@@ -290,6 +290,18 @@ const reusableCopyScans = new WeakMap<
     readonly scan: CopyScan;
   }
 >();
+
+/** Releases reusable width-copy scans between embed sessions. */
+export function clearWidthCopyCaches(): void {
+  reusableCopyScans = new WeakMap<
+    Lowerer,
+    {
+      readonly functions: readonly IrFunction[];
+      readonly bodies: readonly IrStmt[][];
+      readonly scan: CopyScan;
+    }
+  >();
+}
 
 function matchingCachedCopyScan(
   lowerer: Lowerer,

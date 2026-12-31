@@ -964,7 +964,12 @@ function recordIdentifierUse(lowest: IdentifierUse[], use: IdentifierUse): void 
  * question about that file; without this, a write inside a hoisted function
  * declaration would walk the file once per check, and a module with many such
  * writes and many reads of one member paid that walk for every pair. */
-const identifierUsesByFile = new WeakMap<ts.SourceFile, ReadonlyMap<string, IdentifierUses>>();
+let identifierUsesByFile = new WeakMap<ts.SourceFile, ReadonlyMap<string, IdentifierUses>>();
+
+/** Releases cached per-file identifier use indexes between embed sessions. */
+export function clearBuiltinMemberReaderCaches(): void {
+  identifierUsesByFile = new WeakMap<ts.SourceFile, ReadonlyMap<string, IdentifierUses>>();
+}
 
 /** The identifiers walked while building those indexes since the last read. A
  * scaling test reads this count for programs of different sizes instead of

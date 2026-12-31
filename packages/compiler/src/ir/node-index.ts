@@ -600,7 +600,7 @@ interface CachedFnSlice {
   readonly p3: number;
 }
 
-const cachedFnSlices = new WeakMap<IrFunction, CachedFnSlice>();
+let cachedFnSlices = new WeakMap<IrFunction, CachedFnSlice>();
 
 /** Bitmask index for the most common leaf primitive `IrType` kinds so
  * `collectTypes()` skips `seenTypes.has(type)` hash lookups on >95% of
@@ -2003,8 +2003,16 @@ export function hasMatchingExpr(
   return scan !== undefined && scan.index.hasMatchingExpr(fn, scan, pred);
 }
 
-const cachedNodeIndexes = new WeakMap<IrModule, IrNodeIndex>();
-const cachedFnArrayIndexes = new WeakMap<readonly IrFunction[], IrNodeIndex>();
+let cachedNodeIndexes = new WeakMap<IrModule, IrNodeIndex>();
+let cachedFnArrayIndexes = new WeakMap<readonly IrFunction[], IrNodeIndex>();
+
+/** Releases all WeakMap-cached node indexes and function slices between embed
+ * sessions so RC reclaims every IR module and index synchronously. */
+export function clearNodeIndexCaches(): void {
+  cachedNodeIndexes = new WeakMap<IrModule, IrNodeIndex>();
+  cachedFnArrayIndexes = new WeakMap<readonly IrFunction[], IrNodeIndex>();
+  cachedFnSlices = new WeakMap<IrFunction, CachedFnSlice>();
+}
 
 /** Returns a cached `IrNodeIndex` for `mod`, building and caching it on first
  * request. Safe when `mod`'s function bodies are not mutated in place. */
