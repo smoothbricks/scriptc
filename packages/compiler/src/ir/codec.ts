@@ -75,9 +75,45 @@ export class IrWriter {
    * (`keys`). False once one held a key its type does not declare, or its
    * keys in another order than the declaration's. */
   inOrder = true;
-  /** True during content digesting (`functionDigest`), where string-table
-   * interning and file-set tracking are unnecessary overhead. */
+  /** True during content digesting (`functionDigest`), where bytes are hashed
+   * directly into (hA, hB) without buffer writes, string-table interning, or
+   * file-set tracking. */
   digestOnly = false;
+  private hA = 0x811c9dc5 | 0;
+  private hB = 0x050c5d1f | 0;
+  private hLen = 0;
+  private lastFileRaw: string | null = null;
+  private lastFileA = 0;
+  private lastFileB = 0;
+  private lastFileLen = 0;
+
+  private mixByte(b: number): void {
+    const v = b & 0xff;
+    this.hA = Math.imul(this.hA ^ v, 0x01000193);
+    this.hB = Math.imul(this.hB ^ v, 0x5bd1e995);
+    this.hLen++;
+  }
+
+  private mixU32(v: number): void {
+    const u = v | 0;
+    let a = this.hA;
+    let b = this.hB;
+    const b0 = u & 0xff;
+    a = Math.imul(a ^ b0, 0x01000193);
+    b = Math.imul(b ^ b0, 0x5bd1e995);
+    const b1 = (u >>> 8) & 0xff;
+    a = Math.imul(a ^ b1, 0x01000193);
+    b = Math.imul(b ^ b1, 0x5bd1e995);
+    const b2 = (u >>> 16) & 0xff;
+    a = Math.imul(a ^ b2, 0x01000193);
+    b = Math.imul(b ^ b2, 0x5bd1e995);
+    const b3 = (u >>> 24) & 0xff;
+    a = Math.imul(a ^ b3, 0x01000193);
+    b = Math.imul(b ^ b3, 0x5bd1e995);
+    this.hA = a;
+    this.hB = b;
+    this.hLen += 4;
+  }
 
   /** Notes an object's own keys against its type's declared fields. The
    * decoder builds an object with its fields in declaration order, so an
@@ -106,12 +142,47 @@ export class IrWriter {
   }
 
   byte(value: number): void {
+    if (this.digestOnly) {
+      this.mixByte(value);
+      return;
+    }
     this.reserve(1);
     this.bytes[this.size++] = value;
   }
 
   /** A non-negative integer below 2^53. */
   length(value: number): void {
+    if (this.digestOnly) {
+      if (value < 0x80) {
+        this.mixByte(value);
+        return;
+      }
+      if (value <= 0x7fffffff) {
+        let v = value | 0;
+        let a = this.hA;
+        let b = this.hB;
+        let n = this.hLen;
+        while (v >= 0x80) {
+          const byte = (v & 0x7f) | 0x80;
+          a = Math.imul(a ^ byte, 0x01000193);
+          b = Math.imul(b ^ byte, 0x5bd1e995);
+          n++;
+          v >>>= 7;
+        }
+        a = Math.imul(a ^ v, 0x01000193);
+        b = Math.imul(b ^ v, 0x5bd1e995);
+        this.hA = a;
+        this.hB = b;
+        this.hLen = n + 1;
+        return;
+      }
+      while (value >= 0x80) {
+        this.mixByte((value % 0x80) + 0x80);
+        value = Math.floor(value / 0x80);
+      }
+      this.mixByte(value);
+      return;
+    }
     this.reserve(8);
     if (value <= 0x7fffffff) {
       let v = value | 0;
@@ -146,20 +217,53 @@ export class IrWriter {
     }
     this.byte(1);
     this.scratch.writeDoubleLE(value, 0);
+    if (this.digestOnly) {
+      let a = this.hA;
+      let b = this.hB;
+      const s = this.scratch;
+      for (let i = 0; i < 8; i++) {
+        const byte = s[i]!;
+        a = Math.imul(a ^ byte, 0x01000193);
+        b = Math.imul(b ^ byte, 0x5bd1e995);
+      }
+      this.hA = a;
+      this.hB = b;
+      this.hLen += 8;
+      return;
+    }
     this.reserve(8);
     this.scratch.copy(this.bytes, this.size, 0, 8);
     this.size += 8;
   }
 
   str(value: string): void {
-    if (!this.digestOnly) {
-      const known = this.strings.get(value);
-      if (known !== undefined) {
-        this.length(known + 1);
-        return;
+    if (this.digestOnly) {
+      const len = value.length;
+      this.mixU32(len);
+      let a = this.hA;
+      let b = this.hB;
+      for (let i = 0; i < len; i++) {
+        const c = value.charCodeAt(i);
+        const lo = c & 0xff;
+        a = Math.imul(a ^ lo, 0x01000193);
+        b = Math.imul(b ^ lo, 0x5bd1e995);
+        if (c > 0xff) {
+          const hi = (c >>> 8) & 0xff;
+          a = Math.imul(a ^ hi, 0x01000193);
+          b = Math.imul(b ^ hi, 0x5bd1e995);
+        }
       }
-      this.strings.set(value, this.strings.size);
+      this.hA = a;
+      this.hB = b;
+      this.hLen += len;
+      return;
     }
+    const known = this.strings.get(value);
+    if (known !== undefined) {
+      this.length(known + 1);
+      return;
+    }
+    this.strings.set(value, this.strings.size);
     this.length(0);
     const len = value.length;
     let ascii = true;
@@ -202,13 +306,55 @@ export class IrWriter {
 
   /** A string field named `file`: a source file the encoding names. */
   file(value: string): void {
+    if (this.digestOnly) {
+      if (value !== this.lastFileRaw) {
+        const mapped = this.fileRoots.length === 0 ? value : relocateFile(value, this.fileRoots);
+        const len = mapped.length;
+        let fa = 0x811c9dc5 | 0;
+        let fb = 0x050c5d1f | 0;
+        for (let i = 0; i < len; i++) {
+          const c = mapped.charCodeAt(i);
+          const lo = c & 0xff;
+          fa = Math.imul(fa ^ lo, 0x01000193);
+          fb = Math.imul(fb ^ lo, 0x5bd1e995);
+          if (c > 0xff) {
+            const hi = (c >>> 8) & 0xff;
+            fa = Math.imul(fa ^ hi, 0x01000193);
+            fb = Math.imul(fb ^ hi, 0x5bd1e995);
+          }
+        }
+        this.lastFileRaw = value;
+        this.lastFileA = fa;
+        this.lastFileB = fb;
+        this.lastFileLen = len;
+      }
+      this.mixU32(this.lastFileLen);
+      this.mixU32(this.lastFileA);
+      this.mixU32(this.lastFileB);
+      return;
+    }
     const mapped = this.fileRoots.length === 0 ? value : relocateFile(value, this.fileRoots);
-    if (!this.digestOnly) this.files.add(mapped);
+    this.files.add(mapped);
     this.str(mapped);
   }
 
   /** Raw bytes, after their count. */
   blob(bytes: Uint8Array): void {
+    if (this.digestOnly) {
+      const len = bytes.length;
+      this.mixU32(len);
+      let a = this.hA;
+      let b = this.hB;
+      for (let i = 0; i < len; i++) {
+        const byte = bytes[i]!;
+        a = Math.imul(a ^ byte, 0x01000193);
+        b = Math.imul(b ^ byte, 0x5bd1e995);
+      }
+      this.hA = a;
+      this.hB = b;
+      this.hLen += len;
+      return;
+    }
     this.length(bytes.length);
     this.reserve(bytes.length);
     Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).copy(this.bytes, this.size);
@@ -228,6 +374,17 @@ export class IrWriter {
     this.inOrder = true;
     this.digestOnly = false;
     this.refused = null;
+    this.hA = 0x811c9dc5 | 0;
+    this.hB = 0x050c5d1f | 0;
+    this.hLen = 0;
+  }
+
+  /** Formats the streaming digest accumulated in `digestOnly` mode. */
+  finishDigest(): string {
+    if (this.refused !== null) throw new Error(`IR codec: cannot encode a ${this.refused}`);
+    const hexA = (this.hA >>> 0).toString(16).padStart(8, "0");
+    const hexB = (this.hB >>> 0).toString(16).padStart(8, "0");
+    return `${this.hLen}:${hexA}${hexB}`;
   }
 
   /** The bytes written so far. Throws when the encoding refused a value. */
@@ -406,7 +563,7 @@ export function functionDigest(fn: IrFunction): string {
   w.inOrder = false;
   w.digestOnly = true;
   encodeIrFunction(w, fn);
-  if (w.refused === null) return bytesDigest(w.finish());
+  if (w.refused === null) return w.finishDigest();
   return `json:${bytesDigest(Buffer.from(JSON.stringify(fn), "utf8"))}`;
 }
 

@@ -1003,6 +1003,21 @@ const DYNAMIC_FIELD_DEF_KINDS: readonly IrNodeKind[] = [
 const SLOT_WRITE_KINDS: readonly IrNodeKind[] = ["return", "call", "new"];
 const NARROW_WRITE_KINDS: readonly IrNodeKind[] = ["assign", "varDecl", "fieldSet", "assignExpr"];
 const FIELD_SET_KINDS: readonly IrNodeKind[] = ["fieldSet"];
+const WRITTEN_LOCAL_KINDS: readonly IrNodeKind[] = [
+  "assign",
+  "forOf",
+  "tryCatch",
+  "assignExpr",
+  "incDec",
+];
+const SINGLE_DEF_KINDS: readonly IrNodeKind[] = [
+  "varDecl",
+  "assign",
+  "forOf",
+  "tryCatch",
+  "assignExpr",
+  "incDec",
+];
 
 /** Visits the nodes of `fn` in walk order; with `scan`, only those of its
  * kinds, read from the module's node index (the visitors must ignore the
@@ -1143,12 +1158,18 @@ export function dynamicFieldStores(
   // An all-name store whose value no proof can name keeps every field from
   // the i32 store: later stores add nothing, so the walk stops there.
   let unprovableAll = false;
-  const singleDefIn = createSingleDefLookup();
+  const singleDefIn = createSingleDefLookup(nodes);
   const plainDispatch = plainDynObjectDispatch(mod, singleDefIn, nodes);
   const { plainReceiverHelpers, deadKeyHelpers, isFreshPlainDynObject } = plainDispatch;
-  const isStringType = (t: IrType): boolean => t.kind === "string";
-  const isStringOrBytesU8Type = (t: IrType): boolean =>
-    t.kind === "string" || (t.kind === "bytes" && t.elem === "u8");
+  // Primitive null/undefined cannot hold a live class capsule (scr_fs_* rejects
+  // them with TypeError before inspecting any object properties).
+  const isStringOrNullishType = (t: IrType): boolean =>
+    t.kind === "string" || t.kind === "undefinedT" || t.kind === "nullT";
+  const isStringOrBytesU8OrNullishType = (t: IrType): boolean =>
+    t.kind === "string" ||
+    (t.kind === "bytes" && t.elem === "u8") ||
+    t.kind === "undefinedT" ||
+    t.kind === "nullT";
   const isPrimitiveFsOptionType = (t: IrType): boolean =>
     t.kind === "string" || t.kind === "undefinedT" || t.kind === "nullT";
   const isPrimitivePropertyKeyType = (t: IrType): boolean =>
@@ -1249,20 +1270,20 @@ export function dynamicFieldStores(
       expr.fn === "fs.readlinkSyncBuffer"
     ) {
       return (
-        exprMatchesType(expr.args[0], fn, isStringOrBytesU8Type) &&
+        exprMatchesType(expr.args[0], fn, isStringOrBytesU8OrNullishType) &&
         (expr.args[1] === undefined || exprMatchesType(expr.args[1], fn, isPrimitiveFsOptionType))
       );
     }
     if (expr.fn === "fs.symlinkSync") {
       return (
-        exprMatchesType(expr.args[0], fn, isStringType) &&
-        exprMatchesType(expr.args[1], fn, isStringType) &&
+        exprMatchesType(expr.args[0], fn, isStringOrNullishType) &&
+        exprMatchesType(expr.args[1], fn, isStringOrNullishType) &&
         (expr.args[2] === undefined || exprMatchesType(expr.args[2], fn, isPrimitiveFsOptionType))
       );
     }
     if (expr.fn === "fs.realpathValue") {
       return (
-        exprMatchesType(expr.args[0], fn, isStringType) &&
+        exprMatchesType(expr.args[0], fn, isStringOrNullishType) &&
         (expr.args[1] === undefined || exprMatchesType(expr.args[1], fn, isPrimitiveFsOptionType))
       );
     }
@@ -1555,13 +1576,14 @@ export function dynamicStoreWrites(
   // passed only when the function never writes it; a captured parameter is
   // boxed, so a closure can write it too.
   const writtenLocals = new Map<string, ReadonlySet<string>>();
+  const writtenScan = nodes?.scan(WRITTEN_LOCAL_KINDS);
   const writtenIn = (name: string): ReadonlySet<string> => {
     const cached = writtenLocals.get(name);
     if (cached !== undefined) return cached;
     const fn = functions.get(name);
     const written = new Set<string>();
     if (fn !== undefined)
-      walkFunction(fn, undefined, {
+      walkFunction(fn, writtenScan, {
         stmt: (s) => {
           if (s.kind === "assign" || s.kind === "forOf") written.add(s.localId);
         },
@@ -1784,8 +1806,11 @@ export function classDispatchHelperOwner(
 /** Memoized lookup of unboxed single-definition local initializers inside a
  * function (`undefined` for parameters, globals, boxed locals, or any local
  * written more than once). */
-function createSingleDefLookup(): (fn: IrFunction, localId: string) => IrExpr | undefined {
+function createSingleDefLookup(
+  nodes?: IrNodeIndex,
+): (fn: IrFunction, localId: string) => IrExpr | undefined {
   const fnSingleDefs = new Map<IrFunction, Map<string, IrExpr | null>>();
+  const singleDefScan = nodes?.scan(SINGLE_DEF_KINDS);
   return (fn: IrFunction, localId: string): IrExpr | undefined => {
     if (localId.startsWith("%g.")) return undefined;
     let map = fnSingleDefs.get(fn);
@@ -1797,7 +1822,7 @@ function createSingleDefLookup(): (fn: IrFunction, localId: string) => IrExpr | 
         if (init === null || map!.has(id)) map!.set(id, null);
         else map!.set(id, init);
       };
-      walkFunction(fn, undefined, {
+      walkFunction(fn, singleDefScan, {
         stmt: (s) => {
           if (s.kind === "varDecl") record(s.localId, s.init);
           else if (s.kind === "assign" || s.kind === "forOf") map!.set(s.localId, null);
@@ -1994,12 +2019,13 @@ function plainDynObjectDispatch(
       },
     });
   }
+  const writtenScan = nodes?.scan(WRITTEN_LOCAL_KINDS);
   const paramP0Unmodified = (fn: IrFunction): boolean => {
     if (fn.params[0]?.localId !== "p.0") return false;
     const local = fn.locals.find((l) => l.id === "p.0");
     if (local?.boxed === true) return false;
     let written = false;
-    walkFunction(fn, undefined, {
+    walkFunction(fn, writtenScan, {
       stmt: (s) => {
         if ((s.kind === "assign" || s.kind === "forOf") && s.localId === "p.0") written = true;
         else if (s.kind === "tryCatch" && s.catchLocalId === "p.0") written = true;
@@ -2750,7 +2776,7 @@ export function dynamicallyExposedClasses(
     );
   };
 
-  const singleDefIn = createSingleDefLookup();
+  const singleDefIn = createSingleDefLookup(nodes);
   const { plainReceiverHelpers, deadKeyHelpers } = plainDynObjectDispatch(mod, singleDefIn, nodes);
 
   const scanStmt = (

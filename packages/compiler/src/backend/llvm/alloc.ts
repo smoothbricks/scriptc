@@ -58,11 +58,11 @@ export interface AllocHost {
 /** The state globals of the inline allocation paths and, in worker
  * executables, their byte offsets inside the runtime's one thread-local
  * ScrThreadHot block (layout asserted in scr_runtime.h). */
-const STATE_GLOBALS: readonly [global: string, offset: number][] = [
-  ["@scr_sa", 0],
-  ["@scr_cyc_live", 984],
-  ["@scr_cyc_old_freed", 992],
-  ["@scr_weak_dispose_hook", 1000],
+const STATE_GLOBALS: readonly [global: string, offset: number, pattern: RegExp][] = [
+  ["@scr_sa", 0, /ptr @scr_sa(?![-$._A-Za-z0-9])/g],
+  ["@scr_cyc_live", 984, /ptr @scr_cyc_live(?![-$._A-Za-z0-9])/g],
+  ["@scr_cyc_old_freed", 992, /ptr @scr_cyc_old_freed(?![-$._A-Za-z0-9])/g],
+  ["@scr_weak_dispose_hook", 1000, /ptr @scr_weak_dispose_hook(?![-$._A-Za-z0-9])/g],
 ];
 const THREAD_HOT_TYPE = "{ { i64, i64, i32, [40 x ptr], [40 x ptr], [40 x ptr] }, i64, i64, ptr }";
 
@@ -75,10 +75,12 @@ function threadLocalState(host: AllocHost, prefix: string, lines: string[]): str
   const hot = `%${prefix}.tl.hot`;
   const preamble: string[] = [];
   let text = lines.join("\n");
-  for (const [global, offset] of STATE_GLOBALS) {
+  for (const [global, offset, use] of STATE_GLOBALS) {
     // Whole names only: `@scr_sa` is not `@scr_sa_chunks`.
-    const use = new RegExp(`ptr ${global.replace("$", "\\$")}(?![-$._A-Za-z0-9])`, "g");
+    if (!text.includes(global)) continue;
+    use.lastIndex = 0;
     if (!use.test(text)) continue;
+    use.lastIndex = 0;
     if (preamble.length === 0) {
       host.declare(`@scr_thread_hot = external thread_local global ${THREAD_HOT_TYPE}`);
       host.declare(`declare nonnull ptr @llvm.threadlocal.address.p0(ptr nonnull)`);
@@ -88,6 +90,7 @@ function threadLocalState(host: AllocHost, prefix: string, lines: string[]): str
     preamble.push(`  ${local} = getelementptr inbounds i8, ptr ${hot}, i64 ${offset}`);
     text = text.replace(use, `ptr ${local}`);
   }
+  if (preamble.length === 0) return lines;
   return [...preamble, ...text.split("\n")];
 }
 

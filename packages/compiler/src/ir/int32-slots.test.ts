@@ -1786,3 +1786,29 @@ test("logical-wrapped primitive fs.readlinkSyncStr (1-arg and 2-arg) produces ze
   expect(stores.all).toBe(false);
   expect(stores.sites).toHaveLength(0);
 });
+
+test("nullable string | undefined path in fs.readlinkSyncStr produces zero dynamic stores", () => {
+  const maybeStr: IrType = { kind: "union", unionId: "u.strUndef" };
+  const dynMaybe: IrExpr = {
+    loc,
+    kind: "dynFrom",
+    value: ref("src", maybeStr),
+    type: DYN,
+  };
+  const utf8Opt: IrExpr = {
+    loc,
+    kind: "dynFrom",
+    value: { loc, kind: "strLit", value: "utf8", type: STRING },
+    type: DYN,
+  };
+  const m = mod(
+    [],
+    [fn("destAlreadyHoldsCasEntry", [{ id: "src", type: maybeStr }], [
+      libCall("fs.readlinkSyncStr", [dynMaybe, utf8Opt]),
+    ])],
+  );
+  m.unions = [{ id: "u.strUndef", arms: [STRING, { kind: "undefinedT" }] }];
+  const stores = dynamicFieldStores(m);
+  expect(stores.all).toBe(false);
+  expect(stores.sites).toHaveLength(0);
+});

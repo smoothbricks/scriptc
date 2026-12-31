@@ -1781,8 +1781,12 @@ export function keptExportOptionRefusal(
   ) {
     return "--export-init names the C symbol of a kept-exports module's initializer: it requires --keep-exports or --lto-exports and a C identifier";
   }
-  if (opts.threadInstances === true && opts.supportClosure !== true) {
-    return "--thread-instances makes a kept-export artifact's runtime one instance per thread, and only an artifact that carries that runtime (--support-closure) owns it: it requires --support-closure";
+  if (
+    opts.threadInstances === true &&
+    opts.supportClosure !== true &&
+    !(outputKind === "llvm" && opts.keepExports === true && opts.exportInit !== undefined)
+  ) {
+    return "--thread-instances makes a kept-export artifact's runtime one instance per thread, and only an artifact that carries that runtime (--support-closure) or emits LLVM IR for a shared runtime owns it: it requires --support-closure (or --emit=llvm with --keep-exports and --export-init)";
   }
   if (
     opts.supportClosure === true &&
