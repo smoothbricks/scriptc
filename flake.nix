@@ -125,10 +125,11 @@
         hash = "sha256-uF8qCcjl0aMzHvX5iavSbyoDG3iG4ANTWcCsvOQtQDw=";
       };
       aarch64-darwin = {
-        version = "0.5.2-885ed92a25";
-        abiVersion = 54;
-        url = "https://github.com/smoothbricks/scriptc/releases/download/seed-0.5.2-885ed92a25/scriptc-fork-seed-0.5.2-885ed92a25-darwin-arm64.tar.xz";
-        hash = "sha256-rorQr8qQ6H3lXRttJjUi4J2Vcx7EnJvJN5cY2lazYlE=";
+        version = "0.5.2-26eb38b467";
+        abiVersion = 56;
+        hasBundledRuntime = true;
+        url = "https://github.com/smoothbricks/scriptc/releases/download/seed-0.5.2-26eb38b467/scriptc-fork-seed-0.5.2-26eb38b467-darwin-arm64.tar.xz";
+        hash = "sha256-PLjoH4bhTAIM3fJk9YQSYgp4y15tElXVADc6THsPnYM=";
       };
     };
     zigLinuxRelease = {
