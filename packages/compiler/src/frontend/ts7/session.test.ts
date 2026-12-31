@@ -425,3 +425,30 @@ for (const server of ts7TestServers())
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+for (const server of ts7TestServers())
+  test(`session.close() disposes AstFile caches and breaks node cycles idempotently (${server.name})`, () => {
+    const dir = mkdtempSync(join(tempRoot, "scriptc-session-dispose-"));
+    const file = protocolPath(join(dir, "main.ts"));
+    const config = protocolPath(join(dir, "tsconfig.json"));
+    writeFileSync(file, "export function greet(name: string) { return name; }\n");
+    writeFileSync(
+      config,
+      JSON.stringify({ compilerOptions: { strict: true, types: [] }, files: [file] }),
+    );
+    const session = connect(server, dir);
+    try {
+      const snapshot = session.updateSnapshot({ openProjects: [config] });
+      const sf = snapshot.getProject(config)!.program.getSourceFile(file)!;
+      // Materialize statements and child links so AstFile.nodes / lists / parentCache are populated.
+      const stmts = sf.statements.nodes;
+      expect(stmts.length).toBe(1);
+      expect(stmts[0]!.parent).toBe(sf);
+      session.close();
+      // Calling dispose() again is idempotent and never throws.
+      expect(() => sf.file.dispose()).not.toThrow();
+    } finally {
+      session.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });

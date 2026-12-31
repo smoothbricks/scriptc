@@ -39,10 +39,21 @@ const helperSources = new Map<string, string>([
   ],
 ]);
 const helperShapes = new Map<string, string>();
-for (const [name, source] of helperSources) {
-  const shape = helperTokens(source);
-  if (shape === null) throw new Error(`invalid canonical helper ${name}`);
-  helperShapes.set(name, shape);
+
+function getHelperShapes(): Map<string, string> {
+  if (helperShapes.size === 0) {
+    for (const [name, source] of helperSources) {
+      const shape = helperTokens(source);
+      if (shape === null) throw new Error(`invalid canonical helper ${name}`);
+      helperShapes.set(name, shape);
+    }
+  }
+  return helperShapes;
+}
+
+/** Drops lazily tokenized bundled-CJS helper shapes between embed sessions. */
+export function clearBundledCjsCaches(): void {
+  helperShapes.clear();
 }
 
 function declaration(stmt: ts.Statement): ts.VariableDeclaration | ts.FunctionDeclaration | null {
@@ -116,14 +127,15 @@ export function rewriteBundledFunctionImports(source: string, sf: ts.SourceFile)
     if (declarations.has(decl.name.text)) return null;
     declarations.set(decl.name.text, { stmt, decl });
   }
-  for (const [name, shape] of helperShapes) {
+  const shapes = getHelperShapes();
+  for (const [name, shape] of shapes) {
     const actual = declarations.get(name);
     if (!actual || helperTokens(getTextOfNode(actual.stmt)) !== shape) return null;
   }
   // These initializers must execute before any factory or namespace. The
   // original bundle would throw if a var helper were still undefined.
   let helperEnd = 0;
-  for (const name of helperShapes.keys()) {
+  for (const name of shapes.keys()) {
     const stmt = declarations.get(name)!.stmt;
     if (tokenStartOfNode(stmt) < helperEnd) return null;
     helperEnd = stmt.end;
@@ -243,7 +255,7 @@ export function rewriteBundledFunctionImports(source: string, sf: ts.SourceFile)
     allowedRefs.add(decl.name);
   }
   if (namespaces.size === 0) return null;
-  const helperSpans = [...helperShapes.keys()].map((name) => declarations.get(name)!.stmt);
+  const helperSpans = [...shapes.keys()].map((name) => declarations.get(name)!.stmt);
   const insideHelper = (n: ts.Node): boolean =>
     helperSpans.some((s) => n.pos >= s.pos && n.end <= s.end);
   let unsafe = false;
@@ -264,7 +276,7 @@ export function rewriteBundledFunctionImports(source: string, sf: ts.SourceFile)
     // matched helpers. Direct eval could observe the erased local bindings.
     if (n.text === "eval" && ts.isCallExpression(n.parent) && n.parent.expression === n)
       unsafe = true;
-    if (helperShapes.has(n.text) || n.text === "Object" || n.text === "WeakMap") {
+    if (shapes.has(n.text) || n.text === "Object" || n.text === "WeakMap") {
       const p = n.parent;
       if (
         written(n) ||
@@ -291,7 +303,7 @@ export function rewriteBundledFunctionImports(source: string, sf: ts.SourceFile)
   const removed = new Set<string>();
   for (let changed = true; changed;) {
     changed = false;
-    for (const name of helperShapes.keys()) {
+    for (const name of shapes.keys()) {
       if (removed.has(name)) continue;
       const stmt = declarations.get(name)!.stmt;
       let live = false;

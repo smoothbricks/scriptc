@@ -348,6 +348,11 @@ function hasUnknownKeys(node: Node): boolean {
 
 const shortFiles = new Map<string, string>();
 
+/** Drops cached short file labels between embed sessions. */
+export function clearShapeAnalyzeCaches(): void {
+  shortFiles.clear();
+}
+
 function shortFile(fileName: string): string {
   let short = shortFiles.get(fileName);
   if (short === undefined) shortFiles.set(fileName, (short = shortFileOf(fileName)));

@@ -930,7 +930,12 @@ function commonJsExportName(left: ts.Expression): string | null {
  * an export list entry (renamed exports and `as default` included), a default
  * export, or a CommonJS assignment. A re-export from another module names no
  * implementation here and is left for the module that holds it. */
-const runtimeExportTables = new WeakMap<ts.SourceFile, Map<string, ts.Node>>();
+let runtimeExportTables = new WeakMap<ts.SourceFile, Map<string, ts.Node>>();
+
+/** Drops the cached per-SourceFile export tables between embed sessions. */
+export function clearTscCodeCaches(): void {
+  runtimeExportTables = new WeakMap<ts.SourceFile, Map<string, ts.Node>>();
+}
 
 function runtimeExportTable(sf: ts.SourceFile): Map<string, ts.Node> {
   // The table is read from the file's syntax, which is fixed once parsing

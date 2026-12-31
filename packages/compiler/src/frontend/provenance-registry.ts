@@ -79,6 +79,11 @@ interface RegistryState {
 
 let state: RegistryState | null = null;
 
+/** Drops the active provenance registry state between embed sessions. */
+export function clearProvenanceRegistry(): void {
+  state = null;
+}
+
 /** Installs the resolved provenance sources for the current compile.
  * Passing null (or an empty set) clears the registry. */
 export function setProvenanceSources(sources: ProvenanceSources | null): void {

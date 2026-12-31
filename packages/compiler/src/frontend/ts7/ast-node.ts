@@ -418,7 +418,8 @@ function matchesPredicate(
     [from, to] = normalizeSubstringRange(text.length, start, end);
   }
   const fast = fastMatchRange(file, pattern, text, start, from, to);
-  const result = fast !== undefined ? fast : pattern.test(start < 0 ? text : text.substring(from, to));
+  const result =
+    fast !== undefined ? fast : pattern.test(start < 0 ? text : text.substring(from, to));
   if (sourceTextObserver !== undefined && file !== undefined)
     sourceTextObserver.fact(
       file.root.fileName,
@@ -586,18 +587,33 @@ export class AstFile {
   /** Whether nodes answer write targets without their wrappers (see
    * AstFileOptions.writeTargets). */
   readonly writeTargets: boolean;
+  private materialized: (() => void) | undefined;
 
-  constructor(
-    bytes: Uint8Array,
-    private readonly materialized?: () => void,
-    options: AstFileOptions = {},
-  ) {
+  constructor(bytes: Uint8Array, materialized?: () => void, options: AstFileOptions = {}) {
+    this.materialized = materialized;
     this.writeTargets = options.writeTargets === true;
     this.wire = new AstWireFile(bytes);
     this.nodes = new Array<AstNode>(this.wire.nodeCount);
     this.lists = new Array<AstNode[]>(this.wire.nodeCount);
     this.root = new AstNode(this, 1);
     this.nodes[1] = this.root;
+  }
+
+  /** Releases materialized node/list caches and breaks AstFile <-> AstNode
+   * cycles so RC can reclaim AST objects immediately at phase boundaries. */
+  dispose(): void {
+    for (let i = 0; i < this.nodes.length; i++) {
+      const node: AstNode | undefined = this.nodes[i];
+      if (node !== undefined) node.disposeLinks();
+    }
+    this.nodes.length = 0;
+    this.lists.length = 0;
+    this.structuredNodes.clear();
+    this.references.clear();
+    this.strings.clear();
+    this.lines = undefined;
+    this.childIndices = NO_CHILD_INDICES;
+    this.materialized = undefined;
   }
 
   /** Checker factories also return AST fragments. Only source-file
@@ -866,6 +882,14 @@ export class AstNode {
     this.end = wire.end(index);
     this.flags = wire.flags(index);
     this.data = wire.data(index);
+  }
+
+  /** Breaks cached parent/child node links on AstFile disposal so RC reclaims
+   * materialized nodes immediately without trial deletion. */
+  disposeLinks(): void {
+    this.parentCache = undefined;
+    this.parentResolved = false;
+    this.childNodes = NO_CHILD_NODES;
   }
 
   get id(): string {

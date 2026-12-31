@@ -34,12 +34,14 @@ import {
   setProjectPathMappings,
   setProjectRealm,
 } from "../frontend/resolve.js";
-import {
-  clearShapeInferenceCaches,
-  resetShapeOverlay,
-} from "../frontend/shape-inference/index.js";
+import { clearShapeInferenceCaches, resetShapeOverlay } from "../frontend/shape-inference/index.js";
+import { clearShapeAnalyzeCaches } from "../frontend/shape-inference/analyze.js";
+import { clearBundledCjsCaches } from "../frontend/npm-static-bundled-cjs.js";
+import { clearTscCodeCaches } from "../frontend/tsc-codes.js";
+import { clearProvenanceRegistry } from "../frontend/provenance-registry.js";
+import { clearWorkspaceRegistryCaches } from "../frontend/workspace-registry.js";
 import { configurePackageShims } from "../frontend/package-shims.js";
-import { configureTypePatches } from "../frontend/type-patches/layer.js";
+import { clearTypePatchesLayer, configureTypePatches } from "../frontend/type-patches/layer.js";
 import { resetDeclBoundaryOrigins } from "../frontend/decl-projection.js";
 import { resetDeclOriginVersions } from "../frontend/lowering/decl-origin.js";
 import { resetIslandSubclasses } from "../node-islands/boundary.js";
@@ -68,7 +70,8 @@ import { directoryUnitEntries, type UnitEntries } from "../frontend/lowering/uni
 import { IR_VERSION } from "../ir/serialize.js";
 import { IR_CODEC_LAYOUT } from "../ir/codec.generated.js";
 import { initBodySymbols } from "../backend/llvm/emit-module.js";
-import { setDeclarationRoot } from "../frontend/dts-paths.js";
+import { clearDtsPathCaches, setDeclarationRoot } from "../frontend/dts-paths.js";
+import { invalidateNodeIndex } from "../ir/node-index.js";
 import { loadFfiProfile, type FfiFunction } from "../ffi/ffi-manifest.js";
 import { NATIVE_TARGETS, selectNativeTarget, type NativeTargetSpec } from "../backend/targets.js";
 import { LIB_RUNTIME_SOURCES } from "../backend/native/runtime-sources.js";
@@ -98,10 +101,7 @@ import type {
   ProvenFacts,
   SourceBytes,
 } from "../contracts/facts.js";
-import type {
-  Ts7ProjectCompilerOptions,
-  Ts7ReportedProjectData,
-} from "../frontend/ts7/session.js";
+import type { Ts7ProjectCompilerOptions, Ts7ReportedProjectData } from "../frontend/ts7/session.js";
 import {
   decodeVerifiedEmbedLowerRequestAt,
   encodeEmbedLowerMetaFrame,
@@ -728,9 +728,7 @@ function vo1KeyValuesToRecord(entries: readonly Vo1EmbedKeyValue[]): Record<stri
 
 function vo1CompilerOptionsToTs7(co: Vo1EmbedCompilerOptions): Ts7ProjectCompilerOptions {
   const opts: Ts7ProjectCompilerOptions =
-    co.rawOptionsJson !== ""
-      ? (JSON.parse(co.rawOptionsJson) as Ts7ProjectCompilerOptions)
-      : {};
+    co.rawOptionsJson !== "" ? (JSON.parse(co.rawOptionsJson) as Ts7ProjectCompilerOptions) : {};
   if (co.scriptTarget !== 0) opts.target = co.scriptTarget;
   if (co.module !== 0) opts.module = co.module;
   if (co.moduleResolution !== 0) opts.moduleResolution = co.moduleResolution;
@@ -781,8 +779,7 @@ function vo1RequestToEmbedLowerRequest(vo: Vo1EmbedLowerRequest): EmbedLowerRequ
     unitStore = { host: true };
   }
   const define = vo.defines.length > 0 ? vo1KeyValuesToRecord(vo.defines) : undefined;
-  const fileDigests =
-    vo.fileDigests.length > 0 ? vo1KeyValuesToRecord(vo.fileDigests) : undefined;
+  const fileDigests = vo.fileDigests.length > 0 ? vo1KeyValuesToRecord(vo.fileDigests) : undefined;
   const stdlibOverrides: StdlibOverrides | undefined =
     vo.stdlibOverrides.length > 0
       ? { modules: vo1KeyValuesToRecord(vo.stdlibOverrides) }
@@ -1452,91 +1449,95 @@ function emitEmbedLowered(build: EmbedBuild, lowered: EmbedLowered): Int32 {
     unitStoreDir !== null && compilerDigest !== ""
       ? join(unitStoreDir, "..", "emit-units-v1")
       : undefined;
-  const parts = emitLoweredIr(lowered, {
-    ...(emitTiming !== undefined ? { timing: emitTiming } : {}),
-    ...(stdlibLibSymbols !== undefined ? { stdlibLibSymbols } : {}),
-    ...(emitCacheDir !== undefined
-      ? { emitCacheDir, emitCacheCompilerDigest: compilerDigest }
-      : {}),
-    targetTriple: target.llvmTriple,
-    pointerBits: target.pointerBits,
-    wasi: isWasm,
-    ...(wasmFreestanding ? { wasmFreestanding: true } : {}),
-    unwindAbi: target.platform === "linux",
-    lowRegion: lowRegionTarget(target.platform, false),
-    keepExports: req.keepExports,
-    omitMain: req.keepExports,
-    ltoExports: req.ltoExports,
-    ...(req.exportInit !== "" ? { exportInit: req.exportInit } : {}),
-    ...(req.supportClosure === true ? { supportClosure: true } : {}),
-    ...(provenFacts !== undefined ? { facts: provenFacts, requireProofs: true } : {}),
-    ...(emitWorkers > 1 ? { functionWorkers: emitWorkers } : {}),
-    runtimeFeaturesOut,
-    moduleIndexOut,
-    sourceOrigins: true,
-    artifactOrigins: req.artifactOrigins,
-  });
-  const tSupport0 = Date.now();
-  let supportSources: string[] = [];
-  let supportFlags: string[] = [];
-  if (req.supportClosure === true && declaresRuntimeSymbol(parts)) {
-    const asyncSurface = moduleLibAsyncSurface(lowered.module);
-    if (asyncSurface !== null) {
-      const diag = libAsyncSurfaceDiag(asyncSurface.surface, asyncSurface.loc);
-      return setEmbedDiagnostics([{ code: diag.code, message: diag.message }]);
+  try {
+    const parts = emitLoweredIr(lowered, {
+      ...(emitTiming !== undefined ? { timing: emitTiming } : {}),
+      ...(stdlibLibSymbols !== undefined ? { stdlibLibSymbols } : {}),
+      ...(emitCacheDir !== undefined
+        ? { emitCacheDir, emitCacheCompilerDigest: compilerDigest }
+        : {}),
+      targetTriple: target.llvmTriple,
+      pointerBits: target.pointerBits,
+      wasi: isWasm,
+      ...(wasmFreestanding ? { wasmFreestanding: true } : {}),
+      unwindAbi: target.platform === "linux",
+      lowRegion: lowRegionTarget(target.platform, false),
+      keepExports: req.keepExports,
+      omitMain: req.keepExports,
+      ltoExports: req.ltoExports,
+      ...(req.exportInit !== "" ? { exportInit: req.exportInit } : {}),
+      ...(req.supportClosure === true ? { supportClosure: true } : {}),
+      ...(provenFacts !== undefined ? { facts: provenFacts, requireProofs: true } : {}),
+      ...(emitWorkers > 1 ? { functionWorkers: emitWorkers } : {}),
+      runtimeFeaturesOut,
+      moduleIndexOut,
+      sourceOrigins: true,
+      artifactOrigins: req.artifactOrigins,
+    });
+    const tSupport0 = Date.now();
+    let supportSources: string[] = [];
+    let supportFlags: string[] = [];
+    if (req.supportClosure === true && declaresRuntimeSymbol(parts)) {
+      const asyncSurface = moduleLibAsyncSurface(lowered.module);
+      if (asyncSurface !== null) {
+        const diag = libAsyncSurfaceDiag(asyncSurface.surface, asyncSurface.loc);
+        return setEmbedDiagnostics([{ code: diag.code, message: diag.message }]);
+      }
+      const features = runtimeFeaturesOut.runtimeFeatures ?? moduleRuntimeFeatures(lowered.module);
+      if (features.regex || features.zlib) {
+        return setEmbedDiagnostics([
+          {
+            code: "SC3002",
+            message:
+              "a kept-export object links its runtime as bitcode, and the vendored regex and zlib engines have none: build a library archive (--lib) for a program that uses them",
+          },
+        ]);
+      }
+      const plan = collectSupportClosurePlan(
+        features,
+        target.platform,
+        target.name.includes("musl"),
+        target.runtimeCompileDefines,
+        req.threadInstances === true,
+      );
+      supportSources = plan.sources;
+      supportFlags = plan.flags;
     }
-    const features = runtimeFeaturesOut.runtimeFeatures ?? moduleRuntimeFeatures(lowered.module);
-    if (features.regex || features.zlib) {
-      return setEmbedDiagnostics([
-        {
-          code: "SC3002",
-          message:
-            "a kept-export object links its runtime as bitcode, and the vendored regex and zlib engines have none: build a library archive (--lib) for a program that uses them",
+    const featuresForMeta =
+      runtimeFeaturesOut.runtimeFeatures ??
+      (wasmFreestanding ? moduleRuntimeFeatures(lowered.module) : undefined);
+    const jsObjectModel =
+      featuresForMeta !== undefined &&
+      (featuresForMeta.bigintBytes || featuresForMeta.mutableBuffers);
+    const initBodies = req.exportInit !== "" ? initBodySymbols(lowered.module, req.exportInit) : [];
+    const tPack0 = Date.now();
+    return storeMeta(
+      {
+        ok: true,
+        initBodies,
+        llvmTriple: target.llvmTriple,
+        jsObjectModel,
+        supportSources,
+        supportFlags,
+        runtimeDigest: getRuntimeSrcDigest(),
+        diagnostics: EMPTY_DIAGS,
+        error: "",
+        timings: {
+          frontendMs: Math.max(0, lowered.frontendMs) >>> 0,
+          lowerMs: Math.max(0, lowered.lowerMs) >>> 0,
+          validateMs: Math.max(0, lowered.validateMs) >>> 0,
+          contractsMs: Math.max(0, lowered.contractsMs) >>> 0,
+          emitLlvmMs: Math.max(0, tSupport0 - tEmit0) >>> 0,
+          supportMs: Math.max(0, tPack0 - tSupport0) >>> 0,
         },
-      ]);
-    }
-    const plan = collectSupportClosurePlan(
-      features,
-      target.platform,
-      target.name.includes("musl"),
-      target.runtimeCompileDefines,
-      req.threadInstances === true,
-    );
-    supportSources = plan.sources;
-    supportFlags = plan.flags;
-  }
-  const featuresForMeta =
-    runtimeFeaturesOut.runtimeFeatures ??
-    (wasmFreestanding ? moduleRuntimeFeatures(lowered.module) : undefined);
-  const jsObjectModel =
-    featuresForMeta !== undefined &&
-    (featuresForMeta.bigintBytes || featuresForMeta.mutableBuffers);
-  const initBodies = req.exportInit !== "" ? initBodySymbols(lowered.module, req.exportInit) : [];
-  const tPack0 = Date.now();
-  return storeMeta(
-    {
-      ok: true,
-      initBodies,
-      llvmTriple: target.llvmTriple,
-      jsObjectModel,
-      supportSources,
-      supportFlags,
-      runtimeDigest: getRuntimeSrcDigest(),
-      diagnostics: EMPTY_DIAGS,
-      error: "",
-      timings: {
-        frontendMs: Math.max(0, lowered.frontendMs) >>> 0,
-        lowerMs: Math.max(0, lowered.lowerMs) >>> 0,
-        validateMs: Math.max(0, lowered.validateMs) >>> 0,
-        contractsMs: Math.max(0, lowered.contractsMs) >>> 0,
-        emitLlvmMs: Math.max(0, tSupport0 - tEmit0) >>> 0,
-        supportMs: Math.max(0, tPack0 - tSupport0) >>> 0,
+        ...(lowered.units !== undefined ? { units: lowered.units } : {}),
       },
-      ...(lowered.units !== undefined ? { units: lowered.units } : {}),
-    },
-    parts,
-    moduleIndexOut.bytes ?? EMPTY_BYTES,
-  );
+      parts,
+      moduleIndexOut.bytes ?? EMPTY_BYTES,
+    );
+  } finally {
+    invalidateNodeIndex(lowered.module);
+  }
 }
 
 /** A refusal of a lowered IR that re-entered (phases/lowered-ir.ts), as
@@ -1584,12 +1585,17 @@ export function scriptcEmbedLowerIrBorrowed(
     if (build === null) return 0;
     return withBorrowedLowering(build, (lowered) => {
       const tEncode0 = Date.now();
-      const bytes = encodeLoweredIr({
-        module: lowered.module,
-        sourceTexts: lowered.sourceTexts,
-        lowering: embedLoweringIdentity(build),
-        verifiedContracts: contractsDigest(lowered.module.contracts),
-      });
+      let bytes: Uint8Array;
+      try {
+        bytes = encodeLoweredIr({
+          module: lowered.module,
+          sourceTexts: lowered.sourceTexts,
+          lowering: embedLoweringIdentity(build),
+          verifiedContracts: contractsDigest(lowered.module.contracts),
+        });
+      } finally {
+        invalidateNodeIndex(lowered.module);
+      }
       if (bytes.length > 0x7fffffff)
         return setEmbedError("the lowered IR is larger than the embed interface returns");
       lastIrBytes = bytes;
@@ -1719,9 +1725,16 @@ export function resetEmbedSessionCaches(): void {
   clearResolveCaches();
   resetVoidInitializerCasts();
   clearNpmStaticCaches();
+  clearBundledCjsCaches();
   clearLibDiagnosticsCaches();
   clearScriptcConditionCache();
   clearShapeInferenceCaches();
+  clearShapeAnalyzeCaches();
+  clearTscCodeCaches();
+  clearTypePatchesLayer();
+  clearProvenanceRegistry();
+  clearWorkspaceRegistryCaches();
+  clearDtsPathCaches();
   resetDeclOriginVersions();
   resetDeclBoundaryOrigins();
 }

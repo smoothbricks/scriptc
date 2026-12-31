@@ -181,6 +181,7 @@ export class Ts7Session {
   /** Whether the server speaks TypeScript 7.1's protocol (initialize). */
   private ts71 = false;
   private closed = false;
+  private closing = false;
   private readonly transport: QueryTransport;
   private readonly borrowed: boolean;
   private readonly wantsObjectReferences: boolean;
@@ -280,6 +281,11 @@ export class Ts7Session {
   /** Whether this session borrows a caller-owned TypeScript program. */
   isBorrowed(): boolean {
     return this.borrowed;
+  }
+
+  /** Whether this session is in close(), so no snapshot retains cached ASTs. */
+  isClosing(): boolean {
+    return this.closing;
   }
 
   /** Whether this session should send zero-JSON `"VO1R"` binary requests. */
@@ -435,6 +441,7 @@ export class Ts7Session {
 
   close(): void {
     if (this.closed) return;
+    this.closing = true;
     try {
       for (const snapshot of this.snapshots) snapshot.dispose();
     } finally {
@@ -613,10 +620,11 @@ export class Ts7SessionProgram {
         bytes = this.session.binary("getSourceFile", JSON.stringify(this.query(file)));
       }
       if (bytes.length !== 0) {
+        const timing = this.session.timing;
         const ast = new AstFile(
           bytes,
           () => {
-            this.session.timing.materialized();
+            timing.materialized();
           },
           { writeTargets: true },
         );
@@ -721,6 +729,11 @@ export class Ts7SessionProgram {
   }
   dispose(): void {
     this.disposed = true;
+    if (this.session.isBorrowed() || this.session.isClosing()) {
+      for (const sf of this.sources.values()) {
+        if (sf !== undefined) sf.file.dispose();
+      }
+    }
     this.sources.clear();
     this.metadata.clear();
   }

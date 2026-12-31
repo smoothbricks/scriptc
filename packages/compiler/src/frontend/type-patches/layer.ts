@@ -85,6 +85,11 @@ interface State {
 
 let state: State | null = null;
 
+/** Drops the active type-patches layer state between embed sessions. */
+export function clearTypePatchesLayer(): void {
+  state = null;
+}
+
 /** Registers the project's type patches for one program load (or clears
  * them). Called once per load, like configurePackageShims. */
 export function configureTypePatches(entryPath: string, parse: TypePatchParse): void {

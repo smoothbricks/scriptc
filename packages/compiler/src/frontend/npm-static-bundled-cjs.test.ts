@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
+import { clearBundledCjsCaches } from "./npm-static-bundled-cjs.js";
 import { rewriteBundlerCjsExports } from "./npm-static-rewrite.js";
 
 const fixture = readFileSync(
@@ -41,6 +42,13 @@ test("preserves function identity, anonymous names, regexp allocation, and sourc
   expect(run(result)).toEqual(oracle);
   expect(result).not.toContain("Object.create");
   expect(result).not.toContain("WeakMap");
+});
+
+test("clearBundledCjsCaches drops cached helper shapes and lazily rebuilds them", () => {
+  const first = rewritten(fixture);
+  clearBundledCjsCaches();
+  const second = rewritten(fixture);
+  expect(second).toBe(first);
 });
 
 test("keeps shared helper dependencies live", () => {
