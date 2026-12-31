@@ -59,6 +59,9 @@ export interface LowerToIrOptions {
   /** Storage for the units this lowering makes and the ones an earlier
    * lowering made. Absent: every unit is lowered and none is kept. */
   readonly units?: LoweringUnits | undefined;
+  /** Optional emit-cache directory forwarded to `checkContracts` so
+   * `checkNoThrow` reuses `may-throw-v2.bin`. */
+  readonly emitCacheDir?: string | undefined;
 }
 
 /** When each step ended, in milliseconds since the epoch. */
@@ -111,12 +114,14 @@ function checkLoweredContractsWithModule(
   annotations: ContractAnnotations | undefined,
   sourceTexts: ReadonlyMap<string, string>,
   facts: ProvenFacts | undefined,
+  emitCacheDir?: string,
 ): { diagnostics: ScrDiagnostic[]; module: IrModule } {
   if (!annotations && facts === undefined && !keepsColumnLists(module))
     return { diagnostics: [], module };
   const checked = checkContracts(module, annotations, sourceTexts, {
     ...(facts !== undefined ? { facts } : {}),
     requireProofs: facts !== undefined,
+    ...(emitCacheDir !== undefined && emitCacheDir !== "" ? { emitCacheDir } : {}),
   });
   if (checked.diagnostics.length > 0) return { diagnostics: checked.diagnostics, module };
   if (checked.contracts) {
@@ -170,6 +175,7 @@ export function lowerToIr(frontend: Frontend, options: LowerToIrOptions): LowerT
     lowered.contracts,
     sourceTexts,
     options.facts,
+    options.emitCacheDir,
   );
   if (checked.diagnostics.length > 0)
     return {

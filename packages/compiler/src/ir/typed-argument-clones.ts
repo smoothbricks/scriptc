@@ -26,6 +26,7 @@ import {
 import { reparseExpr, reparseStmt } from "./serialize.js";
 import {
   eachExprOfKinds,
+  eachTypedNodeOfKinds,
   lacksExprMatch,
   type IrNodeIndex,
   type IrNodeKind,
@@ -33,6 +34,24 @@ import {
 
 const CALL_KINDS: readonly IrNodeKind[] = ["call"];
 const DYN_CHECK_KINDS: readonly IrNodeKind[] = ["dynCheck"];
+const RECEIVER_LOCAL_KINDS: readonly IrNodeKind[] = [
+  "closure",
+  "assignExpr",
+  "incDec",
+  "varDecl",
+  "assign",
+  "forOf",
+  "tryCatch",
+];
+const MENTION_KINDS: readonly IrNodeKind[] = [
+  "varRef",
+  "assignExpr",
+  "incDec",
+  "closure",
+  "assign",
+  "forOf",
+  "tryCatch",
+];
 
 /** Largest body (IR nodes) a clone is made from. */
 const MAX_FUNCTION_NODES = 300;
@@ -212,7 +231,11 @@ function helperOperations(mod: IrModule): Map<string, PropertyOp> {
  * them. A cast that lowers to a plain copy (`const r = x as any`) is one of
  * these; a local written by anything else is not. Null when the parameter
  * or a copy can be observed through a closure. */
-function receiverLocals(fn: IrFunction, paramIndex: number): Set<string> | null {
+function receiverLocals(
+  fn: IrFunction,
+  paramIndex: number,
+  index?: IrNodeIndex,
+): Set<string> | null {
   const param = fn.params[paramIndex]!;
   const types = new Map(fn.locals.map((local) => [local.id, local]));
   const definitions = new Map<string, IrExpr[]>();
@@ -227,28 +250,24 @@ function receiverLocals(fn: IrFunction, paramIndex: number): Set<string> | null 
     if (list === undefined) definitions.set(id, [value]);
     else list.push(value);
   };
-  for (const statement of fn.body) {
-    walkStmt(statement, (node) => {
-      if (node.kind !== "closure") return;
-      for (const id of node.captures) captured.add(id);
-    });
-  }
-  // A write can sit at any depth of an expression, so every expression
-  // below a statement is walked: an assignment the clone would leave in
-  // place stores a dynamic value into the record-typed local.
-  const scanExpr = (node: IrExpr): boolean => {
-    if (node.kind === "assignExpr" || node.kind === "incDec") note(node.localId, null);
-    return everyExprChild(node, scanExpr, scan);
-  };
-  const scan = (statement: IrStmt): boolean => {
-    if (statement.kind === "varDecl") note(statement.localId, statement.init);
-    else if (statement.kind === "assign") note(statement.localId, statement.value);
-    else if (statement.kind === "forOf") note(statement.localId, null);
-    else if (statement.kind === "tryCatch" && statement.catchLocalId !== null)
-      note(statement.catchLocalId, null);
-    return everyStmtChild(statement, scanExpr, scan);
-  };
-  for (const statement of fn.body) scan(statement);
+  eachTypedNodeOfKinds(
+    fn,
+    index?.scan(RECEIVER_LOCAL_KINDS),
+    (node) => {
+      if (node.kind === "closure") {
+        for (const id of node.captures) captured.add(id);
+      } else if (node.kind === "assignExpr" || node.kind === "incDec") {
+        note(node.localId, null);
+      }
+    },
+    (statement) => {
+      if (statement.kind === "varDecl") note(statement.localId, statement.init);
+      else if (statement.kind === "assign") note(statement.localId, statement.value);
+      else if (statement.kind === "forOf") note(statement.localId, null);
+      else if (statement.kind === "tryCatch" && statement.catchLocalId !== null)
+        note(statement.catchLocalId, null);
+    },
+  );
   const members = new Set<string>([param.localId]);
   for (let changed = true; changed;) {
     changed = false;
@@ -296,8 +315,9 @@ function buildClone(
   origin: IrFunction,
   paramIndex: number,
   type: RecordType,
+  index?: IrNodeIndex,
 ): IrFunction | null {
-  const members = receiverLocals(origin, paramIndex);
+  const members = receiverLocals(origin, paramIndex, index);
   if (members === null) return null;
   const declared = context.records.get(type.shapeId);
   if (!declared || declared.tuple) return null;
@@ -611,19 +631,20 @@ function buildClone(
       const note = (name: string): void => {
         counts.set(name, (counts.get(name) ?? 0) + 1);
       };
-      const scanExpr = (node: IrExpr): boolean => {
-        if (node.kind === "varRef" || node.kind === "assignExpr" || node.kind === "incDec")
-          note(node.localId);
-        else if (node.kind === "closure") for (const captured of node.captures) note(captured);
-        return everyExprChild(node, scanExpr, scan);
-      };
-      const scan = (statement: IrStmt): boolean => {
-        if (statement.kind === "assign" || statement.kind === "forOf") note(statement.localId);
-        else if (statement.kind === "tryCatch" && statement.catchLocalId !== null)
-          note(statement.catchLocalId);
-        return everyStmtChild(statement, scanExpr, scan);
-      };
-      for (const statement of origin.body) scan(statement);
+      eachTypedNodeOfKinds(
+        origin,
+        index?.scan(MENTION_KINDS),
+        (node) => {
+          if (node.kind === "varRef" || node.kind === "assignExpr" || node.kind === "incDec")
+            note(node.localId);
+          else if (node.kind === "closure") for (const captured of node.captures) note(captured);
+        },
+        (statement) => {
+          if (statement.kind === "assign" || statement.kind === "forOf") note(statement.localId);
+          else if (statement.kind === "tryCatch" && statement.catchLocalId !== null)
+            note(statement.catchLocalId);
+        },
+      );
       mentions = counts;
     }
     return mentions.get(id) ?? 0;
@@ -847,7 +868,7 @@ export function specializeTypedArguments(
       !target.fastRead &&
       !target.speculativeDispatch
     ) {
-      const candidate = buildClone(context, target, paramIndex, type);
+      const candidate = buildClone(context, target, paramIndex, type, index);
       if (candidate) {
         const size = countNodes(candidate);
         if (size <= budget) {

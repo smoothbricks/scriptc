@@ -69,10 +69,12 @@ const ALWAYS_PRESERVING_KINDS: ReadonlySet<string> = new Set([
   "continue",
   "bytesSet",
 ]);
+import { functionDigestCached } from "../../ir/codec.js";
 import { borrowsStringInputs } from "./string-lifetimes.js";
 import { borrowsMapReadInputs } from "./map-read-lifetimes.js";
 import { byteNumberAccess } from "../../ir/byte-numbers.js";
 import { VirtualTargets } from "../../ir/virtual-targets.js";
+import type { EmitLocalFactsCache } from "./emit-local-facts.js";
 
 type Call = IrExpr & { kind: "call" };
 type VirtualCall = IrExpr & { kind: "virtualCall" };
@@ -318,6 +320,8 @@ export class ReferenceEffects {
     classes?: readonly IrClassDef[],
     nodes?: IrNodeIndex,
     snapshot?: ReferenceEffectsSnapshot,
+    localFacts?: EmitLocalFactsCache,
+    isOptionalArrayReadCallee?: (callee: string) => boolean,
   ) {
     if (snapshot !== undefined) {
       this.functions = snapshot.functions;
@@ -336,6 +340,7 @@ export class ReferenceEffects {
       return true;
     };
     const checkScan = nodes?.scanExcept(ALWAYS_PRESERVING_KINDS);
+    const verifyCache = localFacts !== undefined && localFacts.verify;
     for (const fn of functions.values()) {
       if (fn.async || fn.generator || fn.captures || fn.classCaptures) {
         unsafe.push(fn.name);
@@ -345,6 +350,62 @@ export class ReferenceEffects {
         this.functions.add(fn.name);
         continue;
       }
+      let fnDigest: string | null = null;
+      let verifyHit: ReturnType<EmitLocalFactsCache["getRefEffects"]> = null;
+      if (localFacts !== undefined) {
+        fnDigest = functionDigestCached(fn);
+        const hit = localFacts.getRefEffects(fnDigest);
+        if (hit !== null) {
+          let hasOptReadCallee = false;
+          if (hit.safe && isOptionalArrayReadCallee !== undefined) {
+            for (let ci = 0; ci < hit.callees.length; ci++) {
+              if (isOptionalArrayReadCallee(hit.callees[ci]!)) {
+                hasOptReadCallee = true;
+                break;
+              }
+            }
+          }
+          if (!hasOptReadCallee) {
+            if (verifyCache) {
+              verifyHit = hit;
+            } else if (!hit.safe) {
+              unsafe.push(fn.name);
+              continue;
+            } else {
+              let ok = true;
+              for (let ci = 0; ci < hit.callees.length; ci++) {
+                if (!dependOn(hit.callees[ci]!, fn.name)) {
+                  ok = false;
+                  break;
+                }
+              }
+              if (ok) {
+                for (let vi = 0; vi < hit.virtuals.length; vi++) {
+                  const v = hit.virtuals[vi]!;
+                  const sep = v.indexOf("\0");
+                  const cls = v.slice(0, sep);
+                  const method = v.slice(sep + 1);
+                  const targets = this.virtualTargets?.targets(cls, method);
+                  if (targets === undefined || targets === null) {
+                    ok = false;
+                    break;
+                  }
+                  for (let ti = 0; ti < targets.length; ti++) {
+                    if (!dependOn(targets[ti]!, fn.name)) {
+                      ok = false;
+                      break;
+                    }
+                  }
+                  if (!ok) break;
+                }
+              }
+              if (ok) this.functions.add(fn.name);
+              else unsafe.push(fn.name);
+              continue;
+            }
+          }
+        }
+      }
       // Rebinding a callee's unboxed local cannot replace the caller's
       // owner. The same write in a later caller operand still must reject
       // borrowing, so these facts apply only while summarizing this body.
@@ -352,6 +413,10 @@ export class ReferenceEffects {
         fn.locals.filter((local) => !local.boxed).map((local) => local.id),
       );
       let safe = true;
+      let rejectedByExternalDep = false;
+      let fnCacheable = localFacts !== undefined;
+      const rawCallees: string[] | null = fnCacheable ? [] : null;
+      const rawVirtuals: string[] | null = fnCacheable ? [] : null;
       eachNodeOfKinds(fn, checkScan, (node, statement) => {
         if (statement) {
           if (!statementPreservesEdges(node as IrStmt, privateLocals)) {
@@ -362,14 +427,28 @@ export class ReferenceEffects {
         }
         const ok = expressionPreservesEdges(
           node as IrExpr,
-          (call) => intrinsicCall(call) || dependOn(call.callee, fn.name),
+          (call) => {
+            if (intrinsicCall(call)) {
+              fnCacheable = false;
+              return true;
+            }
+            if (rawCallees !== null) rawCallees.push(call.callee);
+            const depOk = dependOn(call.callee, fn.name);
+            if (!depOk) rejectedByExternalDep = true;
+            return depOk;
+          },
           privateLocals,
           // Every reachable implementation must preserve edges; the
           // dispatch itself passes owned arguments that callees release.
-          (call) =>
-            this.virtualTargets
-              ?.targets(call.className, call.method)
-              ?.every((target) => dependOn(target, fn.name)) ?? false,
+          (call) => {
+            if (rawVirtuals !== null) rawVirtuals.push(`${call.className}\0${call.method}`);
+            const depOk =
+              this.virtualTargets
+                ?.targets(call.className, call.method)
+                ?.every((target) => dependOn(target, fn.name)) ?? false;
+            if (!depOk) rejectedByExternalDep = true;
+            return depOk;
+          },
         );
         if (!ok) {
           safe = false;
@@ -377,6 +456,50 @@ export class ReferenceEffects {
         }
         return true;
       });
+      if (verifyHit !== null) {
+        let cachedSafe = verifyHit.safe;
+        if (cachedSafe) {
+          for (let ci = 0; ci < verifyHit.callees.length; ci++) {
+            if (!functions.has(verifyHit.callees[ci]!)) {
+              cachedSafe = false;
+              break;
+            }
+          }
+        }
+        if (cachedSafe) {
+          for (let vi = 0; vi < verifyHit.virtuals.length; vi++) {
+            const v = verifyHit.virtuals[vi]!;
+            const sep = v.indexOf("\0");
+            const targets = this.virtualTargets?.targets(v.slice(0, sep), v.slice(sep + 1));
+            if (
+              targets === undefined ||
+              targets === null ||
+              !targets.every((t) => functions.has(t))
+            ) {
+              cachedSafe = false;
+              break;
+            }
+          }
+        }
+        if (cachedSafe !== safe) {
+          throw new Error(
+            `emit-local-facts refEffects verify mismatch in ${fn.name}: cached=${cachedSafe} fresh=${safe}`,
+          );
+        }
+      } else if (
+        fnCacheable &&
+        localFacts !== undefined &&
+        fnDigest !== null &&
+        (safe || !rejectedByExternalDep)
+      ) {
+        localFacts.setRefEffects(fnDigest, {
+          safe,
+          callees:
+            safe && rawCallees!.length > 1 ? [...new Set(rawCallees)] : safe ? rawCallees! : [],
+          virtuals:
+            safe && rawVirtuals!.length > 1 ? [...new Set(rawVirtuals)] : safe ? rawVirtuals! : [],
+        });
+      }
       if (safe) this.functions.add(fn.name);
       else unsafe.push(fn.name);
     }

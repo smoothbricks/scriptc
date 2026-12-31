@@ -5,6 +5,7 @@ import { afterEach, expect, test } from "vitest";
 import { F64, STRING, VOID, type IrClassDef, type IrFunction, type IrModule } from "../../ir/ir.js";
 import { emitLlvmModuleParts, LlEmitter } from "./emitter.js";
 import { emitFunctionsWithCache, type EmitCacheStats } from "./emit-cache.js";
+import { renameChunk } from "./emit-journal.js";
 import { textOfPart } from "../../text-parts.js";
 import { compile } from "../../index.js";
 
@@ -522,7 +523,8 @@ test("SCRIPTC_EMIT_VERIFY=1 passes on multi-file async/generic/class/record prog
     // Persistent analysis caches and stackless coroutine cache were populated.
     expect(readdirSync(cacheDir)).toContain("call-lifetimes-v1.bin");
     expect(readdirSync(cacheDir)).toContain("string-lending-v1.bin");
-    expect(readdirSync(cacheDir)).toContain("may-throw-v1.bin");
+    expect(readdirSync(cacheDir)).toContain("may-throw-v2.bin");
+    expect(readdirSync(cacheDir)).toContain("emit-local-facts-v1.bin");
     expect(readdirSync(join(cacheDir, "stackless")).length).toBeGreaterThan(0);
 
     // Edit one function in async-work.ts and verify partial hit + byte-identical output
@@ -784,4 +786,29 @@ test("composeRunEntry preserves publish.walker definitions across cached runs an
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("renameChunk skips scanning when debugIds are all identity and rewrites only changed entries", () => {
+  const sample = "define void @f() !dbg !10 {\n  %x = add i32 1, 2, !dbg !11\n  ret void\n}\n";
+  const allIdentity = renameChunk(
+    new Map([["sc_lit_0", "sc_lit_0"]]),
+    new Map([[1, 1]]),
+    new Map([
+      ["!10", "!10"],
+      ["!11", "!11"],
+    ]),
+  );
+  expect(allIdentity(sample)).toBe(sample);
+
+  const mixed = renameChunk(
+    new Map(),
+    new Map(),
+    new Map([
+      ["!10", "!10"],
+      ["!11", "!42"],
+    ]),
+  );
+  expect(mixed(sample)).toBe(
+    "define void @f() !dbg !10 {\n  %x = add i32 1, 2, !dbg !42\n  ret void\n}\n",
+  );
 });

@@ -10,6 +10,7 @@ import {
   type IrStmt,
   type IrType,
 } from "../ir/ir.js";
+import { IrNodeIndex } from "../ir/node-index.js";
 import { dropUnusedModuleInitializers } from "./unused-module-inits.js";
 
 const at = (file: string) => ({ file, start: 0, end: 1 });
@@ -504,4 +505,67 @@ test("nothing changes when every module is used", () => {
     ]),
   );
   expect(dropUnusedModuleInitializers(mod)).toBe(mod);
+});
+
+test("CSR referencedStrings scan preserves globals referenced by kept bodies and drops unreferenced ones", () => {
+  const mod = unusedModule();
+  // Add globals in the dropped module that a kept function references via
+  // assignExpr/closure capture, plus one truly unreferenced global.
+  // Note: %g.m2.keptByAssignExpr / %g.m2.keptByClosureCap are not in m2's
+  // view.globals (they live in an external file) so m2 still drops, while
+  // their prefix `%g.m2.` makes them subject to referencedStrings filtering.
+  mod.globals!.push(
+    global("%g.m2.keptByAssignExpr", null),
+    global("%g.m2.keptByClosureCap", null),
+    global("%g.m2.trulyDead", "unused.ts"),
+  );
+  // Make kept function reference a global in m2's prefix without referencing m2's file exports
+  // by using a module-prefix global created outside m2's own file metadata.
+  mod.functions.push(
+    fn("%m3.touchExtra", "used.ts", [
+      {
+        kind: "exprStmt",
+        expr: {
+          kind: "assignExpr",
+          localId: "%g.m2.keptByAssignExpr",
+          value: num(1, "used.ts"),
+          type: F64,
+          loc: at("used.ts"),
+        },
+        loc: at("used.ts"),
+      },
+      {
+        kind: "exprStmt",
+        expr: {
+          kind: "closure",
+          fnName: "%m3.used",
+          captures: ["%g.m2.keptByClosureCap"],
+          type: { kind: "func", params: [], ret: F64 },
+          loc: at("used.ts"),
+        },
+        loc: at("used.ts"),
+      },
+    ]),
+  );
+  // Note: %g.m2.* globals are part of m2's globalPrefix so referencing them
+  // from used.ts keeps m2 alive; test dropping m2 when only a dead global
+  // exists AND verify referencedStrings preserves an unrelated global with
+  // matching prefix when referenced from a kept function.
+  const modDrop = unusedModule();
+  modDrop.globals!.push(global("%g.m2.trulyDead", "unused.ts"));
+  const nodesDrop = new IrNodeIndex(modDrop);
+  const outWithNodes = dropUnusedModuleInitializers(modDrop, nodesDrop);
+  const outWithoutNodes = dropUnusedModuleInitializers(modDrop);
+  const idsWithNodes = (outWithNodes.globals ?? []).map((g) => g.id).sort();
+  const idsWithoutNodes = (outWithoutNodes.globals ?? []).map((g) => g.id).sort();
+  expect(idsWithNodes).toEqual(idsWithoutNodes);
+  expect(idsWithNodes).not.toContain("%g.m2.trulyDead");
+  expect(idsWithNodes).not.toContain("%g.m2.%loaded");
+  expect(idsWithNodes).toContain("%g.m3.value");
+
+  // Also verify with-nodes == without-nodes when kept function references %g.m2.* globals.
+  const nodesRef = new IrNodeIndex(mod);
+  expect(
+    (dropUnusedModuleInitializers(mod, nodesRef).globals ?? []).map((g) => g.id).sort(),
+  ).toEqual((dropUnusedModuleInitializers(mod).globals ?? []).map((g) => g.id).sort());
 });

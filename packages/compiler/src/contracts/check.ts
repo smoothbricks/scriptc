@@ -113,6 +113,8 @@ import { stepLocalRefusals } from "./step-local.js";
 export interface ProofCheckOptions {
   facts?: ProvenFacts;
   requireProofs?: boolean;
+  /** Optional emit-cache directory so `checkNoThrow` reuses `may-throw-v2.bin`. */
+  emitCacheDir?: string;
 }
 
 /** The largest array index: 2^32 - 2 (ECMA-262 array index). */
@@ -127,6 +129,9 @@ export interface ContractCheckResult {
   /** The unshared module checked (so callers can hand it directly to emission
    * without re-running `unshareNodes`). */
   module: IrModule;
+  /** The node index built during checking, when constructed (also cached in
+   * `nodeIndexFor(result.module)`). */
+  nodes?: IrNodeIndex;
 }
 
 const CLOSURE_KINDS: readonly IrNodeKind[] = ["closure"];
@@ -357,6 +362,7 @@ class ContractChecker {
   private recorded = false;
   readonly factsIndex: FactsIndex | null;
   private readonly requireProofs: boolean;
+  private readonly emitCacheDir: string | undefined;
   private _nodes: IrNodeIndex | null = null;
   private _exposed: DynamicallyExposedClasses | null = null;
   private _callFacts: ReturnType<typeof functionCallFacts> | null = null;
@@ -510,6 +516,7 @@ class ContractChecker {
       ? new FactsIndex(proofs.facts, this.positions, mod.classes)
       : null;
     this.requireProofs = proofs?.requireProofs === true || proofs?.facts !== undefined;
+    this.emitCacheDir = proofs?.emitCacheDir;
     for (const fn of mod.functions) {
       this.functions.set(fn.name, fn);
       // Synthetic dynamic-class helpers (%dyn.*) carry the location of the
@@ -746,6 +753,7 @@ class ContractChecker {
         warnings: this.warnings,
         contracts: null,
         module: this.mod,
+        ...(this._nodes !== null ? { nodes: this._nodes } : {}),
       };
     const c = this.contracts;
     return {
@@ -753,6 +761,7 @@ class ContractChecker {
       warnings: this.warnings,
       contracts: this.recorded ? c : null,
       module: this.mod,
+      ...(this._nodes !== null ? { nodes: this._nodes } : {}),
     };
   }
 
@@ -1287,9 +1296,8 @@ class ContractChecker {
       }
       published = needsPublished ? computePublishedTypes(baseModForMayThrow, this.nodes) : null;
     }
-    const mt = computeMayThrow(modForMayThrow, {
-      stackChecks: "everyCycleMember",
-      explain: true,
+    const mayThrowBaseOpts = {
+      stackChecks: "everyCycleMember" as const,
       nodes: mayThrowNodes,
       ...(scoped
         ? {
@@ -1300,6 +1308,12 @@ class ContractChecker {
         : {}),
       ...(this.factsIndex !== null ? { facts: this.factsIndex } : {}),
       ...(this.requireProofs ? { requireProofs: true } : {}),
+    };
+    let mt = computeMayThrow(modForMayThrow, {
+      ...mayThrowBaseOpts,
+      ...(this.emitCacheDir !== undefined && this.emitCacheDir !== ""
+        ? { emitCacheDir: this.emitCacheDir }
+        : {}),
     });
     const versionsByBase = new Map<string, string[]>();
     for (const candidate of modForMayThrow.functions) {
@@ -1307,6 +1321,19 @@ class ContractChecker {
       const list = versionsByBase.get(base);
       if (list) list.push(candidate.name);
       else versionsByBase.set(base, [candidate.name]);
+    }
+    // Only request detailed `explain` traces when a NoThrow contract actually
+    // fails, so passing builds get 100% `may-throw-v2.bin` cache reuse.
+    const anyViolation = targets.some(({ fn }) => {
+      if (fn.async === true || fn.generator !== undefined) return false;
+      const versions = versionsByBase.get(fn.name) ?? [fn.name];
+      return versions.some((name) => mt.fns.has(name));
+    });
+    if (anyViolation) {
+      mt = computeMayThrow(modForMayThrow, {
+        ...mayThrowBaseOpts,
+        explain: true,
+      });
     }
     const proven: string[] = [];
     for (const { fn, note } of targets) {

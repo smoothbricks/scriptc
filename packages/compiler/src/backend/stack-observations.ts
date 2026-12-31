@@ -27,7 +27,9 @@ import type {
 import type { IrLibFn } from "../ir/builtin-signatures.js";
 import { MAY_THROW_ARR_METHODS, MAY_THROW_BYTES_METHODS } from "../ir/ir.js";
 import { everyExprChild, everyModuleNode, everyStmtChild } from "../ir/traverse.js";
+import { functionDigestCached } from "../ir/codec.js";
 import { VirtualTargets } from "../ir/virtual-targets.js";
+import type { EmitLocalFactsCache } from "./llvm/emit-local-facts.js";
 import {
   BOUNDED_BIGINT_LIB_CALLS,
   BOUNDED_BYTES_METHODS,
@@ -495,6 +497,7 @@ export function captureFreeFunctions(
   published: PublishedTypes | null,
   mayThrow?: ReadonlySet<string>,
   nodes?: IrNodeIndex,
+  localFacts?: EmitLocalFactsCache,
 ): Set<string> {
   const free = new Set<string>();
   if (mod.workers === true) return free;
@@ -511,6 +514,7 @@ export function captureFreeFunctions(
   const disallowedScan = nodes?.scanExcept(CAPTURE_FREE_ALL_KINDS);
   const checkScan = nodes?.scan(CAPTURE_FREE_CHECK_KINDS);
   const callees = new Map<string, string[]>();
+  const verifyCache = localFacts !== undefined && localFacts.verify;
   for (const fn of mod.functions) {
     if (fn.async === true || fn.generator !== undefined || stackChecks?.has(fn.name)) continue;
     const indexed = nodes !== undefined && nodes.nodeCount(fn) !== undefined;
@@ -518,7 +522,58 @@ export function captureFreeFunctions(
     // Remember CAPTURE_FREE_STMTS excludes tryCatch, so when !mayThrow.has(fn.name),
     // no operation in this body can throw (not even caught).
     const fnNoThrow = mayThrow !== undefined && !mayThrow.has(fn.name);
-    const tdz = new Set([...tdzGlobals, ...fn.locals.filter((l) => l.tdz).map((l) => l.id)]);
+    let fnDigest: string | null = null;
+    let verifyHit: ReturnType<EmitLocalFactsCache["getCaptureFree"]> = null;
+    if (localFacts !== undefined) {
+      fnDigest = functionDigestCached(fn);
+      const hit = localFacts.getCaptureFree(fnDigest);
+      if (
+        hit !== null &&
+        hit.fnNoThrow === fnNoThrow &&
+        !(published !== null && hit.hasPublishedWrite)
+      ) {
+        if (verifyCache) {
+          verifyHit = hit;
+        } else {
+          if (hit.ok) {
+            let tdzHit = false;
+            if (tdzGlobals.size > 0 && hit.globalRefs.length > 0) {
+              for (let gi = 0; gi < hit.globalRefs.length; gi++) {
+                if (tdzGlobals.has(hit.globalRefs[gi]!)) {
+                  tdzHit = true;
+                  break;
+                }
+              }
+            }
+            if (!tdzHit) callees.set(fn.name, [...hit.calls]);
+          }
+          continue;
+        }
+      }
+    }
+    let fnCacheable = localFacts !== undefined;
+    let hasPublishedWrite = false;
+    let publishedWriteHit = false;
+    let tdzGlobalHit = false;
+    const globalRefs: string[] | null = fnCacheable ? [] : null;
+    let fnLocalIds: Set<string> | null = null;
+    if (fnCacheable) {
+      fnLocalIds = new Set<string>();
+      for (let li = 0; li < fn.locals.length; li++) fnLocalIds.add(fn.locals[li]!.id);
+      for (let pi = 0; pi < fn.params.length; pi++) fnLocalIds.add(fn.params[pi]!.localId);
+      if (fn.captures !== undefined) {
+        for (let ci = 0; ci < fn.captures.length; ci++) fnLocalIds.add(fn.captures[ci]!.localId);
+      }
+      if (fn.classCaptures !== undefined) {
+        for (let ci = 0; ci < fn.classCaptures.length; ci++)
+          fnLocalIds.add(fn.classCaptures[ci]!.localId);
+      }
+    }
+    const fnTdzLocals = new Set<string>();
+    for (let li = 0; li < fn.locals.length; li++) {
+      const l = fn.locals[li]!;
+      if (l.tdz) fnTdzLocals.add(l.id);
+    }
     const calls: string[] = [];
     const bigint = (e: IrExpr): boolean => e.type.kind === "bigint";
     const checkExpr = (e: IrExpr): boolean => {
@@ -527,7 +582,14 @@ export function captureFreeFunctions(
         case "varRef":
         case "incDec":
         case "assignExpr":
-          if (tdz.has(e.localId)) return false;
+          if (fnTdzLocals.has(e.localId)) return false;
+          if (globalRefs !== null && (e.localId.startsWith("%g.") || !fnLocalIds!.has(e.localId))) {
+            globalRefs.push(e.localId);
+          }
+          if (tdzGlobals.has(e.localId)) {
+            if (fnCacheable) tdzGlobalHit = true;
+            else return false;
+          }
           break;
         case "bin":
           // BigInt division and remainder by zero throw RangeError unless proven non-throwing.
@@ -586,6 +648,7 @@ export function captureFreeFunctions(
           calls.push(`%${e.className}.constructor`);
           break;
         case "virtualCall": {
+          fnCacheable = false;
           const resolved = dispatch.targets(e.className, e.method);
           const impls =
             resolved !== null && e.targets !== undefined
@@ -600,25 +663,78 @@ export function captureFreeFunctions(
     };
     const checkStmt = (s: IrStmt): boolean => {
       if (!CAPTURE_FREE_STMTS.has(s.kind)) return false;
-      if (s.kind === "assign" && tdz.has(s.localId)) return false;
-      if (published !== null && writesPublished(published, s)) return false;
+      if (s.kind === "assign") {
+        if (fnTdzLocals.has(s.localId)) return false;
+        if (globalRefs !== null && (s.localId.startsWith("%g.") || !fnLocalIds!.has(s.localId))) {
+          globalRefs.push(s.localId);
+        }
+        if (tdzGlobals.has(s.localId)) {
+          if (fnCacheable) tdzGlobalHit = true;
+          else return false;
+        }
+      }
+      if (s.kind === "fieldSet" || s.kind === "recordSet" || s.kind === "arraySet") {
+        hasPublishedWrite = true;
+      }
+      if (published !== null && writesPublished(published, s)) {
+        if (fnCacheable) publishedWriteHit = true;
+        else return false;
+      }
       return true;
     };
+    let baseOk = true;
     if (indexed) {
-      let ok = true;
       eachNodeOfKinds(fn, checkScan, (node, isStmt) => {
         if (!(isStmt ? checkStmt(node as IrStmt) : checkExpr(node as IrExpr))) {
-          ok = false;
+          baseOk = false;
           return false;
         }
         return true;
       });
-      if (ok) callees.set(fn.name, calls);
     } else {
       const expr = (e: IrExpr): boolean => checkExpr(e) && everyExprChild(e, expr, stmt);
       const stmt = (s: IrStmt): boolean => checkStmt(s) && everyStmtChild(s, expr, stmt);
-      if (fn.body.every(stmt)) callees.set(fn.name, calls);
+      for (let bi = 0; bi < fn.body.length; bi++) {
+        if (!stmt(fn.body[bi]!)) {
+          baseOk = false;
+          break;
+        }
+      }
     }
+    const finalOk = baseOk && !tdzGlobalHit && !publishedWriteHit;
+    if (verifyHit !== null) {
+      let cachedFinalOk = verifyHit.ok;
+      if (cachedFinalOk && tdzGlobals.size > 0 && verifyHit.globalRefs.length > 0) {
+        for (let gi = 0; gi < verifyHit.globalRefs.length; gi++) {
+          if (tdzGlobals.has(verifyHit.globalRefs[gi]!)) {
+            cachedFinalOk = false;
+            break;
+          }
+        }
+      }
+      const cachedCalls = new Set(verifyHit.calls);
+      const freshCalls = new Set(calls);
+      const callsEqual =
+        !finalOk ||
+        (cachedCalls.size === freshCalls.size && [...cachedCalls].every((c) => freshCalls.has(c)));
+      if (cachedFinalOk !== finalOk || !callsEqual) {
+        throw new Error(
+          `emit-local-facts captureFree verify mismatch in ${fn.name}: cached=${cachedFinalOk} fresh=${finalOk}`,
+        );
+      }
+    } else if (fnCacheable && localFacts !== undefined && fnDigest !== null) {
+      const dedupGlobals =
+        baseOk && globalRefs!.length > 1 ? [...new Set(globalRefs)] : baseOk ? globalRefs! : [];
+      const dedupCalls = baseOk && calls.length > 1 ? [...new Set(calls)] : baseOk ? calls : [];
+      localFacts.setCaptureFree(fnDigest, {
+        fnNoThrow,
+        ok: baseOk,
+        hasPublishedWrite,
+        globalRefs: dedupGlobals,
+        calls: dedupCalls,
+      });
+    }
+    if (finalOk) callees.set(fn.name, calls);
   }
   // Drop candidates that call a function outside the set until none do.
   for (const name of callees.keys()) free.add(name);

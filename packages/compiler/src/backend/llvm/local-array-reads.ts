@@ -301,6 +301,10 @@ export class OptionalArrayReads {
     return this.shapes;
   }
 
+  hasShape(fnName: string): boolean {
+    return this.shapes.has(fnName);
+  }
+
   get(call: IrExpr): LocalArrayRead | null {
     if (call.kind === "ternary")
       return inlineArrayRead(call, this.unions, this.nullable, this.functions);

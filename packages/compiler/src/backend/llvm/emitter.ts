@@ -301,7 +301,7 @@ import { type MapEntryFusion } from "./map-entry-fusion.js";
 import { type RecordEntryFusion } from "./record-entry-fusion.js";
 import { emitBorrowedFieldSequence, guardedValue } from "./borrowed-receivers.js";
 import { emitBorrowedInput, emitBorrowedInputs } from "./borrowed-inputs.js";
-import { findWalkBorrows, type WalkBorrowHost } from "./walk-borrows.js";
+import { findWalkBorrows, hasSyntacticWalkCandidate, type WalkBorrowHost } from "./walk-borrows.js";
 import {
   eachNodeOfKinds,
   IrNodeIndex,
@@ -309,8 +309,10 @@ import {
   type IrNodeKind,
 } from "../../ir/node-index.js";
 import { lastUseRead, returnMoveReads } from "./local-extents.js";
-import { findReboundParameters } from "./rebound-parameters.js";
+import { findReboundParameters, findReboundParametersRaw } from "./rebound-parameters.js";
 import { ReferenceEffects, type ReferenceEffectsSnapshot } from "./reference-effects.js";
+import { EmitLocalFactsCache } from "./emit-local-facts.js";
+import { functionDigestCached } from "../../ir/codec.js";
 import { ReferenceWrites, type ReferenceWritesSnapshot, type Writes } from "./reference-writes.js";
 import { LlvmDebugInfo, type DebugInfoWorkerSnapshot } from "./debug-info.js";
 import { StackCallbacks } from "./stack-callbacks.js";
@@ -1225,11 +1227,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   const pruned =
     options.debugSources !== undefined ? unshared : pruneUnreadPureGlobals(unshared, unsharedNodes);
   const prunedInputNodes =
-    unsharedNodes === undefined
-      ? undefined
-      : pruned === unshared
-        ? unsharedNodes
-        : new IrNodeIndex(pruned, unsharedNodes);
+    unsharedNodes === undefined ? undefined : unsharedNodes.updateFor(pruned);
   // Large literals build their rows in loops first: every later pass and
   // the emitter then see the loop, not thousands of row expressions.
   const rolled = rollLiteralTables(pruned, prunedInputNodes);
@@ -1283,11 +1281,9 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   // deferred: a function that reads only such constants of a deferred
   // module names none of its globals, so it gets no guard.
   const rolledNodes =
-    prunedInputNodes !== undefined && rolled === pruned
-      ? prunedInputNodes
-      : new IrNodeIndex(rolled, prunedInputNodes);
+    prunedInputNodes !== undefined ? prunedInputNodes.updateFor(rolled) : new IrNodeIndex(rolled);
   const folded = foldConstantGlobals(rolled, rolledNodes);
-  const foldedNodes = folded === rolled ? rolledNodes : new IrNodeIndex(folded, rolledNodes);
+  const foldedNodes = rolledNodes.updateFor(folded);
   // Module initializers that only compute run at the first use of what
   // they make; every pass after this one sees their guards as ordinary
   // statements. A module whose exports nothing reads and whose top-level code
@@ -1296,7 +1292,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   // export-init objects run all module initializers eagerly inside
   // `exportInit` so steady exports never pay lazy-init guards.
   const prunedMod = dropUnusedModuleInitializers(folded, foldedNodes);
-  const prunedNodes = prunedMod === folded ? foldedNodes : new IrNodeIndex(prunedMod, foldedNodes);
+  const prunedNodes = foldedNodes.updateFor(prunedMod);
   const mod =
     options.keepExports === true ||
     options.exportInit !== undefined ||
@@ -1304,15 +1300,15 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
       ? prunedMod
       : deferClosedInitializers(prunedMod, prunedNodes, initializerTrace(prunedMod));
   // Incremental index refreshed whenever a rewrite pass produces a new
-  // module object: `new IrNodeIndex(next, prev)` walks only the rewritten
-  // functions into a tiny segment and shares unchanged functions by pointer,
-  // keeping every subsequent pass on 100% CSR index hits.
+  // module object: `curNodes.updateFor(cur)` patches exclusively-owned slot
+  // tables in place in O(changed + appended) instead of rebuilding the full
+  // 22K `Map<IrFunction, number>` on every pass.
   let cur = mod;
-  let curNodes = mod === prunedMod ? prunedNodes : new IrNodeIndex(mod, prunedNodes);
+  let curNodes = prunedNodes.updateFor(mod);
   const run = (next: IrModule): void => {
     if (next !== cur) {
       cur = next;
-      curNodes = new IrNodeIndex(cur, curNodes);
+      curNodes = curNodes.updateFor(cur);
     }
   };
   let inlineArraysPlan: InlineArrayPlan | undefined;
@@ -3877,6 +3873,10 @@ export class LlEmitter {
     // which Windows lacks.
     this.stacklessAsyncAllowed =
       !this.wasi && this.debug === null && mod.lib === undefined && !windows;
+    const localFactsCache =
+      options.emitCacheDir !== undefined && options.emitCacheDir !== ""
+        ? new EmitLocalFactsCache(options.emitCacheDir)
+        : undefined;
     // With positioned frames a recursive function that can create no Error
     // gives its frame up too. The one error it can raise is the stack
     // guard's, and a frame is 16 bytes of every call: an unoptimized build
@@ -3889,6 +3889,7 @@ export class LlEmitter {
           this.publishedTypes,
           this.mayThrow,
           this.nodeIndex,
+          localFactsCache,
         )
       : new Set();
     // One field-mutability answer serves immutable fields and traced shapes.
@@ -3936,6 +3937,9 @@ export class LlEmitter {
       (call) => this.optionalArrayReads.get(call) !== null,
       mod.classes ?? [],
       this.nodeIndex,
+      undefined,
+      localFactsCache,
+      (callee) => this.optionalArrayReads.hasShape(callee),
     );
     this.referenceWritesEnabled = this.debug === null;
     this.referenceWritesValue = this.debug === null ? undefined : null;
@@ -3998,6 +4002,29 @@ export class LlEmitter {
         if (!hasPlainLocal) continue;
         const preserving = this.referenceEffects.functions.has(fn.name);
         if (!preserving && !this.referenceWritesEnabled) continue;
+        let walkSkip = false;
+        let fnDigest: string | null = null;
+        if (localFactsCache !== undefined) {
+          fnDigest = functionDigestCached(fn);
+          const cachedNoCand = localFactsCache.getWalkNoCandidate(fnDigest);
+          if (cachedNoCand === true) {
+            if (localFactsCache.verify) {
+              const checkWalks = findWalkBorrows(
+                fn,
+                preserving ? host : this.unwrittenWalkHost(fn, host),
+              );
+              if (checkWalks.size > 0) {
+                throw new Error(`emit-local-facts walkNoCandidate verify mismatch in ${fn.name}`);
+              }
+            }
+            walkSkip = true;
+          } else if (cachedNoCand === null) {
+            const hasCand = hasSyntacticWalkCandidate(fn, this.nodeIndex);
+            localFactsCache.setWalkNoCandidate(fnDigest, !hasCand);
+            if (!hasCand) walkSkip = true;
+          }
+        }
+        if (walkSkip) continue;
         const walks = findWalkBorrows(fn, preserving ? host : this.unwrittenWalkHost(fn, host));
         if (walks.size === 0) continue;
         this.walkBorrowsByFunction.set(fn.name, walks);
@@ -4034,12 +4061,47 @@ export class LlEmitter {
         if (!hasRefParam) continue;
         // Strings keep the owned parameter: their in-place append
         // (`s = s + x`) needs a uniquely owned binding.
-        const rebound = findReboundParameters(
-          fn,
-          isReboundRefType,
-          this.walkBorrowsByFunction.get(fn.name) ?? EMPTY_STR_SET_EMITTER,
-          this.nodeIndex,
-        );
+        const excludedWalks = this.walkBorrowsByFunction.get(fn.name) ?? EMPTY_STR_SET_EMITTER;
+        let rebound: ReadonlySet<string>;
+        if (localFactsCache !== undefined) {
+          const digest = functionDigestCached(fn);
+          let raw = localFactsCache.getReboundRaw(digest);
+          if (raw === null) {
+            raw = findReboundParametersRaw(fn, this.nodeIndex);
+            localFactsCache.setReboundRaw(digest, raw);
+          }
+          if (raw.length === 0) {
+            rebound = EMPTY_STR_SET_EMITTER;
+          } else {
+            const filtered = new Set<string>();
+            for (let ri = 0; ri < raw.length; ri++) {
+              const id = raw[ri]!;
+              if (excludedWalks.has(id)) continue;
+              for (let pi = 0; pi < fn.params.length; pi++) {
+                const p = fn.params[pi]!;
+                if (p.localId === id && isReboundRefType(p.type)) {
+                  filtered.add(id);
+                  break;
+                }
+              }
+            }
+            rebound = filtered;
+          }
+          if (localFactsCache.verify) {
+            const fresh = findReboundParameters(
+              fn,
+              isReboundRefType,
+              excludedWalks,
+              this.nodeIndex,
+            );
+            const match = fresh.size === rebound.size && [...fresh].every((id) => rebound.has(id));
+            if (!match) {
+              throw new Error(`emit-local-facts reboundRaw verify mismatch in ${fn.name}`);
+            }
+          }
+        } else {
+          rebound = findReboundParameters(fn, isReboundRefType, excludedWalks, this.nodeIndex);
+        }
         if (rebound.size === 0) continue;
         this.reboundByFunction.set(fn.name, rebound);
         const indexes = walkParameters.get(fn.name) ?? new Set<number>();
@@ -4049,6 +4111,7 @@ export class LlEmitter {
         walkParameters.set(fn.name, indexes);
       }
     }
+    if (localFactsCache !== undefined) localFactsCache.flush();
     this.lazyCaptures = new LazyCaptures(this.fnByName, this.nodeIndex);
     this.callLifetimes = analyzeCallLifetimes(
       this.fnByName,

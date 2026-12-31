@@ -17,6 +17,80 @@ const ASSIGN_KINDS = ["assign"] as const;
  * owned parameter. Suspending bodies and environments use the owned ABI. */
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set<string>();
 
+const EMPTY_STRING_ARRAY: readonly string[] = [];
+
+/** Purely function-local part of `findReboundParameters`: returns the parameter
+ * `localId`s of `fn` that are unboxed, non-TDZ, rebound by a statement-position
+ * `assign`, and never written/captured in an invalidating position. Independent
+ * of `plainReference` and `excluded`, so safe to cache by `functionDigestCached`. */
+export function findReboundParametersRaw(fn: IrFunction, nodes?: IrNodeIndex): readonly string[] {
+  if (fn.async || fn.generator || fn.captures || fn.classCaptures || fn.params.length === 0)
+    return EMPTY_STRING_ARRAY;
+  const assignScan = nodes?.scan(ASSIGN_KINDS);
+  if (assignScan !== undefined && nodes!.lacksKinds(fn, assignScan)) return EMPTY_STRING_ARRAY;
+  const locals = new Map<string, IrFunction["locals"][number]>();
+  for (let i = 0; i < fn.locals.length; i++) {
+    const l = fn.locals[i]!;
+    locals.set(l.id, l);
+  }
+  let candidates: Set<string> | null = null;
+  for (let i = 0; i < fn.params.length; i++) {
+    const param = fn.params[i]!;
+    const local = locals.get(param.localId);
+    if (local !== undefined && !local.boxed && !local.tdz) {
+      if (candidates === null) candidates = new Set<string>();
+      candidates.add(param.localId);
+    }
+  }
+  if (candidates === null) return EMPTY_STRING_ARRAY;
+  if (assignScan !== undefined) {
+    let assigned = false;
+    eachNodeOfKinds(fn, assignScan, (node) => {
+      if (node.kind === "assign" && candidates!.has(node.localId)) assigned = true;
+      return !assigned;
+    });
+    if (!assigned) return EMPTY_STRING_ARRAY;
+  }
+  const rebound = new Set<string>();
+  const invalid = new Set<string>();
+  const expr = (e: IrExpr): boolean => {
+    switch (e.kind) {
+      case "assignExpr":
+      case "incDec":
+        invalid.add(e.localId);
+        break;
+      case "closure":
+      case "classRef":
+        for (const id of e.captures ?? []) invalid.add(id);
+        break;
+    }
+    return everyExprChild(e, expr, stmtInExpr);
+  };
+  const stmt = (s: IrStmt, inExpression: boolean): boolean => {
+    switch (s.kind) {
+      case "assign":
+        if (inExpression) invalid.add(s.localId);
+        else rebound.add(s.localId);
+        break;
+      case "varDecl":
+      case "forOf":
+      case "rethrow":
+        invalid.add(s.localId);
+        break;
+      case "tryCatch":
+        if (s.catchLocalId !== null) invalid.add(s.catchLocalId);
+        break;
+    }
+    return everyStmtChild(s, expr, inExpression ? stmtInExpr : stmtOutExpr);
+  };
+  const stmtInExpr = (s: IrStmt): boolean => stmt(s, true);
+  const stmtOutExpr = (s: IrStmt): boolean => stmt(s, false);
+  for (let i = 0; i < fn.body.length; i++) stmt(fn.body[i]!, false);
+  const out: string[] = [];
+  for (const id of candidates) if (rebound.has(id) && !invalid.has(id)) out.push(id);
+  return out.length === 0 ? EMPTY_STRING_ARRAY : out;
+}
+
 export function findReboundParameters(
   fn: IrFunction,
   plainReference: (type: IrType) => boolean,

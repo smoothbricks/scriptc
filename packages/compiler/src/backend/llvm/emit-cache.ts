@@ -22,7 +22,7 @@
  *
  * `SCRIPTC_EMIT_VERIFY=1` re-emits every cache hit fresh and asserts exact
  * byte-for-byte parity of both the emitted LLVM definition and `ChunkResult`. */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { blake3Hex } from "../../blake3.js";
 import { InternalCompilerError } from "../../errors.js";
@@ -42,9 +42,9 @@ import { resultEntryName } from "./record-results.js";
 
 const EMIT_CACHE_VERSION = "emit-units-v2";
 const EMIT_CACHE_MAGIC = [0x53, 0x43, 0x45, 0x43, 3] as const; // "SCEC" v3
-const SUPER_RUN_MAGIC = [0x53, 0x43, 0x53, 0x52, 3] as const; // "SCSR" v3
+const SUPER_RUN_MAGIC = [0x53, 0x43, 0x53, 0x52, 4] as const; // "SCSR" v4 (module-order mega-runs)
 const STACKLESS_CACHE_MAGIC = [0x53, 0x43, 0x53, 0x41, 2] as const; // "SCSA" v2
-const SUPER_RUN_MAX = 64;
+const MEGA_RUN_MAX = 256;
 
 interface CachedFnEntry {
   readonly keyHex: string;
@@ -590,10 +590,8 @@ function encodeCachedFileV2(
 }
 
 function readCachedFile(cacheDir: string, fileKey: string): CachedFileData | null {
-  const path = fileCachePath(cacheDir, fileKey);
-  if (!existsSync(path)) return null;
   try {
-    return decodeCachedFileToc(readFileSync(path));
+    return decodeCachedFileToc(readFileSync(fileCachePath(cacheDir, fileKey)));
   } catch {
     return null;
   }
@@ -622,10 +620,8 @@ function readSuperRun(
   combinedKeyHex: string,
   expectedDefCount: number,
 ): CachedRunEntry | null {
-  const path = superRunCachePath(cacheDir, combinedKeyHex);
-  if (!existsSync(path)) return null;
   try {
-    const buf = readFileSync(path);
+    const buf = readFileSync(superRunCachePath(cacheDir, combinedKeyHex));
     if (buf.length < SUPER_RUN_MAGIC.length) return null;
     for (let i = 0; i < SUPER_RUN_MAGIC.length; i++) {
       if (buf[i] !== SUPER_RUN_MAGIC[i]) return null;
@@ -775,6 +771,19 @@ function setToSortedArray(set: ReadonlySet<string>): readonly string[] {
   for (const s of set) out.push(s);
   if (out.length > 1) out.sort();
   return out;
+}
+
+function sortedContains(arr: readonly string[], target: string): boolean {
+  let lo = 0;
+  let hi = arr.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const v = arr[mid]!;
+    if (v === target) return true;
+    if (v < target) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return false;
 }
 
 const EMPTY_STR_ARRAY: readonly string[] = [];
@@ -946,14 +955,18 @@ class EmitKeyBuilder {
   private readonly hasAppendedArrayLits: boolean;
   private readonly hasStaticArrayTables: boolean;
   private readonly hasAnyStmtOrExprDynamicFlags: boolean;
+  private readonly hasAnyNodeOrdinalFlags: boolean;
 
   // Reusable buffers for dynamic node-ordinal scans and keyFor scratch.
   private readonly stmtOrdinalParts: string[] = [];
   private readonly exprOrdinalParts: string[] = [];
   private readonly dynCalleesScratch: string[] = [];
   private readonly dynGlobalsScratch: string[] = [];
+  private readonly dynGlobalsSet = new Set<string>();
   private readonly onOrdinalStmt: (s: IrStmt, ord: number) => void;
   private readonly onOrdinalExpr: (ex: IrExpr, ord: number) => void;
+  private readonly onFusedStmt: (s: IrStmt, ord: number) => void;
+  private readonly onFusedExpr: (ex: IrExpr, ord: number) => void;
 
   constructor(
     private readonly emitter: LlEmitter,
@@ -984,6 +997,8 @@ class EmitKeyBuilder {
     this.hasStaticArrayTables = staticArrays.size > 0;
     this.hasAnyStmtOrExprDynamicFlags =
       this.hasFreshStores || this.hasTreeMoves || this.hasProvenWrites || this.hasPrivateStores;
+    this.hasAnyNodeOrdinalFlags =
+      this.hasAnyStmtOrExprDynamicFlags || this.hasAppendedArrayLits || this.hasStaticArrayTables;
 
     const stmtParts = this.stmtOrdinalParts;
     const exprParts = this.exprOrdinalParts;
@@ -993,14 +1008,15 @@ class EmitKeyBuilder {
     const hProv = this.hasProvenWrites;
     const hApp = this.hasAppendedArrayLits;
     const hStat = this.hasStaticArrayTables;
+    const hAnyOrdinal = this.hasAnyNodeOrdinalFlags;
 
-    this.onOrdinalStmt = (s: IrStmt, ord: number): void => {
+    const onOrdStmt = (s: IrStmt, ord: number): void => {
       let flags = 0;
       if (hFresh && freshStores.has(s)) flags |= 1;
       if (hPriv && privateStores!.has(s)) flags |= 2;
       if (flags !== 0) stmtParts.push(`s${ord}:${flags}`);
     };
-    this.onOrdinalExpr = (ex: IrExpr, ord: number): void => {
+    const onOrdExpr = (ex: IrExpr, ord: number): void => {
       let flags = 0;
       if (hTree && treeMoves!.has(ex)) flags |= 1;
       if (ex.kind === "arrayLit") {
@@ -1010,6 +1026,24 @@ class EmitKeyBuilder {
       if (hProv && provenWrites.has(ex)) flags |= 8;
       if (flags !== 0) exprParts.push(`e${ord}:${flags}`);
     };
+    this.onOrdinalStmt = onOrdStmt;
+    this.onOrdinalExpr = onOrdExpr;
+    this.onFusedStmt = hAnyOrdinal
+      ? (s: IrStmt, ord: number): void => {
+          staticVisitStmt(s);
+          onOrdStmt(s, ord);
+        }
+      : (s: IrStmt): void => {
+          staticVisitStmt(s);
+        };
+    this.onFusedExpr = hAnyOrdinal
+      ? (ex: IrExpr, ord: number): void => {
+          staticVisitExpr(ex);
+          onOrdExpr(ex, ord);
+        }
+      : (ex: IrExpr): void => {
+          staticVisitExpr(ex);
+        };
 
     this.globalBasisHash = this.computeGlobalBasisHash();
   }
@@ -1327,16 +1361,103 @@ class EmitKeyBuilder {
     return id;
   }
 
+  private formatNodeOrdinals(): string {
+    const stmtParts = this.stmtOrdinalParts;
+    const exprParts = this.exprOrdinalParts;
+    if (stmtParts.length === 0 && exprParts.length === 0) return "";
+    const res =
+      stmtParts.length === 0
+        ? exprParts.join(",")
+        : exprParts.length === 0
+          ? stmtParts.join(",")
+          : `${stmtParts.join(",")},${exprParts.join(",")}`;
+    stmtParts.length = 0;
+    exprParts.length = 0;
+    return res;
+  }
+
+  /** Fuses `getStaticFunctionRefs` and `computeNodeOrdinals` into ONE walk
+   * over `fn`'s nodes whenever `staticRefsCache` misses (every cold/CLI build). */
+  private getStaticRefsAndOrdinals(fn: IrFunction): {
+    readonly refs: StaticFunctionRefs;
+    readonly nodeOrdinals: string;
+  } {
+    const cached = staticRefsCache.get(fn);
+    if (cached !== undefined) {
+      return { refs: cached, nodeOrdinals: this.computeNodeOrdinals(fn, cached) };
+    }
+    scratchCallees.clear();
+    scratchClasses.clear();
+    scratchRecords.clear();
+    scratchUnions.clear();
+    scratchVirtuals.clear();
+    scratchSourceFiles.clear();
+    scratchAssignIds.clear();
+    scratchVarRefIds.clear();
+    staticScanHasJsonStringify = false;
+    staticScanHasLoop = false;
+    staticScanHasNew = false;
+    staticScanHasEmptyArrayLit = false;
+    staticScanHasLargeArrayLit = false;
+    this.stmtOrdinalParts.length = 0;
+    this.exprOrdinalParts.length = 0;
+
+    if (fn.loc.file !== "") scratchSourceFiles.add(fn.loc.file);
+    collectTypeRefsInto(fn.returnType, scratchClasses, scratchRecords, scratchUnions);
+    for (let i = 0; i < fn.params.length; i++) {
+      collectTypeRefsInto(fn.params[i]!.type, scratchClasses, scratchRecords, scratchUnions);
+    }
+    for (let i = 0; i < fn.locals.length; i++) {
+      collectTypeRefsInto(fn.locals[i]!.type, scratchClasses, scratchRecords, scratchUnions);
+    }
+    if (fn.captures !== undefined) {
+      for (let i = 0; i < fn.captures.length; i++) {
+        collectTypeRefsInto(fn.captures[i]!.type, scratchClasses, scratchRecords, scratchUnions);
+      }
+    }
+
+    if (!this.emitter.nodeIndex.forEachTypedNode(fn, this.onFusedStmt, this.onFusedExpr)) {
+      let stmtOrd = 0;
+      let exprOrd = 0;
+      everyStmtList(fn.body, {
+        stmt: (s) => {
+          this.onFusedStmt(s, stmtOrd++);
+          return true;
+        },
+        expr: (ex) => {
+          this.onFusedExpr(ex, exprOrd++);
+          return true;
+        },
+      });
+    }
+
+    const refs: StaticFunctionRefs = {
+      callees: setToSortedArray(scratchCallees),
+      classes: setToSortedArray(scratchClasses),
+      records: setToSortedArray(scratchRecords),
+      unions: setToSortedArray(scratchUnions),
+      virtuals: setToSortedArray(scratchVirtuals),
+      sourceFiles: setToSortedArray(scratchSourceFiles),
+      assignIds: setToSortedArray(scratchAssignIds),
+      varRefIds: setToSortedArray(scratchVarRefIds),
+      hasJsonStringify: staticScanHasJsonStringify,
+      hasLoop: staticScanHasLoop,
+      hasNew: staticScanHasNew,
+      hasEmptyArrayLit: staticScanHasEmptyArrayLit,
+      hasLargeArrayLit: staticScanHasLargeArrayLit,
+    };
+    staticRefsCache.set(fn, refs);
+    return { refs, nodeOrdinals: this.formatNodeOrdinals() };
+  }
+
   private computeNodeOrdinals(fn: IrFunction, refs: StaticFunctionRefs): string {
     const needsOrdinalWalk =
       this.hasAnyStmtOrExprDynamicFlags ||
       (refs.hasEmptyArrayLit && this.hasAppendedArrayLits) ||
       (refs.hasLargeArrayLit && this.hasStaticArrayTables);
     if (!needsOrdinalWalk) return "";
-    const stmtParts = this.stmtOrdinalParts;
-    const exprParts = this.exprOrdinalParts;
-    stmtParts.length = 0;
-    exprParts.length = 0;
+    this.stmtOrdinalParts.length = 0;
+    this.exprOrdinalParts.length = 0;
     if (!this.emitter.nodeIndex.forEachTypedNode(fn, this.onOrdinalStmt, this.onOrdinalExpr)) {
       let stmtOrd = 0;
       let exprOrd = 0;
@@ -1351,16 +1472,7 @@ class EmitKeyBuilder {
         },
       });
     }
-    if (stmtParts.length === 0 && exprParts.length === 0) return "";
-    const res =
-      stmtParts.length === 0
-        ? exprParts.join(",")
-        : exprParts.length === 0
-          ? stmtParts.join(",")
-          : `${stmtParts.join(",")},${exprParts.join(",")}`;
-    stmtParts.length = 0;
-    exprParts.length = 0;
-    return res;
+    return this.formatNodeOrdinals();
   }
 
   private typeHash(t: IrType): string {
@@ -1699,28 +1811,36 @@ class EmitKeyBuilder {
     if (ownDigest === null) return null;
 
     const a = this.analyses;
-    const refs = getStaticFunctionRefs(e, fn);
-    const nodeOrdinals = this.computeNodeOrdinals(fn, refs);
+    const { refs, nodeOrdinals } = this.getStaticRefsAndOrdinals(fn);
 
     // Resolve dynamic varRef/assign globals & function-value callees into scratch arrays.
     const extraCallees = this.dynCalleesScratch;
     const globalsList = this.dynGlobalsScratch;
+    const globalsSet = this.dynGlobalsSet;
     extraCallees.length = 0;
     globalsList.length = 0;
+    globalsSet.clear();
     const assignIds = refs.assignIds;
     for (let i = 0; i < assignIds.length; i++) {
       const id = assignIds[i]!;
-      if (e.globalById.has(id)) globalsList.push(id);
+      if (e.globalById.has(id)) {
+        globalsSet.add(id);
+        globalsList.push(id);
+      }
     }
     const varRefIds = refs.varRefIds;
     for (let i = 0; i < varRefIds.length; i++) {
       const id = varRefIds[i]!;
       if (e.globalById.has(id)) {
-        if (!globalsList.includes(id)) globalsList.push(id);
+        if (!globalsSet.has(id)) {
+          globalsSet.add(id);
+          globalsList.push(id);
+        }
       } else if (e.fnByName.has(id)) {
-        if (!refs.callees.includes(id)) extraCallees.push(id);
+        if (!sortedContains(refs.callees, id)) extraCallees.push(id);
       }
     }
+    globalsSet.clear();
     if (globalsList.length > 1) globalsList.sort();
     let allCallees: readonly string[];
     if (extraCallees.length === 0) {
@@ -2020,6 +2140,35 @@ function composeRunEntry(
   return { combinedKeyHex, defs, chunkBytes };
 }
 
+interface MegaRunPiece {
+  readonly defs: readonly string[];
+  readonly chunkBytes: Uint8Array;
+}
+
+/** Composes multiple contiguous file-runs and single-function chunks in exact
+ * module order into one mega-run `CachedRunEntry` so warm builds replay in
+ * ~5-10× fewer `mergeChunk` calls without duplicate helper/decl/literal replay. */
+function composeMegaRunEntry(
+  emitter: LlEmitter,
+  combinedKeyHex: string,
+  pieces: readonly MegaRunPiece[],
+  totalDefs: number,
+  baseLocations: LlEmitter["locations"],
+): CachedRunEntry {
+  emitter.beginChunkCapture(baseLocations);
+  const defs: string[] = new Array<string>(totalDefs);
+  let cursor = 0;
+  for (let p = 0; p < pieces.length; p++) {
+    const piece = pieces[p]!;
+    const rename = emitter.mergeChunk(decodeChunkResult(piece.chunkBytes));
+    for (let j = 0; j < piece.defs.length; j++) {
+      defs[cursor++] = rename(piece.defs[j]!);
+    }
+  }
+  const chunkBytes = encodeChunkResult(emitter.chunkResult());
+  return { combinedKeyHex, defs, chunkBytes };
+}
+
 function encodeWorkerMissPacket(
   indices: readonly number[],
   defs: readonly string[],
@@ -2035,9 +2184,7 @@ function encodeWorkerMissPacket(
   return w.finish();
 }
 
-function decodeWorkerMissPacket(
-  bytes: Uint8Array,
-): readonly {
+function decodeWorkerMissPacket(bytes: Uint8Array): readonly {
   readonly fnIndex: number;
   readonly defText: string;
   readonly chunkBytes: Uint8Array;
@@ -2221,9 +2368,9 @@ export function emitFunctionsWithCache(
     i = end;
   }
 
-  // Group consecutive fragmented length-1 cacheable runs into super-run windows
-  // of up to `SUPER_RUN_MAX` functions so interleaved/synthetic functions replay
-  // in 1 `mergeChunk` per window rather than thousands of individual merges.
+  // Coalesce consecutive cacheable runs (of any length, not just length-1) into
+  // module-order mega-runs of up to `MEGA_RUN_MAX` functions so warm builds
+  // replay in ~5-10× fewer `mergeChunk` calls and file opens.
   const superRuns: SuperRunGroup[] = [];
   const superRunByStartRun = new Map<number, SuperRunGroup>();
   const runCoveredBySuperHit = new Uint8Array(runs.length);
@@ -2231,17 +2378,18 @@ export function emitFunctionsWithCache(
 
   for (let r = 0; r < runs.length;) {
     const run = runs[r]!;
-    if (!run.cacheable || run.end - run.start !== 1) {
+    let fnTotal = run.end - run.start;
+    if (!run.cacheable || fnTotal >= MEGA_RUN_MAX) {
       r++;
       continue;
     }
     let endR = r + 1;
     while (
       endR < runs.length &&
-      endR - r < SUPER_RUN_MAX &&
       runs[endR]!.cacheable &&
-      runs[endR]!.end - runs[endR]!.start === 1
+      fnTotal + (runs[endR]!.end - runs[endR]!.start) <= MEGA_RUN_MAX
     ) {
+      fnTotal += runs[endR]!.end - runs[endR]!.start;
       endR++;
     }
     if (endR - r >= 2) {
@@ -2250,7 +2398,7 @@ export function emitFunctionsWithCache(
       const kw = acquireKeyWriter();
       let combinedKeyHex: string;
       try {
-        kw.str("super-v2");
+        kw.str("mega-v1");
         for (let k = startFn; k < endFn; k++) {
           kw.str(functions[k]!.name);
           kw.str(fnKeys[k]!);
@@ -2393,26 +2541,37 @@ export function emitFunctionsWithCache(
     }
   }
 
-  // Compose newly-built super-runs so they replay in 1 merge and persist to disk.
+  // Compose newly-built mega-runs from constituent file-runs & single-fn
+  // entries so they replay in 1 merge and persist to disk.
   const dirtySuperRuns: CachedRunEntry[] = [];
   for (let s = 0; s < superRuns.length; s++) {
     const group = superRuns[s]!;
     if (superRunHits.has(group.startRun)) continue;
-    const entries: CachedFnEntry[] = new Array<CachedFnEntry>(group.endFn - group.startFn);
-    for (let idx = group.startFn; idx < group.endFn; idx++) {
-      const hit = fnHits.get(idx);
-      if (hit !== undefined) {
-        entries[idx - group.startFn] = hit;
-      } else {
-        const fresh = freshCaptured.get(idx)!;
-        entries[idx - group.startFn] = {
-          keyHex: fnKeys[idx]!,
-          defText: fresh.defText,
-          chunkBytes: fresh.chunkBytes,
-        };
+    const pieces: MegaRunPiece[] = [];
+    for (let r = group.startRun; r < group.endRun; r++) {
+      const run = runs[r]!;
+      const hitRun = runHits.get(r);
+      if (hitRun !== undefined) {
+        pieces.push(hitRun);
+        continue;
+      }
+      for (let idx = run.start; idx < run.end; idx++) {
+        const hit = fnHits.get(idx);
+        if (hit !== undefined) {
+          pieces.push({ defs: [hit.defText], chunkBytes: hit.chunkBytes });
+        } else {
+          const fresh = freshCaptured.get(idx)!;
+          pieces.push({ defs: [fresh.defText], chunkBytes: fresh.chunkBytes });
+        }
       }
     }
-    const composed = composeRunEntry(emitter, group.combinedKeyHex, entries, baseLocations);
+    const composed = composeMegaRunEntry(
+      emitter,
+      group.combinedKeyHex,
+      pieces,
+      group.endFn - group.startFn,
+      baseLocations,
+    );
     superRunHits.set(group.startRun, composed);
     dirtySuperRuns.push(composed);
   }
@@ -2606,10 +2765,8 @@ interface CachedStacklessEntry {
 }
 
 function readStacklessEntry(cacheDir: string, coroKeyHex: string): CachedStacklessEntry | null {
-  const path = stacklessCachePath(cacheDir, coroKeyHex);
-  if (!existsSync(path)) return null;
   try {
-    const buf = readFileSync(path);
+    const buf = readFileSync(stacklessCachePath(cacheDir, coroKeyHex));
     if (buf.length < STACKLESS_CACHE_MAGIC.length) return null;
     for (let i = 0; i < STACKLESS_CACHE_MAGIC.length; i++) {
       if (buf[i] !== STACKLESS_CACHE_MAGIC[i]) return null;

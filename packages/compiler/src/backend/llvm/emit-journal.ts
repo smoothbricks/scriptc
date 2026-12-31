@@ -892,7 +892,8 @@ export function renameChunk(
 ): (text: string) => string {
   const prefixes = new Set<string>();
   const char3Allowed = new Uint8Array(128);
-  for (const name of names.keys()) {
+  for (const [name, own] of names) {
+    if (name === own) continue;
     const prefix = name.replace(/\d+$/, "");
     prefixes.add(prefix);
     if (name.length > 3) {
@@ -900,12 +901,19 @@ export function renameChunk(
       if (c3 < 128) char3Allowed[c3] = 1;
     }
   }
-  if (prefixes.size === 0 && tags.size === 0 && debugIds.size === 0) return (text) => text;
+  let hasTagRename = false;
+  for (const [k, v] of tags) {
+    if (k !== v) {
+      hasTagRename = true;
+      break;
+    }
+  }
   let debugIdTable: (string | undefined)[] | null = null;
   let debugIdMax = -1;
   if (debugIds.size > 0) {
     let maxN = -1;
-    for (const k of debugIds.keys()) {
+    for (const [k, v] of debugIds) {
+      if (k === v) continue;
       if (k.length > 1 && k.charCodeAt(0) === 33) {
         const n = Number(k.slice(1));
         if (Number.isInteger(n) && n >= 0 && n > maxN) maxN = n;
@@ -915,6 +923,7 @@ export function renameChunk(
       debugIdTable = new Array<string | undefined>(maxN + 1);
       debugIdMax = maxN;
       for (const [k, v] of debugIds) {
+        if (k === v) continue;
         if (k.length > 1 && k.charCodeAt(0) === 33) {
           const n = Number(k.slice(1));
           if (Number.isInteger(n) && n >= 0 && n <= maxN) debugIdTable[n] = v;
@@ -922,9 +931,10 @@ export function renameChunk(
       }
     }
   }
+  if (prefixes.size === 0 && !hasTagRename && debugIdTable === null) return (text) => text;
   return (text) => {
     let out = prefixes.size === 0 ? text : renameNames(text, names, prefixes, char3Allowed);
-    if (tags.size > 0) out = renameTags(out, tags);
+    if (hasTagRename) out = renameTags(out, tags);
     if (debugIdTable !== null) out = renameDebugIds(out, debugIdTable, debugIdMax);
     return out;
   };

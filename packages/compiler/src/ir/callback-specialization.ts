@@ -154,7 +154,9 @@ function closeRebindings(
   return { written, closureWritten };
 }
 
-function countNodes(fn: IrFunction): number {
+function countNodes(fn: IrFunction, index?: IrNodeIndex): number {
+  const recorded = index?.nodeCount(fn);
+  if (recorded !== undefined) return Math.min(recorded, MAX_FUNCTION_NODES + 1);
   let count = 0;
   everyStmtList(fn.body, {
     stmt: () => ++count <= MAX_FUNCTION_NODES,
@@ -476,7 +478,7 @@ export function specializeCallbackCalls(
     const existing = memo.get(memoKey);
     if (existing !== undefined) return existing;
     if (lineage.has(source.name)) return null;
-    const nodes = candidates.get(source.name)?.nodes ?? countNodes(source);
+    const nodes = candidates.get(source.name)?.nodes ?? countNodes(source, index);
     const count = perOrigin.get(source.name) ?? 0;
     if (
       nodes > MAX_FUNCTION_NODES ||

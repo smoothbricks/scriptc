@@ -753,8 +753,16 @@ test("numeric-length bytesNew stays bounded and creates no spurious stack-check 
   const mod: IrModule = {
     ...moduleWith(
       fn("%Arena.constructor", [exprStmt(alloc)], []),
-      fn("createArena", [exprStmt({ kind: "new", className: "Arena", args: [], type: DYN, loc })], []),
-      fn("%Cache.grow", [exprStmt({ kind: "call", callee: "createArena", args: [], type: DYN, loc })], []),
+      fn(
+        "createArena",
+        [exprStmt({ kind: "new", className: "Arena", args: [], type: DYN, loc })],
+        [],
+      ),
+      fn(
+        "%Cache.grow",
+        [exprStmt({ kind: "call", callee: "createArena", args: [], type: DYN, loc })],
+        [],
+      ),
     ),
     classes: [
       { name: "Arena", fields: [], methods: [], loc },
@@ -834,8 +842,16 @@ test("typed-array views over <bytes>.buffer and storage copies stay bounded for 
         [exprStmt(viewFromBuffer), exprStmt(bufferViewIntrinsic), exprStmt(setFromIntrinsic)],
         [],
       ),
-      fn("createArena", [exprStmt({ kind: "new", className: "Arena", args: [], type: DYN, loc })], []),
-      fn("%Cache.grow", [exprStmt({ kind: "call", callee: "createArena", args: [], type: DYN, loc })], []),
+      fn(
+        "createArena",
+        [exprStmt({ kind: "new", className: "Arena", args: [], type: DYN, loc })],
+        [],
+      ),
+      fn(
+        "%Cache.grow",
+        [exprStmt({ kind: "call", callee: "createArena", args: [], type: DYN, loc })],
+        [],
+      ),
     ),
     classes: [
       { name: "Arena", fields: [], methods: [], loc },
@@ -1468,4 +1484,230 @@ test("string.fromCharCode, string.fromCodePoint, and pure str.* ops stay bounded
   const guarded = stackCheckedFunctions(moduleWith(caller, fromCharCodeFn, replaceFn));
   expect(guarded.has("encodeChar")).toBe(false);
   expect(guarded.has("replaceLit")).toBe(false);
+});
+
+test("may-throw-v2.bin matches uncached computeMayThrow across tdzGlobals, published, bytesHeadersMutable, strictProofs, and facts", async () => {
+  const { readdirSync } = await import("node:fs");
+  const { computePublishedTypes } = await import("./publication.js");
+  const { FactsIndex } = await import("../contracts/facts-index.js");
+  const { SourceLocations } = await import("./source-locations.js");
+  const { typeKey } = await import("../ir/ir.js");
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-may-throw-v2-"));
+  const prevVerify = process.env["SCRIPTC_EMIT_VERIFY"];
+  try {
+    process.env["SCRIPTC_EMIT_VERIFY"] = "1";
+    const boxTy: IrType = { kind: "object", className: "Box" };
+    const arrTy: IrType = { kind: "array", elem: F64 };
+    const bytesTy: IrType = { kind: "bytes", elem: "u8" };
+
+    const readTdzGlobal = fn(
+      "readTdzGlobal",
+      [{ kind: "return", value: { kind: "varRef", localId: "%g.m0.tdzVal", type: F64, loc }, loc }],
+      [],
+    );
+    const writeTdzGlobal = fn(
+      "writeTdzGlobal",
+      [{ kind: "assign", localId: "%g.m0.tdzVal", value, loc }],
+      [],
+    );
+    const initTdzGlobal = fn(
+      "initTdzGlobal",
+      [{ kind: "assign", localId: "%g.m0.tdzVal", value, initializes: true, loc }],
+      [],
+    );
+    const caughtTdzRead = fn(
+      "caughtTdzRead",
+      [
+        {
+          kind: "tryCatch",
+          tryBody: [exprStmt({ kind: "varRef", localId: "%g.m0.tdzVal", type: F64, loc })],
+          catchLocalId: null,
+          catchBody: [],
+          finallyBody: null,
+          loc,
+        },
+      ],
+      [],
+    );
+    const fieldWriter = fn(
+      "fieldWriter",
+      [
+        {
+          kind: "fieldSet",
+          obj: { kind: "varRef", localId: "b", type: boxTy, loc },
+          className: "Box",
+          field: "v",
+          value,
+          loc,
+        },
+      ],
+      [{ id: "b", name: "b", type: boxTy, mutable: false }],
+    );
+    const arrPusher = fn(
+      "arrPusher",
+      [
+        exprStmt({
+          kind: "arrIntrinsic",
+          method: "push",
+          receiver: { kind: "varRef", localId: "a", type: arrTy, loc },
+          args: [value],
+          type: F64,
+          loc,
+        }),
+      ],
+      [{ id: "a", name: "a", type: arrTy, mutable: false }],
+    );
+    const pureFn = fn("pureAdd", [{ kind: "return", value, loc }], []);
+    const publishFn = fn(
+      "doPublish",
+      [
+        exprStmt({
+          kind: "intrinsic",
+          name: "threads.publish",
+          args: [{ kind: "varRef", localId: "b", type: boxTy, loc }],
+          type: boxTy,
+          loc,
+        }),
+      ],
+      [{ id: "b", name: "b", type: boxTy, mutable: false }],
+    );
+    const bytesSetter = fn(
+      "bytesSetter",
+      [
+        exprStmt({
+          kind: "bytesIntrinsic",
+          method: "setFrom",
+          receiver: { kind: "varRef", localId: "dst", type: bytesTy, loc },
+          args: [{ kind: "varRef", localId: "src", type: bytesTy, loc }],
+          type: VOID,
+          loc,
+        }),
+      ],
+      [
+        { id: "dst", name: "dst", type: bytesTy, mutable: false },
+        { id: "src", name: "src", type: bytesTy, mutable: false },
+      ],
+    );
+
+    const makeMod = (opts: {
+      tdz: boolean;
+      withPublish: boolean;
+      bytesHeadersMutable?: boolean;
+      bytesViewsRegistry?: boolean;
+      workers?: boolean;
+    }): IrModule => ({
+      irVersion: 17,
+      sourceFile: "t.ts",
+      entry: "pureAdd",
+      ...(opts.bytesHeadersMutable ? { bytesHeadersMutable: true } : {}),
+      ...(opts.bytesViewsRegistry ? { bytesViewsRegistry: true } : {}),
+      ...(opts.workers ? { workers: true } : {}),
+      classes: [{ name: "Box", fields: [{ name: "v", type: F64 }], methods: [], loc }],
+      globals: [
+        {
+          id: "%g.m0.tdzVal",
+          name: "tdzVal",
+          type: F64,
+          mutable: true,
+          ...(opts.tdz ? { tdz: true as const } : {}),
+        },
+      ],
+      ...(opts.withPublish ? { freezableArrays: [typeKey(arrTy)] } : {}),
+      functions: [
+        readTdzGlobal,
+        writeTdzGlobal,
+        initTdzGlobal,
+        caughtTdzRead,
+        fieldWriter,
+        arrPusher,
+        pureFn,
+        bytesSetter,
+        ...(opts.withPublish ? [publishFn] : []),
+      ],
+    });
+
+    const assertExact = (
+      mod: IrModule,
+      extra?: { requireProofs?: boolean; facts?: InstanceType<typeof FactsIndex> },
+    ) => {
+      const pub = computePublishedTypes(mod);
+      const uncached = computeMayThrow(mod, {
+        published: pub,
+        ...(extra?.requireProofs ? { requireProofs: true } : {}),
+        ...(extra?.facts !== undefined ? { facts: extra.facts } : {}),
+      });
+      const cached = computeMayThrow(mod, {
+        published: pub,
+        emitCacheDir: dir,
+        ...(extra?.requireProofs ? { requireProofs: true } : {}),
+        ...(extra?.facts !== undefined ? { facts: extra.facts } : {}),
+      });
+      expect([...cached.fns].sort()).toEqual([...uncached.fns].sort());
+      expect(cached.indirect).toBe(uncached.indirect);
+    };
+
+    // 1. Cold write with TDZ=true + published=non-null + bytesHeadersMutable=true
+    const mod1 = makeMod({ tdz: true, withPublish: true, bytesHeadersMutable: true });
+    assertExact(mod1);
+    expect(readdirSync(dir)).toContain("may-throw-v2.bin");
+
+    // 2. Warm hit with SAME flags (SCRIPTC_EMIT_VERIFY=1 verifies every hit!)
+    assertExact(mod1);
+
+    // 3. Toggle TDZ=false on the SAME cached function digests: readTdzGlobal/writeTdzGlobal
+    //    must stop throwing!
+    const mod2 = makeMod({ tdz: false, withPublish: true, bytesHeadersMutable: true });
+    assertExact(mod2);
+    expect(computeMayThrow(mod2, { emitCacheDir: dir }).fns.has("readTdzGlobal")).toBe(false);
+    expect(computeMayThrow(mod2, { emitCacheDir: dir }).fns.has("writeTdzGlobal")).toBe(false);
+
+    // 4. Toggle published=null (no threads.publish / freezableArrays): fieldWriter/arrPusher
+    //    must stop throwing!
+    const mod3 = makeMod({ tdz: false, withPublish: false, bytesHeadersMutable: true });
+    assertExact(mod3);
+    expect(computeMayThrow(mod3, { emitCacheDir: dir }).fns.has("fieldWriter")).toBe(false);
+    expect(computeMayThrow(mod3, { emitCacheDir: dir }).fns.has("arrPusher")).toBe(false);
+
+    // 5. Toggle TDZ back to true + published back to non-null on warm cache!
+    assertExact(mod1);
+    expect(computeMayThrow(mod1, { emitCacheDir: dir }).fns.has("readTdzGlobal")).toBe(true);
+    expect(computeMayThrow(mod1, { emitCacheDir: dir }).fns.has("caughtTdzRead")).toBe(false);
+    expect(computeMayThrow(mod1, { emitCacheDir: dir }).fns.has("initTdzGlobal")).toBe(false);
+    expect(computeMayThrow(mod1, { emitCacheDir: dir }).fns.has("fieldWriter")).toBe(true);
+    expect(computeMayThrow(mod1, { emitCacheDir: dir }).fns.has("arrPusher")).toBe(true);
+
+    // 6. Context flags variations: workers, bytesViewsRegistry, requireProofs, facts
+    assertExact(makeMod({ tdz: true, withPublish: false, workers: true }));
+    assertExact(makeMod({ tdz: false, withPublish: false, bytesViewsRegistry: true }));
+    assertExact(mod3, { requireProofs: true });
+    const mockFacts = new FactsIndex(
+      {
+        identity: new Uint8Array([1, 2, 3]),
+        module: (file) =>
+          file === "t.ts"
+            ? {
+                function: (site) =>
+                  site.names.includes("pureAdd")
+                    ? {
+                        checkFree: false,
+                        requirements: null,
+                        disjointParams: [],
+                        inBounds: () => false,
+                        nonZero: () => false,
+                        stepLocal: () => false,
+                        byteSearch: () => undefined,
+                      }
+                    : undefined,
+              }
+            : undefined,
+      },
+      new SourceLocations(new Map([["t.ts", "function pureAdd() { return 1; }\n"]])),
+      mod3.classes,
+    );
+    assertExact(mod3, { facts: mockFacts, requireProofs: true });
+  } finally {
+    if (prevVerify === undefined) delete process.env["SCRIPTC_EMIT_VERIFY"];
+    else process.env["SCRIPTC_EMIT_VERIFY"] = prevVerify;
+    await rm(dir, { recursive: true, force: true });
+  }
 });

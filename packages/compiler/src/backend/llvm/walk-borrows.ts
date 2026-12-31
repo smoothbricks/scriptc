@@ -67,6 +67,78 @@ export interface WalkFacts {
  * own copies when they read the binding. Other locals may be rebound
  * freely: they never root a walk, so releasing their old values cannot free
  * an object the walk reaches. */
+function isWalkCompatibleExprKind(kind: IrExpr["kind"]): boolean {
+  switch (kind) {
+    case "varRef":
+    case "fieldGet":
+    case "recordGet":
+    case "arrayGet":
+    case "unionNarrow":
+    case "downcast":
+    case "upcast":
+    case "unionWrap":
+    case "ternary":
+    case "call":
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** Purely function-local syntactic necessary condition for `findWalkBorrows`:
+ * returns `false` only when NO local of `fn` can possibly qualify under ANY
+ * `WalkBorrowHost`, so callers can skip `findWalkBorrows` (and its host setup)
+ * completely on warm cached builds. */
+export function hasSyntacticWalkCandidate(fn: IrFunction, nodes?: IrNodeIndex): boolean {
+  if (fn.async || fn.generator || fn.captures || fn.classCaptures) return false;
+  const params = new Set<string>();
+  for (let i = 0; i < fn.params.length; i++) params.add(fn.params[i]!.localId);
+  const locals = new Map<string, IrLocal>();
+  for (let i = 0; i < fn.locals.length; i++) {
+    const l = fn.locals[i]!;
+    locals.set(l.id, l);
+  }
+  const excluded = new Set<string>();
+  const defined = new Set<string>();
+  eachNodeOfKinds(fn, nodes?.scan(WALK_KINDS), (node) => {
+    switch (node.kind) {
+      case "varDecl":
+        defined.add(node.localId);
+        if (node.init === null) {
+          if (params.has(node.localId)) excluded.add(node.localId);
+        } else if (!isWalkCompatibleExprKind(node.init.kind)) {
+          excluded.add(node.localId);
+        }
+        break;
+      case "assign":
+        defined.add(node.localId);
+        if (!isWalkCompatibleExprKind(node.value.kind)) excluded.add(node.localId);
+        break;
+      case "forOf":
+      case "rethrow":
+      case "assignExpr":
+      case "incDec":
+        excluded.add(node.localId);
+        break;
+      case "tryCatch":
+        if (node.catchLocalId !== null) excluded.add(node.catchLocalId);
+        break;
+      case "closure":
+      case "classRef":
+        if (node.captures !== undefined) {
+          for (let i = 0; i < node.captures.length; i++) excluded.add(node.captures[i]!);
+        }
+        break;
+    }
+  });
+  for (const id of defined) {
+    if (excluded.has(id)) continue;
+    const local = locals.get(id);
+    if (local !== undefined && !local.boxed && !local.tdz) return true;
+  }
+  return false;
+}
+
 export function findWalkBorrows(fn: IrFunction, host: WalkBorrowHost): ReadonlySet<string> {
   return analyzeWalks(fn, host).locals;
 }
