@@ -1705,7 +1705,7 @@ export function applyHandleProperties(
       stmt: (): boolean => true,
     };
     for (const fn of functions) {
-      if (!census.hasAnyLibFn(fn, renames)) continue;
+      if (!census.hasAnyLibFnKey(fn, renames)) continue;
       renamed = false;
       everyStmtList(fn.body, visitor);
       // The rename below changes a libCall's entry point inside a statement

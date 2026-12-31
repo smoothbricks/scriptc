@@ -89,10 +89,19 @@ export class FunctionCensus {
   }
 
   /** Whether the body calls any of `names` as a `libCall` entry point. */
-  hasAnyLibFn(
-    fn: IrFunction,
-    names: ReadonlySet<string> | ReadonlyMap<string, unknown>,
-  ): boolean {
+  hasAnyLibFn(fn: IrFunction, names: ReadonlySet<string>): boolean {
+    const held = this.of(fn).libFns;
+    if (held.size === 0) return false;
+    if (held.size <= names.size) {
+      for (const name of held) if (names.has(name)) return true;
+    } else {
+      for (const name of names) if (held.has(name)) return true;
+    }
+    return false;
+  }
+
+  /** Whether the body calls any key of `names` as a `libCall` entry point. */
+  hasAnyLibFnKey<V>(fn: IrFunction, names: ReadonlyMap<string, V>): boolean {
     const held = this.of(fn).libFns;
     if (held.size === 0) return false;
     if (held.size <= names.size) {
@@ -104,10 +113,19 @@ export class FunctionCensus {
   }
 
   /** Whether the body calls any of `names` as a direct `call` or `closure`. */
-  hasAnyCallee(
-    fn: IrFunction,
-    names: ReadonlySet<string> | ReadonlyMap<string, unknown>,
-  ): boolean {
+  hasAnyCallee(fn: IrFunction, names: ReadonlySet<string>): boolean {
+    const held = this.of(fn).callees;
+    if (held.size === 0) return false;
+    if (held.size <= names.size) {
+      for (const name of held) if (names.has(name)) return true;
+    } else {
+      for (const name of names) if (held.has(name)) return true;
+    }
+    return false;
+  }
+
+  /** Whether the body calls any key of `names` as a direct `call` or `closure`. */
+  hasAnyCalleeKey<V>(fn: IrFunction, names: ReadonlyMap<string, V>): boolean {
     const held = this.of(fn).callees;
     if (held.size === 0) return false;
     if (held.size <= names.size) {

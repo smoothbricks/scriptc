@@ -690,7 +690,7 @@ export function fuseArrayPipelines(
   const candidates =
     census === undefined
       ? functions.slice()
-      : functions.filter((fn) => census.hasAnyCallee(fn, lowerer.arrHofInfo));
+      : functions.filter((fn) => census.hasAnyCalleeKey(fn, lowerer.arrHofInfo));
   if (candidates.length === 0) return;
   const pass = new PipelineFusion(lowerer, functions, census);
   for (const fn of candidates) pass.run(fn);

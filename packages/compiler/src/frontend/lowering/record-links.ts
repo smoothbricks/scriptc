@@ -332,7 +332,7 @@ function restoreStringConversions(
   );
   if (restored.size === 0) return;
   for (const fn of functions) {
-    if (census !== undefined && !census.hasAnyCallee(fn, restored)) continue;
+    if (census !== undefined && !census.hasAnyCalleeKey(fn, restored)) continue;
     const calls = !everyStmtList(fn.body, {
       stmt: () => true,
       expr: (e) => e.kind !== "call" || !restored.has(e.callee),

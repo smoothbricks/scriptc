@@ -897,7 +897,7 @@ class CopyScan {
       if (this.helpers.has(fn.name)) continue;
       if (
         this.census !== undefined &&
-        !this.census.hasAnyCallee(fn, this.helpers) &&
+        !this.census.hasAnyCalleeKey(fn, this.helpers) &&
         (!this.withChecked || !this.census.hasExpr(fn, "dynCheck"))
       )
         continue;
