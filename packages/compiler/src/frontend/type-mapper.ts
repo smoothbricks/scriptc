@@ -1252,6 +1252,60 @@ export class ShapeRegistry {
    * a different layout. */
   private readonly retiredRec = new Map<ts.Type, string>();
 
+  /** Replays an interned shape from a `front-facts` snapshot preserving its
+   * exact `shape.id` (including retired recursive placeholders whose empty
+   * `fields: []` are kept in `byId`/`shapes` without overriding `byKey`, and
+   * finalized recursive shapes whose IDs come from `recursivePlaceholderName`).
+   * Returns false only if an incompatible shape already owns `s.id` or `key`. */
+  replayExactShape(s: IrRecordShape): boolean {
+    const fields = s.fields.map((f) => ({ ...f }));
+    const tuple = s.tuple === true;
+    const indexValue = s.indexValue;
+    const declaredOrder = s.declaredOrder?.slice();
+    const key = this.keyOf(fields, tuple, indexValue);
+    const existingByKey = this.byKey.get(key);
+    if (existingByKey === s.id) {
+      if (s.accessorOrder !== undefined) {
+        this.adoptAccessorOrder(this.byId.get(s.id), s.accessorOrder.slice());
+      }
+      return true;
+    }
+    if (existingByKey !== undefined) {
+      // Retired recursive placeholder abandoned by `forgetRecursive`: empty
+      // fields, not in `byKey`, kept in `byId`/`shapes` with its unique id.
+      if (fields.length === 0 && !tuple && indexValue === undefined && !this.byId.has(s.id)) {
+        const placeholder: IrRecordShape = { id: s.id, fields: [] };
+        this.byId.set(s.id, placeholder);
+        this.shapes.push(placeholder);
+        return true;
+      }
+      return false;
+    }
+    if (this.byId.has(s.id)) return false;
+    const shape: IrRecordShape = {
+      id: s.id,
+      fields,
+      ...(tuple ? { tuple: true as const } : {}),
+      ...(indexValue !== undefined ? { indexValue } : {}),
+      ...(declaredOrder !== undefined ? { declaredOrder } : {}),
+    };
+    this.byKey.set(key, s.id);
+    this.byId.set(s.id, shape);
+    this.shapes.push(shape);
+    if (declaredOrder !== undefined) {
+      const candidate = { order: declaredOrder, priority: this.currentDeclaredOrderPriority };
+      this.candidateCount++;
+      this.declaredOrderCandidates.set(s.id, [candidate]);
+      this.declaredOrderPriority.set(s.id, candidate.priority);
+    }
+    this.bumpShapeVersion(s.id);
+    this.revision++;
+    if (s.accessorOrder !== undefined) {
+      this.adoptAccessorOrder(shape, s.accessorOrder.slice());
+    }
+    return true;
+  }
+
   /** Interns a canonical (name-sorted) field list, returning its shapeId.
    * `tuple` shapes (fields "0".."n-1" from a tuple type) intern SEPARATELY
    * from structurally identical numeric-keyed object records: the flag is

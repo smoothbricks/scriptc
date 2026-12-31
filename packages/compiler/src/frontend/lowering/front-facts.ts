@@ -343,6 +343,17 @@ export class FrontDeclIndex {
         const cName = lowerer.classNamer(cls);
         const clsGeneric = (cls.typeParameters?.nodes.length ?? 0) > 0;
         for (const member of cls.members.nodes) {
+          if (clsGeneric && ts.isConstructorDeclaration(member) && member.body !== undefined) {
+            const params = member.parameters.nodes;
+            for (let i = 0; i < params.length; i++) {
+              const p = params[i]!;
+              if (ts.isIdentifier(p.name)) {
+                const pSym = lowerer.checker.getSymbolAtLocation(p.name);
+                if (pSym !== undefined) registerSym(`cgc:${cName}#ctor#p${i}`, pSym, file);
+              }
+            }
+            continue;
+          }
           if (!ts.isMethodDeclaration(member) || member.body === undefined) continue;
           const isGenericMethod = (member.typeParameters?.nodes.length ?? 0) > 0;
           if (!clsGeneric && !isGenericMethod) continue;
@@ -1465,27 +1476,23 @@ export function replayFrontFactsGlobalState(
   allParts: readonly FileParts[],
   dirtyFileSet: ReadonlySet<string>,
   dirtyLeafFiles?: ReadonlySet<string>,
+  outMismatch?: { reason: string },
 ): RuntimeOptionalScanSeed | null {
+  const fail = (why: string): null => {
+    if (outMismatch !== undefined) outMismatch.reason = why;
+    return null;
+  };
   // 1. Replay interned unions & shapes (verifying exact IDs)
   for (const u of snapshot.internedUnions) {
     const id = lowerer.unions.intern(u.arms, u.discriminant);
-    if (id !== u.id) return null;
+    if (id !== u.id) return fail(`union:${u.id}!=${id}`);
   }
   for (const s of snapshot.internedShapes) {
-    const id = lowerer.shapes.intern(
-      s.fields.map((f) => ({ ...f })),
-      s.tuple === true,
-      s.indexValue,
-      s.declaredOrder?.slice(),
-    );
-    if (id !== s.id) return null;
-    if (s.accessorOrder !== undefined) {
-      lowerer.shapes.adoptAccessorOrder(lowerer.shapes.get(id), s.accessorOrder.slice());
-    }
+    if (!lowerer.shapes.replayExactShape(s)) return fail(`shape:${s.id}`);
   }
   // 2. Replay shapeExtensions (from unchanged files; dirty files will re-check theirs)
   for (const ext of snapshot.shapeExtensions) {
-    if (lowerer.shapes.get(ext.shapeId) === undefined) return null;
+    if (lowerer.shapes.get(ext.shapeId) === undefined) return fail(`shapeExt:${ext.shapeId}`);
     lowerer.shapes.extendShape(ext.shapeId, ext.fields);
   }
   // 3. Replay FnSig deltas (for ALL files; dirty files' own sigs will be compared post-scan)

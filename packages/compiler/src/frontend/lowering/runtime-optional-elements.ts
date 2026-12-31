@@ -1241,16 +1241,24 @@ export class ArrayElementStates {
         const known = this.parameterContents.get(parameter) ?? NOTHING;
         const paramDecl = parameter.valueDeclaration;
         if (paramDecl !== undefined) {
-          const siteFile = ts.getSourceFileOfNode(node).fileName;
-          const paramFile = ts.getSourceFileOfNode(paramDecl).fileName;
-          if (siteFile !== paramFile) {
-            const paramKey =
-              this.host.noteCrossFileParamCapture?.(siteFile, paramFile, parameter) ?? null;
-            if (paramKey !== null) {
-              this.crossFileParamTargetFiles.add(paramFile);
-            } else {
-              this.unindexedParamCrossFiles.add(siteFile);
-              this.unindexedParamCrossFiles.add(paramFile);
+          const paramSf = ts.getSourceFileOfNode(paramDecl);
+          const parent = paramDecl.parent;
+          const hasBody =
+            parent !== undefined &&
+            ((ts.isFunctionLikeDeclaration(parent) && parent.body !== undefined) ||
+              ts.isConstructorDeclaration(parent));
+          if (!paramSf.isDeclarationFile && hasBody) {
+            const siteFile = ts.getSourceFileOfNode(node).fileName;
+            const paramFile = paramSf.fileName;
+            if (siteFile !== paramFile) {
+              const paramKey =
+                this.host.noteCrossFileParamCapture?.(siteFile, paramFile, parameter) ?? null;
+              if (paramKey !== null) {
+                this.crossFileParamTargetFiles.add(paramFile);
+              } else {
+                this.unindexedParamCrossFiles.add(siteFile);
+                this.unindexedParamCrossFiles.add(paramFile);
+              }
             }
           }
         }

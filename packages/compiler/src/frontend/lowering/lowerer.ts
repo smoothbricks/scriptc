@@ -20577,6 +20577,7 @@ export class Lowerer {
         ) {
           this.shapes.beginScansCheckpoint();
           this.unions.beginScansCheckpoint();
+          const replayMismatch = { reason: "" };
           const seed = replayFrontFactsGlobalState(
             this,
             prevFrontFacts,
@@ -20584,11 +20585,15 @@ export class Lowerer {
             parts,
             dirtyFileSet,
             dirtyLeafFiles,
+            replayMismatch,
           );
           if (seed === null) {
             restorePreScansState(this, frontPreScans);
             frontStats.mode = "fallback";
-            frontStats.reason = "replay-mismatch";
+            frontStats.reason =
+              replayMismatch.reason !== ""
+                ? `replay-mismatch:${replayMismatch.reason}`
+                : "replay-mismatch";
             runFullScans();
           } else {
             frontSeedForLazy = seed;
