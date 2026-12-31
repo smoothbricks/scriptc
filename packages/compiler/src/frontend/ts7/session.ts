@@ -442,6 +442,7 @@ export class Ts7SessionSnapshot {
       {
         text: (method, payload) => this.session.text(method, payload),
         binary: (method, payload) => this.session.binary(method, payload),
+        binaryRaw: (method, payload) => this.session.binaryRaw(method, payload),
       },
       session.speaksTs71(),
     );

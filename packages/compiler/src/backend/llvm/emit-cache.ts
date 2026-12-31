@@ -291,128 +291,218 @@ class EmitKeyBuilder {
     const o = e.targetOptions;
     const m = e.mod;
     const a = this.analyses;
+    const parts: string[] = [];
+    const pushVal = (k: string, v: string): void => {
+      parts.push(`${k}=${v}`);
+    };
+    const pushBool = (k: string, v: boolean): void => {
+      parts.push(v ? `${k}=1` : `${k}=0`);
+    };
+    const pushStrs = (k: string, xs: readonly string[]): void => {
+      parts.push(`${k}=[${xs.length}:${xs.join(",")}]`);
+    };
+
+    pushVal("v", String(EMIT_CACHE_VERSION));
+    pushVal("compiler", o.emitCacheCompilerDigest ?? "");
+    pushVal("irVersion", String(IR_VERSION));
+    pushVal("irLayout", String(IR_CODEC_LAYOUT));
+    pushVal("targetTriple", e.targetTriple);
+    pushVal("dataLayout", o.dataLayout ?? "");
+    pushVal("pointerBits", String(o.pointerBits ?? 64));
+    pushBool("wasi", e.wasi);
+    pushBool("wasmSimd", e.wasmSimd);
+    pushBool("wasmFreestanding", e.wasmFreestanding);
+    pushBool("wasmBoundsChecks", e.wasmBoundsChecks);
+    pushBool("unwindAbiOpt", o.unwindAbi === true);
+    pushBool("rareExceptions", o.rareExceptions === true);
+    pushBool("lowRegion", o.lowRegion === true);
+    pushVal("targetCpu", e.targetCpu ?? "");
+    pushBool("keepExports", e.keepExports);
+    pushBool("ltoExports", e.ltoExports);
+    pushVal("exportInit", e.exportInit ?? "");
+    pushBool("supportClosure", e.supportClosure);
+    pushBool("omitMain", e.omitMain);
+    pushBool("emitLibraryIdentity", e.emitLibraryIdentity);
+    pushBool("runtimeAbiMarker", e.runtimeAbiMarker);
+    pushBool("objectAudit", o.objectAudit !== false);
+    pushVal("rcMode", a.rcMode ?? "");
+    pushBool("rcHelpersNoinline", a.rcHelpersNoinline);
+    pushBool("sanitizeAttributes", e.sanitizeAttributes);
+    pushBool("detachedExit", e.detachedExit);
+    pushBool("stdoutBuffering", e.stdoutBuffering);
+    pushBool("profileGuided", o.profileGuided === true);
+    pushBool("unboxRecordUnions", o.unboxRecordUnions !== false);
+    pushBool("sourceOrigins", o.sourceOrigins === true);
+    pushVal("artifactOrigins", String(o.artifactOrigins ?? false));
+    pushBool("conversionTrace", e.conversionTrace);
+    pushBool("requireProofs", e.requireProofs);
+    pushStrs("boxedUnions", o.boxedUnions !== undefined ? sortedStrings(o.boxedUnions) : []);
+    if (e.stdlibLibSymbols !== null) {
+      const entries = sortedStringMapEntries(e.stdlibLibSymbols);
+      const flat: string[] = [];
+      for (const [k, v] of entries) flat.push(`${k}=${v}`);
+      pushStrs("stdlibLibSymbols", flat);
+    }
+    if (a.sourcePathMap !== undefined) {
+      const flat: string[] = [];
+      for (const entry of a.sourcePathMap.filePrefixMap) {
+        flat.push(`${entry.folder}->${entry.prefix}`);
+      }
+      pushStrs("sourcePathMap", flat);
+    }
+    pushVal("sourceFile", m.sourceFile);
+    pushVal("entry", m.entry);
+    pushBool("workers", m.workers === true);
+    pushBool("workerThreads", m.workerThreads === true);
+    pushBool("threadInstances", m.threadInstances === true);
+    pushBool("declBoundary", m.declBoundary === true);
+    pushBool("bytesHeadersMutable", m.bytesHeadersMutable === true);
+    pushBool("untypedIntegrity", e.untypedIntegrity);
+    pushBool("nodeIsland", m.nodeIsland !== undefined);
+    if (m.lib !== undefined) {
+      const lib = m.lib;
+      pushVal(
+        "lib.profile",
+        `${lib.profileName}|${lib.prefix}|${lib.initSymbol}|${lib.sinkRegisterSymbol}|${lib.collectSymbol ?? ""}|${lib.resultResetSymbol ?? ""}|${lib.callbackRegisterSymbol ?? ""}`,
+      );
+      if (lib.hostOperations !== undefined) pushStrs("lib.hostOps", lib.hostOperations);
+      if (lib.hostLoop !== undefined) {
+        const hl = lib.hostLoop;
+        pushVal(
+          "lib.hostLoop",
+          `${hl.initSymbol}|${hl.stepSymbol}|${hl.nextDeadlineSymbol}|${hl.pollFdsSymbol}|${hl.waitHandlesSymbol ?? ""}|${hl.shutdownSymbol}|${hl.opResolveSymbol ?? ""}|${hl.opRejectSymbol ?? ""}|${hl.opCancelSymbol ?? ""}`,
+        );
+      }
+      if (lib.identity !== undefined) {
+        pushVal(
+          "lib.id",
+          `${lib.identity.buildIdSymbol}|${lib.identity.abiVersionSymbol}|${lib.identity.buildId}|${lib.identity.abiVersion}`,
+        );
+      }
+      const exps: string[] = [];
+      for (const ex of lib.exports) {
+        exps.push(
+          `${ex.symbol}:${ex.fnName}(${ex.params.join(",")})->${ex.returns}:${ex.async === true ? "1" : "0"}:${ex.inboundBytesTrap ?? ""}:${ex.inboundIntTrap ?? ""}:${ex.inboundCstringTrap ?? ""}`,
+        );
+      }
+      pushStrs("lib.exports", exps);
+      const traps: string[] = [];
+      for (const tr of lib.trapOverlays)
+        traps.push(`${tr.code}:${tr.teaching ?? ""}:${tr.remediation ?? ""}`);
+      pushStrs("lib.traps", traps);
+      if (lib.callbacks !== undefined) {
+        const cbs: string[] = [];
+        for (const cb of lib.callbacks) cbs.push(`${cb.name}:${cb.params.join(",")}:${cb.returns}`);
+        pushStrs("lib.callbacks", cbs);
+      }
+    }
+    pushVal("runtimeFeatures", JSON.stringify(e.runtimeFeatures));
+    pushVal("sizeType", e.sizeType);
+    pushBool("ffiExtendNarrowIntegers", e.ffiExtendNarrowIntegers);
+    pushBool("inlineTrunc", e.inlineTrunc);
+    pushVal("compactRefBase", e.compactRefBase.toString());
+    pushBool("compactRegion", e.compactRegion);
+    pushBool("windowRefs", e.windowRefs);
+    pushBool("executableTls", e.executableTls);
+    pushBool("threadLocalCode", e.threadLocalCode);
+    pushVal("stackGuardTsd", a.stackGuardTsd ?? "");
+    pushBool("stacklessGenerators", a.stacklessGenerators);
+    pushBool("stacklessAsyncAllowed", a.stacklessAsyncAllowed);
+    pushBool("stackTraces", e.stackTraces);
+    pushBool("positionedFrames", e.positionedFrames);
+    pushBool("stackPositions", e.stackPositions);
+    pushBool("abortFrames", e.abortFrames);
+    pushBool("mockTimers", e.mockTimers);
+    pushBool("indirectMayThrow", e.indirectMayThrow);
+    pushBool("liveViewsReadOnly", e.liveViewsReadOnly);
+    pushBool("jsEntries", e.jsEntries);
+    pushBool("ffiHasRetainedCallback", e.ffiHasRetainedCallback);
+    pushBool("ffiHasForeignCallback", e.ffiHasForeignCallback);
+    pushBool("trackParking", this.trackParking);
+    pushStrs("sloppyDynWrites", sortedStrings(e.sloppyDynWrites));
+    pushStrs("sloppyArrayWrites", sortedStrings(e.sloppyArrayWrites));
+    pushStrs("foreignElementKeys", sortedStrings(e.foreignElementKeys));
     const retargeted: string[] = [];
     for (const [key, views] of e.retargetedElements) {
-      retargeted.push(`${key}=${JSON.stringify(views)}`);
+      const vStrs: string[] = [];
+      for (const vw of views) vStrs.push(`${vw.unionId}:${vw.tag}`);
+      retargeted.push(`${key}=${vStrs.join(";")}`);
     }
     retargeted.sort();
-    const basis = JSON.stringify({
-      v: EMIT_CACHE_VERSION,
-      compiler: o.emitCacheCompilerDigest ?? "",
-      irVersion: IR_VERSION,
-      irLayout: IR_CODEC_LAYOUT,
-      // Target / ABI / mode options
-      targetTriple: e.targetTriple,
-      dataLayout: o.dataLayout ?? "",
-      pointerBits: o.pointerBits ?? 64,
-      wasi: e.wasi,
-      wasmSimd: e.wasmSimd,
-      wasmFreestanding: e.wasmFreestanding,
-      wasmBoundsChecks: e.wasmBoundsChecks,
-      unwindAbiOpt: o.unwindAbi === true,
-      rareExceptions: o.rareExceptions === true,
-      lowRegion: o.lowRegion === true,
-      targetCpu: e.targetCpu ?? "",
-      keepExports: e.keepExports,
-      ltoExports: e.ltoExports,
-      exportInit: e.exportInit ?? "",
-      supportClosure: e.supportClosure,
-      omitMain: e.omitMain,
-      emitLibraryIdentity: e.emitLibraryIdentity,
-      runtimeAbiMarker: e.runtimeAbiMarker,
-      objectAudit: o.objectAudit !== false,
-      rcMode: a.rcMode ?? "",
-      rcHelpersNoinline: a.rcHelpersNoinline,
-      sanitizeAttributes: e.sanitizeAttributes,
-      detachedExit: e.detachedExit,
-      stdoutBuffering: e.stdoutBuffering,
-      profileGuided: o.profileGuided === true,
-      unboxRecordUnions: o.unboxRecordUnions !== false,
-      sourceOrigins: o.sourceOrigins === true,
-      artifactOrigins: o.artifactOrigins ?? false,
-      conversionTrace: e.conversionTrace,
-      requireProofs: e.requireProofs,
-      boxedUnions: o.boxedUnions !== undefined ? sortedStrings(o.boxedUnions) : [],
-      stdlibLibSymbols:
-        e.stdlibLibSymbols !== null ? sortedStringMapEntries(e.stdlibLibSymbols) : [],
-      sourcePathMap: a.sourcePathMap ?? null,
-      // Module-wide scalar flags & sets
-      sourceFile: m.sourceFile,
-      entry: m.entry,
-      workers: m.workers === true,
-      workerThreads: m.workerThreads === true,
-      threadInstances: m.threadInstances === true,
-      declBoundary: m.declBoundary === true,
-      bytesHeadersMutable: m.bytesHeadersMutable === true,
-      untypedIntegrity: e.untypedIntegrity,
-      nodeIsland: m.nodeIsland !== undefined,
-      lib: m.lib ?? null,
-      runtimeFeatures: e.runtimeFeatures,
-      sizeType: e.sizeType,
-      ffiExtendNarrowIntegers: e.ffiExtendNarrowIntegers,
-      inlineTrunc: e.inlineTrunc,
-      compactRefBase: e.compactRefBase.toString(),
-      compactRegion: e.compactRegion,
-      windowRefs: e.windowRefs,
-      executableTls: e.executableTls,
-      threadLocalCode: e.threadLocalCode,
-      stackGuardTsd: a.stackGuardTsd ?? "",
-      stacklessGenerators: a.stacklessGenerators,
-      stacklessAsyncAllowed: a.stacklessAsyncAllowed,
-      stackTraces: e.stackTraces,
-      positionedFrames: e.positionedFrames,
-      stackPositions: e.stackPositions,
-      abortFrames: e.abortFrames,
-      mockTimers: e.mockTimers,
-      indirectMayThrow: e.indirectMayThrow,
-      liveViewsReadOnly: e.liveViewsReadOnly,
-      jsEntries: e.jsEntries,
-      ffiHasRetainedCallback: e.ffiHasRetainedCallback,
-      ffiHasForeignCallback: e.ffiHasForeignCallback,
-      trackParking: this.trackParking,
-      sloppyDynWrites: sortedStrings(e.sloppyDynWrites),
-      sloppyArrayWrites: sortedStrings(e.sloppyArrayWrites),
-      foreignElementKeys: sortedStrings(e.foreignElementKeys),
-      retargetedElements: retargeted,
-      forcedCyclicArrayKinds: sortedNumbers(e.forcedCyclicArrayKinds),
-      prototypeOverrideShapes: sortedStrings(e.prototypeOverrideShapes),
-      immortalGlobals: sortedStrings(e.immortalGlobals),
-      programLifetime: sortedStrings(e.programLifetime),
-      exportedFunctions: sortedStrings(e.exportedFunctions),
-      columnLoans: sortedStrings(e.columnLoans),
-      exportIntoFunctions: sortedStrings(e.exportIntoFunctions),
-      errorIntervals: e.errorIntervals,
-      emitterInterval: e.emitterInterval,
-      streamIntervals: e.streamIntervals,
-      mayThrowMethods: sortedStrings(e.mayThrowMethods),
-      recordLinks: m.recordLinks ?? null,
-      ffiImports: m.ffiImports ?? null,
-      writtenSources: m.writtenSources ?? null,
-      jsonHasSourcedStore: a.jsonSourceTaint.hasSourcedStore,
-      publishedContainers:
-        e.publishedTypes === null
-          ? null
-          : {
-              containers: sortedStrings(e.publishedTypes.containers),
-              frozenArrays: sortedStrings(e.publishedTypes.frozenArrays),
-            },
-      arenasGlobal:
-        e.arenas === null
-          ? null
-          : {
-              allClosed: e.arenas.allClosed,
-              shapes: sortedStrings(e.arenas.shapes),
-              classes: sortedStrings(e.arenas.classes),
-            },
-      lentGlobal: {
-        shapes:
-          e.shapeHost.lentShapes !== undefined ? sortedStrings(e.shapeHost.lentShapes) : [],
-        classes:
-          e.shapeHost.lentClasses !== undefined ? sortedStrings(e.shapeHost.lentClasses) : [],
-      },
-      recordViewTargets: a.recordViewTargets !== null ? sortedStrings(a.recordViewTargets) : [],
-    });
-    return blake3Hex(basis);
+    pushStrs("retargetedElements", retargeted);
+    const forcedCyclic = sortedNumbers(e.forcedCyclicArrayKinds).map((n) => String(n));
+    pushStrs("forcedCyclicArrayKinds", forcedCyclic);
+    pushStrs("prototypeOverrideShapes", sortedStrings(e.prototypeOverrideShapes));
+    pushStrs("immortalGlobals", sortedStrings(e.immortalGlobals));
+    pushStrs("programLifetime", sortedStrings(e.programLifetime));
+    pushStrs("exportedFunctions", sortedStrings(e.exportedFunctions));
+    pushStrs("columnLoans", sortedStrings(e.columnLoans));
+    pushStrs("exportIntoFunctions", sortedStrings(e.exportIntoFunctions));
+    const errIvs: string[] = [];
+    for (const iv of e.errorIntervals) errIvs.push(`${iv.kind}:${iv.pre}:${iv.post}:${iv.lib}`);
+    pushStrs("errorIntervals", errIvs);
+    if (e.emitterInterval !== null) {
+      pushVal("emitterInterval", `${e.emitterInterval.pre}:${e.emitterInterval.post}`);
+    }
+    const strIvs: string[] = [];
+    for (const iv of e.streamIntervals) strIvs.push(`${iv.vt}:${iv.pre}:${iv.post}:${iv.lib}`);
+    pushStrs("streamIntervals", strIvs);
+    pushStrs("mayThrowMethods", sortedStrings(e.mayThrowMethods));
+    if (m.recordLinks !== undefined) {
+      const rls: string[] = [];
+      for (const rl of m.recordLinks) rls.push(`${rl.pair}:${rl.from}->${rl.to}:${rl.compose}`);
+      pushStrs("recordLinks", rls);
+    }
+    if (m.ffiImports !== undefined) {
+      const fis: string[] = [];
+      for (const fi of m.ffiImports) {
+        const retDesc =
+          typeof fi.returns === "string"
+            ? fi.returns
+            : `borrowedBytes:${fi.returns.borrowedBytes}`;
+        const pDescs: string[] = [];
+        for (const p of fi.params) {
+          if (typeof p === "string") pDescs.push(p);
+          else if ("context" in p) pDescs.push(`ctx:${p.context}`);
+          else if ("release" in p.callback) pDescs.push(`rel:${p.callback.release}`);
+          else pDescs.push(`cb:${p.callback.id}:${p.callback.returns}`);
+        }
+        fis.push(
+          `${fi.name}=${fi.symbol}|${fi.wasmModule ?? ""}|${fi.library ?? ""}|${fi.callbackOperation ?? ""}|${fi.callbackTarget ?? ""}|(${pDescs.join(",")})->${retDesc}`,
+        );
+      }
+      pushStrs("ffiImports", fis);
+    }
+    if (m.writtenSources !== undefined) {
+      const wss: string[] = [];
+      for (const ws of m.writtenSources) {
+        wss.push(`${ws.file}:${blake3Hex(ws.text)}:${ws.edits.join(",")}`);
+      }
+      pushStrs("writtenSources", wss);
+    }
+    pushBool("jsonHasSourcedStore", a.jsonSourceTaint.hasSourcedStore);
+    if (e.publishedTypes !== null) {
+      pushStrs("pubContainers", sortedStrings(e.publishedTypes.containers));
+      pushStrs("pubFrozenArrays", sortedStrings(e.publishedTypes.frozenArrays));
+    }
+    if (e.arenas !== null) {
+      pushBool("arenasAllClosed", e.arenas.allClosed);
+      pushStrs("arenasShapes", sortedStrings(e.arenas.shapes));
+      pushStrs("arenasClasses", sortedStrings(e.arenas.classes));
+    }
+    pushStrs(
+      "lentShapes",
+      e.shapeHost.lentShapes !== undefined ? sortedStrings(e.shapeHost.lentShapes) : [],
+    );
+    pushStrs(
+      "lentClasses",
+      e.shapeHost.lentClasses !== undefined ? sortedStrings(e.shapeHost.lentClasses) : [],
+    );
+    pushStrs(
+      "recordViewTargets",
+      a.recordViewTargets !== null ? sortedStrings(a.recordViewTargets) : [],
+    );
+    return blake3Hex(parts.join("\0"));
   }
 
   private functionDigestOf(fn: IrFunction): string | null {
