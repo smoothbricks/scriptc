@@ -467,7 +467,8 @@ function matchVersion(
   // double arithmetic exact.
   const shapes = new Map<IrExpr, Affine | null>();
   const affine = (e: IrExpr): Affine | null => {
-    if (shapes.has(e)) return shapes.get(e)!;
+    const cached = shapes.get(e);
+    if (cached !== undefined) return cached;
     const result = affineShape(e);
     shapes.set(e, result);
     return result;

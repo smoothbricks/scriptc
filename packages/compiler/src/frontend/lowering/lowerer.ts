@@ -16816,16 +16816,18 @@ export class Lowerer {
           hasAliases || !ts.isIdentifier(recv) || readerGlobals.has(recv.text);
         if (recvCouldBeReaderGlobal) {
           const global = stdlibGlobalNameOf(this, callee.expression);
-          if (global !== null && readerGlobals.has(global)) {
-            const members = readerGlobals.get(global)!;
-            if (members !== null && !members.has(member)) return false;
-            if (global !== "JSON") return true;
-            const replacer = node.arguments.nodes[1];
-            return (
-              replacer === undefined ||
-              ts.isArrayLiteralExpression(withoutParenthesesAssertionsNonNull(replacer)) ||
-              withoutParenthesesAssertionsNonNull(replacer).kind === ts.SyntaxKind.NullKeyword
-            );
+          if (global !== null) {
+            const members = readerGlobals.get(global);
+            if (members !== undefined) {
+              if (members !== null && !members.has(member)) return false;
+              if (global !== "JSON") return true;
+              const replacer = node.arguments.nodes[1];
+              return (
+                replacer === undefined ||
+                ts.isArrayLiteralExpression(withoutParenthesesAssertionsNonNull(replacer)) ||
+                withoutParenthesesAssertionsNonNull(replacer).kind === ts.SyntaxKind.NullKeyword
+              );
+            }
           }
         }
         if (!utilReaders.has(member)) return false;

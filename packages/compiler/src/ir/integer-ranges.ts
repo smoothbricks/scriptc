@@ -1794,7 +1794,8 @@ export function analyzeLoopSubtreeRanges(
   const resolving = new Set<string>();
   let left = budget;
   const rangeOf = (e: IrExpr): IntegerRange | null => {
-    if (memo.has(e)) return memo.get(e)!;
+    const cached = memo.get(e);
+    if (cached !== undefined) return cached;
     if (left <= 0) return null;
     left--;
     let result: IntegerRange | null = null;

@@ -1196,7 +1196,8 @@ export function planStaticObjectRewrites(
   // run the reading file's code before the module finished).
   const exportLiterals = new Map<ts.SourceFile, ts.ObjectLiteralExpression | null>();
   const exportLiteralOf = (sf: ts.SourceFile): ts.ObjectLiteralExpression | null => {
-    if (exportLiterals.has(sf)) return exportLiterals.get(sf)!;
+    const cached = exportLiterals.get(sf);
+    if (cached !== undefined) return cached;
     let found: ts.ObjectLiteralExpression | null = null;
     for (const st of sf.statements.nodes) {
       if (!ts.isExpressionStatement(st) || !ts.isBinaryExpression(st.expression)) continue;
