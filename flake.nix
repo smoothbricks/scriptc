@@ -478,23 +478,44 @@
         fileset = runtimeFileset;
       };
 
+      compilerBundledPackages = [
+        "cli"
+        "compiler"
+        "experimental"
+        "node"
+        "runtime"
+        "threads"
+        "types"
+        meta.llvmPkg
+      ] ++ hostRuntimePackNames;
+
+      scriptcCompilerNodeModulesSrc = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [
+          pnpmManifestFileset
+          ./scripts/materialize-node-types.mjs
+        ];
+      };
+
       scriptcCompilerSrc = lib.fileset.toSource {
         root = ./.;
         fileset =
-          lib.fileset.difference (lib.fileset.unions [
-            pnpmManifestFileset
+          lib.fileset.difference (lib.fileset.unions ([
+            ./package.json
+            ./pnpm-workspace.yaml
             ./LICENSE
-            ./scripts/materialize-node-types.mjs
             ./scripts/build-native-cli.mts
             ./scripts/build-native-cli-profile.mjs
             ./scripts/native-cli-assets.mts
             ./scripts/native-cli-bundle.mjs
             ./tsconfig.base.json
-            ./packages
-          ])
+          ] ++ map (pkg: ./packages + "/${pkg}") compilerBundledPackages))
           (lib.fileset.unions [
             embedOverlayFileset
             runtimeFileset
+            ./packages/cli/test
+            ./packages/compiler/test
+            ./packages/runtime/test
           ]);
       };
 
@@ -513,11 +534,13 @@
         else if pkgName == "runtime-darwin-x64" then "macos-x64"
         else lib.removePrefix "runtime-" pkgName;
 
-      # 3a. Compiler JS build independent of packages/runtime/{src,vendor} and runtimePacks.
-      scriptcCompilerJs = pkgs.stdenvNoCC.mkDerivation {
-        pname = "scriptc-compiler-js";
+      # 3a-0. Lockfile-keyed workspace node_modules: runs pnpmConfigHook, Linux
+      #       autoPatchelfHook, and materialize-node-types.mjs once per lockfile/manifest
+      #       change, never invalidating on .ts edits.
+      scriptcCompilerNodeModules = pkgs.stdenvNoCC.mkDerivation {
+        pname = "scriptc-compiler-node-modules";
         version = scriptcVersion;
-        src = scriptcCompilerSrc;
+        src = scriptcCompilerNodeModulesSrc;
 
         inherit pnpmDeps;
         pnpmWorkspaces = ["./packages/*"];
@@ -543,11 +566,155 @@
         buildPhase = ''
           runHook preBuild
 
-          ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-            autoPatchelf node_modules
-          ''}
+          # Materialize @types/node/index.d.ts while node_modules is writable so tsc-ts
+          # resolves its sibling /// <reference path> declarations cleanly from the
+          # read-only Nix store without mutating node_modules on every .ts build.
+          node scripts/materialize-node-types.mjs
 
-          pnpm -r --filter "./packages/*" run build
+          runHook postBuild
+        '';
+
+        installPhase = ''
+          runHook preInstall
+
+          mkdir -p "$out"
+          mv node_modules "$out/node_modules"
+          mv packages "$out/packages"
+
+          runHook postInstall
+        '';
+      };
+
+      # 3a. Compiler JS build independent of packages/runtime/{src,vendor}, runtimePacks,
+      #     and lockfile-keyed node_modules (symlinks scriptcCompilerNodeModules and runs
+      #     tsc-ts directly on packages/compiler + packages/cli).
+      scriptcCompilerJs = pkgs.stdenvNoCC.mkDerivation {
+        pname = "scriptc-compiler-js";
+        version = scriptcVersion;
+        src = scriptcCompilerSrc;
+
+        dontConfigure = true;
+        # All native binaries and .bin shims live in scriptcCompilerNodeModules and llvmHelper
+        # (which already ran fixupPhase / autoPatchelfHook); skipping fixup avoids re-scanning
+        # thousands of emitted .js/.d.ts/.map files on every .ts edit.
+        dontFixup = true;
+
+        nativeBuildInputs = [
+          node
+        ];
+
+        buildPhase = ''
+          runHook preBuild
+
+          # Wire a shallow symlink view of scriptcCompilerNodeModules into the build tree
+          # while keeping workspace @scriptc/* and scriptc links pointing at this tree's packages/.
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import path from "node:path";
+
+            const [nmRoot, destRoot] = process.argv.slice(1);
+            const nmTop = path.join(nmRoot, "node_modules");
+            const dstTop = path.join(destRoot, "node_modules");
+            fs.mkdirSync(path.join(dstTop, "@scriptc"), { recursive: true });
+            fs.mkdirSync(path.join(dstTop, ".pnpm", "node_modules", "@scriptc"), { recursive: true });
+
+            for (const name of fs.readdirSync(nmTop)) {
+              if (name === ".pnpm" || name === "@scriptc" || name === ".cache" || name === ".pnpm-task-run-state-v1") {
+                continue;
+              }
+              fs.symlinkSync(path.join(nmTop, name), path.join(dstTop, name));
+            }
+
+            const nmScoped = path.join(nmTop, "@scriptc");
+            if (fs.existsSync(nmScoped)) {
+              const dstDir = path.join(dstTop, "@scriptc");
+              for (const name of fs.readdirSync(nmScoped)) {
+                const srcEntry = path.join(nmScoped, name);
+                if (fs.lstatSync(srcEntry).isSymbolicLink()) {
+                  const target = fs.readlinkSync(srcEntry);
+                  if (fs.existsSync(path.resolve(dstDir, target))) {
+                    fs.symlinkSync(target, path.join(dstDir, name));
+                  }
+                } else {
+                  fs.symlinkSync(srcEntry, path.join(dstDir, name));
+                }
+              }
+            }
+
+            const nmPnpm = path.join(nmTop, ".pnpm");
+            for (const name of fs.readdirSync(nmPnpm)) {
+              if (name === "node_modules") continue;
+              fs.symlinkSync(path.join(nmPnpm, name), path.join(dstTop, ".pnpm", name));
+            }
+
+            const nmHoisted = path.join(nmPnpm, "node_modules");
+            const dstHoisted = path.join(dstTop, ".pnpm", "node_modules");
+            if (fs.existsSync(nmHoisted)) {
+              for (const name of fs.readdirSync(nmHoisted)) {
+                if (name === "@scriptc") continue;
+                const srcEntry = path.join(nmHoisted, name);
+                if (name === "scriptc" && fs.lstatSync(srcEntry).isSymbolicLink()) {
+                  const target = fs.readlinkSync(srcEntry);
+                  if (fs.existsSync(path.resolve(dstHoisted, target))) {
+                    fs.symlinkSync(target, path.join(dstHoisted, name));
+                  }
+                  continue;
+                }
+                fs.symlinkSync(srcEntry, path.join(dstHoisted, name));
+              }
+              const nmHoistedScoped = path.join(nmHoisted, "@scriptc");
+              const dstHoistedScoped = path.join(dstHoisted, "@scriptc");
+              if (fs.existsSync(nmHoistedScoped)) {
+                for (const name of fs.readdirSync(nmHoistedScoped)) {
+                  const srcEntry = path.join(nmHoistedScoped, name);
+                  if (fs.lstatSync(srcEntry).isSymbolicLink()) {
+                    const target = fs.readlinkSync(srcEntry);
+                    if (fs.existsSync(path.resolve(dstHoistedScoped, target))) {
+                      fs.symlinkSync(target, path.join(dstHoistedScoped, name));
+                    }
+                  } else {
+                    fs.symlinkSync(srcEntry, path.join(dstHoistedScoped, name));
+                  }
+                }
+              }
+            }
+
+            function mirrorPkgNodeModules(srcDir, dstDir) {
+              fs.mkdirSync(dstDir, { recursive: true });
+              for (const name of fs.readdirSync(srcDir)) {
+                const srcEntry = path.join(srcDir, name);
+                const dstEntry = path.join(dstDir, name);
+                const st = fs.lstatSync(srcEntry);
+                if (st.isSymbolicLink()) {
+                  const target = fs.readlinkSync(srcEntry);
+                  if (fs.existsSync(path.resolve(dstDir, target))) {
+                    fs.symlinkSync(target, dstEntry);
+                  }
+                } else if (st.isDirectory()) {
+                  if (name === ".bin") {
+                    fs.cpSync(srcEntry, dstEntry, { recursive: true });
+                  } else {
+                    mirrorPkgNodeModules(srcEntry, dstEntry);
+                  }
+                } else {
+                  fs.symlinkSync(srcEntry, dstEntry);
+                }
+              }
+            }
+
+            const nmPkgs = path.join(nmRoot, "packages");
+            if (fs.existsSync(nmPkgs)) {
+              for (const pkg of fs.readdirSync(nmPkgs)) {
+                const srcPkgNm = path.join(nmPkgs, pkg, "node_modules");
+                const dstPkgDir = path.join(destRoot, "packages", pkg);
+                if (!fs.existsSync(srcPkgNm) || !fs.existsSync(dstPkgDir)) continue;
+                mirrorPkgNodeModules(srcPkgNm, path.join(dstPkgDir, "node_modules"));
+              }
+            }
+          ' "${scriptcCompilerNodeModules}" "$PWD"
+
+          (cd packages/compiler && node node_modules/tsc-ts/bin/tsc-ts.js -p tsconfig.json --incremental false)
+          (cd packages/cli && node node_modules/tsc-ts/bin/tsc-ts.js -p tsconfig.json --incremental false)
 
           runHook postBuild
         '';
@@ -558,33 +725,21 @@
           local dest="$out/libexec/scriptc"
           mkdir -p "$dest/packages" "$dest/scripts"
 
-          cp package.json pnpm-workspace.yaml LICENSE tsconfig.base.json "$dest/"
-          cp -R node_modules "$dest/node_modules"
-          cp scripts/build-native-cli.mts \
+          mv package.json pnpm-workspace.yaml LICENSE tsconfig.base.json "$dest/"
+          mv node_modules "$dest/node_modules"
+          mv scripts/build-native-cli.mts \
             scripts/build-native-cli-profile.mjs \
             scripts/native-cli-assets.mts \
             scripts/native-cli-bundle.mjs \
             "$dest/scripts/"
 
-          for pkg in \
-            cli \
-            compiler \
-            experimental \
-            node \
-            runtime \
-            threads \
-            types \
-            ${meta.llvmPkg} \
-            ${lib.concatStringsSep " " hostRuntimePackNames}; do
-            cp -R "packages/$pkg" "$dest/packages/$pkg"
+          for pkg in ${lib.concatStringsSep " " compilerBundledPackages}; do
+            mv "packages/$pkg" "$dest/packages/$pkg"
           done
 
           # Wire the Nix-built LLVM helper into its workspace package.
           rm -rf "$dest/packages/${meta.llvmPkg}/bin"
           ln -s "${llvmHelper}/bin" "$dest/packages/${meta.llvmPkg}/bin"
-
-          # Remove pnpm workspace symlinks pointing to non-bundled optional platform packages.
-          find "$dest" -type l ! -exec test -e {} \; -delete
 
           runHook postInstall
         '';
@@ -1510,6 +1665,7 @@
     in ({
         inherit scriptc;
         default = scriptc;
+        scriptc-compiler-node-modules = scriptcCompilerNodeModules;
         scriptc-compiler-js = scriptcCompilerJs;
         scriptc-js = scriptcJs;
         scriptc-seed = scriptcSeed;
