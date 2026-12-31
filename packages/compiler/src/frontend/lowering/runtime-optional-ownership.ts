@@ -105,11 +105,25 @@ export class ArrayOwnership {
    * a for-in loop. */
   private readonly reflected: ts.Expression[] = [];
   private readonly ownedRoots = new Map<ts.Symbol, boolean>();
+  /** Files declaring private/protected array fields that were queried by ArrayOwnership. */
+  private readonly queriedPrivateFieldFiles = new Set<string>();
+  /** Files declaring private/protected array fields proven owned. */
+  private readonly ownedPrivateFiles = new Set<string>();
 
   constructor(
     private readonly files: readonly ts.SourceFile[],
     private readonly host: OwnershipHost,
   ) {}
+
+  /** Files declaring private/protected array fields proven owned by ArrayOwnership. */
+  ownedPrivateFieldFiles(): Set<string> {
+    return new Set(this.ownedPrivateFiles);
+  }
+
+  /** Whether ArrayOwnership queried any private/protected array field in this scan. */
+  hasQueriedPrivateField(): boolean {
+    return this.queriedPrivateFieldFiles.size > 0;
+  }
 
   /** The owning slot `node` reads, when it directly references one. */
   ownerOf(node: ts.Expression): ts.Symbol | null {
@@ -188,10 +202,16 @@ export class ArrayOwnership {
   }
 
   private owned(root: Root): boolean {
+    if (root.field !== null) {
+      this.queriedPrivateFieldFiles.add(ts.getSourceFileOfNode(root.field).fileName);
+    }
     const cached = this.ownedRoots.get(root.symbol);
     if (cached !== undefined) return cached;
     const result = this.computeOwned(root);
     this.ownedRoots.set(root.symbol, result);
+    if (result && root.field !== null) {
+      this.ownedPrivateFiles.add(ts.getSourceFileOfNode(root.field).fileName);
+    }
     return result;
   }
 

@@ -440,6 +440,9 @@ export interface WaveReuse {
     pending: Readonly<Record<string, readonly string[]>>,
     unit: RecordedUnit,
   ): void;
+  /** Optional hook run right before lowering a unit that missed reuse (used by
+   * front-facts-v1 to lazily scan an unchanged file before `recordUnit` runs). */
+  beforeLower?(name: string): boolean;
   /** Notes the record a unit lowered to, with the files its binary
    * function names (RecordedUnit.files), or the stored record it applied
    * (`files` null). */
@@ -692,6 +695,7 @@ export function lowerWaveRecorded(
       for (const reason of reasons)
         stats.reasons[`stored:${reason}`] = (stats.reasons[`stored:${reason}`] ?? 0) + 1;
     }
+    if (reuse?.beforeLower?.(name) === true) contents.extendTaken();
     started = performance.now();
     const unit = recordUnit(host, name, contents.take());
     stats.recordMs += performance.now() - started;

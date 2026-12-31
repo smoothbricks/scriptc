@@ -11,12 +11,17 @@ export function reassignedBindings(
   files: readonly ts.SourceFile[],
   symbolOf: (node: ts.Node) => ts.Symbol | null,
   isJavaScript: (file: ts.SourceFile) => boolean,
+  onReassign?: (file: string, symbol: ts.Symbol) => void,
 ): Set<ts.Symbol> {
   const reassigned = new Set<ts.Symbol>();
   const initialized = new Set<ts.Symbol>();
+  let currentFile = "";
   const mark = (node: ts.Node): void => {
     const symbol = symbolOf(node);
-    if (symbol) reassigned.add(symbol);
+    if (symbol) {
+      reassigned.add(symbol);
+      if (onReassign !== undefined) onReassign(currentFile, symbol);
+    }
   };
   const markTarget = (target: ts.Expression): void => {
     const e = withoutParenthesesTypeWrappers(target);
@@ -30,6 +35,7 @@ export function reassignedBindings(
     }
   };
   for (const file of files) {
+    currentFile = file.fileName;
     const js = isJavaScript(file);
     ts.walkPreorder(file, (node) => {
       if (ts.isBinaryExpression(node)) {

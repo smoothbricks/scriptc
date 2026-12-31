@@ -1,0 +1,665 @@
+import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, test } from "vitest";
+import { compile } from "../src/index.js";
+import {
+  decodeFrontFacts,
+  encodeFrontFacts,
+  type FrontFactsSnapshot,
+  type FrontFactsStats,
+} from "../src/frontend/lowering/front-facts.js";
+import { BOOL, F64, STRING, UNDEFINED_T } from "../src/ir/ir.js";
+
+const ENV_VARS = [
+  "SCRIPTC_CACHE_DIR",
+  "SCRIPTC_INCR_LOWERING",
+  "SCRIPTC_INCR_VERIFY",
+  "SCRIPTC_FRONT_FACTS_DUMP",
+];
+
+afterEach(() => {
+  for (const name of ENV_VARS) delete process.env[name];
+});
+
+class FrontFactsWorkspace {
+  private builds = 0;
+  lastStats: FrontFactsStats | null = null;
+  lastVerifyStats: FrontFactsStats | null = null;
+
+  constructor(readonly dir: string) {}
+
+  static async create(files: Record<string, string>): Promise<FrontFactsWorkspace> {
+    const ws = new FrontFactsWorkspace(await mkdtemp(join(tmpdir(), "scriptc-front-facts-")));
+    for (const [name, text] of Object.entries(files)) await ws.write(name, text);
+    return ws;
+  }
+
+  write(name: string, text: string): Promise<void> {
+    return writeFile(join(this.dir, name), text);
+  }
+
+  remove(name: string): Promise<void> {
+    return unlink(join(this.dir, name));
+  }
+
+  async edit(name: string, from: string, to: string): Promise<void> {
+    const text = await readFile(join(this.dir, name), "utf8");
+    expect(text, `${name} contains ${from}`).toContain(from);
+    await this.write(name, text.replace(from, to));
+  }
+
+  private async runCompile(
+    label: string,
+    reuse: boolean,
+    verify = false,
+  ): Promise<{ ir: string; stats: FrontFactsStats | null }> {
+    for (const name of ENV_VARS) delete process.env[name];
+    const dumpPath = join(this.dir, `${label}.front-facts.json`);
+    if (reuse) {
+      process.env["SCRIPTC_CACHE_DIR"] = join(this.dir, "cache");
+      process.env["SCRIPTC_INCR_LOWERING"] = "1";
+      process.env["SCRIPTC_FRONT_FACTS_DUMP"] = dumpPath;
+      if (verify) process.env["SCRIPTC_INCR_VERIFY"] = "1";
+    } else {
+      process.env["SCRIPTC_INCR_LOWERING"] = "0";
+    }
+    const outPath = join(this.dir, `${label}.ir.json`);
+    const result = await compile(join(this.dir, "main.ts"), {
+      outDir: join(this.dir, "out"),
+      outPath,
+      outputKind: "ir",
+    });
+    if (!result.ok) {
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    let stats: FrontFactsStats | null = null;
+    if (reuse) {
+      try {
+        stats = JSON.parse(await readFile(dumpPath, "utf8")) as FrontFactsStats;
+      } catch {
+        stats = null;
+      }
+    }
+    return { ir: await readFile(outPath, "utf8"), stats };
+  }
+
+  /** Builds with reuse, compares IR bit-for-bit against a plain build
+   * (`SCRIPTC_INCR_LOWERING=0`), and runs a `SCRIPTC_INCR_VERIFY=1` build
+   * asserting exact parity of both front-facts and lowered units. */
+  async buildAndVerify(): Promise<{ stats: FrontFactsStats | null; verifyStats: FrontFactsStats | null }> {
+    const label = `b${this.builds++}`;
+    const reused = await this.runCompile(label, true, false);
+    const plain = await this.runCompile(`${label}-plain`, false, false);
+    expect(reused.ir).toBe(plain.ir);
+    const verified = await this.runCompile(`${label}-verify`, true, true);
+    expect(verified.ir).toBe(reused.ir);
+    this.lastStats = reused.stats;
+    this.lastVerifyStats = verified.stats;
+    return { stats: reused.stats, verifyStats: verified.stats };
+  }
+
+  /** Runs a single reuse build (used to warm up non-eager cache without
+   * rewriting the snapshot via verify before inspecting the next edit). */
+  async buildReuseOnly(verify = false): Promise<FrontFactsStats | null> {
+    const label = `r${this.builds++}`;
+    const res = await this.runCompile(label, true, verify);
+    this.lastStats = res.stats;
+    return res.stats;
+  }
+
+  async checkPlainParity(reusedIr: string, label: string): Promise<void> {
+    const plain = await this.runCompile(`${label}-plain`, false, false);
+    expect(reusedIr).toBe(plain.ir);
+  }
+
+  async buildInspectAndVerify(): Promise<{
+    stats: FrontFactsStats;
+    verifyStats: FrontFactsStats;
+  }> {
+    const label = `iv${this.builds++}`;
+    // Run verify FIRST on the pre-edit snapshot? No: run verify on a fresh
+    // check? Actually, if we run verify FIRST, verify runs scoped-dirty against
+    // the pre-edit snapshot AND checks parity against full scans! Then run
+    // the normal reuse build against the cache? Wait: verify overwrites the
+    // snapshot with the new textDigest, so the normal build would see 0 dirty
+    // files. Instead, test normal reuse build (asserting scoped stats + plain
+    // IR parity), and test verify in its own edit step or before overwriting!
+    const reused = await this.runCompile(label, true, false);
+    const plain = await this.runCompile(`${label}-plain`, false, false);
+    expect(reused.ir).toBe(plain.ir);
+    expect(reused.stats).not.toBeNull();
+    const verified = await this.runCompile(`${label}-verify`, true, true);
+    expect(verified.ir).toBe(reused.ir);
+    expect(verified.stats).not.toBeNull();
+    return { stats: reused.stats!, verifyStats: verified.stats! };
+  }
+
+  dispose(): Promise<void> {
+    return rm(this.dir, { recursive: true, force: true });
+  }
+}
+
+test("front-facts-v1 binary codec round-trips every section faithfully", () => {
+  const sample: FrontFactsSnapshot = {
+    preHeaderDigest: "a".repeat(64),
+    postHeaderDigest: "b".repeat(64),
+    hasUnitRecords: true,
+    internedUnions: [
+      {
+        id: "u_test_1",
+        arms: [F64, UNDEFINED_T],
+        discriminant: {
+          field: "kind",
+          cases: [
+            { tag: 0, values: ["num", 1, true] },
+            { tag: 1, values: ["none", false] },
+          ],
+        },
+      },
+    ],
+    internedShapes: [
+      {
+        id: "r_test_1",
+        fields: [
+          { name: "a", type: F64 },
+          { name: "b", type: STRING, optional: true },
+        ],
+        indexValue: BOOL,
+        declaredOrder: ["b", "a"],
+        accessorOrder: ["b", "a"],
+      },
+    ],
+    shapeExtensions: [
+      {
+        shapeId: "r_test_1",
+        fields: [{ name: "tag", type: { kind: "union", unionId: "u_test_1" } }],
+        files: ["/app/a.ts"],
+      },
+    ],
+    fnSigDeltas: [
+      {
+        name: "%a.foo",
+        file: "/app/a.ts",
+        params: [{ index: 0, type: { kind: "union", unionId: "u_test_1" } }],
+        returnType: { kind: "union", unionId: "u_test_1" },
+      },
+    ],
+    methodSigDeltas: [
+      {
+        className: "Box",
+        file: "/app/b.ts",
+        isStatic: false,
+        methodName: "get",
+        params: [],
+        ret: { kind: "union", unionId: "u_test_1" },
+      },
+    ],
+    staticFieldDeltas: [
+      {
+        className: "Box",
+        file: "/app/b.ts",
+        fieldName: "last",
+        globalId: "%g.Box.last",
+        type: { kind: "union", unionId: "u_test_1" },
+        runtimeOptional: true,
+      },
+    ],
+    globalDeltas: [
+      {
+        id: "%g.x",
+        file: "/app/a.ts",
+        type: { kind: "union", unionId: "u_test_1" },
+        isRuntimeOptional: true,
+        tdzCleared: true,
+      },
+    ],
+    witnesses: {
+      runtimeOptionalGlobalBindings: [
+        { declKey: "g:%g.x", file: "/app/a.ts", type: { kind: "union", unionId: "u_test_1" } },
+      ],
+      runtimeOptionalAssignedGlobals: [{ declKey: "g:%g.x", file: "/app/a.ts" }],
+      runtimeOptionalGenericReturnKeys: [{ declKey: "gfn:%a.id", file: "/app/a.ts" }],
+      runtimeOptionalRecordsKeptKeys: [{ declKey: "g:%g.r", file: "/app/a.ts" }],
+      dateJsonGlobalKeys: [{ declKey: "g:%g.d", file: "/app/a.ts" }],
+      runtimeOptionalFuncReturnKeys: [
+        { declKey: "vinit:%g.f", file: "/app/a.ts", type: F64 },
+      ],
+      earlyReadGlobalKeys: [{ declKey: "g:%g.e", file: "/app/a.ts" }],
+      storedBeforeReadGlobalKeys: [{ declKey: "g:%g.s", file: "/app/a.ts" }],
+      forwardStoredGlobalKeys: [{ declKey: "g:%g.fw", file: "/app/a.ts" }],
+      optionalReturnFnKeys: [{ declKey: "fn:%a.foo", file: "/app/a.ts" }],
+      arithmeticReturnFnKeys: [{ declKey: "fn:%a.add", file: "/app/a.ts", type: F64 }],
+      returnFieldFnKeys: [{ declKey: "fn:%a.mk", file: "/app/a.ts", fields: ["x"] }],
+      optionalParamFnKeys: [{ declKey: "fn:%a.foo", file: "/app/a.ts", indices: [0, 2] }],
+      optionalFieldGlobalKeys: [{ declKey: "g:%g.rec", file: "/app/a.ts", fields: ["k"] }],
+      dynamicObjectEntryGlobalKeys: [{ declKey: "g:%g.row", file: "/app/a.ts" }],
+      reassignedModuleKeys: [{ declKey: "g:%g.x", file: "/app/a.ts" }],
+    },
+    elementStates: {
+      undefinedKeys: ["f64"],
+      holeyKeys: ["string"],
+      anyUndefined: false,
+      anyHoley: false,
+      viewHoles: false,
+      viewValues: false,
+      viewKeys: ["f64", "string"],
+      factOwners: [{ fact: "u:f64", files: ["/app/a.ts"] }],
+      crossFileParamFiles: [],
+    },
+    optionalElementKeys: ["f64"],
+    foreignElementKeys: [],
+    genericBuilderDeclKeys: ["gfn:%a.copy"],
+    nanCodedCrossFiles: [],
+    recordFlowCrossFiles: [],
+    ownedPrivateFieldFiles: [],
+    hasAnyOwnedPrivateField: false,
+    files: [
+      {
+        path: "/app/a.ts",
+        textDigest: "1".repeat(64),
+        surfaceDigest: "2".repeat(64),
+        ownershipExposureDigest: "",
+        regexCaptureExportDigest: "",
+        outboundCrossFileDigest: "",
+        ownPostScanDigest: "3".repeat(64),
+      },
+    ],
+  };
+
+  const encoded = encodeFrontFacts(sample);
+  const decoded = decodeFrontFacts(encoded);
+  expect(decoded).toEqual(sample);
+  // Corrupt / wrong magic returns null cleanly
+  expect(decodeFrontFacts(new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]))).toBeNull();
+  expect(decodeFrontFacts(null)).toBeNull();
+});
+
+test("1-file body edit hits front-facts-v1 scoped path, skips unchanged files, and passes SCRIPTC_INCR_VERIFY=1", async () => {
+  const ws = await FrontFactsWorkspace.create({
+    "math.ts": [
+      "export function square(n: number): number {",
+      "  return n * n;",
+      "}",
+      "export function sumArray(xs: number[]): number {",
+      "  let total = 0;",
+      "  for (const x of xs) total += x;",
+      "  return total;",
+      "}",
+      "",
+    ].join("\n"),
+    "fmt.ts": [
+      "export function tag(label: string, n: number): string {",
+      "  return `${label}=${n}`;",
+      "}",
+      "",
+    ].join("\n"),
+    "util.ts": [
+      "export function firstOrZero(xs: number[]): number {",
+      "  const v = xs[0];",
+      "  return v !== undefined ? v : 0;",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { square, sumArray } from "./math.js";',
+      'import { tag } from "./fmt.js";',
+      'import { firstOrZero } from "./util.js";',
+      "function run(): string {",
+      "  const a = square(4);",
+      "  const b = sumArray([1, 2, 3]);",
+      "  const c = firstOrZero([10, 20]);",
+      '  return tag("res", a + b + c);',
+      "}",
+      "console.log(run());",
+      "",
+    ].join("\n"),
+  });
+  try {
+    // Non-eager CLI store: build 0 writes declaration tables, build 1 records units.
+    await ws.buildReuseOnly();
+    await ws.buildReuseOnly();
+
+    // 0-file warm rebuild hits noop mode (0 files prefetched, 0 files scanned).
+    const noopStats = await ws.buildReuseOnly();
+    expect(noopStats?.mode).toBe("noop");
+    expect(noopStats?.prefetchedSymbolFiles).toBe(0);
+    expect(noopStats?.scannedFiles).toBe(0);
+
+    // 1-file body edit in main.ts (leaf file): skips prefetch & scans on 3 unchanged files!
+    await ws.edit("main.ts", "const a = square(4);", "const a = square(5);");
+    const editRes = await ws.buildInspectAndVerify();
+    expect(editRes.stats.mode).toBe("scoped");
+    expect(editRes.stats.dirtyFiles).toBe(1);
+    expect(editRes.stats.prefetchedSymbolFiles).toBe(1);
+    expect(editRes.stats.scannedFiles).toBe(1);
+    expect(editRes.stats.lazyScannedFiles).toBe(0);
+
+    // Now test SCRIPTC_INCR_VERIFY=1 directly ON a dirty 1-file edit (exercises the oracle!).
+    await ws.edit("main.ts", "const a = square(5);", "const a = square(6);");
+    const verifyOnDirty = await ws.buildReuseOnly(true);
+    expect(verifyOnDirty?.mode).toBe("scoped");
+    expect(verifyOnDirty?.verified).toBe(true);
+    expect(verifyOnDirty?.dirtyFiles).toBe(1);
+  } finally {
+    await ws.dispose();
+  }
+});
+
+test("1-file edit in an imported module lazily scans the unchanged importer that misses unit-reuse", async () => {
+  const ws = await FrontFactsWorkspace.create({
+    "leaf.ts": [
+      "export function compute(x: number): number {",
+      "  return x + 1;",
+      "}",
+      "",
+    ].join("\n"),
+    "consumer.ts": [
+      'import { compute } from "./leaf.js";',
+      "export function sumComputed(xs: number[]): number {",
+      "  let acc = 0;",
+      "  for (const x of xs) acc += compute(x);",
+      "  const mapped = xs.map((v) => compute(v));",
+      "  for (const m of mapped) acc += m;",
+      "  return acc;",
+      "}",
+      "",
+    ].join("\n"),
+    "unrelated.ts": [
+      "export function untouched(s: string): string {",
+      "  return s.toUpperCase();",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { sumComputed } from "./consumer.js";',
+      'import { untouched } from "./unrelated.js";',
+      'console.log(sumComputed([1, 2, 3]), untouched("ok"));',
+      "",
+    ].join("\n"),
+  });
+  try {
+    await ws.buildReuseOnly();
+    await ws.buildReuseOnly();
+
+    // Edit leaf.ts body: consumer.ts imports compute, so consumer.ts misses unit-reuse
+    // and MUST be lazily scanned so its for-of/map present-element proofs match full scans!
+    await ws.edit("leaf.ts", "return x + 1;", "return x + 2;");
+    const res = await ws.buildInspectAndVerify();
+    expect(res.stats.mode).toBe("scoped");
+    expect(res.stats.dirtyFiles).toBe(1);
+    expect(res.stats.lazyScannedFiles).toBeGreaterThanOrEqual(1);
+    // unrelated.ts was NOT scanned!
+    expect(res.stats.scannedFiles).toBeLessThan(res.stats.totalFiles);
+
+    // Also run verify oracle directly on a dirty edit of leaf.ts.
+    await ws.edit("leaf.ts", "return x + 2;", "return x + 3;");
+    const v = await ws.buildReuseOnly(true);
+    expect(v?.mode).toBe("scoped");
+    expect(v?.verified).toBe(true);
+  } finally {
+    await ws.dispose();
+  }
+});
+
+test("introducing cross-file runtimeOptional, holey array, dateJson, assertion-members, guardedRecordRead, and nanCoded taints invalidates cleanly with exact parity", async () => {
+  const ws = await FrontFactsWorkspace.create({
+    "types.ts": [
+      "export interface Route { path: string; }",
+      "",
+    ].join("\n"),
+    "lib.ts": [
+      'import type { Route } from "./types.js";',
+      "export function acceptNum(n: number): number {",
+      "  return n + 10;",
+      "}",
+      "export function makeRoute(p: string): Route {",
+      "  return { path: p };",
+      "}",
+      "export function sumNums(xs: number[]): number {",
+      "  let s = 0;",
+      "  for (const x of xs) s += x;",
+      "  return s;",
+      "}",
+      "export function genericWrap<T>(v: T): T {",
+      "  return v;",
+      "}",
+      "",
+    ].join("\n"),
+    "taint.ts": [
+      'import { acceptNum, makeRoute, sumNums } from "./lib.js";',
+      'import type { Route } from "./types.js";',
+      "export let sharedDate = \"2026-01-01\";",
+      "export function produce(xs: number[]): number {",
+      "  return 42;",
+      "}",
+      "export function runTaint(xs: number[], buf: Uint8Array): number {",
+      "  const r: Route = makeRoute(\"/home\");",
+      "  return acceptNum(1) + sumNums(xs) + r.path.length + buf.length;",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { produce, runTaint, sharedDate } from "./taint.js";',
+      'import { genericWrap } from "./lib.js";',
+      "function entry(): number {",
+      "  const nums = [1, 2, 3];",
+      "  const buf = new Uint8Array([4, 5, 6]);",
+      "  return produce(nums) + runTaint(nums, buf) + sharedDate.length + genericWrap(7);",
+      "}",
+      "console.log(entry());",
+      "",
+    ].join("\n"),
+  });
+  try {
+    await ws.buildReuseOnly();
+    await ws.buildReuseOnly();
+
+    // 1. Exported function in taint.ts starts returning runtime-optional xs[0]
+    await ws.edit("taint.ts", "return 42;", "return xs[0];");
+    const r1 = await ws.buildInspectAndVerify();
+    expect(r1.stats.mode).toBe("fallback");
+
+    // 2. Cross-file optional parameter call acceptNum(xs[0])
+    await ws.edit("taint.ts", "acceptNum(1)", "acceptNum(xs[0])");
+    const r2 = await ws.buildInspectAndVerify();
+    expect(r2.stats.mode).toBe("fallback");
+
+    // 3. New holey number[] array introduced in taint.ts (affects sumNums in lib.ts!)
+    await ws.edit(
+      "taint.ts",
+      "return xs[0];",
+      "const h = new Array<number>(3); return h[0] + xs[0];",
+    );
+    const r3 = await ws.buildInspectAndVerify();
+    expect(r3.stats.mode).toBe("fallback");
+
+    // 4. New assertion-members shape extension `r as Route & { order: number }`
+    await ws.edit(
+      "taint.ts",
+      'const r: Route = makeRoute("/home");',
+      'const r: Route = makeRoute("/home"); const ext = r as Route & { order: number }; ext.order = 9;',
+    );
+    const r4 = await ws.buildInspectAndVerify();
+    expect(r4.stats.mode).toBe("fallback");
+
+    // 5. New Date.toJSON() taint on exported binding
+    await ws.edit(
+      "taint.ts",
+      "ext.order = 9;",
+      "ext.order = 9; sharedDate = new Date(0).toJSON();",
+    );
+    const r5 = await ws.buildInspectAndVerify();
+    expect(r5.stats.mode).toBe("fallback");
+
+    // 6. New NaN-coded typed-array read flowing into cross-file acceptNum(buf[0])
+    await ws.edit("taint.ts", "acceptNum(xs[0])", "acceptNum(buf[0])");
+    const r6 = await ws.buildInspectAndVerify();
+    expect(r6.stats.mode).toBe("fallback");
+
+    // 7. New generic instance demanded in unchanged lib.ts from dirty main.ts
+    await ws.edit(
+      "main.ts",
+      "genericWrap(7);",
+      'genericWrap(7) + genericWrap("hello").length;',
+    );
+    await ws.buildInspectAndVerify();
+
+    // 8. Removing previously-contributed cross-file taints (holey array + shape extension + optional param)
+    //    must also fall back and un-widen cleanly back to plain-build parity!
+    await ws.edit(
+      "taint.ts",
+      "const h = new Array<number>(3); return h[0] + xs[0];",
+      "return 42;",
+    );
+    const r8 = await ws.buildInspectAndVerify();
+    expect(r8.stats.mode).toBe("fallback");
+
+    await ws.edit(
+      "taint.ts",
+      'const r: Route = makeRoute("/home"); const ext = r as Route & { order: number }; ext.order = 9; sharedDate = new Date(0).toJSON();',
+      'const r: Route = makeRoute("/home");',
+    );
+    const r9 = await ws.buildInspectAndVerify();
+    expect(r9.stats.mode).toBe("fallback");
+
+    await ws.edit("taint.ts", "acceptNum(buf[0])", "acceptNum(1)");
+    const r10 = await ws.buildInspectAndVerify();
+    expect(r10.stats.mode).toBe("fallback");
+  } finally {
+    await ws.dispose();
+  }
+});
+
+test("guardedRecordRead global and openEnum edits invalidate cleanly with exact parity", async () => {
+  const ws = await FrontFactsWorkspace.create({
+    "dict.ts": [
+      "export const table: Record<string, number> = { a: 1, b: 2 };",
+      "let cached = table[\"a\"];",
+      "if (cached === undefined) cached = 0;",
+      "export function readCached(): number {",
+      "  return cached;",
+      "}",
+      "",
+    ].join("\n"),
+    "open.ts": [
+      "export function countOpen(extra: Record<string, string>): number {",
+      "  const merged = { ...extra, count: 1 };",
+      "  let n = 0;",
+      "  for (const [, v] of Object.entries(merged)) {",
+      '    if (typeof v === "number") n += v;',
+      "  }",
+      "  return n;",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { readCached } from "./dict.js";',
+      'import { countOpen } from "./open.js";',
+      "function run(): number {",
+      '  return readCached() + countOpen({ k: "v" });',
+      "}",
+      "console.log(run());",
+      "",
+    ].join("\n"),
+  });
+  try {
+    await ws.buildReuseOnly();
+    await ws.buildReuseOnly();
+
+    // Body-only edit in main.ts hits scoped mode while dict.ts & open.ts replay cleanly!
+    await ws.edit("main.ts", 'countOpen({ k: "v" })', 'countOpen({ k: "w" })');
+    const r1 = await ws.buildInspectAndVerify();
+    expect(r1.stats.mode).toBe("scoped");
+    expect(r1.stats.dirtyFiles).toBe(1);
+    expect(r1.stats.prefetchedSymbolFiles).toBe(1);
+    expect(r1.stats.scannedFiles).toBe(1);
+
+    // Direct SCRIPTC_INCR_VERIFY=1 on dirty edit exercises front-facts oracle on guardedRecordRead + openEnum
+    await ws.edit("main.ts", 'countOpen({ k: "w" })', 'countOpen({ k: "z" })');
+    const v1 = await ws.buildReuseOnly(true);
+    expect(v1?.mode).toBe("scoped");
+    expect(v1?.verified).toBe(true);
+
+    // Editing open.ts body (openEnum) still preserves exact parity
+    await ws.edit("open.ts", "if (typeof v === \"number\") n += v;", "if (typeof v === \"number\") n += v + 1;");
+    await ws.buildInspectAndVerify();
+
+    // Editing top-level guardedRecordRead global in dict.ts invalidates via surface-miss
+    await ws.edit("dict.ts", 'let cached = table["a"];', 'let cached = table["b"];');
+    const r2 = await ws.buildInspectAndVerify();
+    expect(r2.stats.mode).toBe("surface-miss");
+  } finally {
+    await ws.dispose();
+  }
+});
+
+test("adding and removing files invalidates front-facts-v1 and prunes stale entries", async () => {
+  const ws = await FrontFactsWorkspace.create({
+    "a.ts": [
+      "export function alpha(n: number): number {",
+      "  return n * 2;",
+      "}",
+      "",
+    ].join("\n"),
+    "b.ts": [
+      "export function beta(n: number): number {",
+      "  return n + 3;",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { alpha } from "./a.js";',
+      'import { beta } from "./b.js";',
+      "console.log(alpha(2) + beta(3));",
+      "",
+    ].join("\n"),
+  });
+  try {
+    await ws.buildReuseOnly();
+    await ws.buildReuseOnly();
+
+    // Add c.ts and import it from main.ts
+    await ws.write(
+      "c.ts",
+      ["export function gamma(n: number): number {", "  return n + 7;", "}", ""].join("\n"),
+    );
+    await ws.write(
+      "main.ts",
+      [
+        'import { alpha } from "./a.js";',
+        'import { beta } from "./b.js";',
+        'import { gamma } from "./c.js";',
+        "console.log(alpha(2) + beta(3) + gamma(4));",
+        "",
+      ].join("\n"),
+    );
+    const added = await ws.buildInspectAndVerify();
+    expect(added.stats.mode).toBe("header-miss");
+    expect(added.stats.totalFiles).toBe(4);
+
+    // Body-only edit in c.ts now hits scoped mode on the 4-file graph!
+    await ws.edit("c.ts", "return n + 7;", "return n + 8;");
+    const scopedAfterAdd = await ws.buildInspectAndVerify();
+    expect(scopedAfterAdd.stats.mode).toBe("scoped");
+    expect(scopedAfterAdd.stats.totalFiles).toBe(4);
+    expect(scopedAfterAdd.stats.dirtyFiles).toBe(1);
+
+    // Remove c.ts and drop import from main.ts
+    await ws.remove("c.ts");
+    await ws.write(
+      "main.ts",
+      [
+        'import { alpha } from "./a.js";',
+        'import { beta } from "./b.js";',
+        "console.log(alpha(2) + beta(3));",
+        "",
+      ].join("\n"),
+    );
+    const removed = await ws.buildInspectAndVerify();
+    expect(removed.stats.mode).toBe("header-miss");
+    expect(removed.stats.totalFiles).toBe(3);
+  } finally {
+    await ws.dispose();
+  }
+});

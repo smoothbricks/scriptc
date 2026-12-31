@@ -226,6 +226,7 @@ export class NativeCache {
         "coverage",
         "units",
         "unit-files",
+        "front-facts-v1",
       ]) {
         const directory = join(this.root, family);
         let names: string[];

@@ -334,6 +334,8 @@ export class NanCodedReads {
   private readonly genuineNaN = new Set<Slot>();
   private readonly numericReads = new Set<ts.ElementAccessExpression>();
   private analyzed = false;
+  /** Lazily-scanned unchanged file analyzers attached after the initial dirty scan. */
+  private extraByFile: Map<ts.SourceFile, NanCodedReads> | null = null;
 
   constructor(
     private readonly host: NanCodedHost,
@@ -345,8 +347,176 @@ export class NanCodedReads {
     for (const source of writtenSources ?? []) this.writtenByFile.set(source.file, source);
   }
 
+  /** Attaches per-file NanCodedReads results for lazily-scanned unchanged files. */
+  attachFileResults(files: readonly ts.SourceFile[], other: NanCodedReads): void {
+    if (this.extraByFile === null) this.extraByFile = new Map();
+    for (const sf of files) this.extraByFile.set(sf, other);
+  }
+
+  private delegateForNode(node: ts.Node): NanCodedReads | undefined {
+    return this.extraByFile === null
+      ? undefined
+      : this.extraByFile.get(ts.getSourceFileOfNode(node));
+  }
+
+  private delegateForSymbol(symbol: ts.Symbol): NanCodedReads | undefined {
+    if (this.extraByFile === null) return undefined;
+    const decl = this.host.declarationOf(symbol);
+    return decl === undefined ? undefined : this.extraByFile.get(ts.getSourceFileOfNode(decl));
+  }
+
+  /** Files that participated in any cross-file NaN-coded slot or read (for front-facts-v1). */
+  crossFileFiles(): Set<string> {
+    const out = new Set<string>();
+    const noteNode = (fileA: string, node: ts.Node | null | undefined): void => {
+      if (node === null || node === undefined) return;
+      const fileB = ts.getSourceFileOfNode(node).fileName;
+      if (fileA !== fileB) {
+        out.add(fileA);
+        out.add(fileB);
+      }
+    };
+    for (const read of this.reads.keys()) {
+      const readFile = ts.getSourceFileOfNode(read).fileName;
+      const recv = withoutParenthesesTypeWrappers(read.expression);
+      const sym = ts.isIdentifier(recv)
+        ? this.symbolOf(recv)
+        : ts.isPropertyAccessExpression(recv)
+          ? this.symbolOf(recv.name)
+          : null;
+      if (sym !== null) noteNode(readFile, this.host.declarationOf(sym));
+    }
+    for (const read of this.presentReads.keys()) {
+      const readFile = ts.getSourceFileOfNode(read).fileName;
+      const recv = withoutParenthesesTypeWrappers(read.expression);
+      const sym = ts.isIdentifier(recv)
+        ? this.symbolOf(recv)
+        : ts.isPropertyAccessExpression(recv)
+          ? this.symbolOf(recv.name)
+          : null;
+      if (sym !== null) noteNode(readFile, this.host.declarationOf(sym));
+    }
+    const inspectSlot = (slot: Slot): void => {
+      const decl = this.host.declarationOf(slot.symbol);
+      if (decl === undefined) return;
+      const declFile = ts.getSourceFileOfNode(decl).fileName;
+      for (const src of slot.sources) noteNode(declFile, src);
+      for (const use of slot.uses) noteNode(declFile, use);
+    };
+    for (const slot of this.bindings.values()) inspectSlot(slot);
+    for (const slot of this.returns.values()) inspectSlot(slot);
+    return out;
+  }
+
+  /** Whether any read or reached slot in this scoped analyzer could interact with
+   * code outside `inScope` (module-level/exported bindings, exported callables,
+   * or calls/references crossing out of `inScope`). Conservative: returns true
+   * whenever cross-file NaN-coded propagation is possible. */
+  hasExternalInteraction(inScope: ReadonlySet<ts.SourceFile>): boolean {
+    if (this.reads.size === 0 && this.presentReads.size === 0) return false;
+    const isExternalOrModuleDecl = (decl: ts.Node | undefined): boolean => {
+      if (decl === undefined) return true;
+      const sf = ts.getSourceFileOfNode(decl);
+      if (!inScope.has(sf)) return true;
+      if (ts.isVariableDeclaration(decl)) {
+        const list = decl.parent;
+        const stmt = list?.parent;
+        if (stmt !== undefined && ts.isVariableStatement(stmt) && ts.isSourceFile(stmt.parent)) {
+          return true;
+        }
+      }
+      if (ts.isFunctionDeclaration(decl) && ts.isSourceFile(decl.parent)) {
+        return (
+          (ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Export) !== 0 ||
+          ts.sourceTextIncludes(sf, "export")
+        );
+      }
+      if (
+        ts.isMethodDeclaration(decl) ||
+        ts.isPropertyDeclaration(decl) ||
+        ts.isGetAccessorDeclaration(decl) ||
+        ts.isSetAccessorDeclaration(decl)
+      ) {
+        return true;
+      }
+      return false;
+    };
+    const checkRead = (read: ts.ElementAccessExpression): boolean => {
+      const recv = withoutParenthesesTypeWrappers(read.expression);
+      if (ts.isIdentifier(recv)) {
+        const sym = this.symbolOf(recv);
+        if (sym !== null && isExternalOrModuleDecl(this.host.declarationOf(sym))) return true;
+      } else if (ts.isPropertyAccessExpression(recv)) {
+        return true;
+      }
+      const parent = transparentParent(read).parent;
+      if (parent !== undefined && ts.isCallExpression(parent) && parent.expression !== read) {
+        const callee = withoutParenthesesTypeWrappers(parent.expression);
+        const sym = ts.isIdentifier(callee)
+          ? this.symbolOf(callee)
+          : ts.isPropertyAccessExpression(callee)
+            ? this.symbolOf(callee.name)
+            : null;
+        if (sym !== null) {
+          const decl = this.host.declarationOf(sym);
+          if (decl !== undefined && !inScope.has(ts.getSourceFileOfNode(decl))) return true;
+        }
+      }
+      return false;
+    };
+    for (const read of this.reads.keys()) if (checkRead(read)) return true;
+    for (const read of this.presentReads.keys()) if (checkRead(read)) return true;
+    for (const slot of this.bindings.values()) {
+      const decl = this.host.declarationOf(slot.symbol);
+      if (isExternalOrModuleDecl(decl)) return true;
+      if (decl !== undefined && ts.isParameter(decl) && isExternalOrModuleDecl(decl.parent))
+        return true;
+    }
+    for (const slot of this.returns.values()) {
+      if (isExternalOrModuleDecl(this.host.declarationOf(slot.symbol))) return true;
+    }
+    return false;
+  }
+
+  /** Verification snapshot of NaN-coded results for a single source file (SCRIPTC_INCR_VERIFY=1). */
+  verifySnapshotForFile(sf: ts.SourceFile): {
+    numericReads: number[];
+    presentReads: number[];
+    eligibleBindings: number[];
+    eligibleReturns: number[];
+  } {
+    const delegated = this.extraByFile?.get(sf);
+    if (delegated !== undefined) return delegated.verifySnapshotForFile(sf);
+    const numericReads: number[] = [];
+    for (const r of this.numericReads)
+      if (ts.getSourceFileOfNode(r) === sf) numericReads.push(r.pos);
+    const presentReads: number[] = [];
+    for (const r of this.presentReads.keys())
+      if (ts.getSourceFileOfNode(r) === sf) presentReads.push(r.pos);
+    const eligibleBindings: number[] = [];
+    for (const [sym, slot] of this.bindings) {
+      if (!this.eligible.has(slot)) continue;
+      const decl = this.host.declarationOf(sym);
+      if (decl !== undefined && ts.getSourceFileOfNode(decl) === sf)
+        eligibleBindings.push(decl.pos);
+    }
+    const eligibleReturns: number[] = [];
+    for (const [sym, slot] of this.returns) {
+      if (!this.eligible.has(slot)) continue;
+      const decl = this.host.declarationOf(sym);
+      if (decl !== undefined && ts.getSourceFileOfNode(decl) === sf) eligibleReturns.push(decl.pos);
+    }
+    numericReads.sort((a, b) => a - b);
+    presentReads.sort((a, b) => a - b);
+    eligibleBindings.sort((a, b) => a - b);
+    eligibleReturns.sort((a, b) => a - b);
+    return { numericReads, presentReads, eligibleBindings, eligibleReturns };
+  }
+
   /** The read lowers to a double holding NaN for an invalid index. */
   isNumericRead(read: ts.ElementAccessExpression): boolean {
+    const delegated = this.delegateForNode(read);
+    if (delegated !== undefined) return delegated.isNumericRead(read);
     return this.numericReads.has(read) || this.presentReads.has(read);
   }
 
@@ -356,12 +526,16 @@ export class NanCodedReads {
    * - under `--require-proofs` / `--facts`, only a typed-array read attested
    *   in-bounds by the proven facts inside a spendable CheckFree function. */
   isCheckFreeRead(read: ts.ElementAccessExpression): boolean {
+    const delegated = this.delegateForNode(read);
+    if (delegated !== undefined) return delegated.isCheckFreeRead(read);
     return this.provenCheckFreeBytesRead(read);
   }
 
   /** Both operands of this equality are NaN-coded values that may stand
    * for undefined: undefined equals undefined, so equal NaNs compare equal. */
   needsUndefinedEquality(expr: ts.BinaryExpression): boolean {
+    const delegated = this.delegateForNode(expr);
+    if (delegated !== undefined) return delegated.needsUndefinedEquality(expr);
     if (!EQUALITY.has(expr.operatorToken.kind)) return false;
     const left = this.loweredInfo(expr.left);
     const right = this.loweredInfo(expr.right);
@@ -371,16 +545,22 @@ export class NanCodedReads {
   /** The value lowers to a double that may stand for undefined (a
    * NaN-coded read or slot). */
   mayStandForUndefined(node: ts.Expression): boolean {
+    const delegated = this.delegateForNode(node);
+    if (delegated !== undefined) return delegated.mayStandForUndefined(node);
     return this.loweredInfo(node).nce;
   }
 
   /** Bindings and returns that are NaN-coded (consistency checks). */
   nanCodedBinding(symbol: ts.Symbol): boolean {
+    const delegated = this.delegateForSymbol(symbol);
+    if (delegated !== undefined) return delegated.nanCodedBinding(symbol);
     const slot = this.bindings.get(symbol);
     return slot !== undefined && this.eligible.has(slot);
   }
 
   nanCodedReturn(symbol: ts.Symbol): boolean {
+    const delegated = this.delegateForSymbol(symbol);
+    if (delegated !== undefined) return delegated.nanCodedReturn(symbol);
     const slot = this.returns.get(symbol);
     return slot !== undefined && this.eligible.has(slot);
   }
@@ -556,6 +736,8 @@ export class NanCodedReads {
    * function and that a dominating `i < xs.length` guard bounds by the
    * length: the read names an existing index. */
   counterIndexInBounds(read: ts.ElementAccessExpression): boolean {
+    const delegated = this.delegateForNode(read);
+    if (delegated !== undefined) return delegated.counterIndexInBounds(read);
     const index = withoutParenthesesTypeWrappers(read.argumentExpression);
     if (!ts.isIdentifier(index)) return false;
     const symbol = this.symbolOf(index);
@@ -1388,6 +1570,8 @@ export class NanCodedReads {
    * the optional-read analysis treats the occurrence as optional, so the
    * consumer lowers exactly as it does for an ordinary read. */
   reboxes(node: ts.Expression): boolean {
+    const delegated = this.delegateForNode(node);
+    if (delegated !== undefined) return delegated.reboxes(node);
     if (!ts.isIdentifier(node) && !ts.isCallExpression(node)) return false;
     const slot = this.slotOfValue(node);
     return slot !== null && !this.genuineNaN.has(slot) && !this.useSafe(node);
@@ -1474,12 +1658,16 @@ export class NanCodedReads {
   /** The value flows into a NaN-coded slot: lowering converts an optional
    * number to NaN-for-undefined on entry. */
   convertsSource(node: ts.Expression): boolean {
+    const delegated = this.delegateForNode(node);
+    if (delegated !== undefined) return delegated.convertsSource(node);
     const slot = this.sinkOf(node);
     return slot !== null && this.eligible.has(slot);
   }
 
   /** The occurrence reads a NaN-coded slot. */
   readsNanCodedSlot(node: ts.Expression): boolean {
+    const delegated = this.delegateForNode(node);
+    if (delegated !== undefined) return delegated.readsNanCodedSlot(node);
     return this.slotOfValue(node) !== null;
   }
 

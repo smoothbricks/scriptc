@@ -83,6 +83,9 @@ export interface UnitStore {
   readFile(name: string): Uint8Array | null;
   /** Writes a file entry and returns its name. */
   writeFile(bytes: Uint8Array): string;
+  /** Optional front-facts-v1 snapshot for scoped-dirty prefetchProgramSymbols & scans. */
+  readFrontFacts?(): Uint8Array | null;
+  writeFrontFacts?(bytes: Uint8Array): void;
   /** When true, record units even on the first build into an empty cache so the
    * second build reuses them immediately instead of waiting until the third. */
   readonly eager?: boolean;
@@ -180,6 +183,7 @@ export function directoryUnitEntries(directory: string): UnitEntries {
 /** The unit store of the builds with store key `key`, kept in `entries`. */
 export function unitStoreOf(entries: UnitEntries, key: string, eager = false): UnitStore {
   const program = `program/${key}`;
+  const frontFacts = `front-facts-v1/${key}`;
   return {
     readProgram: () => entries.read(program),
     writeProgram: (bytes) => entries.write(program, bytes),
@@ -191,6 +195,8 @@ export function unitStoreOf(entries: UnitEntries, key: string, eager = false): U
       entries.write(`files/${name}`, bytes);
       return name;
     },
+    readFrontFacts: () => entries.read(frontFacts),
+    writeFrontFacts: (bytes) => entries.write(frontFacts, bytes),
     ...(eager ? { eager: true } : {}),
   };
 }
@@ -1312,6 +1318,40 @@ export class UnitReuse {
    * function's IR. */
   changedUnits(): string[] {
     return [...this.lowered].sort();
+  }
+
+  /** Whether this build has a matching previous program entry (unit records can apply). */
+  hasPreviousProgram(): boolean {
+    return this.previous !== null;
+  }
+
+  /** Whether any program-wide changed name exists (meaning unchanged files may miss reuse). */
+  hasGlobalChangedNames(): boolean {
+    return this.changedGlobal.size > 0;
+  }
+
+  /** Files that have module-scoped changed names (or text/initFacts changes). */
+  filesWithPotentialMisses(): Set<string> {
+    const out = new Set<string>();
+    if (this.previous === null) {
+      for (const path of this.tables.keys()) out.add(path);
+      return out;
+    }
+    for (const [path, table] of this.tables) {
+      const before = this.previous.get(path);
+      if (
+        before === undefined ||
+        before.text !== table.text ||
+        before.entry === "" ||
+        before.initFacts !== table.initFacts
+      ) {
+        out.add(path);
+      }
+    }
+    for (const [path, names] of this.changedByFile) {
+      if (names.size > 0) out.add(path);
+    }
+    return out;
   }
 
   /** How many units applied a stored record, and how many this build

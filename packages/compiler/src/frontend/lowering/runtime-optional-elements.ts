@@ -156,6 +156,26 @@ const STORES_ARGUMENTS = new Set(["push", "unshift", "splice", "fill"]);
  * skip holes (except the find family), and every explicit `undefined`
  * enters a native array through a store, a copy, or a builtin scanned
  * here. Facts only grow, so the enclosing fixed point stays monotone. */
+/** Global array-element state seeded from front-facts-v1 (for unchanged files). */
+export interface ElementStatesGlobalSeed {
+  readonly undefinedKeys: readonly string[];
+  readonly holeyKeys: readonly string[];
+  readonly anyUndefined: boolean;
+  readonly anyHoley: boolean;
+  readonly viewHoles: boolean;
+  readonly viewValues: boolean;
+  readonly viewKeys: readonly string[] | null;
+}
+
+/** Snapshot of program-wide array-element facts captured after full scans. */
+export interface ElementStatesGlobalSnapshot extends ElementStatesGlobalSeed {
+  /** For each global fact name, the distinct contributing file names (capped at 4;
+   * length < 4 gives the exact contributor set so sole/subset removal is detectable). */
+  readonly factOwners: readonly { readonly fact: string; readonly files: readonly string[] }[];
+  /** Files that participated in cross-file capture parameterContents transfer. */
+  readonly crossFileParamFiles: readonly string[];
+}
+
 export class ArrayElementStates {
   private readonly undefinedKeys = new Set<string>();
   private readonly holeyKeys = new Set<string>();
@@ -170,6 +190,10 @@ export class ArrayElementStates {
    * viewed native arrays then hold as undefined or foreign elements. */
   private viewValues = false;
   private viewKeys: ReadonlySet<string> | null = null;
+  /** Distinct contributing files per global fact (capped at 4 entries). */
+  private readonly factOwners = new Map<string, string[]>();
+  /** Files involved in cross-file capture parameterContents propagation. */
+  private readonly crossFileParamFiles = new Set<string>();
   /** Facts of arrays owned by one storage slot. */
   private readonly undefinedOwners = new Set<ts.Symbol>();
   private readonly holeyOwners = new Set<ts.Symbol>();
@@ -217,6 +241,61 @@ export class ArrayElementStates {
   private ownFactsOnly = false;
 
   constructor(private readonly host: ElementStateHost) {}
+
+  private noteFactOwner(fact: string): void {
+    if (this.site === undefined) return;
+    const file = ts.getSourceFileOfNode(this.site).fileName;
+    const list = this.factOwners.get(fact);
+    if (list === undefined) {
+      this.factOwners.set(fact, [file]);
+      return;
+    }
+    // Cap at 9 (> FRONT_FACTS_MAX_DIRTY_FILES = 8) so pigeonhole guarantees at
+    // least one unchanged contributor whenever capped, and exact set otherwise.
+    if (list.length >= 9 || list.includes(file)) return;
+    list.push(file);
+  }
+
+  /** Seeds program-wide facts from a front-facts-v1 snapshot before scanning a dirty subset. */
+  seedGlobalFacts(seed: ElementStatesGlobalSeed): void {
+    for (const key of seed.undefinedKeys) this.undefinedKeys.add(key);
+    for (const key of seed.holeyKeys) this.holeyKeys.add(key);
+    if (seed.anyUndefined) this.anyUndefined = true;
+    if (seed.anyHoley) this.anyHoley = true;
+    if (seed.viewHoles) this.viewHoles = true;
+    if (seed.viewValues) this.viewValues = true;
+    if (seed.viewKeys !== null) this.viewKeys = new Set(seed.viewKeys);
+  }
+
+  /** Captures program-wide facts and per-fact contributor lists after the fixed point. */
+  snapshotGlobalFacts(): ElementStatesGlobalSnapshot {
+    const factOwners: { fact: string; files: string[] }[] = [];
+    for (const [fact, files] of this.factOwners) {
+      factOwners.push({ fact, files: [...files].sort() });
+    }
+    factOwners.sort((a, b) => (a.fact < b.fact ? -1 : a.fact > b.fact ? 1 : 0));
+    return {
+      undefinedKeys: [...this.undefinedKeys].sort(),
+      holeyKeys: [...this.holeyKeys].sort(),
+      anyUndefined: this.anyUndefined,
+      anyHoley: this.anyHoley,
+      viewHoles: this.viewHoles,
+      viewValues: this.viewValues,
+      viewKeys: this.viewKeys === null ? null : [...this.viewKeys].sort(),
+      factOwners,
+      crossFileParamFiles: [...this.crossFileParamFiles].sort(),
+    };
+  }
+
+  /** Generic function/class bodies recorded as array builders. */
+  genericBuilderNodes(): ReadonlySet<ts.Node> {
+    return this.genericBuilders;
+  }
+
+  /** Seeds generic builder nodes from unchanged files before scanning a dirty subset. */
+  seedGenericBuilders(nodes: Iterable<ts.Node>): void {
+    for (const node of nodes) this.genericBuilders.add(node);
+  }
 
   /** Every element a callback of `method` receives from `receiver` is a
    * present value. */
@@ -793,7 +872,9 @@ export class ArrayElementStates {
   /** A store through `receiver`, which has no native element key, can
    * write a value of any type into a viewed native array. */
   private addViewValues(receiver: ts.Expression): boolean {
-    if (this.viewValues || !this.host.isDynamicArray(receiver)) return false;
+    if (!this.host.isDynamicArray(receiver)) return false;
+    this.noteFactOwner(VIEW_VALUES);
+    if (this.viewValues) return false;
     this.viewValues = true;
     this.host.changed?.(VIEW_VALUES);
     this.host.note?.("foreign", VIEW_VALUES, this.site);
@@ -803,7 +884,9 @@ export class ArrayElementStates {
   /** A store through `receiver`, which has no native element key, can
    * leave holes. Only a dynamic value can be a view of a native array. */
   private addViewHoles(receiver: ts.Expression): boolean {
-    if (this.viewHoles || !this.host.isDynamicArray(receiver)) return false;
+    if (!this.host.isDynamicArray(receiver)) return false;
+    this.noteFactOwner(VIEW_HOLES);
+    if (this.viewHoles) return false;
     this.viewHoles = true;
     this.host.changed?.(VIEW_HOLES);
     this.host.note?.("holes", VIEW_HOLES, this.site);
@@ -990,6 +1073,7 @@ export class ArrayElementStates {
 
   private addUndefined(keys: readonly string[] | null): boolean {
     if (keys === null) {
+      this.noteFactOwner("anyUndefined");
       if (this.anyUndefined) return false;
       this.anyUndefined = true;
       this.host.changed?.(ANY_ARRAY);
@@ -998,6 +1082,7 @@ export class ArrayElementStates {
     }
     let changed = false;
     for (const key of keys) {
+      this.noteFactOwner(`u:${key}`);
       if (this.undefinedKeys.has(key)) continue;
       if (this.undefinedKeys.size === 0) this.host.changed?.(UNDEFINED_KEYS);
       this.undefinedKeys.add(key);
@@ -1010,6 +1095,7 @@ export class ArrayElementStates {
 
   private addHoles(keys: readonly string[] | null): boolean {
     if (keys === null) {
+      this.noteFactOwner("anyHoley");
       if (this.anyHoley) return false;
       this.anyHoley = true;
       this.host.changed?.(ANY_ARRAY);
@@ -1018,6 +1104,7 @@ export class ArrayElementStates {
     }
     let changed = false;
     for (const key of keys) {
+      this.noteFactOwner(`h:${key}`);
       if (this.holeyKeys.has(key)) continue;
       if (this.holeyKeys.size === 0) this.host.changed?.(HOLEY_KEYS);
       this.holeyKeys.add(key);
@@ -1135,6 +1222,15 @@ export class ArrayElementStates {
         const parameter = this.host.parameterAt(node, i);
         if (parameter === null) continue;
         const known = this.parameterContents.get(parameter) ?? NOTHING;
+        const paramDecl = parameter.valueDeclaration;
+        if (paramDecl !== undefined) {
+          const siteFile = ts.getSourceFileOfNode(node).fileName;
+          const paramFile = ts.getSourceFileOfNode(paramDecl).fileName;
+          if (siteFile !== paramFile) {
+            this.crossFileParamFiles.add(siteFile);
+            this.crossFileParamFiles.add(paramFile);
+          }
+        }
         if (!known.undefined) {
           this.parameterContents.set(parameter, { undefined: true, holes: false });
           changed = true;

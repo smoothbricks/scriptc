@@ -14,6 +14,8 @@ const FRONTEND_INDEPENDENT_VARIABLES = new Set([
   "SCRIPTC_EMIT_WORKERS",
   "SCRIPTC_EMIT_WORKER_FAIL",
   "SCRIPTC_EMIT_WORKER_FUNCTIONS",
+  // Optional front-facts-v1 diagnostic stats dump (does not affect IR).
+  "SCRIPTC_FRONT_FACTS_DUMP",
   // Checking reused units leaves the lowered module as it is. Reusing them
   // (SCRIPTC_INCR_LOWERING) does not in a build with `--define`, which then
   // leaves the conditions the define decides to the run

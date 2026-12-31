@@ -382,6 +382,8 @@ function nativeUnitStore(cache: NativeCache, key: string): UnitStore {
       if (!cache.has("unit-files", digest)) cache.write("unit-files", digest, bytes, digest);
       return digest;
     },
+    readFrontFacts: () => cache.read("front-facts-v1", key),
+    writeFrontFacts: (bytes) => cache.write("front-facts-v1", key, bytes),
   };
 }
 

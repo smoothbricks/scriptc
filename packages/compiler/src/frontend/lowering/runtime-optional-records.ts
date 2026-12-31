@@ -207,6 +207,32 @@ export class RecordFlowClasses {
     return out;
   }
 
+  /** All source file paths containing any slot belonging to a class in `activeClasses`
+   * (or any class that spans >1 file). Used by front-facts-v1 to detect cross-file
+   * record-flow participation. */
+  activeCrossFileFiles(activeClasses: ReadonlySet<number>): Set<string> {
+    const out = new Set<string>();
+    const filesByRoot = new Map<number, Set<string>>();
+    for (let slot = 0; slot < this.parent.length; slot++) {
+      const root = this.find(slot);
+      const node = this.slotNodes[slot];
+      if (node === undefined) continue;
+      const file = ts.getSourceFileOfNode(node).fileName;
+      let set = filesByRoot.get(root);
+      if (set === undefined) {
+        set = new Set();
+        filesByRoot.set(root, set);
+      }
+      set.add(file);
+    }
+    for (const [root, files] of filesByRoot) {
+      if (activeClasses.has(root) || files.size > 1) {
+        for (const f of files) out.add(f);
+      }
+    }
+    return out;
+  }
+
   private newSlot(node: ts.Node, isReturn = false): number {
     const id = this.parent.length;
     this.parent.push(id);

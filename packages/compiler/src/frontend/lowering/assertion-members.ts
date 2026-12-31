@@ -35,13 +35,28 @@ const INTERSECTION_LITERAL = /&\s*\{/;
  * their exact-shape diagnostics. Assertions whose operand already declares
  * every member are skipped before any type maps, so programs without the
  * form intern exactly the types they did before. */
+export interface AssertedRecordMemberOptions {
+  /** When true (scoped-dirty replay), unchanged files already extended shapes,
+   * so keepStoredTypeOfAssertedGlobals must run on `files` even if `files` itself
+   * adds no new extensions. */
+  readonly priorAdditions?: boolean;
+  /** Called for each shape extended during this pass with its contributing files. */
+  readonly onExtension?: (
+    shapeId: string,
+    fields: readonly { name: string; type: IrType }[],
+    files: readonly string[],
+  ) => void;
+}
+
 export function extendAssertedRecordMembers(
   lowerer: Lowerer,
   files: readonly ts.SourceFile[],
+  options?: AssertedRecordMemberOptions,
 ): void {
   const additions = new Map<string, Map<string, IrType>>();
+  const additionFiles = new Map<string, Set<string>>();
   const conflicts = new Set<string>();
-  const consider = (node: ts.AsExpression | ts.TypeAssertion): void => {
+  const consider = (sf: ts.SourceFile, node: ts.AsExpression | ts.TypeAssertion): void => {
     let typeNode: ts.TypeNode = node.type;
     while (ts.isParenthesizedTypeNode(typeNode)) typeNode = typeNode.type;
     if (!ts.isIntersectionTypeNode(typeNode)) return;
@@ -122,6 +137,9 @@ export function extendAssertedRecordMembers(
         if (shape.fields.some((f) => f.name === member.name)) continue;
         let added = additions.get(shapeId);
         if (!added) additions.set(shapeId, (added = new Map()));
+        let contributors = additionFiles.get(shapeId);
+        if (!contributors) additionFiles.set(shapeId, (contributors = new Set()));
+        contributors.add(sf.fileName);
         const prior = added.get(member.name);
         if (prior && !typeEquals(prior, member.type)) conflicts.add(`${shapeId}:${member.name}`);
         else added.set(member.name, member.type);
@@ -135,7 +153,7 @@ export function extendAssertedRecordMembers(
     ts.walkPreorder(
       sf,
       (node) => {
-        if (ts.isAsExpression(node) || ts.isTypeAssertion(node)) consider(node);
+        if (ts.isAsExpression(node) || ts.isTypeAssertion(node)) consider(sf, node);
         return undefined;
       },
       KINDS_AS_OR_ASSERT,
@@ -145,9 +163,15 @@ export function extendAssertedRecordMembers(
     const extra = [...added]
       .filter(([name]) => !conflicts.has(`${shapeId}:${name}`))
       .map(([name, type]) => ({ name, type }));
+    if (extra.length === 0) continue;
     lowerer.shapes.extendShape(shapeId, extra);
+    if (options?.onExtension !== undefined) {
+      const contributors = [...(additionFiles.get(shapeId) ?? [])].sort();
+      options.onExtension(shapeId, extra, contributors);
+    }
   }
-  if (additions.size > 0) keepStoredTypeOfAssertedGlobals(lowerer, files);
+  if (additions.size > 0 || options?.priorAdditions === true)
+    keepStoredTypeOfAssertedGlobals(lowerer, files);
   keepStoredTypeOfOptionalAssertionGlobals(lowerer, files);
 }
 

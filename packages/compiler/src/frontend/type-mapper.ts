@@ -1335,6 +1335,41 @@ export class ShapeRegistry {
     if (!this.byKey.has(key)) this.byKey.set(key, shapeId);
   }
 
+  /** Starts a scans rollback checkpoint (captures every intern, declare, accessor,
+   * and extendShape mutation via the existing journalLog undo stack). */
+  beginScansCheckpoint(): void {
+    this.journaling = true;
+    this.scansCheckpointStart = this.journalLog.length;
+  }
+  private scansCheckpointStart = -1;
+
+  /** Reverts every shape mutation recorded since beginScansCheckpoint(). */
+  rollbackScansCheckpoint(): void {
+    if (this.scansCheckpointStart < 0) return;
+    const from = this.scansCheckpointStart;
+    this.scansCheckpointStart = -1;
+    for (let at = this.journalLog.length - 1; at >= from; at--) this.journalLog[at]!.undo();
+    this.journalLog.length = from;
+    if (from === 0) {
+      this.journalBorn.clear();
+      this.journalChanges.clear();
+    }
+    this.journaling = false;
+  }
+
+  /** Discards the scans checkpoint undo log while keeping all mutations. */
+  commitScansCheckpoint(): void {
+    if (this.scansCheckpointStart < 0) return;
+    const from = this.scansCheckpointStart;
+    this.scansCheckpointStart = -1;
+    this.journalLog.length = from;
+    if (from === 0) {
+      this.journalBorn.clear();
+      this.journalChanges.clear();
+    }
+    this.journaling = false;
+  }
+
   /** Adds optional fields to an interned shape in place: members a type
    * assertion attaches to the shape's values (`r as R & { tag: string }`
    * followed by `view.tag = ...`; see assertion-members.ts). Every value
@@ -1368,6 +1403,20 @@ export class ShapeRegistry {
     const key = this.keyOf(shape.fields, false, shape.indexValue);
     const addedKey = !this.byKey.has(key);
     if (addedKey) this.byKey.set(key, shapeId);
+    const undo = (): void => {
+      shape.fields = previousFields;
+      if (previousExtended === undefined) this.extendedNames.delete(shapeId);
+      else this.extendedNames.set(shapeId, previousExtended);
+      this.extendedCount -= fresh.length;
+      if (previousOrder === undefined) delete shape.declaredOrder;
+      else shape.declaredOrder = previousOrder;
+      if (candidates !== undefined && previousCandidateOrders !== undefined)
+        candidates.forEach((c, at) => (c.order = previousCandidateOrders[at]!));
+      this.revision--;
+      this.bumpShapeVersion(shapeId);
+      if (addedKey) this.byKey.delete(key);
+      this.forgetJournal(shapeId);
+    };
     this.journalChange(
       shapeId,
       () => ({
@@ -1375,20 +1424,7 @@ export class ShapeRegistry {
         id: shapeId,
         fields: fresh.map((field) => ({ name: field.name, type: field.type })),
       }),
-      () => {
-        shape.fields = previousFields;
-        if (previousExtended === undefined) this.extendedNames.delete(shapeId);
-        else this.extendedNames.set(shapeId, previousExtended);
-        this.extendedCount -= fresh.length;
-        if (previousOrder === undefined) delete shape.declaredOrder;
-        else shape.declaredOrder = previousOrder;
-        if (candidates !== undefined && previousCandidateOrders !== undefined)
-          candidates.forEach((c, at) => (c.order = previousCandidateOrders[at]!));
-        this.revision--;
-        this.bumpShapeVersion(shapeId);
-        if (addedKey) this.byKey.delete(key);
-        this.forgetJournal(shapeId);
-      },
+      undo,
     );
   }
 
@@ -1816,6 +1852,19 @@ export class UnionRegistry {
 
   get(unionId: string): IrUnionDef | undefined {
     return this.byId.get(unionId);
+  }
+
+  /** Reverts non-recursive unions interned at or after index `from` (used by
+   * front-facts-v1 scans rollback). */
+  truncateTo(from: number): void {
+    while (this.unions.length > from) {
+      const def = this.unions.pop()!;
+      this.byKey.delete(unionKey(def.arms, def.discriminant));
+      this.byId.delete(def.id);
+      this.keyedNameKeys.delete(def.id);
+      this.armTags.delete(def.id);
+      this.bumpUnionVersion(def.id);
+    }
   }
 
   /** Index large arm lists once. Exact equality still resolves type-key
