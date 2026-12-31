@@ -149,6 +149,9 @@ static void *scr_tp_worker_main(void *arg) {
     pthread_mutex_unlock(&scr_tp.lock);
 
     scr_tp_run_group_tasks(g);
+    /* Return worker-thread temporary emission heap pages promptly while
+     * keeping the persistent worker thread warm for subsequent groups. */
+    scr_heap_trim();
 
     pthread_mutex_lock(&scr_tp.lock);
     g->active_helpers--;
@@ -333,7 +336,12 @@ static void scr_tp_bytes_trampoline(uint32_t task_idx, void *raw_ctx, ScrTaskOut
     out->len = 0;
     out->failed = 0;
   }
-  scr_cyc_collect_scheduled();
+  /* Unconditionally drain worker-local cycle buffers BEFORE returning from the
+   * task group while the caller's scr_pin(ctx) is still active. Otherwise a
+   * cyclic worker-local object (e.g., LlEmitter) holding references into `ctx`
+   * would remain buffered until a later GC or atexit teardown, after `ctx` has
+   * been unpinned and freed on the caller thread (use-after-free SIGSEGV). */
+  scr_collect_cycles();
 }
 
 ScrArr *scr_task_pool_run_bytes(double ntasks_d, double max_workers_d, void *ctx,
@@ -408,7 +416,12 @@ static void scr_tp_u32_trampoline(uint32_t task_idx, void *raw_ctx, ScrTaskOut *
   } else {
     out->failed = 0;
   }
-  scr_cyc_collect_scheduled();
+  /* Unconditionally drain worker-local cycle buffers BEFORE returning from the
+   * task group while the caller's scr_pin(ctx) is still active. Otherwise a
+   * cyclic worker-local object (e.g., LlEmitter) holding references into `ctx`
+   * would remain buffered until a later GC or atexit teardown, after `ctx` has
+   * been unpinned and freed on the caller thread (use-after-free SIGSEGV). */
+  scr_collect_cycles();
 }
 
 bool scr_task_pool_run_u32(double ntasks_d, double max_workers_d, void *ctx,
