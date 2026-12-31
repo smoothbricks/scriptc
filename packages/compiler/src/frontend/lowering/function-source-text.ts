@@ -118,7 +118,7 @@ export function finalizeFunctionSourceText(
     }
   }
   if (!converts) return;
-  const boxed = boxedFunctionNames(functions);
+  const boxed = boxedFunctionNames(functions, census);
   if (boxed === null) return;
   // A generic function or arrow is lowered again for each instantiation, as
   // a function of its own over the same source node; the span finds it.
@@ -159,10 +159,20 @@ function spanKey(loc: SrcLoc): string {
  * module converts no dynamic value to text (and so can print none). A
  * closure is a function value; a box of one may follow it through locals
  * and records, so every closure keeps its text. */
-function boxedFunctionNames(functions: readonly IrFunction[]): Set<string> | null {
+function boxedFunctionNames(
+  functions: readonly IrFunction[],
+  census: FunctionCensus,
+): Set<string> | null {
   const names = new Set<string>();
   let toText = false;
   for (const fn of functions) {
+    const hasClosure = census.hasExpr(fn, "closure");
+    const mayConvert =
+      !toText &&
+      (census.hasExpr(fn, "toString") ||
+        census.hasExpr(fn, "dynInvoke") ||
+        census.hasAnyLibFn(fn, TEXT_CONVERSIONS));
+    if (!hasClosure && !mayConvert) continue;
     everyStmtList(fn.body, {
       stmt: () => true,
       expr: (e) => {

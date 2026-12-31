@@ -1378,6 +1378,7 @@ function embedLowerOptions(build: EmbedBuild, fe: Frontend): LowerOptions {
       : {}),
     ...(req.stdlibOverrides !== undefined ? { stdlibOverrides: req.stdlibOverrides } : {}),
     tierMode: "static-only",
+    skipDivergenceScan: true,
   };
 }
 

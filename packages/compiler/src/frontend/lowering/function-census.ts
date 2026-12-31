@@ -1,6 +1,6 @@
 import { InternalCompilerError } from "../../errors.js";
-import type { IrExpr, IrFunction, IrStmt } from "../../ir/ir.js";
-import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
+import type { IrExpr, IrFunction, IrStmt, IrType } from "../../ir/ir.js";
+import { everyExprChild, everyStmtChild, everyTypeChild } from "../../ir/traverse.js";
 
 const EMPTY: ReadonlySet<string> = new Set();
 
@@ -28,6 +28,9 @@ export interface FunctionFacts {
   callees: ReadonlySet<string>;
   /** Class names referenced by `fieldGet`, `fieldIncDec`, or `fieldSet`. */
   fieldClasses: ReadonlySet<string>;
+  /** Whether any type in the function's signature, locals, or body reaches a
+   * child_process handle/result type (`child`, `childStream`, `childWriter`, `spawnRes`). */
+  hasChildProcessType: boolean;
 }
 
 const CHECK_CENSUS = process.env["SCRIPTC_CHECK_FUNCTION_CENSUS"] === "1";
@@ -49,11 +52,11 @@ export class FunctionCensus {
       cached.first === fn.body[0] &&
       cached.last === fn.body[fn.body.length - 1]
     ) {
-      if (CHECK_CENSUS && !sameFacts(cached, scanFacts(fn.body)))
+      if (CHECK_CENSUS && !sameFacts(cached, scanFacts(fn)))
         throw new InternalCompilerError(`reused census of ${fn.name} disagrees with a fresh scan`);
       return cached;
     }
-    const facts = scanFacts(fn.body);
+    const facts = scanFacts(fn);
     this.facts.set(fn, facts);
     return facts;
   }
@@ -163,6 +166,11 @@ export class FunctionCensus {
     return false;
   }
 
+  /** Whether the function mentions a child_process handle/result IR type. */
+  hasChildProcessType(fn: IrFunction): boolean {
+    return this.of(fn).hasChildProcessType;
+  }
+
   /** Drops the census of a function whose body changed inside an unchanged
    * statement list. */
   forget(fn: IrFunction): void {
@@ -175,16 +183,77 @@ export class FunctionCensus {
   }
 }
 
-function scanFacts(statements: IrStmt[]): FunctionFacts {
+function typeHasChildProcess(type: IrType): boolean {
+  switch (type.kind) {
+    case "child":
+    case "childStream":
+    case "childWriter":
+    case "spawnRes":
+      return true;
+    case "f64":
+    case "bool":
+    case "string":
+    case "void":
+    case "dyn":
+    case "bytes":
+    case "regex":
+    case "bigint":
+    case "symbol":
+    case "record":
+    case "union":
+    case "object":
+    case "classval":
+    case "moduleNs":
+      return false;
+    default: {
+      let found = false;
+      const check = (t: IrType): boolean => {
+        if (
+          t.kind === "child" ||
+          t.kind === "childStream" ||
+          t.kind === "childWriter" ||
+          t.kind === "spawnRes"
+        ) {
+          found = true;
+          return false;
+        }
+        return everyTypeChild(t, check);
+      };
+      everyTypeChild(type, check);
+      return found;
+    }
+  }
+}
+
+function scanFacts(fn: IrFunction): FunctionFacts {
+  const statements = fn.body;
   let exprKinds: Set<string> | null = null;
   let stmtKinds: Set<string> | null = null;
   let libFns: Set<string> | null = null;
   let intrinsics: Set<string> | null = null;
   let callees: Set<string> | null = null;
   let fieldClasses: Set<string> | null = null;
+  let hasChildProcessType = typeHasChildProcess(fn.returnType);
+  if (!hasChildProcessType) {
+    for (let i = 0; i < fn.params.length; i++) {
+      if (typeHasChildProcess(fn.params[i]!.type)) {
+        hasChildProcessType = true;
+        break;
+      }
+    }
+  }
+  if (!hasChildProcessType) {
+    for (let i = 0; i < fn.locals.length; i++) {
+      if (typeHasChildProcess(fn.locals[i]!.type)) {
+        hasChildProcessType = true;
+        break;
+      }
+    }
+  }
   const expr = (node: IrExpr): boolean => {
     if (exprKinds === null) exprKinds = new Set();
     exprKinds.add(node.kind);
+    if (!hasChildProcessType && typeHasChildProcess(node.type)) hasChildProcessType = true;
     if (node.kind === "libCall") {
       if (libFns === null) libFns = new Set();
       libFns.add(node.fn);
@@ -224,6 +293,7 @@ function scanFacts(statements: IrStmt[]): FunctionFacts {
     intrinsics: intrinsics ?? EMPTY,
     callees: callees ?? EMPTY,
     fieldClasses: fieldClasses ?? EMPTY,
+    hasChildProcessType,
   };
 }
 
@@ -231,6 +301,7 @@ function sameFacts(left: FunctionFacts, right: FunctionFacts): boolean {
   const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean =>
     a.size === b.size && [...a].every((item) => b.has(item));
   return (
+    left.hasChildProcessType === right.hasChildProcessType &&
     sameSet(left.exprKinds, right.exprKinds) &&
     sameSet(left.stmtKinds, right.stmtKinds) &&
     sameSet(left.libFns, right.libFns) &&

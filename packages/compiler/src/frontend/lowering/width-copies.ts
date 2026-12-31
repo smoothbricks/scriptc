@@ -279,6 +279,33 @@ function isNamedCopy(kind: WidthCopyKind, routed: boolean): boolean {
   return kind === "clsWidth" || routed;
 }
 
+/** Reusable `CopyScan` from `viewObservedRecordCopies` when it performed zero
+ * rewrites, shared with `collectWidthCopies` when the function list and bodies
+ * are unchanged. */
+const reusableCopyScans = new WeakMap<
+  Lowerer,
+  {
+    readonly functions: readonly IrFunction[];
+    readonly bodies: readonly IrStmt[][];
+    readonly scan: CopyScan;
+  }
+>();
+
+function matchingCachedCopyScan(
+  lowerer: Lowerer,
+  functions: readonly IrFunction[],
+): CopyScan | null {
+  const cached = reusableCopyScans.get(lowerer);
+  if (cached === undefined) return null;
+  reusableCopyScans.delete(lowerer);
+  if (cached.functions.length !== functions.length) return null;
+  for (let i = 0; i < functions.length; i++) {
+    if (cached.functions[i] !== functions[i] || cached.bodies[i] !== functions[i]!.body)
+      return null;
+  }
+  return cached.scan;
+}
+
 /** collectWidthCopies, or with `namedOnly` the named copies alone: a program
  * none of whose helpers performs one is then not walked, and the program's
  * observations are asked for those copies only. */
@@ -293,13 +320,16 @@ function collectCopies(
   for (const fn of functions) if (isConversionHelper(fn.name)) helpers.set(fn.name, fn);
   // A program that interned no conversion helper converts nothing by copy.
   if (helpers.size === 0 && !checked) return [];
-  const scan = new CopyScan(
-    helpers,
-    functions,
-    checked,
-    (id) => lowerer.unions.get(id)?.arms,
-    census,
-  );
+  const reusedScan = !checked && !namedOnly ? matchingCachedCopyScan(lowerer, functions) : null;
+  const scan =
+    reusedScan ??
+    new CopyScan(
+      helpers,
+      functions,
+      checked,
+      (id) => lowerer.unions.get(id)?.arms,
+      census,
+    );
   if (namedOnly && !scan.performsNamedCopy()) return [];
   const sites = namedOnly
     ? scan.sites().filter((site) => isNamedCopy(site.kind, site.routed))
@@ -397,7 +427,14 @@ export function viewObservedRecordCopies(
       // result is another type.
       typeKey(site.call.type) === typeKey(site.to),
   );
-  if (sites.length === 0) return 0;
+  if (sites.length === 0) {
+    reusableCopyScans.set(lowerer, {
+      functions: [...functions],
+      bodies: functions.map((fn) => fn.body),
+      scan,
+    });
+    return 0;
+  }
   // Shapes whose values may carry properties their shape does not declare:
   // the target of a narrowing copy keeps the source's other properties
   // beside it, and a conversion of such a value keeps them again. A view of
@@ -467,7 +504,15 @@ export function viewObservedRecordCopies(
     views.set(site.call, site.to);
     if (site.owner !== undefined) owners.add(site.owner);
   }
-  if (views.size === 0) return 0;
+  if (views.size === 0) {
+    reusableCopyScans.set(lowerer, {
+      functions: [...functions],
+      bodies: functions.map((fn) => fn.body),
+      scan,
+    });
+    return 0;
+  }
+  reusableCopyScans.delete(lowerer);
   let rewritten = 0;
   for (const fn of owners) {
     if (helpers.has(fn.name)) continue;

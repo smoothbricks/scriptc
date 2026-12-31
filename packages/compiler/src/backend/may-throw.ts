@@ -170,8 +170,8 @@ export function computeMayThrow(
      * scoped subgraph (contracts/check.ts checkNoThrow). */
     constantGlobals?: () => ReadonlyMap<string, IntegerRange>;
     /** Precomputed bytes-header mutators from a full module when `mod` is a
-     * scoped subgraph. */
-    bytesHeaderMutators?: ReadonlySet<string>;
+     * scoped subgraph (may be supplied lazily as a thunk). */
+    bytesHeaderMutators?: ReadonlySet<string> | (() => ReadonlySet<string>);
   } = {},
 ): {
   fns: Set<string>;
@@ -347,11 +347,24 @@ export function computeMayThrow(
       options.constantGlobals !== undefined
         ? options.constantGlobals()
         : constantGlobalRanges(mod, options.nodes));
-  const bytesHeaderMutators =
-    options.bytesHeaderMutators ?? findBytesHeaderMutators(mod, options.nodes);
+  let bytesHeaderMutatorsSet: ReadonlySet<string> | null = null;
+  const getBytesHeaderMutators = (): ReadonlySet<string> => {
+    if (bytesHeaderMutatorsSet === null) {
+      bytesHeaderMutatorsSet =
+        typeof options.bytesHeaderMutators === "function"
+          ? options.bytesHeaderMutators()
+          : (options.bytesHeaderMutators ?? findBytesHeaderMutators(mod, options.nodes));
+    }
+    return bytesHeaderMutatorsSet;
+  };
   for (const fn of mod.functions) {
-    const fnHeadersMutable = mod.bytesHeadersMutable === true || bytesHeaderMutators.has(fn.name);
-    const fnCheckFree = !mod.workers && (!fnHeadersMutable || strictProofs) && isCheckFree(fn.name);
+    const fnIsCheckFree = isCheckFree(fn.name);
+    let fnHeadersMutableCache: boolean | undefined;
+    const isFnHeadersMutable = (): boolean =>
+      (fnHeadersMutableCache ??=
+        mod.bytesHeadersMutable === true || getBytesHeaderMutators().has(fn.name));
+    const fnCheckFree =
+      !mod.workers && fnIsCheckFree && (strictProofs || !isFnHeadersMutable());
     const fnFacts = options.facts?.functionFor(fn) ?? null;
     const attestedAccesses =
       fnFacts !== null && options.facts !== undefined
@@ -366,12 +379,12 @@ export function computeMayThrow(
       (strictBounds ??= verifiedBytesBounds(
         fn,
         getFnRanges(),
-        fnHeadersMutable,
+        isFnHeadersMutable(),
         attestedAccesses,
         options.pointerBits ?? 64,
       ));
     const localBoundsProven = (node: IrExpr | IrStmt): boolean =>
-      !mod.workers && !fnHeadersMutable && getStrictBounds().has(node);
+      !mod.workers && !isFnHeadersMutable() && getStrictBounds().has(node);
     const boundsDischarged = (node: IrExpr | IrStmt): boolean =>
       (fnCheckFree && (!strictProofs || getStrictBounds().has(node))) || localBoundsProven(node);
     const externalUint64Leaf: UInt64Leaf = (e) => {

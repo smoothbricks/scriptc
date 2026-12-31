@@ -132,6 +132,14 @@ export function jsvalEligible(fn: IrFunction): boolean {
 /** Rewrite every eligible dynamic-tier function of a module in place.
  * Returns the number of functions that now use jsval. */
 export function promoteJsvals(mod: IrModule): number {
+  let hasDynamic = false;
+  for (let i = 0; i < mod.functions.length; i++) {
+    if (mod.functions[i]!.tier === "dynamic") {
+      hasDynamic = true;
+      break;
+    }
+  }
+  if (!hasDynamic) return 0;
   const direct = directCallees(mod);
   const results = new Set<string>();
   for (const fn of mod.functions)

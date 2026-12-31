@@ -978,31 +978,63 @@ export function dynImportKey(fileName: string, spec: string, bounded: boolean): 
   return bounded ? `${fileName}\u0000bounded\u0000${spec}` : `${fileName}\u0000${spec}`;
 }
 
+const KINDS_CALL = new Set<ts.SyntaxKind>([ts.SyntaxKind.CallExpression]);
+const KINDS_IDENTIFIER = new Set<ts.SyntaxKind>([ts.SyntaxKind.Identifier]);
+const KINDS_BINARY = new Set<ts.SyntaxKind>([ts.SyntaxKind.BinaryExpression]);
+
+/** Fast zero-allocation substring check for `import(` (allowing optional
+ * whitespace or comment start between `import` and `(`). */
+function hasDynamicImportSyntax(text: string): boolean {
+  if (text.includes("import(")) return true;
+  let pos = 0;
+  while (pos < text.length) {
+    const idx = text.indexOf("import", pos);
+    if (idx < 0) return false;
+    let cur = idx + 6;
+    while (cur < text.length) {
+      const ch = text.charCodeAt(cur);
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13) {
+        cur++;
+        continue;
+      }
+      if (ch === 40 /* ( */ || ch === 47 /* / */) return true;
+      break;
+    }
+    pos = idx + 6;
+  }
+  return false;
+}
+
 function collectDynamicImports(lowerer: Lowerer, sf: ts.SourceFile): void {
+  if (!hasDynamicImportSyntax(sf.text)) return;
   // Literal sites first: their entries are the ones a literal site reads
   // back, and a computed site that spells the same specifier in the same
   // file records under the bounded key instead. A literal "./a.js" the
   // checker mapped to a.ts keeps that answer, whatever a bounded value of
   // the same text resolves to at run time.
   const computed: { node: ts.CallExpression; arg: ts.Expression; spec: string | null }[] = [];
-  ts.walkPreorder(sf, (node) => {
-    if (
-      ts.isCallExpression(node) &&
-      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
-      node.arguments.nodes.length >= 1 &&
-      node.arguments.nodes[0] !== undefined
-    ) {
-      const arg = node.arguments.nodes[0];
-      if (ts.isStringLiteralLike(arg)) collectOneDynamicImport(lowerer, sf, arg.text, node);
-      else {
-        // A constant expression (`import("node:" + "fs")`, `import(FS)`)
-        // names its module at build time as surely as a literal, and the
-        // lowering keys the table by that same folded text.
-        computed.push({ node, arg: arg as ts.Expression, spec: staticString(lowerer, arg) });
+  ts.walkPreorder(
+    sf,
+    (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+        node.arguments.nodes.length >= 1 &&
+        node.arguments.nodes[0] !== undefined
+      ) {
+        const arg = node.arguments.nodes[0];
+        if (ts.isStringLiteralLike(arg)) collectOneDynamicImport(lowerer, sf, arg.text, node);
+        else {
+          // A constant expression (`import("node:" + "fs")`, `import(FS)`)
+          // names its module at build time as surely as a literal, and the
+          // lowering keys the table by that same folded text.
+          computed.push({ node, arg: arg as ts.Expression, spec: staticString(lowerer, arg) });
+        }
       }
-    }
-    return undefined;
-  });
+      return undefined;
+    },
+    KINDS_CALL,
+  );
   // Then one literal edge per value each computed site may take (SPEC §3.1).
   // A folded constant contributes its text; any other form needs the bounder.
   // The argument's SHAPE still decides how a relative value resolves: a
@@ -1332,33 +1364,51 @@ export function moduleArtifacts(
   const pendingClasses: string[] = [];
   const pendingShapes: string[] = [];
   const pendingUnions: string[] = [];
-  const boxedChild = (type: IrType, seen = new Set<string>()): boolean => {
+  const boxedChildCache = new Map<IrType, boolean>();
+  const boxedChildSeen = new Set<string>();
+  const boxedChildInner = (type: IrType): boolean => {
+    const cached = boxedChildCache.get(type);
+    if (cached !== undefined) return cached;
     switch (type.kind) {
       case "child":
         return true;
       case "array":
       case "set":
-        return boxedChild(type.elem, seen);
+        return boxedChildInner(type.elem);
       case "promise":
-        return boxedChild(type.inner, seen);
+        return boxedChildInner(type.inner);
       case "map":
-        return boxedChild(type.key, seen) || boxedChild(type.value, seen);
+        return boxedChildInner(type.key) || boxedChildInner(type.value);
       case "func":
-        return boxedChild(type.ret, seen);
-      case "record":
-        if (seen.has(type.shapeId)) return false;
-        seen.add(type.shapeId);
-        return (
-          lowerer.shapes.get(type.shapeId)?.fields.some((field) => boxedChild(field.type, seen)) ??
-          false
-        );
-      case "union":
-        if (seen.has(type.unionId)) return false;
-        seen.add(type.unionId);
-        return lowerer.unions.get(type.unionId)?.arms.some((arm) => boxedChild(arm, seen)) ?? false;
+        return boxedChildInner(type.ret);
+      case "record": {
+        if (boxedChildSeen.has(type.shapeId)) return false;
+        boxedChildSeen.add(type.shapeId);
+        const res =
+          lowerer.shapes.get(type.shapeId)?.fields.some((field) => boxedChildInner(field.type)) ??
+          false;
+        boxedChildSeen.delete(type.shapeId);
+        return res;
+      }
+      case "union": {
+        if (boxedChildSeen.has(type.unionId)) return false;
+        boxedChildSeen.add(type.unionId);
+        const res =
+          lowerer.unions.get(type.unionId)?.arms.some((arm) => boxedChildInner(arm)) ?? false;
+        boxedChildSeen.delete(type.unionId);
+        return res;
+      }
       default:
         return false;
     }
+  };
+  const boxedChild = (type: IrType): boolean => {
+    const cached = boxedChildCache.get(type);
+    if (cached !== undefined) return cached;
+    boxedChildSeen.clear();
+    const res = boxedChildInner(type);
+    boxedChildCache.set(type, res);
+    return res;
   };
   const visitClass = (name: string): void => {
     if (classNames.has(name)) return;
@@ -1375,7 +1425,10 @@ export function moduleArtifacts(
     unionIds.add(id);
     pendingUnions.push(id);
   };
+  const seenTypes = new Set<IrType>();
   const visitType = (type: IrType): boolean => {
+    if (seenTypes.has(type)) return true;
+    seenTypes.add(type);
     switch (type.kind) {
       case "object":
       case "classval":
@@ -1720,22 +1773,26 @@ function sharedJsBinding(lowerer: Lowerer, sf: ts.SourceFile, name: ts.Identifie
   )
     return true;
   let shared = false;
-  ts.walkPreorder(sf, (node) => {
-    if (shared) return "stop";
-    if (!ts.isIdentifier(node) || node === name || node.text !== name.text) return undefined;
-    let declared = false;
-    for (let p: ts.Node | undefined = node.parent; p !== undefined && !declared; p = p.parent)
-      declared =
-        ts.isFunctionDeclaration(p) ||
-        ts.isMethodDeclaration(p) ||
-        ts.isConstructorDeclaration(p) ||
-        ts.isGetAccessorDeclaration(p) ||
-        ts.isSetAccessorDeclaration(p) ||
-        ts.isExportSpecifier(p) ||
-        ts.isExportAssignment(p);
-    if (declared && bindingSymbolAt(lowerer, node) === symbol) shared = true;
-    return undefined;
-  });
+  ts.walkPreorder(
+    sf,
+    (node) => {
+      if (shared) return "stop";
+      if (!ts.isIdentifier(node) || node === name || node.text !== name.text) return undefined;
+      let declared = false;
+      for (let p: ts.Node | undefined = node.parent; p !== undefined && !declared; p = p.parent)
+        declared =
+          ts.isFunctionDeclaration(p) ||
+          ts.isMethodDeclaration(p) ||
+          ts.isConstructorDeclaration(p) ||
+          ts.isGetAccessorDeclaration(p) ||
+          ts.isSetAccessorDeclaration(p) ||
+          ts.isExportSpecifier(p) ||
+          ts.isExportAssignment(p);
+      if (declared && bindingSymbolAt(lowerer, node) === symbol) shared = true;
+      return undefined;
+    },
+    KINDS_IDENTIFIER,
+  );
   return shared;
 }
 
@@ -2271,32 +2328,36 @@ function addCjsConditionalExportMirror(
  * export has any other write that would land on the shared binding. */
 function cjsExportMemberWriteCount(lowerer: Lowerer, sf: ts.SourceFile, name: string): number {
   let count = 0;
-  ts.walkPreorder(sf, (node) => {
-    if (
-      !ts.isBinaryExpression(node) ||
-      node.operatorToken.kind < ts.SyntaxKind.FirstAssignment ||
-      node.operatorToken.kind > ts.SyntaxKind.LastAssignment
-    )
-      return undefined;
-    const left = node.left;
-    const target =
-      ts.isPropertyAccessExpression(left) &&
-      !left.questionDotToken &&
-      ts.isIdentifier(left.name) &&
-      left.name.text === name
-        ? left.expression
-        : ts.isElementAccessExpression(left) &&
-            ts.isStringLiteralLike(left.argumentExpression) &&
-            left.argumentExpression.text === name
+  ts.walkPreorder(
+    sf,
+    (node) => {
+      if (
+        !ts.isBinaryExpression(node) ||
+        node.operatorToken.kind < ts.SyntaxKind.FirstAssignment ||
+        node.operatorToken.kind > ts.SyntaxKind.LastAssignment
+      )
+        return undefined;
+      const left = node.left;
+      const target =
+        ts.isPropertyAccessExpression(left) &&
+        !left.questionDotToken &&
+        ts.isIdentifier(left.name) &&
+        left.name.text === name
           ? left.expression
-          : null;
-    if (
-      target !== null &&
-      (isCjsExportsIdentifier(lowerer, target) || isCjsModuleExports(lowerer, target))
-    )
-      count++;
-    return undefined;
-  });
+          : ts.isElementAccessExpression(left) &&
+              ts.isStringLiteralLike(left.argumentExpression) &&
+              left.argumentExpression.text === name
+            ? left.expression
+            : null;
+      if (
+        target !== null &&
+        (isCjsExportsIdentifier(lowerer, target) || isCjsModuleExports(lowerer, target))
+      )
+        count++;
+      return undefined;
+    },
+    KINDS_BINARY,
+  );
   for (const stmt of sf.statements.nodes) {
     const cjs = cjsExportAssignmentOf(stmt);
     if (cjs?.kind !== "table") continue;
@@ -2691,32 +2752,37 @@ function registerNestedCjsExportMembers(
   // A module that replaces its export object has no static table: its
   // importers read whichever object the path produced. Those writes keep
   // their existing treatment.
+  if (!sf.text.includes("exports")) return;
   if (!cjsModuleKeepsOriginalExports(lowerer, sf)) return;
   // Statements the top-level machinery owns: their members register there
   // (with the discard rules that follow a later `module.exports =`), and a
   // second pass here would resurrect a member Node discards.
   const owned = new Set<ts.Node>(topStmts.filter((stmt) => cjsExportAssignmentOf(stmt) !== null));
   const writesByName = new Map<string, { name: ts.Identifier; writes: ts.BinaryExpression[] }>();
-  ts.walkPreorder(sf, (node) => {
-    if (
-      !ts.isBinaryExpression(node) ||
-      node.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
-      !ts.isPropertyAccessExpression(node.left) ||
-      node.left.questionDotToken !== undefined ||
-      !ts.isIdentifier(node.left.name)
-    )
+  ts.walkPreorder(
+    sf,
+    (node) => {
+      if (
+        !ts.isBinaryExpression(node) ||
+        node.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
+        !ts.isPropertyAccessExpression(node.left) ||
+        node.left.questionDotToken !== undefined ||
+        !ts.isIdentifier(node.left.name)
+      )
+        return undefined;
+      for (let p: ts.Node | undefined = node; p !== undefined && p !== sf; p = p.parent)
+        if (owned.has(p)) return undefined;
+      const recv = node.left.expression;
+      if (!isCjsExportsIdentifier(lowerer, recv) && !isCjsModuleExports(lowerer, recv))
+        return undefined;
+      const name = node.left.name.text;
+      const entry = writesByName.get(name);
+      if (entry === undefined) writesByName.set(name, { name: node.left.name, writes: [node] });
+      else entry.writes.push(node);
       return undefined;
-    for (let p: ts.Node | undefined = node; p !== undefined && p !== sf; p = p.parent)
-      if (owned.has(p)) return undefined;
-    const recv = node.left.expression;
-    if (!isCjsExportsIdentifier(lowerer, recv) && !isCjsModuleExports(lowerer, recv))
-      return undefined;
-    const name = node.left.name.text;
-    const entry = writesByName.get(name);
-    if (entry === undefined) writesByName.set(name, { name: node.left.name, writes: [node] });
-    else entry.writes.push(node);
-    return undefined;
-  });
+    },
+    KINDS_BINARY,
+  );
   for (const { name, writes } of writesByName.values()) {
     const first = writes[0]!;
     registerCjsExportGlobal(
@@ -2735,24 +2801,29 @@ function registerNestedCjsExportMembers(
  * rebinds `exports`, and nothing replaces `module.exports` except the
  * `exports = module.exports = {}` reset, which leaves a static table. */
 function cjsModuleKeepsOriginalExports(lowerer: Lowerer, sf: ts.SourceFile): boolean {
+  if (!sf.text.includes("exports")) return true;
   let keeps = true;
-  ts.walkPreorder(sf, (node) => {
-    if (!ts.isBinaryExpression(node) || node.operatorToken.kind !== ts.SyntaxKind.EqualsToken)
-      return undefined;
-    let left = node.left;
-    while (ts.isParenthesizedExpression(left)) left = left.expression;
-    if (isCjsExportsIdentifier(lowerer, left)) {
-      keeps = false;
-      return "stop";
-    }
-    if (isCjsModuleExports(lowerer, left)) {
-      if (ts.isExpressionStatement(node.parent) && isFreshExportsReset(lowerer, node.parent))
+  ts.walkPreorder(
+    sf,
+    (node) => {
+      if (!ts.isBinaryExpression(node) || node.operatorToken.kind !== ts.SyntaxKind.EqualsToken)
         return undefined;
-      keeps = false;
-      return "stop";
-    }
-    return undefined;
-  });
+      let left = node.left;
+      while (ts.isParenthesizedExpression(left)) left = left.expression;
+      if (isCjsExportsIdentifier(lowerer, left)) {
+        keeps = false;
+        return "stop";
+      }
+      if (isCjsModuleExports(lowerer, left)) {
+        if (ts.isExpressionStatement(node.parent) && isFreshExportsReset(lowerer, node.parent))
+          return undefined;
+        keeps = false;
+        return "stop";
+      }
+      return undefined;
+    },
+    KINDS_BINARY,
+  );
   return keeps;
 }
 
@@ -2775,30 +2846,35 @@ export function widenCjsExportsOfWidenedBindings(
       !lowerer.cjsConditionalWholeExportGlobals.has(sf)
     )
       continue;
-    ts.walkPreorder(sf, (node) => {
-      if (
-        !ts.isBinaryExpression(node) ||
-        node.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
-        !ts.isPropertyAccessExpression(node.left) ||
-        node.left.questionDotToken !== undefined ||
-        !ts.isIdentifier(node.left.name)
-      )
+    if (!sf.text.includes("exports")) continue;
+    ts.walkPreorder(
+      sf,
+      (node) => {
+        if (
+          !ts.isBinaryExpression(node) ||
+          node.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
+          !ts.isPropertyAccessExpression(node.left) ||
+          node.left.questionDotToken !== undefined ||
+          !ts.isIdentifier(node.left.name)
+        )
+          return undefined;
+        const recv = node.left.expression;
+        if (!isCjsExportsIdentifier(lowerer, recv) && !isCjsModuleExports(lowerer, recv))
+          return undefined;
+        let rhs: ts.Node = node.right;
+        while (ts.isParenthesizedExpression(rhs)) rhs = rhs.expression;
+        if (!ts.isIdentifier(rhs)) return undefined;
+        const source = lowerer.checker.getSymbolAtLocation(rhs);
+        if (source === undefined || !lowerer.jsWidenedBindings.has(source)) return undefined;
+        const name = node.left.name.text;
+        const member = lowerer.cjsInFileExportMemberGlobals.get(sf)?.get(name);
+        if (member !== undefined) member.type = DYN;
+        const whole = lowerer.cjsConditionalWholeExportGlobals.get(sf)?.get(name);
+        if (whole !== undefined) whole.type = DYN;
         return undefined;
-      const recv = node.left.expression;
-      if (!isCjsExportsIdentifier(lowerer, recv) && !isCjsModuleExports(lowerer, recv))
-        return undefined;
-      let rhs: ts.Node = node.right;
-      while (ts.isParenthesizedExpression(rhs)) rhs = rhs.expression;
-      if (!ts.isIdentifier(rhs)) return undefined;
-      const source = lowerer.checker.getSymbolAtLocation(rhs);
-      if (source === undefined || !lowerer.jsWidenedBindings.has(source)) return undefined;
-      const name = node.left.name.text;
-      const member = lowerer.cjsInFileExportMemberGlobals.get(sf)?.get(name);
-      if (member !== undefined) member.type = DYN;
-      const whole = lowerer.cjsConditionalWholeExportGlobals.get(sf)?.get(name);
-      if (whole !== undefined) whole.type = DYN;
-      return undefined;
-    });
+      },
+      KINDS_BINARY,
+    );
   }
   // A conditional wrapper re-exports another module's table
   // (`module.exports = require("./cjs/react.development.js")` behind

@@ -56,7 +56,8 @@ type UnkeyedOption =
   | "dynamicImportRejections"
   | "writtenSources"
   | "libRoots"
-  | "tierReport";
+  | "tierReport"
+  | "skipDivergenceScan";
 
 type KeyedOption = Exclude<keyof LowerOptions, UnkeyedOption>;
 

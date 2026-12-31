@@ -17,6 +17,7 @@ import {
   strandedFuncAdapter,
 } from "./coercions/function-adapters.js";
 import { arrayHelperConsumer, widerArrayHelper } from "./containers/array-callbacks.js";
+import { FunctionCensus } from "./function-census.js";
 import { PoisonError, type Lowerer } from "./lowerer.js";
 
 /* Function values and the views of them.
@@ -445,7 +446,7 @@ export class FunctionViews {
   /** The consumers that are not signature adapters (a boxing, the
    * checked-dynamic boundary), once `functions` is every lowered function
    * and process has settled. */
-  finish(lowerer: Lowerer, functions: readonly IrFunction[]): void {
+  finish(lowerer: Lowerer, functions: readonly IrFunction[], census?: FunctionCensus): void {
     // The adapters whose callers can hand the checked-dynamic boundary's
     // view more than its type admits: more arguments, or a wider one.
     const wideners = this.adapters
@@ -464,6 +465,7 @@ export class FunctionViews {
       !boundaryHelpers
     )
       return;
+    const fnCensus = census ?? new FunctionCensus();
     // A dynamic caller passes more arguments than a view's type has, and
     // untyped ones where the type names one. The views it must see through
     // box as the function they forward to, in a program that boxes a
@@ -472,7 +474,7 @@ export class FunctionViews {
     for (const view of this.adapters) {
       const typed = [...view.converts].some((index) => view.target.params[index]!.kind !== "dyn");
       if (!typed && !this.holding.has(view)) continue;
-      boxed ??= this.boxedTypes(lowerer, functions);
+      boxed ??= this.boxedTypes(lowerer, functions, fnCensus);
       if (!boxed.has(typeKey(view.target))) continue;
       if (
         !canBoxFuncIntoDyn(
@@ -485,7 +487,7 @@ export class FunctionViews {
       const body = lowerer.liftedFnNamed(view.body);
       if (body !== undefined) body.boxesSource = true;
     }
-    if (this.converters.size > 0) this.untypedCalls(lowerer, functions);
+    if (this.converters.size > 0) this.untypedCalls(lowerer, functions, fnCensus);
     if (wideners.length === 0 && !boundaryHelpers) return;
     // The function types the program checks callables into.
     const checkedInto = new Set<string>();
@@ -506,6 +508,7 @@ export class FunctionViews {
       }
     };
     for (const fn of functions) {
+      if (!fnCensus.hasExpr(fn, "dynCheck")) continue;
       everyStmtList(fn.body, {
         expr: (e) => {
           if (e.kind === "dynCheck") note(e.type);
@@ -586,7 +589,11 @@ export class FunctionViews {
    * through a function's parameters and result, which its call thunk and
    * the boundary's adapter box in turn. A program that boxes no function
    * of a view's type keeps that view unmarked, and its IR as it was. */
-  private boxedTypes(lowerer: Lowerer, functions: readonly IrFunction[]): Set<string> {
+  private boxedTypes(
+    lowerer: Lowerer,
+    functions: readonly IrFunction[],
+    census?: FunctionCensus,
+  ): Set<string> {
     const boxed = new Set<string>();
     const seen = new Set<string>();
     let classes = false;
@@ -610,6 +617,8 @@ export class FunctionViews {
       return everyTypeChild(type, reach);
     };
     for (const fn of functions) {
+      if (census !== undefined && !census.hasExpr(fn, "dynFrom") && !census.hasExpr(fn, "dynCheck"))
+        continue;
       everyStmtList(fn.body, {
         expr: (e) => {
           if (e.kind === "dynFrom") reach(e.value.type);
@@ -631,7 +640,11 @@ export class FunctionViews {
    * asks first whether the callee is one, and then calls the function the
    * view forwards to, with the argument checked against that function's
    * own parameter type. */
-  private untypedCalls(lowerer: Lowerer, functions: readonly IrFunction[]): void {
+  private untypedCalls(
+    lowerer: Lowerer,
+    functions: readonly IrFunction[],
+    census?: FunctionCensus,
+  ): void {
     // The calls through the slot's type this pass built: the rewrite
     // visits what it returns.
     const kept = new Set<IrExpr>();
@@ -675,6 +688,7 @@ export class FunctionViews {
       return result;
     };
     for (const fn of functions) {
+      if (census !== undefined && !census.hasExpr(fn, "callValue")) continue;
       let calls = false;
       everyStmtList(fn.body, {
         expr: (e) => {

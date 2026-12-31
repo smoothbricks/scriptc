@@ -10632,32 +10632,46 @@ function capturesEnclosingScope(
 
 /** Some code assigns or deletes a member of this name, or defines it by
  * reflection: the member a runtime lookup finds can then differ. */
+const KINDS_PROP_OR_STR = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.PropertyAccessExpression,
+  ts.SyntaxKind.StringLiteral,
+]);
+const KINDS_CLASS_LIKE = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.ClassDeclaration,
+  ts.SyntaxKind.ClassExpression,
+]);
+const KINDS_CALL = new Set<ts.SyntaxKind>([ts.SyntaxKind.CallExpression]);
+
 function memberAssigned(lowerer: Lowerer, member: ts.MethodDeclaration, name: string): boolean {
   let found = false;
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
     if (found) continue;
     if (!ts.sourceTextIncludes(sf, name)) continue;
-    ts.walkPreorder(sf, (node) => {
-      if (found) return "skip";
-      if (ts.isPropertyAccessExpression(node) && node.name.text === name) {
-        const parent = node.parent;
-        if (
-          parent &&
-          ((ts.isBinaryExpression(parent) &&
-            parent.left === node &&
-            parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-            parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
-            ts.isDeleteExpression(parent))
-        )
-          found = true;
-      }
-      if (ts.isStringLiteral(node) && node.text === name && node !== member.name) {
-        const parent = node.parent;
-        if (parent && (ts.isCallExpression(parent) || ts.isElementAccessExpression(parent)))
-          found = true;
-      }
-      return undefined;
-    });
+    ts.walkPreorder(
+      sf,
+      (node) => {
+        if (found) return "skip";
+        if (ts.isPropertyAccessExpression(node) && node.name.text === name) {
+          const parent = node.parent;
+          if (
+            parent &&
+            ((ts.isBinaryExpression(parent) &&
+              parent.left === node &&
+              parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+              parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
+              ts.isDeleteExpression(parent))
+          )
+            found = true;
+        }
+        if (ts.isStringLiteral(node) && node.text === name && node !== member.name) {
+          const parent = node.parent;
+          if (parent && (ts.isCallExpression(parent) || ts.isElementAccessExpression(parent)))
+            found = true;
+        }
+        return undefined;
+      },
+      KINDS_PROP_OR_STR,
+    );
   }
   return found;
 }
@@ -11223,21 +11237,25 @@ function localSubclassesOf(lowerer: Lowerer, base: ts.Node): readonly ts.ClassLi
     const files = lowerer.moduleOrder.length > 0 ? lowerer.moduleOrder : [lowerer.entry];
     for (const sf of files) {
       if (!ts.sourceTextIncludes(sf, "extends")) continue;
-      ts.walkPreorder(sf, (node) => {
-        if (
-          (ts.isClassDeclaration(node) || ts.isClassExpression(node)) &&
-          node.heritageClauses !== undefined &&
-          perEvaluationClass(node)
-        ) {
-          const extended = extendedClassNode(lowerer, node);
-          if (extended) {
-            const list = index!.get(extended);
-            if (list) list.push(node);
-            else index!.set(extended, [node]);
+      ts.walkPreorder(
+        sf,
+        (node) => {
+          if (
+            (ts.isClassDeclaration(node) || ts.isClassExpression(node)) &&
+            node.heritageClauses !== undefined &&
+            perEvaluationClass(node)
+          ) {
+            const extended = extendedClassNode(lowerer, node);
+            if (extended) {
+              const list = index!.get(extended);
+              if (list) list.push(node);
+              else index!.set(extended, [node]);
+            }
           }
-        }
-        return undefined;
-      });
+          return undefined;
+        },
+        KINDS_CLASS_LIKE,
+      );
     }
     lowerer.localSubclassIndex = index;
   }
@@ -11335,12 +11353,15 @@ export function collectInheritedJsFieldWrites(
 ): void {
   for (const file of files) {
     if (!isJsSourceFile(file)) continue;
-    ts.walkPreorder(file, (node) => {
-      if (
-        (!ts.isClassDeclaration(node) && !ts.isClassExpression(node)) ||
-        !node.heritageClauses?.nodes.length
-      )
-        return;
+    if (!ts.sourceTextIncludes(file, "extends")) continue;
+    ts.walkPreorder(
+      file,
+      (node) => {
+        if (
+          (!ts.isClassDeclaration(node) && !ts.isClassExpression(node)) ||
+          !node.heritageClauses?.nodes.length
+        )
+          return;
       const writes = new Map<string, (ts.Expression | null)[]>();
       const addWrite = (name: string, expression: ts.Expression | null): void => {
         const existing = writes.get(name);
@@ -11424,7 +11445,9 @@ export function collectInheritedJsFieldWrites(
         }
       };
       if (instance) markBases(instance);
-    });
+      },
+      KINDS_CLASS_LIKE,
+    );
   }
 }
 
@@ -11445,6 +11468,7 @@ export function collectVirtualJsMethods(lowerer: Lowerer, files: readonly ts.Sou
   const hasJsSources = lowerer.program
     .getSourceFileNames()
     .some((name) => isJsSourceFileName(name.split("\\").join("/")));
+  if (!hasJsSources) return;
   const visit = (node: ts.Node): void => {
     if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
       const accessors = node.members.nodes.filter(
@@ -11573,7 +11597,10 @@ export function collectVirtualJsMethods(lowerer: Lowerer, files: readonly ts.Sou
       }
     }
   };
-  for (const file of files) ts.walkPreorder(file, visit);
+  for (const file of files) {
+    if (!ts.sourceTextIncludes(file, "extends")) continue;
+    ts.walkPreorder(file, visit, KINDS_CLASS_LIKE);
+  }
   for (const member of lowerer.checkedVirtualJsMethods) {
     const scan = (node: ts.Node): void => {
       if (node !== member && ts.isFunctionLike(node)) return;
@@ -17094,28 +17121,32 @@ function definedThroughReflection(lowerer: Lowerer, decl: ts.ClassLikeDeclaratio
   const symbol = lowerer.checker.getSymbolAtLocation(name);
   if (symbol === undefined) return false;
   let found = false;
-  ts.walkPreorder(sf, (node) => {
-    if (found) return "stop";
-    if (
-      ts.isCallExpression(node) &&
-      ts.isPropertyAccessExpression(node.expression) &&
-      (((node.expression.name.text === "defineProperty" ||
-        node.expression.name.text === "defineProperties") &&
-        lowerer.stdlibGlobalMember(node.expression, "Object") !== null) ||
-        (node.expression.name.text === "deleteProperty" &&
-          lowerer.stdlibGlobalMember(node.expression, "Reflect") !== null))
-    ) {
-      const target = node.arguments.nodes[0];
+  ts.walkPreorder(
+    sf,
+    (node) => {
+      if (found) return "stop";
       if (
-        target !== undefined &&
-        ts.isIdentifier(target) &&
-        target.text === name.text &&
-        lowerer.checker.getSymbolAtLocation(target) === symbol
-      )
-        found = true;
-    }
-    return undefined;
-  });
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        (((node.expression.name.text === "defineProperty" ||
+          node.expression.name.text === "defineProperties") &&
+          lowerer.stdlibGlobalMember(node.expression, "Object") !== null) ||
+          (node.expression.name.text === "deleteProperty" &&
+            lowerer.stdlibGlobalMember(node.expression, "Reflect") !== null))
+      ) {
+        const target = node.arguments.nodes[0];
+        if (
+          target !== undefined &&
+          ts.isIdentifier(target) &&
+          target.text === name.text &&
+          lowerer.checker.getSymbolAtLocation(target) === symbol
+        )
+          found = true;
+      }
+      return undefined;
+    },
+    KINDS_CALL,
+  );
   return found;
 }
 

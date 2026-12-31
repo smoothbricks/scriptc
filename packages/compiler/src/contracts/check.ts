@@ -34,6 +34,7 @@ import type {
   IrContracts,
   IrExpr,
   IrFunction,
+  IrGlobal,
   IrModule,
   IrStmt,
   IrType,
@@ -1240,9 +1241,9 @@ class ContractChecker {
       nodes: mayThrowNodes,
       ...(scoped
         ? {
-            published: computePublishedTypes(baseModForMayThrow),
+            published: computePublishedTypes(baseModForMayThrow, this.nodes),
             constantGlobals: () => constantGlobalRanges(this.mod, this.nodes),
-            bytesHeaderMutators: findBytesHeaderMutators(this.mod, this.nodes),
+            bytesHeaderMutators: () => findBytesHeaderMutators(this.mod, this.nodes),
           }
         : {}),
       ...(this.factsIndex !== null ? { facts: this.factsIndex } : {}),
@@ -1339,7 +1340,8 @@ class ContractChecker {
 
     let bytesHeaderMutators: ReadonlySet<string> | null = null;
     const isBytesHeaderMutator = (fnName: string): boolean => {
-      if (bytesHeaderMutators === null) bytesHeaderMutators = findBytesHeaderMutators(this.mod);
+      if (bytesHeaderMutators === null)
+        bytesHeaderMutators = findBytesHeaderMutators(this.mod, this.nodes);
       return bytesHeaderMutators.has(fnName);
     };
     const names = new Set<string>();
@@ -2294,7 +2296,18 @@ class Int32Contracts {
 
   private writes(): void {
     const c = this.c;
-    const bindings = findInitializerBindings(c.mod, c.nodes);
+    let bindings: ReadonlyMap<string, IrGlobal[]> | null = null;
+    const bindingsFor = (fn: IrFunction): readonly IrGlobal[] => {
+      if (
+        fn.async ||
+        fn.generator ||
+        fn.body[0]?.kind !== "if" ||
+        fn.body[1]?.kind !== "assign"
+      )
+        return [];
+      bindings ??= findInitializerBindings(c.mod, c.nodes);
+      return bindings.get(fn.name) ?? [];
+    };
     const fail = (note: ContractNote, value: IrExpr | null, at: SrcLoc, what: string): void => {
       const shown = value ? c.text(value.loc) : "";
       c.report(
@@ -2426,9 +2439,10 @@ class Int32Contracts {
       hint: string;
     }[] = [];
     for (const fn of c.mod.functions) {
-      if (!isReachableDispatchHelper(fn, c.classes, this.exposed)) continue;
       if (!fnTouchesInt32Write(fn)) continue;
-      const numeric = withInitializerBindings(fn, bindings.get(fn.name) ?? []);
+      if (isClassDispatchHelper(fn.name) && !isReachableDispatchHelper(fn, c.classes, this.exposed))
+        continue;
+      const numeric = withInitializerBindings(fn, bindingsFor(fn));
       // A `charCodeAt` whose index is proven inside the string reads a code unit, not NaN (string-index-bounds.ts).
       const reads = provenCharCodeReads(fn);
       const facts = this.int32Facts(fn.name);

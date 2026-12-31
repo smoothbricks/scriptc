@@ -31,7 +31,6 @@ import { builtinObjectOf } from "./builtin-member-writes.js";
 import { isStdlibGlobal } from "./surfaces.js";
 import type { IrExpr, IrFunction, IrLibFn, IrStmt, IrType, SrcLoc } from "../../ir/ir.js";
 import { DYN, F64, STRING, VOID } from "../../ir/ir.js";
-import { moduleUsesChildProcess } from "../../ir/runtime-features.js";
 import { everyStmtList, transformStmtList } from "../../ir/traverse.js";
 import { tryLowerExpression } from "./expressions/try-lower-expression.js";
 import { ENTRY_NAME, type Lowerer } from "./lowerer.js";
@@ -1632,18 +1631,36 @@ function grantString(lowerer: Lowerer): string | null {
   return parts.length > 0 ? parts.join(";") : null;
 }
 
+const CHILD_PROCESS_LIB_FNS: ReadonlySet<string> = new Set([
+  "process.channel",
+  "process.connected",
+  "process.disconnect",
+  "process.forkTarget",
+  "process.ipcOpen",
+  "process.onDisconnect",
+  "process.onMessage",
+  "process.send",
+  "process.sendCb",
+]);
+
 /** The childProcess fact over the final functions, before the module's type
- * tables are assembled. This is the same fact the emitter reads to link and
- * install scr_child.c (moduleUsesChildProcess over the same function
- * bodies): a child value can only be boxed from a body, so a type table
- * that no body boxes a value in adds no child wrapper either. */
-function functionsUseChildProcess(functions: IrFunction[]): boolean {
-  return moduleUsesChildProcess({
-    irVersion: 17,
-    sourceFile: "",
-    functions,
-    entry: ENTRY_NAME,
-  });
+ * tables are assembled. Matches moduleUsesChildProcess over the same function
+ * bodies using the precomputed FunctionCensus in O(1) per function. */
+function functionsUseChildProcess(functions: IrFunction[], census: FunctionCensus): boolean {
+  for (let i = 0; i < functions.length; i++) {
+    const fn = functions[i]!;
+    if (fn.name.startsWith("%dyn.class.")) continue;
+    if (
+      census.hasChildProcessType(fn) ||
+      census.hasAnyLibFn(fn, CHILD_PROCESS_LIB_FNS) ||
+      census.hasLibFnPrefix(fn, "child.") ||
+      census.hasLibFnPrefix(fn, "cp.") ||
+      census.hasLibFnPrefix(fn, "spawnRes.") ||
+      census.hasLibFnPrefix(fn, "writer.")
+    )
+      return true;
+  }
+  return false;
 }
 
 /** The fetch fact over the final functions, before the module's type tables
@@ -1680,7 +1697,7 @@ export function applyHandleProperties(
   // to children at all (a spawn program that never does installs nothing).
   const child =
     (lowerer.writesOntoChildren || childAdditions(lowerer).any) &&
-    functionsUseChildProcess(functions);
+    functionsUseChildProcess(functions, census);
   // A fetch value's expando writes are untyped, so the census above cannot
   // see them: any program that uses fetch asks for the table.
   const handle = programAddsHandleProperties(lowerer) || functionsUseFetch(functions, census);

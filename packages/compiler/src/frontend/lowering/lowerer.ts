@@ -1642,6 +1642,10 @@ export interface LowerOptions {
   /** The caller's proven facts (`--facts`), consulted per-read by
    * `NanCodedReads` under `requireProofs`. */
   provenFacts?: ProvenFacts;
+  /** Skip post-lowering SC6xxx divergence and width-copy warning scans when
+   * the caller does not report warnings (e.g. embedded lowering). Default false
+   * preserves all CLI warning contracts. */
+  skipDivergenceScan?: boolean | undefined;
   /** Written-source offset tables for rewritten files (pipeline.ts). */
   writtenSources?: readonly IrWrittenSource[];
   /** Coverage only: compute the tier-assignment report (`--explain-dynamic`).
@@ -2954,55 +2958,57 @@ function lowerToIrWithIslands(
   // after lowering, from the same checker (never part of a failure).
   // Width copies are read off the functions of the pass whose result
   // stands, once.
-  const traceCopies = process.env["SCRIPTC_TRACE_WIDTH_COPIES"] === "1";
-  const widthCopies = collectWidthCopies(resultLowerer, result.loweredFunctions ?? [], traceCopies);
-  timing("width-copies", { found: widthCopies.length });
-  if (traceCopies)
-    for (const line of traceWidthCopies(resultLowerer, widthCopies))
-      process.stderr.write(line + "\n");
-  if (widthCopies.length > 0) result = { ...result, widthCopies };
-  const scanned = scanDivergences(resultLowerer, moduleOrder);
-  const guardedSites = result.module === null ? [] : guardedDeferredFences(result.module);
-  const scannedKeyOrderLocs = new Set<string>();
-  for (const found of scanned) {
-    if (found.code === "SC6002") scannedKeyOrderLocs.add(`${found.loc.file}\0${found.loc.start}`);
+  if (options.skipDivergenceScan !== true) {
+    const traceCopies = process.env["SCRIPTC_TRACE_WIDTH_COPIES"] === "1";
+    const widthCopies = collectWidthCopies(resultLowerer, result.loweredFunctions ?? [], traceCopies);
+    timing("width-copies", { found: widthCopies.length });
+    if (traceCopies)
+      for (const line of traceWidthCopies(resultLowerer, widthCopies))
+        process.stderr.write(line + "\n");
+    if (widthCopies.length > 0) result = { ...result, widthCopies };
+    const scanned = scanDivergences(resultLowerer, moduleOrder);
+    const guardedSites = result.module === null ? [] : guardedDeferredFences(result.module);
+    const scannedKeyOrderLocs = new Set<string>();
+    for (const found of scanned) {
+      if (found.code === "SC6002") scannedKeyOrderLocs.add(`${found.loc.file}\0${found.loc.start}`);
+    }
+    const divergences = [
+      ...widthCopyDivergences(resultLowerer, widthCopies),
+      ...scanned,
+      // Key orders the witness pass could not follow (SC6014), except where
+      // the scan already names the same construction for its own order
+      // (SC6002).
+      ...resultLowerer.keyOrder.warnings.filter(
+        (warning) => !scannedKeyOrderLocs.has(`${warning.loc.file}\0${warning.loc.start}`),
+      ),
+      ...ffiValidation.warnings,
+      ...resultLowerer.sharedModuleWarnings,
+      ...resultLowerer.islandWorkerWarnings,
+      ...resultLowerer.deferredRefusalWarnings,
+      // Assertions through `unknown` to a layout the static type cannot have:
+      // still checked at run time, named here so the trap is visible first.
+      ...resultLowerer.castThroughUnknownWarnings,
+      ...Array.from(resultLowerer.absentDefaultStops.values(), (site) =>
+        absentDefaultStopDiag(resultLowerer.fmt(site.from), resultLowerer.fmt(site.to), site.loc),
+      ),
+      // Deferred refusals inside their own try/catch: named here, since the
+      // binary does not report them (ir/deferred-fence.ts).
+      ...guardedSites.map((site) => guardedDeferredFenceDiag(site.code, site.refusal, site.loc)),
+      // Every other deferred site, named here so a build log shows the
+      // constructs that throw when they run instead of leaving them to the
+      // program's stderr (ir/deferred-fence.ts). A TypeScript statement that
+      // already recorded its own warning is not named twice, and a guarded
+      // site keeps SC6012.
+      ...deferredFenceWarnings(
+        result.module,
+        result.runtimeFences,
+        resultLowerer.deferredRefusalWarnings,
+        guardedSites,
+      ),
+    ];
+    timing("divergence-scan", { found: divergences.length });
+    if (divergences.length > 0) result = { ...result, divergences };
   }
-  const divergences = [
-    ...widthCopyDivergences(resultLowerer, widthCopies),
-    ...scanned,
-    // Key orders the witness pass could not follow (SC6014), except where
-    // the scan already names the same construction for its own order
-    // (SC6002).
-    ...resultLowerer.keyOrder.warnings.filter(
-      (warning) => !scannedKeyOrderLocs.has(`${warning.loc.file}\0${warning.loc.start}`),
-    ),
-    ...ffiValidation.warnings,
-    ...resultLowerer.sharedModuleWarnings,
-    ...resultLowerer.islandWorkerWarnings,
-    ...resultLowerer.deferredRefusalWarnings,
-    // Assertions through `unknown` to a layout the static type cannot have:
-    // still checked at run time, named here so the trap is visible first.
-    ...resultLowerer.castThroughUnknownWarnings,
-    ...Array.from(resultLowerer.absentDefaultStops.values(), (site) =>
-      absentDefaultStopDiag(resultLowerer.fmt(site.from), resultLowerer.fmt(site.to), site.loc),
-    ),
-    // Deferred refusals inside their own try/catch: named here, since the
-    // binary does not report them (ir/deferred-fence.ts).
-    ...guardedSites.map((site) => guardedDeferredFenceDiag(site.code, site.refusal, site.loc)),
-    // Every other deferred site, named here so a build log shows the
-    // constructs that throw when they run instead of leaving them to the
-    // program's stderr (ir/deferred-fence.ts). A TypeScript statement that
-    // already recorded its own warning is not named twice, and a guarded
-    // site keeps SC6012.
-    ...deferredFenceWarnings(
-      result.module,
-      result.runtimeFences,
-      resultLowerer.deferredRefusalWarnings,
-      guardedSites,
-    ),
-  ];
-  timing("divergence-scan", { found: divergences.length });
-  if (divergences.length > 0) result = { ...result, divergences };
   // The performance warnings of the dynamic tier, from one scan: SC6101 names
   // the likely-hot functions the source leaves untyped, and SC6107 (strict
   // mode's finding, which an ordinary build filters out in
@@ -19604,20 +19610,27 @@ export class Lowerer {
     if (module) {
       const lifted = new Set<string>();
       for (const fn of this.liftedFns) lifted.add(fn.name);
-      module.functions = withoutUnreachedFunctions(module, lifted).functions;
-      // A program none of whose functions can give a record a kept source
-      // loses its source tests, the checked views they guard, and the lifted
-      // functions only those views reached (record-sources.ts). The answer
-      // is read from the final bodies, since the steps above add conversions
-      // and boxes of their own. A library is not a whole program: its
-      // callers hand it records too.
-      const folded =
+      // Try folding record-source tests before pruning so that when no function
+      // keeps record sources (the common case), `withoutUnreachedFunctions` runs
+      // only once. If a dead lifted function kept a record source, prune first
+      // and retry folding on the reachable functions.
+      const preFolded =
         library || this.recordSourcesPossible
           ? null
           : foldRecordSourceTests(this, module.functions);
-      if (folded !== null) {
-        module.recordSourcesFolded = folded;
+      if (preFolded !== null) {
+        module.recordSourcesFolded = preFolded;
         module.functions = withoutUnreachedFunctions(module, lifted).functions;
+      } else {
+        const beforePrune = module.functions.length;
+        module.functions = withoutUnreachedFunctions(module, lifted).functions;
+        if (!library && !this.recordSourcesPossible && module.functions.length < beforePrune) {
+          const folded = foldRecordSourceTests(this, module.functions);
+          if (folded !== null) {
+            module.recordSourcesFolded = folded;
+            module.functions = withoutUnreachedFunctions(module, lifted).functions;
+          }
+        }
       }
       // Prune unused outbound FFI declarations (e.g. target-specific FFI calls
       // that sat inside eliminated dead branches) so neither LLVM IR nor WASM
