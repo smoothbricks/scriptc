@@ -706,11 +706,31 @@ function resolveLiveRuntimePackInputs(
   }
   const selectedObjects: string[] = [];
   const selectedObjectSet = new Set<string>();
+  const selectedBasenames = new Set<string>();
   const addObject = (absPath: string): void => {
     if (!selectedObjectSet.has(absPath)) {
       selectedObjectSet.add(absPath);
+      selectedBasenames.add(basename(absPath));
       selectedObjects.push(absPath);
     }
+  };
+  const linkUsesWorkers = linkInfo.runtime_pack.objects.some(
+    (obj) => obj.path.includes("-workers/") || obj.path.includes("/workers/"),
+  );
+  const pickVariant = (unit: (typeof flavor.runtime_units)[number] | undefined) => {
+    if (!unit) return undefined;
+    if (linkUsesWorkers) {
+      return (
+        unit.variants.find((v) => v.defines.includes("SCR_WORKERS") && v.id === "default-workers") ??
+        unit.variants.find((v) => v.defines.includes("SCR_WORKERS")) ??
+        unit.variants.find((v) => !v.defines.includes("SCR_WORKERS") && v.id === "default") ??
+        unit.variants[0]
+      );
+    }
+    return (
+      unit.variants.find((v) => !v.defines.includes("SCR_WORKERS") && v.id === "default") ??
+      unit.variants.find((v) => !v.defines.includes("SCR_WORKERS"))
+    );
   };
   for (const obj of linkInfo.runtime_pack.objects) {
     const exact = join(livePackRoot, obj.path);
@@ -719,9 +739,7 @@ function resolveLiveRuntimePackInputs(
       continue;
     }
     const unit = unitsByObjBasename.get(basename(obj.path));
-    const fallbackVariant =
-      unit?.variants.find((v) => !v.defines.includes("SCR_WORKERS") && v.id === "default") ??
-      unit?.variants.find((v) => !v.defines.includes("SCR_WORKERS"));
+    const fallbackVariant = pickVariant(unit);
     if (fallbackVariant === undefined) {
       throw new Error(`build-native-cli: live runtime pack missing object ${obj.path}`);
     }
@@ -768,9 +786,9 @@ function resolveLiveRuntimePackInputs(
   if (neededQueue.length > 0) {
     const providerBySym = new Map<string, { kind: "obj" | "arch"; path: string }>();
     for (const unit of flavor.runtime_units) {
-      const variant =
-        unit.variants.find((v) => !v.defines.includes("SCR_WORKERS") && v.id === "default") ??
-        unit.variants.find((v) => !v.defines.includes("SCR_WORKERS"));
+      const unitBase = unit.source.replace(/\.c$/, ".o");
+      if (selectedBasenames.has(unitBase)) continue;
+      const variant = pickVariant(unit);
       if (!variant) continue;
       const absPath = join(livePackRoot, variant.path);
       if (selectedObjectSet.has(absPath) || !existsSync(absPath)) continue;
