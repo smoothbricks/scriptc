@@ -515,6 +515,30 @@ function writeSymRef(
   return true;
 }
 
+/** Encodes a `getSourceFile` request as a binary `"VO1R"` frame with zero JSON.
+ * Frame layout matches `borrowed_vo1.go` (`decodeVO1Request` + `MethodGetSourceFile`):
+ *   `"VO1R"` (4B) + `u32 mask = VO1_REQ_FILE (1 << 7)` (4B) + `u32 byteLen` (4B) + UTF-8 bytes. */
+export function encodeVo1GetSourceFileRequest(fileName: string): Uint8Array {
+  const byteLen = Buffer.byteLength(fileName, "utf8");
+  const out = new Uint8Array(12 + byteLen);
+  out[0] = VO1_REQ_M0;
+  out[1] = VO1_REQ_M1;
+  out[2] = VO1_REQ_M2;
+  out[3] = VO1_REQ_M3;
+  out[4] = VO1_REQ_FILE & 0xff;
+  out[5] = (VO1_REQ_FILE >>> 8) & 0xff;
+  out[6] = (VO1_REQ_FILE >>> 16) & 0xff;
+  out[7] = (VO1_REQ_FILE >>> 24) & 0xff;
+  out[8] = byteLen & 0xff;
+  out[9] = (byteLen >>> 8) & 0xff;
+  out[10] = (byteLen >>> 16) & 0xff;
+  out[11] = (byteLen >>> 24) & 0xff;
+  if (byteLen > 0) {
+    Buffer.from(out.buffer, out.byteOffset + 12, byteLen).write(fileName, 0, "utf8");
+  }
+  return out;
+}
+
 /** Encodes a hot `SemanticQuery` directly as a binary `"VO1R"` frame with zero JSON.
  * Returns `null` if the method or any field requires the legacy JSON path. */
 export function encodeVo1Request(

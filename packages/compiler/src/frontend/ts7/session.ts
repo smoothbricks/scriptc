@@ -6,6 +6,7 @@ import { rpcQueryTransport, Ts7RpcClient } from "./rpc-client.js";
 import { Ts7FrameLimitError } from "./rpc-wire.js";
 import { SemanticChecker } from "./semantic-checker.js";
 import { SemanticSnapshot, type SemanticDocument } from "./semantic-model.js";
+import { encodeVo1GetSourceFileRequest } from "./semantic-vo1.js";
 import { parseSemanticJson } from "./semantic-json.js";
 import { checkerBackend } from "./checker-backend.js";
 import { Ts7SourceCache } from "./session-cache.js";
@@ -185,6 +186,8 @@ export class Ts7Session {
   private readonly wantsObjectReferences: boolean;
 
   private objectReferences = false;
+  private vo1ReqDisabled = false;
+  private vo1ReqConfirmed = false;
 
   constructor(
     transport: Ts7RpcClient | QueryTransport | Ts7BorrowedQuery,
@@ -272,6 +275,31 @@ export class Ts7Session {
   /** Whether initialize found a TypeScript 7.1 server; false before it. */
   speaksTs71(): boolean {
     return this.ts71;
+  }
+
+  /** Whether this session borrows a caller-owned TypeScript program. */
+  isBorrowed(): boolean {
+    return this.borrowed;
+  }
+
+  /** Whether this session should send zero-JSON `"VO1R"` binary requests. */
+  supportsVo1Requests(): boolean {
+    return this.borrowed && this.ts71 && !this.vo1ReqDisabled;
+  }
+
+  /** Marks `"VO1R"` requests as confirmed supported by the borrowed host. */
+  confirmVo1Requests(): void {
+    this.vo1ReqConfirmed = true;
+  }
+
+  /** Whether the borrowed host has already accepted a `"VO1R"` request. */
+  hasConfirmedVo1Requests(): boolean {
+    return this.vo1ReqConfirmed;
+  }
+
+  /** Permanently disables `"VO1R"` requests for this session after a JSON-only host refusal. */
+  disableVo1Requests(): void {
+    this.vo1ReqDisabled = true;
   }
 
   /** Whether the server repeats objects it already sent as their ids
@@ -445,6 +473,8 @@ export class Ts7SessionSnapshot {
         binaryRaw: (method, payload) => this.session.binaryRaw(method, payload),
       },
       session.speaksTs71(),
+      session.isBorrowed(),
+      () => this.session.disableVo1Requests(),
     );
     for (const item of data.projects) {
       const project = new Ts7SessionProject(item, this, session);
@@ -564,7 +594,24 @@ export class Ts7SessionProgram {
     const retained = this.session.cache.get(path, this.snapshot.id, this.project.id);
     let source = retained;
     if (source === undefined) {
-      const bytes = this.session.binary("getSourceFile", JSON.stringify(this.query(file)));
+      let bytes: Uint8Array;
+      if (this.session.supportsVo1Requests() && typeof file === "string") {
+        const frame = encodeVo1GetSourceFileRequest(file);
+        if (this.session.hasConfirmedVo1Requests()) {
+          bytes = this.session.binaryRaw("getSourceFile", frame);
+        } else {
+          try {
+            bytes = this.session.binaryRaw("getSourceFile", frame);
+            this.session.confirmVo1Requests();
+          } catch {
+            this.session.disableVo1Requests();
+            this.snapshot.semantic.disableVo1();
+            bytes = this.session.binary("getSourceFile", JSON.stringify(this.query(file)));
+          }
+        }
+      } else {
+        bytes = this.session.binary("getSourceFile", JSON.stringify(this.query(file)));
+      }
       if (bytes.length !== 0) {
         const ast = new AstFile(
           bytes,

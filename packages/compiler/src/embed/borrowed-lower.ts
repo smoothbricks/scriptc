@@ -81,7 +81,21 @@ import type {
   ProvenFacts,
   SourceBytes,
 } from "../contracts/facts.js";
-import type { Ts7ReportedProjectData } from "../frontend/ts7/session.js";
+import type {
+  Ts7ProjectCompilerOptions,
+  Ts7ReportedProjectData,
+} from "../frontend/ts7/session.js";
+import {
+  decodeVerifiedEmbedLowerRequestAt,
+  encodeEmbedLowerMetaFrame,
+  verifyEmbedLowerRequestFrameAt,
+  type EmbedCompilerOptions as Vo1EmbedCompilerOptions,
+  type EmbedKeyValue as Vo1EmbedKeyValue,
+  type EmbedLowerDiag as Vo1EmbedLowerDiag,
+  type EmbedLowerDiagCause as Vo1EmbedLowerDiagCause,
+  type EmbedLowerMeta as Vo1EmbedLowerMeta,
+  type EmbedLowerRequest as Vo1EmbedLowerRequest,
+} from "./embed_lower_vo1.gen.js";
 
 declare function scriptcEmbedQueryLen(method: string, payload: Uint8Array, len: number): number;
 declare function scriptcEmbedQueryCopy(dst: Uint8Array, len: number): number;
@@ -652,8 +666,11 @@ function buildBorrowedProvenFacts(identity: Uint8Array): ProvenFacts {
 
 const EMPTY_STRS: readonly string[] = [];
 const EMPTY_DIAGS: readonly EmbedLowerDiag[] = [];
+const EMPTY_VO1_DIAGS: readonly Vo1EmbedLowerDiag[] = [];
+const EMPTY_VO1_CAUSES: readonly Vo1EmbedLowerDiagCause[] = [];
 const EMPTY_BYTES = new Uint8Array(0);
 
+let lastResponseVo1 = false;
 let lastMetaBytes: Uint8Array = EMPTY_BYTES;
 let lastLlvmParts: readonly string[] = EMPTY_STRS;
 let lastLlvmTotalBytes: Int32 = 0;
@@ -663,16 +680,203 @@ let lastIrIndexBytes: Uint8Array = EMPTY_BYTES;
  * encoder's own buffer, copied once, into the caller's memory. */
 let lastIrBytes: Uint8Array = EMPTY_BYTES;
 
+function isVo1EmbedRequest(reqBytes: Uint8Array, reqLen: Int32): boolean {
+  return (
+    reqLen >= 4 &&
+    reqBytes[0] === 0x76 &&
+    reqBytes[1] === 0x6f &&
+    reqBytes[2] === 0x31 &&
+    reqBytes[3] === 0x01
+  );
+}
+
+function vo1KeyValuesToRecord(entries: readonly Vo1EmbedKeyValue[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (let i = 0; i < entries.length; i += 1) {
+    const item = entries[i]!;
+    out[item.key] = item.value;
+  }
+  return out;
+}
+
+function vo1CompilerOptionsToTs7(co: Vo1EmbedCompilerOptions): Ts7ProjectCompilerOptions {
+  const opts: Ts7ProjectCompilerOptions =
+    co.rawOptionsJson !== ""
+      ? (JSON.parse(co.rawOptionsJson) as Ts7ProjectCompilerOptions)
+      : {};
+  if (co.scriptTarget !== 0) opts.target = co.scriptTarget;
+  if (co.module !== 0) opts.module = co.module;
+  if (co.moduleResolution !== 0) opts.moduleResolution = co.moduleResolution;
+  if (co.moduleDetection !== 0) opts.moduleDetection = co.moduleDetection;
+  if (co.jsx !== 0) opts.jsx = co.jsx;
+  if (co.strict) opts.strict = true;
+  if (co.allowJs) opts.allowJs = true;
+  if (co.checkJs) opts.checkJs = true;
+  if (co.noImplicitAny) opts.noImplicitAny = true;
+  if (co.strictNullChecks) opts.strictNullChecks = true;
+  if (co.exactOptionalPropertyTypes) opts.exactOptionalPropertyTypes = true;
+  if (co.noUncheckedIndexedAccess) opts.noUncheckedIndexedAccess = true;
+  if (co.useDefineForClassFields) opts.useDefineForClassFields = true;
+  if (co.experimentalDecorators) opts.experimentalDecorators = true;
+  if (co.emitDecoratorMetadata) opts.emitDecoratorMetadata = true;
+  if (co.allowSyntheticDefaultImports) opts.allowSyntheticDefaultImports = true;
+  if (co.esModuleInterop) opts.esModuleInterop = true;
+  if (co.verbatimModuleSyntax) opts.verbatimModuleSyntax = true;
+  if (co.isolatedModules) opts.isolatedModules = true;
+  if (co.erasableSyntaxOnly) opts.erasableSyntaxOnly = true;
+  if (co.skipLibCheck) opts.skipLibCheck = true;
+  if (co.noLib) opts.noLib = true;
+  if (co.lib.length > 0) opts.lib = [...co.lib];
+  if (co.types.length > 0) opts.types = [...co.types];
+  if (co.typeRoots.length > 0) opts.typeRoots = [...co.typeRoots];
+  if (co.customConditions.length > 0) opts.customConditions = [...co.customConditions];
+  return opts;
+}
+
+function vo1RequestToEmbedLowerRequest(vo: Vo1EmbedLowerRequest): EmbedLowerRequest {
+  const rootFiles: string[] = [];
+  for (let i = 0; i < vo.rootFiles.length; i += 1) {
+    rootFiles.push(vo.rootFiles[i]!);
+  }
+  const project: Ts7ReportedProjectData = {
+    id: vo.projectId,
+    ...(vo.projectHandle !== 0n ? { handle: Number(vo.projectHandle) } : {}),
+    configFileName: vo.configFileName,
+    compilerOptions: vo1CompilerOptionsToTs7(vo.compilerOptions),
+    rootFiles,
+  };
+  let unitStore: EmbedUnitStoreRequest | undefined;
+  if (vo.unitStoreDirectory !== "" && vo.unitStoreHost) {
+    unitStore = { directory: vo.unitStoreDirectory, host: true };
+  } else if (vo.unitStoreDirectory !== "") {
+    unitStore = { directory: vo.unitStoreDirectory };
+  } else if (vo.unitStoreHost) {
+    unitStore = { host: true };
+  }
+  const define = vo.defines.length > 0 ? vo1KeyValuesToRecord(vo.defines) : undefined;
+  const fileDigests =
+    vo.fileDigests.length > 0 ? vo1KeyValuesToRecord(vo.fileDigests) : undefined;
+  const stdlibOverrides: StdlibOverrides | undefined =
+    vo.stdlibOverrides.length > 0
+      ? { modules: vo1KeyValuesToRecord(vo.stdlibOverrides) }
+      : undefined;
+  return {
+    entryPath: vo.entryPath,
+    snapshotId: Number(vo.snapshotId),
+    project,
+    keepExports: vo.keepExports,
+    ltoExports: vo.ltoExports,
+    exportInit: vo.exportInit,
+    supportClosure: vo.supportClosure,
+    threadInstances: vo.threadInstances,
+    ...(vo.target !== "" ? { target: vo.target } : {}),
+    ...(vo.wasmFreestanding ? { wasmFreestanding: true } : {}),
+    artifactOrigins: vo.artifactOrigins,
+    ffiProfilePath: vo.ffiProfilePath,
+    ...(vo.declarationRoot !== "" ? { declarationRoot: vo.declarationRoot } : {}),
+    ...(define !== undefined ? { define } : {}),
+    ...(stdlibOverrides !== undefined ? { stdlibOverrides } : {}),
+    ...(vo.emitWorkers > 0 ? { emitWorkers: vo.emitWorkers } : {}),
+    ...(unitStore !== undefined ? { unitStore } : {}),
+    skipGlobalDiagnostics: vo.skipGlobalDiagnostics,
+    skipSemanticDiagnostics: vo.skipSemanticDiagnostics,
+    ...(fileDigests !== undefined ? { fileDigests } : {}),
+  };
+}
+
+function embedLowerMetaToVo1(meta: EmbedLowerMeta): Vo1EmbedLowerMeta {
+  let diagnostics: readonly Vo1EmbedLowerDiag[];
+  if (meta.diagnostics.length === 0) {
+    diagnostics = EMPTY_VO1_DIAGS;
+  } else {
+    const out: Vo1EmbedLowerDiag[] = [];
+    for (let i = 0; i < meta.diagnostics.length; i += 1) {
+      const d = meta.diagnostics[i]!;
+      let causes: readonly Vo1EmbedLowerDiagCause[];
+      if (d.causes === undefined || d.causes.length === 0) {
+        causes = EMPTY_VO1_CAUSES;
+      } else {
+        const outCauses: Vo1EmbedLowerDiagCause[] = [];
+        for (let j = 0; j < d.causes.length; j += 1) {
+          const c = d.causes[j]!;
+          outCauses.push({
+            role: c.role,
+            file: c.file ?? "",
+            line: (c.line ?? 0) >>> 0,
+            column: (c.column ?? 0) >>> 0,
+            endLine: (c.endLine ?? 0) >>> 0,
+            endColumn: (c.endColumn ?? 0) >>> 0,
+            symbol: c.symbol ?? "",
+            detail: c.detail,
+          });
+        }
+        causes = outCauses;
+      }
+      out.push({
+        code: d.code,
+        message: d.message,
+        file: d.file ?? "",
+        line: (d.line ?? 0) >>> 0,
+        column: (d.column ?? 0) >>> 0,
+        endLine: (d.endLine ?? 0) >>> 0,
+        endColumn: (d.endColumn ?? 0) >>> 0,
+        hint: d.hint ?? "",
+        causes,
+      });
+    }
+    diagnostics = out;
+  }
+  return {
+    ok: meta.ok,
+    initBodies: meta.initBodies,
+    llvmTriple: meta.llvmTriple,
+    jsObjectModel: meta.jsObjectModel === true,
+    supportSources: meta.supportSources,
+    supportFlags: meta.supportFlags,
+    runtimeDigest: meta.runtimeDigest,
+    diagnostics,
+    error: meta.error,
+    ...(meta.timings !== undefined
+      ? {
+          timings: {
+            frontendMs: meta.timings.frontendMs >>> 0,
+            lowerMs: meta.timings.lowerMs >>> 0,
+            validateMs: meta.timings.validateMs >>> 0,
+            contractsMs: meta.timings.contractsMs >>> 0,
+            emitLlvmMs: meta.timings.emitLlvmMs >>> 0,
+            supportMs: meta.timings.supportMs >>> 0,
+            irCodecMs: (meta.timings.irCodecMs ?? 0) >>> 0,
+          },
+        }
+      : {}),
+    ...(meta.units !== undefined
+      ? {
+          units: {
+            applied: meta.units.applied >>> 0,
+            lowered: meta.units.lowered >>> 0,
+            changed: meta.units.changed,
+          },
+        }
+      : {}),
+    irVersion: (meta.ir?.version ?? 0) >>> 0,
+    irLayout: meta.ir?.layout ?? "",
+  };
+}
+
 function storeMeta(
   meta: EmbedLowerMeta,
   llvmParts: readonly string[],
   irIndexBytes: Uint8Array = EMPTY_BYTES,
 ): Int32 {
-  const metaJson = JSON.stringify(meta);
-  const metaLen = Buffer.byteLength(metaJson, "utf8");
-  const metaBuf = new Uint8Array(metaLen);
-  Buffer.from(metaBuf.buffer, metaBuf.byteOffset, metaBuf.byteLength).write(metaJson, 0, "utf8");
-  lastMetaBytes = metaBuf;
+  if (lastResponseVo1) {
+    lastMetaBytes = encodeEmbedLowerMetaFrame(embedLowerMetaToVo1(meta));
+  } else {
+    const metaJson = JSON.stringify(meta);
+    const metaLen = Buffer.byteLength(metaJson, "utf8");
+    const metaBuf = new Uint8Array(metaLen);
+    Buffer.from(metaBuf.buffer, metaBuf.byteOffset, metaBuf.byteLength).write(metaJson, 0, "utf8");
+    lastMetaBytes = metaBuf;
+  }
   lastLlvmParts = llvmParts;
   lastIrIndexBytes = irIndexBytes;
   let total = 0;
@@ -853,8 +1057,20 @@ function embedBuild(
   factsIdentity: Uint8Array,
   factsIdentityLen: Int32,
 ): EmbedBuild | null {
-  const reqJson = Buffer.from(reqBytes.buffer, reqBytes.byteOffset, reqLen).toString("utf8");
-  const req = JSON.parse(reqJson) as EmbedLowerRequest;
+  let req: EmbedLowerRequest;
+  if (isVo1EmbedRequest(reqBytes, reqLen)) {
+    lastResponseVo1 = true;
+    const rootAt = verifyEmbedLowerRequestFrameAt(reqBytes, 0, reqLen);
+    if (rootAt < 0) {
+      setEmbedError("invalid VO1 EmbedLowerRequest frame");
+      return null;
+    }
+    req = vo1RequestToEmbedLowerRequest(decodeVerifiedEmbedLowerRequestAt(reqBytes, rootAt));
+  } else {
+    lastResponseVo1 = false;
+    const reqJson = Buffer.from(reqBytes.buffer, reqBytes.byteOffset, reqLen).toString("utf8");
+    req = JSON.parse(reqJson) as EmbedLowerRequest;
+  }
   setDeclarationRoot(
     req.declarationRoot !== undefined && req.declarationRoot !== ""
       ? req.declarationRoot
@@ -1458,6 +1674,7 @@ export function scriptcEmbedCopyIrAt(dst: Uint8Array, offset: Int32, cap: Int32)
 }
 
 export function scriptcEmbedResetResult(): void {
+  lastResponseVo1 = false;
   lastMetaBytes = EMPTY_BYTES;
   lastLlvmParts = EMPTY_STRS;
   lastLlvmTotalBytes = 0;

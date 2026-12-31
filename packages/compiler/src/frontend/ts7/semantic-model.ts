@@ -346,12 +346,30 @@ export class SemanticSnapshot {
     this.symbolsById.set(id, symbol);
   }
 
+  /** Whether projects in this snapshot should start with `"VO1R"` binary requests enabled. */
+  private vo1Preferred: boolean;
+  /** Optional callback invoked when a borrowed host rejects `"VO1R"` so the session latches to JSON. */
+  readonly onVo1Fallback: (() => void) | undefined;
+
   constructor(
     readonly id: number,
     readonly transport: SemanticTransport,
     ts71 = false,
+    preferVo1 = false,
+    onVo1Fallback?: () => void,
   ) {
     this.references = ts71 ? new Ts71SymbolTable() : undefined;
+    this.vo1Preferred = ts71 && preferVo1;
+    this.onVo1Fallback = onVo1Fallback;
+  }
+
+  get preferVo1(): boolean {
+    return this.vo1Preferred;
+  }
+
+  disableVo1(): void {
+    this.vo1Preferred = false;
+    for (const project of this.projects.values()) project.disableVo1();
   }
 
   addProject(
@@ -411,15 +429,23 @@ export class SemanticProject {
   private readonly signatures = new Map<number, SemanticSignature>();
   private readonly cleanups: (() => void)[] = [];
   private disposed = false;
-  /** Flipped on once the host replies with `"VO1S"` binary frames, enabling zero-JSON `"VO1R"` requests. */
-  private vo1Active = false;
+  /** True when `"VO1R"` binary requests are active (immediately on borrowed TS 7.1 sessions, or once the host replies `"VO1S"`). */
+  private vo1Active: boolean;
+  /** True once the host has answered with at least one `"VO1S"` frame. */
+  private vo1Confirmed = false;
 
   constructor(
     readonly id: string,
     readonly snapshot: SemanticSnapshot,
     readonly program: SemanticProgram,
     readonly wireProject: string | number = id,
-  ) {}
+  ) {
+    this.vo1Active = snapshot.preferVo1 && snapshot.references !== undefined;
+  }
+
+  disableVo1(): void {
+    this.vo1Active = false;
+  }
 
   ensureActive(): void {
     this.snapshot.ensureActive();
@@ -472,11 +498,23 @@ export class SemanticProject {
   }
 
   requestBinary(method: string, query: SemanticQuery): Uint8Array {
-    if (this.vo1Active && this.snapshot.references !== undefined && this.snapshot.transport.binaryRaw !== undefined) {
+    if (
+      this.vo1Active &&
+      this.snapshot.references !== undefined &&
+      this.snapshot.transport.binaryRaw !== undefined
+    ) {
       this.ensureActive();
       const vo1Req = encodeVo1Request(method, query, this.snapshot.references, this.snapshot.vo1);
       if (vo1Req !== null) {
-        return this.snapshot.transport.binaryRaw(method, vo1Req);
+        if (this.vo1Confirmed) {
+          return this.snapshot.transport.binaryRaw(method, vo1Req);
+        }
+        try {
+          return this.snapshot.transport.binaryRaw(method, vo1Req);
+        } catch {
+          this.vo1Active = false;
+          this.snapshot.onVo1Fallback?.();
+        }
       }
     }
     return this.snapshot.transport.binary(method, this.encode(method, query));
@@ -542,8 +580,10 @@ export class SemanticProject {
       const build71 = (data: Ts71TypeData): SemanticType => this.type71(data);
       if (isVo1SemanticReply(bytes)) {
         this.vo1Active = true;
+        this.vo1Confirmed = true;
         return decodeVo1Type(bytes, cached, build71);
       }
+      if (!this.vo1Confirmed) this.vo1Active = false;
       return decodeSemanticObject(bytes, cached, build71) ?? undefined;
     }
     const build = (data: TypeResponse): SemanticType => this.type(data);
@@ -559,8 +599,10 @@ export class SemanticProject {
       const build71 = (data: Ts71TypeData): SemanticType => this.type71(data);
       if (isVo1SemanticReply(bytes)) {
         this.vo1Active = true;
+        this.vo1Confirmed = true;
         return decodeVo1Types(bytes, cached, build71);
       }
+      if (!this.vo1Confirmed) this.vo1Active = false;
       return (decodeSemanticObjects(bytes, cached, build71) ?? []).map((item) => item ?? undefined);
     }
     const build = (data: TypeResponse): SemanticType => this.type(data);
@@ -575,8 +617,10 @@ export class SemanticProject {
       const build71 = (data: Ts71SymbolData): SemanticSymbol => this.symbol71(data);
       if (isVo1SemanticReply(bytes)) {
         this.vo1Active = true;
+        this.vo1Confirmed = true;
         return decodeVo1Symbol(bytes, this.snapshot.vo1, build71);
       }
+      if (!this.vo1Confirmed) this.vo1Active = false;
       // TypeScript 7.1's symbols start with their reference, not an id. A
       // server asked for object references repeats one as its server id.
       const cached = (id: number): SemanticSymbol | undefined => this.snapshot.symbolById(id);
@@ -595,8 +639,10 @@ export class SemanticProject {
       const build71 = (data: Ts71SymbolData): SemanticSymbol => this.symbol71(data);
       if (isVo1SemanticReply(bytes)) {
         this.vo1Active = true;
+        this.vo1Confirmed = true;
         return decodeVo1Symbols(bytes, this.snapshot.vo1, build71);
       }
+      if (!this.vo1Confirmed) this.vo1Active = false;
       const cached = (id: number): SemanticSymbol | undefined => this.snapshot.symbolById(id);
       return (decodeSemanticObjects(bytes, cached, build71) ?? []).map((item) => item ?? undefined);
     }
@@ -615,8 +661,10 @@ export class SemanticProject {
         this.signature(references.signatureData(data, String(this.wireProject)));
       if (isVo1SemanticReply(bytes)) {
         this.vo1Active = true;
+        this.vo1Confirmed = true;
         return decodeVo1Signature(bytes, cached, build71);
       }
+      if (!this.vo1Confirmed) this.vo1Active = false;
       return decodeSemanticObject(bytes, cached, build71) ?? undefined;
     }
     const build = (data: SignatureResponse): SemanticSignature => this.signature(data);
@@ -633,8 +681,10 @@ export class SemanticProject {
         this.signature(references.signatureData(data, String(this.wireProject)));
       if (isVo1SemanticReply(bytes)) {
         this.vo1Active = true;
+        this.vo1Confirmed = true;
         return decodeVo1Signatures(bytes, cached, build71);
       }
+      if (!this.vo1Confirmed) this.vo1Active = false;
       return (decodeSemanticObjects(bytes, cached, build71) ?? []).map((item) => item ?? undefined);
     }
     const build = (data: SignatureResponse): SemanticSignature => this.signature(data);
