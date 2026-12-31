@@ -1142,8 +1142,49 @@
           ' "$native_src" "$TMPDIR/ffi"
 
           (
-            cd "${scriptcCompilerJs}/libexec/scriptc"
-            "${stage1BootstrapCompiler}" build               "${scriptcCompilerJs}/libexec/scriptc/packages/compiler/src/native/cli.ts"               -o "$TMPDIR/stage1/bin/scriptc"               --optimization release               --strip               --ffi "$TMPDIR/ffi/compiler.ffi.json"               --no-dynamic-tier-warning               --no-copy-warning               --no-key-order-warning
+            # Stage-1 bootstrap stub: the Stage-0 upstream seed does not yet know the
+            # @scriptc/threads task-pool intrinsics (`hasTaskPool`, `runParallelBytes`,
+            # `runParallelU32`). Stage-1 builds against a serial stub here and then
+            # compiles Stage-2 (`scriptc-native` & `scriptc-embed`) against the REAL
+            # `parallel-workers.ts` using `scr_pin` + `scr_task_pool` (zero `fork()`).
+            cp -a "${scriptcCompilerJs}/libexec/scriptc" "$TMPDIR/stage1-src"
+            chmod -R u+w "$TMPDIR/stage1-src/packages/compiler/src/backend/llvm"
+            cat > "$TMPDIR/stage1-src/packages/compiler/src/backend/llvm/parallel-workers.ts" <<'STAGE1_PW_EOF'
+export interface ParallelBytesResult {
+  readonly buffers: readonly Uint8Array[];
+  readonly status: Uint32Array;
+}
+export function parallelWorkersAvailable(): boolean {
+  return false;
+}
+export function runWorkerBytes<Ctx>(
+  _ntasks: number,
+  _maxWorkers: number,
+  _ctx: Ctx,
+  _fn: (taskIdx: number, ctx: Ctx) => Uint8Array,
+): ParallelBytesResult | null {
+  return null;
+}
+export function runWorkerU32<Ctx>(
+  _ntasks: number,
+  _maxWorkers: number,
+  _ctx: Ctx,
+  _out: Uint32Array,
+  _fn: (taskIdx: number, ctx: Ctx, out: Uint32Array) => void,
+): boolean | null {
+  return null;
+}
+STAGE1_PW_EOF
+            cd "$TMPDIR/stage1-src"
+            "${stage1BootstrapCompiler}" build \
+              "$TMPDIR/stage1-src/packages/compiler/src/native/cli.ts" \
+              -o "$TMPDIR/stage1/bin/scriptc" \
+              --optimization release \
+              --strip \
+              --ffi "$TMPDIR/ffi/compiler.ffi.json" \
+              --no-dynamic-tier-warning \
+              --no-copy-warning \
+              --no-key-order-warning
           )
 
           runHook postBuild
