@@ -1812,3 +1812,22 @@ test("nullable string | undefined path in fs.readlinkSyncStr produces zero dynam
   expect(stores.all).toBe(false);
   expect(stores.sites).toHaveLength(0);
 });
+
+test("fetch.start with dynamic RequestInit produces zero dynamic stores", () => {
+  const m = mod(
+    [],
+    [
+      fn(
+        "performCasFetch",
+        [
+          { id: "target", type: STRING },
+          { id: "init", type: DYN },
+        ],
+        [libCall("fetch.start", [ref("target", STRING), ref("init", DYN)])],
+      ),
+    ],
+  );
+  const stores = dynamicFieldStores(m);
+  expect(stores.all).toBe(false);
+  expect(stores.sites).toHaveLength(0);
+});

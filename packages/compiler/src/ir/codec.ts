@@ -157,8 +157,8 @@ export class IrWriter {
         this.mixByte(value);
         return;
       }
-      if (value <= 0x7fffffff) {
-        let v = value | 0;
+      if (value <= 0xffffffff) {
+        let v = value >>> 0;
         let a = this.hA;
         let b = this.hB;
         let n = this.hLen;
@@ -177,15 +177,16 @@ export class IrWriter {
         return;
       }
       while (value >= 0x80) {
-        this.mixByte((value % 0x80) + 0x80);
-        value = Math.floor(value / 0x80);
+        const next = Math.floor(value / 0x80);
+        this.mixByte(value - next * 0x80 + 0x80);
+        value = next;
       }
       this.mixByte(value);
       return;
     }
     this.reserve(8);
-    if (value <= 0x7fffffff) {
-      let v = value | 0;
+    if (value <= 0xffffffff) {
+      let v = value >>> 0;
       while (v >= 0x80) {
         this.bytes[this.size++] = (v & 0x7f) | 0x80;
         v >>>= 7;
@@ -194,8 +195,9 @@ export class IrWriter {
       return;
     }
     while (value >= 0x80) {
-      this.bytes[this.size++] = (value % 0x80) + 0x80;
-      value = Math.floor(value / 0x80);
+      const next = Math.floor(value / 0x80);
+      this.bytes[this.size++] = value - next * 0x80 + 0x80;
+      value = next;
     }
     this.bytes[this.size++] = value;
   }
@@ -205,12 +207,7 @@ export class IrWriter {
   }
 
   num(value: number): void {
-    if (
-      Number.isInteger(value) &&
-      value >= -0x80000000 &&
-      value <= 0x7fffffff &&
-      !Object.is(value, -0)
-    ) {
+    if ((value | 0) === value && (value !== 0 || 1 / value > 0)) {
       this.byte(0);
       this.length(value < 0 ? -value * 2 - 1 : value * 2);
       return;
@@ -266,22 +263,22 @@ export class IrWriter {
     this.strings.set(value, this.strings.size);
     this.length(0);
     const len = value.length;
-    let ascii = true;
-    for (let i = 0; i < len; i++) {
-      if (value.charCodeAt(i) >= 0x80) {
-        ascii = false;
-        break;
-      }
+    const savedSize = this.size;
+    this.length(len * 2);
+    this.reserve(len);
+    const buf = this.bytes;
+    let off = this.size;
+    let i = 0;
+    for (; i < len; i++) {
+      const c = value.charCodeAt(i);
+      if (c >= 0x80) break;
+      buf[off++] = c;
     }
-    if (ascii) {
-      this.length(len * 2);
-      this.reserve(len);
-      const buf = this.bytes;
-      let off = this.size;
-      for (let i = 0; i < len; i++) buf[off++] = value.charCodeAt(i);
+    if (i === len) {
       this.size = off;
       return;
     }
+    this.size = savedSize;
     const utf8 = Buffer.byteLength(value, "utf8");
     // UTF-8 cannot spell a lone surrogate, so a string with one is written
     // as its UTF-16 code units.

@@ -3,6 +3,7 @@ import { everyStmtList } from "../../ir/traverse.js";
 import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "../../ir/node-index.js";
 
 const CLOSURE_KINDS: readonly IrNodeKind[] = ["closure"];
+const EMPTY_MUT_SET = new Set<string>();
 
 /** The local a node rebinds. Writes through the bound reference, such as a
  * field store or an array push, leave the binding unchanged. Catch bindings
@@ -87,14 +88,32 @@ export class LazyCaptures {
   private declaredOnce(fn: IrFunction): Set<string> {
     const known = this.once.get(fn.name);
     if (known !== undefined) return known;
+    if (fn.async || fn.generator) return EMPTY_MUT_SET;
+    let hasBoxed = false;
+    for (let i = 0; i < fn.locals.length; i++) {
+      const l = fn.locals[i]!;
+      if (l.boxed && !l.tdz) {
+        hasBoxed = true;
+        break;
+      }
+    }
+    if (!hasBoxed) {
+      this.once.set(fn.name, EMPTY_MUT_SET);
+      return EMPTY_MUT_SET;
+    }
+    const params = new Set<string>();
+    for (let i = 0; i < fn.params.length; i++) params.add(fn.params[i]!.localId);
+    const candidates = new Set<string>();
+    for (let i = 0; i < fn.locals.length; i++) {
+      const l = fn.locals[i]!;
+      if (l.boxed && !l.tdz && !params.has(l.id)) candidates.add(l.id);
+    }
+    if (candidates.size === 0) {
+      this.once.set(fn.name, EMPTY_MUT_SET);
+      return EMPTY_MUT_SET;
+    }
     const result = new Set<string>();
     this.once.set(fn.name, result);
-    if (fn.async || fn.generator) return result;
-    const params = new Set(fn.params.map((p) => p.localId));
-    const candidates = new Set(
-      fn.locals.filter((l) => l.boxed && !l.tdz && !params.has(l.id)).map((l) => l.id),
-    );
-    if (candidates.size === 0) return result;
     const declarations = new Map<string, number>();
     const visit = (node: IrStmt | IrExpr): boolean => {
       if (node.kind === "varDecl" && candidates.has(node.localId))
@@ -127,16 +146,42 @@ export class LazyCaptures {
   parameters(fn: IrFunction): ReadonlySet<string> {
     const known = this.unchangedParameters.get(fn);
     if (known !== undefined) return known;
-    const result = new Set<string>();
-    this.unchangedParameters.set(fn, result);
-    if (fn.async || fn.generator) return result;
-    const locals = new Map(fn.locals.map((local) => [local.id, local]));
-    for (const param of fn.params) {
+    if (fn.async || fn.generator || fn.params.length === 0) {
+      this.unchangedParameters.set(fn, EMPTY_MUT_SET);
+      return EMPTY_MUT_SET;
+    }
+    let hasBoxed = false;
+    for (let i = 0; i < fn.locals.length; i++) {
+      const l = fn.locals[i]!;
+      if (l.boxed && !l.tdz && !l.stackCell) {
+        hasBoxed = true;
+        break;
+      }
+    }
+    if (!hasBoxed) {
+      this.unchangedParameters.set(fn, EMPTY_MUT_SET);
+      return EMPTY_MUT_SET;
+    }
+    const locals = new Map<string, IrFunction["locals"][number]>();
+    for (let i = 0; i < fn.locals.length; i++) {
+      const l = fn.locals[i]!;
+      locals.set(l.id, l);
+    }
+    let result: Set<string> | null = null;
+    for (let i = 0; i < fn.params.length; i++) {
+      const param = fn.params[i]!;
       if (param.byRef !== undefined) continue;
       const local = locals.get(param.localId);
-      if (local?.boxed && !local.tdz && !local.stackCell) result.add(param.localId);
+      if (local?.boxed && !local.tdz && !local.stackCell) {
+        if (result === null) result = new Set<string>();
+        result.add(param.localId);
+      }
     }
-    if (result.size === 0) return result;
+    if (result === null) {
+      this.unchangedParameters.set(fn, EMPTY_MUT_SET);
+      return EMPTY_MUT_SET;
+    }
+    this.unchangedParameters.set(fn, result);
     for (const id of this.rebindings(fn, result)) result.delete(id);
     return result;
   }

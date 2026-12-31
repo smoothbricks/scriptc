@@ -4,6 +4,7 @@ import {
   isUnitType,
   type IrExpr,
   type IrFunction,
+  type IrStmt,
   type IrType,
   type IrUnionDef,
 } from "../../ir/ir.js";
@@ -131,35 +132,55 @@ function supportedSource(expr: IrExpr, type: IrType, sources: UnionSources): boo
  * whole if any write cannot produce a fresh, independently owned snapshot.
  * Assignment expressions and captured or externally visible boxes are
  * excluded by the projection-use proof. */
+const EMPTY_LOCAL_UNION_STORAGE = new Map<string, LocalUnionStorageProof>();
+
 export function findLocalUnionStorage(
   fn: IrFunction,
   lifetimes: CallLifetimes,
   sources: UnionSources,
 ): Map<string, LocalUnionStorageProof> {
-  const unions = sources.unions;
-  const types = new Map(fn.locals.map((local) => [local.id, local.type]));
-  const result = new Map<string, LocalUnionStorageProof>();
   const safe = lifetimes.projectedLocals.get(fn.name);
   const copied = lifetimes.copiedLocals.get(fn.name);
-  if (!safe?.size && !copied?.size) return result;
-  for (const local of fn.locals) {
+  if (!safe?.size && !copied?.size) return EMPTY_LOCAL_UNION_STORAGE;
+  const unions = sources.unions;
+  let result: Map<string, LocalUnionStorageProof> | null = null;
+  for (let i = 0; i < fn.locals.length; i++) {
+    const local = fn.locals[i]!;
     if (local.type.kind !== "union" || !(safe?.has(local.id) || copied?.has(local.id))) continue;
     const arms = unions.get(local.type.unionId)?.arms;
     if (!arms) continue;
-    const refs = arms.filter(isRefCounted);
-    if (refs.length <= 1) result.set(local.id, { ownerType: refs[0] ?? null });
-  }
-  everyStmtList(fn.body, {
-    expr: () => true,
-    stmt: (stmt) => {
-      if (stmt.kind === "varDecl" || stmt.kind === "assign") {
-        const value = stmt.kind === "varDecl" ? stmt.init : stmt.value;
-        const type = types.get(stmt.localId);
-        if (!value || !type || !supportedSource(value, type, sources)) result.delete(stmt.localId);
+    let refCount = 0;
+    let ownerType: IrType | null = null;
+    for (let ai = 0; ai < arms.length; ai++) {
+      const arm = arms[ai]!;
+      if (isRefCounted(arm)) {
+        refCount++;
+        ownerType = arm;
+        if (refCount > 1) break;
       }
-      return true;
-    },
-  });
+    }
+    if (refCount <= 1) {
+      if (result === null) result = new Map<string, LocalUnionStorageProof>();
+      result.set(local.id, { ownerType });
+    }
+  }
+  if (result === null) return EMPTY_LOCAL_UNION_STORAGE;
+  const types = new Map<string, IrType>();
+  for (let i = 0; i < fn.locals.length; i++) {
+    const local = fn.locals[i]!;
+    if (result.has(local.id)) types.set(local.id, local.type);
+  }
+  const onExpr = (): boolean => true;
+  const onStmt = (stmt: IrStmt): boolean => {
+    if (stmt.kind === "varDecl" || stmt.kind === "assign") {
+      if (!result!.has(stmt.localId)) return true;
+      const value = stmt.kind === "varDecl" ? stmt.init : stmt.value;
+      const type = types.get(stmt.localId);
+      if (!value || !type || !supportedSource(value, type, sources)) result!.delete(stmt.localId);
+    }
+    return true;
+  };
+  everyStmtList(fn.body, { expr: onExpr, stmt: onStmt });
   // A copied local's box stays private only while every local it is copied
   // to snapshots the copy's tag and bits: one that keeps the box pointer
   // makes the source a heap box again, which can cascade along the copies.

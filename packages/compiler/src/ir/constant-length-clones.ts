@@ -1,7 +1,12 @@
 import { extendContractsForClones } from "./clone-contracts.js";
 import type { IrExpr, IrFunction, IrModule, IrStmt } from "./ir.js";
 import { numLit } from "./build.js";
-import { everyStmtList, mapExprChildren, mapStmtChildren, transformStmtList } from "./traverse.js";
+import {
+  everyExprChild,
+  everyStmtChild,
+  everyStmtList,
+  transformStmtList,
+} from "./traverse.js";
 import { type IrNodeIndex } from "./node-index.js";
 
 /** Largest body (IR nodes) a clone is made from. */
@@ -25,13 +30,6 @@ const READING_METHODS: ReadonlySet<string> = new Set([
   "nextPresent",
 ]);
 
-/** Thrown when a use does not fit the read-only shape a proof needs. */
-const REJECT = Symbol("not a constant length binding");
-
-function reject(): never {
-  throw REJECT;
-}
-
 function countNodes(fn: IrFunction, index?: IrNodeIndex): number {
   const recorded = index?.nodeCount(fn);
   if (recorded !== undefined) return recorded;
@@ -48,71 +46,43 @@ function countNodes(fn: IrFunction, index?: IrNodeIndex): number {
  * saves a load and a compare and pays for a second copy of the callee. */
 function callsInLoops(fn: IrFunction): Set<IrExpr> {
   const found = new Set<IrExpr>();
-  const visitExpr = (node: IrExpr, loop: boolean): void => {
-    if (loop && node.kind === "call") found.add(node);
-    mapExprChildren(
-      node,
-      (child) => {
-        visitExpr(child, loop);
-        return child;
-      },
-      (statement) => {
-        visitStmt(statement, loop);
-        return statement;
-      },
-    );
+  let loopDepth = 0;
+  const visitExpr = (node: IrExpr): boolean => {
+    if (loopDepth > 0 && node.kind === "call") found.add(node);
+    return everyExprChild(node, visitExpr, visitStmt);
   };
-  const visitStmt = (statement: IrStmt, loop: boolean): void => {
-    const inner =
-      loop ||
+  const visitStmt = (statement: IrStmt): boolean => {
+    const isLoop =
       statement.kind === "while" ||
       statement.kind === "doWhile" ||
       statement.kind === "for" ||
       statement.kind === "forOf";
-    mapStmtChildren(
-      statement,
-      (child) => {
-        visitExpr(child, inner);
-        return child;
-      },
-      (child) => {
-        visitStmt(child, inner);
-        return child;
-      },
-    );
+    if (isLoop) loopDepth++;
+    everyStmtChild(statement, visitExpr, visitStmt);
+    if (isLoop) loopDepth--;
+    return true;
   };
-  for (const statement of fn.body) visitStmt(statement, false);
+  for (let i = 0; i < fn.body.length; i++) visitStmt(fn.body[i]!);
   return found;
 }
 
 /** Calls `visit` on `node` and every expression below it. */
 function walkExpr(node: IrExpr, visit: (node: IrExpr) => void): void {
-  visit(node);
-  mapExprChildren(
-    node,
-    (child) => {
-      walkExpr(child, visit);
-      return child;
-    },
-    (statement) => {
-      walkStmt(statement, visit);
-      return statement;
-    },
-  );
+  const onExpr = (e: IrExpr): boolean => {
+    visit(e);
+    return everyExprChild(e, onExpr, onStmt);
+  };
+  const onStmt = (s: IrStmt): boolean => everyStmtChild(s, onExpr, onStmt);
+  onExpr(node);
 }
 
 function walkStmt(node: IrStmt, visit: (node: IrExpr) => void): void {
-  mapStmtChildren(
-    node,
-    (child) => {
-      walkExpr(child, visit);
-      return child;
-    },
-    (child) => {
-      walkStmt(child, visit);
-      return child;
-    },
-  );
+  const onExpr = (e: IrExpr): boolean => {
+    visit(e);
+    return everyExprChild(e, onExpr, onStmt);
+  };
+  const onStmt = (s: IrStmt): boolean => everyStmtChild(s, onExpr, onStmt);
+  onStmt(node);
 }
 
 /** A place that writes a binding: the statement or expression that does it,
@@ -130,39 +100,22 @@ function collectWrites(bodies: readonly IrStmt[][]): Map<string, Write[]> {
     if (list === undefined) writes.set(id, [{ node, value }]);
     else list.push({ node, value });
   };
-  const scanExpr = (node: IrExpr): void => {
+  const scanExpr = (node: IrExpr): boolean => {
     if (node.kind === "assignExpr" || node.kind === "incDec") note(node.localId, node, null);
-    mapExprChildren(
-      node,
-      (child) => {
-        scanExpr(child);
-        return child;
-      },
-      (child) => {
-        scan(child);
-        return child;
-      },
-    );
+    return everyExprChild(node, scanExpr, scan);
   };
-  const scan = (statement: IrStmt): void => {
+  const scan = (statement: IrStmt): boolean => {
     if (statement.kind === "varDecl") note(statement.localId, statement, statement.init);
     else if (statement.kind === "assign") note(statement.localId, statement, statement.value);
     else if (statement.kind === "forOf") note(statement.localId, statement, null);
     else if (statement.kind === "tryCatch" && statement.catchLocalId !== null)
       note(statement.catchLocalId, statement, null);
-    mapStmtChildren(
-      statement,
-      (child) => {
-        scanExpr(child);
-        return child;
-      },
-      (child) => {
-        scan(child);
-        return child;
-      },
-    );
+    return everyStmtChild(statement, scanExpr, scan);
   };
-  for (const body of bodies) for (const statement of body) scan(statement);
+  for (let bi = 0; bi < bodies.length; bi++) {
+    const body = bodies[bi]!;
+    for (let si = 0; si < body.length; si++) scan(body[si]!);
+  }
   return writes;
 }
 
@@ -174,47 +127,32 @@ function functionsNaming(
   ids: ReadonlySet<string>,
 ): Map<string, IrFunction[]> {
   const naming = new Map<string, IrFunction[]>();
-  for (const fn of functions) {
-    const note = (id: string): void => {
-      if (!ids.has(id)) return;
-      const list = naming.get(id);
-      if (list === undefined) naming.set(id, [fn]);
-      else if (list[list.length - 1] !== fn) list.push(fn);
-    };
-    const scanExpr = (node: IrExpr): void => {
-      if (node.kind === "varRef" || node.kind === "assignExpr" || node.kind === "incDec")
-        note(node.localId);
-      else if (node.kind === "closure") for (const capture of node.captures) note(capture);
-      mapExprChildren(
-        node,
-        (child) => {
-          scanExpr(child);
-          return child;
-        },
-        (child) => {
-          scan(child);
-          return child;
-        },
-      );
-    };
-    const scan = (statement: IrStmt): void => {
-      if (statement.kind === "varDecl" || statement.kind === "assign" || statement.kind === "forOf")
-        note(statement.localId);
-      else if (statement.kind === "tryCatch" && statement.catchLocalId !== null)
-        note(statement.catchLocalId);
-      mapStmtChildren(
-        statement,
-        (child) => {
-          scanExpr(child);
-          return child;
-        },
-        (child) => {
-          scan(child);
-          return child;
-        },
-      );
-    };
-    for (const statement of fn.body) scan(statement);
+  let currentFn: IrFunction = functions[0]!;
+  const note = (id: string): void => {
+    if (!ids.has(id)) return;
+    const list = naming.get(id);
+    if (list === undefined) naming.set(id, [currentFn]);
+    else if (list[list.length - 1] !== currentFn) list.push(currentFn);
+  };
+  const scanExpr = (node: IrExpr): boolean => {
+    if (node.kind === "varRef" || node.kind === "assignExpr" || node.kind === "incDec")
+      note(node.localId);
+    else if (node.kind === "closure") {
+      for (let i = 0; i < node.captures.length; i++) note(node.captures[i]!);
+    }
+    return everyExprChild(node, scanExpr, scan);
+  };
+  const scan = (statement: IrStmt): boolean => {
+    if (statement.kind === "varDecl" || statement.kind === "assign" || statement.kind === "forOf")
+      note(statement.localId);
+    else if (statement.kind === "tryCatch" && statement.catchLocalId !== null)
+      note(statement.catchLocalId);
+    return everyStmtChild(statement, scanExpr, scan);
+  };
+  for (let fi = 0; fi < functions.length; fi++) {
+    currentFn = functions[fi]!;
+    const body = currentFn.body;
+    for (let si = 0; si < body.length; si++) scan(body[si]!);
   }
   return naming;
 }
@@ -274,98 +212,69 @@ function usesReadOnly(
 ): boolean {
   /** A receiver position: a name the binding reaches, or an expression that
    * holds no such name. */
-  const receiver = (node: IrExpr): void => {
-    if (node.kind === "varRef") return;
-    expr(node);
+  const receiver = (node: IrExpr): boolean => {
+    if (node.kind === "varRef") return true;
+    return expr(node);
   };
-  const expr = (node: IrExpr): void => {
+  const expr = (node: IrExpr): boolean => {
     switch (node.kind) {
       case "varRef":
-        if (holders.has(node.localId)) reject();
-        return;
+        return !holders.has(node.localId);
       case "arrayGet":
       case "arrayHas":
       case "arrayState":
-        receiver(node.arr);
-        expr(node.index);
-        return;
-      case "arrIntrinsic":
+        return receiver(node.arr) && expr(node.index);
+      case "arrIntrinsic": {
         if (READING_METHODS.has(node.method)) {
-          receiver(node.receiver);
-          for (const arg of node.args) expr(arg);
+          if (!receiver(node.receiver)) return false;
         } else {
-          expr(node.receiver);
-          for (const arg of node.args) expr(arg);
+          if (!expr(node.receiver)) return false;
         }
-        return;
+        for (let i = 0; i < node.args.length; i++) if (!expr(node.args[i]!)) return false;
+        return true;
+      }
       case "call":
         for (let index = 0; index < node.args.length; index++) {
           const arg = node.args[index]!;
           if (arg.kind === "varRef" && holders.has(arg.localId)) {
-            if (!callAllowed(node.callee, index)) reject();
-          } else expr(arg);
+            if (!callAllowed(node.callee, index)) return false;
+          } else if (!expr(arg)) return false;
         }
-        return;
+        return true;
       case "closure":
         // A nested function's body is a function of its own, which the
         // module-wide scan covers; a capture reaches the binding from there.
-        if (node.captures.some((capture) => holders.has(capture))) reject();
-        return;
+        for (let i = 0; i < node.captures.length; i++) {
+          if (holders.has(node.captures[i]!)) return false;
+        }
+        return true;
       default:
-        mapExprChildren(
-          node,
-          (child) => {
-            expr(child);
-            return child;
-          },
-          (child) => {
-            stmt(child);
-            return child;
-          },
-        );
-        return;
+        return everyExprChild(node, expr, stmt);
     }
   };
-  const stmt = (statement: IrStmt): void => {
-    if (allow.has(statement)) return;
+  const stmt = (statement: IrStmt): boolean => {
+    if (allow.has(statement)) return true;
     switch (statement.kind) {
       case "varDecl":
-        if (holders.has(statement.localId)) reject();
-        if (statement.init !== null) expr(statement.init);
-        return;
+        if (holders.has(statement.localId)) return false;
+        return statement.init === null || expr(statement.init);
       case "assign":
-        if (holders.has(statement.localId)) reject();
-        expr(statement.value);
-        return;
+        if (holders.has(statement.localId)) return false;
+        return expr(statement.value);
       case "forOf":
-        receiver(statement.iterable);
-        for (const inner of statement.body) stmt(inner);
-        return;
+        if (!receiver(statement.iterable)) return false;
+        for (let i = 0; i < statement.body.length; i++) if (!stmt(statement.body[i]!)) return false;
+        return true;
       case "tryCatch":
-        if (statement.catchLocalId !== null && holders.has(statement.catchLocalId)) reject();
+        if (statement.catchLocalId !== null && holders.has(statement.catchLocalId)) return false;
         break;
       default:
         break;
     }
-    mapStmtChildren(
-      statement,
-      (child) => {
-        expr(child);
-        return child;
-      },
-      (child) => {
-        stmt(child);
-        return child;
-      },
-    );
+    return everyStmtChild(statement, expr, stmt);
   };
-  try {
-    for (const statement of body) stmt(statement);
-    return true;
-  } catch (error) {
-    if (error === REJECT) return false;
-    throw error;
-  }
+  for (let i = 0; i < body.length; i++) if (!stmt(body[i]!)) return false;
+  return true;
 }
 
 /** The body of `origin` with every element-count read of parameter `id`

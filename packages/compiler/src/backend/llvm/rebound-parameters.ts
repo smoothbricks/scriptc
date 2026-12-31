@@ -15,6 +15,8 @@ const ASSIGN_KINDS = ["assign"] as const;
  * Only plain statement assignments qualify: expression-position writes,
  * loop and catch bindings, declarations and captures keep the ordinary
  * owned parameter. Suspending bodies and environments use the owned ABI. */
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set<string>();
+
 export function findReboundParameters(
   fn: IrFunction,
   plainReference: (type: IrType) => boolean,
@@ -22,33 +24,41 @@ export function findReboundParameters(
   /** The module's node index: a body that assigns no candidate parameter is not walked. */
   nodes?: IrNodeIndex,
 ): ReadonlySet<string> {
-  const result = new Set<string>();
-  if (fn.async || fn.generator || fn.captures || fn.classCaptures) return result;
-  const locals = new Map(fn.locals.map((local) => [local.id, local]));
-  const candidates = new Set(
-    fn.params
-      .filter((param) => {
-        const local = locals.get(param.localId);
-        return (
-          local !== undefined &&
-          !local.boxed &&
-          !local.tdz &&
-          !excluded.has(param.localId) &&
-          plainReference(param.type)
-        );
-      })
-      .map((param) => param.localId),
-  );
-  if (candidates.size === 0) return result;
+  if (fn.async || fn.generator || fn.captures || fn.classCaptures || fn.params.length === 0)
+    return EMPTY_STRING_SET;
+  const assignScan = nodes?.scan(ASSIGN_KINDS);
+  if (assignScan !== undefined && nodes!.lacksKinds(fn, assignScan)) return EMPTY_STRING_SET;
+  const locals = new Map<string, IrFunction["locals"][number]>();
+  for (let i = 0; i < fn.locals.length; i++) {
+    const l = fn.locals[i]!;
+    locals.set(l.id, l);
+  }
+  let candidates: Set<string> | null = null;
+  for (let i = 0; i < fn.params.length; i++) {
+    const param = fn.params[i]!;
+    const local = locals.get(param.localId);
+    if (
+      local !== undefined &&
+      !local.boxed &&
+      !local.tdz &&
+      !excluded.has(param.localId) &&
+      plainReference(param.type)
+    ) {
+      if (candidates === null) candidates = new Set<string>();
+      candidates.add(param.localId);
+    }
+  }
+  if (candidates === null) return EMPTY_STRING_SET;
   // A parameter is rebound only by an assignment statement to it.
-  if (nodes !== undefined) {
+  if (assignScan !== undefined) {
     let assigned = false;
-    eachNodeOfKinds(fn, nodes.scan(ASSIGN_KINDS), (node) => {
-      if (node.kind === "assign" && candidates.has(node.localId)) assigned = true;
+    eachNodeOfKinds(fn, assignScan, (node) => {
+      if (node.kind === "assign" && candidates!.has(node.localId)) assigned = true;
       return !assigned;
     });
-    if (!assigned) return result;
+    if (!assigned) return EMPTY_STRING_SET;
   }
+  const result = new Set<string>();
   const rebound = new Set<string>();
   const invalid = new Set<string>();
   const expr = (e: IrExpr): boolean => {

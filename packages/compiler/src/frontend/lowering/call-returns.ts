@@ -103,9 +103,9 @@ class CaptureReturns {
    * positive answer does not depend on the path that found it, so later
    * calls with the same arguments reuse it. */
   private readonly carried = new Set<string>();
-  private readonly environmentShapes = new WeakMap<Environment, number>();
-  private readonly nodeIds = new WeakMap<ts.Node, number>();
-  private readonly symbolIds = new WeakMap<ts.Symbol, number>();
+  private readonly environmentShapes = new Map<Environment, number>();
+  private readonly nodeIds = new Map<ts.Node, number>();
+  private readonly symbolIds = new Map<ts.Symbol, number>();
   /** Interned shape keys, by their small canonical key. */
   private readonly shapeKeys = new Map<string, number>();
   private nextNodeId = 1;

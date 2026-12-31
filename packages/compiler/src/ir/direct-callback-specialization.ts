@@ -23,7 +23,13 @@ import {
 import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "./node-index.js";
 import { AmbientReceiverReaders } from "./receiver-readers.js";
 import { reparseExpr, reparseStmt } from "./serialize.js";
-import { everyStmtList, mapExprChildren, mapStmtChildren } from "./traverse.js";
+import {
+  everyExprChild,
+  everyStmtChild,
+  everyStmtList,
+  mapExprChildren,
+  mapStmtChildren,
+} from "./traverse.js";
 
 /** Largest body (IR nodes) copied for direct callback monomorphization. */
 const MAX_FUNCTION_NODES = 400;
@@ -222,34 +228,23 @@ function walkBodyWithParent(
   body: readonly IrStmt[],
   visit: (node: IrExpr, parent: IrExpr | IrStmt | null) => void,
 ): void {
-  const walkExpr = (node: IrExpr, parent: IrExpr | IrStmt | null): void => {
-    visit(node, parent);
-    mapExprChildren(
-      node,
-      (child) => {
-        walkExpr(child, node);
-        return child;
-      },
-      (stmt) => {
-        walkStmt(stmt);
-        return stmt;
-      },
-    );
+  let currentParent: IrExpr | IrStmt | null = null;
+  const walkExpr = (node: IrExpr): boolean => {
+    visit(node, currentParent);
+    const prev = currentParent;
+    currentParent = node;
+    everyExprChild(node, walkExpr, walkStmt);
+    currentParent = prev;
+    return true;
   };
-  const walkStmt = (stmt: IrStmt): void => {
-    mapStmtChildren(
-      stmt,
-      (child) => {
-        walkExpr(child, stmt);
-        return child;
-      },
-      (child) => {
-        walkStmt(child);
-        return child;
-      },
-    );
+  const walkStmt = (stmt: IrStmt): boolean => {
+    const prev = currentParent;
+    currentParent = stmt;
+    everyStmtChild(stmt, walkExpr, walkStmt);
+    currentParent = prev;
+    return true;
   };
-  for (const stmt of body) walkStmt(stmt);
+  for (let i = 0; i < body.length; i++) walkStmt(body[i]!);
 }
 
 /** Monomorphize direct calls to higher-order functions whose callback

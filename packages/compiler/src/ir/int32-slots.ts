@@ -709,6 +709,9 @@ const DYN_READ_ONLY = new Set<IrLibFn>([
   "error.ctorOptions",
   "error.new",
   "error.newOptions",
+  // scr_fetch_static reads init properties (method, headers, body, signal) and
+  // builds a fresh Promise<Response>; it never reaches scr_dyn_typed_ref_commit.
+  "fetch.start",
   "fs.utimesSync",
   // Pure OS fs calls verified free of JS execution (no scr_dyn_call,
   // scr_dyn_obj_read_receiver, or scr_dyn_string_coerce_js_held on non-error

@@ -11,6 +11,7 @@ import {
   BYTES_ELEMENT_SIZE,
   type IrExpr,
   type IrFunction,
+  type IrGlobal,
   type IrModule,
   type IrStmt,
   type IrType,
@@ -29,7 +30,7 @@ import { jsImmediates } from "./jsval.js";
 import { textOfPart } from "../../text-parts.js";
 import { BlockBuilder } from "./blocks.js";
 import { emitCoroFrameAlloc, emitCoroFrameFree } from "./alloc.js";
-import { findSplitStreams } from "./split-loops.js";
+import { findSplitStreams, type IndexedSplitLoop, type StringSplit } from "./split-loops.js";
 import {
   conditionalLoopWrites,
   initializerLocalCandidates,
@@ -65,6 +66,22 @@ import {
 import { emitFunctionBytesHeaders } from "./bytes-headers.js";
 import { emitBytesHeaderLength } from "./expr-bytes.js";
 import { everyStmtList } from "../../ir/traverse.js";
+import { eachNodeOfKinds, type IrNodeKind } from "../../ir/node-index.js";
+
+const REASSIGN_PARAM_KINDS: readonly IrNodeKind[] = [
+  "assignExpr",
+  "incDec",
+  "assign",
+  "forOf",
+  "varDecl",
+  "tryCatch",
+];
+const EMPTY_STRING_SET = new Set<string>();
+const EMPTY_STMT_SET: ReadonlySet<IrStmt> = new Set<IrStmt>();
+const EMPTY_CONST_CALLBACKS: ReadonlyMap<string, string> = new Map<string, string>();
+const EMPTY_SPLIT_LOCALS = new Map<string, StringSplit>();
+const EMPTY_SPLIT_LOOPS = new Map<IrStmt & { kind: "for" }, IndexedSplitLoop>();
+const EMPTY_INIT_BINDINGS: readonly IrGlobal[] = [];
 import { findInt32Locals } from "./int32-locals.js";
 import { findFloatLocals } from "./float-locals.js";
 import { findUInt64Locals, unboxUInt64 } from "./uint64-values.js";
@@ -489,50 +506,64 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     emitter.locations?.location(emitter.debug === null ? null : fn.loc, emitter.debugScope) ?? null;
   emitter.frames = [];
   emitter.scopes = [];
+  emitter.clearScopeInitializedRefs();
   emitter.unwindCleanups.clear();
   emitter.fnCleanups.clear();
   emitter.entryNullSlots.clear();
   emitter.unwindReleases.length = 0;
   emitter.unwindReleaseLabels.clear();
   emitter.jumpTargets = [];
-  emitter.currentLocals = new Map(fn.locals.map((l) => [l.id, l]));
-  emitter.currentParameters = new Set(fn.params.map((p) => p.localId));
-  const borrowedIndices = emitter.callLifetimes.borrowed.get(fn.name);
-  emitter.currentBorrowedParameters =
-    borrowedIndices !== undefined
-      ? new Set(fn.params.filter((_p, i) => borrowedIndices.has(i)).map((p) => p.localId))
-      : new Set();
-  const reassignedParams = new Set<string>();
-  if (emitter.currentParameters.size > 0) {
-    for (const p of fn.params) {
-      if (emitter.currentLocals.get(p.localId)?.boxed === true) reassignedParams.add(p.localId);
-    }
-    everyStmtList(fn.body, {
-      expr: (e) => {
-        if (
-          (e.kind === "assignExpr" || e.kind === "incDec") &&
-          emitter.currentParameters.has(e.localId)
-        )
-          reassignedParams.add(e.localId);
-        return true;
-      },
-      stmt: (s) => {
-        if (
-          (s.kind === "assign" || s.kind === "forOf" || s.kind === "varDecl") &&
-          emitter.currentParameters.has(s.localId)
-        )
-          reassignedParams.add(s.localId);
-        else if (
-          s.kind === "tryCatch" &&
-          s.catchLocalId !== null &&
-          emitter.currentParameters.has(s.catchLocalId)
-        )
-          reassignedParams.add(s.catchLocalId);
-        return true;
-      },
-    });
+  const currentLocals = emitter.currentLocals;
+  currentLocals.clear();
+  for (let i = 0; i < fn.locals.length; i++) {
+    const l = fn.locals[i]!;
+    currentLocals.set(l.id, l);
   }
-  emitter.currentReassignedParameters = reassignedParams;
+  const currentParameters = emitter.currentParameters;
+  currentParameters.clear();
+  for (let i = 0; i < fn.params.length; i++) currentParameters.add(fn.params[i]!.localId);
+  const borrowedIndices = emitter.callLifetimes.borrowed.get(fn.name);
+  const currentBorrowedParameters = emitter.currentBorrowedParameters;
+  currentBorrowedParameters.clear();
+  if (borrowedIndices !== undefined) {
+    for (let i = 0; i < fn.params.length; i++) {
+      if (borrowedIndices.has(i)) currentBorrowedParameters.add(fn.params[i]!.localId);
+    }
+  }
+  const reassignedParams = emitter.currentReassignedParameters;
+  reassignedParams.clear();
+  if (currentParameters.size > 0) {
+    for (let i = 0; i < fn.params.length; i++) {
+      const pid = fn.params[i]!.localId;
+      if (currentLocals.get(pid)?.boxed === true) reassignedParams.add(pid);
+    }
+    const reassignScan = emitter.nodeIndex.scan(REASSIGN_PARAM_KINDS);
+    if (!emitter.nodeIndex.lacksKinds(fn, reassignScan)) {
+      eachNodeOfKinds(fn, reassignScan, (node, isStmt) => {
+        if (!isStmt) {
+          const e = node as IrExpr;
+          if (
+            (e.kind === "assignExpr" || e.kind === "incDec") &&
+            currentParameters.has(e.localId)
+          )
+            reassignedParams.add(e.localId);
+        } else {
+          const s = node as IrStmt;
+          if (
+            (s.kind === "assign" || s.kind === "forOf" || s.kind === "varDecl") &&
+            currentParameters.has(s.localId)
+          )
+            reassignedParams.add(s.localId);
+          else if (
+            s.kind === "tryCatch" &&
+            s.catchLocalId !== null &&
+            currentParameters.has(s.catchLocalId)
+          )
+            reassignedParams.add(s.catchLocalId);
+        }
+      });
+    }
+  }
   emitter.byRefSlotParams.clear();
   emitter.byRefBoxParams.clear();
   for (const p of fn.params) {
@@ -569,9 +600,11 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     emitter.lazyCaptureBoxes.set(id, "");
   }
   for (const id of emitter.valueCaptures.boxedOnDemand(fn)) emitter.lazyCaptureBoxes.set(id, "");
-  emitter.runningExtrema = emitter.debug === null ? runningExtremumUpdates(fn) : new Set();
+  emitter.runningExtrema = emitter.debug === null ? runningExtremumUpdates(fn) : EMPTY_STMT_SET;
   emitter.currentConstantCallbacks =
-    emitter.debug === null ? (emitter.constantCallbacks.get(fn.name) ?? new Map()) : new Map();
+    emitter.debug === null
+      ? (emitter.constantCallbacks.get(fn.name) ?? EMPTY_CONST_CALLBACKS)
+      : EMPTY_CONST_CALLBACKS;
   emitter.knownCallbacks.clear();
   emitter.callbackVersionsEnabled = emitter.debug === null && !fn.async && !fn.generator;
   // Preserve concrete source bindings for debugger inspection. Suspended
@@ -591,17 +624,23 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const splitStreams = emitter.streamingSplitsEnabled
     ? findSplitStreams(fn, (unionId) => emitter.nullableUnions.get(unionId) === null)
     : null;
-  emitter.privateSplitLocals = splitStreams?.splits ?? new Map();
-  emitter.indexedSplitLoops = splitStreams?.indexed ?? new Map();
-  emitter.indexedSplitPieces = splitStreams?.pieceLocals ?? new Set();
+  emitter.privateSplitLocals = splitStreams?.splits ?? EMPTY_SPLIT_LOCALS;
+  emitter.indexedSplitLoops = splitStreams?.indexed ?? EMPTY_SPLIT_LOOPS;
+  emitter.indexedSplitPieces = splitStreams?.pieceLocals ?? EMPTY_STRING_SET;
   emitter.currentSplitPiece = null;
   emitter.splitLengthSlots.clear();
   emitter.storedSplits.clear();
   emitter.splitSpans.clear();
   emitter.stringSlices.clear();
-  const initializerBindings = emitter.initializerBindings.get(fn.name) ?? [];
-  const numericFn = withInitializerBindings(fn, initializerBindings);
-  emitter.numericLocals = new Map(numericFn.locals.map((l) => [l.id, l]));
+  const initializerBindings = emitter.initializerBindings.get(fn.name) ?? EMPTY_INIT_BINDINGS;
+  const numericFn =
+    initializerBindings.length > 0 ? withInitializerBindings(fn, initializerBindings) : fn;
+  const numericLocals = emitter.numericLocals;
+  numericLocals.clear();
+  for (let i = 0; i < numericFn.locals.length; i++) {
+    const l = numericFn.locals[i]!;
+    numericLocals.set(l.id, l);
+  }
   emitter.constLengthParams.clear();
   for (const param of numericFn.params)
     if (param.constLength !== undefined)
@@ -614,7 +653,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   if (projectedParameterIndexes)
     for (const index of projectedParameterIndexes)
       emitter.projectedParameters.add(fn.params[index]!.localId);
-  emitter.stableCallBindings = emitter.callLifetimes.bindings.get(fn.name) ?? new Set();
+  emitter.stableCallBindings = emitter.callLifetimes.bindings.get(fn.name) ?? EMPTY_STRING_SET;
   const borrowedParameterIndexes = emitter.callLifetimes.borrowed.get(fn.name);
   if (borrowedParameterIndexes) {
     // Rebound walk parameters borrow too, but only unchanged ones may
@@ -806,7 +845,12 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       ? new Set<IrExpr | IrStmt>()
       : emitter.currentCheckFree
         ? findAllBytesAccesses(numericFn)
-        : findBytesBounds(numericFn, rangeFacts.ranges, pointerBits);
+        : findBytesBounds(
+            numericFn,
+            rangeFacts.ranges,
+            pointerBits,
+            numericFn === fn ? emitter.nodeIndex : undefined,
+          );
   // A read the static proofs cover cannot answer NaN, so its value has the
   // element's range. The bounds proof reads only index facts, so one more
   // round feeds those element ranges back in, and two settle it.

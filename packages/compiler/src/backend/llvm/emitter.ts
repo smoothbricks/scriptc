@@ -2575,8 +2575,13 @@ export class LlEmitter {
   scopes: LlScopeEntry[][] = [];
   /** Non-nullable ref locals (`bytes` / `object`) initialized by a `varDecl`
    * with a non-null initializer in each active lexical scope, so inner loops
-   * know the slot holds a non-null pointer before entry. */
-  private readonly scopeInitializedRefs = new WeakMap<LlScopeEntry[], Set<string>>();
+   * know the slot holds a non-null pointer before entry. Cleared per function
+   * in emitFunction so scope arrays are never marked as WeakMap-observed. */
+  private readonly scopeInitializedRefs = new Map<LlScopeEntry[], Set<string>>();
+
+  clearScopeInitializedRefs(): void {
+    this.scopeInitializedRefs.clear();
+  }
 
   noteInitializedRefLocal(localId: string): void {
     const top = this.scopes[this.scopes.length - 1];
@@ -2922,12 +2927,12 @@ export class LlEmitter {
    * (bytes-headers.ts), while its copies are emitted. */
   bytesHeaders: BytesHeaderScope | null = null;
   /** The parameters of the function being emitted. */
-  currentParameters: ReadonlySet<string> = new Set();
+  currentParameters = new Set<string>();
   /** Parameters the caller borrows across this function's entire execution
    * (callLifetimes.borrowed), so loads of their immutable headers cannot sink
    * past a release inside the body. */
-  currentBorrowedParameters: ReadonlySet<string> = new Set();
-  currentReassignedParameters: ReadonlySet<string> = new Set();
+  currentBorrowedParameters = new Set<string>();
+  currentReassignedParameters = new Set<string>();
   /** Index of module globals by id (avoids repeated linear scans of mod.globals). */
   readonly globalById: ReadonlyMap<string, NonNullable<IrModule["globals"]>[number]>;
   /** Loop versions with alias scopes in the current function; it names

@@ -201,7 +201,7 @@ export class ArrayElementStates {
    * returns it, is not among them. */
   private readonly genericBuilders = new Set<ts.Node>();
   /** captureResult answers, by call node (see captureResult). */
-  private readonly captureResults = new WeakMap<ts.Node, boolean>();
+  private readonly captureResults = new Map<ts.Node, boolean>();
   /** Counts the generic arrays judgements have read, collected or not. */
   private genericReads = 0;
   /** The collector of scan(), reused between sites. */

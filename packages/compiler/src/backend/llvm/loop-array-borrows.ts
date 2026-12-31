@@ -68,6 +68,8 @@ const LOOP_KINDS: readonly IrNodeKind[] = ["forOf", "for", "while", "doWhile"];
  * the ordinary owned read. Missing elements retain the runtime's checks.
  * With ReferenceWrites, an iteration that writes no array element (nor the
  * binding holding the array) suffices, whatever else it writes. */
+const EMPTY_STMT_SET: ReadonlySet<IrStmt> = new Set<IrStmt>();
+
 export function findLoopArrayBorrows(
   fn: IrFunction,
   lifetimes: CallLifetimes,
@@ -78,12 +80,19 @@ export function findLoopArrayBorrows(
   /** The module's node index, read instead of walking for the loops. */
   nodes?: IrNodeIndex,
 ): ReadonlySet<IrStmt> {
+  if (fn.async || fn.generator) return EMPTY_STMT_SET;
+  const loopScan = nodes?.scan(LOOP_KINDS);
+  if (loopScan !== undefined && nodes!.lacksKinds(fn, loopScan)) return EMPTY_STMT_SET;
   const result = new Set<IrStmt>();
-  if (fn.async || fn.generator) return result;
   const projected = lifetimes.locals.get(fn.name);
   const bindings = lifetimes.bindings.get(fn.name);
-  const parameters = new Set(fn.params.map((param) => param.localId));
-  const locals = new Map(fn.locals.map((local) => [local.id, local]));
+  const parameters = new Set<string>();
+  for (let i = 0; i < fn.params.length; i++) parameters.add(fn.params[i]!.localId);
+  const locals = new Map<string, IrFunction["locals"][number]>();
+  for (let i = 0; i < fn.locals.length; i++) {
+    const l = fn.locals[i]!;
+    locals.set(l.id, l);
+  }
   const stableSource = (value: IrExpr): boolean => {
     if (value.kind !== "varRef") return false;
     const local = locals.get(value.localId);
@@ -93,7 +102,7 @@ export function findLoopArrayBorrows(
       (!local.boxed && !local.tdz && (bindings?.has(local.id) || parameters.has(local.id)))
     );
   };
-  eachNodeOfKinds(fn, nodes?.scan(LOOP_KINDS), (node, statement) => {
+  eachNodeOfKinds(fn, loopScan, (node, statement) => {
     if (!statement) return true;
     const loop = node as IrStmt;
     {

@@ -50,8 +50,10 @@ interface Uses {
 
 interface Parameter {
   safe: boolean;
-  callers: Set<Parameter>;
+  callers: Set<Parameter> | null;
 }
+
+const EMPTY_FORWARDS: readonly ForwardedUse[] = [];
 
 export interface CallLifetimes {
   /** Unchanged heap bindings can borrow the caller's owner. Copies that
@@ -502,6 +504,16 @@ export function analyzeCallLifetimes(
     copiedLocals: new Map(),
     generatorParameters: new Map(),
   };
+  const scratchLocals = new Map<string, IrLocal>();
+  const scratchParams = new Set<string>();
+  const fillLocals = (fn: IrFunction): void => {
+    scratchLocals.clear();
+    const list = fn.locals;
+    for (let i = 0; i < list.length; i++) {
+      const local = list[i]!;
+      scratchLocals.set(local.id, local);
+    }
+  };
   for (const fn of functions.values()) {
     if (fn.generator !== undefined && fn.classCaptures === undefined) {
       const uses = collectUses(
@@ -513,10 +525,12 @@ export function analyzeCallLifetimes(
         pointerWrap,
         nullableUnion,
       );
-      const locals = new Map(fn.locals.map((local) => [local.id, local]));
-      const stable = new Set<string>();
-      for (const param of fn.params) {
-        const local = locals.get(param.localId);
+      fillLocals(fn);
+      let stable: Set<string> | null = null;
+      const fnParams = fn.params;
+      for (let i = 0; i < fnParams.length; i++) {
+        const param = fnParams[i]!;
+        const local = scratchLocals.get(param.localId);
         if (
           local &&
           isRefCounted(param.type) &&
@@ -524,10 +538,12 @@ export function analyzeCallLifetimes(
           !local.tdz &&
           !uses.written.has(local.id) &&
           !uses.declarations.has(local.id)
-        )
+        ) {
+          if (stable === null) stable = new Set<string>();
           stable.add(local.id);
+        }
       }
-      if (stable.size > 0) result.generatorParameters.set(fn.name, stable);
+      if (stable !== null) result.generatorParameters.set(fn.name, stable);
       continue;
     }
     if (fn.async || fn.generator) continue;
@@ -545,17 +561,21 @@ export function analyzeCallLifetimes(
     // their uses; class captures are already invalid). Binding and
     // parameter facts stay limited to plain functions and closures.
     if (fn.classCaptures !== undefined) continue;
-    const locals = new Map(fn.locals.map((local) => [local.id, local]));
-    const stable = (local: IrLocal): boolean =>
-      !local.boxed && !local.tdz && !uses.written.has(local.id);
-    result.bindings.set(
-      fn.name,
-      new Set(
-        fn.locals
-          .filter((local) => stable(local) && uses.declarations.get(local.id) === 1)
-          .map((local) => local.id),
-      ),
-    );
+    fillLocals(fn);
+    const fnLocals = fn.locals;
+    const fnParams = fn.params;
+    const fnBindings = new Set<string>();
+    for (let i = 0; i < fnLocals.length; i++) {
+      const local = fnLocals[i]!;
+      if (
+        !local.boxed &&
+        !local.tdz &&
+        !uses.written.has(local.id) &&
+        uses.declarations.get(local.id) === 1
+      )
+        fnBindings.add(local.id);
+    }
+    result.bindings.set(fn.name, fnBindings);
     if (fn.captures !== undefined) {
       // A closure body is invoked through its environment: its owned entry
       // adapts the closure ABI to a body that borrows every unchanged
@@ -564,33 +584,46 @@ export function analyzeCallLifetimes(
       // No direct call can forward to these parameters. Its own unboxed
       // locals follow the same rules as any synchronous body; captured
       // cells are boxed and marked invalid.
-      const borrowed = new Set<number>();
-      fn.params.forEach((param, index) => {
-        const local = locals.get(param.localId);
-        if (local && isRefCounted(param.type) && stable(local) && !uses.declarations.has(local.id))
+      let borrowed: Set<number> | null = null;
+      for (let index = 0; index < fnParams.length; index++) {
+        const param = fnParams[index]!;
+        const local = scratchLocals.get(param.localId);
+        if (
+          local &&
+          isRefCounted(param.type) &&
+          !local.boxed &&
+          !local.tdz &&
+          !uses.written.has(local.id) &&
+          !uses.declarations.has(local.id)
+        ) {
+          if (borrowed === null) borrowed = new Set<number>();
           borrowed.add(index);
-      });
-      if (borrowed.size > 0) result.borrowed.set(fn.name, borrowed);
+        }
+      }
+      if (borrowed !== null) result.borrowed.set(fn.name, borrowed);
       continue;
     }
-    const borrowed = new Set<number>(walkParameters.get(fn.name));
+    const walks = walkParameters.get(fn.name);
+    let borrowed: Set<number> | null = walks !== undefined && walks.size > 0 ? new Set<number>(walks) : null;
     // A captured parameter that nothing rebinds keeps its entry value; its
     // environment box takes a reference of its own when it is created.
     const unchangedCaptures = lazyCaptures.parameters(fn);
-    const walks = walkParameters.get(fn.name);
     // One walk of the body answers every parameter's last use (consumedParameter).
     let lastUses: BodyLastUses | undefined;
     const bodyLastUses = (): BodyLastUses => (lastUses ??= new BodyLastUses(fn.body));
-    fn.params.forEach((param, index) => {
-      const local = locals.get(param.localId);
+    for (let index = 0; index < fnParams.length; index++) {
+      const param = fnParams[index]!;
+      const local = scratchLocals.get(param.localId);
       if (
         local &&
         !param.owned &&
         param.byRef === undefined &&
         isRefCounted(param.type) &&
-        (stable(local) || unchangedCaptures.has(local.id)) &&
+        ((!local.boxed && !local.tdz && !uses.written.has(local.id)) ||
+          unchangedCaptures.has(local.id)) &&
         !uses.declarations.has(local.id)
       ) {
+        if (borrowed === null) borrowed = new Set<number>();
         borrowed.add(index);
         if (
           !walks?.has(index) &&
@@ -600,111 +633,152 @@ export function analyzeCallLifetimes(
         )
           consumed.push({ fn: fn.name, index });
       }
-    });
-    if (borrowed.size > 0) result.borrowed.set(fn.name, borrowed);
-    nodes.set(
-      fn.name,
-      fn.params.map((param) => {
-        const local = locals.get(param.localId);
-        const safe =
-          local !== undefined &&
-          eligible(local) &&
-          !uses.written.has(param.localId) &&
-          !uses.invalid.has(param.localId) &&
-          !uses.declarations.has(param.localId);
-        const node: Parameter = { safe, callers: new Set() };
-        if (!safe) unsafe.push(node);
-        return node;
-      }),
-    );
-    payloadNodes.set(
-      fn.name,
-      fn.params.map((param) => {
-        if (param.type.kind !== "union") return undefined;
-        const node: Parameter = { safe: !uses.payloadKept.has(param.localId), callers: new Set() };
+    }
+    if (borrowed !== null && borrowed.size > 0) result.borrowed.set(fn.name, borrowed);
+    const paramNodes = new Array<Parameter>(fnParams.length);
+    let hasUnionParam = false;
+    for (let i = 0; i < fnParams.length; i++) {
+      const param = fnParams[i]!;
+      if (param.type.kind === "union") hasUnionParam = true;
+      const local = scratchLocals.get(param.localId);
+      const safe =
+        local !== undefined &&
+        eligible(local) &&
+        !uses.written.has(param.localId) &&
+        !uses.invalid.has(param.localId) &&
+        !uses.declarations.has(param.localId);
+      const node: Parameter = { safe, callers: null };
+      if (!safe) unsafe.push(node);
+      paramNodes[i] = node;
+    }
+    nodes.set(fn.name, paramNodes);
+    if (hasUnionParam) {
+      const pNodes = new Array<Parameter | undefined>(fnParams.length);
+      for (let i = 0; i < fnParams.length; i++) {
+        const param = fnParams[i]!;
+        if (param.type.kind !== "union") {
+          pNodes[i] = undefined;
+          continue;
+        }
+        const node: Parameter = { safe: !uses.payloadKept.has(param.localId), callers: null };
         if (!node.safe) unsafe.push(node);
-        return node;
-      }),
-    );
+        pNodes[i] = node;
+      }
+      payloadNodes.set(fn.name, pNodes);
+    }
   }
   /** The fact a forwarded use needs from the callee's parameter. */
   const target = (use: ForwardedUse): Parameter | undefined =>
     use.wrapped ? payloadNodes.get(use.callee)?.[use.index] : nodes.get(use.callee)?.[use.index];
+  const linkCallee = (node: Parameter, callee: Parameter | undefined): boolean => {
+    if (!callee) {
+      node.safe = false;
+      unsafe.push(node);
+      return false;
+    }
+    if (callee.callers === null) callee.callers = new Set<Parameter>();
+    callee.callers.add(node);
+    return true;
+  };
   for (const fn of functions.values()) {
     const params = nodes.get(fn.name);
     const uses = usesByFunction.get(fn.name);
     if (!params || !uses) continue;
-    const depend = (node: Parameter, callees: (Parameter | undefined)[]): void => {
-      if (!node.safe) return;
-      for (const callee of callees) {
-        if (!callee) {
-          node.safe = false;
-          unsafe.push(node);
-          return;
-        }
-        callee.callers.add(node);
-      }
-    };
-    fn.params.forEach((param, index) => {
+    const fnParams = fn.params;
+    const fnPayloadNodes = payloadNodes.get(fn.name);
+    for (let index = 0; index < fnParams.length; index++) {
+      const param = fnParams[index]!;
       const node = params[index]!;
-      const forwards = uses.forwards.get(param.localId) ?? [];
-      depend(node, forwards.map(target));
-      const payload = payloadNodes.get(fn.name)?.[index];
-      if (!payload) return;
+      const forwards = uses.forwards.get(param.localId) ?? EMPTY_FORWARDS;
+      if (node.safe) {
+        for (let fi = 0; fi < forwards.length; fi++) {
+          if (!linkCallee(node, target(forwards[fi]!))) break;
+        }
+      }
+      const payload = fnPayloadNodes?.[index];
+      if (!payload || !payload.safe) continue;
       // The payload stays in place when the union does, when every callee
       // the union reaches keeps its payload too, and when every callee its
       // narrowed payload reaches proves that parameter.
-      depend(payload, [
-        node,
-        ...forwards.map((use) => payloadNodes.get(use.callee)?.[use.index]),
-        ...(uses.payloadForwards.get(param.localId) ?? []).map(
-          (use) => nodes.get(use.callee)?.[use.index],
-        ),
-      ]);
-    });
+      if (!linkCallee(payload, node)) continue;
+      let ok = true;
+      for (let fi = 0; fi < forwards.length; fi++) {
+        const use = forwards[fi]!;
+        if (!linkCallee(payload, payloadNodes.get(use.callee)?.[use.index])) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) continue;
+      const pForwards = uses.payloadForwards.get(param.localId);
+      if (pForwards !== undefined) {
+        for (let pi = 0; pi < pForwards.length; pi++) {
+          const use = pForwards[pi]!;
+          if (!linkCallee(payload, nodes.get(use.callee)?.[use.index])) break;
+        }
+      }
+    }
   }
   for (let i = 0; i < unsafe.length; i++) {
-    for (const caller of unsafe[i]!.callers) {
+    const callers = unsafe[i]!.callers;
+    if (callers === null) continue;
+    for (const caller of callers) {
       if (!caller.safe) continue;
       caller.safe = false;
       unsafe.push(caller);
     }
   }
   for (const [name, params] of nodes) {
-    const safe = new Set<number>();
-    params.forEach((param, index) => {
-      if (param.safe) safe.add(index);
-    });
-    if (safe.size > 0) result.parameters.set(name, safe);
+    let safe: Set<number> | null = null;
+    for (let index = 0; index < params.length; index++) {
+      if (params[index]!.safe) {
+        if (safe === null) safe = new Set<number>();
+        safe.add(index);
+      }
+    }
+    if (safe !== null) result.parameters.set(name, safe);
   }
   for (const fn of functions.values()) {
     const uses = usesByFunction.get(fn.name);
     if (!uses) continue;
-    const params = new Set(fn.params.map((param) => param.localId));
+    scratchParams.clear();
+    for (let i = 0; i < fn.params.length; i++) scratchParams.add(fn.params[i]!.localId);
     const safe = new Set<string>();
     const projected = new Set<string>();
-    const copied = new Map<string, readonly string[]>();
-    for (const local of fn.locals) {
+    let copied: Map<string, readonly string[]> | null = null;
+    const fnLocals = fn.locals;
+    for (let i = 0; i < fnLocals.length; i++) {
+      const local = fnLocals[i]!;
       if (
-        params.has(local.id) ||
+        scratchParams.has(local.id) ||
         !eligible(local) ||
         uses.invalid.has(local.id) ||
         uses.declarations.get(local.id) !== 1
       )
         continue;
-      const forwards = uses.forwards.get(local.id) ?? [];
-      if (!forwards.every((use) => target(use)?.safe === true)) continue;
+      const forwards = uses.forwards.get(local.id);
+      if (forwards !== undefined) {
+        let allSafe = true;
+        for (let fi = 0; fi < forwards.length; fi++) {
+          if (target(forwards[fi]!)?.safe !== true) {
+            allSafe = false;
+            break;
+          }
+        }
+        if (!allSafe) continue;
+      }
       const copies = uses.copies.get(local.id);
       if (copies) {
+        if (copied === null) copied = new Map<string, readonly string[]>();
         copied.set(local.id, copies);
         continue;
       }
       projected.add(local.id);
-      if (eligible(local) && !uses.written.has(local.id)) safe.add(local.id);
+      if (!uses.written.has(local.id)) safe.add(local.id);
     }
     result.locals.set(fn.name, safe);
     result.projectedLocals.set(fn.name, projected);
-    if (copied.size > 0) result.copiedLocals.set(fn.name, copied);
+    if (copied !== null) result.copiedLocals.set(fn.name, copied);
   }
   // Consumed parameters take the owned convention, unless only projected.
   for (const { fn, index } of consumed) {

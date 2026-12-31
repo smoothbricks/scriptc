@@ -8,6 +8,7 @@ import {
   withinUint32,
 } from "../../ir/integer-ranges.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "../../ir/traverse.js";
+import type { IrNodeIndex, IrNodeKind } from "../../ir/node-index.js";
 import { isStableReceiverOperand } from "../../ir/analysis.js";
 import { byteNumberAccess } from "../../ir/byte-numbers.js";
 
@@ -283,20 +284,47 @@ export function verifiedBytesBounds(
  * condition's bound and follow the body in order: increments raise it and
  * comparisons with the length in if conditions narrow it. Indexes are
  * `counter + c` or `L + d - counter`, where L is the receiver's length. */
+const EMPTY_NODE_SET: ReadonlySet<Node> = new Set<Node>();
+const BYTES_PRECHECK_KINDS: readonly IrNodeKind[] = [
+  "bytesSet",
+  "bytesIntrinsic",
+  "libCall",
+  "call",
+];
+
 export function findBytesBounds(
   fn: IrFunction,
   ranges: IntegerRanges,
   pointerBits: 32 | 64 = 64,
+  nodes?: IrNodeIndex,
 ): ReadonlySet<Node> {
+  if (fn.async || fn.generator) return EMPTY_NODE_SET;
+  let hasBytesLocal = false;
+  for (let i = 0; i < fn.locals.length; i++) {
+    if (fn.locals[i]!.type.kind === "bytes") {
+      hasBytesLocal = true;
+      break;
+    }
+  }
+  if (!hasBytesLocal && nodes !== undefined && nodes.lacksKinds(fn, nodes.scan(BYTES_PRECHECK_KINDS))) {
+    return EMPTY_NODE_SET;
+  }
   const proved = new Map<Node, boolean>();
-  if (fn.async || fn.generator) return new Set();
-  const locals = new Map(fn.locals.map((l) => [l.id, l]));
-  const captured = new Set(
-    [...(fn.captures ?? []), ...(fn.classCaptures ?? [])].map((c) => c.localId),
-  );
+  const locals = new Map<string, IrFunction["locals"][number]>();
+  for (let i = 0; i < fn.locals.length; i++) {
+    const l = fn.locals[i]!;
+    locals.set(l.id, l);
+  }
+  const captured = new Set<string>();
+  if (fn.captures !== undefined) {
+    for (let i = 0; i < fn.captures.length; i++) captured.add(fn.captures[i]!.localId);
+  }
+  if (fn.classCaptures !== undefined) {
+    for (let i = 0; i < fn.classCaptures.length; i++) captured.add(fn.classCaptures[i]!.localId);
+  }
   const changed = new Set<string>();
   const initializers = new Map<string, IrExpr>();
-  let hasBytesAccess = fn.locals.some((local) => local.type.kind === "bytes");
+  let hasBytesAccess = hasBytesLocal;
   let fnHasOpaqueHeapMutation = false;
   const writtenFields = new Set<string>();
   everyStmtList(fn.body, {
@@ -304,8 +332,12 @@ export function findBytesBounds(
       if (e.kind === "assignExpr" || e.kind === "incDec") changed.add(e.localId);
       else if (e.kind === "bytesIntrinsic") {
         hasBytesAccess = true;
-        if (e.args.some((a) => a.type.kind === "func" || a.type.kind === "dyn")) {
-          fnHasOpaqueHeapMutation = true;
+        for (let i = 0; i < e.args.length; i++) {
+          const k = e.args[i]!.type.kind;
+          if (k === "func" || k === "dyn") {
+            fnHasOpaqueHeapMutation = true;
+            break;
+          }
         }
       } else if (
         e.kind === "libCall" &&
@@ -338,8 +370,12 @@ export function findBytesBounds(
       ) {
         fnHasOpaqueHeapMutation = true;
       } else if (e.kind === "arrIntrinsic") {
-        if (e.args.some((a) => a.type.kind === "func" || a.type.kind === "dyn")) {
-          fnHasOpaqueHeapMutation = true;
+        for (let i = 0; i < e.args.length; i++) {
+          const k = e.args[i]!.type.kind;
+          if (k === "func" || k === "dyn") {
+            fnHasOpaqueHeapMutation = true;
+            break;
+          }
         }
       }
       return true;
@@ -352,7 +388,7 @@ export function findBytesBounds(
       return true;
     },
   });
-  if (!hasBytesAccess) return new Set();
+  if (!hasBytesAccess) return EMPTY_NODE_SET;
   const eligible = (id: string): boolean => {
     const local = locals.get(id);
     return local !== undefined && !local.boxed && !local.tdz && !captured.has(id);

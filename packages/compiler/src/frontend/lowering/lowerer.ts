@@ -6153,7 +6153,7 @@ export class Lowerer {
    * rewrites only these into a native walk: a member the program gave the
    * collection lowers to the same `dynInvoke` shape, and its result is the
    * program's own iterator, not a native cursor over the collection. */
-  readonly builtinCollectionIteratorCalls = new WeakSet<IrExpr>();
+  readonly builtinCollectionIteratorCalls = new Set<IrExpr>();
   /** Each name keyedHelperName made, with a second hash of its key. */
   readonly keyedNameKeys = new Map<string, number>();
   /** structuralNarrowing's assignable classes, keyed by static and
@@ -8363,6 +8363,9 @@ export class Lowerer {
     "genericInstanceKeyByName",
     "replayedGenericInstances",
     "recordedInstanceFns",
+    // Intra-expression tag of freshly lowered builtin collection iterator
+    // calls (keyed by the unit's own IrExpr objects; never read across units).
+    "builtinCollectionIteratorCalls",
     // Every binding the program writes, collected in one walk of the
     // sources: a memo read only to classify a replacer, and the same answer
     // on every build.
@@ -16813,9 +16816,9 @@ export class Lowerer {
     // local binding can hold, and whether a value's declared type is a regex
     // match array. Both are fixed facts of the program's syntax, so each is
     // computed once.
-    const regexMatchArrays = new WeakMap<ts.Node, boolean>();
-    const parameterSymbols = new WeakMap<ts.Node, ts.Symbol | null>();
-    const callParameters = new WeakMap<
+    const regexMatchArrays = new Map<ts.Node, boolean>();
+    const parameterSymbols = new Map<ts.Node, ts.Symbol | null>();
+    const callParameters = new Map<
       ts.CallExpression | ts.NewExpression,
       readonly ts.Symbol[] | null
     >();
