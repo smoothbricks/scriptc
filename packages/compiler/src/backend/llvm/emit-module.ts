@@ -31,8 +31,11 @@ import {
   mangleVtInstance,
 } from "../mangle.js";
 import {
+  type IrFunction,
   type IrGlobal,
+  type IrModule,
   type IrNodeIslandModules,
+  type IrStmt,
   type IrType,
   RUNTIME_ERROR_CLASSES,
   RUNTIME_EVENT_CLASS,
@@ -196,6 +199,48 @@ export function emitRangeStarts(
   }
   starts.push(functions.length);
   return starts;
+}
+
+/** Collects the synchronous module `%init.<n>` roots reachable from `mod.entry`
+ * in exact ESM evaluation order so worker-thread bootstrap (`sc_task_pool_thread_init`)
+ * initializes every imported module in the same order as the main thread without
+ * re-entering async entry `main()` or entering ESM import cycles from the wrong node. */
+function collectTaskPoolSyncModuleInits(mod: IrModule): string[] {
+  const byName = new Map<string, IrFunction>();
+  for (const fn of mod.functions) byName.set(fn.name, fn);
+  const visitedAsync = new Set<string>();
+  const added = new Set<string>();
+  const roots: string[] = [];
+
+  const visitStmts = (stmts: readonly IrStmt[]): void => {
+    for (const stmt of stmts) {
+      if (stmt.kind === "exprStmt") {
+        const expr = stmt.expr.kind === "awaitExpr" ? stmt.expr.value : stmt.expr;
+        if (expr.kind === "call" && /^%init\.\d+$/.test(expr.callee)) {
+          const target = byName.get(expr.callee);
+          if (!target || target.params.length !== 0) continue;
+          if (target.async === true) {
+            if (!visitedAsync.has(target.name)) {
+              visitedAsync.add(target.name);
+              visitStmts(target.body);
+            }
+          } else if (!added.has(target.name)) {
+            added.add(target.name);
+            roots.push(target.name);
+          }
+        }
+      } else if (stmt.kind === "if") {
+        visitStmts(stmt.then);
+        if (stmt.else_) visitStmts(stmt.else_);
+      } else if (stmt.kind === "tryCatch") {
+        visitStmts(stmt.tryBody);
+      }
+    }
+  };
+
+  const mainFn = byName.get(mod.entry);
+  if (mainFn) visitStmts(mainFn.body);
+  return roots;
 }
 
 interface EmitRangeWorkerCtx {
@@ -2539,12 +2584,9 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       );
     const registerTaskPoolInit = usesTaskPool && emitter.threadLocalCode && !emitter.wasi;
     const syncModuleInits = registerTaskPoolInit
-      ? emitter.mod.functions
-          .filter(
-            (fn) =>
-              /^%init\.\d+$/.test(fn.name) && fn.async !== true && fn.params.length === 0,
-          )
-          .map((fn) => `  call void @${mangleFunction(fn.name)}() noinline`)
+      ? collectTaskPoolSyncModuleInits(emitter.mod).map(
+          (name) => `  call void @${mangleFunction(name)}() noinline`,
+        )
       : [];
     out.push(
       `declare void @scr_context_cleanup()`,

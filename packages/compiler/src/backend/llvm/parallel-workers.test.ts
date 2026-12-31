@@ -294,4 +294,90 @@ describe("ctx-style parallel worker emission (Track C1)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 60_000);
+
+  test("sc_task_pool_thread_init preserves ESM dependency order across circular imports in async executables", async () => {
+    const cacheBase = join(process.cwd(), ".cache");
+    mkdirSync(cacheBase, { recursive: true });
+    const dir = mkdtempSync(join(cacheBase, "scriptc-c1-cycle-init-"));
+    try {
+      // Reproduce the exact string-reads.ts <-> string-search.ts cycle pattern:
+      // `reads.ts` imports a tuple constant from `search.ts` and spreads it at top level,
+      // while `search.ts` imports a constant from `reads.ts` (used only inside functions).
+      // Entry imports `reads.ts` first, so `reads` MUST enter the cycle first on worker threads too.
+      writeFileSync(
+        join(dir, "search.ts"),
+        [
+          'import { MARKER } from "./reads.js";',
+          'export const SEARCH_TUPLE = ["s1", "s2", "s3", "s4", "s5", "s6", "s7"] as const;',
+          "export function getMarker(): string { return MARKER; }",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      writeFileSync(
+        join(dir, "reads.ts"),
+        [
+          'import { SEARCH_TUPLE, getMarker } from "./search.js";',
+          'export const MARKER = "ok";',
+          'export const ALL_HELPERS = ["r1", "r2", "r3", "r4", "r5", "r6", ...SEARCH_TUPLE];',
+          "export function helperCount(): number { return ALL_HELPERS.length + getMarker().length; }",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      const entry = join(dir, "main.ts");
+      writeFileSync(
+        entry,
+        [
+          'import { isMainThread, SHARE_ENV } from "node:worker_threads";',
+          'import { hasTaskPool, runParallelBytes } from "@scriptc/threads";',
+          'import { helperCount } from "./reads.js";',
+          "interface Ctx { readonly base: number; }",
+          "function workerFn(idx: number, ctx: Ctx): Uint8Array {",
+          "  const out = new Uint8Array(1);",
+          "  out[0] = (ctx.base + idx + helperCount()) & 0xff;",
+          "  return out;",
+          "}",
+          "async function main(): Promise<void> {",
+          "  if (SHARE_ENV === undefined || !isMainThread) return;",
+          "  const st = new Uint32Array(4);",
+          "  const res = hasTaskPool ? runParallelBytes(4, 4, { base: 10 }, st, workerFn) : [];",
+          "  console.log(res.map((b) => b[0]).join(','));",
+          "}",
+          "await main();",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      const outPath = join(dir, "cycle_app.ll");
+      const result = await compile(entry, {
+        outDir: dir,
+        outPath,
+        outputKind: "llvm",
+        optimization: "release",
+      });
+      expect(
+        result.ok,
+        result.ok ? "" : result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+      ).toBe(true);
+      const ll = await readFile(outPath, "utf8");
+      const initMatch = ll.match(/define internal i32 @sc_task_pool_thread_init\(\)[\s\S]*?\n\}/);
+      expect(initMatch).not.toBeNull();
+      const initBody = initMatch![0];
+      // Must call ONLY the direct root sync `%init.<reads>` imported by async `main.ts`
+      // (NOT `search.ts` directly out of order before `reads.ts`!).
+      const initCalls = [...initBody.matchAll(/call void @(sc_f__x25_init_\d+)\(\)/g)].map(
+        (m) => m[1],
+      );
+      expect(initCalls.length).toBe(1);
+      // Verify the single called init IS reads.ts's init (references ALL_HELPERS),
+      // so search.ts is only entered from reads.ts in exact ESM dependency order.
+      const rootInitName = initCalls[0]!;
+      const rootInitRe = new RegExp(`define internal void @${rootInitName}\\(\\)[\\s\\S]*?\\n\\}`);
+      const rootInitBody = ll.match(rootInitRe)?.[0] ?? "";
+      expect(rootInitBody).toContain("ALL_HELPERS");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
