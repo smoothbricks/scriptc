@@ -311,8 +311,11 @@ export function everyTypeChild(node: IrType, visit: (node: IrType) => boolean): 
       return visit(node.elem);
     case "map":
       return visit(node.key) && visit(node.value);
-    case "func":
-      return node.params.every(visit) && visit(node.ret);
+    case "func": {
+      const params = node.params;
+      for (let i = 0; i < params.length; i++) if (!visit(params[i]!)) return false;
+      return visit(node.ret);
+    }
     case "promise":
       return visit(node.inner);
     case "generator":

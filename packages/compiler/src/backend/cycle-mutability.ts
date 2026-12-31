@@ -216,10 +216,27 @@ export function computeCycleMutability(
         exposedTypes.add(key);
         for (const arm of unionsById.get(t.unionId)?.arms ?? []) stack.push(arm);
       } else {
-        everyTypeChild(t, (child) => {
-          stack.push(child);
-          return true;
-        });
+        switch (t.kind) {
+          case "array":
+          case "set":
+            stack.push(t.elem);
+            break;
+          case "map":
+            stack.push(t.key, t.value);
+            break;
+          case "func":
+            for (let i = 0; i < t.params.length; i++) stack.push(t.params[i]!);
+            stack.push(t.ret);
+            break;
+          case "promise":
+            stack.push(t.inner);
+            break;
+          case "generator":
+            stack.push(t.yieldT, t.retT, t.nextT);
+            break;
+          default:
+            break;
+        }
       }
     }
   };
@@ -227,19 +244,30 @@ export function computeCycleMutability(
   // Record shapes a dynCheck conversion can build with a cycle: those
   // that reach themselves through fields, index values, union arms and
   // containers.
-  const children = (t: IrType): IrType[] => {
-    if (t.kind === "record") {
-      const shape = recordsById.get(t.shapeId);
-      const fields = (shape?.fields ?? []).map((f) => f.type);
-      return shape?.indexValue !== undefined ? [...fields, shape.indexValue] : fields;
+  const EMPTY_CHILDREN: readonly IrType[] = [];
+  const children = (t: IrType): readonly IrType[] => {
+    switch (t.kind) {
+      case "record": {
+        const shape = recordsById.get(t.shapeId);
+        const fields = (shape?.fields ?? []).map((f) => f.type);
+        return shape?.indexValue !== undefined ? [...fields, shape.indexValue] : fields;
+      }
+      case "union":
+        return unionsById.get(t.unionId)?.arms ?? EMPTY_CHILDREN;
+      case "array":
+      case "set":
+        return [t.elem];
+      case "map":
+        return [t.key, t.value];
+      case "func":
+        return [...t.params, t.ret];
+      case "promise":
+        return [t.inner];
+      case "generator":
+        return [t.yieldT, t.retT, t.nextT];
+      default:
+        return EMPTY_CHILDREN;
     }
-    if (t.kind === "union") return [...(unionsById.get(t.unionId)?.arms ?? [])];
-    const out: IrType[] = [];
-    everyTypeChild(t, (child) => {
-      out.push(child);
-      return true;
-    });
-    return out;
   };
   const selfReaching = new Map<string, boolean>();
   const reachesItself = (shapeId: string): boolean => {
@@ -248,7 +276,7 @@ export function computeCycleMutability(
     const root: IrType = { kind: "record", shapeId };
     const key = typeKey(root);
     const seen = new Set<string>();
-    const stack = children(root);
+    const stack: IrType[] = [...children(root)];
     let found = false;
     while (stack.length > 0 && !found) {
       const t = stack.pop()!;

@@ -706,26 +706,44 @@ export function findBytesBounds(
     // An increment is a statement of the body: one inside an expression
     // (a comma expression's statements) would run where flow does not
     // follow it.
-    const writesOk = everyStmtList(s.body, {
-      expr: (e) =>
-        ((e.kind !== "assignExpr" && e.kind !== "incDec") ||
-          (e.localId !== counter && e.localId !== receiver)) &&
-        everyExprChild(
-          e,
-          () => true,
-          (child) => !writes(child, counter),
-        ),
-      stmt: (child) => {
-        if (child.kind === "assign" && child.localId === counter)
-          return increment(child, counter) !== null;
-        if (child.kind === "assign" || child.kind === "forOf" || child.kind === "varDecl")
-          return child.localId !== counter && child.localId !== receiver;
-        return (
-          child.kind !== "tryCatch" ||
-          (child.catchLocalId !== counter && child.catchLocalId !== receiver)
-        );
-      },
-    });
+    const visitExpr = (e: IrExpr): boolean => {
+      if (
+        (e.kind === "assignExpr" || e.kind === "incDec") &&
+        (e.localId === counter || e.localId === receiver)
+      )
+        return false;
+      return everyExprChild(e, visitExpr, visitStmtInExpr);
+    };
+    const visitStmtInExpr = (child: IrStmt): boolean => {
+      if (
+        ((child.kind === "assign" || child.kind === "forOf" || child.kind === "varDecl") &&
+          (child.localId === counter || child.localId === receiver)) ||
+        (child.kind === "tryCatch" &&
+          (child.catchLocalId === counter || child.catchLocalId === receiver))
+      )
+        return false;
+      return everyStmtChild(child, visitExpr, visitStmtInExpr);
+    };
+    const visitStmtOutExpr = (child: IrStmt): boolean => {
+      if (child.kind === "assign" && child.localId === counter) {
+        if (increment(child, counter) === null) return false;
+      } else if (child.kind === "assign" || child.kind === "forOf" || child.kind === "varDecl") {
+        if (child.localId === counter || child.localId === receiver) return false;
+      } else if (
+        child.kind === "tryCatch" &&
+        (child.catchLocalId === counter || child.catchLocalId === receiver)
+      ) {
+        return false;
+      }
+      return everyStmtChild(child, visitExpr, visitStmtOutExpr);
+    };
+    let writesOk = true;
+    for (let i = 0; i < s.body.length; i++) {
+      if (!visitStmtOutExpr(s.body[i]!)) {
+        writesOk = false;
+        break;
+      }
+    }
     return writesOk
       ? {
           receiver,
@@ -1359,29 +1377,17 @@ export function findBytesBounds(
 
   function collectWrittenLocals(stmts: IrStmt[], exprNode?: IrExpr): Set<string> {
     const written = new Set<string>();
-    const onExpr = (e: IrExpr): boolean => {
+    const visitExpr = (e: IrExpr): boolean => {
       if (e.kind === "assignExpr" || e.kind === "incDec") written.add(e.localId);
-      return true;
+      return everyExprChild(e, visitExpr, visitStmt);
     };
-    const onStmt = (s: IrStmt): boolean => {
+    const visitStmt = (s: IrStmt): boolean => {
       if (s.kind === "assign" || s.kind === "forOf" || s.kind === "varDecl") written.add(s.localId);
       else if (s.kind === "tryCatch" && s.catchLocalId) written.add(s.catchLocalId);
-      return true;
+      return everyStmtChild(s, visitExpr, visitStmt);
     };
-    if (exprNode !== undefined) {
-      everyExprChild(
-        exprNode,
-        (child) => {
-          onExpr(child);
-          return everyExprChild(child, onExpr, (st) =>
-            everyStmtList([st], { expr: onExpr, stmt: onStmt }),
-          );
-        },
-        (st) => everyStmtList([st], { expr: onExpr, stmt: onStmt }),
-      );
-      onExpr(exprNode);
-    }
-    if (stmts.length > 0) everyStmtList(stmts, { expr: onExpr, stmt: onStmt });
+    if (exprNode !== undefined) visitExpr(exprNode);
+    for (let i = 0; i < stmts.length; i++) visitStmt(stmts[i]!);
     return written;
   }
 

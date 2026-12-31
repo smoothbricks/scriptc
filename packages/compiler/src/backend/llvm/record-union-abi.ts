@@ -42,6 +42,7 @@ import {
   type IrUnionDef,
 } from "../../ir/ir.js";
 import type { Int32Slots } from "../../ir/int32-slots.js";
+import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "../../ir/node-index.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "../../ir/traverse.js";
 import { mangleLocal, mangleRecordNew } from "../mangle.js";
 import type { PublishedTypes } from "../publication.js";
@@ -58,6 +59,7 @@ const MAX_SCALAR64_LANES = 6;
 const MAX_BOOL_BITS = 32;
 const MAX_PTR_LANES = 4;
 const MAX_TOTAL_SLOTS = 8;
+const CALL_OR_CLOSURE_KINDS: readonly IrNodeKind[] = ["closure", "call"];
 
 export interface RecordUnionFieldLoc {
   readonly name: string;
@@ -606,7 +608,7 @@ export function findUnboxedRecordUnionLocals(
         }
         break;
     }
-    return everyExprChild(node, visitExpr, (s) => visitStmt(s, true));
+    return everyExprChild(node, visitExpr, visitStmtInExpr);
   }
 
   function visitStmt(node: IrStmt, inExpression: boolean): boolean {
@@ -673,8 +675,10 @@ export function findUnboxedRecordUnionLocals(
         }
         break;
     }
-    return everyStmtChild(node, visitExpr, (s) => visitStmt(s, inExpression));
+    return everyStmtChild(node, visitExpr, inExpression ? visitStmtInExpr : visitStmtOutExpr);
   }
+  const visitStmtInExpr = (s: IrStmt): boolean => visitStmt(s, true);
+  const visitStmtOutExpr = (s: IrStmt): boolean => visitStmt(s, false);
 
   for (const s of fn.body) visitStmt(s, false);
 
@@ -766,6 +770,7 @@ export function attachRecordUnionAbis(
   borrowedReturns: ReadonlySet<string>,
   boxedUnions?: ReadonlySet<string>,
   keepExports = false,
+  nodes?: IrNodeIndex,
 ): Map<string, RecordUnionLayout> {
   const layouts = new Map<string, RecordUnionLayout>();
   const recordLinkShapes = new Set<string>();
@@ -865,18 +870,17 @@ export function attachRecordUnionAbis(
   // so returning that parameter cannot break JS `===` object identity.
   const exposedFns = new Set<string>(exportedSet);
   const callsByCallee = new Map<string, ExprOf<"call">[]>();
-  const scanExprCalls = (e: IrExpr): boolean => {
-    if (e.kind === "closure") exposedFns.add(e.fnName);
-    else if (e.kind === "call") {
-      let list = callsByCallee.get(e.callee);
-      if (!list) callsByCallee.set(e.callee, (list = []));
-      list.push(e);
+  const callOrClosureScan = nodes?.scan(CALL_OR_CLOSURE_KINDS);
+  const recordCallOrClosure = (node: IrExpr | IrStmt): void => {
+    if (node.kind === "closure") exposedFns.add(node.fnName);
+    else if (node.kind === "call") {
+      let list = callsByCallee.get(node.callee);
+      if (!list) callsByCallee.set(node.callee, (list = []));
+      list.push(node);
     }
-    return everyExprChild(e, scanExprCalls, (s) => everyStmtChild(s, scanExprCalls, scanStmtCalls));
   };
-  const scanStmtCalls = (s: IrStmt): boolean => everyStmtChild(s, scanExprCalls, scanStmtCalls);
   for (const f of mod.functions) {
-    everyStmtList(f.body, { expr: scanExprCalls, stmt: scanStmtCalls });
+    eachNodeOfKinds(f, callOrClosureScan, recordCallOrClosure);
   }
   const computeFreshReturnableByFn = (): Map<string, Set<string>> => {
     const out = new Map<string, Set<string>>();

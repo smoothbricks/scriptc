@@ -72,7 +72,7 @@ export function findReboundParameters(
         for (const id of e.captures ?? []) invalid.add(id);
         break;
     }
-    return everyExprChild(e, expr, (s) => stmt(s, true));
+    return everyExprChild(e, expr, stmtInExpr);
   };
   const stmt = (s: IrStmt, inExpression: boolean): boolean => {
     switch (s.kind) {
@@ -89,8 +89,10 @@ export function findReboundParameters(
         if (s.catchLocalId !== null) invalid.add(s.catchLocalId);
         break;
     }
-    return everyStmtChild(s, expr, (child) => stmt(child, inExpression));
+    return everyStmtChild(s, expr, inExpression ? stmtInExpr : stmtOutExpr);
   };
+  const stmtInExpr = (s: IrStmt): boolean => stmt(s, true);
+  const stmtOutExpr = (s: IrStmt): boolean => stmt(s, false);
   for (const s of fn.body) stmt(s, false);
   for (const id of candidates) if (rebound.has(id) && !invalid.has(id)) result.add(id);
   return result;

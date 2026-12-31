@@ -1005,6 +1005,7 @@ export function deferClosedInitializers(
       if (root !== undefined && !certain.has(root))
         certain.set(root, `${by} names '${globals.get(id)!.name}'`);
     };
+    const alwaysTrue = (): boolean => true;
     const scan = (fn: IrFunction, depth: number): void => {
       if (visited.has(fn.name)) return;
       visited.add(fn.name);
@@ -1015,7 +1016,7 @@ export function deferClosedInitializers(
           const callee = fns.get(e.callee);
           if (callee && !callee.async && !callee.generator) scan(callee, depth + 1);
         }
-        return everyExprChild(e, expr, () => true);
+        return everyExprChild(e, expr, alwaysTrue);
       };
       const straight = (list: readonly IrStmt[]): void => {
         for (const s of list) {
@@ -1026,7 +1027,7 @@ export function deferClosedInitializers(
             case "varDecl":
             case "assign":
               use(s.localId, fn.name);
-              everyStmtChild(s, expr, () => true);
+              everyStmtChild(s, expr, alwaysTrue);
               break;
             case "exprStmt":
             case "return":
@@ -1034,7 +1035,7 @@ export function deferClosedInitializers(
             case "fieldSet":
             case "recordSet":
             case "recordKeySet":
-              everyStmtChild(s, expr, () => true);
+              everyStmtChild(s, expr, alwaysTrue);
               break;
             case "if":
               expr(s.cond);

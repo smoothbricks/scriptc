@@ -1152,34 +1152,83 @@ export function dynamicFieldStores(
   const dynTypes = new Map<IrType, boolean>();
   const dynNamed = new Map<string, boolean>();
   const dynish = (type: IrType): boolean => {
-    if (DYN_KINDS.has(type.kind)) return true;
+    switch (type.kind) {
+      case "dyn":
+      case "jsval":
+      case "caught":
+        return true;
+      case "array":
+      case "set":
+      case "map":
+      case "func":
+      case "promise":
+      case "generator":
+      case "record":
+      case "union":
+        break;
+      default:
+        return false;
+    }
     const cached = dynTypes.get(type);
     if (cached !== undefined) return cached;
     let result = false;
-    const named =
-      type.kind === "record"
-        ? `r:${type.shapeId}`
-        : type.kind === "union"
-          ? `u:${type.unionId}`
-          : null;
-    if (named) {
+    if (type.kind === "record" || type.kind === "union") {
+      const named = type.kind === "record" ? `r:${type.shapeId}` : `u:${type.unionId}`;
       const known = dynNamed.get(named);
       if (known !== undefined) return known;
       dynNamed.set(named, false);
-      const members =
-        type.kind === "record"
-          ? [
-              ...(records.get(type.shapeId)?.fields.map((f) => f.type) ?? []),
-              ...(records.get(type.shapeId)?.indexValue
-                ? [records.get(type.shapeId)!.indexValue!]
-                : []),
-            ]
-          : type.kind === "union"
-            ? (unions.get(type.unionId)?.arms ?? [])
-            : [];
-      result = members.some(dynish);
+      if (type.kind === "record") {
+        const rec = records.get(type.shapeId);
+        if (rec !== undefined) {
+          for (let i = 0; i < rec.fields.length; i++) {
+            if (dynish(rec.fields[i]!.type)) {
+              result = true;
+              break;
+            }
+          }
+          if (!result && rec.indexValue !== undefined) result = dynish(rec.indexValue);
+        }
+      } else {
+        const arms = unions.get(type.unionId)?.arms;
+        if (arms !== undefined) {
+          for (let i = 0; i < arms.length; i++) {
+            if (dynish(arms[i]!)) {
+              result = true;
+              break;
+            }
+          }
+        }
+      }
       dynNamed.set(named, result);
-    } else everyTypeChild(type, (child) => !(result = dynish(child)));
+    } else {
+      switch (type.kind) {
+        case "array":
+        case "set":
+          result = dynish(type.elem);
+          break;
+        case "map":
+          result = dynish(type.key) || dynish(type.value);
+          break;
+        case "func": {
+          result = dynish(type.ret);
+          if (!result) {
+            for (let i = 0; i < type.params.length; i++) {
+              if (dynish(type.params[i]!)) {
+                result = true;
+                break;
+              }
+            }
+          }
+          break;
+        }
+        case "promise":
+          result = dynish(type.inner);
+          break;
+        case "generator":
+          result = dynish(type.yieldT) || dynish(type.retT) || dynish(type.nextT);
+          break;
+      }
+    }
     dynTypes.set(type, result);
     return result;
   };
@@ -3195,13 +3244,35 @@ export function dynamicallyExposedClasses(
           }
           break;
         }
-        default:
-          everyTypeChild(t, (child) => {
-            if (!DYN_KINDS.has(child.kind)) {
-              queue.push({ ...cur, type: child, ownerLabel: typeLabel(child) });
+        case "func": {
+          for (let i = 0; i < t.params.length; i++) {
+            const p = t.params[i]!;
+            if (!DYN_KINDS.has(p.kind)) {
+              queue.push({ ...cur, type: p, ownerLabel: typeLabel(p) });
             }
-            return true;
-          });
+          }
+          if (!DYN_KINDS.has(t.ret.kind)) {
+            queue.push({ ...cur, type: t.ret, ownerLabel: typeLabel(t.ret) });
+          }
+          break;
+        }
+        case "promise":
+          if (!DYN_KINDS.has(t.inner.kind)) {
+            queue.push({ ...cur, type: t.inner, ownerLabel: typeLabel(t.inner) });
+          }
+          break;
+        case "generator":
+          if (!DYN_KINDS.has(t.yieldT.kind)) {
+            queue.push({ ...cur, type: t.yieldT, ownerLabel: typeLabel(t.yieldT) });
+          }
+          if (!DYN_KINDS.has(t.retT.kind)) {
+            queue.push({ ...cur, type: t.retT, ownerLabel: typeLabel(t.retT) });
+          }
+          if (!DYN_KINDS.has(t.nextT.kind)) {
+            queue.push({ ...cur, type: t.nextT, ownerLabel: typeLabel(t.nextT) });
+          }
+          break;
+        default:
           break;
       }
     }

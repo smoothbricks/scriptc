@@ -662,71 +662,65 @@ interface InertContext {
   stack: Set<string>;
 }
 
-function inertExpr(node: IrExpr, ctx: InertContext): boolean {
-  if (!CLOSED_EXPRS.has(node.kind) || MUTATING_EXPRS.has(node.kind)) return false;
-  switch (node.kind) {
-    case "varRef":
-      if (!ctx.reads(node.localId)) return false;
-      break;
-    case "assignExpr":
-    case "incDec":
-      if (!ctx.writes(node.localId)) return false;
-      break;
-    case "libCall":
-      if (!CLOSED_LIB_FNS.has(node.fn)) return false;
-      break;
-    case "strIntrinsic":
-      if (OPEN_STR_METHODS.has(node.method)) return false;
-      break;
-    case "closure": {
-      // A function value's creation is inert only when its body is too: a
-      // closure can carry the module's last reachable reference to classes,
-      // helpers or state, and looking into it keeps the drop conservative.
-      if (!ctx.view.functions.has(node.fnName)) return false;
-      for (const capture of node.captures) if (ctx.isGlobal(capture)) return false;
-      if (!ctx.pure(node.fnName, ctx.stack)) return false;
-      return true;
+function inertStmt(root: IrStmt, ctx: InertContext): boolean {
+  const checkExpr = (node: IrExpr): boolean => {
+    if (!CLOSED_EXPRS.has(node.kind) || MUTATING_EXPRS.has(node.kind)) return false;
+    switch (node.kind) {
+      case "varRef":
+        if (!ctx.reads(node.localId)) return false;
+        break;
+      case "assignExpr":
+      case "incDec":
+        if (!ctx.writes(node.localId)) return false;
+        break;
+      case "libCall":
+        if (!CLOSED_LIB_FNS.has(node.fn)) return false;
+        break;
+      case "strIntrinsic":
+        if (OPEN_STR_METHODS.has(node.method)) return false;
+        break;
+      case "closure": {
+        // A function value's creation is inert only when its body is too: a
+        // closure can carry the module's last reachable reference to classes,
+        // helpers or state, and looking into it keeps the drop conservative.
+        if (!ctx.view.functions.has(node.fnName)) return false;
+        for (const capture of node.captures) if (ctx.isGlobal(capture)) return false;
+        if (!ctx.pure(node.fnName, ctx.stack)) return false;
+        return true;
+      }
+      case "call":
+        if (isModuleInit(node.callee)) return false;
+        if (!ctx.pure(node.callee, ctx.stack)) return false;
+        break;
+      case "callValue":
+      case "newValue":
+      case "new":
+      case "intrinsic":
+      case "ffiCall":
+        return false;
+      default:
+        break;
     }
-    case "call":
-      if (isModuleInit(node.callee)) return false;
-      if (!ctx.pure(node.callee, ctx.stack)) return false;
-      break;
-    case "callValue":
-    case "newValue":
-    case "new":
-    case "intrinsic":
-    case "ffiCall":
-      return false;
-    default:
-      break;
-  }
-  return everyExprChild(
-    node,
-    (child) => inertExpr(child, ctx),
-    (child) => inertStmt(child, ctx),
-  );
-}
-
-function inertStmt(node: IrStmt, ctx: InertContext): boolean {
-  if (!INERT_STMTS.has(node.kind)) return false;
-  switch (node.kind) {
-    case "varDecl":
-      if (!ctx.writes(node.localId)) return false;
-      break;
-    case "assign":
-      if (!ctx.writes(node.localId)) return false;
-      break;
-    case "return":
-      if (node.value !== null) return false;
-      break;
-    default:
-      break;
-  }
-  return everyStmtChild(
-    node,
-    (child) => inertExpr(child, ctx),
-    (child) => inertStmt(child, ctx),
-  );
+    return everyExprChild(node, checkExpr, checkStmt);
+  };
+  const checkStmt = (node: IrStmt): boolean => {
+    if (!INERT_STMTS.has(node.kind)) return false;
+    switch (node.kind) {
+      case "varDecl":
+        if (!ctx.writes(node.localId)) return false;
+        break;
+      case "assign":
+        if (!ctx.writes(node.localId)) return false;
+        break;
+      case "return":
+        if (node.value !== null) return false;
+        break;
+      default:
+        break;
+    }
+    return everyStmtChild(node, checkExpr, checkStmt);
+  };
+  return checkStmt(root);
 }
 
 /** Every string the module holds outside its functions and globals: a

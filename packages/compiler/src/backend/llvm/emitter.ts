@@ -4361,6 +4361,7 @@ export class LlEmitter {
         this.borrowedReturns,
         options.boxedUnions,
         this.keepExports,
+        this.nodeIndex,
       );
       for (const [id, layout] of layouts) this.recordUnionLayouts.set(id, layout);
       for (const [name, abi] of int32AbisMap) {

@@ -317,7 +317,7 @@ function collectUses(
         }
         break;
     }
-    return everyExprChild(node, expr, (node) => stmt(node, true));
+    return everyExprChild(node, expr, stmtInExpr);
   }
   /** `const x = y` or a statement `x = y` of union locals: the copy is
    * recorded instead of rejecting `y`. A parameter's copy still rejects it,
@@ -422,9 +422,11 @@ function collectUses(
         }
         break;
     }
-    return everyStmtChild(node, expr, (node) => stmt(node, inExpression));
+    return everyStmtChild(node, expr, inExpression ? stmtInExpr : stmtOutExpr);
   }
-  fn.body.forEach((node) => stmt(node, false));
+  const stmtInExpr = (node: IrStmt): boolean => stmt(node, true);
+  const stmtOutExpr = (node: IrStmt): boolean => stmt(node, false);
+  for (let i = 0; i < fn.body.length; i++) stmt(fn.body[i]!, false);
   // An alias of a rebound source would keep the old object; chains of
   // aliases settle to a fixpoint.
   const locals = new Map(fn.locals.map((local) => [local.id, local]));

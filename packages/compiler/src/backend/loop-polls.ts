@@ -52,18 +52,16 @@ const EAGER_STMTS: ReadonlySet<string> = new Set([
  * the update or the do-while condition (both run after `continue` too), or
  * in the body before any statement that can `continue` this loop or `break`
  * out of the statement list around the call. */
+const alwaysTrue = (): boolean => true;
+
 export function loopTestsEveryIteration(loop: Loop, tested: (call: IrExpr) => boolean): boolean {
-  const evaluates = (e: IrExpr): boolean => {
-    if (tested(e)) return true;
-    if (!EAGER_EXPRS.has(e.kind)) return false;
-    let found = false;
-    everyExprChild(
-      e,
-      (child) => !(found = evaluates(child)),
-      () => true,
-    );
-    return found;
+  // Returns true while NO tested call has been found (so everyExprChild stops on false).
+  const noTestedExpr = (e: IrExpr): boolean => {
+    if (tested(e)) return false;
+    if (!EAGER_EXPRS.has(e.kind)) return true;
+    return everyExprChild(e, noTestedExpr, alwaysTrue);
   };
+  const evaluates = (e: IrExpr): boolean => !noTestedExpr(e);
   // Nesting depth of each labeled block inside the loop around the statement
   // being walked: the loop body is depth 0 and a block's body is one deeper.
   // A labeled `break` to such a block leaves every statement list from its
@@ -74,21 +72,19 @@ export function loopTestsEveryIteration(loop: Loop, tested: (call: IrExpr) => bo
   const blockDepths = new Map<string, number>();
   const NO_BREAK = Number.POSITIVE_INFINITY;
   // The depth of the shallowest block a labeled break in `s` leaves.
-  const breakDepth = (s: IrStmt): number => {
+  let minBreakDepth = NO_BREAK;
+  const collectBreakDepth = (s: IrStmt): boolean => {
     if (s.kind === "break") {
       const depth = s.label === undefined ? undefined : blockDepths.get(s.label);
-      return depth ?? NO_BREAK;
+      if (depth !== undefined && depth < minBreakDepth) minBreakDepth = depth;
+      return true;
     }
-    let depth = NO_BREAK;
-    everyStmtChild(
-      s,
-      () => true,
-      (child) => {
-        depth = Math.min(depth, breakDepth(child));
-        return true;
-      },
-    );
-    return depth;
+    return everyStmtChild(s, alwaysTrue, collectBreakDepth);
+  };
+  const breakDepth = (s: IrStmt): number => {
+    minBreakDepth = NO_BREAK;
+    collectBreakDepth(s);
+    return minBreakDepth;
   };
   // Whether `s`, in a statement list at `depth`, evaluates a tested call
   // before any labeled break can skip it and, when it does not, the depth of
@@ -130,12 +126,7 @@ export function loopTestsEveryIteration(loop: Loop, tested: (call: IrExpr) => bo
     }
     let found = false;
     if (s.kind === "if") found = evaluates(s.cond);
-    else if (EAGER_STMTS.has(s.kind))
-      everyStmtChild(
-        s,
-        (child) => !(found = evaluates(child)),
-        () => true,
-      );
+    else if (EAGER_STMTS.has(s.kind)) found = !everyStmtChild(s, noTestedExpr, alwaysTrue);
     return found
       ? { evaluates: true, breakDepth: NO_BREAK }
       : { evaluates: false, breakDepth: breakDepth(s) };
@@ -144,21 +135,16 @@ export function loopTestsEveryIteration(loop: Loop, tested: (call: IrExpr) => bo
   const labels = new Set(loop.labels ?? []);
   // Can `s` jump to this loop's next iteration? Unlabeled continues bind to
   // the innermost enclosing loop; labeled ones may skip out of nested loops.
-  const continues = (s: IrStmt, nested: boolean): boolean => {
-    if (s.kind === "continue") return s.label === undefined ? !nested : labels.has(s.label);
+  // Returns true while NO matching continue is found.
+  const noContinueNested = (s: IrStmt): boolean => {
+    if (s.kind === "continue") return !(s.label !== undefined && labels.has(s.label));
+    return everyStmtChild(s, alwaysTrue, noContinueNested);
+  };
+  const noContinueTop = (s: IrStmt): boolean => {
+    if (s.kind === "continue") return !(s.label === undefined || labels.has(s.label));
     const inner =
-      nested ||
-      s.kind === "while" ||
-      s.kind === "doWhile" ||
-      s.kind === "for" ||
-      s.kind === "forOf";
-    let found = false;
-    everyStmtChild(
-      s,
-      () => true,
-      (child) => !(found = continues(child, inner)),
-    );
-    return found;
+      s.kind === "while" || s.kind === "doWhile" || s.kind === "for" || s.kind === "forOf";
+    return everyStmtChild(s, alwaysTrue, inner ? noContinueNested : noContinueTop);
   };
   if (loop.kind === "while" && evaluates(loop.cond)) return true;
   if (loop.kind === "doWhile" && evaluates(loop.cond)) return true;
@@ -167,11 +153,23 @@ export function loopTestsEveryIteration(loop: Loop, tested: (call: IrExpr) => bo
     if (loop.update !== null && statementEvaluates(loop.update)) return true;
   }
   for (const s of loop.body) {
-    if (continues(s, false)) return false;
+    if (!noContinueTop(s)) return false;
     if (statementEvaluates(s)) return true;
   }
   return false;
 }
+
+const noTypedArrayExpr = (e: IrExpr): boolean => {
+  if (e.kind === "bytesIntrinsic" && e.method === "get") return false;
+  return everyExprChild(e, noTypedArrayExpr, noTypedArrayStmt);
+};
+
+const noTypedArrayStmt = (s: IrStmt): boolean => {
+  if (s.kind === "bytesSet") return false;
+  if (s.kind === "while" || s.kind === "doWhile" || s.kind === "for" || s.kind === "forOf")
+    return true;
+  return everyStmtChild(s, noTypedArrayExpr, noTypedArrayStmt);
+};
 
 /** True when the body of `loop`, outside its nested loops and closures,
  * reads or writes a typed-array element: the loops whose cancellation poll
@@ -179,42 +177,22 @@ export function loopTestsEveryIteration(loop: Loop, tested: (call: IrExpr) => bo
  * vectorize them. Outside another loop, other loops keep the budget in
  * their body, which costs less in a loop of a few iterations. */
 export function loopAccessesTypedArrays(loop: Loop): boolean {
-  const inExpr = (e: IrExpr): boolean => {
-    if (e.kind === "bytesIntrinsic" && e.method === "get") return true;
-    let found = false;
-    everyExprChild(
-      e,
-      (child) => !(found = inExpr(child)),
-      (child) => !(found = inStmt(child)),
-    );
-    return found;
-  };
-  const inStmt = (s: IrStmt): boolean => {
-    if (s.kind === "bytesSet") return true;
-    if (s.kind === "while" || s.kind === "doWhile" || s.kind === "for" || s.kind === "forOf")
-      return false;
-    let found = false;
-    everyStmtChild(
-      s,
-      (child) => !(found = inExpr(child)),
-      (child) => !(found = inStmt(child)),
-    );
-    return found;
-  };
-  return loop.body.some(inStmt);
+  for (let i = 0; i < loop.body.length; i++) {
+    if (!noTypedArrayStmt(loop.body[i]!)) return true;
+  }
+  return false;
 }
+
+const noLoopStmt = (s: IrStmt): boolean => {
+  if (s.kind === "while" || s.kind === "doWhile" || s.kind === "for" || s.kind === "forOf")
+    return false;
+  return everyStmtChild(s, alwaysTrue, noLoopStmt);
+};
 
 /** Whether `body` holds a loop outside its closures. */
 export function containsLoop(body: readonly IrStmt[]): boolean {
-  const inStmt = (s: IrStmt): boolean =>
-    s.kind === "while" ||
-    s.kind === "doWhile" ||
-    s.kind === "for" ||
-    s.kind === "forOf" ||
-    !everyStmtChild(
-      s,
-      () => true,
-      (child) => !inStmt(child),
-    );
-  return body.some(inStmt);
+  for (let i = 0; i < body.length; i++) {
+    if (!noLoopStmt(body[i]!)) return true;
+  }
+  return false;
 }

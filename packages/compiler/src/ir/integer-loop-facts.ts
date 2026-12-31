@@ -387,18 +387,19 @@ export function guardedLoopCounterFacts(
   // (`indirect`) is an ordinary loop region.
   const nested: (IrStmt & { kind: "while" })[] = [];
   let indirect = 0;
+  const stmtIndirect = (x: IrStmt): boolean => {
+    indirect++;
+    const completed = stmt(x);
+    indirect--;
+    return completed;
+  };
   const expr = (e: IrExpr): boolean => {
     if (e.kind === "assignExpr") {
       const info = wrappedIncrement(e.localId, e.value);
       write(e.localId, info?.delta ?? null, info?.wrapped ?? false);
     }
     if (e.kind === "incDec") write(e.localId, e.op === "+" ? 1 : null);
-    return everyExprChild(e, expr, (x) => {
-      indirect++;
-      const completed = stmt(x);
-      indirect--;
-      return completed;
-    });
+    return everyExprChild(e, expr, stmtIndirect);
   };
   const condition = new Set<string>();
   const stmt = (s: IrStmt): boolean => {
