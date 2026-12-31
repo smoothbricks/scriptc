@@ -71,6 +71,14 @@ extern int32_t scriptcEmbedLlvmTotalLen(void);
  * Avoids any intermediate concatenated LLVM buffer. Returns bytes written or -2. */
 extern int32_t scriptcEmbedCopyLlvmAt(ScrBytes *dst, int32_t offset, int32_t cap);
 
+/* Byte length of the `SCMF01` structured binary module index sidecar for the
+ * most recent emitted LLVM IR (0 on error/diagnostics or lowering-only calls). */
+extern int32_t scriptcEmbedIrIndexLen(void);
+
+/* Copies the `SCMF01` binary module index sidecar into `dst` starting at
+ * `offset` (up to `cap` bytes). Returns bytes written or -2. */
+extern int32_t scriptcEmbedCopyIrIndexAt(ScrBytes *dst, int32_t offset, int32_t cap);
+
 /* The two phases of scriptcEmbedLowerBorrowed, for a host that runs its own
  * passes over the IR between them. Each stores the same metadata JSON, read
  * with scriptcEmbedMetaLen / scriptcEmbedCopyMeta.

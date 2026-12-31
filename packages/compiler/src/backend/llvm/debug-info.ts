@@ -500,6 +500,12 @@ export class LlvmDebugInfo {
     return id;
   }
 
+  /** Highest numeric metadata node ID emitted by this debug info table, or 0. */
+  maxNodeId(): number {
+    if (this.nodes.length === 0) return 0;
+    return this.originByFunction ? (this.nodes.length - 1) * 4 + 3 : this.nodes.length - 1;
+  }
+
   render(): string {
     for (const unit of this.units.values()) {
       const id = Number(unit.globalList.slice(1));

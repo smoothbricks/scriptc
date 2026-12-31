@@ -661,17 +661,24 @@ const EMPTY_BYTES = new Uint8Array(0);
 let lastMetaBytes: Uint8Array = EMPTY_BYTES;
 let lastLlvmParts: readonly string[] = EMPTY_STRS;
 let lastLlvmTotalBytes: Int32 = 0;
+/** The `SCMF01` structured binary module index sidecar for `lastLlvmParts`. */
+let lastIrIndexBytes: Uint8Array = EMPTY_BYTES;
 /** The lowered IR of the most recent scriptcEmbedLowerIrBorrowed call: the
  * encoder's own buffer, copied once, into the caller's memory. */
 let lastIrBytes: Uint8Array = EMPTY_BYTES;
 
-function storeMeta(meta: EmbedLowerMeta, llvmParts: readonly string[]): Int32 {
+function storeMeta(
+  meta: EmbedLowerMeta,
+  llvmParts: readonly string[],
+  irIndexBytes: Uint8Array = EMPTY_BYTES,
+): Int32 {
   const metaJson = JSON.stringify(meta);
   const metaLen = Buffer.byteLength(metaJson, "utf8");
   const metaBuf = new Uint8Array(metaLen);
   Buffer.from(metaBuf.buffer, metaBuf.byteOffset, metaBuf.byteLength).write(metaJson, 0, "utf8");
   lastMetaBytes = metaBuf;
   lastLlvmParts = llvmParts;
+  lastIrIndexBytes = irIndexBytes;
   let total = 0;
   for (let i = 0; i < llvmParts.length; i += 1) {
     total += Buffer.byteLength(llvmParts[i]!, "utf8");
@@ -1172,6 +1179,7 @@ function emitEmbedLowered(build: EmbedBuild, lowered: EmbedLowered): Int32 {
     ]);
   }
   const runtimeFeaturesOut: { runtimeFeatures?: RuntimeFeatures } = {};
+  const moduleIndexOut: { bytes?: Uint8Array } = {};
   const timingOn = process.env["SCRIPTC_TIMING"] === "1";
   let lastTimingMark = timingOn ? Date.now() : 0;
   const emitTiming = timingOn
@@ -1226,6 +1234,7 @@ function emitEmbedLowered(build: EmbedBuild, lowered: EmbedLowered): Int32 {
         }
       : {}),
     runtimeFeaturesOut,
+    moduleIndexOut,
     sourceOrigins: true,
     artifactOrigins: req.artifactOrigins,
   });
@@ -1288,6 +1297,7 @@ function emitEmbedLowered(build: EmbedBuild, lowered: EmbedLowered): Int32 {
       ...(lowered.units !== undefined ? { units: lowered.units } : {}),
     },
     parts,
+    moduleIndexOut.bytes ?? EMPTY_BYTES,
   );
 }
 
@@ -1438,6 +1448,18 @@ export function scriptcEmbedCopyLlvmAt(dst: Uint8Array, offset: Int32, cap: Int3
   return written | 0;
 }
 
+export function scriptcEmbedIrIndexLen(): Int32 {
+  return lastIrIndexBytes.length | 0;
+}
+
+export function scriptcEmbedCopyIrIndexAt(dst: Uint8Array, offset: Int32, cap: Int32): Int32 {
+  const total = lastIrIndexBytes.length;
+  if (offset < 0 || cap < total || offset + total > dst.length) return -2;
+  if (total === 0) return 0;
+  dst.set(lastIrIndexBytes, offset);
+  return total | 0;
+}
+
 export function scriptcEmbedIrTotalLen(): Int32 {
   return lastIrBytes.length | 0;
 }
@@ -1453,6 +1475,7 @@ export function scriptcEmbedResetResult(): void {
   lastMetaBytes = EMPTY_BYTES;
   lastLlvmParts = EMPTY_STRS;
   lastLlvmTotalBytes = 0;
+  lastIrIndexBytes = EMPTY_BYTES;
   lastIrBytes = EMPTY_BYTES;
 }
 

@@ -578,6 +578,7 @@ import {
 } from "./emit-module.js";
 import { forkedAnalysis } from "./forked-analysis.js";
 import { foldSymbolIdenticalBodyParts } from "./symbol-fold.js";
+import { buildModuleIndexSidecar } from "./module-index-sidecar.js";
 import {
   emitLoopCopies,
   emitSpeculativeWrite,
@@ -748,6 +749,10 @@ export interface LlvmTargetOptions {
    * the emission computes in one walk. A host that needs the same answer
    * passes this instead of walking the module again. */
   runtimeFeaturesOut?: { runtimeFeatures?: RuntimeFeatures };
+  /** Receives the `SCMF01` structured binary module index sidecar capturing
+   * exact UTF-8 byte spans and emitter semantic metadata for the final
+   * emitted LLVM IR stream. */
+  moduleIndexOut?: { bytes?: Uint8Array };
   /** The name a source location EMITS as (a library profile's
    * `file_prefix_map`): debug info, stack frames and conversion traces use
    * it, while diagnostics keep the path scriptc read. */
@@ -1366,6 +1371,12 @@ function emitModuleText(input: IrModule, options: LlvmTargetOptions): TextPart[]
         writeRepresentationReport(emitter);
         if (options.runtimeFeaturesOut !== undefined)
           options.runtimeFeaturesOut.runtimeFeatures = emitter.runtimeFeatures;
+        if (options.moduleIndexOut !== undefined)
+          options.moduleIndexOut.bytes = buildModuleIndexSidecar(
+            emitter,
+            parts,
+            emitter.lastSymbolRenames ?? undefined,
+          );
         return parts;
       }
     } catch (error) {
@@ -4323,6 +4334,8 @@ export class LlEmitter {
     const descriptorTraces = new Map<string, string>();
     for (const trace of this.weakTraces) descriptorTraces.set(trace.type, trace.trace);
     const tSym0 = timing ? performance.now() : 0;
+    const symbolRenames =
+      this.targetOptions.moduleIndexOut !== undefined ? new Map<string, string>() : undefined;
     const folded = foldSymbolIdenticalBodyParts(
       all,
       this.debug !== null,
@@ -4331,7 +4344,10 @@ export class LlEmitter {
       descriptorTraces,
       this.targetOptions.forkPrimitives,
       this.targetOptions.functionWorkers,
+      symbolRenames,
     );
+    this.lastSymbolRenames =
+      symbolRenames !== undefined && symbolRenames.size > 0 ? symbolRenames : null;
     const tAlign0 = timing ? performance.now() : 0;
     const aligned = alignFunctionEntries(folded);
     if (timing) {
@@ -4624,6 +4640,14 @@ export class LlEmitter {
   // every coroutine body emits `@scr_fiber_self` (emit-function.ts), keeping
   // its parking-set membership invariant.
   private parkingFunctionsCache: Set<string> | null | undefined = undefined;
+  /** Symbol renames applied by `foldSymbolIdenticalBodyParts`, kept when
+   * `moduleIndexOut` is requested so sidecar callee edges stay exact. */
+  lastSymbolRenames: ReadonlyMap<string, string> | null = null;
+
+  /** Already-computed parking function set (never triggers a text scan). */
+  cachedParkingFunctions(): ReadonlySet<string> | null {
+    return this.parkingFunctionsCache ?? null;
+  }
 
   parkingFunctions(): Set<string> | null {
     if (this.parkingFunctionsCache !== undefined) return this.parkingFunctionsCache;

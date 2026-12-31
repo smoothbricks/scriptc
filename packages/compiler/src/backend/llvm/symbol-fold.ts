@@ -884,6 +884,7 @@ function foldSymbolIdenticalBodiesPartsInternal(
   descriptorTraces?: ReadonlyMap<string, string>,
   fork?: ForkPrimitives,
   workers?: number,
+  renamedOut?: Map<string, string>,
 ): string[] | null {
   if (debug) return null;
   const parallelKeys = fork !== undefined && workers !== undefined && workers >= 2;
@@ -1078,6 +1079,9 @@ function foldSymbolIdenticalBodiesPartsInternal(
     for (const member of members) if (member !== keep) renamed.set(member, keep);
   }
   if (renamed.size === 0) return null;
+  if (renamedOut !== undefined) {
+    for (const [from, to] of renamed) renamedOut.set(from, to);
+  }
   // Each renamed symbol's definitions are redundant; the kept name is the
   // class's sorted minimum and is never renamed.
   const dropped: { start: number; end: number }[] = [];
@@ -1198,6 +1202,7 @@ export function foldSymbolIdenticalBodyParts(
   descriptorTraces?: ReadonlyMap<string, string>,
   fork?: ForkPrimitives,
   workers?: number,
+  renamedOut?: Map<string, string>,
 ): TextPart[] {
   if (debug) return [...parts];
   // Measure without decoding: a spilled build's parts are file ranges.
@@ -1219,6 +1224,7 @@ export function foldSymbolIdenticalBodyParts(
     descriptorTraces,
     fork,
     workers,
+    renamedOut,
   );
   if (folded === null) return [...parts];
   releaseTextParts(parts);
