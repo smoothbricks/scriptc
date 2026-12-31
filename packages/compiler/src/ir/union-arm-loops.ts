@@ -8,7 +8,13 @@ import {
   type IrStmt,
   type IrUnionDef,
 } from "./ir.js";
-import { lacksKinds, type IrNodeIndex, type IrNodeKind } from "./node-index.js";
+import {
+  eachTypedNodeOfKinds,
+  lacksKinds,
+  type IrKindScan,
+  type IrNodeIndex,
+  type IrNodeKind,
+} from "./node-index.js";
 import {
   everyStmtList,
   mapExprChildren,
@@ -61,6 +67,13 @@ const ELEMENT_ACCESS_KINDS: readonly IrNodeKind[] = [
   "arrayHas",
   "arrayState",
 ];
+const FUNCTION_FACTS_KINDS: readonly IrNodeKind[] = [
+  "unionNarrow",
+  "assignExpr",
+  "incDec",
+  "assign",
+  "forOf",
+];
 
 /** The nodes the copies of one versioned loop may hold, all arms together. */
 const MAX_VERSION_COST = 480;
@@ -80,6 +93,7 @@ export function versionUnionArmLoops(mod: IrModule, nodes?: IrNodeIndex): IrModu
   const scan = nodes?.scan(NARROW_KINDS);
   const loopScan = nodes?.scan(LOOP_KINDS);
   const accessScan = nodes?.scan(ELEMENT_ACCESS_KINDS);
+  const factsScan = nodes?.scan(FUNCTION_FACTS_KINDS);
   let changed = false;
   const functions = mod.functions.map((fn) => {
     if (lacksKinds(fn, scan) || lacksKinds(fn, loopScan) || lacksKinds(fn, accessScan)) return fn;
@@ -92,7 +106,7 @@ export function versionUnionArmLoops(mod: IrModule, nodes?: IrNodeIndex): IrModu
       }
     }
     if (!hasUnionLocal) return fn;
-    const next = rewriteFunction(fn, unions);
+    const next = rewriteFunction(fn, unions, factsScan);
     if (next !== fn) changed = true;
     return next;
   });
@@ -105,20 +119,20 @@ interface Facts {
   narrows: number;
 }
 
-function functionFacts(fn: IrFunction): Facts {
+function functionFacts(fn: IrFunction, factsScan?: IrKindScan): Facts {
   const written = new Set<string>();
   let narrows = 0;
-  everyStmtList(fn.body, {
-    expr: (e) => {
+  eachTypedNodeOfKinds(
+    fn,
+    factsScan,
+    (e) => {
       if (e.kind === "unionNarrow") narrows++;
       else if (e.kind === "assignExpr" || e.kind === "incDec") written.add(e.localId);
-      return true;
     },
-    stmt: (s) => {
+    (s) => {
       if (s.kind === "assign" || s.kind === "forOf") written.add(s.localId);
-      return true;
     },
-  });
+  );
   return { written, narrows };
 }
 
@@ -234,8 +248,12 @@ interface Context {
   rewrite: (s: IrStmt) => IrStmt;
 }
 
-function rewriteFunction(fn: IrFunction, unions: ReadonlyMap<string, IrUnionDef>): IrFunction {
-  const facts = functionFacts(fn);
+function rewriteFunction(
+  fn: IrFunction,
+  unions: ReadonlyMap<string, IrUnionDef>,
+  factsScan?: IrKindScan,
+): IrFunction {
+  const facts = functionFacts(fn, factsScan);
   if (facts.narrows === 0) return fn;
   let changed = false;
   const context: Context = {

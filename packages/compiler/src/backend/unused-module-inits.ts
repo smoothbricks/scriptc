@@ -30,6 +30,7 @@ import {
 } from "../ir/ir.js";
 import {
   eachNodeOfKinds,
+  eachTypedNodeOfKinds,
   LOCAL_BINDING_KINDS,
   type IrNodeIndex,
   type IrNodeKind,
@@ -123,6 +124,19 @@ const REFERRER_KINDS: readonly IrNodeKind[] = [
   "fieldSet",
   "varRef",
   ...LOCAL_BINDING_KINDS,
+];
+
+const GLOBAL_REF_KINDS: readonly IrNodeKind[] = [
+  "varRef",
+  "assign",
+  "assignExpr",
+  "incDec",
+  "varDecl",
+  "forOf",
+  "rethrow",
+  "closure",
+  "classRef",
+  "moduleNsRef",
 ];
 
 export function dropUnusedModuleInitializers(mod: IrModule, nodes?: IrNodeIndex): IrModule {
@@ -618,17 +632,19 @@ export function dropUnusedModuleInitializers(mod: IrModule, nodes?: IrNodeIndex)
 
   // Globals: a module global of a dropped module, or a dropped
   // initializer's guard, goes when nothing kept names it.
-  const referenced = referencedStrings(mod, keptFunctions);
+  const referenced = referencedStrings(mod, keptFunctions, nodes);
   const droppedPrefixes: string[] = [];
+  const droppedGuards = new Set<string>();
   for (const name of dropped) {
-    const prefix = candidates.get(name)!.view.globalPrefix;
-    if (prefix !== null) droppedPrefixes.push(prefix);
+    const view = candidates.get(name)!.view;
+    if (view.globalPrefix !== null) droppedPrefixes.push(view.globalPrefix);
+    droppedGuards.add(view.guard);
   }
   const keptGlobals = globals.filter((g) => {
     const ownDropped =
       droppedFiles.has(g.source?.loc.file ?? "") ||
       droppedPrefixes.some((prefix) => g.id.startsWith(prefix));
-    const isGuard = [...dropped].some((name) => candidates.get(name)!.view.guard === g.id);
+    const isGuard = droppedGuards.has(g.id);
     if (!ownDropped && !isGuard) return true;
     if (referenced.has(g.id)) return true;
     // A global another removed global's type would need cannot happen; a
@@ -723,31 +739,77 @@ function inertStmt(root: IrStmt, ctx: InertContext): boolean {
   return checkStmt(root);
 }
 
-/** Every string the module holds outside its functions and globals: a
- * conservative answer to "could anything else name this global?". */
-function referencedStrings(mod: IrModule, functions: readonly IrFunction[]): Set<string> {
+/** Every global/symbol ID the module holds outside its dropped functions and
+ * globals: uses CSR `nodes.scan` over `keptFunctions` instead of reflectively
+ * walking every `fn.body` AST tree with `Object.values`. */
+function referencedStrings(
+  mod: IrModule,
+  functions: readonly IrFunction[],
+  nodes?: IrNodeIndex,
+): Set<string> {
   const out = new Set<string>();
-  const walk = (value: unknown, depth: number): void => {
+  const walkMeta = (value: unknown, depth: number): void => {
     if (typeof value === "string") {
       out.add(value);
       return;
     }
     if (depth > 24) return;
     if (Array.isArray(value)) {
-      for (const item of value) walk(item, depth + 1);
+      for (let i = 0; i < value.length; i++) walkMeta(value[i], depth + 1);
       return;
     }
     if (value !== null && typeof value === "object") {
-      for (const item of Object.values(value)) walk(item, depth + 1);
+      for (const item of Object.values(value)) walkMeta(item, depth + 1);
     }
   };
   for (const [key, value] of Object.entries(mod))
-    if (key !== "functions" && key !== "globals") walk(value, 0);
-  for (const fn of functions) {
-    walk(fn.body, 0);
-    walk(fn.captures ?? [], 0);
-    walk(fn.classCaptures ?? [], 0);
-    walk(fn.jsEntry ?? null, 0);
+    if (key !== "functions" && key !== "globals") walkMeta(value, 0);
+  const refScan = nodes?.scan(GLOBAL_REF_KINDS);
+  const onExpr = (node: IrExpr): void => {
+    switch (node.kind) {
+      case "varRef":
+      case "assignExpr":
+      case "incDec":
+        out.add(node.localId);
+        break;
+      case "closure":
+        out.add(node.fnName);
+        for (let i = 0; i < node.captures.length; i++) out.add(node.captures[i]!);
+        break;
+      case "classRef":
+        if (node.captures !== undefined) {
+          for (let i = 0; i < node.captures.length; i++) out.add(node.captures[i]!);
+        }
+        break;
+      case "moduleNsRef":
+        out.add(node.moduleId);
+        break;
+      default:
+        break;
+    }
+  };
+  const onStmt = (node: IrStmt): void => {
+    switch (node.kind) {
+      case "assign":
+      case "varDecl":
+      case "forOf":
+      case "rethrow":
+        out.add(node.localId);
+        break;
+      default:
+        break;
+    }
+  };
+  for (let i = 0; i < functions.length; i++) {
+    const fn = functions[i]!;
+    if (fn.captures !== undefined) {
+      for (let c = 0; c < fn.captures.length; c++) out.add(fn.captures[c]!.localId);
+    }
+    if (fn.classCaptures !== undefined) {
+      for (let c = 0; c < fn.classCaptures.length; c++) out.add(fn.classCaptures[c]!.localId);
+    }
+    if (fn.jsEntry !== undefined) out.add(fn.jsEntry);
+    eachTypedNodeOfKinds(fn, refScan, onExpr, onStmt);
   }
   return out;
 }

@@ -16,14 +16,25 @@ import {
 } from "./function-references.js";
 import {
   eachNodeOfKinds,
+  eachTypedNodeOfKinds,
   type IrKindScan,
   type IrNodeIndex,
   type IrNodeKind,
-  lacksNode,
+  lacksExprMatch,
 } from "./node-index.js";
 import { everyStmtList, mapExprChildren, mapStmtChildren, transformStmtList } from "./traverse.js";
 
 const CALL_KINDS: readonly IrNodeKind[] = ["call"];
+const PARAM_USE_KINDS: readonly IrNodeKind[] = [
+  "assign",
+  "varDecl",
+  "forOf",
+  "varRef",
+  "assignExpr",
+  "incDec",
+  "closure",
+  "classRef",
+];
 /** The nodes that reach a function: calls, constructions and references. */
 const REFERENCE_KINDS: readonly IrNodeKind[] = ["call", "new", ...FUNCTION_REFERENCE_KINDS];
 
@@ -88,24 +99,68 @@ function parameters(
   }
   // Reads of each parameter, and the reads inside a default's declaration.
   const reads = new Map<string, number>();
-  const eligible = everyStmtList(fn.body, {
-    stmt: (stmt) => {
-      if (++size > MAX_FUNCTION_NODES) return false;
-      if (stmt.kind === "assign") return armWrite(stmt.localId, stmt.value);
-      if (stmt.kind === "varDecl" || stmt.kind === "forOf") return !selected.has(stmt.localId);
-      return true;
-    },
-    expr: (expr) => {
-      if (++size > MAX_FUNCTION_NODES) return false;
-      if (expr.kind === "varRef" && selected.has(expr.localId))
-        reads.set(expr.localId, (reads.get(expr.localId) ?? 0) + 1);
-      if (expr.kind === "assignExpr") return armWrite(expr.localId, expr.value);
-      if (expr.kind === "incDec") return !selected.has(expr.localId);
-      if (expr.kind === "closure" || expr.kind === "classRef")
-        return !expr.captures?.some((id) => selected.has(id));
-      return true;
-    },
-  });
+  let eligible = true;
+  if (nodes !== undefined && nodes.nodeCount(fn) !== undefined) {
+    const paramUseScan = nodes.scan(PARAM_USE_KINDS);
+    eachTypedNodeOfKinds(
+      fn,
+      paramUseScan,
+      (expr) => {
+        if (expr.kind === "varRef" && selected.has(expr.localId))
+          reads.set(expr.localId, (reads.get(expr.localId) ?? 0) + 1);
+        else if (expr.kind === "assignExpr") {
+          if (!armWrite(expr.localId, expr.value)) {
+            eligible = false;
+            return false;
+          }
+        } else if (expr.kind === "incDec") {
+          if (selected.has(expr.localId)) {
+            eligible = false;
+            return false;
+          }
+        } else if (expr.kind === "closure" || expr.kind === "classRef") {
+          if (expr.captures?.some((id) => selected.has(id))) {
+            eligible = false;
+            return false;
+          }
+        }
+        return true;
+      },
+      (stmt) => {
+        if (stmt.kind === "assign") {
+          if (!armWrite(stmt.localId, stmt.value)) {
+            eligible = false;
+            return false;
+          }
+        } else if (stmt.kind === "varDecl" || stmt.kind === "forOf") {
+          if (selected.has(stmt.localId)) {
+            eligible = false;
+            return false;
+          }
+        }
+        return true;
+      },
+    );
+  } else {
+    eligible = everyStmtList(fn.body, {
+      stmt: (stmt) => {
+        if (++size > MAX_FUNCTION_NODES) return false;
+        if (stmt.kind === "assign") return armWrite(stmt.localId, stmt.value);
+        if (stmt.kind === "varDecl" || stmt.kind === "forOf") return !selected.has(stmt.localId);
+        return true;
+      },
+      expr: (expr) => {
+        if (++size > MAX_FUNCTION_NODES) return false;
+        if (expr.kind === "varRef" && selected.has(expr.localId))
+          reads.set(expr.localId, (reads.get(expr.localId) ?? 0) + 1);
+        if (expr.kind === "assignExpr") return armWrite(expr.localId, expr.value);
+        if (expr.kind === "incDec") return !selected.has(expr.localId);
+        if (expr.kind === "closure" || expr.kind === "classRef")
+          return !expr.captures?.some((id) => selected.has(id));
+        return true;
+      },
+    });
+  }
   if (!eligible) return [];
   // A default the lowering writes as the body's leading declarations:
   // `x = isUndefined(param) ? <constant> : narrow(param)`. When those are the
@@ -318,11 +373,12 @@ export function specializeNumericCalls(
     // Most bodies never call an eligible entry. Inspect without allocating
     // replacement nodes; preserve their original storage and identities.
     const unchanged =
-      lacksNode(fn, calls, (node) => node.kind === "call" && candidateCall(node) !== undefined) ||
-      everyStmtList(fn.body, {
-        stmt: () => true,
-        expr: (expr) => candidateCall(expr) === undefined,
-      });
+      calls !== undefined && nodes!.nodeCount(fn) !== undefined
+        ? lacksExprMatch(fn, calls, (expr) => candidateCall(expr) !== undefined)
+        : everyStmtList(fn.body, {
+            stmt: () => true,
+            expr: (expr) => candidateCall(expr) === undefined,
+          });
     return unchanged ? fn : { ...fn, body: fn.body.map(rewriteStmt) };
   }
   const functions = mod.functions.map(rewriteFunction);

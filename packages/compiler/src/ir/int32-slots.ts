@@ -4105,17 +4105,6 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
   const bindings = inputs.initializerBindings ?? findInitializerBindings(mod);
   const numeric = (fn: IrFunction): IrFunction =>
     withInitializerBindings(fn, bindings.get(fn.name) ?? []);
-  const queue: string[] = mod.functions.map((fn) => fn.name);
-  const queued = new Set(queue);
-  const invalidate = (slot: string): void => {
-    const dependents = readers.get(slot);
-    if (dependents)
-      for (const fnName of dependents)
-        if (!queued.has(fnName)) {
-          queued.add(fnName);
-          queue.push(fnName);
-        }
-  };
   const candidateArgs = (callee: IrFunction | undefined, args: number, offset: number): boolean => {
     if (!callee) return false;
     for (let i = 0; i < args; i++) {
@@ -4171,6 +4160,29 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
       },
     );
     return found;
+  };
+  // Pre-filter to functions that actually hold at least one candidate write:
+  // slots are only ever dropped during the fixpoint, so candidate-free
+  // functions can never gain a candidate write or trigger any drop.
+  const queue: string[] = [];
+  const queued = new Set<string>();
+  const hasInitialCandidate = new Set<string>();
+  for (let i = 0; i < mod.functions.length; i++) {
+    const fn = mod.functions[i]!;
+    if (hasCandidateWrite(fn)) {
+      queue.push(fn.name);
+      queued.add(fn.name);
+      hasInitialCandidate.add(fn.name);
+    }
+  }
+  const invalidate = (slot: string): void => {
+    const dependents = readers.get(slot);
+    if (dependents)
+      for (const fnName of dependents)
+        if (hasInitialCandidate.has(fnName) && !queued.has(fnName)) {
+          queued.add(fnName);
+          queue.push(fnName);
+        }
   };
   // Candidates dropped without checked stores, and the revision of the
   // functions that hold them (Int32SlotInputs.revise).

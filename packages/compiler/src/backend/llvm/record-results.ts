@@ -11,12 +11,22 @@ import {
   type IrType,
 } from "../../ir/ir.js";
 import { dynamicFieldStores } from "../../ir/int32-slots.js";
-import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "../../ir/node-index.js";
+import {
+  eachExprOfKinds,
+  eachNodeOfKinds,
+  eachStmtOfKinds,
+  lacksKinds,
+  type IrNodeIndex,
+  type IrNodeKind,
+} from "../../ir/node-index.js";
 import { everyExpr, everyStmtList, transformStmtList } from "../../ir/traverse.js";
 import { InlineUnionFields } from "./inline-unions.js";
 import { RESULT_DST_ID, resultEntryName } from "../result-slots.js";
 
 const RECORD_WRITE_KINDS: readonly IrNodeKind[] = ["recordSet", "recordKeySet", "recordKeyDelete"];
+const TRY_CATCH_KINDS: readonly IrNodeKind[] = ["tryCatch"];
+const RETURN_KINDS: readonly IrNodeKind[] = ["return"];
+const SEQ_EXPR_KINDS: readonly IrNodeKind[] = ["seqExpr"];
 
 export {
   EXPORT_INTO_SUFFIX,
@@ -396,8 +406,39 @@ export function addRecordResultEntries(mod: IrModule, nodes?: IrNodeIndex): IrMo
     );
   });
   for (const fn of candidates) producers.add(fn.name);
+  const tryCatchScan = nodes?.scan(TRY_CATCH_KINDS);
+  const returnScan = nodes?.scan(RETURN_KINDS);
+  const seqExprScan = nodes?.scan(SEQ_EXPR_KINDS);
   // Greatest fixpoint: a producer may return another producer's result.
   const eligible = (fn: IrFunction): boolean => {
+    const indexed = nodes !== undefined && nodes.nodeCount(fn) !== undefined;
+    if (indexed) {
+      if (!lacksKinds(fn, tryCatchScan) || lacksKinds(fn, returnScan)) return false;
+      const params = new Set(fn.params.map((param) => param.localId));
+      let returns = 0;
+      let ok = true;
+      const splittable = new Set<IrExpr>();
+      eachStmtOfKinds(fn, returnScan, (s) => {
+        if (s.kind !== "return") return true;
+        returns++;
+        if (s.value === null || !fillable(s.value, params) || !splitSeqs(s.value, splittable)) {
+          ok = false;
+          return false;
+        }
+        return true;
+      });
+      if (!ok || returns === 0) return false;
+      if (!lacksKinds(fn, seqExprScan)) {
+        eachExprOfKinds(fn, seqExprScan, (e) => {
+          if (e.kind === "seqExpr" && !splittable.has(e)) {
+            ok = false;
+            return false;
+          }
+          return true;
+        });
+      }
+      return ok;
+    }
     const params = new Set(fn.params.map((param) => param.localId));
     let returns = 0;
     const splittable = new Set<IrExpr>();

@@ -1,6 +1,6 @@
 /* Cheap whole-module may-throw analysis (see computeMayThrow). Pure function
  * of the IR module; the emitter consults the result to place unwind checks. */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { IrExpr, IrStmt, IrModule, IrType, SrcLoc } from "../ir/ir.js";
 import { IrReader, IrWriter, functionDigestCached } from "../ir/codec.js";
@@ -19,7 +19,12 @@ import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "../ir/node-i
 import { hasRetainedFfiCallback } from "./ffi-callbacks.js";
 import { verifiedBytesBounds } from "./llvm/bytes-bounds.js";
 import { preservesDynTest } from "./llvm/checked-value-lifetimes.js";
-import { computePublishedTypes, writesPublished } from "./publication.js";
+import {
+  computePublishedTypes,
+  MUTATING_ARRAY_METHODS,
+  MUTATING_COLLECTION_METHODS,
+  writesPublished,
+} from "./publication.js";
 import {
   analyzeIntegerRanges,
   INT32_RANGE,
@@ -369,40 +374,78 @@ export function computeMayThrow(
     !explain &&
     !fallibleAlloc &&
     endsStep === undefined &&
-    options.facts === undefined &&
-    published === null &&
-    mod.workers !== true &&
-    mod.bytesHeadersMutable !== true &&
-    mod.bytesViewsRegistry !== true &&
-    !strictProofs &&
-    !manifestHasRetainedCallback &&
-    tdzGlobals.size === 0;
-  const localCachePath = useLocalCache ? join(options.emitCacheDir!, "may-throw-v1.bin") : "";
+    !manifestHasRetainedCallback;
+  const verifyLocalCache = useLocalCache && process.env["SCRIPTC_EMIT_VERIFY"] === "1";
+  const contextFlags =
+    (mod.workers === true ? 1 : 0) |
+    (mod.bytesHeadersMutable === true ? 2 : 0) |
+    (mod.bytesViewsRegistry === true ? 4 : 0) |
+    (strictProofs ? 8 : 0);
+  const localCachePath = useLocalCache ? join(options.emitCacheDir!, "may-throw-v2.bin") : "";
   const localCache = useLocalCache ? readMayThrowCache(localCachePath) : null;
   const liveLocalCache = useLocalCache ? new Map<string, CachedLocalMayThrow>() : null;
   let localCacheDirty = false;
   for (const fn of mod.functions) {
-    if (localCache !== null) {
-      const digest = functionDigestCached(fn);
-      const hit = localCache.get(digest);
-      if (hit !== undefined) {
-        const f: Facts = { throws: hit.throws, callees: [], callsValue: hit.callsValue };
-        for (let ci = 0; ci < hit.rawCallees.length; ci++) {
-          const callee = hit.rawCallees[ci]!;
-          if (!asyncFns.has(callee) && !genFns.has(callee)) f.callees.push(callee);
+    const fnIsCheckFree = isCheckFree(fn.name);
+    const fnFacts = options.facts?.functionFor(fn) ?? null;
+    const canUseCacheForFn = localCache !== null && !fnIsCheckFree && fnFacts === null;
+    let cachedVerifyHit: CachedLocalMayThrow | null = null;
+    let fnDigest: string | null = null;
+    if (canUseCacheForFn) {
+      fnDigest = functionDigestCached(fn);
+      const hit = localCache.get(fnDigest);
+      if (
+        hit !== undefined &&
+        hit.contextFlags === contextFlags &&
+        !(published !== null && hit.hasContainerWrite)
+      ) {
+        if (verifyLocalCache) {
+          cachedVerifyHit = hit;
+        } else {
+          let hitThrows = hit.throws;
+          if (!hitThrows && hit.globalRefs.length > 0 && tdzGlobals.size > 0) {
+            for (let gi = 0; gi < hit.globalRefs.length; gi++) {
+              if (tdzGlobals.has(hit.globalRefs[gi]!)) {
+                hitThrows = true;
+                break;
+              }
+            }
+          }
+          const f: Facts = { throws: hitThrows, callees: [], callsValue: hit.callsValue };
+          for (let ci = 0; ci < hit.rawCallees.length; ci++) {
+            const callee = hit.rawCallees[ci]!;
+            if (!asyncFns.has(callee) && !genFns.has(callee)) f.callees.push(callee);
+          }
+          for (let cli = 0; cli < hit.closures.length; cli++)
+            closureTargets.add(hit.closures[cli]!);
+          if (terminations?.polls.has(fn.name)) f.throws = true;
+          if (stackChecks?.has(fn.name)) f.throws = true;
+          facts.set(fn.name, f);
+          liveLocalCache!.set(fnDigest, hit);
+          continue;
         }
-        for (let cli = 0; cli < hit.closures.length; cli++) closureTargets.add(hit.closures[cli]!);
-        if (terminations?.polls.has(fn.name)) f.throws = true;
-        if (stackChecks?.has(fn.name)) f.throws = true;
-        facts.set(fn.name, f);
-        liveLocalCache!.set(digest, hit);
-        continue;
       }
     }
-    let fnLocalCacheable = localCache !== null;
-    const rawCalleesForCache: string[] | null = localCache !== null ? [] : null;
-    const closuresForCache: string[] | null = localCache !== null ? [] : null;
-    const fnIsCheckFree = isCheckFree(fn.name);
+    let fnLocalCacheable = canUseCacheForFn;
+    let fnHasContainerWrite = false;
+    let tdzGlobalThrows = false;
+    let publishedWriteThrows = false;
+    const rawCalleesForCache: string[] | null = canUseCacheForFn ? [] : null;
+    const closuresForCache: string[] | null = canUseCacheForFn ? [] : null;
+    const globalRefsForCache: string[] | null = canUseCacheForFn ? [] : null;
+    let fnLocalIds: Set<string> | null = null;
+    if (canUseCacheForFn) {
+      fnLocalIds = new Set<string>();
+      for (let li = 0; li < fn.locals.length; li++) fnLocalIds.add(fn.locals[li]!.id);
+      for (let pi = 0; pi < fn.params.length; pi++) fnLocalIds.add(fn.params[pi]!.localId);
+      if (fn.captures !== undefined) {
+        for (let ci = 0; ci < fn.captures.length; ci++) fnLocalIds.add(fn.captures[ci]!.localId);
+      }
+      if (fn.classCaptures !== undefined) {
+        for (let ci = 0; ci < fn.classCaptures.length; ci++)
+          fnLocalIds.add(fn.classCaptures[ci]!.localId);
+      }
+    }
     let fnHeadersMutableCache: boolean | undefined;
     const isFnHeadersMutable = (): boolean => {
       fnLocalCacheable = false;
@@ -410,7 +453,6 @@ export function computeMayThrow(
         mod.bytesHeadersMutable === true || getBytesHeaderMutators().has(fn.name));
     };
     const fnCheckFree = !mod.workers && fnIsCheckFree && (strictProofs || !isFnHeadersMutable());
-    const fnFacts = options.facts?.functionFor(fn) ?? null;
     const attestedAccesses =
       fnFacts !== null && options.facts !== undefined
         ? options.facts.attestedAccesses(fn, fnFacts)
@@ -586,7 +628,16 @@ export function computeMayThrow(
     const visit = (rec: IrExpr | IrStmt): boolean => {
       const threw = f.throws;
       const callees = f.callees.length;
-      if (published !== null && writesPublished(published, rec)) f.throws = true;
+      if (canUseCacheForFn && guarded === 0 && isPotentialPublishedWrite(rec)) {
+        fnHasContainerWrite = true;
+      }
+      if (published !== null && writesPublished(published, rec)) {
+        if (canUseCacheForFn) {
+          if (guarded === 0) publishedWriteThrows = true;
+        } else {
+          f.throws = true;
+        }
+      }
       switch (rec.kind) {
         case "throw":
         case "rethrow":
@@ -597,17 +648,45 @@ export function computeMayThrow(
         case "varRef":
         case "incDec":
         case "assignExpr":
-          if (tdzGlobals.has(rec.localId) || tdzLocals.has(rec.localId)) f.throws = true;
+          if (
+            globalRefsForCache !== null &&
+            guarded === 0 &&
+            (rec.localId.startsWith("%g.") || !fnLocalIds!.has(rec.localId))
+          ) {
+            globalRefsForCache.push(rec.localId);
+          }
+          if (tdzLocals.has(rec.localId)) {
+            f.throws = true;
+          } else if (tdzGlobals.has(rec.localId)) {
+            if (canUseCacheForFn) {
+              if (guarded === 0) tdzGlobalThrows = true;
+            } else {
+              f.throws = true;
+            }
+          }
           break;
         case "assign":
           // A declaration is allowed to fill an empty box. Legacy const
           // TDZ stores also initialize; only mutable subsequent stores
           // introduce the new write-side exception edge.
-          if (
-            rec.initializes !== true &&
-            (tdzGlobals.has(rec.localId) || mutableTdzLocals.has(rec.localId))
-          )
-            f.throws = true;
+          if (rec.initializes !== true) {
+            if (
+              globalRefsForCache !== null &&
+              guarded === 0 &&
+              (rec.localId.startsWith("%g.") || !fnLocalIds!.has(rec.localId))
+            ) {
+              globalRefsForCache.push(rec.localId);
+            }
+            if (mutableTdzLocals.has(rec.localId)) {
+              f.throws = true;
+            } else if (tdzGlobals.has(rec.localId)) {
+              if (canUseCacheForFn) {
+                if (guarded === 0) tdzGlobalThrows = true;
+              } else {
+                f.throws = true;
+              }
+            }
+          }
           break;
         case "dynCheck":
         case "caughtCheck":
@@ -1033,11 +1112,10 @@ export function computeMayThrow(
             rec.args[0]!.args[0]?.type.kind === "bytes" &&
             rec.args[0]!.args[0]!.type.elem !== "f16" &&
             rec.args[0]!.args[0]!.type.elem !== "f32" &&
-            rec.args[0]!.args[0]!.type.elem !== "f64" &&
-            boundsDischarged(rec.args[0]!)
+            rec.args[0]!.args[0]!.type.elem !== "f64"
           ) {
             fnLocalCacheable = false;
-            break;
+            if (boundsDischarged(rec.args[0]!)) break;
           }
           if (rawCalleesForCache !== null && guarded === 0) rawCalleesForCache.push(callee);
           if (!asyncFns.has(callee) && !genFns.has(callee)) f.callees.push(callee);
@@ -1144,18 +1222,58 @@ export function computeMayThrow(
       node.finallyBody?.every(walkStmt);
       return true;
     };
-    fn.body.every(walkStmt);
-    if (fnLocalCacheable && liveLocalCache !== null) {
-      const digest = functionDigestCached(fn);
+    for (let bi = 0; bi < fn.body.length; bi++) {
+      if (!walkStmt(fn.body[bi]!)) break;
+    }
+    const pureLocalThrows = f.throws;
+    if (tdzGlobalThrows || publishedWriteThrows) f.throws = true;
+    if (cachedVerifyHit !== null) {
+      let cachedThrows = cachedVerifyHit.throws;
+      if (!cachedThrows && cachedVerifyHit.globalRefs.length > 0 && tdzGlobals.size > 0) {
+        for (let gi = 0; gi < cachedVerifyHit.globalRefs.length; gi++) {
+          if (tdzGlobals.has(cachedVerifyHit.globalRefs[gi]!)) {
+            cachedThrows = true;
+            break;
+          }
+        }
+      }
+      const cachedCallees = new Set<string>();
+      for (let ci = 0; ci < cachedVerifyHit.rawCallees.length; ci++) {
+        const callee = cachedVerifyHit.rawCallees[ci]!;
+        if (!asyncFns.has(callee) && !genFns.has(callee)) cachedCallees.add(callee);
+      }
+      const freshCallees = new Set<string>(f.callees);
+      const calleesMatch =
+        cachedCallees.size === freshCallees.size &&
+        [...cachedCallees].every((c) => freshCallees.has(c));
+      if (
+        cachedThrows !== f.throws ||
+        cachedVerifyHit.callsValue !== f.callsValue ||
+        !calleesMatch
+      ) {
+        throw new Error(
+          `may-throw-v2 cache verify mismatch in ${fn.name}: ` +
+            `cached(throws=${cachedThrows}, callsValue=${cachedVerifyHit.callsValue}, callees=${cachedCallees.size}) != ` +
+            `fresh(throws=${f.throws}, callsValue=${f.callsValue}, callees=${freshCallees.size})`,
+        );
+      }
+      liveLocalCache!.set(fnDigest!, cachedVerifyHit);
+    } else if (fnLocalCacheable && liveLocalCache !== null) {
+      const digest = fnDigest ?? functionDigestCached(fn);
       const dedupCallees =
         rawCalleesForCache!.length > 1 ? [...new Set(rawCalleesForCache)] : rawCalleesForCache!;
       const dedupClosures =
         closuresForCache!.length > 1 ? [...new Set(closuresForCache)] : closuresForCache!;
+      const dedupGlobalRefs =
+        globalRefsForCache!.length > 1 ? [...new Set(globalRefsForCache)] : globalRefsForCache!;
       liveLocalCache.set(digest, {
-        throws: f.throws,
-        rawCallees: dedupCallees,
+        contextFlags,
+        throws: pureLocalThrows,
         callsValue: f.callsValue,
+        hasContainerWrite: fnHasContainerWrite,
+        rawCallees: dedupCallees,
         closures: dedupClosures,
+        globalRefs: dedupGlobalRefs,
       });
       localCacheDirty = true;
     }
@@ -1363,18 +1481,42 @@ function breaksTo(
  * complete normally in the same statement list. */
 const EMPTY_MT_SET: ReadonlySet<string> = new Set();
 const EMPTY_STMT_SET: Set<IrStmt> = new Set();
-const MAY_THROW_CACHE_MAGIC = [0x53, 0x43, 0x4d, 0x54, 1] as const; // "SCMT" v1
+const MAY_THROW_CACHE_MAGIC = [0x53, 0x43, 0x4d, 0x54, 2] as const; // "SCMT" v2
+
+function isPotentialPublishedWrite(node: IrExpr | IrStmt): boolean {
+  switch (node.kind) {
+    case "fieldSet":
+    case "fieldIncDec":
+    case "recordSet":
+    case "recordKeySet":
+    case "recordKeyDelete":
+    case "arraySet":
+    case "arraySetLength":
+    case "arraySetUndefined":
+    case "arrayDelete":
+      return true;
+    case "arrIntrinsic":
+      return MUTATING_ARRAY_METHODS.has(node.method);
+    case "mapIntrinsic":
+    case "setIntrinsic":
+      return MUTATING_COLLECTION_METHODS.has(node.method);
+    default:
+      return false;
+  }
+}
 
 interface CachedLocalMayThrow {
+  readonly contextFlags: number;
   readonly throws: boolean;
-  readonly rawCallees: readonly string[];
   readonly callsValue: boolean;
+  readonly hasContainerWrite: boolean;
+  readonly rawCallees: readonly string[];
   readonly closures: readonly string[];
+  readonly globalRefs: readonly string[];
 }
 
 function readMayThrowCache(cachePath: string): Map<string, CachedLocalMayThrow> {
   const out = new Map<string, CachedLocalMayThrow>();
-  if (!existsSync(cachePath)) return out;
   try {
     const buf = readFileSync(cachePath);
     if (buf.length < MAY_THROW_CACHE_MAGIC.length) return out;
@@ -1386,6 +1528,7 @@ function readMayThrowCache(cachePath: string): Map<string, CachedLocalMayThrow> 
     const count = r.length();
     for (let i = 0; i < count; i++) {
       const digest = r.str();
+      const contextFlags = r.byte();
       const flags = r.byte();
       const cLen = r.length();
       const rawCallees: string[] = new Array<string>(cLen);
@@ -1393,11 +1536,17 @@ function readMayThrowCache(cachePath: string): Map<string, CachedLocalMayThrow> 
       const clLen = r.length();
       const closures: string[] = new Array<string>(clLen);
       for (let j = 0; j < clLen; j++) closures[j] = r.str();
+      const gLen = r.length();
+      const globalRefs: string[] = new Array<string>(gLen);
+      for (let j = 0; j < gLen; j++) globalRefs[j] = r.str();
       out.set(digest, {
+        contextFlags,
         throws: (flags & 1) !== 0,
         callsValue: (flags & 2) !== 0,
+        hasContainerWrite: (flags & 4) !== 0,
         rawCallees,
         closures,
+        globalRefs,
       });
     }
     return r.done() ? out : new Map();
@@ -1418,11 +1567,16 @@ function writeMayThrowCache(
     w.length(entries.size);
     for (const [digest, entry] of entries) {
       w.str(digest);
-      w.byte((entry.throws ? 1 : 0) | (entry.callsValue ? 2 : 0));
+      w.byte(entry.contextFlags);
+      w.byte(
+        (entry.throws ? 1 : 0) | (entry.callsValue ? 2 : 0) | (entry.hasContainerWrite ? 4 : 0),
+      );
       w.length(entry.rawCallees.length);
       for (let i = 0; i < entry.rawCallees.length; i++) w.str(entry.rawCallees[i]!);
       w.length(entry.closures.length);
       for (let i = 0; i < entry.closures.length; i++) w.str(entry.closures[i]!);
+      w.length(entry.globalRefs.length);
+      for (let i = 0; i < entry.globalRefs.length; i++) w.str(entry.globalRefs[i]!);
     }
     const stage = `${cachePath}.${process.pid}.tmp`;
     writeFileSync(stage, w.finish());

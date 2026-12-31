@@ -16,12 +16,49 @@ import {
   everyStmtList,
   transformStmtList,
 } from "./traverse.js";
-import { type IrNodeIndex, type IrNodeKind, lacksExprMatch, lacksStmtMatch } from "./node-index.js";
+import {
+  eachStmtOfKinds,
+  eachTypedNodeOfKinds,
+  lacksExprMatch,
+  lacksKinds,
+  lacksStmtMatch,
+  type IrKindScan,
+  type IrNodeIndex,
+  type IrNodeKind,
+} from "./node-index.js";
 
 const MAX_FIELDS = 4;
 const MAX_CALLEE_NODES = 256;
 const MAX_INLINE_NODES = 1024;
 const DECLARATION_KINDS: readonly IrNodeKind[] = ["varDecl"];
+const PRODUCER_FORBIDDEN_KINDS: readonly IrNodeKind[] = [
+  "closure",
+  "selfRef",
+  "awaitExpr",
+  "awaitUnionExpr",
+  "yieldExpr",
+  "tryCatch",
+];
+const RETURN_KINDS: readonly IrNodeKind[] = ["return"];
+const LABEL_STMT_KINDS: readonly IrNodeKind[] = [
+  "while",
+  "doWhile",
+  "for",
+  "forOf",
+  "switch",
+  "block",
+];
+const FOR_STMT_KINDS: readonly IrNodeKind[] = ["for"];
+const LOCAL_READ_KINDS: readonly IrNodeKind[] = [
+  "varRef",
+  "incDec",
+  "assignExpr",
+  "closure",
+  "classRef",
+  "assign",
+  "forOf",
+  "rethrow",
+];
 
 interface Producer {
   fn: IrFunction;
@@ -35,7 +72,13 @@ function scalarTemporaries(value: IrExpr): boolean {
   return everyExpr(value, { expr: (expr) => !isRefCounted(expr.type), stmt: () => true });
 }
 
-function producer(fn: IrFunction, shapes: ReadonlyMap<string, IrRecordShape>): Producer | null {
+function producer(
+  fn: IrFunction,
+  shapes: ReadonlyMap<string, IrRecordShape>,
+  nodes?: IrNodeIndex,
+  forbiddenScan?: IrKindScan,
+  returnScan?: IrKindScan,
+): Producer | null {
   if (
     fn.async ||
     fn.generator ||
@@ -61,6 +104,36 @@ function producer(fn: IrFunction, shapes: ReadonlyMap<string, IrRecordShape>): P
     fn.params.some((p) => p.type.kind !== "f64" && p.type.kind !== "bool")
   )
     return null;
+  const recordedSize = nodes?.nodeCount(fn);
+  if (recordedSize !== undefined) {
+    if (recordedSize > MAX_CALLEE_NODES) return null;
+    if (!lacksKinds(fn, forbiddenScan) || lacksKinds(fn, returnScan)) return null;
+    let returns = 0;
+    let eligible = true;
+    eachStmtOfKinds(fn, returnScan, (stmt) => {
+      if (stmt.kind !== "return") return true;
+      returns++;
+      const value = stmt.value;
+      const ok =
+        value?.kind === "recordLit" &&
+        value.type.kind === "record" &&
+        value.type.shapeId === shape.id &&
+        value.fields.length === shape.fields.length &&
+        value.fields.every(
+          (f) =>
+            !f.overflow &&
+            f.value.type.kind === "f64" &&
+            scalarTemporaries(f.value) &&
+            shape.fields.some((sf) => sf.name === f.name),
+        );
+      if (!ok) {
+        eligible = false;
+        return false;
+      }
+      return true;
+    });
+    return eligible && returns > 0 ? { fn, shape, size: recordedSize } : null;
+  }
   let size = 0;
   let returns = 0;
   const eligible = everyStmtList(fn.body, {
@@ -143,22 +216,18 @@ function fieldOnlyUses(fn: IrFunction, localId: string, shape: IrRecordShape): b
 }
 
 /** Label ids participate in the same fresh-name namespace as local ids. */
-function collectLabels(body: IrStmt[], used: Set<string>): void {
-  everyStmtList(body, {
-    expr: () => true,
-    stmt: (node) => {
-      switch (node.kind) {
-        case "while":
-        case "doWhile":
-        case "for":
-        case "forOf":
-        case "switch":
-        case "block":
-          for (const label of node.labels ?? []) used.add(label);
-          break;
-      }
-      return true;
-    },
+function collectLabels(fn: IrFunction, used: Set<string>, labelScan?: IrKindScan): void {
+  eachStmtOfKinds(fn, labelScan, (node) => {
+    switch (node.kind) {
+      case "while":
+      case "doWhile":
+      case "for":
+      case "forOf":
+      case "switch":
+      case "block":
+        for (const label of node.labels ?? []) used.add(label);
+        break;
+    }
   });
 }
 
@@ -177,13 +246,18 @@ const SCALAR_CALL_KINDS: readonly IrNodeKind[] = ["call"];
 
 export function scalarizeNumericRecords(mod: IrModule, nodes?: IrNodeIndex): IrModule {
   const shapes = new Map((mod.records ?? []).map((s) => [s.id, s]));
+  const forbiddenScan = nodes?.scan(PRODUCER_FORBIDDEN_KINDS);
+  const returnScan = nodes?.scan(RETURN_KINDS);
   const producers = new Map<string, Producer>();
   for (const fn of mod.functions) {
-    const p = producer(fn, shapes);
+    const p = producer(fn, shapes, nodes, forbiddenScan, returnScan);
     if (p) producers.set(fn.name, p);
   }
   if (producers.size === 0) return mod;
   const callScan = nodes?.scan(SCALAR_CALL_KINDS);
+  const labelScan = nodes?.scan(LABEL_STMT_KINDS);
+  const forScan = nodes?.scan(FOR_STMT_KINDS);
+  const declScan = nodes?.scan(DECLARATION_KINDS);
   let changed = false;
   // Every function's fresh names must avoid the program's globals, but the
   // globals are the same for all of them: a shared set keeps a fresh name
@@ -204,19 +278,15 @@ export function scalarizeNumericRecords(mod: IrModule, nodes?: IrNodeIndex): IrM
       return fn;
     const locals = new Map(fn.locals.map((l) => [l.id, l]));
     const used = new Set(locals.keys());
-    collectLabels(fn.body, used);
+    collectLabels(fn, used, labelScan);
     // A header accepts one statement, not an inlined block. Local ids are
     // unique within a function and fieldOnlyUses proves one declaration.
     const loopHeaders = new Set<string>();
-    everyStmtList(fn.body, {
-      expr: () => true,
-      stmt: (node) => {
-        if (node.kind === "for") {
-          if (node.init?.kind === "varDecl") loopHeaders.add(node.init.localId);
-          if (node.update?.kind === "varDecl") loopHeaders.add(node.update.localId);
-        }
-        return true;
-      },
+    eachStmtOfKinds(fn, forScan, (node) => {
+      if (node.kind === "for") {
+        if (node.init?.kind === "varDecl") loopHeaders.add(node.init.localId);
+        if (node.update?.kind === "varDecl") loopHeaders.add(node.update.localId);
+      }
     });
     let next = 0;
     const fresh = (): string => {
@@ -230,135 +300,132 @@ export function scalarizeNumericRecords(mod: IrModule, nodes?: IrNodeIndex): IrM
     const added: IrLocal[] = [];
     const replacements = new Map<string, Replacement>();
     let budget = MAX_INLINE_NODES;
-    everyStmtList(fn.body, {
-      expr: () => true,
-      stmt: (decl) => {
-        if (decl.kind !== "varDecl" || loopHeaders.has(decl.localId)) return true;
-        const local = locals.get(decl.localId);
-        const call = decl.init;
-        if (
-          !local ||
-          local.mutable ||
-          local.boxed ||
-          local.tdz ||
-          local.type.kind !== "record" ||
-          call?.kind !== "call"
-        )
-          return true;
-        const p = producers.get(call.callee);
-        if (
-          !p ||
-          p.fn.name === fn.name ||
-          p.size > budget ||
-          p.shape.id !== local.type.shapeId ||
-          call.args.length !== p.fn.params.length ||
-          !call.args.every(scalarTemporaries) ||
-          !fieldOnlyUses(fn, local.id, p.shape)
-        )
-          return true;
-        budget -= p.size;
-        for (const l of p.fn.locals) used.add(l.id);
-        collectLabels(p.fn.body, used);
-        const fields = new Map(p.shape.fields.map((f) => [f.name, fresh()]));
-        const renamed = new Map(p.fn.locals.map((l) => [l.id, fresh()]));
-        const labels = new Map<string, string>();
-        const exit = fresh();
-        const label = (name: string): string => {
-          if (!labels.has(name)) labels.set(name, fresh());
-          return labels.get(name)!;
-        };
-        for (const f of p.shape.fields)
-          added.push({
-            id: fields.get(f.name)!,
-            name: `${local.name}.${f.name}`,
-            type: F64,
-            mutable: true,
-          });
-        for (const l of p.fn.locals) added.push({ ...l!, id: renamed.get(l.id)! });
-        const body = transformStmtList(p.fn.body, {
-          expr: (expr) => {
-            switch (expr.kind) {
-              case "varRef":
-                return { ...expr, localId: renamed.get(expr.localId) ?? expr.localId };
-              case "incDec":
-                return { ...expr, localId: renamed.get(expr.localId) ?? expr.localId };
-              case "assignExpr":
-                return { ...expr, localId: renamed.get(expr.localId) ?? expr.localId };
-              default:
-                return expr;
-            }
-          },
-          stmt: (stmt): IrStmt => {
-            switch (stmt.kind) {
-              case "return": {
-                const literal = stmt.value;
-                if (literal?.kind !== "recordLit") return stmt; // producer proved this shape
-                const assignments: IrStmt[] = literal.fields.map((f): IrStmt => ({
-                  kind: "assign",
-                  localId: fields.get(f.name)!,
-                  value: f.value,
-                  loc: stmt.loc,
-                }));
-                return {
-                  kind: "block",
-                  body: [...assignments, { kind: "break", label: exit, loc: stmt.loc }],
-                  loc: stmt.loc,
-                };
-              }
-              case "varDecl":
-                return { ...stmt, localId: renamed.get(stmt.localId) ?? stmt.localId };
-              case "assign":
-                return { ...stmt, localId: renamed.get(stmt.localId) ?? stmt.localId };
-              case "forOf":
-                return stmt.labels
-                  ? {
-                      ...stmt,
-                      localId: renamed.get(stmt.localId) ?? stmt.localId,
-                      labels: stmt.labels.map(label),
-                    }
-                  : { ...stmt, localId: renamed.get(stmt.localId) ?? stmt.localId };
-              case "break":
-                return stmt.label && stmt.label !== exit
-                  ? { ...stmt, label: label(stmt.label) }
-                  : stmt;
-              case "continue":
-                return stmt.label ? { ...stmt, label: label(stmt.label) } : stmt;
-              case "while":
-                return stmt.labels ? { ...stmt, labels: stmt.labels.map(label) } : stmt;
-              case "doWhile":
-                return stmt.labels ? { ...stmt, labels: stmt.labels.map(label) } : stmt;
-              case "for":
-                return stmt.labels ? { ...stmt, labels: stmt.labels.map(label) } : stmt;
-              case "switch":
-                return stmt.labels ? { ...stmt, labels: stmt.labels.map(label) } : stmt;
-              case "block":
-                return stmt.labels ? { ...stmt, labels: stmt.labels.map(label) } : stmt;
-              default:
-                return stmt;
-            }
-          },
-        });
-        const parameters: IrStmt[] = p.fn.params.map((param, i): IrStmt => ({
-          kind: "varDecl",
-          localId: renamed.get(param.localId)!,
-          init: call.args[i]!,
-          loc: decl.loc,
-        }));
-        const declarations: IrStmt[] = [...fields.values()].map((id): IrStmt => ({
-          kind: "varDecl",
-          localId: id!,
-          init: null,
-          loc: decl.loc,
-        }));
-        replacements.set(local.id, {
-          fields,
-          body: [
-            ...declarations,
-            { kind: "block", labels: [exit], body: [...parameters, ...body], loc: decl.loc },
-          ],
-        });
+    eachStmtOfKinds(fn, declScan, (decl) => {
+      if (decl.kind !== "varDecl" || loopHeaders.has(decl.localId)) return true;
+      const local = locals.get(decl.localId);
+      const call = decl.init;
+      if (
+        !local ||
+        local.mutable ||
+        local.boxed ||
+        local.tdz ||
+        local.type.kind !== "record" ||
+        call?.kind !== "call"
+      )
         return true;
-      },
+      const p = producers.get(call.callee);
+      if (
+        !p ||
+        p.fn.name === fn.name ||
+        p.size > budget ||
+        p.shape.id !== local.type.shapeId ||
+        call.args.length !== p.fn.params.length ||
+        !call.args.every(scalarTemporaries) ||
+        !fieldOnlyUses(fn, local.id, p.shape)
+      )
+        return true;
+      budget -= p.size;
+      for (const l of p.fn.locals) used.add(l.id);
+      collectLabels(p.fn, used, labelScan);
+      const fields = new Map(p.shape.fields.map((f) => [f.name, fresh()]));
+      const renamed = new Map(p.fn.locals.map((l) => [l.id, fresh()]));
+      const labels = new Map<string, string>();
+      const exit = fresh();
+      const label = (name: string): string => {
+        if (!labels.has(name)) labels.set(name, fresh());
+        return labels.get(name)!;
+      };
+      for (const f of p.shape.fields)
+        added.push({
+          id: fields.get(f.name)!,
+          name: `${local.name}.${f.name}`,
+          type: F64,
+          mutable: true,
+        });
+      for (const l of p.fn.locals) added.push({ ...l!, id: renamed.get(l.id)! });
+      const body = transformStmtList(p.fn.body, {
+        expr: (expr) => {
+          switch (expr.kind) {
+            case "varRef":
+              return { ...expr, localId: renamed.get(expr.localId) ?? expr.localId };
+            case "incDec":
+              return { ...expr, localId: renamed.get(expr.localId) ?? expr.localId };
+            case "assignExpr":
+              return { ...expr, localId: renamed.get(expr.localId) ?? expr.localId };
+            default:
+              return expr;
+          }
+        },
+        stmt: (stmt): IrStmt => {
+          switch (stmt.kind) {
+            case "return": {
+              const literal = stmt.value;
+              if (literal?.kind !== "recordLit") return stmt; // producer proved this shape
+              const assignments: IrStmt[] = literal.fields.map((f): IrStmt => ({
+                kind: "assign",
+                localId: fields.get(f.name)!,
+                value: f.value,
+                loc: stmt.loc,
+              }));
+              return {
+                kind: "block",
+                body: [...assignments, { kind: "break", label: exit, loc: stmt.loc }],
+                loc: stmt.loc,
+              };
+            }
+            case "varDecl":
+              return { ...stmt, localId: renamed.get(stmt.localId) ?? stmt.localId };
+            case "assign":
+              return { ...stmt, localId: renamed.get(stmt.localId) ?? stmt.localId };
+            case "forOf":
+              return stmt.labels
+                ? {
+                    ...stmt,
+                    localId: renamed.get(stmt.localId) ?? stmt.localId,
+                    labels: stmt.labels.map(label),
+                  }
+                : { ...stmt, localId: renamed.get(stmt.localId) ?? stmt.localId };
+            case "break":
+              return stmt.label && stmt.label !== exit
+                ? { ...stmt, label: label(stmt.label) }
+                : stmt;
+            case "continue":
+              return stmt.label ? { ...stmt, label: label(stmt.label) } : stmt;
+            case "while":
+              return stmt.labels ? { ...stmt, labels: stmt.labels.map(label) } : stmt;
+            case "doWhile":
+              return stmt.labels ? { ...stmt, labels: stmt.labels.map(label) } : stmt;
+            case "for":
+              return stmt.labels ? { ...stmt, labels: stmt.labels.map(label) } : stmt;
+            case "switch":
+              return stmt.labels ? { ...stmt, labels: stmt.labels.map(label) } : stmt;
+            case "block":
+              return stmt.labels ? { ...stmt, labels: stmt.labels.map(label) } : stmt;
+            default:
+              return stmt;
+          }
+        },
+      });
+      const parameters: IrStmt[] = p.fn.params.map((param, i): IrStmt => ({
+        kind: "varDecl",
+        localId: renamed.get(param.localId)!,
+        init: call.args[i]!,
+        loc: decl.loc,
+      }));
+      const declarations: IrStmt[] = [...fields.values()].map((id): IrStmt => ({
+        kind: "varDecl",
+        localId: id!,
+        init: null,
+        loc: decl.loc,
+      }));
+      replacements.set(local.id, {
+        fields,
+        body: [
+          ...declarations,
+          { kind: "block", labels: [exit], body: [...parameters, ...body], loc: decl.loc },
+        ],
+      });
+      return true;
     });
     if (replacements.size === 0) return fn;
     changed = true;
@@ -524,13 +591,15 @@ function mapStatementLists(body: IrStmt[], f: (list: IrStmt[]) => IrStmt[]): IrS
 }
 
 /** How often each local is read, anywhere in `fn`. */
-function localReads(fn: IrFunction): Map<string, number> {
+function localReads(fn: IrFunction, localReadScan?: IrKindScan): Map<string, number> {
   const reads = new Map<string, number>();
   const count = (id: string): void => {
     reads.set(id, (reads.get(id) ?? 0) + 1);
   };
-  everyStmtList(fn.body, {
-    expr: (node) => {
+  eachTypedNodeOfKinds(
+    fn,
+    localReadScan,
+    (node) => {
       switch (node.kind) {
         case "varRef":
         case "incDec":
@@ -542,14 +611,12 @@ function localReads(fn: IrFunction): Map<string, number> {
           for (const id of node.captures ?? []) count(id);
           break;
       }
-      return true;
     },
-    stmt: (node) => {
+    (node) => {
       if (node.kind === "assign" || node.kind === "forOf" || node.kind === "rethrow")
         count(node.localId);
-      return true;
     },
-  });
+  );
   return reads;
 }
 
@@ -580,6 +647,8 @@ export function scalarizeLiteralResults(mod: IrModule, nodes?: IrNodeIndex): IrM
   let changed = false;
   const globalIds = new Set((mod.globals ?? []).map((g) => g.id));
   const declarations = nodes?.scan(DECLARATION_KINDS);
+  const labelScan = nodes?.scan(LABEL_STMT_KINDS);
+  const localReadScan = nodes?.scan(LOCAL_READ_KINDS);
   const functions = mod.functions.map((fn): IrFunction => {
     if (fn.async || fn.generator) return fn;
     let hasRecordLocal = false;
@@ -611,7 +680,7 @@ export function scalarizeLiteralResults(mod: IrModule, nodes?: IrNodeIndex): IrM
     const fresh = (): string => {
       if (used === null) {
         used = new Set(locals.keys());
-        collectLabels(fn.body, used);
+        collectLabels(fn, used, labelScan);
       }
       let id: string;
       do {
@@ -671,7 +740,7 @@ export function scalarizeLiteralResults(mod: IrModule, nodes?: IrNodeIndex): IrM
             break;
           elements.set(get.field, element);
         }
-        reads ??= localReads(fn);
+        reads ??= localReads(fn, localReadScan);
         if (elements.size === 0 || reads.get(local.id) !== elements.size) {
           out.push(decl);
           continue;

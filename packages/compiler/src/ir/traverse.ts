@@ -1688,7 +1688,13 @@ export function everyStmt(node: IrStmt, visitor: IrVisitor): boolean {
 }
 
 export function everyStmtList(body: IrStmt[], visitor: IrVisitor): boolean {
-  return body.every(traversal(visitor).stmt);
+  const len = body.length;
+  if (len === 0) return true;
+  const walkStmt = traversal(visitor).stmt;
+  for (let i = 0; i < len; i++) {
+    if (!walkStmt(body[i]!)) return false;
+  }
+  return true;
 }
 
 /** Preorder rewrite: traverse the replacement's children, never mutate

@@ -14,6 +14,7 @@ import {
   hasMatchingNode,
   IrNodeIndex,
   lacksNode,
+  nodeIndexFor,
   type IrNodeKind,
 } from "./node-index.js";
 import { everyStmtList } from "./traverse.js";
@@ -209,12 +210,10 @@ test("IrNodeIndex incremental reuse preserves CSR order, lacksNode/hasMatchingNo
   expect(
     hasMatchingNode(fn2Rewritten, callScan, (n) => n.kind === "call" && n.callee === "fn19"),
   ).toBe(true);
-  expect(
-    lacksNode(fn2Rewritten, callScan, (n) => n.kind === "call" && n.callee === "fn19"),
-  ).toBe(false);
-  expect(
-    lacksNode(fn1, callScan, (n) => n.kind === "call" && n.callee === "fn19"),
-  ).toBe(true);
+  expect(lacksNode(fn2Rewritten, callScan, (n) => n.kind === "call" && n.callee === "fn19")).toBe(
+    false,
+  );
+  expect(lacksNode(fn1, callScan, (n) => n.kind === "call" && n.callee === "fn19")).toBe(true);
 
   // Verify forEachTypedNode produces identical statement/expression walk order.
   for (const fn of mod2.functions) {
@@ -292,4 +291,48 @@ test("IrNodeIndex incremental reuse preserves CSR order, lacksNode/hasMatchingNo
     clonedCalls.push(n);
   });
   expect(clonedCalls).toEqual(collectByWalk(fn2Rewritten, new Set(["call", "return"])));
+});
+
+test("IrNodeIndex.updateFor patches exclusively-owned index in place for changed and appended slots without mutating shared indexes", () => {
+  const fn1 = largeFunction("f1", 5);
+  const fn2 = largeFunction("f2", 6);
+  const fn3 = largeFunction("f3", 4);
+  const mod1: IrModule = {
+    irVersion: 17,
+    sourceFile: "node-index.test.ts",
+    functions: [fn1, fn2, fn3],
+    entry: "f1",
+  };
+  // Shared index via nodeIndexFor must NOT be mutated in place.
+  const sharedIdx = nodeIndexFor(mod1);
+  const fn2Edited = largeFunction("f2", 9);
+  const mod2: IrModule = { ...mod1, functions: [fn1, fn2Edited, fn3] };
+  const ownedIdx = sharedIdx.updateFor(mod2);
+  expect(ownedIdx).not.toBe(sharedIdx);
+  expect(sharedIdx.nodeCount(fn2)).toBe(new IrNodeIndex(mod1).nodeCount(fn2));
+  expect(sharedIdx.nodeCount(fn2Edited)).toBeUndefined();
+
+  // Subsequent updateFor on exclusively-owned index patches in place (same object identity).
+  const fn3Edited = largeFunction("f3", 7);
+  const fn4Appended = largeFunction("f4", 3);
+  const mod3: IrModule = { ...mod2, functions: [fn1, fn2Edited, fn3Edited, fn4Appended] };
+  const patched = ownedIdx.updateFor(mod3);
+  expect(patched).toBe(ownedIdx);
+
+  const fresh3 = new IrNodeIndex(mod3);
+  const scanPatched = patched.scan(["call", "fieldSet", "return"]);
+  const scanFresh = fresh3.scan(["call", "fieldSet", "return"]);
+  for (const fn of mod3.functions) {
+    expect(patched.nodeCount(fn)).toBe(fresh3.nodeCount(fn));
+    const a: (IrExpr | IrStmt)[] = [];
+    const b: (IrExpr | IrStmt)[] = [];
+    eachNodeOfKinds(fn, scanPatched, (n) => {
+      a.push(n);
+    });
+    eachNodeOfKinds(fn, scanFresh, (n) => {
+      b.push(n);
+    });
+    expect(a).toEqual(b);
+  }
+  expect(patched.nodeCount(fn3)).toBeUndefined();
 });
