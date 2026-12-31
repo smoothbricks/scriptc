@@ -30,6 +30,10 @@ export function clearWorkspacePackages(): void {
   workspaceSourceDirs.clear();
 }
 
+export function clearWorkspaceRegistryCaches(): void {
+  clearWorkspacePackages();
+}
+
 /** True when `name` is a registered workspace package — the NAME-keyed
  * twin of workspacePackageOfPath, for call sites that hold a bare import
  * specifier instead of a file path (a workspace member installed by COPY

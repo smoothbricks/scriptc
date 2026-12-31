@@ -34112,6 +34112,25 @@ static void scr_weak_pass_hook(void) {
   scr_weak_judge_due();
 }
 
+/* Unconditional ephemeron sweep for phase-boundary / exit full collections
+ * (scr_collect_cycles): ignores scr_weak_judge_due()'s growth backoff so
+ * dead WeakMap entries never stay pinned across phases, flushes parked
+ * typed-ref capsules before and after releasing dead values, and resets
+ * the backoff state to the post-sweep live heap. */
+static size_t scr_weak_phase_sweep(void) {
+#ifndef SCR_RC_AUDIT
+  scr_typed_ref_flush_parked();
+#endif
+  size_t reclaimed = scr_weak_judge_all();
+#ifndef SCR_RC_AUDIT
+  scr_typed_ref_flush_parked();
+#endif
+  scr_weak_judge_shift = 0;
+  scr_weak_judge_idle = false;
+  scr_weak_judged_live = scr_weak_heap();
+  return reclaimed;
+}
+
 static bool scr_weak_set(ScrWeakMap *map, ScrDyn *key, ScrDyn *value) {
   if (scr_weak_island_key(key)) return scr_ni_dyn_ops->weak_set(&map->island, map->is_set, key, value);
   /* The caller holds the key and the value, and no entry is half made. */
@@ -34244,6 +34263,7 @@ static ScrDyn *scr_weak_collection_new(ScrDyn *seed, bool is_set) {
   scr_weak_observing = true;
   scr_weak_dispose_hook = &scr_dispose_observers;
   scr_cyc_pass_hook = &scr_weak_pass_hook;
+  scr_cyc_weak_sweep_hook = &scr_weak_phase_sweep;
   scr_dyn_handle_install(tag, is_set ? &set_ops : &map_ops);
   static ScrCycType cyc_type = { &scr_weak_map_trace, &scr_weak_map_gcfree, SCR_CYC_KIND_WEAK_MAP };
   ScrWeakMap *map = scr_cyc_alloc(sizeof *map, &cyc_type);

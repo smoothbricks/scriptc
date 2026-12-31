@@ -19,6 +19,11 @@ export function setDeclarationRoot(root: string): void {
   declarationPaths.clear();
 }
 
+/** Drops resolved declaration path entries between embed sessions. */
+export function clearDtsPathCaches(): void {
+  declarationPaths.clear();
+}
+
 function declarationPath(name: string): string {
   let path = declarationPaths.get(name);
   if (path === undefined) {
