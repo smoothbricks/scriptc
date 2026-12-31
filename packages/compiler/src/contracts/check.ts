@@ -39,8 +39,13 @@ import type {
   IrType,
   SrcLoc,
 } from "../ir/ir.js";
-import { isRefCounted, typeKey } from "../ir/ir.js";
-import { IrNodeIndex } from "../ir/node-index.js";
+import { isFfiCallbackParam, isRefCounted, typeKey } from "../ir/ir.js";
+import {
+  eachNodeOfKinds,
+  IrNodeIndex,
+  nodeIndexFor,
+  type IrNodeKind,
+} from "../ir/node-index.js";
 import { ALWAYS_THROW_LIB_FNS } from "../ir/builtin-effects.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "../ir/traverse.js";
 import { isUInt64Value, type UInt64Mode } from "../ir/uint64-trees.js";
@@ -73,7 +78,12 @@ import {
   type DynamicStoreWrite,
 } from "../ir/int32-slots.js";
 import { provenCharCodeReads } from "../ir/string-index-bounds.js";
-import { computeMayThrow, type MayThrowReason } from "../backend/may-throw.js";
+import {
+  computeMayThrow,
+  constantGlobalRanges,
+  type MayThrowReason,
+} from "../backend/may-throw.js";
+import { computePublishedTypes } from "../backend/publication.js";
 import { stripCloneSuffix } from "../ir/clone-contracts.js";
 import { specializeDirectCallbacks } from "../ir/direct-callback-specialization.js";
 import { VirtualTargets } from "../ir/virtual-targets.js";
@@ -111,7 +121,49 @@ export interface ContractCheckResult {
    * (SC6105). */
   warnings: ScrDiagnostic[];
   contracts: IrContracts | null;
+  /** The unshared module checked (so callers can hand it directly to emission
+   * without re-running `unshareNodes`). */
+  module: IrModule;
 }
+
+const CLOSURE_KINDS: readonly IrNodeKind[] = ["closure"];
+const CALL_KINDS: readonly IrNodeKind[] = ["call"];
+const CALL_VALUE_KINDS: readonly IrNodeKind[] = ["callValue"];
+const NO_THROW_CALL_KINDS: readonly IrNodeKind[] = [
+  "call",
+  "new",
+  "virtualCall",
+  "closure",
+  "newValue",
+  "ffiCall",
+  "classRef",
+];
+const INT32_WRITE_KINDS: readonly IrNodeKind[] = [
+  "assignExpr",
+  "incDec",
+  "fieldIncDec",
+  "call",
+  "new",
+  "virtualCall",
+  "varDecl",
+  "assign",
+  "forOf",
+  "tryCatch",
+  "fieldSet",
+];
+const IMMUTABLE_CROSS_SLOT_KINDS: readonly IrNodeKind[] = [
+  "varRef",
+  "fieldGet",
+  "recordGet",
+  "arrayGet",
+  "mapIntrinsic",
+  "setIntrinsic",
+  "arrIntrinsic",
+  "call",
+  "virtualCall",
+  "forOf",
+  "closure",
+];
 
 /** Walk every expression and statement of a function body, parents first. */
 function walk(
@@ -280,6 +332,143 @@ class ContractChecker {
   private recorded = false;
   readonly factsIndex: FactsIndex | null;
   private readonly requireProofs: boolean;
+  private _nodes: IrNodeIndex | null = null;
+  private _exposed: DynamicallyExposedClasses | null = null;
+  private _callFacts: ReturnType<typeof functionCallFacts> | null = null;
+  private _immutableCrossSlotReaders: Map<string, Set<IrFunction>> | null = null;
+
+  get nodes(): IrNodeIndex {
+    return (this._nodes ??= nodeIndexFor(this.mod));
+  }
+
+  getExposed(): DynamicallyExposedClasses {
+    return (this._exposed ??= dynamicallyExposedClasses(
+      this.mod,
+      undefined,
+      undefined,
+      this.nodes,
+    ));
+  }
+
+  getCallFacts(): ReturnType<typeof functionCallFacts> {
+    if (this._callFacts !== null) return this._callFacts;
+    const children = new Map<string, string[]>();
+    for (const cls of this.classes.values()) if (cls.base) push(children, cls.base, cls.name);
+    const subtree = (name: string): string[] => {
+      const out: string[] = [];
+      const stack = [name];
+      while (stack.length) {
+        const next = stack.pop()!;
+        out.push(next);
+        for (const child of children.get(next) ?? []) stack.push(child);
+      }
+      return out;
+    };
+    this._callFacts = functionCallFacts(
+      this.mod,
+      this.classes,
+      subtree,
+      this.nodes,
+      this.getExposed(),
+    );
+    return this._callFacts;
+  }
+
+  /** Lazily built map from cross-function Immutable slot (`g:`, `f:`, `s:`,
+   * `e:`, `mk:`, `mv:`, `se:`, `r:`) to the functions that read it. Shared
+   * across all `checkImmutableParams` seeds. */
+  getImmutableCrossSlotReaders(): ReadonlyMap<string, ReadonlySet<IrFunction>> {
+    if (this._immutableCrossSlotReaders !== null) return this._immutableCrossSlotReaders;
+    const map = new Map<string, Set<IrFunction>>();
+    const slots = new Int32Slots(this.classes);
+    const add = (slot: string, fn: IrFunction): void => {
+      let set = map.get(slot);
+      if (set === undefined) {
+        set = new Set();
+        map.set(slot, set);
+      }
+      set.add(fn);
+    };
+    const scan = this.nodes.scan(IMMUTABLE_CROSS_SLOT_KINDS);
+    for (const fn of this.mod.functions) {
+      eachNodeOfKinds(fn, scan, (node) => {
+        switch (node.kind) {
+          case "varRef":
+            if (node.localId.startsWith("%g.")) add(`g:${node.localId}`, fn);
+            break;
+          case "fieldGet": {
+            const family = slots.family(node.className, node.field);
+            if (family !== null) add(`f:${family}`, fn);
+            break;
+          }
+          case "recordGet":
+            add(
+              `s:${node.obj.type.kind === "record" ? node.obj.type.shapeId : ""}\0${node.field}`,
+              fn,
+            );
+            break;
+          case "arrayGet":
+            add(`e:${typeKey(node.arr.type)}`, fn);
+            break;
+          case "mapIntrinsic": {
+            const tk = typeKey(node.receiver.type);
+            if (MAP_ELEMENT_READS.has(node.method)) {
+              add(`mv:${tk}`, fn);
+              add(`mk:${tk}`, fn);
+            }
+            if (COLLECTION_COPIES.has(node.method)) {
+              add(`e:${tk}`, fn);
+              add(`mk:${tk}`, fn);
+              add(`mv:${tk}`, fn);
+              add(`se:${tk}`, fn);
+            }
+            break;
+          }
+          case "setIntrinsic": {
+            const tk = typeKey(node.receiver.type);
+            if (SET_ELEMENT_READS.has(node.method)) add(`se:${tk}`, fn);
+            if (COLLECTION_COPIES.has(node.method)) {
+              add(`e:${tk}`, fn);
+              add(`mk:${tk}`, fn);
+              add(`mv:${tk}`, fn);
+              add(`se:${tk}`, fn);
+            }
+            break;
+          }
+          case "arrIntrinsic":
+            if (ARR_COPIES.has(node.method)) {
+              const tk = typeKey(node.receiver.type);
+              add(`e:${tk}`, fn);
+              add(`mk:${tk}`, fn);
+              add(`mv:${tk}`, fn);
+              add(`se:${tk}`, fn);
+            }
+            break;
+          case "call":
+            if (node.args[0] !== undefined && node.callee.startsWith("%arr.idxOr."))
+              add(`e:${typeKey(node.args[0].type)}`, fn);
+            else add(`r:${node.callee}`, fn);
+            break;
+          case "virtualCall":
+            for (const impl of this.dispatchTargets(node.className, node.method))
+              add(`r:${impl}`, fn);
+            break;
+          case "forOf": {
+            const tk = typeKey(node.iterable.type);
+            add(`e:${tk}`, fn);
+            add(`se:${tk}`, fn);
+            break;
+          }
+          case "closure":
+            for (const id of node.captures)
+              if (id.startsWith("%g.")) add(`g:${id}`, fn);
+            break;
+        }
+      });
+    }
+    this._immutableCrossSlotReaders = map;
+    return map;
+  }
 
   constructor(
     readonly mod: IrModule,
@@ -489,9 +678,7 @@ class ContractChecker {
     this.checkStepLocal();
     this.checkAcyclic();
     const tBasic = prof ? performance.now() : 0;
-    let cachedExposed: DynamicallyExposedClasses | null = null;
-    const getExposed = (): DynamicallyExposedClasses =>
-      (cachedExposed ??= dynamicallyExposedClasses(this.mod));
+    const getExposed = (): DynamicallyExposedClasses => this.getExposed();
     const elements = new Int32ElementContracts(this, getExposed);
     elements.analyze();
     const tElem = prof ? performance.now() : 0;
@@ -525,9 +712,19 @@ class ContractChecker {
       );
     }
     if (this.diagnostics.length > 0)
-      return { diagnostics: this.diagnostics, warnings: this.warnings, contracts: null };
+      return {
+        diagnostics: this.diagnostics,
+        warnings: this.warnings,
+        contracts: null,
+        module: this.mod,
+      };
     const c = this.contracts;
-    return { diagnostics: [], warnings: this.warnings, contracts: this.recorded ? c : null };
+    return {
+      diagnostics: [],
+      warnings: this.warnings,
+      contracts: this.recorded ? c : null,
+      module: this.mod,
+    };
   }
 
   record(field: keyof IrContracts, values: readonly string[]): void {
@@ -926,14 +1123,128 @@ class ContractChecker {
           contracts: { ...this.mod.contracts, ...this.contracts },
         }
       : this.mod;
-    const baseNodes = new IrNodeIndex(baseModForMayThrow);
-    const modForMayThrow = specializeDirectCallbacks(baseModForMayThrow, undefined, baseNodes);
-    const mayThrowNodes =
-      modForMayThrow === baseModForMayThrow ? baseNodes : new IrNodeIndex(modForMayThrow);
+
+    // Scope to the transitive callee subgraph reachable from `targets` when
+    // no indirect/unknown call survives direct-callback specialization. Any
+    // surviving indirect call can reach closures or dynamic function adapters
+    // anywhere in the module, so fall back conservatively to the full module.
+    const subclasses = new Map<string, string[]>();
+    for (const cls of this.classes.values()) if (cls.base) push(subclasses, cls.base, cls.name);
+    const reachable = new Set<string>();
+    const queue: IrFunction[] = [];
+    const enqueueName = (name: string): void => {
+      if (reachable.has(name)) return;
+      const fn = this.functions.get(name);
+      if (fn === undefined) return;
+      reachable.add(name);
+      queue.push(fn);
+    };
+    for (const { fn } of targets) enqueueName(fn.name);
+    const hasCallbackFfi = (this.mod.ffiImports ?? []).some((entry) =>
+      entry.params.some(isFfiCallbackParam),
+    );
+    let sawDynamic = false;
+    const callScan = this.nodes.scan(NO_THROW_CALL_KINDS);
+    for (let head = 0; head < queue.length && !sawDynamic; head++) {
+      const fn = queue[head]!;
+      eachNodeOfKinds(fn, callScan, (node) => {
+        if (sawDynamic) return false;
+        switch (node.kind) {
+          case "call":
+            enqueueName(node.callee);
+            break;
+          case "new":
+            enqueueName(`%${node.className}.constructor`);
+            break;
+          case "virtualCall":
+            for (const impl of this.dispatchTargets(node.className, node.method)) enqueueName(impl);
+            if (node.targets !== undefined)
+              for (const cls of node.targets) enqueueName(`%${cls}.${node.method}`);
+            break;
+          case "closure":
+            enqueueName(node.fnName);
+            break;
+          case "newValue": {
+            const cls =
+              node.callee.type.kind === "classval" ? node.callee.type.className : undefined;
+            if (cls === undefined) {
+              sawDynamic = true;
+              return false;
+            }
+            const stack = [cls];
+            while (stack.length > 0) {
+              const cur = stack.pop()!;
+              enqueueName(`%${cur}.constructor`);
+              for (const sub of subclasses.get(cur) ?? []) stack.push(sub);
+            }
+            break;
+          }
+          case "classRef": {
+            const stack = [node.className];
+            while (stack.length > 0) {
+              const cur = stack.pop()!;
+              enqueueName(`%${cur}.constructor`);
+              for (const sub of subclasses.get(cur) ?? []) stack.push(sub);
+            }
+            break;
+          }
+          case "ffiCall":
+            if (hasCallbackFfi) {
+              sawDynamic = true;
+              return false;
+            }
+            break;
+        }
+        return true;
+      });
+    }
+
+    let modForMayThrow: IrModule | null = null;
+    let mayThrowNodes: IrNodeIndex | null = null;
+    let scoped = false;
+    if (!sawDynamic && reachable.size < this.mod.functions.length) {
+      const scopedBase: IrModule = {
+        ...baseModForMayThrow,
+        functions: this.mod.functions.filter((fn) => reachable.has(fn.name)),
+      };
+      const scopedBaseNodes = new IrNodeIndex(scopedBase, this.nodes);
+      const specialized = specializeDirectCallbacks(scopedBase, undefined, scopedBaseNodes);
+      const specializedNodes =
+        specialized === scopedBase
+          ? scopedBaseNodes
+          : new IrNodeIndex(specialized, scopedBaseNodes);
+      const callValScan = specializedNodes.scan(CALL_VALUE_KINDS);
+      const hasIndirect = specialized.functions.some(
+        (fn) => !specializedNodes.lacksKinds(fn, callValScan),
+      );
+      if (!hasIndirect) {
+        modForMayThrow = specialized;
+        mayThrowNodes = specializedNodes;
+        scoped = true;
+      }
+    }
+    if (modForMayThrow === null || mayThrowNodes === null) {
+      const baseNodes =
+        baseModForMayThrow === this.mod
+          ? this.nodes
+          : new IrNodeIndex(baseModForMayThrow, this.nodes);
+      modForMayThrow = specializeDirectCallbacks(baseModForMayThrow, undefined, baseNodes);
+      mayThrowNodes =
+        modForMayThrow === baseModForMayThrow
+          ? baseNodes
+          : new IrNodeIndex(modForMayThrow, baseNodes);
+    }
     const mt = computeMayThrow(modForMayThrow, {
       stackChecks: "everyCycleMember",
       explain: true,
       nodes: mayThrowNodes,
+      ...(scoped
+        ? {
+            published: computePublishedTypes(baseModForMayThrow),
+            constantGlobals: () => constantGlobalRanges(this.mod, this.nodes),
+            bytesHeaderMutators: findBytesHeaderMutators(this.mod, this.nodes),
+          }
+        : {}),
       ...(this.factsIndex !== null ? { facts: this.factsIndex } : {}),
       ...(this.requireProofs ? { requireProofs: true } : {}),
     });
@@ -1350,7 +1661,7 @@ class Int32Contracts {
       }
       return out;
     };
-    const calls = functionCallFacts(mod, c.classes, subtree);
+    const calls = c.getCallFacts();
     const exported = new Set(mod.exportedFunctions ?? []);
     const dynamicFields = dynamicallyStoredFamilies(mod, this.slots);
     const constructed = new Set<string>();
@@ -1879,20 +2190,20 @@ class Int32Contracts {
   }
 
   private propagateCaptures(): void {
+    if (this.locals.size === 0) return;
     const c = this.c;
     const pairs: [string, string][] = [];
+    const scan = c.nodes.scan(CLOSURE_KINDS);
     for (const fn of c.mod.functions)
-      walk(fn.body, {
-        expr: (e) => {
-          if (e.kind !== "closure") return;
-          const lifted = c.functions.get(e.fnName);
-          if (!lifted?.captures) return;
-          e.captures.forEach((id, i) => {
-            const inner = lifted.captures?.[i];
-            if (!inner) return;
-            pairs.push([`${fn.name}\0${id}`, `${lifted.name}\0${inner.localId}`]);
-          });
-        },
+      eachNodeOfKinds(fn, scan, (e) => {
+        if (e.kind !== "closure") return;
+        const lifted = c.functions.get(e.fnName);
+        if (!lifted?.captures) return;
+        e.captures.forEach((id, i) => {
+          const inner = lifted.captures?.[i];
+          if (!inner) return;
+          pairs.push([`${fn.name}\0${id}`, `${lifted.name}\0${inner.localId}`]);
+        });
       });
     if (pairs.length === 0) return;
     for (let changed = true; changed;) {
@@ -1942,19 +2253,7 @@ class Int32Contracts {
       }
     }
     if (this.params.size + this.defaulted.size > 0) {
-      const children = new Map<string, string[]>();
-      for (const cls of c.classes.values()) if (cls.base) push(children, cls.base, cls.name);
-      const subtree = (name: string): string[] => {
-        const out: string[] = [];
-        const stack = [name];
-        while (stack.length) {
-          const next = stack.pop()!;
-          out.push(next);
-          for (const child of children.get(next) ?? []) stack.push(child);
-        }
-        return out;
-      };
-      const calls = functionCallFacts(mod, c.classes, subtree, undefined, this.exposed);
+      const calls = c.getCallFacts();
       const exported = new Set(mod.exportedFunctions ?? []);
       for (const [key, note] of [...this.params, ...this.defaulted]) {
         const fnName = key.slice(0, key.indexOf("\0"));
@@ -1995,7 +2294,7 @@ class Int32Contracts {
 
   private writes(): void {
     const c = this.c;
-    const bindings = findInitializerBindings(c.mod);
+    const bindings = findInitializerBindings(c.mod, c.nodes);
     const fail = (note: ContractNote, value: IrExpr | null, at: SrcLoc, what: string): void => {
       const shown = value ? c.text(value.loc) : "";
       c.report(
@@ -2015,7 +2314,7 @@ class Int32Contracts {
     // hold, so the contract cannot be checked.
     const dynamicWrites = new Map<string, DynamicStoreWrite[]>();
     if (this.fields.size > 0)
-      for (const write of dynamicStoreWrites(c.mod, this.slots, undefined, undefined, this.exposed))
+      for (const write of dynamicStoreWrites(c.mod, this.slots, undefined, c.nodes, this.exposed))
         push(dynamicWrites, write.family, write);
     const dynamicWritesByFn = new Map<
       string,
@@ -2035,6 +2334,7 @@ class Int32Contracts {
         }
       }
     }
+    const int32WriteScan = c.nodes.scan(INT32_WRITE_KINDS);
     const fnTouchesInt32Write = (fn: IrFunction): boolean => {
       if (
         elementFunctions.has(fn.name) ||
@@ -2048,19 +2348,18 @@ class Int32Contracts {
         return false;
       }
       let touched = false;
-      const checkExpr = (e: IrExpr): boolean => {
-        if (touched) return false;
-        switch (e.kind) {
+      eachNodeOfKinds(fn, int32WriteScan, (node) => {
+        switch (node.kind) {
           case "assignExpr":
           case "incDec":
-            if (this.hasGlobalLocals && this.locals.has(`\0${e.localId}`)) {
+            if (this.hasGlobalLocals && this.locals.has(`\0${node.localId}`)) {
               touched = true;
               return false;
             }
             break;
           case "fieldIncDec":
             if (this.fields.size > 0) {
-              const fam = this.slots.family(e.className, e.field);
+              const fam = this.slots.family(node.className, node.field);
               if (fam !== null && this.fields.has(fam)) {
                 touched = true;
                 return false;
@@ -2068,20 +2367,20 @@ class Int32Contracts {
             }
             break;
           case "call":
-            if (this.paramCallees.has(e.callee)) {
+            if (this.paramCallees.has(node.callee)) {
               touched = true;
               return false;
             }
             break;
           case "new":
-            if (this.paramCallees.has(`%${e.className}.constructor`)) {
+            if (this.paramCallees.has(`%${node.className}.constructor`)) {
               touched = true;
               return false;
             }
             break;
           case "virtualCall":
             if (this.paramCallees.size > 0) {
-              for (const impl of c.dispatchTargets(e.className, e.method)) {
+              for (const impl of c.dispatchTargets(node.className, node.method)) {
                 if (this.paramCallees.has(impl)) {
                   touched = true;
                   return false;
@@ -2089,36 +2388,36 @@ class Int32Contracts {
               }
             }
             break;
+          case "varDecl":
+          case "assign":
+          case "forOf":
+            if (this.hasGlobalLocals && this.locals.has(`\0${node.localId}`)) {
+              touched = true;
+              return false;
+            }
+            break;
+          case "tryCatch":
+            if (
+              this.hasGlobalLocals &&
+              node.catchLocalId !== null &&
+              this.locals.has(`\0${node.catchLocalId}`)
+            ) {
+              touched = true;
+              return false;
+            }
+            break;
+          case "fieldSet":
+            if (this.fields.size > 0) {
+              const fam = this.slots.family(node.className, node.field);
+              if (fam !== null && this.fields.has(fam)) {
+                touched = true;
+                return false;
+              }
+            }
+            break;
         }
-        return everyExprChild(e, checkExpr, checkStmt);
-      };
-      const checkStmt = (s: IrStmt): boolean => {
-        if (touched) return false;
-        if (this.hasGlobalLocals) {
-          if (
-            (s.kind === "varDecl" || s.kind === "assign" || s.kind === "forOf") &&
-            this.locals.has(`\0${s.localId}`)
-          ) {
-            touched = true;
-            return false;
-          }
-          if (s.kind === "tryCatch" && s.catchLocalId !== null && this.locals.has(`\0${s.catchLocalId}`)) {
-            touched = true;
-            return false;
-          }
-        }
-        if (s.kind === "fieldSet" && this.fields.size > 0) {
-          const fam = this.slots.family(s.className, s.field);
-          if (fam !== null && this.fields.has(fam)) {
-            touched = true;
-            return false;
-          }
-        }
-        return everyStmtChild(s, checkExpr, checkStmt);
-      };
-      for (const s of fn.body) {
-        if (!checkStmt(s) || touched) break;
-      }
+        return true;
+      });
       return touched;
     };
     const pendingDynamicRefusals: {
@@ -2866,15 +3165,84 @@ class ImmutableContracts {
     else this.mayHold.add(this.seed);
     if (this.annotated.size === 0 && this.seed === null) return;
     for (const key of this.annotated.keys()) this.mayHold.add(key);
-    this.computeFreshFunctions();
-    // Grow the may-hold set to a fixpoint, then report from the final pass.
-    for (let round = 0; round < 64; round++) {
-      const before = this.mayHold.size;
-      this.pass(false);
-      if (this.mayHold.size === before) break;
+
+    if (this.seed !== null) {
+      // Seeded check (`checkImmutableParams`): start from the single seeded
+      // function and follow only functions that read a newly-tainted slot.
+      // `annotated` is empty here, so fresh-function factories are never
+      // needed and reporting only visits functions that read a tainted slot.
+      const worklist: IrFunction[] = [];
+      const queued = new Set<IrFunction>();
+      const taintedFns = new Set<IrFunction>();
+      const enqueue = (fn: IrFunction | undefined): void => {
+        if (fn === undefined) return;
+        taintedFns.add(fn);
+        if (queued.has(fn)) return;
+        queued.add(fn);
+        worklist.push(fn);
+      };
+      const enqueueReaders = (slot: string): void => {
+        if (slot.startsWith("l:")) {
+          const cut = slot.indexOf("\0");
+          if (cut > 2) enqueue(this.c.functions.get(slot.slice(2, cut)));
+          return;
+        }
+        const readers = this.c.getImmutableCrossSlotReaders().get(slot);
+        if (readers !== undefined) for (const reader of readers) enqueue(reader);
+      };
+      enqueueReaders(this.seed);
+      const hasSlot = (slot: string): boolean => this.mayHold.has(slot);
+      for (let head = 0; head < worklist.length; head++) {
+        const fn = worklist[head]!;
+        queued.delete(fn);
+        this.visitFn(fn, false, hasSlot, enqueueReaders);
+      }
+      for (const fn of taintedFns) this.visitFn(fn, true, hasSlot, () => {});
+      return;
     }
-    this.pass(true);
-    if (this.seed === null) this.immortalGlobals();
+
+    // Annotated `Immutable` check: one initial pass builds slot → reader
+    // dependencies; subsequent worklist rounds revisit only functions that
+    // read a newly-tainted `mayHold` slot until exact fixpoint.
+    const readersBySlot = new Map<string, Set<IrFunction>>();
+    const worklist: IrFunction[] = [];
+    const queued = new Set<IrFunction>();
+    const enqueue = (fn: IrFunction | undefined): void => {
+      if (fn === undefined || queued.has(fn)) return;
+      queued.add(fn);
+      worklist.push(fn);
+    };
+    const onAdded = (slot: string): void => {
+      if (slot.startsWith("l:")) {
+        const cut = slot.indexOf("\0");
+        if (cut > 2) enqueue(this.c.functions.get(slot.slice(2, cut)));
+      }
+      const readers = readersBySlot.get(slot);
+      if (readers !== undefined) for (const reader of readers) enqueue(reader);
+    };
+    const recordReader = (fn: IrFunction) => (slot: string): boolean => {
+      let set = readersBySlot.get(slot);
+      if (set === undefined) {
+        set = new Set();
+        readersBySlot.set(slot, set);
+      }
+      set.add(fn);
+      return this.mayHold.has(slot);
+    };
+    for (const fn of this.c.mod.functions) {
+      this.visitFn(fn, false, recordReader(fn), onAdded);
+    }
+    for (let head = 0; head < worklist.length; head++) {
+      const fn = worklist[head]!;
+      queued.delete(fn);
+      this.visitFn(fn, false, recordReader(fn), onAdded);
+    }
+    // Fresh factory functions are only consulted during reporting / immortal
+    // global checks when explicit Immutable annotations exist.
+    this.ensureFreshFunctions();
+    const hasSlot = (slot: string): boolean => this.mayHold.has(slot);
+    for (const fn of this.c.mod.functions) this.visitFn(fn, true, hasSlot, () => {});
+    this.immortalGlobals();
   }
 
   private bind(): void {
@@ -2913,6 +3281,11 @@ class ImmutableContracts {
     return family === null ? null : `f:${family}`;
   }
 
+  private ensureFreshFunctions(): void {
+    if (this.factoriesFinal) return;
+    this.computeFreshFunctions();
+  }
+
   /** A factory: every return is fresh, built from literals, its own fresh
    * locals, and values the program already declared Immutable (which no
    * write can reach, so passing one in cannot make the result shared). */
@@ -2920,19 +3293,18 @@ class ImmutableContracts {
     const c = this.c;
     const eligible: IrFunction[] = [];
     const callersByCallee = new Map<string, IrFunction[]>();
+    const callScan = c.nodes.scan(CALL_KINDS);
     for (const fn of c.mod.functions) {
       if (fn.async || fn.generator || fn.captures?.length) continue;
       if (!isRefCounted(fn.returnType) || fn.returnType.kind === "string") continue;
       eligible.push(fn);
       let seenCallees: Set<string> | null = null;
-      walk(fn.body, {
-        expr: (e) => {
-          if (e.kind !== "call") return;
-          if (seenCallees === null) seenCallees = new Set();
-          if (seenCallees.has(e.callee)) return;
-          seenCallees.add(e.callee);
-          push(callersByCallee, e.callee, fn);
-        },
+      eachNodeOfKinds(fn, callScan, (e) => {
+        if (e.kind !== "call") return;
+        if (seenCallees === null) seenCallees = new Set();
+        if (seenCallees.has(e.callee)) return;
+        seenCallees.add(e.callee);
+        push(callersByCallee, e.callee, fn);
       });
     }
     const checkOne = (fn: IrFunction): boolean => {
@@ -3363,270 +3735,275 @@ class ImmutableContracts {
     return true;
   }
 
-  /** One pass over the program: derived values, stores, escapes and
-   * mutations. With `report`, violations become diagnostics. */
-  private pass(report: boolean): void {
+  /** Visit one function: derived values, stores, escapes and mutations. With
+   * `report`, violations become diagnostics. */
+  private visitFn(
+    fn: IrFunction,
+    report: boolean,
+    hasSlot: (slot: string) => boolean,
+    onAdded: (slot: string) => void,
+  ): void {
     const c = this.c;
-    for (const fn of c.mod.functions) {
-      const derivedMemo = new Map<IrExpr, boolean>();
-      let freshLocals: ReadonlySet<string> | null = null;
-      const getFreshLocals = (): ReadonlySet<string> => (freshLocals ??= this.freshLocalsOf(fn));
-      const derived = (e: IrExpr): boolean => {
-        if (!isRefCounted(e.type) || e.type.kind === "string") return false;
-        const memo = derivedMemo.get(e);
-        if (memo !== undefined) return memo;
-        derivedMemo.set(e, false);
-        const result = this.derivedExpr(fn, e, derived);
-        derivedMemo.set(e, result);
-        return result;
-      };
-      const hold = (
-        slot: string | null,
-        value: IrExpr,
-        howKind?: "param" | "return",
-        howName?: string,
-        howLoc?: SrcLoc,
-      ): void => {
-        if (slot === null || this.mayHold.has(slot) || !derived(value)) return;
-        this.mayHold.add(slot);
-        let at: string;
-        if (howKind === "param") {
-          at = `passed to '${c.displayName(howName!)}' at ${c.where(howLoc!)}`;
-        } else if (howKind === "return") {
-          at = `returned from '${c.displayName(howName!)}' at ${c.where(howLoc!)}`;
-        } else {
-          at = `stored at ${c.where(value.loc)}`;
-        }
-        this.via.set(slot, at);
-      };
-      const store = (
-        slot: string | null,
-        value: IrExpr,
-        howKind?: "param" | "return",
-        howName?: string,
-        howLoc?: SrcLoc,
-      ): void => {
-        if (slot === null) return;
-        if (report) {
-          const note = this.annotated.get(slot);
-          if (note && !this.fresh(value, getFreshLocals(), derived)) {
-            c.report(
-              "SC7004",
-              value.loc,
-              `the value stored into '${note.name}' (Immutable) may be referenced elsewhere: '${c.text(value.loc)}' is not a fresh literal, construction or factory result`,
-              "build the value in place (a literal, `new`, or a function that returns what it builds), so no mutable reference to it remains",
-            );
-          }
-        }
-        hold(slot, value, howKind, howName, howLoc);
-      };
-      const mutate = (target: IrExpr, at: SrcLoc): void => {
-        if (!report || !derived(target)) return;
-        const what = `'${c.text(at)}'`;
-        if (this.hits !== null) {
-          this.hits.push(`${what} at ${c.where(at)}`);
-          return;
-        }
-        const shown = c.text(target.loc);
-        const origin = this.originOf(fn, target);
-        const subject =
-          origin === "" && shown !== "" && shown !== c.text(at) ? ` ('${shown}')` : "";
-        c.report(
-          "SC7004",
-          at,
-          `${what} writes to a value that may be Immutable${subject}${origin}`,
-          "Immutable values cannot be written through any reference; copy the value before changing it",
-        );
-      };
-      const escape = (value: IrExpr, at: SrcLoc, what: string, callee?: string): void => {
-        if (!report || !derived(value)) return;
-        const sink = callee !== undefined ? `a call to '${c.displayName(callee)}'` : what;
-        if (this.hits !== null) {
-          this.hits.push(`${sink} at ${c.where(at)}`);
-          return;
-        }
-        c.report(
-          "SC7005",
-          at,
-          `a value that may be Immutable escapes to ${sink}, where writes are not checked: '${c.text(value.loc)}'${this.originOf(fn, value)}`,
-          "keep Immutable values in typed code, or copy the value before handing it out",
-        );
-      };
-      const args = (callee: string, list: IrExpr[], offset: number, at: SrcLoc): void => {
-        const target = c.functions.get(callee);
-        for (let i = 0; i < list.length; i++) {
-          const arg = list[i]!;
-          const param = target?.params[i + offset];
-          if (!target || !param) {
-            if (report) escape(arg, arg.loc, "", callee);
-            continue;
-          }
-          store(`l:${callee}\0${param.localId}`, arg, "param", callee, at);
-        }
-      };
-      walk(fn.body, {
-        stmt: (s) => {
-          switch (s.kind) {
-            case "varDecl":
-              if (s.init) store(this.localSlot(fn, s.localId), s.init);
-              break;
-            case "assign":
-              store(this.localSlot(fn, s.localId), s.value);
-              break;
-            case "return":
-              if (s.value) store(`r:${fn.name}`, s.value, "return", fn.name, s.loc);
-              break;
-            case "fieldSet":
-              if (report) mutate(s.obj, s.loc);
-              store(this.fieldSlot(s.className, s.field), s.value);
-              break;
-            case "recordSet":
-              if (report) mutate(s.obj, s.loc);
-              store(`s:${s.shapeId}\0${s.field}`, s.value);
-              break;
-            case "recordKeySet":
-              if (report) {
-                mutate(s.obj, s.loc);
-                escape(s.value, s.loc, "a dynamically keyed property");
-              }
-              break;
-            case "recordKeyDelete":
-              if (report) mutate(s.obj, s.loc);
-              break;
-            case "arraySet":
-              if (report) mutate(s.arr, s.loc);
-              store(`e:${typeKey(s.arr.type)}`, s.value);
-              break;
-            case "arraySetLength":
-            case "arraySetUndefined":
-            case "arrayDelete":
-            case "bytesSet":
-              if (report) mutate(s.arr, s.loc);
-              break;
-            case "forOf": {
-              const slot = this.localSlot(fn, s.localId);
-              if (!this.mayHold.has(slot)) {
-                const elems =
-                  this.mayHold.has(`e:${typeKey(s.iterable.type)}`) ||
-                  this.mayHold.has(`se:${typeKey(s.iterable.type)}`);
-                if (elems || derived(s.iterable)) {
-                  this.mayHold.add(slot);
-                  this.via.set(slot, `iterated at ${c.where(s.loc)}`);
-                }
-              }
-              break;
-            }
-            case "throw":
-              if (report) escape(s.value, s.loc, "a throw");
-              break;
-          }
-        },
-        expr: (e) => {
-          switch (e.kind) {
-            case "assignExpr":
-              store(this.localSlot(fn, e.localId), e.value);
-              return;
-            case "call":
-              return args(e.callee, e.args, 0, e.loc);
-            case "new":
-              return args(`%${e.className}.constructor`, e.args, 1, e.loc);
-            case "virtualCall":
-              for (const impl of c.dispatchTargets(e.className, e.method))
-                args(impl, e.args, 0, e.loc);
-              return;
-            case "fieldIncDec":
-              if (report) mutate(e.obj, e.loc);
-              return;
-            case "arrIntrinsic":
-              if (ARR_COPIES.has(e.method))
-                this.copyElements(e.receiver, e.type, derived(e.receiver), e.loc);
-              if (report && !ARR_READS.has(e.method)) mutate(e.receiver, e.loc);
-              for (const a of e.args) {
-                if (e.method === "indexOf" || e.method === "includes" || e.method === "indexEq")
-                  continue;
-                store(`e:${typeKey(e.receiver.type)}`, a);
-              }
-              return;
-            case "mapIntrinsic":
-              if (COLLECTION_COPIES.has(e.method))
-                this.copyElements(e.receiver, e.type, derived(e.receiver), e.loc);
-              if (report && !MAP_READS.has(e.method)) mutate(e.receiver, e.loc);
-              if (e.method === "set") {
-                if (e.args[0]) store(`mk:${typeKey(e.receiver.type)}`, e.args[0]);
-                if (e.args[1]) store(`mv:${typeKey(e.receiver.type)}`, e.args[1]);
-              }
-              return;
-            case "setIntrinsic":
-              if (COLLECTION_COPIES.has(e.method))
-                this.copyElements(e.receiver, e.type, derived(e.receiver), e.loc);
-              if (report && !SET_READS.has(e.method)) mutate(e.receiver, e.loc);
-              if (e.method === "add" && e.args[0])
-                store(`se:${typeKey(e.receiver.type)}`, e.args[0]);
-              return;
-            case "arrayLit":
-              for (const x of e.elems) store(`e:${typeKey(e.type)}`, x);
-              return;
-            case "recordLit":
-              if (e.type.kind === "record")
-                for (const f of e.fields) store(`s:${e.type.shapeId}\0${f.name}`, f.value);
-              return;
-            case "mapNew":
-              for (const p of e.seed ?? []) {
-                store(`mk:${typeKey(e.type)}`, p.key);
-                store(`mv:${typeKey(e.type)}`, p.value);
-              }
-              return;
-            case "closure": {
-              const lifted = c.functions.get(e.fnName);
-              e.captures.forEach((id, i) => {
-                const inner = lifted?.captures?.[i];
-                const outer = this.localSlot(fn, id);
-                if (!inner) return;
-                const innerSlot = `l:${lifted!.name}\0${inner.localId}`;
-                if (this.mayHold.has(outer) && !this.mayHold.has(innerSlot)) {
-                  this.mayHold.add(innerSlot);
-                  this.via.set(innerSlot, `captured at ${c.where(e.loc)}`);
-                }
-              });
-              return;
-            }
-            // A typed array's own operations read it, write it, or make a
-            // view of it (derivedExpr); none hands it to unchecked code.
-            case "bytesIntrinsic":
-              if (!report) return;
-              if (BYTES_WRITES.has(e.method)) mutate(e.receiver, e.loc);
-              // `source.copy(target, …)` writes its target.
-              if (e.method === "copy" && e.args[0] !== undefined) mutate(e.args[0], e.loc);
-              return;
-            case "bytesNew":
-              return;
-            case "libCall":
-              if (!report || isBufferView(e.fn)) return;
-              if (!LIB_READS.test(e.fn) && !ALWAYS_THROW_LIB_FNS.has(e.fn))
-                for (const a of e.args) escape(a, a.loc, `the library call ${e.fn}`);
-              return;
-            case "callValue":
-              if (!report) return;
-              for (const a of e.args) escape(a, a.loc, "a call through a function value");
-              if (e.receiver) escape(e.receiver, e.receiver.loc, "a call through a function value");
-              return;
-          }
-          if (!report) return;
-          if (PASS_THROUGH.has(e.kind) || OBSERVE.has(e.kind)) return;
-          if (e.kind === "fieldGet" || e.kind === "recordGet" || e.kind === "arrayGet") return;
-          // Any other parent: a derived child goes somewhere this pass does
-          // not follow (dynamic conversions, runtime helpers).
-          everyExprChild(
-            e,
-            (child) => {
-              if (derived(child)) escape(child, child.loc, describeSink(e));
-              return true;
-            },
-            () => true,
+    const derivedMemo = new Map<IrExpr, boolean>();
+    let freshLocals: ReadonlySet<string> | null = null;
+    const getFreshLocals = (): ReadonlySet<string> => (freshLocals ??= this.freshLocalsOf(fn));
+    const derived = (e: IrExpr): boolean => {
+      if (!isRefCounted(e.type) || e.type.kind === "string") return false;
+      const memo = derivedMemo.get(e);
+      if (memo !== undefined) return memo;
+      derivedMemo.set(e, false);
+      const result = this.derivedExpr(fn, e, derived, hasSlot);
+      derivedMemo.set(e, result);
+      return result;
+    };
+    const hold = (
+      slot: string | null,
+      value: IrExpr,
+      howKind?: "param" | "return",
+      howName?: string,
+      howLoc?: SrcLoc,
+    ): void => {
+      if (slot === null || this.mayHold.has(slot) || !derived(value)) return;
+      this.mayHold.add(slot);
+      let at: string;
+      if (howKind === "param") {
+        at = `passed to '${c.displayName(howName!)}' at ${c.where(howLoc!)}`;
+      } else if (howKind === "return") {
+        at = `returned from '${c.displayName(howName!)}' at ${c.where(howLoc!)}`;
+      } else {
+        at = `stored at ${c.where(value.loc)}`;
+      }
+      this.via.set(slot, at);
+      onAdded(slot);
+    };
+    const store = (
+      slot: string | null,
+      value: IrExpr,
+      howKind?: "param" | "return",
+      howName?: string,
+      howLoc?: SrcLoc,
+    ): void => {
+      if (slot === null) return;
+      if (report) {
+        const note = this.annotated.get(slot);
+        if (note && !this.fresh(value, getFreshLocals(), derived)) {
+          c.report(
+            "SC7004",
+            value.loc,
+            `the value stored into '${note.name}' (Immutable) may be referenced elsewhere: '${c.text(value.loc)}' is not a fresh literal, construction or factory result`,
+            "build the value in place (a literal, `new`, or a function that returns what it builds), so no mutable reference to it remains",
           );
-        },
-      });
-    }
+        }
+      }
+      hold(slot, value, howKind, howName, howLoc);
+    };
+    const mutate = (target: IrExpr, at: SrcLoc): void => {
+      if (!report || !derived(target)) return;
+      const what = `'${c.text(at)}'`;
+      if (this.hits !== null) {
+        this.hits.push(`${what} at ${c.where(at)}`);
+        return;
+      }
+      const shown = c.text(target.loc);
+      const origin = this.originOf(fn, target);
+      const subject =
+        origin === "" && shown !== "" && shown !== c.text(at) ? ` ('${shown}')` : "";
+      c.report(
+        "SC7004",
+        at,
+        `${what} writes to a value that may be Immutable${subject}${origin}`,
+        "Immutable values cannot be written through any reference; copy the value before changing it",
+      );
+    };
+    const escape = (value: IrExpr, at: SrcLoc, what: string, callee?: string): void => {
+      if (!report || !derived(value)) return;
+      const sink = callee !== undefined ? `a call to '${c.displayName(callee)}'` : what;
+      if (this.hits !== null) {
+        this.hits.push(`${sink} at ${c.where(at)}`);
+        return;
+      }
+      c.report(
+        "SC7005",
+        at,
+        `a value that may be Immutable escapes to ${sink}, where writes are not checked: '${c.text(value.loc)}'${this.originOf(fn, value)}`,
+        "keep Immutable values in typed code, or copy the value before handing it out",
+      );
+    };
+    const args = (callee: string, list: IrExpr[], offset: number, at: SrcLoc): void => {
+      const target = c.functions.get(callee);
+      for (let i = 0; i < list.length; i++) {
+        const arg = list[i]!;
+        const param = target?.params[i + offset];
+        if (!target || !param) {
+          if (report) escape(arg, arg.loc, "", callee);
+          continue;
+        }
+        store(`l:${callee}\0${param.localId}`, arg, "param", callee, at);
+      }
+    };
+    walk(fn.body, {
+      stmt: (s) => {
+        switch (s.kind) {
+          case "varDecl":
+            if (s.init) store(this.localSlot(fn, s.localId), s.init);
+            break;
+          case "assign":
+            store(this.localSlot(fn, s.localId), s.value);
+            break;
+          case "return":
+            if (s.value) store(`r:${fn.name}`, s.value, "return", fn.name, s.loc);
+            break;
+          case "fieldSet":
+            if (report) mutate(s.obj, s.loc);
+            store(this.fieldSlot(s.className, s.field), s.value);
+            break;
+          case "recordSet":
+            if (report) mutate(s.obj, s.loc);
+            store(`s:${s.shapeId}\0${s.field}`, s.value);
+            break;
+          case "recordKeySet":
+            if (report) {
+              mutate(s.obj, s.loc);
+              escape(s.value, s.loc, "a dynamically keyed property");
+            }
+            break;
+          case "recordKeyDelete":
+            if (report) mutate(s.obj, s.loc);
+            break;
+          case "arraySet":
+            if (report) mutate(s.arr, s.loc);
+            store(`e:${typeKey(s.arr.type)}`, s.value);
+            break;
+          case "arraySetLength":
+          case "arraySetUndefined":
+          case "arrayDelete":
+          case "bytesSet":
+            if (report) mutate(s.arr, s.loc);
+            break;
+          case "forOf": {
+            const slot = this.localSlot(fn, s.localId);
+            if (!this.mayHold.has(slot)) {
+              const tk = typeKey(s.iterable.type);
+              const elems = hasSlot(`e:${tk}`) || hasSlot(`se:${tk}`);
+              if (elems || derived(s.iterable)) {
+                this.mayHold.add(slot);
+                this.via.set(slot, `iterated at ${c.where(s.loc)}`);
+                onAdded(slot);
+              }
+            }
+            break;
+          }
+          case "throw":
+            if (report) escape(s.value, s.loc, "a throw");
+            break;
+        }
+      },
+      expr: (e) => {
+        switch (e.kind) {
+          case "assignExpr":
+            store(this.localSlot(fn, e.localId), e.value);
+            return;
+          case "call":
+            return args(e.callee, e.args, 0, e.loc);
+          case "new":
+            return args(`%${e.className}.constructor`, e.args, 1, e.loc);
+          case "virtualCall":
+            for (const impl of c.dispatchTargets(e.className, e.method))
+              args(impl, e.args, 0, e.loc);
+            return;
+          case "fieldIncDec":
+            if (report) mutate(e.obj, e.loc);
+            return;
+          case "arrIntrinsic":
+            if (ARR_COPIES.has(e.method))
+              this.copyElements(e.receiver, e.type, derived(e.receiver), e.loc, hasSlot, onAdded);
+            if (report && !ARR_READS.has(e.method)) mutate(e.receiver, e.loc);
+            for (const a of e.args) {
+              if (e.method === "indexOf" || e.method === "includes" || e.method === "indexEq")
+                continue;
+              store(`e:${typeKey(e.receiver.type)}`, a);
+            }
+            return;
+          case "mapIntrinsic":
+            if (COLLECTION_COPIES.has(e.method))
+              this.copyElements(e.receiver, e.type, derived(e.receiver), e.loc, hasSlot, onAdded);
+            if (report && !MAP_READS.has(e.method)) mutate(e.receiver, e.loc);
+            if (e.method === "set") {
+              if (e.args[0]) store(`mk:${typeKey(e.receiver.type)}`, e.args[0]);
+              if (e.args[1]) store(`mv:${typeKey(e.receiver.type)}`, e.args[1]);
+            }
+            return;
+          case "setIntrinsic":
+            if (COLLECTION_COPIES.has(e.method))
+              this.copyElements(e.receiver, e.type, derived(e.receiver), e.loc, hasSlot, onAdded);
+            if (report && !SET_READS.has(e.method)) mutate(e.receiver, e.loc);
+            if (e.method === "add" && e.args[0])
+              store(`se:${typeKey(e.receiver.type)}`, e.args[0]);
+            return;
+          case "arrayLit":
+            for (const x of e.elems) store(`e:${typeKey(e.type)}`, x);
+            return;
+          case "recordLit":
+            if (e.type.kind === "record")
+              for (const f of e.fields) store(`s:${e.type.shapeId}\0${f.name}`, f.value);
+            return;
+          case "mapNew":
+            for (const p of e.seed ?? []) {
+              store(`mk:${typeKey(e.type)}`, p.key);
+              store(`mv:${typeKey(e.type)}`, p.value);
+            }
+            return;
+          case "closure": {
+            const lifted = c.functions.get(e.fnName);
+            e.captures.forEach((id, i) => {
+              const inner = lifted?.captures?.[i];
+              const outer = this.localSlot(fn, id);
+              if (!inner) return;
+              const innerSlot = `l:${lifted!.name}\0${inner.localId}`;
+              if (!this.mayHold.has(innerSlot) && hasSlot(outer)) {
+                this.mayHold.add(innerSlot);
+                this.via.set(innerSlot, `captured at ${c.where(e.loc)}`);
+                onAdded(innerSlot);
+              }
+            });
+            return;
+          }
+          // A typed array's own operations read it, write it, or make a
+          // view of it (derivedExpr); none hands it to unchecked code.
+          case "bytesIntrinsic":
+            if (!report) return;
+            if (BYTES_WRITES.has(e.method)) mutate(e.receiver, e.loc);
+            // `source.copy(target, …)` writes its target.
+            if (e.method === "copy" && e.args[0] !== undefined) mutate(e.args[0], e.loc);
+            return;
+          case "bytesNew":
+            return;
+          case "libCall":
+            if (!report || isBufferView(e.fn)) return;
+            if (!LIB_READS.test(e.fn) && !ALWAYS_THROW_LIB_FNS.has(e.fn))
+              for (const a of e.args) escape(a, a.loc, `the library call ${e.fn}`);
+            return;
+          case "callValue":
+            if (!report) return;
+            for (const a of e.args) escape(a, a.loc, "a call through a function value");
+            if (e.receiver) escape(e.receiver, e.receiver.loc, "a call through a function value");
+            return;
+        }
+        if (!report) return;
+        if (PASS_THROUGH.has(e.kind) || OBSERVE.has(e.kind)) return;
+        if (e.kind === "fieldGet" || e.kind === "recordGet" || e.kind === "arrayGet") return;
+        // Any other parent: a derived child goes somewhere this pass does
+        // not follow (dynamic conversions, runtime helpers).
+        everyExprChild(
+          e,
+          (child) => {
+            if (derived(child)) escape(child, child.loc, describeSink(e));
+            return true;
+          },
+          () => true,
+        );
+      },
+    });
   }
 
   /** A copy of a container whose elements may be immutable: the copy's
@@ -3636,10 +4013,12 @@ class ImmutableContracts {
     result: IrType,
     receiverDerived: boolean,
     loc: SrcLoc,
+    hasSlot: (slot: string) => boolean,
+    onAdded: (slot: string) => void,
   ): void {
     const rk = typeKey(receiver.type);
     const sources = [`e:${rk}`, `mk:${rk}`, `mv:${rk}`, `se:${rk}`];
-    if (!receiverDerived && !sources.some((slot) => this.mayHold.has(slot))) return;
+    if (!receiverDerived && !sources.some((slot) => hasSlot(slot))) return;
     const key = typeKey(result);
     let at: string | null = null;
     for (const slot of [`e:${key}`, `se:${key}`, `mk:${key}`, `mv:${key}`])
@@ -3647,6 +4026,7 @@ class ImmutableContracts {
         this.mayHold.add(slot);
         at ??= `copied at ${this.c.where(loc)}`;
         this.via.set(slot, at);
+        onAdded(slot);
       }
   }
 
@@ -3702,36 +4082,41 @@ class ImmutableContracts {
   }
 
   /** Whether `e` may evaluate to (part of) an Immutable value. */
-  private derivedExpr(fn: IrFunction, e: IrExpr, derived: (e: IrExpr) => boolean): boolean {
+  private derivedExpr(
+    fn: IrFunction,
+    e: IrExpr,
+    derived: (e: IrExpr) => boolean,
+    hasSlot: (slot: string) => boolean,
+  ): boolean {
     switch (e.kind) {
       case "varRef":
-        return this.mayHold.has(this.localSlot(fn, e.localId));
+        return hasSlot(this.localSlot(fn, e.localId));
       case "fieldGet": {
         const slot = this.fieldSlot(e.className, e.field);
-        return (slot !== null && this.mayHold.has(slot)) || derived(e.obj);
+        return (slot !== null && hasSlot(slot)) || derived(e.obj);
       }
       case "recordGet":
         return (
-          this.mayHold.has(
+          hasSlot(
             `s:${e.obj.type.kind === "record" ? e.obj.type.shapeId : ""}\0${e.field}`,
           ) || derived(e.obj)
         );
       case "arrayGet":
         return (
-          this.mayHold.has(`e:${typeKey(e.arr.type)}`) ||
+          hasSlot(`e:${typeKey(e.arr.type)}`) ||
           immutableElement(e.arr.type, derived(e.arr))
         );
       case "mapIntrinsic":
         return (
           MAP_ELEMENT_READS.has(e.method) &&
-          (this.mayHold.has(`mv:${typeKey(e.receiver.type)}`) ||
-            this.mayHold.has(`mk:${typeKey(e.receiver.type)}`) ||
+          (hasSlot(`mv:${typeKey(e.receiver.type)}`) ||
+            hasSlot(`mk:${typeKey(e.receiver.type)}`) ||
             derived(e.receiver))
         );
       case "setIntrinsic":
         return (
           SET_ELEMENT_READS.has(e.method) &&
-          (this.mayHold.has(`se:${typeKey(e.receiver.type)}`) || derived(e.receiver))
+          (hasSlot(`se:${typeKey(e.receiver.type)}`) || derived(e.receiver))
         );
       case "call": {
         // The checked element read `%arr.idxOr.<elem>` is one helper shared by
@@ -3741,14 +4126,14 @@ class ImmutableContracts {
         const arg = e.args[0];
         if (arg !== undefined && e.callee.startsWith("%arr.idxOr."))
           return (
-            this.mayHold.has(`e:${typeKey(arg.type)}`) || immutableElement(arg.type, derived(arg))
+            hasSlot(`e:${typeKey(arg.type)}`) || immutableElement(arg.type, derived(arg))
           );
-        return this.mayHold.has(`r:${e.callee}`);
+        return hasSlot(`r:${e.callee}`);
       }
       case "virtualCall":
         return this.c
           .dispatchTargets(e.className, e.method)
-          .some((impl) => this.mayHold.has(`r:${impl}`));
+          .some((impl) => hasSlot(`r:${impl}`));
       case "ternary":
         return derived(e.then) || derived(e.else_);
       case "logical":

@@ -288,7 +288,12 @@ import { type RecordEntryFusion } from "./record-entry-fusion.js";
 import { emitBorrowedFieldSequence, guardedValue } from "./borrowed-receivers.js";
 import { emitBorrowedInput, emitBorrowedInputs } from "./borrowed-inputs.js";
 import { findWalkBorrows, type WalkBorrowHost } from "./walk-borrows.js";
-import { eachNodeOfKinds, IrNodeIndex, type IrNodeKind } from "../../ir/node-index.js";
+import {
+  eachNodeOfKinds,
+  IrNodeIndex,
+  nodeIndexFor,
+  type IrNodeKind,
+} from "../../ir/node-index.js";
 import { lastUseRead, returnMoveReads } from "./local-extents.js";
 import { findReboundParameters } from "./rebound-parameters.js";
 import { ReferenceEffects } from "./reference-effects.js";
@@ -986,7 +991,7 @@ function revisedAnalysis(analysis: Int32SlotAnalysis, mod: IrModule): Int32SlotA
     nodeIndex,
     initializerBindings,
     dynamicStores,
-    exposed: undefined,
+    exposed: analysis.exposed,
     slots: analysis.slots,
   };
 }
@@ -1038,7 +1043,17 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   // dead tables (for example, tables only referenced from eliminated branches)
   // neither build init loops nor emit static data.
   const unshared = unshareNodes(input);
-  const pruned = options.debugSources !== undefined ? unshared : pruneUnreadPureGlobals(unshared);
+  const unsharedNodes = options.debugSources !== undefined ? undefined : nodeIndexFor(unshared);
+  const pruned =
+    options.debugSources !== undefined
+      ? unshared
+      : pruneUnreadPureGlobals(unshared, unsharedNodes);
+  const prunedInputNodes =
+    unsharedNodes === undefined
+      ? undefined
+      : pruned === unshared
+        ? unsharedNodes
+        : new IrNodeIndex(pruned, unsharedNodes);
   // Large literals build their rows in loops first: every later pass and
   // the emitter then see the loop, not thousands of row expressions.
   const rolled = rollLiteralTables(pruned);
@@ -1091,7 +1106,10 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   // A read of a module constant is its literal before the initializers are
   // deferred: a function that reads only such constants of a deferred
   // module names none of its globals, so it gets no guard.
-  const rolledNodes = new IrNodeIndex(rolled);
+  const rolledNodes =
+    prunedInputNodes !== undefined && rolled === pruned
+      ? prunedInputNodes
+      : new IrNodeIndex(rolled, prunedInputNodes);
   const folded = foldConstantGlobals(rolled, rolledNodes);
   const foldedNodes = folded === rolled ? rolledNodes : new IrNodeIndex(folded, rolledNodes);
   // Module initializers that only compute run at the first use of what
@@ -1101,7 +1119,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   // before the initializer passes see it. Library-style kept-export /
   // export-init objects run all module initializers eagerly inside
   // `exportInit` so steady exports never pay lazy-init guards.
-  const prunedMod = dropUnusedModuleInitializers(folded);
+  const prunedMod = dropUnusedModuleInitializers(folded, foldedNodes);
   const prunedNodes = prunedMod === folded ? foldedNodes : new IrNodeIndex(prunedMod, foldedNodes);
   const mod =
     options.keepExports === true ||
@@ -1116,6 +1134,30 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   const nodes = mod === prunedMod ? prunedNodes : new IrNodeIndex(mod, prunedNodes);
   rounds.nodes = nodes;
   let inlineArraysPlan: InlineArrayPlan | undefined;
+  const beforeFreeze = holdCharLocalsAsUnits(
+    dropUnwrittenPropertyBags(
+      dropUnreadObjectKeys(
+        lowerByteSearches(
+          encodeHexAppendLoops(
+            runPairedWhileLoopsAsFor(shareDataViewWindows(mod, nodes), nodes, provenBytesGets),
+            nodes,
+          ),
+          facts,
+          nodes,
+        ),
+        nodes,
+      ),
+      nodes,
+    ),
+    nodes,
+  );
+  const afterFreeze = freezeInitOnlyGlobals(beforeFreeze, nodes);
+  const afterCaptures = copyStableCaptures(
+    resolveSelfCaptures(hoistFinalFieldReads(afterFreeze, nodes), nodes),
+    nodes,
+  );
+  const afterSecondFold =
+    afterFreeze === beforeFreeze ? afterCaptures : foldConstantGlobals(afterCaptures, nodes);
   const passed = versionUnionArmLoops(
     versionParameters(
       addRecordResultEntries(
@@ -1133,45 +1175,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                               options,
                               inlineExpressionFunctions(
                                 dropUnusedClassFields(
-                                  dropUnusedConstantGlobals(
-                                    foldConstantGlobals(
-                                      copyStableCaptures(
-                                        resolveSelfCaptures(
-                                          hoistFinalFieldReads(
-                                            freezeInitOnlyGlobals(
-                                              holdCharLocalsAsUnits(
-                                                dropUnwrittenPropertyBags(
-                                                  dropUnreadObjectKeys(
-                                                    lowerByteSearches(
-                                                      encodeHexAppendLoops(
-                                                        runPairedWhileLoopsAsFor(
-                                                          shareDataViewWindows(mod, nodes),
-                                                          nodes,
-                                                          provenBytesGets,
-                                                        ),
-                                                        nodes,
-                                                      ),
-                                                      facts,
-                                                      nodes,
-                                                    ),
-                                                    nodes,
-                                                  ),
-                                                  nodes,
-                                                ),
-                                                nodes,
-                                              ),
-                                              nodes,
-                                            ),
-                                            nodes,
-                                          ),
-                                          nodes,
-                                        ),
-                                        nodes,
-                                      ),
-                                      nodes,
-                                    ),
-                                    nodes,
-                                  ),
+                                  dropUnusedConstantGlobals(afterSecondFold, nodes),
                                   nodes,
                                 ),
                                 nodes,
@@ -1202,6 +1206,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
               mangleFunction,
               nodes,
             ),
+            nodes,
           ),
           nodes,
         ),
@@ -3195,8 +3200,8 @@ export class LlEmitter {
             );
           })()
         : null);
-    this.constantNumericTables = findConstantNumericTables(mod);
-    this.staticArrayTables = findStaticArrayTables(mod);
+    this.constantNumericTables = findConstantNumericTables(mod, this.nodeIndex);
+    this.staticArrayTables = findStaticArrayTables(mod, this.nodeIndex);
     this.untypedIntegrity = mod.untypedIntegrity === true;
     this.sloppyDynWrites = new Set(mod.sloppyDynWrites ?? []);
     this.sloppyArrayWrites = new Set(mod.sloppyArrayWrites ?? []);
@@ -3206,7 +3211,7 @@ export class LlEmitter {
       !dynamicStores.all &&
       dynamicStores.names.size === 0;
     this.foreignElementKeys = new Set(mod.foreignElementKeys ?? []);
-    this.retargetedElements = findRetargetedElements(mod);
+    this.retargetedElements = findRetargetedElements(mod, this.nodeIndex);
     const int32AbisMap =
       this.debug === null
         ? findInt32Abis(mod, this.int32Slots, this.nodeIndex)
@@ -3390,7 +3395,7 @@ export class LlEmitter {
         : new Set();
     this.workerEntryPolls = mt.workerEntryPolls ?? null;
     this.stackChecks = mt.stackChecks ?? null;
-    this.loopInlining = findLoopCallees(mod);
+    this.loopInlining = findLoopCallees(mod, this.nodeIndex);
     // A stackless call's eager prefix borrows its caller's stack; the
     // runtime moves deep prefix nests to a fresh stack using the guard,
     // which Windows lacks.
@@ -3407,6 +3412,7 @@ export class LlEmitter {
           this.positionedFrames ? null : this.stackChecks,
           this.publishedTypes,
           this.mayThrow,
+          this.nodeIndex,
         )
       : new Set();
     // One field-mutability answer serves immutable fields and traced shapes.
@@ -3473,7 +3479,7 @@ export class LlEmitter {
       (options.debugSources === undefined && inlineArraysApply(mod, options)
         ? planInlineArrays(mod, programLifetimeClassOf(mod), this.nodeIndex)
         : NO_INLINE_ARRAYS);
-    this.prototypeOverrideShapes = prototypeShapeIds(mod);
+    this.prototypeOverrideShapes = prototypeShapeIds(mod, this.nodeIndex);
     this.forcedCyclicArrayKinds = expandedForcedArrayKinds(mod.prototypeOverrideArrayKinds);
     const traced = computeTraced(
       mod,
@@ -3568,7 +3574,7 @@ export class LlEmitter {
       this.lendingFacts = {
         strings,
         records: findLentRecordFields(this.fnByName, this.callLifetimes, strings),
-        producers: findRecordFieldProducers(this.fnByName),
+        producers: findRecordFieldProducers(this.fnByName, this.nodeIndex),
       };
     }
     this.constantCallbacks = findConstantCallbacks(mod, this.callLifetimes, this.nodeIndex);

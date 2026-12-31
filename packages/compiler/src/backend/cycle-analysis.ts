@@ -11,7 +11,7 @@ import {
   STRING,
   VOID,
 } from "../ir/ir.js";
-import { everyModuleNode } from "../ir/traverse.js";
+import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "../ir/node-index.js";
 import { type CycleMutability, computeCycleMutability, fieldKey } from "./cycle-mutability.js";
 import { weakKeyUnits } from "./weak-keys.js";
 
@@ -45,7 +45,12 @@ import { weakKeyUnits } from "./weak-keys.js";
  * must be traced for the collector to walk the edge and reclaim a prototype
  * whose closure captures the receiver; the emitter adds these shapes to the
  * traced set and emits the slot (llvm/shapes.ts recordPrototypeIndex). */
-export function prototypeOverrides(mod: IrModule): {
+const PROTO_OVERRIDE_KINDS: readonly IrNodeKind[] = ["libCall"];
+
+export function prototypeOverrides(
+  mod: IrModule,
+  nodes?: IrNodeIndex,
+): {
   shapes: Set<string>;
   arrays: boolean;
   /** Some call's receiver is held as a checked-dynamic (or union) value: any
@@ -55,14 +60,9 @@ export function prototypeOverrides(mod: IrModule): {
   const shapes = new Set<string>();
   let arrays = false;
   let allRecords = false;
-  // One walk of the module's executable nodes (ir/traverse.ts), not a
-  // reflection over every object the module reaches. The compiler's own
-  // module holds more objects than a Set can — V8 refuses the 16,777,216th
-  // entry, which is where the compiler's self-compile failed — and most of
-  // them (source text, locations, the node index, the type tables) can hold
-  // no call at all. This walk visits each expression once and keeps nothing.
-  everyModuleNode(mod, {
-    expr: (node) => {
+  const scan = nodes?.scan(PROTO_OVERRIDE_KINDS);
+  for (const fn of mod.functions) {
+    eachNodeOfKinds(fn, scan, (node) => {
       if (node.kind === "libCall" && node.fn === "dyn.setPrototype") {
         const receiver = node.args[0] as
           | { kind?: unknown; type?: IrType; value?: { type?: IrType } }
@@ -73,19 +73,16 @@ export function prototypeOverrides(mod: IrModule): {
         else if (type === undefined || type.kind === "dyn" || type.kind === "union")
           allRecords = true;
       }
-      return true;
-    },
-    stmt: () => true,
-    type: () => true,
-  });
+    });
+  }
   return { shapes, arrays, allRecords };
 }
 
 /** The record shapes that carry the hidden prototype slot: the ones a call
  * names, plus every shape when a checked-dynamic receiver can hold any of
  * them at run time. */
-export function prototypeShapeIds(mod: IrModule): Set<string> {
-  const override = prototypeOverrides(mod);
+export function prototypeShapeIds(mod: IrModule, nodes?: IrNodeIndex): Set<string> {
+  const override = prototypeOverrides(mod, nodes);
   return override.allRecords
     ? new Set([...override.shapes, ...(mod.records ?? []).map((shape) => shape.id)])
     : override.shapes;

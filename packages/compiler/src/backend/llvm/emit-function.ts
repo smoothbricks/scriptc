@@ -730,7 +730,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     emitter.nodeIndex,
   );
   emitter.scalarStringSlices =
-    emitter.debug === null ? findScalarStringSlices(fn, emitter.callLifetimes) : new Map();
+    emitter.debug === null
+      ? findScalarStringSlices(fn, emitter.callLifetimes, emitter.nodeIndex)
+      : new Map();
   emitter.scratchStringSlices =
     emitter.debug === null
       ? findScratchStringSlices(
@@ -738,6 +740,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
           emitter.callLifetimes,
           emitter.scalarStringSlices,
           emitter.lendingFacts,
+          emitter.nodeIndex,
         )
       : new Set();
   emitter.mapReadLifetimes = findMapReadLifetimes(

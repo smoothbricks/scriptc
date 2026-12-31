@@ -173,7 +173,9 @@ interface Replacement {
  * and literal fields retain source evaluation order. A labeled block models
  * return, including returns inside loops, without changing caller control
  * flow. Unknown uses and non-scalar producer locals keep the heap path. */
-export function scalarizeNumericRecords(mod: IrModule): IrModule {
+const SCALAR_CALL_KINDS: readonly IrNodeKind[] = ["call"];
+
+export function scalarizeNumericRecords(mod: IrModule, nodes?: IrNodeIndex): IrModule {
   const shapes = new Map((mod.records ?? []).map((s) => [s.id, s]));
   const producers = new Map<string, Producer>();
   for (const fn of mod.functions) {
@@ -181,6 +183,7 @@ export function scalarizeNumericRecords(mod: IrModule): IrModule {
     if (p) producers.set(fn.name, p);
   }
   if (producers.size === 0) return mod;
+  const callScan = nodes?.scan(SCALAR_CALL_KINDS);
   let changed = false;
   // Every function's fresh names must avoid the program's globals, but the
   // globals are the same for all of them: a shared set keeps a fresh name
@@ -188,6 +191,8 @@ export function scalarizeNumericRecords(mod: IrModule): IrModule {
   const globalIds = new Set((mod.globals ?? []).map((g) => g.id));
   const functions = mod.functions.map((fn): IrFunction => {
     if (fn.async || fn.generator) return fn;
+    if (lacksNode(fn, callScan, (node) => node.kind === "call" && producers.has(node.callee)))
+      return fn;
     const locals = new Map(fn.locals.map((l) => [l.id, l]));
     const used = new Set(locals.keys());
     collectLabels(fn.body, used);

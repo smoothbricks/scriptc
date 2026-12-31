@@ -455,6 +455,31 @@ const CAPTURE_FREE_STMTS: ReadonlySet<IrStmt["kind"]> = new Set([
   "bytesSet",
 ]);
 
+const CAPTURE_FREE_ALL_KINDS: ReadonlySet<string> = new Set([
+  ...CAPTURE_FREE_EXPRS,
+  ...CAPTURE_FREE_STMTS,
+]);
+
+const CAPTURE_FREE_CHECK_KINDS: readonly IrNodeKind[] = [
+  "varRef",
+  "incDec",
+  "assignExpr",
+  "bin",
+  "unary",
+  "libCall",
+  "bytesIntrinsic",
+  "intrinsic",
+  "arrIntrinsic",
+  "call",
+  "new",
+  "virtualCall",
+  "assign",
+  "fieldSet",
+  "recordSet",
+  "arraySet",
+  "bytesSet",
+];
+
 /** Functions whose frame no stack capture can ever include: a capture runs
  * where an Error is created (by the program or by a throwing runtime
  * operation), and these functions only perform operations from a fixed
@@ -469,6 +494,7 @@ export function captureFreeFunctions(
   stackChecks: ReadonlySet<string> | null,
   published: PublishedTypes | null,
   mayThrow?: ReadonlySet<string>,
+  nodes?: IrNodeIndex,
 ): Set<string> {
   const free = new Set<string>();
   if (mod.workers === true) return free;
@@ -482,16 +508,20 @@ export function captureFreeFunctions(
     }
   }
   const tdzGlobals = new Set((mod.globals ?? []).filter((g) => g.tdz).map((g) => g.id));
+  const disallowedScan = nodes?.scanExcept(CAPTURE_FREE_ALL_KINDS);
+  const checkScan = nodes?.scan(CAPTURE_FREE_CHECK_KINDS);
   const callees = new Map<string, string[]>();
   for (const fn of mod.functions) {
     if (fn.async === true || fn.generator !== undefined || stackChecks?.has(fn.name)) continue;
+    const indexed = nodes !== undefined && nodes.nodeCount(fn) !== undefined;
+    if (indexed && !nodes.lacksKinds(fn, disallowedScan!)) continue;
     // Remember CAPTURE_FREE_STMTS excludes tryCatch, so when !mayThrow.has(fn.name),
     // no operation in this body can throw (not even caught).
     const fnNoThrow = mayThrow !== undefined && !mayThrow.has(fn.name);
     const tdz = new Set([...tdzGlobals, ...fn.locals.filter((l) => l.tdz).map((l) => l.id)]);
     const calls: string[] = [];
     const bigint = (e: IrExpr): boolean => e.type.kind === "bigint";
-    const expr = (e: IrExpr): boolean => {
+    const checkExpr = (e: IrExpr): boolean => {
       if (!CAPTURE_FREE_EXPRS.has(e.kind)) return false;
       switch (e.kind) {
         case "varRef":
@@ -566,15 +596,29 @@ export function captureFreeFunctions(
           break;
         }
       }
-      return everyExprChild(e, expr, stmt);
+      return true;
     };
-    const stmt = (s: IrStmt): boolean => {
+    const checkStmt = (s: IrStmt): boolean => {
       if (!CAPTURE_FREE_STMTS.has(s.kind)) return false;
       if (s.kind === "assign" && tdz.has(s.localId)) return false;
       if (published !== null && writesPublished(published, s)) return false;
-      return everyStmtChild(s, expr, stmt);
+      return true;
     };
-    if (fn.body.every(stmt)) callees.set(fn.name, calls);
+    if (indexed) {
+      let ok = true;
+      eachNodeOfKinds(fn, checkScan, (node, isStmt) => {
+        if (!(isStmt ? checkStmt(node as IrStmt) : checkExpr(node as IrExpr))) {
+          ok = false;
+          return false;
+        }
+        return true;
+      });
+      if (ok) callees.set(fn.name, calls);
+    } else {
+      const expr = (e: IrExpr): boolean => checkExpr(e) && everyExprChild(e, expr, stmt);
+      const stmt = (s: IrStmt): boolean => checkStmt(s) && everyStmtChild(s, expr, stmt);
+      if (fn.body.every(stmt)) callees.set(fn.name, calls);
+    }
   }
   // Drop candidates that call a function outside the set until none do.
   for (const name of callees.keys()) free.add(name);

@@ -1,6 +1,13 @@
 import type { IrExpr, IrStmt, IrModule } from "./ir.js";
-
+import { lacksNode, LOCAL_BINDING_KINDS, type IrNodeIndex, type IrNodeKind } from "./node-index.js";
 import { everyExprChild, everyStmtChild } from "./traverse.js";
+
+const NUMERIC_TABLE_SCAN_KINDS: readonly IrNodeKind[] = [
+  "varRef",
+  "closure",
+  "classRef",
+  ...LOCAL_BINDING_KINDS,
+];
 
 export interface ConstantNumericTable {
   symbol: string;
@@ -42,6 +49,7 @@ function scanNumericTables(
   mod: IrModule,
   maxElements: number,
   readers: boolean,
+  nodes?: IrNodeIndex,
 ): Map<string, ScannedTable> {
   const candidates = new Map<
     string,
@@ -174,7 +182,18 @@ function scanNumericTables(
     }
     return everyStmtChild(node, expr, stmt);
   }
-  for (const fn of mod.functions) fn.body.every(stmt);
+  const scan = nodes?.scan(NUMERIC_TABLE_SCAN_KINDS);
+  const touchesCandidate = (node: IrExpr | IrStmt): boolean => {
+    if (node.kind === "closure" || node.kind === "classRef") {
+      for (const id of node.captures ?? []) if (candidates.has(id)) return true;
+      return false;
+    }
+    return "localId" in node && typeof node.localId === "string" && candidates.has(node.localId);
+  };
+  for (const fn of mod.functions) {
+    if (lacksNode(fn, scan, touchesCandidate)) continue;
+    fn.body.every(stmt);
+  }
   const tables = new Map<string, ScannedTable>();
   for (const [id, candidate] of candidates) {
     if (
@@ -201,9 +220,10 @@ function scanNumericTables(
  * observable early. No IR or runtime representation changes are needed. */
 export function findConstantNumericTables(
   mod: IrModule,
+  nodes?: IrNodeIndex,
 ): ReadonlyMap<string, ConstantNumericTable> {
   const tables = new Map<string, ConstantNumericTable>();
-  for (const [id, table] of scanNumericTables(mod, MAX_TABLE_ELEMENTS, false)) {
+  for (const [id, table] of scanNumericTables(mod, MAX_TABLE_ELEMENTS, false, nodes)) {
     tables.set(id, { symbol: `sc_const_numbers_${tables.size}`, values: table.values });
   }
   return tables;
@@ -215,9 +235,9 @@ export function findConstantNumericTables(
  * rely on the scan above having proved that nothing writes the table. Only
  * literals too large for an array's inline slots qualify: smaller ones are
  * built in place from registers. */
-export function findStaticArrayTables(mod: IrModule): ReadonlySet<IrExpr> {
+export function findStaticArrayTables(mod: IrModule, nodes?: IrNodeIndex): ReadonlySet<IrExpr> {
   const tables = new Set<IrExpr>();
-  for (const table of scanNumericTables(mod, Number.POSITIVE_INFINITY, true).values())
+  for (const table of scanNumericTables(mod, Number.POSITIVE_INFINITY, true, nodes).values())
     if (table.values.length >= MIN_STATIC_ELEMENTS) tables.add(table.node);
   return tables;
 }

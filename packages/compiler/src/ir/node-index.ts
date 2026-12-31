@@ -497,3 +497,20 @@ export function lacksNode(
   });
   return recorded && !found;
 }
+
+const cachedNodeIndexes = new WeakMap<IrModule, IrNodeIndex>();
+
+/** Returns a cached `IrNodeIndex` for `mod`, building and caching it on first
+ * request. Safe when `mod`'s function bodies are not mutated in place. */
+export function nodeIndexFor(mod: IrModule, previous?: IrNodeIndex): IrNodeIndex {
+  const existing = cachedNodeIndexes.get(mod);
+  if (existing !== undefined) return existing;
+  const built = new IrNodeIndex(mod, previous);
+  cachedNodeIndexes.set(mod, built);
+  return built;
+}
+
+/** Drops any cached `IrNodeIndex` for `mod` after an in-place body mutation. */
+export function invalidateNodeIndex(mod: IrModule): void {
+  cachedNodeIndexes.delete(mod);
+}

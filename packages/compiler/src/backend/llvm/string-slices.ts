@@ -5,7 +5,17 @@ import {
   type IrStrIntrinsicMethod,
 } from "../../ir/ir.js";
 import type { IrLibFn } from "../../ir/builtin-signatures.js";
-import { everyExprChild, everyStmtChild, everyStmtList } from "../../ir/traverse.js";
+import {
+  eachNodeOfKinds,
+  lacksKinds,
+  type IrNodeIndex,
+  type IrNodeKind,
+} from "../../ir/node-index.js";
+import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
+
+const STR_INTRINSIC_KINDS: readonly IrNodeKind[] = ["strIntrinsic"];
+const VAR_DECL_KINDS: readonly IrNodeKind[] = ["varDecl"];
+const PRODUCER_READ_KINDS: readonly IrNodeKind[] = ["varRef", "closure", "classRef"];
 import { F64_INF, f64Lit, sizeToDouble } from "./common.js";
 import type { CallLifetimes } from "./call-lifetimes.js";
 import type { LlValue, LlvmEmitterContext } from "./expr-context.js";
@@ -26,22 +36,21 @@ function isSlice(value: IrExpr): value is Slice {
 export function findScalarStringSlices(
   fn: IrFunction,
   lifetimes: CallLifetimes,
+  nodes?: IrNodeIndex,
 ): Map<string, Slice> {
   const slices = new Map<string, Slice>();
   if (fn.async || fn.generator) return slices;
+  if (lacksKinds(fn, nodes?.scan(STR_INTRINSIC_KINDS))) return slices;
   const bindings = lifetimes.bindings.get(fn.name);
-  everyStmtList(fn.body, {
-    expr: () => true,
-    stmt: (stmt) => {
-      if (
-        stmt.kind === "varDecl" &&
-        bindings?.has(stmt.localId) &&
-        stmt.init?.kind === "strIntrinsic" &&
-        (stmt.init.method === "slice" || stmt.init.method === "substring")
-      )
-        slices.set(stmt.localId, stmt.init);
-      return true;
-    },
+  if (bindings === undefined || bindings.size === 0) return slices;
+  eachNodeOfKinds(fn, nodes?.scan(VAR_DECL_KINDS), (stmt) => {
+    if (
+      stmt.kind === "varDecl" &&
+      bindings.has(stmt.localId) &&
+      stmt.init?.kind === "strIntrinsic" &&
+      (stmt.init.method === "slice" || stmt.init.method === "substring")
+    )
+      slices.set(stmt.localId, stmt.init);
   });
   if (slices.size === 0) return slices;
   const invalid = new Set<string>();
@@ -507,23 +516,21 @@ export function findLentStringParameters(
  * then holds those arguments, and nothing else does. */
 export function findRecordFieldProducers(
   functions: ReadonlyMap<string, IrFunction>,
+  nodes?: IrNodeIndex,
 ): Map<string, Map<number, string>> {
   const producers = new Map<string, Map<number, string>>();
+  const scan = nodes?.scan(PRODUCER_READ_KINDS);
   for (const fn of functions.values()) {
     if (fn.async || fn.generator || fn.body.length !== 1) continue;
     const only = fn.body[0]!;
     if (only.kind !== "return" || only.value?.kind !== "recordLit") continue;
     const literal = only.value;
     const reads = new Map<string, number>();
-    everyStmtList(fn.body, {
-      expr: (value) => {
-        if (value.kind === "varRef") reads.set(value.localId, (reads.get(value.localId) ?? 0) + 1);
-        // A closure or class that captures a parameter keeps it too.
-        if (value.kind === "closure" || value.kind === "classRef")
-          for (const id of value.captures ?? []) reads.set(id, (reads.get(id) ?? 0) + 1);
-        return true;
-      },
-      stmt: () => true,
+    eachNodeOfKinds(fn, scan, (value) => {
+      if (value.kind === "varRef") reads.set(value.localId, (reads.get(value.localId) ?? 0) + 1);
+      // A closure or class that captures a parameter keeps it too.
+      if (value.kind === "closure" || value.kind === "classRef")
+        for (const id of value.captures ?? []) reads.set(id, (reads.get(id) ?? 0) + 1);
     });
     const fields = new Map<number, string>();
     fn.params.forEach((param, index) => {
@@ -617,31 +624,28 @@ function findRecordContainers(
   bindings: ReadonlySet<string> | undefined,
   slices: ReadonlySet<string>,
   producers: RecordFieldProducers,
+  nodes?: IrNodeIndex,
 ): Map<string, RecordContainer> {
   const containers = new Map<string, RecordContainer>();
-  everyStmtList(fn.body, {
-    expr: () => true,
-    stmt: (stmt) => {
-      if (stmt.kind !== "varDecl" || stmt.init === null || !bindings?.has(stmt.localId))
-        return true;
-      if (stmt.init.type.kind !== "record") return true;
-      const stored = new Map<IrExpr, { field: string; slice: string }>();
-      const init = stmt.init;
-      if (init.kind === "recordLit") {
-        for (const field of init.fields)
-          if (!field.overflow && field.value.kind === "varRef" && slices.has(field.value.localId))
-            stored.set(field.value, { field: field.name, slice: field.value.localId });
-      } else if (init.kind === "call") {
-        const fields = producers.get(init.callee);
-        init.args.forEach((arg, index) => {
-          const field = fields?.get(index);
-          if (field !== undefined && arg.kind === "varRef" && slices.has(arg.localId))
-            stored.set(arg, { field, slice: arg.localId });
-        });
-      }
-      if (stored.size > 0) containers.set(stmt.localId, { stored });
-      return true;
-    },
+  if (slices.size === 0 || bindings === undefined || bindings.size === 0) return containers;
+  eachNodeOfKinds(fn, nodes?.scan(VAR_DECL_KINDS), (stmt) => {
+    if (stmt.kind !== "varDecl" || stmt.init === null || !bindings.has(stmt.localId)) return;
+    if (stmt.init.type.kind !== "record") return;
+    const stored = new Map<IrExpr, { field: string; slice: string }>();
+    const init = stmt.init;
+    if (init.kind === "recordLit") {
+      for (const field of init.fields)
+        if (!field.overflow && field.value.kind === "varRef" && slices.has(field.value.localId))
+          stored.set(field.value, { field: field.name, slice: field.value.localId });
+    } else if (init.kind === "call") {
+      const fields = producers.get(init.callee);
+      init.args.forEach((arg, index) => {
+        const field = fields?.get(index);
+        if (field !== undefined && arg.kind === "varRef" && slices.has(arg.localId))
+          stored.set(arg, { field, slice: arg.localId });
+      });
+    }
+    if (stored.size > 0) containers.set(stmt.localId, { stored });
   });
   return containers;
 }
@@ -666,25 +670,31 @@ export function findScratchStringSlices(
   lifetimes: CallLifetimes,
   scalar: ReadonlyMap<string, Slice>,
   facts: LendingFacts = NO_LENDING_FACTS,
+  nodes?: IrNodeIndex,
 ): Set<IrExpr> {
   if (fn.async || fn.generator) return new Set();
+  if (lacksKinds(fn, nodes?.scan(STR_INTRINSIC_KINDS))) return new Set();
   const bindings = lifetimes.bindings.get(fn.name);
   const locals = new Map<string, Slice>();
-  everyStmtList(fn.body, {
-    expr: () => true,
-    stmt: (stmt) => {
+  if (bindings !== undefined && bindings.size > 0) {
+    eachNodeOfKinds(fn, nodes?.scan(VAR_DECL_KINDS), (stmt) => {
       if (
         stmt.kind === "varDecl" &&
-        bindings?.has(stmt.localId) &&
+        bindings.has(stmt.localId) &&
         !scalar.has(stmt.localId) &&
         stmt.init !== null &&
         isSlice(stmt.init)
       )
         locals.set(stmt.localId, stmt.init);
-      return true;
-    },
-  });
-  const containers = findRecordContainers(fn, bindings, new Set(locals.keys()), facts.producers);
+    });
+  }
+  const containers = findRecordContainers(
+    fn,
+    bindings,
+    new Set(locals.keys()),
+    facts.producers,
+    nodes,
+  );
   const scan = scanLending(
     fn,
     new Set(locals.keys()),

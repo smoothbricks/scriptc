@@ -64,6 +64,7 @@ import { moduleLibAsyncSurface, moduleLibNondeterministicSurface } from "./ir-po
 import { everyModuleNode } from "../ir/traverse.js";
 import { validateModule } from "../ir/validate.js";
 import { checkContracts, type ProofCheckOptions } from "../contracts/check.js";
+import { invalidateNodeIndex } from "../ir/node-index.js";
 
 /** The facts a library build checks and lowers with. */
 export function libraryProofOptions(options: CompileLibraryOptions): ProofCheckOptions | undefined {
@@ -773,7 +774,7 @@ export function prepareLibrary(
     fe.dispose();
     frontendDisposed();
   }
-  const mod = lowered.module!;
+  let mod = lowered.module!;
   timing("frontend-dispose");
 
   const fail = (diagnostics: ScrDiagnostic[]): CompileFailure => ({
@@ -861,6 +862,7 @@ export function prepareLibrary(
     const checked = checkContracts(mod, lowered.contracts, sourceTexts, proofs);
     timing("contracts");
     if (checked.diagnostics.length > 0) return fail(checked.diagnostics);
+    mod = checked.module;
     if (checked.contracts) mod.contracts = checked.contracts;
     contractWarnings = checked.warnings;
   }
@@ -879,6 +881,7 @@ export function prepareLibrary(
       ]);
     }
     fenceSpeculativeWasiFunctions(mod);
+    invalidateNodeIndex(mod);
     const unavailable = moduleWasiUnavailableSurface(mod);
     if (unavailable !== null)
       return fail([targetRefusalDiag(wasiTargetName(), unavailable.surface, unavailable.loc)]);
@@ -907,7 +910,7 @@ export function prepareLibrary(
       profile.profileBytes,
       modules,
     );
-    mod.lib.identity = {
+    resolved.lib.identity = {
       buildIdSymbol: profile.sidecar.buildIdSymbol,
       abiVersionSymbol: profile.sidecar.abiVersionSymbol,
       buildId,

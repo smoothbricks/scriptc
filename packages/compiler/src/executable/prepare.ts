@@ -861,6 +861,7 @@ function prepareRound(
       });
       timing("contracts");
       if (checked.diagnostics.length > 0) return fail(checked.diagnostics);
+      lowered.module = checked.module;
       if (checked.contracts) lowered.module.contracts = checked.contracts;
       contractWarnings = checked.warnings;
     }

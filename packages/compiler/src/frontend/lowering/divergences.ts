@@ -47,11 +47,8 @@ interface IdentityUse {
 }
 
 const KINDS_DIVERGENCE = new Set<ts.SyntaxKind>([
-  ts.SyntaxKind.FunctionDeclaration,
-  ts.SyntaxKind.MethodDeclaration,
   ts.SyntaxKind.CallExpression,
   ts.SyntaxKind.ForInStatement,
-  ts.SyntaxKind.ObjectLiteralExpression,
   ts.SyntaxKind.AsExpression,
   ts.SyntaxKind.TypeAssertionExpression,
   ts.SyntaxKind.BinaryExpression,
@@ -63,6 +60,8 @@ const KINDS_DIVERGENCE_WITH_ISLANDS = new Set<ts.SyntaxKind>([
   ...KINDS_DIVERGENCE,
   ts.SyntaxKind.VariableDeclaration,
 ]);
+
+const KINDS_BINARY: ReadonlySet<ts.SyntaxKind> = new Set([ts.SyntaxKind.BinaryExpression]);
 
 export function scanDivergences(
   lowerer: Lowerer,
@@ -77,9 +76,7 @@ export function scanDivergences(
   const out: ScrDiagnostic[] = [];
   const checker = lowerer.checker;
   // ── pass 1: syntactic collection ────────────────────────────────────
-  const fnsByName = new Map<string, ts.FunctionLikeDeclaration[]>();
   const calls: ts.CallExpression[] = [];
-  const literals = new Set<ts.ObjectLiteralExpression>();
   const observers: ts.Expression[] = [];
   const casts: (ts.AsExpression | ts.TypeAssertion)[] = [];
   /** `const v: T = e`, collected only for a program that links Node islands. */
@@ -108,17 +105,6 @@ export function scanDivergences(
       type.expression.text === "Promise");
 
   const visit = (node: ts.Node): void => {
-    if (
-      (ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node)) &&
-      node.body !== undefined &&
-      node.name !== undefined &&
-      ts.isIdentifier(node.name) &&
-      node.parameters.nodes.length > 0
-    ) {
-      const list = fnsByName.get(node.name.text) ?? [];
-      list.push(node);
-      fnsByName.set(node.name.text, list);
-    }
     if (errorInterfaces && ts.isExpression(node)) {
       handedOn.push(node);
       if (ts.isNewExpression(node)) constructions.push(node);
@@ -156,9 +142,6 @@ export function scanDivergences(
     } else if (ts.isVariableDeclaration(node)) {
       if (islands && node.type !== undefined && node.initializer !== undefined)
         annotatedDecls.push(node);
-    } else if (ts.isObjectLiteralExpression(node)) {
-      if (node.properties.nodes.length >= 1 && node.properties.nodes.every(isPlainProperty))
-        literals.add(node);
     } else if (ts.isAsExpression(node) || ts.isTypeAssertion(node)) {
       casts.push(node);
     } else if (
@@ -193,11 +176,19 @@ export function scanDivergences(
   // const/let binding initialized with it in the same file. A type that
   // some other value of it is observed elsewhere is not evidence.
   if (observers.length > 0) {
-    const reported = new Set<ts.Node>();
+    const unwrapped: ts.Expression[] = [];
+    const observerIds: ts.Identifier[] = [];
     for (const expr of observers) {
       let inner: ts.Expression = expr;
       while (ts.isParenthesizedExpression(inner) || ts.isAsExpression(inner))
         inner = inner.expression;
+      unwrapped.push(inner);
+      if (ts.isIdentifier(inner)) observerIds.push(inner);
+    }
+    if (observerIds.length > 0) safely(() => checker.prefetchSymbolNodesExact(observerIds));
+    const observedLiterals: { lit: ts.ObjectLiteralExpression; binding: string | null }[] = [];
+    const seenLits = new Set<ts.Node>();
+    for (const inner of unwrapped) {
       let lit: ts.ObjectLiteralExpression | null = null;
       let binding: string | null = null;
       if (ts.isObjectLiteralExpression(inner)) lit = inner;
@@ -215,33 +206,39 @@ export function scanDivergences(
           binding = inner.text;
         }
       }
-      if (lit === null || reported.has(lit) || !literals.has(lit)) continue;
-      const contextual = safely(() => checker.getContextualType(lit!));
-      if (contextual === undefined) continue;
-      // A literal typed by an interface that extends Error is the object it
-      // is, not a record (class-protocols.ts, markErrorInterfaces): its keys
-      // enumerate as written.
-      if (errorInterfaces && lowerer.errorInterface(contextual)) continue;
-      if (namedObjectDeclaration(checker, contextual) === null) continue;
-      const declared = safely(() =>
-        checker.getPropertiesOfType(contextual).map((p) => ts.symbolName(p)),
-      );
-      if (declared === undefined) continue;
-      const written = lit.properties.nodes.map((p) => propertyNameText(p)!);
-      const assigned =
-        binding === null ? new Set<string>() : (assignedMembers.get(binding) ?? new Set<string>());
-      const finding = keyOrderFinding(lowerer, contextual, declared, written, assigned);
-      if (finding === null) continue;
-      reported.add(lit);
-      out.push(
-        keyOrderDivergenceDiag(
-          checker.typeToString(contextual),
-          finding.node,
-          finding.native,
-          finding.detail,
-          locOf(lit),
-        ),
-      );
+      if (lit === null || seenLits.has(lit) || !isPlainObjectLiteral(lit)) continue;
+      seenLits.add(lit);
+      observedLiterals.push({ lit, binding });
+    }
+    if (observedLiterals.length > 0) {
+      safely(() => checker.prefetchContextualTypes(observedLiterals.map((entry) => entry.lit)));
+      for (const { lit, binding } of observedLiterals) {
+        const contextual = safely(() => checker.getContextualType(lit));
+        if (contextual === undefined) continue;
+        // A literal typed by an interface that extends Error is the object it
+        // is, not a record (class-protocols.ts, markErrorInterfaces): its keys
+        // enumerate as written.
+        if (errorInterfaces && lowerer.errorInterface(contextual)) continue;
+        if (namedObjectDeclaration(checker, contextual) === null) continue;
+        const declared = safely(() =>
+          checker.getPropertiesOfType(contextual).map((p) => ts.symbolName(p)),
+        );
+        if (declared === undefined) continue;
+        const written = lit.properties.nodes.map((p) => propertyNameText(p)!);
+        const assigned =
+          binding === null ? new Set<string>() : (assignedMembers.get(binding) ?? new Set<string>());
+        const finding = keyOrderFinding(lowerer, contextual, declared, written, assigned);
+        if (finding === null) continue;
+        out.push(
+          keyOrderDivergenceDiag(
+            checker.typeToString(contextual),
+            finding.node,
+            finding.native,
+            finding.detail,
+            locOf(lit),
+          ),
+        );
+      }
     }
   }
 
@@ -291,6 +288,20 @@ export function scanDivergences(
     ts.Node,
     { index: number; target: ts.ClassLikeDeclaration; cast: ts.Node; member: string }[]
   >();
+  const instanceofMemo = new Map<ts.Node, Map<string, boolean>>();
+  const fnTestsInstanceof = (fn: ts.Node, body: ts.Node, paramName: string): boolean => {
+    let byParam = instanceofMemo.get(fn);
+    if (byParam === undefined) {
+      byParam = new Map();
+      instanceofMemo.set(fn, byParam);
+    }
+    let result = byParam.get(paramName);
+    if (result === undefined) {
+      result = testsInstanceof(body, paramName);
+      byParam.set(paramName, result);
+    }
+    return result;
+  };
   for (const cast of casts) {
     let inner: ts.Expression = cast.expression;
     while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
@@ -305,7 +316,7 @@ export function scanDivergences(
     const target = safely(() => classDeclarationOfTypeNode(lowerer, cast.type));
     if (target === undefined || target === null) continue;
     // A function that tests the parameter with instanceof guards its casts.
-    if (fn.body !== undefined && testsInstanceof(fn.body, inner.text)) continue;
+    if (fn.body !== undefined && fnTestsInstanceof(fn, fn.body, inner.text)) continue;
     // The member read through the cast: `(p as A).member`.
     let use: ts.Node = cast;
     while (use.parent !== undefined && ts.isParenthesizedExpression(use.parent)) use = use.parent;
@@ -317,35 +328,50 @@ export function scanDivergences(
     downcasts.set(fn, list);
   }
   if (downcasts.size > 0) {
-    const downcastNames = new Set<string>();
-    for (const fn of downcasts.keys()) {
-      if (fn.name !== undefined && ts.isIdentifier(fn.name)) downcastNames.add(fn.name.text);
+    const downcastMinArgs = new Map<string, number>();
+    for (const [fn, sites] of downcasts) {
+      if (fn.name === undefined || !ts.isIdentifier(fn.name)) continue;
+      let minArgs = Number.POSITIVE_INFINITY;
+      for (const site of sites) {
+        if (site.index + 1 < minArgs) minArgs = site.index + 1;
+      }
+      const prev = downcastMinArgs.get(fn.name.text);
+      if (prev === undefined || minArgs < prev) downcastMinArgs.set(fn.name.text, minArgs);
     }
+    const candidateCalls: ts.CallExpression[] = [];
     for (const call of calls) {
       const name = calleeName(call);
-      if (name === null || !downcastNames.has(name)) continue;
-      const signature = safely(() => checker.getResolvedSignature(call));
-      const decl = signature === undefined ? undefined : safely(() => signature.declaration);
-      const sites = decl === undefined ? undefined : downcasts.get(decl);
-      if (sites === undefined) continue;
-      for (const site of sites) {
-        const arg = call.arguments.nodes[site.index];
-        if (arg === undefined) continue;
-        const argType = safely(() => checker.getTypeAtLocation(arg));
-        const source = argType === undefined ? null : classDeclarationOfType(checker, argType);
-        if (source === null || source === site.target) continue;
-        if (
-          classExtends(lowerer, source, site.target) ||
-          classExtends(lowerer, site.target, source)
-        )
-          continue;
-        // Node's structural read succeeds only when the instance has the
-        // member; a missing method fails under Node too.
-        if (argType === undefined || checker.getPropertyOfType(argType, site.member) === undefined)
-          continue;
-        out.push(
-          unrelatedClassCastDivergenceDiag(className(source), className(site.target), locOf(arg)),
-        );
+      if (name === null) continue;
+      const minArgs = downcastMinArgs.get(name);
+      if (minArgs === undefined || call.arguments.nodes.length < minArgs) continue;
+      candidateCalls.push(call);
+    }
+    if (candidateCalls.length > 0) {
+      safely(() => checker.prefetchResolvedSignatures(candidateCalls));
+      for (const call of candidateCalls) {
+        const signature = safely(() => checker.getResolvedSignature(call));
+        const decl = signature === undefined ? undefined : safely(() => signature.declaration);
+        const sites = decl === undefined ? undefined : downcasts.get(decl);
+        if (sites === undefined) continue;
+        for (const site of sites) {
+          const arg = call.arguments.nodes[site.index];
+          if (arg === undefined) continue;
+          const argType = safely(() => checker.getTypeAtLocation(arg));
+          const source = argType === undefined ? null : classDeclarationOfType(checker, argType);
+          if (source === null || source === site.target) continue;
+          if (
+            classExtends(lowerer, source, site.target) ||
+            classExtends(lowerer, site.target, source)
+          )
+            continue;
+          // Node's structural read succeeds only when the instance has the
+          // member; a missing method fails under Node too.
+          if (argType === undefined || checker.getPropertyOfType(argType, site.member) === undefined)
+            continue;
+          out.push(
+            unrelatedClassCastDivergenceDiag(className(source), className(site.target), locOf(arg)),
+          );
+        }
       }
     }
   }
@@ -942,6 +968,10 @@ function isExistingObjectExpression(node: ts.Expression): boolean {
   );
 }
 
+function isPlainObjectLiteral(node: ts.ObjectLiteralExpression): boolean {
+  return node.properties.nodes.length >= 1 && node.properties.nodes.every(isPlainProperty);
+}
+
 function isPlainProperty(p: ts.ObjectLiteralElementLike): boolean {
   return (
     (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) &&
@@ -1088,18 +1118,22 @@ function castView(expr: ts.Expression): { source: ts.Expression; type: ts.TypeNo
 
 function testsInstanceof(root: ts.Node, name: string): boolean {
   let found = false;
-  ts.walkPreorder(root, (node) => {
-    if (
-      ts.isBinaryExpression(node) &&
-      node.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword &&
-      ts.isIdentifier(node.left) &&
-      node.left.text === name
-    ) {
-      found = true;
-      return "stop";
-    }
-    return undefined;
-  });
+  ts.walkPreorder(
+    root,
+    (node) => {
+      if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword &&
+        ts.isIdentifier(node.left) &&
+        node.left.text === name
+      ) {
+        found = true;
+        return "stop";
+      }
+      return undefined;
+    },
+    KINDS_BINARY,
+  );
   return found;
 }
 

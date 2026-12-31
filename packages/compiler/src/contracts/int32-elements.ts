@@ -53,6 +53,7 @@ import type {
   SrcLoc,
 } from "../ir/ir.js";
 import { typeKey } from "../ir/ir.js";
+import type { IrNodeIndex } from "../ir/node-index.js";
 import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
 import {
   classCaseSwitchClasses,
@@ -75,6 +76,8 @@ export interface ElementContractHost {
   readonly notes: ContractAnnotations;
   readonly functions: ReadonlyMap<string, IrFunction>;
   readonly classes: ReadonlyMap<string, IrClassDef>;
+  readonly nodes?: IrNodeIndex;
+  getCallFacts?(): ReturnType<typeof functionCallFacts>;
   report(code: DiagnosticCode, loc: SrcLoc, message: string, hint: string): void;
   text(loc: SrcLoc, max?: number): string;
   where(loc: SrcLoc | null): string;
@@ -251,14 +254,18 @@ export class Int32ElementContracts {
     this.bind();
     if (this.annotated.size === 0) return;
     const exposed = (this.exposed ??=
-      this.getExposed !== null ? this.getExposed() : dynamicallyExposedClasses(this.c.mod));
-    const calls = functionCallFacts(
-      this.c.mod,
-      this.c.classes,
-      (name) => this.subtree(name),
-      undefined,
-      exposed,
-    );
+      this.getExposed !== null
+        ? this.getExposed()
+        : dynamicallyExposedClasses(this.c.mod, undefined, undefined, this.c.nodes));
+    const calls =
+      this.c.getCallFacts?.() ??
+      functionCallFacts(
+        this.c.mod,
+        this.c.classes,
+        (name) => this.subtree(name),
+        this.c.nodes,
+        exposed,
+      );
     this.valueEscaped = calls.valueEscaped;
     this.runtimeVirtual = calls.runtimeVirtual;
     for (const fn of this.c.mod.functions) {

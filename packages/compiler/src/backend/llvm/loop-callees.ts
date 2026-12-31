@@ -1,6 +1,9 @@
 import type { IrExpr, IrModule, IrStmt } from "../../ir/ir.js";
+import { lacksNode, type IrNodeIndex, type IrNodeKind } from "../../ir/node-index.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 import { expandedNodes, type InlineCost } from "./inline-budget.js";
+
+const LOOP_CALL_KINDS: readonly IrNodeKind[] = ["call"];
 
 /** Statements a callee may have, counting nested ones. */
 const MAX_STATEMENTS = 12;
@@ -97,18 +100,23 @@ interface Shape {
  * those of every body it reaches, once per call site — stays within
  * MAX_EXPANDED_NODES. A chain past the budget keeps LLVM's cost model at
  * its call sites instead of being expanded. */
-export function findLoopCallees(mod: IrModule): LoopInlining {
+export function findLoopCallees(mod: IrModule, nodes?: IrNodeIndex): LoopInlining {
   if (mod.lib !== undefined) return NOTHING_INLINED;
   const shapes = new Map<string, Shape>();
   for (const fn of mod.functions) {
+    const inlinable =
+      !fn.async && !fn.generator && fn.captures === undefined && fn.classCaptures === undefined;
+    if (!inlinable) continue;
+    const totalNodes = nodes?.nodeCount(fn);
+    if (totalNodes !== undefined && totalNodes > MAX_EXPANDED_NODES) continue;
     let statements = 0;
-    let nodes = 0;
+    let nodeCount = 0;
     let loops = 0;
     let leaf = true;
     let directCalls = true;
     const calls = new Map<string, number>();
     const expr = (e: IrExpr): boolean => {
-      nodes++;
+      nodeCount++;
       if (CALLS.has(e.kind)) {
         leaf = false;
         if (e.kind === "call") calls.set(e.callee, (calls.get(e.callee) ?? 0) + 1);
@@ -118,19 +126,18 @@ export function findLoopCallees(mod: IrModule): LoopInlining {
     };
     const stmt = (s: IrStmt): boolean => {
       statements++;
-      nodes++;
+      nodeCount++;
       if (isLoop(s)) loops++;
       return statements <= MAX_STATEMENTS && loops <= 1 && everyStmtChild(s, expr, stmt);
     };
     fn.body.every(stmt);
     shapes.set(fn.name, {
-      inlinable:
-        !fn.async && !fn.generator && fn.captures === undefined && fn.classCaptures === undefined,
+      inlinable,
       bounded: statements <= MAX_STATEMENTS && loops <= 1,
       leaf,
       directCalls,
       calls,
-      nodes,
+      nodes: nodeCount,
     });
   }
   // Bodies a loop may hold: leaves first, then each small function whose
@@ -156,8 +163,11 @@ export function findLoopCallees(mod: IrModule): LoopInlining {
   const inlinable = budgetedBodies(bodies, shapes);
   if (inlinable.size === 0) return NOTHING_INLINED;
   // Call sites of each candidate, and whether every one is inside a loop.
+  const callScan = nodes?.scan(LOOP_CALL_KINDS);
   const sites = new Map<string, { count: number; inLoops: boolean }>();
   for (const fn of mod.functions) {
+    if (lacksNode(fn, callScan, (node) => node.kind === "call" && inlinable.has(node.callee)))
+      continue;
     let depth = 0;
     const expr = (e: IrExpr): boolean => {
       if (e.kind === "call" && inlinable.has(e.callee)) {

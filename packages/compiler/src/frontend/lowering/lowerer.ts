@@ -2169,7 +2169,7 @@ function deferredFenceWarnings(
   already: readonly ScrDiagnostic[],
   guarded: readonly GuardedDeferredFence[],
 ): ScrDiagnostic[] {
-  if (mod === null) return [];
+  if (mod === null || fences.length === 0) return [];
   // A probe can capture a diagnostic and then compile the statement another
   // way, leaving an inventory entry with no fence. Keep the sites the program
   // actually throws: a runtime fence's message is the diagnostic's message,
@@ -2201,10 +2201,9 @@ function deferredFenceWarnings(
       .replace(/ is part of the standard library types but has no scriptc lowering yet$/, "")
       .replace(/ is not supported yet$/, "")
       .trim();
-  const throwsRefusal = (message: string): boolean => {
-    const refusal = bare(message);
-    return thrown.some((m) => bare(m) === refusal);
-  };
+  const thrownBare = new Set<string>();
+  for (const m of thrown) thrownBare.add(bare(m));
+  const throwsRefusal = (message: string): boolean => thrownBare.has(bare(message));
   const seen = new Set(already.map((d) => `${d.loc.file}:${d.loc.start}`));
   const out: ScrDiagnostic[] = [];
   for (const fence of fences) {
@@ -2933,6 +2932,10 @@ function lowerToIrWithIslands(
   if (widthCopies.length > 0) result = { ...result, widthCopies };
   const scanned = scanDivergences(resultLowerer, moduleOrder);
   const guardedSites = result.module === null ? [] : guardedDeferredFences(result.module);
+  const scannedKeyOrderLocs = new Set<string>();
+  for (const found of scanned) {
+    if (found.code === "SC6002") scannedKeyOrderLocs.add(`${found.loc.file}\0${found.loc.start}`);
+  }
   const divergences = [
     ...widthCopyDivergences(resultLowerer, widthCopies),
     ...scanned,
@@ -2940,13 +2943,7 @@ function lowerToIrWithIslands(
     // the scan already names the same construction for its own order
     // (SC6002).
     ...resultLowerer.keyOrder.warnings.filter(
-      (warning) =>
-        !scanned.some(
-          (found) =>
-            found.code === "SC6002" &&
-            found.loc.file === warning.loc.file &&
-            found.loc.start === warning.loc.start,
-        ),
+      (warning) => !scannedKeyOrderLocs.has(`${warning.loc.file}\0${warning.loc.start}`),
     ),
     ...ffiValidation.warnings,
     ...resultLowerer.sharedModuleWarnings,
@@ -20611,6 +20608,11 @@ export class Lowerer {
                   .map((exported) => ts.symbolName(exported))
                   .sort()
                   .join("\n");
+              },
+              resolveModule: (specifier) => {
+                const symbol = this.checker.getSymbolAtLocation(specifier);
+                const decl = symbol?.valueDeclaration ?? symbol?.declarations[0];
+                return decl !== undefined ? ts.getSourceFileOfNode(decl).fileName : null;
               },
               isLocal: (identifier, container) => {
                 const declarations = this.checker.getSymbolAtLocation(identifier)?.declarations;

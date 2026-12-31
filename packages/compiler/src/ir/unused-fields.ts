@@ -362,7 +362,7 @@ export function dropUnusedClassFields(mod: IrModule, nodes?: IrNodeIndex): IrMod
           contracts: fieldsOut === undefined ? contracts : { ...contracts, int32Fields: fieldsOut },
         }),
   };
-  return pruneTypes(affected, dropped, next, recordsById, unionsById);
+  return pruneTypes(affected, dropped, next, recordsById, unionsById, nodes);
 }
 
 /** Whether the class or an ancestor is an Array subclass: its layout
@@ -495,12 +495,17 @@ function pruneTypes(
   mod: IrModule,
   recordsById: ReadonlyMap<string, NonNullable<IrModule["records"]>[number]>,
   unionsById: ReadonlyMap<string, NonNullable<IrModule["unions"]>[number]>,
+  nodes?: IrNodeIndex,
 ): IrModule {
   const reachableRecords = new Set<string>();
   const reachableUnions = new Set<string>();
   const queue: IrType[] = [];
+  const seenTypes = new Set<IrType>();
   const note = (type: IrType | undefined): void => {
-    if (type !== undefined) queue.push(type);
+    if (type !== undefined && !seenTypes.has(type)) {
+      seenTypes.add(type);
+      queue.push(type);
+    }
   };
   // A type the module's metadata retains survives pruning, so its own
   // dependencies must be traversed too; seeding happens before the fixed
@@ -523,17 +528,42 @@ function pruneTypes(
   // statements, locals, parameters, captures, globals and class metadata.
   // The definitions' own bodies are reached only through the fixed point
   // below, so an unused shape stays prunable.
-  everyModuleNode(
-    { ...mod, records: [], unions: [] },
-    {
-      expr: () => true,
-      stmt: () => true,
-      type: (type) => {
-        note(type);
-        return true;
+  if (nodes !== undefined) {
+    const exprScan = nodes.expressions();
+    for (const fn of mod.functions) {
+      for (const param of fn.params) note(param.type);
+      note(fn.returnType);
+      for (const local of fn.locals) note(local.type);
+      for (const capture of fn.captures ?? []) note(capture.type);
+      for (const capture of fn.classCaptures ?? []) note(capture.type);
+      if (fn.generator !== undefined) {
+        note(fn.generator.yieldT);
+        note(fn.generator.nextT);
+        note(fn.generator.resultType);
+      }
+      eachNodeOfKinds(fn, exprScan, (node, isStmt) => {
+        if (!isStmt) note((node as IrExpr).type);
+      });
+    }
+    for (const cls of mod.classes ?? []) {
+      for (const capture of cls.localCaptures ?? []) note(capture.type);
+      for (const field of cls.fields) note(field.type);
+      if (cls.arrayElem !== undefined) note(cls.arrayElem);
+    }
+    for (const global of mod.globals ?? []) note(global.type);
+  } else {
+    everyModuleNode(
+      { ...mod, records: [], unions: [] },
+      {
+        expr: () => true,
+        stmt: () => true,
+        type: (type) => {
+          note(type);
+          return true;
+        },
       },
-    },
-  );
+    );
+  }
   while (queue.length > 0) {
     const type = queue.pop()!;
     switch (type.kind) {

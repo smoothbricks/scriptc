@@ -1,6 +1,6 @@
 import type { IrModule } from "./ir.js";
 import { typeKey } from "./ir.js";
-import { everyStmtList } from "./traverse.js";
+import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "./node-index.js";
 
 /** One shared array conversion of an element type: the union whose element
  * ops it installs and the element type's arm in that union. */
@@ -8,6 +8,8 @@ export interface RetargetedView {
   unionId: string;
   tag: number;
 }
+
+const ARRAY_RETYPE_KINDS: readonly IrNodeKind[] = ["arrayRetype"];
 
 /** Element keys whose arrays a shared array conversion may have retyped to a
  * union's element ops (the module's arrayRetype nodes: the identity array
@@ -19,26 +21,24 @@ export interface RetargetedView {
  * before it uses the element as the narrow type. */
 export function findRetargetedElements(
   mod: IrModule,
+  nodes?: IrNodeIndex,
 ): ReadonlyMap<string, readonly RetargetedView[]> {
   const views = new Map<string, RetargetedView[]>();
+  const scan = nodes?.scan(ARRAY_RETYPE_KINDS);
   for (const fn of mod.functions) {
-    everyStmtList(fn.body, {
-      stmt: () => true,
-      expr: (e) => {
-        if (
-          e.kind === "arrayRetype" &&
-          e.value.type.kind === "array" &&
-          e.value.type.elem.kind !== "dyn"
-        ) {
-          const key = typeKey(e.value.type.elem);
-          const list = views.get(key);
-          const view = { unionId: e.unionId, tag: e.tag };
-          if (list === undefined) views.set(key, [view]);
-          else if (!list.some((seen) => seen.unionId === view.unionId && seen.tag === view.tag))
-            list.push(view);
-        }
-        return true;
-      },
+    eachNodeOfKinds(fn, scan, (e) => {
+      if (
+        e.kind === "arrayRetype" &&
+        e.value.type.kind === "array" &&
+        e.value.type.elem.kind !== "dyn"
+      ) {
+        const key = typeKey(e.value.type.elem);
+        const list = views.get(key);
+        const view = { unionId: e.unionId, tag: e.tag };
+        if (list === undefined) views.set(key, [view]);
+        else if (!list.some((seen) => seen.unionId === view.unionId && seen.tag === view.tag))
+          list.push(view);
+      }
     });
   }
   return views;

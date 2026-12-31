@@ -15,6 +15,14 @@ import { everyExprChild, everyStmtChild, mapExprChildren, mapStmtChildren } from
  * Functions without a repeated node are kept as they are; the input is
  * never mutated. */
 const unsharedModules = new WeakSet<IrModule>();
+const unsharedFunctions = new WeakSet<IrFunction>();
+
+/** Marks `fn` as holding freshly-constructed, disjoint nodes (for example,
+ * decoded from a binary or JSON unit record) so `unshareNodes` skips walking
+ * it. */
+export function markFunctionUnshared(fn: IrFunction): void {
+  unsharedFunctions.add(fn);
+}
 
 export function unshareNodes(mod: IrModule): IrModule {
   if (unsharedModules.has(mod)) return mod;
@@ -42,7 +50,13 @@ export function unshareNodes(mod: IrModule): IrModule {
     }
     return everyStmtChild(node, findExpr, findStmt);
   };
+  const seenFn = new Set<IrFunction>();
   for (const fn of mod.functions) {
+    if (unsharedFunctions.has(fn) && !seenFn.has(fn)) {
+      seenFn.add(fn);
+      continue;
+    }
+    seenFn.add(fn);
     current = fn;
     for (const node of fn.body) findStmt(node);
   }

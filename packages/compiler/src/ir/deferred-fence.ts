@@ -19,13 +19,15 @@
  * compiles to what it did. */
 
 import type { IrModule, IrStmt, SrcLoc } from "./ir.js";
-import { everyModuleNode, everyStmtList } from "./traverse.js";
+import { everyStmtList } from "./traverse.js";
+
+const JS_SOURCE_FILE_RE = /\.[cm]?jsx?$/;
 
 /** Whether a runtimeFence at `file` with this code and message stands for
  * a deferred diagnostic that reports: `message` ends with the tag of
  * `code`, and `file` is a JavaScript source. */
 export function isDeferredDiagnosticFence(code: string, message: string, file: string): boolean {
-  if (!/\.[cm]?jsx?$/.test(file)) return false;
+  if (!JS_SOURCE_FILE_RE.test(file)) return false;
   if (!message.endsWith("]")) return false;
   const tag = message.lastIndexOf(`[${code}`);
   if (tag < 0) return false;
@@ -92,10 +94,17 @@ function refusalOf(code: string, message: string): string {
  * none. */
 export function guardedDeferredFences(mod: IrModule): GuardedDeferredFence[] {
   if (mod.lib !== undefined) return [];
+  // Only JavaScript sources can produce guarded deferred-diagnostic fences
+  // (`markGuardedDeferredFences` gates on `isDeferredDiagnosticFence`).
+  const hasJsSource =
+    JS_SOURCE_FILE_RE.test(mod.sourceFile) ||
+    mod.functions.some((fn) => JS_SOURCE_FILE_RE.test(fn.loc.file)) ||
+    (mod.writtenSources?.some((ws) => JS_SOURCE_FILE_RE.test(ws.file)) ?? false);
+  if (!hasJsSource) return [];
   const sites = new Map<string, GuardedDeferredFence>();
-  everyModuleNode(mod, {
+  const visitor = {
     expr: () => true,
-    stmt: (node) => {
+    stmt: (node: IrStmt) => {
       if (node.kind === "runtimeFence" && node.guarded === true && !sites.has(node.message)) {
         sites.set(node.message, {
           code: node.code,
@@ -105,7 +114,7 @@ export function guardedDeferredFences(mod: IrModule): GuardedDeferredFence[] {
       }
       return true;
     },
-    type: () => true,
-  });
+  };
+  for (const fn of mod.functions) everyStmtList(fn.body, visitor);
   return [...sites.values()];
 }

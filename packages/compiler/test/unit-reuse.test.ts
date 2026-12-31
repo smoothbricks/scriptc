@@ -1020,3 +1020,174 @@ test("units creating protocolDispatches, recordLinks, linkedHelperFinalizers, an
     await workspace.dispose();
   }
 }, 300_000);
+
+test("module-scoped changedNames: local non-exported edit does not invalidate unrelated modules spelling the same name", async () => {
+  const workspace = await Workspace.create({
+    "alpha.ts": [
+      "function helper(n: number): number {",
+      "  return n + 1;",
+      "}",
+      "export function fromAlpha(n: number): number {",
+      "  return helper(n);",
+      "}",
+      "",
+    ].join("\n"),
+    "beta.ts": [
+      "function helper(n: number): number {",
+      "  return n * 10;",
+      "}",
+      "export function fromBeta(n: number): number {",
+      "  return helper(n);",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { fromAlpha } from "./alpha.js";',
+      'import { fromBeta } from "./beta.js";',
+      "console.log(fromAlpha(2), fromBeta(3));",
+      "",
+    ].join("\n"),
+  });
+  try {
+    await workspace.build();
+    expect(has(await workspace.build(), "fromBeta")).toBe(true);
+    // Edit alpha's non-exported `helper`: beta also spells `helper`, but must stay cached.
+    await workspace.edit("alpha.ts", "return n + 1;", "return n + 2;");
+    const applied = await workspace.build();
+    expect(has(applied, "fromAlpha")).toBe(false);
+    expect(has(applied, "fromBeta")).toBe(true);
+  } finally {
+    await workspace.dispose();
+  }
+}, 300_000);
+
+test("module-scoped changedNames: local helper feeding exported inferred const invalidates importers", async () => {
+  const workspace = await Workspace.create({
+    "provider.ts": [
+      "function compute() {",
+      "  return 10;",
+      "}",
+      "export const VALUE = compute();",
+      "",
+    ].join("\n"),
+    "consumer.ts": [
+      'import { VALUE } from "./provider.js";',
+      "export function show(): string {",
+      "  return `${VALUE}`;",
+      "}",
+      "export function unrelated(): number {",
+      "  return 7;",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { show, unrelated } from "./consumer.js";',
+      "console.log(show(), unrelated());",
+      "",
+    ].join("\n"),
+  });
+  try {
+    await workspace.build();
+    expect(has(await workspace.build(), "show")).toBe(true);
+    // Changing `compute()`'s inferred return type from number to string changes `VALUE`'s type.
+    await workspace.edit("provider.ts", "return 10;", 'return "ten";');
+    const applied = await workspace.build();
+    expect(has(applied, "show")).toBe(false);
+    expect(has(applied, "unrelated")).toBe(true);
+  } finally {
+    await workspace.dispose();
+  }
+}, 300_000);
+
+test("module-scoped changedNames: re-export chain A -> B -> C and import * as ns invalidate downstream importers", async () => {
+  const workspace = await Workspace.create({
+    "a.ts": [
+      "export function leaf(n: number): number {",
+      "  return n + 1;",
+      "}",
+      "",
+    ].join("\n"),
+    "b.ts": ['export { leaf as forwarded } from "./a.js";', ""].join("\n"),
+    "c.ts": [
+      'import { forwarded } from "./b.js";',
+      "export function viaReexport(n: number): number {",
+      "  return forwarded(n);",
+      "}",
+      "",
+    ].join("\n"),
+    "ns.ts": [
+      'import * as aNs from "./a.js";',
+      "export function viaNamespace(n: number): number {",
+      "  return aNs.leaf(n);",
+      "}",
+      "",
+    ].join("\n"),
+    "other.ts": [
+      "function leaf(n: number): number {",
+      "  return n * 2;",
+      "}",
+      "export function independent(n: number): number {",
+      "  return leaf(n);",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { viaReexport } from "./c.js";',
+      'import { viaNamespace } from "./ns.js";',
+      'import { independent } from "./other.js";',
+      "console.log(viaReexport(1), viaNamespace(2), independent(3));",
+      "",
+    ].join("\n"),
+  });
+  try {
+    await workspace.build();
+    expect(has(await workspace.build(), "viaReexport")).toBe(true);
+    await workspace.edit("a.ts", "return n + 1;", "return n + 5;");
+    const applied = await workspace.build();
+    expect(has(applied, "viaReexport")).toBe(false);
+    expect(has(applied, "viaNamespace")).toBe(false);
+    expect(has(applied, "independent")).toBe(true);
+  } finally {
+    await workspace.dispose();
+  }
+}, 300_000);
+
+test("module-scoped changedNames: non-local assigns still invalidate globally", async () => {
+  const workspace = await Workspace.create({
+    "patch.ts": [
+      "function localHelper(res: Response): void {",
+      "  void res;",
+      "}",
+      "export function touch(res: Response): void {",
+      "  localHelper(res);",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import "./patch.js";',
+      "export async function readBody(url: string): Promise<string> {",
+      "  const res = await fetch(url);",
+      "  return await res.text();",
+      "}",
+      'void readBody("https://example.invalid/");',
+      "",
+    ].join("\n"),
+  });
+  try {
+    await workspace.build();
+    const before = await workspace.both();
+    expect(before.reused).toContain("fetch.responseText");
+    // Adding a non-local property write inside a NON-exported helper must still invalidate `readBody`.
+    await workspace.edit(
+      "patch.ts",
+      "void res;",
+      'Object.defineProperty(res, "text", { value: (): string => "patched" });',
+    );
+    const after = await workspace.both();
+    expect(after.reused).toBe(after.plain);
+    expect(after.reused).not.toContain("fetch.responseText");
+    expect(has(after.applied, "readBody")).toBe(false);
+  } finally {
+    await workspace.dispose();
+  }
+}, 300_000);

@@ -20,8 +20,21 @@
  * module unchanged when nothing qualifies, so a program whose modules are
  * all used compiles to the same code. SCRIPTC_UNUSED_INITS_TRACE=1 prints
  * every dropped initializer at build time. */
-import { type IrExpr, type IrFunction, type IrModule, type IrStmt } from "../ir/ir.js";
-import { everyExprChild, everyStmtChild, everyStmtList } from "../ir/traverse.js";
+import {
+  type IrClassDef,
+  type IrExpr,
+  type IrFunction,
+  type IrGlobal,
+  type IrModule,
+  type IrStmt,
+} from "../ir/ir.js";
+import {
+  eachNodeOfKinds,
+  LOCAL_BINDING_KINDS,
+  type IrNodeIndex,
+  type IrNodeKind,
+} from "../ir/node-index.js";
+import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
 import { computeMayThrow } from "./may-throw.js";
 import {
   CLOSED_EXPRS,
@@ -95,7 +108,24 @@ function loadOf(stmt: IrStmt): string | null {
   return initCall(stmt);
 }
 
-export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
+const INIT_CALL_KINDS: readonly IrNodeKind[] = ["call"];
+const REFERRER_KINDS: readonly IrNodeKind[] = [
+  "call",
+  "closure",
+  "new",
+  "classRef",
+  "instanceOf",
+  "fieldGet",
+  "fieldIncDec",
+  "caughtCheck",
+  "virtualCall",
+  "caughtTest",
+  "fieldSet",
+  "varRef",
+  ...LOCAL_BINDING_KINDS,
+];
+
+export function dropUnusedModuleInitializers(mod: IrModule, nodes?: IrNodeIndex): IrModule {
   if (mod.lib !== undefined || mod.workers === true) return mod;
   const functions = mod.functions;
   if (functions.length === 0) return mod;
@@ -104,6 +134,53 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
   const globalsById = new Map(globals.map((g) => [g.id, g]));
   const entry = byName.get(mod.entry);
   const entryFile = entry?.loc.file;
+
+  // Pre-group functions, globals, and classes by file / prefix in O(F + G + C)
+  // so candidate construction never scans the whole module per initializer.
+  const functionsByFile = new Map<string, IrFunction[]>();
+  for (const fn of functions) {
+    let list = functionsByFile.get(fn.loc.file);
+    if (list === undefined) {
+      list = [];
+      functionsByFile.set(fn.loc.file, list);
+    }
+    list.push(fn);
+  }
+  const globalsByFile = new Map<string, IrGlobal[]>();
+  const globalsByPrefix = new Map<string, IrGlobal[]>();
+  for (const g of globals) {
+    const file = g.source?.loc.file;
+    if (file !== undefined) {
+      let list = globalsByFile.get(file);
+      if (list === undefined) {
+        list = [];
+        globalsByFile.set(file, list);
+      }
+      list.push(g);
+    }
+    const prefix = globalPrefixOf(g.id);
+    if (prefix !== null) {
+      let list = globalsByPrefix.get(prefix);
+      if (list === undefined) {
+        list = [];
+        globalsByPrefix.set(prefix, list);
+      }
+      list.push(g);
+    }
+  }
+  const classesByFile = new Map<string, IrClassDef[]>();
+  const nonRuntimeClassFiles = new Set<string>();
+  for (const cls of mod.classes ?? []) {
+    const file = cls.loc?.file;
+    if (file === undefined) continue;
+    if (cls.runtime !== true) nonRuntimeClassFiles.add(file);
+    let list = classesByFile.get(file);
+    if (list === undefined) {
+      list = [];
+      classesByFile.set(file, list);
+    }
+    list.push(cls);
+  }
 
   // Every module initializer with the plain run-once guard. The entry's has
   // no guard and the error-recording form (a re-loadable module) is left
@@ -123,39 +200,49 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
     // emitter builds its vtable and helpers from the member functions it
     // names. Keep a module that declares a class rather than leave a class
     // whose members are gone.
-    if ((mod.classes ?? []).some((cls) => cls.loc.file === file && cls.runtime !== true)) continue;
+    if (nonRuntimeClassFiles.has(file)) continue;
     const prefix = globalPrefixOf(shape.guard);
     if (views.has(file)) continue;
+    const fnSet = new Set<string>();
+    for (const f of functionsByFile.get(file) ?? []) {
+      if (f !== fn) fnSet.add(f.name);
+    }
+    const globalSet = new Set<string>();
+    for (const g of globalsByFile.get(file) ?? []) globalSet.add(g.id);
+    if (prefix !== null) {
+      for (const g of globalsByPrefix.get(prefix) ?? []) {
+        if (g.id !== shape.guard) globalSet.add(g.id);
+      }
+    }
+    const classSet = new Set<string>();
+    for (const cls of classesByFile.get(file) ?? []) classSet.add(cls.name);
+    // A CommonJS module's initializer registers its exports object: its
+    // body is not a closed computation, whatever the statements look like.
+    let hasCjsBookkeeping = false;
+    for (const id of globalSet) {
+      const g = globalsById.get(id);
+      if (g !== undefined && cjsBookkeeping(g.name)) {
+        hasCjsBookkeeping = true;
+        break;
+      }
+    }
+    if (hasCjsBookkeeping) continue;
     const view: ModuleView = {
       file,
       init: fn,
       inner: [...shape.inner],
       guard: shape.guard,
-      functions: new Set(
-        functions.filter((f) => f.loc.file === file && f !== fn).map((f) => f.name),
-      ),
-      globals: new Set(
-        globals
-          .filter(
-            (g) =>
-              g.source?.loc.file === file ||
-              (prefix !== null && g.id.startsWith(prefix) && g.id !== shape.guard),
-          )
-          .map((g) => g.id),
-      ),
-      classes: new Set(
-        (mod.classes ?? []).filter((cls) => cls.loc?.file === file).map((cls) => cls.name),
-      ),
+      functions: fnSet,
+      globals: globalSet,
+      classes: classSet,
       globalPrefix: prefix,
     };
-    // A CommonJS module's initializer registers its exports object: its
-    // body is not a closed computation, whatever the statements look like.
-    if (globals.some((g) => view.globals.has(g.id) && cjsBookkeeping(g.name))) continue;
     views.set(file, view);
     candidates.set(fn.name, { fn, view });
   }
   if (candidates.size === 0) return mod;
 
+  const callScan = nodes?.scan(INIT_CALL_KINDS);
   const initCallers = new Map<string, Set<string>>();
   const nestedCalls = new Set<string>();
   for (const fn of functions) {
@@ -172,13 +259,9 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
     // (inside an expression, a branch or a loop) is a load the splice
     // cannot stand in for.
     const seen = new Map<string, number>();
-    everyStmtList(fn.body, {
-      expr: (node) => {
-        if (node.kind === "call" && isModuleInit(node.callee))
-          seen.set(node.callee, (seen.get(node.callee) ?? 0) + 1);
-        return true;
-      },
-      stmt: () => true,
+    eachNodeOfKinds(fn, callScan, (node) => {
+      if (node.kind === "call" && isModuleInit(node.callee))
+        seen.set(node.callee, (seen.get(node.callee) ?? 0) + 1);
     });
     for (const [callee, count] of seen)
       if (count > (bare.get(callee) ?? 0)) nestedCalls.add(callee);
@@ -304,12 +387,8 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
     for (const fn of functions) {
       if (!initNames.has(fn.name)) continue;
       const out = edges.get(fn.name)!;
-      everyStmtList(fn.body, {
-        expr: (node) => {
-          if (node.kind === "call" && initNames.has(node.callee)) out.add(node.callee);
-          return true;
-        },
-        stmt: () => true,
+      eachNodeOfKinds(fn, callScan, (node) => {
+        if (node.kind === "call" && initNames.has(node.callee)) out.add(node.callee);
       });
     }
     for (const [from, tos] of edges) for (const to of tos) reverse.get(to)!.add(from);
@@ -377,45 +456,43 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
     if (!files) referrers.set(name, (files = new Set()));
     files.add(file);
   };
+  const referrerScan = nodes?.scan(REFERRER_KINDS);
   for (const fn of functions) {
     const file = fn.loc.file;
     for (const capture of [...(fn.captures ?? []), ...(fn.classCaptures ?? [])])
       refer(capture.localId, file);
     if (fn.jsEntry !== undefined) refer(fn.jsEntry, file);
-    everyStmtList(fn.body, {
-      expr: (node) => {
-        switch (node.kind) {
-          case "call":
-            refer(node.callee, file);
-            break;
-          case "closure":
-            refer(node.fnName, file);
-            break;
-          case "new":
-          case "classRef":
-          case "instanceOf":
-          case "fieldGet":
-          case "fieldIncDec":
-          case "caughtCheck":
-          case "virtualCall":
-            refer(node.className, file);
-            if (node.kind === "virtualCall")
-              for (const target of node.targets ?? []) refer(target, file);
-            break;
-          case "caughtTest":
-            if (node.className !== undefined) refer(node.className, file);
-            break;
-          default:
-            break;
-        }
-        if ("localId" in node && typeof node.localId === "string") refer(node.localId, file);
-        return true;
-      },
-      stmt: (node) => {
+    eachNodeOfKinds(fn, referrerScan, (node, isStmt) => {
+      if (isStmt) {
         if (node.kind === "fieldSet") refer(node.className, file);
         if ("localId" in node && typeof node.localId === "string") refer(node.localId, file);
-        return true;
-      },
+        return;
+      }
+      switch (node.kind) {
+        case "call":
+          refer(node.callee, file);
+          break;
+        case "closure":
+          refer(node.fnName, file);
+          break;
+        case "new":
+        case "classRef":
+        case "instanceOf":
+        case "fieldGet":
+        case "fieldIncDec":
+        case "caughtCheck":
+        case "virtualCall":
+          refer(node.className, file);
+          if (node.kind === "virtualCall")
+            for (const target of node.targets ?? []) refer(target, file);
+          break;
+        case "caughtTest":
+          if (node.className !== undefined) refer(node.className, file);
+          break;
+        default:
+          break;
+      }
+      if ("localId" in node && typeof node.localId === "string") refer(node.localId, file);
     });
   }
   // Module-level facts, and each class definition (its helpers and field

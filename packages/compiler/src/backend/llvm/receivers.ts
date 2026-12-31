@@ -8,6 +8,7 @@ import {
   type IrType,
   isRefCounted,
 } from "../../ir/ir.js";
+import { eachNodeOfKinds, type IrNodeKind } from "../../ir/node-index.js";
 import type { LlValue } from "./expr-context.js";
 import { guardedValue, stabilizedValue } from "./borrowed-receivers.js";
 import { InternalCompilerError } from "../../errors.js";
@@ -489,6 +490,8 @@ export function canBorrowReceiver(emitter: LlEmitter, e: IrExpr): boolean {
  * grows to a fixpoint because a call to a borrowed-return function with
  * walk arguments is itself a walk; walk facts are then recomputed with
  * the final set, admitting only parameters whose convention borrows. */
+const RECEIVER_CALL_KINDS: readonly IrNodeKind[] = ["call"];
+
 export function analyzeBorrowedReturns(emitter: LlEmitter): void {
   const pointer = (type: IrType): boolean => emitter.plainReference(type);
   const borrowedIds = (fn: IrFunction): Set<string> => {
@@ -532,19 +535,70 @@ export function analyzeBorrowedReturns(emitter: LlEmitter): void {
       fn.params.every((p, i) => !isRefCounted(p.type) || indexes.has(i))
     );
   });
-  for (let changed = true; changed;) {
-    changed = false;
-    for (const fn of candidates) {
-      if (emitter.borrowedReturns.has(fn.name)) continue;
-      if (!analyzeWalks(fn, hostFor(fn)).returnsWalk) continue;
-      emitter.borrowedReturns.add(fn.name);
-      // Nested borrowed returns extend the locations a caller depends on.
-      emitter.borrowedReturnKeyCache.clear();
-      changed = true;
+  if (candidates.length === 0) return;
+
+  const candidateSet = new Set(candidates);
+  const candidateNames = new Set(candidates.map((fn) => fn.name));
+  const candidateCallers = new Map<string, IrFunction[]>();
+  const preservingCallers = new Map<string, IrFunction[]>();
+  const callScan = emitter.nodeIndex.scan(RECEIVER_CALL_KINDS);
+  for (const fn of preserving) {
+    const isCand = candidateSet.has(fn);
+    let seen: Set<string> | null = null;
+    eachNodeOfKinds(fn, callScan, (node) => {
+      if (node.kind !== "call" || !candidateNames.has(node.callee)) return;
+      if (seen === null) seen = new Set();
+      if (seen.has(node.callee)) return;
+      seen.add(node.callee);
+      let pList = preservingCallers.get(node.callee);
+      if (pList === undefined) {
+        pList = [];
+        preservingCallers.set(node.callee, pList);
+      }
+      pList.push(fn);
+      if (isCand) {
+        let cList = candidateCallers.get(node.callee);
+        if (cList === undefined) {
+          cList = [];
+          candidateCallers.set(node.callee, cList);
+        }
+        cList.push(fn);
+      }
+    });
+  }
+
+  const worklist: IrFunction[] = [];
+  const queued = new Set<IrFunction>();
+  const enqueueCallers = (callee: string): void => {
+    for (const caller of candidateCallers.get(callee) ?? []) {
+      if (emitter.borrowedReturns.has(caller.name) || queued.has(caller)) continue;
+      queued.add(caller);
+      worklist.push(caller);
     }
+  };
+  for (const fn of candidates) {
+    if (emitter.borrowedReturns.has(fn.name)) continue;
+    if (!analyzeWalks(fn, hostFor(fn)).returnsWalk) continue;
+    emitter.borrowedReturns.add(fn.name);
+    // Nested borrowed returns extend the locations a caller depends on.
+    emitter.borrowedReturnKeyCache.clear();
+    enqueueCallers(fn.name);
+  }
+  for (let head = 0; head < worklist.length; head++) {
+    const fn = worklist[head]!;
+    queued.delete(fn);
+    if (emitter.borrowedReturns.has(fn.name)) continue;
+    if (!analyzeWalks(fn, hostFor(fn)).returnsWalk) continue;
+    emitter.borrowedReturns.add(fn.name);
+    emitter.borrowedReturnKeyCache.clear();
+    enqueueCallers(fn.name);
   }
   if (emitter.borrowedReturns.size === 0) return;
-  for (const fn of preserving) {
+  const affected = new Set<IrFunction>();
+  for (const callee of emitter.borrowedReturns) {
+    for (const caller of preservingCallers.get(callee) ?? []) affected.add(caller);
+  }
+  for (const fn of affected) {
     const walks = analyzeWalks(fn, hostFor(fn)).locals;
     if (walks.size > 0) emitter.walkBorrowsByFunction.set(fn.name, walks);
   }

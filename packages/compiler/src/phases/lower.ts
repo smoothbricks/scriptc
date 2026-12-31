@@ -106,20 +106,33 @@ export type LowerToIrResult =
  * any, the module keeps no contracts and must not be emitted. A module
  * that writes no contract, takes no facts and keeps no column list is not
  * checked. */
+function checkLoweredContractsWithModule(
+  module: IrModule,
+  annotations: ContractAnnotations | undefined,
+  sourceTexts: ReadonlyMap<string, string>,
+  facts: ProvenFacts | undefined,
+): { diagnostics: ScrDiagnostic[]; module: IrModule } {
+  if (!annotations && facts === undefined && !keepsColumnLists(module))
+    return { diagnostics: [], module };
+  const checked = checkContracts(module, annotations, sourceTexts, {
+    ...(facts !== undefined ? { facts } : {}),
+    requireProofs: facts !== undefined,
+  });
+  if (checked.diagnostics.length > 0) return { diagnostics: checked.diagnostics, module };
+  if (checked.contracts) {
+    module.contracts = checked.contracts;
+    checked.module.contracts = checked.contracts;
+  }
+  return { diagnostics: [], module: checked.module };
+}
+
 export function checkLoweredContracts(
   module: IrModule,
   annotations: ContractAnnotations | undefined,
   sourceTexts: ReadonlyMap<string, string>,
   facts: ProvenFacts | undefined,
 ): ScrDiagnostic[] {
-  if (!annotations && facts === undefined && !keepsColumnLists(module)) return [];
-  const checked = checkContracts(module, annotations, sourceTexts, {
-    ...(facts !== undefined ? { facts } : {}),
-    requireProofs: facts !== undefined,
-  });
-  if (checked.diagnostics.length > 0) return checked.diagnostics;
-  if (checked.contracts) module.contracts = checked.contracts;
-  return [];
+  return checkLoweredContractsWithModule(module, annotations, sourceTexts, facts).diagnostics;
 }
 
 /** Lowers the program `frontend` holds to a validated IR module. The
@@ -152,18 +165,23 @@ export function lowerToIr(frontend: Frontend, options: LowerToIrOptions): LowerT
   if (errors.length > 0) return { ok: false, step: "validation", errors };
   const validatedAt = Date.now();
   const sourceTexts = frontend.sourceTexts();
-  const diagnostics = checkLoweredContracts(module, lowered.contracts, sourceTexts, options.facts);
-  if (diagnostics.length > 0)
+  const checked = checkLoweredContractsWithModule(
+    module,
+    lowered.contracts,
+    sourceTexts,
+    options.facts,
+  );
+  if (checked.diagnostics.length > 0)
     return {
       ok: false,
       step: "contracts",
-      diagnostics,
+      diagnostics: checked.diagnostics,
       sourceTexts,
       writtenSources: module.writtenSources,
     };
   return {
     ok: true,
-    module,
+    module: checked.module,
     sourceTexts,
     times: { lowered: loweredAt, validated: validatedAt, checked: Date.now() },
     ...(lowered.unitReuse !== undefined

@@ -12,7 +12,7 @@ import type { IrLibFn } from "../ir/builtin-signatures.js";
 import { byteNumberAccess, byteNumberRange, isDataViewNumberMethod } from "../ir/byte-numbers.js";
 import { findBytesHeaderMutators } from "../ir/bytes-header-mutators.js";
 import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
-import { eachNodeOfKinds, type IrNodeIndex } from "../ir/node-index.js";
+import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "../ir/node-index.js";
 import { hasRetainedFfiCallback } from "./ffi-callbacks.js";
 import { verifiedBytesBounds } from "./llvm/bytes-bounds.js";
 import { preservesDynTest } from "./llvm/checked-value-lifetimes.js";
@@ -166,6 +166,12 @@ export function computeMayThrow(
     fallibleAlloc?: boolean;
     /** Target pointer width for target-dependent typed-array length bounds. */
     pointerBits?: 32 | 64;
+    /** Precomputed constant global ranges from a full module when `mod` is a
+     * scoped subgraph (contracts/check.ts checkNoThrow). */
+    constantGlobals?: () => ReadonlyMap<string, IntegerRange>;
+    /** Precomputed bytes-header mutators from a full module when `mod` is a
+     * scoped subgraph. */
+    bytesHeaderMutators?: ReadonlySet<string>;
   } = {},
 ): {
   fns: Set<string>;
@@ -337,8 +343,12 @@ export function computeMayThrow(
   // Ranges of the module's constant numeric globals, computed on the first range query.
   let constantGlobals: ReadonlyMap<string, IntegerRange> | null = null;
   const constants = (): ReadonlyMap<string, IntegerRange> =>
-    (constantGlobals ??= constantGlobalRanges(mod));
-  const bytesHeaderMutators = findBytesHeaderMutators(mod);
+    (constantGlobals ??=
+      options.constantGlobals !== undefined
+        ? options.constantGlobals()
+        : constantGlobalRanges(mod, options.nodes));
+  const bytesHeaderMutators =
+    options.bytesHeaderMutators ?? findBytesHeaderMutators(mod, options.nodes);
   for (const fn of mod.functions) {
     const fnHeadersMutable = mod.bytesHeadersMutable === true || bytesHeaderMutators.has(fn.name);
     const fnCheckFree = !mod.workers && (!fnHeadersMutable || strictProofs) && isCheckFree(fn.name);
@@ -2082,11 +2092,16 @@ function cyclicFunctions(edges: ReadonlyMap<string, readonly string[]>): Set<str
   return cyclic;
 }
 
+const CONSTANT_GLOBAL_WRITE_KINDS: readonly IrNodeKind[] = ["assign", "assignExpr", "incDec"];
+
 /** The range of each immutable numeric global the module writes exactly once, by an integer
  * constant expression (`const NODE_HEAD_MAX: Int32 = 64 * 1024`). A read that runs before that
  * write sees the global's zero, so every range includes 0. A global with another write, or an
  * initializer that is no constant expression, has none. */
-function constantGlobalRanges(mod: IrModule): Map<string, IntegerRange> {
+export function constantGlobalRanges(
+  mod: IrModule,
+  nodes?: IrNodeIndex,
+): Map<string, IntegerRange> {
   const immutable = new Set<string>();
   for (const g of mod.globals ?? []) {
     if (!g.mutable && g.tdz !== true && g.type.kind === "f64") immutable.add(g.id);
@@ -2097,15 +2112,13 @@ function constantGlobalRanges(mod: IrModule): Map<string, IntegerRange> {
   const note = (id: string, value: IrExpr | null): void => {
     if (immutable.has(id)) written.set(id, written.has(id) ? null : value);
   };
-  const walkExpr = (e: IrExpr): boolean => {
-    if (e.kind === "assignExpr" || e.kind === "incDec") note(e.localId, null);
-    return everyExprChild(e, walkExpr, walkStmt);
-  };
-  const walkStmt = (s: IrStmt): boolean => {
-    if (s.kind === "assign") note(s.localId, s.value);
-    return everyStmtChild(s, walkExpr, walkStmt);
-  };
-  for (const fn of mod.functions) for (const s of fn.body) walkStmt(s);
+  const scan = nodes?.scan(CONSTANT_GLOBAL_WRITE_KINDS);
+  for (const fn of mod.functions) {
+    eachNodeOfKinds(fn, scan, (node) => {
+      if (node.kind === "assign") note(node.localId, node.value);
+      else if (node.kind === "assignExpr" || node.kind === "incDec") note(node.localId, null);
+    });
+  }
   const resolving = new Set<string>();
   const rangeOf = (e: IrExpr): IntegerRange | null => {
     if (e.kind === "numLit") {

@@ -57,6 +57,7 @@ import { join } from "node:path";
 import { InternalCompilerError } from "../../errors.js";
 import type { IrFunction } from "../../ir/ir.js";
 import { IrReader, IrWriter, decodeFunctionBinary } from "../../ir/codec.js";
+import { markFunctionUnshared } from "../../ir/unshare.js";
 import { IR_CODEC_LAYOUT } from "../../ir/codec.generated.js";
 import { IR_VERSION } from "../../ir/serialize.js";
 import * as ts from "../ts7/adapter.js";
@@ -110,6 +111,10 @@ export interface UnitReuseHooks {
   /** The names a module specifier's module exports, as text, or null when
    * it names no module of the program. */
   exportsOf(specifier: ts.Node): string | null;
+  /** The source file path a module specifier resolves to, or null when it
+   * names no module of the program. Optional for tests; omitting it falls
+   * back conservatively on imports. */
+  resolveModule?(specifier: ts.Node): string | null;
   /** Whether every declaration of the binding `identifier` names is inside
    * `container`. */
   isLocal(identifier: ts.Identifier, container: ts.Node): boolean;
@@ -202,7 +207,7 @@ export function unitReuseVerify(): boolean {
 }
 
 /** The version tags of a program entry and of a file entry. */
-const PROGRAM_MAGIC = "scriptc-units-program-3";
+const PROGRAM_MAGIC = "scriptc-units-program-4";
 const FILE_MAGIC = "scriptc-units-file-5";
 /** 4-byte binary header prefix ("SCUP") so legacy text program entries miss
  * immediately on byte 0 without throwing inside IrReader. */
@@ -235,12 +240,16 @@ function storedRecord(unit: StoredUnit): StoredRecord {
   const record = unit.record;
   return {
     record,
-    fn: () =>
-      bytes !== null
-        ? decodeFunctionBinary(bytes)
-        : record.fn === null
-          ? null
-          : decodeRecordFunction(record.fn),
+    fn: () => {
+      const fn =
+        bytes !== null
+          ? decodeFunctionBinary(bytes)
+          : record.fn === null
+            ? null
+            : decodeRecordFunction(record.fn);
+      if (fn !== null) markFunctionUnshared(fn);
+      return fn;
+    },
   };
 }
 
@@ -281,6 +290,9 @@ interface Declaration {
    * is another type of its owner. A class's type as lowering sees it is in
    * its header's facts instead. */
   readonly owner: string | null;
+  /** Whether the declaration is exported from its module (or comes from a
+   * JavaScript file, whose exports are dynamic). */
+  readonly exported: boolean;
   /** Digests of its text, its surface and its facts. */
   readonly text: string;
   readonly surface: string;
@@ -311,9 +323,12 @@ interface FileTable {
  * the names it declares, its owner's, and its node. A class or interface
  * header is its statement without the members. */
 interface DeclarationNode {
+  readonly path: string;
+  readonly key: string;
   readonly names: readonly string[];
   readonly member: boolean;
   readonly owner: string | null;
+  readonly exported: boolean;
   readonly node: ts.Node;
   readonly header: boolean;
   readonly js: boolean;
@@ -564,6 +579,12 @@ function statementNames(statement: ts.Statement, js: boolean, hooks: UnitReuseHo
   return isDefaultExport(statement) && !names.includes("default") ? [...names, "default"] : names;
 }
 
+/** Whether `statement` carries an `export` modifier. */
+function hasExportKeyword(statement: ts.Statement): boolean {
+  const modifiers = ts.canHaveModifiers(statement) ? ts.getModifiers(statement) : undefined;
+  return modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword) === true;
+}
+
 /** Whether `statement` is its module's default export: `export default`
  * or `export =`. */
 function isDefaultExport(statement: ts.Statement): boolean {
@@ -686,65 +707,138 @@ function namespaceSites(
   });
 }
 
-/** A name a binding of a module's text holds under another name: `from`
- * is the imported or exported name, `to` the local or exported one
- * (`import { from as to }`, `import to from`, whose `from` is `default`,
- * `export { from as to }`, `export default from`). Text that spells `to`
- * reaches the declaration of `from`. */
-type Alias = readonly [from: string, to: string];
+/** A module-scoped name transfer edge: `fromName` in `fromFile` (or any
+ * module when `fromFile === null`) reaches `toName` in `toFile`. `fromName`
+ * `"*"` stands for any exported name of `fromFile`: with `toName === "*"`
+ * it forwards each exported name under its own name (`export * from` or
+ * dynamic `import()`/`require()`); with a specific `toName` it taints a
+ * namespace binding (`import * as ns`, `export * as ns`, `const m = require(...)`).
+ * When `reexport` is true, `toName` is also exported from `toFile`. */
+interface ImportEdge {
+  readonly fromFile: string | null;
+  readonly fromName: string;
+  readonly toFile: string;
+  readonly toName: string;
+  readonly reexport: boolean;
+}
 
-/** The aliases `statement` makes (Alias). `names` are the names it
- * declares. */
-function aliasesOf(statement: ts.Statement, names: readonly string[], out: Alias[]): void {
-  const add = (from: string, to: string): void => {
-    if (from !== to) out.push([from, to]);
-  };
-  const specifiers = (elements: readonly (ts.ImportSpecifier | ts.ExportSpecifier)[]): void => {
-    for (const element of elements)
-      add((element.propertyName ?? element.name).text, element.name.text);
+/** The import/export edges `statement` creates (ImportEdge). `names` are the
+ * names it declares. */
+function importEdgesOf(
+  sf: ts.SourceFile,
+  statement: ts.Statement,
+  names: readonly string[],
+  exported: boolean,
+  hooks: UnitReuseHooks,
+  out: ImportEdge[],
+): void {
+  const toFile = sf.fileName;
+  const resolve = (specifier: ts.Node): string | null => hooks.resolveModule?.(specifier) ?? null;
+  const add = (
+    fromFile: string | null,
+    fromName: string,
+    toName: string,
+    reexport: boolean,
+  ): void => {
+    out.push({ fromFile, fromName, toFile, toName, reexport });
   };
   if (ts.isImportDeclaration(statement)) {
+    const fromFile = resolve(statement.moduleSpecifier);
     const clause = statement.importClause;
-    if (clause?.name !== undefined) add("default", clause.name.text);
+    if (clause?.name !== undefined) add(fromFile, "default", clause.name.text, false);
     const bindings = clause?.namedBindings;
-    if (bindings !== undefined && ts.isNamedImports(bindings)) specifiers(bindings.elements.nodes);
+    if (bindings !== undefined && ts.isNamedImports(bindings)) {
+      for (const element of bindings.elements.nodes)
+        add(fromFile, (element.propertyName ?? element.name).text, element.name.text, false);
+    } else if (bindings !== undefined && ts.isNamespaceImport(bindings)) {
+      add(fromFile, "*", bindings.name.text, false);
+    }
     return;
   }
   if (ts.isImportEqualsDeclaration(statement)) {
+    const reexport = hasExportKeyword(statement);
     const reference = statement.moduleReference;
-    if (ts.isIdentifier(reference)) add(reference.text, statement.name.text);
-    else if (ts.isQualifiedName(reference)) add(reference.right.text, statement.name.text);
+    if (ts.isExternalModuleReference(reference))
+      add(resolve(reference.expression), "*", statement.name.text, reexport);
+    else if (ts.isIdentifier(reference)) add(toFile, reference.text, statement.name.text, reexport);
+    else if (ts.isQualifiedName(reference))
+      add(null, reference.right.text, statement.name.text, reexport);
     return;
   }
   if (ts.isExportDeclaration(statement)) {
+    const fromFile =
+      statement.moduleSpecifier !== undefined ? resolve(statement.moduleSpecifier) : toFile;
     const clause = statement.exportClause;
-    if (clause !== undefined && ts.isNamedExports(clause)) specifiers(clause.elements.nodes);
+    if (clause === undefined) {
+      if (statement.moduleSpecifier !== undefined) add(fromFile, "*", "*", true);
+    } else if (ts.isNamedExports(clause)) {
+      for (const element of clause.elements.nodes)
+        add(fromFile, (element.propertyName ?? element.name).text, element.name.text, true);
+    } else if (ts.isNamespaceExport(clause)) {
+      add(fromFile, "*", clause.name.getText(sf), true);
+    }
     return;
   }
   if (isDefaultExport(statement)) {
-    for (const name of names) add(name, "default");
-    return;
+    for (const name of names) if (name !== "default") add(toFile, name, "default", true);
   }
-  // `const { from: to } = require("...")`.
-  if (ts.isVariableStatement(statement))
+  // `const { from: to } = require("...")`, `const { a } = require("...")`,
+  // `const m = require("...")`.
+  if (ts.isVariableStatement(statement)) {
     for (const declaration of statement.declarationList.declarations.nodes) {
       const initializer = declaration.initializer;
       if (
-        !ts.isObjectBindingPattern(declaration.name) ||
         initializer === undefined ||
         !ts.isCallExpression(initializer) ||
         !ts.isIdentifier(initializer.expression) ||
         initializer.expression.text !== "require"
       )
         continue;
-      for (const element of declaration.name.elements.nodes)
-        if (
-          element.propertyName !== undefined &&
-          ts.isIdentifier(element.propertyName) &&
-          ts.isIdentifier(element.name)
-        )
-          add(element.propertyName.text, element.name.text);
+      const first = initializer.arguments.nodes[0];
+      const fromFile = first !== undefined && ts.isStringLiteralLike(first) ? resolve(first) : null;
+      if (ts.isObjectBindingPattern(declaration.name)) {
+        for (const element of declaration.name.elements.nodes) {
+          if (
+            element.propertyName !== undefined &&
+            (ts.isIdentifier(element.propertyName) ||
+              ts.isStringLiteralLike(element.propertyName)) &&
+            ts.isIdentifier(element.name)
+          )
+            add(fromFile, element.propertyName.text, element.name.text, exported);
+          else if (element.propertyName === undefined && ts.isIdentifier(element.name))
+            add(fromFile, element.name.text, element.name.text, exported);
+        }
+      } else if (ts.isIdentifier(declaration.name)) {
+        add(fromFile, "*", declaration.name.text, exported);
+      }
     }
+  }
+  // Dynamic `import(...)`, `require(...)`, or inline `import("...").T` types.
+  const text = sf.text.slice(statement.pos, statement.end);
+  if (text.includes("import(") || text.includes("require(")) {
+    ts.walkPreorder(statement, (child) => {
+      if (ts.isCallExpression(child)) {
+        const callee = child.expression;
+        if (
+          callee.kind === ts.SyntaxKind.ImportKeyword ||
+          (ts.isIdentifier(callee) && callee.text === "require")
+        ) {
+          const first = child.arguments.nodes[0];
+          const fromFile =
+            first !== undefined && ts.isStringLiteralLike(first) ? resolve(first) : null;
+          add(fromFile, "*", "*", false);
+        }
+      } else if (ts.isImportTypeNode(child)) {
+        const arg = child.argument;
+        const fromFile =
+          ts.isLiteralTypeNode(arg) && ts.isStringLiteralLike(arg.literal)
+            ? resolve(arg.literal)
+            : null;
+        add(fromFile, "*", "*", false);
+      }
+      return undefined;
+    });
+  }
 }
 
 /** A module's declaration table, its declarations' nodes, and the text of
@@ -754,7 +848,7 @@ function fileTable(
   sf: ts.SourceFile,
   hooks: UnitReuseHooks,
   previous: FileTable | undefined,
-): { table: FileTable; nodes: DeclarationNode[]; aliases: Alias[]; global: string } {
+): { table: FileTable; nodes: DeclarationNode[]; edges: ImportEdge[]; global: string } {
   // A declaration with the text it had in the previous build writes what it
   // wrote then.
   const before = new Map((previous?.declarations ?? []).map((d) => [d.key, d]));
@@ -766,9 +860,26 @@ function fileTable(
   const declarations: Declaration[] = [];
   const namespaces: NamespaceSite[] = [];
   const nodes: DeclarationNode[] = [];
-  const aliases: Alias[] = [];
+  const edges: ImportEdge[] = [];
   const keys = new Set<string>();
   let global = "";
+  // Collect names exported by local `export { a }`, `export { a as b }`, or
+  // `export default a` statements in this file so their declarations are
+  // marked `exported: true`.
+  const locallyExported = new Set<string>();
+  for (const statement of sf.statements.nodes) {
+    if (
+      ts.isExportDeclaration(statement) &&
+      statement.moduleSpecifier === undefined &&
+      statement.exportClause !== undefined &&
+      ts.isNamedExports(statement.exportClause)
+    ) {
+      for (const element of statement.exportClause.elements.nodes)
+        locallyExported.add((element.propertyName ?? element.name).text);
+    } else if (ts.isExportAssignment(statement)) {
+      spelledNames(statement.expression, false, locallyExported);
+    }
+  }
   // The keys only grow, so the ordinal search for a key resumes where its
   // last one ended: many declarations sharing a key probe each ordinal once.
   const nextOrdinal = new Map<string, number>();
@@ -784,16 +895,25 @@ function fileTable(
   for (const statement of sf.statements.nodes) {
     if (ts.isImportDeclaration(statement) || ts.isImportEqualsDeclaration(statement)) {
       namespaceSites(sf, statement, [], hooks, namespaces);
-      aliasesOf(statement, [], aliases);
+      importEdgesOf(sf, statement, [], false, hooks, edges);
       continue;
     }
     if (!module || hasGlobalEffect(statement)) {
+      if (ts.isExportDeclaration(statement))
+        importEdgesOf(sf, statement, [], true, hooks, edges);
       global += sf.text.slice(statement.getStart(sf), statement.end) + "\n";
       continue;
     }
     const names = statementNames(statement, js, hooks);
+    const exported =
+      js ||
+      hasExportKeyword(statement) ||
+      isDefaultExport(statement) ||
+      ts.isExportDeclaration(statement) ||
+      ts.isExportAssignment(statement) ||
+      names.some((name) => locallyExported.has(name));
     namespaceSites(sf, statement, names, hooks, namespaces);
-    aliasesOf(statement, names, aliases);
+    importEdgesOf(sf, statement, names, exported, hooks, edges);
     const kind = String(statement.kind);
     if (ts.isClassDeclaration(statement) || ts.isInterfaceDeclaration(statement)) {
       // Each member is a declaration of its own; the rest of the class or
@@ -810,15 +930,19 @@ function fileTable(
           names: declared,
           member: true,
           owner: seeds,
+          exported,
           text,
           surface: digestOf(surfaceText(sf, member, js)),
           facts: "",
           assigns: assigns(key, text, member),
         });
         nodes.push({
+          path: sf.fileName,
+          key,
           names: declared,
           member: true,
           owner: seeds,
+          exported,
           node: member,
           header: false,
           js,
@@ -829,17 +953,29 @@ function fileTable(
         sf.text.slice(statement.getStart(sf), members.pos) +
         sf.text.slice(members.end, statement.end);
       const digest = digestOf(header);
+      const headerKey = unique(`${kind}:${owner}`);
       declarations.push({
-        key: unique(`${kind}:${owner}`),
+        key: headerKey,
         names,
         member: false,
         owner: null,
+        exported,
         text: digest,
         surface: digest,
         facts: digestOf(hooks.facts(statement)),
         assigns: [],
       });
-      nodes.push({ names, member: false, owner: null, node: statement, header: true, js });
+      nodes.push({
+        path: sf.fileName,
+        key: headerKey,
+        names,
+        member: false,
+        owner: null,
+        exported,
+        node: statement,
+        header: true,
+        js,
+      });
       continue;
     }
     const digest = digestOf(sf.text.slice(statement.getStart(sf), statement.end));
@@ -849,12 +985,23 @@ function fileTable(
       names,
       member: false,
       owner: null,
+      exported,
       text: digest,
       surface: js ? digest : digestOf(surfaceText(sf, statement, js)),
       facts: digestOf(hooks.facts(statement)),
       assigns: assigns(key, digest, statement),
     });
-    nodes.push({ names, member: false, owner: null, node: statement, header: false, js });
+    nodes.push({
+      path: sf.fileName,
+      key,
+      names,
+      member: false,
+      owner: null,
+      exported,
+      node: statement,
+      header: false,
+      js,
+    });
   }
   const fileFacts = hooks.fileFactsKey?.(sf) ?? null;
   const textDigest =
@@ -868,7 +1015,7 @@ function fileTable(
       namespaces,
     },
     nodes,
-    aliases,
+    edges,
     global,
   };
 }
@@ -909,8 +1056,11 @@ export class UnitReuse {
   readonly records: boolean;
   /** The previous build's tables by path, when its program digest matches. */
   private readonly previous: Map<string, FileTable> | null;
-  /** The names whose declarations changed since the previous build. */
-  private readonly changed: Set<string>;
+  /** Module-scoped changed names per file path. */
+  private readonly changedByFile: Map<string, Set<string>>;
+  /** Program-wide changed names (non-local writes, exported/escaping members,
+   * JS/CJS declarations, unresolved imports). */
+  private readonly changedGlobal: Set<string>;
   /** The decoded file entries by path. */
   private readonly decoded = new Map<string, Map<string, StoredUnit> | null>();
   /** The records this build made or applied, by file path, in unit order. */
@@ -942,7 +1092,7 @@ export class UnitReuse {
     private readonly tables: Map<string, FileTable>,
     previous: { program: string; tables: Map<string, FileTable> } | null,
     nodes: readonly DeclarationNode[],
-    aliases: readonly Alias[],
+    edges: readonly ImportEdge[],
   ) {
     this.previous = previous !== null && previous.program === program ? previous.tables : null;
     // A build that finds the program entry records its units, so the next
@@ -950,9 +1100,15 @@ export class UnitReuse {
     // declaration tables: it lowers as a build without reuse does and leaves
     // recording to the build after it.
     this.records = previous !== null || store.eager === true;
-    this.changed =
-      this.previous === null ? new Set() : changedNames(this.previous, tables, nodes, aliases);
-    this.stats.changedNames = this.changed.size;
+    const computed =
+      this.previous === null
+        ? { byFile: new Map<string, Set<string>>(), global: new Set<string>() }
+        : changedNames(this.previous, tables, nodes, edges);
+    this.changedByFile = computed.byFile;
+    this.changedGlobal = computed.global;
+    let totalChanged = this.changedGlobal.size;
+    for (const set of this.changedByFile.values()) totalChanged += set.size;
+    this.stats.changedNames = totalChanged;
   }
 
   /** Opens reuse for a build of `files`, the program's own modules in
@@ -967,7 +1123,7 @@ export class UnitReuse {
     const own = new Set(files);
     const tables = new Map<string, FileTable>();
     const nodes: DeclarationNode[] = [];
-    const aliases: Alias[] = [];
+    const edges: ImportEdge[] = [];
     const previous = readProgram(store);
     const digest = createHash("sha256").update(
       `${PROGRAM_MAGIC}\n${IR_VERSION}\n${IR_CODEC_LAYOUT}\n`,
@@ -983,7 +1139,7 @@ export class UnitReuse {
       const file = fileTable(sf, hooks, previous?.tables.get(sf.fileName));
       tables.set(sf.fileName, file.table);
       for (const node of file.nodes) nodes.push(node);
-      for (const alias of file.aliases) aliases.push(alias);
+      for (const edge of file.edges) edges.push(edge);
       digest.update(`${sf.fileName}\n${digestOf(file.global)}\n`);
     }
     const others = program
@@ -992,7 +1148,7 @@ export class UnitReuse {
       .map((sf) => `${sf.fileName}\n${digestOf(sf.text)}\n`)
       .sort();
     for (const other of others) digest.update(other);
-    const reuse = new UnitReuse(store, digest.digest("hex"), tables, previous, nodes, aliases);
+    const reuse = new UnitReuse(store, digest.digest("hex"), tables, previous, nodes, edges);
     reuse.stats.openMs = performance.now() - started;
     return reuse;
   }
@@ -1029,7 +1185,8 @@ export class UnitReuse {
       const then = this.previous.get(other);
       if (then === undefined || then.text !== this.tables.get(other)?.text) return null;
     }
-    if (this.changed.size > 0) {
+    const fileChanged = this.changedByFile.get(file);
+    if (this.changedGlobal.size > 0 || (fileChanged !== undefined && fileChanged.size > 0)) {
       const names = new Set<string>();
       spelledNames(source, false, names);
       // A string can name a member too (`value["name"]`, `keyof` types).
@@ -1048,9 +1205,12 @@ export class UnitReuse {
       // how its members lower, and a write under a key the source does not
       // spell can name any of them: a record that reads one must not keep
       // its native call once such a write appears or goes.
-      if (this.changed.has(ANY_MEMBER))
+      if (this.changedGlobal.has(ANY_MEMBER))
         for (const spelled of names) if (RESPONSE_OWN_MEMBERS.has(spelled)) return null;
-      for (const spelled of names) if (this.changed.has(spelled)) return null;
+      if (this.changedGlobal.size > 0)
+        for (const spelled of names) if (this.changedGlobal.has(spelled)) return null;
+      if (fileChanged !== undefined && fileChanged.size > 0)
+        for (const spelled of names) if (fileChanged.has(spelled)) return null;
     }
     return storedRecord(stored);
   }
@@ -1139,102 +1299,349 @@ export class UnitReuse {
   }
 }
 
-/** The changed names of a build (see the comment at the top) from the
- * previous build's tables and this build's. */
+/** Extracts the enclosing class/interface name from a member declaration key
+ * (`<kind>:<owner>.<members>`). */
+function ownerNameOfMemberKey(key: string): string {
+  const colon = key.indexOf(":");
+  if (colon < 0) return "";
+  const dot = key.indexOf(".", colon + 1);
+  return dot < 0 ? "" : key.slice(colon + 1, dot);
+}
+
+/** The module-scoped changed names of a build (see the comment at the top)
+ * from the previous build's tables and this build's. Non-local writes,
+ * exported/escaping class & interface members, JS/CJS declarations, and
+ * unresolved imports fall back conservatively to `global`. */
 function changedNames(
   before: Map<string, FileTable>,
   now: Map<string, FileTable>,
   nodes: readonly DeclarationNode[],
-  aliases: readonly Alias[],
-): Set<string> {
-  const surfaces = new Set<string>();
-  const direct = new Set<string>();
+  edges: readonly ImportEdge[],
+): { byFile: Map<string, Set<string>>; global: Set<string> } {
+  const surfacesByFile = new Map<string, Set<string>>();
+  const directByFile = new Map<string, Set<string>>();
+  const exportedSurfacesByFile = new Map<string, Set<string>>();
+  const exportedDirectByFile = new Map<string, Set<string>>();
+  const globalSurfaces = new Set<string>();
+  const globalDirect = new Set<string>();
+
+  const addTo = (map: Map<string, Set<string>>, file: string, name: string): boolean => {
+    let set = map.get(file);
+    if (set === undefined) {
+      set = new Set();
+      map.set(file, set);
+    }
+    if (set.has(name)) return false;
+    set.add(name);
+    return true;
+  };
+  const addGlobal = (set: Set<string>, name: string): boolean => {
+    if (set.has(name)) return false;
+    set.add(name);
+    return true;
+  };
+  const addSurface = (file: string, name: string, exported: boolean, js: boolean): boolean => {
+    let grew = addTo(surfacesByFile, file, name);
+    if (exported || js) {
+      if (addTo(exportedSurfacesByFile, file, name)) grew = true;
+    }
+    if (js) {
+      if (addGlobal(globalSurfaces, name)) grew = true;
+    }
+    return grew;
+  };
+  const addDirect = (file: string, name: string, exported: boolean, js: boolean): boolean => {
+    let grew = addTo(directByFile, file, name);
+    if (exported || js) {
+      if (addTo(exportedDirectByFile, file, name)) grew = true;
+    }
+    if (js) {
+      if (addGlobal(globalDirect, name)) grew = true;
+    }
+    return grew;
+  };
+
+  const nodesByFile = new Map<string, DeclarationNode[]>();
+  const pendingByFile = new Map<
+    string,
+    { declaration: DeclarationNode; spells: Set<string> | null }[]
+  >();
+  for (const decl of nodes) {
+    let fileNodes = nodesByFile.get(decl.path);
+    if (fileNodes === undefined) {
+      fileNodes = [];
+      nodesByFile.set(decl.path, fileNodes);
+    }
+    fileNodes.push(decl);
+    let pending = pendingByFile.get(decl.path);
+    if (pending === undefined) {
+      pending = [];
+      pendingByFile.set(decl.path, pending);
+    }
+    pending.push({ declaration: decl, spells: null });
+  }
+
+  // Lazy per-file reachability from exported declarations (full bodies, not
+  // just surfaces) to decide whether a non-exported class/interface escapes
+  // its module.
+  const escapingByFile = new Map<string, Set<string>>();
+  const memberEscapes = (file: string, ownerName: string): boolean => {
+    if (ownerName === "") return true;
+    let reached = escapingByFile.get(file);
+    if (reached === undefined) {
+      reached = new Set<string>();
+      const fileNodes = nodesByFile.get(file) ?? [];
+      const locals: { names: readonly string[]; node: ts.Node }[] = [];
+      for (const decl of fileNodes) {
+        if (decl.member) continue;
+        if (decl.exported) spelledNames(decl.node, false, reached);
+        else locals.push({ names: decl.names, node: decl.node });
+      }
+      for (let grew = true; grew; ) {
+        grew = false;
+        for (let i = 0; i < locals.length; i++) {
+          const local = locals[i]!;
+          if (!local.names.some((n) => reached!.has(n))) continue;
+          const beforeSize = reached.size;
+          spelledNames(local.node, false, reached);
+          locals[i] = locals[locals.length - 1]!;
+          locals.pop();
+          i--;
+          if (reached.size > beforeSize) grew = true;
+        }
+      }
+      escapingByFile.set(file, reached);
+    }
+    return reached.has(ownerName);
+  };
+
   // Text reaches a member through a value whose type names its owner, so a
   // member with another type stops the units that spell it, and an
   // interface's member gives the interface another type. A class's own type
   // changes with its header's facts.
-  const typeChanged = (declaration: {
-    readonly names: readonly string[];
-    readonly member: boolean;
-    readonly owner: string | null;
-  }): void => {
-    for (const name of declaration.names) (declaration.member ? direct : surfaces).add(name);
-    if (declaration.owner !== null) surfaces.add(declaration.owner);
+  const typeChanged = (
+    file: string,
+    declaration: {
+      readonly key: string;
+      readonly names: readonly string[];
+      readonly member: boolean;
+      readonly owner: string | null;
+    },
+    exported: boolean,
+    js: boolean,
+  ): boolean => {
+    let grew = false;
+    if (declaration.member) {
+      const escapes = exported || js || memberEscapes(file, ownerNameOfMemberKey(declaration.key));
+      for (const name of declaration.names) {
+        if (addDirect(file, name, exported, js)) grew = true;
+        if (escapes && addGlobal(globalDirect, name)) grew = true;
+      }
+    } else {
+      for (const name of declaration.names) {
+        if (addSurface(file, name, exported, js)) grew = true;
+      }
+    }
+    if (declaration.owner !== null) {
+      if (addSurface(file, declaration.owner, exported, js)) grew = true;
+    }
+    return grew;
   };
-  const compare = (from: FileTable | undefined, to: FileTable | undefined): void => {
+
+  const compare = (
+    path: string,
+    from: FileTable | undefined,
+    to: FileTable | undefined,
+  ): void => {
+    const js = isJsSourceFileName(path);
     const old = new Map((from?.declarations ?? []).map((d) => [d.key, d]));
     const seen = new Set<string>();
     for (const declaration of to?.declarations ?? []) {
       seen.add(declaration.key);
       const previous = old.get(declaration.key);
+      const isExported = declaration.exported || previous?.exported === true;
       if (
         previous === undefined ||
         previous.surface !== declaration.surface ||
-        previous.facts !== declaration.facts
-      )
-        typeChanged(declaration);
-      else if (previous.text !== declaration.text)
-        for (const name of declaration.names) direct.add(name);
-      else continue;
-      for (const name of declaration.assigns) direct.add(name);
-      for (const name of previous?.assigns ?? []) direct.add(name);
+        previous.facts !== declaration.facts ||
+        previous.exported !== declaration.exported
+      ) {
+        typeChanged(path, declaration, isExported, js);
+      } else if (previous.text !== declaration.text) {
+        if (declaration.member) {
+          const escapes =
+            isExported || js || memberEscapes(path, ownerNameOfMemberKey(declaration.key));
+          for (const name of declaration.names) {
+            addDirect(path, name, isExported, js);
+            if (escapes) globalDirect.add(name);
+          }
+        } else {
+          for (const name of declaration.names) addDirect(path, name, isExported, js);
+        }
+      } else continue;
+      for (const name of declaration.assigns) globalDirect.add(name);
+      for (const name of previous?.assigns ?? []) globalDirect.add(name);
     }
     for (const declaration of from?.declarations ?? [])
       if (!seen.has(declaration.key)) {
-        typeChanged(declaration);
-        for (const name of declaration.assigns) direct.add(name);
+        typeChanged(path, declaration, declaration.exported, js);
+        for (const name of declaration.assigns) globalDirect.add(name);
       }
     const sites = new Map((from?.namespaces ?? []).map((site) => [site.key, site.exports]));
     for (const site of to?.namespaces ?? [])
-      if (sites.get(site.key) !== site.exports) for (const name of site.names) surfaces.add(name);
+      if (sites.get(site.key) !== site.exports)
+        for (const name of site.names) addSurface(path, name, false, js);
   };
-  for (const [path, table] of now) compare(before.get(path), table);
-  for (const [path, table] of before) if (!now.has(path)) compare(table, undefined);
-  // A name that holds a changed name under another name changes the same
-  // way (Alias).
+  for (const [path, table] of now) compare(path, before.get(path), table);
+  for (const [path, table] of before) if (!now.has(path)) compare(path, table, undefined);
+
+  const anyExportedHas = (
+    exportedMap: Map<string, Set<string>>,
+    globalSet: Set<string>,
+    name: string,
+  ): boolean => {
+    if (globalSet.has(name)) return true;
+    for (const set of exportedMap.values()) if (set.has(name)) return true;
+    return false;
+  };
+
+  // Propagate changed names across resolved module import/export edges.
   const follow = (): boolean => {
     let grew = false;
-    for (const [from, to] of aliases) {
-      if (surfaces.has(from) && !surfaces.has(to)) {
-        surfaces.add(to);
-        grew = true;
+    for (const edge of edges) {
+      const toJs = isJsSourceFileName(edge.toFile);
+      if (edge.fromFile === null) {
+        // Unresolved specifier: fall back conservatively to global.
+        if (edge.fromName === "*") {
+          if (edge.toName === "*") {
+            for (const set of exportedSurfacesByFile.values())
+              for (const name of set) {
+                if (addSurface(edge.toFile, name, edge.reexport, true)) grew = true;
+              }
+            for (const set of exportedDirectByFile.values())
+              for (const name of set) {
+                if (addDirect(edge.toFile, name, edge.reexport, true)) grew = true;
+              }
+          } else {
+            if (globalSurfaces.size > 0 || exportedSurfacesByFile.size > 0) {
+              if (addSurface(edge.toFile, edge.toName, edge.reexport, true)) grew = true;
+            }
+            if (globalDirect.size > 0 || exportedDirectByFile.size > 0) {
+              if (addDirect(edge.toFile, edge.toName, edge.reexport, true)) grew = true;
+            }
+          }
+        } else {
+          if (anyExportedHas(exportedSurfacesByFile, globalSurfaces, edge.fromName)) {
+            if (addSurface(edge.toFile, edge.toName, edge.reexport, true)) grew = true;
+          }
+          if (anyExportedHas(exportedDirectByFile, globalDirect, edge.fromName)) {
+            if (addDirect(edge.toFile, edge.toName, edge.reexport, true)) grew = true;
+          }
+        }
+        continue;
       }
-      if (direct.has(from) && !direct.has(to)) {
-        direct.add(to);
-        grew = true;
+      const isLocalEdge = edge.fromFile === edge.toFile;
+      const srcSurfaces = isLocalEdge
+        ? surfacesByFile.get(edge.fromFile)
+        : exportedSurfacesByFile.get(edge.fromFile);
+      const srcDirect = isLocalEdge
+        ? directByFile.get(edge.fromFile)
+        : exportedDirectByFile.get(edge.fromFile);
+      if (edge.fromName === "*") {
+        if (edge.toName === "*") {
+          if (srcSurfaces !== undefined)
+            for (const name of srcSurfaces) {
+              if (addSurface(edge.toFile, name, edge.reexport, toJs)) grew = true;
+            }
+          if (srcDirect !== undefined)
+            for (const name of srcDirect) {
+              if (addDirect(edge.toFile, name, edge.reexport, toJs)) grew = true;
+            }
+        } else {
+          if (srcSurfaces !== undefined && srcSurfaces.size > 0) {
+            if (addSurface(edge.toFile, edge.toName, edge.reexport, toJs)) grew = true;
+          }
+          if (srcDirect !== undefined && srcDirect.size > 0) {
+            if (addDirect(edge.toFile, edge.toName, edge.reexport, toJs)) grew = true;
+          }
+        }
+      } else {
+        if (srcSurfaces?.has(edge.fromName) || globalSurfaces.has(edge.fromName)) {
+          if (addSurface(edge.toFile, edge.toName, edge.reexport, toJs)) grew = true;
+          if (edge.reexport && globalSurfaces.has(edge.fromName)) {
+            if (addGlobal(globalSurfaces, edge.toName)) grew = true;
+          }
+        }
+        if (srcDirect?.has(edge.fromName) || globalDirect.has(edge.fromName)) {
+          if (addDirect(edge.toFile, edge.toName, edge.reexport, toJs)) grew = true;
+          if (edge.reexport && globalDirect.has(edge.fromName)) {
+            if (addGlobal(globalDirect, edge.toName)) grew = true;
+          }
+        }
       }
     }
     return grew;
   };
-  let pending: { declaration: DeclarationNode; spells: Set<string> }[] | null = null;
-  for (let grew = true; grew;) {
+
+  for (let grew = true; grew; ) {
     grew = follow();
-    if (surfaces.size === 0) continue;
-    // A declaration whose surface spells a changed name can have another
-    // type now (typeChanged); repeat until no surface or alias adds a name.
-    pending ??= nodes.map((declaration) => ({
-      declaration,
-      spells: surfaceNames(declaration),
-    }));
-    for (let index = 0; index < pending.length; index++) {
-      const entry = pending[index]!;
-      let hit = false;
-      for (const name of entry.spells)
-        if (surfaces.has(name)) {
-          hit = true;
-          break;
+    const filesToVisit: Iterable<string> =
+      globalSurfaces.size > 0 ? pendingByFile.keys() : surfacesByFile.keys();
+    for (const file of filesToVisit) {
+      const pending = pendingByFile.get(file);
+      if (pending === undefined || pending.length === 0) continue;
+      const fileSurfaces = surfacesByFile.get(file);
+      if (globalSurfaces.size === 0 && (fileSurfaces === undefined || fileSurfaces.size === 0))
+        continue;
+      // A declaration whose surface spells a changed name in this file (or a
+      // global surface-changed name) can have another type now (typeChanged);
+      // repeat until no surface or import edge adds a name.
+      for (let index = 0; index < pending.length; index++) {
+        const entry = pending[index]!;
+        const spells = (entry.spells ??= surfaceNames(entry.declaration));
+        let hit = false;
+        if (fileSurfaces !== undefined) {
+          for (const name of spells)
+            if (fileSurfaces.has(name)) {
+              hit = true;
+              break;
+            }
         }
-      if (!hit) continue;
-      typeChanged(entry.declaration);
-      // Each declaration joins once.
-      pending[index] = pending[pending.length - 1]!;
-      pending.pop();
-      index--;
-      grew = true;
+        if (!hit && globalSurfaces.size > 0) {
+          for (const name of spells)
+            if (globalSurfaces.has(name)) {
+              hit = true;
+              break;
+            }
+        }
+        if (!hit) continue;
+        const decl = entry.declaration;
+        typeChanged(decl.path, decl, decl.exported, decl.js);
+        // Each declaration joins once.
+        pending[index] = pending[pending.length - 1]!;
+        pending.pop();
+        index--;
+        grew = true;
+      }
     }
   }
-  for (const name of direct) surfaces.add(name);
-  return surfaces;
+
+  const global = new Set<string>(globalSurfaces);
+  for (const name of globalDirect) global.add(name);
+  const byFile = new Map<string, Set<string>>();
+  for (const [file, set] of surfacesByFile) {
+    if (set.size > 0) byFile.set(file, new Set(set));
+  }
+  for (const [file, set] of directByFile) {
+    if (set.size === 0) continue;
+    let out = byFile.get(file);
+    if (out === undefined) {
+      out = new Set();
+      byFile.set(file, out);
+    }
+    for (const name of set) out.add(name);
+  }
+  return { byFile, global };
 }
 
 function writeStrList(w: IrWriter, values: readonly string[]): void {
@@ -1302,6 +1709,7 @@ function encodeProgramEntry(program: string, tables: Map<string, FileTable>): Ui
         w.byte(1);
         w.str(d.owner);
       }
+      w.bool(d.exported);
       w.str(d.text);
       w.str(d.surface);
       w.str(d.facts);
@@ -1345,6 +1753,7 @@ function readProgram(store: UnitStore): { program: string; tables: Map<string, F
         const names = readStrList(r);
         const member = r.bool();
         const owner = r.byte() === 0 ? null : r.str();
+        const exported = r.bool();
         const declText = r.str();
         const surface = r.str();
         const facts = r.str();
@@ -1354,6 +1763,7 @@ function readProgram(store: UnitStore): { program: string; tables: Map<string, F
           names,
           member,
           owner,
+          exported,
           text: declText,
           surface,
           facts,
