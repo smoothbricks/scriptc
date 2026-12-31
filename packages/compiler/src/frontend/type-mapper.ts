@@ -663,20 +663,27 @@ export class ShapeRegistry {
       case "intern": {
         if (this.byKey.get(op.key) !== op.id || !this.byId.has(op.id)) return false;
         if (op.declaredOrder === null) return true;
-        const candidates = this.declaredOrderCandidates.get(op.id) ?? [];
-        return candidates.some(
-          (candidate) =>
-            sameOrder(candidate.order, op.declaredOrder!) &&
-            samePriority(candidate.priority, op.priority),
-        );
+        const candidates = this.declaredOrderCandidates.get(op.id);
+        if (candidates === undefined) return false;
+        for (let i = 0; i < candidates.length; i++) {
+          const candidate = candidates[i]!;
+          if (
+            sameOrder(candidate.order, op.declaredOrder) &&
+            samePriority(candidate.priority, op.priority)
+          )
+            return true;
+        }
+        return false;
       }
       case "declare": {
         const candidates = this.declaredOrderCandidates.get(op.id);
         if (candidates === undefined) return false;
-        return candidates.some(
-          (candidate) =>
-            sameOrder(candidate.order, op.order) && samePriority(candidate.priority, op.priority),
-        );
+        for (let i = 0; i < candidates.length; i++) {
+          const candidate = candidates[i]!;
+          if (sameOrder(candidate.order, op.order) && samePriority(candidate.priority, op.priority))
+            return true;
+        }
+        return false;
       }
       case "accessor": {
         const shape = this.byId.get(op.id);
@@ -685,11 +692,20 @@ export class ShapeRegistry {
       case "extend": {
         const shape = this.byId.get(op.id);
         if (shape === undefined) return false;
-        return op.fields.every((field) =>
-          shape.fields.some(
-            (held) => held.name === field.name && typeEquals(held.type, field.type),
-          ),
-        );
+        const heldFields = shape.fields;
+        for (let i = 0; i < op.fields.length; i++) {
+          const field = op.fields[i]!;
+          let matched = false;
+          for (let j = 0; j < heldFields.length; j++) {
+            const held = heldFields[j]!;
+            if (held.name === field.name && typeEquals(held.type, field.type)) {
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) return false;
+        }
+        return true;
       }
     }
   }

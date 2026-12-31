@@ -324,7 +324,7 @@ function objectLines(type, typeExpr, where, kind) {
   keyLists.push(
     `const ${declared}: readonly string[] = ${JSON.stringify([...(kind === null ? [] : ["kind"]), ...fields.map((f) => f.name)])};`,
   );
-  enc.unshift(`w.keys(Object.keys(v), ${declared});`);
+  enc.unshift(`if (w.inOrder) w.keys(Object.keys(v), ${declared});`);
   return { enc, dec, declaredFields };
 }
 

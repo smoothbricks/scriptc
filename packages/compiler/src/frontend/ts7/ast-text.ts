@@ -24,11 +24,11 @@ function whiteSpace(code: number): boolean {
   );
 }
 
-function conflictMarker(text: string, pos: number): boolean {
-  if (pos >= text.length || (pos !== 0 && !astLineBreak(text.charCodeAt(pos - 1)))) return false;
+function conflictMarker(text: string, pos: number, len: number): boolean {
+  if (pos >= len || (pos !== 0 && !astLineBreak(text.charCodeAt(pos - 1)))) return false;
   const code = text.charCodeAt(pos);
   if (code !== 60 && code !== 62 && code !== 61 && code !== 124) return false;
-  if (pos + 6 >= text.length) return false;
+  if (pos + 6 >= len) return false;
   for (let i = 1; i <= 6; i++) if (text.charCodeAt(pos + i) !== code) return false;
   return code === 61 || code === 124 || text.charCodeAt(pos + 7) === 32;
 }
@@ -42,8 +42,9 @@ export function astSkipTrivia(
   inJSDoc: boolean,
 ): number {
   if (pos < 0) return pos;
+  const len = text.length;
   let canConsumeStar = false;
-  while (pos < text.length) {
+  while (pos < len) {
     const code = text.charCodeAt(pos);
     if (code === 13 || code === 10) {
       if (code === 13 && text.charCodeAt(pos + 1) === 10) pos++;
@@ -59,13 +60,13 @@ export function astSkipTrivia(
       const next = text.charCodeAt(pos + 1);
       if (next === 47) {
         pos += 2;
-        while (pos < text.length && !astLineBreak(text.charCodeAt(pos))) pos++;
+        while (pos < len && !astLineBreak(text.charCodeAt(pos))) pos++;
         canConsumeStar = false;
         continue;
       }
       if (next === 42) {
         pos += 2;
-        while (pos < text.length) {
+        while (pos < len) {
           if (text.charCodeAt(pos) === 42 && text.charCodeAt(pos + 1) === 47) {
             pos += 2;
             break;
@@ -76,14 +77,14 @@ export function astSkipTrivia(
         continue;
       }
     }
-    if (conflictMarker(text, pos)) {
+    if (conflictMarker(text, pos, len)) {
       if (code === 60 || code === 62) {
-        while (pos < text.length && !astLineBreak(text.charCodeAt(pos))) pos++;
+        while (pos < len && !astLineBreak(text.charCodeAt(pos))) pos++;
       } else {
         pos += 7;
-        while (pos < text.length) {
+        while (pos < len) {
           const current = text.charCodeAt(pos);
-          if ((current === 61 || current === 62) && conflictMarker(text, pos)) break;
+          if ((current === 61 || current === 62) && conflictMarker(text, pos, len)) break;
           pos++;
         }
       }
@@ -92,7 +93,7 @@ export function astSkipTrivia(
     }
     if (pos === 0 && code === 35 && text.charCodeAt(1) === 33) {
       pos = 2;
-      while (pos < text.length && !astLineBreak(text.charCodeAt(pos))) pos++;
+      while (pos < len && !astLineBreak(text.charCodeAt(pos))) pos++;
       continue;
     }
     if (code === 42 && canConsumeStar) {
@@ -107,7 +108,8 @@ export function astSkipTrivia(
 
 export function astLineStarts(text: string): number[] {
   const starts: number[] = [0];
-  for (let pos = 0; pos < text.length; pos++) {
+  const len = text.length;
+  for (let pos = 0; pos < len; pos++) {
     const code = text.charCodeAt(pos);
     if (code === 13 && text.charCodeAt(pos + 1) === 10) pos++;
     if (astLineBreak(code)) starts.push(pos + 1);

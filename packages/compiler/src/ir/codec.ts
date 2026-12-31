@@ -110,6 +110,15 @@ export class IrWriter {
   /** A non-negative integer below 2^53. */
   length(value: number): void {
     this.reserve(8);
+    if (value <= 0x7fffffff) {
+      let v = value | 0;
+      while (v >= 0x80) {
+        this.bytes[this.size++] = (v & 0x7f) | 0x80;
+        v >>>= 7;
+      }
+      this.bytes[this.size++] = v;
+      return;
+    }
     while (value >= 0x80) {
       this.bytes[this.size++] = (value % 0x80) + 0x80;
       value = Math.floor(value / 0x80);
@@ -147,11 +156,28 @@ export class IrWriter {
     }
     this.strings.set(value, this.strings.size);
     this.length(0);
+    const len = value.length;
+    let ascii = true;
+    for (let i = 0; i < len; i++) {
+      if (value.charCodeAt(i) >= 0x80) {
+        ascii = false;
+        break;
+      }
+    }
+    if (ascii) {
+      this.length(len * 2);
+      this.reserve(len);
+      const buf = this.bytes;
+      let off = this.size;
+      for (let i = 0; i < len; i++) buf[off++] = value.charCodeAt(i);
+      this.size = off;
+      return;
+    }
     const utf8 = Buffer.byteLength(value, "utf8");
     // UTF-8 cannot spell a lone surrogate, so a string with one is written
     // as its UTF-16 code units.
-    const units = utf8 !== value.length && loneSurrogate(value);
-    const count = units ? value.length * 2 : utf8;
+    const units = utf8 !== len && loneSurrogate(value);
+    const count = units ? len * 2 : utf8;
     this.length(count * 2 + (units ? 1 : 0));
     this.reserve(count);
     if (units) this.bytes.write(value, this.size, count, "utf16le");
@@ -368,6 +394,9 @@ export function encodeFunctionStrings(fn: IrFunction): {
 export function functionDigest(fn: IrFunction): string {
   const w = inOrderWriter;
   w.reset();
+  // functionDigest ignores object key order; disabling w.inOrder skips
+  // Object.keys(v) allocations across every encoded IR node.
+  w.inOrder = false;
   encodeIrFunction(w, fn);
   if (w.refused === null) return bytesDigest(w.finish());
   return `json:${bytesDigest(Buffer.from(JSON.stringify(fn), "utf8"))}`;
@@ -376,15 +405,32 @@ export function functionDigest(fn: IrFunction): string {
 /** Two 32-bit multiply-xor lanes over `bytes`, FNV-1a's and one with
  * another offset and MurmurHash2's multiplier, and the byte count. */
 function bytesDigest(bytes: Uint8Array): string {
-  let a = 0x811c9dc5;
-  let b = 0x050c5d1f;
-  for (let i = 0; i < bytes.length; i++) {
+  let a = 0x811c9dc5 | 0;
+  let b = 0x050c5d1f | 0;
+  const len = bytes.length | 0;
+  let i = 0;
+  const end4 = len - 3;
+  for (; i < end4; i += 4) {
+    const b0 = bytes[i]!;
+    a = Math.imul(a ^ b0, 0x01000193);
+    b = Math.imul(b ^ b0, 0x5bd1e995);
+    const b1 = bytes[i + 1]!;
+    a = Math.imul(a ^ b1, 0x01000193);
+    b = Math.imul(b ^ b1, 0x5bd1e995);
+    const b2 = bytes[i + 2]!;
+    a = Math.imul(a ^ b2, 0x01000193);
+    b = Math.imul(b ^ b2, 0x5bd1e995);
+    const b3 = bytes[i + 3]!;
+    a = Math.imul(a ^ b3, 0x01000193);
+    b = Math.imul(b ^ b3, 0x5bd1e995);
+  }
+  for (; i < len; i++) {
     const byte = bytes[i]!;
     a = Math.imul(a ^ byte, 0x01000193);
     b = Math.imul(b ^ byte, 0x5bd1e995);
   }
   const hex = (lane: number): string => (lane >>> 0).toString(16).padStart(8, "0");
-  return `${bytes.length}:${hex(a)}${hex(b)}`;
+  return `${len}:${hex(a)}${hex(b)}`;
 }
 
 export function decodeFunctionBinary(bytes: Buffer): IrFunction {

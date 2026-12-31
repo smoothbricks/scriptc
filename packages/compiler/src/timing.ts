@@ -25,15 +25,17 @@ let peakRssBytes = 0;
 function readPeakRssBytes(): number {
   const rss = process.memoryUsage().rss;
   if (rss > peakRssBytes) peakRssBytes = rss;
-  try {
-    const status = readFileSync("/proc/self/status", "utf8");
-    const match = /^VmHWM:\s+(\d+) kB$/m.exec(status);
-    if (match !== null) {
-      const highWater = Number(match[1]) * 1024;
-      if (highWater > peakRssBytes) peakRssBytes = highWater;
+  if (process.platform === "linux") {
+    try {
+      const status = readFileSync("/proc/self/status", "utf8");
+      const match = /^VmHWM:\s+(\d+) kB$/m.exec(status);
+      if (match !== null) {
+        const highWater = Number(match[1]) * 1024;
+        if (highWater > peakRssBytes) peakRssBytes = highWater;
+      }
+    } catch {
+      // /proc is unavailable: the sampled maximum stands.
     }
-  } catch {
-    // Not Linux, or /proc is unavailable: the sampled maximum stands.
   }
   return peakRssBytes;
 }

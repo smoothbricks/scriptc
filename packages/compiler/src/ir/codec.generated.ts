@@ -6,7 +6,7 @@ import type { IrSchemaTable } from "./schema.js";
 
 /** A digest of the coders below: an encoding written with other coders is
  * refused instead of misread, also after a change that keeps IR_VERSION. */
-export const IR_CODEC_LAYOUT = "1235ba0ca972ae29";
+export const IR_CODEC_LAYOUT = "7fb2699781d29161";
 
 /** Writes `mod` field by field (codec.ts describes the bytes). */
 export function encodeIrModule(w: IrWriter, mod: IrModule): void {
@@ -291,7 +291,7 @@ const KEYS235: readonly string[] = ["release","params","returns"];
 export const IR_SCHEMA: IrSchemaTable = {"IrModule":{"t":"object","f":[{"n":"irVersion","d":{"k":"number","e":[17]}},{"n":"sourceFile","d":{"k":"string"}},{"n":"functions","d":{"r":"T2"}},{"n":"classes","o":true,"d":{"r":"T3","u":true}},{"n":"globals","o":true,"d":{"r":"T4","u":true}},{"n":"records","o":true,"d":{"r":"T5","u":true}},{"n":"unions","o":true,"d":{"r":"T6","u":true}},{"n":"entry","d":{"k":"string"}},{"n":"workers","o":true,"d":{"k":"boolean","u":true}},{"n":"workerThreads","o":true,"d":{"k":"boolean","u":true}},{"n":"declBoundary","o":true,"d":{"k":"boolean","u":true}},{"n":"inferredFactFiles","o":true,"d":{"r":"T7","u":true}},{"n":"declOrigins","o":true,"d":{"r":"T8","u":true}},{"n":"writtenSources","o":true,"d":{"r":"T9","u":true}},{"n":"lifetimeRegions","o":true,"d":{"k":"boolean","u":true}},{"n":"foreignElementKeys","o":true,"d":{"r":"T8","u":true}},{"n":"recordLinks","o":true,"d":{"r":"T10","u":true}},{"n":"recordSourcesFolded","o":true,"d":{"r":"T8","u":true}},{"n":"threadSlotKeys","o":true,"d":{"r":"T8","u":true}},{"n":"weakKeys","o":true,"d":{"r":"T8","u":true}},{"n":"bytesHeadersMutable","o":true,"d":{"k":"boolean","u":true}},{"n":"bytesViewsRegistry","o":true,"d":{"k":"boolean","u":true}},{"n":"freezableArrays","o":true,"d":{"r":"T8","u":true}},{"n":"sloppyDynWrites","o":true,"d":{"r":"T8","u":true}},{"n":"sloppyArrayWrites","o":true,"d":{"r":"T8","u":true}},{"n":"untypedIntegrity","o":true,"d":{"k":"boolean","u":true}},{"n":"commonJsEntry","o":true,"d":{"k":"boolean","u":true}},{"n":"nodeIsland","o":true,"d":{"r":"T11","u":true}},{"n":"ffiImports","o":true,"d":{"r":"T12","u":true}},{"n":"lib","o":true,"d":{"r":"IrLibSection","u":true}},{"n":"contracts","o":true,"d":{"r":"IrContracts","u":true}},{"n":"int32ArrayCandidates","o":true,"d":{"r":"T8","u":true}},{"n":"wasmModules","o":true,"d":{"r":"T15","u":true}},{"n":"wasmUntranslated","o":true,"d":{"r":"T16","u":true}},{"n":"wasmCustomSections","o":true,"d":{"k":"boolean","u":true}},{"n":"prototypeOverrideArrayKinds","o":true,"d":{"r":"T17","u":true}},{"n":"exportedFunctions","o":true,"d":{"r":"T8","u":true}},{"n":"threadInstances","o":true,"d":{"k":"boolean","u":true}}]},"IrFunction":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"sourceName","o":true,"d":{"k":"string","u":true}},{"n":"origin","o":true,"d":{"r":"SrcLoc","u":true}},{"n":"displayName","o":true,"d":{"k":"string","u":true}},{"n":"sourceText","o":true,"d":{"k":"string","u":true}},{"n":"ownsPrototype","o":true,"d":{"k":"boolean","u":true}},{"n":"params","d":{"r":"T19"}},{"n":"returnType","d":{"r":"IrType"}},{"n":"locals","d":{"r":"T21"}},{"n":"captures","o":true,"d":{"r":"T19","u":true}},{"n":"classCaptures","o":true,"d":{"r":"T22","u":true}},{"n":"body","d":{"r":"T23"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"jsEntry","o":true,"d":{"k":"string","u":true}},{"n":"boxesSource","o":true,"d":{"k":"boolean","u":true}},{"n":"tier","o":true,"d":{"k":"string","e":["dynamic"],"u":true}},{"n":"speculativeDispatch","o":true,"d":{"k":"boolean","u":true}},{"n":"fastRead","o":true,"d":{"k":"string","e":["index"],"u":true}},{"n":"plainLoops","o":true,"d":{"k":"boolean","u":true}},{"n":"async","o":true,"d":{"k":"boolean","u":true}},{"n":"generator","o":true,"d":{"r":"T24","u":true}},{"n":"asyncCacheGlobal","o":true,"d":{"k":"string","u":true}},{"n":"asyncCycleCacheGlobal","o":true,"d":{"k":"string","u":true}}]},"T2":{"t":"array","i":{"r":"IrFunction"}},"T3":{"t":"array","i":{"r":"IrClassDef"}},"T4":{"t":"array","i":{"r":"IrGlobal"}},"T5":{"t":"array","i":{"r":"IrRecordShape"}},"T6":{"t":"array","i":{"r":"IrUnionDef"}},"T7":{"t":"array","i":{"r":"T29"}},"T8":{"t":"array","i":{"k":"string"}},"T9":{"t":"array","i":{"r":"IrWrittenSource"}},"T10":{"t":"array","i":{"r":"IrRecordLink"}},"T11":{"t":"object","f":[{"n":"libnode","d":{"k":"string"}},{"n":"nodeVersion","d":{"k":"string"}},{"n":"modules","o":true,"d":{"r":"IrNodeIslandModules","u":true}}]},"T12":{"t":"array","i":{"r":"IrFfiImport"}},"IrLibSection":{"t":"object","f":[{"n":"profileName","d":{"k":"string"}},{"n":"prefix","d":{"k":"string"}},{"n":"initSymbol","d":{"k":"string"}},{"n":"sinkRegisterSymbol","d":{"k":"string"}},{"n":"collectSymbol","d":{"k":"string","n":true}},{"n":"resultResetSymbol","d":{"k":"string","n":true}},{"n":"callbackRegisterSymbol","o":true,"d":{"k":"string","u":true}},{"n":"callbacks","o":true,"d":{"r":"T34","u":true}},{"n":"hostLoop","o":true,"d":{"r":"IrLibHostLoop","u":true}},{"n":"hostOperations","o":true,"d":{"r":"T8","u":true}},{"n":"exports","d":{"r":"T36"}},{"n":"trapOverlays","d":{"r":"T37"}},{"n":"identity","o":true,"d":{"r":"IrLibIdentity","u":true}}]},"IrContracts":{"t":"object","f":[{"n":"int32Fields","o":true,"d":{"r":"T8","u":true}},{"n":"int32Params","o":true,"d":{"r":"T8","u":true}},{"n":"int32Returns","o":true,"d":{"r":"T8","u":true}},{"n":"int32Locals","o":true,"d":{"r":"T8","u":true}},{"n":"uint64Params","o":true,"d":{"r":"T8","u":true}},{"n":"uint64Returns","o":true,"d":{"r":"T8","u":true}},{"n":"uint64Locals","o":true,"d":{"r":"T8","u":true}},{"n":"uint64Fields","o":true,"d":{"r":"T8","u":true}},{"n":"int32Elements","o":true,"d":{"r":"T8","u":true}},{"n":"noThrow","o":true,"d":{"r":"T8","u":true}},{"n":"checkFree","o":true,"d":{"r":"T8","u":true}},{"n":"acyclic","o":true,"d":{"r":"T8","u":true}},{"n":"immortalGlobals","o":true,"d":{"r":"T8","u":true}},{"n":"programLifetime","o":true,"d":{"r":"T8","u":true}},{"n":"inlineArrays","o":true,"d":{"r":"T8","u":true}},{"n":"singleOwner","o":true,"d":{"r":"T8","u":true}},{"n":"immutableParams","o":true,"d":{"r":"T8","u":true}}]},"T15":{"t":"array","i":{"r":"IrWasmModule"}},"T16":{"t":"array","i":{"r":"IrWasmUntranslated"}},"T17":{"t":"array","i":{"k":"number"}},"SrcLoc":{"t":"object","f":[{"n":"file","d":{"k":"string"}},{"n":"start","d":{"k":"number"}},{"n":"end","d":{"k":"number"}}]},"T19":{"t":"array","i":{"r":"IrParam"}},"IrType":{"t":"kinds","m":[{"k":"array","f":[{"n":"elem","d":{"r":"IrType"}},{"n":"optionalElements","o":true,"d":{"k":"boolean","u":true}}]},{"k":"bigint","f":[]},{"k":"bigintStats","f":[]},{"k":"bool","f":[]},{"k":"bytes","f":[{"n":"elem","d":{"k":"string","e":["u8","u8c","i8","u16","i16","u32","i32","f16","f32","f64"]}}]},{"k":"caught","f":[]},{"k":"child","f":[]},{"k":"childStream","f":[]},{"k":"childWriter","f":[]},{"k":"classval","f":[{"n":"className","d":{"k":"string"}}]},{"k":"collectionIterator","f":[{"n":"elem","d":{"k":"string","e":["string","f64","bool"]}}]},{"k":"cryptoHash","f":[]},{"k":"cryptoHmac","f":[]},{"k":"date","f":[]},{"k":"dgramSocket","f":[]},{"k":"dir","f":[]},{"k":"dyn","f":[]},{"k":"f64","f":[]},{"k":"fileHandle","f":[]},{"k":"fsWatcher","f":[]},{"k":"func","f":[{"n":"params","d":{"r":"T42"}},{"n":"ret","d":{"r":"IrType"}},{"n":"rest","o":true,"d":{"k":"boolean","u":true}},{"n":"restAbi","o":true,"d":{"k":"string","e":["typed"],"u":true}},{"n":"argumentsAll","o":true,"d":{"k":"boolean","u":true}},{"n":"argumentsPresence","o":true,"d":{"k":"boolean","u":true}}]},{"k":"generator","f":[{"n":"async","o":true,"d":{"k":"boolean","u":true}},{"n":"yieldT","d":{"r":"IrType"}},{"n":"retT","d":{"r":"IrType"}},{"n":"nextT","d":{"r":"IrType"}}]},{"k":"http2Session","f":[]},{"k":"http2Stream","f":[]},{"k":"httpClientReq","f":[]},{"k":"httpReq","f":[]},{"k":"httpRes","f":[]},{"k":"i64","f":[]},{"k":"jsval","f":[]},{"k":"map","f":[{"n":"key","d":{"r":"IrType"}},{"n":"value","d":{"r":"IrType"}}]},{"k":"mkdtempResult","f":[]},{"k":"moduleNs","f":[{"n":"moduleId","d":{"k":"string"}}]},{"k":"netServer","f":[]},{"k":"netSocket","f":[]},{"k":"nullT","f":[]},{"k":"object","f":[{"n":"className","d":{"k":"string"}}]},{"k":"procStream","f":[]},{"k":"promise","f":[{"n":"inner","d":{"r":"IrType"}}]},{"k":"record","f":[{"n":"shapeId","d":{"k":"string"}}]},{"k":"regex","f":[]},{"k":"searchParams","f":[]},{"k":"secureCtx","f":[]},{"k":"set","f":[{"n":"elem","d":{"r":"IrType"}}]},{"k":"spawnRes","f":[]},{"k":"statWatcher","f":[]},{"k":"stats","f":[]},{"k":"string","f":[]},{"k":"symbol","f":[]},{"k":"testCtx","f":[]},{"k":"u64","f":[]},{"k":"undefinedT","f":[]},{"k":"union","f":[{"n":"unionId","d":{"k":"string"}}]},{"k":"url","f":[]},{"k":"void","f":[]},{"k":"watchEvents","f":[]}]},"T21":{"t":"array","i":{"r":"IrLocal"}},"T22":{"t":"array","i":{"r":"T44"}},"T23":{"t":"array","i":{"r":"IrStmt"}},"T24":{"t":"object","f":[{"n":"yieldT","d":{"r":"IrType"}},{"n":"nextT","d":{"r":"IrType"}},{"n":"resultType","d":{"r":"T46"}},{"n":"closesSource","o":true,"d":{"k":"boolean","u":true}},{"n":"tag","o":true,"d":{"k":"string","u":true}},{"n":"inheritsTag","o":true,"d":{"k":"boolean","u":true}},{"n":"bindAtCall","o":true,"d":{"k":"boolean","u":true}}]},"IrClassDef":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"localCaptures","o":true,"d":{"r":"T19","u":true}},{"n":"localBaseCapture","o":true,"d":{"k":"number","u":true}},{"n":"baseValueGlobal","o":true,"d":{"k":"string","u":true}},{"n":"jsName","o":true,"d":{"k":"string","u":true}},{"n":"jsLength","o":true,"d":{"k":"number","u":true}},{"n":"ownStaticFields","o":true,"d":{"k":"boolean","u":true}},{"n":"prototypeDataHelper","o":true,"d":{"k":"string","u":true}},{"n":"instancePrototypeHelper","o":true,"d":{"k":"string","u":true}},{"n":"stringTagHelper","o":true,"d":{"k":"string","u":true}},{"n":"viewAccessors","o":true,"d":{"r":"T47","u":true}},{"n":"tracksOwnFields","o":true,"d":{"k":"boolean","u":true}},{"n":"errorNameAfter","o":true,"d":{"k":"string","u":true,"n":true}},{"n":"errorBagOrder","o":true,"d":{"k":"boolean","u":true}},{"n":"symbolFields","o":true,"d":{"r":"T48","u":true}},{"n":"runtime","o":true,"d":{"k":"boolean","u":true}},{"n":"arrayElem","o":true,"d":{"r":"IrType","u":true}},{"n":"arrayFields","o":true,"d":{"k":"string","u":true}},{"n":"arraySpecies","o":true,"d":{"k":"string","u":true}},{"n":"base","o":true,"d":{"k":"string","u":true}},{"n":"fields","d":{"r":"T49"}},{"n":"methods","o":true,"d":{"r":"T8","u":true}},{"n":"prototypeNames","o":true,"d":{"r":"T8","u":true}},{"n":"abstract","o":true,"d":{"k":"boolean","u":true}},{"n":"abstractMethods","o":true,"d":{"r":"T8","u":true}},{"n":"genericOf","o":true,"d":{"k":"string","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},"IrGlobal":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"mutable","d":{"k":"boolean"}},{"n":"tdz","o":true,"d":{"k":"boolean","u":true}},{"n":"initFlag","o":true,"d":{"k":"string","u":true}},{"n":"source","o":true,"d":{"r":"IrBindingSource","u":true}}]},"IrRecordShape":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"fields","d":{"r":"T51"}},{"n":"tuple","o":true,"d":{"k":"boolean","u":true}},{"n":"indexValue","o":true,"d":{"r":"IrType","u":true}},{"n":"freezable","o":true,"d":{"k":"boolean","u":true}},{"n":"declaredOrder","o":true,"d":{"r":"T8","u":true}},{"n":"accessorOrder","o":true,"d":{"r":"T8","u":true}},{"n":"orderVariants","o":true,"d":{"r":"T52","u":true}}]},"IrUnionDef":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"arms","d":{"r":"T42"}},{"n":"discriminant","o":true,"d":{"r":"IrUnionDiscriminant","u":true}}]},"T29":{"t":"object","f":[{"n":"file","d":{"k":"string"}},{"n":"pkg","d":{"k":"string"}}]},"IrWrittenSource":{"t":"object","f":[{"n":"file","d":{"k":"string"}},{"n":"text","d":{"k":"string"}},{"n":"edits","d":{"r":"T17"}}]},"IrRecordLink":{"t":"object","f":[{"n":"pair","d":{"k":"number"}},{"n":"from","d":{"k":"string"}},{"n":"to","d":{"k":"string"}},{"n":"compose","d":{"k":"string"}}]},"IrNodeIslandModules":{"t":"object","f":[{"n":"root","d":{"k":"string"}},{"n":"files","d":{"r":"T54"}},{"n":"links","d":{"r":"T55"}},{"n":"location","o":true,"d":{"k":"string","u":true}}]},"IrFfiImport":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"symbol","d":{"k":"string"}},{"n":"wasmModule","o":true,"d":{"k":"string","u":true}},{"n":"library","o":true,"d":{"k":"string","u":true}},{"n":"callbackOperation","o":true,"d":{"k":"string","e":["register","release"],"u":true}},{"n":"callbackTarget","o":true,"d":{"k":"string","u":true}},{"n":"params","d":{"r":"T56"}},{"n":"returns","d":{"r":"T57"}}]},"T34":{"t":"array","i":{"r":"IrLibCallback"}},"IrLibHostLoop":{"t":"object","f":[{"n":"initSymbol","d":{"k":"string"}},{"n":"stepSymbol","d":{"k":"string"}},{"n":"nextDeadlineSymbol","d":{"k":"string"}},{"n":"pollFdsSymbol","d":{"k":"string"}},{"n":"waitHandlesSymbol","o":true,"d":{"k":"string","u":true}},{"n":"shutdownSymbol","d":{"k":"string"}},{"n":"opResolveSymbol","o":true,"d":{"k":"string","u":true}},{"n":"opRejectSymbol","o":true,"d":{"k":"string","u":true}},{"n":"opCancelSymbol","o":true,"d":{"k":"string","u":true}}]},"T36":{"t":"array","i":{"r":"IrLibExport"}},"T37":{"t":"array","i":{"r":"IrLibTrapOverlay"}},"IrLibIdentity":{"t":"object","f":[{"n":"buildIdSymbol","d":{"k":"string"}},{"n":"abiVersionSymbol","d":{"k":"string"}},{"n":"buildId","d":{"k":"string"}},{"n":"abiVersion","d":{"k":"number"}}]},"IrWasmModule":{"t":"object","f":[{"n":"sha256","d":{"k":"string"}},{"n":"bytes","d":{"k":"string"}}]},"IrWasmUntranslated":{"t":"object","f":[{"n":"sha256","d":{"k":"string"}},{"n":"size","d":{"k":"number"}},{"n":"reason","d":{"k":"string"}}]},"IrParam":{"t":"object","f":[{"n":"localId","d":{"k":"string"}},{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"owned","o":true,"d":{"k":"boolean","u":true}},{"n":"constLength","o":true,"d":{"k":"number","u":true}},{"n":"defaultOf","o":true,"d":{"k":"string","u":true}},{"n":"byRef","o":true,"d":{"k":"string","e":["slot","box"],"u":true}}]},"T42":{"t":"array","i":{"r":"IrType"}},"IrLocal":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"mutable","d":{"k":"boolean"}},{"n":"source","o":true,"d":{"r":"IrBindingSource","u":true}},{"n":"boxed","o":true,"d":{"k":"boolean","u":true}},{"n":"stackCell","o":true,"d":{"k":"boolean","u":true}},{"n":"tdz","o":true,"d":{"k":"boolean","u":true}}]},"T44":{"t":"object","f":[{"n":"localId","d":{"k":"string"}},{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"owned","o":true,"d":{"k":"boolean","u":true}},{"n":"constLength","o":true,"d":{"k":"number","u":true}},{"n":"defaultOf","o":true,"d":{"k":"string","u":true}},{"n":"byRef","o":true,"d":{"k":"string","e":["slot","box"],"u":true}},{"n":"slot","d":{"k":"number"}}]},"IrStmt":{"t":"kinds","m":[{"k":"arrayDelete","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arraySet","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arraySetLength","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"length","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"pop","o":true,"d":{"k":"boolean","u":true}},{"n":"reserve","o":true,"d":{"k":"boolean","u":true}}]},{"k":"arraySetUndefined","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"assign","f":[{"n":"localId","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"initializes","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"block","f":[{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"body","d":{"r":"T23"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"break","f":[{"n":"label","o":true,"d":{"k":"string","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"bytesSet","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"continue","f":[{"n":"label","o":true,"d":{"k":"string","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"doWhile","f":[{"n":"body","d":{"r":"T23"}},{"n":"cond","d":{"r":"IrExpr"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"exprStmt","f":[{"n":"expr","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"fieldSet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"sloppy","o":true,"d":{"k":"boolean","u":true}},{"n":"define","o":true,"d":{"k":"boolean","u":true}},{"n":"attributesChecked","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"for","f":[{"n":"init","d":{"r":"IrStmt","n":true}},{"n":"cond","d":{"r":"IrExpr","n":true}},{"n":"update","d":{"r":"IrStmt","n":true}},{"n":"body","d":{"r":"T23"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"forOf","f":[{"n":"localId","d":{"k":"string"}},{"n":"iterable","d":{"r":"IrExpr"}},{"n":"body","d":{"r":"T23"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"genBindBarrier","f":[{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"if","f":[{"n":"cond","d":{"r":"IrExpr"}},{"n":"then","d":{"r":"T23"}},{"n":"else_","d":{"r":"T23","n":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordKeyDelete","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordKeySet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"overflowOnly","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordSet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"rethrow","f":[{"n":"localId","d":{"k":"string"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"return","f":[{"n":"value","d":{"r":"IrExpr","n":true}},{"n":"awaited","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"runtimeFence","f":[{"n":"code","d":{"k":"string"}},{"n":"message","d":{"k":"string"}},{"n":"guarded","o":true,"d":{"k":"boolean","u":true}},{"n":"errorClass","o":true,"d":{"k":"string","e":["type"],"u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"switch","f":[{"n":"disc","d":{"r":"IrExpr"}},{"n":"cases","d":{"r":"T62"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"throw","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"tryCatch","f":[{"n":"tryBody","d":{"r":"T23"}},{"n":"catchBody","d":{"r":"T23","n":true}},{"n":"catchLocalId","d":{"k":"string","n":true}},{"n":"dropFinallyErrors","o":true,"d":{"k":"boolean","u":true}},{"n":"finallyBody","d":{"r":"T23","n":true}},{"n":"suppressFinallyErrors","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"varDecl","f":[{"n":"localId","d":{"k":"string"}},{"n":"init","d":{"r":"IrExpr","n":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"while","f":[{"n":"cond","d":{"r":"IrExpr"}},{"n":"body","d":{"r":"T23"}},{"n":"labels","o":true,"d":{"r":"T8","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]}]},"T46":{"t":"object","f":[{"n":"kind","d":{"k":"string","e":["record"]}},{"n":"shapeId","d":{"k":"string"}}]},"T47":{"t":"array","i":{"r":"T63"}},"T48":{"t":"array","i":{"r":"T64"}},"T49":{"t":"array","i":{"r":"T65"}},"IrBindingSource":{"t":"object","f":[{"n":"loc","d":{"r":"SrcLoc"}},{"n":"scope","d":{"r":"SrcLoc"}}]},"T51":{"t":"array","i":{"r":"IrRecordField"}},"T52":{"t":"array","i":{"r":"T8"}},"IrUnionDiscriminant":{"t":"object","f":[{"n":"field","d":{"k":"string"}},{"n":"cases","d":{"r":"T67"}}]},"T54":{"t":"array","i":{"r":"T68"}},"T55":{"t":"array","i":{"r":"T69"}},"T56":{"t":"array","i":{"r":"IrFfiParam"}},"T57":{"t":"arms","a":[{"t":"string","d":{"k":"string","e":["u8","i8","u16","i16","u32","i32","f32","f64","i64","u64","bool","void","pointer"]}},{"t":"object","d":{"r":"IrFfiBorrowedBytes"}}]},"IrLibCallback":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"slot","d":{"k":"number"}},{"n":"params","d":{"r":"T72"}},{"n":"returns","d":{"k":"string","e":["u8","u32","i32","f64","i64","u64","bool","void","pointer"]}},{"n":"unregisteredTrap","d":{"k":"string"}}]},"IrLibExport":{"t":"object","f":[{"n":"symbol","d":{"k":"string"}},{"n":"fnName","d":{"k":"string"}},{"n":"params","d":{"r":"T73"}},{"n":"returns","d":{"k":"string","e":["string","f64","i64","u64","bool","bytes","void","cstring"]}},{"n":"async","o":true,"d":{"k":"boolean","u":true}},{"n":"inboundBytesTrap","o":true,"d":{"k":"string","u":true}},{"n":"inboundIntTrap","o":true,"d":{"k":"string","u":true}},{"n":"inboundCstringTrap","o":true,"d":{"k":"string","u":true}}]},"IrLibTrapOverlay":{"t":"object","f":[{"n":"code","d":{"k":"string"}},{"n":"teaching","o":true,"d":{"k":"string","u":true}},{"n":"remediation","o":true,"d":{"k":"string","u":true}}]},"IrExpr":{"t":"kinds","m":[{"k":"arrIntrinsic","f":[{"n":"method","d":{"k":"string","e":["sortPrimitive","toSortedPrimitive","sortValues","sortDense","length","getNumber","indexEq","push","pushSpread","concatSpread","unshift","unshiftSpread","pop","indexOf","includes","nextPresent","join","slice","shift","splice","flatCopy","flatOne","spliceInsert","reverse","copyWithin","fill","fillUndefined","toReversed","toSpliced","withUndefined","with"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T74"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayGet","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayHas","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayLit","f":[{"n":"elems","d":{"r":"T74"}},{"n":"spreads","o":true,"d":{"r":"T17","u":true}},{"n":"capacity","o":true,"d":{"k":"number","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayNewLen","f":[{"n":"length","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayRetype","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"fallback","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"arrayState","f":[{"n":"arr","d":{"r":"IrExpr"}},{"n":"index","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"assignExpr","f":[{"n":"localId","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"awaitExpr","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"adopt","o":true,"d":{"k":"boolean","u":true}},{"n":"unobserved","o":true,"d":{"k":"boolean","u":true}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"awaitUnionExpr","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"promiseTag","d":{"k":"number"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"bin","f":[{"n":"op","d":{"k":"string","e":["+","-","*","/","%","**","&","|","^","<<",">>",">>>","<","<=",">",">=","===","!=="]}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"boolLit","f":[{"n":"value","d":{"k":"boolean"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"bytesIntrinsic","f":[{"n":"method","d":{"k":"string","e":["length","indexOf","includes","join","slice","copyWithin","fill","toReversed","with","get","toArray","byteLength","buffer","subarray","sortNumeric","sortCompare","setFrom","setFromDyn","toString","toStringVar","readNum","writeNum","readNumVar","writeNumVar","equals","compareBuf","lastIndexOf","indexOfNum","lastIndexOfNum","includesNum","indexOfElem","lastIndexOfElem","includesElem","fillNum","fillStr","fillElem","copy","swap16","swap32","swap64","writeStr","byteOffset","dataViewNew","bufferView","dvGetUint8","dvGetInt8","dvGetUint16","dvGetInt16","dvGetUint32","dvGetInt32","dvGetFloat16","dvGetFloat32","dvGetFloat64","dvGetBigUint64Number","dvGetBigInt64Number","dvSetUint8","dvSetInt8","dvSetUint16","dvSetInt16","dvSetUint32","dvSetInt32","dvSetFloat16","dvSetFloat32","dvSetFloat64"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T74"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"invalidNaN","o":true,"d":{"k":"boolean","u":true}}]},{"k":"bytesNew","f":[{"n":"source","d":{"r":"IrExpr","n":true}},{"n":"from","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"call","f":[{"n":"callee","d":{"k":"string"}},{"n":"args","d":{"r":"T74"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"callValue","f":[{"n":"callee","d":{"r":"IrExpr"}},{"n":"receiver","o":true,"d":{"r":"IrExpr","u":true}},{"n":"args","d":{"r":"T74"}},{"n":"untyped","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"caughtCheck","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"caughtNarrow","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"caughtTest","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"test","d":{"k":"string","e":["string","number","boolean","object","dynamic","instanceof"]}},{"n":"className","o":true,"d":{"k":"string","u":true}},{"n":"negated","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"caughtToDyn","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"chainRecv","f":[{"n":"id","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"classRef","f":[{"n":"className","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"captures","o":true,"d":{"r":"T8","u":true}}]},{"k":"closure","f":[{"n":"fnName","d":{"k":"string"}},{"n":"captures","d":{"r":"T8"}},{"n":"adapts","o":true,"d":{"k":"boolean","u":true}},{"n":"length","o":true,"d":{"k":"number","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"constCell","f":[{"n":"numbers","o":true,"d":{"r":"T17","u":true}},{"n":"strings","o":true,"d":{"r":"T8","u":true}},{"n":"index","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"downcast","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynArrLit","f":[{"n":"elems","d":{"r":"T74"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynCall","f":[{"n":"callee","d":{"r":"IrExpr"}},{"n":"receiver","o":true,"d":{"r":"IrExpr","u":true}},{"n":"calleeName","d":{"k":"string"}},{"n":"calleeNameValue","o":true,"d":{"r":"IrExpr","u":true}},{"n":"args","d":{"r":"T74"}},{"n":"spreads","o":true,"d":{"r":"T75","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynCheck","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"preserveRefs","o":true,"d":{"k":"boolean","u":true}},{"n":"adopt","o":true,"d":{"k":"boolean","u":true}},{"n":"shared","o":true,"d":{"k":"boolean","u":true}},{"n":"keyIdentity","o":true,"d":{"k":"boolean","u":true}},{"n":"exact","o":true,"d":{"k":"boolean","u":true}},{"n":"partialView","o":true,"d":{"k":"boolean","u":true}},{"n":"inferredSite","o":true,"d":{"k":"string","u":true}},{"n":"origin","o":true,"d":{"k":"number","u":true}},{"n":"pathIndex","o":true,"d":{"k":"number","u":true}},{"n":"pathKey","o":true,"d":{"k":"string","u":true}},{"n":"kindProven","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynDestrCheck","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"spelling","d":{"k":"string"}},{"n":"firstProp","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynFrom","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"liveRef","o":true,"d":{"k":"boolean","u":true}},{"n":"fnName","o":true,"d":{"k":"string","u":true}},{"n":"fnNameMainThreadOnly","o":true,"d":{"k":"boolean","u":true}},{"n":"fnLength","o":true,"d":{"k":"number","u":true}}]},{"k":"dynHasKey","f":[{"n":"key","d":{"k":"string"}},{"n":"negated","o":true,"d":{"k":"boolean","u":true}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynInvoke","f":[{"n":"recv","d":{"r":"IrExpr"}},{"n":"method","d":{"k":"string"}},{"n":"calleeName","d":{"k":"string"}},{"n":"calleeNameValue","o":true,"d":{"r":"IrExpr","u":true}},{"n":"args","d":{"r":"T74"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynIterN","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"count","d":{"k":"number"}},{"n":"notIterableMessage","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynKeyGet","f":[{"n":"key","d":{"r":"IrExpr"}},{"n":"optional","o":true,"d":{"k":"boolean","u":true}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynObjLit","f":[{"n":"fields","o":true,"d":{"r":"T76","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynScalarEq","f":[{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"negated","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"dynTest","f":[{"n":"test","d":{"k":"string","e":["string","number","bigint","boolean","symbol","undefined","object","function","array","bytes","promise","buffer","nullish","null","truthy","error","classCapsule","funcKind"]}},{"n":"bytesElem","o":true,"d":{"k":"string","e":["u8","u8c","i8","u16","i16","u32","i32","f16","f32","f64"],"u":true}},{"n":"negated","o":true,"d":{"k":"boolean","u":true}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"ffiCall","f":[{"n":"import","d":{"k":"string"}},{"n":"args","d":{"r":"T74"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"fieldAbsent","f":[{"n":"unionId","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"fieldGet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"fieldIncDec","f":[{"n":"op","d":{"k":"string","e":["+","-"]}},{"n":"prefix","d":{"k":"boolean"}},{"n":"obj","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"fieldDyn","d":{"k":"boolean"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"genResume","f":[{"n":"mode","d":{"k":"string","e":["return","throw","next","step","value","close","delegate"]}},{"n":"gen","d":{"r":"IrExpr"}},{"n":"arg","d":{"r":"IrExpr","n":true}},{"n":"rawResult","o":true,"d":{"r":"T77","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"incDec","f":[{"n":"op","d":{"k":"string","e":["+","-"]}},{"n":"prefix","d":{"k":"boolean"}},{"n":"localId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"instanceOf","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"className","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"instanceOfValue","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"classValue","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"intrinsic","f":[{"n":"name","d":{"k":"string","e":["console.log","console.error","console.trace","promise.race","promise.all","promise.allSettled","promise.any","promise.reject","promise.resolve","module.await","module.tdzCheck","threads.publish","experimental.comptimeHoleU32","experimental.popcnt32","experimental.ctz32","experimental.popcnt64","experimental.ctz64","experimental.probeEnabled","experimental.probeFire","experimental.pointerSize","experimental.wasmMemorySize","experimental.wasmMemoryGrow","experimental.wasmLinearMemoryView","experimental.externalBytesView","experimental.updateExternalBytesView","bytes.firstEqual","region.create","region.enter","region.leave","region.release","itable.open","itable.find","itable.insert","itable.value","itable.size","slots.get","slots.has","slots.set","slots.delete","par.into","par.reduce","par.for"]}},{"n":"args","d":{"r":"T74"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"jsonStringify","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"indent","o":true,"d":{"k":"string","u":true}},{"n":"circular","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"libCall","f":[{"n":"fn","d":{"k":"string"}},{"n":"args","d":{"r":"T74"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"prototypeIdentityOnly","o":true,"d":{"k":"boolean","u":true}},{"n":"realTimer","o":true,"d":{"k":"boolean","u":true}},{"n":"assertOptions","o":true,"d":{"r":"T78","u":true}},{"n":"bindsThis","o":true,"d":{"k":"boolean","u":true}},{"n":"namedKey","o":true,"d":{"k":"boolean","u":true}}]},{"k":"logical","f":[{"n":"op","d":{"k":"string","e":["&&","||"]}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"mapIntrinsic","f":[{"n":"method","d":{"k":"string","e":["set","clone","keySet","valueSet","get","has","delete","size","clear","iterCount","iterStart","iterLive","iterKey","iterValue","iterEnter","iterExit"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T74"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"mapNew","f":[{"n":"seed","o":true,"d":{"r":"T79","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"moduleNsRef","f":[{"n":"moduleId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"esmNamespace","o":true,"d":{"k":"boolean","u":true}}]},{"k":"new","f":[{"n":"className","d":{"k":"string"}},{"n":"args","d":{"r":"T74"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"newPromise","f":[{"n":"executor","d":{"r":"IrExpr"}},{"n":"resolves","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"newValue","f":[{"n":"callee","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T74"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"nullish","f":[{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"numLit","f":[{"n":"value","d":{"k":"number"}},{"n":"spelling","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"optChain","f":[{"n":"id","d":{"k":"string"}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"body","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"orDefault","f":[{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"retag","o":true,"d":{"k":"string","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"promiseVoidWiden","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"promiseWithResolvers","f":[{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordClone","f":[{"n":"source","d":{"r":"IrExpr"}},{"n":"overrides","d":{"r":"T80"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordGet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordHas","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordKeyGet","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"overflowOnly","o":true,"d":{"k":"boolean","u":true}},{"n":"missNaN","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordLit","f":[{"n":"fields","d":{"r":"T81"}},{"n":"nullProto","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordNullProto","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordOvfHas","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"recordOvfKeys","f":[{"n":"obj","d":{"r":"IrExpr"}},{"n":"shapeId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"regexIntrinsic","f":[{"n":"method","d":{"k":"string","e":["split","toString","test","match","exec","execGroups","execSpans","matchGroups","lastIndex","matchAll","matchAllCaptures","matchAllInto","matchAllCapturesInto","search","source","flags","replace","replaceAll"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T74"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"regexLit","f":[{"n":"pattern","d":{"k":"string"}},{"n":"flags","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"selfRef","f":[{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"seqExpr","f":[{"n":"stmts","d":{"r":"T23"}},{"n":"result","d":{"r":"IrExpr"}},{"n":"generatorDelegate","o":true,"d":{"k":"boolean","u":true}},{"n":"diverges","o":true,"d":{"k":"boolean","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"setIntrinsic","f":[{"n":"method","d":{"k":"string","e":["clone","has","delete","size","clear","iterCount","iterStart","iterLive","iterKey","iterEnter","iterExit","add","toArray"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T74"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"setNew","f":[{"n":"seed","o":true,"d":{"r":"IrExpr","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strCmp","f":[{"n":"op","d":{"k":"string","e":["<","<=",">",">="]}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strConcat","f":[{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strEq","f":[{"n":"negated","d":{"k":"boolean"}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strIntrinsic","f":[{"n":"method","d":{"k":"string","e":["length","indexOf","includes","slice","charCodeAt","charAt","startsWith","endsWith","substring","repeat","trim","trimStart","trimEnd","split","padStart","padEnd","toLowerCase","toUpperCase","normalize","isWellFormed","toWellFormed","byteLength","cpAtByte"]}},{"n":"receiver","d":{"r":"IrExpr"}},{"n":"args","d":{"r":"T74"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"strLit","f":[{"n":"value","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"templateStrings","f":[{"n":"key","d":{"k":"string"}},{"n":"cooked","d":{"r":"T8"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"ternary","f":[{"n":"cond","d":{"r":"IrExpr"}},{"n":"then","d":{"r":"IrExpr"}},{"n":"else_","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"toBool","f":[{"n":"operand","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"toString","f":[{"n":"operand","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unary","f":[{"n":"op","d":{"k":"string","e":["-","!","~"]}},{"n":"operand","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionDisc","f":[{"n":"unionId","d":{"k":"string"}},{"n":"field","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionEq","f":[{"n":"unionId","d":{"k":"string"}},{"n":"negated","d":{"k":"boolean"}},{"n":"sameValue","d":{"k":"boolean"}},{"n":"left","d":{"r":"IrExpr"}},{"n":"right","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionFuncEq","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"union","d":{"r":"IrExpr"}},{"n":"func","d":{"r":"IrExpr"}},{"n":"negated","d":{"k":"boolean"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionIsTag","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"negated","d":{"k":"boolean"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionKeyGet","f":[{"n":"unionId","d":{"k":"string"}},{"n":"key","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionNarrow","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionRetype","f":[{"n":"fromId","d":{"k":"string"}},{"n":"unionId","d":{"k":"string"}},{"n":"tags","d":{"r":"T17"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unionWrap","f":[{"n":"unionId","d":{"k":"string"}},{"n":"tag","d":{"k":"number"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"unitLit","f":[{"n":"unit","d":{"k":"string","e":["undefined","null"]}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"upcast","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"varRef","f":[{"n":"localId","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"viewOf","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"adapter","d":{"k":"string","n":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"viewSource","f":[{"n":"value","d":{"r":"IrExpr"}},{"n":"adapter","d":{"k":"string","n":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]},{"k":"virtualCall","f":[{"n":"className","d":{"k":"string"}},{"n":"method","d":{"k":"string"}},{"n":"args","d":{"r":"T74"}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}},{"n":"targets","o":true,"d":{"r":"T8","u":true}}]},{"k":"yieldExpr","f":[{"n":"value","d":{"r":"IrExpr","n":true}},{"n":"awaited","o":true,"d":{"k":"boolean","u":true}},{"n":"delegated","o":true,"d":{"k":"boolean","u":true}},{"n":"captureCompletion","o":true,"d":{"r":"T82","u":true}},{"n":"type","d":{"r":"IrType"}},{"n":"loc","d":{"r":"SrcLoc"}}]}]},"T62":{"t":"array","i":{"r":"T83"}},"T63":{"t":"object","f":[{"n":"member","d":{"k":"string"}},{"n":"helper","d":{"k":"string"}}]},"T64":{"t":"arms","a":[{"t":"key:globalId","d":{"r":"T84"}},{"t":"key:wellKnown","d":{"r":"T85"}},{"t":"key:registry","d":{"r":"T86"}}]},"T65":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}}]},"IrRecordField":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"type","d":{"r":"IrType"}},{"n":"optional","o":true,"d":{"k":"boolean","u":true}}]},"T67":{"t":"array","i":{"r":"T87"}},"T68":{"t":"object","f":[{"n":"path","d":{"k":"string"}},{"n":"size","d":{"k":"number"}},{"n":"sha256","d":{"k":"string"}},{"n":"placeholder","o":true,"d":{"k":"boolean","u":true}},{"n":"generated","o":true,"d":{"k":"string","u":true}}]},"T69":{"t":"object","f":[{"n":"path","d":{"k":"string"}},{"n":"target","d":{"k":"string"}}]},"IrFfiParam":{"t":"arms","a":[{"t":"string","d":{"k":"string","e":["string","u8","i8","u16","i16","u32","i32","f32","f64","i64","u64","bool","bytes","pointer","mutable-bytes"]}},{"t":"key:context","d":{"r":"IrFfiContextParam"}},{"t":"key:callback.id","d":{"r":"IrFfiCallbackParam"}},{"t":"key:callback.release","d":{"r":"IrFfiReleaseParam"}}]},"IrFfiBorrowedBytes":{"t":"object","f":[{"n":"borrowedBytes","d":{"r":"T91"}}]},"T72":{"t":"array","i":{"k":"string","e":["string","u8","u32","i32","f64","bool","bytes","cstring"]}},"T73":{"t":"array","i":{"k":"string","e":["string","u8","u32","i32","f64","i64","u64","bool","bytes","cstring"]}},"T74":{"t":"array","i":{"r":"IrExpr"}},"T75":{"t":"array","i":{"r":"T92"}},"T76":{"t":"array","i":{"r":"T93"}},"T77":{"t":"object","f":[{"n":"record","d":{"r":"IrType"}}]},"T78":{"t":"object","f":[{"n":"diff","o":true,"d":{"k":"string","e":["full"],"u":true}},{"n":"skipPrototype","o":true,"d":{"k":"boolean","u":true}}]},"T79":{"t":"array","i":{"r":"T94"}},"T80":{"t":"array","i":{"r":"T95"}},"T81":{"t":"array","i":{"r":"T96"}},"T82":{"t":"object","f":[{"n":"returnType","d":{"r":"IrType"}}]},"T83":{"t":"object","f":[{"n":"test","d":{"r":"IrExpr","n":true}},{"n":"body","d":{"r":"T23"}}]},"T84":{"t":"object","f":[{"n":"field","d":{"k":"string"}},{"n":"globalId","d":{"k":"string"}}]},"T85":{"t":"object","f":[{"n":"field","d":{"k":"string"}},{"n":"wellKnown","d":{"k":"string"}}]},"T86":{"t":"object","f":[{"n":"field","d":{"k":"string"}},{"n":"registry","d":{"k":"string"}}]},"T87":{"t":"object","f":[{"n":"tag","d":{"k":"number"}},{"n":"values","d":{"r":"T97"}}]},"IrFfiContextParam":{"t":"object","f":[{"n":"context","d":{"k":"string"}}]},"IrFfiCallbackParam":{"t":"object","f":[{"n":"callback","d":{"r":"T98"}}]},"IrFfiReleaseParam":{"t":"object","f":[{"n":"callback","d":{"r":"T99"}}]},"T91":{"t":"object","f":[{"n":"owner","d":{"k":"number"}},{"n":"releasedBy","d":{"k":"string"}}]},"T92":{"t":"object","f":[{"n":"arg","d":{"k":"number"}},{"n":"what","d":{"k":"string"}}]},"T93":{"t":"object","f":[{"n":"key","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}}]},"T94":{"t":"object","f":[{"n":"key","d":{"r":"IrExpr"}},{"n":"value","d":{"r":"IrExpr"}}]},"T95":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}}]},"T96":{"t":"object","f":[{"n":"name","d":{"k":"string"}},{"n":"value","d":{"r":"IrExpr"}},{"n":"overflow","o":true,"d":{"k":"boolean","u":true}}]},"T97":{"t":"array","i":{"r":"T100"}},"T98":{"t":"object","f":[{"n":"id","d":{"k":"string"}},{"n":"params","d":{"r":"T101"}},{"n":"returns","d":{"k":"string","e":["u8","i8","u16","i16","u32","i32","f32","f64","i64","u64","bool","void","pointer"]}},{"n":"lifetime","d":{"k":"string","e":["call","retained"]}},{"n":"invoke","d":{"k":"string","e":["script-thread","foreign"]}}]},"T99":{"t":"object","f":[{"n":"release","d":{"k":"string"}},{"n":"params","d":{"r":"T101"}},{"n":"returns","d":{"k":"string","e":["u8","i8","u16","i16","u32","i32","f32","f64","i64","u64","bool","void","pointer"]}}]},"T100":{"t":"arms","a":[{"t":"string","d":{"k":"string"}},{"t":"number","d":{"k":"number"}},{"t":"boolean","d":{"k":"boolean"}}]},"T101":{"t":"array","i":{"r":"T102"}},"T102":{"t":"arms","a":[{"t":"string","d":{"k":"string","e":["string","u8","i8","u16","i16","u32","i32","f32","f64","i64","u64","bool","bytes","pointer","cstring"]}},{"t":"object","d":{"r":"IrFfiContextParam"}}]}};
 
 function encIrModule(w: IrWriter, v: IrModule): void {
-  w.keys(Object.keys(v), KEYS0);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS0);
   w.num(v.irVersion);
   w.str(v.sourceFile);
   encT2(w, v.functions);
@@ -511,7 +511,7 @@ function decIrModule(r: IrReader): IrModule {
 }
 
 function encIrFunction(w: IrWriter, v: IrFunction): void {
-  w.keys(Object.keys(v), KEYS1);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS1);
   w.str(v.name);
   if (v.sourceName === undefined) w.byte(0);
   else {
@@ -750,7 +750,7 @@ function decT10(r: IrReader): NonNullable<IrModule["recordLinks"]> {
 }
 
 function encT11(w: IrWriter, v: NonNullable<IrModule["nodeIsland"]>): void {
-  w.keys(Object.keys(v), KEYS2);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS2);
   w.str(v.libnode);
   w.str(v.nodeVersion);
   if (v.modules === undefined) w.byte(0);
@@ -781,7 +781,7 @@ function decT12(r: IrReader): NonNullable<IrModule["ffiImports"]> {
 }
 
 function encIrLibSection(w: IrWriter, v: IrLibSection): void {
-  w.keys(Object.keys(v), KEYS3);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS3);
   w.str(v.profileName);
   w.str(v.prefix);
   w.str(v.initSymbol);
@@ -843,7 +843,7 @@ function decIrLibSection(r: IrReader): IrLibSection {
 }
 
 function encIrContracts(w: IrWriter, v: IrContracts): void {
-  w.keys(Object.keys(v), KEYS4);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS4);
   if (v.int32Fields === undefined) w.byte(0);
   else {
     w.byte(1);
@@ -992,7 +992,7 @@ function decT17(r: IrReader): NonNullable<IrModule["prototypeOverrideArrayKinds"
 }
 
 function encSrcLoc(w: IrWriter, v: SrcLoc): void {
-  w.keys(Object.keys(v), KEYS5);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS5);
   w.file(v.file);
   w.num(v.start);
   w.num(v.end);
@@ -1023,7 +1023,7 @@ function encIrType(w: IrWriter, v: IrType): void {
   switch (v.kind) {
     case "array": {
       w.length(0);
-      w.keys(Object.keys(v), KEYS6);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS6);
       encIrType(w, v.elem);
       if (v.optionalElements === undefined) w.byte(0);
       else {
@@ -1034,105 +1034,105 @@ function encIrType(w: IrWriter, v: IrType): void {
     }
     case "bigint": {
       w.length(1);
-      w.keys(Object.keys(v), KEYS7);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS7);
       return;
     }
     case "bigintStats": {
       w.length(2);
-      w.keys(Object.keys(v), KEYS8);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS8);
       return;
     }
     case "bool": {
       w.length(3);
-      w.keys(Object.keys(v), KEYS9);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS9);
       return;
     }
     case "bytes": {
       w.length(4);
-      w.keys(Object.keys(v), KEYS10);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS10);
       w.str(v.elem);
       return;
     }
     case "caught": {
       w.length(5);
-      w.keys(Object.keys(v), KEYS11);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS11);
       return;
     }
     case "child": {
       w.length(6);
-      w.keys(Object.keys(v), KEYS12);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS12);
       return;
     }
     case "childStream": {
       w.length(7);
-      w.keys(Object.keys(v), KEYS13);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS13);
       return;
     }
     case "childWriter": {
       w.length(8);
-      w.keys(Object.keys(v), KEYS14);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS14);
       return;
     }
     case "classval": {
       w.length(9);
-      w.keys(Object.keys(v), KEYS15);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS15);
       w.str(v.className);
       return;
     }
     case "collectionIterator": {
       w.length(10);
-      w.keys(Object.keys(v), KEYS16);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS16);
       w.str(v.elem);
       return;
     }
     case "cryptoHash": {
       w.length(11);
-      w.keys(Object.keys(v), KEYS17);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS17);
       return;
     }
     case "cryptoHmac": {
       w.length(12);
-      w.keys(Object.keys(v), KEYS18);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS18);
       return;
     }
     case "date": {
       w.length(13);
-      w.keys(Object.keys(v), KEYS19);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS19);
       return;
     }
     case "dgramSocket": {
       w.length(14);
-      w.keys(Object.keys(v), KEYS20);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS20);
       return;
     }
     case "dir": {
       w.length(15);
-      w.keys(Object.keys(v), KEYS21);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS21);
       return;
     }
     case "dyn": {
       w.length(16);
-      w.keys(Object.keys(v), KEYS22);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS22);
       return;
     }
     case "f64": {
       w.length(17);
-      w.keys(Object.keys(v), KEYS23);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS23);
       return;
     }
     case "fileHandle": {
       w.length(18);
-      w.keys(Object.keys(v), KEYS24);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS24);
       return;
     }
     case "fsWatcher": {
       w.length(19);
-      w.keys(Object.keys(v), KEYS25);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS25);
       return;
     }
     case "func": {
       w.length(20);
-      w.keys(Object.keys(v), KEYS26);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS26);
       encT42(w, v.params);
       encIrType(w, v.ret);
       if (v.rest === undefined) w.byte(0);
@@ -1159,7 +1159,7 @@ function encIrType(w: IrWriter, v: IrType): void {
     }
     case "generator": {
       w.length(21);
-      w.keys(Object.keys(v), KEYS27);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS27);
       if (v.async === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -1172,175 +1172,175 @@ function encIrType(w: IrWriter, v: IrType): void {
     }
     case "http2Session": {
       w.length(22);
-      w.keys(Object.keys(v), KEYS28);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS28);
       return;
     }
     case "http2Stream": {
       w.length(23);
-      w.keys(Object.keys(v), KEYS29);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS29);
       return;
     }
     case "httpClientReq": {
       w.length(24);
-      w.keys(Object.keys(v), KEYS30);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS30);
       return;
     }
     case "httpReq": {
       w.length(25);
-      w.keys(Object.keys(v), KEYS31);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS31);
       return;
     }
     case "httpRes": {
       w.length(26);
-      w.keys(Object.keys(v), KEYS32);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS32);
       return;
     }
     case "i64": {
       w.length(27);
-      w.keys(Object.keys(v), KEYS33);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS33);
       return;
     }
     case "jsval": {
       w.length(28);
-      w.keys(Object.keys(v), KEYS34);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS34);
       return;
     }
     case "map": {
       w.length(29);
-      w.keys(Object.keys(v), KEYS35);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS35);
       encIrType(w, v.key);
       encIrType(w, v.value);
       return;
     }
     case "mkdtempResult": {
       w.length(30);
-      w.keys(Object.keys(v), KEYS36);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS36);
       return;
     }
     case "moduleNs": {
       w.length(31);
-      w.keys(Object.keys(v), KEYS37);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS37);
       w.str(v.moduleId);
       return;
     }
     case "netServer": {
       w.length(32);
-      w.keys(Object.keys(v), KEYS38);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS38);
       return;
     }
     case "netSocket": {
       w.length(33);
-      w.keys(Object.keys(v), KEYS39);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS39);
       return;
     }
     case "nullT": {
       w.length(34);
-      w.keys(Object.keys(v), KEYS40);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS40);
       return;
     }
     case "object": {
       w.length(35);
-      w.keys(Object.keys(v), KEYS41);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS41);
       w.str(v.className);
       return;
     }
     case "procStream": {
       w.length(36);
-      w.keys(Object.keys(v), KEYS42);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS42);
       return;
     }
     case "promise": {
       w.length(37);
-      w.keys(Object.keys(v), KEYS43);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS43);
       encIrType(w, v.inner);
       return;
     }
     case "record": {
       w.length(38);
-      w.keys(Object.keys(v), KEYS44);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS44);
       w.str(v.shapeId);
       return;
     }
     case "regex": {
       w.length(39);
-      w.keys(Object.keys(v), KEYS45);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS45);
       return;
     }
     case "searchParams": {
       w.length(40);
-      w.keys(Object.keys(v), KEYS46);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS46);
       return;
     }
     case "secureCtx": {
       w.length(41);
-      w.keys(Object.keys(v), KEYS47);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS47);
       return;
     }
     case "set": {
       w.length(42);
-      w.keys(Object.keys(v), KEYS48);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS48);
       encIrType(w, v.elem);
       return;
     }
     case "spawnRes": {
       w.length(43);
-      w.keys(Object.keys(v), KEYS49);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS49);
       return;
     }
     case "statWatcher": {
       w.length(44);
-      w.keys(Object.keys(v), KEYS50);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS50);
       return;
     }
     case "stats": {
       w.length(45);
-      w.keys(Object.keys(v), KEYS51);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS51);
       return;
     }
     case "string": {
       w.length(46);
-      w.keys(Object.keys(v), KEYS52);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS52);
       return;
     }
     case "symbol": {
       w.length(47);
-      w.keys(Object.keys(v), KEYS53);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS53);
       return;
     }
     case "testCtx": {
       w.length(48);
-      w.keys(Object.keys(v), KEYS54);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS54);
       return;
     }
     case "u64": {
       w.length(49);
-      w.keys(Object.keys(v), KEYS55);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS55);
       return;
     }
     case "undefinedT": {
       w.length(50);
-      w.keys(Object.keys(v), KEYS56);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS56);
       return;
     }
     case "union": {
       w.length(51);
-      w.keys(Object.keys(v), KEYS57);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS57);
       w.str(v.unionId);
       return;
     }
     case "url": {
       w.length(52);
-      w.keys(Object.keys(v), KEYS58);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS58);
       return;
     }
     case "void": {
       w.length(53);
-      w.keys(Object.keys(v), KEYS59);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS59);
       return;
     }
     case "watchEvents": {
       w.length(54);
-      w.keys(Object.keys(v), KEYS60);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS60);
       return;
     }
   }
@@ -1635,7 +1635,7 @@ function decT23(r: IrReader): NonNullable<IrFunction["body"]> {
 }
 
 function encT24(w: IrWriter, v: NonNullable<IrFunction["generator"]>): void {
-  w.keys(Object.keys(v), KEYS61);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS61);
   encIrType(w, v.yieldT);
   encIrType(w, v.nextT);
   encT46(w, v.resultType);
@@ -1673,7 +1673,7 @@ function decT24(r: IrReader): NonNullable<IrFunction["generator"]> {
 }
 
 function encIrClassDef(w: IrWriter, v: IrClassDef): void {
-  w.keys(Object.keys(v), KEYS62);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS62);
   w.str(v.name);
   if (v.localCaptures === undefined) w.byte(0);
   else {
@@ -1832,7 +1832,7 @@ function decIrClassDef(r: IrReader): IrClassDef {
 }
 
 function encIrGlobal(w: IrWriter, v: IrGlobal): void {
-  w.keys(Object.keys(v), KEYS63);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS63);
   w.str(v.id);
   w.str(v.name);
   encIrType(w, v.type);
@@ -1866,7 +1866,7 @@ function decIrGlobal(r: IrReader): IrGlobal {
 }
 
 function encIrRecordShape(w: IrWriter, v: IrRecordShape): void {
-  w.keys(Object.keys(v), KEYS64);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS64);
   w.str(v.id);
   encT51(w, v.fields);
   if (v.tuple === undefined) w.byte(0);
@@ -1914,7 +1914,7 @@ function decIrRecordShape(r: IrReader): IrRecordShape {
 }
 
 function encIrUnionDef(w: IrWriter, v: IrUnionDef): void {
-  w.keys(Object.keys(v), KEYS65);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS65);
   w.str(v.id);
   encT42(w, v.arms);
   if (v.discriminant === undefined) w.byte(0);
@@ -1932,7 +1932,7 @@ function decIrUnionDef(r: IrReader): IrUnionDef {
 }
 
 function encT29(w: IrWriter, v: NonNullable<NonNullable<IrModule["inferredFactFiles"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS66);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS66);
   w.file(v.file);
   w.str(v.pkg);
 }
@@ -1944,7 +1944,7 @@ function decT29(r: IrReader): NonNullable<NonNullable<IrModule["inferredFactFile
 }
 
 function encIrWrittenSource(w: IrWriter, v: IrWrittenSource): void {
-  w.keys(Object.keys(v), KEYS67);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS67);
   w.file(v.file);
   w.str(v.text);
   encT17(w, v.edits);
@@ -1958,7 +1958,7 @@ function decIrWrittenSource(r: IrReader): IrWrittenSource {
 }
 
 function encIrRecordLink(w: IrWriter, v: IrRecordLink): void {
-  w.keys(Object.keys(v), KEYS68);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS68);
   w.num(v.pair);
   w.str(v.from);
   w.str(v.to);
@@ -1974,7 +1974,7 @@ function decIrRecordLink(r: IrReader): IrRecordLink {
 }
 
 function encIrNodeIslandModules(w: IrWriter, v: IrNodeIslandModules): void {
-  w.keys(Object.keys(v), KEYS69);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS69);
   w.str(v.root);
   encT54(w, v.files);
   encT55(w, v.links);
@@ -1994,7 +1994,7 @@ function decIrNodeIslandModules(r: IrReader): IrNodeIslandModules {
 }
 
 function encIrFfiImport(w: IrWriter, v: IrFfiImport): void {
-  w.keys(Object.keys(v), KEYS70);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS70);
   w.str(v.name);
   w.str(v.symbol);
   if (v.wasmModule === undefined) w.byte(0);
@@ -2047,7 +2047,7 @@ function decT34(r: IrReader): NonNullable<IrLibSection["callbacks"]> {
 }
 
 function encIrLibHostLoop(w: IrWriter, v: IrLibHostLoop): void {
-  w.keys(Object.keys(v), KEYS71);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS71);
   w.str(v.initSymbol);
   w.str(v.stepSymbol);
   w.str(v.nextDeadlineSymbol);
@@ -2115,7 +2115,7 @@ function decT37(r: IrReader): NonNullable<IrLibSection["trapOverlays"]> {
 }
 
 function encIrLibIdentity(w: IrWriter, v: IrLibIdentity): void {
-  w.keys(Object.keys(v), KEYS72);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS72);
   w.str(v.buildIdSymbol);
   w.str(v.abiVersionSymbol);
   w.str(v.buildId);
@@ -2131,7 +2131,7 @@ function decIrLibIdentity(r: IrReader): IrLibIdentity {
 }
 
 function encIrWasmModule(w: IrWriter, v: IrWasmModule): void {
-  w.keys(Object.keys(v), KEYS73);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS73);
   w.str(v.sha256);
   w.str(v.bytes);
 }
@@ -2143,7 +2143,7 @@ function decIrWasmModule(r: IrReader): IrWasmModule {
 }
 
 function encIrWasmUntranslated(w: IrWriter, v: IrWasmUntranslated): void {
-  w.keys(Object.keys(v), KEYS74);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS74);
   w.str(v.sha256);
   w.num(v.size);
   w.str(v.reason);
@@ -2157,7 +2157,7 @@ function decIrWasmUntranslated(r: IrReader): IrWasmUntranslated {
 }
 
 function encIrParam(w: IrWriter, v: IrParam): void {
-  w.keys(Object.keys(v), KEYS75);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS75);
   w.str(v.localId);
   w.str(v.name);
   encIrType(w, v.type);
@@ -2208,7 +2208,7 @@ function decT42(r: IrReader): NonNullable<Extract<IrType, { kind: "func" }>["par
 }
 
 function encIrLocal(w: IrWriter, v: IrLocal): void {
-  w.keys(Object.keys(v), KEYS76);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS76);
   w.str(v.id);
   w.str(v.name);
   encIrType(w, v.type);
@@ -2248,7 +2248,7 @@ function decIrLocal(r: IrReader): IrLocal {
 }
 
 function encT44(w: IrWriter, v: NonNullable<NonNullable<IrFunction["classCaptures"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS77);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS77);
   w.str(v.localId);
   w.str(v.name);
   encIrType(w, v.type);
@@ -2292,7 +2292,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
   switch (v.kind) {
     case "arrayDelete": {
       w.length(0);
-      w.keys(Object.keys(v), KEYS78);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS78);
       encIrExpr(w, v.arr);
       encIrExpr(w, v.index);
       encSrcLoc(w, v.loc);
@@ -2300,7 +2300,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "arraySet": {
       w.length(1);
-      w.keys(Object.keys(v), KEYS79);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS79);
       encIrExpr(w, v.arr);
       encIrExpr(w, v.index);
       encIrExpr(w, v.value);
@@ -2309,7 +2309,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "arraySetLength": {
       w.length(2);
-      w.keys(Object.keys(v), KEYS80);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS80);
       encIrExpr(w, v.arr);
       encIrExpr(w, v.length);
       encSrcLoc(w, v.loc);
@@ -2327,7 +2327,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "arraySetUndefined": {
       w.length(3);
-      w.keys(Object.keys(v), KEYS81);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS81);
       encIrExpr(w, v.arr);
       encIrExpr(w, v.index);
       encSrcLoc(w, v.loc);
@@ -2335,7 +2335,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "assign": {
       w.length(4);
-      w.keys(Object.keys(v), KEYS82);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS82);
       w.str(v.localId);
       encIrExpr(w, v.value);
       if (v.initializes === undefined) w.byte(0);
@@ -2348,7 +2348,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "block": {
       w.length(5);
-      w.keys(Object.keys(v), KEYS83);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS83);
       if (v.labels === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -2360,7 +2360,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "break": {
       w.length(6);
-      w.keys(Object.keys(v), KEYS84);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS84);
       if (v.label === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -2371,7 +2371,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "bytesSet": {
       w.length(7);
-      w.keys(Object.keys(v), KEYS85);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS85);
       encIrExpr(w, v.arr);
       encIrExpr(w, v.index);
       encIrExpr(w, v.value);
@@ -2380,7 +2380,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "continue": {
       w.length(8);
-      w.keys(Object.keys(v), KEYS86);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS86);
       if (v.label === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -2391,7 +2391,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "doWhile": {
       w.length(9);
-      w.keys(Object.keys(v), KEYS87);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS87);
       encT23(w, v.body);
       encIrExpr(w, v.cond);
       if (v.labels === undefined) w.byte(0);
@@ -2404,14 +2404,14 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "exprStmt": {
       w.length(10);
-      w.keys(Object.keys(v), KEYS88);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS88);
       encIrExpr(w, v.expr);
       encSrcLoc(w, v.loc);
       return;
     }
     case "fieldSet": {
       w.length(11);
-      w.keys(Object.keys(v), KEYS89);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS89);
       encIrExpr(w, v.obj);
       w.str(v.className);
       w.str(v.field);
@@ -2436,7 +2436,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "for": {
       w.length(12);
-      w.keys(Object.keys(v), KEYS90);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS90);
       if (v.init === null) w.byte(0);
       else {
         w.byte(1);
@@ -2463,7 +2463,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "forOf": {
       w.length(13);
-      w.keys(Object.keys(v), KEYS91);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS91);
       w.str(v.localId);
       encIrExpr(w, v.iterable);
       encT23(w, v.body);
@@ -2477,13 +2477,13 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "genBindBarrier": {
       w.length(14);
-      w.keys(Object.keys(v), KEYS92);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS92);
       encSrcLoc(w, v.loc);
       return;
     }
     case "if": {
       w.length(15);
-      w.keys(Object.keys(v), KEYS93);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS93);
       encIrExpr(w, v.cond);
       encT23(w, v.then);
       if (v.else_ === null) w.byte(0);
@@ -2496,7 +2496,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "recordKeyDelete": {
       w.length(16);
-      w.keys(Object.keys(v), KEYS94);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS94);
       encIrExpr(w, v.obj);
       w.str(v.shapeId);
       encIrExpr(w, v.key);
@@ -2505,7 +2505,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "recordKeySet": {
       w.length(17);
-      w.keys(Object.keys(v), KEYS95);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS95);
       encIrExpr(w, v.obj);
       w.str(v.shapeId);
       encIrExpr(w, v.key);
@@ -2520,7 +2520,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "recordSet": {
       w.length(18);
-      w.keys(Object.keys(v), KEYS96);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS96);
       encIrExpr(w, v.obj);
       w.str(v.shapeId);
       w.str(v.field);
@@ -2530,14 +2530,14 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "rethrow": {
       w.length(19);
-      w.keys(Object.keys(v), KEYS97);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS97);
       w.str(v.localId);
       encSrcLoc(w, v.loc);
       return;
     }
     case "return": {
       w.length(20);
-      w.keys(Object.keys(v), KEYS98);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS98);
       if (v.value === null) w.byte(0);
       else {
         w.byte(1);
@@ -2553,7 +2553,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "runtimeFence": {
       w.length(21);
-      w.keys(Object.keys(v), KEYS99);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS99);
       w.str(v.code);
       w.str(v.message);
       if (v.guarded === undefined) w.byte(0);
@@ -2571,7 +2571,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "switch": {
       w.length(22);
-      w.keys(Object.keys(v), KEYS100);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS100);
       encIrExpr(w, v.disc);
       encT62(w, v.cases);
       if (v.labels === undefined) w.byte(0);
@@ -2584,14 +2584,14 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "throw": {
       w.length(23);
-      w.keys(Object.keys(v), KEYS101);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS101);
       encIrExpr(w, v.value);
       encSrcLoc(w, v.loc);
       return;
     }
     case "tryCatch": {
       w.length(24);
-      w.keys(Object.keys(v), KEYS102);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS102);
       encT23(w, v.tryBody);
       if (v.catchBody === null) w.byte(0);
       else {
@@ -2623,7 +2623,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "varDecl": {
       w.length(25);
-      w.keys(Object.keys(v), KEYS103);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS103);
       w.str(v.localId);
       if (v.init === null) w.byte(0);
       else {
@@ -2635,7 +2635,7 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
     }
     case "while": {
       w.length(26);
-      w.keys(Object.keys(v), KEYS104);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS104);
       encIrExpr(w, v.cond);
       encT23(w, v.body);
       if (v.labels === undefined) w.byte(0);
@@ -2869,7 +2869,7 @@ function decIrStmt(r: IrReader): IrStmt {
 }
 
 function encT46(w: IrWriter, v: NonNullable<NonNullable<IrFunction["generator"]>["resultType"]>): void {
-  w.keys(Object.keys(v), KEYS105);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS105);
   w.str(v.kind);
   w.str(v.shapeId);
 }
@@ -2920,7 +2920,7 @@ function decT49(r: IrReader): NonNullable<IrClassDef["fields"]> {
 }
 
 function encIrBindingSource(w: IrWriter, v: IrBindingSource): void {
-  w.keys(Object.keys(v), KEYS106);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS106);
   encSrcLoc(w, v.loc);
   encSrcLoc(w, v.scope);
 }
@@ -2958,7 +2958,7 @@ function decT52(r: IrReader): NonNullable<IrRecordShape["orderVariants"]> {
 }
 
 function encIrUnionDiscriminant(w: IrWriter, v: IrUnionDiscriminant): void {
-  w.keys(Object.keys(v), KEYS107);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS107);
   w.str(v.field);
   encT67(w, v.cases);
 }
@@ -3032,7 +3032,7 @@ function decT57(r: IrReader): NonNullable<IrFfiImport["returns"]> {
 }
 
 function encIrLibCallback(w: IrWriter, v: IrLibCallback): void {
-  w.keys(Object.keys(v), KEYS108);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS108);
   w.str(v.name);
   w.num(v.slot);
   encT72(w, v.params);
@@ -3050,7 +3050,7 @@ function decIrLibCallback(r: IrReader): IrLibCallback {
 }
 
 function encIrLibExport(w: IrWriter, v: IrLibExport): void {
-  w.keys(Object.keys(v), KEYS109);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS109);
   w.str(v.symbol);
   w.str(v.fnName);
   encT73(w, v.params);
@@ -3090,7 +3090,7 @@ function decIrLibExport(r: IrReader): IrLibExport {
 }
 
 function encIrLibTrapOverlay(w: IrWriter, v: IrLibTrapOverlay): void {
-  w.keys(Object.keys(v), KEYS110);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS110);
   w.str(v.code);
   if (v.teaching === undefined) w.byte(0);
   else {
@@ -3116,7 +3116,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
   switch (v.kind) {
     case "arrIntrinsic": {
       w.length(0);
-      w.keys(Object.keys(v), KEYS111);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS111);
       w.str(v.method);
       encIrExpr(w, v.receiver);
       encT74(w, v.args);
@@ -3126,7 +3126,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "arrayGet": {
       w.length(1);
-      w.keys(Object.keys(v), KEYS112);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS112);
       encIrExpr(w, v.arr);
       encIrExpr(w, v.index);
       encIrType(w, v.type);
@@ -3135,7 +3135,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "arrayHas": {
       w.length(2);
-      w.keys(Object.keys(v), KEYS113);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS113);
       encIrExpr(w, v.arr);
       encIrExpr(w, v.index);
       encIrType(w, v.type);
@@ -3144,7 +3144,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "arrayLit": {
       w.length(3);
-      w.keys(Object.keys(v), KEYS114);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS114);
       encT74(w, v.elems);
       if (v.spreads === undefined) w.byte(0);
       else {
@@ -3162,7 +3162,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "arrayNewLen": {
       w.length(4);
-      w.keys(Object.keys(v), KEYS115);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS115);
       encIrExpr(w, v.length);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3170,7 +3170,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "arrayRetype": {
       w.length(5);
-      w.keys(Object.keys(v), KEYS116);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS116);
       w.str(v.unionId);
       w.num(v.tag);
       encIrExpr(w, v.value);
@@ -3181,7 +3181,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "arrayState": {
       w.length(6);
-      w.keys(Object.keys(v), KEYS117);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS117);
       encIrExpr(w, v.arr);
       encIrExpr(w, v.index);
       encIrType(w, v.type);
@@ -3190,7 +3190,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "assignExpr": {
       w.length(7);
-      w.keys(Object.keys(v), KEYS118);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS118);
       w.str(v.localId);
       encIrExpr(w, v.value);
       encIrType(w, v.type);
@@ -3199,7 +3199,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "awaitExpr": {
       w.length(8);
-      w.keys(Object.keys(v), KEYS119);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS119);
       encIrExpr(w, v.value);
       encIrType(w, v.type);
       if (v.adopt === undefined) w.byte(0);
@@ -3217,7 +3217,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "awaitUnionExpr": {
       w.length(9);
-      w.keys(Object.keys(v), KEYS120);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS120);
       encIrExpr(w, v.value);
       w.num(v.promiseTag);
       encIrType(w, v.type);
@@ -3226,7 +3226,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "bin": {
       w.length(10);
-      w.keys(Object.keys(v), KEYS121);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS121);
       w.str(v.op);
       encIrExpr(w, v.left);
       encIrExpr(w, v.right);
@@ -3236,7 +3236,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "boolLit": {
       w.length(11);
-      w.keys(Object.keys(v), KEYS122);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS122);
       w.bool(v.value);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3244,7 +3244,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "bytesIntrinsic": {
       w.length(12);
-      w.keys(Object.keys(v), KEYS123);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS123);
       w.str(v.method);
       encIrExpr(w, v.receiver);
       encT74(w, v.args);
@@ -3259,7 +3259,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "bytesNew": {
       w.length(13);
-      w.keys(Object.keys(v), KEYS124);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS124);
       if (v.source === null) w.byte(0);
       else {
         w.byte(1);
@@ -3276,7 +3276,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "call": {
       w.length(14);
-      w.keys(Object.keys(v), KEYS125);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS125);
       w.str(v.callee);
       encT74(w, v.args);
       encIrType(w, v.type);
@@ -3285,7 +3285,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "callValue": {
       w.length(15);
-      w.keys(Object.keys(v), KEYS126);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS126);
       encIrExpr(w, v.callee);
       if (v.receiver === undefined) w.byte(0);
       else {
@@ -3304,7 +3304,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "caughtCheck": {
       w.length(16);
-      w.keys(Object.keys(v), KEYS127);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS127);
       encIrExpr(w, v.value);
       w.str(v.className);
       encIrType(w, v.type);
@@ -3313,7 +3313,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "caughtNarrow": {
       w.length(17);
-      w.keys(Object.keys(v), KEYS128);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS128);
       encIrExpr(w, v.value);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3321,7 +3321,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "caughtTest": {
       w.length(18);
-      w.keys(Object.keys(v), KEYS129);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS129);
       encIrExpr(w, v.value);
       w.str(v.test);
       if (v.className === undefined) w.byte(0);
@@ -3340,7 +3340,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "caughtToDyn": {
       w.length(19);
-      w.keys(Object.keys(v), KEYS130);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS130);
       encIrExpr(w, v.value);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3348,7 +3348,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "chainRecv": {
       w.length(20);
-      w.keys(Object.keys(v), KEYS131);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS131);
       w.str(v.id);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3356,7 +3356,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "classRef": {
       w.length(21);
-      w.keys(Object.keys(v), KEYS132);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS132);
       w.str(v.className);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3369,7 +3369,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "closure": {
       w.length(22);
-      w.keys(Object.keys(v), KEYS133);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS133);
       w.str(v.fnName);
       encT8(w, v.captures);
       if (v.adapts === undefined) w.byte(0);
@@ -3388,7 +3388,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "constCell": {
       w.length(23);
-      w.keys(Object.keys(v), KEYS134);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS134);
       if (v.numbers === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -3406,7 +3406,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "downcast": {
       w.length(24);
-      w.keys(Object.keys(v), KEYS135);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS135);
       encIrExpr(w, v.value);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3414,7 +3414,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynArrLit": {
       w.length(25);
-      w.keys(Object.keys(v), KEYS136);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS136);
       encT74(w, v.elems);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3422,7 +3422,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynCall": {
       w.length(26);
-      w.keys(Object.keys(v), KEYS137);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS137);
       encIrExpr(w, v.callee);
       if (v.receiver === undefined) w.byte(0);
       else {
@@ -3447,7 +3447,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynCheck": {
       w.length(27);
-      w.keys(Object.keys(v), KEYS138);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS138);
       encIrExpr(w, v.value);
       if (v.preserveRefs === undefined) w.byte(0);
       else {
@@ -3510,7 +3510,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynDestrCheck": {
       w.length(28);
-      w.keys(Object.keys(v), KEYS139);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS139);
       encIrExpr(w, v.value);
       w.str(v.spelling);
       if (v.firstProp === undefined) w.byte(0);
@@ -3524,7 +3524,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynFrom": {
       w.length(29);
-      w.keys(Object.keys(v), KEYS140);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS140);
       encIrExpr(w, v.value);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3552,7 +3552,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynHasKey": {
       w.length(30);
-      w.keys(Object.keys(v), KEYS141);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS141);
       w.str(v.key);
       if (v.negated === undefined) w.byte(0);
       else {
@@ -3566,7 +3566,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynInvoke": {
       w.length(31);
-      w.keys(Object.keys(v), KEYS142);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS142);
       encIrExpr(w, v.recv);
       w.str(v.method);
       w.str(v.calleeName);
@@ -3582,7 +3582,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynIterN": {
       w.length(32);
-      w.keys(Object.keys(v), KEYS143);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS143);
       encIrExpr(w, v.value);
       w.num(v.count);
       if (v.notIterableMessage === undefined) w.byte(0);
@@ -3596,7 +3596,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynKeyGet": {
       w.length(33);
-      w.keys(Object.keys(v), KEYS144);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS144);
       encIrExpr(w, v.key);
       if (v.optional === undefined) w.byte(0);
       else {
@@ -3610,7 +3610,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynObjLit": {
       w.length(34);
-      w.keys(Object.keys(v), KEYS145);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS145);
       if (v.fields === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -3622,7 +3622,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynScalarEq": {
       w.length(35);
-      w.keys(Object.keys(v), KEYS146);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS146);
       encIrExpr(w, v.left);
       encIrExpr(w, v.right);
       if (v.negated === undefined) w.byte(0);
@@ -3636,7 +3636,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "dynTest": {
       w.length(36);
-      w.keys(Object.keys(v), KEYS147);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS147);
       w.str(v.test);
       if (v.bytesElem === undefined) w.byte(0);
       else {
@@ -3655,7 +3655,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "ffiCall": {
       w.length(37);
-      w.keys(Object.keys(v), KEYS148);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS148);
       w.str(v.import);
       encT74(w, v.args);
       encIrType(w, v.type);
@@ -3664,7 +3664,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "fieldAbsent": {
       w.length(38);
-      w.keys(Object.keys(v), KEYS149);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS149);
       if (v.unionId === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -3676,7 +3676,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "fieldGet": {
       w.length(39);
-      w.keys(Object.keys(v), KEYS150);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS150);
       encIrExpr(w, v.obj);
       w.str(v.className);
       w.str(v.field);
@@ -3686,7 +3686,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "fieldIncDec": {
       w.length(40);
-      w.keys(Object.keys(v), KEYS151);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS151);
       w.str(v.op);
       w.bool(v.prefix);
       encIrExpr(w, v.obj);
@@ -3699,7 +3699,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "genResume": {
       w.length(41);
-      w.keys(Object.keys(v), KEYS152);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS152);
       w.str(v.mode);
       encIrExpr(w, v.gen);
       if (v.arg === null) w.byte(0);
@@ -3718,7 +3718,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "incDec": {
       w.length(42);
-      w.keys(Object.keys(v), KEYS153);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS153);
       w.str(v.op);
       w.bool(v.prefix);
       w.str(v.localId);
@@ -3728,7 +3728,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "instanceOf": {
       w.length(43);
-      w.keys(Object.keys(v), KEYS154);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS154);
       encIrExpr(w, v.value);
       w.str(v.className);
       encIrType(w, v.type);
@@ -3737,7 +3737,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "instanceOfValue": {
       w.length(44);
-      w.keys(Object.keys(v), KEYS155);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS155);
       encIrExpr(w, v.value);
       encIrExpr(w, v.classValue);
       encIrType(w, v.type);
@@ -3746,7 +3746,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "intrinsic": {
       w.length(45);
-      w.keys(Object.keys(v), KEYS156);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS156);
       w.str(v.name);
       encT74(w, v.args);
       encIrType(w, v.type);
@@ -3755,7 +3755,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "jsonStringify": {
       w.length(46);
-      w.keys(Object.keys(v), KEYS157);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS157);
       encIrExpr(w, v.value);
       if (v.indent === undefined) w.byte(0);
       else {
@@ -3773,7 +3773,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "libCall": {
       w.length(47);
-      w.keys(Object.keys(v), KEYS158);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS158);
       w.str(v.fn);
       encT74(w, v.args);
       encIrType(w, v.type);
@@ -3807,7 +3807,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "logical": {
       w.length(48);
-      w.keys(Object.keys(v), KEYS159);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS159);
       w.str(v.op);
       encIrExpr(w, v.left);
       encIrExpr(w, v.right);
@@ -3817,7 +3817,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "mapIntrinsic": {
       w.length(49);
-      w.keys(Object.keys(v), KEYS160);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS160);
       w.str(v.method);
       encIrExpr(w, v.receiver);
       encT74(w, v.args);
@@ -3827,7 +3827,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "mapNew": {
       w.length(50);
-      w.keys(Object.keys(v), KEYS161);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS161);
       if (v.seed === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -3839,7 +3839,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "moduleNsRef": {
       w.length(51);
-      w.keys(Object.keys(v), KEYS162);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS162);
       w.str(v.moduleId);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3852,7 +3852,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "new": {
       w.length(52);
-      w.keys(Object.keys(v), KEYS163);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS163);
       w.str(v.className);
       encT74(w, v.args);
       encIrType(w, v.type);
@@ -3861,7 +3861,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "newPromise": {
       w.length(53);
-      w.keys(Object.keys(v), KEYS164);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS164);
       encIrExpr(w, v.executor);
       if (v.resolves === undefined) w.byte(0);
       else {
@@ -3874,7 +3874,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "newValue": {
       w.length(54);
-      w.keys(Object.keys(v), KEYS165);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS165);
       encIrExpr(w, v.callee);
       encT74(w, v.args);
       encIrType(w, v.type);
@@ -3883,7 +3883,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "nullish": {
       w.length(55);
-      w.keys(Object.keys(v), KEYS166);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS166);
       encIrExpr(w, v.left);
       encIrExpr(w, v.right);
       encIrType(w, v.type);
@@ -3892,7 +3892,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "numLit": {
       w.length(56);
-      w.keys(Object.keys(v), KEYS167);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS167);
       w.num(v.value);
       if (v.spelling === undefined) w.byte(0);
       else {
@@ -3905,7 +3905,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "optChain": {
       w.length(57);
-      w.keys(Object.keys(v), KEYS168);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS168);
       w.str(v.id);
       encIrExpr(w, v.receiver);
       encIrExpr(w, v.body);
@@ -3915,7 +3915,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "orDefault": {
       w.length(58);
-      w.keys(Object.keys(v), KEYS169);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS169);
       encIrExpr(w, v.left);
       encIrExpr(w, v.right);
       if (v.retag === undefined) w.byte(0);
@@ -3929,7 +3929,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "promiseVoidWiden": {
       w.length(59);
-      w.keys(Object.keys(v), KEYS170);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS170);
       encIrExpr(w, v.value);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -3937,14 +3937,14 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "promiseWithResolvers": {
       w.length(60);
-      w.keys(Object.keys(v), KEYS171);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS171);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       return;
     }
     case "recordClone": {
       w.length(61);
-      w.keys(Object.keys(v), KEYS172);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS172);
       encIrExpr(w, v.source);
       encT80(w, v.overrides);
       encIrType(w, v.type);
@@ -3953,7 +3953,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "recordGet": {
       w.length(62);
-      w.keys(Object.keys(v), KEYS173);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS173);
       encIrExpr(w, v.obj);
       w.str(v.shapeId);
       w.str(v.field);
@@ -3963,7 +3963,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "recordHas": {
       w.length(63);
-      w.keys(Object.keys(v), KEYS174);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS174);
       encIrExpr(w, v.obj);
       w.str(v.shapeId);
       w.str(v.field);
@@ -3973,7 +3973,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "recordKeyGet": {
       w.length(64);
-      w.keys(Object.keys(v), KEYS175);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS175);
       encIrExpr(w, v.obj);
       w.str(v.shapeId);
       encIrExpr(w, v.key);
@@ -3993,7 +3993,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "recordLit": {
       w.length(65);
-      w.keys(Object.keys(v), KEYS176);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS176);
       encT81(w, v.fields);
       if (v.nullProto === undefined) w.byte(0);
       else {
@@ -4006,7 +4006,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "recordNullProto": {
       w.length(66);
-      w.keys(Object.keys(v), KEYS177);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS177);
       encIrExpr(w, v.obj);
       w.str(v.shapeId);
       encIrType(w, v.type);
@@ -4015,7 +4015,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "recordOvfHas": {
       w.length(67);
-      w.keys(Object.keys(v), KEYS178);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS178);
       encIrExpr(w, v.obj);
       w.str(v.shapeId);
       encIrExpr(w, v.key);
@@ -4025,7 +4025,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "recordOvfKeys": {
       w.length(68);
-      w.keys(Object.keys(v), KEYS179);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS179);
       encIrExpr(w, v.obj);
       w.str(v.shapeId);
       encIrType(w, v.type);
@@ -4034,7 +4034,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "regexIntrinsic": {
       w.length(69);
-      w.keys(Object.keys(v), KEYS180);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS180);
       w.str(v.method);
       encIrExpr(w, v.receiver);
       encT74(w, v.args);
@@ -4044,7 +4044,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "regexLit": {
       w.length(70);
-      w.keys(Object.keys(v), KEYS181);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS181);
       w.str(v.pattern);
       w.str(v.flags);
       encIrType(w, v.type);
@@ -4053,14 +4053,14 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "selfRef": {
       w.length(71);
-      w.keys(Object.keys(v), KEYS182);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS182);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
       return;
     }
     case "seqExpr": {
       w.length(72);
-      w.keys(Object.keys(v), KEYS183);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS183);
       encT23(w, v.stmts);
       encIrExpr(w, v.result);
       if (v.generatorDelegate === undefined) w.byte(0);
@@ -4079,7 +4079,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "setIntrinsic": {
       w.length(73);
-      w.keys(Object.keys(v), KEYS184);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS184);
       w.str(v.method);
       encIrExpr(w, v.receiver);
       encT74(w, v.args);
@@ -4089,7 +4089,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "setNew": {
       w.length(74);
-      w.keys(Object.keys(v), KEYS185);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS185);
       if (v.seed === undefined) w.byte(0);
       else {
         w.byte(1);
@@ -4101,7 +4101,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "strCmp": {
       w.length(75);
-      w.keys(Object.keys(v), KEYS186);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS186);
       w.str(v.op);
       encIrExpr(w, v.left);
       encIrExpr(w, v.right);
@@ -4111,7 +4111,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "strConcat": {
       w.length(76);
-      w.keys(Object.keys(v), KEYS187);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS187);
       encIrExpr(w, v.left);
       encIrExpr(w, v.right);
       encIrType(w, v.type);
@@ -4120,7 +4120,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "strEq": {
       w.length(77);
-      w.keys(Object.keys(v), KEYS188);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS188);
       w.bool(v.negated);
       encIrExpr(w, v.left);
       encIrExpr(w, v.right);
@@ -4130,7 +4130,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "strIntrinsic": {
       w.length(78);
-      w.keys(Object.keys(v), KEYS189);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS189);
       w.str(v.method);
       encIrExpr(w, v.receiver);
       encT74(w, v.args);
@@ -4140,7 +4140,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "strLit": {
       w.length(79);
-      w.keys(Object.keys(v), KEYS190);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS190);
       w.str(v.value);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -4148,7 +4148,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "templateStrings": {
       w.length(80);
-      w.keys(Object.keys(v), KEYS191);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS191);
       w.str(v.key);
       encT8(w, v.cooked);
       encIrType(w, v.type);
@@ -4157,7 +4157,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "ternary": {
       w.length(81);
-      w.keys(Object.keys(v), KEYS192);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS192);
       encIrExpr(w, v.cond);
       encIrExpr(w, v.then);
       encIrExpr(w, v.else_);
@@ -4167,7 +4167,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "toBool": {
       w.length(82);
-      w.keys(Object.keys(v), KEYS193);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS193);
       encIrExpr(w, v.operand);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -4175,7 +4175,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "toString": {
       w.length(83);
-      w.keys(Object.keys(v), KEYS194);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS194);
       encIrExpr(w, v.operand);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -4183,7 +4183,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "unary": {
       w.length(84);
-      w.keys(Object.keys(v), KEYS195);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS195);
       w.str(v.op);
       encIrExpr(w, v.operand);
       encIrType(w, v.type);
@@ -4192,7 +4192,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "unionDisc": {
       w.length(85);
-      w.keys(Object.keys(v), KEYS196);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS196);
       w.str(v.unionId);
       w.str(v.field);
       encIrExpr(w, v.value);
@@ -4202,7 +4202,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "unionEq": {
       w.length(86);
-      w.keys(Object.keys(v), KEYS197);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS197);
       w.str(v.unionId);
       w.bool(v.negated);
       w.bool(v.sameValue);
@@ -4214,7 +4214,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "unionFuncEq": {
       w.length(87);
-      w.keys(Object.keys(v), KEYS198);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS198);
       w.str(v.unionId);
       w.num(v.tag);
       encIrExpr(w, v.union);
@@ -4226,7 +4226,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "unionIsTag": {
       w.length(88);
-      w.keys(Object.keys(v), KEYS199);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS199);
       w.str(v.unionId);
       w.num(v.tag);
       w.bool(v.negated);
@@ -4237,7 +4237,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "unionKeyGet": {
       w.length(89);
-      w.keys(Object.keys(v), KEYS200);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS200);
       w.str(v.unionId);
       encIrExpr(w, v.key);
       encIrExpr(w, v.value);
@@ -4247,7 +4247,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "unionNarrow": {
       w.length(90);
-      w.keys(Object.keys(v), KEYS201);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS201);
       w.str(v.unionId);
       w.num(v.tag);
       encIrExpr(w, v.value);
@@ -4257,7 +4257,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "unionRetype": {
       w.length(91);
-      w.keys(Object.keys(v), KEYS202);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS202);
       w.str(v.fromId);
       w.str(v.unionId);
       encT17(w, v.tags);
@@ -4268,7 +4268,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "unionWrap": {
       w.length(92);
-      w.keys(Object.keys(v), KEYS203);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS203);
       w.str(v.unionId);
       w.num(v.tag);
       encIrExpr(w, v.value);
@@ -4278,7 +4278,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "unitLit": {
       w.length(93);
-      w.keys(Object.keys(v), KEYS204);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS204);
       w.str(v.unit);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -4286,7 +4286,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "upcast": {
       w.length(94);
-      w.keys(Object.keys(v), KEYS205);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS205);
       encIrExpr(w, v.value);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -4294,7 +4294,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "varRef": {
       w.length(95);
-      w.keys(Object.keys(v), KEYS206);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS206);
       w.str(v.localId);
       encIrType(w, v.type);
       encSrcLoc(w, v.loc);
@@ -4302,7 +4302,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "viewOf": {
       w.length(96);
-      w.keys(Object.keys(v), KEYS207);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS207);
       encIrExpr(w, v.value);
       if (v.adapter === null) w.byte(0);
       else {
@@ -4315,7 +4315,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "viewSource": {
       w.length(97);
-      w.keys(Object.keys(v), KEYS208);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS208);
       encIrExpr(w, v.value);
       if (v.adapter === null) w.byte(0);
       else {
@@ -4328,7 +4328,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "virtualCall": {
       w.length(98);
-      w.keys(Object.keys(v), KEYS209);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS209);
       w.str(v.className);
       w.str(v.method);
       encT74(w, v.args);
@@ -4343,7 +4343,7 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
     }
     case "yieldExpr": {
       w.length(99);
-      w.keys(Object.keys(v), KEYS210);
+      if (w.inOrder) w.keys(Object.keys(v), KEYS210);
       if (v.value === null) w.byte(0);
       else {
         w.byte(1);
@@ -5261,7 +5261,7 @@ function decT62(r: IrReader): NonNullable<Extract<IrStmt, { kind: "switch" }>["c
 }
 
 function encT63(w: IrWriter, v: NonNullable<NonNullable<IrClassDef["viewAccessors"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS211);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS211);
   w.str(v.member);
   w.str(v.helper);
 }
@@ -5303,7 +5303,7 @@ function decT64(r: IrReader): NonNullable<NonNullable<IrClassDef["symbolFields"]
 }
 
 function encT65(w: IrWriter, v: NonNullable<NonNullable<IrClassDef["fields"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS212);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS212);
   w.str(v.name);
   encIrType(w, v.type);
 }
@@ -5315,7 +5315,7 @@ function decT65(r: IrReader): NonNullable<NonNullable<IrClassDef["fields"]>[numb
 }
 
 function encIrRecordField(w: IrWriter, v: IrRecordField): void {
-  w.keys(Object.keys(v), KEYS213);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS213);
   w.str(v.name);
   encIrType(w, v.type);
   if (v.optional === undefined) w.byte(0);
@@ -5346,7 +5346,7 @@ function decT67(r: IrReader): NonNullable<IrUnionDiscriminant["cases"]> {
 }
 
 function encT68(w: IrWriter, v: NonNullable<NonNullable<IrNodeIslandModules["files"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS214);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS214);
   w.str(v.path);
   w.num(v.size);
   w.str(v.sha256);
@@ -5372,7 +5372,7 @@ function decT68(r: IrReader): NonNullable<NonNullable<IrNodeIslandModules["files
 }
 
 function encT69(w: IrWriter, v: NonNullable<NonNullable<IrNodeIslandModules["links"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS215);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS215);
   w.str(v.path);
   w.str(v.target);
 }
@@ -5421,7 +5421,7 @@ function decIrFfiParam(r: IrReader): IrFfiParam {
 }
 
 function encIrFfiBorrowedBytes(w: IrWriter, v: IrFfiBorrowedBytes): void {
-  w.keys(Object.keys(v), KEYS216);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS216);
   encT91(w, v.borrowedBytes);
 }
 function decIrFfiBorrowedBytes(r: IrReader): IrFfiBorrowedBytes {
@@ -5496,7 +5496,7 @@ function decT76(r: IrReader): NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>
 }
 
 function encT77(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "genResume" }>["rawResult"]>): void {
-  w.keys(Object.keys(v), KEYS217);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS217);
   encIrType(w, v.record);
 }
 function decT77(r: IrReader): NonNullable<Extract<IrExpr, { kind: "genResume" }>["rawResult"]> {
@@ -5506,7 +5506,7 @@ function decT77(r: IrReader): NonNullable<Extract<IrExpr, { kind: "genResume" }>
 }
 
 function encT78(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "libCall" }>["assertOptions"]>): void {
-  w.keys(Object.keys(v), KEYS218);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS218);
   if (v.diff === undefined) w.byte(0);
   else {
     w.byte(1);
@@ -5565,7 +5565,7 @@ function decT81(r: IrReader): NonNullable<Extract<IrExpr, { kind: "recordLit" }>
 }
 
 function encT82(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "yieldExpr" }>["captureCompletion"]>): void {
-  w.keys(Object.keys(v), KEYS219);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS219);
   encIrType(w, v.returnType);
 }
 function decT82(r: IrReader): NonNullable<Extract<IrExpr, { kind: "yieldExpr" }>["captureCompletion"]> {
@@ -5575,7 +5575,7 @@ function decT82(r: IrReader): NonNullable<Extract<IrExpr, { kind: "yieldExpr" }>
 }
 
 function encT83(w: IrWriter, v: NonNullable<NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS220);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS220);
   if (v.test === null) w.byte(0);
   else {
     w.byte(1);
@@ -5591,7 +5591,7 @@ function decT83(r: IrReader): NonNullable<NonNullable<Extract<IrStmt, { kind: "s
 }
 
 function encT84(w: IrWriter, v: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { globalId: unknown }>): void {
-  w.keys(Object.keys(v), KEYS221);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS221);
   w.str(v.field);
   w.str(v.globalId);
 }
@@ -5603,7 +5603,7 @@ function decT84(r: IrReader): Extract<NonNullable<NonNullable<IrClassDef["symbol
 }
 
 function encT85(w: IrWriter, v: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { wellKnown: unknown }>): void {
-  w.keys(Object.keys(v), KEYS222);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS222);
   w.str(v.field);
   w.str(v.wellKnown);
 }
@@ -5615,7 +5615,7 @@ function decT85(r: IrReader): Extract<NonNullable<NonNullable<IrClassDef["symbol
 }
 
 function encT86(w: IrWriter, v: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { registry: unknown }>): void {
-  w.keys(Object.keys(v), KEYS223);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS223);
   w.str(v.field);
   w.str(v.registry);
 }
@@ -5627,7 +5627,7 @@ function decT86(r: IrReader): Extract<NonNullable<NonNullable<IrClassDef["symbol
 }
 
 function encT87(w: IrWriter, v: NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS224);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS224);
   w.num(v.tag);
   encT97(w, v.values);
 }
@@ -5639,7 +5639,7 @@ function decT87(r: IrReader): NonNullable<NonNullable<IrUnionDiscriminant["cases
 }
 
 function encIrFfiContextParam(w: IrWriter, v: IrFfiContextParam): void {
-  w.keys(Object.keys(v), KEYS225);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS225);
   w.str(v.context);
 }
 function decIrFfiContextParam(r: IrReader): IrFfiContextParam {
@@ -5649,7 +5649,7 @@ function decIrFfiContextParam(r: IrReader): IrFfiContextParam {
 }
 
 function encIrFfiCallbackParam(w: IrWriter, v: IrFfiCallbackParam): void {
-  w.keys(Object.keys(v), KEYS226);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS226);
   encT98(w, v.callback);
 }
 function decIrFfiCallbackParam(r: IrReader): IrFfiCallbackParam {
@@ -5659,7 +5659,7 @@ function decIrFfiCallbackParam(r: IrReader): IrFfiCallbackParam {
 }
 
 function encIrFfiReleaseParam(w: IrWriter, v: IrFfiReleaseParam): void {
-  w.keys(Object.keys(v), KEYS227);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS227);
   encT99(w, v.callback);
 }
 function decIrFfiReleaseParam(r: IrReader): IrFfiReleaseParam {
@@ -5669,7 +5669,7 @@ function decIrFfiReleaseParam(r: IrReader): IrFfiReleaseParam {
 }
 
 function encT91(w: IrWriter, v: NonNullable<IrFfiBorrowedBytes["borrowedBytes"]>): void {
-  w.keys(Object.keys(v), KEYS228);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS228);
   w.num(v.owner);
   w.str(v.releasedBy);
 }
@@ -5681,7 +5681,7 @@ function decT91(r: IrReader): NonNullable<IrFfiBorrowedBytes["borrowedBytes"]> {
 }
 
 function encT92(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS229);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS229);
   w.num(v.arg);
   w.str(v.what);
 }
@@ -5693,7 +5693,7 @@ function decT92(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "d
 }
 
 function encT93(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS230);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS230);
   encIrExpr(w, v.key);
   encIrExpr(w, v.value);
 }
@@ -5705,7 +5705,7 @@ function decT93(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "d
 }
 
 function encT94(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS231);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS231);
   encIrExpr(w, v.key);
   encIrExpr(w, v.value);
 }
@@ -5717,7 +5717,7 @@ function decT94(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "m
 }
 
 function encT95(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS232);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS232);
   w.str(v.name);
   encIrExpr(w, v.value);
 }
@@ -5729,7 +5729,7 @@ function decT95(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "r
 }
 
 function encT96(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS233);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS233);
   w.str(v.name);
   encIrExpr(w, v.value);
   if (v.overflow === undefined) w.byte(0);
@@ -5760,7 +5760,7 @@ function decT97(r: IrReader): NonNullable<NonNullable<NonNullable<IrUnionDiscrim
 }
 
 function encT98(w: IrWriter, v: NonNullable<IrFfiCallbackParam["callback"]>): void {
-  w.keys(Object.keys(v), KEYS234);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS234);
   w.str(v.id);
   encT101(w, v.params);
   w.str(v.returns);
@@ -5778,7 +5778,7 @@ function decT98(r: IrReader): NonNullable<IrFfiCallbackParam["callback"]> {
 }
 
 function encT99(w: IrWriter, v: NonNullable<IrFfiReleaseParam["callback"]>): void {
-  w.keys(Object.keys(v), KEYS235);
+  if (w.inOrder) w.keys(Object.keys(v), KEYS235);
   w.str(v.release);
   encT101(w, v.params);
   w.str(v.returns);

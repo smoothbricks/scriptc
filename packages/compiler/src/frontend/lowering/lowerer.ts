@@ -18051,11 +18051,12 @@ export class Lowerer {
     // store: the read sees the assignment, so the predeclaration carries
     // the declared type with an empty slot instead of fencing.
     for (const symbol of varReads.forwardStored) this.forwardStoredVars.add(symbol);
-    // Number the sites of every file. The first pass visits every site;
-    // later passes visit only the sites whose facts changed
-    // (SiteDependencies). Under SCRIPTC_VERIFY_SCANS=1, one confirmation
-    // full pass runs once a pass changes nothing and throws if any fact
-    // still changes (missing SiteDependencies edge).
+    // Number the sites of every file. The first and the last pass visit
+    // every site; the passes between visit only the sites whose facts
+    // changed (SiteDependencies). When such a pass changes nothing, a full
+    // pass confirms the fixed point, and the iteration resumes if it
+    // changes a fact after all. Under SCRIPTC_VERIFY_SCANS=1, throw if the
+    // confirmation pass still changes a fact (missing SiteDependencies edge).
     const siteBase = new Map<ts.SourceFile, number>();
     let siteCount = 0;
     for (const sf of sourceFiles) {
@@ -18066,7 +18067,7 @@ export class Lowerer {
     siteDependencies = new SiteDependencies(siteCount + functionDeclBySymbol.size);
     const verifyScans = process.env["SCRIPTC_VERIFY_SCANS"] === "1";
     let fullPass = true;
-    for (let changed = true, first = true; changed || (verifyScans && !fullPass); first = false) {
+    for (let changed = true, first = true; changed || !fullPass; first = false) {
       fullPass = first || !changed;
       const verifying = verifyScans && !first && !changed;
       changed = false;
