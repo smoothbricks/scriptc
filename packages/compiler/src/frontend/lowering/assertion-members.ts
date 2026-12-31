@@ -4,6 +4,12 @@ import type { Lowerer } from "./lowerer.js";
 import { type IrType, typeEquals } from "../../ir/ir.js";
 import { assertedOptionalExtension, hostsAll } from "./expressions/hosted-narrowing.js";
 
+const KINDS_AS_OR_ASSERT = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.AsExpression,
+  ts.SyntaxKind.TypeAssertionExpression,
+]);
+const INTERSECTION_LITERAL = /&\s*\{/;
+
 /** `route as Route & { order: number; internal: boolean }` followed by
  * `view.internal = true` adds a property to the very object `route`
  * names: Node has no layouts, so every later read of `route` (its JSON,
@@ -122,14 +128,10 @@ export function extendAssertedRecordMembers(
       }
     }
   };
-  const KINDS_AS_OR_ASSERT = new Set<ts.SyntaxKind>([
-    ts.SyntaxKind.AsExpression,
-    ts.SyntaxKind.TypeAssertionExpression,
-  ]);
   for (const sf of files) {
     if (sf.isDeclarationFile) continue;
     // Cheap text gate: the form needs an intersection with a type literal.
-    if (!ts.sourceTextIncludes(sf, "&") || !ts.sourceTextMatches(sf, /&\s*\{/)) continue;
+    if (!ts.sourceTextIncludes(sf, "&") || !ts.sourceTextMatches(sf, INTERSECTION_LITERAL)) continue;
     ts.walkPreorder(
       sf,
       (node) => {

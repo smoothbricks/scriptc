@@ -1464,18 +1464,56 @@ export class ClassProtocols {
    * exposes is written on the source class after construction, so a copy
    * could read a stale value. A view of readonly data that nothing
    * observes stays a native record. */
+  /** Resolves a flow site's target type without allocating per-site closures. */
+  private resolveFlowTarget(entry: FlowTargetRef): ts.Type | undefined {
+    try {
+      switch (entry.targetKind) {
+        case "contextual":
+          return entry.contextual === undefined
+            ? undefined
+            : this.checker.getContextualType(entry.contextual);
+        case "location":
+          return entry.targetNode === undefined
+            ? undefined
+            : this.checker.getTypeAtLocation(entry.targetNode);
+        case "typeNode":
+          return entry.typeNode === undefined
+            ? undefined
+            : this.checker.getTypeFromTypeNode(entry.typeNode);
+        case "direct":
+          return entry.directType;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+
+  private tryTypeAtLocation(node: ts.Node): ts.Type | undefined {
+    try {
+      return this.checker.getTypeAtLocation(node);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private tryContextualType(expr: ts.Expression): ts.Type | undefined {
+    try {
+      return this.checker.getContextualType(expr);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private tryCarriesIdentity(type: ts.Type, marked: ReadonlySet<ts.Symbol>): boolean {
+    try {
+      return this.carriesIdentity(type, marked);
+    } catch {
+      return false;
+    }
+  }
+
   private markIdentityFlows(protocols: Set<ts.Symbol>): void {
-    const sites: {
-      source: ts.Expression;
-      target: () => ts.Type | undefined;
-      /** The node whose contextual type `target` answers. */
-      contextual?: ts.Expression;
-      /** The node whose type `target` answers (assignment LHS). */
-      targetNode?: ts.Node;
-      assertion?: true;
-      /** The call the expression is an argument of, and its position. */
-      call: { node: ts.CallExpression | ts.NewExpression; index: number } | undefined;
-    }[] = [];
+    const sites: FlowSite[] = [];
     /** Expressions whose values are observed as whole objects. */
     const observed: ts.Expression[] = [];
     /** How each `observed` expression is observed for dictionary-view
@@ -1508,13 +1546,12 @@ export class ClassProtocols {
     /** Annotated callback parameters: the caller's argument (the contextual
      * signature's parameter) flows into the declared parameter type. */
     const callbackParams: { fn: ts.SignatureDeclaration; index: number; name: ts.Node }[] = [];
-    const contextual = (expr: ts.Expression) => () => this.checker.getContextualType(expr);
     const flow = (
       expr: ts.Expression | undefined,
       call?: { node: ts.CallExpression | ts.NewExpression; index: number },
     ): void => {
       if (expr !== undefined)
-        sites.push({ source: expr, target: contextual(expr), contextual: expr, call });
+        sites.push({ source: expr, targetKind: "contextual", contextual: expr, call });
     };
     const write = (target: ts.Expression): void => {
       while (ts.isParenthesizedExpression(target) || ts.isNonNullExpression(target))
@@ -1578,13 +1615,18 @@ export class ClassProtocols {
         pushObserved(node.expression, "value");
       } else if (ts.isSwitchStatement(node)) {
         // `switch` matches its cases with ===.
-        const cases = node.caseBlock.clauses.nodes
-          .filter(ts.isCaseClause)
-          .map((clause) => clause.expression)
-          .filter((expr) => !isNullishLiteral(expr) && !isPrimitiveLiteral(expr));
-        if (cases.length > 0) {
-          pushObserved(node.expression, "identity");
-          for (const expr of cases) pushObserved(expr, "identity");
+        const clauses = node.caseBlock.clauses.nodes;
+        let sawCase = false;
+        for (let i = 0; i < clauses.length; i++) {
+          const clause = clauses[i]!;
+          if (!ts.isCaseClause(clause)) continue;
+          const expr = clause.expression;
+          if (isNullishLiteral(expr) || isPrimitiveLiteral(expr)) continue;
+          if (!sawCase) {
+            sawCase = true;
+            pushObserved(node.expression, "identity");
+          }
+          pushObserved(expr, "identity");
         }
       } else if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
         const callee = node.expression;
@@ -1627,19 +1669,26 @@ export class ClassProtocols {
     };
     const visit = (node: ts.Node): void => {
       observe(node);
-      if (ts.isCallExpression(node) || ts.isNewExpression(node))
-        node.arguments?.nodes.forEach((argument, index) => flow(argument, { node, index }));
-      else if (ts.isVariableDeclaration(node) && node.type !== undefined) flow(node.initializer);
+      if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+        const args = node.arguments?.nodes;
+        if (args !== undefined) {
+          for (let index = 0; index < args.length; index++) {
+            flow(args[index], { node, index });
+          }
+        }
+      } else if (ts.isVariableDeclaration(node) && node.type !== undefined) flow(node.initializer);
       else if (ts.isPropertyDeclaration(node) && node.type !== undefined) flow(node.initializer);
       else if (ts.isParameter(node) && node.type !== undefined) flow(node.initializer);
       else if (ts.isReturnStatement(node)) flow(node.expression);
       else if (ts.isArrowFunction(node) && !ts.isBlock(node.body)) flow(node.body);
       else if (ts.isYieldExpression(node)) flow(node.expression);
-      else if (ts.isArrayLiteralExpression(node))
-        node.elements.nodes.forEach((element) => {
+      else if (ts.isArrayLiteralExpression(node)) {
+        const elements = node.elements.nodes;
+        for (let i = 0; i < elements.length; i++) {
+          const element = elements[i]!;
           if (!ts.isSpreadElement(element) && !ts.isOmittedExpression(element)) flow(element);
-        });
-      else if (ts.isPropertyAssignment(node)) flow(node.initializer);
+        }
+      } else if (ts.isPropertyAssignment(node)) flow(node.initializer);
       else if (ts.isShorthandPropertyAssignment(node) && ts.isIdentifier(node.name))
         flow(node.name);
       else if (
@@ -1651,23 +1700,26 @@ export class ClassProtocols {
         const left = node.left;
         sites.push({
           source: node.right,
-          target: () => this.checker.getTypeAtLocation(left),
+          targetKind: "location",
           targetNode: left,
           call: undefined,
         });
       } else if ((ts.isAsExpression(node) || ts.isTypeAssertion(node)) && !accessedInPlace(node)) {
-        const typeNode = node.type;
         sites.push({
           source: node.expression,
-          target: () => this.checker.getTypeFromTypeNode(typeNode),
+          targetKind: "typeNode",
+          typeNode: node.type,
           assertion: true,
           call: undefined,
         });
       }
-      if (ts.isArrowFunction(node) || ts.isFunctionExpression(node))
-        node.parameters.nodes.forEach((param, index) => {
+      if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
+        const params = node.parameters.nodes;
+        for (let index = 0; index < params.length; index++) {
+          const param = params[index]!;
           if (param.type !== undefined) callbackParams.push({ fn: node, index, name: param.name });
-        });
+        }
+      }
       ts.forEachChild(node, visit);
     };
     for (const source of this.sources) if (!source.isDeclarationFile) visit(source);
@@ -1702,20 +1754,20 @@ export class ClassProtocols {
     const facts: FlowFacts = {
       observed: new Set(),
       written: new Map(),
-      loose: [],
+      looseBySymbol: new Map(),
       bases: new Map(),
       origins: new Map(),
       targets: new Map(),
       flows: new Map(),
       callSites: new Map(),
+      callSiteMask: new Map(),
+      callSiteOverflow: new Map(),
       otherSites: new Set(),
       genericObservers: new Set(),
     };
-    const typeOf = (node: ts.Node): ts.Type | undefined =>
-      attempt(() => this.checker.getTypeAtLocation(node));
-    for (const node of [...observedNodes, ...containerNodes]) {
-      const type = typeOf(node);
-      if (type === undefined) continue;
+    const recordObservedNode = (node: ts.Node): void => {
+      const type = this.tryTypeAtLocation(node);
+      if (type === undefined) return;
       this.collectSymbols(type, facts.observed, 0);
       // A type parameter observed in a generic function or class: calls of
       // it observe whatever their arguments hold.
@@ -1727,7 +1779,9 @@ export class ClassProtocols {
           if (ts.isTypeParameterDeclaration(declaration) && declaration.parent !== undefined)
             facts.genericObservers.add(declaration.parent);
       }
-    }
+    };
+    for (let i = 0; i < observedNodes.length; i++) recordObservedNode(observedNodes[i]!);
+    for (let i = 0; i < containerNodes.length; i++) recordObservedNode(containerNodes[i]!);
     for (let i = 0; i < writes.length; i++) {
       const symbols = new Set<ts.Symbol>();
       // `this` has the polymorphic this type: the write lands on the
@@ -1737,7 +1791,7 @@ export class ClassProtocols {
       const ownerSymbol = owner?.name ? this.checker.getSymbolAtLocation(owner.name) : undefined;
       if (ownerSymbol !== undefined) symbols.add(ownerSymbol);
       else {
-        const type = typeOf(writeNodes[i]!);
+        const type = this.tryTypeAtLocation(writeNodes[i]!);
         if (type === undefined) continue;
         this.collectSymbols(type, symbols, 2);
       }
@@ -1761,63 +1815,90 @@ export class ClassProtocols {
       facts.written,
     );
     for (let i = 0; i < looseArguments.length; i++) {
-      const type = typeOf(looseNodes[i]!);
+      const type = this.tryTypeAtLocation(looseNodes[i]!);
       if (type === undefined) continue;
       const symbols = new Set<ts.Symbol>();
       this.collectSymbols(type, symbols, 0);
-      if (symbols.size > 0)
-        facts.loose.push({ node: looseArguments[i]!, call: looseCalls[i]!, symbols });
+      if (symbols.size > 0) {
+        const entry: LooseFlowArg = { node: looseArguments[i]!, call: looseCalls[i]!, symbols };
+        for (const sym of symbols) {
+          let list = facts.looseBySymbol.get(sym);
+          if (list === undefined) {
+            list = [entry];
+            facts.looseBySymbol.set(sym, list);
+          } else {
+            list.push(entry);
+          }
+        }
+      }
     }
     this.facts = facts;
-    const pending: {
-      sourceType: ts.Type;
-      target: () => ts.Type | undefined;
-      contextual?: ts.Expression;
-      /** The call the source is an argument of, and its position. */
-      call: { node: ts.CallExpression | ts.NewExpression; index: number } | undefined;
-    }[] = [];
+    const pending: PendingFlow[] = [];
     /** Views a value of unknown origin is asserted to and that expose a
      * method of a class the view accepts (see methodViewSources). */
     const methodViews = new Set<ts.Symbol>();
     for (let i = 0; i < sites.length; i++) {
       const site = sites[i]!;
       const source = sourceNodes[i]!;
-      const sourceType = attempt(() => this.checker.getTypeAtLocation(source));
+      const sourceType = this.tryTypeAtLocation(source);
       if (sourceType === undefined) continue;
       if (
         site.assertion &&
         (sourceType.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any)) !== 0 &&
         this.methods.size > 0
       ) {
-        const target = attempt(site.target);
+        const target = this.resolveFlowTarget(site);
         if (target !== undefined) {
           const targetSymbols = new Set<ts.Symbol>();
           this.collectSymbols(target, targetSymbols, 0);
           for (const symbol of targetSymbols) this.untypedAssertionTargets.add(symbol);
-          for (const { classType, view } of attempt(() => this.methodViewSources(target)) ?? []) {
-            pending.push({ sourceType: classType, target: () => view, call: undefined });
+          let viewSources: { classType: ts.Type; view: ts.Type }[] | undefined;
+          try {
+            viewSources = this.methodViewSources(target);
+          } catch {
+            viewSources = undefined;
+          }
+          for (const { classType, view } of viewSources ?? []) {
+            pending.push({
+              sourceType: classType,
+              targetKind: "direct",
+              directType: view,
+              call: undefined,
+            });
             const symbol = view.getSymbol();
             if (symbol !== undefined) methodViews.add(symbol);
           }
         }
         continue;
       }
-      pending.push(
-        site.contextual === undefined
-          ? { sourceType, target: site.target, call: site.call }
-          : { sourceType, target: site.target, contextual: site.contextual, call: site.call },
-      );
+      pending.push({
+        sourceType,
+        targetKind: site.targetKind,
+        contextual: site.contextual,
+        targetNode: site.targetNode,
+        typeNode: site.typeNode,
+        call: site.call,
+      });
     }
-    const structuralCallbacks: { fn: ts.SignatureDeclaration; index: number; declared: ts.Type }[] = [];
+    const structuralCallbacks: { fn: ts.SignatureDeclaration; index: number; declared: ts.Type }[] =
+      [];
     for (const { fn, index, name } of callbackParams) {
-      attempt(() => {
+      try {
         // Only structural declared types can lose identity; the contextual
         // signature is a checker round trip, so query it for those alone.
         const declared = this.checker.getTypeAtLocation(name);
         const parts = declared.isUnionType() ? ts.constituentTypes(declared) : [declared];
-        if (!parts.some((part) => this.isStructuralTarget(part))) return;
-        structuralCallbacks.push({ fn, index, declared });
-      });
+        let structural = false;
+        for (let i = 0; i < parts.length; i++) {
+          if (this.isStructuralTarget(parts[i]!)) {
+            structural = true;
+            break;
+          }
+        }
+        if (structural) structuralCallbacks.push({ fn, index, declared });
+      } catch {
+        // ignore checker error
+      }
     }
     if (structuralCallbacks.length > 0) {
       attempt(() =>
@@ -1826,19 +1907,22 @@ export class ClassProtocols {
         ),
       );
       for (const { fn, index, declared } of structuralCallbacks) {
-        attempt(() => {
+        try {
           const context = this.checker.getContextualType(fn as ts.Expression);
-          if (context === undefined) return;
+          if (context === undefined) continue;
           for (const signature of this.checker.getCallSignatures(context)) {
             const parameter = signature.getParameters()[index];
             if (parameter === undefined) continue;
             pending.push({
               sourceType: this.checker.getTypeOfSymbol(parameter),
-              target: () => declared,
+              targetKind: "direct",
+              directType: declared,
               call: undefined,
             });
           }
-        });
+        } catch {
+          // ignore checker error
+        }
       }
     }
     // Whether each marked interface can keep its values native: every flow
@@ -1853,31 +1937,37 @@ export class ClassProtocols {
     // The fixpoint asks the target of each site whose source carries
     // identity: one batch asks those of the sites that carry it now, and a
     // site that starts to as marks grow asks its own.
-    attempt(() =>
-      this.checker.prefetchContextualTypes(
-        pending.flatMap((entry) =>
-          entry.contextual !== undefined &&
-          attempt(() => this.carriesIdentity(entry.sourceType, marked)) === true
-            ? [entry.contextual]
-            : [],
-        ),
-      ),
-    );
+    const initialContextualBatch: ts.Expression[] = [];
+    for (let i = 0; i < pending.length; i++) {
+      const entry = pending[i]!;
+      if (entry.contextual !== undefined && this.tryCarriesIdentity(entry.sourceType, marked)) {
+        initialContextualBatch.push(entry.contextual);
+      }
+    }
+    if (initialContextualBatch.length > 0) {
+      attempt(() => this.checker.prefetchContextualTypes(initialContextualBatch));
+    }
     let changed = true;
     while (changed) {
       changed = false;
       for (let i = pending.length - 1; i >= 0; i--) {
         const entry = pending[i]!;
-        if (attempt(() => this.carriesIdentity(entry.sourceType, marked)) !== true) continue;
-        if (!targets.has(i)) targets.set(i, attempt(entry.target));
-        const target = targets.get(i);
-        if (
-          target !== undefined &&
-          attempt(() =>
-            this.markTarget(entry.sourceType, target, marked, entry.call ?? null, true),
-          ) === true
-        )
-          changed = true;
+        if (!this.tryCarriesIdentity(entry.sourceType, marked)) continue;
+        let target: ts.Type | undefined;
+        if (targets.has(i)) {
+          target = targets.get(i);
+        } else {
+          target = this.resolveFlowTarget(entry);
+          targets.set(i, target);
+        }
+        if (target !== undefined) {
+          try {
+            if (this.markTarget(entry.sourceType, target, marked, entry.call ?? null, true))
+              changed = true;
+          } catch {
+            // ignore checker error
+          }
+        }
       }
     }
     // Keep the marks a copy would be told apart from, and the marks whose
@@ -1925,29 +2015,32 @@ export class ClassProtocols {
    * observe it (an `any`/`unknown`/empty-object parameter, or a generic
    * function that observes its type parameter). */
   private reachesUntypedParameter(symbol: ts.Symbol, facts: FlowFacts): boolean {
-    return facts.loose.some((loose) => {
-      if (!loose.symbols.has(symbol)) return false;
-      const context = attempt(() => this.checker.getContextualType(loose.node));
+    const entries = facts.looseBySymbol.get(symbol);
+    if (entries === undefined) return false;
+    for (let i = 0; i < entries.length; i++) {
+      const loose = entries[i]!;
+      const context = this.tryContextualType(loose.node);
       if (context !== undefined && this.acceptsAnyValue(context)) return true;
-      if (facts.genericObservers.size === 0) return false;
-      const signature = attempt(() => this.checker.getResolvedSignature(loose.call));
-      const declaration = signature?.declaration;
-      return (
+      if (facts.genericObservers.size === 0) continue;
+      let declaration: ts.Node | undefined;
+      try {
+        declaration = this.checker.getResolvedSignature(loose.call)?.declaration;
+      } catch {
+        declaration = undefined;
+      }
+      if (
         declaration !== undefined &&
         (facts.genericObservers.has(declaration) ||
           (declaration.parent !== undefined && facts.genericObservers.has(declaration.parent)))
-      );
-    });
+      )
+        return true;
+    }
+    return false;
   }
 
   private computeClosedProtocols(
     protocols: ReadonlySet<ts.Symbol>,
-    pending: readonly {
-      sourceType: ts.Type;
-      target: () => ts.Type | undefined;
-      contextual?: ts.Expression;
-      call?: { node: ts.CallExpression | ts.NewExpression; index: number } | undefined;
-    }[],
+    pending: readonly PendingFlow[],
     facts: FlowFacts,
   ): void {
     const candidates = new Map<ts.Symbol, ts.ClassDeclaration[]>();
@@ -1994,13 +2087,19 @@ export class ClassProtocols {
         for (const symbol of [...candidates.keys()])
           if (this.escapesToUntypedCaller(entry, symbol, facts)) candidates.delete(symbol);
         if (candidates.size === 0) break;
-        const target = attempt(entry.target);
+        const target = this.resolveFlowTarget(entry);
         if (target === undefined) continue;
         const parts = target.isUnionType() ? ts.constituentTypes(target) : [target];
-        const targetHasUnit = parts.some(
-          (part) =>
-            (part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void)) !== 0,
-        );
+        let targetHasUnit = false;
+        for (let j = 0; j < parts.length; j++) {
+          if (
+            (parts[j]!.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void)) !==
+            0
+          ) {
+            targetHasUnit = true;
+            break;
+          }
+        }
         for (const part of parts) {
           const symbol = part.getSymbol();
           if (symbol === undefined || !candidates.has(symbol)) continue;
@@ -2377,8 +2476,11 @@ export class ClassProtocols {
     if (this.methodViewSources(target).length > 0) return true;
     const names = new Set(this.checker.getPropertiesOfType(target).map((p) => ts.symbolName(p)));
     const origins = facts.origins.get(symbol) ?? new Set<ts.Symbol>();
-    const writesNames = (written: Set<string> | "all"): boolean =>
-      written === "all" || [...written].some((name) => names.has(name));
+    const writesNames = (written: Set<string> | "all"): boolean => {
+      if (written === "all") return true;
+      for (const name of written) if (names.has(name)) return true;
+      return false;
+    };
     for (const origin of origins) {
       const written = facts.written.get(origin);
       // A field written after construction would be stale in a copy — unless
@@ -2399,22 +2501,7 @@ export class ClassProtocols {
     }
     // An argument holding the type, passed where any value is accepted or
     // to a generic function or class that observes its type parameter.
-    return facts.loose.some(
-      (arg) =>
-        arg.symbols.has(symbol) &&
-        attempt(() => {
-          const context = this.checker.getContextualType(arg.node);
-          if (context !== undefined && this.acceptsAnyValue(context)) return true;
-          if (facts.genericObservers.size === 0) return false;
-          const signature = this.checker.getResolvedSignature(arg.call);
-          const declaration = signature && signature.declaration;
-          return (
-            declaration !== undefined &&
-            (facts.genericObservers.has(declaration) ||
-              (declaration.parent !== undefined && facts.genericObservers.has(declaration.parent)))
-          );
-        }) === true,
-    );
+    return this.reachesUntypedParameter(symbol, facts);
   }
 
   /** Whether every value of the view arrives as a call argument whose
@@ -2768,11 +2855,7 @@ export class ClassProtocols {
    * `new Proxy(...)` counts as well, and keeps identity unconditionally:
    * its traps are the value, so no copy could stand in for it. */
   private markDictionaryViews(
-    sites: readonly {
-      source: ts.Expression;
-      target: () => ts.Type | undefined;
-      contextual?: ts.Expression;
-    }[],
+    sites: readonly FlowSite[],
     sourceNodes: readonly ts.Expression[],
     observed: readonly ts.Expression[],
     observedNodes: readonly ts.Expression[],
@@ -2788,10 +2871,16 @@ export class ClassProtocols {
     const callsNamed = (name: string): readonly (ts.CallExpression | ts.NewExpression)[] => {
       if (calls === null) {
         calls = new Map();
-        for (const site of sites) {
-          const call = site.contextual?.parent;
-          if (call === undefined || (!ts.isCallExpression(call) && !ts.isNewExpression(call)))
+        const seenCalls = new Set<ts.Node>();
+        for (let i = 0; i < sites.length; i++) {
+          const call = sites[i]!.contextual?.parent;
+          if (
+            call === undefined ||
+            seenCalls.has(call) ||
+            (!ts.isCallExpression(call) && !ts.isNewExpression(call))
+          )
             continue;
+          seenCalls.add(call);
           const callee = call.expression;
           const named = ts.isIdentifier(callee)
             ? callee.text
@@ -2799,9 +2888,9 @@ export class ClassProtocols {
               ? callee.name.text
               : undefined;
           if (named === undefined) continue;
-          const list = calls.get(named) ?? [];
-          if (!list.includes(call)) list.push(call);
-          calls.set(named, list);
+          const list = calls.get(named);
+          if (list === undefined) calls.set(named, [call]);
+          else list.push(call);
         }
       }
       return calls.get(name) ?? [];
@@ -2815,7 +2904,7 @@ export class ClassProtocols {
       // proxy would otherwise keep the by-value layout that cannot hold it.
       const proxy = this.nativeProxyConstruction(source);
       if (!proxy && !isExistingObject(source)) continue;
-      const sourceType = attempt(() => this.checker.getTypeAtLocation(source));
+      const sourceType = this.tryTypeAtLocation(source);
       if (
         proxy ||
         (sourceType !== undefined && this.dictionarySource(source, sourceType, callsNamed))
@@ -2824,14 +2913,14 @@ export class ClassProtocols {
     }
     if (candidates.length === 0) return;
     // One batch for the contextual targets of the candidate sites.
-    attempt(() =>
-      this.checker.prefetchContextualTypes(
-        candidates.flatMap(({ index }) => {
-          const contextual = sites[index]!.contextual;
-          return contextual === undefined ? [] : [contextual];
-        }),
-      ),
-    );
+    const candidateContextual: ts.Expression[] = [];
+    for (let i = 0; i < candidates.length; i++) {
+      const contextual = sites[candidates[i]!.index]!.contextual;
+      if (contextual !== undefined) candidateContextual.push(contextual);
+    }
+    if (candidateContextual.length > 0) {
+      attempt(() => this.checker.prefetchContextualTypes(candidateContextual));
+    }
     let recordWrites: { type: ts.Type; name: string | null }[] | null = null;
     const writtenRecordTargets = (): readonly { type: ts.Type; name: string | null }[] => {
       if (recordWrites === null) {
@@ -2878,7 +2967,7 @@ export class ClassProtocols {
     const proxied = new Set<ts.Type>();
     const proxiedIndexed: ts.Type[] = [];
     for (const { index, sourceType, proxy } of candidates) {
-      const target = attempt(sites[index]!.target);
+      const target = this.resolveFlowTarget(sites[index]!);
       const parts =
         target === undefined ? [] : target.isUnionType() ? ts.constituentTypes(target) : [target];
       for (const part of parts) {
@@ -3445,10 +3534,39 @@ export class ClassProtocols {
       // keep the record shape its type declares (copiedAtEverySite).
       if (site === null || !record) facts.otherSites.add(symbol);
       else {
-        const recorded = facts.callSites.get(symbol) ?? [];
-        if (!recorded.some((entry) => entry.node === site.node && entry.index === site.index))
+        let alreadySeen = false;
+        if (site.index >= 0 && site.index < 31) {
+          let masks = facts.callSiteMask.get(symbol);
+          if (masks === undefined) {
+            masks = new Map();
+            facts.callSiteMask.set(symbol, masks);
+          }
+          const bit = 1 << site.index;
+          const prev = masks.get(site.node) ?? 0;
+          if ((prev & bit) !== 0) alreadySeen = true;
+          else masks.set(site.node, prev | bit);
+        } else {
+          let overflow = facts.callSiteOverflow.get(symbol);
+          if (overflow === undefined) {
+            overflow = new Map();
+            facts.callSiteOverflow.set(symbol, overflow);
+          }
+          let indices = overflow.get(site.node);
+          if (indices === undefined) {
+            indices = new Set();
+            overflow.set(site.node, indices);
+          }
+          if (indices.has(site.index)) alreadySeen = true;
+          else indices.add(site.index);
+        }
+        if (!alreadySeen) {
+          let recorded = facts.callSites.get(symbol);
+          if (recorded === undefined) {
+            recorded = [];
+            facts.callSites.set(symbol, recorded);
+          }
           recorded.push({ node: site.node, index: site.index, source });
-        facts.callSites.set(symbol, recorded);
+        }
       }
     }
     if (marked.has(symbol)) return runtimeGrew;
@@ -3607,18 +3725,47 @@ function isStructuredClone(call: ts.CallExpression | ts.NewExpression): boolean 
  * through only a few of its own functions before it types it. */
 const ISLAND_FLOW_ROUNDS = 8;
 
+interface FlowTargetRef {
+  targetKind: "contextual" | "location" | "typeNode" | "direct";
+  /** The node whose contextual type `target` answers (when targetKind === "contextual"). */
+  contextual?: ts.Expression | undefined;
+  /** The node whose type `target` answers (assignment LHS, when targetKind === "location"). */
+  targetNode?: ts.Node | undefined;
+  /** The type node of an assertion (when targetKind === "typeNode"). */
+  typeNode?: ts.TypeNode | undefined;
+  /** A pre-resolved target type (when targetKind === "direct"). */
+  directType?: ts.Type | undefined;
+}
+
+interface FlowSite extends FlowTargetRef {
+  source: ts.Expression;
+  assertion?: true;
+  /** The call the expression is an argument of, and its position. */
+  call: { node: ts.CallExpression | ts.NewExpression; index: number } | undefined;
+}
+
+interface PendingFlow extends FlowTargetRef {
+  sourceType: ts.Type;
+  /** The call the source is an argument of, and its position. */
+  call: { node: ts.CallExpression | ts.NewExpression; index: number } | undefined;
+}
+
+interface LooseFlowArg {
+  node: ts.Expression;
+  call: ts.CallExpression | ts.NewExpression;
+  symbols: Set<ts.Symbol>;
+}
+
 interface FlowFacts {
   /** Types whose values reach identity comparisons, Set/Map keys, array
    * searches or whole-object observers. */
   observed: Set<ts.Symbol>;
   /** Member names written after construction, per receiver type. */
   written: Map<ts.Symbol, Set<string> | "all">;
-  /** Call arguments that may reach an any-value parameter. */
-  loose: {
-    node: ts.Expression;
-    call: ts.CallExpression | ts.NewExpression;
-    symbols: Set<ts.Symbol>;
-  }[];
+  /** Call arguments that may reach an any-value parameter, indexed by each
+   * symbol carried by the argument type so symbol queries avoid scanning
+   * every call argument in the program. */
+  looseBySymbol: Map<ts.Symbol, LooseFlowArg[]>;
   /** Generic functions and classes that observe a type parameter's values. */
   genericObservers: Set<ts.Node>;
   /** Class families (see classFamily). */
@@ -3635,6 +3782,10 @@ interface FlowFacts {
     ts.Symbol,
     { node: ts.CallExpression | ts.NewExpression; index: number; source: ts.Type }[]
   >;
+  /** O(1) deduplication bitmask for callSites (arg indices 0..30). */
+  callSiteMask: Map<ts.Symbol, Map<ts.CallExpression | ts.NewExpression, number>>;
+  /** O(1) deduplication overflow for callSites with arg index >= 31. */
+  callSiteOverflow: Map<ts.Symbol, Map<ts.CallExpression | ts.NewExpression, Set<number>>>;
   /** Symbols some mark reaches through something other than a call
    * argument: a variable, a field, a return, an array element. */
   otherSites: Set<ts.Symbol>;

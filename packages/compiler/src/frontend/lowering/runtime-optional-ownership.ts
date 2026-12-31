@@ -29,6 +29,17 @@ interface Root {
 /** Array methods returning their receiver: a used result aliases it. */
 const RETURNS_RECEIVER = new Set(["sort", "reverse", "fill", "copyWithin"]);
 
+const KINDS_OWNERSHIP = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.Identifier,
+  ts.SyntaxKind.PrivateIdentifier,
+  ts.SyntaxKind.PropertyAccessExpression,
+  ts.SyntaxKind.ElementAccessExpression,
+  ts.SyntaxKind.SpreadAssignment,
+  ts.SyntaxKind.ForInStatement,
+  ts.SyntaxKind.CallExpression,
+  ts.SyntaxKind.ObjectBindingPattern,
+]);
+
 /** Array methods whose callback receives the array itself, by the
  * position of that parameter. */
 const ARRAY_ARGUMENT_AT = new Map([
@@ -342,16 +353,6 @@ export class ArrayOwnership {
       if (list) list.push(node);
       else references.set(name, [node]);
     };
-    const KINDS_OWNERSHIP = new Set<ts.SyntaxKind>([
-      ts.SyntaxKind.Identifier,
-      ts.SyntaxKind.PrivateIdentifier,
-      ts.SyntaxKind.PropertyAccessExpression,
-      ts.SyntaxKind.ElementAccessExpression,
-      ts.SyntaxKind.SpreadAssignment,
-      ts.SyntaxKind.ForInStatement,
-      ts.SyntaxKind.CallExpression,
-      ts.SyntaxKind.ObjectBindingPattern,
-    ]);
     for (const file of this.files) {
       ts.walkPreorder(
         file,

@@ -172,6 +172,202 @@ function treeOf(sf: AstNode): AstFile | undefined {
   return file !== undefined && file.isSourceFile() ? file : undefined;
 }
 
+function isAsciiWordChar(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95
+  );
+}
+
+function normalizeSubstringRange(
+  len: number,
+  start: number,
+  end: number,
+): [from: number, to: number] {
+  let from = Number.isNaN(start) ? 0 : Math.trunc(start);
+  let to = Number.isNaN(end) ? 0 : Math.trunc(end);
+  if (from < 0) from = 0;
+  else if (from > len) from = len;
+  if (to < 0) to = 0;
+  else if (to > len) to = len;
+  return from <= to ? [from, to] : [to, from];
+}
+
+function rangeIncludes(text: string, from: number, to: number, needle: string): boolean {
+  const nlen = needle.length;
+  if (nlen === 0) return true;
+  if (to - from < nlen) return false;
+  if (to - from >= 256) return text.substring(from, to).includes(needle);
+  const first = needle.charCodeAt(0);
+  const limit = to - nlen;
+  for (let i = from; i <= limit; i++) {
+    if (text.charCodeAt(i) !== first) continue;
+    let j = 1;
+    while (j < nlen && text.charCodeAt(i + j) === needle.charCodeAt(j)) j++;
+    if (j === nlen) return true;
+  }
+  return false;
+}
+
+/** Exact, zero-allocation fast paths for the hottest sourceTextMatches /
+ * sourceTextRangeMatches patterns (JSDoc `@type` / `@return(s)`, `\brequire\b`,
+ * `^export `, `&\s*\{`), preserving full RegExp semantics while bypassing
+ * substring allocation and backtracking regex execution. Returns undefined
+ * when the pattern should fall back to `pattern.test(...)`. */
+function fastMatchRange(
+  file: AstFile | undefined,
+  pattern: RegExp,
+  text: string,
+  start: number,
+  from: number,
+  to: number,
+): boolean | undefined {
+  if (pattern.flags !== "") return undefined;
+  const source = pattern.source;
+  if (source === "@type\\b") {
+    if (to - from < 5) return false;
+    if (file !== undefined && !file.hasAtTypeText()) return false;
+    if (start < 0) {
+      let idx = text.indexOf("@type", from);
+      while (idx >= 0 && idx + 5 <= to) {
+        if (idx + 5 === to || !isAsciiWordChar(text.charCodeAt(idx + 5))) return true;
+        idx = text.indexOf("@type", idx + 5);
+      }
+      return false;
+    }
+    const limit = to - 5;
+    for (let i = from; i <= limit; i++) {
+      if (
+        text.charCodeAt(i) === 64 &&
+        text.charCodeAt(i + 1) === 116 &&
+        text.charCodeAt(i + 2) === 121 &&
+        text.charCodeAt(i + 3) === 112 &&
+        text.charCodeAt(i + 4) === 101 &&
+        (i + 5 === to || !isAsciiWordChar(text.charCodeAt(i + 5)))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (source === "@returns?\\b") {
+    if (to - from < 7) return false;
+    if (file !== undefined && !file.hasAtReturnText()) return false;
+    if (start < 0) {
+      let idx = text.indexOf("@return", from);
+      while (idx >= 0 && idx + 7 <= to) {
+        const after = idx + 7;
+        if (after === to || !isAsciiWordChar(text.charCodeAt(after))) return true;
+        if (
+          text.charCodeAt(after) === 115 &&
+          (after + 1 === to || !isAsciiWordChar(text.charCodeAt(after + 1)))
+        ) {
+          return true;
+        }
+        idx = text.indexOf("@return", after);
+      }
+      return false;
+    }
+    const limit = to - 7;
+    for (let i = from; i <= limit; i++) {
+      if (
+        text.charCodeAt(i) === 64 &&
+        text.charCodeAt(i + 1) === 114 &&
+        text.charCodeAt(i + 2) === 101 &&
+        text.charCodeAt(i + 3) === 116 &&
+        text.charCodeAt(i + 4) === 117 &&
+        text.charCodeAt(i + 5) === 114 &&
+        text.charCodeAt(i + 6) === 110
+      ) {
+        const after = i + 7;
+        if (after === to || !isAsciiWordChar(text.charCodeAt(after))) return true;
+        if (
+          text.charCodeAt(after) === 115 &&
+          (after + 1 === to || !isAsciiWordChar(text.charCodeAt(after + 1)))
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  if (source === "^export ") {
+    return to - from >= 7 && text.startsWith("export ", from);
+  }
+  if (source === "\\brequire\\b") {
+    if (to - from < 7) return false;
+    if (start < 0) {
+      let idx = text.indexOf("require", from);
+      while (idx >= 0 && idx + 7 <= to) {
+        if (
+          (idx === from || !isAsciiWordChar(text.charCodeAt(idx - 1))) &&
+          (idx + 7 === to || !isAsciiWordChar(text.charCodeAt(idx + 7)))
+        ) {
+          return true;
+        }
+        idx = text.indexOf("require", idx + 7);
+      }
+      return false;
+    }
+    const limit = to - 7;
+    for (let i = from; i <= limit; i++) {
+      if (
+        text.charCodeAt(i) === 114 &&
+        text.charCodeAt(i + 1) === 101 &&
+        text.charCodeAt(i + 2) === 113 &&
+        text.charCodeAt(i + 3) === 117 &&
+        text.charCodeAt(i + 4) === 105 &&
+        text.charCodeAt(i + 5) === 114 &&
+        text.charCodeAt(i + 6) === 101 &&
+        (i === from || !isAsciiWordChar(text.charCodeAt(i - 1))) &&
+        (i + 7 === to || !isAsciiWordChar(text.charCodeAt(i + 7)))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (source === "&\\s*\\{") {
+    if (to - from < 2) return false;
+    if (start < 0) {
+      let idx = text.indexOf("&", from);
+      while (idx >= 0 && idx + 1 < to) {
+        let j = idx + 1;
+        while (j < to) {
+          const c = text.charCodeAt(j);
+          if (c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12) {
+            j++;
+            continue;
+          }
+          if (c === 123) return true;
+          if (c >= 128) return undefined;
+          break;
+        }
+        idx = text.indexOf("&", idx + 1);
+      }
+      return false;
+    }
+    for (let i = from; i + 1 < to; i++) {
+      if (text.charCodeAt(i) !== 38) continue;
+      let j = i + 1;
+      while (j < to) {
+        const c = text.charCodeAt(j);
+        if (c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12) {
+          j++;
+          continue;
+        }
+        if (c === 123) return true;
+        if (c >= 128) return undefined;
+        break;
+      }
+    }
+    return false;
+  }
+  return undefined;
+}
+
 function includesPredicate(
   sf: AstNode,
   needle: string,
@@ -181,7 +377,13 @@ function includesPredicate(
 ): boolean {
   const file = treeOf(sf);
   const text = file === undefined ? (sf.text ?? "") : file.sourceText();
-  const result = (start < 0 ? text : text.substring(start, end)).includes(needle);
+  let result: boolean;
+  if (start < 0) {
+    result = text.includes(needle);
+  } else {
+    const [from, to] = normalizeSubstringRange(text.length, start, end);
+    result = rangeIncludes(text, from, to, needle);
+  }
   if (sourceTextObserver !== undefined && file !== undefined)
     sourceTextObserver.fact(
       file.root.fileName,
@@ -207,7 +409,16 @@ function matchesPredicate(
     throw new Error("a source text pattern takes no g or y flag");
   const file = treeOf(sf);
   const text = file === undefined ? (sf.text ?? "") : file.sourceText();
-  const result = pattern.test(start < 0 ? text : text.substring(start, end));
+  let from: number;
+  let to: number;
+  if (start < 0) {
+    from = 0;
+    to = text.length;
+  } else {
+    [from, to] = normalizeSubstringRange(text.length, start, end);
+  }
+  const fast = fastMatchRange(file, pattern, text, start, from, to);
+  const result = fast !== undefined ? fast : pattern.test(start < 0 ? text : text.substring(from, to));
   if (sourceTextObserver !== undefined && file !== undefined)
     sourceTextObserver.fact(
       file.root.fileName,
@@ -368,6 +579,9 @@ export class AstFile {
   private childIndices: Uint32Array = NO_CHILD_INDICES;
   /** The root source file's name (AstNode.fileName). */
   private rootFileName: string | undefined;
+  /** Lazy whole-file substring gates for hot JSDoc range scans. */
+  private hasAtType: boolean | undefined;
+  private hasAtReturn: boolean | undefined;
 
   /** Whether nodes answer write targets without their wrappers (see
    * AstFileOptions.writeTargets). */
@@ -507,6 +721,16 @@ export class AstFile {
    * are the same in every token-equivalent version. */
   sourceText(): string {
     return this.root.unobservedText() ?? "";
+  }
+
+  hasAtTypeText(): boolean {
+    if (this.hasAtType === undefined) this.hasAtType = this.sourceText().includes("@type");
+    return this.hasAtType;
+  }
+
+  hasAtReturnText(): boolean {
+    if (this.hasAtReturn === undefined) this.hasAtReturn = this.sourceText().includes("@return");
+    return this.hasAtReturn;
   }
 
   /** Reports a read of this file's whole raw text. */

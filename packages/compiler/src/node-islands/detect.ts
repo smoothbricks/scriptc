@@ -284,6 +284,8 @@ function hasUseStrict(statements: readonly ts.Node[]): boolean {
   return false;
 }
 
+const EXPORT_PREFIX = /^export /;
+
 /** ES module syntax at the top level (static import or export): the
  * module is strict. The parser's module indicator is not used, since it
  * also marks CommonJS files under forced module detection. */
@@ -291,7 +293,8 @@ function hasEsmSyntax(sf: ts.SourceFile): boolean {
   for (const stmt of sf.statements.nodes) {
     if (ts.isImportDeclaration(stmt) || ts.isExportDeclaration(stmt)) return true;
     if (ts.isExportAssignment(stmt)) return true;
-    if (ts.sourceTextRangeMatches(sf, ts.tokenStartOfNode(stmt), stmt.end, /^export /)) return true;
+    if (ts.sourceTextRangeMatches(sf, ts.tokenStartOfNode(stmt), stmt.end, EXPORT_PREFIX))
+      return true;
   }
   return false;
 }

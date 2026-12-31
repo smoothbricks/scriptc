@@ -1657,10 +1657,23 @@ export function boundedNode(rec: IrExpr | IrStmt): boolean {
       // `new Error(message, options)` stays bounded while its message cannot
       // reach a user toString and no options object is passed.
       if (rec.fn === "error.newOptions") return rec.args.every(primitiveDynArgument);
+      // `String.fromCharCode` and `String.fromCodePoint` accept a packed `f64[]`,
+      // a `bytes` view (spread typed array), or primitive `f64` codes and encode
+      // directly in the runtime without invoking script callbacks or conversions.
+      if (rec.fn === "string.fromCharCode" || rec.fn === "string.fromCodePoint") {
+        return rec.args.every(
+          (arg) =>
+            primitiveArgument(arg) ||
+            arg.type.kind === "bytes" ||
+            (arg.type.kind === "array" && arg.type.elem.kind === "f64"),
+        );
+      }
       // String and number library calls over primitives cannot reach a user
-      // callback or conversion.
+      // callback or conversion (`str.atob`/`str.btoa`/`str.localeCase` take
+      // `dyn` and stay unbounded so user `toString()` hooks keep stack guards).
       if (
         rec.fn.startsWith("string.") ||
+        rec.fn.startsWith("str.") ||
         rec.fn.startsWith("num.") ||
         rec.fn.startsWith("number.")
       )

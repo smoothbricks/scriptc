@@ -123,22 +123,36 @@ export function forEachChild<T>(
  * through its links instead. */
 let gOpenStack = new Int32Array(2048);
 let gOpenTop = 0;
-const kindMaskCache = new WeakMap<ReadonlySet<SyntaxKind>, Uint32Array | null>();
+// Bounded Map + 1-slot MRU instead of WeakMap so walkPreorder never registers
+// WeakMap dispose observers on ReadonlySet<SyntaxKind> instances.
+const KIND_MASK_CACHE_MAX = 256;
+const kindMaskCache = new Map<ReadonlySet<SyntaxKind>, Uint32Array | null>();
+let lastKindSet: ReadonlySet<SyntaxKind> | undefined;
+let lastKindMask: Uint32Array | null = null;
 
 function kindMaskOf(kinds: ReadonlySet<SyntaxKind>): Uint32Array | null {
+  if (kinds === lastKindSet) return lastKindMask;
   const cached = kindMaskCache.get(kinds);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) {
+    lastKindSet = kinds;
+    lastKindMask = cached;
+    return cached;
+  }
   const maxKind = PREORDER_KIND_WORDS * 32;
   const mask = new Uint32Array(PREORDER_KIND_WORDS);
+  let result: Uint32Array | null = mask;
   for (const k of kinds) {
     if (k < 0 || k >= maxKind) {
-      kindMaskCache.set(kinds, null);
-      return null;
+      result = null;
+      break;
     }
     mask[k >>> 5]! |= 1 << (k & 31);
   }
-  kindMaskCache.set(kinds, mask);
-  return mask;
+  if (kindMaskCache.size >= KIND_MASK_CACHE_MAX) kindMaskCache.clear();
+  kindMaskCache.set(kinds, result);
+  lastKindSet = kinds;
+  lastKindMask = result;
+  return result;
 }
 
 export function walkPreorder(

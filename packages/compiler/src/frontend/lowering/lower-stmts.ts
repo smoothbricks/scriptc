@@ -11186,6 +11186,8 @@ function declaratorLeadingText(decl: ts.VariableDeclaration): string | null {
   return ts.getSourceFileOfNode(decl).text.slice(from, ts.tokenStartOfNode(decl));
 }
 
+const JSDOC_TYPE_TAG = /@type\b/;
+
 export function hasJsTypeAnnotation(decl: ts.VariableDeclaration): boolean {
   const list = decl.parent;
   const statement = list?.parent;
@@ -11195,7 +11197,7 @@ export function hasJsTypeAnnotation(decl: ts.VariableDeclaration): boolean {
       ts.getSourceFileOfNode(decl),
       statement.pos,
       ts.tokenStartOfNode(decl),
-      /@type\b/,
+      JSDOC_TYPE_TAG,
       ts.LEADING_SPAN,
     );
   return jsTypeAnnotatedDeclarators(list, decl).at(-1) ?? false;
@@ -11230,7 +11232,7 @@ export function jsTypeAnnotatedDeclarators(
   for (const decl of list.declarations.nodes) {
     if (!sticky && !seen) {
       const start = ts.tokenStartOfNode(decl);
-      seen = ts.sourceTextRangeMatches(source, from, start, /@type\b/, span);
+      seen = ts.sourceTextRangeMatches(source, from, start, JSDOC_TYPE_TAG, span);
       from = start;
       span = ts.UP_TO_TOKEN_SPAN;
     }
@@ -11280,14 +11282,6 @@ export function hasShapeOverlayType(decl: ts.VariableDeclaration): boolean {
   return text !== null && /\/\*\*[^*]*@type\b[^*]*@scriptcShape\b/.test(text);
 }
 
-/** The `for (x of <source>)` head sources each owner writes into a name,
- * collected by the same single walk as jsBindingWrites (a pure index over
- * the source, so it needs no unit-journal entry). */
-const jsForOfHeadSources = new WeakMap<
-  ts.Node,
-  Map<string, { target: ts.Identifier; source: ts.Expression }[]>
->();
-
 /** The assignments to a declaration's binding in its function (or file),
  * `=` and compound alike. Null when the name has no symbol. */
 function jsBindingWrites(
@@ -11328,7 +11322,7 @@ function jsBindingWrites(
     });
     writes = indexed;
     lowerer.jsBindingWritesByOwner.set(owner, writes);
-    jsForOfHeadSources.set(owner, loopHeads);
+    lowerer.jsForOfHeadSourcesByOwner.set(owner, loopHeads);
   }
   return (writes.get(name.text) ?? []).filter(
     (node) => lowerer.resolveValueSymbol(node.left as ts.Identifier) === symbol,
@@ -11348,7 +11342,8 @@ function jsBindingForOfHeadIsOpen(
   if (!symbol) return false;
   let owner: ts.Node = decl;
   while (owner.parent && !ts.isFunctionLike(owner) && !ts.isSourceFile(owner)) owner = owner.parent;
-  return (jsForOfHeadSources.get(owner)?.get(name.text) ?? []).some(({ target, source }) => {
+  return (lowerer.jsForOfHeadSourcesByOwner.get(owner)?.get(name.text) ?? []).some(
+    ({ target, source }) => {
     if (lowerer.resolveValueSymbol(target) !== symbol) return false;
     const type = lowerer.typeOf(ts.isParenthesizedExpression(source) ? source.expression : source);
     return (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;

@@ -700,6 +700,8 @@ const calleeSymbolOf = (callee: ts.Node, checker: ts.TypeChecker): ts.Symbol | u
   return symbol;
 };
 
+const JSDOC_TYPE_TAG = /@type\b/;
+
 /** Whether a JavaScript declaration's leading documentation carries the
  * `@type` tag: the annotation a JavaScript file uses in place of a type
  * annotation. */
@@ -708,7 +710,7 @@ export const jsTypeTagIn = (decl: ts.Node, from: number): boolean =>
     ts.getSourceFileOfNode(decl),
     from,
     ts.tokenStartOfNode(decl),
-    /@type\b/,
+    JSDOC_TYPE_TAG,
     ts.LEADING_SPAN,
   );
 

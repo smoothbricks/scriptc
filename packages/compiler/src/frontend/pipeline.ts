@@ -97,6 +97,8 @@ import { CONTRACT_TYPES_MODULE } from "./contract-types.js";
 import { THREADS_MODULE } from "./threads-import.js";
 import { NODE_API_MODULE } from "./node-api-import.js";
 import { erasedTypeOnlyImport } from "./type-only-imports.js";
+
+const REQUIRE_WORD = /\brequire\b/;
 import { EXPERIMENTAL_MODULE } from "./experimental-import.js";
 import { FS_DIR_MODULE } from "./fs-dir-import.js";
 import { readProjectConfig } from "../project-config.js";
@@ -530,7 +532,7 @@ function detectAutoPackages(
       // Any spelling of a call (`require (`, a comment before the paren):
       // the syntax scan below decides.
       sourceTextIncludes(sf, "require") &&
-      sourceTextMatches(sf, /\brequire\b/)
+      sourceTextMatches(sf, REQUIRE_WORD)
     ) {
       const topLevel = new Set(edges.map((e) => `${e.spec}@${e.loc.start}`));
       for (const call of moduleSourceCandidates(load.program, sf).calls) {

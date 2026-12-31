@@ -4,7 +4,19 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import type { SourceFile, Node } from "typescript/ast";
-import { AstFile, AstNode, AstNodeList } from "./ast-node.js";
+import {
+  AstFile,
+  AstNode,
+  AstNodeList,
+  LEADING_SPAN,
+  observeSourceText,
+  observedSourceText,
+  sourceTextMatches,
+  sourceTextRangeIncludes,
+  sourceTextRangeMatches,
+  type SourceTextPredicate,
+  type SourceTextSpan,
+} from "./ast-node.js";
 import {
   AstKind,
   KIND_NODE_LIST,
@@ -712,4 +724,102 @@ test("selective traversal validates list counts even when no kind is selected", 
   expect(() => walkPreorder(new AstFile(broken).root, () => undefined, new Set())).toThrow(
     "node list length does not match its links",
   );
+});
+
+test("sourceTextMatches/RangeMatches fast paths match RegExp semantics and report observer facts", () => {
+  const { file } = decoded.get("main.ts")!;
+  const sf = file.root;
+  const text = file.sourceText();
+
+  // Verify fast-path patterns against plain RegExp.test on stand-in nodes with diverse edge cases.
+  const patterns = [/@type\b/, /@returns?\b/, /\brequire\b/, /^export /, /&\s*\{/];
+  const samples = [
+    "",
+    "   \n\t ",
+    "/** @type {number} */",
+    "/** @typedef {number} N */",
+    "/** @typedef N @type {string} */",
+    "/** @return {number} */",
+    "/** @returns {number} */",
+    "/** @returnValue x */",
+    "/** @returnsFoo x */",
+    "/** @returnss x */",
+    "/** @returnValue @returns */",
+    "const x = require('fs');",
+    "const x = my_require('fs'); const y = require2('fs');",
+    "export const a = 1;",
+    "exportdefault = 1;",
+    "x as Foo & { a: number }",
+    "x as Foo &\n\t{ a: number }",
+    "x as Foo & Bar",
+    "x as Foo &\u00a0{ a: number }",
+  ];
+  for (const sample of samples) {
+    const fakeNode = { text: sample } as unknown as AstNode;
+    for (const pattern of patterns) {
+      expect(sourceTextMatches(fakeNode, pattern)).toBe(pattern.test(sample));
+      // Check ranges including start=end, sub-slices, and reversed ranges (substring semantics).
+      const slices: [number, number][] = [
+        [0, 0],
+        [0, sample.length],
+        [4, sample.length],
+        [0, Math.min(10, sample.length)],
+        [Math.min(12, sample.length), 3],
+      ];
+      for (const [start, end] of slices) {
+        expect(sourceTextRangeMatches(fakeNode, start, end, pattern)).toBe(
+          pattern.test(sample.substring(start, end)),
+        );
+      }
+    }
+    expect(sourceTextRangeIncludes(fakeNode, 0, sample.length, "@type")).toBe(
+      sample.includes("@type"),
+    );
+    expect(sourceTextRangeIncludes(fakeNode, 4, sample.length, "require")).toBe(
+      sample.substring(4, sample.length).includes("require"),
+    );
+  }
+
+  // Verify observer facts remain identical on a real AstFile (even when lazy file gates short-circuit).
+  const recorded: {
+    fileName: string;
+    predicate: SourceTextPredicate;
+    result: boolean;
+    start: number;
+    end: number;
+    span: SourceTextSpan;
+  }[] = [];
+  const prev = observedSourceText();
+  observeSourceText({
+    whole() {},
+    rewrite() {},
+    range() {},
+    position() {},
+    fact(fileName, _text, predicate, result, start, end, span) {
+      recorded.push({ fileName, predicate, result, start, end, span });
+    },
+  });
+  try {
+    const r1 = sourceTextRangeMatches(sf, 0, Math.min(32, text.length), /@type\b/, LEADING_SPAN);
+    const r2 = sourceTextRangeMatches(
+      sf,
+      0,
+      Math.min(32, text.length),
+      /@returns?\b/,
+      LEADING_SPAN,
+    );
+    expect(r1).toBe(/@type\b/.test(text.substring(0, Math.min(32, text.length))));
+    expect(r2).toBe(/@returns?\b/.test(text.substring(0, Math.min(32, text.length))));
+    expect(recorded).toHaveLength(2);
+    expect(recorded[0]!.predicate).toEqual({ kind: "matches", source: "@type\\b", flags: "" });
+    expect(recorded[0]!.result).toBe(r1);
+    expect(recorded[1]!.predicate).toEqual({
+      kind: "matches",
+      source: "@returns?\\b",
+      flags: "",
+    });
+    expect(recorded[1]!.result).toBe(r2);
+  } finally {
+    observeSourceText(prev);
+  }
 });

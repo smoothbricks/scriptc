@@ -1287,3 +1287,185 @@ export function makePort(): FsPort {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("string.fromCharCode, string.fromCodePoint, and pure str.* ops stay bounded without spurious stack guards", () => {
+  const f64Arr: IrType = { kind: "array", elem: F64 };
+  const dynArr: IrType = { kind: "array", elem: DYN };
+  const u8Bytes: IrType = { kind: "bytes", elem: "u8" };
+  const f64ArrExpr: IrExpr = { kind: "arrayLit", elems: [value], type: f64Arr, loc };
+  const dynArrExpr: IrExpr = {
+    kind: "arrayLit",
+    elems: [{ kind: "dynFrom", value, type: DYN, loc }],
+    type: dynArr,
+    loc,
+  };
+  const bytesExpr: IrExpr = { kind: "bytesNew", source: value, type: u8Bytes, loc };
+  const strExpr: IrExpr = { kind: "strLit", value: "abc", type: STRING, loc };
+  const boolExpr: IrExpr = { kind: "boolLit", value: true, type: BOOL, loc };
+  const dynExpr: IrExpr = { kind: "varRef", localId: "d", type: DYN, loc };
+
+  expect(
+    boundedNode({
+      kind: "libCall",
+      fn: "string.fromCharCode",
+      args: [f64ArrExpr],
+      type: STRING,
+      loc,
+    }),
+  ).toBe(true);
+  expect(
+    boundedNode({
+      kind: "libCall",
+      fn: "string.fromCharCode",
+      args: [bytesExpr],
+      type: STRING,
+      loc,
+    }),
+  ).toBe(true);
+  expect(
+    boundedNode({
+      kind: "libCall",
+      fn: "string.fromCharCode",
+      args: [value],
+      type: STRING,
+      loc,
+    }),
+  ).toBe(true);
+  expect(
+    boundedNode({
+      kind: "libCall",
+      fn: "string.fromCodePoint",
+      args: [f64ArrExpr],
+      type: STRING,
+      loc,
+    }),
+  ).toBe(true);
+  expect(
+    boundedNode({
+      kind: "libCall",
+      fn: "string.fromCodePoint",
+      args: [bytesExpr],
+      type: STRING,
+      loc,
+    }),
+  ).toBe(true);
+  expect(
+    boundedNode({
+      kind: "libCall",
+      fn: "string.fromCharCode",
+      args: [dynArrExpr],
+      type: STRING,
+      loc,
+    }),
+  ).toBe(false);
+  expect(
+    boundedNode({
+      kind: "libCall",
+      fn: "string.fromCodePoint",
+      args: [dynExpr],
+      type: STRING,
+      loc,
+    }),
+  ).toBe(false);
+
+  // Pure primitive `str.*` builtins are bounded; dynamic-arg ones stay unbounded.
+  expect(
+    boundedNode({
+      kind: "libCall",
+      fn: "str.replaceLiteral",
+      args: [strExpr, strExpr, strExpr, boolExpr],
+      type: STRING,
+      loc,
+    }),
+  ).toBe(true);
+  expect(
+    boundedNode({
+      kind: "libCall",
+      fn: "str.substr",
+      args: [strExpr, value, value, boolExpr],
+      type: STRING,
+      loc,
+    }),
+  ).toBe(true);
+  expect(
+    boundedNode({
+      kind: "libCall",
+      fn: "str.localeCompare",
+      args: [strExpr, strExpr],
+      type: F64,
+      loc,
+    }),
+  ).toBe(true);
+  expect(
+    boundedNode({
+      kind: "libCall",
+      fn: "str.atob",
+      args: [dynExpr],
+      type: STRING,
+      loc,
+    }),
+  ).toBe(false);
+  expect(
+    boundedNode({
+      kind: "libCall",
+      fn: "str.btoa",
+      args: [dynExpr],
+      type: STRING,
+      loc,
+    }),
+  ).toBe(false);
+  expect(
+    boundedNode({
+      kind: "libCall",
+      fn: "str.localeCase",
+      args: [strExpr, dynExpr, boolExpr],
+      type: STRING,
+      loc,
+    }),
+  ).toBe(false);
+
+  // Closure-captured leaf helpers using string.fromCharCode(f64[]) and str.replaceLiteral
+  // must not be pulled onto the REENTRY stack-guard cycle.
+  const fromCharCodeFn = fn(
+    "encodeChar",
+    [
+      {
+        kind: "return",
+        value: {
+          kind: "libCall",
+          fn: "string.fromCharCode",
+          args: [f64ArrExpr],
+          type: STRING,
+          loc,
+        },
+        loc,
+      },
+    ],
+    [],
+  );
+  const replaceFn = fn(
+    "replaceLit",
+    [
+      {
+        kind: "return",
+        value: {
+          kind: "libCall",
+          fn: "str.replaceLiteral",
+          args: [strExpr, strExpr, strExpr, boolExpr],
+          type: STRING,
+          loc,
+        },
+        loc,
+      },
+    ],
+    [],
+  );
+  const caller = fn(
+    "makeHelpers",
+    [exprStmt(closureOf("encodeChar")), exprStmt(closureOf("replaceLit"))],
+    [],
+  );
+  const guarded = stackCheckedFunctions(moduleWith(caller, fromCharCodeFn, replaceFn));
+  expect(guarded.has("encodeChar")).toBe(false);
+  expect(guarded.has("replaceLit")).toBe(false);
+});

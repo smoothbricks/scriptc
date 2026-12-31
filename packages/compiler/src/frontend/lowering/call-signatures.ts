@@ -392,6 +392,8 @@ function ownJsDocBlock(node: ts.Node): string | null {
   return close >= 0 && before.slice(close + 2).trim() === "" ? before.slice(open, close + 2) : null;
 }
 
+const JSDOC_RETURN_TAG = /@returns?\b/;
+
 /** A JSDoc `@return`/`@returns` on a JavaScript function or method: the
  * declaration's OWN documentation names the result. The tags read are the
  * declaration's leading trivia — the span hasExplicitJsDocReturn reads, so
@@ -403,7 +405,7 @@ export function documentedJsReturn(node: ts.SignatureDeclaration): boolean {
     ts.getSourceFileOfNode(node),
     node.pos,
     ts.tokenStartOfNode(node),
-    /@returns?\b/,
+    JSDOC_RETURN_TAG,
     ts.LEADING_SPAN,
   );
 }

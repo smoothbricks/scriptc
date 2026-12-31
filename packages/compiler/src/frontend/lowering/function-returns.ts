@@ -218,6 +218,8 @@ export function appendImplicitUndefinedReturn(
   });
 }
 
+const JSDOC_RETURN_TAG = /@returns?\b/;
+
 /** Whether the source explicitly documents a return contract. */
 export function hasExplicitJsDocReturn(decl: ts.SignatureDeclaration): boolean {
   const sourceFile = ts.getSourceFileOfNode(decl);
@@ -225,7 +227,7 @@ export function hasExplicitJsDocReturn(decl: ts.SignatureDeclaration): boolean {
     sourceFile,
     decl.pos,
     ts.tokenStartOfNode(decl),
-    /@returns?\b/,
+    JSDOC_RETURN_TAG,
     ts.LEADING_SPAN,
   );
 }

@@ -5535,6 +5535,12 @@ const strictPrologueAnswers = new WeakMap<readonly ts.Statement[], boolean>();
  * literal's source text — the same rule the early-error pass applies, so the
  * lowering and the preflight agree on a scope's strictness. */
 function hasUseStrictDirective(statements: readonly ts.Statement[]): boolean {
+  // Fast path: 99%+ of blocks and files do not start with a string-literal
+  // expression statement; avoid inserting them into strictPrologueAnswers
+  // (which registers WeakMap dispose observers on every statement array).
+  if (statements.length === 0) return false;
+  const first = statements[0]!;
+  if (!ts.isExpressionStatement(first) || !ts.isStringLiteral(first.expression)) return false;
   const known = strictPrologueAnswers.get(statements);
   if (known !== undefined) return known;
   const answer = opensWithUseStrict(statements);
@@ -12030,17 +12036,27 @@ export type CjsExportAssignment =
     }
   | { kind: "member"; name: ts.MemberName; value: ts.Expression; expr: ts.BinaryExpression };
 
-/** The immutable classification of every statement, memoized: the prologue
- * walk asks about one statement from many earlier positions, and each
- * question walks the statement's own syntax. A statement node never changes
- * after parsing, so one answer per node serves every caller. */
-const cjsExportAssignments = new WeakMap<ts.Statement, CjsExportAssignment | null>();
+/** The immutable classification of CJS export statements, memoized: only
+ * matched export statements enter the WeakMap so ordinary non-export
+ * statements never register dispose observers. */
+const cjsExportAssignments = new WeakMap<ts.Statement, CjsExportAssignment>();
 
 export function cjsExportAssignmentOf(stmt: ts.Statement): CjsExportAssignment | null {
+  if (ts.isExpressionStatement(stmt)) {
+    const e = stmt.expression;
+    if (!ts.isBinaryExpression(e) || e.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return null;
+  } else if (ts.isVariableStatement(stmt)) {
+    const decls = stmt.declarationList.declarations.nodes;
+    if (decls.length !== 1) return null;
+    const decl = decls[0]!;
+    if (!ts.isIdentifier(decl.name) || decl.initializer === undefined) return null;
+  } else {
+    return null;
+  }
   const cached = cjsExportAssignments.get(stmt);
   if (cached !== undefined) return cached;
   const classified = classifyCjsExportAssignment(stmt);
-  cjsExportAssignments.set(stmt, classified);
+  if (classified !== null) cjsExportAssignments.set(stmt, classified);
   return classified;
 }
 

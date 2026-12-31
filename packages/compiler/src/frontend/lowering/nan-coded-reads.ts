@@ -13,6 +13,11 @@ import type {
 import { indexReadInBounds } from "./runtime-optional-bounds.js";
 import { hasCheckFreeJsDocTag } from "../contract-types.js";
 
+const KINDS_NAN_SCAN = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.Identifier,
+  ts.SyntaxKind.ElementAccessExpression,
+]);
+
 function writtenOffset(edits: readonly number[], pos: number, end: boolean): number {
   let shift = 0;
   for (let i = 0; i < edits.length; i += 3) {
@@ -392,10 +397,6 @@ export class NanCodedReads {
     if (this.analyzed) return;
     this.analyzed = true;
     const candidates = new Map<ts.ElementAccessExpression, IrBytesElem>();
-    const KINDS_NAN_SCAN = new Set<ts.SyntaxKind>([
-      ts.SyntaxKind.Identifier,
-      ts.SyntaxKind.ElementAccessExpression,
-    ]);
     for (const sf of this.files) {
       if (sf.isDeclarationFile) continue;
       const js = isJsSourceFile(sf);
