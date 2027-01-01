@@ -829,6 +829,10 @@ export function clearProgramBuiltinAliasCache(): void {
 /** Clears all transient npm-static caches between sessions so freed strings
  * and AST-adjacent metadata do not pin pages across embed calls. */
 export function clearNpmStaticCaches(): void {
+  activePackages = new Set();
+  declarationOverloads = new Map();
+  declarationProperties = new Map();
+  activeDefines = undefined;
   offenders.clear();
   rewriteCache.clear();
   liveExportFiles.clear();

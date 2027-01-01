@@ -3514,7 +3514,6 @@ class TypeWalk {
   }
 
   reset(): void {
-    if (this.clock === 0) return;
     this.clock = 0;
     this.refused = 0;
     this.opaque = false;
@@ -3546,6 +3545,12 @@ class TypeWalk {
     for (const table of this.active) if (table.size !== 0) table.clear();
     for (const table of this.finished) if (table.size !== 0) table.clear();
     if (this.reentered.length !== 0) this.reentered.length = 0;
+  }
+
+  clear(): void {
+    this.reset();
+    this.scopeMapPool.length = 0;
+    this.entryMapPool.length = 0;
   }
 }
 
@@ -3625,6 +3630,18 @@ function walkEnded(walk: TypeWalk, ctx: TypeMapperCtx): void {
     (walk.rootLenient ? ", lenient" : "");
 }
 
+/** Clears all module-level type-mapper walk and expansion roots between
+ * frontend phases so no ts.Type / TypeMapperCtx / ShapeRegistry stays pinned. */
+export function clearTypeMapperCaches(): void {
+  idleWalk.clear();
+  activeWalk = null;
+  resetTypeWalkBudget();
+  overloadExpansion.length = 0;
+  frameDeps = null;
+  frameSpans = null;
+  frameDeepest = 0;
+}
+
 /** Runs `fn` with every top-level mapping inside it sharing one walk memo:
  * a mapping that asks mapType once per component (the canonical form asks
  * for each object node) maps each type it reaches once. Only under a context
@@ -3646,6 +3663,7 @@ export function withTypeWalk<T>(root: ts.Type, ctx: TypeMapperCtx, fn: () => T):
   } finally {
     activeWalk = null;
     if (walkStats) walkEnded(walk, ctx);
+    idleWalk.reset();
   }
 }
 
@@ -5006,6 +5024,7 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
       if (startsWalk) {
         activeWalk = null;
         if (walkStats) walkEnded(walk!, ctx);
+        idleWalk.reset();
       }
     }
   }

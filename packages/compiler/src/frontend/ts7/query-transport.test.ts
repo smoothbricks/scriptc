@@ -1,12 +1,12 @@
 import { expect, test } from "vitest";
-import { AstKind, KIND_NODE_LIST, NODE_LEN } from "./ast-schema.generated.js";
+import { AstKind, KIND_NODE_LIST, NODE_LEN, PROTOCOL_VERSION } from "./ast-schema.generated.js";
 import { PROTOCOL_VERSION_7_0, syntaxKind70 } from "./ast-wire.js";
 import { borrowedQueryTransport, type QueryTransport } from "./query-transport.js";
 import { createTs7Host, borrowTs7Program } from "./program-host.js";
 import { Ts7Api } from "./api.js";
 import { rpcQueryTransport, Ts7RpcClient } from "./rpc-client.js";
 import { TS7_REQUEST, TS7_RESPONSE, Ts7Wire } from "./rpc-wire.js";
-import { Ts7Session } from "./session.js";
+import { Ts7ResidentAstCache, Ts7Session } from "./session.js";
 
 function writeU32(bytes: Uint8Array, offset: number, value: number): void {
   new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).setUint32(offset, value, true);
@@ -389,4 +389,232 @@ test("rpcQueryTransport adapts Ts7RpcClient frames without behavior loss", () =>
   expect(Buffer.from(reply).toString("utf8")).toBe('{"ok":true}');
   adapted.close?.();
   expect(closed).toBe(1);
+});
+
+/** Build a valid TS 7.1.2 (protocol 10) binary SourceFile frame carrying an
+ * explicit 64-bit `sourceFileId` (at header offset 44) and content hash word. */
+function makeProtocol10SourceFile(
+  filePath: string,
+  sourceText: string,
+  sourceFileIdLo: number,
+  hashWord: number,
+): Uint8Array {
+  const textBytes = Buffer.from(sourceText, "utf8");
+  const pathBytes = Buffer.from(filePath, "utf8");
+  const stringTable = Buffer.concat([textBytes, pathBytes]);
+  const offsetsOffset = 64;
+  const offsetsSize = 16;
+  const stringTableOffset = offsetsOffset + offsetsSize;
+  const extendedOffset = stringTableOffset + stringTable.length;
+  const extendedSize = 48;
+  const structuredOffset = extendedOffset + extendedSize;
+  const structuredSize = 4;
+  const nodesOffset = structuredOffset + structuredSize;
+  const nodeCount = 4;
+  const bytes = new Uint8Array(nodesOffset + NODE_LEN * nodeCount);
+
+  writeU32(bytes, 0, PROTOCOL_VERSION * 0x1000000);
+  writeU32(bytes, 4, hashWord);
+  writeU32(bytes, 24, offsetsOffset);
+  writeU32(bytes, 28, stringTableOffset);
+  writeU32(bytes, 32, extendedOffset);
+  writeU32(bytes, 36, structuredOffset);
+  writeU32(bytes, 40, nodesOffset);
+  writeU32(bytes, 44, sourceFileIdLo);
+  writeU32(bytes, 48, 0);
+
+  writeU32(bytes, offsetsOffset + 0, 0);
+  writeU32(bytes, offsetsOffset + 4, textBytes.length);
+  writeU32(bytes, offsetsOffset + 8, textBytes.length);
+  writeU32(bytes, offsetsOffset + 12, textBytes.length + pathBytes.length);
+  bytes.set(stringTable, stringTableOffset);
+
+  writeU32(bytes, extendedOffset + 0, 0);
+  writeU32(bytes, extendedOffset + 4, 2);
+  writeU32(bytes, extendedOffset + 8, 2);
+  for (const rel of [20, 24, 28, 32, 36, 40]) writeU32(bytes, extendedOffset + rel, 0xffffffff);
+  bytes[structuredOffset] = 0x90;
+
+  const setNode = (
+    index: number,
+    kind: number,
+    pos: number,
+    end: number,
+    parent: number,
+    next: number,
+    data: number,
+  ): void => {
+    const at = nodesOffset + index * NODE_LEN;
+    writeU32(bytes, at + 0, kind);
+    writeU32(bytes, at + 4, pos);
+    writeU32(bytes, at + 8, end);
+    writeU32(bytes, at + 12, next);
+    writeU32(bytes, at + 16, parent);
+    writeU32(bytes, at + 20, data);
+  };
+  setNode(1, AstKind.SourceFile, 0, sourceText.length, 0, 0, 0x80000000);
+  setNode(2, KIND_NODE_LIST, 0, sourceText.length, 1, 0, 1);
+  setNode(3, AstKind.Identifier, 0, sourceText.length, 2, 0, 0x40000000);
+  return bytes;
+}
+
+test("Ts7ResidentAstCache reuses unchanged AstFiles, probes Protocol-10 sourceFileId, and disposes on eviction", () => {
+  const cwd = "/virtual/resident";
+  const config = "/virtual/resident/tsconfig.json";
+  const fileA = "/virtual/resident/a.ts";
+  const fileB = "/virtual/resident/b.ts";
+  const fileC = "/virtual/resident/c.ts";
+
+  let sfIdBase = 100;
+  let activeFiles = [fileA, fileB, fileC];
+  let getSourceFileCalls: string[] = [];
+  const texts = new Map<string, string>([
+    [fileA, "alpha"],
+    [fileB, "beta"],
+    [fileC, "gamma"],
+  ]);
+  const hashes = new Map<string, number>([
+    [fileA, 1],
+    [fileB, 2],
+    [fileC, 3],
+  ]);
+
+  const makeTransport = (): QueryTransport => ({
+    request(method, payload) {
+      if (method === "initialize") {
+        return jsonBytes({ currentDirectory: cwd, caseSensitivity: 1 });
+      }
+      if (method === "getSourceFileNames") {
+        return jsonBytes(activeFiles);
+      }
+      if (method === "getSourceFile") {
+        if (
+          payload.length >= 4 &&
+          payload[0] === 0x56 &&
+          payload[1] === 0x4f &&
+          payload[2] === 0x31 &&
+          payload[3] === 0x52
+        ) {
+          throw new Error("force JSON fallback");
+        }
+        const parsed = JSON.parse(Buffer.from(payload).toString("utf8")) as { file?: string };
+        const requested = parsed.file ?? "";
+        getSourceFileCalls.push(requested);
+        const idx = activeFiles.indexOf(requested);
+        if (idx < 0) return new Uint8Array(0);
+        const text = texts.get(requested) ?? "";
+        const hash = hashes.get(requested) ?? 0;
+        return makeProtocol10SourceFile(requested, text, sfIdBase + idx + 1, hash);
+      }
+      return jsonBytes(null);
+    },
+  });
+
+  const cache = new Ts7ResidentAstCache();
+  const digests = new Map<string, string>([
+    [fileA, "d-a-1"],
+    [fileB, "d-b-1"],
+    [fileC, "d-c-1"],
+  ]);
+  const projectMeta = {
+    id: "borrowed",
+    configFileName: config,
+    compilerOptions: { strict: true },
+    rootFiles: [fileA, fileB, fileC],
+  };
+
+  // Build 1 (cold): fetches all 3 files and populates resident cache.
+  const prog1 = borrowTs7Program(1, projectMeta, makeTransport(), {
+    fileDigests: digests,
+    residentAstCache: cache,
+  });
+  const sfA1 = prog1.getSourceFile(fileA)!;
+  const sfB1 = prog1.getSourceFile(fileB)!;
+  const sfC1 = prog1.getSourceFile(fileC)!;
+  expect(prog1.getSourceFileNames()).toEqual([fileA, fileB, fileC]);
+  expect(getSourceFileCalls).toEqual([fileA, fileB, fileC]);
+  expect(cache.size).toBe(3);
+  prog1.dispose();
+  expect(sfA1.text).toBe("alpha");
+  expect(sfB1.text).toBe("beta");
+
+  // Build 2 (warm, same Protocol-10 ParseCache): 1 probe RPC on first hit, 0 RPCs for B and C!
+  getSourceFileCalls = [];
+  const prog2 = borrowTs7Program(1, projectMeta, makeTransport(), {
+    fileDigests: digests,
+    residentAstCache: cache,
+  });
+  const sfA2 = prog2.getSourceFile(fileA)!;
+  const sfB2 = prog2.getSourceFile(fileB)!;
+  const sfC2 = prog2.getSourceFile(fileC)!;
+  expect(sfA2).toBe(sfA1);
+  expect(sfB2).toBe(sfB1);
+  expect(sfC2).toBe(sfC1);
+  expect(getSourceFileCalls).toEqual([fileA]);
+  // Drop fileC from activeFiles: dispose() must prune and dispose sfC1 immediately.
+  activeFiles = [fileA, fileB];
+  expect(prog2.getSourceFileNames()).toEqual([fileA, fileB]);
+  prog2.dispose();
+  expect(cache.size).toBe(2);
+  expect(() => sfC1.file.root).toThrow("AstFile has been disposed");
+  expect(sfA1.text).toBe("alpha");
+
+  // Build 3 (changed digest for fileB): old sfB1 is evicted and immediately disposed.
+  getSourceFileCalls = [];
+  texts.set(fileB, "beta-v2");
+  hashes.set(fileB, 22);
+  const digests3 = new Map<string, string>([
+    [fileA, "d-a-1"],
+    [fileB, "d-b-2"],
+  ]);
+  const prog3 = borrowTs7Program(1, projectMeta, makeTransport(), {
+    fileDigests: digests3,
+    residentAstCache: cache,
+  });
+  expect(prog3.getSourceFile(fileA)).toBe(sfA1);
+  const sfB3 = prog3.getSourceFile(fileB)!;
+  expect(sfB3).not.toBe(sfB1);
+  expect(sfB3.text).toBe("beta-v2");
+  expect(() => sfB1.file.root).toThrow("AstFile has been disposed");
+  prog3.dispose();
+
+  // Build 4 (fresh Go TS7 Program with new Protocol-10 sourceFileIds, same digests):
+  // probe detects mismatch, invalidates stale entries, disposes sfA1 and sfB3, and re-fetches!
+  getSourceFileCalls = [];
+  sfIdBase = 900;
+  const prog4 = borrowTs7Program(1, projectMeta, makeTransport(), {
+    fileDigests: digests3,
+    residentAstCache: cache,
+  });
+  const sfA4 = prog4.getSourceFile(fileA)!;
+  const sfB4 = prog4.getSourceFile(fileB)!;
+  expect(sfA4).not.toBe(sfA1);
+  expect(sfB4).not.toBe(sfB3);
+  expect(sfA4.file.wire.sourceFileId).toBe("901");
+  expect(sfB4.file.wire.sourceFileId).toBe("902");
+  expect(() => sfA1.file.root).toThrow("AstFile has been disposed");
+  expect(() => sfB3.file.root).toThrow("AstFile has been disposed");
+  prog4.dispose();
+
+  // Cap eviction while pinned: evicting an in-use file defers dispose until program.dispose().
+  const tinyCap = makeProtocol10SourceFile(fileB, "beta-v2", 902, 22).byteLength + 1;
+  cache.clear();
+  expect(() => sfA4.file.root).toThrow("AstFile has been disposed");
+  const boundedCache = new Ts7ResidentAstCache(tinyCap);
+  const prog5 = borrowTs7Program(1, projectMeta, makeTransport(), {
+    fileDigests: digests3,
+    residentAstCache: boundedCache,
+  });
+  const sfA5 = prog5.getSourceFile(fileA)!;
+  const sfB5 = prog5.getSourceFile(fileB)!;
+  expect(boundedCache.size).toBe(1);
+  expect(sfA5.text).toBe("alpha");
+  expect(sfB5.text).toBe("beta-v2");
+  prog5.dispose();
+  expect(() => sfA5.file.root).toThrow("AstFile has been disposed");
+  expect(sfB5.text).toBe("beta-v2");
+  boundedCache.clear();
+  expect(() => sfB5.file.root).toThrow("AstFile has been disposed");
+  expect(boundedCache.size).toBe(0);
+  expect(boundedCache.bytes).toBe(0);
 });

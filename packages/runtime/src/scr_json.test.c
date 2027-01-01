@@ -3109,6 +3109,206 @@ static void stack_value_is_not_held_as_heap(void) {
   assert(value.rc == 0);
 }
 
+/* ── Traced scr_record_links, scr_record_sources, and ScrDyn pool drain ── */
+
+typedef struct TestLinkRec {
+  size_t rc;
+  struct TestLinkRec *child;
+} TestLinkRec;
+
+static size_t test_link_rec_live = 0;
+static void test_link_rec_release(void *p);
+
+static void test_link_rec_trace(void *p, ScrTraceVisit visit, void *ctx) {
+  TestLinkRec *r = (TestLinkRec *)p;
+  if (r->child) visit(r->child, ctx);
+  scr_record_link_trace(r, visit, ctx);
+  scr_record_source_trace(r, visit, ctx);
+}
+
+static void test_link_rec_gcfree(void *p) {
+  TestLinkRec *r = (TestLinkRec *)p;
+  scr_record_link_gc_unlink(r);
+  scr_record_source_gc_unlink(r);
+  test_link_rec_live--;
+  scr_cyc_free(r);
+}
+
+static ScrCycType test_link_rec_type = { test_link_rec_trace, test_link_rec_gcfree, 0 };
+
+static TestLinkRec *test_link_rec_new(void) {
+  TestLinkRec *r = (TestLinkRec *)scr_cyc_alloc(sizeof *r, &test_link_rec_type);
+  r->rc = 1;
+  r->child = NULL;
+  test_link_rec_live++;
+  return r;
+}
+
+static void *test_link_rec_retain(void *p) {
+  if (!p) return NULL;
+  TestLinkRec *r = (TestLinkRec *)p;
+  if (!scr_rc_immortal(r)) SCR_RC_COUNT(r)++;
+  return r;
+}
+
+static void test_link_rec_release(void *p) {
+  if (!p) return;
+  TestLinkRec *r = (TestLinkRec *)p;
+  if (scr_rc_immortal(r)) return;
+  if (SCR_RC_REFS(r) > 1) {
+    SCR_RC_COUNT(r)--;
+    scr_cyc_released(r);
+    return;
+  }
+  SCR_RC_COUNT(r) = 0;
+  scr_cyc_dead(r);
+  if (r->child) test_link_rec_release(r->child);
+  test_link_rec_live--;
+  scr_cyc_free(r);
+}
+
+static ScrDyn *test_link_rec_materialize(void *p) {
+  (void)p;
+  return scr_dyn_new_obj();
+}
+
+static void record_link_traced_cycle_collected(void) {
+  scr_collect_cycles_phase();
+  size_t live0 = scr_cyc_live;
+  assert(test_link_rec_live == 0);
+
+  /* Cycle: source -> copy (field) -> [scr_record_links] -> source */
+  TestLinkRec *source = test_link_rec_new();
+  TestLinkRec *copy = test_link_rec_new();
+  source->child = (TestLinkRec *)test_link_rec_retain(copy);
+  scr_record_link_traced(copy, test_link_rec_retain(source), test_link_rec_release, 42);
+  assert(scr_record_link_pair(copy) == 42);
+  assert(scr_record_link_source(copy) == source);
+
+  test_link_rec_release(source);
+  test_link_rec_release(copy);
+  /* Still pinned in a 2-node cycle until collection runs. */
+  assert(test_link_rec_live == 2);
+
+  scr_collect_cycles_phase();
+  assert(test_link_rec_live == 0);
+  assert(scr_cyc_live == live0);
+
+  /* Non-cyclic death via plain RC still releases traced source cleanly. */
+  source = test_link_rec_new();
+  copy = test_link_rec_new();
+  scr_record_link_traced(copy, test_link_rec_retain(source), test_link_rec_release, 43);
+  test_link_rec_release(source);
+  assert(test_link_rec_live == 2);
+  test_link_rec_release(copy);
+  assert(test_link_rec_live == 0);
+  scr_collect_cycles_phase();
+  assert(scr_cyc_live == live0);
+}
+
+static void record_source_note_cycle_collected(void) {
+  scr_collect_cycles_phase();
+  size_t live0 = scr_cyc_live;
+  assert(test_link_rec_live == 0);
+
+  /* Cycle: rec -> [scr_record_sources.view] -> capsule -> rec */
+  TestLinkRec *rec = test_link_rec_new();
+  ScrDyn *capsule = scr_dyn_new_typed_ref_traced(
+      rec, test_link_rec_retain, test_link_rec_release,
+      "record:test_source_note", 23, test_link_rec_materialize, NULL);
+  ScrDyn *src = scr_dyn_new_obj();
+  scr_dyn_obj_set(src, "declared", 8, scr_dyn_new_num(1));
+  scr_dyn_obj_set(src, "extra", 5, scr_dyn_retain(capsule));
+  const char *names[1] = { "declared" };
+  size_t lens[1] = { 8 };
+  scr_record_source_note(rec, src, names, lens, 1);
+  assert(scr_record_source_has(rec));
+
+  scr_dyn_release(src);
+  scr_dyn_release(capsule);
+  test_link_rec_release(rec);
+  assert(test_link_rec_live == 1);
+
+  scr_collect_cycles_phase();
+  assert(test_link_rec_live == 0);
+  assert(scr_cyc_live == live0);
+}
+
+static void *test_link_rec_view_alloc(void) { return test_link_rec_new(); }
+
+static void record_view_capsule_cycle_collected(void) {
+  scr_collect_cycles_phase();
+  size_t live0 = scr_cyc_live;
+  assert(test_link_rec_live == 0);
+
+  /* Create multiple cycles across varying allocation addresses so both
+   * teardown orders (capsule before view, view before capsule) are exercised
+   * under ASan/UBSan. */
+  static const size_t offsets[1] = { offsetof(TestLinkRec, child) };
+  static const char *const names[1] = { "child" };
+  static const size_t lens[1] = { 5 };
+  ScrRecordViewSource sources[1] = {{
+      .key = "record:test_view_src",
+      .key_len = 20,
+      .offsets = offsets,
+      .names = (const char *)names,
+      .lens = (const char *)lens,
+      .name_stride = sizeof *names,
+      .len_stride = sizeof *lens,
+      .count = 1,
+  }};
+
+  for (int iter = 0; iter < 8; iter++) {
+    /* Allocate padding objects on alternating iterations to invert addresses. */
+    TestLinkRec *pad = (iter & 1) ? test_link_rec_new() : NULL;
+    TestLinkRec *rec = test_link_rec_new();
+    ScrDyn *capsule = scr_dyn_new_typed_ref_traced(
+        rec, test_link_rec_retain, test_link_rec_release,
+        "record:test_view_src", 20, test_link_rec_materialize, NULL);
+    TestLinkRec *view = (TestLinkRec *)scr_dyn_record_view(
+        capsule, sources, 1, "record:test_view_dst", 20, test_link_rec_view_alloc);
+    assert(view != NULL);
+    /* Close the cycle: rec -> view -> [scr_record_sources.capsule] -> capsule -> rec */
+    rec->child = (TestLinkRec *)test_link_rec_retain(view);
+    if (pad) test_link_rec_release(pad);
+    scr_dyn_release(capsule);
+    test_link_rec_release(view);
+    test_link_rec_release(rec);
+  }
+  /* Under low SCR_CYCLE_THRESHOLD some cycles may already have been collected
+   * automatically mid-loop; after phase collection all 16 must be gone. */
+  assert(test_link_rec_live <= 16);
+
+  scr_collect_cycles_phase();
+  assert(test_link_rec_live == 0);
+  assert(scr_cyc_live == live0);
+}
+
+static void dyn_free_pool_drains_on_phase(void) {
+  scr_collect_cycles_phase();
+  size_t live0 = scr_cyc_live;
+
+  for (int i = 0; i < 64; i++) {
+    ScrDyn *arr = scr_dyn_new_arr();
+    scr_dyn_arr_push(arr, scr_dyn_new_num((double)i));
+    ScrDyn *obj = scr_dyn_new_obj();
+    scr_dyn_obj_set(obj, "k", 1, scr_dyn_new_num((double)i));
+    ScrStr *s = scr_str_new("pool-drain", 10);
+    ScrDyn *ds = scr_dyn_new_str(s);
+    scr_str_release(s);
+    scr_dyn_release(ds);
+    scr_dyn_release(obj);
+    scr_dyn_release(arr);
+  }
+#ifndef SCR_RC_AUDIT
+  /* Before phase drain, pooled ScrDyn blocks are retained in scr_dyn_free_*. */
+  assert(scr_cyc_live > live0);
+#endif
+  scr_collect_cycles_phase();
+  /* Phase collection drains all ScrDyn free pools back to scr_mem_free. */
+  assert(scr_cyc_live == live0);
+}
+
 int main(void) {
   json_string_boundaries();
   record_frozen_bit();
@@ -3300,6 +3500,10 @@ int main(void) {
   weak_collection_freed_by_drain(first);
   weak_phase_sweep_reclaims_idle_ephemeron_cycles(first);
   weak_set_rearms_tls_hooks_for_cross_thread_weakmap(first);
+  record_link_traced_cycle_collected();
+  record_source_note_cycle_collected();
+  record_view_capsule_cycle_collected();
+  dyn_free_pool_drains_on_phase();
   scr_dyn_release(first);
   assert(!scr_exc_pending());
   puts("checked storage and weak metadata lifetime checks passed");

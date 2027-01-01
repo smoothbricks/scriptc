@@ -11,7 +11,7 @@ import { emitHttp2LibCall } from "./lib-http2.js";
 import { emitDatagramLibCall } from "./lib-datagram.js";
 import { emitClusterLibCall } from "./lib-cluster.js";
 import { emitTestLibCall } from "./lib-test.js";
-import { FN_ATTRS, arrNewCall, releaseSym, traceArg, vAdapters } from "./shapes.js";
+import { FN_ATTRS, arrNewCall, releaseSym, traceAdapter, traceArg, vAdapters } from "./shapes.js";
 /* Focused LLVM library-call emission extracted from emitter.ts. */
 import { InternalCompilerError } from "../../errors.js";
 import { nodeThrowExpr } from "../../ir/build.js";
@@ -548,6 +548,9 @@ export function emitGenericLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
   }
   if (e.fn === "record.link") {
     // The link owns a reference to the source, released with the copy.
+    // Pass source-tracedness so cycle collection traces the side-table edge
+    // when the source carries a collector header and unlinks without double
+    // releasing during cyclic teardown.
     const copy = host.emitReadReceiver(e.args[0]!);
     const source = host.emitReadReceiver(e.args[1]!);
     const pair = e.args[2]!;
@@ -555,10 +558,18 @@ export function emitGenericLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
       throw new InternalCompilerError("llvm emitter bug: record.link pair is not a literal");
     const retained = host.retainFrame(source.name, e.args[1]!.type);
     const release = releaseSym(host.shapeHost, e.args[1]!.type);
-    host.declare(`declare void @scr_record_link(ptr, ptr, ptr, i32)`);
-    B.line(
-      `call void @scr_record_link(ptr ${copy.name}, ptr ${retained}, ptr ${release}, i32 ${pair.value})`,
-    );
+    const sourceTraced = traceAdapter(host.shapeHost, e.args[1]!.type) !== null;
+    if (sourceTraced) {
+      host.declare(`declare void @scr_record_link_traced(ptr, ptr, ptr, i32)`);
+      B.line(
+        `call void @scr_record_link_traced(ptr ${copy.name}, ptr ${retained}, ptr ${release}, i32 ${pair.value})`,
+      );
+    } else {
+      host.declare(`declare void @scr_record_link(ptr, ptr, ptr, i32)`);
+      B.line(
+        `call void @scr_record_link(ptr ${copy.name}, ptr ${retained}, ptr ${release}, i32 ${pair.value})`,
+      );
+    }
     return { name: "", type: e.type };
   }
   if (e.fn === "record.linkIs" || e.fn === "record.linkSource") {

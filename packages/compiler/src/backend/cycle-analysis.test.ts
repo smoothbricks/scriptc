@@ -18,6 +18,7 @@ import {
 } from "../ir/ir.js";
 import { computeCyclic, computeTraced, explainCycle } from "./cycle-analysis.js";
 import { computeImmutableFields } from "./immutability.js";
+import { emitLlvmModule } from "./llvm/emitter.js";
 import { computeTraced as llvmTraced } from "./llvm/shapes.js";
 import { addRecordResultEntries } from "./llvm/record-results.js";
 
@@ -1096,4 +1097,193 @@ test("explainCycle handles self-intrinsic and multi-hop intrinsic nodes without 
     field: "v",
     holds: "dyn",
   });
+});
+
+test("recordLinks models mutable copy -> source edges so cyclic copies are traced and never weakOnly", () => {
+  const mod = module();
+  mod.records = [
+    shape("source", [F64, { kind: "array", elem: ref("copy") }]),
+    shape("copy", [F64]),
+    shape("holder", [ref("copy")]),
+    shape("plainSource", [F64]),
+    shape("plainCopy", [F64]),
+  ];
+  mod.recordLinks = [
+    { pair: 1, from: "source", to: "copy", compose: "__compose_1" },
+    { pair: 2, from: "plainSource", to: "plainCopy", compose: "__compose_2" },
+  ];
+  mod.weakKeys = ["record:plainCopy"];
+  const traced = computeTraced(mod);
+  expect(traced.shapes.has("record:source")).toBe(true);
+  expect(traced.shapes.has("record:copy")).toBe(true);
+  const cyclic = computeCyclic(mod)!;
+  expect(cyclic.has("record:source")).toBe(true);
+  expect(cyclic.has("record:copy")).toBe(true);
+  expect(cyclic.has("record:plainCopy")).toBe(false);
+
+  const withViews = computeTraced(
+    mod,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    new Set(["plainCopy"]),
+  );
+  expect(withViews.shapes.has("record:plainCopy")).toBe(true);
+});
+
+test("LLVM emission wires scr_record_link_traced / trace / gc_unlink and scr_record_source_trace / gc_unlink", () => {
+  const mod = module();
+  mod.records = [
+    shape("source", [F64, { kind: "array", elem: ref("copy") }]),
+    shape("copy", [F64]),
+    shape("plainSource", [F64]),
+    shape("plainCopy", [F64]),
+  ];
+  mod.recordLinks = [
+    { pair: 1, from: "source", to: "copy", compose: "__compose_1" },
+    { pair: 2, from: "plainSource", to: "plainCopy", compose: "__compose_2" },
+  ];
+  mod.functions = [
+    {
+      name: "__compose_1",
+      params: [
+        { localId: "s", name: "s", type: ref("source") },
+        { localId: "c", name: "c", type: ref("copy") },
+      ],
+      returnType: ref("source"),
+      locals: [
+        { id: "s", name: "s", type: ref("source"), mutable: false },
+        { id: "c", name: "c", type: ref("copy"), mutable: false },
+      ],
+      body: [{ kind: "return", value: { kind: "varRef", localId: "s", type: ref("source"), loc }, loc }],
+      loc,
+    },
+    {
+      name: "__compose_2",
+      params: [
+        { localId: "s", name: "s", type: ref("plainSource") },
+        { localId: "c", name: "c", type: ref("plainCopy") },
+      ],
+      returnType: ref("plainSource"),
+      locals: [
+        { id: "s", name: "s", type: ref("plainSource"), mutable: false },
+        { id: "c", name: "c", type: ref("plainCopy"), mutable: false },
+      ],
+      body: [
+        {
+          kind: "return",
+          value: { kind: "varRef", localId: "s", type: ref("plainSource"), loc },
+          loc,
+        },
+      ],
+      loc,
+    },
+    {
+      name: "main",
+      params: [],
+      returnType: VOID,
+      locals: [
+        { id: "s", name: "s", type: ref("source"), mutable: false },
+        { id: "c", name: "c", type: ref("copy"), mutable: false },
+        { id: "ps", name: "ps", type: ref("plainSource"), mutable: false },
+        { id: "pc", name: "pc", type: ref("plainCopy"), mutable: false },
+      ],
+      body: [
+        {
+          kind: "varDecl",
+          localId: "c",
+          init: {
+            kind: "recordLit",
+            fields: [{ name: "field0", value: { kind: "numLit", value: 1, type: F64, loc } }],
+            type: ref("copy"),
+            loc,
+          },
+          loc,
+        },
+        {
+          kind: "varDecl",
+          localId: "s",
+          init: {
+            kind: "recordLit",
+            fields: [
+              { name: "field0", value: { kind: "numLit", value: 1, type: F64, loc } },
+              {
+                name: "field1",
+                value: {
+                  kind: "arrayLit",
+                  elems: [{ kind: "varRef", localId: "c", type: ref("copy"), loc }],
+                  type: { kind: "array", elem: ref("copy") },
+                  loc,
+                },
+              },
+            ],
+            type: ref("source"),
+            loc,
+          },
+          loc,
+        },
+        {
+          kind: "varDecl",
+          localId: "ps",
+          init: {
+            kind: "recordLit",
+            fields: [{ name: "field0", value: { kind: "numLit", value: 2, type: F64, loc } }],
+            type: ref("plainSource"),
+            loc,
+          },
+          loc,
+        },
+        {
+          kind: "varDecl",
+          localId: "pc",
+          init: {
+            kind: "recordLit",
+            fields: [{ name: "field0", value: { kind: "numLit", value: 2, type: F64, loc } }],
+            type: ref("plainCopy"),
+            loc,
+          },
+          loc,
+        },
+        {
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "record.link",
+            args: [
+              { kind: "varRef", localId: "c", type: ref("copy"), loc },
+              { kind: "varRef", localId: "s", type: ref("source"), loc },
+              { kind: "numLit", value: 1, type: F64, loc },
+            ],
+            type: VOID,
+            loc,
+          },
+          loc,
+        },
+        {
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "record.link",
+            args: [
+              { kind: "varRef", localId: "pc", type: ref("plainCopy"), loc },
+              { kind: "varRef", localId: "ps", type: ref("plainSource"), loc },
+              { kind: "numLit", value: 2, type: F64, loc },
+            ],
+            type: VOID,
+            loc,
+          },
+          loc,
+        },
+      ],
+      loc,
+    },
+  ];
+  const ir = emitLlvmModule(mod);
+  expect(ir).toContain("call void @scr_record_link_traced(");
+  expect(ir).toContain("call void @scr_record_link(");
+  expect(ir).toContain("call void @scr_record_link_trace(ptr %o, ptr %visit, ptr %ctx)");
+  expect(ir).toContain("call void @scr_record_link_gc_unlink(ptr %o)");
+  expect(ir).toContain("call void @scr_record_source_trace(ptr %o, ptr %visit, ptr %ctx)");
+  expect(ir).toContain("call void @scr_record_source_gc_unlink(ptr %o)");
 });

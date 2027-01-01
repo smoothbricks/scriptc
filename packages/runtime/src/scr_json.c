@@ -21,12 +21,18 @@
  * - ScrJsonBuf backs the compiler-emitted type-directed stringify
  *   serializers (and the error messages here).
  */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1 /* dladdr */
+#endif
 #include "scr_runtime.h"
 #include "scr_dyn_proxy_ops.h"
 #include "scr_message.h" /* the message format's wrapper hook */
 #include "scr_dyn_ops.h"
 
 #include <stddef.h>
+#if (defined(__APPLE__) || defined(__linux__)) && !defined(__wasm__)
+#include <dlfcn.h>
+#endif
 #if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
 #include <cpuid.h>
 #include <immintrin.h>
@@ -2081,8 +2087,57 @@ static SCR_TL size_t scr_dyn_free_count;
  * The pool only keeps blocks the thread already allocated (the small-object
  * arena never returns them to the system either), at the cost of reserving
  * them, with their item/entry buffers, for dyn nodes. */
-#define SCR_DYN_FREE_MAX ((size_t)1 << 20)
+#ifdef SCR_LSAN_IMMORTAL
+void scr_lsan_dyns_remove(const void *node);
 #endif
+
+#define SCR_DYN_FREE_MAX ((size_t)1 << 20)
+/* Drains every pooled ScrDyn block and its preserved backing buffer back to
+ * scr_mem_free (decrementing scr_cyc_live) at phase boundaries before
+ * scr_heap_trim() returns unused pages to the OS. */
+static size_t scr_dyn_free_drain(void) {
+  size_t drained = 0;
+  ScrDyn *d = scr_dyn_free_arr;
+  scr_dyn_free_arr = NULL;
+  while (d) {
+    ScrDyn *next = (ScrDyn *)d->v.str;
+    scr_mem_free(d->v.arr.items);
+#ifdef SCR_LSAN_IMMORTAL
+    scr_lsan_dyns_remove(d);
+#endif
+    scr_cyc_free_unobserved_inline(d);
+    drained++;
+    d = next;
+  }
+  d = scr_dyn_free_obj;
+  scr_dyn_free_obj = NULL;
+  while (d) {
+    ScrDyn *next = (ScrDyn *)d->v.str;
+    scr_mem_free(d->v.obj.slots);
+#ifdef SCR_LSAN_IMMORTAL
+    scr_lsan_dyns_remove(d);
+#endif
+    scr_cyc_free_unobserved_inline(d);
+    drained++;
+    d = next;
+  }
+  d = scr_dyn_free_misc;
+  scr_dyn_free_misc = NULL;
+  while (d) {
+    ScrDyn *next = (ScrDyn *)d->v.str;
+#ifdef SCR_LSAN_IMMORTAL
+    scr_lsan_dyns_remove(d);
+#endif
+    scr_cyc_free_unobserved_inline(d);
+    drained++;
+    d = next;
+  }
+  scr_dyn_free_count = 0;
+  return drained;
+}
+#endif
+static ScrRecordSource *scr_record_source_slot(const void *rec);
+static void scr_record_hist_dump(size_t dyn_pool_drained);
 
 /* Drops a disposed object's keys and storage: a dictionary's entries with the keys
  * they hold (recycled entries past len may hold keys too), or a layout-mode
@@ -2770,6 +2825,12 @@ static ScrDyn *scr_dyn_alloc(ScrDynKind kind) {
 #ifdef SCR_LSAN_IMMORTAL
   scr_lsan_dyns_add(fresh);
 #endif
+#ifndef SCR_RC_AUDIT
+  if (__builtin_expect(!scr_cyc_phase_drain_hook, 0))
+    scr_cyc_phase_drain_hook = &scr_dyn_free_drain;
+#endif
+  if (__builtin_expect(!scr_cyc_rec_hist_hook, 0))
+    scr_cyc_rec_hist_hook = &scr_record_hist_dump;
   return fresh;
 }
 
@@ -3157,7 +3218,17 @@ static void scr_dyn_dispose(ScrDyn *d, bool collected) {
     while (d->v.typed_ref.casts) {
       ScrDynTypedCast *cast = d->v.typed_ref.casts;
       d->v.typed_ref.casts = cast->next;
-      if (!cast->borrowed && (!collected || !cast->traced)) cast->release(cast->ptr);
+      if (cast->borrowed) {
+        /* If this capsule is torn down before a cyclic record view in the
+         * same white set, detach the back-pointer so scr_record_source_gc_unlink
+         * never dereferences the freed capsule. */
+        if (scr_record_source_count) {
+          ScrRecordSource *entry = scr_record_source_slot(cast->ptr);
+          if (entry && entry->capsule == d) entry->capsule = NULL;
+        }
+      } else if (!collected || !cast->traced) {
+        cast->release(cast->ptr);
+      }
       free(cast);
     }
     if (!collected || !d->v.typed_ref.traced) d->v.typed_ref.release(d->v.typed_ref.ptr);
@@ -8426,6 +8497,38 @@ static void scr_record_source_disposed(void *rec) {
   if (found) scr_record_source_drop(found);
 }
 
+/* Traces a record's side-table edges (kept source view and/or record-view
+ * capsule) during trial deletion and weak analysis. Fast-path guarded by
+ * scr_record_source_count and the bloom filter. */
+void scr_record_source_trace(void *rec, ScrTraceVisit visit, void *ctx) {
+  if (!scr_record_source_count) return;
+  size_t bit = scr_record_source_filter_bit(rec);
+  if (!(scr_record_source_filter[bit >> 6] & (UINT64_C(1) << (bit & 63)))) return;
+  ScrRecordSource *entry = scr_record_source_slot(rec);
+  if (!entry) return;
+  ScrDyn *view = entry->view;
+  ScrDyn *capsule = entry->capsule;
+  if (view) visit(view, ctx);
+  if (capsule) visit(capsule, ctx);
+}
+
+/* Cycle-teardown complement of scr_record_source_trace: unlinks the entry and
+ * detaches any live view capsule's borrowed cast WITHOUT releasing `view` or
+ * `capsule` (both were already visited by trace). Called before emitObjectFree. */
+void scr_record_source_gc_unlink(void *rec) {
+  if (!scr_record_source_count) return;
+  size_t bit = scr_record_source_filter_bit(rec);
+  if (!(scr_record_source_filter[bit >> 6] & (UINT64_C(1) << (bit & 63)))) return;
+  ScrRecordSource *entry = scr_record_source_slot(rec);
+  if (!entry) return;
+  ScrDyn *capsule = entry->capsule;
+  *entry = (ScrRecordSource){ .rec = SCR_RECORD_SOURCE_DELETED };
+  scr_record_source_count--;
+  scr_record_source_deleted++;
+  if (!scr_record_source_count) scr_dispose_filter_emptied();
+  if (capsule) scr_record_view_forget(capsule, rec);
+}
+
 /* The single native dispose hook serves weak collections and the table
  * above; each observer runs only while it has entries to forget. */
 static void scr_record_link_disposed(void *copy);
@@ -8790,6 +8893,7 @@ static void scr_record_source_put(const ScrRecordSource *entry) {
   scr_dispose_note(entry->rec);
   scr_weak_dispose_hook = &scr_dispose_observers;
   scr_cyc_weak_stats_hook = &scr_weak_phase_stats;
+  scr_cyc_rec_hist_hook = &scr_record_hist_dump;
   if (scr_tp_task_active) scr_tp_task_drain_hook = &scr_record_task_drain;
 }
 
@@ -8938,6 +9042,7 @@ typedef struct {
   void (*release)(void *);
   uint32_t pair;
   bool task_local;
+  bool source_traced;
 } ScrRecordLink;
 static SCR_TL ScrRecordLink *scr_record_links;
 static SCR_TL size_t scr_record_link_capacity, scr_record_link_deleted;
@@ -9026,7 +9131,8 @@ static void scr_record_task_drain(void) {
   }
 }
 
-void scr_record_link(void *copy, void *source, void (*release)(void *), uint32_t pair) {
+static void scr_record_link_insert(void *copy, void *source, void (*release)(void *),
+                                   uint32_t pair, bool source_traced) {
   if (!copy || !source) {
     if (source) release(source);
     return;
@@ -9038,12 +9144,42 @@ void scr_record_link(void *copy, void *source, void (*release)(void *), uint32_t
   while (scr_record_links[slot].copy && scr_record_links[slot].copy != SCR_RECORD_LINK_DELETED)
     slot = (slot + 1) & mask;
   if (scr_record_links[slot].copy == SCR_RECORD_LINK_DELETED) scr_record_link_deleted--;
-  scr_record_links[slot] = (ScrRecordLink){ copy, source, release, pair, scr_tp_task_active };
+  scr_record_links[slot] =
+      (ScrRecordLink){ copy, source, release, pair, scr_tp_task_active, source_traced };
   scr_record_link_count++;
   scr_dispose_note(copy);
   scr_weak_dispose_hook = &scr_dispose_observers;
   scr_cyc_weak_stats_hook = &scr_weak_phase_stats;
+  scr_cyc_rec_hist_hook = &scr_record_hist_dump;
   if (scr_tp_task_active) scr_tp_task_drain_hook = &scr_record_task_drain;
+}
+
+void scr_record_link(void *copy, void *source, void (*release)(void *), uint32_t pair) {
+  scr_record_link_insert(copy, source, release, pair, false);
+}
+
+void scr_record_link_traced(void *copy, void *source, void (*release)(void *), uint32_t pair) {
+  scr_record_link_insert(copy, source, release, pair, true);
+}
+
+void scr_record_link_trace(void *copy, ScrTraceVisit visit, void *ctx) {
+  if (!scr_record_link_count) return;
+  ScrRecordLink *link = scr_record_link_find(copy);
+  if (link && link->source_traced && link->source) visit(link->source, ctx);
+}
+
+void scr_record_link_gc_unlink(void *copy) {
+  if (!scr_record_link_count) return;
+  ScrRecordLink *link = scr_record_link_find(copy);
+  if (!link) return;
+  void *source = link->source;
+  void (*release)(void *) = link->release;
+  bool traced = link->source_traced;
+  *link = (ScrRecordLink){ .copy = SCR_RECORD_LINK_DELETED };
+  scr_record_link_count--;
+  scr_record_link_deleted++;
+  if (!scr_record_link_count) scr_dispose_filter_emptied();
+  if (!traced && source && release) release(source);
 }
 
 uint32_t scr_record_link_pair(const void *copy) {
@@ -34140,12 +34276,88 @@ static void scr_weak_phase_stats(size_t *weak_used, size_t *rec_src, size_t *rec
   if (rec_lnk) *rec_lnk = scr_record_link_count;
 }
 
+static void scr_record_hist_dump(size_t dyn_pool_drained) {
+#if !(defined(__wasm__) && !defined(__wasi__))
+  size_t pool_rem = 0;
+#ifndef SCR_RC_AUDIT
+  pool_rem = scr_dyn_free_count;
+#endif
+  fprintf(stderr,
+          "scr_cyc: rec_hist dyn_pool_drained=%zu dyn_pool_rem=%zu rec_src=%zu rec_lnk=%zu\n",
+          dyn_pool_drained, pool_rem, scr_record_source_count, scr_record_link_count);
+  if (scr_record_link_count == 0 || !scr_record_links) return;
+  typedef struct {
+    uint32_t pair;
+    void (*release)(void *);
+    size_t count;
+    size_t traced_count;
+  } LinkGroup;
+  size_t cap = 64, len = 0;
+  LinkGroup *groups = malloc(cap * sizeof *groups);
+  if (!groups) return;
+  for (size_t i = 0; i < scr_record_link_capacity; i++) {
+    const ScrRecordLink *l = &scr_record_links[i];
+    if (!l->copy || l->copy == SCR_RECORD_LINK_DELETED) continue;
+    size_t found = len;
+    for (size_t g = 0; g < len; g++) {
+      if (groups[g].pair == l->pair && groups[g].release == l->release) {
+        found = g;
+        break;
+      }
+    }
+    if (found == len) {
+      if (len == cap) {
+        size_t ncap = cap * 2;
+        LinkGroup *ng = realloc(groups, ncap * sizeof *ng);
+        if (!ng) break;
+        groups = ng;
+        cap = ncap;
+      }
+      groups[len++] = (LinkGroup){ l->pair, l->release, 0, 0 };
+    }
+    groups[found].count++;
+    if (l->source_traced) groups[found].traced_count++;
+  }
+  size_t printed = 0;
+  size_t top_idx[10];
+  for (size_t rank = 0; rank < 10 && rank < len; rank++) {
+    size_t best = SIZE_MAX, best_count = 0;
+    for (size_t g = 0; g < len; g++) {
+      if (groups[g].count <= best_count) continue;
+      bool seen = false;
+      for (size_t k = 0; k < printed; k++) {
+        if (top_idx[k] == g) { seen = true; break; }
+      }
+      if (!seen) { best = g; best_count = groups[g].count; }
+    }
+    if (best == SIZE_MAX) break;
+    top_idx[printed++] = best;
+    const char *sym = "?";
+#if (defined(__APPLE__) || defined(__linux__)) && !defined(__wasm__)
+    Dl_info info;
+    if (groups[best].release &&
+        dladdr((const void *)(uintptr_t)groups[best].release, &info) &&
+        info.dli_sname && info.dli_sname[0]) {
+      sym = info.dli_sname;
+    }
+#endif
+    fprintf(stderr, "  link[%2zu] pair=%u count=%zu traced=%zu release=%s\n",
+            rank + 1, groups[best].pair, groups[best].count,
+            groups[best].traced_count, sym);
+  }
+  free(groups);
+#else
+  (void)dyn_pool_drained;
+#endif
+}
+
 static void scr_weak_install_tls_hooks(void) {
   scr_weak_observing = true;
   scr_weak_dispose_hook = &scr_dispose_observers;
   scr_cyc_pass_hook = &scr_weak_pass_hook;
   scr_cyc_weak_sweep_hook = &scr_weak_phase_sweep;
   scr_cyc_weak_stats_hook = &scr_weak_phase_stats;
+  scr_cyc_rec_hist_hook = &scr_record_hist_dump;
 }
 
 static bool scr_weak_set(ScrWeakMap *map, ScrDyn *key, ScrDyn *value) {

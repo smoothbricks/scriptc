@@ -159,6 +159,139 @@ export type { QueryTransport, Ts7BorrowedQuery } from "./query-transport.js";
 
 const EMPTY_PAYLOAD = new Uint8Array(0);
 
+interface ResidentAstEntry {
+  readonly digest: string;
+  readonly sourceFile: SourceFile;
+  readonly wireBytes: number;
+}
+
+const DEFAULT_RESIDENT_AST_MAX_BYTES = 256 * 1024 * 1024;
+
+/** Bounded resident AstFile cache shared across borrowed sessions.
+ *
+ * Keys are `(parseOptionsKey, canonicalPath)` paired with a host-supplied
+ * content digest. Evicted or replaced AstFiles are disposed immediately once
+ * unpinned so neither wire buffers nor AstFile <-> AstNode cycles leak. */
+export class Ts7ResidentAstCache {
+  private readonly entries = new Map<string, ResidentAstEntry>();
+  private readonly liveFiles = new Set<SourceFile>();
+  private readonly pinCounts = new Map<SourceFile, number>();
+  private totalBytes = 0;
+  private readonly maxBytes: number;
+
+  constructor(maxBytes = DEFAULT_RESIDENT_AST_MAX_BYTES) {
+    this.maxBytes = maxBytes;
+  }
+
+  private static makeKey(canonicalPath: string, parseOptionsKey: string): string {
+    return `${parseOptionsKey}\0${canonicalPath}`;
+  }
+
+  get(canonicalPath: string, parseOptionsKey: string, digest: string): SourceFile | undefined {
+    const key = Ts7ResidentAstCache.makeKey(canonicalPath, parseOptionsKey);
+    const entry = this.entries.get(key);
+    if (entry === undefined) return undefined;
+    if (entry.digest !== digest) {
+      this.deleteEntry(key, entry);
+      return undefined;
+    }
+    // Refresh LRU position.
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    return entry.sourceFile;
+  }
+
+  set(
+    canonicalPath: string,
+    parseOptionsKey: string,
+    digest: string,
+    sourceFile: SourceFile,
+    wireBytes: number,
+  ): void {
+    const key = Ts7ResidentAstCache.makeKey(canonicalPath, parseOptionsKey);
+    const existing = this.entries.get(key);
+    if (existing !== undefined) {
+      if (existing.sourceFile === sourceFile) return;
+      this.deleteEntry(key, existing);
+    }
+    if (wireBytes > this.maxBytes) return;
+    while (this.totalBytes + wireBytes > this.maxBytes && this.entries.size > 0) {
+      const oldest = this.entries.entries().next();
+      if (oldest.done) break;
+      this.deleteEntry(oldest.value[0], oldest.value[1]);
+    }
+    this.entries.set(key, { digest, sourceFile, wireBytes });
+    this.liveFiles.add(sourceFile);
+    this.totalBytes += wireBytes;
+  }
+
+  hasSourceFile(sf: SourceFile): boolean {
+    return this.liveFiles.has(sf);
+  }
+
+  pin(sf: SourceFile): void {
+    const prev = this.pinCounts.get(sf) ?? 0;
+    this.pinCounts.set(sf, prev + 1);
+  }
+
+  unpin(sf: SourceFile): void {
+    const prev = this.pinCounts.get(sf);
+    if (prev === undefined) return;
+    if (prev <= 1) this.pinCounts.delete(sf);
+    else this.pinCounts.set(sf, prev - 1);
+  }
+
+  /** Evicts all entries for `parseOptionsKey` whose canonical path is absent
+   * from `activePaths`, immediately disposing every unpinned evicted AstFile. */
+  pruneAbsent(parseOptionsKey: string, activePaths: ReadonlySet<string>): void {
+    const prefix = `${parseOptionsKey}\0`;
+    const toEvict: [string, ResidentAstEntry][] = [];
+    for (const [key, entry] of this.entries) {
+      if (!key.startsWith(prefix)) continue;
+      const path = key.slice(prefix.length);
+      if (!activePaths.has(path)) toEvict.push([key, entry]);
+    }
+    for (const [key, entry] of toEvict) this.deleteEntry(key, entry);
+  }
+
+  /** Evicts all entries for `parseOptionsKey` (for example when a Protocol-10
+   * sourceFileId probe detects a fresh TS7 Program / ParseCache). */
+  invalidateOptions(parseOptionsKey: string): void {
+    const prefix = `${parseOptionsKey}\0`;
+    const toEvict: [string, ResidentAstEntry][] = [];
+    for (const [key, entry] of this.entries) {
+      if (key.startsWith(prefix)) toEvict.push([key, entry]);
+    }
+    for (const [key, entry] of toEvict) this.deleteEntry(key, entry);
+  }
+
+  clear(): void {
+    for (const entry of this.entries.values()) {
+      this.liveFiles.delete(entry.sourceFile);
+      if (!this.pinCounts.has(entry.sourceFile)) entry.sourceFile.file.dispose();
+    }
+    this.entries.clear();
+    this.totalBytes = 0;
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  get bytes(): number {
+    return this.totalBytes;
+  }
+
+  private deleteEntry(key: string, entry: ResidentAstEntry): void {
+    this.entries.delete(key);
+    this.liveFiles.delete(entry.sourceFile);
+    this.totalBytes -= entry.wireBytes;
+    if (!this.pinCounts.has(entry.sourceFile)) {
+      entry.sourceFile.file.dispose();
+    }
+  }
+}
+
 export interface Ts7SessionOptions {
   collectTiming?: boolean;
   /** True when the session reads a caller-lent Program and Checker without
@@ -166,6 +299,10 @@ export interface Ts7SessionOptions {
    * `release` are refused; `borrowSnapshot` is admitted once). */
   borrowed?: boolean;
   objectReferences?: boolean;
+  /** Optional precomputed content digests by file name supplied by the host. */
+  fileDigests?: ReadonlyMap<string, string>;
+  /** Optional bounded resident AstFile cache shared across borrowed sessions. */
+  residentAstCache?: Ts7ResidentAstCache;
 }
 
 /** Platform-independent session over an already connected transport. The
@@ -185,6 +322,8 @@ export class Ts7Session {
   private readonly transport: QueryTransport;
   private readonly borrowed: boolean;
   private readonly wantsObjectReferences: boolean;
+  private readonly fileDigests: ReadonlyMap<string, string> | undefined;
+  private readonly residentAstCache: Ts7ResidentAstCache | undefined;
 
   private objectReferences = false;
   private vo1ReqDisabled = false;
@@ -197,6 +336,8 @@ export class Ts7Session {
   ) {
     const collectTiming = typeof options === "boolean" ? options : (options.collectTiming ?? false);
     const borrowedOption = typeof options === "boolean" ? false : (options.borrowed ?? false);
+    this.fileDigests = typeof options === "boolean" ? undefined : options.fileDigests;
+    this.residentAstCache = typeof options === "boolean" ? undefined : options.residentAstCache;
     this.wantsObjectReferences =
       typeof options === "boolean"
         ? wantsObjectReferences
@@ -286,6 +427,16 @@ export class Ts7Session {
   /** Whether this session is in close(), so no snapshot retains cached ASTs. */
   isClosing(): boolean {
     return this.closing;
+  }
+
+  /** Precomputed host file digests, if supplied for resident AST caching. */
+  getFileDigests(): ReadonlyMap<string, string> | undefined {
+    return this.fileDigests;
+  }
+
+  /** Bounded resident AstFile cache shared across borrowed sessions, if any. */
+  getResidentAstCache(): Ts7ResidentAstCache | undefined {
+    return this.residentAstCache;
   }
 
   /** Whether this session should send zero-JSON `"VO1R"` binary requests. */
@@ -564,6 +715,10 @@ export class Ts7SessionProject {
 export class Ts7SessionProgram {
   private readonly sources = new Map<string, SourceFile | undefined>();
   private readonly metadata = new Map<string, Ts7SourceMetadata | undefined>();
+  private readonly pinnedResident = new Set<SourceFile>();
+  private parseOptionsKeyCache: string | null = null;
+  private residentValidated = false;
+  private knownSourceFileNames: Set<string> | null = null;
   private disposed = false;
 
   constructor(
@@ -575,6 +730,36 @@ export class Ts7SessionProgram {
   private ensureActive(): void {
     this.snapshot.ensureActive();
     if (this.disposed) throw new Error("TypeScript program is disposed");
+  }
+  private getParseOptionsKey(): string {
+    if (this.parseOptionsKeyCache === null) {
+      this.parseOptionsKeyCache = JSON.stringify(this.project.compilerOptions);
+    }
+    return this.parseOptionsKeyCache;
+  }
+  private pinResident(cache: Ts7ResidentAstCache, sf: SourceFile): void {
+    if (!this.pinnedResident.has(sf)) {
+      this.pinnedResident.add(sf);
+      cache.pin(sf);
+    }
+  }
+  private fetchSourceFileBytes(file: SemanticDocument): Uint8Array {
+    if (this.session.supportsVo1Requests() && typeof file === "string") {
+      const frame = encodeVo1GetSourceFileRequest(file);
+      if (this.session.hasConfirmedVo1Requests()) {
+        return this.session.binaryRaw("getSourceFile", frame);
+      }
+      try {
+        const bytes = this.session.binaryRaw("getSourceFile", frame);
+        this.session.confirmVo1Requests();
+        return bytes;
+      } catch {
+        this.session.disableVo1Requests();
+        this.snapshot.semantic.disableVo1();
+        return this.session.binary("getSourceFile", JSON.stringify(this.query(file)));
+      }
+    }
+    return this.session.binary("getSourceFile", JSON.stringify(this.query(file)));
   }
   private query(file?: SemanticDocument): ProgramQuery {
     this.ensureActive();
@@ -598,38 +783,82 @@ export class Ts7SessionProgram {
       this.sources.set(requested, source);
       return source;
     }
-    const retained = this.session.cache.get(path, this.snapshot.id, this.project.id);
-    let source = retained;
-    if (source === undefined) {
-      let bytes: Uint8Array;
-      if (this.session.supportsVo1Requests() && typeof file === "string") {
-        const frame = encodeVo1GetSourceFileRequest(file);
-        if (this.session.hasConfirmedVo1Requests()) {
-          bytes = this.session.binaryRaw("getSourceFile", frame);
-        } else {
-          try {
-            bytes = this.session.binaryRaw("getSourceFile", frame);
-            this.session.confirmVo1Requests();
-          } catch {
-            this.session.disableVo1Requests();
-            this.snapshot.semantic.disableVo1();
-            bytes = this.session.binary("getSourceFile", JSON.stringify(this.query(file)));
+    const residentCache = this.session.getResidentAstCache();
+    const fileDigests = this.session.getFileDigests();
+    const digest =
+      residentCache !== undefined && fileDigests !== undefined
+        ? (fileDigests.get(path) ?? fileDigests.get(requested))
+        : undefined;
+    let source: SourceFile | undefined;
+    if (residentCache !== undefined && digest !== undefined && digest !== "") {
+      const optsKey = this.getParseOptionsKey();
+      const cached = residentCache.get(path, optsKey, digest);
+      if (cached !== undefined) {
+        if (!this.residentValidated && cached.file.wire.sourceFileId !== "") {
+          // Verify once per borrowed session that the host's Go TS7 ParseCache
+          // preserved Protocol-10 sourceFileId for unchanged files.
+          const probeBytes = this.fetchSourceFileBytes(file);
+          this.residentValidated = true;
+          if (probeBytes.length === 0) {
+            residentCache.invalidateOptions(optsKey);
+          } else {
+            const ownedProbe = new Uint8Array(probeBytes.length);
+            ownedProbe.set(probeBytes);
+            const probeAst = new AstFile(ownedProbe, undefined, { writeTargets: true });
+            if (
+              probeAst.wire.sourceFileId === cached.file.wire.sourceFileId &&
+              probeAst.wire.contentHash === cached.file.wire.contentHash &&
+              probeAst.wire.parseOptionsKey === cached.file.wire.parseOptionsKey
+            ) {
+              probeAst.dispose();
+              source = cached;
+              this.pinResident(residentCache, source);
+            } else {
+              residentCache.invalidateOptions(optsKey);
+              this.session.timing.fetched(Math.max(0, probeAst.wire.nodeCount - 2));
+              source = probeAst.sourceFile;
+              residentCache.set(path, optsKey, digest, source, ownedProbe.byteLength);
+              this.pinResident(residentCache, source);
+            }
           }
+        } else {
+          source = cached;
+          this.pinResident(residentCache, source);
         }
       } else {
-        bytes = this.session.binary("getSourceFile", JSON.stringify(this.query(file)));
+        const bytes = this.fetchSourceFileBytes(file);
+        if (bytes.length !== 0) {
+          // Copy wire bytes into an owned Uint8Array so resident AstFiles never
+          // retain a host-pinned zero-copy view buffer across calls, and omit
+          // the per-session timing closure so AstFile holds zero session roots.
+          const owned = new Uint8Array(bytes.length);
+          owned.set(bytes);
+          const ast = new AstFile(owned, undefined, { writeTargets: true });
+          this.session.timing.fetched(Math.max(0, ast.wire.nodeCount - 2));
+          source = ast.sourceFile;
+          residentCache.set(path, optsKey, digest, source, owned.byteLength);
+          this.pinResident(residentCache, source);
+        }
       }
-      if (bytes.length !== 0) {
-        const timing = this.session.timing;
-        const ast = new AstFile(
-          bytes,
-          () => {
-            timing.materialized();
-          },
-          { writeTargets: true },
-        );
-        this.session.timing.fetched(Math.max(0, ast.wire.nodeCount - 2));
-        source = this.session.cache.set(path, ast.sourceFile, this.snapshot.id, this.project.id);
+    } else {
+      const retained = this.session.cache.get(path, this.snapshot.id, this.project.id);
+      source = retained;
+      if (source === undefined) {
+        const bytes = this.fetchSourceFileBytes(file);
+        if (bytes.length !== 0) {
+          const timing = this.session.timing;
+          const ast = new AstFile(
+            bytes,
+            timing.enabled
+              ? () => {
+                  timing.materialized();
+                }
+              : undefined,
+            { writeTargets: true },
+          );
+          this.session.timing.fetched(Math.max(0, ast.wire.nodeCount - 2));
+          source = this.session.cache.set(path, ast.sourceFile, this.snapshot.id, this.project.id);
+        }
       }
     }
     // Both successful and missing answers belong to this immutable project
@@ -640,7 +869,13 @@ export class Ts7SessionProgram {
     return source;
   }
   getSourceFileNames(): string[] {
-    return this.session.request<string[] | null>("getSourceFileNames", this.query()) ?? [];
+    const names = this.session.request<string[] | null>("getSourceFileNames", this.query()) ?? [];
+    if (this.session.getResidentAstCache() !== undefined) {
+      const active = new Set<string>();
+      for (const name of names) active.add(this.snapshot.paths.canonical(name));
+      this.knownSourceFileNames = active;
+    }
+    return names;
   }
   getSourceFileMetadata(file: string): Ts7SourceMetadata | undefined {
     return this.getSourceFileMetadataByPath(this.snapshot.paths.canonical(file));
@@ -729,9 +964,22 @@ export class Ts7SessionProgram {
   }
   dispose(): void {
     this.disposed = true;
+    const residentCache = this.session.getResidentAstCache();
+    if (residentCache !== undefined) {
+      for (const sf of this.pinnedResident) residentCache.unpin(sf);
+      this.pinnedResident.clear();
+      if (this.knownSourceFileNames !== null) {
+        residentCache.pruneAbsent(this.getParseOptionsKey(), this.knownSourceFileNames);
+        this.knownSourceFileNames = null;
+      }
+    }
     if (this.session.isBorrowed() || this.session.isClosing()) {
+      const disposedFiles = new Set<SourceFile>();
       for (const sf of this.sources.values()) {
-        if (sf !== undefined) sf.file.dispose();
+        if (sf === undefined || disposedFiles.has(sf)) continue;
+        disposedFiles.add(sf);
+        if (residentCache !== undefined && residentCache.hasSourceFile(sf)) continue;
+        sf.file.dispose();
       }
     }
     this.sources.clear();

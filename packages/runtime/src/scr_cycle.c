@@ -155,6 +155,9 @@
  * the garbage floating by its next pass stays below an eighth of the heap
  * once widened, inside the quarter the base fraction allows.
  */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1 /* dladdr */
+#endif
 #include "scr_runtime.h"
 
 #ifndef SCR_WORKERS /* worker executables keep it in scr_thread_hot */
@@ -170,6 +173,9 @@ void scr_weak_dispose(void *object) {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if (defined(__APPLE__) || defined(__linux__)) && !defined(__wasm__)
+#include <dlfcn.h>
+#endif
 
 /* Every heap object's first member is `size_t rc`; the collector works on
  * its count (SCR_RC_COUNT), and tests it without a frozen record's bit
@@ -1805,8 +1811,19 @@ static void scr_sb_visit(void *child, void *ctx) {
   if (scr_cyc_color(scr_cyc_hdr(child)) != SCR_CYC_BLACK)
     scr_scan_black(child, (uintptr_t)ctx);
 }
+static SCR_TL size_t *scr_cyc_hist_survived = NULL;
+static SCR_TL size_t *scr_cyc_hist_roots = NULL;
+static SCR_TL uint32_t scr_cyc_hist_cap = 0;
+static SCR_TL size_t scr_cyc_hist_cands = 0;
+static SCR_TL size_t scr_cyc_hist_walked = 0;
+static SCR_TL size_t scr_cyc_hist_root_blockers = 0;
+
 static void scr_scan_black(void *obj, uintptr_t depth) {
   ScrCycHdr *h = scr_cyc_hdr(obj);
+  if (__builtin_expect(scr_cyc_hist_survived != NULL, 0)) {
+    uint32_t tid = h->id;
+    if (tid < scr_cyc_hist_cap) scr_cyc_hist_survived[tid]++;
+  }
   scr_cyc_set_color(h, SCR_CYC_BLACK);
   /* Drop markGray's component number: a survivor leaves the pass unbuffered
    * unless it is a candidate that a limited pass did not take, and one
@@ -1826,6 +1843,11 @@ static void scr_scan_black(void *obj, uintptr_t depth) {
   SCR_CYC_CHILDREN(obj, type, sb, scr_sb_visit, depth + 1);
 }
 static void scr_restore_from(void *root) {
+  if (__builtin_expect(scr_cyc_hist_roots != NULL, 0)) {
+    uint32_t tid = scr_cyc_hdr(root)->id;
+    if (tid < scr_cyc_hist_cap) scr_cyc_hist_roots[tid]++;
+    scr_cyc_hist_root_blockers++;
+  }
   scr_scan_black(root, 0);
   while (scr_restore_pending.n) {
     void *obj = scr_restore_pending.v[--scr_restore_pending.n];
@@ -2479,11 +2501,20 @@ static SCR_CYC_COMPACT void scr_cyc_doom_components(void) {
 SCR_TL void (*scr_cyc_pass_hook)(void) = NULL;
 SCR_TL size_t (*scr_cyc_weak_sweep_hook)(void) = NULL;
 SCR_TL void (*scr_cyc_weak_stats_hook)(size_t *weak_used, size_t *rec_src, size_t *rec_lnk) = NULL;
+SCR_TL size_t (*scr_cyc_phase_drain_hook)(void) = NULL;
+SCR_TL void (*scr_cyc_rec_hist_hook)(size_t dyn_pool_drained) = NULL;
 
 static size_t scr_cyc_pass(unsigned gen_limit, bool routed) {
   if (scr_collecting) return 0;
   if (scr_cyc_pass_hook) scr_cyc_pass_hook();
   if (!routed) scr_cyc_route_bypassed();
+  if (__builtin_expect(scr_cyc_hist_survived != NULL && gen_limit == SCR_CYC_OLD && !routed, 0)) {
+    memset(scr_cyc_hist_survived, 0, (size_t)scr_cyc_hist_cap * sizeof *scr_cyc_hist_survived);
+    memset(scr_cyc_hist_roots, 0, (size_t)scr_cyc_hist_cap * sizeof *scr_cyc_hist_roots);
+    scr_cyc_hist_cands = 0;
+    scr_cyc_hist_walked = 0;
+    scr_cyc_hist_root_blockers = 0;
+  }
   scr_collecting = true;
   scr_cyc_window_update();
   scr_gen_limit = gen_limit;
@@ -2551,6 +2582,9 @@ static size_t scr_cyc_pass(unsigned gen_limit, bool routed) {
   scr_white.n = 0;
   scr_gray_referenced = 0;
   scr_live_ranges.n = 0;
+  if (__builtin_expect(scr_cyc_hist_survived != NULL && gen_limit == SCR_CYC_OLD && !routed, 0)) {
+    scr_cyc_hist_cands = scr_cands.n;
+  }
   /* Components. Each candidate that no earlier walk reached starts a walk
    * of its own, and the objects that walk grays first form its component.
    * A component whose objects all end the walk at count zero is garbage:
@@ -2594,6 +2628,9 @@ static size_t scr_cyc_pass(unsigned gen_limit, bool routed) {
     }
   }
   scr_cyc_note_used(&scr_white);
+  if (__builtin_expect(scr_cyc_hist_survived != NULL && gen_limit == SCR_CYC_OLD && !routed, 0)) {
+    scr_cyc_hist_walked = scr_white.n;
+  }
   /* Nothing externally referenced at all: every gray object is garbage,
    * including components that looked referenced only because a later
    * component held them. settle dooms the recorded set. */
@@ -2776,24 +2813,139 @@ void scr_collect_cycles(void) {
  * fraction. The freed memory then goes back to the system (scr_heap_trim):
  * the next phase allocates other sizes than the dead data held, so it would
  * reuse little of it and grow its resident memory on top. */
+#if !(defined(__wasm__) && !defined(__wasi__))
+static const char *scr_cyc_sym_name(uintptr_t addr) {
+#if (defined(__APPLE__) || defined(__linux__)) && !defined(__wasm__)
+  if (addr != 0) {
+    Dl_info info;
+    if (dladdr((const void *)addr, &info) && info.dli_sname && info.dli_sname[0])
+      return info.dli_sname;
+  }
+#else
+  (void)addr;
+#endif
+  return "?";
+}
+
+static void scr_cyc_hist_print(size_t dyn_pool_drained) {
+  uint32_t cap = scr_cyc_hist_cap;
+  fprintf(stderr,
+          "scr_cyc: hist live=%zu cands=%zu walked=%zu root_blockers=%zu dyn_pool=%zu\n",
+          scr_cyc_live, scr_cyc_hist_cands, scr_cyc_hist_walked,
+          scr_cyc_hist_root_blockers, dyn_pool_drained);
+  /* Top-15 surviving type IDs. */
+  uint32_t top_surv[15];
+  size_t n_surv = 0;
+  for (size_t rank = 0; rank < 15; rank++) {
+    uint32_t best = 0;
+    size_t best_count = 0;
+    for (uint32_t id = 1; id < cap; id++) {
+      size_t c = scr_cyc_hist_survived[id];
+      if (c <= best_count) continue;
+      bool seen = false;
+      for (size_t k = 0; k < n_surv; k++) {
+        if (top_surv[k] == id) { seen = true; break; }
+      }
+      if (!seen) { best = id; best_count = c; }
+    }
+    if (best_count == 0) break;
+    top_surv[n_surv++] = best;
+    ScrCycHdr tmp_hdr = {0};
+    tmp_hdr.id = (uint16_t)best;
+    const ScrCycType *t = scr_cyc_type(&tmp_hdr);
+    fprintf(stderr, "  surv[%2zu] id=%u count=%zu roots=%zu free=%s trace=%s\n",
+            rank + 1, best, best_count, scr_cyc_hist_roots[best],
+            scr_cyc_sym_name((uintptr_t)t->free_fn),
+            scr_cyc_sym_name((uintptr_t)t->trace));
+  }
+  /* Top-10 root-blocker type IDs. */
+  uint32_t top_root[10];
+  size_t n_root = 0;
+  for (size_t rank = 0; rank < 10; rank++) {
+    uint32_t best = 0;
+    size_t best_count = 0;
+    for (uint32_t id = 1; id < cap; id++) {
+      size_t c = scr_cyc_hist_roots[id];
+      if (c <= best_count) continue;
+      bool seen = false;
+      for (size_t k = 0; k < n_root; k++) {
+        if (top_root[k] == id) { seen = true; break; }
+      }
+      if (!seen) { best = id; best_count = c; }
+    }
+    if (best_count == 0) break;
+    top_root[n_root++] = best;
+    ScrCycHdr tmp_hdr = {0};
+    tmp_hdr.id = (uint16_t)best;
+    const ScrCycType *t = scr_cyc_type(&tmp_hdr);
+    fprintf(stderr, "  root[%2zu] id=%u roots=%zu surv=%zu free=%s trace=%s\n",
+            rank + 1, best, best_count, scr_cyc_hist_survived[best],
+            scr_cyc_sym_name((uintptr_t)t->free_fn),
+            scr_cyc_sym_name((uintptr_t)t->trace));
+  }
+  if (scr_cyc_rec_hist_hook) scr_cyc_rec_hist_hook(dyn_pool_drained);
+}
+#endif
+
 void scr_collect_cycles_phase(void) {
   size_t cyc_freed = 0;
   size_t weak_reclaimed = 0;
+#if !(defined(__wasm__) && !defined(__wasi__))
+  static int scr_cyc_hist_env = -1;
+  int hist_enabled = __atomic_load_n(&scr_cyc_hist_env, __ATOMIC_RELAXED);
+  if (__builtin_expect(hist_enabled < 0, 0)) {
+    const char *env = scr_getenv("SCR_CYC_HIST");
+    hist_enabled = (env && env[0] == '1') ? 1 : 0;
+    __atomic_store_n(&scr_cyc_hist_env, hist_enabled, __ATOMIC_RELAXED);
+  }
+  bool hist_active = false;
+  if (__builtin_expect(hist_enabled == 1 && !scr_collecting, 0)) {
+    uint32_t ntypes = __atomic_load_n(&scr_cyc_ntypes, __ATOMIC_ACQUIRE);
+    if (ntypes > SCR_CYC_MAX_TYPES) ntypes = SCR_CYC_MAX_TYPES;
+    if (ntypes > 1) {
+      size_t *surv = calloc(ntypes, sizeof *surv);
+      size_t *roots = calloc(ntypes, sizeof *roots);
+      if (surv && roots) {
+        scr_cyc_hist_survived = surv;
+        scr_cyc_hist_roots = roots;
+        scr_cyc_hist_cap = ntypes;
+        scr_cyc_hist_cands = 0;
+        scr_cyc_hist_walked = 0;
+        scr_cyc_hist_root_blockers = 0;
+        hist_active = true;
+      } else {
+        free(surv);
+        free(roots);
+      }
+    }
+  }
+#endif
   scr_collect_cycles_stats(&cyc_freed, &weak_reclaimed);
+  size_t dyn_pool_drained = scr_cyc_phase_drain_hook ? scr_cyc_phase_drain_hook() : 0;
   for (unsigned gen = SCR_CYC_MATURE; gen < SCR_CYC_NGENS; gen++) {
     scr_cyc_growth_shift[gen] = 0;
     scr_cyc_growth_streak[gen] = 0;
   }
   scr_cyc_death_shift = 0;
 #if !(defined(__wasm__) && !defined(__wasi__))
+  if (__builtin_expect(hist_active, 0)) {
+    scr_cyc_hist_print(dyn_pool_drained);
+    free(scr_cyc_hist_survived);
+    free(scr_cyc_hist_roots);
+    scr_cyc_hist_survived = NULL;
+    scr_cyc_hist_roots = NULL;
+    scr_cyc_hist_cap = 0;
+  }
   const char *stats = scr_getenv("SCR_SA_STATS");
   if (stats && stats[0] == '1') {
     size_t weak_used = 0, rec_src = 0, rec_lnk = 0;
     if (scr_cyc_weak_stats_hook) scr_cyc_weak_stats_hook(&weak_used, &rec_src, &rec_lnk);
     fprintf(stderr,
-            "scr_cyc: phase live=%zu cyc_freed=%zu weak_used=%zu weak_reclaimed=%zu rec_src=%zu rec_lnk=%zu\n",
-            scr_cyc_live, cyc_freed, weak_used, weak_reclaimed, rec_src, rec_lnk);
+            "scr_cyc: phase live=%zu cyc_freed=%zu weak_used=%zu weak_reclaimed=%zu rec_src=%zu rec_lnk=%zu dyn_pool=%zu\n",
+            scr_cyc_live, cyc_freed, weak_used, weak_reclaimed, rec_src, rec_lnk, dyn_pool_drained);
   }
+#else
+  (void)dyn_pool_drained;
 #endif
   scr_heap_trim();
 }

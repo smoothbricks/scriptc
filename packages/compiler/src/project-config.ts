@@ -610,6 +610,13 @@ let cachedManifest: string | null = null;
 let cachedText: string | null = null;
 let cachedConfig: ProjectConfig | null = null;
 
+/** Drops the cached package.json ProjectConfig between sessions. */
+export function clearProjectConfigCache(): void {
+  cachedManifest = null;
+  cachedText = null;
+  cachedConfig = null;
+}
+
 /** The configuration of the entry's nearest package.json (the first one
  * found walking up from the entry's directory, readable or not). */
 export function readProjectConfig(entryPath: string): ProjectConfig {

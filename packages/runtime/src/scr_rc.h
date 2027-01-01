@@ -1028,6 +1028,15 @@ extern SCR_TL size_t (*scr_cyc_weak_sweep_hook)(void);
  * counts. NULL until scr_json.c installs it, keeping zero unresolved symbols
  * in builds that do not link scr_json.c. */
 extern SCR_TL void (*scr_cyc_weak_stats_hook)(size_t *weak_used, size_t *rec_src, size_t *rec_lnk);
+/* Optional drain hook called during scr_collect_cycles_phase() before
+ * scr_heap_trim() so thread-local ScrDyn free pools release all cached
+ * blocks and backing buffers back to scr_mem_free (and decrement
+ * scr_cyc_live). Returns the number of pooled blocks drained. */
+extern SCR_TL size_t (*scr_cyc_phase_drain_hook)(void);
+/* Optional diagnostic hook called during scr_collect_cycles_phase() when
+ * SCR_CYC_HIST=1 to report ScrDyn free-pool and scr_record_links/sources
+ * histograms. */
+extern SCR_TL void (*scr_cyc_rec_hist_hook)(size_t dyn_pool_drained);
 
 /* Full sweep: trial-deletion passes over EVERY generation, to a fixpoint.
  * This is the exit / session-reset entry point (the RC audit runs straight

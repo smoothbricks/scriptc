@@ -839,4 +839,6 @@ export const FETCH_DISPATCHER_HOOK = "scriptcFetchDispatcherHook";
 export function clearPackageShimCaches(): void {
   installedCache.clear();
   bundledForwarders.clear();
+  unloadedPackages = new Set();
+  shapelessPackages = new Set();
 }

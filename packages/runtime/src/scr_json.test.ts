@@ -71,6 +71,17 @@ test.each([false, true])(
         expect(result.stdout).toBe("checked storage and weak metadata lifetime checks passed\n");
         expect(result.stderr).toBe("");
       }
+      const hist = await exec(binary, [], {
+        env: {
+          ...process.env,
+          SCR_CYC_HIST: "1",
+          ASAN_OPTIONS: `detect_leaks=${process.platform === "linux" ? "1" : "0"}:halt_on_error=1`,
+          UBSAN_OPTIONS: "halt_on_error=1",
+        },
+      });
+      expect(hist.stdout).toBe("checked storage and weak metadata lifetime checks passed\n");
+      expect(hist.stderr).toContain("scr_cyc: hist live=");
+      expect(hist.stderr).toContain("scr_cyc: rec_hist dyn_pool_drained=");
     } finally {
       await rm(scratch, { recursive: true, force: true });
     }

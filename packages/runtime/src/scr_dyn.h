@@ -1918,6 +1918,11 @@ bool scr_record_reflects_static(const void *rec, bool may_link);
  * pair, 0 when it has no link, and scr_record_link_source its source
  * (borrowed). */
 void scr_record_link(void *copy, void *source, void (*release)(void *), uint32_t pair);
+void scr_record_link_traced(void *copy, void *source, void (*release)(void *), uint32_t pair);
+void scr_record_link_trace(void *copy, ScrTraceVisit visit, void *ctx);
+void scr_record_link_gc_unlink(void *copy);
+void scr_record_source_trace(void *rec, ScrTraceVisit visit, void *ctx);
+void scr_record_source_gc_unlink(void *rec);
 /* `dst`, a record of `src`'s shape, keeps src's kept source too. */
 void scr_record_source_share(void *dst, const void *src);
 uint32_t scr_record_link_pair(const void *copy);

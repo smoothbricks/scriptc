@@ -28,6 +28,7 @@ import type { Ts7FileSystem } from "./rpc-filesystem.js";
 import type { Diagnostic, SourceFileMetadata } from "./semantic-types.js";
 import type { SourceFile } from "./ast-types.js";
 import {
+  Ts7ResidentAstCache,
   Ts7Session,
   type QueryTransport,
   type Ts7BorrowedQuery,
@@ -469,6 +470,8 @@ export interface BorrowTs7ProgramOptions {
    * so incremental unit reuse can hash declaration files without fetching
    * their ASTs over RPC. */
   readonly fileDigests?: ReadonlyMap<string, string>;
+  /** Optional bounded resident AstFile cache shared across borrowed sessions. */
+  readonly residentAstCache?: Ts7ResidentAstCache;
 }
 
 /** Read the caller's exact Program and Checker without opening a project or owning its lease. */
@@ -478,7 +481,13 @@ export function borrowTs7Program(
   transport: QueryTransport | Ts7BorrowedQuery,
   options?: BorrowTs7ProgramOptions,
 ): Ts7Program {
-  const session = new Ts7Session(transport, { borrowed: true });
+  const session = new Ts7Session(transport, {
+    borrowed: true,
+    ...(options?.fileDigests !== undefined ? { fileDigests: options.fileDigests } : {}),
+    ...(options?.residentAstCache !== undefined
+      ? { residentAstCache: options.residentAstCache }
+      : {}),
+  });
   try {
     const snapshot = session.borrowSnapshot(snapshotId, metadata);
     const project = snapshot.getProject(metadata.configFileName);

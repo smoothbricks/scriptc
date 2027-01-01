@@ -95,6 +95,7 @@ export function computeTraced(
   precomputed?: CycleMutability,
   prototypeShapes?: ReadonlySet<string>,
   forcedArrayKinds?: ReadonlySet<number>,
+  recordViewTargets?: ReadonlySet<string>,
 ): { shapes: Set<string>; unions: Set<string> } {
   const { shapes, unions } = analyzeCycles(
     mod,
@@ -104,6 +105,7 @@ export function computeTraced(
     true,
     prototypeShapes,
     forcedArrayKinds,
+    recordViewTargets,
   );
   return { shapes, unions };
 }
@@ -134,10 +136,19 @@ export function computeCyclic(
   precomputed?: CycleMutability,
   prototypeShapes?: ReadonlySet<string>,
   forcedArrayKinds?: ReadonlySet<number>,
+  recordViewTargets?: ReadonlySet<string>,
 ): ReadonlySet<string> | null {
   if (mod.weakKeys === undefined) return null;
-  return analyzeCycles(mod, false, stores, precomputed, false, prototypeShapes, forcedArrayKinds)
-    .cyclic;
+  return analyzeCycles(
+    mod,
+    false,
+    stores,
+    precomputed,
+    false,
+    prototypeShapes,
+    forcedArrayKinds,
+    recordViewTargets,
+  ).cyclic;
 }
 
 /** Values that can reference any object. */
@@ -236,6 +247,9 @@ function analyzeCycles(
    * header and keeps a protected prototype, so a shape that holds one can
    * reach anything through it. */
   forcedArrayKinds?: ReadonlySet<number>,
+  /** Record view target shapes whose runtime entry holds a checked-dynamic
+   * capsule (scr_record_sources). */
+  recordViewTargets?: ReadonlySet<string>,
 ): {
   shapes: Set<string>;
   /** The shapes that are traced themselves, before a hierarchy shares the
@@ -527,6 +541,35 @@ function analyzeCycles(
           { kind: "dyn" },
           true,
           labels ? { kind: "field", field: "<prototype>", mutable: true } : null,
+        );
+    }
+  // A narrowed record copy linked to its source (scr_record_link) holds a
+  // counted reference to the source in the runtime's record-link table,
+  // released when the copy is freed. Model that hidden edge as mutable from
+  // copy (`link.to`) to source (`link.from`) so a copy whose source is cyclic
+  // or reaches it is always cycle-headered and cyclic (never acyclic or
+  // weak-only), and containers holding the copy trace into it.
+  for (const link of mod.recordLinks ?? []) {
+    const copy = shapes.get(`record:${link.to}`);
+    if (copy !== undefined)
+      addType(
+        copy,
+        { kind: "record", shapeId: link.from },
+        true,
+        labels ? { kind: "field", field: "<record-link>", mutable: true } : null,
+      );
+  }
+  // When a caller provides record-view targets, mark them intrinsic (DYN) so
+  // record views trace their `entry.capsule`.
+  if (recordViewTargets !== undefined)
+    for (const shapeId of recordViewTargets) {
+      const n = shapes.get(`record:${shapeId}`);
+      if (n !== undefined)
+        addType(
+          n,
+          DYN,
+          true,
+          labels ? { kind: "field", field: "<record-view>", mutable: true } : null,
         );
     }
 

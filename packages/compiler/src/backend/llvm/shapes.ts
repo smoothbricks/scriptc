@@ -2929,12 +2929,16 @@ export function emitRecordShapes(
         refMembers.map((m) => m.type),
         directTargets,
       );
+    const hasRecordLink = host.recordLinks?.some((link) => link.to === shape.id) === true;
     // Closed layouts can carry a kept record source (record-sources.ts), and
     // so can the record a partial view views, also one without fields (an
-    // empty literal asserted to a wider type): the properties its views add
-    // are kept by its address, and must go when it is freed.
+    // empty literal asserted to a wider type), as well as narrowed record-link
+    // targets: their side-table entries are keyed by address and must go when
+    // the record is freed.
     const observers =
-      recordMayKeepSource(shape) || host.recordViews?.partialSources.has(shape.id) === true
+      recordMayKeepSource(shape) ||
+      hasRecordLink ||
+      host.recordViews?.partialSources.has(shape.id) === true
         ? "weak-or-source"
         : "weak";
     // A segmented teardown loads its fields, releases its own block, and
@@ -3274,7 +3278,12 @@ export function emitRecordShapes(
       const untracedRefMembers = weakOnly
         ? refMembers
         : refMembers.filter((m) => traceAdapter(host, m.type) === null);
-      if (weakOnly && tracedMembers.length > 0)
+      const hasTraceEdges =
+        tracedMembers.length > 0 ||
+        proto >= 0 ||
+        hasRecordLink ||
+        observers === "weak-or-source";
+      if (weakOnly && hasTraceEdges)
         host.weakOnly!.trace(cycType, `@${mangleRecordTrace(shape.id)}`);
       const tr: string[] = [
         `define internal void @${mangleRecordTrace(shape.id)}(ptr %o, ptr %visit, ptr %ctx) ${FN_ATTRS} {`,
@@ -3288,6 +3297,14 @@ export function emitRecordShapes(
       // no trace, so its gcFree releases the slot (below).
       if (proto >= 0)
         tr.push(...traceFieldVisitLines(struct, proto, tracedMembers.length, "[Prototype]"));
+      if (hasRecordLink) {
+        host.declare(`declare void @scr_record_link_trace(ptr, ptr, ptr)`);
+        tr.push(`  call void @scr_record_link_trace(ptr %o, ptr %visit, ptr %ctx)`);
+      }
+      if (observers === "weak-or-source") {
+        host.declare(`declare void @scr_record_source_trace(ptr, ptr, ptr)`);
+        tr.push(`  call void @scr_record_source_trace(ptr %o, ptr %visit, ptr %ctx)`);
+      }
       tr.push(`  ret void`, `}`, ``);
       defs.push(...tr);
 
@@ -3325,6 +3342,22 @@ export function emitRecordShapes(
           `  %gpv = load ptr, ptr %gfp`,
           `  call void ${releaseSym(host, DYN)}(ptr %gpv) ; [Prototype] (acyclic)`,
         );
+      // Complement contract for side-table edges: non-weak-only traced shapes
+      // traced their record-link / record-source entries above, so gcFree must
+      // unlink them BEFORE emitObjectFree's dispose observers run (without
+      // double-releasing traced targets, while still releasing untraced link
+      // sources). Weak-only shapes keep trace = scr_cyc_no_children, so
+      // emitObjectFree's dispose observers release their entries normally.
+      if (!weakOnly) {
+        if (hasRecordLink) {
+          host.declare(`declare void @scr_record_link_gc_unlink(ptr)`);
+          gf.push(`  call void @scr_record_link_gc_unlink(ptr %o)`);
+        }
+        if (observers === "weak-or-source") {
+          host.declare(`declare void @scr_record_source_gc_unlink(ptr)`);
+          gf.push(`  call void @scr_record_source_gc_unlink(ptr %o)`);
+        }
+      }
       gf.push(...emitObjectFree(host, true, observers, null, sizeOf), `  ret void`, `}`, ``);
       defs.push(...gf);
     }

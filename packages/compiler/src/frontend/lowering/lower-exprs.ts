@@ -375,8 +375,20 @@ export function openLoweringBudget(node: ts.Node): boolean {
 }
 
 export function closeLoweringBudget(): void {
-  if (--loweringBudgetDepth === 0 && lowerExprAttempts > lowerExprAttemptsPeak)
-    lowerExprAttemptsPeak = lowerExprAttempts;
+  if (--loweringBudgetDepth === 0) {
+    loweringBudgetRoot = null;
+    if (lowerExprAttempts > lowerExprAttemptsPeak) lowerExprAttemptsPeak = lowerExprAttempts;
+  }
+}
+
+/** Releases any module-level lowering budget root between frontend phases. */
+export function resetLoweringBudget(): void {
+  loweringBudgetDepth = 0;
+  loweringBudgetRoot = null;
+  lowerExprAttempts = 0;
+  lowerExprAttemptLimit = lowerExprAttemptsFloor;
+  lowerExprAttemptLimitSized = false;
+  lowerExprAttemptsSpent = false;
 }
 
 let lowerExprAttemptsPeak = 0;

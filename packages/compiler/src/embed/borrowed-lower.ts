@@ -40,7 +40,11 @@ import { clearBundledCjsCaches } from "../frontend/npm-static-bundled-cjs.js";
 import { clearTscCodeCaches } from "../frontend/tsc-codes.js";
 import { clearProvenanceRegistry } from "../frontend/provenance-registry.js";
 import { clearWorkspaceRegistryCaches } from "../frontend/workspace-registry.js";
-import { configurePackageShims } from "../frontend/package-shims.js";
+import { clearPackageShimCaches, configurePackageShims } from "../frontend/package-shims.js";
+import { clearTypeMapperCaches } from "../frontend/type-mapper.js";
+import { resetLoweringBudget } from "../frontend/lowering/lower-exprs.js";
+import { clearProjectConfigCache } from "../project-config.js";
+import { Ts7ResidentAstCache } from "../frontend/ts7/session.js";
 import { clearTypePatchesLayer, configureTypePatches } from "../frontend/type-patches/layer.js";
 import { resetDeclBoundaryOrigins } from "../frontend/decl-projection.js";
 import { resetDeclOriginVersions } from "../frontend/lowering/decl-origin.js";
@@ -154,6 +158,17 @@ function ensureEmbedDisposedHook(): void {
     resetEmbedFrontendCaches();
     scriptcEmbedCollectCycles();
   });
+}
+
+/** Bounded resident AstFile cache shared across borrowed embed builds. Holds
+ * only immutable AstFile instances (zero references to Ts7Session,
+ * CheckerFacade, or Lowerer) keyed by (canonicalPath, parseOptionsKey) and
+ * validated against host-supplied fileDigests + Protocol-10 sourceFileId. */
+const residentAstCache = new Ts7ResidentAstCache();
+
+/** Evicts and disposes every AstFile held in the embed resident AST cache. */
+export function clearResidentAstCache(): void {
+  residentAstCache.clear();
 }
 
 /** Where a request keeps lowered units between calls: a directory, by its
@@ -1269,7 +1284,7 @@ function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) =
   const program = borrowTs7Program(req.snapshotId, req.project, query, {
     skipGlobalDiagnostics: req.skipGlobalDiagnostics === true,
     skipSemanticDiagnostics: req.skipSemanticDiagnostics === true,
-    ...(fileDigests !== undefined ? { fileDigests } : {}),
+    ...(fileDigests !== undefined ? { fileDigests, residentAstCache } : {}),
   });
   const services = new FrontendServices(() => {
     throw new Error("borrowed lowering does not spawn a ts7 parser");
@@ -1745,6 +1760,11 @@ export function scriptcEmbedCopyIrAt(dst: Uint8Array, offset: Int32, cap: Int32)
  * frontend is disposed (Trim 1) and before `emitEmbedLowered` allocates, while
  * keeping IR-level caches (e.g. `node-index`) intact for emission. */
 export function resetEmbedFrontendCaches(): void {
+  clearTypeMapperCaches();
+  resetLoweringBudget();
+  setStdlibModuleRedirects(null);
+  clearProjectConfigCache();
+  clearPackageShimCaches();
   resetIslandSubclasses();
   resetTypedRetryFirstAttempts();
   clearResolveCaches();
