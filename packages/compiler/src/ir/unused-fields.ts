@@ -507,22 +507,84 @@ function pruneTypes(
       queue.push(type);
     }
   };
+  const notedMetadataRecords = new Set<string>();
+  const notedMetadataUnions = new Set<string>();
+  const noteRecordId = (id: string): void => {
+    if (recordsById.has(id) && !notedMetadataRecords.has(id)) {
+      notedMetadataRecords.add(id);
+      note({ kind: "record", shapeId: id });
+    }
+  };
+  const noteUnionId = (id: string): void => {
+    if (unionsById.has(id) && !notedMetadataUnions.has(id)) {
+      notedMetadataUnions.add(id);
+      note({ kind: "union", unionId: id });
+    }
+  };
+  const isTypeKeyDelim = (code: number): boolean =>
+    code === 60 /* < */ ||
+    code === 62 /* > */ ||
+    code === 44 /* , */ ||
+    code === 40 /* ( */ ||
+    code === 41 /* ) */ ||
+    code === 61 /* = */ ||
+    code === 0 /* \0 */;
+  const scanTypeKey = (text: string): void => {
+    noteRecordId(text);
+    noteUnionId(text);
+    let pos = 0;
+    while (pos < text.length) {
+      const recIdx = text.indexOf("record:", pos);
+      const uniIdx = text.indexOf("union:", pos);
+      let isRec = false;
+      let start = -1;
+      if (recIdx !== -1 && (uniIdx === -1 || recIdx < uniIdx)) {
+        isRec = true;
+        start = recIdx + 7;
+      } else if (uniIdx !== -1) {
+        start = uniIdx + 6;
+      } else {
+        break;
+      }
+      let end = start;
+      while (end < text.length && !isTypeKeyDelim(text.charCodeAt(end))) end++;
+      if (end > start) {
+        const id = text.slice(start, end);
+        if (isRec) noteRecordId(id);
+        else noteUnionId(id);
+      }
+      pos = end;
+    }
+  };
   // A type the module's metadata retains survives pruning, so its own
   // dependencies must be traversed too; seeding happens before the fixed
   // point so a metadata-retained record's fields, union arms and index
   // value keep their definitions.
-  const contractText = [
-    mod.contracts === undefined ? "" : JSON.stringify(mod.contracts),
-    ...(mod.recordLinks ?? []).flatMap((link) => [link.from, link.to]),
-    ...(mod.recordSourcesFolded ?? []),
-    ...(mod.weakKeys ?? []),
-    ...(mod.foreignElementKeys ?? []),
-    ...(mod.freezableArrays ?? []),
-  ].join("\n");
-  for (const record of mod.records ?? [])
-    if (contractText.includes(record.id)) note({ kind: "record", shapeId: record.id });
-  for (const union of mod.unions ?? [])
-    if (contractText.includes(union.id)) note({ kind: "union", unionId: union.id });
+  const contracts = mod.contracts;
+  if (contracts !== undefined) {
+    for (const entry of contracts.uint64Fields ?? []) {
+      const nul = entry.indexOf("\0");
+      if (nul > 0) noteRecordId(entry.slice(0, nul));
+    }
+    for (const entry of contracts.int32Elements ?? []) {
+      if (entry.startsWith("s:")) {
+        const nul = entry.indexOf("\0", 2);
+        if (nul > 2) noteRecordId(entry.slice(2, nul));
+      }
+    }
+    for (const entry of contracts.acyclic ?? []) {
+      if (entry.startsWith("record:")) noteRecordId(entry.slice(7));
+      else if (entry.startsWith("union:")) noteUnionId(entry.slice(6));
+    }
+  }
+  for (const link of mod.recordLinks ?? []) {
+    noteRecordId(link.from);
+    noteRecordId(link.to);
+  }
+  for (const id of mod.recordSourcesFolded ?? []) noteRecordId(id);
+  for (const entry of mod.weakKeys ?? []) scanTypeKey(entry);
+  for (const entry of mod.foreignElementKeys ?? []) scanTypeKey(entry);
+  for (const entry of mod.freezableArrays ?? []) scanTypeKey(entry);
   // Every typed slot outside the record and union definitions themselves:
   // expressions (including temporaries that live only in a value position),
   // statements, locals, parameters, captures, globals and class metadata.
@@ -606,12 +668,8 @@ function pruneTypes(
         break;
     }
   }
-  const keepRecords = mod.records?.filter(
-    (record) => reachableRecords.has(record.id) || contractText.includes(record.id),
-  );
-  const keepUnions = mod.unions?.filter(
-    (union) => reachableUnions.has(union.id) || contractText.includes(union.id),
-  );
+  const keepRecords = mod.records?.filter((record) => reachableRecords.has(record.id));
+  const keepUnions = mod.unions?.filter((union) => reachableUnions.has(union.id));
   if (keepRecords === undefined || keepUnions === undefined) return mod;
   const recordsChanged = keepRecords.length !== mod.records?.length;
   const unionsChanged = keepUnions.length !== mod.unions?.length;

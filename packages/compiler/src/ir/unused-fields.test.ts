@@ -295,3 +295,46 @@ test("a metadata-retained type keeps its dependent definitions", () => {
   const out = dropUnusedClassFields(input);
   expect(out.records?.map((record) => record.id).sort()).toEqual(["r0", "r1"]);
 });
+
+test("metadata retention extracts exact record and union ids from contracts and nested typeKeys", () => {
+  const input: IrModule = {
+    ...mod(cls(["unused"]), [set("unused", num(1))]),
+    records: [
+      { id: "r_u64", fields: [{ name: "a", type: F64 }] },
+      { id: "r_i32", fields: [{ name: "b", type: F64 }] },
+      { id: "r_acyc", fields: [{ name: "c", type: F64 }] },
+      { id: "r_link_from", fields: [{ name: "d", type: F64 }] },
+      { id: "r_link_to", fields: [{ name: "e", type: F64 }] },
+      { id: "r_foreign", fields: [{ name: "f", type: F64 }] },
+      { id: "r_freezable", fields: [{ name: "g", type: F64 }] },
+      { id: "r_weak", fields: [{ name: "h", type: F64 }] },
+      { id: "r_dead", fields: [{ name: "z", type: F64 }] },
+    ],
+    unions: [
+      { id: "u_acyc", arms: [{ kind: "record", shapeId: "r_acyc" }] },
+      { id: "u_foreign", arms: [F64] },
+      { id: "u_dead", arms: [F64] },
+    ],
+    contracts: {
+      uint64Fields: ["r_u64\0a"],
+      int32Elements: ["s:r_i32\0b", "l:fn\0x"],
+      acyclic: ["record:r_acyc", "union:u_acyc", "object:%C"],
+    },
+    recordLinks: [{ pair: 1, from: "r_link_from", to: "r_link_to" }],
+    foreignElementKeys: ["map<string,array<record:r_foreign>>", "func(union:u_foreign)=>void"],
+    freezableArrays: ["array<record:r_freezable>"],
+    weakKeys: ["record:r_weak"],
+  };
+  const out = dropUnusedClassFields(input);
+  expect(out.records?.map((r) => r.id).sort()).toEqual([
+    "r_acyc",
+    "r_foreign",
+    "r_freezable",
+    "r_i32",
+    "r_link_from",
+    "r_link_to",
+    "r_u64",
+    "r_weak",
+  ]);
+  expect(out.unions?.map((u) => u.id).sort()).toEqual(["u_acyc", "u_foreign"]);
+});
