@@ -67,6 +67,30 @@ function isConsoleCtor(lowerer: Lowerer, callee: ts.Expression): boolean {
   );
 }
 
+/** Whether `sf` constructs a Console with `inspectOptions` or `colorMode`. */
+export function fileConstructsOptionConsole(lowerer: Lowerer, sf: ts.SourceFile): boolean {
+  if (!ts.sourceTextIncludes(sf, "inspectOptions") && !ts.sourceTextIncludes(sf, "colorMode"))
+    return false;
+  let found = false;
+  ts.walkPreorder(sf, (node) => {
+    if (!ts.isNewExpression(node) || !isConsoleCtor(lowerer, node.expression)) return undefined;
+    const first = node.arguments?.nodes[0];
+    if (first === undefined || !ts.isObjectLiteralExpression(first)) return undefined;
+    for (const prop of first.properties.nodes) {
+      // `inspectOptions: value` and the shorthand `inspectOptions`.
+      if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) continue;
+      const key = prop.name;
+      const text = ts.isIdentifier(key) || ts.isStringLiteral(key) ? key.text : null;
+      if (text === "inspectOptions" || text === "colorMode") {
+        found = true;
+        return "stop";
+      }
+    }
+    return undefined;
+  });
+  return found;
+}
+
 /** Whether any module constructs a Console with inspectOptions or
  * colorMode. Such a Console's methods format through the runtime's
  * option-aware entries wherever their call sites sit, so the answer is a
@@ -78,23 +102,10 @@ function programConstructsOptionConsole(lowerer: Lowerer): boolean {
   const modules = lowerer.moduleOrder.length > 0 ? lowerer.moduleOrder : [lowerer.entry];
   let found = false;
   for (const sf of modules) {
-    if (found) break;
-    ts.walkPreorder(sf, (node) => {
-      if (!ts.isNewExpression(node) || !isConsoleCtor(lowerer, node.expression)) return undefined;
-      const first = node.arguments?.nodes[0];
-      if (first === undefined || !ts.isObjectLiteralExpression(first)) return undefined;
-      for (const prop of first.properties.nodes) {
-        // `inspectOptions: value` and the shorthand `inspectOptions`.
-        if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) continue;
-        const key = prop.name;
-        const text = ts.isIdentifier(key) || ts.isStringLiteral(key) ? key.text : null;
-        if (text === "inspectOptions" || text === "colorMode") {
-          found = true;
-          return "stop";
-        }
-      }
-      return undefined;
-    });
+    if (fileConstructsOptionConsole(lowerer, sf)) {
+      found = true;
+      break;
+    }
   }
   lowerer.consoleOptionsFact = found;
   return found;

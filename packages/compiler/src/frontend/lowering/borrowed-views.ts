@@ -69,6 +69,7 @@ import {
   type BorrowedViewEscape,
   type ScrDiagnostic,
 } from "../../diagnostics/diagnostic.js";
+import type { FunctionCensus } from "./function-census.js";
 import type { Lowerer } from "./lowerer.js";
 
 type VirtualCall = IrExpr & { kind: "virtualCall" };
@@ -220,6 +221,7 @@ function endedBy(sources: readonly Source[], release: string | null): readonly S
 export function refuseBorrowedViewEscapes(
   lowerer: Lowerer,
   functions: readonly IrFunction[],
+  census?: FunctionCensus,
 ): boolean {
   const releases = new Set<string>();
   const borrowing = new Set<string>();
@@ -276,7 +278,16 @@ export function refuseBorrowedViewEscapes(
     return everyExprChild(e, visitExpr, visitStmt);
   };
   const visitStmt = (s: IrStmt): boolean => everyStmtChild(s, visitExpr, visitStmt);
-  for (const fn of functions) for (const stmt of fn.body) visitStmt(stmt);
+  for (const fn of functions) {
+    if (
+      census !== undefined &&
+      !census.hasExpr(fn, "closure") &&
+      !census.hasExpr(fn, "virtualCall") &&
+      !census.hasExpr(fn, "ffiCall")
+    )
+      continue;
+    for (const stmt of fn.body) visitStmt(stmt);
+  }
   for (const fn of functions) {
     if (!fn.name.startsWith("%")) continue;
     const method = fn.name.slice(fn.name.lastIndexOf(".") + 1);

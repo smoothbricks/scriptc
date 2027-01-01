@@ -224,12 +224,9 @@ export function isTruthinessOnlyRead(lowerer: Lowerer, node: ts.Expression): boo
   return false;
 }
 
-/** Whether a program source reads process.exitCode. Such a program
- * records its exit-code assignments (process.setExitCodeTracked), so a
- * read can tell an unset code from 0; other programs keep the untracked
- * write. Computed once per lowering pass. */
-export function programReadsExitCode(lowerer: Lowerer): boolean {
-  if (lowerer.readsExitCode !== null) return lowerer.readsExitCode;
+/** Whether `sf` reads `process.exitCode` (ignoring bare assignment targets). */
+export function fileReadsExitCode(lowerer: Lowerer, sf: ts.SourceFile): boolean {
+  if (sf.isDeclarationFile || !ts.sourceTextIncludes(sf, "exitCode")) return false;
   let found = false;
   const walk = (node: ts.Node): void => {
     if (found) return;
@@ -248,25 +245,30 @@ export function programReadsExitCode(lowerer: Lowerer): boolean {
     }
     ts.forEachChild(node, walk);
   };
+  walk(sf);
+  return found;
+}
+
+/** Whether a program source reads process.exitCode. Such a program
+ * records its exit-code assignments (process.setExitCodeTracked), so a
+ * read can tell an unset code from 0; other programs keep the untracked
+ * write. Computed once per lowering pass. */
+export function programReadsExitCode(lowerer: Lowerer): boolean {
+  if (lowerer.readsExitCode !== null) return lowerer.readsExitCode;
+  let found = false;
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
-    if (sf.isDeclarationFile) continue;
-    walk(sf);
-    if (found) break;
+    if (fileReadsExitCode(lowerer, sf)) {
+      found = true;
+      break;
+    }
   }
   lowerer.readsExitCode = found;
   return found;
 }
 
-/** Whether any program file replaces a process output stream's write
- * method: `process.stdout.write = …` / `process.stderr.write = …`, or the
- * same assignment through a first-class alias of the stream (a value whose
- * type maps to the process stream). Such a program routes its typed
- * stdout/stderr writes through the stream object, so the replacement sees
- * them with their arguments, as in Node. Cached per program. Node islands
- * need no such scan: a program that holds the stream object at all shares
- * its write slot with them (the stdioObject runtime feature). */
-export function programPatchesStdio(lowerer: Lowerer): boolean {
-  if (lowerer.patchesStdio !== null) return lowerer.patchesStdio;
+/** Whether `sf` replaces a process output stream's `write` method. */
+export function filePatchesStdio(lowerer: Lowerer, sf: ts.SourceFile): boolean {
+  if (sf.isDeclarationFile || !ts.sourceTextIncludes(sf, ".write")) return false;
   let found = false;
   const isStream = (recv: ts.Expression): boolean => {
     if (ts.isPropertyAccessExpression(recv)) {
@@ -297,10 +299,26 @@ export function programPatchesStdio(lowerer: Lowerer): boolean {
     }
     ts.forEachChild(node, walk);
   };
+  walk(sf);
+  return found;
+}
+
+/** Whether any program file replaces a process output stream's write
+ * method: `process.stdout.write = …` / `process.stderr.write = …`, or the
+ * same assignment through a first-class alias of the stream (a value whose
+ * type maps to the process stream). Such a program routes its typed
+ * stdout/stderr writes through the stream object, so the replacement sees
+ * them with their arguments, as in Node. Cached per program. Node islands
+ * need no such scan: a program that holds the stream object at all shares
+ * its write slot with them (the stdioObject runtime feature). */
+export function programPatchesStdio(lowerer: Lowerer): boolean {
+  if (lowerer.patchesStdio !== null) return lowerer.patchesStdio;
+  let found = false;
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
-    if (sf.isDeclarationFile) continue;
-    walk(sf);
-    if (found) break;
+    if (filePatchesStdio(lowerer, sf)) {
+      found = true;
+      break;
+    }
   }
   lowerer.patchesStdio = found;
   return found;

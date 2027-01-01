@@ -267,6 +267,17 @@ test("front-facts-v1 binary codec round-trips every section faithfully", () => {
         regexCaptureExportDigest: "",
         outboundCrossFileDigest: "",
         ownPostScanDigest: "3".repeat(64),
+        wholeProgramFacts: {
+          builtinWrittenMemberKeys: ["Array.prototype push"],
+          globalWriteNames: ["foo"],
+          globalWriteComputed: false,
+          globalWriteUnknownNames: true,
+          readsExitCode: true,
+          patchesStdio: false,
+          consoleOptionsFact: false,
+          thenablesMayBeDefined: true,
+        },
+        collect: null,
       },
     ],
   };
@@ -901,6 +912,89 @@ test("dirtyFiles=0 build with unrecorded unit in crossFileParamTargetFile scans 
     expect(noop.stats.dirtyFiles).toBe(0);
     expect(noop.stats.lazyScannedFiles).toBe(1);
     expect(noop.stats.totalFiles).toBe(6);
+  } finally {
+    await ws.dispose();
+  }
+});
+
+test("per-file collect cache replays unchanged classes, functions, and globals with exact IR and wholeProgramFacts parity", async () => {
+  const ws = await FrontFactsWorkspace.create({
+    "base.ts": [
+      "export interface Point { x: number; y: number; }",
+      "export type Shape = { kind: 'circle'; r: number } | { kind: 'square'; side: number };",
+      "export class Base {",
+      "  static readonly tag: string = 'base';",
+      "  static count: number = 0;",
+      "  constructor(public readonly id: number) {",
+      "    Base.count = Base.count + 1;",
+      "  }",
+      "  describe(): string {",
+      "    return `${Base.tag}:${this.id}`;",
+      "  }",
+      "}",
+      "export const ORIGIN: Point = { x: 0, y: 0 };",
+      "",
+    ].join("\n"),
+    "derived.ts": [
+      'import { Base, type Point, type Shape } from "./base.js";',
+      "export class Derived extends Base {",
+      "  label: string;",
+      "  constructor(id: number, label: string) {",
+      "    super(id);",
+      "    this.label = label;",
+      "  }",
+      "  static make(id: number, label: string): Derived {",
+      "    return new Derived(id, label);",
+      "  }",
+      "  override describe(): string {",
+      "    return `${super.describe()}/${this.label}`;",
+      "  }",
+      "}",
+      "export function area(s: Shape): number {",
+      "  return s.kind === 'circle' ? 3 * s.r * s.r : s.side * s.side;",
+      "}",
+      "export function identity<T>(x: T): T {",
+      "  return x;",
+      "}",
+      "export function dist(a: Point, b: Point): number {",
+      "  return Math.abs(a.x - b.x) + Math.abs(a.y - b.y);",
+      "}",
+      "export const DEFAULT_SHAPE: Shape = { kind: 'square', side: 4 };",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { ORIGIN } from "./base.js";',
+      'import { Derived, DEFAULT_SHAPE, area, dist, identity } from "./derived.js";',
+      "const d = Derived.make(1, 'ok');",
+      "const p = identity({ x: 3, y: 4 });",
+      "console.log(d.describe(), area(DEFAULT_SHAPE), dist(ORIGIN, p));",
+      "",
+    ].join("\n"),
+  });
+  try {
+    // Build 1 (cold) + Build 2 (populates unit records + front-facts-v4 collect cache)
+    await ws.buildReuseOnly();
+    await ws.buildReuseOnly();
+
+    // Edit main.ts body: base.ts and derived.ts must replay from per-file collect cache!
+    await ws.edit("main.ts", "Derived.make(1, 'ok')", "Derived.make(2, 'updated')");
+    const scoped = await ws.buildInspectAndVerify();
+    expect(scoped.stats.mode).toBe("scoped");
+    expect(scoped.stats.dirtyFiles).toBe(1);
+    expect(scoped.stats.collectReplayedFiles).toBe(2);
+    expect(scoped.stats.scannedFiles).toBe(1);
+    expect(scoped.stats.lazyScannedFiles).toBe(0);
+
+    // Edit main.ts to read process.exitCode: wholeProgramFacts must update with SCRIPTC_INCR_VERIFY=1!
+    await ws.edit(
+      "main.ts",
+      "console.log(d.describe(), area(DEFAULT_SHAPE), dist(ORIGIN, p));",
+      "console.log(d.describe(), area(DEFAULT_SHAPE), dist(ORIGIN, p), process.exitCode ?? 0);",
+    );
+    const verified = await ws.buildReuseOnly(true);
+    expect(verified?.mode).toBe("scoped");
+    expect(verified?.collectReplayedFiles).toBe(2);
+    expect(verified?.verified).toBe(true);
   } finally {
     await ws.dispose();
   }

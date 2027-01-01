@@ -56,7 +56,12 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path";
 import { InternalCompilerError } from "../../errors.js";
 import type { IrFunction } from "../../ir/ir.js";
-import { IrReader, IrWriter, decodeFunctionBinary } from "../../ir/codec.js";
+import {
+  IrReader,
+  IrWriter,
+  decodeFunctionBinary,
+  seedFunctionDigest,
+} from "../../ir/codec.js";
 import { markFunctionUnshared } from "../../ir/unshare.js";
 import { IR_CODEC_LAYOUT } from "../../ir/codec.generated.js";
 import { IR_VERSION } from "../../ir/serialize.js";
@@ -226,7 +231,7 @@ export function unitReuseVerify(): boolean {
 
 /** The version tags of a program entry and of a file entry. */
 const PROGRAM_MAGIC = "scriptc-units-program-5";
-const FILE_MAGIC = "scriptc-units-file-5";
+const FILE_MAGIC = "scriptc-units-file-6";
 /** 4-byte binary header prefix ("SCUP") so legacy text program entries miss
  * immediately on byte 0 without throwing inside IrReader. */
 const PROGRAM_BIN_PREFIX = [0x53, 0x43, 0x55, 0x50] as const;
@@ -240,22 +245,29 @@ interface StoredUnit {
   readonly record: UnitRecord;
   readonly files: readonly string[];
   readonly bytes: Buffer | null;
+  readonly fnDigest: string | null;
 }
 
 /** A recorded unit as an entry holds it. `named` are the files the fields
  * named `file` in its binary function hold (RecordedUnit.files). */
-function storedUnit(record: UnitRecord, named: readonly string[] | null, own: string): StoredUnit {
+function storedUnit(
+  record: UnitRecord,
+  named: readonly string[] | null,
+  own: string,
+  fnDigest: string | null = null,
+): StoredUnit {
   const files = positionFiles(record, named, own);
   const fn = record.fn;
-  if (fn === null || typeof fn === "string") return { record, files, bytes: null };
+  if (fn === null || typeof fn === "string") return { record, files, bytes: null, fnDigest };
   const bytes = Buffer.from(fn.buffer, fn.byteOffset, fn.byteLength);
-  return { record: { ...record, fn: null }, files, bytes };
+  return { record: { ...record, fn: null }, files, bytes, fnDigest };
 }
 
 /** The record of a stored unit, with its function. */
 function storedRecord(unit: StoredUnit): StoredRecord {
   const bytes = unit.bytes;
   const record = unit.record;
+  const fnDigest = unit.fnDigest;
   return {
     record,
     fn: () => {
@@ -265,7 +277,10 @@ function storedRecord(unit: StoredUnit): StoredRecord {
           : record.fn === null
             ? null
             : decodeRecordFunction(record.fn);
-      if (fn !== null) markFunctionUnshared(fn);
+      if (fn !== null) {
+        markFunctionUnshared(fn);
+        if (fnDigest !== null) seedFunctionDigest(fn, fnDigest);
+      }
       return fn;
     },
   };
@@ -1286,6 +1301,7 @@ export class UnitReuse {
     record: UnitRecord | null,
     applied: boolean,
     files: readonly string[] | null,
+    fnDigest: string | null = null,
   ): void {
     let units = this.written.get(file);
     if (units === undefined) {
@@ -1296,7 +1312,7 @@ export class UnitReuse {
       let unit = applied ? this.decoded.get(file)?.get(name) : undefined;
       if (unit === undefined) {
         const started = performance.now();
-        unit = storedUnit(record, files, file);
+        unit = storedUnit(record, files, file, fnDigest);
         this.stats.storeMs += performance.now() - started;
         if (unit.bytes !== null) this.stats.binary++;
         else if (unit.record.fn !== null) this.stats.json++;
@@ -1940,6 +1956,11 @@ function encodeFileEntry(units: Map<string, StoredUnit>): Uint8Array {
       w.byte(1);
       w.blob(unit.bytes);
     }
+    if (unit.fnDigest === null) w.byte(0);
+    else {
+      w.byte(1);
+      w.str(unit.fnDigest);
+    }
   }
   return w.finish();
 }
@@ -1988,6 +2009,7 @@ function readFileEntry(store: UnitStore, name: string): Map<string, StoredUnit> 
       }
       const files = readStrList(r);
       const fnBytes = r.byte() === 0 ? null : r.blob();
+      const fnDigest = r.byte() === 0 ? null : r.str();
       const record: UnitRecord = {
         name: recName,
         fn: recFn,
@@ -1996,7 +2018,7 @@ function readFileEntry(store: UnitStore, name: string): Map<string, StoredUnit> 
         tables,
         reads,
       };
-      units.set(recName, { record, files, bytes: fnBytes });
+      units.set(recName, { record, files, bytes: fnBytes, fnDigest });
     }
     return r.done() ? units : null;
   } catch {

@@ -138,26 +138,45 @@ function isAmbientDeclaration(declaration: ts.Node): boolean {
   return false;
 }
 
-/** The census, made on first use. `globalType` is the checker's type of
- * the global object. */
-export function globalObjectWrites(lowerer: Lowerer, globalType: ts.Type): GlobalObjectWrites {
-  const known = lowerer.globalObjectWrites;
-  if (known !== null) return known;
-  const writes: GlobalObjectWrites = { names: new Set(), computed: false, unknownNames: false };
-  lowerer.globalObjectWrites = writes;
+export interface FileGlobalObjectWrites {
+  readonly names: readonly string[];
+  readonly computed: boolean;
+  readonly unknownNames: boolean;
+}
+
+/** Scans one source file for writes to the global object. */
+export function scanFileGlobalObjectWrites(
+  lowerer: Lowerer,
+  sf: ts.SourceFile,
+  globalType: ts.Type,
+): FileGlobalObjectWrites {
+  if (sf.isDeclarationFile) return { names: [], computed: false, unknownNames: false };
+  // Strict/ESM files cannot have a sloppy-mode `this.<key> = v` write, so
+  // skip the `"this"` fallback scan whenever the file is strict at top level.
+  const fileIsStrict = sf.statements.nodes.length > 0 && isStrictCode(sf.statements.nodes[0]!);
+  if (!ts.sourceTextIncludes(sf, "global") && (fileIsStrict || !ts.sourceTextIncludes(sf, "this")))
+    return { names: [], computed: false, unknownNames: false };
+  const names = new Set<string>();
+  let computed = false;
+  let unknownNames = false;
   const isGlobalObject = (expr: ts.Expression): boolean => {
     const value = withoutParenthesesTypeWrappers(expr);
-    return (
-      lowerer.typeOf(value) === globalType || stdlibGlobalNameOf(lowerer, value) === "globalThis"
-    );
+    if (
+      ts.isIdentifier(value) &&
+      (value.text === "globalThis" || value.text === "global") &&
+      stdlibGlobalNameOf(lowerer, value) === "globalThis"
+    ) {
+      return true;
+    }
+    return lowerer.typeOf(value) === globalType;
   };
   const isSymbol = (expr: ts.Expression): boolean =>
     (lowerer.typeOf(expr).flags & ts.TypeFlags.ESSymbolLike) !== 0;
   const key = (name: ts.Node | undefined): void => {
     if (name !== undefined && (ts.isIdentifier(name) || ts.isStringLiteralLike(name)))
-      writes.names.add(name.text);
+      names.add(name.text);
     else if (name === undefined || !ts.isComputedPropertyName(name) || !isSymbol(name.expression))
-      writes.computed = true;
+      computed = true;
   };
   /** A member write's name: a literal key is a name, and any other string
    * key names one the program computes (a symbol key names no property an
@@ -170,14 +189,14 @@ export function globalObjectWrites(lowerer: Lowerer, globalType: ts.Type): Globa
     else {
       const argument = withoutParenthesesTypeWrappers(member.argumentExpression);
       if (ts.isStringLiteralLike(argument)) key(argument);
-      else if (assignment && !isSymbol(argument)) writes.unknownNames = true;
+      else if (assignment && !isSymbol(argument)) unknownNames = true;
     }
   };
   /** A `this.<key> = v` write in sloppy-mode code: called with undefined or
    * null, the function's `this` is the global object, so the write lands
    * there. Strict code's `this` is the receiver the caller passed. */
   const sloppyThis = (member: ts.PropertyAccessExpression | ts.ElementAccessExpression): boolean =>
-    member.expression.kind === ts.SyntaxKind.ThisKeyword && !isStrictCode(member);
+    !fileIsStrict && member.expression.kind === ts.SyntaxKind.ThisKeyword && !isStrictCode(member);
   const member = (target: ts.Expression, assignment: boolean): void => {
     const written = withoutParenthesesTypeWrappers(target);
     if (!ts.isPropertyAccessExpression(written) && !ts.isElementAccessExpression(written)) return;
@@ -187,51 +206,58 @@ export function globalObjectWrites(lowerer: Lowerer, globalType: ts.Type): Globa
   const literalMembers = (value: ts.Expression | undefined): void => {
     const literal = value === undefined ? undefined : withoutParenthesesTypeWrappers(value);
     if (literal === undefined || !ts.isObjectLiteralExpression(literal)) {
-      writes.computed = true;
+      computed = true;
       return;
     }
     for (const property of literal.properties.nodes) {
-      if (ts.isSpreadAssignment(property)) writes.computed = true;
+      if (ts.isSpreadAssignment(property)) computed = true;
       else key(property.name);
     }
   };
-  for (const sf of lowerer.program.getImplementationSourceFiles()) {
-    // `globalThis` and `global` spell "global"; a sloppy-mode `this.<name> = v`
-    // write, the one spelling that does not, spells "this".
-    if (
-      sf.isDeclarationFile ||
-      (!ts.sourceTextIncludes(sf, "global") && !ts.sourceTextIncludes(sf, "this"))
-    )
-      continue;
-    ts.walkPreorder(sf, (node) => {
-      if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
-        member(node.left, true);
-      } else if (ts.isDeleteExpression(node)) {
-        member(node.expression, false);
-      } else if (
-        ts.isCallExpression(node) &&
-        ts.isPropertyAccessExpression(node.expression) &&
-        ts.isIdentifier(node.expression.expression)
-      ) {
-        const methods = DEFINERS.get(node.expression.expression.text);
-        const method = node.expression.name.text;
-        const target = node.arguments.nodes[0];
-        if (methods?.has(method) && target !== undefined && !ts.isSpreadElement(target)) {
-          if (isGlobalObject(target)) {
-            if (method === "defineProperties") literalMembers(node.arguments.nodes[1]);
-            else if (method === "assign")
-              for (const source of node.arguments.nodes.slice(1)) literalMembers(source);
-            else {
-              const name = node.arguments.nodes[1];
-              const literal = name === undefined ? undefined : withoutParenthesesTypeWrappers(name);
-              if (literal === undefined || ts.isSpreadElement(literal) || !isSymbol(literal))
-                key(literal !== undefined && ts.isStringLiteralLike(literal) ? literal : undefined);
-            }
+  ts.walkPreorder(sf, (node) => {
+    if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
+      member(node.left, true);
+    } else if (ts.isDeleteExpression(node)) {
+      member(node.expression, false);
+    } else if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      ts.isIdentifier(node.expression.expression)
+    ) {
+      const methods = DEFINERS.get(node.expression.expression.text);
+      const method = node.expression.name.text;
+      const target = node.arguments.nodes[0];
+      if (methods?.has(method) && target !== undefined && !ts.isSpreadElement(target)) {
+        if (isGlobalObject(target)) {
+          if (method === "defineProperties") literalMembers(node.arguments.nodes[1]);
+          else if (method === "assign")
+            for (const source of node.arguments.nodes.slice(1)) literalMembers(source);
+          else {
+            const name = node.arguments.nodes[1];
+            const literal = name === undefined ? undefined : withoutParenthesesTypeWrappers(name);
+            if (literal === undefined || ts.isSpreadElement(literal) || !isSymbol(literal))
+              key(literal !== undefined && ts.isStringLiteralLike(literal) ? literal : undefined);
           }
         }
       }
-      return undefined;
-    });
+    }
+    return undefined;
+  });
+  return { names: [...names].sort(), computed, unknownNames };
+}
+
+/** The census, made on first use. `globalType` is the checker's type of
+ * the global object. */
+export function globalObjectWrites(lowerer: Lowerer, globalType: ts.Type): GlobalObjectWrites {
+  const known = lowerer.globalObjectWrites;
+  if (known !== null) return known;
+  const writes: GlobalObjectWrites = { names: new Set(), computed: false, unknownNames: false };
+  lowerer.globalObjectWrites = writes;
+  for (const sf of lowerer.program.getImplementationSourceFiles()) {
+    const fileWrites = scanFileGlobalObjectWrites(lowerer, sf, globalType);
+    for (let i = 0; i < fileWrites.names.length; i++) writes.names.add(fileWrites.names[i]!);
+    if (fileWrites.computed) writes.computed = true;
+    if (fileWrites.unknownNames) writes.unknownNames = true;
   }
   return writes;
 }

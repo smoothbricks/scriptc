@@ -9465,7 +9465,7 @@ export function lowerVarDecl(
       const receiverFree: string[] = [];
       for (const field of init.fields)
         if (lowerer.callReceiverFreeValue(field.value)) receiverFree.push(field.name);
-      if (receiverFree.length > 0)
+      if (receiverFree.length > 0 && !lowerer.receiverFreeGlobalRecordFields.has(g.id))
         lowerer.receiverFreeGlobalRecordFields.set(g.id, JSON.stringify(receiverFree.sort()));
     } else if (
       init.type.kind === "record" &&
@@ -9473,7 +9473,7 @@ export function lowerVarDecl(
       ts.isCallExpression(decl.initializer)
     ) {
       const fields = callReturnsReceiverFreeRecord(lowerer, decl.initializer);
-      if (fields !== null)
+      if (fields !== null && !lowerer.receiverFreeGlobalRecordFields.has(g.id))
         lowerer.receiverFreeGlobalRecordFields.set(g.id, JSON.stringify([...fields].sort()));
     }
     refuseAssertionViewWrite(lowerer, decl);

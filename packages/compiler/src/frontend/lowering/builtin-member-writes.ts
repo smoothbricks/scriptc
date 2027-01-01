@@ -390,12 +390,24 @@ export function staticMemberKey(lowerer: Lowerer, access: ts.Expression): string
 /** The names a chain that reaches a built-in object can start at: the
  * built-in globals and the global object's spellings. */
 let ownerRoots: Set<string> | null = null;
+let ownerTokenPattern: RegExp | null = null;
 
 function ownerRootNames(): Set<string> {
   if (ownerRoots !== null) return ownerRoots;
   ownerRoots = new Set(["globalThis", "global"]);
   for (const name of table().get("globalThis")!.keys()) ownerRoots.add(name);
   return ownerRoots;
+}
+
+/** Static regex matching any built-in root or prototype token a file must
+ * spell to contain a built-in member write (derived once from immutable
+ * `BUILTIN_OBJECT_MEMBERS`). */
+function builtinOwnerTokenPattern(): RegExp {
+  if (ownerTokenPattern !== null) return ownerTokenPattern;
+  const tokens: string[] = ["prototype", "__proto__", "getPrototypeOf"];
+  for (const name of ownerRootNames()) tokens.push(name);
+  ownerTokenPattern = new RegExp(`\\b(?:${tokens.join("|")})\\b`);
+  return ownerTokenPattern;
 }
 
 /** Whether `init` can denote a built-in object by its syntax alone: a chain
@@ -1124,6 +1136,38 @@ export function isBuiltinPolyfillEarlyExit(
   return false;
 }
 
+/** The `"owner member"` keys written to built-in objects inside a single
+ * source file `file`. Fast text pre-filters skip files that cannot spell any
+ * write operator/call or any built-in owner/prototype token. */
+export function fileBuiltinWrittenMemberKeys(lowerer: Lowerer, file: ts.SourceFile): string[] {
+  const text = file.text;
+  if (
+    !text.includes("=") &&
+    !text.includes("delete") &&
+    !text.includes("definePropert") &&
+    !text.includes("Object.assign") &&
+    !text.includes("Reflect.") &&
+    !text.includes("++") &&
+    !text.includes("--")
+  ) {
+    return [];
+  }
+  if (!builtinOwnerTokenPattern().test(text)) return [];
+  const found = new Set<string>();
+  lowerer.speculativeTypeQueries(() => {
+    ts.walkPreorder(
+      file,
+      (node) => {
+        const write = builtinMemberWriteOf(lowerer, node);
+        if (write !== null) found.add(`${write.owner} ${write.member}`);
+        return undefined;
+      },
+      WRITE_KINDS,
+    );
+  });
+  return found.size === 0 ? [] : [...found].sort();
+}
+
 /** Whether the program may have replaced `owner.member` anywhere in its
  * sources. Cached on the lowerer (`builtinWrittenMemberKeys`): the first
  * query walks every source once. The cache belongs to the lowering pass it
@@ -1140,14 +1184,10 @@ export function builtinMemberMayBeWritten(
     const files = lowerer.moduleOrder.length > 0 ? lowerer.moduleOrder : [lowerer.entry];
     // A whole-program census owns no refusal: a type query here reports what
     // it cannot answer instead of poisoning the statement being lowered.
-    lowerer.speculativeTypeQueries(() => {
-      for (const file of files)
-        ts.walkPreorder(file, (node) => {
-          const write = builtinMemberWriteOf(lowerer, node);
-          if (write !== null) found.add(`${write.owner} ${write.member}`);
-          return undefined;
-        });
-    });
+    for (let i = 0; i < files.length; i++) {
+      const fileKeys = fileBuiltinWrittenMemberKeys(lowerer, files[i]!);
+      for (let j = 0; j < fileKeys.length; j++) found.add(fileKeys[j]!);
+    }
     keys = found;
     lowerer.builtinWrittenMemberKeys = keys;
   }

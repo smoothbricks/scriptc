@@ -22,6 +22,15 @@ import type { Lowerer } from "./lowerer.js";
 const THEN_PROPERTY_PATTERN =
   /(^|[^.\w$])then\s*[(<]|\bthen\s*:|['"`]then['"`]|(^|[^\w$])then\s*=(?![=>])/m;
 
+/** Whether a single source file can define a thenable. */
+export function fileMayDefineThenables(sf: ts.SourceFile): boolean {
+  return (
+    !sf.isDeclarationFile &&
+    ts.sourceTextIncludes(sf, "then") &&
+    ts.sourceTextMatches(sf, THEN_PROPERTY_PATTERN)
+  );
+}
+
 /** Whether any program source can define a thenable: a `then` method or
  * function (generic ones too), a `then:` key, a quoted `'then'` key, or an
  * assignment to `then` (a class field such as `then = (resolve) => ...` or
@@ -31,12 +40,7 @@ export function programMayDefineThenables(lowerer: Lowerer): boolean {
   if (lowerer.thenablesMayBeDefined === null) {
     lowerer.thenablesMayBeDefined = lowerer.program
       .getImplementationSourceFiles()
-      .some(
-        (sf) =>
-          !sf.isDeclarationFile &&
-          ts.sourceTextIncludes(sf, "then") &&
-          ts.sourceTextMatches(sf, THEN_PROPERTY_PATTERN),
-      );
+      .some(fileMayDefineThenables);
   }
   return lowerer.thenablesMayBeDefined;
 }

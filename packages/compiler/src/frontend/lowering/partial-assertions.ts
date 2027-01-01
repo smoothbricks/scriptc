@@ -22,6 +22,7 @@
  * inference (js-collection-types.ts). */
 
 import * as ts from "../ts7/adapter.js";
+import type { FunctionCensus } from "./function-census.js";
 import type { Lowerer } from "./lowerer.js";
 import { isJsSourceFile, locOf } from "../program.js";
 import { helperLoc, nodeThrowExpr } from "../../ir/build.js";
@@ -360,7 +361,13 @@ function unwrittenReadCheck(
  * TypeError as `r.k`. A spread reads every property, so it throws for the
  * first one still unwritten. Programs without a partial assertion are not
  * walked. */
-export function guardPartialReads(lowerer: Lowerer, functions: IrFunction[]): void {
+const PARTIAL_READ_EXPRS: readonly IrExpr["kind"][] = ["recordGet", "recordKeyGet", "recordClone"];
+
+export function guardPartialReads(
+  lowerer: Lowerer,
+  functions: IrFunction[],
+  census?: FunctionCensus,
+): void {
   const targets = lowerer.partialAssertions;
   if (targets === undefined || targets.size === 0) return;
   const lifted = lowerer.liftedFns.length;
@@ -370,6 +377,7 @@ export function guardPartialReads(lowerer: Lowerer, functions: IrFunction[]): vo
     return target !== undefined && target.missing.size > 0 ? target : null;
   };
   for (const fn of functions) {
+    if (census !== undefined && !census.hasAnyExpr(fn, PARTIAL_READ_EXPRS)) continue;
     const local = (type: IrType, loc: SrcLoc): Extract<IrExpr, { kind: "varRef" }> => {
       const id = `%partialRead.${fn.locals.length}`;
       fn.locals.push({ id, name: id, type, mutable: false });

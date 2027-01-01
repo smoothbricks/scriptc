@@ -755,6 +755,10 @@ export function settleClassIdentityHelpers(
   lowerer: Lowerer,
   forget: (fn: IrFunction) => void,
 ): boolean {
+  if (lowerer.classIdentityBuilt.size === 0) return false;
+  const sig = `${lowerer.classes.size}:${lowerer.subclassLinks}:${lowerer.constructedClassCount()}:${lowerer.liftedFns.length}:${lowerer.runtimeClassValues.size}:${lowerer.classIdentityBuilt.size}`;
+  if (lowerer.classIdentityGraphSig === sig) return false;
+  lowerer.classIdentityGraphSig = sig;
   let changed = false;
   for (const fn of lowerer.liftedFns) {
     const spec = helperSpec(lowerer, fn.name);

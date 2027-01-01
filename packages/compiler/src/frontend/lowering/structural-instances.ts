@@ -482,7 +482,10 @@ export function notePreservedLayout(
   const initializer =
     preservedLayoutOf(lowerer, decl.initializer) ?? lowerer.typeOf(decl.initializer);
   if (local) lowerer.localPreservedLayoutTypes.set(symbol, initializer);
-  else lowerer.preservedLayoutTypes.set(symbol, initializer);
+  else {
+    lowerer.preservedLayoutTypes.set(symbol, initializer);
+    lowerer.preservedLayoutDecls.set(symbol, decl);
+  }
   lowerer.layoutKeptNodes.add(decl.initializer);
 }
 

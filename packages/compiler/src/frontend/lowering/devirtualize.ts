@@ -7,6 +7,7 @@ import {
   typeEquals,
 } from "../../ir/ir.js";
 import { everyStmtList, transformStmtList, withStructureSharing } from "../../ir/traverse.js";
+import type { FunctionCensus } from "./function-census.js";
 import type { ClassInfo } from "./lower-classes.js";
 import type { Lowerer } from "./lowerer.js";
 import { isVariadicFunctionType, type FinishedBodies } from "./variadic-functions.js";
@@ -58,9 +59,10 @@ export function devirtualizeVirtualCalls(
   lowerer: Lowerer,
   functions: IrFunction[],
   facts: DevirtualizeFacts,
+  census?: FunctionCensus,
 ): FinishedBodies {
   const bodies: FinishedBodies = { variadicFunctions: false };
-  const sites = new ConstructedClasses(lowerer, functions, facts, bodies);
+  const sites = new ConstructedClasses(lowerer, functions, facts, bodies, census);
   return withStructureSharing(() => {
     for (const fn of functions) {
       if (!sites.hasVirtualCalls(fn)) continue;
@@ -92,15 +94,38 @@ class ConstructedClasses {
     functions: readonly IrFunction[],
     private readonly facts: DevirtualizeFacts,
     bodies: FinishedBodies,
+    census?: FunctionCensus,
   ) {
     const subtree = (name: string): void => {
       this.allocated.add(name);
       const info = lowerer.classes.get(name);
       if (info) for (const c of this.descendants(info)) this.allocated.add(c.def.name);
     };
+    const allocVisitor = {
+      stmt: () => true,
+      expr: (e: IrExpr): boolean => {
+        if (e.kind === "new") this.allocated.add(e.className);
+        else if (e.kind === "classRef") subtree(e.className);
+        else if (e.kind === "newValue" && e.callee.type.kind === "classval")
+          subtree(e.callee.type.className);
+        return true;
+      },
+    };
     for (const fn of functions) {
       this.lowered.add(fn.name);
       this.returnTypes.set(fn.name, callSiteReturnType(fn));
+      if (census !== undefined) {
+        if (census.hasExpr(fn, "virtualCall")) this.withVirtualCalls.add(fn);
+        if (census.hasVariadicFuncType(fn)) bodies.variadicFunctions = true;
+        if (
+          census.hasExpr(fn, "new") ||
+          census.hasExpr(fn, "classRef") ||
+          census.hasExpr(fn, "newValue")
+        ) {
+          everyStmtList(fn.body, allocVisitor);
+        }
+        continue;
+      }
       everyStmtList(fn.body, {
         stmt: () => true,
         expr: (e) => {

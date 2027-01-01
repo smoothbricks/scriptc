@@ -27,8 +27,8 @@
  * are only known when they fail, and rendered here for union extractions,
  * whose failing arm is known statically. */
 
-import type { IrExpr, IrModule } from "../../ir/ir.js";
-import { everyModuleNode } from "../../ir/traverse.js";
+import type { IrExpr, IrFunction, IrModule } from "../../ir/ir.js";
+import { everyStmtList } from "../../ir/traverse.js";
 import { trackedReadFile } from "../input-tracker.js";
 import { npmStaticPackageOfPath } from "../npm-static.js";
 import { isInstalledPackagePath, nearestPkgJsonPath } from "../resolve.js";
@@ -736,15 +736,27 @@ export function compactDeclOrigins(mod: IrModule, census: FunctionCensus): void 
   const used: string[] = [];
   // A node the IR shares at several places is renumbered once.
   const checks = new Set<IrExpr & { kind: "dynCheck" }>();
-  everyModuleNode(mod, {
-    expr: (e) => {
+  const checkOwners = new Map<IrExpr & { kind: "dynCheck" }, IrFunction[]>();
+  const mutatedFns = new Set<IrFunction>();
+  let currentFn: IrFunction | null = null;
+  const visitor = {
+    expr: (e: IrExpr): boolean => {
       if (e.kind === "dynCheck" && e.origin !== undefined) {
         // An exact capsule check never throws: nothing to name.
         if (e.exact === true) {
           delete e.origin;
+          if (currentFn !== null) mutatedFns.add(currentFn);
           return true;
         }
         checks.add(e);
+        if (currentFn !== null) {
+          let owners = checkOwners.get(e);
+          if (owners === undefined) {
+            owners = [];
+            checkOwners.set(e, owners);
+          }
+          owners.push(currentFn);
+        }
         if (!remap.has(e.origin)) {
           remap.set(e.origin, used.length);
           used.push(table[e.origin]!);
@@ -752,10 +764,27 @@ export function compactDeclOrigins(mod: IrModule, census: FunctionCensus): void 
       }
       return true;
     },
-    stmt: () => true,
-    type: () => true,
-  });
-  for (const check of checks) check.origin = remap.get(check.origin!)!;
+    stmt: (): boolean => true,
+  };
+  for (const fn of mod.functions) {
+    if (!census.hasExpr(fn, "dynCheck")) continue;
+    currentFn = fn;
+    everyStmtList(fn.body, visitor);
+  }
+  currentFn = null;
+  for (const check of checks) {
+    const prevOrigin = check.origin;
+    if (prevOrigin === undefined) continue;
+    const nextOrigin = remap.get(prevOrigin);
+    if (nextOrigin !== undefined && nextOrigin !== prevOrigin) {
+      check.origin = nextOrigin;
+      const owners = checkOwners.get(check);
+      if (owners !== undefined) {
+        for (let i = 0; i < owners.length; i++) mutatedFns.add(owners[i]!);
+      }
+    }
+  }
+  for (const fn of mutatedFns) census.forget(fn);
   if (used.length === 0) delete mod.declOrigins;
   else mod.declOrigins = used;
 }
