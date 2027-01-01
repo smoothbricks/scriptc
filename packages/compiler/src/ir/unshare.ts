@@ -14,8 +14,15 @@ import { everyExprChild, everyStmtChild, mapExprChildren, mapStmtChildren } from
  * a module lowered in memory and on one read back from its artifact.
  * Functions without a repeated node are kept as they are; the input is
  * never mutated. */
-const unsharedModules = new WeakSet<IrModule>();
-const unsharedFunctions = new WeakSet<IrFunction>();
+let unsharedModules = new WeakSet<IrModule>();
+let unsharedFunctions = new WeakSet<IrFunction>();
+
+/** Releases all entries in `unshare.ts` WeakSets so GC can reclaim dead IR
+ * modules and functions across embed sessions. */
+export function clearUnshareWeakSets(): void {
+  unsharedModules = new WeakSet<IrModule>();
+  unsharedFunctions = new WeakSet<IrFunction>();
+}
 
 /** Marks `fn` as holding freshly-constructed, disjoint nodes (for example,
  * decoded from a binary or JSON unit record) so `unshareNodes` and

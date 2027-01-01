@@ -1,7 +1,7 @@
 import type { TargetCpu } from "../target-cpu.js";
 import { loopEntryInlines } from "./loop-entry-versions.js";
 import { alignFunctionEntries, FUNCTION_ENTRY_ALIGNMENT } from "./function-alignment.js";
-import { StacklessEmitCacheSession } from "./emit-cache.js";
+import { clearEmitCacheWeakMaps, StacklessEmitCacheSession } from "./emit-cache.js";
 import type { FunctionLayout } from "./function-layout.js";
 import type { CompilationTiming } from "../../timing.js";
 import { bytesOfText, releaseTextParts, type TextPart, textOfPart } from "../../text-parts.js";
@@ -159,7 +159,7 @@ import {
   type IntegerSlotFacts,
 } from "../../ir/integer-ranges.js";
 import { stripCloneSuffix } from "../../ir/clone-contracts.js";
-import { unshareNodes } from "../../ir/unshare.js";
+import { clearUnshareWeakSets, unshareNodes } from "../../ir/unshare.js";
 import { shareDataViewWindows } from "../../ir/data-view-windows.js";
 import { rollLiteralTables } from "../../ir/literal-tables.js";
 import { runPairedWhileLoopsAsFor } from "../../ir/paired-while-loops.js";
@@ -167,6 +167,7 @@ import { copyStableCaptures } from "../../ir/capture-values.js";
 import { resolveSelfCaptures } from "../../ir/self-captures.js";
 import {
   analyzeInt32Slots,
+  clearInt32SlotsWeakMaps,
   dynamicallyExposedClasses,
   dynamicFieldStores,
   Int32RevisionConflict,
@@ -227,7 +228,10 @@ import {
   hasRetainedFfiCallback,
   type FfiCallbackAdapter,
 } from "../ffi-callbacks.js";
-import { findBytesHeaderMutators } from "../../ir/bytes-header-mutators.js";
+import {
+  clearBytesHeaderMutatorWeakMaps,
+  findBytesHeaderMutators,
+} from "../../ir/bytes-header-mutators.js";
 import { VirtualTargets } from "../../ir/virtual-targets.js";
 import { computeMayThrow } from "../may-throw.js";
 import { deferClosedInitializers, initializerTrace } from "../lazy-initializers.js";
@@ -312,7 +316,7 @@ import { lastUseRead, returnMoveReads } from "./local-extents.js";
 import { findReboundParameters, findReboundParametersRaw } from "./rebound-parameters.js";
 import { ReferenceEffects, type ReferenceEffectsSnapshot } from "./reference-effects.js";
 import { EmitLocalFactsCache } from "./emit-local-facts.js";
-import { functionDigestCached } from "../../ir/codec.js";
+import { clearCodecWeakMaps, functionDigestCached } from "../../ir/codec.js";
 import { ReferenceWrites, type ReferenceWritesSnapshot, type Writes } from "./reference-writes.js";
 import { LlvmDebugInfo, type DebugInfoWorkerSnapshot } from "./debug-info.js";
 import { StackCallbacks } from "./stack-callbacks.js";
@@ -326,6 +330,7 @@ import { AmbientReceiverReaders, findConstantCallbacks } from "./constant-callba
 import { findInlineHintClosures } from "./inline-budget.js";
 import {
   findLentRecordFields,
+  clearStringSlicesWeakMaps,
   findLentStringParameters,
   findRecordFieldProducers,
   type LendingFacts,
@@ -589,6 +594,7 @@ import {
   type SpeculativeValue,
 } from "./speculative-integers.js";
 import {
+  clearEmitModuleWeakMaps,
   emitFfiCallbackDefs,
   emitLibDefs,
   emitModuleParts,
@@ -802,6 +808,7 @@ export interface SharedEmitContext {
   readonly appendedArrayLiterals: ReadonlySet<IrExpr>;
   readonly abortFrames: boolean;
   readonly freshFieldStores: ReadonlySet<IrStmt>;
+  readonly freshFieldStoreFunctions: ReadonlySet<string>;
   readonly publishedTypes: PublishedTypes | null;
   readonly virtualTargets: VirtualTargets;
   readonly bytesHeaderMutators: ReadonlySet<string>;
@@ -846,6 +853,7 @@ export interface SharedEmitContext {
   readonly virtualBorrows: VirtualBorrows;
   readonly borrowedReturns: ReadonlySet<string>;
   readonly initialTreeMoves: ReadonlySet<IrExpr> | null;
+  readonly initialTreeMoveFunctions: ReadonlySet<string> | null;
   readonly treeBorrows: ReadonlyMap<string, ReadonlySet<string>> | null;
   readonly arenas: ArenaPlanSnapshot | null;
   readonly lentShapes: ReadonlySet<string> | undefined;
@@ -1213,7 +1221,18 @@ interface PreparedModule {
   readonly nodes: IrNodeIndex | undefined;
   /** The inline-array layout plan computed during prepareModule. */
   readonly inlineArrays?: InlineArrayPlan;
+  /** Per-build local-facts cache shared between `prepareModule`, `LlEmitter`,
+   * and `emit-cache` (never retained across builds). */
+  readonly localFactsCache?: EmitLocalFactsCache;
 }
+
+/** Function-local rewrite eligibility mask bits (ONLY strictly function-local
+ * passes that depend on `fn` alone and zero whole-module state). */
+const REWRITE_BIT_PAIRED_WHILE = 1;
+const REWRITE_BIT_CHAR_UNITS = 2;
+const REWRITE_BIT_JAM_SAT = 4;
+const REWRITE_BIT_JAM_RT = 8;
+const REWRITE_BIT_PAIR_ROWS = 16;
 
 /** `input` after the module passes every emission runs. */
 function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedModule {
@@ -1241,10 +1260,13 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
     functions: readonly IrFunction[] | null;
     revising: boolean;
     nodes: IrNodeIndex | undefined;
-  } = { last: null, functions: null, revising: true, nodes: undefined };
+    proofCalls: number;
+    revisedFns: number;
+  } = { last: null, functions: null, revising: true, nodes: undefined, proofCalls: 0, revisedFns: 0 };
   const facts = moduleFacts(rolled, options, writtenPositionsOf(rolled, options));
   const provenBytesGets = provenBytesGetsResolver(rolled, facts);
   const proven = (marked: IrModule, revise: Int32ArrayRevision | null): Int32ArrayProof | null => {
+    rounds.proofCalls++;
     rounds.functions = null;
     if (revise === null || !rounds.revising) {
       rounds.last = analyzeModuleInt32Slots(marked, rounds.nodes, undefined, provenBytesGets);
@@ -1269,6 +1291,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
       return null;
     }
     rounds.nodes = rounds.last.nodeIndex;
+    rounds.revisedFns += latest.size;
     if (latest.size === 0) return { kept: keptInt32Arrays(rounds.last), functions: null };
     rounds.functions = marked.functions.map((fn) => latest.get(fn.name) ?? fn);
     return { kept: keptInt32Arrays(rounds.last), functions: rounds.functions };
@@ -1277,6 +1300,10 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   if (options.debugSources !== undefined)
     return { mod: rolled, analysis: null, nodes: undefined, inlineArrays: NO_INLINE_ARRAYS };
   const timing = options.timing ?? (() => {});
+  const localFactsCache =
+    options.emitCacheDir !== undefined && options.emitCacheDir !== ""
+      ? new EmitLocalFactsCache(options.emitCacheDir)
+      : undefined;
   // A read of a module constant is its literal before the initializers are
   // deferred: a function that reads only such constants of a deferred
   // module names none of its globals, so it gets no guard.
@@ -1311,14 +1338,83 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
       curNodes = curNodes.updateFor(cur);
     }
   };
+  const runLocalMasked = (
+    bit: number,
+    pass: (m: IrModule, nodes: IrNodeIndex) => IrModule,
+  ): void => {
+    if (localFactsCache === undefined) {
+      run(pass(cur, curNodes));
+      return;
+    }
+    const fns = cur.functions;
+    const eligible: IrFunction[] = [];
+    const eligibleIdx: number[] = [];
+    const digests: string[] = [];
+    for (let i = 0; i < fns.length; i++) {
+      const fn = fns[i]!;
+      const digest = functionDigestCached(fn);
+      const mask = localFactsCache.getRewriteMask(digest);
+      if (
+        !localFactsCache.verify &&
+        mask !== null &&
+        (mask.known & bit) !== 0 &&
+        (mask.changed & bit) === 0
+      ) {
+        continue;
+      }
+      eligible.push(fn);
+      eligibleIdx.push(i);
+      digests.push(digest);
+    }
+    if (eligible.length === 0) return;
+    if (eligible.length === fns.length) {
+      const next = pass(cur, curNodes);
+      for (let i = 0; i < fns.length; i++) {
+        const didChange = next.functions[i] !== fns[i];
+        if (localFactsCache.verify) {
+          const prev = localFactsCache.getRewriteMask(digests[i]!);
+          if (prev !== null && (prev.known & bit) !== 0 && (prev.changed & bit) === 0 && didChange) {
+            throw new InternalCompilerError(
+              `emit-local-facts rewriteEligibilityMask verify mismatch (bit=${bit}) in ${fns[i]!.name}`,
+            );
+          }
+        }
+        localFactsCache.setRewriteMaskBit(digests[i]!, bit, didChange);
+      }
+      run(next);
+      return;
+    }
+    const subMod: IrModule = { ...cur, functions: eligible };
+    const nextSub = pass(subMod, curNodes);
+    let anyChanged = false;
+    let outFns: IrFunction[] | null = null;
+    for (let j = 0; j < eligible.length; j++) {
+      const before = eligible[j]!;
+      const after = nextSub.functions[j]!;
+      const didChange = after !== before;
+      localFactsCache.setRewriteMaskBit(digests[j]!, bit, didChange);
+      if (didChange) {
+        if (outFns === null) outFns = fns.slice();
+        outFns[eligibleIdx[j]!] = after;
+        anyChanged = true;
+      }
+    }
+    if (anyChanged && outFns !== null) {
+      run({ ...cur, functions: outFns });
+    }
+  };
   let inlineArraysPlan: InlineArrayPlan | undefined;
   run(shareDataViewWindows(cur, curNodes));
-  run(runPairedWhileLoopsAsFor(cur, curNodes, provenBytesGets));
+  if (provenBytesGets === undefined) {
+    runLocalMasked(REWRITE_BIT_PAIRED_WHILE, (m, nodes) => runPairedWhileLoopsAsFor(m, nodes));
+  } else {
+    run(runPairedWhileLoopsAsFor(cur, curNodes, provenBytesGets));
+  }
   run(encodeHexAppendLoops(cur, curNodes));
   run(lowerByteSearches(cur, facts, curNodes));
   run(dropUnreadObjectKeys(cur, curNodes));
   run(dropUnwrittenPropertyBags(cur, curNodes));
-  run(holdCharLocalsAsUnits(cur, curNodes));
+  runLocalMasked(REWRITE_BIT_CHAR_UNITS, holdCharLocalsAsUnits);
   const beforeFreeze = cur;
   run(freezeInitOnlyGlobals(cur, curNodes));
   const freezeChanged = cur !== beforeFreeze;
@@ -1334,9 +1430,9 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
       inlineArraysPlan = plan;
     }),
   );
-  run(jamSaturatingLoops(cur, curNodes));
-  run(jamRuntimeCountLoops(cur, curNodes));
-  run(pairRowSums(cur, curNodes));
+  runLocalMasked(REWRITE_BIT_JAM_SAT, jamSaturatingLoops);
+  runLocalMasked(REWRITE_BIT_JAM_RT, jamRuntimeCountLoops);
+  runLocalMasked(REWRITE_BIT_PAIR_ROWS, pairRowSums);
   run(specializeTypedArguments(cur, mangleFunction, curNodes));
   run(specializeConstantArrayLengths(cur, mangleFunction, curNodes));
   run(specializeNumericCalls(cur, mangleFunction, curNodes));
@@ -1350,6 +1446,9 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   const passed = cur;
   rounds.nodes = curNodes;
   timing("llvm-emit-rewrites");
+  const wantInt32Timing = process.env["SCRIPTC_TIMING"] === "1";
+  const tInt32Start = wantInt32Timing ? performance.now() : 0;
+  let fallbackRound = false;
   let emitted = selectInt32Arrays(passed, proven, resultEntryTargets, rounds.nodes);
   let prepared = rounds.last;
   // A proof that revised functions analyzed the module of the functions it
@@ -1364,10 +1463,21 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
         ? revisedAnalysis(prepared, emitted)
         : null;
     if (prepared === null && emitted !== passed) {
+      fallbackRound = true;
       rounds.revising = false;
       emitted = selectInt32Arrays(passed, proven, resultEntryTargets, rounds.nodes);
       prepared = rounds.last;
     }
+  }
+  if (wantInt32Timing) {
+    console.error(
+      `scriptc emit-int32-detail ${JSON.stringify({
+        proofCalls: rounds.proofCalls,
+        revisedFns: rounds.revisedFns,
+        fallbackRound,
+        totalMs: Math.round((performance.now() - tInt32Start) * 10) / 10,
+      })}`,
+    );
   }
   if (process.env["SCRIPTC_INT32_VERIFY"] === "1")
     verifyInt32Selection(
@@ -1382,6 +1492,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
     analysis: prepared?.mod === emitted ? prepared : null,
     nodes: rounds.nodes,
     ...(inlineArraysPlan === undefined ? {} : { inlineArrays: inlineArraysPlan }),
+    ...(localFactsCache === undefined ? {} : { localFactsCache }),
   };
 }
 
@@ -1423,6 +1534,8 @@ function moduleEmitter(prepared: PreparedModule, options: LlvmTargetOptions): Ll
     prepared.analysis,
     prepared.nodes,
     prepared.inlineArrays,
+    undefined,
+    prepared.localFactsCache,
   );
   if (options.debugSources === undefined) options.timing?.("llvm-emit-analyses");
   return emitter;
@@ -1513,6 +1626,8 @@ function emitModuleText(input: IrModule, options: LlvmTargetOptions): TextPart[]
           )
             moved.push(name);
       if (moved.length === 0) throw error;
+    } finally {
+      emitter.dispose();
     }
     // The emission that ends here is discarded: the event's time is its
     // function bodies and the scan that found the violation.
@@ -1525,6 +1640,19 @@ function emitModuleText(input: IrModule, options: LlvmTargetOptions): TextPart[]
     });
     excluded = new Set([...excluded, ...moved]);
   }
+}
+
+/** Releases all backend & IR WeakMap/WeakSet caches so GC can reclaim dead
+ * `IrModule` / `IrFunction` / `TextPart[]` / `Int32Slots` graphs across embed
+ * sessions. */
+export function clearBackendWeakMaps(): void {
+  clearCodecWeakMaps();
+  clearEmitCacheWeakMaps();
+  clearStringSlicesWeakMaps();
+  clearEmitModuleWeakMaps();
+  clearUnshareWeakSets();
+  clearBytesHeaderMutatorWeakMaps();
+  clearInt32SlotsWeakMaps();
 }
 
 /** How many of the functions a retry moves to the pending flag its timing
@@ -1630,6 +1758,7 @@ const NO_BORROWED: ReadonlySet<number> = new Set();
 
 /** The nodes that write a binding by its id (numberGlobalWriters). */
 const GLOBAL_WRITE_KINDS: readonly IrNodeKind[] = ["assign", "varDecl", "assignExpr", "incDec"];
+const GLOBAL_ASSIGN_STMT_KINDS: readonly IrNodeKind[] = ["assign"];
 
 /** workerLoopBudget's answer for a loop that polls on every iteration
  * instead of counting down in a slot. */
@@ -2411,7 +2540,7 @@ export class LlEmitter {
   /** Field-sensitive reference writes (null in debug builds), lazily solved on
    * first actual query so builds with no unwritten-walk queries or misses skip it. */
   private referenceWritesValue: ReferenceWrites | null | undefined = undefined;
-  private referenceWritesEnabled = false;
+  referenceWritesEnabled = false;
   get referenceWrites(): ReferenceWrites | null {
     if (this.referenceWritesValue !== undefined) return this.referenceWritesValue;
     if (!this.referenceWritesEnabled) return (this.referenceWritesValue = null);
@@ -2569,6 +2698,11 @@ export class LlEmitter {
   /** Constructor stores that write a field's first value (immutability.ts
    * computeConstructionFacts): they store without releasing an old value. */
   readonly freshFieldStores: ReadonlySet<IrStmt>;
+  /** Owning function names of `freshFieldStores` (for O(1) emit-cache ordinal skipping). */
+  readonly freshFieldStoreFunctions: ReadonlySet<string>;
+  /** Per-build disk local-facts cache shared across `LlEmitter` analyses and
+   * `emit-cache`, cleared by `dispose()`. */
+  localFactsCache: EmitLocalFactsCache | undefined = undefined;
   /** Construction-only class and record fields (immutability.ts); null
    * where the facts are disabled. */
   private readonly immutableFields: ImmutableFields | null;
@@ -3311,6 +3445,7 @@ export class LlEmitter {
     previousIndex?: IrNodeIndex,
     preparedInlineArrays?: InlineArrayPlan,
     shared?: SharedEmitContext,
+    preparedLocalFactsCache?: EmitLocalFactsCache,
   ) {
     this.targetOptions = options;
     this.journal = journal;
@@ -3436,6 +3571,7 @@ export class LlEmitter {
       this.ffiByName = shared.ffiByName as Map<string, IrFfiImport>;
       this.abortFrames = shared.abortFrames;
       this.freshFieldStores = shared.freshFieldStores;
+      this.freshFieldStoreFunctions = shared.freshFieldStoreFunctions;
       this.publishedTypes = shared.publishedTypes;
       this.virtualTargets = shared.virtualTargets.cloneForWorker();
       this.bytesHeaderMutators = shared.bytesHeaderMutators;
@@ -3560,6 +3696,7 @@ export class LlEmitter {
       this.virtualBorrows = shared.virtualBorrows;
       this.borrowedReturns = shared.borrowedReturns as Set<string>;
       this.initialTreeMoves = shared.initialTreeMoves;
+      this.initialTreeMoveFunctions = shared.initialTreeMoveFunctions;
       this.treeMoves = shared.initialTreeMoves !== null ? new Set(shared.initialTreeMoves) : null;
       this.treeBorrows = shared.treeBorrows as Map<string, ReadonlySet<string>> | null;
       this.arenas = shared.arenas !== null ? arenaPlanFromWorkerSnapshot(shared.arenas) : null;
@@ -3815,12 +3952,32 @@ export class LlEmitter {
       !this.wasi &&
       !windows &&
       this.sizeType === "i64";
-    const construction = computeConstructionFacts(mod, this.nodeIndex);
+    const collectDetailTiming =
+      options.timing !== undefined || process.env["SCRIPTC_TIMING"] === "1";
+    const localFactsCache =
+      preparedLocalFactsCache ??
+      (options.emitCacheDir !== undefined && options.emitCacheDir !== ""
+        ? new EmitLocalFactsCache(options.emitCacheDir)
+        : undefined);
+    this.localFactsCache = localFactsCache;
+    let tPhase0 = collectDetailTiming ? performance.now() : 0;
+    const markPhase = (): number => {
+      if (!collectDetailTiming) return 0;
+      const now = performance.now();
+      const dt = Math.round((now - tPhase0) * 10) / 10;
+      tPhase0 = now;
+      return dt;
+    };
+    const construction = computeConstructionFacts(mod, this.nodeIndex, localFactsCache);
     this.freshFieldStores = construction.freshStores;
+    this.freshFieldStoreFunctions = construction.freshStoreFunctions;
+    const msConstruction = markPhase();
     this.publishedTypes = computePublishedTypes(mod, this.nodeIndex, construction);
+    const msPublished = markPhase();
     this.virtualTargets = new VirtualTargets(mod.classes ?? []);
-    this.bytesHeaderMutators = findBytesHeaderMutators(mod, this.nodeIndex);
+    this.bytesHeaderMutators = findBytesHeaderMutators(mod, this.nodeIndex, localFactsCache);
     this.currentBytesHeadersMutable = mod.bytesHeadersMutable === true;
+    const msBytesHeaderMutators = markPhase();
     const mt = computeMayThrow(mod, {
       // A host-loop library (profile_format 3) runs async exports on native
       // fiber stacks the runtime guards, and its init installs the host
@@ -3839,8 +3996,10 @@ export class LlEmitter {
       ...(options.emitCacheDir !== undefined && options.emitCacheDir !== ""
         ? { emitCacheDir: options.emitCacheDir }
         : {}),
+      ...(localFactsCache !== undefined ? { localFactsCache } : {}),
     });
     this.mayThrow = mt.fns;
+    const msMayThrow = markPhase();
     const linuxUnwind = options.targetTriple
       ? /-linux-(?:gnu|musl)/.test(options.targetTriple)
       : process.platform === "linux";
@@ -3867,16 +4026,14 @@ export class LlEmitter {
         : new Set();
     this.workerEntryPolls = mt.workerEntryPolls ?? null;
     this.stackChecks = mt.stackChecks ?? null;
-    this.loopInlining = findLoopCallees(mod, this.nodeIndex);
+    if (collectDetailTiming) tPhase0 = performance.now();
+    this.loopInlining = findLoopCallees(mod, this.nodeIndex, localFactsCache);
+    const msLoopInlining = markPhase();
     // A stackless call's eager prefix borrows its caller's stack; the
     // runtime moves deep prefix nests to a fresh stack using the guard,
     // which Windows lacks.
     this.stacklessAsyncAllowed =
       !this.wasi && this.debug === null && mod.lib === undefined && !windows;
-    const localFactsCache =
-      options.emitCacheDir !== undefined && options.emitCacheDir !== ""
-        ? new EmitLocalFactsCache(options.emitCacheDir)
-        : undefined;
     // With positioned frames a recursive function that can create no Error
     // gives its frame up too. The one error it can raise is the stack
     // guard's, and a frame is 16 bytes of every call: an unoptimized build
@@ -3892,6 +4049,7 @@ export class LlEmitter {
           localFactsCache,
         )
       : new Set();
+    const msCaptureFree = markPhase();
     // One field-mutability answer serves immutable fields and traced shapes.
     const cycleMutability = computeCycleMutability(
       mod,
@@ -3901,6 +4059,7 @@ export class LlEmitter {
     );
     this.immutableFields = computeImmutableFields(mod, dynamicStores, cycleMutability);
     this.freshBytesFields = computeFreshBytesFields(mod, this.immutableFields, this.nodeIndex);
+    const msCycleMutability = markPhase();
     this.constructorFunctions = new Set((mod.classes ?? []).map((c) => `%${c.name}.constructor`));
     this.indirectMayThrow = mt.indirect || mod.workers === true;
     for (const cls of mod.classes ?? []) {
@@ -3932,6 +4091,7 @@ export class LlEmitter {
       scalarCall: (e) => this.scalarResultCall(e) || matchSafeBytesRead(e) !== null,
     };
     this.checkedNarrows = new CheckedNarrows(this.fnByName);
+    if (collectDetailTiming) tPhase0 = performance.now();
     this.referenceEffects = new ReferenceEffects(
       this.fnByName,
       (call) => this.optionalArrayReads.get(call) !== null,
@@ -3941,6 +4101,7 @@ export class LlEmitter {
       localFactsCache,
       (callee) => this.optionalArrayReads.hasShape(callee),
     );
+    const msReferenceEffects = markPhase();
     this.referenceWritesEnabled = this.debug === null;
     this.referenceWritesValue = this.debug === null ? undefined : null;
     // Inline array fields (ir/inline-arrays.ts), where the module passes
@@ -3950,6 +4111,7 @@ export class LlEmitter {
       (options.debugSources === undefined && inlineArraysApply(mod, options)
         ? planInlineArrays(mod, programLifetimeClassOf(mod), this.nodeIndex)
         : NO_INLINE_ARRAYS);
+    const msInlineArrays = markPhase();
     this.prototypeOverrideShapes = prototypeShapeIds(mod, this.nodeIndex);
     this.forcedCyclicArrayKinds = expandedForcedArrayKinds(mod.prototypeOverrideArrayKinds);
     const traced = computeTraced(
@@ -3959,6 +4121,7 @@ export class LlEmitter {
       this.prototypeOverrideShapes,
       this.forcedCyclicArrayKinds,
     );
+    const msTraced = markPhase();
     // A record view aliases its source: a write through either name replaces
     // a field the other reads. Every analysis from the walk borrows on asks
     // which fields keep their values (immutableFields), so the alias marks
@@ -3979,6 +4142,7 @@ export class LlEmitter {
           }),
         ),
       );
+    const msRecordViews = markPhase();
     const walkParameters = new Map<string, Set<number>>();
     if (this.debug === null) {
       const host = {
@@ -4035,6 +4199,7 @@ export class LlEmitter {
         if (indexes.size > 0) walkParameters.set(fn.name, indexes);
       }
     }
+    const msWalkBorrows = markPhase();
     if (this.debug === null) {
       const assignScan = this.nodeIndex.scan(REBOUND_ASSIGN_KINDS);
       const isReboundRefType = (type: IrType): boolean =>
@@ -4111,8 +4276,11 @@ export class LlEmitter {
         walkParameters.set(fn.name, indexes);
       }
     }
+    const msReboundParams = markPhase();
     if (localFactsCache !== undefined) localFactsCache.flush();
+    if (collectDetailTiming) tPhase0 = performance.now();
     this.lazyCaptures = new LazyCaptures(this.fnByName, this.nodeIndex);
+    const msLazyCaptures = markPhase();
     this.callLifetimes = analyzeCallLifetimes(
       this.fnByName,
       (className, field) => this.nullableFields.get(className, field) !== null,
@@ -4132,6 +4300,7 @@ export class LlEmitter {
       this.lazyCaptures,
       options.emitCacheDir,
     );
+    const msCallLifetimes = markPhase();
     if (this.debug === null) {
       this.lendingStrings = findLentStringParameters(
         this.fnByName,
@@ -4141,6 +4310,7 @@ export class LlEmitter {
       this.lendingFactsValue = null;
       this.lendingFactsLazy = true;
     }
+    const msStringLending = markPhase();
     this.constantCallbacks = findConstantCallbacks(mod, this.callLifetimes, this.nodeIndex);
     this.inlineHintClosures = findInlineHintClosures(mod, this.nodeIndex, this.constantCallbacks);
     this.stackCallbacks = new StackCallbacks(this.fnByName);
@@ -4437,7 +4607,9 @@ export class LlEmitter {
       this.callLifetimes.borrowed,
     );
     // After the vtable slots: borrowing slots exclude their implementations.
+    if (collectDetailTiming) tPhase0 = performance.now();
     if (this.debug === null) this.analyzeBorrowedReturns();
+    const msReceivers = markPhase();
     // Which classes drop their count word: a node of a graph the program
     // proves acyclic, singly owned and unobserved (backend/tree-classes.ts,
     // out/unique-ownership/DESIGN.md). The linear-use analysis agrees with
@@ -4456,6 +4628,7 @@ export class LlEmitter {
       for (const name of plan.classes) this.classMeta.get(name)!.tree = true;
       this.treeMoves = plan.classes.size > 0 ? new Set(plan.moves) : null;
       this.initialTreeMoves = this.treeMoves === null ? null : new Set(this.treeMoves);
+      this.initialTreeMoveFunctions = plan.classes.size > 0 ? plan.moveFunctions : null;
       this.treeBorrows = plan.classes.size > 0 ? new Map(plan.borrows) : null;
       // A class the program marked `implements SingleOwner` asked for this
       // layout, so a rejection is an error here rather than the silent
@@ -4466,6 +4639,7 @@ export class LlEmitter {
         if (broken[0] !== undefined) throw broken[0];
       }
     }
+    const msTreeClasses = markPhase();
     if (
       this.debug === null &&
       mod.lib === undefined &&
@@ -4493,6 +4667,32 @@ export class LlEmitter {
           this.recordUnionParamConsumers.set(name, abi.recordUnionParams);
         }
       }
+    }
+    const msRecordUnionAbis = markPhase();
+    if (collectDetailTiming && process.env["SCRIPTC_TIMING"] === "1") {
+      console.error(
+        `scriptc emit-analyses-detail ${JSON.stringify({
+          construction: msConstruction,
+          published: msPublished,
+          bytesHeaderMutators: msBytesHeaderMutators,
+          mayThrow: msMayThrow,
+          loopInlining: msLoopInlining,
+          captureFree: msCaptureFree,
+          cycleMutability: msCycleMutability,
+          referenceEffects: msReferenceEffects,
+          inlineArrays: msInlineArrays,
+          traced: msTraced,
+          recordViews: msRecordViews,
+          walkBorrows: msWalkBorrows,
+          reboundParams: msReboundParams,
+          lazyCaptures: msLazyCaptures,
+          callLifetimes: msCallLifetimes,
+          stringLending: msStringLending,
+          receivers: msReceivers,
+          treeClasses: msTreeClasses,
+          recordUnionAbis: msRecordUnionAbis,
+        })}`,
+      );
     }
     // Group arenas: off with lifetime regions, which own their classes'
     // allocation, and in libraries, whose exports any host code calls.
@@ -4876,6 +5076,7 @@ export class LlEmitter {
       appendedArrayLiterals: this.appendedArrayLiterals,
       abortFrames: this.abortFrames,
       freshFieldStores: this.freshFieldStores,
+      freshFieldStoreFunctions: this.freshFieldStoreFunctions,
       publishedTypes: this.publishedTypes,
       virtualTargets: this.virtualTargets.cloneForWorker(),
       bytesHeaderMutators: this.bytesHeaderMutators,
@@ -4920,6 +5121,7 @@ export class LlEmitter {
       virtualBorrows: this.virtualBorrows,
       borrowedReturns: this.borrowedReturns,
       initialTreeMoves: this.initialTreeMoves,
+      initialTreeMoveFunctions: this.initialTreeMoveFunctions,
       treeBorrows: this.treeBorrows,
       arenas: this.arenas !== null ? snapshotArenaPlanForWorker(this.arenas) : null,
       lentShapes: this.shapeHost.lentShapes,
@@ -10348,6 +10550,7 @@ export class LlEmitter {
     readonly virtualBorrows: VirtualBorrows;
     readonly recordViewTargets: ReadonlySet<string> | null;
     readonly treeMoves: ReadonlySet<IrExpr> | null;
+    readonly treeMoveFunctions: ReadonlySet<string> | null;
     readonly treeBorrows: ReadonlyMap<string, ReadonlySet<string>> | null;
     readonly sourcePathMap: SourcePathMap | undefined;
     readonly stackGuardTsd: "aarch64" | "x86_64" | null;
@@ -10370,6 +10573,7 @@ export class LlEmitter {
       virtualBorrows: this.virtualBorrows,
       recordViewTargets: this.recordViewTargets,
       treeMoves: this.initialTreeMoves,
+      treeMoveFunctions: this.initialTreeMoveFunctions,
       treeBorrows: this.treeBorrows,
       sourcePathMap: this.sourcePathMap,
       stackGuardTsd: this.stackGuardTsd,
@@ -10382,22 +10586,38 @@ export class LlEmitter {
     };
   }
 
+  /** Releases transient per-emission caches and back-references so GC can
+   * reclaim the emitter and module IR immediately after emission finishes. */
+  dispose(): void {
+    this.journal = null;
+    this.publishWalkersCache = null;
+    this.localFactsCache = undefined;
+    this.rawModuleParts = null;
+    this.referenceWritesValue = null;
+    this.fnDefText.clear();
+    this.fnByName.clear();
+    this.scannedFnMentions.clear();
+    this.scannedOwnedRefs.clear();
+    this.fnHasSite.clear();
+    this.fnHasReleaseBurst.clear();
+    this.walkers.clear();
+    this.dyn.clear();
+  }
+
   private computeGlobalWritersMap(): Map<string, Set<string>> {
     const writers = new Map<string, Set<string>>();
+    if (this.globalById.size === 0) return writers;
+    const assignScan = this.nodeIndex.scan(GLOBAL_ASSIGN_STMT_KINDS);
     for (const fn of this.mod.functions) {
-      everyStmtList(fn.body, {
-        stmt: (s) => {
-          if (s.kind === "assign" && this.globalById.has(s.localId)) {
-            let set = writers.get(s.localId);
-            if (set === undefined) {
-              set = new Set();
-              writers.set(s.localId, set);
-            }
-            set.add(fn.name);
+      eachNodeOfKinds(fn, assignScan, (node) => {
+        if (node.kind === "assign" && this.globalById.has(node.localId)) {
+          let set = writers.get(node.localId);
+          if (set === undefined) {
+            set = new Set();
+            writers.set(node.localId, set);
           }
-          return true;
-        },
-        expr: () => true,
+          set.add(fn.name);
+        }
       });
     }
     return writers;
@@ -11116,16 +11336,57 @@ export class LlEmitter {
     return null;
   }
 
+  /** True when a walk expression (already validated by `analyzeWalks`) reads
+   * only unwritten roots/exempt candidates and construction-only immutable
+   * fields, so `ReferenceWrites.unwrittenWalk` is guaranteed `true` without
+   * materializing `ReferenceWrites`. */
+  private isTriviallyUnwrittenWalk(fn: IrFunction, value: IrExpr): boolean {
+    const inCtor = this.constructorFunctions.has(fn.name);
+    const check = (node: IrExpr): boolean => {
+      switch (node.kind) {
+        case "varRef":
+          return !this.globalById.has(node.localId);
+        case "strLit":
+          return true;
+        case "unionNarrow":
+        case "upcast":
+        case "downcast":
+          return check(node.value);
+        case "unionWrap":
+          return node.value.kind === "unitLit" || check(node.value);
+        case "fieldGet":
+          return (
+            !inCtor &&
+            this.immutableFields?.classField(node.className, node.field) === true &&
+            check(node.obj)
+          );
+        case "recordGet":
+          return (
+            !inCtor &&
+            this.immutableFields?.recordField(node.shapeId, node.field) === true &&
+            check(node.obj)
+          );
+        default:
+          return false;
+      }
+    };
+    return check(value);
+  }
+
   /** A walk host for a body that may write the heap: each walk must read
    * only locations the whole body (with its callees) never writes;
    * rebinding the walk locals themselves releases nothing. */
   unwrittenWalkHost(fn: IrFunction, host: WalkBorrowHost): WalkBorrowHost {
     return {
       ...host,
-      unwritten: (value, candidates) =>
-        this.referenceWrites?.unwrittenWalk(fn, value, candidates, (call) =>
-          this.borrowedReturnKeys(call.callee),
-        ) ?? false,
+      unwritten: (value, candidates) => {
+        if (this.isTriviallyUnwrittenWalk(fn, value)) return true;
+        return (
+          this.referenceWrites?.unwrittenWalk(fn, value, candidates, (call) =>
+            this.borrowedReturnKeys(call.callee),
+          ) ?? false
+        );
+      },
     };
   }
 
@@ -13427,6 +13688,7 @@ export class LlEmitter {
    * a tree instance has no count to raise. */
   private treeMoves: Set<IrExpr> | null = null;
   private readonly initialTreeMoves: ReadonlySet<IrExpr> | null = null;
+  private readonly initialTreeMoveFunctions: ReadonlySet<string> | null = null;
   private readonly initialWeakTracesLen: number = 0;
   /** The tree locals that hold a borrow (backend/tree-classes.ts): their
    * reads copy no count, and their scopes release nothing. Local ids are

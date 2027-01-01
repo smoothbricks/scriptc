@@ -81,6 +81,13 @@ export class LlWalkers {
 
   constructor(private readonly host: WalkerHost) {}
 
+  clear(): void {
+    this.jsonWriters.clear();
+    this.recordFieldWriters.clear();
+    this.unionJoinFns.clear();
+    this.defs.length = 0;
+  }
+
   /** Journal replay (emit-journal.ts): builds or finds the helper a chunk
    * emitter recorded, and answers its name. */
   replayHelper(op: string, args: readonly unknown[]): string {

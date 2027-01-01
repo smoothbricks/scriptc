@@ -3,8 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
 import { F64, STRING, VOID, type IrClassDef, type IrFunction, type IrModule } from "../../ir/ir.js";
-import { emitLlvmModuleParts, LlEmitter } from "./emitter.js";
+import { clearBackendWeakMaps, emitLlvmModuleParts, LlEmitter } from "./emitter.js";
 import { emitFunctionsWithCache, type EmitCacheStats } from "./emit-cache.js";
+import { EmitLocalFactsCache } from "./emit-local-facts.js";
+import { functionDigestCached, seedFunctionDigest } from "../../ir/codec.js";
 import { renameChunk } from "./emit-journal.js";
 import { textOfPart } from "../../text-parts.js";
 import { compile } from "../../index.js";
@@ -524,7 +526,7 @@ test("SCRIPTC_EMIT_VERIFY=1 passes on multi-file async/generic/class/record prog
     expect(readdirSync(cacheDir)).toContain("call-lifetimes-v1.bin");
     expect(readdirSync(cacheDir)).toContain("string-lending-v1.bin");
     expect(readdirSync(cacheDir)).toContain("may-throw-v2.bin");
-    expect(readdirSync(cacheDir)).toContain("emit-local-facts-v1.bin");
+    expect(readdirSync(cacheDir)).toContain("emit-local-facts-v2.bin");
     expect(readdirSync(join(cacheDir, "stackless")).length).toBeGreaterThan(0);
 
     // Edit one function in async-work.ts and verify partial hit + byte-identical output
@@ -811,4 +813,70 @@ test("renameChunk skips scanning when debugIds are all identity and rewrites onl
   expect(mixed(sample)).toBe(
     "define void @f() !dbg !10 {\n  %x = add i32 1, 2, !dbg !42\n  ret void\n}\n",
   );
+});
+
+test("analyzeBorrowedReturns preserves lazy ReferenceWrites and clearBackendWeakMaps/seedFunctionDigest work", () => {
+  const mod = makeMultiFileModule();
+  const emitter = new LlEmitter(mod, {});
+  expect(emitter.referenceWritesEnabled).toBe(true);
+  // Private field check via Reflect confirms ReferenceWrites stayed unmaterialized.
+  expect(Reflect.get(emitter, "referenceWritesValue")).toBeUndefined();
+  // Calling dispose() clears transient references cleanly.
+  emitter.dispose();
+  expect(emitter.journal).toBeNull();
+  expect(emitter.publishWalkersCache).toBeNull();
+  expect(emitter.fnByName.size).toBe(0);
+
+  // seedFunctionDigest pre-seeds functionDigestCached and clearBackendWeakMaps resets it.
+  const fn0 = mod.functions[0]!;
+  seedFunctionDigest(fn0, "seeded-test-digest");
+  expect(functionDigestCached(fn0)).toBe("seeded-test-digest");
+  clearBackendWeakMaps();
+  expect(functionDigestCached(fn0)).not.toBe("seeded-test-digest");
+});
+
+test("emit-local-facts-v2 persists staticRefs/stackCheck/loopShape/ctorUse/rewriteMask and emits timing detail", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-local-facts-v2-"));
+  const prevTiming = process.env["SCRIPTC_TIMING"];
+  const logged: string[] = [];
+  const origError = console.error;
+  try {
+    const mod = makeMultiFileModule();
+    process.env["SCRIPTC_EMIT_VERIFY"] = "1";
+    process.env["SCRIPTC_TIMING"] = "1";
+    console.error = (...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    };
+
+    const uncached = emitLlvmModuleParts(mod, { noBodyFold: true }).join("\n");
+    const cold = emitLlvmModuleParts(mod, {
+      noBodyFold: true,
+      emitCacheDir: dir,
+      emitCacheCompilerDigest: "v2-test",
+    }).join("\n");
+    expect(cold).toBe(uncached);
+
+    // Reload emit-local-facts-v2.bin from disk and verify v2 sections were persisted.
+    const reloaded = new EmitLocalFactsCache(dir);
+    const fnDigest = functionDigestCached(mod.functions[0]!);
+    expect(reloaded.getStaticRefs(fnDigest)).not.toBeNull();
+    expect(reloaded.getLoopShape(fnDigest)).not.toBeNull();
+    expect(reloaded.getRewriteMask(fnDigest)).not.toBeNull();
+
+    // Warm run with SCRIPTC_EMIT_VERIFY=1 cross-checks all cached v2 local facts + v5 mega-runs.
+    const warm = emitLlvmModuleParts(mod, {
+      noBodyFold: true,
+      emitCacheDir: dir,
+      emitCacheCompilerDigest: "v2-test",
+    }).join("\n");
+    expect(warm).toBe(uncached);
+
+    expect(logged.some((line) => line.startsWith("scriptc emit-analyses-detail "))).toBe(true);
+    expect(logged.some((line) => line.startsWith("scriptc emit-int32-detail "))).toBe(true);
+  } finally {
+    console.error = origError;
+    if (prevTiming === undefined) delete process.env["SCRIPTC_TIMING"];
+    else process.env["SCRIPTC_TIMING"] = prevTiming;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

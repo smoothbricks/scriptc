@@ -1,15 +1,19 @@
-/* Persistent per-function local-fact cache (`<emitCacheDir>/emit-local-facts-v1.bin`).
+/* Persistent per-function local-fact cache (`<emitCacheDir>/emit-local-facts-v2.bin`).
  *
- * Caches purely function-local summaries used by `LlEmitter`'s constructor
- * (`captureFreeFunctions`, `ReferenceEffects`, `findWalkBorrows` syntactic
- * pre-check, and `findReboundParameters`) keyed by `functionDigestCached(fn)`.
- * Loaded once per `LlEmitter` construction, written atomically if dirty, and
- * never retained in memory across builds. */
+ * Caches purely function-local summaries used by `prepareModule`, `LlEmitter`'s
+ * constructor, and `emit-cache` (`captureFreeFunctions`, `ReferenceEffects`,
+ * `findWalkBorrows` syntactic pre-check, `findReboundParameters`,
+ * `StaticFunctionRefs`, `stackCheckGraph` raw edges, `findBytesHeaderMutators`
+ * per-fn facts, `findLoopCallees` per-fn shapes, `computeConstructionFacts`
+ * ctor-use facts, and `prepareModule` function-local `rewriteEligibilityMask`)
+ * keyed by `functionDigestCached(fn)`.
+ * Loaded once per build, written atomically if dirty, and never retained in
+ * memory across builds. */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { IrReader, IrWriter } from "../../ir/codec.js";
 
-const EMIT_LOCAL_FACTS_MAGIC = [0x53, 0x43, 0x4c, 0x46, 1] as const; // "SCLF" v1
+const EMIT_LOCAL_FACTS_MAGIC = [0x53, 0x43, 0x4c, 0x46, 2] as const; // "SCLF" v2
 
 export interface CachedCaptureFreeFact {
   readonly fnNoThrow: boolean;
@@ -25,14 +29,76 @@ export interface CachedRefEffectsFact {
   readonly virtuals: readonly string[];
 }
 
+export interface CachedStaticRefsFact {
+  readonly callees: readonly string[];
+  readonly classes: readonly string[];
+  readonly records: readonly string[];
+  readonly unions: readonly string[];
+  readonly virtuals: readonly string[];
+  readonly sourceFiles: readonly string[];
+  readonly assignIds: readonly string[];
+  readonly varRefIds: readonly string[];
+  readonly hasJsonStringify: boolean;
+  readonly hasLoop: boolean;
+  readonly hasNew: boolean;
+  readonly hasEmptyArrayLit: boolean;
+  readonly hasLargeArrayLit: boolean;
+}
+
+export interface CachedStackCheckFact {
+  readonly reenters: boolean;
+  readonly directCalls: readonly string[];
+  readonly virtualCalls: readonly string[];
+  readonly closures: readonly string[];
+}
+
+export interface CachedBytesHeaderFact {
+  readonly seeded: boolean;
+  readonly calls: readonly string[];
+  readonly ctors: readonly string[];
+  readonly virtualCalls: readonly string[];
+}
+
+export interface CachedLoopShapeFact {
+  readonly bounded: boolean;
+  readonly leaf: boolean;
+  readonly directCalls: boolean;
+  readonly nodes: number;
+  readonly callNames: readonly string[];
+  readonly callCounts: readonly number[];
+}
+
+export interface CachedCtorUseFact {
+  /** Non-super-this constructor targets (`call` or `closure` naming `%*.constructor`). */
+  readonly reusedTargets: readonly string[];
+  /** Target of a `super(this, ...)`-shaped call (`%<cls>.constructor` whose arg 0 is this-ref), if any. */
+  readonly superThisTargets: readonly string[];
+}
+
+export interface CachedRewriteMask {
+  known: number;
+  changed: number;
+}
+
 interface EmitLocalFactRecord {
   reboundRaw: readonly string[] | null;
   walkNoCandidate: boolean | null;
   captureFree: CachedCaptureFreeFact | null;
   refEffects: CachedRefEffectsFact | null;
+  staticRefs: CachedStaticRefsFact | null;
+  stackCheck: CachedStackCheckFact | null;
+  bytesHeader: CachedBytesHeaderFact | null;
+  loopShape: CachedLoopShapeFact | null;
+  ctorUse: CachedCtorUseFact | null;
+  rewriteMask: CachedRewriteMask | null;
 }
 
 const EMPTY_STR_LIST: readonly string[] = [];
+const EMPTY_NUM_LIST: readonly number[] = [];
+const EMPTY_CTOR_USE: CachedCtorUseFact = {
+  reusedTargets: EMPTY_STR_LIST,
+  superThisTargets: EMPTY_STR_LIST,
+};
 
 function emptyRecord(): EmitLocalFactRecord {
   return {
@@ -40,6 +106,12 @@ function emptyRecord(): EmitLocalFactRecord {
     walkNoCandidate: null,
     captureFree: null,
     refEffects: null,
+    staticRefs: null,
+    stackCheck: null,
+    bytesHeader: null,
+    loopShape: null,
+    ctorUse: null,
+    rewriteMask: null,
   };
 }
 
@@ -56,6 +128,19 @@ function writeStrList(w: IrWriter, list: readonly string[]): void {
   for (let i = 0; i < list.length; i++) w.str(list[i]!);
 }
 
+function readNumList(r: IrReader): readonly number[] {
+  const len = r.length();
+  if (len === 0) return EMPTY_NUM_LIST;
+  const out: number[] = new Array<number>(len);
+  for (let i = 0; i < len; i++) out[i] = r.length();
+  return out;
+}
+
+function writeNumList(w: IrWriter, list: readonly number[]): void {
+  w.length(list.length);
+  for (let i = 0; i < list.length; i++) w.length(list[i]!);
+}
+
 export class EmitLocalFactsCache {
   private readonly path: string;
   private readonly dir: string;
@@ -66,7 +151,7 @@ export class EmitLocalFactsCache {
 
   constructor(emitCacheDir: string) {
     this.dir = emitCacheDir;
-    this.path = join(emitCacheDir, "emit-local-facts-v1.bin");
+    this.path = join(emitCacheDir, "emit-local-facts-v2.bin");
     this.prev = readEmitLocalFacts(this.path);
     this.verify = process.env["SCRIPTC_EMIT_VERIFY"] === "1";
   }
@@ -82,6 +167,15 @@ export class EmitLocalFactsCache {
               walkNoCandidate: prior.walkNoCandidate,
               captureFree: prior.captureFree,
               refEffects: prior.refEffects,
+              staticRefs: prior.staticRefs,
+              stackCheck: prior.stackCheck,
+              bytesHeader: prior.bytesHeader,
+              loopShape: prior.loopShape,
+              ctorUse: prior.ctorUse,
+              rewriteMask:
+                prior.rewriteMask !== null
+                  ? { known: prior.rewriteMask.known, changed: prior.rewriteMask.changed }
+                  : null,
             }
           : emptyRecord();
       this.live.set(digest, rec);
@@ -141,6 +235,95 @@ export class EmitLocalFactsCache {
     this.dirty = true;
   }
 
+  getStaticRefs(digest: string): CachedStaticRefsFact | null {
+    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    if (rec === undefined || rec.staticRefs === null) return null;
+    this.liveEntry(digest);
+    return rec.staticRefs;
+  }
+
+  setStaticRefs(digest: string, fact: CachedStaticRefsFact): void {
+    const rec = this.liveEntry(digest);
+    rec.staticRefs = fact;
+    this.dirty = true;
+  }
+
+  getStackCheck(digest: string): CachedStackCheckFact | null {
+    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    if (rec === undefined || rec.stackCheck === null) return null;
+    this.liveEntry(digest);
+    return rec.stackCheck;
+  }
+
+  setStackCheck(digest: string, fact: CachedStackCheckFact): void {
+    const rec = this.liveEntry(digest);
+    rec.stackCheck = fact;
+    this.dirty = true;
+  }
+
+  getBytesHeader(digest: string): CachedBytesHeaderFact | null {
+    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    if (rec === undefined || rec.bytesHeader === null) return null;
+    this.liveEntry(digest);
+    return rec.bytesHeader;
+  }
+
+  setBytesHeader(digest: string, fact: CachedBytesHeaderFact): void {
+    const rec = this.liveEntry(digest);
+    rec.bytesHeader = fact;
+    this.dirty = true;
+  }
+
+  getLoopShape(digest: string): CachedLoopShapeFact | null {
+    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    if (rec === undefined || rec.loopShape === null) return null;
+    this.liveEntry(digest);
+    return rec.loopShape;
+  }
+
+  setLoopShape(digest: string, fact: CachedLoopShapeFact): void {
+    const rec = this.liveEntry(digest);
+    rec.loopShape = fact;
+    this.dirty = true;
+  }
+
+  getCtorUse(digest: string): CachedCtorUseFact | null {
+    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    if (rec === undefined || rec.ctorUse === null) return null;
+    this.liveEntry(digest);
+    return rec.ctorUse;
+  }
+
+  setCtorUse(digest: string, fact: CachedCtorUseFact): void {
+    const rec = this.liveEntry(digest);
+    rec.ctorUse = fact;
+    this.dirty = true;
+  }
+
+  getRewriteMask(digest: string): Readonly<CachedRewriteMask> | null {
+    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    if (rec === undefined || rec.rewriteMask === null) return null;
+    this.liveEntry(digest);
+    return rec.rewriteMask;
+  }
+
+  setRewriteMaskBit(digest: string, bit: number, changed: boolean): void {
+    const rec = this.liveEntry(digest);
+    const cur = rec.rewriteMask;
+    if (cur === null) {
+      rec.rewriteMask = { known: bit, changed: changed ? bit : 0 };
+      this.dirty = true;
+      return;
+    }
+    const nextKnown = cur.known | bit;
+    const nextChanged = changed ? cur.changed | bit : cur.changed & ~bit;
+    if (nextKnown !== cur.known || nextChanged !== cur.changed) {
+      cur.known = nextKnown;
+      cur.changed = nextChanged;
+      this.dirty = true;
+    }
+  }
+
   flush(): void {
     if (!this.dirty || this.live.size === 0) return;
     writeEmitLocalFacts(this.path, this.dir, this.live);
@@ -162,6 +345,7 @@ function readEmitLocalFacts(cachePath: string): Map<string, EmitLocalFactRecord>
     for (let i = 0; i < count; i++) {
       const digest = r.str();
       const mask = r.byte();
+      const mask2 = r.byte();
       const reboundRaw = (mask & 1) !== 0 ? readStrList(r) : null;
       const walkNoCandidate = (mask & 2) !== 0 ? (mask & 4) !== 0 : null;
       let captureFree: CachedCaptureFreeFact | null = null;
@@ -184,7 +368,88 @@ function readEmitLocalFacts(cachePath: string): Map<string, EmitLocalFactRecord>
         const virtuals = safe ? readStrList(r) : EMPTY_STR_LIST;
         refEffects = { safe, callees, virtuals };
       }
-      out.set(digest, { reboundRaw, walkNoCandidate, captureFree, refEffects });
+      let staticRefs: CachedStaticRefsFact | null = null;
+      if ((mask & 32) !== 0) {
+        const srFlags = r.byte();
+        const callees = readStrList(r);
+        const classes = readStrList(r);
+        const records = readStrList(r);
+        const unions = readStrList(r);
+        const virtuals = readStrList(r);
+        const sourceFiles = readStrList(r);
+        const assignIds = readStrList(r);
+        const varRefIds = readStrList(r);
+        staticRefs = {
+          callees,
+          classes,
+          records,
+          unions,
+          virtuals,
+          sourceFiles,
+          assignIds,
+          varRefIds,
+          hasJsonStringify: (srFlags & 1) !== 0,
+          hasLoop: (srFlags & 2) !== 0,
+          hasNew: (srFlags & 4) !== 0,
+          hasEmptyArrayLit: (srFlags & 8) !== 0,
+          hasLargeArrayLit: (srFlags & 16) !== 0,
+        };
+      }
+      let stackCheck: CachedStackCheckFact | null = null;
+      if ((mask & 64) !== 0) {
+        const reenters = r.byte() !== 0;
+        const directCalls = readStrList(r);
+        const virtualCalls = readStrList(r);
+        const closures = readStrList(r);
+        stackCheck = { reenters, directCalls, virtualCalls, closures };
+      }
+      let bytesHeader: CachedBytesHeaderFact | null = null;
+      if ((mask & 128) !== 0) {
+        const seeded = r.byte() !== 0;
+        const calls = seeded ? EMPTY_STR_LIST : readStrList(r);
+        const ctors = seeded ? EMPTY_STR_LIST : readStrList(r);
+        const virtualCalls = seeded ? EMPTY_STR_LIST : readStrList(r);
+        bytesHeader = { seeded, calls, ctors, virtualCalls };
+      }
+      let loopShape: CachedLoopShapeFact | null = null;
+      if ((mask2 & 1) !== 0) {
+        const lsFlags = r.byte();
+        const bounded = (lsFlags & 1) !== 0;
+        const leaf = (lsFlags & 2) !== 0;
+        const directCalls = (lsFlags & 4) !== 0;
+        const nodes = r.length();
+        const callNames = bounded && directCalls && !leaf ? readStrList(r) : EMPTY_STR_LIST;
+        const callCounts = bounded && directCalls && !leaf ? readNumList(r) : EMPTY_NUM_LIST;
+        loopShape = { bounded, leaf, directCalls, nodes, callNames, callCounts };
+      }
+      let ctorUse: CachedCtorUseFact | null = null;
+      if ((mask2 & 2) !== 0) {
+        if ((mask2 & 4) !== 0) {
+          ctorUse = EMPTY_CTOR_USE;
+        } else {
+          const reusedTargets = readStrList(r);
+          const superThisTargets = readStrList(r);
+          ctorUse = { reusedTargets, superThisTargets };
+        }
+      }
+      let rewriteMask: CachedRewriteMask | null = null;
+      if ((mask2 & 8) !== 0) {
+        const known = r.length();
+        const changed = r.length();
+        rewriteMask = { known, changed };
+      }
+      out.set(digest, {
+        reboundRaw,
+        walkNoCandidate,
+        captureFree,
+        refEffects,
+        staticRefs,
+        stackCheck,
+        bytesHeader,
+        loopShape,
+        ctorUse,
+        rewriteMask,
+      });
     }
     return r.done() ? out : new Map();
   } catch {
@@ -208,8 +473,20 @@ function writeEmitLocalFacts(
         (rec.reboundRaw !== null ? 1 : 0) |
         (rec.walkNoCandidate !== null ? 2 | (rec.walkNoCandidate ? 4 : 0) : 0) |
         (rec.captureFree !== null ? 8 : 0) |
-        (rec.refEffects !== null ? 16 : 0);
+        (rec.refEffects !== null ? 16 : 0) |
+        (rec.staticRefs !== null ? 32 : 0) |
+        (rec.stackCheck !== null ? 64 : 0) |
+        (rec.bytesHeader !== null ? 128 : 0);
+      const ctorEmpty =
+        rec.ctorUse !== null &&
+        rec.ctorUse.reusedTargets.length === 0 &&
+        rec.ctorUse.superThisTargets.length === 0;
+      const mask2 =
+        (rec.loopShape !== null ? 1 : 0) |
+        (rec.ctorUse !== null ? 2 | (ctorEmpty ? 4 : 0) : 0) |
+        (rec.rewriteMask !== null ? 8 : 0);
       w.byte(mask);
+      w.byte(mask2);
       if (rec.reboundRaw !== null) writeStrList(w, rec.reboundRaw);
       if (rec.captureFree !== null) {
         const cf = rec.captureFree;
@@ -224,6 +501,57 @@ function writeEmitLocalFacts(
           writeStrList(w, re.callees);
           writeStrList(w, re.virtuals);
         }
+      }
+      if (rec.staticRefs !== null) {
+        const sr = rec.staticRefs;
+        w.byte(
+          (sr.hasJsonStringify ? 1 : 0) |
+            (sr.hasLoop ? 2 : 0) |
+            (sr.hasNew ? 4 : 0) |
+            (sr.hasEmptyArrayLit ? 8 : 0) |
+            (sr.hasLargeArrayLit ? 16 : 0),
+        );
+        writeStrList(w, sr.callees);
+        writeStrList(w, sr.classes);
+        writeStrList(w, sr.records);
+        writeStrList(w, sr.unions);
+        writeStrList(w, sr.virtuals);
+        writeStrList(w, sr.sourceFiles);
+        writeStrList(w, sr.assignIds);
+        writeStrList(w, sr.varRefIds);
+      }
+      if (rec.stackCheck !== null) {
+        const sc = rec.stackCheck;
+        w.byte(sc.reenters ? 1 : 0);
+        writeStrList(w, sc.directCalls);
+        writeStrList(w, sc.virtualCalls);
+        writeStrList(w, sc.closures);
+      }
+      if (rec.bytesHeader !== null) {
+        const bh = rec.bytesHeader;
+        w.byte(bh.seeded ? 1 : 0);
+        if (!bh.seeded) {
+          writeStrList(w, bh.calls);
+          writeStrList(w, bh.ctors);
+          writeStrList(w, bh.virtualCalls);
+        }
+      }
+      if (rec.loopShape !== null) {
+        const ls = rec.loopShape;
+        w.byte((ls.bounded ? 1 : 0) | (ls.leaf ? 2 : 0) | (ls.directCalls ? 4 : 0));
+        w.length(ls.nodes);
+        if (ls.bounded && ls.directCalls && !ls.leaf) {
+          writeStrList(w, ls.callNames);
+          writeNumList(w, ls.callCounts);
+        }
+      }
+      if (rec.ctorUse !== null && !ctorEmpty) {
+        writeStrList(w, rec.ctorUse.reusedTargets);
+        writeStrList(w, rec.ctorUse.superThisTargets);
+      }
+      if (rec.rewriteMask !== null) {
+        w.length(rec.rewriteMask.known);
+        w.length(rec.rewriteMask.changed);
       }
     }
     const stage = `${cachePath}.${process.pid}.tmp`;

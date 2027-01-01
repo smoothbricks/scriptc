@@ -564,7 +564,19 @@ export function functionDigest(fn: IrFunction): string {
   return `json:${bytesDigest(Buffer.from(JSON.stringify(fn), "utf8"))}`;
 }
 
-const cachedFunctionDigests = new WeakMap<IrFunction, string>();
+let cachedFunctionDigests = new WeakMap<IrFunction, string>();
+
+/** Pre-seeds `cachedFunctionDigests` for `fn` (e.g. when decoded from a
+ * unit-reuse record whose digest is already known). */
+export function seedFunctionDigest(fn: IrFunction, digest: string): void {
+  cachedFunctionDigests.set(fn, digest);
+}
+
+/** Releases all entries in `codec.ts` WeakMaps so GC can reclaim dead IR
+ * functions across embed sessions. */
+export function clearCodecWeakMaps(): void {
+  cachedFunctionDigests = new WeakMap<IrFunction, string>();
+}
 
 /** Memoized `functionDigest(fn)` for immutable post-prepare `IrFunction`s
  * (backend analyses and emit cache). Callers that mutate `fn` in place must

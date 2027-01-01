@@ -53,6 +53,8 @@ export class PublishedTypes {
   /** Constructor stores into a `this` nothing else can reach yet
    * (immutability.ts): never a published target, so never guarded. */
   privateStores: ReadonlySet<IrStmt> = new Set();
+  /** Owning function names of `privateStores` (for O(1) emit-cache ordinal skipping). */
+  privateStoreFunctions: ReadonlySet<string> = new Set();
 
   classGuarded(className: string): boolean {
     return this.classes.has(className);
@@ -127,7 +129,9 @@ export function computePublishedTypes(
   const unions = new Map((mod.unions ?? []).map((u) => [u.id, u]));
   const out = new PublishedTypes();
   for (const key of frozenArrays) out.frozenArrays.add(key);
-  out.privateStores = (construction ?? computeConstructionFacts(mod, nodes)).privateStores;
+  const ctorFacts = construction ?? computeConstructionFacts(mod, nodes);
+  out.privateStores = ctorFacts.privateStores;
+  out.privateStoreFunctions = ctorFacts.privateStoreFunctions;
   const seen = new Set<string>();
   const stack = [...roots];
   const addHierarchy = (className: string): void => {

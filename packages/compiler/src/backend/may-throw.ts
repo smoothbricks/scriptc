@@ -2,8 +2,9 @@
  * of the IR module; the emitter consults the result to place unwind checks. */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { IrExpr, IrStmt, IrModule, IrType, SrcLoc } from "../ir/ir.js";
+import type { IrExpr, IrFunction, IrStmt, IrModule, IrType, SrcLoc } from "../ir/ir.js";
 import { IrReader, IrWriter, functionDigestCached } from "../ir/codec.js";
+import type { CachedStackCheckFact, EmitLocalFactsCache } from "./llvm/emit-local-facts.js";
 import {
   isFfiCallbackParam,
   isRefCounted,
@@ -15,7 +16,7 @@ import type { IrLibFn } from "../ir/builtin-signatures.js";
 import { byteNumberAccess, byteNumberRange, isDataViewNumberMethod } from "../ir/byte-numbers.js";
 import { findBytesHeaderMutators } from "../ir/bytes-header-mutators.js";
 import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
-import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "../ir/node-index.js";
+import { eachNodeOfKinds, type IrKindScan, type IrNodeIndex, type IrNodeKind } from "../ir/node-index.js";
 import { hasRetainedFfiCallback } from "./ffi-callbacks.js";
 import { verifiedBytesBounds } from "./llvm/bytes-bounds.js";
 import { preservesDynTest } from "./llvm/checked-value-lifetimes.js";
@@ -183,6 +184,8 @@ export function computeMayThrow(
     /** Optional emit-cache directory for persisting pure per-function local
      * may-throw summaries across incremental builds. */
     emitCacheDir?: string;
+    /** Optional shared per-function local-facts cache for `stackCheckGraph`. */
+    localFactsCache?: EmitLocalFactsCache;
   } = {},
 ): {
   fns: Set<string>;
@@ -202,7 +205,7 @@ export function computeMayThrow(
   const stackGraph =
     options.stackChecks === undefined || options.stackChecks === false
       ? null
-      : stackCheckGraph(mod, options.nodes);
+      : stackCheckGraph(mod, options.nodes, options.localFactsCache);
   const stackChecks =
     stackGraph === null
       ? null
@@ -2201,7 +2204,78 @@ export function stackCheckedFunctions(mod: IrModule, nodes?: IrNodeIndex): Set<s
   return cycleGuards(stackCheckGraph(mod, nodes));
 }
 
-function stackCheckGraph(mod: IrModule, nodes?: IrNodeIndex): StackCheckGraph {
+const EMPTY_STACK_STR_ARRAY: readonly string[] = [];
+
+function summarizeStackCheckFn(
+  fn: IrFunction,
+  scan: IrKindScan | undefined,
+): CachedStackCheckFact {
+  let reenters = false;
+  let directCalls: Set<string> | null = null;
+  let virtualCalls: Set<string> | null = null;
+  let closures: Set<string> | null = null;
+  const visit = (rec: IrExpr | IrStmt): void => {
+    if (!boundedNode(rec)) reenters = true;
+    switch (rec.kind) {
+      case "call":
+        if (directCalls === null) directCalls = new Set();
+        directCalls.add(rec.callee);
+        break;
+      case "new":
+        if (directCalls === null) directCalls = new Set();
+        directCalls.add(`%${rec.className}.constructor`);
+        break;
+      case "virtualCall": {
+        if (virtualCalls === null) virtualCalls = new Set();
+        const key =
+          rec.targets !== undefined
+            ? `1:${rec.className}\0${rec.method}\0${rec.targets.join("\0")}`
+            : `0:${rec.className}\0${rec.method}`;
+        virtualCalls.add(key);
+        break;
+      }
+      case "closure":
+        if (closures === null) closures = new Set();
+        closures.add(rec.fnName);
+        break;
+    }
+  };
+  eachNodeOfKinds(fn, scan, visit);
+  const toSorted = (s: Set<string> | null): readonly string[] => {
+    if (s === null || s.size === 0) return EMPTY_STACK_STR_ARRAY;
+    const arr = [...s];
+    if (arr.length > 1) arr.sort();
+    return arr;
+  };
+  return {
+    reenters,
+    directCalls: toSorted(directCalls),
+    virtualCalls: toSorted(virtualCalls),
+    closures: toSorted(closures),
+  };
+}
+
+function stackCheckFactsEqual(a: CachedStackCheckFact, b: CachedStackCheckFact): boolean {
+  if (
+    a.reenters !== b.reenters ||
+    a.directCalls.length !== b.directCalls.length ||
+    a.virtualCalls.length !== b.virtualCalls.length ||
+    a.closures.length !== b.closures.length
+  )
+    return false;
+  for (let i = 0; i < a.directCalls.length; i++)
+    if (a.directCalls[i] !== b.directCalls[i]) return false;
+  for (let i = 0; i < a.virtualCalls.length; i++)
+    if (a.virtualCalls[i] !== b.virtualCalls[i]) return false;
+  for (let i = 0; i < a.closures.length; i++) if (a.closures[i] !== b.closures[i]) return false;
+  return true;
+}
+
+function stackCheckGraph(
+  mod: IrModule,
+  nodes?: IrNodeIndex,
+  localFactsCache?: EmitLocalFactsCache,
+): StackCheckGraph {
   const methodImpls = new Map<string, string[]>();
   const memberPrefixes = new Set<string>();
   const dispatch = new VirtualTargets(mod.classes ?? []);
@@ -2220,34 +2294,74 @@ function stackCheckGraph(mod: IrModule, nodes?: IrNodeIndex): StackCheckGraph {
   for (const fn of mod.functions) {
     const dot = fn.name.indexOf(".");
     if (dot > 0 && memberPrefixes.has(fn.name.slice(0, dot + 1))) targets.add(fn.name);
-    const out: string[] = [];
-    let reenters = false;
-    const visit = (rec: IrExpr | IrStmt): void => {
-      if (!boundedNode(rec)) reenters = true;
-      switch (rec.kind) {
-        case "call":
-          out.push(rec.callee);
-          break;
-        case "new":
-          out.push(`%${rec.className}.constructor`);
-          break;
-        case "virtualCall": {
-          const resolved = dispatch.targets(rec.className, rec.method);
-          const impls =
-            resolved !== null && rec.targets !== undefined
-              ? rec.targets.map((c) => `%${c}.${rec.method}`)
-              : (resolved ?? methodImpls.get(rec.method) ?? []);
-          out.push(...impls);
-          break;
+    let fact: CachedStackCheckFact;
+    if (localFactsCache !== undefined) {
+      const digest = functionDigestCached(fn);
+      const hit = localFactsCache.getStackCheck(digest);
+      if (hit !== null) {
+        if (localFactsCache.verify) {
+          const fresh = summarizeStackCheckFn(fn, scan);
+          if (!stackCheckFactsEqual(hit, fresh)) {
+            throw new Error(`emit-local-facts stackCheck verify mismatch in ${fn.name}`);
+          }
         }
-        case "closure":
-          targets.add(rec.fnName);
-          break;
+        fact = hit;
+      } else {
+        fact = summarizeStackCheckFn(fn, scan);
+        localFactsCache.setStackCheck(digest, fact);
       }
-    };
-    eachNodeOfKinds(fn, scan, visit);
-    const callees = out.filter((callee) => names.has(callee));
-    if (reenters) callees.push(REENTRY);
+    } else {
+      fact = summarizeStackCheckFn(fn, scan);
+    }
+    const callees: string[] = [];
+    for (let i = 0; i < fact.directCalls.length; i++) {
+      const callee = fact.directCalls[i]!;
+      if (names.has(callee)) callees.push(callee);
+    }
+    for (let i = 0; i < fact.virtualCalls.length; i++) {
+      const entry = fact.virtualCalls[i]!;
+      const hasTargets = entry.charCodeAt(0) === 49; // '1'
+      const rest = entry.slice(2);
+      const sep1 = rest.indexOf("\0");
+      const className = rest.slice(0, sep1);
+      const resolved = dispatch.targets(
+        className,
+        hasTargets ? rest.slice(sep1 + 1, rest.indexOf("\0", sep1 + 1)) : rest.slice(sep1 + 1),
+      );
+      if (hasTargets) {
+        const sep2 = rest.indexOf("\0", sep1 + 1);
+        const method = rest.slice(sep1 + 1, sep2);
+        if (resolved !== null) {
+          const targetPart = rest.slice(sep2 + 1);
+          if (targetPart.length > 0) {
+            const recTargets = targetPart.split("\0");
+            for (let t = 0; t < recTargets.length; t++) {
+              const impl = `%${recTargets[t]!}.${method}`;
+              if (names.has(impl)) callees.push(impl);
+            }
+          }
+        } else {
+          const impls = methodImpls.get(method);
+          if (impls !== undefined) {
+            for (let t = 0; t < impls.length; t++) {
+              const impl = impls[t]!;
+              if (names.has(impl)) callees.push(impl);
+            }
+          }
+        }
+      } else {
+        const method = rest.slice(sep1 + 1);
+        const impls = resolved ?? methodImpls.get(method);
+        if (impls !== undefined) {
+          for (let t = 0; t < impls.length; t++) {
+            const impl = impls[t]!;
+            if (names.has(impl)) callees.push(impl);
+          }
+        }
+      }
+    }
+    for (let i = 0; i < fact.closures.length; i++) targets.add(fact.closures[i]!);
+    if (fact.reenters) callees.push(REENTRY);
     edges.set(fn.name, callees);
   }
   edges.set(

@@ -423,6 +423,29 @@ export class LlDyn {
   /** Emitted function definitions, in interning order. */
   readonly defs: string[] = [];
 
+  clear(): void {
+    this.dynMatchers.clear();
+    this.dynBuilders.clear();
+    this.dynAdopters.clear();
+    this.toDynFns.clear();
+    this.dynFuncThunks.clear();
+    this.dynFuncBoxes.clear();
+    this.jsEntryThunks.clear();
+    this.dynCheckBoundFuncs.clear();
+    this.dynFuncAdapters.clear();
+    this.messageListeners.clear();
+    this.messageReaders.clear();
+    this.promiseDynAdapters.clear();
+    this.mapDynOps.clear();
+    this.dynToStrFn = null;
+    this.caughtToDynFn = null;
+    this.helperMemo.clear();
+    this.recursiveShapes.clear();
+    this.holdsRecursiveShapes.clear();
+    this.defs.length = 0;
+    this.recordViewTables.clear();
+  }
+
   private readonly recordViewTables = new Map<string, string>();
 
   constructor(private readonly host: DynHost) {}

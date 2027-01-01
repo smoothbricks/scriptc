@@ -126,7 +126,13 @@ export function int32ElementSlot(
  * IR's class defs hold every inherited field, so a chain of N classes
  * repeats O(N^2) field names; the sets let a family lookup test membership
  * in constant time instead of scanning the flattened list at every step. */
-const fieldNameSets = new WeakMap<Int32Slots, Map<string, ReadonlySet<string>>>();
+let fieldNameSets = new WeakMap<Int32Slots, Map<string, ReadonlySet<string>>>();
+
+/** Releases all entries in `int32-slots.ts` WeakMaps so GC can reclaim dead
+ * `Int32Slots` instances across embed sessions. */
+export function clearInt32SlotsWeakMaps(): void {
+  fieldNameSets = new WeakMap<Int32Slots, Map<string, ReadonlySet<string>>>();
+}
 
 export class Int32Slots {
   /** Field families (topmost declaring class and field) stored as i32. */
@@ -142,6 +148,8 @@ export class Int32Slots {
   private boxGroupOf = new Map<string, string>();
   /** Field write values proven int32 by the final analysis. */
   provenWrites = new Set<IrExpr>();
+  /** Owning function names of `provenWrites` (for O(1) emit-cache ordinal skipping). */
+  provenWriteFunctions = new Set<string>();
   /** Functions some IR `call` or `new` reaches directly. */
   called = new Set<string>();
   /** Disqualified candidates and the first reason, for tests. */
@@ -185,6 +193,7 @@ export class Int32Slots {
     copy.boxes = this.boxes;
     copy.boxGroupOf = this.boxGroupOf;
     copy.provenWrites = this.provenWrites;
+    copy.provenWriteFunctions = this.provenWriteFunctions;
     copy.called = this.called;
     copy.reasons = this.reasons;
     copy.pinned = this.pinned;
@@ -486,6 +495,7 @@ export class Int32Slots {
       boxes: [...this.boxes],
       boxGroupOf: [...this.boxGroupOf],
       provenWrites: proven,
+      provenWriteFunctions: [...this.provenWriteFunctions],
       called: [...this.called],
       reasons: [...this.reasons],
       pinned: [...this.pinned],
@@ -513,6 +523,11 @@ export class Int32Slots {
     for (const group of data.boxes) slots.boxes.add(group);
     for (const [member, group] of data.boxGroupOf) slots.boxGroupOf.set(member, group);
     for (const node of nodes.expressionsAt(data.provenWrites)) slots.provenWrites.add(node);
+    if (data.provenWriteFunctions !== undefined) {
+      for (const fn of data.provenWriteFunctions) slots.provenWriteFunctions.add(fn);
+    } else if (slots.provenWrites.size > 0) {
+      for (const fn of mod.functions) slots.provenWriteFunctions.add(fn.name);
+    }
     for (const fn of data.called) slots.called.add(fn);
     for (const [key, why] of data.reasons) slots.reasons.set(key, why);
     for (const key of data.pinned) slots.pinned.add(key);
@@ -581,6 +596,7 @@ interface Int32SlotsData {
   boxes: string[];
   boxGroupOf: [string, string][];
   provenWrites: number[];
+  provenWriteFunctions?: string[];
   called: string[];
   reasons: [string, string][];
   pinned: string[];
@@ -4469,8 +4485,12 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
     });
     provenByFunction.set(fn.name, proven);
   }
-  for (const proven of provenByFunction.values())
-    for (const value of proven) slots.provenWrites.add(value);
+  for (const [fnName, proven] of provenByFunction) {
+    if (proven.length > 0) {
+      slots.provenWriteFunctions.add(fnName);
+      for (const value of proven) slots.provenWrites.add(value);
+    }
+  }
   for (const key of arrayKeys)
     if (slots.hasInt32ElementSlot(int32ArraySlot(key))) slots.int32Arrays.add(key);
   const ranged = rangedParameters(

@@ -1,9 +1,16 @@
 /* Static immutability facts the backend uses to drop run-time immutability
  * checks (see computeConstructionFacts). Pure functions of the IR module. */
+import { functionDigestCached } from "../ir/codec.js";
 import type { DynamicFieldStores } from "../ir/int32-slots.js";
-import type { IrExpr, IrModule, IrStmt } from "../ir/ir.js";
+import type { IrExpr, IrFunction, IrModule, IrStmt } from "../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
-import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "../ir/node-index.js";
+import {
+  eachNodeOfKinds,
+  type IrKindScan,
+  type IrNodeIndex,
+  type IrNodeKind,
+} from "../ir/node-index.js";
+import type { CachedCtorUseFact, EmitLocalFactsCache } from "./llvm/emit-local-facts.js";
 import {
   computeCycleMutability,
   constructorEscapePoint,
@@ -167,26 +174,89 @@ export interface ConstructionFacts {
   privateStores: Set<IrStmt>;
   /** Private stores that write a field's first value (initializations). */
   freshStores: Set<IrStmt>;
+  /** Owning function names of `privateStores` (for O(1) emit-cache ordinal skipping). */
+  privateStoreFunctions: Set<string>;
+  /** Owning function names of `freshStores` (for O(1) emit-cache ordinal skipping). */
+  freshStoreFunctions: Set<string>;
 }
 
 /** The nodes that can reach a constructor with a reused receiver. */
 const CONSTRUCTOR_USE_KINDS: readonly IrNodeKind[] = ["call", "closure"];
+const EMPTY_STR_ARRAY: readonly string[] = [];
 
-export function computeConstructionFacts(mod: IrModule, nodes?: IrNodeIndex): ConstructionFacts {
-  const facts: ConstructionFacts = { privateStores: new Set(), freshStores: new Set() };
+function isThisRefExpr(e: IrExpr, thisId: string | null): boolean {
+  if (thisId === null) return false;
+  if (e.kind === "varRef") return e.localId === thisId;
+  if (e.kind === "upcast") return isThisRefExpr(e.value, thisId);
+  if (e.kind === "seqExpr") return isThisRefExpr(e.result, thisId);
+  return false;
+}
+
+function summarizeCtorUses(fn: IrFunction, scan: IrKindScan | undefined): CachedCtorUseFact {
+  const isCtor = fn.name.startsWith("%") && fn.name.endsWith(".constructor");
+  const thisId = isCtor ? (fn.params[0]?.localId ?? null) : null;
+  let reused: Set<string> | null = null;
+  let superThis: Set<string> | null = null;
+  eachNodeOfKinds(fn, scan, (node) => {
+    if (node.kind === "call") {
+      const callee = node.callee;
+      if (callee.startsWith("%") && callee.endsWith(".constructor")) {
+        if (isCtor && node.args.length > 0 && isThisRefExpr(node.args[0]!, thisId)) {
+          if (superThis === null) superThis = new Set();
+          superThis.add(callee);
+        } else {
+          if (reused === null) reused = new Set();
+          reused.add(callee);
+        }
+      }
+    } else if (node.kind === "closure") {
+      const fnName = node.fnName;
+      if (fnName.startsWith("%") && fnName.endsWith(".constructor")) {
+        if (reused === null) reused = new Set();
+        reused.add(fnName);
+      }
+    }
+  });
+  const toSorted = (s: Set<string> | null): readonly string[] => {
+    if (s === null || s.size === 0) return EMPTY_STR_ARRAY;
+    const arr = [...s];
+    if (arr.length > 1) arr.sort();
+    return arr;
+  };
+  return { reusedTargets: toSorted(reused), superThisTargets: toSorted(superThis) };
+}
+
+function ctorUseFactsEqual(a: CachedCtorUseFact, b: CachedCtorUseFact): boolean {
+  if (
+    a.reusedTargets.length !== b.reusedTargets.length ||
+    a.superThisTargets.length !== b.superThisTargets.length
+  )
+    return false;
+  for (let i = 0; i < a.reusedTargets.length; i++)
+    if (a.reusedTargets[i] !== b.reusedTargets[i]) return false;
+  for (let i = 0; i < a.superThisTargets.length; i++)
+    if (a.superThisTargets[i] !== b.superThisTargets[i]) return false;
+  return true;
+}
+
+export function computeConstructionFacts(
+  mod: IrModule,
+  nodes?: IrNodeIndex,
+  localFactsCache?: EmitLocalFactsCache,
+): ConstructionFacts {
+  const facts: ConstructionFacts = {
+    privateStores: new Set(),
+    freshStores: new Set(),
+    privateStoreFunctions: new Set(),
+    freshStoreFunctions: new Set(),
+  };
   if (mod.lib !== undefined) return facts;
   const classes = new Map((mod.classes ?? []).map((c) => [c.name, c] as const));
+  if (classes.size === 0) return facts;
   const ctorClass = new Map([...classes.keys()].map((name) => [`%${name}.constructor`, name]));
   const fnByName = new Map(mod.functions.map((fn) => [fn.name, fn] as const));
   const thisOf = (name: string): string | null =>
     fnByName.get(`%${name}.constructor`)?.params[0]?.localId ?? null;
-  const isThisRef = (e: IrExpr, thisId: string | null): boolean => {
-    if (thisId === null) return false;
-    if (e.kind === "varRef") return e.localId === thisId;
-    if (e.kind === "upcast") return isThisRef(e.value, thisId);
-    if (e.kind === "seqExpr") return isThisRef(e.result, thisId);
-    return false;
-  };
 
   // Constructors reached with a receiver that may not be fresh.
   const reused = new Set<string>();
@@ -200,24 +270,38 @@ export function computeConstructionFacts(mod: IrModule, nodes?: IrNodeIndex): Co
   const scan = nodes?.scan(CONSTRUCTOR_USE_KINDS);
   for (const fn of mod.functions) {
     const own = ctorClass.get(fn.name);
-    const thisId = own !== undefined ? thisOf(own) : null;
     const baseCtor =
       own !== undefined && classes.get(own)!.base !== undefined
         ? `%${classes.get(own)!.base}.constructor`
         : null;
-    eachNodeOfKinds(fn, scan, (node) => {
-      if (node.kind === "call") {
-        const target = ctorClass.get(node.callee);
-        if (
-          target !== undefined &&
-          !(node.callee === baseCtor && node.args.length > 0 && isThisRef(node.args[0]!, thisId))
-        )
-          markReused(target);
-      } else if (node.kind === "closure") {
-        const target = ctorClass.get(node.fnName);
-        if (target !== undefined) markReused(target);
+    let useFact: CachedCtorUseFact;
+    if (localFactsCache !== undefined) {
+      const digest = functionDigestCached(fn);
+      const hit = localFactsCache.getCtorUse(digest);
+      if (hit !== null) {
+        if (localFactsCache.verify) {
+          const fresh = summarizeCtorUses(fn, scan);
+          if (!ctorUseFactsEqual(hit, fresh)) {
+            throw new Error(`emit-local-facts ctorUse verify mismatch in ${fn.name}`);
+          }
+        }
+        useFact = hit;
+      } else {
+        useFact = summarizeCtorUses(fn, scan);
+        localFactsCache.setCtorUse(digest, useFact);
       }
-    });
+    } else {
+      useFact = summarizeCtorUses(fn, scan);
+    }
+    for (let i = 0; i < useFact.reusedTargets.length; i++) {
+      const target = ctorClass.get(useFact.reusedTargets[i]!);
+      if (target !== undefined) markReused(target);
+    }
+    for (let i = 0; i < useFact.superThisTargets.length; i++) {
+      const callee = useFact.superThisTargets[i]!;
+      const target = ctorClass.get(callee);
+      if (target !== undefined && callee !== baseCtor) markReused(target);
+    }
   }
 
   // The first escaping statement of each constructor (body length: none).
@@ -298,7 +382,11 @@ export function computeConstructionFacts(mod: IrModule, nodes?: IrNodeIndex): Co
       everyStmtChild(s, expr, stmt);
       if (s.kind === "fieldSet" && isOwn(s.obj)) {
         facts.privateStores.add(s);
-        if (unwritten.has(s.field)) facts.freshStores.add(s);
+        facts.privateStoreFunctions.add(fn.name);
+        if (unwritten.has(s.field)) {
+          facts.freshStores.add(s);
+          facts.freshStoreFunctions.add(fn.name);
+        }
         write(s.field);
       }
       return true;

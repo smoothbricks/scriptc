@@ -50,6 +50,8 @@ export interface TreeClassPlan {
    * retain (llvm/emitter.ts takeLastUseMove), exactly as its own last-use
    * move does. */
   moves: ReadonlySet<IrExpr>;
+  /** Owning function names of `moves` (for O(1) emit-cache ordinal skipping). */
+  moveFunctions: ReadonlySet<string>;
   /** Tree-typed locals that hold a reference their function does not own:
    * a borrowed parameter, or an alias of a borrowed value, by function name
    * and then local id (local ids are unique within a function only). The
@@ -89,8 +91,9 @@ export function planTreeClasses(mod: IrModule, facts: TreeClassFacts): TreeClass
   const rejected = new Map<string, string[]>();
   const classes = new Set<string>();
   const moves = new Set<IrExpr>();
+  const moveFunctions = new Set<string>();
   const borrows = new Map<string, Set<string>>();
-  if (mod.lib !== undefined) return { classes, moves, borrows, rejected };
+  if (mod.lib !== undefined) return { classes, moves, moveFunctions, borrows, rejected };
   const defs = mod.classes ?? [];
   const unions = new Map<string, IrUnionDef>((mod.unions ?? []).map((u) => [u.id, u] as const));
   const functions = new Map(mod.functions.map((fn) => [fn.name, fn] as const));
@@ -198,6 +201,7 @@ export function planTreeClasses(mod: IrModule, facts: TreeClassFacts): TreeClass
     finish();
     if (classes.has(name)) {
       for (const move of check.moves()) moves.add(move);
+      for (const moveFn of check.moveFunctions()) moveFunctions.add(moveFn);
       for (const [fn, ids] of check.borrows()) {
         let held = borrows.get(fn);
         if (held === undefined) borrows.set(fn, (held = new Set()));
@@ -205,7 +209,7 @@ export function planTreeClasses(mod: IrModule, facts: TreeClassFacts): TreeClass
       }
     }
   }
-  return { classes, moves, borrows, rejected };
+  return { classes, moves, moveFunctions, borrows, rejected };
 }
 
 /** The position a type occupies in the module. Only the slots in
@@ -406,6 +410,7 @@ class LinearUse {
   private readonly found: string[] = [];
   private readonly treeLocals = new Map<string, IrLocal>();
   private readonly moved: IrExpr[] = [];
+  private readonly movedFns = new Set<string>();
   private readonly borrowed = new Map<string, Set<string>>();
   /** The constructor's `this` local, while that constructor is analyzed. */
   private ctorThis: string | undefined;
@@ -425,6 +430,11 @@ class LinearUse {
   /** The varRef reads that took a node out of a local (see TreeClassPlan). */
   moves(): readonly IrExpr[] {
     return this.moved;
+  }
+
+  /** Owning function names of `moves()`. */
+  moveFunctions(): ReadonlySet<string> {
+    return this.movedFns;
   }
 
   /** The tree locals that hold a borrow (see TreeClassPlan). */
@@ -713,6 +723,7 @@ class LinearUse {
         if (held === "borrowed")
           return this.fail(`local ${expr.localId} is moved but only borrowed`);
         this.moved.push(expr);
+        if (this.fn !== null) this.movedFns.add(this.fn.name);
         state.set(expr.localId, "moved");
         return held === "pending" ? "pending" : "owned";
       }
