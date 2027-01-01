@@ -120,7 +120,10 @@ class StackKeys {
   constructor(
     private readonly mod: IrModule,
     private readonly nodes: IrNodeIndex | undefined,
-  ) {}
+    precomputedSpelled?: boolean,
+  ) {
+    if (precomputedSpelled !== undefined) this.spelled = precomputedSpelled;
+  }
 
   private spellsStack(): boolean {
     return (this.spelled ??= spellsStack(this.mod, this.nodes));
@@ -365,11 +368,106 @@ function visitLiveExprs(body: IrStmt[], visit: (expr: IrExpr) => void): void {
  * Flight server keep development-only stack parsing behind `throw` stubs,
  * and those reads must not cost every call of the program a frame.
  * Programs without any stack read answer false without the walk. */
-export function observesStacks(mod: IrModule, nodes?: IrNodeIndex): boolean {
-  const keys = new StackKeys(mod, nodes);
-  const reads = nodes?.scan(STACK_READ_KINDS);
-  const consoleValue = materializesConsole(mod, nodes);
-  if (!mod.functions.some((fn) => containsStackRead(fn, keys, reads, consoleValue))) return false;
+const STACK_OBS_KINDS: readonly IrNodeKind[] = ["libCall", "intrinsic", "dynKeyGet", "strLit"];
+const STACK_OBS_SPELLS_STACK = 1 << 0;
+const STACK_OBS_CONSOLE_VALUE = 1 << 1;
+const STACK_OBS_READS_UNCOND = 1 << 2;
+const STACK_OBS_READS_TRACE = 1 << 3;
+const STACK_OBS_COMPUTED_KEY = 1 << 4;
+
+function computeStackObsFlags(fn: IrFunction, scan: IrKindScan | undefined): number {
+  let flags = 0;
+  eachNodeOfKinds(fn, scan, (node, statement) => {
+    if (statement) return true;
+    const expr = node as IrExpr;
+    if (expr.kind === "strLit") {
+      if (expr.value === "stack") flags |= STACK_OBS_SPELLS_STACK;
+    } else if (expr.kind === "libCall") {
+      if (expr.fn === "console.native") flags |= STACK_OBS_CONSOLE_VALUE;
+      if (STACK_APIS.has(expr.fn)) flags |= STACK_OBS_READS_UNCOND;
+    } else if (expr.kind === "intrinsic") {
+      if (STACK_READ_INTRINSICS.has(expr.name)) flags |= STACK_OBS_READS_UNCOND;
+    } else if (expr.kind === "dynKeyGet") {
+      const key = expr.key;
+      if (key.kind === "strLit") {
+        if (key.value === "stack" || STACK_API_KEYS.has(key.value)) {
+          flags |= STACK_OBS_READS_UNCOND;
+        } else if (key.value === TRACE_MEMBER) {
+          flags |= STACK_OBS_READS_TRACE;
+        }
+      } else if (
+        !NON_STACK_KEY_TYPES.has(key.type.kind) &&
+        !(key.kind === "toString" && NON_STACK_KEY_TYPES.has(key.operand.type.kind)) &&
+        !(key.kind === "dynFrom" && NON_STACK_KEY_TYPES.has(key.value.type.kind))
+      ) {
+        flags |= STACK_OBS_COMPUTED_KEY;
+      }
+    }
+    return true;
+  });
+  return flags;
+}
+
+export function observesStacks(
+  mod: IrModule,
+  nodes?: IrNodeIndex,
+  localFactsCache?: EmitLocalFactsCache,
+): boolean {
+  let consoleValue: boolean;
+  let keys: StackKeys;
+  let hasAnyRead = false;
+  if (localFactsCache !== undefined) {
+    let obsScan: IrKindScan | undefined;
+    let spelled = false;
+    let consoleVal = false;
+    const fns = mod.functions;
+    const fnFlags = new Uint8Array(fns.length);
+    for (let i = 0; i < fns.length; i++) {
+      const fn = fns[i]!;
+      const digest = functionDigestCached(fn);
+      let cached = localFactsCache.getStackObs(digest);
+      if (cached === null) {
+        obsScan ??= nodes?.scan(STACK_OBS_KINDS);
+        cached = { flags: computeStackObsFlags(fn, obsScan) };
+        localFactsCache.setStackObs(digest, cached);
+      }
+      const fl = cached.flags;
+      fnFlags[i] = fl;
+      if ((fl & STACK_OBS_SPELLS_STACK) !== 0) spelled = true;
+      if ((fl & STACK_OBS_CONSOLE_VALUE) !== 0) consoleVal = true;
+    }
+    consoleValue = consoleVal;
+    keys = new StackKeys(mod, nodes, spelled);
+    let readsScan: IrKindScan | undefined;
+    for (let i = 0; i < fns.length; i++) {
+      const fl = fnFlags[i]!;
+      if (
+        (fl & STACK_OBS_READS_UNCOND) !== 0 ||
+        (consoleValue && (fl & STACK_OBS_READS_TRACE) !== 0)
+      ) {
+        hasAnyRead = true;
+        break;
+      }
+      if (spelled && (fl & STACK_OBS_COMPUTED_KEY) !== 0) {
+        readsScan ??= nodes?.scan(STACK_READ_KINDS);
+        if (containsStackRead(fns[i]!, keys, readsScan, consoleValue)) {
+          hasAnyRead = true;
+          break;
+        }
+      }
+    }
+    if (!hasAnyRead) {
+      if (localFactsCache.verify && observesStacks(mod, nodes)) {
+        throw new Error("emit-local-facts stackObs verify mismatch: cached=false fresh=true");
+      }
+      return false;
+    }
+  } else {
+    keys = new StackKeys(mod, nodes);
+    const reads = nodes?.scan(STACK_READ_KINDS);
+    consoleValue = materializesConsole(mod, nodes);
+    if (!mod.functions.some((fn) => containsStackRead(fn, keys, reads, consoleValue))) return false;
+  }
   const byName = new Map(mod.functions.map((fn) => [fn.name, fn]));
   const classNames = new Set((mod.classes ?? []).map((cls) => cls.name));
   const pending: string[] = [...moduleFunctionReferences(mod)];
@@ -390,6 +488,14 @@ export function observesStacks(mod: IrModule, nodes?: IrNodeIndex): boolean {
       const referenced = exprFunctionReference(expr);
       if (referenced !== undefined && !reached.has(referenced)) pending.push(referenced);
     });
+  }
+  if (localFactsCache !== undefined && localFactsCache.verify) {
+    const fresh = observesStacks(mod, nodes);
+    if (fresh !== observed) {
+      throw new Error(
+        `emit-local-facts stackObs verify mismatch: cached=${observed} fresh=${fresh}`,
+      );
+    }
   }
   return observed;
 }

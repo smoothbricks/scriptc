@@ -1,5 +1,15 @@
 import type { IrExpr, IrFunction, IrGlobal, IrModule, IrStmt } from "./ir.js";
+import { functionDigestCached } from "./codec.js";
 import { namedOutsideFunctions } from "./named-outside-functions.js";
+
+export interface GlobalFieldRefsLocalFactsCache {
+  readonly verify: boolean;
+  getGlobalFieldRefs(digest: string): {
+    readonly writtenGlobals: readonly string[];
+    readonly readGlobals: readonly string[];
+    readonly classFields: readonly string[];
+  } | null;
+}
 import {
   eachNodeOfKinds,
   type IrNodeIndex,
@@ -24,7 +34,11 @@ const CALL_KINDS: readonly IrNodeKind[] = ["call"];
  * Guards and calls are compiler-owned, so no source code can name a function
  * this removes. Library builds keep their globals: an embedder observes them
  * across the boundary. */
-export function dropUnusedConstantGlobals(mod: IrModule, nodes?: IrNodeIndex): IrModule {
+export function dropUnusedConstantGlobals(
+  mod: IrModule,
+  nodes?: IrNodeIndex,
+  localFactsCache?: GlobalFieldRefsLocalFactsCache,
+): IrModule {
   if (mod.lib || !mod.globals?.length) return mod;
   const candidates = new Map<string, IrGlobal>();
   for (const g of mod.globals)
@@ -42,7 +56,26 @@ export function dropUnusedConstantGlobals(mod: IrModule, nodes?: IrNodeIndex): I
   const stores = new Map<string, boolean>();
   const writers = new Map<string, Set<IrFunction>>();
   const scan = nodes?.scan(BINDING_KINDS);
-  for (const fn of mod.functions)
+  for (const fn of mod.functions) {
+    if (localFactsCache !== undefined && !localFactsCache.verify) {
+      const cached = localFactsCache.getGlobalFieldRefs(functionDigestCached(fn));
+      if (cached !== null) {
+        let needsScan = false;
+        const rg = cached.readGlobals;
+        for (let i = 0; i < rg.length; i++) {
+          const gid = rg[i]!;
+          if (candidates.has(gid)) reads.add(gid);
+        }
+        const wg = cached.writtenGlobals;
+        for (let i = 0; i < wg.length; i++) {
+          if (candidates.has(wg[i]!)) {
+            needsScan = true;
+            break;
+          }
+        }
+        if (!needsScan) continue;
+      }
+    }
     eachNodeOfKinds(fn, scan, (node) => {
       if (node.kind === "varRef") {
         if (candidates.has(node.localId)) reads.add(node.localId);
@@ -58,6 +91,7 @@ export function dropUnusedConstantGlobals(mod: IrModule, nodes?: IrNodeIndex): I
         }
       }
     });
+  }
 
   // The candidate globals nothing reads; the module's class metadata decides
   // the rest in one scan (named-outside-functions.ts).

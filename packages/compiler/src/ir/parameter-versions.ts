@@ -1,7 +1,7 @@
 import { extendContractsForClones } from "./clone-contracts.js";
 import { analyzeInt32Slots } from "./int32-slots.js";
 import { BOOL, F64, type IrExpr, type IrFunction, type IrModule, type IrStmt } from "./ir.js";
-import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "./node-index.js";
+import { eachNodeOfKinds, lacksKinds, type IrNodeIndex, type IrNodeKind } from "./node-index.js";
 import { reparseStmt } from "./serialize.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "./traverse.js";
 
@@ -235,6 +235,7 @@ export function versionLoopBoundParameters(
   let sites: ReturnType<typeof callSites> | null = null;
   const functions = new Map(mod.functions.map((fn) => [fn.name, fn]));
   const members = new Set((mod.classes ?? []).flatMap((cls) => cls.methods ?? []));
+  const loopScan = nodes?.scan(LOOP_KINDS);
   for (const fn of mod.functions) {
     if (
       // Constructors, methods and accessors (`%C.m`) and generated helper
@@ -246,7 +247,9 @@ export function versionLoopBoundParameters(
       fn.captures !== undefined ||
       fn.classCaptures?.length ||
       fn.tier === "dynamic" ||
-      fn.name === mod.entry
+      fn.name === mod.entry ||
+      (loopScan !== undefined && lacksKinds(fn, loopScan)) ||
+      size(fn, nodes) > MAX_FUNCTION_NODES
     )
       continue;
     const params = loopBounds(fn, functions, nodes);
@@ -257,7 +260,6 @@ export function versionLoopBoundParameters(
     }
     if (
       params.size === 0 ||
-      size(fn, nodes) > MAX_FUNCTION_NODES ||
       keepsSingleBody(fn, (sites ??= callSites(mod, nodes)), functions)
     )
       continue;

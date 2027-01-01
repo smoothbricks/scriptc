@@ -22,9 +22,10 @@
  *
  * `SCRIPTC_EMIT_VERIFY=1` re-emits every cache hit fresh and asserts exact
  * byte-for-byte parity of both the emitted LLVM definition and `ChunkResult`. */
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { blake3Hex } from "../../blake3.js";
+import { fastDigest128Hex } from "../../blake3.js";
 import { InternalCompilerError } from "../../errors.js";
 import { IrReader, IrWriter, functionDigestCached } from "../../ir/codec.js";
 import { IR_CODEC_LAYOUT } from "../../ir/codec.generated.js";
@@ -33,16 +34,17 @@ import { typeKey } from "../../ir/ir.js";
 import { IR_VERSION } from "../../ir/serialize.js";
 import { everyStmtList } from "../../ir/traverse.js";
 import { relieveHeapPressure } from "../../heap-pressure.js";
+import { bytesOfText, textOfPart, type TextPart } from "../../text-parts.js";
 import { LlEmitter, type SharedEmitContext } from "./emitter.js";
-import { decodeChunkResult, encodeChunkResult } from "./emit-journal.js";
+import { encodeChunkResult } from "./emit-journal.js";
 import { parallelWorkersAvailable, runWorkerBytes } from "./parallel-workers.js";
 import type { Int32Abi } from "./int32-abi.js";
 import type { RecordUnionLayout } from "./record-union-abi.js";
 import { resultEntryName } from "./record-results.js";
 
-const EMIT_CACHE_VERSION = "emit-units-v2";
+const EMIT_CACHE_VERSION = "emit-units-v3";
 const EMIT_CACHE_MAGIC = [0x53, 0x43, 0x45, 0x43, 3] as const; // "SCEC" v3
-const SUPER_RUN_MAGIC = [0x53, 0x43, 0x53, 0x52, 6] as const; // "SCSR" v6 (zero-split span-joined mega-runs)
+const SUPER_RUN_MAGIC = [0x53, 0x43, 0x53, 0x52, 7] as const; // "SCSR" v7 (raw UTF-8 byte-slice zero-decode mega-runs)
 const STACKLESS_CACHE_MAGIC = [0x53, 0x43, 0x53, 0x41, 2] as const; // "SCSA" v2
 /** Maximum functions per per-file combined run so a 1-fn edit in a huge file
  * only busts at most 64 functions instead of hundreds/thousands. */
@@ -66,14 +68,17 @@ interface CachedFnEntry {
 interface CachedRunEntry {
   readonly combinedKeyHex: string;
   readonly defs: readonly string[];
-  /** When set (v6 mega-runs), all `defCount` definitions joined for
-   * single-decode and single-`rename()` replay. */
+  /** When set (v6/v7 mega-runs), all `defCount` definitions joined as a string
+   * (newly composed in memory) or as raw UTF-8 bytes (loaded zero-copy from
+   * disk via `buf.subarray(...)`). */
   readonly joinedDefs?: string;
+  readonly joinedDefsBytes?: Uint8Array;
   readonly defCount?: number;
-  /** When set (mode 2 non-async mega-runs), `joinedDefs` holds
-   * `spanCounts.length` spans separated by `MEGA_RUN_SEP`, and within each
-   * span consecutive same-file non-entry non-site definitions are separated by
-   * `"\n\n"` so zero-split replay avoids `split()` across all functions. */
+  /** When set (mode 2 non-async mega-runs), `joinedDefs`/`joinedDefsBytes`
+   * holds `spanCounts.length` spans separated by `MEGA_RUN_SEP`, and within
+   * each span consecutive same-file non-entry non-site definitions are
+   * separated by `"\n\n"` so zero-split identity replay passes the raw
+   * `Uint8Array` straight to `fnDefs` with zero UTF-8 decode and zero split! */
   readonly spanCounts?: readonly number[];
   readonly chunkBytes: Uint8Array;
 }
@@ -287,7 +292,14 @@ class KeyWriter {
   }
 
   digestHex(): string {
-    return blake3Hex(this.buf.subarray(0, this.pos));
+    return createHash("sha256").update(this.buf.subarray(0, this.pos)).digest("hex");
+  }
+
+  /** Fast zero-allocation 128-bit in-process digest for internal sub-hashes
+   * (`typeHash`, `classHash`, `recordHash`, `unionHash`, `globalHash`,
+   * `calleeHash`). */
+  fastDigestHex(): string {
+    return fastDigest128Hex(this.buf, this.pos);
   }
 }
 
@@ -350,9 +362,13 @@ function writeInt32Abi(kw: KeyWriter, abi: Int32Abi | undefined): void {
   }
 }
 
+function sha256HexStr(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
 function fileCachePath(cacheDir: string, fileKey: string): string {
   const name = fileKey === "" ? "__synthetic__" : fileKey;
-  return join(cacheDir, "files", `${blake3Hex(name)}.bin`);
+  return join(cacheDir, "files", `${sha256HexStr(name)}.bin`);
 }
 
 function superRunCachePath(cacheDir: string, combinedKeyHex: string): string {
@@ -660,19 +676,26 @@ function readSuperRun(
         sum += c;
       }
       if (sum !== expectedDefCount) return null;
-      const joinedDefs = r.str();
+      const joinedDefsBytes = r.blob();
       const chunkBytes = r.blob();
       return r.done()
-        ? { combinedKeyHex, defs: EMPTY_STR_ARRAY, joinedDefs, defCount, spanCounts, chunkBytes }
+        ? {
+            combinedKeyHex,
+            defs: EMPTY_STR_ARRAY,
+            joinedDefsBytes,
+            defCount,
+            spanCounts,
+            chunkBytes,
+          }
         : null;
     }
     if (mode === 1) {
       const defCount = r.length();
       if (defCount !== expectedDefCount) return null;
-      const joinedDefs = r.str();
+      const joinedDefsBytes = r.blob();
       const chunkBytes = r.blob();
       return r.done()
-        ? { combinedKeyHex, defs: EMPTY_STR_ARRAY, joinedDefs, defCount, chunkBytes }
+        ? { combinedKeyHex, defs: EMPTY_STR_ARRAY, joinedDefsBytes, defCount, chunkBytes }
         : null;
     }
     if (mode === 0) {
@@ -697,19 +720,22 @@ function writeSuperRun(cacheDir: string, entry: CachedRunEntry): void {
     for (let i = 0; i < SUPER_RUN_MAGIC.length; i++) w.byte(SUPER_RUN_MAGIC[i]!);
     if (
       entry.spanCounts !== undefined &&
-      entry.joinedDefs !== undefined &&
+      (entry.joinedDefs !== undefined || entry.joinedDefsBytes !== undefined) &&
       entry.defCount !== undefined
     ) {
       w.byte(2);
       w.length(entry.defCount);
       w.length(entry.spanCounts.length);
       for (let i = 0; i < entry.spanCounts.length; i++) w.length(entry.spanCounts[i]!);
-      w.str(entry.joinedDefs);
+      w.blob(entry.joinedDefsBytes ?? bytesOfText(entry.joinedDefs!));
       w.blob(entry.chunkBytes);
-    } else if (entry.joinedDefs !== undefined && entry.defCount !== undefined) {
+    } else if (
+      (entry.joinedDefs !== undefined || entry.joinedDefsBytes !== undefined) &&
+      entry.defCount !== undefined
+    ) {
       w.byte(1);
       w.length(entry.defCount);
-      w.str(entry.joinedDefs);
+      w.blob(entry.joinedDefsBytes ?? bytesOfText(entry.joinedDefs!));
       w.blob(entry.chunkBytes);
     } else {
       let hasNul = false;
@@ -722,7 +748,7 @@ function writeSuperRun(cacheDir: string, entry: CachedRunEntry): void {
       if (!hasNul) {
         w.byte(1);
         w.length(entry.defs.length);
-        w.str(entry.defs.join(MEGA_RUN_SEP));
+        w.blob(bytesOfText(entry.defs.join(MEGA_RUN_SEP)));
         w.blob(entry.chunkBytes);
       } else {
         w.byte(0);
@@ -1067,6 +1093,7 @@ class EmitKeyBuilder {
   private readonly globalBasisHash: string;
   private readonly analyses: ReturnType<LlEmitter["emitCacheAnalyses"]>;
   private readonly calleeHashMemo = new Map<string, string>();
+  private readonly typeHashMemo = new Map<IrType, string>();
   private readonly classHashMemo = new Map<string, string>();
   private readonly recordHashMemo = new Map<string, string>();
   private readonly unionHashMemo = new Map<string, string>();
@@ -1454,7 +1481,7 @@ class EmitKeyBuilder {
       for (let i = 0; i < wss.length; i++) {
         const ws = wss[i]!;
         kw.str(ws.file);
-        kw.str(blake3Hex(ws.text));
+        kw.str(sha256HexStr(ws.text));
         kw.u32(ws.edits.length);
         for (let j = 0; j < ws.edits.length; j++) kw.i32(ws.edits[j]!);
       }
@@ -1506,7 +1533,7 @@ class EmitKeyBuilder {
       return precomputed;
     }
     const text = this.emitter.sourceTextFor(file);
-    const d = text === undefined ? "" : blake3Hex(text);
+    const d = text === undefined ? "" : sha256HexStr(text);
     this.sourceDigestMemo.set(file, d);
     return d;
   }
@@ -1521,7 +1548,7 @@ class EmitKeyBuilder {
       const text = this.emitter.sourceTextFor(file);
       if (text !== undefined) id = facts.fileIdentity(file, text) ?? "";
     }
-    if (id === "") id = blake3Hex(facts.identity);
+    if (id === "") id = createHash("sha256").update(facts.identity).digest("hex");
     this.factsIdentityMemo.set(file, id);
     return id;
   }
@@ -1658,11 +1685,17 @@ class EmitKeyBuilder {
 
   private typeHash(t: IrType): string {
     if (isPrimitiveTypeKind(t.kind)) return typeKey(t);
+    const memo = this.typeHashMemo.get(t);
+    if (memo !== undefined) return memo;
     const classes = new Set<string>();
     const records = new Set<string>();
     const unions = new Set<string>();
     collectTypeRefsInto(t, classes, records, unions);
-    if (classes.size === 0 && records.size === 0 && unions.size === 0) return typeKey(t);
+    if (classes.size === 0 && records.size === 0 && unions.size === 0) {
+      const k = typeKey(t);
+      this.typeHashMemo.set(t, k);
+      return k;
+    }
     const kw = acquireKeyWriter();
     try {
       kw.str(typeKey(t));
@@ -1687,7 +1720,11 @@ class EmitKeyBuilder {
         kw.str(u);
         kw.str(this.unionHash(u));
       }
-      return kw.digestHex();
+      const h = kw.fastDigestHex();
+      if (this.activeClasses.size === 0 && this.activeRecords.size === 0 && this.activeUnions.size === 0) {
+        this.typeHashMemo.set(t, h);
+      }
+      return h;
     } finally {
       releaseKeyWriter(kw);
     }
@@ -1746,6 +1783,7 @@ class EmitKeyBuilder {
           (e.inlineUnions.classField(className, f.name) ? 32 : 0) |
           (meta.compressed[i] === true ? 64 : 0);
         kw.u8(bits);
+        kw.u32(e.preassignedFieldAliasTags.get(`field:${f.name}`) ?? 0);
       }
       const rootSlots = meta.root.slots;
       kw.u32(rootSlots.length);
@@ -1761,7 +1799,7 @@ class EmitKeyBuilder {
           kw.bool(e.mayThrow.has(impl));
         }
       }
-      const hash = kw.digestHex();
+      const hash = kw.fastDigestHex();
       this.activeClasses.delete(className);
       this.classHashMemo.set(className, hash);
       return hash;
@@ -1815,8 +1853,9 @@ class EmitKeyBuilder {
           (e.recordFieldInline(shapeId, f.name) ? 4 : 0) |
           (views?.partialMissing(shapeId, f.name) === true ? 8 : 0);
         kw.u8(bits);
+        kw.u32(e.preassignedFieldAliasTags.get(`field:${f.name}`) ?? 0);
       }
-      const hash = kw.digestHex();
+      const hash = kw.fastDigestHex();
       this.activeRecords.delete(shapeId);
       this.recordHashMemo.set(shapeId, hash);
       return hash;
@@ -1849,7 +1888,7 @@ class EmitKeyBuilder {
       kw.str(single !== null ? typeKey(single.arm) : "");
       kw.bool(e.boxedUnionsById.has(unionId));
       writeRecordUnionLayout(kw, e.recordUnionLayouts.get(unionId));
-      const hash = kw.digestHex();
+      const hash = kw.fastDigestHex();
       this.activeUnions.delete(unionId);
       this.unionHashMemo.set(unionId, hash);
       return hash;
@@ -1890,7 +1929,8 @@ class EmitKeyBuilder {
       kw.str(g.initFlag ?? "");
       kw.str(u64 === undefined ? "none" : u64 === null ? "dyn" : u64.toString());
       kw.i32(constTable !== undefined ? constTable.values.length : -1);
-      const hash = kw.digestHex();
+      kw.u32(e.preassignedFieldAliasTags.get(`global:${globalId}`) ?? 0);
+      const hash = kw.fastDigestHex();
       this.globalHashMemo.set(globalId, hash);
       return hash;
     } finally {
@@ -1971,7 +2011,7 @@ class EmitKeyBuilder {
       kw.sortedStrSet(e.lazyCaptures.stableCaptures(calleeName));
       kw.sortedStrMap(e.constantCallbacks.get(calleeName));
       writeRecordUnionLayout(kw, e.recordUnionProducers.get(calleeName));
-      const hash = kw.digestHex();
+      const hash = kw.fastDigestHex();
       this.calleeHashMemo.set(calleeName, hash);
       return hash;
     } finally {
@@ -2312,8 +2352,8 @@ function composeRunEntry(
   const defs: string[] = new Array<string>(entries.length);
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
-    const rename = emitter.mergeChunk(decodeChunkResult(entry.chunkBytes));
-    defs[i] = rename(entry.defText);
+    const rename = emitter.mergeChunkBytes(entry.chunkBytes);
+    defs[i] = rename !== null ? rename(entry.defText) : entry.defText;
   }
   const chunkBytes = encodeChunkResult(emitter.chunkResult());
   return { combinedKeyHex, defs, chunkBytes };
@@ -2351,9 +2391,10 @@ function composeMegaRunEntry(
   }
   for (let p = 0; p < pieces.length; p++) {
     const piece = pieces[p]!;
-    const rename = emitter.mergeChunk(decodeChunkResult(piece.chunkBytes));
+    const rename = emitter.mergeChunkBytes(piece.chunkBytes);
     for (let j = 0; j < piece.defs.length; j++) {
-      const def = rename(piece.defs[j]!);
+      const raw = piece.defs[j]!;
+      const def = rename !== null ? rename(raw) : raw;
       if (!hasNul && def.includes("\x00")) hasNul = true;
       if (!hasDoubleNl && def.includes("\n\n")) hasDoubleNl = true;
       defs[cursor++] = def;
@@ -2570,7 +2611,7 @@ export function emitFunctionsWithCache(
   emitter: LlEmitter,
   workerMinFns: number,
   onStats?: (stats: EmitCacheStats) => void,
-): string[] | null {
+): TextPart[] | null {
   if (!emitCacheEligible(emitter)) return null;
   const cacheDir = emitter.targetOptions.emitCacheDir!;
   const functions = emitter.mod.functions;
@@ -2585,7 +2626,6 @@ export function emitFunctionsWithCache(
   for (let i = 0; i < functions.length; i++) {
     fnKeys[i] = keyBuilder.keyFor(functions[i]!);
   }
-  emitter.localFactsCache?.flush();
   emitter.emitCacheFnKeys = fnKeys;
   const keyMs = performance.now() - tKey0;
 
@@ -2642,12 +2682,27 @@ export function emitFunctionsWithCache(
       continue;
     }
     let endR = r + 1;
+    let lastFileKey = run.fileKey;
     while (
       endR < runs.length &&
       runs[endR]!.cacheable &&
       fnTotal + (runs[endR]!.end - runs[endR]!.start) <= MEGA_RUN_MAX
     ) {
-      fnTotal += runs[endR]!.end - runs[endR]!.start;
+      const nextRun = runs[endR]!;
+      const nextLen = nextRun.end - nextRun.start;
+      // Align super-run boundaries on file boundaries once a multi-run group
+      // already holds >= FILE_RUN_MAX functions and the next run begins a new
+      // multi-function file, so a 1-file edit busts only that file's super-run.
+      if (
+        nextRun.fileKey !== lastFileKey &&
+        endR - r >= 2 &&
+        fnTotal >= FILE_RUN_MAX &&
+        nextLen >= 2
+      ) {
+        break;
+      }
+      fnTotal += nextLen;
+      lastFileKey = nextRun.fileKey;
       endR++;
     }
     if (endR - r >= 2) {
@@ -2854,11 +2909,14 @@ export function emitFunctionsWithCache(
       }
       const freshChunk = encodeChunkResult(emitter.chunkResult());
       let hitDefs: readonly string[];
-      if (hitRun.spanCounts !== undefined && hitRun.joinedDefs !== undefined) {
+      const hitJoinedText =
+        hitRun.joinedDefs ??
+        (hitRun.joinedDefsBytes !== undefined ? textOfPart(hitRun.joinedDefsBytes) : undefined);
+      if (hitRun.spanCounts !== undefined && hitJoinedText !== undefined) {
         const spans =
           hitRun.spanCounts.length === 1
-            ? [hitRun.joinedDefs]
-            : hitRun.joinedDefs.split(MEGA_RUN_SEP);
+            ? [hitJoinedText]
+            : hitJoinedText.split(MEGA_RUN_SEP);
         const expanded: string[] = [];
         for (let si = 0; si < spans.length; si++) {
           const cnt = hitRun.spanCounts[si]!;
@@ -2871,7 +2929,7 @@ export function emitFunctionsWithCache(
         hitDefs = expanded;
       } else {
         hitDefs =
-          hitRun.joinedDefs !== undefined ? hitRun.joinedDefs.split(MEGA_RUN_SEP) : hitRun.defs;
+          hitJoinedText !== undefined ? hitJoinedText.split(MEGA_RUN_SEP) : hitRun.defs;
       }
       for (let j = 0; j < freshDefs.length; j++) {
         const fn = functions[group.startFn + j]!;
@@ -2929,12 +2987,13 @@ export function emitFunctionsWithCache(
 
   // Replay all runs and functions into `emitter` in exact `mod.functions` order.
   const tMerge0 = performance.now();
-  const fnDefs: string[] = new Array<string>(functions.length);
+  const fnDefs: TextPart[] = new Array<TextPart>(functions.length);
   // Estimate total function-definition chars so zero-split mode matches
   // `foldIdenticalBodies`'s `MAX_FOLD_CHARS` gate when `noBodyFold` is false.
   let estimatedFnChars = 0;
   for (const hit of superRunHits.values()) {
-    if (hit.joinedDefs !== undefined) estimatedFnChars += hit.joinedDefs.length;
+    if (hit.joinedDefsBytes !== undefined) estimatedFnChars += hit.joinedDefsBytes.byteLength;
+    else if (hit.joinedDefs !== undefined) estimatedFnChars += hit.joinedDefs.length;
     else for (let j = 0; j < hit.defs.length; j++) estimatedFnChars += hit.defs[j]!.length;
   }
   for (const hit of runHits.values()) {
@@ -2970,11 +3029,35 @@ export function emitFunctionsWithCache(
     if (superGroup !== undefined) {
       const hitSuper = superRunHits.get(r);
       if (hitSuper !== undefined) {
-        const decodedChunk = decodeChunkResult(hitSuper.chunkBytes);
-        const rename = emitter.mergeChunk(decodedChunk);
-        if (hitSuper.spanCounts !== undefined && hitSuper.joinedDefs !== undefined) {
-          const renamed = rename(hitSuper.joinedDefs);
+        const rename = emitter.mergeChunkBytes(hitSuper.chunkBytes);
+        const hasJoined =
+          hitSuper.joinedDefs !== undefined || hitSuper.joinedDefsBytes !== undefined;
+        if (hitSuper.spanCounts !== undefined && hasJoined) {
           const spanCounts = hitSuper.spanCounts;
+          // Ultra-fast zero-decode, zero-copy, zero-scan path: identity rename
+          // on a single-span zero-split mega-run passes the raw UTF-8 Uint8Array
+          // straight into `fnDefs[startIdx]` without ever decoding to a JS string!
+          if (
+            canZeroSplit &&
+            rename === null &&
+            spanCounts.length === 1 &&
+            hitSuper.joinedDefsBytes !== undefined
+          ) {
+            const count = spanCounts[0]!;
+            const startIdx = superGroup.startFn;
+            fnDefs[startIdx] = hitSuper.joinedDefsBytes;
+            for (let k = 1; k < count; k++) fnDefs[startIdx + k] = "";
+            recordJoinedSpan(startIdx, count);
+            if (trackParking) {
+              for (let k = 0; k < count; k++) {
+                emitter.fnDefText.set(functions[startIdx + k]!.name, "");
+              }
+            }
+            r = superGroup.endRun;
+            continue;
+          }
+          const rawText = hitSuper.joinedDefs ?? textOfPart(hitSuper.joinedDefsBytes!);
+          const renamed = rename !== null ? rename(rawText) : rawText;
           if (canZeroSplit) {
             if (spanCounts.length === 1) {
               const count = spanCounts[0]!;
@@ -3030,8 +3113,9 @@ export function emitFunctionsWithCache(
               }
             }
           }
-        } else if (hitSuper.joinedDefs !== undefined) {
-          const renamed = rename(hitSuper.joinedDefs);
+        } else if (hasJoined) {
+          const rawText = hitSuper.joinedDefs ?? textOfPart(hitSuper.joinedDefsBytes!);
+          const renamed = rename !== null ? rename(rawText) : rawText;
           const splitDefs = renamed.split(MEGA_RUN_SEP);
           for (let offset = 0; offset < splitDefs.length; offset++) {
             const idx = superGroup.startFn + offset;
@@ -3042,7 +3126,8 @@ export function emitFunctionsWithCache(
         } else {
           for (let offset = 0; offset < hitSuper.defs.length; offset++) {
             const idx = superGroup.startFn + offset;
-            const def = rename(hitSuper.defs[offset]!);
+            const raw = hitSuper.defs[offset]!;
+            const def = rename !== null ? rename(raw) : raw;
             emitter.fnDefText.set(functions[idx]!.name, def);
             fnDefs[idx] = def;
           }
@@ -3054,10 +3139,11 @@ export function emitFunctionsWithCache(
     const run = runs[r]!;
     const hitRun = runHits.get(r);
     if (hitRun !== undefined) {
-      const rename = emitter.mergeChunk(decodeChunkResult(hitRun.chunkBytes));
+      const rename = emitter.mergeChunkBytes(hitRun.chunkBytes);
       for (let offset = 0; offset < hitRun.defs.length; offset++) {
         const idx = run.start + offset;
-        const def = rename(hitRun.defs[offset]!);
+        const raw = hitRun.defs[offset]!;
+        const def = rename !== null ? rename(raw) : raw;
         emitter.fnDefText.set(functions[idx]!.name, def);
         fnDefs[idx] = def;
       }
@@ -3076,8 +3162,8 @@ export function emitFunctionsWithCache(
         chunkBytes = fresh.chunkBytes;
         defText = fresh.defText;
       }
-      const rename = emitter.mergeChunk(decodeChunkResult(chunkBytes));
-      const def = rename(defText);
+      const rename = emitter.mergeChunkBytes(chunkBytes);
+      const def = rename !== null ? rename(defText) : defText;
       emitter.fnDefText.set(functions[i]!.name, def);
       fnDefs[i] = def;
     }
@@ -3125,6 +3211,7 @@ export function emitFunctionsWithCache(
   for (let i = 0; i < dirtySuperRuns.length; i++) {
     writeSuperRun(cacheDir, dirtySuperRuns[i]!);
   }
+  emitter.localFactsCache?.flush();
   const writeMs = performance.now() - tWrite0;
 
   const stats: EmitCacheStats = {
@@ -3232,8 +3319,7 @@ export class StacklessEmitCacheSession {
 
   private getHelper(): LlEmitter {
     if (this.helper === null) {
-      const shared = this.emitter.prewarmForWorkers();
-      this.helper = LlEmitter.forkForWorker(shared);
+      this.helper = this.emitter.forkMainThreadChunkHelper();
       this.baseLocations = this.helper.locations;
       this.helper.setStacklessState(this.inlineAwaitable, this.emitter.stacklessAsync);
     }
@@ -3280,14 +3366,14 @@ export class StacklessEmitCacheSession {
           fresh.chunkBytes,
         );
       }
-      const rename = this.emitter.mergeChunk(decodeChunkResult(hit.chunkBytes));
-      return rename(hit.defText);
+      const rename = this.emitter.mergeChunkBytes(hit.chunkBytes);
+      return rename !== null ? rename(hit.defText) : hit.defText;
     }
     const fresh = this.captureCoro(fn);
     if (!qualifies(fn, fresh.defText)) return undefined;
     writeStacklessEntry(this.cacheDir, coroKeyHex, fresh);
-    const rename = this.emitter.mergeChunk(decodeChunkResult(fresh.chunkBytes));
-    return rename(fresh.defText);
+    const rename = this.emitter.mergeChunkBytes(fresh.chunkBytes);
+    return rename !== null ? rename(fresh.defText) : fresh.defText;
   }
 
   /** Disposes the lazily forked helper emitter, breaking its host cycles. */

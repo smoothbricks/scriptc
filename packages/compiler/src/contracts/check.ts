@@ -412,6 +412,7 @@ class ContractChecker {
       undefined,
       undefined,
       this.nodes,
+      this.getLocalFactsCache(),
     ));
   }
 
@@ -435,6 +436,7 @@ class ContractChecker {
       subtree,
       this.nodes,
       this.getExposed(),
+      this.getLocalFactsCache(),
     );
     return this._callFacts;
   }
@@ -454,52 +456,105 @@ class ContractChecker {
       }
       set.add(fn);
     };
-    const scan = this.nodes.scan(IMMUTABLE_CROSS_SLOT_KINDS);
+    const localFacts = this.getLocalFactsCache();
+    let scan: ReturnType<IrNodeIndex["scan"]> | undefined;
+    const applyRawSlots = (rawSlots: readonly string[], fn: IrFunction): void => {
+      for (let i = 0; i < rawSlots.length; i++) {
+        const raw = rawSlots[i]!;
+        if (raw.startsWith("fg:")) {
+          const cut = raw.indexOf("\0");
+          const family = slots.family(raw.slice(3, cut), raw.slice(cut + 1));
+          if (family !== null) add(`f:${family}`, fn);
+        } else if (raw.startsWith("vc:")) {
+          const cut = raw.indexOf("\0");
+          for (const impl of this.dispatchTargets(raw.slice(3, cut), raw.slice(cut + 1))) {
+            add(`r:${impl}`, fn);
+          }
+        } else {
+          add(raw, fn);
+        }
+      }
+    };
     for (const fn of this.mod.functions) {
+      let fnDigest: string | null = null;
+      if (localFacts !== undefined && !localFacts.verify) {
+        fnDigest = functionDigestCached(fn);
+        const cached = localFacts.getImmutableCrossReaders(fnDigest);
+        if (cached !== null) {
+          applyRawSlots(cached, fn);
+          continue;
+        }
+      }
+      scan ??= this.nodes.scan(IMMUTABLE_CROSS_SLOT_KINDS);
+      const rawSet = localFacts !== undefined ? new Set<string>() : null;
+      const addRaw = (raw: string): void => {
+        if (rawSet !== null) rawSet.add(raw);
+      };
       eachTypedNodeOfKinds(
         fn,
         scan,
         (node) => {
           switch (node.kind) {
             case "varRef":
-              if (node.localId.startsWith("%g.")) add(`g:${node.localId}`, fn);
+              if (node.localId.startsWith("%g.")) {
+                const k = `g:${node.localId}`;
+                add(k, fn);
+                addRaw(k);
+              }
               break;
             case "fieldGet": {
+              addRaw(`fg:${node.className}\0${node.field}`);
               const family = slots.family(node.className, node.field);
               if (family !== null) add(`f:${family}`, fn);
               break;
             }
-            case "recordGet":
-              add(
-                `s:${node.obj.type.kind === "record" ? node.obj.type.shapeId : ""}\0${node.field}`,
-                fn,
-              );
+            case "recordGet": {
+              const k = `s:${node.obj.type.kind === "record" ? node.obj.type.shapeId : ""}\0${node.field}`;
+              add(k, fn);
+              addRaw(k);
               break;
-            case "arrayGet":
-              add(`e:${typeKey(node.arr.type)}`, fn);
+            }
+            case "arrayGet": {
+              const k = `e:${typeKey(node.arr.type)}`;
+              add(k, fn);
+              addRaw(k);
               break;
+            }
             case "mapIntrinsic": {
               const tk = typeKey(node.receiver.type);
               if (MAP_ELEMENT_READS.has(node.method)) {
                 add(`mv:${tk}`, fn);
                 add(`mk:${tk}`, fn);
+                addRaw(`mv:${tk}`);
+                addRaw(`mk:${tk}`);
               }
               if (COLLECTION_COPIES.has(node.method)) {
                 add(`e:${tk}`, fn);
                 add(`mk:${tk}`, fn);
                 add(`mv:${tk}`, fn);
                 add(`se:${tk}`, fn);
+                addRaw(`e:${tk}`);
+                addRaw(`mk:${tk}`);
+                addRaw(`mv:${tk}`);
+                addRaw(`se:${tk}`);
               }
               break;
             }
             case "setIntrinsic": {
               const tk = typeKey(node.receiver.type);
-              if (SET_ELEMENT_READS.has(node.method)) add(`se:${tk}`, fn);
+              if (SET_ELEMENT_READS.has(node.method)) {
+                add(`se:${tk}`, fn);
+                addRaw(`se:${tk}`);
+              }
               if (COLLECTION_COPIES.has(node.method)) {
                 add(`e:${tk}`, fn);
                 add(`mk:${tk}`, fn);
                 add(`mv:${tk}`, fn);
                 add(`se:${tk}`, fn);
+                addRaw(`e:${tk}`);
+                addRaw(`mk:${tk}`);
+                addRaw(`mv:${tk}`);
+                addRaw(`se:${tk}`);
               }
               break;
             }
@@ -510,19 +565,36 @@ class ContractChecker {
                 add(`mk:${tk}`, fn);
                 add(`mv:${tk}`, fn);
                 add(`se:${tk}`, fn);
+                addRaw(`e:${tk}`);
+                addRaw(`mk:${tk}`);
+                addRaw(`mv:${tk}`);
+                addRaw(`se:${tk}`);
               }
               break;
             case "call":
-              if (node.args[0] !== undefined && node.callee.startsWith("%arr.idxOr."))
-                add(`e:${typeKey(node.args[0].type)}`, fn);
-              else add(`r:${node.callee}`, fn);
+              if (node.args[0] !== undefined && node.callee.startsWith("%arr.idxOr.")) {
+                const k = `e:${typeKey(node.args[0].type)}`;
+                add(k, fn);
+                addRaw(k);
+              } else {
+                const k = `r:${node.callee}`;
+                add(k, fn);
+                addRaw(k);
+              }
               break;
             case "virtualCall":
+              addRaw(`vc:${node.className}\0${node.method}`);
               for (const impl of this.dispatchTargets(node.className, node.method))
                 add(`r:${impl}`, fn);
               break;
             case "closure":
-              for (const id of node.captures) if (id.startsWith("%g.")) add(`g:${id}`, fn);
+              for (const id of node.captures) {
+                if (id.startsWith("%g.")) {
+                  const k = `g:${id}`;
+                  add(k, fn);
+                  addRaw(k);
+                }
+              }
               break;
           }
         },
@@ -531,9 +603,18 @@ class ContractChecker {
             const tk = typeKey(node.iterable.type);
             add(`e:${tk}`, fn);
             add(`se:${tk}`, fn);
+            addRaw(`e:${tk}`);
+            addRaw(`se:${tk}`);
           }
         },
       );
+      if (localFacts !== undefined && rawSet !== null) {
+        const digest = fnDigest ?? functionDigestCached(fn);
+        const arr: string[] = [];
+        for (const s of rawSet) arr.push(s);
+        if (arr.length > 1) arr.sort();
+        localFacts.setImmutableCrossReaders(digest, arr);
+      }
     }
     this._immutableCrossSlotReaders = map;
     return map;
@@ -1292,15 +1373,25 @@ class ContractChecker {
         functions: this.mod.functions.filter((fn) => reachable.has(fn.name)),
       };
       const scopedBaseNodes = new IrNodeIndex(scopedBase, this.nodes);
-      const specialized = specializeDirectCallbacks(scopedBase, undefined, scopedBaseNodes);
+      const scopedCallValScan = scopedBaseNodes.scan(CALL_VALUE_KINDS);
+      const scopedHasCallValue = scopedBase.functions.some(
+        (fn) => !scopedBaseNodes.lacksKinds(fn, scopedCallValScan),
+      );
+      const specialized = scopedHasCallValue
+        ? specializeDirectCallbacks(scopedBase, undefined, scopedBaseNodes)
+        : scopedBase;
       const specializedNodes =
         specialized === scopedBase
           ? scopedBaseNodes
           : new IrNodeIndex(specialized, scopedBaseNodes);
-      const callValScan = specializedNodes.scan(CALL_VALUE_KINDS);
-      const hasIndirect = specialized.functions.some(
-        (fn) => !specializedNodes.lacksKinds(fn, callValScan),
-      );
+      const hasIndirect =
+        scopedHasCallValue &&
+        (() => {
+          const callValScan = specializedNodes.scan(CALL_VALUE_KINDS);
+          return specialized.functions.some(
+            (fn) => !specializedNodes.lacksKinds(fn, callValScan),
+          );
+        })();
       if (!hasIndirect) {
         modForMayThrow = specialized;
         mayThrowNodes = specializedNodes;
@@ -1312,7 +1403,13 @@ class ContractChecker {
         baseModForMayThrow === this.mod
           ? this.nodes
           : new IrNodeIndex(baseModForMayThrow, this.nodes);
-      modForMayThrow = specializeDirectCallbacks(baseModForMayThrow, undefined, baseNodes);
+      const baseCallValScan = baseNodes.scan(CALL_VALUE_KINDS);
+      const baseHasCallValue = baseModForMayThrow.functions.some(
+        (fn) => !baseNodes.lacksKinds(fn, baseCallValScan),
+      );
+      modForMayThrow = baseHasCallValue
+        ? specializeDirectCallbacks(baseModForMayThrow, undefined, baseNodes)
+        : baseModForMayThrow;
       mayThrowNodes =
         modForMayThrow === baseModForMayThrow
           ? baseNodes
@@ -2595,7 +2692,7 @@ class Int32Contracts {
       hint: string;
     }[] = [];
     const contractCache =
-      c.cacheDir !== undefined && c.cacheDir !== "" && c.factsIndex === null
+      c.cacheDir !== undefined && c.cacheDir !== ""
         ? new Int32ContractCache(c.cacheDir)
         : null;
     let unionsById: Map<string, readonly IrType[]> | null = null;
@@ -2719,6 +2816,15 @@ class Int32Contracts {
           w.bool(this.elements.int32Slots.has(ek));
         }
       }
+      // Queried unexposed callback-guard roots
+      const intactRoots = this.exposed.intactUnexposedRoots;
+      const formARoots = this.exposed.intactUnexposedFormARoots ?? intactRoots;
+      w.u32(refs.unexposedRoots.length);
+      for (let i = 0; i < refs.unexposedRoots.length; i++) {
+        const rawCls = refs.unexposedRoots[i]!;
+        const root = this.exposed.familyRoot ? this.exposed.familyRoot(rawCls) : rawCls;
+        w.u8((intactRoots?.has(root) ? 1 : 0) | (formARoots?.has(root) ? 2 : 0));
+      }
       return w.digestHex();
     };
     const setToSorted = (set: Set<string>): readonly string[] => {
@@ -2746,8 +2852,7 @@ class Int32Contracts {
           !elementFunctions.has(fn.name) &&
           !dynamicWritesByFn.has(fn.name) &&
           !filterBranches &&
-          !filterGuards &&
-          c.factsIndex === null;
+          (c.factsIndex === null || c.factsIndex.functionFor(fn) === null);
         let ownDigest: string | null = null;
         let verifyHit = false;
         if (cacheEligible) {
@@ -2768,6 +2873,7 @@ class Int32Contracts {
         const refVirtuals = trackRefs ? new Set<string>() : null;
         const refUnions = trackRefs ? new Set<string>() : null;
         const refElements = trackRefs ? new Set<string>() : null;
+        const refUnexposedRoots = trackRefs ? new Set<string>() : null;
         let fnLocalIds: Set<string> | null = null;
         const isOwnLocal = (id: string): boolean => {
           if (fnLocalIds === null) {
@@ -3012,13 +3118,15 @@ class Int32Contracts {
               checkArgs(impl, e.args, 0, e.loc);
           }
         };
-        if (!filterBranches && !filterGuards) {
+        const onRootQuery =
+          refUnexposedRoots !== null ? (rawCls: string) => refUnexposedRoots.add(rawCls) : undefined;
+        if (!filterBranches && !filterGuards && refUnexposedRoots === null) {
           walk(fn.body, { stmt: onStmt, expr: onExpr });
         } else {
           const visitExpr = (e: IrExpr): boolean => {
-            if (filterGuards) {
-              const guarded = matchUnexposedCallbackSeq(e, this.exposed);
-              if (guarded !== null) {
+            if (filterGuards || onRootQuery !== undefined) {
+              const guarded = matchUnexposedCallbackSeq(e, this.exposed, onRootQuery);
+              if (filterGuards && guarded !== null) {
                 for (const st of guarded.fastStmts) visitStmt(st);
                 for (const ex of guarded.fastExprs) visitExpr(ex);
                 return true;
@@ -3088,6 +3196,7 @@ class Int32Contracts {
             virtuals: setToSorted(refVirtuals!),
             unions: setToSorted(refUnions!),
             elements: setToSorted(refElements!),
+            unexposedRoots: setToSorted(refUnexposedRoots!),
           };
           contractCache!.set(ownDigest, {
             refs,

@@ -1,4 +1,4 @@
-/* Persistent per-function local-fact cache (`<emitCacheDir>/emit-local-facts-v3.bin`).
+/* Persistent per-function local-fact cache (`<emitCacheDir>/emit-local-facts-v4.bin`).
  *
  * Caches purely function-local summaries used by `prepareModule`, `LlEmitter`'s
  * constructor, `ContractChecker`, and `emit-cache` (`captureFreeFunctions`,
@@ -6,15 +6,21 @@
  * `findReboundParameters`, `StaticFunctionRefs`, `stackCheckGraph` raw edges,
  * `findBytesHeaderMutators` per-fn facts, `findLoopCallees` per-fn shapes,
  * `computeConstructionFacts` ctor-use facts, `dynamicFieldStores` candidate
- * libCall flag, `analyzeInt32Slots` per-fn census, and `prepareModule`
- * function-local `rewriteEligibilityMask`) keyed by `functionDigestCached(fn)`.
- * Loaded once per build, written atomically if dirty, and never retained in
- * memory across builds. */
+ * libCall flag, `analyzeInt32Slots` per-fn census, `prepareModule`
+ * function-local `rewriteEligibilityMask`, `moduleRuntimeFeatures` +
+ * `boxedUnionIds` per-fn facts, `observesStacks` per-fn facts,
+ * `analyzeFinalFields` per-fn field writes, `globalWriters` + global/field
+ * refs, `dynamicallyExposedClasses` per-fn facts, `functionCallFacts` per-fn
+ * facts, `getImmutableCrossSlotReaders` per-fn slot reads,
+ * `AmbientReceiverReaders` / `writtenLocals` per-fn facts, and
+ * `ReferenceWrites` per-fn local write-effect summaries) keyed by
+ * `functionDigestCached(fn)`. Loaded once per build, written atomically if
+ * dirty, and never retained in memory across builds. */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { IrReader, IrWriter } from "../../ir/codec.js";
 
-const EMIT_LOCAL_FACTS_MAGIC = [0x53, 0x43, 0x4c, 0x46, 3] as const; // "SCLF" v3
+const EMIT_LOCAL_FACTS_MAGIC = [0x53, 0x43, 0x4c, 0x46, 4] as const; // "SCLF" v4
 
 export interface CachedCaptureFreeFact {
   readonly fnNoThrow: boolean;
@@ -105,6 +111,93 @@ export interface CachedInt32CensusFact {
   readonly unstableIds: readonly string[];
 }
 
+/** Purely function-local runtime-features and collection-union summary used by
+ * `moduleRuntimeFeatures` and `NullableUnions.boxedUnionIds` so warm builds
+ * skip all 6 AST walks and never trigger `nodes.types`. */
+export interface CachedRuntimeFeaturesFact {
+  /** Packed 32-bit words of direct (table-independent) `RUNTIME_FEATURE_NAMES` bits. */
+  readonly directWords: readonly number[];
+  /** Packed bitmask of per-fn scan/initial flags. */
+  readonly scanFlags: number;
+  /** Deduplicated `"r:<id>" | "u:<id>" | "o:<cls>"` refs appearing inside `dynFrom.value.type`. */
+  readonly dynFromRefs: readonly string[];
+  /** Deduplicated `"r:<id>" | "u:<id>" | "o:<cls>"` refs appearing inside `dynCheck.type`. */
+  readonly dynCheckRefs: readonly string[];
+  /** Deduplicated record shapeIds of `dynCheck` with `partialView === true`. */
+  readonly partialViewRecords: readonly string[];
+  /** Deduplicated record shapeIds of `promiseWithResolvers`. */
+  readonly withResolversRecords: readonly string[];
+  /** Deduplicated union IDs appearing as `map.key` or `set.elem` anywhere in `fn`. */
+  readonly collectionUnionIds: readonly string[];
+}
+
+/** Purely function-local stack-observation flags used by `observesStacks`. */
+export interface CachedStackObsFact {
+  /** Bitmask: 1=spellsStack, 2=materializesConsole, 4=readsStackUncond, 8=readsTraceLit, 16=hasComputedDynKeyGet. */
+  readonly flags: number;
+}
+
+/** Purely function-local class-field write summary used by `analyzeFinalFields`. */
+export interface CachedFinalFieldWritesFact {
+  /** Deduplicated `${className}\0${field}` written outside constructor `this` (or via `fieldIncDec`). */
+  readonly nonSelfWrites: readonly string[];
+  /** Deduplicated `${className}\0${field}` written through constructor `this` (only when `constructing === true`). */
+  readonly selfWrites: readonly string[];
+}
+
+/** Purely function-local global & class-field reference summary used by
+ * `computeGlobalWritersMap`, `foldConstantGlobals`, `dropUnusedConstantGlobals`,
+ * `dropUnusedModuleInitializers`, `deferClosedInitializers`, and `dropUnusedClassFields`. */
+export interface CachedGlobalFieldRefsFact {
+  readonly writtenGlobals: readonly string[];
+  readonly readGlobals: readonly string[];
+  /** Deduplicated `${className}\0${field}` referenced by `fieldGet`/`fieldSet`/`fieldIncDec`/`fieldAbsent`. */
+  readonly classFields: readonly string[];
+}
+
+/** Purely function-local summary for `dynamicallyExposedClasses`. */
+export interface CachedExposedClassesFact {
+  readonly flags: number;
+  readonly exposedClasses: readonly string[];
+  readonly classRefNames: readonly string[];
+  readonly ctorCalls: readonly string[];
+}
+
+/** Purely function-local summary for `functionCallFacts`. */
+export interface CachedFunctionCallFacts {
+  readonly flags: number;
+  readonly callees: readonly string[];
+  readonly virtuals: readonly string[];
+  readonly closures: readonly string[];
+  readonly newClasses: readonly string[];
+}
+
+/** Purely function-local summary for `AmbientReceiverReaders`, `writtenLocals`,
+ * and `CaptureFlow`. */
+export interface CachedReceiverReadFact {
+  /** Bitmask: 1=readsReceiverDirect, 2=noClosuresAndNoBoxedLocals, 4=hasCallValue. */
+  readonly flags: number;
+  /** Direct callees/virtuals that may propagate ambient receiver reads. */
+  readonly callees: readonly string[];
+  /** Local IDs rebound in `fn`. */
+  readonly writtenLocalIds: readonly string[];
+}
+
+/** Purely function-local write-effect summary used by `ReferenceWrites` so warm
+ * builds skip re-walking 22K ASTs during `walkBorrows`. */
+export interface CachedRefWritesLocalFact {
+  /** Bitmask: 1=allHeap, 2=foreignFnValue, 4=hasConstructorNonSuperCall, 8=allHeapExt. */
+  readonly flags: number;
+  /** Deduplicated symbolic write keys (`"f:<cls>\0<field>"`, `"r:<field>"`, `"r:*"`, `"a"`, `"m"`, `"bx"`, `"g:<id>"`). */
+  readonly writeKeys: readonly string[];
+  /** Subset of `writeKeys` for constructor `#ext` view (excludes `this.field` writes). Empty when not a constructor. */
+  readonly extWriteKeys: readonly string[];
+  /** Direct callee edges (prefixed with `"f:"` for fresh/new calls, `"c:"` for normal calls, `"v:<cls>\0<method>"` for virtuals, `"*"` for ANY_FUNCTION). */
+  readonly callEdges: readonly string[];
+  /** Closure target function names created inside `fn`. */
+  readonly closures: readonly string[];
+}
+
 interface EmitLocalFactRecord {
   reboundRaw: readonly string[] | null;
   walkNoCandidate: boolean | null;
@@ -118,6 +211,15 @@ interface EmitLocalFactRecord {
   rewriteMask: CachedRewriteMask | null;
   hasCandidateDynLibCall: boolean | null;
   int32Census: CachedInt32CensusFact | null;
+  runtimeFeatures: CachedRuntimeFeaturesFact | null;
+  stackObs: CachedStackObsFact | null;
+  finalFieldWrites: CachedFinalFieldWritesFact | null;
+  globalFieldRefs: CachedGlobalFieldRefsFact | null;
+  exposedClasses: CachedExposedClassesFact | null;
+  callFacts: CachedFunctionCallFacts | null;
+  immutableCrossReaders: readonly string[] | null;
+  receiverReadLocal: CachedReceiverReadFact | null;
+  refWritesLocal: CachedRefWritesLocalFact | null;
 }
 
 const EMPTY_STR_LIST: readonly string[] = [];
@@ -125,6 +227,10 @@ const EMPTY_NUM_LIST: readonly number[] = [];
 const EMPTY_CTOR_USE: CachedCtorUseFact = {
   reusedTargets: EMPTY_STR_LIST,
   superThisTargets: EMPTY_STR_LIST,
+};
+const EMPTY_FINAL_FIELD_WRITES: CachedFinalFieldWritesFact = {
+  nonSelfWrites: EMPTY_STR_LIST,
+  selfWrites: EMPTY_STR_LIST,
 };
 
 function emptyRecord(): EmitLocalFactRecord {
@@ -141,6 +247,15 @@ function emptyRecord(): EmitLocalFactRecord {
     rewriteMask: null,
     hasCandidateDynLibCall: null,
     int32Census: null,
+    runtimeFeatures: null,
+    stackObs: null,
+    finalFieldWrites: null,
+    globalFieldRefs: null,
+    exposedClasses: null,
+    callFacts: null,
+    immutableCrossReaders: null,
+    receiverReadLocal: null,
+    refWritesLocal: null,
   };
 }
 
@@ -180,7 +295,7 @@ export class EmitLocalFactsCache {
 
   constructor(emitCacheDir: string) {
     this.dir = emitCacheDir;
-    this.path = join(emitCacheDir, "emit-local-facts-v3.bin");
+    this.path = join(emitCacheDir, "emit-local-facts-v4.bin");
     this.prev = readEmitLocalFacts(this.path);
     this.verify = process.env["SCRIPTC_EMIT_VERIFY"] === "1";
   }
@@ -207,6 +322,15 @@ export class EmitLocalFactsCache {
                   : null,
               hasCandidateDynLibCall: prior.hasCandidateDynLibCall,
               int32Census: prior.int32Census,
+              runtimeFeatures: prior.runtimeFeatures,
+              stackObs: prior.stackObs,
+              finalFieldWrites: prior.finalFieldWrites,
+              globalFieldRefs: prior.globalFieldRefs,
+              exposedClasses: prior.exposedClasses,
+              callFacts: prior.callFacts,
+              immutableCrossReaders: prior.immutableCrossReaders,
+              receiverReadLocal: prior.receiverReadLocal,
+              refWritesLocal: prior.refWritesLocal,
             }
           : emptyRecord();
       this.live.set(digest, rec);
@@ -383,6 +507,123 @@ export class EmitLocalFactsCache {
     this.dirty = true;
   }
 
+  getRuntimeFeatures(digest: string): CachedRuntimeFeaturesFact | null {
+    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    if (rec === undefined || rec.runtimeFeatures === null) return null;
+    this.liveEntry(digest);
+    return rec.runtimeFeatures;
+  }
+
+  setRuntimeFeatures(digest: string, fact: CachedRuntimeFeaturesFact): void {
+    const rec = this.liveEntry(digest);
+    rec.runtimeFeatures = fact;
+    this.dirty = true;
+  }
+
+  getStackObs(digest: string): CachedStackObsFact | null {
+    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    if (rec === undefined || rec.stackObs === null) return null;
+    this.liveEntry(digest);
+    return rec.stackObs;
+  }
+
+  setStackObs(digest: string, fact: CachedStackObsFact): void {
+    const rec = this.liveEntry(digest);
+    rec.stackObs = fact;
+    this.dirty = true;
+  }
+
+  getFinalFieldWrites(digest: string): CachedFinalFieldWritesFact | null {
+    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    if (rec === undefined || rec.finalFieldWrites === null) return null;
+    this.liveEntry(digest);
+    return rec.finalFieldWrites;
+  }
+
+  setFinalFieldWrites(digest: string, fact: CachedFinalFieldWritesFact): void {
+    const rec = this.liveEntry(digest);
+    rec.finalFieldWrites = fact;
+    this.dirty = true;
+  }
+
+  getGlobalFieldRefs(digest: string): CachedGlobalFieldRefsFact | null {
+    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    if (rec === undefined || rec.globalFieldRefs === null) return null;
+    this.liveEntry(digest);
+    return rec.globalFieldRefs;
+  }
+
+  setGlobalFieldRefs(digest: string, fact: CachedGlobalFieldRefsFact): void {
+    const rec = this.liveEntry(digest);
+    rec.globalFieldRefs = fact;
+    this.dirty = true;
+  }
+
+  getExposedClasses(digest: string): CachedExposedClassesFact | null {
+    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    if (rec === undefined || rec.exposedClasses === null) return null;
+    this.liveEntry(digest);
+    return rec.exposedClasses;
+  }
+
+  setExposedClasses(digest: string, fact: CachedExposedClassesFact): void {
+    const rec = this.liveEntry(digest);
+    rec.exposedClasses = fact;
+    this.dirty = true;
+  }
+
+  getCallFacts(digest: string): CachedFunctionCallFacts | null {
+    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    if (rec === undefined || rec.callFacts === null) return null;
+    this.liveEntry(digest);
+    return rec.callFacts;
+  }
+
+  setCallFacts(digest: string, fact: CachedFunctionCallFacts): void {
+    const rec = this.liveEntry(digest);
+    rec.callFacts = fact;
+    this.dirty = true;
+  }
+
+  getImmutableCrossReaders(digest: string): readonly string[] | null {
+    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    if (rec === undefined || rec.immutableCrossReaders === null) return null;
+    this.liveEntry(digest);
+    return rec.immutableCrossReaders;
+  }
+
+  setImmutableCrossReaders(digest: string, slots: readonly string[]): void {
+    const rec = this.liveEntry(digest);
+    rec.immutableCrossReaders = slots;
+    this.dirty = true;
+  }
+
+  getReceiverReadLocal(digest: string): CachedReceiverReadFact | null {
+    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    if (rec === undefined || rec.receiverReadLocal === null) return null;
+    this.liveEntry(digest);
+    return rec.receiverReadLocal;
+  }
+
+  setReceiverReadLocal(digest: string, fact: CachedReceiverReadFact): void {
+    const rec = this.liveEntry(digest);
+    rec.receiverReadLocal = fact;
+    this.dirty = true;
+  }
+
+  getRefWritesLocal(digest: string): CachedRefWritesLocalFact | null {
+    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    if (rec === undefined || rec.refWritesLocal === null) return null;
+    this.liveEntry(digest);
+    return rec.refWritesLocal;
+  }
+
+  setRefWritesLocal(digest: string, fact: CachedRefWritesLocalFact): void {
+    const rec = this.liveEntry(digest);
+    rec.refWritesLocal = fact;
+    this.dirty = true;
+  }
+
   flush(): void {
     if (!this.dirty || this.live.size === 0) return;
     writeEmitLocalFacts(this.path, this.dir, this.live);
@@ -405,6 +646,8 @@ function readEmitLocalFacts(cachePath: string): Map<string, EmitLocalFactRecord>
       const digest = r.str();
       const mask = r.byte();
       const mask2 = r.byte();
+      const mask3 = r.byte();
+      const mask4 = r.byte();
       const reboundRaw = (mask & 1) !== 0 ? readStrList(r) : null;
       const walkNoCandidate = (mask & 2) !== 0 ? (mask & 4) !== 0 : null;
       let captureFree: CachedCaptureFreeFact | null = null;
@@ -523,6 +766,80 @@ function readEmitLocalFacts(cachePath: string): Map<string, EmitLocalFactRecord>
           unstableIds,
         };
       }
+      let runtimeFeatures: CachedRuntimeFeaturesFact | null = null;
+      if ((mask3 & 1) !== 0) {
+        const directWords = readNumList(r);
+        const scanFlags = r.length();
+        const dynFromRefs = readStrList(r);
+        const dynCheckRefs = readStrList(r);
+        const partialViewRecords = readStrList(r);
+        const withResolversRecords = readStrList(r);
+        const collectionUnionIds = readStrList(r);
+        runtimeFeatures = {
+          directWords,
+          scanFlags,
+          dynFromRefs,
+          dynCheckRefs,
+          partialViewRecords,
+          withResolversRecords,
+          collectionUnionIds,
+        };
+      }
+      let stackObs: CachedStackObsFact | null = null;
+      if ((mask3 & 2) !== 0) {
+        stackObs = { flags: r.length() };
+      }
+      let finalFieldWrites: CachedFinalFieldWritesFact | null = null;
+      if ((mask3 & 4) !== 0) {
+        if ((mask3 & 8) !== 0) {
+          finalFieldWrites = EMPTY_FINAL_FIELD_WRITES;
+        } else {
+          const nonSelfWrites = readStrList(r);
+          const selfWrites = readStrList(r);
+          finalFieldWrites = { nonSelfWrites, selfWrites };
+        }
+      }
+      let globalFieldRefs: CachedGlobalFieldRefsFact | null = null;
+      if ((mask3 & 16) !== 0) {
+        const writtenGlobals = readStrList(r);
+        const readGlobals = readStrList(r);
+        const classFields = readStrList(r);
+        globalFieldRefs = { writtenGlobals, readGlobals, classFields };
+      }
+      let exposedClasses: CachedExposedClassesFact | null = null;
+      if ((mask3 & 32) !== 0) {
+        const flags = r.length();
+        const exposed = readStrList(r);
+        const classRefNames = readStrList(r);
+        const ctorCalls = readStrList(r);
+        exposedClasses = { flags, exposedClasses: exposed, classRefNames, ctorCalls };
+      }
+      let callFacts: CachedFunctionCallFacts | null = null;
+      if ((mask3 & 64) !== 0) {
+        const flags = r.length();
+        const callees = readStrList(r);
+        const virtuals = readStrList(r);
+        const closures = readStrList(r);
+        const newClasses = readStrList(r);
+        callFacts = { flags, callees, virtuals, closures, newClasses };
+      }
+      const immutableCrossReaders = (mask3 & 128) !== 0 ? readStrList(r) : null;
+      let receiverReadLocal: CachedReceiverReadFact | null = null;
+      if ((mask4 & 1) !== 0) {
+        const flags = r.length();
+        const callees = readStrList(r);
+        const writtenLocalIds = readStrList(r);
+        receiverReadLocal = { flags, callees, writtenLocalIds };
+      }
+      let refWritesLocal: CachedRefWritesLocalFact | null = null;
+      if ((mask4 & 2) !== 0) {
+        const flags = r.length();
+        const writeKeys = readStrList(r);
+        const extWriteKeys = readStrList(r);
+        const callEdges = readStrList(r);
+        const closures = readStrList(r);
+        refWritesLocal = { flags, writeKeys, extWriteKeys, callEdges, closures };
+      }
       out.set(digest, {
         reboundRaw,
         walkNoCandidate,
@@ -536,6 +853,15 @@ function readEmitLocalFacts(cachePath: string): Map<string, EmitLocalFactRecord>
         rewriteMask,
         hasCandidateDynLibCall,
         int32Census,
+        runtimeFeatures,
+        stackObs,
+        finalFieldWrites,
+        globalFieldRefs,
+        exposedClasses,
+        callFacts,
+        immutableCrossReaders,
+        receiverReadLocal,
+        refWritesLocal,
       });
     }
     return r.done() ? out : new Map();
@@ -574,8 +900,24 @@ function writeEmitLocalFacts(
         (rec.rewriteMask !== null ? 8 : 0) |
         (rec.hasCandidateDynLibCall !== null ? 16 | (rec.hasCandidateDynLibCall ? 32 : 0) : 0) |
         (rec.int32Census !== null ? 64 : 0);
+      const ffwEmpty =
+        rec.finalFieldWrites !== null &&
+        rec.finalFieldWrites.nonSelfWrites.length === 0 &&
+        rec.finalFieldWrites.selfWrites.length === 0;
+      const mask3 =
+        (rec.runtimeFeatures !== null ? 1 : 0) |
+        (rec.stackObs !== null ? 2 : 0) |
+        (rec.finalFieldWrites !== null ? 4 | (ffwEmpty ? 8 : 0) : 0) |
+        (rec.globalFieldRefs !== null ? 16 : 0) |
+        (rec.exposedClasses !== null ? 32 : 0) |
+        (rec.callFacts !== null ? 64 : 0) |
+        (rec.immutableCrossReaders !== null ? 128 : 0);
+      const mask4 =
+        (rec.receiverReadLocal !== null ? 1 : 0) | (rec.refWritesLocal !== null ? 2 : 0);
       w.byte(mask);
       w.byte(mask2);
+      w.byte(mask3);
+      w.byte(mask4);
       if (rec.reboundRaw !== null) writeStrList(w, rec.reboundRaw);
       if (rec.captureFree !== null) {
         const cf = rec.captureFree;
@@ -654,6 +996,61 @@ function writeEmitLocalFacts(
         writeStrList(w, ic.closures);
         writeStrList(w, ic.classRefCaptures);
         writeStrList(w, ic.unstableIds);
+      }
+      if (rec.runtimeFeatures !== null) {
+        const rf = rec.runtimeFeatures;
+        writeNumList(w, rf.directWords);
+        w.length(rf.scanFlags);
+        writeStrList(w, rf.dynFromRefs);
+        writeStrList(w, rf.dynCheckRefs);
+        writeStrList(w, rf.partialViewRecords);
+        writeStrList(w, rf.withResolversRecords);
+        writeStrList(w, rf.collectionUnionIds);
+      }
+      if (rec.stackObs !== null) {
+        w.length(rec.stackObs.flags);
+      }
+      if (rec.finalFieldWrites !== null && !ffwEmpty) {
+        writeStrList(w, rec.finalFieldWrites.nonSelfWrites);
+        writeStrList(w, rec.finalFieldWrites.selfWrites);
+      }
+      if (rec.globalFieldRefs !== null) {
+        const gfr = rec.globalFieldRefs;
+        writeStrList(w, gfr.writtenGlobals);
+        writeStrList(w, gfr.readGlobals);
+        writeStrList(w, gfr.classFields);
+      }
+      if (rec.exposedClasses !== null) {
+        const ec = rec.exposedClasses;
+        w.length(ec.flags);
+        writeStrList(w, ec.exposedClasses);
+        writeStrList(w, ec.classRefNames);
+        writeStrList(w, ec.ctorCalls);
+      }
+      if (rec.callFacts !== null) {
+        const cf = rec.callFacts;
+        w.length(cf.flags);
+        writeStrList(w, cf.callees);
+        writeStrList(w, cf.virtuals);
+        writeStrList(w, cf.closures);
+        writeStrList(w, cf.newClasses);
+      }
+      if (rec.immutableCrossReaders !== null) {
+        writeStrList(w, rec.immutableCrossReaders);
+      }
+      if (rec.receiverReadLocal !== null) {
+        const rr = rec.receiverReadLocal;
+        w.length(rr.flags);
+        writeStrList(w, rr.callees);
+        writeStrList(w, rr.writtenLocalIds);
+      }
+      if (rec.refWritesLocal !== null) {
+        const rw = rec.refWritesLocal;
+        w.length(rw.flags);
+        writeStrList(w, rw.writeKeys);
+        writeStrList(w, rw.extWriteKeys);
+        writeStrList(w, rw.callEdges);
+        writeStrList(w, rw.closures);
       }
     }
     const stage = `${cachePath}.${process.pid}.tmp`;

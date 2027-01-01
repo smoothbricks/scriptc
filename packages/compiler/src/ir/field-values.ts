@@ -1,10 +1,15 @@
-import { analyzeFinalFields, constructorClass, type FinalFields } from "./final-fields.js";
+import {
+  analyzeFinalFields,
+  constructorClass,
+  type FinalFields,
+  type FinalFieldsLocalFactsCache,
+} from "./final-fields.js";
 import {
   dynamicFieldStores,
   type DynamicallyExposedClasses,
   type DynamicFieldStores,
-  type DynamicFieldStoresLocalFactsCache,
 } from "./int32-slots.js";
+import { functionDigestCached } from "./codec.js";
 import type { IrExpr, IrFunction, IrLocal, IrModule, IrStmt } from "./ir.js";
 import {
   eachNodeOfKinds,
@@ -40,12 +45,19 @@ const FIELD_READ_KINDS: readonly IrNodeKind[] = ["fieldGet"];
  * are excluded: a suspension lets a still-running constructor continue.
  * With `nodes`, an index of `mod`, the functions it records without a loop
  * or without a final field read through a receiver are kept unwalked. */
+export interface HoistFinalLocalFactsCache extends FinalFieldsLocalFactsCache {
+  getRewriteMask(digest: string): { readonly known: number; readonly changed: number } | null;
+  setRewriteMaskBit(digest: string, bit: number, changed: boolean): void;
+}
+
+const REWRITE_BIT_HOIST_FINAL_CAND = 2048;
+
 export function hoistFinalFieldReads(
   mod: IrModule,
   nodes?: IrNodeIndex,
   precomputedStores?: DynamicFieldStores,
   precomputedExposed?: DynamicallyExposedClasses,
-  localFactsCache?: DynamicFieldStoresLocalFactsCache,
+  localFactsCache?: HoistFinalLocalFactsCache,
 ): IrModule {
   if (mod.lib || !mod.classes?.length) return mod;
   const loops = nodes?.scan(LOOP_KINDS);
@@ -55,12 +67,33 @@ export function hoistFinalFieldReads(
   let changed = false;
   const functions = mod.functions.map((fn) => {
     if (fn.async || fn.generator || constructorClass(fn.name) !== null) return fn;
+    let digest: string | null = null;
+    if (localFactsCache !== undefined && !localFactsCache.verify) {
+      digest = functionDigestCached(fn);
+      const mask = localFactsCache.getRewriteMask(digest);
+      if (
+        mask !== null &&
+        (mask.known & REWRITE_BIT_HOIST_FINAL_CAND) !== 0 &&
+        (mask.changed & REWRITE_BIT_HOIST_FINAL_CAND) === 0
+      ) {
+        return fn;
+      }
+    }
     const receivers = new Set<string>();
     for (const param of fn.params) {
       const local = fn.locals.find((l) => l.id === param.localId);
       if (local && !local.boxed && local.type.kind === "object") receivers.add(local.id);
     }
-    if (receivers.size === 0 || lacksKinds(fn, loops) || !hasLoop(fn.body)) return fn;
+    if (receivers.size === 0 || (loops !== undefined ? lacksKinds(fn, loops) : !hasLoop(fn.body))) {
+      if (localFactsCache !== undefined) {
+        localFactsCache.setRewriteMaskBit(
+          digest ?? functionDigestCached(fn),
+          REWRITE_BIT_HOIST_FINAL_CAND,
+          false,
+        );
+      }
+      return fn;
+    }
     // A parameter the body rebinds no longer names one object.
     eachNodeOfKinds(fn, rebindings, (node) => {
       if (node.kind === "tryCatch") {
@@ -68,13 +101,40 @@ export function hoistFinalFieldReads(
       } else if (node.kind !== "varRef" && "localId" in node && typeof node.localId === "string")
         receivers.delete(node.localId);
     });
-    if (receivers.size === 0) return fn;
+    if (receivers.size === 0) {
+      if (localFactsCache !== undefined) {
+        localFactsCache.setRewriteMaskBit(
+          digest ?? functionDigestCached(fn),
+          REWRITE_BIT_HOIST_FINAL_CAND,
+          false,
+        );
+      }
+      return fn;
+    }
+    if (fieldReads !== undefined && lacksKinds(fn, fieldReads)) {
+      if (localFactsCache !== undefined) {
+        localFactsCache.setRewriteMaskBit(
+          digest ?? functionDigestCached(fn),
+          REWRITE_BIT_HOIST_FINAL_CAND,
+          false,
+        );
+      }
+      return fn;
+    }
+    if (localFactsCache !== undefined) {
+      localFactsCache.setRewriteMaskBit(
+        digest ?? functionDigestCached(fn),
+        REWRITE_BIT_HOIST_FINAL_CAND,
+        true,
+      );
+    }
     finals ??= analyzeFinalFields(
       mod,
       true,
       precomputedStores ?? dynamicFieldStores(mod, undefined, undefined, nodes, localFactsCache),
       nodes,
       precomputedExposed,
+      localFactsCache,
     );
     if (finals.size === 0) return fn;
     const known = finals;

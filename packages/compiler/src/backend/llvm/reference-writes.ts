@@ -1,3 +1,4 @@
+import { functionDigestCached } from "../../ir/codec.js";
 import {
   isRefCounted,
   type IrClassDef,
@@ -9,6 +10,7 @@ import {
   type IrUnionDef,
 } from "../../ir/ir.js";
 import type { IrLibFn } from "../../ir/builtin-signatures.js";
+import { InternalCompilerError } from "../../errors.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 import {
   eachNodeOfKinds,
@@ -16,6 +18,7 @@ import {
   type IrNodeIndex,
   type IrNodeKind,
 } from "../../ir/node-index.js";
+import type { CachedRefWritesLocalFact } from "./emit-local-facts.js";
 import { borrowsMapMutationReceiver, borrowsMapReadInputs } from "./map-read-lifetimes.js";
 import { VirtualTargets } from "../../ir/virtual-targets.js";
 import { preservesRegexInputs } from "./reference-effects.js";
@@ -23,6 +26,53 @@ import { borrowsStringInputs } from "./string-lifetimes.js";
 import { preservesDynTest } from "./checked-value-lifetimes.js";
 import { isStableReceiverOperand } from "../../ir/analysis.js";
 import type { ImmutableFields } from "../immutability.js";
+
+export interface RefWritesLocalFactsCache {
+  readonly verify: boolean;
+  getRefWritesLocal(digest: string): CachedRefWritesLocalFact | null;
+  setRefWritesLocal(digest: string, fact: CachedRefWritesLocalFact): void;
+}
+
+const RW_FLAG_ALL_HEAP = 1;
+const RW_FLAG_FOREIGN_FN = 2;
+const RW_FLAG_RESCAN = 4;
+const RW_FLAG_ALL_HEAP_EXT = 8;
+
+const EMPTY_RW_STRS: readonly string[] = [];
+
+function isSimplePrimitiveType(t: IrType): boolean {
+  return (
+    t.kind === "f64" ||
+    t.kind === "bool" ||
+    t.kind === "string" ||
+    t.kind === "undefinedT" ||
+    t.kind === "nullT"
+  );
+}
+
+function libCallNeedsUnionLookup(e: IrExpr & { kind: "libCall" }): boolean {
+  for (let i = 0; i < e.args.length; i++) {
+    const arg = e.args[i]!;
+    if (arg.kind === "dynFrom" && arg.value.type.kind === "union") return true;
+    if (
+      arg.kind === "libCall" &&
+      arg.fn === "js.fromDyn" &&
+      arg.args[0] !== undefined &&
+      arg.args[0]!.kind === "dynFrom" &&
+      arg.args[0]!.value.type.kind === "union"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function setToSortedRw(set: Set<string> | null): readonly string[] {
+  if (set === null || set.size === 0) return EMPTY_RW_STRS;
+  const out = [...set];
+  if (out.length > 1) out.sort();
+  return out;
+}
 
 type Call = IrExpr & { kind: "call" };
 
@@ -294,6 +344,7 @@ export class ReferenceWrites {
     private readonly nodes?: IrNodeIndex,
     externalEntries?: ReadonlySet<string>,
     snapshot?: ReferenceWritesSnapshot,
+    localFactsCache?: RefWritesLocalFactsCache,
   ) {
     if (snapshot !== undefined) {
       this.keys = new Map(snapshot.keys);
@@ -327,12 +378,54 @@ export class ReferenceWrites {
     this.virtualTargets = new VirtualTargets(classes);
     const constructors = new Set(classes.map((cls) => `%${cls.name}.constructor`));
     this.constructors = constructors;
+    // Fetch cached per-function local write facts once up front so
+    // `onlySuperCalls`, `CallTargets`, and `solve` all reuse them without
+    // re-hashing functions.
+    let cachedFacts: Map<IrFunction, CachedRefWritesLocalFact> | null = null;
+    if (localFactsCache !== undefined) {
+      cachedFacts = new Map();
+      for (const fn of functions.values()) {
+        const fact = localFactsCache.getRefWritesLocal(functionDigestCached(fn));
+        if (fact !== null) cachedFacts.set(fn, fact);
+      }
+    }
     const callScan = nodes?.scan(CALL_KINDS);
+    const verifyLocalFacts = localFactsCache !== undefined && localFactsCache.verify;
     if (constructors.size === 0) {
       this.freshConstructors = true;
     } else {
       let fresh = true;
       for (const fn of functions.values()) {
+        const fact = cachedFacts !== null && !verifyLocalFacts ? cachedFacts.get(fn) : undefined;
+        if (
+          fact !== undefined &&
+          (fact.flags & RW_FLAG_RESCAN) === 0 &&
+          !fn.async &&
+          !fn.generator
+        ) {
+          const edges = fact.callEdges;
+          const fnIsCtor = constructors.has(fn.name);
+          let ok = true;
+          for (let i = 0; i < edges.length; i++) {
+            const edge = edges[i]!;
+            if (edge.startsWith("c:")) {
+              if (constructors.has(edge.slice(2))) {
+                ok = false;
+                break;
+              }
+            } else if (edge.startsWith("s:")) {
+              if (constructors.has(edge.slice(2)) && !fnIsCtor) {
+                ok = false;
+                break;
+              }
+            }
+          }
+          if (!ok) {
+            fresh = false;
+            break;
+          }
+          continue;
+        }
         if (!this.onlySuperCalls(fn, constructors, callScan)) {
           fresh = false;
           break;
@@ -343,8 +436,14 @@ export class ReferenceWrites {
     // Foreign callers can pass closures absent from the module, including
     // to an export which also has known internal call sites.
     this.foreignFunctionValues = externalEntries !== undefined && externalEntries.size > 0;
-    this.callTargets = new CallTargets(functions, this.virtualTargets, nodes, externalEntries);
-    this.solve(constructors);
+    this.callTargets = new CallTargets(
+      functions,
+      this.virtualTargets,
+      nodes,
+      externalEntries,
+      localFactsCache !== undefined && !localFactsCache.verify ? cachedFacts : null,
+    );
+    this.solve(constructors, localFactsCache, cachedFacts);
   }
 
   /** Plain-data read-only snapshot (zero closures, safe for `scr_pin`). */
@@ -420,7 +519,11 @@ export class ReferenceWrites {
 
   // ── phase 1: per-function local writes and call edges ─────────────────
 
-  private solve(constructors: ReadonlySet<string>): void {
+  private solve(
+    constructors: ReadonlySet<string>,
+    localFactsCache?: RefWritesLocalFactsCache,
+    cachedFacts?: Map<IrFunction, CachedRefWritesLocalFact> | null,
+  ): void {
     interface Node {
       local: Set<number>;
       edges: Set<string>;
@@ -510,10 +613,465 @@ export class ReferenceWrites {
       }
       return node;
     };
+
+    const replayFact = (
+      fn: IrFunction,
+      fact: CachedRefWritesLocalFact,
+      external: boolean,
+    ): Node | null => {
+      if ((fact.flags & RW_FLAG_RESCAN) !== 0) return null;
+      if (fn.async || fn.generator) {
+        return { local: new Set([0]), edges: new Set() };
+      }
+      const edges = fact.callEdges;
+      for (let i = 0; i < edges.length; i++) {
+        const edge = edges[i]!;
+        if (edge.startsWith("c:") || edge.startsWith("s:")) {
+          if (!this.functions.has(edge.slice(2))) return null;
+        }
+      }
+      const node: Node = { local: new Set(), edges: new Set() };
+      const allFlag = external ? RW_FLAG_ALL_HEAP_EXT : RW_FLAG_ALL_HEAP;
+      if ((fact.flags & allFlag) !== 0) node.local.add(0);
+      if ((fact.flags & RW_FLAG_FOREIGN_FN) !== 0) this.foreignFunctionValues = true;
+      const cls = fact.closures;
+      for (let i = 0; i < cls.length; i++) this.functionValues.add(cls[i]!);
+      const keys = external ? fact.extWriteKeys : fact.writeKeys;
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i]!;
+        if (k.startsWith("f:")) {
+          const sep = k.indexOf("\0", 2);
+          const fk = this.fieldKey(k.slice(2, sep), k.slice(sep + 1));
+          node.local.add(this.key(fk));
+        } else if (k.startsWith("g:")) {
+          const resolved = this.globals.has(k.slice(2)) ? k : BOX_KEY;
+          node.local.add(this.key(resolved));
+        } else {
+          node.local.add(this.key(k));
+        }
+      }
+      const fnIsCtor = constructors.has(fn.name);
+      for (let i = 0; i < edges.length; i++) {
+        const edge = edges[i]!;
+        if (edge.startsWith("c:")) {
+          node.edges.add(edge.slice(2));
+        } else if (edge.startsWith("s:")) {
+          const callee = edge.slice(2);
+          const fresh = this.freshConstructors && fnIsCtor && constructors.has(callee);
+          node.edges.add(fresh ? `${callee}#ext` : callee);
+        } else if (edge.startsWith("n:")) {
+          const ctor = `%${edge.slice(2)}.constructor`;
+          if (!this.functions.has(ctor)) node.local.add(0);
+          else {
+            const fresh = this.freshConstructors && constructors.has(ctor);
+            node.edges.add(fresh ? `${ctor}#ext` : ctor);
+          }
+        } else if (edge.startsWith("v:")) {
+          const sep = edge.indexOf("\0", 2);
+          const targets = this.virtualTargets.targets(edge.slice(2, sep), edge.slice(sep + 1));
+          if (targets === null) node.local.add(0);
+          else {
+            for (let ti = 0; ti < targets.length; ti++) {
+              const t = targets[ti]!;
+              if (!this.functions.has(t)) node.local.add(0);
+              else node.edges.add(t);
+            }
+          }
+        }
+      }
+      return node;
+    };
+
+    const computeLocalFact = (fn: IrFunction): CachedRefWritesLocalFact => {
+      if (fn.async || fn.generator) {
+        return {
+          flags: RW_FLAG_ALL_HEAP | RW_FLAG_ALL_HEAP_EXT,
+          writeKeys: EMPTY_RW_STRS,
+          extWriteKeys: EMPTY_RW_STRS,
+          callEdges: EMPTY_RW_STRS,
+          closures: EMPTY_RW_STRS,
+        };
+      }
+      const isCtor = fn.name.endsWith(".constructor");
+      const thisId = isCtor ? (fn.params[0]?.localId ?? null) : null;
+      const boxed = boxedLocals(fn);
+      const localIds = new Set<string>();
+      for (let i = 0; i < fn.locals.length; i++) localIds.add(fn.locals[i]!.id);
+      for (let i = 0; i < fn.params.length; i++) localIds.add(fn.params[i]!.localId);
+      const caps = fn.captures;
+      if (caps !== undefined) for (let i = 0; i < caps.length; i++) localIds.add(caps[i]!.localId);
+      const ccaps = fn.classCaptures;
+      if (ccaps !== undefined)
+        for (let i = 0; i < ccaps.length; i++) localIds.add(ccaps[i]!.localId);
+      let privates: ReadonlySet<string>;
+      if (
+        nodeIndex !== undefined &&
+        (nodeIndex.lacksKinds(fn, privateArrayInitScan!) ||
+          nodeIndex.lacksKinds(fn, privateArrayMutScan!))
+      ) {
+        privates = EMPTY_STRING_SET;
+      } else {
+        privates = privateArrays(fn, boxed, nodeIndex, privateArrayScan);
+      }
+      let flags = 0;
+      let writeKeys: Set<string> | null = null;
+      let extWriteKeys: Set<string> | null = null;
+      let callEdges: Set<string> | null = null;
+      let closures: Set<string> | null = null;
+      const addKey = (k: string, isThisFieldSet: boolean): void => {
+        if (writeKeys === null) writeKeys = new Set();
+        writeKeys.add(k);
+        if (isCtor && !isThisFieldSet) {
+          if (extWriteKeys === null) extWriteKeys = new Set();
+          extWriteKeys.add(k);
+        }
+      };
+      const addEdge = (edge: string): void => {
+        if (callEdges === null) callEdges = new Set();
+        callEdges.add(edge);
+      };
+      const addLocalBindingWrite = (id: string): void => {
+        if (!localIds.has(id)) addKey(`g:${id}`, false);
+        else if (boxed.has(id)) addKey(BOX_KEY, false);
+      };
+      const visitE = (e: IrExpr): void => {
+        if ((flags & RW_FLAG_RESCAN) !== 0) return;
+        if (e.kind === "closure") {
+          if (closures === null) closures = new Set();
+          closures.add(e.fnName);
+        } else if (
+          e.type?.kind === "func" &&
+          !FUNCTION_MOVES.has(e.kind) &&
+          !(e.kind === "libCall" && e.fn === "error.nodeThrow")
+        ) {
+          flags |= RW_FLAG_FOREIGN_FN;
+        }
+        switch (e.kind) {
+          case "call": {
+            if (!this.functions.has(e.callee)) {
+              flags |= RW_FLAG_RESCAN;
+              return;
+            }
+            const isSuper =
+              isCtor &&
+              e.callee.endsWith(".constructor") &&
+              thisId !== null &&
+              e.args[0] !== undefined &&
+              isThisRef(e.args[0], thisId);
+            addEdge(isSuper ? `s:${e.callee}` : `c:${e.callee}`);
+            return;
+          }
+          case "new":
+            addEdge(`n:${e.className}`);
+            return;
+          case "virtualCall":
+            addEdge(`v:${e.className}\0${e.method}`);
+            return;
+          case "assignExpr":
+          case "incDec":
+            if (isRefCounted(e.type)) addLocalBindingWrite(e.localId);
+            return;
+          case "callValue":
+            flags |= RW_FLAG_RESCAN;
+            return;
+          case "arrIntrinsic":
+            if (!PRESERVING_ARRAY_METHODS.has(e.method)) {
+              if (e.method === "sortValues" || e.method === "sortDense") {
+                flags |= RW_FLAG_RESCAN;
+                return;
+              }
+              addKey(ARRAY_KEY, false);
+            }
+            return;
+          case "mapIntrinsic":
+          case "setIntrinsic":
+            if (borrowsMapReadInputs(e)) return;
+            if (borrowsMapMutationReceiver(e)) addKey(MAP_KEY, false);
+            else if (e.receiver.type.kind === "map" || e.receiver.type.kind === "set") {
+              if (e.method === "iterEnter" || e.method === "iterExit") addKey(MAP_KEY, false);
+              else if (
+                e.method !== "clone" &&
+                e.method !== "keySet" &&
+                e.method !== "valueSet" &&
+                e.method !== "toArray"
+              )
+                flags |= RW_FLAG_ALL_HEAP | RW_FLAG_ALL_HEAP_EXT;
+            } else flags |= RW_FLAG_ALL_HEAP | RW_FLAG_ALL_HEAP_EXT;
+            return;
+          case "intrinsic":
+            if (
+              e.name !== "module.tdzCheck" &&
+              e.name !== "threads.publish" &&
+              e.name !== "threads.pin" &&
+              e.name !== "threads.unpin" &&
+              e.name !== "threads.taskPoolAvailable" &&
+              !e.name.startsWith("itable.") &&
+              e.name !== "slots.get" &&
+              e.name !== "slots.has" &&
+              e.name !== "experimental.comptimeHoleU32" &&
+              e.name !== "experimental.popcnt32" &&
+              e.name !== "experimental.ctz32" &&
+              e.name !== "experimental.popcnt64" &&
+              e.name !== "experimental.ctz64" &&
+              e.name !== "experimental.probeEnabled" &&
+              e.name !== "experimental.probeFire" &&
+              e.name !== "experimental.pointerSize" &&
+              e.name !== "experimental.wasmMemorySize" &&
+              e.name !== "experimental.wasmMemoryGrow" &&
+              e.name !== "experimental.wasmLinearMemoryView" &&
+              e.name !== "experimental.externalBytesView" &&
+              e.name !== "bytes.firstEqual"
+            )
+              flags |= RW_FLAG_ALL_HEAP | RW_FLAG_ALL_HEAP_EXT;
+            return;
+          case "dynFrom":
+          case "dynArrLit":
+          case "dynObjLit":
+          case "bytesNew":
+            return;
+          case "dynCheck":
+            if (e.type.kind === "union") {
+              flags |= RW_FLAG_RESCAN;
+              return;
+            }
+            if (e.type.kind !== "object" && !isSimplePrimitiveType(e.type))
+              flags |= RW_FLAG_ALL_HEAP | RW_FLAG_ALL_HEAP_EXT;
+            return;
+          case "jsonStringify":
+            if (!isSimplePrimitiveType(e.value.type)) flags |= RW_FLAG_RESCAN;
+            return;
+          case "bytesIntrinsic":
+            if (e.method === "sortCompare") flags |= RW_FLAG_RESCAN;
+            return;
+          case "strIntrinsic":
+            if (!borrowsStringInputs(e.method)) flags |= RW_FLAG_ALL_HEAP | RW_FLAG_ALL_HEAP_EXT;
+            return;
+          case "regexIntrinsic":
+            if (!preservesRegexInputs(e.method)) flags |= RW_FLAG_ALL_HEAP | RW_FLAG_ALL_HEAP_EXT;
+            return;
+          case "libCall":
+            if (libCallNeedsUnionLookup(e)) {
+              flags |= RW_FLAG_RESCAN;
+              return;
+            }
+            if (!this.inertLibCall(e)) flags |= RW_FLAG_ALL_HEAP | RW_FLAG_ALL_HEAP_EXT;
+            return;
+          case "toString":
+            if (e.operand.type.kind === "union") {
+              flags |= RW_FLAG_RESCAN;
+              return;
+            }
+            if (!isSimplePrimitiveType(e.operand.type))
+              flags |= RW_FLAG_ALL_HEAP | RW_FLAG_ALL_HEAP_EXT;
+            return;
+          case "dynTest":
+            if (!preservesDynTest(e.test)) flags |= RW_FLAG_ALL_HEAP | RW_FLAG_ALL_HEAP_EXT;
+            return;
+          case "numLit":
+          case "boolLit":
+          case "strLit":
+          case "unitLit":
+          case "constCell":
+          case "varRef":
+          case "bin":
+          case "unary":
+          case "toBool":
+          case "logical":
+          case "nullish":
+          case "ternary":
+          case "seqExpr":
+          case "fieldGet":
+          case "recordGet":
+          case "unionNarrow":
+          case "unionIsTag":
+          case "unionWrap":
+          case "unionRetype":
+          case "arrayRetype":
+          case "downcast":
+          case "upcast":
+          case "instanceOf":
+          case "strConcat":
+          case "strEq":
+          case "strCmp":
+          case "arrayGet":
+          case "arrayHas":
+          case "arrayState":
+          case "unionEq":
+          case "unionFuncEq":
+          case "dynScalarEq":
+          case "caughtTest":
+          case "caughtNarrow":
+          case "caughtCheck":
+          case "classRef":
+          case "recordLit":
+          case "arrayLit":
+          case "arrayNewLen":
+          case "closure":
+          case "mapNew":
+          case "setNew":
+          case "regexLit":
+          case "recordHas":
+          case "recordKeyGet":
+          case "recordOvfHas":
+          case "recordNullProto":
+          case "recordOvfKeys":
+          case "fieldAbsent":
+          case "unionDisc":
+          case "unionKeyGet":
+          case "fieldIncDec":
+          case "optChain":
+          case "chainRecv":
+          case "orDefault":
+          case "instanceOfValue":
+          case "promiseVoidWiden":
+            return;
+          default:
+            flags |= RW_FLAG_ALL_HEAP | RW_FLAG_ALL_HEAP_EXT;
+            return;
+        }
+      };
+      const visitS = (s: IrStmt): void => {
+        if ((flags & RW_FLAG_RESCAN) !== 0) return;
+        switch (s.kind) {
+          case "assign":
+            if (isRefCounted(s.value.type)) addLocalBindingWrite(s.localId);
+            return;
+          case "fieldSet":
+            if (isRefCounted(s.value.type)) {
+              const isThisFs = thisId !== null && isThisRef(s.obj, thisId);
+              addKey(`f:${s.className}\0${s.field}`, isThisFs);
+            }
+            return;
+          case "recordSet":
+            if (isRefCounted(s.value.type)) addKey(`r:${s.field}`, false);
+            return;
+          case "recordKeySet":
+          case "recordKeyDelete":
+            addKey(ANY_RECORD_KEY, false);
+            return;
+          case "arraySet":
+          case "arraySetUndefined":
+          case "arrayDelete":
+          case "arraySetLength":
+            if (!privateReceiver(s.arr, privates)) addKey(ARRAY_KEY, false);
+            return;
+          case "varDecl":
+          case "exprStmt":
+          case "return":
+          case "throw":
+          case "runtimeFence":
+          case "if":
+          case "for":
+          case "forOf":
+          case "while":
+          case "doWhile":
+          case "block":
+          case "switch":
+          case "break":
+          case "continue":
+          case "bytesSet":
+          case "tryCatch":
+          case "rethrow":
+            return;
+          default:
+            flags |= RW_FLAG_ALL_HEAP | RW_FLAG_ALL_HEAP_EXT;
+            return;
+        }
+      };
+      const walkE = (e: IrExpr): boolean => {
+        visitE(e);
+        return (flags & RW_FLAG_RESCAN) === 0 && everyExprChild(e, walkE, walkS);
+      };
+      const walkS = (s: IrStmt): boolean => {
+        visitS(s);
+        return (flags & RW_FLAG_RESCAN) === 0 && everyStmtChild(s, walkE, walkS);
+      };
+      if (nodeIndex === undefined || !nodeIndex.forEachTypedNode(fn, visitS, visitE)) {
+        fn.body.every(walkS);
+      }
+      if ((flags & RW_FLAG_RESCAN) !== 0) {
+        return {
+          flags: RW_FLAG_RESCAN,
+          writeKeys: EMPTY_RW_STRS,
+          extWriteKeys: EMPTY_RW_STRS,
+          callEdges: EMPTY_RW_STRS,
+          closures: EMPTY_RW_STRS,
+        };
+      }
+      return {
+        flags,
+        writeKeys: setToSortedRw(writeKeys),
+        extWriteKeys: isCtor ? setToSortedRw(extWriteKeys) : EMPTY_RW_STRS,
+        callEdges: setToSortedRw(callEdges),
+        closures: setToSortedRw(closures),
+      };
+    };
+
+    const setsEqual = <T>(a: ReadonlySet<T>, b: ReadonlySet<T>): boolean => {
+      if (a.size !== b.size) return false;
+      for (const v of a) if (!b.has(v)) return false;
+      return true;
+    };
+
     for (const fn of this.functions.values()) {
+      const isExtCtor = this.freshConstructors && constructors.has(fn.name);
+      if (localFactsCache !== undefined) {
+        const cached = cachedFacts?.get(fn);
+        if (cached !== undefined && !localFactsCache.verify) {
+          const replayed = replayFact(fn, cached, false);
+          if (replayed !== null) {
+            nodes.set(fn.name, replayed);
+            if (isExtCtor) {
+              const replayedExt = replayFact(fn, cached, true);
+              nodes.set(`${fn.name}#ext`, replayedExt ?? scan(fn, true));
+            }
+            continue;
+          }
+        }
+        const fact = computeLocalFact(fn);
+        localFactsCache.setRefWritesLocal(functionDigestCached(fn), fact);
+        if (localFactsCache.verify) {
+          const freshNode = scan(fn, false);
+          nodes.set(fn.name, freshNode);
+          const checkFact = cached ?? fact;
+          const replayed = replayFact(fn, checkFact, false);
+          if (
+            replayed !== null &&
+            (!setsEqual(replayed.local, freshNode.local) ||
+              !setsEqual(replayed.edges, freshNode.edges))
+          ) {
+            throw new InternalCompilerError(
+              `emit-local-facts refWritesLocal verify mismatch in ${fn.name}`,
+            );
+          }
+          if (isExtCtor) {
+            const freshExt = scan(fn, true);
+            nodes.set(`${fn.name}#ext`, freshExt);
+            const replayedExt = replayFact(fn, checkFact, true);
+            if (
+              replayedExt !== null &&
+              (!setsEqual(replayedExt.local, freshExt.local) ||
+                !setsEqual(replayedExt.edges, freshExt.edges))
+            ) {
+              throw new InternalCompilerError(
+                `emit-local-facts refWritesLocal #ext verify mismatch in ${fn.name}`,
+              );
+            }
+          }
+          continue;
+        }
+        const replayed = replayFact(fn, fact, false);
+        if (replayed !== null) {
+          nodes.set(fn.name, replayed);
+          if (isExtCtor) {
+            const replayedExt = replayFact(fn, fact, true);
+            nodes.set(`${fn.name}#ext`, replayedExt ?? scan(fn, true));
+          }
+          continue;
+        }
+      }
       nodes.set(fn.name, scan(fn, false));
-      if (this.freshConstructors && constructors.has(fn.name))
-        nodes.set(`${fn.name}#ext`, scan(fn, true));
+      if (isExtCtor) nodes.set(`${fn.name}#ext`, scan(fn, true));
     }
     // Indirect calls reach any closure body; values made elsewhere
     // (dynamic conversions) reach unknown code.
@@ -1362,17 +1920,91 @@ class CallTargets {
     virtualTargets: VirtualTargets | null,
     private readonly nodes: IrNodeIndex | undefined,
     externalEntries?: ReadonlySet<string>,
+    cachedFacts?: Map<IrFunction, CachedRefWritesLocalFact> | null,
   ) {
     if (virtualTargets === null) return;
     if (externalEntries) for (const name of externalEntries) this.opaque.add(name);
+    // Only callees that actually declare a `func`-typed parameter (and are not
+    // already opaque) ever have `this.sites.get(callee)` consulted.
+    const funcParamFns = new Set<string>();
+    for (const fn of functions.values()) {
+      if (fn.captures !== undefined || fn.classCaptures !== undefined) {
+        this.opaque.add(fn.name);
+        continue;
+      }
+      if (this.opaque.has(fn.name)) continue;
+      for (let i = 0; i < fn.params.length; i++) {
+        if (fn.params[i]!.type.kind === "func") {
+          funcParamFns.add(fn.name);
+          break;
+        }
+      }
+    }
     const site = (callee: string, caller: IrFunction, args: readonly IrExpr[]): void => {
+      if (!funcParamFns.has(callee)) return;
       let list = this.sites.get(callee);
       if (!list) this.sites.set(callee, (list = []));
       list.push({ caller, args });
     };
     const scan = nodes?.scan(CALL_SITE_KINDS);
     for (const fn of functions.values()) {
-      if (fn.captures !== undefined || fn.classCaptures !== undefined) this.opaque.add(fn.name);
+      const fact = cachedFacts !== null && cachedFacts !== undefined ? cachedFacts.get(fn) : undefined;
+      if (
+        fact !== undefined &&
+        (fact.flags & RW_FLAG_RESCAN) === 0 &&
+        !fn.async &&
+        !fn.generator
+      ) {
+        const cls = fact.closures;
+        for (let i = 0; i < cls.length; i++) {
+          const target = cls[i]!;
+          this.opaque.add(target);
+          let list = this.creators.get(target);
+          if (!list) this.creators.set(target, (list = []));
+          list.push(fn);
+        }
+        let callsFuncParam = false;
+        if (funcParamFns.size > 0) {
+          const edges = fact.callEdges;
+          for (let i = 0; i < edges.length; i++) {
+            const edge = edges[i]!;
+            if (edge.startsWith("c:") || edge.startsWith("s:")) {
+              if (funcParamFns.has(edge.slice(2))) {
+                callsFuncParam = true;
+                break;
+              }
+            } else if (edge.startsWith("n:")) {
+              if (funcParamFns.has(`%${edge.slice(2)}.constructor`)) {
+                callsFuncParam = true;
+                break;
+              }
+            } else if (edge.startsWith("v:")) {
+              const sep = edge.indexOf("\0", 2);
+              const targets = virtualTargets.targets(edge.slice(2, sep), edge.slice(sep + 1));
+              if (targets !== null) {
+                for (let ti = 0; ti < targets.length; ti++) {
+                  if (funcParamFns.has(targets[ti]!)) {
+                    callsFuncParam = true;
+                    break;
+                  }
+                }
+                if (callsFuncParam) break;
+              }
+            }
+          }
+        }
+        if (!callsFuncParam) continue;
+        eachNodeOfKinds(fn, scan, (node) => {
+          if (node.kind === "call") site(node.callee, fn, node.args);
+          else if (node.kind === "new")
+            site(`%${node.className}.constructor`, fn, [node, ...node.args]);
+          else if (node.kind === "virtualCall") {
+            const targets = virtualTargets.targets(node.className, node.method);
+            for (const t of targets ?? []) site(t, fn, node.args);
+          }
+        });
+        continue;
+      }
       eachNodeOfKinds(fn, scan, (node) => {
         if (node.kind === "call") site(node.callee, fn, node.args);
         else if (node.kind === "new")

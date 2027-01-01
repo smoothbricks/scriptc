@@ -173,7 +173,7 @@ test("contract-int32-v1.bin caches passing Int32 functions, verifies under SCRIP
     const s1 = makeScenario(true);
     const cold = checkContracts(s1.mod, s1.notes, s1.sources, { emitCacheDir: cacheDir });
     expect(cold.diagnostics).toEqual([]);
-    expect(existsSync(join(cacheDir, "contract-int32-v1.bin"))).toBe(true);
+    expect(existsSync(join(cacheDir, "contract-int32-v2.bin"))).toBe(true);
 
     // 2. Warm check: hits contract-int32-v1.bin and passes SCRIPTC_EMIT_VERIFY=1
     const s2 = makeScenario(true);

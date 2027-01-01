@@ -29,12 +29,15 @@
  * lift in turn) when nothing else reaches them. `__proto__` names the prototype in a literal, so
  * an object that writes or reads it is left alone. Library builds keep their
  * globals: an embedder observes them across the boundary. */
+import { functionDigestCached } from "./codec.js";
+import type { GlobalFieldRefsLocalFactsCache } from "./unused-constants.js";
 import { withoutUnreachedFunctions } from "./function-references.js";
 import type { IrExpr, IrFunction, IrGlobal, IrModule, IrStmt } from "./ir.js";
 import { JsIcSites } from "./js-ic.js";
 import { namedOutsideFunctions } from "./named-outside-functions.js";
 import {
   eachNodeOfKinds,
+  lacksKinds,
   type IrNodeIndex,
   type IrNodeKind,
   LOCAL_BINDING_KINDS,
@@ -50,6 +53,7 @@ const FACT_KINDS: readonly IrNodeKind[] = [
   "dynKeyGet",
   "closure",
 ];
+const CLOSURE_KINDS: readonly IrNodeKind[] = ["closure"];
 
 type ObjectLiteral = IrExpr & { kind: "dynObjLit" };
 
@@ -71,7 +75,11 @@ interface Candidate {
 /** Drops the entries of module constant objects that nothing reads (see
  * the file comment). `nodes`, an index of `mod`, gives the nodes the
  * analysis reads without walking the bodies. */
-export function dropUnreadObjectKeys(mod: IrModule, nodes?: IrNodeIndex): IrModule {
+export function dropUnreadObjectKeys(
+  mod: IrModule,
+  nodes?: IrNodeIndex,
+  localFactsCache?: GlobalFieldRefsLocalFactsCache,
+): IrModule {
   if (mod.lib || !mod.globals?.length) return mod;
   const candidates = new Map<string, Candidate>();
   for (const g of mod.globals)
@@ -95,7 +103,36 @@ export function dropUnreadObjectKeys(mod: IrModule, nodes?: IrNodeIndex): IrModu
     candidate.keys.add(key);
   };
   const scan = nodes?.scan(FACT_KINDS);
-  for (const fn of mod.functions)
+  const closureScan = nodes?.scan(CLOSURE_KINDS);
+  for (const fn of mod.functions) {
+    if (
+      localFactsCache !== undefined &&
+      !localFactsCache.verify &&
+      closureScan !== undefined &&
+      lacksKinds(fn, closureScan)
+    ) {
+      const cached = localFactsCache.getGlobalFieldRefs(functionDigestCached(fn));
+      if (cached !== null) {
+        let touches = false;
+        const wg = cached.writtenGlobals;
+        for (let i = 0; i < wg.length; i++) {
+          if (candidates.has(wg[i]!)) {
+            touches = true;
+            break;
+          }
+        }
+        if (!touches) {
+          const rg = cached.readGlobals;
+          for (let i = 0; i < rg.length; i++) {
+            if (candidates.has(rg[i]!)) {
+              touches = true;
+              break;
+            }
+          }
+        }
+        if (!touches) continue;
+      }
+    }
     eachNodeOfKinds(fn, scan, (node) => {
       switch (node.kind) {
         case "varRef": {
@@ -134,6 +171,7 @@ export function dropUnreadObjectKeys(mod: IrModule, nodes?: IrNodeIndex): IrModu
         }
       }
     });
+  }
 
   // The rewrites the candidate's own literal and reads allow, before the
   // module's class metadata decides whether anything outside the bodies names

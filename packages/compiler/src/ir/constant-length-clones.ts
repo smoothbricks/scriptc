@@ -2,10 +2,20 @@ import { extendContractsForClones } from "./clone-contracts.js";
 import type { IrExpr, IrFunction, IrModule, IrStmt } from "./ir.js";
 import { numLit } from "./build.js";
 import { everyExprChild, everyStmtChild, everyStmtList, transformStmtList } from "./traverse.js";
-import { lacksExprMatch, lacksKinds, type IrNodeIndex, type IrNodeKind } from "./node-index.js";
+import {
+  eachExprOfKinds,
+  eachNodeOfKinds,
+  lacksExprMatch,
+  lacksKinds,
+  LOCAL_BINDING_KINDS,
+  type IrNodeIndex,
+  type IrNodeKind,
+} from "./node-index.js";
 
 const LOOP_KINDS: readonly IrNodeKind[] = ["for", "while", "doWhile", "forOf"];
 const CALL_KINDS: readonly IrNodeKind[] = ["call"];
+const NAMING_KINDS: readonly IrNodeKind[] = [...LOCAL_BINDING_KINDS, "varRef", "closure"];
+const ARR_INTRINSIC_KINDS: readonly IrNodeKind[] = ["arrIntrinsic"];
 
 /** Largest body (IR nodes) a clone is made from. */
 const MAX_FUNCTION_NODES = 800;
@@ -80,29 +90,28 @@ interface Write {
   value: IrExpr | null;
 }
 
-/** Every write to every binding the bodies hold, by binding local id. */
-function collectWrites(bodies: readonly IrStmt[][]): Map<string, Write[]> {
+/** Every write to every binding the functions hold, by binding local id. */
+function collectWrites(
+  fns: readonly IrFunction[],
+  index?: IrNodeIndex,
+): Map<string, Write[]> {
   const writes = new Map<string, Write[]>();
   const note = (id: string, node: IrStmt | IrExpr, value: IrExpr | null): void => {
     const list = writes.get(id);
     if (list === undefined) writes.set(id, [{ node, value }]);
     else list.push({ node, value });
   };
-  const scanExpr = (node: IrExpr): boolean => {
-    if (node.kind === "assignExpr" || node.kind === "incDec") note(node.localId, node, null);
-    return everyExprChild(node, scanExpr, scan);
-  };
-  const scan = (statement: IrStmt): boolean => {
-    if (statement.kind === "varDecl") note(statement.localId, statement, statement.init);
-    else if (statement.kind === "assign") note(statement.localId, statement, statement.value);
-    else if (statement.kind === "forOf") note(statement.localId, statement, null);
-    else if (statement.kind === "tryCatch" && statement.catchLocalId !== null)
-      note(statement.catchLocalId, statement, null);
-    return everyStmtChild(statement, scanExpr, scan);
-  };
-  for (let bi = 0; bi < bodies.length; bi++) {
-    const body = bodies[bi]!;
-    for (let si = 0; si < body.length; si++) scan(body[si]!);
+  const scan = index?.scan(LOCAL_BINDING_KINDS);
+  for (let fi = 0; fi < fns.length; fi++) {
+    const fn = fns[fi]!;
+    eachNodeOfKinds(fn, scan, (node) => {
+      if (node.kind === "varDecl") note(node.localId, node, node.init);
+      else if (node.kind === "assign") note(node.localId, node, node.value);
+      else if (node.kind === "forOf" || node.kind === "assignExpr" || node.kind === "incDec")
+        note(node.localId, node, null);
+      else if (node.kind === "tryCatch" && node.catchLocalId !== null)
+        note(node.catchLocalId, node, null);
+    });
   }
   return writes;
 }
@@ -113,6 +122,7 @@ function collectWrites(bodies: readonly IrStmt[][]): Map<string, Write[]> {
 function functionsNaming(
   functions: readonly IrFunction[],
   ids: ReadonlySet<string>,
+  index?: IrNodeIndex,
 ): Map<string, IrFunction[]> {
   const naming = new Map<string, IrFunction[]>();
   let currentFn: IrFunction = functions[0]!;
@@ -122,25 +132,25 @@ function functionsNaming(
     if (list === undefined) naming.set(id, [currentFn]);
     else if (list[list.length - 1] !== currentFn) list.push(currentFn);
   };
-  const scanExpr = (node: IrExpr): boolean => {
-    if (node.kind === "varRef" || node.kind === "assignExpr" || node.kind === "incDec")
-      note(node.localId);
-    else if (node.kind === "closure") {
-      for (let i = 0; i < node.captures.length; i++) note(node.captures[i]!);
-    }
-    return everyExprChild(node, scanExpr, scan);
-  };
-  const scan = (statement: IrStmt): boolean => {
-    if (statement.kind === "varDecl" || statement.kind === "assign" || statement.kind === "forOf")
-      note(statement.localId);
-    else if (statement.kind === "tryCatch" && statement.catchLocalId !== null)
-      note(statement.catchLocalId);
-    return everyStmtChild(statement, scanExpr, scan);
-  };
+  const scan = index?.scan(NAMING_KINDS);
   for (let fi = 0; fi < functions.length; fi++) {
     currentFn = functions[fi]!;
-    const body = currentFn.body;
-    for (let si = 0; si < body.length; si++) scan(body[si]!);
+    eachNodeOfKinds(currentFn, scan, (node) => {
+      if (
+        node.kind === "varRef" ||
+        node.kind === "assignExpr" ||
+        node.kind === "incDec" ||
+        node.kind === "varDecl" ||
+        node.kind === "assign" ||
+        node.kind === "forOf"
+      )
+        note(node.localId);
+      else if (node.kind === "closure") {
+        for (let i = 0; i < node.captures.length; i++) note(node.captures[i]!);
+      } else if (node.kind === "tryCatch" && node.catchLocalId !== null) {
+        note(node.catchLocalId);
+      }
+    });
   }
   return naming;
 }
@@ -152,13 +162,14 @@ function functionsNaming(
 function arrayHolders(
   fn: IrFunction,
   id: string,
+  index?: IrNodeIndex,
 ): { holders: Set<string>; definitions: Set<IrStmt | IrExpr> } {
   const captured = new Set<string>();
   for (const statement of fn.body)
     walkStmt(statement, (node) => {
       if (node.kind === "closure") for (const capture of node.captures) captured.add(capture);
     });
-  const writes = collectWrites([fn.body]);
+  const writes = collectWrites([fn], index);
   const holders = new Set<string>([id]);
   const definitions = new Set<IrStmt | IrExpr>();
   for (let changed = true; changed;) {
@@ -294,7 +305,7 @@ function foldLengthReads(body: IrStmt[], id: string, length: number): IrStmt[] |
 function foldConstantLocals(fn: IrFunction, body: IrStmt[]): IrStmt[] {
   let current = body;
   for (let round = 0; round < FOLD_ROUNDS; round++) {
-    const writes = collectWrites([current]);
+    const writes = collectWrites([{ ...fn, body: current }]);
     const literals = new Map<string, Extract<IrExpr, { kind: "numLit" }>>();
     for (const local of fn.locals) {
       if (local.mutable || local.boxed || local.type.kind !== "f64") continue;
@@ -406,9 +417,9 @@ export function specializeConstantArrayLengths(
     proving.add(key);
     let result = false;
     try {
-      const { holders, definitions } = arrayHolders(target, param.localId);
+      const { holders, definitions } = arrayHolders(target, param.localId, index);
       result =
-        (collectWrites([target.body]).get(param.localId) ?? []).length === 0 &&
+        (collectWrites([target], index).get(param.localId) ?? []).length === 0 &&
         usesReadOnly(target.body, holders, definitions, callAllowed);
     } finally {
       proving.delete(key);
@@ -442,11 +453,11 @@ export function specializeConstantArrayLengths(
     let writes: Write[];
     let scope: readonly IrFunction[];
     if (caller !== null) {
-      writes = collectWrites([caller.body]).get(id) ?? [];
+      writes = collectWrites([caller], index).get(id) ?? [];
       scope = [caller];
     } else {
-      moduleWrites ??= collectWrites(mod.functions.map((fn) => fn.body));
-      globalNamers ??= functionsNaming(mod.functions, new Set(globals.keys()));
+      moduleWrites ??= collectWrites(mod.functions, index);
+      globalNamers ??= functionsNaming(mod.functions, new Set(globals.keys()), index);
       writes = moduleWrites.get(id) ?? [];
       // A function that does not name the global passes the check below
       // without asking anything, so only the ones that name it are asked.
@@ -463,7 +474,7 @@ export function specializeConstantArrayLengths(
         value.spreads === undefined &&
         value.elems.length > 0 &&
         scope.every((fn) => {
-          const { holders, definitions } = arrayHolders(fn, id);
+          const { holders, definitions } = arrayHolders(fn, id, index);
           return usesReadOnly(fn.body, holders, new Set([...definitions, write.node]), callAllowed);
         })
       )
@@ -494,22 +505,22 @@ export function specializeConstantArrayLengths(
     return bindingLength(`global\0${id}`, null, id);
   }
 
+  const arrIntrinsicScan = index?.scan(ARR_INTRINSIC_KINDS);
   /** Whether the body reads the element count of parameter `id`, the read a
    * clone folds. */
   function readsLength(fn: IrFunction, id: string): boolean {
     let found = false;
-    everyStmtList(fn.body, {
-      stmt: () => true,
-      expr: (node) => {
-        if (
-          node.kind === "arrIntrinsic" &&
-          node.method === "length" &&
-          node.receiver.kind === "varRef" &&
-          node.receiver.localId === id
-        )
-          found = true;
-        return true;
-      },
+    eachExprOfKinds(fn, arrIntrinsicScan, (node) => {
+      if (
+        node.kind === "arrIntrinsic" &&
+        node.method === "length" &&
+        node.receiver.kind === "varRef" &&
+        node.receiver.localId === id
+      ) {
+        found = true;
+        return false;
+      }
+      return true;
     });
     return found;
   }

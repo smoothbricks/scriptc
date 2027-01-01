@@ -27,7 +27,7 @@ import {
   type IrNodeIndex,
   type IrNodeKind,
 } from "./node-index.js";
-import { AmbientReceiverReaders } from "./receiver-readers.js";
+import { AmbientReceiverReaders, type ReceiverReadLocalFactsCache } from "./receiver-readers.js";
 import { reparseExpr, reparseStmt } from "./serialize.js";
 import {
   everyExprChild,
@@ -285,6 +285,8 @@ export function specializeDirectCallbacks(
   mod: IrModule,
   symbolName: (name: string) => string = (name) => name,
   index?: IrNodeIndex,
+  sharedReceiverReaders?: AmbientReceiverReaders,
+  localFactsCache?: ReceiverReadLocalFactsCache,
 ): IrModule {
   const callValueScan = index?.scan(CALL_VALUE_KINDS);
   if (callValueScan !== undefined) {
@@ -307,8 +309,9 @@ export function specializeDirectCallbacks(
     if (adapter) adapters.set(fn.name, adapter);
   }
 
-  const receiverReaders = new AmbientReceiverReaders(functions, index);
-  const written = writtenLocals(mod, index);
+  const receiverReaders =
+    sharedReceiverReaders ?? new AmbientReceiverReaders(functions, index, localFactsCache);
+  const written = writtenLocals(mod, index, localFactsCache);
   const tdzGlobals = new Set<string>();
   for (const g of mod.globals ?? []) if (g.tdz === true) tdzGlobals.add(g.id);
 

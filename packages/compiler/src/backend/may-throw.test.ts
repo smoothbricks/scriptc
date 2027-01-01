@@ -1649,7 +1649,7 @@ test("may-throw-v2.bin matches uncached computeMayThrow across tdzGlobals, publi
     // 1. Cold write with TDZ=true + published=non-null + bytesHeadersMutable=true
     const mod1 = makeMod({ tdz: true, withPublish: true, bytesHeadersMutable: true });
     assertExact(mod1);
-    expect(readdirSync(dir)).toContain("may-throw-v2.bin");
+    expect(readdirSync(dir)).toContain("may-throw-v3.bin");
 
     // 2. Warm hit with SAME flags (SCRIPTC_EMIT_VERIFY=1 verifies every hit!)
     assertExact(mod1);

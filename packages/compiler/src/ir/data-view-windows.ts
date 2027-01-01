@@ -135,20 +135,57 @@ function usesOf(fn: IrFunction, id: string, written: ReadonlySet<string>): Param
   return ok && declarations <= 1 ? passed : null;
 }
 
+import { functionDigestCached } from "./codec.js";
+import type { ReceiverReadLocalFactsCache } from "./receiver-readers.js";
+
+export interface DataViewLocalFactsCache extends ReceiverReadLocalFactsCache {
+  getRewriteMask(digest: string): { readonly known: number; readonly changed: number } | null;
+  setRewriteMaskBit(digest: string, bit: number, changed: boolean): void;
+}
+
+const REWRITE_BIT_DATA_VIEW_WINDOW = 512;
+
 /** Rewrites each exact window binding that only DataView operations read
  * and write to hold the array it views. `nodes`, an index of `mod`, lets
  * the pass skip functions that hold no window. */
-export function shareDataViewWindows(mod: IrModule, nodes?: IrNodeIndex): IrModule {
+export function shareDataViewWindows(
+  mod: IrModule,
+  nodes?: IrNodeIndex,
+  localFactsCache?: DataViewLocalFactsCache,
+): IrModule {
   if (mod.bytesHeadersMutable === true || hasExternalBytesViewMutation(mod)) return mod;
   const scan = nodes?.scan(WINDOW_KINDS);
   const isWindow = (node: Node, statement: boolean): boolean =>
     !statement && windowSource(node as IrExpr) !== null;
-  const candidates = mod.functions.filter(
-    (fn) => !fn.async && fn.generator === undefined && !lacksNode(fn, scan, isWindow),
-  );
+  const candidates: IrFunction[] = [];
+  for (let i = 0; i < mod.functions.length; i++) {
+    const fn = mod.functions[i]!;
+    if (fn.async || fn.generator !== undefined) continue;
+    let digest: string | null = null;
+    if (localFactsCache !== undefined && !localFactsCache.verify) {
+      digest = functionDigestCached(fn);
+      const mask = localFactsCache.getRewriteMask(digest);
+      if (
+        mask !== null &&
+        (mask.known & REWRITE_BIT_DATA_VIEW_WINDOW) !== 0 &&
+        (mask.changed & REWRITE_BIT_DATA_VIEW_WINDOW) === 0
+      ) {
+        continue;
+      }
+    }
+    const hasWin = !lacksNode(fn, scan, isWindow);
+    if (localFactsCache !== undefined) {
+      localFactsCache.setRewriteMaskBit(
+        digest ?? functionDigestCached(fn),
+        REWRITE_BIT_DATA_VIEW_WINDOW,
+        hasWin,
+      );
+    }
+    if (hasWin) candidates.push(fn);
+  }
   if (candidates.length === 0) return mod;
   const byName = new Map(mod.functions.map((fn) => [fn.name, fn]));
-  const written = writtenLocals(mod, nodes);
+  const written = writtenLocals(mod, nodes, localFactsCache);
   const none: ReadonlySet<string> = new Set();
   const usesIn = (fn: IrFunction, id: string): Parameter[] | null =>
     usesOf(fn, id, written.get(fn.name) ?? none);

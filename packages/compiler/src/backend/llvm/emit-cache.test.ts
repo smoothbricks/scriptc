@@ -525,9 +525,9 @@ test("SCRIPTC_EMIT_VERIFY=1 passes on multi-file async/generic/class/record prog
     // Persistent analysis caches and stackless coroutine cache were populated.
     expect(readdirSync(cacheDir)).toContain("call-lifetimes-v1.bin");
     expect(readdirSync(cacheDir)).toContain("string-lending-v1.bin");
-    expect(readdirSync(cacheDir)).toContain("may-throw-v2.bin");
-    expect(readdirSync(cacheDir)).toContain("emit-local-facts-v3.bin");
-    expect(readdirSync(cacheDir)).toContain("int32-ranges-v1.bin");
+    expect(readdirSync(cacheDir)).toContain("may-throw-v3.bin");
+    expect(readdirSync(cacheDir)).toContain("emit-local-facts-v4.bin");
+    expect(readdirSync(cacheDir)).toContain("int32-ranges-v2.bin");
     expect(readdirSync(join(cacheDir, "stackless")).length).toBeGreaterThan(0);
 
     // Edit one function in async-work.ts and verify partial hit + byte-identical output

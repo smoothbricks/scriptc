@@ -194,12 +194,121 @@ export function blake3(input: Uint8Array | string): Uint8Array {
   return out;
 }
 
+const HEX_LUT: readonly string[] = [
+  "00", "01", "02", "03", "04", "05", "06", "07", "08", "09", "0a", "0b", "0c", "0d", "0e", "0f",
+  "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "1a", "1b", "1c", "1d", "1e", "1f",
+  "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "2a", "2b", "2c", "2d", "2e", "2f",
+  "30", "31", "32", "33", "34", "35", "36", "37", "38", "39", "3a", "3b", "3c", "3d", "3e", "3f",
+  "40", "41", "42", "43", "44", "45", "46", "47", "48", "49", "4a", "4b", "4c", "4d", "4e", "4f",
+  "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "5a", "5b", "5c", "5d", "5e", "5f",
+  "60", "61", "62", "63", "64", "65", "66", "67", "68", "69", "6a", "6b", "6c", "6d", "6e", "6f",
+  "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "7a", "7b", "7c", "7d", "7e", "7f",
+  "80", "81", "82", "83", "84", "85", "86", "87", "88", "89", "8a", "8b", "8c", "8d", "8e", "8f",
+  "90", "91", "92", "93", "94", "95", "96", "97", "98", "99", "9a", "9b", "9c", "9d", "9e", "9f",
+  "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "aa", "ab", "ac", "ad", "ae", "af",
+  "b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "ba", "bb", "bc", "bd", "be", "bf",
+  "c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "ca", "cb", "cc", "cd", "ce", "cf",
+  "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "da", "db", "dc", "dd", "de", "df",
+  "e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8", "e9", "ea", "eb", "ec", "ed", "ee", "ef",
+  "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "fa", "fb", "fc", "fd", "fe", "ff",
+];
+
+function byteHex(b: number): string {
+  const s = HEX_LUT[b & 0xff];
+  return s !== undefined ? s : "00";
+}
+
+function u32ToHex(w: number): string {
+  return byteHex(w) + byteHex(w >>> 8) + byteHex(w >>> 16) + byteHex(w >>> 24);
+}
+
+function fmix32(h: number): number {
+  let x = h | 0;
+  x = Math.imul(x ^ (x >>> 16), 0x85ebca6b);
+  x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35);
+  return (x ^ (x >>> 16)) >>> 0;
+}
+
+/** Fast zero-allocation 128-bit in-process digest (32 lowercase hex chars) for
+ * internal cache sub-hashes (`typeHash`, `classHash`, `recordHash`, `unionHash`,
+ * `globalHash`, `calleeHash`). Pure int32 math, 100% thread-safe, zero heap
+ * allocations beyond the returned 32-char string. */
+export function fastDigest128Hex(bytes: Uint8Array, len: number = bytes.length): string {
+  let h0 = 0x243f6a88 | 0;
+  let h1 = 0x85a308d3 | 0;
+  let h2 = 0x13198a2e | 0;
+  let h3 = 0x03707344 | 0;
+  let i = 0;
+  const end16 = len & ~15;
+  while (i < end16) {
+    const w0 =
+      (bytes[i]! | (bytes[i + 1]! << 8) | (bytes[i + 2]! << 16) | (bytes[i + 3]! << 24)) | 0;
+    const w1 =
+      (bytes[i + 4]! | (bytes[i + 5]! << 8) | (bytes[i + 6]! << 16) | (bytes[i + 7]! << 24)) | 0;
+    const w2 =
+      (bytes[i + 8]! | (bytes[i + 9]! << 8) | (bytes[i + 10]! << 16) | (bytes[i + 11]! << 24)) | 0;
+    const w3 =
+      (bytes[i + 12]! | (bytes[i + 13]! << 8) | (bytes[i + 14]! << 16) | (bytes[i + 15]! << 24)) |
+      0;
+    h0 = Math.imul(h0 ^ Math.imul(w0, 0x239b961b), 0x01000193);
+    h0 = ((h0 << 15) | (h0 >>> 17)) + h1;
+    h1 = Math.imul(h1 ^ Math.imul(w1, 0xab0e9789), 0x5bd1e995);
+    h1 = ((h1 << 16) | (h1 >>> 16)) + h2;
+    h2 = Math.imul(h2 ^ Math.imul(w2, 0x38b34ae5), 0x27d4eb2d);
+    h2 = ((h2 << 17) | (h2 >>> 15)) + h3;
+    h3 = Math.imul(h3 ^ Math.imul(w3, 0xa1e38b93), 0x165667b1);
+    h3 = ((h3 << 18) | (h3 >>> 14)) + h0;
+    i += 16;
+  }
+  const end4 = len & ~3;
+  while (i < end4) {
+    const w =
+      (bytes[i]! | (bytes[i + 1]! << 8) | (bytes[i + 2]! << 16) | (bytes[i + 3]! << 24)) | 0;
+    h0 = Math.imul(h0 ^ w, 0x01000193);
+    h1 = Math.imul(h1 ^ ((w << 13) | (w >>> 19)), 0x5bd1e995);
+    h2 = Math.imul(h2 ^ ((w << 7) | (w >>> 25)), 0x27d4eb2d);
+    h3 = Math.imul(h3 ^ ((w << 21) | (w >>> 11)), 0x165667b1);
+    i += 4;
+  }
+  let tail = 0;
+  let shift = 0;
+  while (i < len) {
+    tail |= bytes[i]! << shift;
+    shift += 8;
+    i++;
+  }
+  if (shift > 0) {
+    h0 = Math.imul(h0 ^ tail, 0x01000193);
+    h1 = Math.imul(h1 ^ tail, 0x5bd1e995);
+    h2 = Math.imul(h2 ^ tail, 0x27d4eb2d);
+    h3 = Math.imul(h3 ^ tail, 0x165667b1);
+  }
+  const n = len | 0;
+  h0 ^= n;
+  h1 ^= n;
+  h2 ^= n;
+  h3 ^= n;
+  h0 = (h0 + h1 + h2 + h3) | 0;
+  h1 = (h1 + h0) | 0;
+  h2 = (h2 + h0) | 0;
+  h3 = (h3 + h0) | 0;
+  h0 = fmix32(h0);
+  h1 = fmix32(h1);
+  h2 = fmix32(h2);
+  h3 = fmix32(h3);
+  h0 = (h0 + h1 + h2 + h3) | 0;
+  h1 = (h1 + h0) | 0;
+  h2 = (h2 + h0) | 0;
+  h3 = (h3 + h0) | 0;
+  return u32ToHex(h0) + u32ToHex(h1) + u32ToHex(h2) + u32ToHex(h3);
+}
+
 /** Compute the exact 64-lowercase-hex BLAKE3-256 digest of `input`. */
 export function blake3Hex(input: Uint8Array | string): string {
   const digest = blake3(input);
   let hex = "";
   for (let i = 0; i < digest.length; i++) {
-    hex += digest[i]!.toString(16).padStart(2, "0");
+    hex += byteHex(digest[i]!);
   }
   return hex;
 }

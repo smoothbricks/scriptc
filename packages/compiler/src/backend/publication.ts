@@ -75,6 +75,11 @@ export class PublishedTypes {
     return this.containers.has(key) || this.frozenArrays.has(key);
   }
 
+  /** Pre-keyed form of `containerGuarded` for cached `may-throw` write keys. */
+  containerGuardedKey(key: string): boolean {
+    return this.containers.has(key) || this.frozenArrays.has(key);
+  }
+
   /** Whether an array, Map or Set of type `t` may be published. */
   containerPublished(t: IrType): boolean {
     return this.containers.has(typeKey(t));

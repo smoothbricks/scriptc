@@ -1,3 +1,4 @@
+import { functionDigestCached } from "./codec.js";
 import { extendContractsForClones } from "./clone-contracts.js";
 import {
   BOOL,
@@ -805,10 +806,19 @@ function buildClone(
  * function and MIN_CLONED_NODES (or CLONED_NODE_FRACTION of the module) of
  * cloned nodes module-wide. `symbolName` spells names after mangling, and
  * `index`, an index of `mod`, gives node counts without walking bodies. */
+export interface TypedArgLocalFactsCache {
+  readonly verify: boolean;
+  getRewriteMask(digest: string): { readonly known: number; readonly changed: number } | null;
+  setRewriteMaskBit(digest: string, bit: number, changed: boolean): void;
+}
+
+const REWRITE_BIT_TYPED_ARG_CAND = 8192;
+
 export function specializeTypedArguments(
   mod: IrModule,
   symbolName: (name: string) => string = (name) => name,
   index?: IrNodeIndex,
+  localFactsCache?: TypedArgLocalFactsCache,
 ): IrModule {
   const functions = new Map(mod.functions.map((fn) => [fn.name, fn]));
   const context: RewriteContext = {
@@ -920,7 +930,44 @@ export function specializeTypedArguments(
     });
   }
 
+  function hasRecordCallArg(call: CallExpr): boolean {
+    for (let i = 0; i < call.args.length; i++) {
+      const arg = call.args[i]!;
+      const value = arg.kind === "dynFrom" ? arg.value : arg;
+      if (value.type.kind === "record") return true;
+    }
+    return false;
+  }
+
   function rewriteFunction(fn: IrFunction): IrFunction {
+    let digest: string | null = null;
+    if (localFactsCache !== undefined && !localFactsCache.verify) {
+      digest = functionDigestCached(fn);
+      const mask = localFactsCache.getRewriteMask(digest);
+      if (
+        mask !== null &&
+        (mask.known & REWRITE_BIT_TYPED_ARG_CAND) !== 0 &&
+        (mask.changed & REWRITE_BIT_TYPED_ARG_CAND) === 0
+      ) {
+        return fn;
+      }
+    }
+    if (localFactsCache !== undefined) {
+      let anyRecordArg = false;
+      eachExprOfKinds(fn, callScan, (expr) => {
+        if (expr.kind === "call" && hasRecordCallArg(expr)) {
+          anyRecordArg = true;
+          return false;
+        }
+        return true;
+      });
+      localFactsCache.setRewriteMaskBit(
+        digest ?? functionDigestCached(fn),
+        REWRITE_BIT_TYPED_ARG_CAND,
+        anyRecordArg,
+      );
+      if (!anyRecordArg) return fn;
+    }
     if (lacksExprMatch(fn, callScan, (e) => e.kind === "call" && dynParamFns.has(e.callee)))
       return fn;
     const candidates: CallExpr[] = [];
