@@ -1453,7 +1453,7 @@ function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) =
   const emitCache = resolveEmbedEmitCacheDir(build);
   const emitCacheDir = emitCache?.emitCacheDir;
   const phase = runBorrowedFrontendPhase(build, units, emitCacheDir);
-  if (!phase.ok) return phase.failureCode;
+  if (!phase.ok) return phase.failureCode | 0;
   // Frontend, program, services, and all frontend caches have been disposed and
   // popped off the stack frame; reclaim their RC cycles before contract checking
   // allocates its own analysis graphs.
