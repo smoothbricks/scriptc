@@ -332,16 +332,43 @@ function findEquals(text: string, start: number, end: number): number {
   return -1;
 }
 
+function indexOfCharInRange(text: string, start: number, end: number, code: number): number {
+  for (let i = start; i < end; i++) {
+    if (text.charCodeAt(i) === code) return i;
+  }
+  return -1;
+}
+
+function indexOfWordInRange(text: string, start: number, end: number, word: string): number {
+  const wLen = word.length;
+  if (wLen === 0) return start;
+  const last = end - wLen;
+  if (last < start) return -1;
+  const first = word.charCodeAt(0);
+  for (let i = start; i <= last; i++) {
+    if (text.charCodeAt(i) !== first) continue;
+    let match = true;
+    for (let j = 1; j < wLen; j++) {
+      if (text.charCodeAt(i + j) !== word.charCodeAt(j)) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return i;
+  }
+  return -1;
+}
+
 function hasKeywordInHeader(text: string, start: number, end: number, word: string): boolean {
   const wLen = word.length;
-  let pos = text.indexOf(word, start);
+  let pos = indexOfWordInRange(text, start, end, word);
   while (pos >= 0 && pos + wLen <= end) {
     const beforeOk = pos === start || text.charCodeAt(pos - 1) === 32 || text.charCodeAt(pos - 1) === 9;
     const afterPos = pos + wLen;
     const afterCode = afterPos < end ? text.charCodeAt(afterPos) : 32;
     const afterOk = afterCode === 32 || afterCode === 9 || afterCode === 40 || afterCode === 123;
     if (beforeOk && afterOk) return true;
-    pos = text.indexOf(word, pos + 1);
+    pos = indexOfWordInRange(text, pos + 1, end, word);
   }
   return false;
 }
@@ -361,10 +388,9 @@ function parseGlobalHeaderFlags(text: string, eqPos: number, lineEnd: number): n
   if (hasKeywordInHeader(text, eqPos + 1, stop, "private")) flags |= GLOBAL_FLAG_PRIVATE;
   if (hasKeywordInHeader(text, eqPos + 1, stop, "external")) flags |= GLOBAL_FLAG_EXTERNAL;
   if (hasKeywordInHeader(text, eqPos + 1, stop, "constant")) flags |= GLOBAL_FLAG_CONSTANT;
-  const tlParen = text.indexOf("thread_local(", eqPos + 1);
   if (
     hasKeywordInHeader(text, eqPos + 1, stop, "thread_local") ||
-    (tlParen >= 0 && tlParen < stop)
+    indexOfWordInRange(text, eqPos + 1, stop, "thread_local(") >= 0
   ) {
     flags |= GLOBAL_FLAG_THREAD_LOCAL;
   }
@@ -805,8 +831,8 @@ export function buildModuleIndexSidecar(
 
       if (ch === 100 /* d */) {
         if (text.startsWith("define ", pos)) {
-          const at = text.indexOf("@", pos + 7);
-          if (at >= 0 && at < lineEnd) {
+          const at = indexOfCharInRange(text, pos + 7, lineEnd, 64 /* @ */);
+          if (at >= 0) {
             const symEnd = readSymbolToken(text, at + 1, lineEnd);
             const name = text.slice(at + 1, symEnd);
             const isInternal =
@@ -815,8 +841,7 @@ export function buildModuleIndexSidecar(
             const byteStart = toByte(pos);
             // Single-line empty define edge case (e.g. `define void @f() {}`).
             const trimmedEnd = lineEnd > pos && text.charCodeAt(lineEnd - 1) === 125;
-            const semi = text.indexOf(";", pos);
-            const hasLineComment = semi >= 0 && semi < lineEnd;
+            const hasLineComment = indexOfCharInRange(text, pos, lineEnd, 59 /* ; */) >= 0;
             if (trimmedEnd && !hasLineComment) {
               scannedFns.push({
                 name,
@@ -832,8 +857,8 @@ export function buildModuleIndexSidecar(
           continue;
         }
         if (text.startsWith("declare ", pos)) {
-          const at = text.indexOf("@", pos + 8);
-          if (at >= 0 && at < lineEnd) {
+          const at = indexOfCharInRange(text, pos + 8, lineEnd, 64 /* @ */);
+          if (at >= 0) {
             const symEnd = readSymbolToken(text, at + 1, lineEnd);
             const name = text.slice(at + 1, symEnd);
             const bare = unquoteSymbol(name);
@@ -843,8 +868,8 @@ export function buildModuleIndexSidecar(
               hasRuntimeDecl = true;
             }
             if (bare.startsWith("llvm.")) flags |= DECL_FLAG_INTRINSIC;
-            const declSemi = text.indexOf(";", symEnd);
-            const declAttrEnd = declSemi >= 0 && declSemi < lineEnd ? declSemi : lineEnd;
+            const declSemi = indexOfCharInRange(text, symEnd, lineEnd, 59 /* ; */);
+            const declAttrEnd = declSemi >= 0 ? declSemi : lineEnd;
             if (hasKeywordInHeader(text, symEnd, declAttrEnd, "cold")) flags |= DECL_FLAG_COLD;
             scannedDecls.push({
               name,
