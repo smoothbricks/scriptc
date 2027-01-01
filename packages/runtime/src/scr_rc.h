@@ -1017,6 +1017,11 @@ static inline void scr_cyc_dead(void *obj) {
  * cannot trace release them here (scr_json.c's parked capsules). NULL
  * until such a cache first holds one. */
 extern SCR_TL void (*scr_cyc_pass_hook)(void);
+/* True while scr_collect_cycles_stats() is running a full phase/exit sweep
+ * that unconditionally invokes scr_cyc_weak_sweep_hook after scr_cyc_pass.
+ * Allows scr_weak_pass_hook to flush parked capsules before trial deletion
+ * without walking the uncollected dead graph in scr_weak_judge_due() twice. */
+extern SCR_TL bool scr_cyc_phase_sweeping;
 /* Runs during full-heap sweeps (scr_collect_cycles / scr_collect_cycles_phase)
  * to force an unconditional ephemeron WeakMap sweep regardless of the
  * growth-based heuristic in scr_weak_judge_due(), returning the number of

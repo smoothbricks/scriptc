@@ -34248,7 +34248,7 @@ static void scr_weak_pass_hook(void) {
 #ifndef SCR_RC_AUDIT
   scr_typed_ref_flush_parked();
 #endif
-  scr_weak_judge_due();
+  if (!scr_cyc_phase_sweeping) scr_weak_judge_due();
 }
 
 /* Unconditional ephemeron sweep for phase-boundary / exit full collections

@@ -2400,6 +2400,24 @@ static SCR_CYC_COMPACT size_t scr_cyc_settle(unsigned gen_limit, bool doomed) {
    * pointers hand out fresh memory. Teardown order is not observable. The
    * level statistics are counted just before it; they only steer later
    * passes. */
+  /* On a full pass (gen_limit == SCR_CYC_OLD), scr_cands.v is never read again
+   * after this point (only scr_cands.n is read by the scheduler), and the
+   * scratch walk vectors are already empty. Release oversized buffers before
+   * running free_fn teardowns so peak teardown allocations (scr_destroy_pending,
+   * newly buffered roots) never overlap with peak walk vectors. */
+  if (gen_limit == SCR_CYC_OLD) {
+    if (scr_cands.cap > SCR_CYC_KEEP_VECTOR) {
+      free(scr_cands.v);
+      scr_cands.v = NULL;
+      scr_cands.cap = 0;
+    }
+    if (scr_pending.n == 0 && scr_pending.cap > SCR_CYC_KEEP_VECTOR) scr_cyc_trim_free(&scr_pending);
+    if (scr_restore_pending.n == 0 && scr_restore_pending.cap > SCR_CYC_KEEP_VECTOR)
+      scr_cyc_trim_free(&scr_restore_pending);
+    if (scr_live_ranges.n == 0 && scr_live_ranges.cap > SCR_CYC_KEEP_VECTOR)
+      scr_cyc_trim_free(&scr_live_ranges);
+  }
+
   size_t freed = scr_white.n;
   if (scr_white.n >= SCR_CYC_ORDER_MIN)
     scr_mem_order_for_free(scr_white.v, scr_white.n, sizeof(ScrCycHdr));
@@ -2499,6 +2517,7 @@ static SCR_CYC_COMPACT void scr_cyc_doom_components(void) {
 }
 
 SCR_TL void (*scr_cyc_pass_hook)(void) = NULL;
+SCR_TL bool scr_cyc_phase_sweeping = false;
 SCR_TL size_t (*scr_cyc_weak_sweep_hook)(void) = NULL;
 SCR_TL void (*scr_cyc_weak_stats_hook)(size_t *weak_used, size_t *rec_src, size_t *rec_lnk) = NULL;
 SCR_TL size_t (*scr_cyc_phase_drain_hook)(void) = NULL;
@@ -2782,6 +2801,8 @@ static void scr_collect_cycles_stats(size_t *cyc_freed_out, size_t *weak_reclaim
      * never allocates one), so the passes see every object. */
     cyc_freed += scr_yin_collect();
 #endif
+    bool prev_phase_sweeping = scr_cyc_phase_sweeping;
+    scr_cyc_phase_sweeping = true;
     for (unsigned round = 0; round < 8; round++) {
       if (round == 0 || scr_cyc_buffered()) {
         for (;;) {
@@ -2794,6 +2815,7 @@ static void scr_collect_cycles_stats(size_t *cyc_freed_out, size_t *weak_reclaim
       weak_reclaimed += wr;
       if (wr == 0 && !scr_cyc_buffered()) break;
     }
+    scr_cyc_phase_sweeping = prev_phase_sweeping;
   }
   if (cyc_freed_out) *cyc_freed_out = cyc_freed;
   if (weak_reclaimed_out) *weak_reclaimed_out = weak_reclaimed;
@@ -2947,6 +2969,32 @@ void scr_collect_cycles_phase(void) {
 #else
   (void)dyn_pool_drained;
 #endif
+  /* Release oversized empty collector work/root buffers from the phase sweep
+   * before scr_heap_trim() hands freed pages back to the OS: a huge frontend
+   * teardown fills scr_white / scr_cands / scr_roots above cap/4, so the
+   * normal per-pass trim hysteresis would otherwise retain hundreds of MB of
+   * empty pointer arrays through the entire next phase. */
+  if (!scr_collecting) {
+    if (scr_cands.cap > SCR_CYC_KEEP_VECTOR) {
+      free(scr_cands.v);
+      scr_cands.v = NULL;
+      scr_cands.cap = 0;
+    }
+    ScrVec *phase_vecs[] = {
+        &scr_roots[SCR_CYC_NURSERY], &scr_roots[SCR_CYC_MATURE], &scr_roots[SCR_CYC_OLD],
+        &scr_promote, &scr_pending, &scr_restore_pending, &scr_white, &scr_xgen,
+        &scr_xgen_edges, &scr_live_ranges,
+        &scr_pub_holes[SCR_CYC_NURSERY], &scr_pub_holes[SCR_CYC_MATURE],
+        &scr_pub_holes[SCR_CYC_OLD],
+    };
+    for (size_t i = 0; i < sizeof phase_vecs / sizeof phase_vecs[0]; i++) {
+      if (phase_vecs[i]->n == 0 && phase_vecs[i]->cap > SCR_CYC_KEEP_VECTOR) {
+        scr_cyc_trim_free(phase_vecs[i]);
+        phase_vecs[i]->used = 0;
+      }
+    }
+    scr_cyc_window_update();
+  }
   scr_heap_trim();
 }
 
