@@ -436,7 +436,7 @@ export function computeMayThrow(
             if (terminations?.polls.has(fn.name)) f.throws = true;
             if (stackChecks?.has(fn.name)) f.throws = true;
             facts.set(fn.name, f);
-            liveLocalCache!.set(fnDigest, hit);
+            if (liveLocalCache !== null) liveLocalCache.set(fnDigest, hit);
             continue;
           }
         }
@@ -1274,17 +1274,26 @@ export function computeMayThrow(
             `fresh(throws=${f.throws}, callsValue=${f.callsValue}, callees=${freshCallees.size})`,
         );
       }
-      liveLocalCache!.set(fnDigest!, cachedVerifyHit);
-    } else if (fnLocalCacheable && liveLocalCache !== null) {
+      if (liveLocalCache !== null && fnDigest !== null) {
+        liveLocalCache.set(fnDigest, cachedVerifyHit);
+      }
+    } else if (
+      fnLocalCacheable &&
+      liveLocalCache !== null &&
+      rawCalleesForCache !== null &&
+      closuresForCache !== null &&
+      globalRefsForCache !== null &&
+      writeKeysForCache !== null
+    ) {
       const digest = fnDigest ?? functionDigestCached(fn);
       const dedupCallees =
-        rawCalleesForCache!.length > 1 ? [...new Set(rawCalleesForCache)] : rawCalleesForCache!;
+        rawCalleesForCache.length > 1 ? [...new Set(rawCalleesForCache)] : rawCalleesForCache;
       const dedupClosures =
-        closuresForCache!.length > 1 ? [...new Set(closuresForCache)] : closuresForCache!;
+        closuresForCache.length > 1 ? [...new Set(closuresForCache)] : closuresForCache;
       const dedupGlobalRefs =
-        globalRefsForCache!.length > 1 ? [...new Set(globalRefsForCache)] : globalRefsForCache!;
+        globalRefsForCache.length > 1 ? [...new Set(globalRefsForCache)] : globalRefsForCache;
       const dedupWriteKeys =
-        writeKeysForCache!.length > 1 ? [...new Set(writeKeysForCache)] : writeKeysForCache!;
+        writeKeysForCache.length > 1 ? [...new Set(writeKeysForCache)] : writeKeysForCache;
       liveLocalCache.set(digest, {
         contextFlags,
         throws: pureLocalThrows,

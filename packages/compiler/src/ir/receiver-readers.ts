@@ -356,7 +356,7 @@ export class AmbientReceiverReaders {
             for (let i = 0; i < cList.length; i++) {
               const entry = cList[i]!;
               if (entry.startsWith("v:")) {
-                const targets = methods!.get(entry.slice(2));
+                const targets = methods !== null ? methods.get(entry.slice(2)) : undefined;
                 if (targets === undefined || targets.length === 0) {
                   reads = true;
                   break;

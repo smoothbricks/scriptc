@@ -3247,20 +3247,19 @@ export function dynamicallyExposedClasses(
 
   // Pass 1: non-dispatch functions first so `userReferencedHelpers` is known
   // before scanning class dispatch helpers.
-  const canCacheExposed =
-    localFactsCache !== undefined &&
-    localFactsCache.getExposedClasses !== undefined &&
-    localFactsCache.setExposedClasses !== undefined;
+  const exposedCacheGet = localFactsCache?.getExposedClasses;
+  const exposedCacheSet = localFactsCache?.setExposedClasses;
+  const exposedVerify = localFactsCache !== undefined && localFactsCache.verify;
   const rootTarget: SeedTarget = { kind: "root" };
   for (const fn of mod.functions) {
     if (isClassDispatchHelper(fn.name)) continue;
     let fnDigest: string | null = null;
     let cachedClean = false;
-    if (canCacheExposed) {
+    if (localFactsCache !== undefined && exposedCacheGet !== undefined && exposedCacheSet !== undefined) {
       fnDigest = functionDigestCached(fn);
-      const hit = localFactsCache!.getExposedClasses!(fnDigest);
+      const hit = localFactsCache.getExposedClasses?.(fnDigest) ?? null;
       if (hit !== null && (hit.flags & 1) !== 0) {
-        if (!localFactsCache!.verify) continue;
+        if (!exposedVerify) continue;
         cachedClean = true;
       }
     }
@@ -3278,9 +3277,15 @@ export function dynamicallyExposedClasses(
     if (cachedClean && producedAny) {
       throw new Error(`emit-local-facts exposedClasses verify mismatch in ${fn.name}`);
     }
-    if (canCacheExposed && fnDigest !== null && !cachedClean) {
+    if (
+      localFactsCache !== undefined &&
+      exposedCacheGet !== undefined &&
+      exposedCacheSet !== undefined &&
+      fnDigest !== null &&
+      !cachedClean
+    ) {
       const isClean = !producedAny && !pass1SawGuardOrHelper;
-      localFactsCache!.setExposedClasses!(fnDigest, {
+      localFactsCache.setExposedClasses?.(fnDigest, {
         flags: isClean ? 1 : 0,
         exposedClasses: EMPTY_STR_ARRAY_SLOTS,
         classRefNames: EMPTY_STR_ARRAY_SLOTS,
@@ -3698,6 +3703,7 @@ export function functionCallFacts(
     localFactsCache !== undefined &&
     localFactsCache.getCallFacts !== undefined &&
     localFactsCache.setCallFacts !== undefined;
+  const callFactsVerify = localFactsCache !== undefined && localFactsCache.verify;
   const filterGuardsGlobal = intactUnexposed !== undefined && intactUnexposed.size > 0;
   for (const fn of mod.functions) {
     if (exposed !== undefined && !isReachableDispatchHelper(fn, classes, exposed)) continue;
@@ -3708,9 +3714,9 @@ export function functionCallFacts(
       nodes !== undefined && seqExprScan !== undefined ? !nodes.lacksKinds(fn, seqExprScan) : true;
     const canUseFnCache = canCacheCallFacts && !filterBranches && !(filterGuardsGlobal && fnHasSeqExpr);
     let fnDigest: string | null = null;
-    if (canUseFnCache && !localFactsCache!.verify) {
+    if (canUseFnCache && localFactsCache !== undefined && !callFactsVerify) {
       fnDigest = functionDigestCached(fn);
-      const cached = localFactsCache!.getCallFacts!(fnDigest);
+      const cached = localFactsCache.getCallFacts?.(fnDigest) ?? null;
       if (cached !== null && (!filterGuardsGlobal || (cached.flags & 1) === 0)) {
         for (let i = 0; i < cached.closures.length; i++) escaped.add(cached.closures[i]!);
         for (let i = 0; i < cached.virtuals.length; i++) {
@@ -3873,18 +3879,20 @@ export function functionCallFacts(
         closures: setToArr(fnEscapedRefs),
         newClasses: setToArr(escapingClasses),
       };
-      if (localFactsCache!.verify) {
-        const prev = localFactsCache!.getCallFacts!(digest);
-        if (
-          prev !== null &&
-          (prev.closures.length !== freshFact.closures.length ||
-            prev.virtuals.length !== freshFact.virtuals.length ||
-            prev.newClasses.length !== freshFact.newClasses.length)
-        ) {
-          throw new Error(`emit-local-facts callFacts verify mismatch in ${fn.name}`);
+      if (localFactsCache !== undefined) {
+        if (callFactsVerify) {
+          const prev = localFactsCache.getCallFacts?.(digest) ?? null;
+          if (
+            prev !== null &&
+            (prev.closures.length !== freshFact.closures.length ||
+              prev.virtuals.length !== freshFact.virtuals.length ||
+              prev.newClasses.length !== freshFact.newClasses.length)
+          ) {
+            throw new Error(`emit-local-facts callFacts verify mismatch in ${fn.name}`);
+          }
         }
+        localFactsCache.setCallFacts?.(digest, freshFact);
       }
-      localFactsCache!.setCallFacts!(digest, freshFact);
     }
   }
   for (const e of classRefs) if (!testedOnly.has(e)) escaped.add(`%${e.className}.constructor`);
@@ -5162,9 +5170,10 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
         }
         if (!bg.isVarDecl && slots.hasGlobal(bg.localId)) {
           const gKey = `global:${bg.localId}`;
-          if (!withinInt32(bg.globalRange)) {
+          const gRange = bg.globalRange;
+          if (!withinInt32(gRange)) {
             if (dropGlobal(bg.localId, `write in ${fn.name} is not int32`)) invalidate(gKey);
-          } else if (bg.globalRange!.min < 0 && slots.demote(gKey)) {
+          } else if (gRange !== undefined && gRange !== null && gRange.min < 0 && slots.demote(gKey)) {
             invalidate(gKey);
           }
         }
