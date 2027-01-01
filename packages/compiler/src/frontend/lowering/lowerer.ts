@@ -25,6 +25,7 @@ import { canonShadowHook, mapCanonical, type CanonMapNotes } from "../canon-map.
 import { Normalizer } from "../canon.js";
 import { resolveEntryExportSymbol } from "../lib-exports.js";
 import { compactDeclOrigins, recordOrigin, slotOrigin, type RecordOrigin } from "./decl-origin.js";
+import { preservedLayoutOf } from "./structural-instances.js";
 import { claimKey, collectTypeClaims, declaredUntypedIn } from "./type-claims.js";
 import { isDeclBoundaryTypeNode, isDeclIterMarkerName } from "../decl-projection.js";
 import { declIterationSource } from "./decl-iteration.js";
@@ -415,9 +416,11 @@ import { finalizePrivateBrands } from "./private-brands.js";
 import { finalizeFunctionNames } from "./function-names.js";
 import { finalizeFunctionSourceText } from "./function-source-text.js";
 import { analyzeOpenEnumerations } from "./open-enumerations.js";
+import type { CollectCacheOptions, FrontFactsFileCollect } from "./collect-cache.js";
 import {
   FRONT_FACTS_MAX_DIRTY_FILES,
   FrontDeclIndex,
+  applyCachedWholeProgramFacts,
   assertVerifyScansParity,
   buildFrontFactsSnapshot,
   capturePreScansState,
@@ -438,6 +441,7 @@ import {
   type FrontFactsShapeExtension,
   type FrontFactsSnapshot,
   type FrontFactsStats,
+  type FrontFactsWholeProgramFile,
   type PreScansSnapshot,
   type RuntimeOptionalScanCapture,
   type RuntimeOptionalScanSeed,
@@ -3016,7 +3020,12 @@ function lowerToIrWithIslands(
   // diagnostics/build-warnings.ts and --strict promotes) names every function
   // the program compiles to the dynamic tier, cold ones and untyped npm
   // package code included.
-  if (result.module !== null && resultLowerer.dynamicFunctions.length > 0) {
+  if (
+    result.module !== null &&
+    resultLowerer.dynamicFunctions.length > 0 &&
+    options.skipDivergenceScan !== true &&
+    tierMode !== "static-only"
+  ) {
     const dynamic = dynamicTierWarnings(resultLowerer, result.module, dirname(entry.fileName));
     timing("dynamic-tier-scan", { found: dynamic.hot === null ? 0 : 1 });
     if (dynamic.hot !== null) result = { ...result, performance: [dynamic.hot] };
@@ -3060,6 +3069,23 @@ function lowerToIrWithIslands(
   // type the module never uses has no unit (mapping it now only touches the
   // lowerer's tables, never the finished module).
   const lowered = result.module;
+  const loweredClassNames = new Set<string>();
+  const loweredRecordIds = new Set<string>();
+  const loweredUnionIds = new Set<string>();
+  if (lowered !== null) {
+    const classes = lowered.classes;
+    if (classes !== undefined) {
+      for (let i = 0; i < classes.length; i++) loweredClassNames.add(classes[i]!.name);
+    }
+    const records = lowered.records;
+    if (records !== undefined) {
+      for (let i = 0; i < records.length; i++) loweredRecordIds.add(records[i]!.id);
+    }
+    const unions = lowered.unions;
+    if (unions !== undefined) {
+      for (let i = 0; i < unions.length; i++) loweredUnionIds.add(unions[i]!.id);
+    }
+  }
   const contracts = collectContractAnnotations(
     program.getTypeChecker(),
     moduleOrder,
@@ -3067,17 +3093,11 @@ function lowerToIrWithIslands(
       if (lowered === null) return null;
       const mapped = panicSafe(() => resultLowerer.mapTypeOf(type), null);
       if (mapped?.kind === "object")
-        return lowered.classes?.some((c) => c.name === mapped.className)
-          ? `object:${mapped.className}`
-          : null;
+        return loweredClassNames.has(mapped.className) ? `object:${mapped.className}` : null;
       if (mapped?.kind === "record")
-        return lowered.records?.some((r) => r.id === mapped.shapeId)
-          ? `record:${mapped.shapeId}`
-          : null;
+        return loweredRecordIds.has(mapped.shapeId) ? `record:${mapped.shapeId}` : null;
       if (mapped?.kind === "union")
-        return lowered.unions?.some((u) => u.id === mapped.unionId)
-          ? `union:${mapped.unionId}`
-          : null;
+        return loweredUnionIds.has(mapped.unionId) ? `union:${mapped.unionId}` : null;
       return null;
     },
     (methodKey, ifaceType) => {
@@ -3087,8 +3107,7 @@ function lowerToIrWithIslands(
       let hasOpenUse = resultLowerer.openInterfaceMethodContracts.has(methodKey);
       if (!hasOpenUse && lowered !== null && ifaceType !== null) {
         const mapped = panicSafe(() => resultLowerer.mapTypeOf(ifaceType), null);
-        if (mapped?.kind === "record" && lowered.records?.some((r) => r.id === mapped.shapeId))
-          hasOpenUse = true;
+        if (mapped?.kind === "record" && loweredRecordIds.has(mapped.shapeId)) hasOpenUse = true;
       }
       return { dispatches, hasOpenUse };
     },
@@ -4160,6 +4179,22 @@ export class Lowerer {
    * with the initializer's checker type (structural-instances.ts). Module
    * `%init` units that add to this stay unrecorded so later units see them. */
   readonly preservedLayoutTypes = new Map<ts.Symbol, ts.Type>();
+  /** Variable declarations corresponding to module-scope `preservedLayoutTypes`
+   * entries so `%init` units can journal and replay them across builds. */
+  readonly preservedLayoutDecls = new Map<ts.Symbol, ts.VariableDeclaration>();
+  /** Pre-finalization snapshots of functions applied from the unit-reuse store,
+   * paired with `mutatedReusedFns` so functions mutated in place during
+   * finalization get a fresh `IrFunction` wrapper instead of reusing a stale
+   * pre-seeded `functionDigestCached` entry. */
+  readonly reusedFnSnapshots = new Map<
+    IrFunction,
+    {
+      readonly body: readonly IrStmt[];
+      readonly localsLen: number;
+      readonly tier: IrFunction["tier"] | undefined;
+    }
+  >();
+  readonly mutatedReusedFns = new Set<IrFunction>();
   /** Local consts inside the unit currently being lowered that keep their
    * initializer's record or array layout (structural-instances.ts). Scoped
    * to the unit (cleared on unit exit when no local class expression was
@@ -6029,6 +6064,7 @@ export class Lowerer {
     produced: readonly IrFunction[],
     exprClassesGrew: boolean,
   ): void {
+    this.matchAllDrainIndexes.clear();
     if (this.pendingUntypedLoops.size > 0) {
       for (let i = 0; i < produced.length; i++) {
         const f = produced[i]!;
@@ -7284,6 +7320,7 @@ export class Lowerer {
    * rewrite a helper in place, so the settle step compares what it builds
    * with this. A cache: a helper it lacks is built again once. */
   readonly classIdentityBuilt = new Map<string, string>();
+  classIdentityGraphSig = "";
   /** `for … of` and `for await` loops over untyped iterables, keyed by
    * `${fn.name}\0${local.id}` (generator-dynamic-dispatch.ts steps the
    * program's own generators there on the typed path). Journaled so units
@@ -8555,7 +8592,6 @@ export class Lowerer {
       checkedTable("cjsAccessorSnapshots", () => this.cjsAccessorSnapshots.size),
       checkedTable("cjsSnapshotReady", () => this.cjsSnapshotReady.size),
       checkedTable("matchAllIndexBindings", () => this.matchAllIndexBindings.size),
-      checkedTable("matchAllDrainIndexes", () => this.matchAllDrainIndexes.size),
       checkedTable("numericIterators", () => this.numericIterators.size),
       checkedTable("classes", () => this.classes.size),
       checkedTable("classBySymbol", () => this.classBySymbol.size),
@@ -8676,15 +8712,143 @@ export class Lowerer {
       checkedTable("erasedGenericClasses", () => this.erasedGenericClasses.size),
       checkedTable("collectingClassDeclarations", () => this.collectingClassDeclarations.size),
       checkedTable("genericClassInstances", () => this.genericClassInstances.length),
-      checkedTable("mainPrelude", () => this.mainPrelude.length),
-      checkedTable("preservedLayoutTypes", () => this.preservedLayoutTypes.size),
+      (() => {
+        const preludeKey = (stmt: IrStmt): string => {
+          if (
+            stmt.kind === "exprStmt" &&
+            stmt.expr.kind === "libCall" &&
+            (stmt.expr.fn === "zlib.brotliInstall" ||
+              stmt.expr.fn === "zlib.zstdInstall" ||
+              stmt.expr.fn === "dyn.setGeneratorMembers")
+          ) {
+            return `lib:${stmt.expr.fn}`;
+          }
+          return `json:${JSON.stringify(stmt)}`;
+        };
+        const heldKeys = (): Set<string> => {
+          const keys = new Set<string>();
+          for (let i = 0; i < this.mainPrelude.length; i++) {
+            keys.add(preludeKey(this.mainPrelude[i]!));
+          }
+          return keys;
+        };
+        const table: JournalTable = {
+          name: "mainPrelude",
+          size: () => this.mainPrelude.length,
+          entries: (from) => {
+            const out: string[] = [];
+            for (let i = from; i < this.mainPrelude.length; i++) {
+              const text = JSON.stringify(this.mainPrelude[i]!);
+              if (/[:,[]null\b/.test(text)) return null;
+              out.push(text);
+            }
+            return out;
+          },
+          holds: (entry) => {
+            const stmt = JSON.parse(entry) as IrStmt;
+            return heldKeys().has(preludeKey(stmt));
+          },
+          agrees: () => true,
+          apply: (entries) => {
+            const keys = heldKeys();
+            for (let i = 0; i < entries.length; i++) {
+              const stmt = JSON.parse(entries[i]!) as IrStmt;
+              const key = preludeKey(stmt);
+              if (keys.has(key)) continue;
+              keys.add(key);
+              this.mainPrelude.push(stmt);
+            }
+          },
+          truncate: (from) => {
+            this.mainPrelude.length = from;
+          },
+        };
+        return table;
+      })(),
+      (() => {
+        const resolveDecl = (
+          entry: string,
+        ): { readonly decl: ts.VariableDeclaration; readonly symbol: ts.Symbol } | null => {
+          const loc = JSON.parse(entry) as {
+            readonly file: string;
+            readonly start: number;
+            readonly end: number;
+          };
+          const node = this.nodeAtLoc(loc);
+          if (node === null || !ts.isVariableDeclaration(node) || !ts.isIdentifier(node.name))
+            return null;
+          const symbol = this.checker.getSymbolAtLocation(node.name);
+          if (symbol === undefined) return null;
+          return { decl: node, symbol };
+        };
+        const table: JournalTable = {
+          name: "preservedLayoutTypes",
+          size: () => this.preservedLayoutTypes.size,
+          entries: (from) => {
+            const out: string[] = [];
+            let idx = 0;
+            for (const sym of this.preservedLayoutTypes.keys()) {
+              if (idx++ < from) continue;
+              const decl = this.preservedLayoutDecls.get(sym);
+              if (decl === undefined || !ts.isIdentifier(decl.name) || decl.initializer === undefined)
+                return null;
+              const sf = ts.getSourceFileOfNode(decl);
+              const loc = { file: sf.fileName, start: decl.getStart(sf), end: decl.getEnd() };
+              if (this.nodeAtLoc(loc) !== decl) return null;
+              out.push(JSON.stringify(loc));
+            }
+            return out;
+          },
+          holds: (entry) => {
+            const resolved = resolveDecl(entry);
+            return resolved !== null && this.preservedLayoutTypes.has(resolved.symbol);
+          },
+          agrees: (entries) => {
+            for (let i = 0; i < entries.length; i++) {
+              const resolved = resolveDecl(entries[i]!);
+              if (resolved === null) return false;
+            }
+            return true;
+          },
+          apply: (entries) => {
+            for (let i = 0; i < entries.length; i++) {
+              const resolved = resolveDecl(entries[i]!);
+              if (resolved === null || resolved.decl.initializer === undefined) continue;
+              if (this.preservedLayoutTypes.has(resolved.symbol)) continue;
+              const initializer =
+                preservedLayoutOf(this, resolved.decl.initializer) ??
+                this.typeOf(resolved.decl.initializer);
+              this.preservedLayoutTypes.set(resolved.symbol, initializer);
+              this.preservedLayoutDecls.set(resolved.symbol, resolved.decl);
+            }
+          },
+          truncate: (from) => {
+            let idx = 0;
+            const drop: ts.Symbol[] = [];
+            for (const sym of this.preservedLayoutTypes.keys()) {
+              if (idx++ >= from) drop.push(sym);
+            }
+            for (let i = 0; i < drop.length; i++) {
+              const sym = drop[i]!;
+              this.preservedLayoutTypes.delete(sym);
+              this.preservedLayoutDecls.delete(sym);
+            }
+          },
+        };
+        return table;
+      })(),
       checkedTable("dynStatCalls", () => this.dynStatCalls.size),
       checkedTable("dynPromptReads", () => this.dynPromptReads.size),
       checkedTable("pinnedTypeParams", () => this.pinnedTypeParams.length),
       checkedTable("castGlobalAliases", () => this.castGlobalAliases.size),
       checkedTable("methodAccessSites", () => this.methodAccessSites.size),
       checkedTable("checkedJsOverrideMethods", () => this.checkedJsOverrideMethods.size),
-      irDataTable("untypedLoops", this.untypedLoops),
+      codecTable<UntypedLoopSite>(
+        "untypedLoops",
+        this.untypedLoops,
+        (site) => JSON.stringify(site),
+        (text) => JSON.parse(text) as UntypedLoopSite,
+      ),
       checkedTable("classBagInitializers", () => this.classBagInitializers.size),
       checkedTable("degradedTypes", () => this.degradedTypes.size),
       checkedTable("rejectedGroups", () => this.rejectedGroups.size),
@@ -8753,6 +8917,21 @@ export class Lowerer {
     "unitLocalRuntimeOptionalBindings",
     "unitLocalRuntimeOptionalAssigned",
     "pendingUntypedLoops",
+    "matchAllDrainIndexes",
+    "preservedLayoutDecls",
+    "reusedFnSnapshots",
+    "mutatedReusedFns",
+    // Lazy whole-program memo caches derived solely from program sources:
+    // populated on first query and identical on every build.
+    "childAdditions",
+    "handleAdditions",
+    "handleDeletes",
+    "emitterEventTable",
+    "emitterAnyNameListener",
+    "globalObjectWrites",
+    "globalThisWrittenNames",
+    "undiciPackageInProgram",
+    "importRetryModules",
     // Pure deterministic memoization caches with zero cross-unit mutation side effects.
     "protocolOwnedBindings",
     "structuralFnInfos",
@@ -8807,6 +8986,7 @@ export class Lowerer {
     // What the class-identity helpers were last built as: rebuilt from the
     // class graph whenever an entry is missing.
     "classIdentityBuilt",
+    "classIdentityGraphSig",
     // A memo of each island module graph's top-level-await member
     // (node-islands/tla-graph.ts): a pure answer about files that ship
     // beside the program, recomputed when asked and never part of a unit's
@@ -9363,16 +9543,6 @@ export class Lowerer {
       fixed("genericIdentityCheckDone", () => this.genericIdentityCheckDone),
       fixed("errorMethodDispatchRevision", () => this.errorMethodDispatchRevision),
       fixed("errorPropertyDispatchRevision", () => this.errorPropertyDispatchRevision),
-      fixed("childAdditions", () => this.childAdditions),
-      fixed("handleAdditions", () => this.handleAdditions),
-      fixed("handleDeletes", () => this.handleDeletes),
-      fixed("fetchAdditions", () => this.fetchAdditions),
-      fixed("emitterEventTable", () => this.emitterEventTable),
-      fixed("emitterAnyNameListener", () => this.emitterAnyNameListener),
-      fixed("globalObjectWrites", () => this.globalObjectWrites),
-      fixed("globalThisWrittenNames", () => this.globalThisWrittenNames),
-      fixed("undiciPackageInProgram", () => this.undiciPackageInProgram),
-      fixed("importRetryModules", () => this.importRetryModules),
       // State of the lowering in progress, which a unit restores.
       fixed("genericInstantiationPath", () => this.genericInstantiationPath),
       fixed("genericDemandOwner", () => this.genericDemandOwner),
@@ -13111,8 +13281,8 @@ export class Lowerer {
     return splitFiles(this);
   }
 
-  collectProgram(parts: FileParts[]): void {
-    collectProgram(this, parts);
+  collectProgram(parts: FileParts[], collectCache?: CollectCacheOptions): void {
+    collectProgram(this, parts, collectCache);
     // The coverage remainder registers the declarations reachable emit
     // registered with dynamic slots (retryDeferred), so it neither reports
     // them as unreached nor blocks their uses.
@@ -19596,7 +19766,7 @@ export class Lowerer {
     const started = performance.now();
     const value = run();
     const elapsed = performance.now() - started;
-    if (elapsed >= 300) this.emitPhase(`finish:${name}`, performance.now() - elapsed);
+    if (elapsed >= 50) this.emitPhase(`finish:${name}`, performance.now() - elapsed);
     return value;
   }
 
@@ -19614,7 +19784,7 @@ export class Lowerer {
     // that looks for a rare kind: they skip a function that cannot hold one
     // instead of walking it. When `emitReachable` already built a census for
     // `functionViews.finish`, reuse it directly.
-    const census = sharedCensus ?? new FunctionCensus();
+    const census = sharedCensus ?? new FunctionCensus((fn) => this.mutatedReusedFns.add(fn));
     // Whether the program uses workers is final now.
     this.timedPass("settleLoaderShareEnv", () => settleLoaderShareEnv(this, functions));
     // Every instance of every generic value is known now (the
@@ -19643,7 +19813,7 @@ export class Lowerer {
     // closure is lifted. A program that releases one has view headers a
     // call can change.
     const borrowsReleased = this.timedPass("refuseBorrowedViewEscapes", () =>
-      refuseBorrowedViewEscapes(this, functions),
+      refuseBorrowedViewEscapes(this, functions, census),
     );
     this.timedPass("finalizeRecordLinks", () => finalizeRecordLinks(this, functions, census));
     this.timedPass("finalizeGeneratorArrays", () =>
@@ -19680,7 +19850,7 @@ export class Lowerer {
     this.timedPass("guardClassAttributeWrites", () =>
       guardClassAttributeWrites(this, functions, census),
     );
-    this.timedPass("guardPartialReads", () => guardPartialReads(this, functions));
+    this.timedPass("guardPartialReads", () => guardPartialReads(this, functions, census));
     this.timedPass("guardFrozenWrites", () => guardFrozenWrites(this, functions, census));
     // A record copied into a narrower layout that the program can observe
     // becomes a VIEW of the original instead (record-views.ts), so identity
@@ -19791,7 +19961,9 @@ export class Lowerer {
     // Computed before the module gate: retention resolves every class name
     // the emitted program references, flushing deferred class diagnostics
     // that a reached type makes relevant.
-    const artifacts = this.moduleArtifacts(functions);
+    const artifacts = this.timedPass("moduleArtifacts", () =>
+      this.moduleArtifacts(functions, census),
+    );
     refuseUncheckedCycleReads(this, artifacts.classes ?? []);
     // Types still naming a class that never REGISTERED after retention's
     // flush (JS graphs whose class fences deferred to runtime — the
@@ -19807,12 +19979,16 @@ export class Lowerer {
     checkRequireBindingAccesses(this, functions);
     lowerX509DynValues(this, functions);
     refuseUnseenBuiltinMemberWrites(this);
-    markInferredFactChecks(functions, this.program);
+    if (markInferredFactChecks(functions, this.program) > 0 && this.reusedFnSnapshots.size > 0) {
+      for (const fn of functions) {
+        if (census.hasExpr(fn, "dynCheck")) this.mutatedReusedFns.add(fn);
+      }
+    }
     const sloppyDynWrites = sloppyDynamicWrites(this, functions, census);
     // Only a program that may freeze an array emits the array guard, so
     // nothing else pays for the walk.
     const sloppyArrayWriteKeys =
-      this.freezableArrays.size > 0 ? sloppyArrayWrites(this, functions) : [];
+      this.freezableArrays.size > 0 ? sloppyArrayWrites(this, functions, census) : [];
     const module: IrModule | null =
       this.diags.length > 0
         ? null
@@ -19959,10 +20135,12 @@ export class Lowerer {
         fmt: (type) => this.fmt(type),
       });
     }
-    if (module?.declOrigins !== undefined) compactDeclOrigins(module, census);
+    if (module?.declOrigins !== undefined)
+      this.timedPass("compactDeclOrigins", () => compactDeclOrigins(module, census));
     if (module)
       this.timedPass("checkCycleBindingAccesses", () => checkCycleBindingAccesses(this, module));
-    if (module) bindCompletionCallbacks(module);
+    if (module)
+      this.timedPass("bindCompletionCallbacks", () => bindCompletionCallbacks(module, census));
     // SCRIPTC_DYNAMIC_CLASSES: where the finished program makes instances of
     // the named classes dynamic values (dynamic-class-report.ts).
     const watchedClasses = watchedDynamicClasses();
@@ -19994,6 +20172,23 @@ export class Lowerer {
         shapes: new Map((finalModule.records ?? []).map((r) => [r.id, r] as const)),
         unions: new Map((finalModule.unions ?? []).map((u) => [u.id, u] as const)),
       });
+    }
+    if (finalModule !== null && this.reusedFnSnapshots.size > 0) {
+      const forceClone = this.stdlibHooks?.onLoweredProgram !== undefined;
+      for (let i = 0; i < finalModule.functions.length; i++) {
+        const fn = finalModule.functions[i]!;
+        const snap = this.reusedFnSnapshots.get(fn);
+        if (
+          snap !== undefined &&
+          (forceClone ||
+            fn.body !== snap.body ||
+            fn.locals.length !== snap.localsLen ||
+            fn.tier !== snap.tier ||
+            this.mutatedReusedFns.has(fn))
+        ) {
+          finalModule.functions[i] = { ...fn };
+        }
+      }
     }
     return {
       module: finalModule,
@@ -20498,39 +20693,6 @@ export class Lowerer {
     // Establish the same managed header/top-level batch here before
     // collection, while the production path simply finds warm memos.
     this.checker.prefetchSourceFileStructures(parts.map((fp) => fp.sf));
-    // The own-property census decides whether a program's JavaScript may
-    // add properties to a handle. It visits every body, reached or not, so
-    // batch the receiver types it reads before collection; the census then
-    // makes no per-node checker request inside a deferred body.
-    this.checker.prefetchCollectionTypes(
-      handlePropertyScanRoots(
-        this,
-        parts.map((fp) => fp.sf),
-      ),
-    );
-    // Signature collection may read the initializer type of a default whose
-    // body type still admits undefined (for example `value =
-    // process.env.VALUE`). The expression executes only when reached, but
-    // that type query is mandatory now; batch hot defaults across ordinary
-    // declarations before collectProgram visits their signatures.
-    this.checker.prefetchCollectionTypes(
-      parts.flatMap((fp) =>
-        fp.fnDecls
-          .filter((decl) => decl.body !== undefined && decl.typeParameters === undefined)
-          .flatMap((decl) =>
-            decl.parameters.nodes.flatMap((param) =>
-              param.initializer ? [param.initializer] : [],
-            ),
-          ),
-      ),
-    );
-    // JavaScript class shapes are partly declared by constructor-body
-    // assignments. Batch those collection-time queries across declarations
-    // before collectProgram visits them one by one; reached body lowering
-    // will reuse the same answers later.
-    const initialClassDecls = parts.flatMap((fp) => fp.classDecls);
-    for (const d of initialClassDecls) this.prefetchedClassDecls.add(d);
-    this.prefetchClassCollection(initialClassDecls);
     const collectionEdges = new Set<string>();
     this.onEdge = (name) => {
       collectionEdges.add(name);
@@ -20555,6 +20717,7 @@ export class Lowerer {
       totalFiles: parts.length,
       dirtyFiles: 0,
       prefetchedSymbolFiles: parts.length,
+      collectReplayedFiles: 0,
       scannedFiles: parts.length,
       lazyScannedFiles: 0,
       verified: false,
@@ -20575,6 +20738,8 @@ export class Lowerer {
     const dirtyFileSet = new Set<string>();
     const dirtyLeafFiles = new Set<string>();
     let canScopePrefetch = false;
+    let scopedWholeProgramByPath: Map<string, FrontFactsWholeProgramFile> | null = null;
+    const prevFrontFactsByPath = new Map<string, FrontFactsFileEntry>();
     if (frontFactsEligible) {
       const suppliedDigests = this.program.fileDigests;
       for (const fp of parts) {
@@ -20597,10 +20762,9 @@ export class Lowerer {
         frontStats.mode = "header-miss";
         frontStats.reason = "pre-header-changed";
       } else {
-        const prevByPath = new Map<string, FrontFactsFileEntry>();
-        for (const entry of prevFrontFacts.files) prevByPath.set(entry.path, entry);
+        for (const entry of prevFrontFacts.files) prevFrontFactsByPath.set(entry.path, entry);
         for (const fp of parts) {
-          const prevEntry = prevByPath.get(fp.sf.fileName);
+          const prevEntry = prevFrontFactsByPath.get(fp.sf.fileName);
           const nowText = fileTextDigests.get(fp.sf.fileName)!;
           if (prevEntry === undefined || prevEntry.textDigest !== nowText) {
             dirtyParts.push(fp);
@@ -20616,7 +20780,7 @@ export class Lowerer {
         ) {
           let surfaceOk = true;
           for (const fp of dirtyParts) {
-            const prevEntry = prevByPath.get(fp.sf.fileName);
+            const prevEntry = prevFrontFactsByPath.get(fp.sf.fileName);
             if (prevEntry === undefined) {
               surfaceOk = false;
               frontStats.mode = "surface-miss";
@@ -20657,6 +20821,60 @@ export class Lowerer {
         }
       }
     }
+    const replayCollectByPath = new Map<string, FrontFactsFileCollect>();
+    if (canScopePrefetch && prevFrontFacts !== null) {
+      for (const [path, entry] of prevFrontFactsByPath) {
+        if (entry.collect !== null) replayCollectByPath.set(path, entry.collect);
+      }
+    }
+    // The own-property census decides whether a program's JavaScript may
+    // add properties to a handle. It visits every body, reached or not, so
+    // batch the receiver types it reads before collection; the census then
+    // makes no per-node checker request inside a deferred body.
+    this.checker.prefetchCollectionTypes(
+      handlePropertyScanRoots(
+        this,
+        parts.map((fp) => fp.sf),
+      ),
+    );
+    // Signature collection may read the initializer type of a default whose
+    // body type still admits undefined (for example `value =
+    // process.env.VALUE`). Skip unchanged files whose `collect.fns` cache hits.
+    const defaultParamParts =
+      replayCollectByPath.size > 0
+        ? parts.filter(
+            (fp) =>
+              dirtyFileSet.has(fp.sf.fileName) ||
+              replayCollectByPath.get(fp.sf.fileName)?.fns == null,
+          )
+        : parts;
+    this.checker.prefetchCollectionTypes(
+      defaultParamParts.flatMap((fp) =>
+        fp.fnDecls
+          .filter((decl) => decl.body !== undefined && decl.typeParameters === undefined)
+          .flatMap((decl) =>
+            decl.parameters.nodes.flatMap((param) =>
+              param.initializer ? [param.initializer] : [],
+            ),
+          ),
+      ),
+    );
+    // JavaScript class shapes are partly declared by constructor-body
+    // assignments. Skip unchanged files whose `collect.classes` cache hits.
+    const classPrefetchParts =
+      replayCollectByPath.size > 0
+        ? parts.filter(
+            (fp) =>
+              dirtyFileSet.has(fp.sf.fileName) ||
+              replayCollectByPath.get(fp.sf.fileName)?.classes == null,
+          )
+        : parts;
+    const initialClassDecls = classPrefetchParts.flatMap((fp) => fp.classDecls);
+    for (const d of initialClassDecls) this.prefetchedClassDecls.add(d);
+    this.prefetchClassCollection(initialClassDecls);
+    const collectCaptureByPath = frontFactsEligible
+      ? new Map<string, FrontFactsFileCollect>()
+      : null;
     const prefetchedSymbolFiles = new Set<ts.SourceFile>();
     if (canScopePrefetch) {
       const dirtyFiles = dirtyParts.map((fp) => fp.sf);
@@ -20694,7 +20912,24 @@ export class Lowerer {
         if (this.programHasJsFiles) this.analyzeJsForInKeyBindings(parts);
       });
       const collectStarted = performance.now();
-      this.collectProgram(parts);
+      this.collectProgram(
+        parts,
+        collectCaptureByPath !== null
+          ? {
+              ...(replayCollectByPath.size > 0
+                ? {
+                    replayByPath: replayCollectByPath,
+                    dirtyFileSet,
+                    captureFilter: dirtyFileSet,
+                  }
+                : {}),
+              captureOut: collectCaptureByPath,
+              onStats: (replayed) => {
+                frontStats.collectReplayedFiles = replayed;
+              },
+            }
+          : undefined,
+      );
       registerPrototypeAugmentations(this, parts);
       this.emitPhase("collect", collectStarted);
       const scansStarted = performance.now();
@@ -20777,6 +21012,16 @@ export class Lowerer {
           // Capture the front-facts-v1 snapshot IMMEDIATELY after full scans,
           // before analyzeClassDecoration, prepareModuleInits, and body lowering
           // intern unit-specific shapes/unions or mutate lowering tables!
+          // Merge any replayed per-file collect entries with newly captured ones
+          // so a fallback build that replayed collect keeps every file's collect cache.
+          let fullCollectByPath: Map<string, FrontFactsFileCollect> | undefined;
+          if (collectCaptureByPath !== null) {
+            fullCollectByPath = new Map<string, FrontFactsFileCollect>();
+            for (const [path, entry] of replayCollectByPath) {
+              if (!dirtyFileSet.has(path)) fullCollectByPath.set(path, entry);
+            }
+            for (const [path, entry] of collectCaptureByPath) fullCollectByPath.set(path, entry);
+          }
           frontPending.snap = buildFrontFactsSnapshot(
             this,
             parts,
@@ -20788,6 +21033,7 @@ export class Lowerer {
             extensions,
             capture,
             fileTextDigests,
+            fullCollectByPath,
           );
         }
         scannedFiles = null;
@@ -20906,10 +21152,36 @@ export class Lowerer {
               }
             }
             if (scopedAccepted) {
+              scopedWholeProgramByPath = applyCachedWholeProgramFacts(
+                this,
+                parts,
+                prevFrontFacts.files,
+                dirtyFileSet,
+              );
               if (unitReuseVerify()) {
                 // Verification oracle: compare every replayed signature, method,
                 // static field, global, shape extension, elementFacts, and every
                 // per-file scan map of scannedFiles against a full scans pass.
+                const snapshotWp = (): {
+                  readonly builtinWritten: readonly string[];
+                  readonly globalWriteNames: readonly string[];
+                  readonly globalWriteComputed: boolean;
+                  readonly globalWriteUnknownNames: boolean;
+                  readonly readsExitCode: boolean | null;
+                  readonly patchesStdio: boolean | null;
+                  readonly consoleOptionsFact: boolean | undefined;
+                  readonly thenablesMayBeDefined: boolean | null;
+                } => ({
+                  builtinWritten: [...(this.builtinWrittenMemberKeys ?? [])].sort(),
+                  globalWriteNames: [...(this.globalObjectWrites?.names ?? [])].sort(),
+                  globalWriteComputed: this.globalObjectWrites?.computed ?? false,
+                  globalWriteUnknownNames: this.globalObjectWrites?.unknownNames ?? false,
+                  readsExitCode: this.readsExitCode,
+                  patchesStdio: this.patchesStdio,
+                  consoleOptionsFact: this.consoleOptionsFact,
+                  thenablesMayBeDefined: this.thenablesMayBeDefined,
+                });
+                const scopedWp = snapshotWp();
                 const verifyCheckKeys = [
                   ...new Set([
                     "f64",
@@ -20928,6 +21200,12 @@ export class Lowerer {
                   verifyCheckKeys,
                 );
                 restorePreScansState(this, frontPreScans);
+                this.builtinWrittenMemberKeys = null;
+                this.globalObjectWrites = null;
+                this.readsExitCode = null;
+                this.patchesStdio = null;
+                this.consoleOptionsFact = undefined;
+                this.thenablesMayBeDefined = null;
                 frontSeedForLazy = null;
                 runFullScans();
                 const fullVerify: VerifyScansState = captureVerifyScansState(
@@ -20937,6 +21215,12 @@ export class Lowerer {
                   verifyCheckKeys,
                 );
                 assertVerifyScansParity(scopedVerify, fullVerify);
+                const fullWp = snapshotWp();
+                if (JSON.stringify(scopedWp) !== JSON.stringify(fullWp)) {
+                  throw new InternalCompilerError(
+                    `front-facts-v4 wholeProgramFacts verify mismatch: scoped=${JSON.stringify(scopedWp)} full=${JSON.stringify(fullWp)}`,
+                  );
+                }
                 frontStats.verified = true;
               } else {
                 this.shapes.commitScansCheckpoint();
@@ -21824,7 +22108,7 @@ export class Lowerer {
                 }
                 captureRecord(spec.unitName, rec);
                 if (reuse !== null && reuse.records) {
-                  reuse.note(spec.unitName, declFile, rec, false, unit.files);
+                  reuse.note(spec.unitName, declFile, rec, false, unit.files, unit.fnDigest);
                 }
               }
               continue;
@@ -22122,7 +22406,7 @@ export class Lowerer {
               }
               captureRecord(inst.name, rec);
               if (reuse !== null && reuse.records) {
-                reuse.note(inst.name, declFile, rec, false, unit.files);
+                reuse.note(inst.name, declFile, rec, false, unit.files, unit.fnDigest);
               }
               continue;
             }
@@ -22265,6 +22549,23 @@ export class Lowerer {
                 : {}),
             },
           );
+    const trackReused = (rec: StoredRecord | null): StoredRecord | null => {
+      if (rec === null) return null;
+      return {
+        record: rec.record,
+        fn: () => {
+          const fn = rec.fn();
+          if (fn !== null) {
+            this.reusedFnSnapshots.set(fn, {
+              body: fn.body,
+              localsLen: fn.locals.length,
+              tier: fn.tier,
+            });
+          }
+          return fn;
+        },
+      };
+    };
     const genericSourceOf = (info: GenericFnInfo): ts.Node => info.bindingDecl ?? info.decl;
     const genericOwnersOf = (info: GenericFnInfo): readonly ts.Node[] =>
       info.member?.cls.decl != null ? [info.member.cls.decl] : [];
@@ -22280,7 +22581,9 @@ export class Lowerer {
       }
       if (reuse === null) return null;
       const declFile = ts.getSourceFileOfNode(info.decl).fileName;
-      return reuse.candidate(name, declFile, genericSourceOf(info), genericOwnersOf(info));
+      return trackReused(
+        reuse.candidate(name, declFile, genericSourceOf(info), genericOwnersOf(info)),
+      );
     };
     const storedGenericClassMember = (
       name: string,
@@ -22303,7 +22606,7 @@ export class Lowerer {
       for (let cur: ClassInfo | null = info; cur !== null; cur = cur.base) {
         if (cur.decl !== null) owners.push(cur.decl);
       }
-      return reuse.candidate(name, declFile, source, owners, extraDecls);
+      return trackReused(reuse.candidate(name, declFile, source, owners, extraDecls));
     };
     const recorded =
       journalMode() === "serial" ||
@@ -22359,7 +22662,7 @@ export class Lowerer {
       if (reuse === null) return null;
       const file = fileOfUnit(name);
       if (file === null) return null;
-      return reuse.candidate(name, file, unit.source ?? null, unit.owners ?? []);
+      return trackReused(reuse.candidate(name, file, unit.source ?? null, unit.owners ?? []));
     };
     const captureRecord = (name: string, record: UnitRecord | null): void => {
       if (record === null || this.recordSink === null) return;
@@ -22387,10 +22690,10 @@ export class Lowerer {
                 ? false
                 : ensureFilesScanned([ts.getSourceFileOfNode(source)]);
             },
-            note: (name, record, applied, files) => {
+            note: (name, record, applied, files, fnDigest) => {
               captureRecord(name, record);
               const file = fileOfUnit(name);
-              if (file !== null) reuse.note(name, file, record, applied, files);
+              if (file !== null) reuse.note(name, file, record, applied, files, fnDigest ?? null);
               else reuse.noteUnfiled(name, applied);
             },
           };
@@ -22414,24 +22717,25 @@ export class Lowerer {
         };
       }
       if (reuse === null) return null;
-      return reuse.candidate(initName, sf.fileName, sf, []);
+      return trackReused(reuse.candidate(initName, sf.fileName, sf, []));
     };
     const initCandidates: (StoredRecord | null)[] = parts.map((fp) =>
       host !== null && recorded !== null
         ? storedInitFor(fp.sf, this.initNameOf.get(fp.sf)!)
         : null,
     );
-    // Ensure every file that will lower (or may miss unit-reuse) has its per-file
-    // scans maps populated BEFORE root-wave begins.
+    // Ensure only files whose `%init.<n>` will actually lower have their
+    // per-file scan maps populated BEFORE root-wave begins; actual misses in
+    // root-wave, drainUnits, clsWaveToLower, instWaveToLower, and emitSpecQueue
+    // call `ensureFilesScanned` on demand right before lowering.
     if (scannedFiles !== null) {
       if (reuse === null || !reuse.hasPreviousProgram() || reuse.hasGlobalChangedNames()) {
         ensureFilesScanned(parts.map((fp) => fp.sf));
       } else {
-        const potentialMisses = reuse.filesWithPotentialMisses();
         const needScan: ts.SourceFile[] = [];
         for (let index = 0; index < parts.length; index++) {
           const sf = parts[index]!.sf;
-          if (initCandidates[index] === null || potentialMisses.has(sf.fileName)) {
+          if (initCandidates[index] === null) {
             needScan.push(sf);
           }
         }
@@ -22635,7 +22939,7 @@ export class Lowerer {
           }
           captureRecord(initName, rec);
           if (reuse !== null && reuse.records) {
-            reuse.note(initName, fp.sf.fileName, rec, false, unit.files);
+            reuse.note(initName, fp.sf.fileName, rec, false, unit.files, unit.fnDigest);
           }
         }
       } else {
@@ -22801,7 +23105,7 @@ export class Lowerer {
     };
     for (;;) {
       this.settleStreamRequest();
-      drainInstances();
+      this.timedPass("drainInstances", () => drainInstances());
       const declared = unitsInOrder();
       const initLen = initFunctions.length;
       const instLen = instanceFunctions.length;
@@ -22814,10 +23118,12 @@ export class Lowerer {
         ...liftedSorted(),
         ...implicitSorted(),
       ];
-      const initializerChanged = this.deferredModuleInitializers.process(
-        this,
-        allFunctions,
-        (fn) => classDispatch.sites.forget(fn),
+      const deferredInits = this.deferredModuleInitializers;
+      const initializerChanged = this.timedPass("deferredInit", () =>
+        deferredInits.process(this, allFunctions, (fn) => {
+          classDispatch.sites.forget(fn);
+          this.mutatedReusedFns.add(fn);
+        }),
       );
       if (
         initializerChanged &&
@@ -22842,6 +23148,7 @@ export class Lowerer {
       const identityChanged = settleClassIdentityHelpers(this, (fn) => {
         classDispatch.sites.forget(fn);
         this.deferredModuleInitializers?.forget(fn);
+        this.mutatedReusedFns.add(fn);
       });
       // Every signature adapter built so far is in liftedFns; a widening
       // adapter learns the views it must look through (function-views.ts).
@@ -22858,7 +23165,7 @@ export class Lowerer {
       this.restoreGenericInstanceOrder(instLowered);
       this.restoreGenericClassInstanceOrder(clsInstLowered);
     }
-    classDispatch.finalize(this);
+    this.timedPass("classDispatchFinalize", () => classDispatch.finalize(this));
     // A library's exported values reach callers this compilation cannot see,
     // so their inits keep every conversion a dynamic caller may run; only an
     // executable, which contains the whole program, proves the unused ones
@@ -22873,17 +23180,19 @@ export class Lowerer {
     functionViews.process(this);
     // Share ONE FunctionCensus across `functionViews.finish` and `finishModule`,
     // forgetting any function bodies mutated in place in between.
-    const census = new FunctionCensus();
-    functionViews.finish(
-      this,
-      [
-        ...unitsInOrder(),
-        ...initFunctions,
-        ...instanceFunctions,
-        ...this.liftedFns,
-        ...this.implicitFns,
-      ],
-      census,
+    const census = new FunctionCensus((fn) => this.mutatedReusedFns.add(fn));
+    this.timedPass("functionViewsFinish", () =>
+      functionViews.finish(
+        this,
+        [
+          ...unitsInOrder(),
+          ...initFunctions,
+          ...instanceFunctions,
+          ...this.liftedFns,
+          ...this.implicitFns,
+        ],
+        census,
+      ),
     );
     if (this.coverageReached) {
       // A report without the remainder pass: no later pass counts and
@@ -22961,8 +23270,22 @@ export class Lowerer {
             continue;
           }
           const nowText = fileTextDigests.get(fp.sf.fileName) ?? prevEntry.textDigest;
+          const nowWp = scopedWholeProgramByPath?.get(fp.sf.fileName) ?? prevEntry.wholeProgramFacts;
+          const nowCollect =
+            collectCaptureByPath !== null && dirtyFileSet.has(fp.sf.fileName)
+              ? (collectCaptureByPath.get(fp.sf.fileName) ?? prevEntry.collect)
+              : prevEntry.collect;
           updatedFiles.push(
-            nowText === prevEntry.textDigest ? prevEntry : { ...prevEntry, textDigest: nowText },
+            nowText === prevEntry.textDigest &&
+              nowWp === prevEntry.wholeProgramFacts &&
+              nowCollect === prevEntry.collect
+              ? prevEntry
+              : {
+                  ...prevEntry,
+                  textDigest: nowText,
+                  wholeProgramFacts: nowWp,
+                  collect: nowCollect,
+                },
           );
         }
         const updatedSnap: FrontFactsSnapshot = {
@@ -23041,12 +23364,17 @@ export class Lowerer {
     if (this.regexGroupResults) for (const fn of functions) foldRegexSpanReads(this, fn);
     // The worklist can leave a virtual site with a single implementation.
     // Devirtualize after construction/override reachability has settled.
-    const bodies = devirtualizeVirtualCalls(this, functions, {
-      reachable,
-      instantiated,
-      library: extraRoots !== undefined,
-      files: parts.map((fp) => fp.sf),
-    });
+    const bodies = devirtualizeVirtualCalls(
+      this,
+      functions,
+      {
+        reachable,
+        instantiated,
+        library: extraRoots !== undefined,
+        files: parts.map((fp) => fp.sf),
+      },
+      census,
+    );
     this.reachableForArtifacts = reachable;
     if (unitsObserveEnabled()) {
       // The observation resolves each demanded instance's owner (a closure
@@ -23695,12 +24023,15 @@ export class Lowerer {
     below(info);
   }
 
-  moduleArtifacts(functions: IrFunction[]): {
+  moduleArtifacts(
+    functions: IrFunction[],
+    census?: FunctionCensus,
+  ): {
     classes: IrClassDef[];
     records: IrRecordShape[];
     unions: IrUnionDef[];
   } {
-    return moduleArtifacts(this, functions);
+    return moduleArtifacts(this, functions, census);
   }
 
   /* ── diagnostics plumbing ─────────────────────────────────────────── */

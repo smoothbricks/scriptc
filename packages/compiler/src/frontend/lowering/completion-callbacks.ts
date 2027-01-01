@@ -8,10 +8,11 @@
  * argument is bound to the active context at the call: als.bindCallback
  * for typed closures, als.bindCallbackDyn for dyn functions. Other
  * programs are left unchanged. */
-import { BOOL, type IrExpr, type IrModule, type IrStmt } from "../../ir/ir.js";
+import { BOOL, type IrExpr, type IrFunction, type IrModule, type IrStmt } from "../../ir/ir.js";
 import type { IrLibFn } from "../../ir/builtin-signatures.js";
 import { mapExprChildren, mapStmtChildren } from "../../ir/traverse.js";
 import { moduleUsesAsyncContext } from "../../ir/runtime-features.js";
+import type { FunctionCensus } from "./function-census.js";
 
 /** The argument that is the completion callback: its index (several, for
  * a call whose callback sits in one of two positions); "last" for calls
@@ -177,9 +178,29 @@ function bindCall(e: IrExpr): IrExpr {
 
 /** Binds the completion callbacks of `mod` when its scheduling carries
  * AsyncLocalStorage contexts. */
-export function bindCompletionCallbacks(mod: IrModule): void {
-  if (!moduleUsesAsyncContext(mod)) return;
+export function bindCompletionCallbacks(mod: IrModule, census?: FunctionCensus): void {
+  if (census !== undefined) {
+    let candidates: IrFunction[] | null = null;
+    for (let i = 0; i < mod.functions.length; i++) {
+      const fn = mod.functions[i]!;
+      if (
+        census.hasLibFnPrefix(fn, "als.") ||
+        census.hasLibFnPrefix(fn, "ar.") ||
+        census.hasLibFnPrefix(fn, "dc.") ||
+        census.hasLibFnPrefix(fn, "test.")
+      ) {
+        if (candidates === null) candidates = [];
+        candidates.push(fn);
+      }
+    }
+    if (candidates === null || !moduleUsesAsyncContext({ ...mod, functions: candidates })) return;
+  } else if (!moduleUsesAsyncContext(mod)) {
+    return;
+  }
   const rewriteExpr = (e: IrExpr): IrExpr => bindCall(mapExprChildren(e, rewriteExpr, rewriteStmt));
   const rewriteStmt = (s: IrStmt): IrStmt => mapStmtChildren(s, rewriteExpr, rewriteStmt);
-  for (const fn of mod.functions) fn.body = fn.body.map(rewriteStmt);
+  for (const fn of mod.functions) {
+    if (census !== undefined && !census.hasAnyLibFnKey(fn, COMPLETION_CALLBACKS)) continue;
+    fn.body = fn.body.map(rewriteStmt);
+  }
 }

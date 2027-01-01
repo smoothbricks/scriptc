@@ -122,6 +122,7 @@ function holdsAbsentState(e: IrExpr): boolean {
 export function freezableTypes(
   lowerer: Lowerer,
   functions: IrFunction[],
+  census?: FunctionCensus,
 ): { shapes: Set<string>; arrays: Set<string> } {
   const shapes = new Set<string>();
   const arrays = new Set<string>();
@@ -135,7 +136,16 @@ export function freezableTypes(
     else if (!list.includes(to)) list.push(to);
   };
   let freezesUntyped = false;
-  for (const fn of functions)
+  for (const fn of functions) {
+    if (
+      census !== undefined &&
+      !census.hasExpr(fn, "dynCheck") &&
+      !census.hasExpr(fn, "dynFrom") &&
+      !census.hasLibFn(fn, "record.freeze") &&
+      !census.hasLibFn(fn, "array.freeze") &&
+      !census.hasLibFn(fn, "dyn.freeze")
+    )
+      continue;
     everyStmtList(fn.body, {
       expr: (e) => {
         if (
@@ -161,6 +171,7 @@ export function freezableTypes(
       },
       stmt: () => true,
     });
+  }
   // The other type of a partial assertion whose one type is freezable.
   const withPeers = (): { shapes: Set<string>; arrays: Set<string> } => {
     if (partialPeers.size === 0) return { shapes, arrays };
@@ -252,7 +263,11 @@ export function freezableTypes(
  * frozen instance throws Node's TypeError in strict-mode code and leaves the
  * field unchanged in sloppy-mode code. A field initializer (a define) runs
  * before the instance can be frozen. */
-function guardArrayClassFieldWrites(lowerer: Lowerer, functions: IrFunction[]): void {
+function guardArrayClassFieldWrites(
+  lowerer: Lowerer,
+  functions: IrFunction[],
+  census?: FunctionCensus,
+): void {
   const arrayTypes = new Map<string, IrType>();
   for (const info of lowerer.classes.values()) {
     const elem = info.extendsArray?.elem;
@@ -261,6 +276,7 @@ function guardArrayClassFieldWrites(lowerer: Lowerer, functions: IrFunction[]): 
     if (lowerer.freezableArrays.has(typeKey(arrayType))) arrayTypes.set(info.def.name, arrayType);
   }
   if (arrayTypes.size === 0) return;
+  const arrayClassNames = new Set(arrayTypes.keys());
   // The guarded stores this pass builds, which the walk then visits as
   // children. A store CLASS_ATTRIBUTES guarding already checked
   // (attributesChecked) is still guarded here: that word answers
@@ -268,6 +284,11 @@ function guardArrayClassFieldWrites(lowerer: Lowerer, functions: IrFunction[]): 
   // Object.freeze of an Array subclass instance sets the array's bit.
   const guardedStores = new Set<IrStmt>();
   for (const fn of functions) {
+    if (
+      census !== undefined &&
+      (!census.hasStmt(fn, "fieldSet") || !census.hasAnyFieldClass(fn, arrayClassNames))
+    )
+      continue;
     const local = (type: IrType, loc: SrcLoc): Extract<IrExpr, { kind: "varRef" }> => {
       const id = `%frozenFieldWrite.${fn.locals.length}`;
       fn.locals.push({ id, name: id, type, mutable: false });
@@ -381,13 +402,13 @@ export function guardFrozenWrites(
     )
   )
     return;
-  const { shapes: freezable, arrays } = freezableTypes(lowerer, functions);
+  const { shapes: freezable, arrays } = freezableTypes(lowerer, functions, census);
   for (const id of freezable) {
     const shape = lowerer.shapes.get(id);
     if (shape) shape.freezable = true;
   }
   for (const key of arrays) lowerer.freezableArrays.add(key);
-  guardArrayClassFieldWrites(lowerer, functions);
+  guardArrayClassFieldWrites(lowerer, functions, census);
   if (freezable.size === 0) return;
   const lifted = lowerer.liftedFns.length;
   for (const fn of functions) {
@@ -577,10 +598,20 @@ export function sloppyDynamicWrites(
 
 /** The `arraySet` statements of sloppy-mode code (IrModule.sloppyArrayWrites):
  * a write to a frozen array is ignored there, where strict code throws. */
-export function sloppyArrayWrites(lowerer: Lowerer, functions: readonly IrFunction[]): string[] {
+export function sloppyArrayWrites(
+  lowerer: Lowerer,
+  functions: readonly IrFunction[],
+  census?: FunctionCensus,
+): string[] {
   const keys = new Set<string>();
   const strictness = new Map<string, boolean>();
   for (const fn of functions) {
+    if (
+      census !== undefined &&
+      !census.hasStmt(fn, "arraySet") &&
+      !census.hasStmt(fn, "arraySetLength")
+    )
+      continue;
     everyStmtList(fn.body, {
       stmt: (s) => {
         if (s.kind !== "arraySet" && s.kind !== "arraySetLength") return true;

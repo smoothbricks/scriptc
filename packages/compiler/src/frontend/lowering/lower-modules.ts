@@ -30,6 +30,20 @@ import { isVoidLiteralCast, isVoidOfLiteral } from "../js-void-initializers.js";
 import { collectRebindableFunctions, isRebindableFunction } from "./rebindable-functions.js";
 import { collectRebindableRequireDecls, isRebindableRequireDecl } from "./rebindable-requires.js";
 import { bindingSource } from "../binding-source.js";
+import type { FunctionCensus } from "./function-census.js";
+import {
+  captureFileClasses,
+  captureFileFns,
+  captureFileGlobals,
+  prefetchReplayCollectSymbols,
+  replayFileClasses,
+  replayFileFns,
+  replayFileGlobals,
+  type CachedFileClasses,
+  type CachedFileFns,
+  type CachedFileGlobals,
+  type CollectCacheOptions,
+} from "./collect-cache.js";
 import type { Lowerer } from "./lowerer.js";
 import { sharedModulePlans, sharedModuleRegistrations } from "./lower-shared-modules.js";
 import { dirname as dirnamePath, resolve as resolvePath } from "node:path";
@@ -635,7 +649,11 @@ export function appendDynamicImportModules(
  * cross-module references resolve without extra handling. Runs in both passes —
  * signatures are cheap and calls resolve against them; only BODY lowering
  * is reachability-gated. */
-export function collectProgram(lowerer: Lowerer, parts: FileParts[]): void {
+export function collectProgram(
+  lowerer: Lowerer,
+  parts: FileParts[],
+  collectCache?: CollectCacheOptions,
+): void {
   // A new collection may register more globals than the last; alias answers
   // memoized against the old set are stale until it finishes.
   lowerer.globalsCollected = false;
@@ -683,6 +701,36 @@ export function collectProgram(lowerer: Lowerer, parts: FileParts[]): void {
   // Enums some code uses as a value: their object's globals register with
   // the others below, and a static field holding one keeps its storage.
   collectEnumObjects(lowerer, parts);
+
+  const replayByPath =
+    collectCache?.replayByPath !== undefined &&
+    collectCache.dirtyFileSet !== undefined &&
+    !lowerer.programHasJsFiles &&
+    !lowerer.remainder &&
+    computed.size === 0
+      ? collectCache.replayByPath
+      : null;
+  const dirtyFileSet = collectCache?.dirtyFileSet ?? null;
+  const captureOut =
+    collectCache?.captureOut !== undefined &&
+    !lowerer.programHasJsFiles &&
+    !lowerer.remainder &&
+    computed.size === 0
+      ? collectCache.captureOut
+      : null;
+  const captureFilter = collectCache?.captureFilter;
+  const shouldCapture = (path: string): boolean =>
+    captureOut !== null && (captureFilter === undefined || captureFilter.has(path));
+
+  const replayedFiles = new Set<string>();
+  const capturedClasses = new Map<string, CachedFileClasses | null>();
+  const capturedFns = new Map<string, CachedFileFns | null>();
+  const capturedGlobals = new Map<string, CachedFileGlobals | null>();
+
+  if (replayByPath !== null && dirtyFileSet !== null) {
+    prefetchReplayCollectSymbols(lowerer, parts, replayByPath, dirtyFileSet);
+  }
+
   lowerer.collecting = true;
   try {
     if (lowerer.programHasJsFiles) {
@@ -695,9 +743,44 @@ export function collectProgram(lowerer: Lowerer, parts: FileParts[]): void {
         parts.map((part) => part.sf),
       );
     }
-    for (const fp of parts)
-      for (const decl of fp.classDecls) if (!computed.has(decl)) lowerer.collectClassShape(decl);
-    for (const fp of parts) for (const decl of fp.fnDecls) lowerer.collectSignature(decl);
+    for (const fp of parts) {
+      const path = fp.sf.fileName;
+      const cached =
+        replayByPath !== null && dirtyFileSet !== null && !dirtyFileSet.has(path)
+          ? replayByPath.get(path)?.classes ?? null
+          : null;
+      if (cached !== null && replayFileClasses(lowerer, fp, cached)) {
+        replayedFiles.add(path);
+        continue;
+      }
+      const runClasses = (): void => {
+        for (const decl of fp.classDecls) if (!computed.has(decl)) lowerer.collectClassShape(decl);
+      };
+      if (shouldCapture(path)) {
+        capturedClasses.set(path, captureFileClasses(lowerer, fp, runClasses));
+      } else {
+        runClasses();
+      }
+    }
+    for (const fp of parts) {
+      const path = fp.sf.fileName;
+      const cached =
+        replayByPath !== null && dirtyFileSet !== null && !dirtyFileSet.has(path)
+          ? replayByPath.get(path)?.fns ?? null
+          : null;
+      if (cached !== null && replayFileFns(lowerer, fp, cached)) {
+        replayedFiles.add(path);
+        continue;
+      }
+      const runFns = (): void => {
+        for (const decl of fp.fnDecls) lowerer.collectSignature(decl);
+      };
+      if (shouldCapture(path)) {
+        capturedFns.set(path, captureFileFns(lowerer, fp, runFns));
+      } else {
+        runFns();
+      }
+    }
   } finally {
     lowerer.collecting = false;
   }
@@ -716,11 +799,39 @@ export function collectProgram(lowerer: Lowerer, parts: FileParts[]): void {
       lowerer.diagSink = null;
     }
   } else {
-    for (const fp of parts) lowerer.collectGlobals(fp.sf, fp.topStmts);
+    for (const fp of parts) {
+      const path = fp.sf.fileName;
+      const cached =
+        replayByPath !== null && dirtyFileSet !== null && !dirtyFileSet.has(path)
+          ? replayByPath.get(path)?.globals ?? null
+          : null;
+      if (cached !== null && replayFileGlobals(lowerer, fp, cached)) {
+        replayedFiles.add(path);
+        continue;
+      }
+      const runGlobals = (): void => lowerer.collectGlobals(fp.sf, fp.topStmts);
+      if (shouldCapture(path)) {
+        capturedGlobals.set(path, captureFileGlobals(lowerer, fp, runGlobals));
+      } else {
+        runGlobals();
+      }
+    }
     lowerer.collectNpmImports(parts);
     lowerer.collectJsonImports(parts);
     collectJsonRequires(lowerer, parts);
   }
+  if (captureOut !== null) {
+    for (const fp of parts) {
+      const path = fp.sf.fileName;
+      if (!shouldCapture(path)) continue;
+      captureOut.set(path, {
+        classes: capturedClasses.get(path) ?? null,
+        fns: capturedFns.get(path) ?? null,
+        globals: capturedGlobals.get(path) ?? null,
+      });
+    }
+  }
+  collectCache?.onStats?.(replayedFiles.size);
   // Every module's globals exist now, so a conditional whole export can name
   // the table globals its writes have to forward to, and namespace snapshots
   // can name the export member globals they copy.
@@ -1351,6 +1462,7 @@ export function collectJsonImports(lowerer: Lowerer, parts: FileParts[]): void {
 export function moduleArtifacts(
   lowerer: Lowerer,
   functions: IrFunction[],
+  census?: FunctionCensus,
 ): {
   classes: IrClassDef[];
   records: IrRecordShape[];
@@ -1566,7 +1678,31 @@ export function moduleArtifacts(
       visitType(fn.generator.nextT);
       visitType(fn.generator.resultType);
     }
-    everyStmtList(fn.body, visitor);
+    if (census !== undefined) {
+      const facts = census.of(fn);
+      for (const name of facts.artifactClasses) visitClass(name);
+      for (const id of facts.artifactShapes) visitShape(id);
+      for (const id of facts.artifactUnions) visitUnion(id);
+      for (const name of facts.instanceOfTargets) instanceOfTargets.add(name);
+      for (const name of facts.valueInstanceOfClasses) {
+        let root = lowerer.classes.get(name);
+        if (!root) continue;
+        while (root.base) root = root.base;
+        valueInstanceOfRoots.add(root.def.name);
+      }
+      const dynFromTypes = facts.dynFromValueTypes;
+      if (dynFromTypes !== null) {
+        for (let i = 0; i < dynFromTypes.length; i++) {
+          if (boxedChild(dynFromTypes[i]!)) {
+            visitClass("%Readable");
+            visitClass("%Writable");
+            break;
+          }
+        }
+      }
+    } else {
+      everyStmtList(fn.body, visitor);
+    }
   }
   for (const global of lowerer.globalsList) visitType(global.type);
   // The builtin error classes ride EVERY module: the runtime's own throws

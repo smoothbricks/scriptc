@@ -24,7 +24,7 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { InternalCompilerError } from "../../errors.js";
-import { decodeFunctionBinary, encodeFunctionStrings } from "../../ir/codec.js";
+import { decodeFunctionBinary, encodeFunctionStrings, functionDigest } from "../../ir/codec.js";
 import type { IrFunction } from "../../ir/ir.js";
 import { deserializeFunction, encodeFunction } from "../../ir/serialize.js";
 import { markFunctionUnshared } from "../../ir/unshare.js";
@@ -477,6 +477,7 @@ export interface WaveReuse {
     record: UnitRecord | null,
     applied: boolean,
     files: readonly string[] | null,
+    fnDigest?: string | null,
   ): void;
 }
 
@@ -495,6 +496,9 @@ export interface RecordedUnit {
   /** The files the fields named `file` in the record's function hold, when
    * the function is binary. */
   readonly files: readonly string[] | null;
+  /** Pre-computed content digest of `fn` when recorded, for pre-seeding
+   * `functionDigestCached` on unit-reuse hits. */
+  readonly fnDigest: string | null;
 }
 
 /** Per-wave cache of non-null `table.digest(key, size)` answers across
@@ -652,7 +656,7 @@ export function recordUnit(
       }
       for (let s = 0; s < sizeChanged.length; s++) contents[sizeChanged[s]!]?.extend();
     }
-    return { record: null, reasons, fn, before, lowerMs, files: null };
+    return { record: null, reasons, fn, before, lowerMs, files: null, fnDigest: null };
   }
   const encoded = fn === null ? null : encodeRecordFunction(fn);
   if (fn !== null && encoded === null) reasons.push("encoding");
@@ -715,7 +719,9 @@ export function recordUnit(
       }
       if (read.length > 0) reads[table.name] = read;
     }
-  if (reasons.length > 0) return { record: null, reasons, fn, before, lowerMs, files: null };
+  if (reasons.length > 0)
+    return { record: null, reasons, fn, before, lowerMs, files: null, fnDigest: null };
+  const fnDigest = fn === null || encoded === null ? null : functionDigest(fn);
   return {
     record: { name, fn: encoded?.fn ?? null, poisoned, events, tables: added, reads },
     reasons,
@@ -723,6 +729,7 @@ export function recordUnit(
     before,
     lowerMs,
     files: encoded?.files ?? null,
+    fnDigest,
   };
 }
 
@@ -831,7 +838,7 @@ export function lowerWaveRecorded(
       }
     }
     if (stored !== null && reuse!.verify) reuse!.check(name, stored, pending, unit);
-    reuse?.note(name, record, false, unit.files);
+    reuse?.note(name, record, false, unit.files, unit.fnDigest);
   }
   if (held === null) contents.check();
 }

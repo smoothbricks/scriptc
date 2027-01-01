@@ -1,0 +1,1840 @@
+/* Per-file `collectProgram` cache persisted inside `front-facts-v4`.
+ *
+ * On warm incremental builds (e.g. a 1-file body edit in a 749-file TS
+ * project), `collectProgram` and its pre-collection type prefetches walk every
+ * class, function, and module global of all 749 files even though 748 files
+ * are unchanged and their declaration surfaces are identical.
+ *
+ * This module captures and replays the three main per-file collection outputs
+ * (classes, function signatures, and module globals, together with the exact
+ * shapes and unions each file interned in order) for non-JS TypeScript files:
+ *
+ * - Fail-closed per file & per section: any file with exotic constructs
+ *   (computed heritage, deferred diagnostics, generic class families,
+ *   decorators, static blocks, symbol-keyed members, mixins, expandos,
+ *   recursive shape revisions, enum objects, etc.) stores `null` for that
+ *   section and falls back to running the real collector for that file.
+ * - Zero resident RSS: all cached data lives inside the on-disk
+ *   `front-facts-v4` snapshot; no module-level Maps/Sets/WeakMaps are retained.
+ * - Batched symbol resolution: unchanged replayed files resolve all their
+ *   declaration symbols in ONE `checker.prefetchSymbolNodesExact` call instead
+ *   of thousands of per-node `getSymbolAtLocation` / `getTypeAtLocation` calls. */
+import * as ts from "../ts7/adapter.js";
+import { IrReader, IrWriter } from "../../ir/codec.js";
+import { decodeIrType, encodeIrType } from "../../ir/codec.generated.js";
+import type {
+  IrBindingSource,
+  IrClassDef,
+  IrGlobal,
+  IrRecordField,
+  IrRecordShape,
+  IrType,
+  IrUnionDef,
+  IrUnionDiscriminant,
+  SrcLoc,
+} from "../../ir/ir.js";
+import { bindingSource } from "../binding-source.js";
+import type { FnSig, ParamMode, ParamShape } from "./call-signatures.js";
+import type { ClassInfo, ClassMethodSignature } from "./lower-classes.js";
+import {
+  declSymbolOf,
+  defaultExportSymbolOf,
+  type FileParts,
+} from "./lower-modules.js";
+import type { Lowerer } from "./lowerer.js";
+
+export interface CachedFnEntry {
+  readonly declIdx: number;
+  /** Non-null for ordinary `fnSigsBySymbol`; null for generic functions
+   * replayed via `collectGenericSignature`. */
+  readonly sig: FnSig | null;
+}
+
+export interface CachedFileFns {
+  readonly unions: readonly IrUnionDef[];
+  readonly shapes: readonly IrRecordShape[];
+  readonly entries: readonly CachedFnEntry[];
+}
+
+export interface CachedGlobalEntry {
+  readonly global: IrGlobal;
+  readonly locKind: "varIdent" | "varNameSpan" | "defaultExport";
+  readonly stmtIdx: number;
+  readonly declIdx: number;
+  readonly nameStart: number;
+  readonly nameEnd: number;
+  readonly uninitializedLexical: boolean;
+  readonly varEntryInit: boolean;
+  readonly receiverFreeBinding: boolean;
+  readonly receiverFreeRecordFields: string | null;
+}
+
+export interface CachedFileGlobals {
+  readonly unions: readonly IrUnionDef[];
+  readonly shapes: readonly IrRecordShape[];
+  readonly globals: readonly CachedGlobalEntry[];
+}
+
+export interface CachedClassFieldOrder {
+  readonly name: string;
+  readonly type: IrType;
+  readonly memberIdx: number;
+  readonly redeclared: boolean;
+  readonly deferredCreation: boolean;
+  readonly errorCause: boolean;
+}
+
+export interface CachedClassMethod {
+  readonly name: string;
+  readonly sig: ClassMethodSignature;
+}
+
+export interface CachedClassStaticField {
+  readonly name: string;
+  readonly type: IrType;
+  readonly memberIdx: number;
+  readonly globalId: string;
+  readonly readonly: boolean;
+  readonly runtimeOptional: boolean;
+  readonly widened: boolean;
+}
+
+export interface CachedClassStaticMethod {
+  readonly name: string;
+  readonly params: readonly ParamShape[];
+  readonly ret: IrType;
+  readonly memberIdx: number;
+}
+
+export interface CachedClassParamProp {
+  readonly name: string;
+  readonly type: IrType;
+  readonly paramIdx: number;
+}
+
+export interface CachedClassReturnAdapter {
+  readonly name: string;
+  readonly params: readonly ParamShape[];
+  readonly ret: IrType;
+  readonly async: boolean;
+}
+
+export interface CachedClassEntry {
+  readonly declIdx: number;
+  readonly def: IrClassDef;
+  readonly baseName: string | null;
+  readonly fields: readonly (readonly [string, IrType])[];
+  readonly erasedFields: readonly string[];
+  readonly deferredInitFields: readonly string[];
+  readonly constructionEscapes: boolean;
+  readonly fieldOrder: readonly CachedClassFieldOrder[];
+  readonly methods: readonly CachedClassMethod[];
+  readonly ctorParams: readonly ParamShape[];
+  readonly paramProps: readonly CachedClassParamProp[];
+  readonly throwingSetters: readonly string[];
+  readonly staticFields: readonly CachedClassStaticField[];
+  readonly declaredStatics: readonly string[] | null;
+  readonly staticMethods: readonly CachedClassStaticMethod[];
+  readonly returnAdapters: readonly CachedClassReturnAdapter[];
+}
+
+export interface CachedFileClasses {
+  readonly unions: readonly IrUnionDef[];
+  readonly shapes: readonly IrRecordShape[];
+  readonly classes: readonly CachedClassEntry[];
+}
+
+export interface FrontFactsFileCollect {
+  readonly classes: CachedFileClasses | null;
+  readonly fns: CachedFileFns | null;
+  readonly globals: CachedFileGlobals | null;
+}
+
+export interface CollectCacheOptions {
+  /** Cached per-file collect snapshots from the previous build (keyed by fileName). */
+  readonly replayByPath?: ReadonlyMap<string, FrontFactsFileCollect> | undefined;
+  /** Files whose sources changed (must run real collection, never replay). */
+  readonly dirtyFileSet?: ReadonlySet<string> | undefined;
+  /** When provided, captures per-file collect entries for files that ran real collection. */
+  readonly captureOut?: Map<string, FrontFactsFileCollect> | undefined;
+  /** Set of files to capture (undefined = capture all files). */
+  readonly captureFilter?: ReadonlySet<string> | undefined;
+  /** Optional stats callback reporting how many files replayed at least one section. */
+  readonly onStats?: ((replayedFiles: number) => void) | undefined;
+}
+
+/* ── cloning helpers (prevent in-place scans mutations from aliasing snapshots) ── */
+
+function cloneParamShape(p: ParamShape): ParamShape {
+  return {
+    type: p.type,
+    mode: p.mode,
+    ...(p.bodyType !== undefined ? { bodyType: p.bodyType } : {}),
+    ...(p.entryNarrow !== undefined ? { entryNarrow: p.entryNarrow } : {}),
+    ...(p.slotType !== undefined ? { slotType: p.slotType } : {}),
+    ...(p.restTuple === true ? { restTuple: true as const } : {}),
+  };
+}
+
+function cloneParamShapes(params: readonly ParamShape[]): ParamShape[] {
+  const out: ParamShape[] = [];
+  for (let i = 0; i < params.length; i++) out.push(cloneParamShape(params[i]!));
+  return out;
+}
+
+function cloneFnSig(sig: FnSig): FnSig {
+  return {
+    name: sig.name,
+    params: cloneParamShapes(sig.params),
+    returnType: sig.returnType,
+    ...(sig.isAsync !== undefined ? { isAsync: sig.isAsync } : {}),
+    ...(sig.generator !== undefined ? { generator: { ...sig.generator } } : {}),
+  };
+}
+
+function cloneClassMethodSig(sig: ClassMethodSignature): ClassMethodSignature {
+  return {
+    params: cloneParamShapes(sig.params),
+    ret: sig.ret,
+    ...(sig.abstract === true ? { abstract: true as const } : {}),
+    ...(sig.async === true ? { async: true as const } : {}),
+    ...(sig.gen !== undefined ? { gen: { ...sig.gen } } : {}),
+  };
+}
+
+function cloneClassDef(def: IrClassDef): IrClassDef {
+  return {
+    name: def.name,
+    ...(def.jsName !== undefined ? { jsName: def.jsName } : {}),
+    ...(def.base !== undefined ? { base: def.base } : {}),
+    ...(def.ownStaticFields === true ? { ownStaticFields: true as const } : {}),
+    ...(def.jsLength !== undefined ? { jsLength: def.jsLength } : {}),
+    fields: def.fields.map((f) => ({ name: f.name, type: f.type })),
+    ...(def.methods !== undefined ? { methods: def.methods.slice() } : {}),
+    ...(def.prototypeNames !== undefined ? { prototypeNames: def.prototypeNames.slice() } : {}),
+    ...(def.abstract === true ? { abstract: true as const } : {}),
+    ...(def.abstractMethods !== undefined ? { abstractMethods: def.abstractMethods.slice() } : {}),
+    loc: { ...def.loc },
+    ...(def.tracksOwnFields !== undefined ? { tracksOwnFields: def.tracksOwnFields } : {}),
+    ...(def.errorNameAfter !== undefined ? { errorNameAfter: def.errorNameAfter } : {}),
+    ...(def.errorBagOrder !== undefined ? { errorBagOrder: def.errorBagOrder } : {}),
+  };
+}
+
+function cloneShape(s: IrRecordShape): IrRecordShape {
+  return {
+    id: s.id,
+    fields: s.fields.map((f) => (f.optional === true ? { name: f.name, type: f.type, optional: true as const } : { name: f.name, type: f.type })),
+    ...(s.tuple === true ? { tuple: true as const } : {}),
+    ...(s.indexValue !== undefined ? { indexValue: s.indexValue } : {}),
+    ...(s.declaredOrder !== undefined ? { declaredOrder: s.declaredOrder.slice() } : {}),
+    ...(s.accessorOrder !== undefined ? { accessorOrder: s.accessorOrder.slice() } : {}),
+  };
+}
+
+function cloneUnion(u: IrUnionDef): IrUnionDef {
+  return {
+    id: u.id,
+    arms: u.arms.slice(),
+    ...(u.discriminant !== undefined ? { discriminant: { ...u.discriminant } } : {}),
+  };
+}
+
+function cloneGlobal(g: IrGlobal): IrGlobal {
+  return {
+    id: g.id,
+    name: g.name,
+    type: g.type,
+    mutable: g.mutable,
+    ...(g.source !== undefined
+      ? { source: { loc: { ...g.source.loc }, scope: { ...g.source.scope } } }
+      : {}),
+    ...(g.tdz === true ? { tdz: true as const } : {}),
+  };
+}
+
+/* ── fail-closed cacheability checks & capture ───────────────────────────── */
+
+function paramShapesCacheable(params: readonly ParamShape[]): boolean {
+  for (let i = 0; i < params.length; i++) {
+    if (params[i]!.callDefault !== undefined) return false;
+  }
+  return true;
+}
+
+function classDefCacheable(def: IrClassDef): boolean {
+  return (
+    def.localCaptures === undefined &&
+    def.localBaseCapture === undefined &&
+    def.baseValueGlobal === undefined &&
+    def.prototypeDataHelper === undefined &&
+    def.instancePrototypeHelper === undefined &&
+    def.stringTagHelper === undefined &&
+    def.viewAccessors === undefined &&
+    def.symbolFields === undefined &&
+    def.runtime === undefined &&
+    def.arrayElem === undefined &&
+    def.arrayFields === undefined &&
+    def.arraySpecies === undefined &&
+    def.genericOf === undefined
+  );
+}
+
+function classInfoCacheable(info: ClassInfo): boolean {
+  return (
+    classDefCacheable(info.def) &&
+    info.expressionInitializationEmitted === undefined &&
+    info.runtimeStatics === undefined &&
+    info.hasInstanceHook === undefined &&
+    info.runtimeStaticCalls === undefined &&
+    info.runtimePrototypeMembers === undefined &&
+    info.localPrototypeData === undefined &&
+    info.prototypeMethodValues === undefined &&
+    info.prototypeReflectionReady === undefined &&
+    info.prototypeReflectedFlag === undefined &&
+    info.prototypeObservedMethodsReady === undefined &&
+    info.prototypeOriginals === undefined &&
+    info.prototypeReflectionRefusal === undefined &&
+    info.localClass === undefined &&
+    info.runtimeOptionalFields === undefined &&
+    info.installedMethods === undefined &&
+    info.installedMethodAttributes === undefined &&
+    info.methodEntryFences === undefined &&
+    info.refusedMembers === undefined &&
+    info.refusedStatics === undefined &&
+    info.genericMethods === undefined &&
+    info.genericStatics === undefined &&
+    info.builtinError === undefined &&
+    info.builtinEmitter === undefined &&
+    info.builtinStream === undefined &&
+    info.builtinEventTarget === undefined &&
+    info.extendsDate === undefined &&
+    info.extendsArray === undefined &&
+    info.lifetimeRegion === undefined &&
+    info.internTable === undefined &&
+    info.threadSlots === undefined &&
+    info.emitOverride === undefined &&
+    info.valueCtorParams === undefined &&
+    info.genericBase === undefined &&
+    info.callableBase === undefined &&
+    info.factoryBaseExpression === undefined &&
+    info.staticDataHelper === undefined &&
+    info.staticMethodValues === undefined &&
+    info.staticTableMethodValues === undefined &&
+    info.staticBlocks === undefined &&
+    info.symbolFields === undefined &&
+    info.symbolMethods === undefined &&
+    info.generic === undefined &&
+    info.genericInstance === undefined &&
+    info.mixinInstance === undefined &&
+    info.classDecorators === undefined &&
+    info.legacyMemberDecorations === undefined &&
+    info.legacyConstructorDecorations === undefined &&
+    info.decorationThrows === undefined
+  );
+}
+
+function findCtorInDecl(decl: ts.ClassDeclaration): ts.ConstructorDeclaration | null {
+  const members = decl.members.nodes;
+  for (let i = 0; i < members.length; i++) {
+    const m = members[i]!;
+    if (ts.isConstructorDeclaration(m) && m.body !== undefined) return m;
+  }
+  return null;
+}
+
+/** Captures per-file `classDecls` collection output right after running real
+ * `collectClassShape` for all `fp.classDecls`. Returns `null` (fail-closed)
+ * if any exotic construct or unexpected side effect occurred. */
+export function captureFileClasses(
+  lowerer: Lowerer,
+  fp: FileParts,
+  run: () => void,
+): CachedFileClasses | null {
+  const shapesBefore = lowerer.shapes.shapes.length;
+  const unionsBefore = lowerer.unions.unions.length;
+  const shapesRevBefore = lowerer.shapes.revision;
+  const unionsRevBefore = lowerer.unions.revision;
+  const classesBefore = lowerer.classes.size;
+  const globalsBefore = lowerer.globalsList.length;
+  const diagsBefore = lowerer.diags.length;
+  const deferredDiagsBefore = lowerer.deferredDiags.size;
+  const deferredCollectorsBefore = lowerer.deferredCollectors.size;
+  const fencesBefore = lowerer.runtimeFences.length;
+  const slotsBefore = lowerer.dynamicSlots.length;
+  const degradedBefore = lowerer.degradedTypes.size;
+  const failedBefore = lowerer.failedTypes.size;
+  const genericClassBefore = lowerer.genericClassByDecl.size;
+
+  run();
+
+  if (
+    lowerer.shapes.revision !== shapesRevBefore ||
+    lowerer.unions.revision !== unionsRevBefore ||
+    lowerer.diags.length !== diagsBefore ||
+    lowerer.deferredDiags.size !== deferredDiagsBefore ||
+    lowerer.deferredCollectors.size !== deferredCollectorsBefore ||
+    lowerer.runtimeFences.length !== fencesBefore ||
+    lowerer.dynamicSlots.length !== slotsBefore ||
+    lowerer.degradedTypes.size !== degradedBefore ||
+    lowerer.failedTypes.size !== failedBefore ||
+    lowerer.genericClassByDecl.size !== genericClassBefore
+  ) {
+    return null;
+  }
+  if (lowerer.classes.size - classesBefore !== fp.classDecls.length) return null;
+
+  let expectedStaticGlobals = 0;
+  const entries: CachedClassEntry[] = [];
+  for (let declIdx = 0; declIdx < fp.classDecls.length; declIdx++) {
+    const decl = fp.classDecls[declIdx]!;
+    const className = lowerer.classNamer(decl);
+    const info = lowerer.classes.get(className);
+    if (info === undefined || info.decl !== decl || !classInfoCacheable(info)) return null;
+    if (!paramShapesCacheable(info.ctorParams)) return null;
+    const expectedCtor = findCtorInDecl(decl);
+    if (info.ctor !== expectedCtor) return null;
+
+    // Map members by identity for O(1) index recovery
+    const memberIndex = new Map<ts.ClassElement, number>();
+    const declMembers = decl.members.nodes;
+    for (let mi = 0; mi < declMembers.length; mi++) memberIndex.set(declMembers[mi]!, mi);
+
+    // fieldOrder
+    const fieldOrder: CachedClassFieldOrder[] = [];
+    for (let i = 0; i < info.fieldOrder.length; i++) {
+      const fo = info.fieldOrder[i]!;
+      if (fo.undefinedInitializer !== undefined) return null;
+      let memberIdx = -1;
+      if (fo.initializer !== undefined) {
+        let matched = -1;
+        for (let mi = 0; mi < declMembers.length; mi++) {
+          const m = declMembers[mi]!;
+          if (ts.isPropertyDeclaration(m) && m.initializer === fo.initializer) {
+            matched = mi;
+            break;
+          }
+        }
+        if (matched < 0) return null;
+        memberIdx = matched;
+      }
+      fieldOrder.push({
+        name: fo.name,
+        type: fo.type,
+        memberIdx,
+        redeclared: fo.redeclared === true,
+        deferredCreation: fo.deferredCreation === true,
+        errorCause: fo.errorCause === true,
+      });
+    }
+
+    // methods
+    const methods: CachedClassMethod[] = [];
+    for (const [mName, mSig] of info.methods) {
+      if (!paramShapesCacheable(mSig.params)) return null;
+      methods.push({ name: mName, sig: cloneClassMethodSig(mSig) });
+    }
+
+    // paramProps
+    const paramProps: CachedClassParamProp[] = [];
+    if (info.paramProps !== undefined) {
+      if (info.ctor === null) return null;
+      const ctorParamsNodes = info.ctor.parameters.nodes;
+      for (let i = 0; i < info.paramProps.length; i++) {
+        const pp = info.paramProps[i]!;
+        let paramIdx = -1;
+        for (let pi = 0; pi < ctorParamsNodes.length; pi++) {
+          if (ctorParamsNodes[pi] === pp.param) {
+            paramIdx = pi;
+            break;
+          }
+        }
+        if (paramIdx < 0) return null;
+        paramProps.push({ name: pp.name, type: pp.type, paramIdx });
+      }
+    }
+
+    // staticFields
+    const staticFields: CachedClassStaticField[] = [];
+    for (let i = 0; i < info.staticFields.length; i++) {
+      const sf = info.staticFields[i]!;
+      const declNode = sf.declaration;
+      if (declNode === undefined) return null;
+      const memberIdx = memberIndex.get(declNode);
+      if (memberIdx === undefined || declNode.initializer !== sf.initializer) return null;
+      staticFields.push({
+        name: sf.name,
+        type: sf.type,
+        memberIdx,
+        globalId: sf.globalId,
+        readonly: sf.readonly,
+        runtimeOptional: sf.runtimeOptional === true,
+        widened: sf.widened === true,
+      });
+      expectedStaticGlobals++;
+    }
+
+    // staticMethods
+    const staticMethods: CachedClassStaticMethod[] = [];
+    if (info.staticMethods !== undefined) {
+      for (const [sName, sEntry] of info.staticMethods) {
+        if (sEntry.receiverInfo !== undefined || !paramShapesCacheable(sEntry.params)) return null;
+        const memberIdx = memberIndex.get(sEntry.member);
+        if (memberIdx === undefined) return null;
+        staticMethods.push({
+          name: sName,
+          params: cloneParamShapes(sEntry.params),
+          ret: sEntry.ret,
+          memberIdx,
+        });
+      }
+    }
+
+    // returnAdapters
+    const returnAdapters: CachedClassReturnAdapter[] = [];
+    if (info.returnAdapters !== undefined) {
+      for (const [rName, rEntry] of info.returnAdapters) {
+        if (!paramShapesCacheable(rEntry.params)) return null;
+        returnAdapters.push({
+          name: rName,
+          params: cloneParamShapes(rEntry.params),
+          ret: rEntry.ret,
+          async: rEntry.async,
+        });
+      }
+    }
+
+    const fields: [string, IrType][] = [];
+    for (const [fName, fType] of info.fields) fields.push([fName, fType]);
+
+    entries.push({
+      declIdx,
+      def: cloneClassDef(info.def),
+      baseName: info.base !== null ? info.base.def.name : null,
+      fields,
+      erasedFields: info.erasedFields !== undefined ? [...info.erasedFields] : [],
+      deferredInitFields: info.deferredInitFields !== undefined ? [...info.deferredInitFields] : [],
+      constructionEscapes: info.constructionEscapes === true,
+      fieldOrder,
+      methods,
+      ctorParams: cloneParamShapes(info.ctorParams),
+      paramProps,
+      throwingSetters: info.throwingSetters.slice(),
+      staticFields,
+      declaredStatics: info.declaredStatics !== undefined ? [...info.declaredStatics] : null,
+      staticMethods,
+      returnAdapters,
+    });
+  }
+
+  if (lowerer.globalsList.length - globalsBefore !== expectedStaticGlobals) return null;
+
+  const unions: IrUnionDef[] = [];
+  for (let i = unionsBefore; i < lowerer.unions.unions.length; i++) {
+    unions.push(cloneUnion(lowerer.unions.unions[i]!));
+  }
+  const shapes: IrRecordShape[] = [];
+  for (let i = shapesBefore; i < lowerer.shapes.shapes.length; i++) {
+    shapes.push(cloneShape(lowerer.shapes.shapes[i]!));
+  }
+  return { unions, shapes, classes: entries };
+}
+
+/** Captures per-file `fnDecls` collection output right after running real
+ * `collectSignature` for all `fp.fnDecls`. */
+export function captureFileFns(
+  lowerer: Lowerer,
+  fp: FileParts,
+  run: () => void,
+): CachedFileFns | null {
+  const shapesBefore = lowerer.shapes.shapes.length;
+  const unionsBefore = lowerer.unions.unions.length;
+  const shapesRevBefore = lowerer.shapes.revision;
+  const unionsRevBefore = lowerer.unions.revision;
+  const fnSigsBefore = lowerer.fnSigsBySymbol.size;
+  const genericFnsBefore = lowerer.genericFnsBySymbol.size;
+  const diagsBefore = lowerer.diags.length;
+  const deferredDiagsBefore = lowerer.deferredDiags.size;
+  const deferredCollectorsBefore = lowerer.deferredCollectors.size;
+  const mixinBefore = lowerer.mixinFnShapes.size;
+  const fencesBefore = lowerer.runtimeFences.length;
+  const slotsBefore = lowerer.dynamicSlots.length;
+  const degradedBefore = lowerer.degradedTypes.size;
+  const failedBefore = lowerer.failedTypes.size;
+  const overloadedBefore = lowerer.staticCallables.size;
+
+  run();
+
+  if (
+    lowerer.shapes.revision !== shapesRevBefore ||
+    lowerer.unions.revision !== unionsRevBefore ||
+    lowerer.diags.length !== diagsBefore ||
+    lowerer.deferredDiags.size !== deferredDiagsBefore ||
+    lowerer.deferredCollectors.size !== deferredCollectorsBefore ||
+    lowerer.mixinFnShapes.size !== mixinBefore ||
+    lowerer.runtimeFences.length !== fencesBefore ||
+    lowerer.dynamicSlots.length !== slotsBefore ||
+    lowerer.degradedTypes.size !== degradedBefore ||
+    lowerer.failedTypes.size !== failedBefore ||
+    lowerer.staticCallables.size !== overloadedBefore
+  ) {
+    return null;
+  }
+
+  let sigAdded = 0;
+  let genAdded = 0;
+  const entries: CachedFnEntry[] = [];
+  for (let declIdx = 0; declIdx < fp.fnDecls.length; declIdx++) {
+    const decl = fp.fnDecls[declIdx]!;
+    if (decl.body === undefined) continue;
+    const sym = declSymbolOf(lowerer, decl);
+    if (sym === undefined) return null;
+    const sig = lowerer.fnSigsBySymbol.get(sym);
+    if (sig !== undefined) {
+      if (!paramShapesCacheable(sig.params)) return null;
+      entries.push({ declIdx, sig: cloneFnSig(sig) });
+      sigAdded++;
+      continue;
+    }
+    const gen = lowerer.genericFnsBySymbol.get(sym);
+    if (gen !== undefined && decl.typeParameters?.nodes !== undefined && gen.implicitParams === undefined) {
+      entries.push({ declIdx, sig: null });
+      genAdded++;
+      continue;
+    }
+    return null;
+  }
+
+  if (
+    lowerer.fnSigsBySymbol.size - fnSigsBefore !== sigAdded ||
+    lowerer.genericFnsBySymbol.size - genericFnsBefore !== genAdded
+  ) {
+    return null;
+  }
+
+  const unions: IrUnionDef[] = [];
+  for (let i = unionsBefore; i < lowerer.unions.unions.length; i++) {
+    unions.push(cloneUnion(lowerer.unions.unions[i]!));
+  }
+  const shapes: IrRecordShape[] = [];
+  for (let i = shapesBefore; i < lowerer.shapes.shapes.length; i++) {
+    shapes.push(cloneShape(lowerer.shapes.shapes[i]!));
+  }
+  return { unions, shapes, entries };
+}
+
+/** Captures per-file `topStmts` collection output right after running real
+ * `collectGlobals(fp.sf, fp.topStmts)`. */
+export function captureFileGlobals(
+  lowerer: Lowerer,
+  fp: FileParts,
+  run: () => void,
+): CachedFileGlobals | null {
+  // Files with enum objects register enum globals directly; fall back cleanly.
+  for (let i = 0; i < fp.topStmts.length; i++) {
+    const stmt = fp.topStmts[i]!;
+    if (ts.isEnumDeclaration(stmt) && lowerer.enumObjectDecls.has(stmt)) return null;
+  }
+
+  const shapesBefore = lowerer.shapes.shapes.length;
+  const unionsBefore = lowerer.unions.unions.length;
+  const shapesRevBefore = lowerer.shapes.revision;
+  const unionsRevBefore = lowerer.unions.revision;
+  const globalsBefore = lowerer.globalsList.length;
+  const globalsBySymBefore = lowerer.globalsBySymbol.size;
+  const globalsByDeclBefore = lowerer.globalsByDeclNode.size;
+  const diagsBefore = lowerer.diags.length;
+  const deferredDiagsBefore = lowerer.deferredDiags.size;
+  const deferredCollectorsBefore = lowerer.deferredCollectors.size;
+  const fencesBefore = lowerer.runtimeFences.length;
+  const slotsBefore = lowerer.dynamicSlots.length;
+  const degradedBefore = lowerer.degradedTypes.size;
+  const failedBefore = lowerer.failedTypes.size;
+  const expandoBefore = lowerer.expandoMembers.size;
+  const overloadedBefore = lowerer.staticCallables.size;
+  const cjsPartialBefore = lowerer.cjsPartialRequireObjects.size;
+  const proxyBefore = lowerer.proxyTaintedSymbols.size;
+  const varInitsBefore = lowerer.varGlobalEntryInits.get(fp.sf)?.length ?? 0;
+  const uninitLexBefore = lowerer.uninitializedLexicalGlobals.size;
+  const rfBindingsBefore = lowerer.receiverFreeGlobalBindings.size;
+  const rfRecordFieldsBefore = lowerer.receiverFreeGlobalRecordFields.size;
+
+  run();
+
+  if (
+    lowerer.shapes.revision !== shapesRevBefore ||
+    lowerer.unions.revision !== unionsRevBefore ||
+    lowerer.globalsByDeclNode.size !== globalsByDeclBefore ||
+    lowerer.diags.length !== diagsBefore ||
+    lowerer.deferredDiags.size !== deferredDiagsBefore ||
+    lowerer.deferredCollectors.size !== deferredCollectorsBefore ||
+    lowerer.runtimeFences.length !== fencesBefore ||
+    lowerer.dynamicSlots.length !== slotsBefore ||
+    lowerer.degradedTypes.size !== degradedBefore ||
+    lowerer.failedTypes.size !== failedBefore ||
+    lowerer.expandoMembers.size !== expandoBefore ||
+    lowerer.staticCallables.size !== overloadedBefore ||
+    lowerer.cjsPartialRequireObjects.size !== cjsPartialBefore ||
+    lowerer.proxyTaintedSymbols.size !== proxyBefore
+  ) {
+    return null;
+  }
+
+  const addedGlobals = lowerer.globalsList.slice(globalsBefore);
+  if (lowerer.globalsBySymbol.size - globalsBySymBefore !== addedGlobals.length) return null;
+
+  // Map newly added globals -> their symbol by iterating only the tail of globalsBySymbol
+  const symByGlobal = new Map<IrGlobal, ts.Symbol>();
+  let symIdx = 0;
+  for (const [sym, g] of lowerer.globalsBySymbol) {
+    if (symIdx++ >= globalsBySymBefore) symByGlobal.set(g, sym);
+  }
+
+  // Index direct top-level `const|let|var <ident>` declarations in `fp.topStmts`
+  const directDeclPos = new Map<ts.Node, { stmtIdx: number; declIdx: number }>();
+  let defaultExportStmtIdx = -1;
+  for (let si = 0; si < fp.topStmts.length; si++) {
+    const stmt = fp.topStmts[si]!;
+    if (ts.isVariableStatement(stmt)) {
+      const decls = stmt.declarationList.declarations.nodes;
+      for (let di = 0; di < decls.length; di++) {
+        const d = decls[di]!;
+        if (ts.isIdentifier(d.name)) directDeclPos.set(d, { stmtIdx: si, declIdx: di });
+      }
+    } else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
+      defaultExportStmtIdx = si;
+    }
+  }
+
+  const varInitSet = new Set<IrGlobal>();
+  const varInits = lowerer.varGlobalEntryInits.get(fp.sf);
+  if (varInits !== undefined) {
+    for (let i = varInitsBefore; i < varInits.length; i++) varInitSet.add(varInits[i]!);
+  }
+
+  const addedIds = new Set<string>();
+  const entries: CachedGlobalEntry[] = [];
+  let matchedVarInits = 0;
+  let matchedUninitLex = 0;
+  let matchedRfBindings = 0;
+  let matchedRfRecordFields = 0;
+
+  for (let i = 0; i < addedGlobals.length; i++) {
+    const g = addedGlobals[i]!;
+    addedIds.add(g.id);
+    const sym = symByGlobal.get(g);
+    if (sym === undefined) return null;
+
+    let locKind: "varIdent" | "varNameSpan" | "defaultExport" | null = null;
+    let stmtIdx = -1;
+    let declIdx = -1;
+    let nameStart = 0;
+    let nameEnd = 0;
+
+    const vd = sym.valueDeclaration ?? sym.declarations[0];
+    const direct = vd !== undefined ? directDeclPos.get(vd) : undefined;
+    if (direct !== undefined) {
+      locKind = "varIdent";
+      stmtIdx = direct.stmtIdx;
+      declIdx = direct.declIdx;
+    } else if (
+      g.name === "default" &&
+      defaultExportStmtIdx >= 0 &&
+      defaultExportSymbolOf(lowerer, fp.sf) === sym
+    ) {
+      locKind = "defaultExport";
+      stmtIdx = defaultExportStmtIdx;
+    } else if (
+      vd !== undefined &&
+      ts.getSourceFileOfNode(vd) === fp.sf &&
+      (ts.isVariableDeclaration(vd) || ts.isBindingElement(vd)) &&
+      ts.isIdentifier(vd.name)
+    ) {
+      const start = vd.name.getStart(fp.sf);
+      const end = vd.name.getEnd();
+      const found = ts.nodeAtSpan(fp.sf, start, end);
+      if (
+        found !== undefined &&
+        ts.isIdentifier(found) &&
+        lowerer.checker.getSymbolAtLocation(found) === sym
+      ) {
+        locKind = "varNameSpan";
+        nameStart = start;
+        nameEnd = end;
+      }
+    }
+    if (locKind === null) return null;
+
+    const uninitializedLexical = lowerer.uninitializedLexicalGlobals.has(g.id);
+    if (uninitializedLexical) {
+      const entry = lowerer.uninitializedLexicalGlobals.get(g.id);
+      if (entry === undefined || entry.module !== fp.sf || entry.symbol !== sym) return null;
+      matchedUninitLex++;
+    }
+    const varEntryInit = varInitSet.has(g);
+    if (varEntryInit) matchedVarInits++;
+    const receiverFreeBinding = lowerer.receiverFreeGlobalBindings.has(g.id);
+    if (receiverFreeBinding) matchedRfBindings++;
+    const rfFields = lowerer.receiverFreeGlobalRecordFields.get(g.id) ?? null;
+    if (rfFields !== null) matchedRfRecordFields++;
+
+    entries.push({
+      global: cloneGlobal(g),
+      locKind,
+      stmtIdx,
+      declIdx,
+      nameStart,
+      nameEnd,
+      uninitializedLexical,
+      varEntryInit,
+      receiverFreeBinding,
+      receiverFreeRecordFields: rfFields,
+    });
+  }
+
+  // Ensure no extraneous side-table entries were added outside `addedGlobals`
+  if (
+    varInitSet.size !== matchedVarInits ||
+    lowerer.uninitializedLexicalGlobals.size - uninitLexBefore !== matchedUninitLex ||
+    lowerer.receiverFreeGlobalBindings.size - rfBindingsBefore !== matchedRfBindings ||
+    lowerer.receiverFreeGlobalRecordFields.size - rfRecordFieldsBefore !== matchedRfRecordFields
+  ) {
+    return null;
+  }
+
+  const unions: IrUnionDef[] = [];
+  for (let i = unionsBefore; i < lowerer.unions.unions.length; i++) {
+    unions.push(cloneUnion(lowerer.unions.unions[i]!));
+  }
+  const shapes: IrRecordShape[] = [];
+  for (let i = shapesBefore; i < lowerer.shapes.shapes.length; i++) {
+    shapes.push(cloneShape(lowerer.shapes.shapes[i]!));
+  }
+  return { unions, shapes, globals: entries };
+}
+
+/* ── batched symbol prefetch & replay ────────────────────────────────────── */
+
+/** Collects every declaration symbol AST node needed to replay all unchanged
+ * cacheable files, and fetches them in ONE `prefetchSymbolNodesExact` batch. */
+export function prefetchReplayCollectSymbols(
+  lowerer: Lowerer,
+  parts: readonly FileParts[],
+  replayByPath: ReadonlyMap<string, FrontFactsFileCollect>,
+  dirtyFileSet: ReadonlySet<string>,
+): void {
+  const nodes: ts.Node[] = [];
+  for (let pi = 0; pi < parts.length; pi++) {
+    const fp = parts[pi]!;
+    if (dirtyFileSet.has(fp.sf.fileName)) continue;
+    const cached = replayByPath.get(fp.sf.fileName);
+    if (cached === undefined) continue;
+
+    if (cached.classes !== null) {
+      const clsEntries = cached.classes.classes;
+      for (let i = 0; i < clsEntries.length; i++) {
+        const decl = fp.classDecls[clsEntries[i]!.declIdx];
+        if (decl === undefined) continue;
+        if (decl.name !== undefined) nodes.push(decl.name);
+        else nodes.push(fp.sf);
+      }
+    }
+
+    if (cached.fns !== null) {
+      const fnEntries = cached.fns.entries;
+      for (let i = 0; i < fnEntries.length; i++) {
+        const entry = fnEntries[i]!;
+        const decl = fp.fnDecls[entry.declIdx];
+        if (decl === undefined) continue;
+        if (decl.name !== undefined) nodes.push(decl.name);
+        else nodes.push(fp.sf);
+        if (entry.sig === null && decl.typeParameters !== undefined) {
+          const tps = decl.typeParameters.nodes;
+          for (let ti = 0; ti < tps.length; ti++) nodes.push(tps[ti]!.name);
+        }
+      }
+    }
+
+    if (cached.globals !== null) {
+      const gEntries = cached.globals.globals;
+      for (let i = 0; i < gEntries.length; i++) {
+        const entry = gEntries[i]!;
+        if (entry.locKind === "varIdent") {
+          const stmt = fp.topStmts[entry.stmtIdx];
+          if (stmt !== undefined && ts.isVariableStatement(stmt)) {
+            const decl = stmt.declarationList.declarations.nodes[entry.declIdx];
+            if (decl !== undefined && ts.isIdentifier(decl.name)) nodes.push(decl.name);
+          }
+        } else if (entry.locKind === "varNameSpan") {
+          const node = ts.nodeAtSpan(fp.sf, entry.nameStart, entry.nameEnd);
+          if (node !== undefined) nodes.push(node);
+        } else {
+          nodes.push(fp.sf);
+        }
+      }
+    }
+  }
+  if (nodes.length > 0) lowerer.checker.prefetchSymbolNodesExact(nodes);
+}
+
+function replayUnionsAndShapes(
+  lowerer: Lowerer,
+  unions: readonly IrUnionDef[],
+  shapes: readonly IrRecordShape[],
+): boolean {
+  for (let i = 0; i < unions.length; i++) {
+    const u = unions[i]!;
+    const id = lowerer.unions.intern(u.arms, u.discriminant);
+    if (id !== u.id) return false;
+  }
+  for (let i = 0; i < shapes.length; i++) {
+    if (!lowerer.shapes.replayExactShape(shapes[i]!)) return false;
+  }
+  return true;
+}
+
+/** Replays cached `classDecls` for an unchanged file. Returns `false` if any
+ * invariant disagrees (caller falls back to real `collectClassShape`). */
+export function replayFileClasses(
+  lowerer: Lowerer,
+  fp: FileParts,
+  cached: CachedFileClasses,
+): boolean {
+  const entries = cached.classes;
+  if (entries.length !== fp.classDecls.length) return false;
+  // Pre-validate every class entry before mutating lowerer tables.
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]!;
+    const decl = fp.classDecls[e.declIdx];
+    if (decl === undefined) return false;
+    if (lowerer.classes.has(e.def.name)) return false;
+    if (e.baseName !== null && !lowerer.classes.has(e.baseName)) return false;
+    if (e.paramProps.length > 0 && findCtorInDecl(decl) === null) return false;
+    const declMembers = decl.members.nodes;
+    for (let j = 0; j < e.fieldOrder.length; j++) {
+      const mIdx = e.fieldOrder[j]!.memberIdx;
+      if (mIdx >= 0) {
+        const m = declMembers[mIdx];
+        if (m === undefined || !ts.isPropertyDeclaration(m) || m.initializer === undefined)
+          return false;
+      }
+    }
+    for (let j = 0; j < e.staticFields.length; j++) {
+      const m = declMembers[e.staticFields[j]!.memberIdx];
+      if (m === undefined || !ts.isPropertyDeclaration(m) || m.initializer === undefined)
+        return false;
+    }
+    for (let j = 0; j < e.staticMethods.length; j++) {
+      const m = declMembers[e.staticMethods[j]!.memberIdx];
+      if (
+        m === undefined ||
+        (!ts.isMethodDeclaration(m) &&
+          !ts.isGetAccessorDeclaration(m) &&
+          !ts.isSetAccessorDeclaration(m))
+      )
+        return false;
+    }
+  }
+  if (!replayUnionsAndShapes(lowerer, cached.unions, cached.shapes)) return false;
+
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]!;
+    const decl = fp.classDecls[e.declIdx]!;
+    const declMembers = decl.members.nodes;
+    const ctor = findCtorInDecl(decl);
+    const base = e.baseName !== null ? (lowerer.classes.get(e.baseName) ?? null) : null;
+
+    const fields = new Map<string, IrType>();
+    for (let j = 0; j < e.fields.length; j++) {
+      const pair = e.fields[j]!;
+      fields.set(pair[0], pair[1]);
+    }
+
+    const fieldOrder: ClassInfo["fieldOrder"] = [];
+    for (let j = 0; j < e.fieldOrder.length; j++) {
+      const fo = e.fieldOrder[j]!;
+      const initializer =
+        fo.memberIdx >= 0
+          ? (declMembers[fo.memberIdx] as ts.PropertyDeclaration).initializer
+          : undefined;
+      fieldOrder.push({
+        name: fo.name,
+        type: fo.type,
+        initializer,
+        ...(fo.redeclared ? { redeclared: true as const } : {}),
+        ...(fo.deferredCreation ? { deferredCreation: true as const } : {}),
+        ...(fo.errorCause ? { errorCause: true as const } : {}),
+      });
+    }
+
+    const methods = new Map<string, ClassMethodSignature>();
+    for (let j = 0; j < e.methods.length; j++) {
+      const m = e.methods[j]!;
+      methods.set(m.name, cloneClassMethodSig(m.sig));
+    }
+
+    const staticFields: ClassInfo["staticFields"] = [];
+    for (let j = 0; j < e.staticFields.length; j++) {
+      const sf = e.staticFields[j]!;
+      const propDecl = declMembers[sf.memberIdx] as ts.PropertyDeclaration;
+      staticFields.push({
+        name: sf.name,
+        type: sf.type,
+        ...(sf.runtimeOptional ? { runtimeOptional: true as const } : {}),
+        ...(sf.widened ? { widened: true as const } : {}),
+        initializer: propDecl.initializer!,
+        globalId: sf.globalId,
+        readonly: sf.readonly,
+        declaration: propDecl,
+      });
+    }
+
+    let staticMethods: ClassInfo["staticMethods"];
+    if (e.staticMethods.length > 0) {
+      staticMethods = new Map();
+      for (let j = 0; j < e.staticMethods.length; j++) {
+        const sm = e.staticMethods[j]!;
+        const member = declMembers[sm.memberIdx] as
+          | ts.MethodDeclaration
+          | ts.GetAccessorDeclaration
+          | ts.SetAccessorDeclaration;
+        staticMethods.set(sm.name, {
+          params: cloneParamShapes(sm.params),
+          ret: sm.ret,
+          member,
+        });
+      }
+    }
+
+    let paramProps: ClassInfo["paramProps"];
+    if (e.paramProps.length > 0 && ctor !== null) {
+      paramProps = [];
+      for (let j = 0; j < e.paramProps.length; j++) {
+        const pp = e.paramProps[j]!;
+        const param = ctor.parameters.nodes[pp.paramIdx];
+        if (param === undefined) return false;
+        paramProps.push({ name: pp.name, type: pp.type, param });
+      }
+    }
+
+    let returnAdapters: ClassInfo["returnAdapters"];
+    if (e.returnAdapters.length > 0) {
+      returnAdapters = new Map();
+      for (let j = 0; j < e.returnAdapters.length; j++) {
+        const ra = e.returnAdapters[j]!;
+        returnAdapters.set(ra.name, {
+          params: cloneParamShapes(ra.params),
+          ret: ra.ret,
+          async: ra.async,
+        });
+      }
+    }
+
+    const def = cloneClassDef(e.def);
+    const info: ClassInfo = {
+      def,
+      fields,
+      ...(e.erasedFields.length > 0 ? { erasedFields: new Set(e.erasedFields) } : {}),
+      ...(e.deferredInitFields.length > 0
+        ? { deferredInitFields: new Set(e.deferredInitFields) }
+        : {}),
+      ...(e.constructionEscapes ? { constructionEscapes: true as const } : {}),
+      fieldOrder,
+      methods,
+      ...(returnAdapters !== undefined ? { returnAdapters } : {}),
+      decl,
+      ctor,
+      ...(paramProps !== undefined ? { paramProps } : {}),
+      ctorParams: cloneParamShapes(e.ctorParams),
+      base,
+      subclasses: [],
+      throwingSetters: e.throwingSetters.slice(),
+      staticFields,
+      ...(e.declaredStatics !== null ? { declaredStatics: new Set(e.declaredStatics) } : {}),
+      ...(staticMethods !== undefined ? { staticMethods } : {}),
+    };
+
+    if (base !== null) {
+      base.subclasses.push(info);
+      lowerer.subclassLinks++;
+    }
+    lowerer.classes.set(def.name, info);
+    const classSymbol = decl.name
+      ? lowerer.checker.getSymbolAtLocation(decl.name)
+      : declSymbolOf(lowerer, decl);
+    if (classSymbol !== undefined) lowerer.classBySymbol.set(classSymbol, info);
+    for (let j = 0; j < staticFields.length; j++) {
+      const sf = staticFields[j]!;
+      lowerer.globalsList.push({
+        id: sf.globalId,
+        name: `${def.jsName ?? def.name}.${sf.name}`,
+        type: sf.type,
+        mutable: !sf.readonly,
+      });
+    }
+  }
+  return true;
+}
+
+/** Replays cached `fnDecls` for an unchanged file. */
+export function replayFileFns(
+  lowerer: Lowerer,
+  fp: FileParts,
+  cached: CachedFileFns,
+): boolean {
+  const entries = cached.entries;
+  const resolved: { readonly decl: ts.FunctionDeclaration; readonly sym: ts.Symbol; readonly sig: FnSig | null }[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]!;
+    const decl = fp.fnDecls[e.declIdx];
+    if (decl === undefined || decl.body === undefined) return false;
+    const sym = declSymbolOf(lowerer, decl);
+    if (sym === undefined) return false;
+    if (e.sig === null && decl.typeParameters?.nodes === undefined) return false;
+    resolved.push({ decl, sym, sig: e.sig });
+  }
+  if (!replayUnionsAndShapes(lowerer, cached.unions, cached.shapes)) return false;
+
+  for (let i = 0; i < resolved.length; i++) {
+    const item = resolved[i]!;
+    if (item.sig !== null) {
+      lowerer.fnSigsBySymbol.set(item.sym, cloneFnSig(item.sig));
+    } else {
+      lowerer.collectGenericSignature(item.decl);
+    }
+  }
+  return true;
+}
+
+/** Replays cached `topStmts` globals for an unchanged file. */
+export function replayFileGlobals(
+  lowerer: Lowerer,
+  fp: FileParts,
+  cached: CachedFileGlobals,
+): boolean {
+  const entries = cached.globals;
+  const resolved: {
+    readonly entry: CachedGlobalEntry;
+    readonly sym: ts.Symbol;
+    readonly nameNode: ts.Identifier | null;
+  }[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    let sym: ts.Symbol | undefined;
+    let nameNode: ts.Identifier | null = null;
+    if (entry.locKind === "varIdent") {
+      const stmt = fp.topStmts[entry.stmtIdx];
+      if (stmt === undefined || !ts.isVariableStatement(stmt)) return false;
+      const decl = stmt.declarationList.declarations.nodes[entry.declIdx];
+      if (decl === undefined || !ts.isIdentifier(decl.name)) return false;
+      nameNode = decl.name;
+      sym = lowerer.checker.getSymbolAtLocation(nameNode);
+    } else if (entry.locKind === "varNameSpan") {
+      const node = ts.nodeAtSpan(fp.sf, entry.nameStart, entry.nameEnd);
+      if (node === undefined || !ts.isIdentifier(node)) return false;
+      nameNode = node;
+      sym = lowerer.checker.getSymbolAtLocation(nameNode);
+    } else {
+      sym = defaultExportSymbolOf(lowerer, fp.sf) ?? undefined;
+    }
+    if (sym === undefined) return false;
+    if (entry.uninitializedLexical && nameNode === null) return false;
+    resolved.push({ entry, sym, nameNode });
+  }
+  if (!replayUnionsAndShapes(lowerer, cached.unions, cached.shapes)) return false;
+
+  for (let i = 0; i < resolved.length; i++) {
+    const { entry, sym, nameNode } = resolved[i]!;
+    const g = cloneGlobal(entry.global);
+    if (g.source === undefined && nameNode !== null && entry.locKind !== "defaultExport") {
+      g.source = bindingSource(nameNode);
+    }
+    lowerer.globalsBySymbol.set(sym, g);
+    lowerer.globalsList.push(g);
+    if (entry.uninitializedLexical && nameNode !== null) {
+      lowerer.uninitializedLexicalGlobals.set(g.id, { name: nameNode, module: fp.sf, symbol: sym });
+    }
+    if (entry.varEntryInit) {
+      const inits = lowerer.varGlobalEntryInits.get(fp.sf) ?? [];
+      inits.push(g);
+      lowerer.varGlobalEntryInits.set(fp.sf, inits);
+    }
+    if (entry.receiverFreeBinding) lowerer.receiverFreeGlobalBindings.add(g.id);
+    if (entry.receiverFreeRecordFields !== null) {
+      lowerer.receiverFreeGlobalRecordFields.set(g.id, entry.receiverFreeRecordFields);
+    }
+  }
+  return true;
+}
+
+/* ── compact binary codec for FrontFactsFileCollect ──────────────────────── */
+
+const PARAM_MODES: readonly ParamMode[] = ["required", "omittable", "rest", "dynRest", "arguments"];
+
+function writeStrList(w: IrWriter, items: readonly string[]): void {
+  w.length(items.length);
+  for (let i = 0; i < items.length; i++) w.str(items[i]!);
+}
+
+function readStrList(r: IrReader): string[] {
+  const n = r.length();
+  const out: string[] = [];
+  for (let i = 0; i < n; i++) out.push(r.str());
+  return out;
+}
+
+function writeDiscriminant(w: IrWriter, d: IrUnionDiscriminant | undefined): void {
+  if (d === undefined) {
+    w.byte(0);
+    return;
+  }
+  w.byte(1);
+  w.str(d.field);
+  w.length(d.cases.length);
+  for (let i = 0; i < d.cases.length; i++) {
+    const c = d.cases[i]!;
+    w.length(c.tag);
+    w.length(c.values.length);
+    for (let j = 0; j < c.values.length; j++) {
+      const v = c.values[j]!;
+      if (typeof v === "string") {
+        w.byte(0);
+        w.str(v);
+      } else if (typeof v === "number") {
+        w.byte(1);
+        w.num(v);
+      } else {
+        w.byte(2);
+        w.bool(v);
+      }
+    }
+  }
+}
+
+function readDiscriminant(r: IrReader): IrUnionDiscriminant | undefined {
+  if (r.byte() === 0) return undefined;
+  const field = r.str();
+  const cn = r.length();
+  const cases: { tag: number; values: (string | number | boolean)[] }[] = [];
+  for (let i = 0; i < cn; i++) {
+    const tag = r.length();
+    const vn = r.length();
+    const values: (string | number | boolean)[] = [];
+    for (let j = 0; j < vn; j++) {
+      const kind = r.byte();
+      if (kind === 0) values.push(r.str());
+      else if (kind === 1) values.push(r.num());
+      else values.push(r.bool());
+    }
+    cases.push({ tag, values });
+  }
+  return { field, cases };
+}
+
+function writeUnionsAndShapes(
+  w: IrWriter,
+  unions: readonly IrUnionDef[],
+  shapes: readonly IrRecordShape[],
+): void {
+  w.length(unions.length);
+  for (let i = 0; i < unions.length; i++) {
+    const u = unions[i]!;
+    w.str(u.id);
+    w.length(u.arms.length);
+    for (let j = 0; j < u.arms.length; j++) encodeIrType(w, u.arms[j]!);
+    writeDiscriminant(w, u.discriminant);
+  }
+  w.length(shapes.length);
+  for (let i = 0; i < shapes.length; i++) {
+    const s = shapes[i]!;
+    w.str(s.id);
+    w.length(s.fields.length);
+    for (let j = 0; j < s.fields.length; j++) {
+      const f = s.fields[j]!;
+      w.str(f.name);
+      encodeIrType(w, f.type);
+      w.bool(f.optional === true);
+    }
+    w.bool(s.tuple === true);
+    if (s.indexValue === undefined) w.byte(0);
+    else {
+      w.byte(1);
+      encodeIrType(w, s.indexValue);
+    }
+    if (s.declaredOrder === undefined) w.byte(0);
+    else {
+      w.byte(1);
+      writeStrList(w, s.declaredOrder);
+    }
+    if (s.accessorOrder === undefined) w.byte(0);
+    else {
+      w.byte(1);
+      writeStrList(w, s.accessorOrder);
+    }
+  }
+}
+
+function readUnionsAndShapes(r: IrReader): { unions: IrUnionDef[]; shapes: IrRecordShape[] } {
+  const uCount = r.length();
+  const unions: IrUnionDef[] = [];
+  for (let i = 0; i < uCount; i++) {
+    const id = r.str();
+    const an = r.length();
+    const arms: IrType[] = [];
+    for (let j = 0; j < an; j++) arms.push(decodeIrType(r));
+    const discriminant = readDiscriminant(r);
+    unions.push({ id, arms, ...(discriminant !== undefined ? { discriminant } : {}) });
+  }
+  const sCount = r.length();
+  const shapes: IrRecordShape[] = [];
+  for (let i = 0; i < sCount; i++) {
+    const id = r.str();
+    const fn = r.length();
+    const fields: IrRecordField[] = [];
+    for (let j = 0; j < fn; j++) {
+      const name = r.str();
+      const type = decodeIrType(r);
+      const optional = r.bool();
+      fields.push(optional ? { name, type, optional: true as const } : { name, type });
+    }
+    const tuple = r.bool();
+    const indexValue = r.byte() === 0 ? undefined : decodeIrType(r);
+    const declaredOrder = r.byte() === 0 ? undefined : readStrList(r);
+    const accessorOrder = r.byte() === 0 ? undefined : readStrList(r);
+    shapes.push({
+      id,
+      fields,
+      ...(tuple ? { tuple: true as const } : {}),
+      ...(indexValue !== undefined ? { indexValue } : {}),
+      ...(declaredOrder !== undefined ? { declaredOrder } : {}),
+      ...(accessorOrder !== undefined ? { accessorOrder } : {}),
+    });
+  }
+  return { unions, shapes };
+}
+
+function writeParamShapes(w: IrWriter, params: readonly ParamShape[]): void {
+  w.length(params.length);
+  for (let i = 0; i < params.length; i++) {
+    const p = params[i]!;
+    encodeIrType(w, p.type);
+    const modeIdx = PARAM_MODES.indexOf(p.mode);
+    w.byte(modeIdx < 0 ? 0 : modeIdx);
+    const flags =
+      (p.bodyType !== undefined ? 1 : 0) |
+      (p.entryNarrow !== undefined ? 2 : 0) |
+      (p.slotType !== undefined ? 4 : 0) |
+      (p.restTuple === true ? 8 : 0);
+    w.byte(flags);
+    if (p.bodyType !== undefined) encodeIrType(w, p.bodyType);
+    if (p.entryNarrow !== undefined) encodeIrType(w, p.entryNarrow);
+    if (p.slotType !== undefined) encodeIrType(w, p.slotType);
+  }
+}
+
+function readParamShapes(r: IrReader): ParamShape[] {
+  const n = r.length();
+  const out: ParamShape[] = [];
+  for (let i = 0; i < n; i++) {
+    const type = decodeIrType(r);
+    const mode = PARAM_MODES[r.byte()] ?? "required";
+    const flags = r.byte();
+    const bodyType = (flags & 1) !== 0 ? decodeIrType(r) : undefined;
+    const entryNarrow = (flags & 2) !== 0 ? decodeIrType(r) : undefined;
+    const slotType = (flags & 4) !== 0 ? decodeIrType(r) : undefined;
+    const restTuple = (flags & 8) !== 0;
+    out.push({
+      type,
+      mode,
+      ...(bodyType !== undefined ? { bodyType } : {}),
+      ...(entryNarrow !== undefined ? { entryNarrow } : {}),
+      ...(slotType !== undefined ? { slotType } : {}),
+      ...(restTuple ? { restTuple: true as const } : {}),
+    });
+  }
+  return out;
+}
+
+function writeSrcLoc(w: IrWriter, loc: SrcLoc): void {
+  w.str(loc.file);
+  w.length(loc.start);
+  w.length(loc.end);
+}
+
+function readSrcLoc(r: IrReader): SrcLoc {
+  return { file: r.str(), start: r.length(), end: r.length() };
+}
+
+function writeClassDef(w: IrWriter, def: IrClassDef): void {
+  w.str(def.name);
+  const flags =
+    (def.jsName !== undefined ? 1 : 0) |
+    (def.jsLength !== undefined ? 2 : 0) |
+    (def.ownStaticFields === true ? 4 : 0) |
+    (def.tracksOwnFields !== undefined ? 8 : 0) |
+    (def.tracksOwnFields === true ? 16 : 0) |
+    (def.errorNameAfter !== undefined ? 32 : 0) |
+    (def.errorBagOrder !== undefined ? 64 : 0) |
+    (def.errorBagOrder === true ? 128 : 0);
+  w.byte(flags);
+  if (def.jsName !== undefined) w.str(def.jsName);
+  if (def.jsLength !== undefined) w.length(def.jsLength);
+  if (def.errorNameAfter !== undefined) {
+    if (def.errorNameAfter === null) w.byte(0);
+    else {
+      w.byte(1);
+      w.str(def.errorNameAfter);
+    }
+  }
+  const flags2 =
+    (def.base !== undefined ? 1 : 0) |
+    (def.methods !== undefined ? 2 : 0) |
+    (def.prototypeNames !== undefined ? 4 : 0) |
+    (def.abstract === true ? 8 : 0) |
+    (def.abstractMethods !== undefined ? 16 : 0);
+  w.byte(flags2);
+  if (def.base !== undefined) w.str(def.base);
+  w.length(def.fields.length);
+  for (let i = 0; i < def.fields.length; i++) {
+    const f = def.fields[i]!;
+    w.str(f.name);
+    encodeIrType(w, f.type);
+  }
+  if (def.methods !== undefined) writeStrList(w, def.methods);
+  if (def.prototypeNames !== undefined) writeStrList(w, def.prototypeNames);
+  if (def.abstractMethods !== undefined) writeStrList(w, def.abstractMethods);
+  writeSrcLoc(w, def.loc);
+}
+
+function readClassDef(r: IrReader): IrClassDef {
+  const name = r.str();
+  const flags = r.byte();
+  const jsName = (flags & 1) !== 0 ? r.str() : undefined;
+  const jsLength = (flags & 2) !== 0 ? r.length() : undefined;
+  const ownStaticFields = (flags & 4) !== 0;
+  const tracksOwnFields = (flags & 8) !== 0 ? (flags & 16) !== 0 : undefined;
+  let errorNameAfter: string | null | undefined;
+  if ((flags & 32) !== 0) {
+    errorNameAfter = r.byte() === 0 ? null : r.str();
+  }
+  const errorBagOrder = (flags & 64) !== 0 ? (flags & 128) !== 0 : undefined;
+  const flags2 = r.byte();
+  const base = (flags2 & 1) !== 0 ? r.str() : undefined;
+  const fieldCount = r.length();
+  const fields: { name: string; type: IrType }[] = [];
+  for (let i = 0; i < fieldCount; i++) {
+    fields.push({ name: r.str(), type: decodeIrType(r) });
+  }
+  const methods = (flags2 & 2) !== 0 ? readStrList(r) : undefined;
+  const prototypeNames = (flags2 & 4) !== 0 ? readStrList(r) : undefined;
+  const isAbstract = (flags2 & 8) !== 0;
+  const abstractMethods = (flags2 & 16) !== 0 ? readStrList(r) : undefined;
+  const loc = readSrcLoc(r);
+  return {
+    name,
+    ...(jsName !== undefined ? { jsName } : {}),
+    ...(base !== undefined ? { base } : {}),
+    ...(ownStaticFields ? { ownStaticFields: true as const } : {}),
+    ...(jsLength !== undefined ? { jsLength } : {}),
+    fields,
+    ...(methods !== undefined ? { methods } : {}),
+    ...(prototypeNames !== undefined ? { prototypeNames } : {}),
+    ...(isAbstract ? { abstract: true as const } : {}),
+    ...(abstractMethods !== undefined ? { abstractMethods } : {}),
+    loc,
+    ...(tracksOwnFields !== undefined ? { tracksOwnFields } : {}),
+    ...(errorNameAfter !== undefined ? { errorNameAfter } : {}),
+    ...(errorBagOrder !== undefined ? { errorBagOrder } : {}),
+  };
+}
+
+export function encodeFileCollect(w: IrWriter, collect: FrontFactsFileCollect | null): void {
+  if (collect === null) {
+    w.byte(0);
+    return;
+  }
+  const mask =
+    1 |
+    (collect.classes !== null ? 2 : 0) |
+    (collect.fns !== null ? 4 : 0) |
+    (collect.globals !== null ? 8 : 0);
+  w.byte(mask);
+
+  if (collect.classes !== null) {
+    writeUnionsAndShapes(w, collect.classes.unions, collect.classes.shapes);
+    const list = collect.classes.classes;
+    w.length(list.length);
+    for (let i = 0; i < list.length; i++) {
+      const c = list[i]!;
+      w.length(c.declIdx);
+      writeClassDef(w, c.def);
+      if (c.baseName === null) w.byte(0);
+      else {
+        w.byte(1);
+        w.str(c.baseName);
+      }
+      w.length(c.fields.length);
+      for (let j = 0; j < c.fields.length; j++) {
+        w.str(c.fields[j]![0]);
+        encodeIrType(w, c.fields[j]![1]);
+      }
+      writeStrList(w, c.erasedFields);
+      writeStrList(w, c.deferredInitFields);
+      w.bool(c.constructionEscapes);
+      w.length(c.fieldOrder.length);
+      for (let j = 0; j < c.fieldOrder.length; j++) {
+        const fo = c.fieldOrder[j]!;
+        w.str(fo.name);
+        encodeIrType(w, fo.type);
+        w.length(fo.memberIdx + 1);
+        w.byte(
+          (fo.redeclared ? 1 : 0) | (fo.deferredCreation ? 2 : 0) | (fo.errorCause ? 4 : 0),
+        );
+      }
+      w.length(c.methods.length);
+      for (let j = 0; j < c.methods.length; j++) {
+        const m = c.methods[j]!;
+        w.str(m.name);
+        writeParamShapes(w, m.sig.params);
+        encodeIrType(w, m.sig.ret);
+        const mf =
+          (m.sig.abstract === true ? 1 : 0) |
+          (m.sig.async === true ? 2 : 0) |
+          (m.sig.gen !== undefined ? 4 : 0);
+        w.byte(mf);
+        if (m.sig.gen !== undefined) {
+          encodeIrType(w, m.sig.gen.yieldT);
+          encodeIrType(w, m.sig.gen.nextT);
+          encodeIrType(w, m.sig.gen.resultType);
+        }
+      }
+      writeParamShapes(w, c.ctorParams);
+      w.length(c.paramProps.length);
+      for (let j = 0; j < c.paramProps.length; j++) {
+        const pp = c.paramProps[j]!;
+        w.str(pp.name);
+        encodeIrType(w, pp.type);
+        w.length(pp.paramIdx);
+      }
+      writeStrList(w, c.throwingSetters);
+      w.length(c.staticFields.length);
+      for (let j = 0; j < c.staticFields.length; j++) {
+        const sf = c.staticFields[j]!;
+        w.str(sf.name);
+        encodeIrType(w, sf.type);
+        w.length(sf.memberIdx);
+        w.str(sf.globalId);
+        w.byte((sf.readonly ? 1 : 0) | (sf.runtimeOptional ? 2 : 0) | (sf.widened ? 4 : 0));
+      }
+      if (c.declaredStatics === null) w.byte(0);
+      else {
+        w.byte(1);
+        writeStrList(w, c.declaredStatics);
+      }
+      w.length(c.staticMethods.length);
+      for (let j = 0; j < c.staticMethods.length; j++) {
+        const sm = c.staticMethods[j]!;
+        w.str(sm.name);
+        writeParamShapes(w, sm.params);
+        encodeIrType(w, sm.ret);
+        w.length(sm.memberIdx);
+      }
+      w.length(c.returnAdapters.length);
+      for (let j = 0; j < c.returnAdapters.length; j++) {
+        const ra = c.returnAdapters[j]!;
+        w.str(ra.name);
+        writeParamShapes(w, ra.params);
+        encodeIrType(w, ra.ret);
+        w.bool(ra.async);
+      }
+    }
+  }
+
+  if (collect.fns !== null) {
+    writeUnionsAndShapes(w, collect.fns.unions, collect.fns.shapes);
+    const list = collect.fns.entries;
+    w.length(list.length);
+    for (let i = 0; i < list.length; i++) {
+      const e = list[i]!;
+      w.length(e.declIdx);
+      if (e.sig === null) {
+        w.byte(0);
+      } else {
+        const sf =
+          1 |
+          (e.sig.isAsync !== undefined ? 2 : 0) |
+          (e.sig.isAsync === true ? 4 : 0) |
+          (e.sig.generator !== undefined ? 8 : 0);
+        w.byte(sf);
+        w.str(e.sig.name);
+        writeParamShapes(w, e.sig.params);
+        encodeIrType(w, e.sig.returnType);
+        if (e.sig.generator !== undefined) {
+          encodeIrType(w, e.sig.generator.yieldT);
+          encodeIrType(w, e.sig.generator.nextT);
+          encodeIrType(w, e.sig.generator.resultType);
+        }
+      }
+    }
+  }
+
+  if (collect.globals !== null) {
+    writeUnionsAndShapes(w, collect.globals.unions, collect.globals.shapes);
+    const list = collect.globals.globals;
+    w.length(list.length);
+    for (let i = 0; i < list.length; i++) {
+      const e = list[i]!;
+      w.str(e.global.id);
+      w.str(e.global.name);
+      encodeIrType(w, e.global.type);
+      const gf =
+        (e.global.mutable ? 1 : 0) |
+        (e.global.tdz === true ? 2 : 0) |
+        (e.global.source !== undefined ? 4 : 0) |
+        (e.uninitializedLexical ? 8 : 0) |
+        (e.varEntryInit ? 16 : 0) |
+        (e.receiverFreeBinding ? 32 : 0) |
+        (e.receiverFreeRecordFields !== null ? 64 : 0);
+      w.byte(gf);
+      if (e.global.source !== undefined) {
+        writeSrcLoc(w, e.global.source.loc);
+        writeSrcLoc(w, e.global.source.scope);
+      }
+      if (e.receiverFreeRecordFields !== null) w.str(e.receiverFreeRecordFields);
+      const locTag = e.locKind === "varIdent" ? 0 : e.locKind === "varNameSpan" ? 1 : 2;
+      w.byte(locTag);
+      if (locTag === 0) {
+        w.length(e.stmtIdx);
+        w.length(e.declIdx);
+      } else if (locTag === 1) {
+        w.length(e.nameStart);
+        w.length(e.nameEnd);
+      } else {
+        w.length(e.stmtIdx);
+      }
+    }
+  }
+}
+
+export function decodeFileCollect(r: IrReader): FrontFactsFileCollect | null {
+  const mask = r.byte();
+  if ((mask & 1) === 0) return null;
+
+  let classes: CachedFileClasses | null = null;
+  if ((mask & 2) !== 0) {
+    const { unions, shapes } = readUnionsAndShapes(r);
+    const count = r.length();
+    const list: CachedClassEntry[] = [];
+    for (let i = 0; i < count; i++) {
+      const declIdx = r.length();
+      const def = readClassDef(r);
+      const baseName = r.byte() === 0 ? null : r.str();
+      const fCount = r.length();
+      const fields: [string, IrType][] = [];
+      for (let j = 0; j < fCount; j++) fields.push([r.str(), decodeIrType(r)]);
+      const erasedFields = readStrList(r);
+      const deferredInitFields = readStrList(r);
+      const constructionEscapes = r.bool();
+      const foCount = r.length();
+      const fieldOrder: CachedClassFieldOrder[] = [];
+      for (let j = 0; j < foCount; j++) {
+        const name = r.str();
+        const type = decodeIrType(r);
+        const memberIdx = r.length() - 1;
+        const fof = r.byte();
+        fieldOrder.push({
+          name,
+          type,
+          memberIdx,
+          redeclared: (fof & 1) !== 0,
+          deferredCreation: (fof & 2) !== 0,
+          errorCause: (fof & 4) !== 0,
+        });
+      }
+      const mCount = r.length();
+      const methods: CachedClassMethod[] = [];
+      for (let j = 0; j < mCount; j++) {
+        const name = r.str();
+        const params = readParamShapes(r);
+        const ret = decodeIrType(r);
+        const mf = r.byte();
+        let gen: ClassMethodSignature["gen"];
+        if ((mf & 4) !== 0) {
+          const yieldT = decodeIrType(r);
+          const nextT = decodeIrType(r);
+          const resultType = decodeIrType(r);
+          if (resultType.kind !== "record") return null;
+          gen = { yieldT, nextT, resultType };
+        }
+        methods.push({
+          name,
+          sig: {
+            params,
+            ret,
+            ...((mf & 1) !== 0 ? { abstract: true as const } : {}),
+            ...((mf & 2) !== 0 ? { async: true as const } : {}),
+            ...(gen !== undefined ? { gen } : {}),
+          },
+        });
+      }
+      const ctorParams = readParamShapes(r);
+      const ppCount = r.length();
+      const paramProps: CachedClassParamProp[] = [];
+      for (let j = 0; j < ppCount; j++) {
+        paramProps.push({ name: r.str(), type: decodeIrType(r), paramIdx: r.length() });
+      }
+      const throwingSetters = readStrList(r);
+      const sfCount = r.length();
+      const staticFields: CachedClassStaticField[] = [];
+      for (let j = 0; j < sfCount; j++) {
+        const name = r.str();
+        const type = decodeIrType(r);
+        const memberIdx = r.length();
+        const globalId = r.str();
+        const sff = r.byte();
+        staticFields.push({
+          name,
+          type,
+          memberIdx,
+          globalId,
+          readonly: (sff & 1) !== 0,
+          runtimeOptional: (sff & 2) !== 0,
+          widened: (sff & 4) !== 0,
+        });
+      }
+      const declaredStatics = r.byte() === 0 ? null : readStrList(r);
+      const smCount = r.length();
+      const staticMethods: CachedClassStaticMethod[] = [];
+      for (let j = 0; j < smCount; j++) {
+        staticMethods.push({
+          name: r.str(),
+          params: readParamShapes(r),
+          ret: decodeIrType(r),
+          memberIdx: r.length(),
+        });
+      }
+      const raCount = r.length();
+      const returnAdapters: CachedClassReturnAdapter[] = [];
+      for (let j = 0; j < raCount; j++) {
+        returnAdapters.push({
+          name: r.str(),
+          params: readParamShapes(r),
+          ret: decodeIrType(r),
+          async: r.bool(),
+        });
+      }
+      list.push({
+        declIdx,
+        def,
+        baseName,
+        fields,
+        erasedFields,
+        deferredInitFields,
+        constructionEscapes,
+        fieldOrder,
+        methods,
+        ctorParams,
+        paramProps,
+        throwingSetters,
+        staticFields,
+        declaredStatics,
+        staticMethods,
+        returnAdapters,
+      });
+    }
+    classes = { unions, shapes, classes: list };
+  }
+
+  let fns: CachedFileFns | null = null;
+  if ((mask & 4) !== 0) {
+    const { unions, shapes } = readUnionsAndShapes(r);
+    const count = r.length();
+    const entries: CachedFnEntry[] = [];
+    for (let i = 0; i < count; i++) {
+      const declIdx = r.length();
+      const sf = r.byte();
+      if ((sf & 1) === 0) {
+        entries.push({ declIdx, sig: null });
+      } else {
+        const name = r.str();
+        const params = readParamShapes(r);
+        const returnType = decodeIrType(r);
+        const isAsync = (sf & 2) !== 0 ? (sf & 4) !== 0 : undefined;
+        let generator: FnSig["generator"];
+        if ((sf & 8) !== 0) {
+          const yieldT = decodeIrType(r);
+          const nextT = decodeIrType(r);
+          const resultType = decodeIrType(r);
+          if (resultType.kind !== "record") return null;
+          generator = { yieldT, nextT, resultType };
+        }
+        entries.push({
+          declIdx,
+          sig: {
+            name,
+            params,
+            returnType,
+            ...(isAsync !== undefined ? { isAsync } : {}),
+            ...(generator !== undefined ? { generator } : {}),
+          },
+        });
+      }
+    }
+    fns = { unions, shapes, entries };
+  }
+
+  let globals: CachedFileGlobals | null = null;
+  if ((mask & 8) !== 0) {
+    const { unions, shapes } = readUnionsAndShapes(r);
+    const count = r.length();
+    const list: CachedGlobalEntry[] = [];
+    for (let i = 0; i < count; i++) {
+      const id = r.str();
+      const name = r.str();
+      const type = decodeIrType(r);
+      const gf = r.byte();
+      const source: IrBindingSource | undefined =
+        (gf & 4) !== 0 ? { loc: readSrcLoc(r), scope: readSrcLoc(r) } : undefined;
+      const receiverFreeRecordFields = (gf & 64) !== 0 ? r.str() : null;
+      const locTag = r.byte();
+      const locKind: "varIdent" | "varNameSpan" | "defaultExport" =
+        locTag === 0 ? "varIdent" : locTag === 1 ? "varNameSpan" : "defaultExport";
+      let stmtIdx = -1;
+      let declIdx = -1;
+      let nameStart = 0;
+      let nameEnd = 0;
+      if (locTag === 0) {
+        stmtIdx = r.length();
+        declIdx = r.length();
+      } else if (locTag === 1) {
+        nameStart = r.length();
+        nameEnd = r.length();
+      } else {
+        stmtIdx = r.length();
+      }
+      const global: IrGlobal = {
+        id,
+        name,
+        type,
+        mutable: (gf & 1) !== 0,
+        ...(source !== undefined ? { source } : {}),
+        ...((gf & 2) !== 0 ? { tdz: true as const } : {}),
+      };
+      list.push({
+        global,
+        locKind,
+        stmtIdx,
+        declIdx,
+        nameStart,
+        nameEnd,
+        uninitializedLexical: (gf & 8) !== 0,
+        varEntryInit: (gf & 16) !== 0,
+        receiverFreeBinding: (gf & 32) !== 0,
+        receiverFreeRecordFields,
+      });
+    }
+    globals = { unions, shapes, globals: list };
+  }
+
+  return { classes, fns, globals };
+}

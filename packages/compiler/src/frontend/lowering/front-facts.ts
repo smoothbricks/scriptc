@@ -62,10 +62,21 @@ import { IR_CODEC_LAYOUT, decodeIrType, encodeIrType } from "../../ir/codec.gene
 import { IR_VERSION } from "../../ir/serialize.js";
 import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import { resolveImport, type CycleEdge } from "../program.js";
+import { fileBuiltinWrittenMemberKeys } from "./builtin-member-writes.js";
+import { filePatchesStdio, fileReadsExitCode } from "./builtins/process.js";
+import {
+  decodeFileCollect,
+  encodeFileCollect,
+  type FrontFactsFileCollect,
+} from "./collect-cache.js";
 import type { FnSig } from "./call-signatures.js";
+import { globalObjectType } from "./global-object-names.js";
+import { scanFileGlobalObjectWrites } from "./global-object-writes.js";
 import type { ClassInfo, ClassMethodSignature } from "./lower-classes.js";
+import { fileConstructsOptionConsole } from "./lower-console.js";
 import type { FileParts } from "./lower-modules.js";
 import type { ElementStatesGlobalSnapshot } from "./runtime-optional-elements.js";
+import { fileMayDefineThenables } from "./thenables.js";
 import type { Lowerer } from "./lowerer.js";
 
 /** Binary header prefix ("SCFF") for front-facts-v1 records. */
@@ -73,7 +84,7 @@ const FRONT_FACTS_PREFIX_0 = 0x53;
 const FRONT_FACTS_PREFIX_1 = 0x43;
 const FRONT_FACTS_PREFIX_2 = 0x46;
 const FRONT_FACTS_PREFIX_3 = 0x46;
-const FRONT_FACTS_MAGIC = "scriptc-front-facts-v3";
+const FRONT_FACTS_MAGIC = "scriptc-front-facts-v4";
 
 /** Maximum number of dirty files eligible for scoped-dirty prefetch + scans. */
 export const FRONT_FACTS_MAX_DIRTY_FILES = 16;
@@ -159,6 +170,20 @@ export interface FrontFactsWitnesses {
   readonly reassignedModuleKeys: readonly FrontFactsKeyWitness[];
 }
 
+/** Per-file union-additive whole-program facts cached in `front-facts-v4` so
+ * warm incremental builds scan only `dirtyParts` instead of walking all files
+ * on the first `root-wave` query. */
+export interface FrontFactsWholeProgramFile {
+  readonly builtinWrittenMemberKeys: readonly string[];
+  readonly globalWriteNames: readonly string[];
+  readonly globalWriteComputed: boolean;
+  readonly globalWriteUnknownNames: boolean;
+  readonly readsExitCode: boolean;
+  readonly patchesStdio: boolean;
+  readonly consoleOptionsFact: boolean;
+  readonly thenablesMayBeDefined: boolean;
+}
+
 export interface FrontFactsFileEntry {
   readonly path: string;
   readonly textDigest: string;
@@ -167,6 +192,8 @@ export interface FrontFactsFileEntry {
   readonly regexCaptureExportDigest: string;
   readonly outboundCrossFileDigest: string;
   readonly ownPostScanDigest: string;
+  readonly wholeProgramFacts: FrontFactsWholeProgramFile | null;
+  readonly collect: FrontFactsFileCollect | null;
 }
 
 export interface FrontFactsSnapshot {
@@ -203,6 +230,7 @@ export interface FrontFactsStats {
   totalFiles: number;
   dirtyFiles: number;
   prefetchedSymbolFiles: number;
+  collectReplayedFiles: number;
   scannedFiles: number;
   lazyScannedFiles: number;
   verified: boolean;
@@ -1374,6 +1402,7 @@ export function buildFrontFactsSnapshot(
   shapeExtensions: readonly FrontFactsShapeExtension[],
   capture: RuntimeOptionalScanCapture,
   fileTextDigests: ReadonlyMap<string, string>,
+  collectByPath?: ReadonlyMap<string, FrontFactsFileCollect>,
 ): FrontFactsSnapshot | null {
   // Refuse to cache if recursive unions changed during scans.
   const nowUnionSizes = lowerer.unions.journalSizes();
@@ -1428,6 +1457,12 @@ export function buildFrontFactsSnapshot(
   }
   genericBuilderDeclKeys.sort();
 
+  const wholeProgramByFile = applyCachedWholeProgramFacts(
+    lowerer,
+    parts,
+    null,
+    null,
+  );
   const shapeExtByFile = indexShapeExtensionsByFile(shapeExtensions);
   const files: FrontFactsFileEntry[] = [];
   for (const fp of parts) {
@@ -1444,6 +1479,8 @@ export function buildFrontFactsSnapshot(
         shapeExtByFile.get(path),
       ),
       ownPostScanDigest: extracted.ownPostScanDigests.get(path) ?? "",
+      wholeProgramFacts: wholeProgramByFile.get(path) ?? null,
+      collect: collectByPath?.get(path) ?? null,
     });
   }
 
@@ -2493,6 +2530,23 @@ export function encodeFrontFacts(snap: FrontFactsSnapshot): Buffer {
     body.str(f.regexCaptureExportDigest);
     body.str(f.outboundCrossFileDigest);
     body.str(f.ownPostScanDigest);
+    const wp = f.wholeProgramFacts;
+    if (wp === null) {
+      body.byte(0);
+    } else {
+      const flags =
+        1 |
+        (wp.globalWriteComputed ? 2 : 0) |
+        (wp.globalWriteUnknownNames ? 4 : 0) |
+        (wp.readsExitCode ? 8 : 0) |
+        (wp.patchesStdio ? 16 : 0) |
+        (wp.consoleOptionsFact ? 32 : 0) |
+        (wp.thenablesMayBeDefined ? 64 : 0);
+      body.byte(flags);
+      writeStrArray(body, wp.builtinWrittenMemberKeys);
+      writeStrArray(body, wp.globalWriteNames);
+    }
+    encodeFileCollect(body, f.collect);
   }
 
   const payload = body.finish();
@@ -2718,14 +2772,40 @@ export function decodeFrontFacts(bytes: Uint8Array | null): FrontFactsSnapshot |
     const fileCount = r.length();
     const files: FrontFactsFileEntry[] = [];
     for (let i = 0; i < fileCount; i++) {
+      const path = r.str();
+      const textDigest = r.str();
+      const surfaceDigest = r.str();
+      const ownershipExposureDigest = r.str();
+      const regexCaptureExportDigest = r.str();
+      const outboundCrossFileDigest = r.str();
+      const ownPostScanDigest = r.str();
+      const wpFlags = r.byte();
+      let wholeProgramFacts: FrontFactsWholeProgramFile | null = null;
+      if ((wpFlags & 1) !== 0) {
+        const builtinWrittenMemberKeys = readStrArray(r);
+        const globalWriteNames = readStrArray(r);
+        wholeProgramFacts = {
+          builtinWrittenMemberKeys,
+          globalWriteNames,
+          globalWriteComputed: (wpFlags & 2) !== 0,
+          globalWriteUnknownNames: (wpFlags & 4) !== 0,
+          readsExitCode: (wpFlags & 8) !== 0,
+          patchesStdio: (wpFlags & 16) !== 0,
+          consoleOptionsFact: (wpFlags & 32) !== 0,
+          thenablesMayBeDefined: (wpFlags & 64) !== 0,
+        };
+      }
+      const collect = decodeFileCollect(r);
       files.push({
-        path: r.str(),
-        textDigest: r.str(),
-        surfaceDigest: r.str(),
-        ownershipExposureDigest: r.str(),
-        regexCaptureExportDigest: r.str(),
-        outboundCrossFileDigest: r.str(),
-        ownPostScanDigest: r.str(),
+        path,
+        textDigest,
+        surfaceDigest,
+        ownershipExposureDigest,
+        regexCaptureExportDigest,
+        outboundCrossFileDigest,
+        ownPostScanDigest,
+        wholeProgramFacts,
+        collect,
       });
     }
 
@@ -2755,6 +2835,107 @@ export function decodeFrontFacts(bytes: Uint8Array | null): FrontFactsSnapshot |
   } catch {
     return null;
   }
+}
+
+/** Scans union-additive whole-program facts for a single source file. */
+export function scanFileWholeProgramFacts(
+  lowerer: Lowerer,
+  sf: ts.SourceFile,
+  globalType: ts.Type | undefined,
+): FrontFactsWholeProgramFile {
+  const builtinWrittenMemberKeys = fileBuiltinWrittenMemberKeys(lowerer, sf);
+  const gw =
+    globalType !== undefined
+      ? scanFileGlobalObjectWrites(lowerer, sf, globalType)
+      : { names: [], computed: false, unknownNames: false };
+  return {
+    builtinWrittenMemberKeys,
+    globalWriteNames: gw.names,
+    globalWriteComputed: gw.computed,
+    globalWriteUnknownNames: gw.unknownNames,
+    readsExitCode: fileReadsExitCode(lowerer, sf),
+    patchesStdio: filePatchesStdio(lowerer, sf),
+    consoleOptionsFact: fileConstructsOptionConsole(lowerer, sf),
+    thenablesMayBeDefined: fileMayDefineThenables(sf),
+  };
+}
+
+/** Merges cached per-file whole-program facts for unchanged files with fresh
+ * per-file scans for `dirtyFileSet` (or all files when `prevFiles` is null),
+ * and populates the 6 whole-program memo fields on `lowerer` so `root-wave`
+ * performs zero redundant whole-program AST walks. */
+export function applyCachedWholeProgramFacts(
+  lowerer: Lowerer,
+  parts: readonly FileParts[],
+  prevFiles: readonly FrontFactsFileEntry[] | null,
+  dirtyFileSet: ReadonlySet<string> | null,
+): Map<string, FrontFactsWholeProgramFile> {
+  const prevByPath = new Map<string, FrontFactsWholeProgramFile>();
+  if (prevFiles !== null) {
+    for (let i = 0; i < prevFiles.length; i++) {
+      const entry = prevFiles[i]!;
+      if (entry.wholeProgramFacts !== null) prevByPath.set(entry.path, entry.wholeProgramFacts);
+    }
+  }
+  const globalType = globalObjectType(lowerer, lowerer.entry);
+  const byPath = new Map<string, FrontFactsWholeProgramFile>();
+  const builtinWritten = new Set<string>();
+  const globalWriteNames = new Set<string>();
+  let globalWriteComputed = false;
+  let globalWriteUnknownNames = false;
+  let readsExitCode = false;
+  let patchesStdio = false;
+  let consoleOptionsFact = false;
+  let thenablesMayBeDefined = false;
+
+  const partFiles = new Set<ts.SourceFile>();
+  const merge = (wp: FrontFactsWholeProgramFile, includeModuleOnly: boolean): void => {
+    if (includeModuleOnly) {
+      for (let j = 0; j < wp.builtinWrittenMemberKeys.length; j++)
+        builtinWritten.add(wp.builtinWrittenMemberKeys[j]!);
+      if (wp.consoleOptionsFact) consoleOptionsFact = true;
+    }
+    for (let j = 0; j < wp.globalWriteNames.length; j++)
+      globalWriteNames.add(wp.globalWriteNames[j]!);
+    if (wp.globalWriteComputed) globalWriteComputed = true;
+    if (wp.globalWriteUnknownNames) globalWriteUnknownNames = true;
+    if (wp.readsExitCode) readsExitCode = true;
+    if (wp.patchesStdio) patchesStdio = true;
+    if (wp.thenablesMayBeDefined) thenablesMayBeDefined = true;
+  };
+
+  for (let i = 0; i < parts.length; i++) {
+    const sf = parts[i]!.sf;
+    partFiles.add(sf);
+    const cached =
+      dirtyFileSet !== null && !dirtyFileSet.has(sf.fileName)
+        ? prevByPath.get(sf.fileName)
+        : undefined;
+    const wp = cached ?? scanFileWholeProgramFacts(lowerer, sf, globalType);
+    byPath.set(sf.fileName, wp);
+    merge(wp, true);
+  }
+  // Include any implementation source files outside `parts` (e.g. unimported
+  // program files) for the 4 scans that walk `getImplementationSourceFiles()`.
+  for (const sf of lowerer.program.getImplementationSourceFiles()) {
+    if (sf.isDeclarationFile || partFiles.has(sf)) continue;
+    const wp = scanFileWholeProgramFacts(lowerer, sf, globalType);
+    merge(wp, false);
+  }
+
+  lowerer.builtinWrittenMemberKeys = builtinWritten;
+  lowerer.readsExitCode = readsExitCode;
+  lowerer.patchesStdio = patchesStdio;
+  lowerer.consoleOptionsFact = consoleOptionsFact;
+  lowerer.thenablesMayBeDefined = thenablesMayBeDefined;
+  if (globalType !== undefined) {
+    lowerer.globalObjectWrites = {
+      names: globalWriteNames,
+      computed: globalWriteComputed,
+      unknownNames: globalWriteUnknownNames,
+    };
+  }
+  return byPath;
 }
 
 /** Writes optional diagnostic stats when `SCRIPTC_FRONT_FACTS_DUMP` is set

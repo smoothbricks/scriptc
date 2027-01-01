@@ -332,7 +332,7 @@ function collectCopies(
   for (const fn of functions) if (isConversionHelper(fn.name)) helpers.set(fn.name, fn);
   // A program that interned no conversion helper converts nothing by copy.
   if (helpers.size === 0 && !checked) return [];
-  const reusedScan = !checked && !namedOnly ? matchingCachedCopyScan(lowerer, functions) : null;
+  const reusedScan = !checked ? matchingCachedCopyScan(lowerer, functions) : null;
   const scan =
     reusedScan ??
     new CopyScan(
@@ -342,6 +342,13 @@ function collectCopies(
       (id) => lowerer.unions.get(id)?.arms,
       census,
     );
+  if (!checked) {
+    reusableCopyScans.set(lowerer, {
+      functions: [...functions],
+      bodies: functions.map((fn) => fn.body),
+      scan,
+    });
+  }
   if (namedOnly && !scan.performsNamedCopy()) return [];
   const sites = namedOnly
     ? scan.sites().filter((site) => isNamedCopy(site.kind, site.routed))
@@ -415,13 +422,15 @@ export function viewObservedRecordCopies(
       if (publishes) return 0;
     }
   }
-  const scan = new CopyScan(
-    helpers,
-    functions,
-    false,
-    (id) => lowerer.unions.get(id)?.arms,
-    census,
-  );
+  const scan =
+    matchingCachedCopyScan(lowerer, functions) ??
+    new CopyScan(
+      helpers,
+      functions,
+      false,
+      (id) => lowerer.unions.get(id)?.arms,
+      census,
+    );
   const allSites = scan.sites();
   const sites = allSites.filter(
     (site) =>
@@ -1050,6 +1059,7 @@ class CopyScan {
   private readonly freshReturns = new Map<string, boolean>();
   private readonly byName = new Map<string, IrFunction>();
   private readonly out: CopySite[] = [];
+  private sitesComputed = false;
 
   constructor(
     private readonly helpers: ReadonlyMap<string, IrFunction>,
@@ -1071,6 +1081,8 @@ class CopyScan {
   }
 
   sites(): CopySite[] {
+    if (this.sitesComputed) return this.out;
+    this.sitesComputed = true;
     for (const fn of this.functions) {
       if (this.helpers.has(fn.name)) continue;
       if (

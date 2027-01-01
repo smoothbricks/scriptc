@@ -47,6 +47,20 @@ export interface FunctionFacts {
   /** Class names referenced by `{ kind: "object", className }` inside any
    * expression type in the body (including nested container/func/promise/generator types). */
   objectClasses: ReadonlySet<string>;
+  /** All class names referenced by expression/statement types or node fields in
+   * the body (used by `moduleArtifacts` to skip re-walking every function body). */
+  artifactClasses: ReadonlySet<string>;
+  /** All record shape IDs referenced in the body. */
+  artifactShapes: ReadonlySet<string>;
+  /** All union IDs referenced in the body. */
+  artifactUnions: ReadonlySet<string>;
+  /** Target class names of `instanceOf` expressions in the body. */
+  instanceOfTargets: ReadonlySet<string>;
+  /** Object/classval class names of `instanceOfValue` operands in the body. */
+  valueInstanceOfClasses: ReadonlySet<string>;
+  /** Operand types of `dynFrom` expressions that may transitively contain a
+   * `child` type, or null when none exist. */
+  dynFromValueTypes: readonly IrType[] | null;
   /** Whether any type in the function's signature, locals, or body reaches a
    * child_process handle/result type (`child`, `childStream`, `childWriter`, `spawnRes`). */
   hasChildProcessType: boolean;
@@ -149,6 +163,11 @@ export class FunctionCensus {
   private readonly facts = new Map<IrFunction, FunctionFacts>();
   private readonly exprMaskCache = new Map<readonly IrExpr["kind"][], KindMask>();
   private readonly stmtMaskCache = new Map<readonly IrStmt["kind"][], KindMask>();
+  private readonly onForget: ((fn: IrFunction) => void) | undefined;
+
+  constructor(onForget?: (fn: IrFunction) => void) {
+    this.onForget = onForget;
+  }
 
   of(fn: IrFunction): FunctionFacts {
     const cached = this.facts.get(fn);
@@ -363,6 +382,7 @@ export class FunctionCensus {
    * statement list. */
   forget(fn: IrFunction): void {
     this.facts.delete(fn);
+    this.onForget?.(fn);
   }
 
   /** Drops every census, for a pass that rewrites nodes in place. */
@@ -419,17 +439,53 @@ let sCallees: Set<string> | null = null;
 let sPercentStrLits: Set<string> | null = null;
 let sFieldClasses: Set<string> | null = null;
 let sObjectClasses: Set<string> | null = null;
+let sArtifactClasses: Set<string> | null = null;
+let sArtifactShapes: Set<string> | null = null;
+let sArtifactUnions: Set<string> | null = null;
+let sInstanceOfTargets: Set<string> | null = null;
+let sValueInstanceOfClasses: Set<string> | null = null;
+let sDynFromValueTypes: IrType[] | null = null;
 let sHasChildProcessType = false;
 let sHasDynLogical = false;
 let sHasDynHelperCall = false;
 let sHasUntypedType = false;
 let sHasVariadicFuncType = false;
 
+function mayHoldBoxedChild(type: IrType): boolean {
+  switch (type.kind) {
+    case "child":
+    case "array":
+    case "set":
+    case "map":
+    case "promise":
+    case "func":
+    case "record":
+    case "union":
+      return true;
+    default:
+      return false;
+  }
+}
+
 function scanExprTypeShared(type: IrType): void {
   switch (type.kind) {
     case "object":
       if (sObjectClasses === null) sObjectClasses = new Set();
       sObjectClasses.add(type.className);
+      if (sArtifactClasses === null) sArtifactClasses = new Set();
+      sArtifactClasses.add(type.className);
+      return;
+    case "classval":
+      if (sArtifactClasses === null) sArtifactClasses = new Set();
+      sArtifactClasses.add(type.className);
+      return;
+    case "record":
+      if (sArtifactShapes === null) sArtifactShapes = new Set();
+      sArtifactShapes.add(type.shapeId);
+      return;
+    case "union":
+      if (sArtifactUnions === null) sArtifactUnions = new Set();
+      sArtifactUnions.add(type.unionId);
       return;
     case "child":
     case "childStream":
@@ -490,6 +546,15 @@ function scanExprShared(node: IrExpr): boolean {
   const typeKind = nodeType.kind;
   if (typeKind === "dyn" || typeKind === "jsval" || typeKind === "caught") {
     sHasUntypedType = true;
+  } else if (typeKind === "record") {
+    if (sArtifactShapes === null) sArtifactShapes = new Set();
+    sArtifactShapes.add(nodeType.shapeId);
+  } else if (typeKind === "union") {
+    if (sArtifactUnions === null) sArtifactUnions = new Set();
+    sArtifactUnions.add(nodeType.unionId);
+  } else if (typeKind === "classval") {
+    if (sArtifactClasses === null) sArtifactClasses = new Set();
+    sArtifactClasses.add(nodeType.className);
   } else if (typeKind === "func") {
     if (nodeType.rest === true && nodeType.restAbi === undefined) sHasVariadicFuncType = true;
     scanExprTypeShared(nodeType);
@@ -507,36 +572,136 @@ function scanExprShared(node: IrExpr): boolean {
   ) {
     scanExprTypeShared(nodeType);
   }
-  if (node.kind === "libCall") {
-    if (sLibFns === null) sLibFns = new Set();
-    sLibFns.add(node.fn);
-  } else if (node.kind === "intrinsic") {
-    if (sIntrinsics === null) sIntrinsics = new Set();
-    sIntrinsics.add(node.name);
-  } else if (node.kind === "call") {
-    if (sCallees === null) sCallees = new Set();
-    sCallees.add(node.callee);
-    if (
-      !sHasDynHelperCall &&
-      node.callee.length > 5 &&
-      node.callee.charCodeAt(0) === 37 /* % */ &&
-      node.callee.startsWith("%dyn.")
-    ) {
-      sHasDynHelperCall = true;
+  switch (node.kind) {
+    case "libCall":
+      if (sLibFns === null) sLibFns = new Set();
+      sLibFns.add(node.fn);
+      if (node.fn === "child.stdioStream") {
+        if (sArtifactClasses === null) sArtifactClasses = new Set();
+        sArtifactClasses.add("%Readable");
+        sArtifactClasses.add("%Writable");
+      } else if (node.fn === "array.dynIsClass" && node.args[1]?.kind === "strLit") {
+        if (sArtifactClasses === null) sArtifactClasses = new Set();
+        sArtifactClasses.add(node.args[1].value);
+      } else if (node.fn === "array.classConstructAdopt" && node.args[0]?.kind === "strLit") {
+        if (sArtifactClasses === null) sArtifactClasses = new Set();
+        sArtifactClasses.add(node.args[0].value);
+      }
+      break;
+    case "intrinsic":
+      if (sIntrinsics === null) sIntrinsics = new Set();
+      sIntrinsics.add(node.name);
+      break;
+    case "call":
+      if (sCallees === null) sCallees = new Set();
+      sCallees.add(node.callee);
+      if (
+        !sHasDynHelperCall &&
+        node.callee.length > 5 &&
+        node.callee.charCodeAt(0) === 37 /* % */ &&
+        node.callee.startsWith("%dyn.")
+      ) {
+        sHasDynHelperCall = true;
+      }
+      break;
+    case "closure":
+      if (sCallees === null) sCallees = new Set();
+      sCallees.add(node.fnName);
+      break;
+    case "strLit":
+      if (node.value.length > 0 && node.value.charCodeAt(0) === 37 /* % */) {
+        if (sPercentStrLits === null) sPercentStrLits = new Set();
+        sPercentStrLits.add(node.value);
+      }
+      break;
+    case "logical":
+      if (!sHasDynLogical && node.type.kind === "dyn") sHasDynLogical = true;
+      break;
+    case "fieldGet":
+    case "fieldIncDec":
+      if (sFieldClasses === null) sFieldClasses = new Set();
+      sFieldClasses.add(node.className);
+      if (sArtifactClasses === null) sArtifactClasses = new Set();
+      sArtifactClasses.add(node.className);
+      break;
+    case "instanceOf":
+      if (sInstanceOfTargets === null) sInstanceOfTargets = new Set();
+      sInstanceOfTargets.add(node.className);
+      if (sArtifactClasses === null) sArtifactClasses = new Set();
+      sArtifactClasses.add(node.className);
+      break;
+    case "new":
+    case "classRef":
+    case "virtualCall":
+    case "caughtCheck":
+      if (sArtifactClasses === null) sArtifactClasses = new Set();
+      sArtifactClasses.add(node.className);
+      break;
+    case "caughtTest":
+      if (node.className !== undefined) {
+        if (sArtifactClasses === null) sArtifactClasses = new Set();
+        sArtifactClasses.add(node.className);
+      }
+      break;
+    case "recordGet":
+    case "recordKeyGet":
+    case "recordOvfKeys":
+    case "recordOvfHas":
+    case "recordNullProto":
+    case "recordHas":
+      if (sArtifactShapes === null) sArtifactShapes = new Set();
+      sArtifactShapes.add(node.shapeId);
+      break;
+    case "unionWrap":
+    case "unionFuncEq":
+    case "unionNarrow":
+    case "unionDisc":
+    case "unionKeyGet":
+    case "unionIsTag":
+    case "unionEq":
+    case "arrayRetype":
+      if (sArtifactUnions === null) sArtifactUnions = new Set();
+      sArtifactUnions.add(node.unionId);
+      break;
+    case "fieldAbsent":
+      if (node.unionId !== undefined) {
+        if (sArtifactUnions === null) sArtifactUnions = new Set();
+        sArtifactUnions.add(node.unionId);
+      }
+      break;
+    case "unionRetype":
+      if (sArtifactUnions === null) sArtifactUnions = new Set();
+      sArtifactUnions.add(node.fromId);
+      sArtifactUnions.add(node.unionId);
+      break;
+    case "yieldExpr":
+      if (node.captureCompletion !== undefined)
+        scanExprTypeShared(node.captureCompletion.returnType);
+      break;
+    case "genResume":
+      if (node.rawResult !== undefined) scanExprTypeShared(node.rawResult.record);
+      break;
+    case "instanceOfValue": {
+      const vt = node.value.type;
+      if (vt.kind === "object" || vt.kind === "classval") {
+        if (sValueInstanceOfClasses === null) sValueInstanceOfClasses = new Set();
+        sValueInstanceOfClasses.add(vt.className);
+      }
+      const ct = node.classValue.type;
+      if (ct.kind === "object" || ct.kind === "classval") {
+        if (sValueInstanceOfClasses === null) sValueInstanceOfClasses = new Set();
+        sValueInstanceOfClasses.add(ct.className);
+      }
+      break;
     }
-  } else if (node.kind === "closure") {
-    if (sCallees === null) sCallees = new Set();
-    sCallees.add(node.fnName);
-  } else if (node.kind === "strLit") {
-    if (node.value.length > 0 && node.value.charCodeAt(0) === 37 /* % */) {
-      if (sPercentStrLits === null) sPercentStrLits = new Set();
-      sPercentStrLits.add(node.value);
-    }
-  } else if (node.kind === "logical") {
-    if (!sHasDynLogical && node.type.kind === "dyn") sHasDynLogical = true;
-  } else if (node.kind === "fieldGet" || node.kind === "fieldIncDec") {
-    if (sFieldClasses === null) sFieldClasses = new Set();
-    sFieldClasses.add(node.className);
+    case "dynFrom":
+      if (mayHoldBoxedChild(node.value.type)) {
+        if (sDynFromValueTypes === null) sDynFromValueTypes = [];
+        sDynFromValueTypes.push(node.value.type);
+      }
+      break;
+    default:
+      break;
   }
   return everyExprChild(node, scanExprShared, scanStmtShared);
 }
@@ -566,6 +731,15 @@ function scanStmtShared(node: IrStmt): boolean {
   if (node.kind === "fieldSet") {
     if (sFieldClasses === null) sFieldClasses = new Set();
     sFieldClasses.add(node.className);
+    if (sArtifactClasses === null) sArtifactClasses = new Set();
+    sArtifactClasses.add(node.className);
+  } else if (
+    node.kind === "recordSet" ||
+    node.kind === "recordKeySet" ||
+    node.kind === "recordKeyDelete"
+  ) {
+    if (sArtifactShapes === null) sArtifactShapes = new Set();
+    sArtifactShapes.add(node.shapeId);
   }
   return everyStmtChild(node, scanExprShared, scanStmtShared);
 }
@@ -595,6 +769,12 @@ function scanFactsReentrant(fn: IrFunction): FunctionFacts {
   let percentStrLits: Set<string> | null = null;
   let fieldClasses: Set<string> | null = null;
   let objectClasses: Set<string> | null = null;
+  let artifactClasses: Set<string> | null = null;
+  let artifactShapes: Set<string> | null = null;
+  let artifactUnions: Set<string> | null = null;
+  let instanceOfTargets: Set<string> | null = null;
+  let valueInstanceOfClasses: Set<string> | null = null;
+  let dynFromValueTypes: IrType[] | null = null;
   let hasChildProcessType = headerHasChildProcessType(fn);
   let hasDynLogical = false;
   let hasDynHelperCall = false;
@@ -605,6 +785,20 @@ function scanFactsReentrant(fn: IrFunction): FunctionFacts {
       case "object":
         if (objectClasses === null) objectClasses = new Set();
         objectClasses.add(type.className);
+        if (artifactClasses === null) artifactClasses = new Set();
+        artifactClasses.add(type.className);
+        return;
+      case "classval":
+        if (artifactClasses === null) artifactClasses = new Set();
+        artifactClasses.add(type.className);
+        return;
+      case "record":
+        if (artifactShapes === null) artifactShapes = new Set();
+        artifactShapes.add(type.shapeId);
+        return;
+      case "union":
+        if (artifactUnions === null) artifactUnions = new Set();
+        artifactUnions.add(type.unionId);
         return;
       case "child":
       case "childStream":
@@ -664,6 +858,15 @@ function scanFactsReentrant(fn: IrFunction): FunctionFacts {
     const typeKind = nodeType.kind;
     if (typeKind === "dyn" || typeKind === "jsval" || typeKind === "caught") {
       hasUntypedType = true;
+    } else if (typeKind === "record") {
+      if (artifactShapes === null) artifactShapes = new Set();
+      artifactShapes.add(nodeType.shapeId);
+    } else if (typeKind === "union") {
+      if (artifactUnions === null) artifactUnions = new Set();
+      artifactUnions.add(nodeType.unionId);
+    } else if (typeKind === "classval") {
+      if (artifactClasses === null) artifactClasses = new Set();
+      artifactClasses.add(nodeType.className);
     } else if (typeKind === "func") {
       if (nodeType.rest === true && nodeType.restAbi === undefined) hasVariadicFuncType = true;
       scanExprType(nodeType);
@@ -681,36 +884,135 @@ function scanFactsReentrant(fn: IrFunction): FunctionFacts {
     ) {
       scanExprType(nodeType);
     }
-    if (node.kind === "libCall") {
-      if (libFns === null) libFns = new Set();
-      libFns.add(node.fn);
-    } else if (node.kind === "intrinsic") {
-      if (intrinsics === null) intrinsics = new Set();
-      intrinsics.add(node.name);
-    } else if (node.kind === "call") {
-      if (callees === null) callees = new Set();
-      callees.add(node.callee);
-      if (
-        !hasDynHelperCall &&
-        node.callee.length > 5 &&
-        node.callee.charCodeAt(0) === 37 /* % */ &&
-        node.callee.startsWith("%dyn.")
-      ) {
-        hasDynHelperCall = true;
+    switch (node.kind) {
+      case "libCall":
+        if (libFns === null) libFns = new Set();
+        libFns.add(node.fn);
+        if (node.fn === "child.stdioStream") {
+          if (artifactClasses === null) artifactClasses = new Set();
+          artifactClasses.add("%Readable");
+          artifactClasses.add("%Writable");
+        } else if (node.fn === "array.dynIsClass" && node.args[1]?.kind === "strLit") {
+          if (artifactClasses === null) artifactClasses = new Set();
+          artifactClasses.add(node.args[1].value);
+        } else if (node.fn === "array.classConstructAdopt" && node.args[0]?.kind === "strLit") {
+          if (artifactClasses === null) artifactClasses = new Set();
+          artifactClasses.add(node.args[0].value);
+        }
+        break;
+      case "intrinsic":
+        if (intrinsics === null) intrinsics = new Set();
+        intrinsics.add(node.name);
+        break;
+      case "call":
+        if (callees === null) callees = new Set();
+        callees.add(node.callee);
+        if (
+          !hasDynHelperCall &&
+          node.callee.length > 5 &&
+          node.callee.charCodeAt(0) === 37 /* % */ &&
+          node.callee.startsWith("%dyn.")
+        ) {
+          hasDynHelperCall = true;
+        }
+        break;
+      case "closure":
+        if (callees === null) callees = new Set();
+        callees.add(node.fnName);
+        break;
+      case "strLit":
+        if (node.value.length > 0 && node.value.charCodeAt(0) === 37 /* % */) {
+          if (percentStrLits === null) percentStrLits = new Set();
+          percentStrLits.add(node.value);
+        }
+        break;
+      case "logical":
+        if (!hasDynLogical && node.type.kind === "dyn") hasDynLogical = true;
+        break;
+      case "fieldGet":
+      case "fieldIncDec":
+        if (fieldClasses === null) fieldClasses = new Set();
+        fieldClasses.add(node.className);
+        if (artifactClasses === null) artifactClasses = new Set();
+        artifactClasses.add(node.className);
+        break;
+      case "instanceOf":
+        if (instanceOfTargets === null) instanceOfTargets = new Set();
+        instanceOfTargets.add(node.className);
+        if (artifactClasses === null) artifactClasses = new Set();
+        artifactClasses.add(node.className);
+        break;
+      case "new":
+      case "classRef":
+      case "virtualCall":
+      case "caughtCheck":
+        if (artifactClasses === null) artifactClasses = new Set();
+        artifactClasses.add(node.className);
+        break;
+      case "caughtTest":
+        if (node.className !== undefined) {
+          if (artifactClasses === null) artifactClasses = new Set();
+          artifactClasses.add(node.className);
+        }
+        break;
+      case "recordGet":
+      case "recordKeyGet":
+      case "recordOvfKeys":
+      case "recordOvfHas":
+      case "recordNullProto":
+      case "recordHas":
+        if (artifactShapes === null) artifactShapes = new Set();
+        artifactShapes.add(node.shapeId);
+        break;
+      case "unionWrap":
+      case "unionFuncEq":
+      case "unionNarrow":
+      case "unionDisc":
+      case "unionKeyGet":
+      case "unionIsTag":
+      case "unionEq":
+      case "arrayRetype":
+        if (artifactUnions === null) artifactUnions = new Set();
+        artifactUnions.add(node.unionId);
+        break;
+      case "fieldAbsent":
+        if (node.unionId !== undefined) {
+          if (artifactUnions === null) artifactUnions = new Set();
+          artifactUnions.add(node.unionId);
+        }
+        break;
+      case "unionRetype":
+        if (artifactUnions === null) artifactUnions = new Set();
+        artifactUnions.add(node.fromId);
+        artifactUnions.add(node.unionId);
+        break;
+      case "yieldExpr":
+        if (node.captureCompletion !== undefined) scanExprType(node.captureCompletion.returnType);
+        break;
+      case "genResume":
+        if (node.rawResult !== undefined) scanExprType(node.rawResult.record);
+        break;
+      case "instanceOfValue": {
+        const vt = node.value.type;
+        if (vt.kind === "object" || vt.kind === "classval") {
+          if (valueInstanceOfClasses === null) valueInstanceOfClasses = new Set();
+          valueInstanceOfClasses.add(vt.className);
+        }
+        const ct = node.classValue.type;
+        if (ct.kind === "object" || ct.kind === "classval") {
+          if (valueInstanceOfClasses === null) valueInstanceOfClasses = new Set();
+          valueInstanceOfClasses.add(ct.className);
+        }
+        break;
       }
-    } else if (node.kind === "closure") {
-      if (callees === null) callees = new Set();
-      callees.add(node.fnName);
-    } else if (node.kind === "strLit") {
-      if (node.value.length > 0 && node.value.charCodeAt(0) === 37 /* % */) {
-        if (percentStrLits === null) percentStrLits = new Set();
-        percentStrLits.add(node.value);
-      }
-    } else if (node.kind === "logical") {
-      if (!hasDynLogical && node.type.kind === "dyn") hasDynLogical = true;
-    } else if (node.kind === "fieldGet" || node.kind === "fieldIncDec") {
-      if (fieldClasses === null) fieldClasses = new Set();
-      fieldClasses.add(node.className);
+      case "dynFrom":
+        if (mayHoldBoxedChild(node.value.type)) {
+          if (dynFromValueTypes === null) dynFromValueTypes = [];
+          dynFromValueTypes.push(node.value.type);
+        }
+        break;
+      default:
+        break;
     }
     return everyExprChild(node, expr, stmt);
   };
@@ -739,6 +1041,15 @@ function scanFactsReentrant(fn: IrFunction): FunctionFacts {
     if (node.kind === "fieldSet") {
       if (fieldClasses === null) fieldClasses = new Set();
       fieldClasses.add(node.className);
+      if (artifactClasses === null) artifactClasses = new Set();
+      artifactClasses.add(node.className);
+    } else if (
+      node.kind === "recordSet" ||
+      node.kind === "recordKeySet" ||
+      node.kind === "recordKeyDelete"
+    ) {
+      if (artifactShapes === null) artifactShapes = new Set();
+      artifactShapes.add(node.shapeId);
     }
     return everyStmtChild(node, expr, stmt);
   };
@@ -760,6 +1071,12 @@ function scanFactsReentrant(fn: IrFunction): FunctionFacts {
     percentStrLits: percentStrLits ?? EMPTY,
     fieldClasses: fieldClasses ?? EMPTY,
     objectClasses: objectClasses ?? EMPTY,
+    artifactClasses: artifactClasses ?? EMPTY,
+    artifactShapes: artifactShapes ?? EMPTY,
+    artifactUnions: artifactUnions ?? EMPTY,
+    instanceOfTargets: instanceOfTargets ?? EMPTY,
+    valueInstanceOfClasses: valueInstanceOfClasses ?? EMPTY,
+    dynFromValueTypes,
     hasChildProcessType,
     hasDynLogical,
     hasDynHelperCall,
@@ -783,6 +1100,12 @@ function scanFacts(fn: IrFunction): FunctionFacts {
   sPercentStrLits = null;
   sFieldClasses = null;
   sObjectClasses = null;
+  sArtifactClasses = null;
+  sArtifactShapes = null;
+  sArtifactUnions = null;
+  sInstanceOfTargets = null;
+  sValueInstanceOfClasses = null;
+  sDynFromValueTypes = null;
   sHasChildProcessType = headerHasChildProcessType(fn);
   sHasDynLogical = false;
   sHasDynHelperCall = false;
@@ -808,6 +1131,12 @@ function scanFacts(fn: IrFunction): FunctionFacts {
       percentStrLits: sPercentStrLits ?? EMPTY,
       fieldClasses: sFieldClasses ?? EMPTY,
       objectClasses: sObjectClasses ?? EMPTY,
+      artifactClasses: sArtifactClasses ?? EMPTY,
+      artifactShapes: sArtifactShapes ?? EMPTY,
+      artifactUnions: sArtifactUnions ?? EMPTY,
+      instanceOfTargets: sInstanceOfTargets ?? EMPTY,
+      valueInstanceOfClasses: sValueInstanceOfClasses ?? EMPTY,
+      dynFromValueTypes: sDynFromValueTypes,
       hasChildProcessType: sHasChildProcessType,
       hasDynLogical: sHasDynLogical,
       hasDynHelperCall: sHasDynHelperCall,
@@ -823,6 +1152,12 @@ function scanFacts(fn: IrFunction): FunctionFacts {
     sPercentStrLits = null;
     sFieldClasses = null;
     sObjectClasses = null;
+    sArtifactClasses = null;
+    sArtifactShapes = null;
+    sArtifactUnions = null;
+    sInstanceOfTargets = null;
+    sValueInstanceOfClasses = null;
+    sDynFromValueTypes = null;
     scanActive = false;
   }
 }
@@ -857,6 +1192,12 @@ function sameFacts(left: FunctionFacts, right: FunctionFacts): boolean {
     sameSet(left.callees, right.callees) &&
     sameSet(left.percentStrLits, right.percentStrLits) &&
     sameSet(left.fieldClasses, right.fieldClasses) &&
-    sameSet(left.objectClasses, right.objectClasses)
+    sameSet(left.objectClasses, right.objectClasses) &&
+    sameSet(left.artifactClasses, right.artifactClasses) &&
+    sameSet(left.artifactShapes, right.artifactShapes) &&
+    sameSet(left.artifactUnions, right.artifactUnions) &&
+    sameSet(left.instanceOfTargets, right.instanceOfTargets) &&
+    sameSet(left.valueInstanceOfClasses, right.valueInstanceOfClasses) &&
+    (left.dynFromValueTypes?.length ?? 0) === (right.dynFromValueTypes?.length ?? 0)
   );
 }
