@@ -16,6 +16,7 @@ const ENV_VARS = [
   "SCRIPTC_INCR_LOWERING",
   "SCRIPTC_INCR_VERIFY",
   "SCRIPTC_FRONT_FACTS_DUMP",
+  "SCRIPTC_UNIT_CHANGED_DUMP",
 ];
 
 afterEach(() => {
@@ -1276,6 +1277,222 @@ test("function-scoped generic bindings and generic class classDemand units recor
     expect(scoped.stats.mode).toBe("scoped");
     expect(scoped.stats.dirtyFiles).toBe(1);
     expect(scoped.stats.lazyScannedFiles).toBe(0);
+    expect(scoped.verifyStats.verified).toBe(true);
+  } finally {
+    await ws.dispose();
+  }
+});
+
+test("top-level generic class instantiation in collect:globals and scans preserves scoped mode and zero lazy scans", async () => {
+  const ws = await FrontFactsWorkspace.create({
+    "cache.ts": [
+      "export class GenericCache<T> {",
+      "  private readonly items: T[] = [];",
+      "  add(v: T): void {",
+      "    this.items.push(v);",
+      "  }",
+      "  read(i: number): T | undefined {",
+      "    return this.items[i];",
+      "  }",
+      "}",
+      "",
+    ].join("\n"),
+    "holder.ts": [
+      'import { GenericCache } from "./cache.js";',
+      "interface Entry {",
+      "  readonly value: number;",
+      "}",
+      "const manifestCache = new GenericCache<Entry>();",
+      "export function probe(n: number): number {",
+      "  manifestCache.add({ value: n });",
+      "  const found = manifestCache.read(0);",
+      "  return found !== undefined ? found.value : -1;",
+      "}",
+      "export function probeExtra(n: number): number {",
+      "  const local = new GenericCache<{ tag: string; n: number }>();",
+      '  local.add({ tag: "k", n });',
+      "  const found = local.read(0);",
+      "  return found !== undefined ? found.n : 0;",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { probe, probeExtra } from "./holder.js";',
+      'console.log("run-a", probe(42), probeExtra(7));',
+      "",
+    ].join("\n"),
+  });
+  try {
+    await ws.buildReuseOnly();
+    await ws.buildReuseOnly();
+
+    await ws.edit("main.ts", '"run-a"', '"run-b"');
+    const scoped = await ws.buildInspectAndVerify();
+    expect(scoped.stats.mode).toBe("scoped");
+    expect(scoped.stats.dirtyFiles).toBe(1);
+    expect(scoped.stats.scannedFiles).toBe(1);
+    expect(scoped.stats.lazyScannedFiles).toBe(0);
+    expect(scoped.stats.classProtocolsHit).toBe(true);
+    expect(scoped.verifyStats.verified).toBe(true);
+  } finally {
+    await ws.dispose();
+  }
+});
+
+test("replayFileGlobals preserves globalsByDeclNode parity even on front-facts fallback (zero spurious changedNames)", async () => {
+  const ws = await FrontFactsWorkspace.create({
+    "consts.ts": [
+      "export const KEY_TIME_DIGITS = 10;",
+      "export const KEY_SHA_HEX_CHARS = 40;",
+      "export const KEY_LENGTH = KEY_TIME_DIGITS + 1 + KEY_SHA_HEX_CHARS;",
+      "export let counter = 1;",
+      "export function bump(x: number): number {",
+      "  counter += x;",
+      "  return counter + KEY_LENGTH;",
+      "}",
+      "",
+    ].join("\n"),
+    "trigger.ts": [
+      'import { bump } from "./consts.js";',
+      "const items: number[] = [10, 20];",
+      "export function pick(i: number): number {",
+      "  void bump(i);",
+      "  return 42;",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { pick } from "./trigger.js";',
+      'console.log("m1", pick(2));',
+      "",
+    ].join("\n"),
+  });
+  try {
+    // Warm up cache + unit records.
+    await ws.buildReuseOnly();
+    await ws.buildReuseOnly();
+
+    // Edit trigger.ts body so pick() starts returning runtime-optional items[i]
+    // (same surface digest -> canScopePrefetch=true -> collect-cache replays
+    // consts.ts, then post-scan safety triggers fallback -> UnitReuse.open runs
+    // WITHOUT fastReuseUnchanged). Before fixing replayFileGlobals's
+    // globalsByDeclNode parity, every const/let in consts.ts differed in
+    // declarationFacts and invalidated consts.ts's `bump` unit!
+    await ws.edit("trigger.ts", "return 42;", "return items[i];");
+    const changedPath = join(ws.dir, "fallback.changed.json");
+    const dumpPath = join(ws.dir, "fallback.front-facts.json");
+    for (const name of ENV_VARS) delete process.env[name];
+    process.env["SCRIPTC_CACHE_DIR"] = join(ws.dir, "cache");
+    process.env["SCRIPTC_INCR_LOWERING"] = "1";
+    process.env["SCRIPTC_FRONT_FACTS_DUMP"] = dumpPath;
+    process.env["SCRIPTC_UNIT_CHANGED_DUMP"] = changedPath;
+    const outPath = join(ws.dir, "fallback.ir.json");
+    const res = await compile(join(ws.dir, "main.ts"), {
+      outDir: join(ws.dir, "out"),
+      outPath,
+      outputKind: "ir",
+    });
+    expect(res.ok).toBe(true);
+    const fbStats = JSON.parse(await readFile(dumpPath, "utf8")) as FrontFactsStats;
+    const changedUnits = JSON.parse(await readFile(changedPath, "utf8")) as string[];
+    expect(fbStats.mode).toBe("fallback");
+    expect(fbStats.globalsHits).toBeGreaterThanOrEqual(2);
+    // `bump` in consts.ts must NOT be invalidated by spurious globalsByDeclNode diff!
+    expect(changedUnits.some((u) => u.endsWith(".bump"))).toBe(false);
+    await ws.checkPlainParity(await readFile(outPath, "utf8"), "fallback-check");
+
+    // Next leaf edit to main.ts returns cleanly to scoped mode with 0 lazy scans.
+    await ws.edit("main.ts", '"m1"', '"m2"');
+    const scoped = await ws.buildInspectAndVerify();
+    expect(scoped.stats.mode).toBe("scoped");
+    expect(scoped.stats.dirtyFiles).toBe(1);
+    expect(scoped.stats.scannedFiles).toBe(1);
+    expect(scoped.stats.lazyScannedFiles).toBe(0);
+    expect(scoped.verifyStats.verified).toBe(true);
+  } finally {
+    await ws.dispose();
+  }
+});
+
+test("ClassProtocols seeds before collect:classes and same-file class inheritance replays without miss:cls:replayFalse", async () => {
+  const ws = await FrontFactsWorkspace.create({
+    "hierarchy.ts": [
+      "export abstract class BaseLeaf {",
+      "  abstract getVal(): number;",
+      "}",
+      "export class FlatLeaf extends BaseLeaf {",
+      "  constructor(private readonly v: number) {",
+      "    super();",
+      "  }",
+      "  getVal(): number {",
+      "    return this.v;",
+      "  }",
+      "}",
+      "",
+    ].join("\n"),
+    "oracle.ts": [
+      "export interface Bucket {",
+      "  readonly label: string;",
+      "  count: number;",
+      "}",
+      "export class GenericMap<T> {",
+      "  private readonly items: T[] = [];",
+      "  push(item: T): void {",
+      "    this.items.push(item);",
+      "  }",
+      "  len(): number {",
+      "    return this.items.length;",
+      "  }",
+      "}",
+      "export class Oracle {",
+      "  private readonly buckets = new GenericMap<Bucket>();",
+      "  add(label: string): number {",
+      "    this.buckets.push({ label, count: 1 });",
+      "    return this.buckets.len();",
+      "  }",
+      "}",
+      "",
+    ].join("\n"),
+    "proto.ts": [
+      "export interface Handler {",
+      "  handle(): number;",
+      "}",
+      "export class ImplHandler implements Handler {",
+      "  handle(): number {",
+      "    return 7;",
+      "  }",
+      "}",
+      "export function invoke(h: Handler): number {",
+      "  return h.handle();",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { FlatLeaf } from "./hierarchy.js";',
+      'import { Oracle } from "./oracle.js";',
+      'import { ImplHandler, invoke } from "./proto.js";',
+      "const leaf = new FlatLeaf(5);",
+      "const oracle = new Oracle();",
+      'console.log("e1", leaf.getVal(), oracle.add("a"), invoke(new ImplHandler()));',
+      "",
+    ].join("\n"),
+  });
+  try {
+    await ws.buildReuseOnly();
+    await ws.buildReuseOnly();
+
+    await ws.edit("main.ts", '"e1"', '"e2"');
+    const scoped = await ws.buildInspectAndVerify();
+    expect(scoped.stats.mode).toBe("scoped");
+    expect(scoped.stats.dirtyFiles).toBe(1);
+    expect(scoped.stats.scannedFiles).toBe(1);
+    expect(scoped.stats.lazyScannedFiles).toBe(0);
+    // ClassProtocols must seed BEFORE oracle.ts runs collect:classes (which
+    // calls mapRecordType(Bucket) -> classImplementedProtocol).
+    expect(scoped.stats.classProtocolsHit).toBe(true);
+    // hierarchy.ts (same-file BaseLeaf -> FlatLeaf) must replay cleanly.
+    expect(scoped.stats.bailReasons?.["miss:cls:replayFalse"]).toBeUndefined();
+    expect(scoped.stats.classesHits).toBeGreaterThanOrEqual(2);
     expect(scoped.verifyStats.verified).toBe(true);
   } finally {
     await ws.dispose();

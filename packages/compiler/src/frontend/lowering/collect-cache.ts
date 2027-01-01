@@ -68,6 +68,7 @@ export interface CachedGlobalEntry {
   readonly varEntryInit: boolean;
   readonly receiverFreeBinding: boolean;
   readonly receiverFreeRecordFields: string | null;
+  readonly hasDeclNodes: boolean;
 }
 
 export interface CachedFileGlobals {
@@ -686,6 +687,8 @@ export function captureFileFns(
   const unionsBefore = lowerer.unions.unions.length;
   const shapesRevBefore = lowerer.shapes.revision;
   const unionsRevBefore = lowerer.unions.revision;
+  const classesBefore = lowerer.classes.size;
+  const globalsBefore = lowerer.globalsList.length;
   const fnSigsBefore = lowerer.fnSigsBySymbol.size;
   const genericFnsBefore = lowerer.genericFnsBySymbol.size;
   const diagsBefore = lowerer.diags.length;
@@ -702,6 +705,8 @@ export function captureFileFns(
 
   if (lowerer.shapes.revision !== shapesRevBefore) return bail("shapesRev");
   if (lowerer.unions.revision !== unionsRevBefore) return bail("unionsRev");
+  if (lowerer.classes.size !== classesBefore) return bail("classes");
+  if (lowerer.globalsList.length !== globalsBefore) return bail("globals");
   if (lowerer.diags.length !== diagsBefore) return bail("diags");
   if (lowerer.deferredDiags.size !== deferredDiagsBefore) return bail("deferredDiags");
   if (lowerer.deferredCollectors.size !== deferredCollectorsBefore) return bail("deferredCollectors");
@@ -786,6 +791,10 @@ export function captureFileGlobals(
   const unionsBefore = lowerer.unions.unions.length;
   const shapesRevBefore = lowerer.shapes.revision;
   const unionsRevBefore = lowerer.unions.revision;
+  const classesBefore = lowerer.classes.size;
+  const fnSigsBefore = lowerer.fnSigsBySymbol.size;
+  const genericFnsBefore = lowerer.genericFnsBySymbol.size;
+  const trapBindingsBefore = lowerer.trapBindings.size;
   const globalsBefore = lowerer.globalsList.length;
   const globalsBySymBefore = lowerer.globalsBySymbol.size;
   const globalsByDeclBefore = lowerer.globalsByDeclNode.size;
@@ -809,6 +818,10 @@ export function captureFileGlobals(
 
   if (lowerer.shapes.revision !== shapesRevBefore) return bail("shapesRev");
   if (lowerer.unions.revision !== unionsRevBefore) return bail("unionsRev");
+  if (lowerer.classes.size !== classesBefore) return bail("classes");
+  if (lowerer.fnSigsBySymbol.size !== fnSigsBefore) return bail("fnSigs");
+  if (lowerer.genericFnsBySymbol.size !== genericFnsBefore) return bail("genericFns");
+  if (lowerer.trapBindings.size !== trapBindingsBefore) return bail("trapBindings");
   if (lowerer.diags.length !== diagsBefore) return bail("diags");
   if (lowerer.deferredDiags.size !== deferredDiagsBefore) return bail("deferredDiags");
   if (lowerer.deferredCollectors.size !== deferredCollectorsBefore) return bail("deferredCollectors");
@@ -930,6 +943,25 @@ export function captureFileGlobals(
     const rfFields = lowerer.receiverFreeGlobalRecordFields.get(g.id) ?? null;
     if (rfFields !== null) matchedRfRecordFields++;
 
+    let symDeclMatches = 0;
+    let symDeclTotal = 0;
+    for (let di = 0; di < sym.declarations.length; di++) {
+      const d = sym.declarations[di];
+      if (d === undefined) continue;
+      symDeclTotal++;
+      if (lowerer.globalsByDeclNode.get(d) === g) symDeclMatches++;
+    }
+    if (symDeclMatches > 0 && symDeclMatches !== symDeclTotal) {
+      return bail("declNodePartial");
+    }
+    const hasDeclNodes = symDeclMatches > 0;
+    if (locKind === "defaultExport") {
+      const defStmt = fp.topStmts[stmtIdx];
+      if (defStmt !== undefined && lowerer.globalsByDeclNode.get(defStmt) === g) {
+        return bail("declNodeDefault");
+      }
+    }
+
     entries.push({
       global: cloneGlobal(g),
       locKind,
@@ -941,6 +973,7 @@ export function captureFileGlobals(
       varEntryInit,
       receiverFreeBinding,
       receiverFreeRecordFields: rfFields,
+      hasDeclNodes,
     });
   }
 
@@ -1110,13 +1143,29 @@ export function replayFileClasses(
 ): boolean {
   const entries = cached.classes;
   if (entries.length !== fp.classDecls.length) return false;
+  const localClassNames = new Set<string>();
+  const entryByName = new Map<string, CachedClassEntry>();
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (e === undefined) return false;
+    if (localClassNames.has(e.def.name)) return false;
+    localClassNames.add(e.def.name);
+    entryByName.set(e.def.name, e);
+  }
   // Pre-validate every class entry before mutating lowerer tables.
   for (let i = 0; i < entries.length; i++) {
-    const e = entries[i]!;
+    const e = entries[i];
+    if (e === undefined) return false;
     const decl = fp.classDecls[e.declIdx];
     if (decl === undefined) return false;
     if (lowerer.classes.has(e.def.name)) return false;
-    if (e.baseName !== null && !lowerer.classes.has(e.baseName)) return false;
+    if (
+      e.baseName !== null &&
+      !lowerer.classes.has(e.baseName) &&
+      !localClassNames.has(e.baseName)
+    ) {
+      return false;
+    }
     if (e.isGeneric) {
       const tps = decl.typeParameters?.nodes;
       if (tps === undefined || tps.length === 0) return false;
@@ -1186,11 +1235,34 @@ export function replayFileClasses(
       return false;
     }
   }
+  // Order entries topologically so same-file base classes register before their
+  // subclasses (matching collectClassShapeDeferring's base-first recursion).
+  const ordered: CachedClassEntry[] = [];
+  const visitState = new Map<string, number>();
+  const visitEntry = (entry: CachedClassEntry): boolean => {
+    const state = visitState.get(entry.def.name) ?? 0;
+    if (state === 2) return true;
+    if (state === 1) return false;
+    visitState.set(entry.def.name, 1);
+    if (entry.baseName !== null && localClassNames.has(entry.baseName)) {
+      const baseEntry = entryByName.get(entry.baseName);
+      if (baseEntry === undefined || !visitEntry(baseEntry)) return false;
+    }
+    visitState.set(entry.def.name, 2);
+    ordered.push(entry);
+    return true;
+  };
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (e === undefined || !visitEntry(e)) return false;
+  }
   if (!replayUnionsAndShapes(lowerer, cached.unions, cached.shapes)) return false;
 
-  for (let i = 0; i < entries.length; i++) {
-    const e = entries[i]!;
-    const decl = fp.classDecls[e.declIdx]!;
+  for (let i = 0; i < ordered.length; i++) {
+    const e = ordered[i];
+    if (e === undefined) return false;
+    const decl = fp.classDecls[e.declIdx];
+    if (decl === undefined) return false;
     const declMembers = decl.members.nodes;
     const ctor = e.isGeneric ? null : findCtorInDecl(decl);
     const base = e.baseName !== null ? (lowerer.classes.get(e.baseName) ?? null) : null;
@@ -1483,13 +1555,11 @@ export function replayFileGlobals(
       g.source = bindingSource(nameNode);
     }
     lowerer.globalsBySymbol.set(sym, g);
-    for (let di = 0; di < sym.declarations.length; di++) {
-      const d = sym.declarations[di];
-      if (d !== undefined) lowerer.globalsByDeclNode.set(d, g);
-    }
-    if (entry.locKind === "defaultExport") {
-      const defStmt = fp.topStmts[entry.stmtIdx];
-      if (defStmt !== undefined) lowerer.globalsByDeclNode.set(defStmt, g);
+    if (entry.hasDeclNodes) {
+      for (let di = 0; di < sym.declarations.length; di++) {
+        const d = sym.declarations[di];
+        if (d !== undefined) lowerer.globalsByDeclNode.set(d, g);
+      }
     }
     lowerer.globalsList.push(g);
     if (entry.uninitializedLexical && nameNode !== null) {
@@ -1975,7 +2045,8 @@ export function encodeFileCollect(w: IrWriter, collect: FrontFactsFileCollect | 
         (e.uninitializedLexical ? 8 : 0) |
         (e.varEntryInit ? 16 : 0) |
         (e.receiverFreeBinding ? 32 : 0) |
-        (e.receiverFreeRecordFields !== null ? 64 : 0);
+        (e.receiverFreeRecordFields !== null ? 64 : 0) |
+        (e.hasDeclNodes ? 128 : 0);
       w.byte(gf);
       if (e.global.source !== undefined) {
         writeSrcLoc(w, e.global.source.loc);
@@ -2242,6 +2313,7 @@ export function decodeFileCollect(r: IrReader): FrontFactsFileCollect | null {
         varEntryInit: (gf & 16) !== 0,
         receiverFreeBinding: (gf & 32) !== 0,
         receiverFreeRecordFields,
+        hasDeclNodes: (gf & 128) !== 0,
       });
     }
     globals = { unions, shapes, globals: list };

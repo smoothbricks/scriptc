@@ -114,7 +114,7 @@ const FRONT_FACTS_PREFIX_0 = 0x53;
 const FRONT_FACTS_PREFIX_1 = 0x43;
 const FRONT_FACTS_PREFIX_2 = 0x46;
 const FRONT_FACTS_PREFIX_3 = 0x46;
-const FRONT_FACTS_MAGIC = "scriptc-front-facts-v6";
+const FRONT_FACTS_MAGIC = "scriptc-front-facts-v7";
 
 /** Maximum number of dirty files eligible for scoped-dirty prefetch + scans. */
 export const FRONT_FACTS_MAX_DIRTY_FILES = 16;
@@ -1741,10 +1741,10 @@ export function replayFrontFactsGlobalState(
   for (const d of snapshot.fnSigDeltas) {
     if (dirtyFileSet.has(d.file)) continue;
     const entry = declIndex.fnSigByName.get(d.name);
-    if (entry === undefined) return null;
+    if (entry === undefined) return fail(`fnSig:${d.name}`);
     for (const p of d.params) {
       const slot = entry.sig.params[p.index];
-      if (slot === undefined) return null;
+      if (slot === undefined) return fail(`fnSigParam:${d.name}:${p.index}`);
       slot.type = p.type;
     }
     if (d.returnType !== null) entry.sig.returnType = d.returnType;
@@ -1754,10 +1754,10 @@ export function replayFrontFactsGlobalState(
     if (dirtyFileSet.has(d.file)) continue;
     const info = lowerer.classes.get(d.className);
     const sig = d.isStatic ? info?.staticMethods?.get(d.methodName) : info?.methods.get(d.methodName);
-    if (sig === undefined) return null;
+    if (sig === undefined) return fail(`methodSig:${d.className}.${d.methodName}`);
     for (const p of d.params) {
       const slot = sig.params[p.index];
-      if (slot === undefined) return null;
+      if (slot === undefined) return fail(`methodSigParam:${d.className}.${d.methodName}:${p.index}`);
       slot.type = p.type;
     }
     if (d.ret !== null) sig.ret = d.ret;
@@ -1767,7 +1767,7 @@ export function replayFrontFactsGlobalState(
     if (dirtyFileSet.has(d.file)) continue;
     const info = lowerer.classes.get(d.className);
     const field = info?.staticFields.find((f) => f.name === d.fieldName);
-    if (field === undefined) return null;
+    if (field === undefined) return fail(`staticField:${d.className}.${d.fieldName}`);
     field.type = d.type;
     if (d.runtimeOptional) field.runtimeOptional = true;
     const gEntry = declIndex.globalById.get(d.globalId);
@@ -1780,7 +1780,7 @@ export function replayFrontFactsGlobalState(
   for (const d of snapshot.globalDeltas) {
     if (dirtyFileSet.has(d.file)) continue;
     const entry = declIndex.globalById.get(d.id);
-    if (entry === undefined) return null;
+    if (entry === undefined) return fail(`global:${d.id}`);
     entry.global.type = d.type;
     if (d.isRuntimeOptional) lowerer.runtimeOptionalGlobals.add(entry.global);
     if (d.tdzCleared) delete entry.global.tdz;
@@ -1820,55 +1820,55 @@ export function replayFrontFactsGlobalState(
   for (const item of w.runtimeOptionalGlobalBindings) {
     if (dirtyFileSet.has(item.file)) continue;
     const sym = declIndex.symbolOfKey(item.declKey);
-    if (sym === undefined) return null;
+    if (sym === undefined) return fail(`roGlobalBinding:${item.declKey}`);
     lowerer.runtimeOptionalBindingTypes.set(sym, item.type);
   }
   for (const item of w.runtimeOptionalAssignedGlobals) {
     if (dirtyFileSet.has(item.file)) continue;
     const sym = declIndex.symbolOfKey(item.declKey);
-    if (sym === undefined) return null;
+    if (sym === undefined) return fail(`roAssignedGlobal:${item.declKey}`);
     lowerer.runtimeOptionalAssignedSymbols.add(sym);
   }
   for (const item of w.runtimeOptionalGenericReturnKeys) {
     if (dirtyFileSet.has(item.file)) continue;
     const node = declIndex.keyToNode.get(item.declKey);
-    if (node === undefined) return null;
+    if (node === undefined) return fail(`roGenericReturn:${item.declKey}`);
     lowerer.runtimeOptionalGenericReturns.add(node);
   }
   for (const item of w.runtimeOptionalRecordsKeptKeys) {
     if (dirtyFileSet.has(item.file)) continue;
     const sym = declIndex.symbolOfKey(item.declKey);
-    if (sym === undefined) return null;
+    if (sym === undefined) return fail(`roRecordsKept:${item.declKey}`);
     lowerer.runtimeOptionalRecordsKeptDeclared.add(sym);
   }
   for (const item of w.dateJsonGlobalKeys) {
     if (dirtyFileSet.has(item.file)) continue;
     const sym = declIndex.symbolOfKey(item.declKey);
-    if (sym === undefined) return null;
+    if (sym === undefined) return fail(`dateJson:${item.declKey}`);
     lowerer.dateJsonBindings.add(sym);
   }
   for (const item of w.runtimeOptionalFuncReturnKeys) {
     if (dirtyFileSet.has(item.file)) continue;
     const node = declIndex.keyToNode.get(item.declKey);
-    if (node === undefined) return null;
+    if (node === undefined) return fail(`roFuncReturn:${item.declKey}`);
     lowerer.runtimeOptionalFunctionReturns.set(node, item.type);
   }
   for (const item of w.earlyReadGlobalKeys) {
     if (dirtyFileSet.has(item.file)) continue;
     const sym = declIndex.symbolOfKey(item.declKey);
-    if (sym === undefined) return null;
+    if (sym === undefined) return fail(`earlyRead:${item.declKey}`);
     lowerer.earlyReadVars.add(sym);
   }
   for (const item of w.storedBeforeReadGlobalKeys) {
     if (dirtyFileSet.has(item.file)) continue;
     const sym = declIndex.symbolOfKey(item.declKey);
-    if (sym === undefined) return null;
+    if (sym === undefined) return fail(`storedBeforeRead:${item.declKey}`);
     lowerer.storedBeforeReadVars.add(sym);
   }
   for (const item of w.forwardStoredGlobalKeys) {
     if (dirtyFileSet.has(item.file)) continue;
     const sym = declIndex.symbolOfKey(item.declKey);
-    if (sym === undefined) return null;
+    if (sym === undefined) return fail(`forwardStored:${item.declKey}`);
     lowerer.forwardStoredVars.add(sym);
   }
 
@@ -1877,28 +1877,28 @@ export function replayFrontFactsGlobalState(
   for (const item of w.runtimeOptionalAssignedGlobals) {
     if (dirtyFileSet.has(item.file)) continue;
     const sym = declIndex.symbolOfKey(item.declKey);
-    if (sym === undefined) return null;
+    if (sym === undefined) return fail(`seedAssignedGlobal:${item.declKey}`);
     assignedGlobals.add(sym);
   }
   const optionalReturns = new Set<ts.Symbol>();
   for (const item of w.optionalReturnFnKeys) {
     if (dirtyFileSet.has(item.file)) continue;
     const sym = declIndex.symbolOfKey(item.declKey);
-    if (sym === undefined) return null;
+    if (sym === undefined) return fail(`seedOptionalReturn:${item.declKey}`);
     optionalReturns.add(sym);
   }
   const arithmeticReturns = new Map<ts.Symbol, IrType>();
   for (const item of w.arithmeticReturnFnKeys) {
     if (dirtyFileSet.has(item.file)) continue;
     const sym = declIndex.symbolOfKey(item.declKey);
-    if (sym === undefined) return null;
+    if (sym === undefined) return fail(`seedArithmeticReturn:${item.declKey}`);
     arithmeticReturns.set(sym, item.type);
   }
   const returnFields = new Map<ts.Symbol, Set<string>>();
   for (const item of w.returnFieldFnKeys) {
     if (dirtyFileSet.has(item.file)) continue;
     const sym = declIndex.symbolOfKey(item.declKey);
-    if (sym === undefined) return null;
+    if (sym === undefined) return fail(`seedReturnField:${item.declKey}`);
     returnFields.set(sym, new Set(item.fields));
   }
   const optionalParams = new Map<ts.Symbol, Set<number>>();
@@ -1908,28 +1908,28 @@ export function replayFrontFactsGlobalState(
     // except for zero-importer leaf files which no unchanged file can call.
     if (dirtyLeafFiles?.has(item.file) === true) continue;
     const sym = declIndex.symbolOfKey(item.declKey);
-    if (sym === undefined) return null;
+    if (sym === undefined) return fail(`seedOptionalParam:${item.declKey}`);
     optionalParams.set(sym, new Set(item.indices));
   }
   const optionalFields = new Map<ts.Symbol, Set<string>>();
   for (const item of w.optionalFieldGlobalKeys) {
     if (dirtyFileSet.has(item.file)) continue;
     const sym = declIndex.symbolOfKey(item.declKey);
-    if (sym === undefined) return null;
+    if (sym === undefined) return fail(`seedOptionalField:${item.declKey}`);
     optionalFields.set(sym, new Set(item.fields));
   }
   const dynamicObjectEntryRows = new Set<ts.Symbol>();
   for (const item of w.dynamicObjectEntryGlobalKeys) {
     if (dirtyFileSet.has(item.file)) continue;
     const sym = declIndex.symbolOfKey(item.declKey);
-    if (sym === undefined) return null;
+    if (sym === undefined) return fail(`seedDynObjEntry:${item.declKey}`);
     dynamicObjectEntryRows.add(sym);
   }
   const reassigned = new Set<ts.Symbol>();
   for (const item of w.reassignedModuleKeys) {
     if (dirtyFileSet.has(item.file)) continue;
     const sym = declIndex.symbolOfKey(item.declKey);
-    if (sym === undefined) return null;
+    if (sym === undefined) return fail(`seedReassigned:${item.declKey}`);
     reassigned.add(sym);
   }
   const genericBuilderNodes = new Set<ts.Node>();

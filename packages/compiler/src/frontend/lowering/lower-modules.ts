@@ -5904,19 +5904,6 @@ export function lowerFileInit(
     // by position) — exactly when JS evaluates decorators, static
     // initializers, and blocks, so code reading an earlier module
     // binding sees its assigned value.
-    const runsStatics = (c: ClassInfo): boolean =>
-      lowerer.classInitFlags.has(c.def.name) ||
-      (c.decl != null && lowerer.heritageClassChecks.has(c.decl)) ||
-      c.callableBase !== undefined ||
-      c.def.baseValueGlobal !== undefined ||
-      c.runtimeStatics !== undefined ||
-      c.staticFields.length > 0 ||
-      (c.staticBlocks?.length ?? 0) > 0 ||
-      c.classDecorators !== undefined ||
-      // A legacy class with only MEMBER or constructor PARAMETER decorators
-      // still runs their applications at its statement.
-      c.legacyMemberDecorations !== undefined ||
-      c.legacyConstructorDecorations !== undefined;
     const statics: {
       pos: number;
       info: ClassInfo | null;
@@ -5933,7 +5920,7 @@ export function lowerFileInit(
           ts.isClassDeclaration(c.decl) &&
           !c.mixinInstance &&
           ts.getSourceFileOfNode(c.decl) === sf &&
-          runsStatics(c),
+          classRunsStaticsInInit(lowerer, c),
       )
       .map((c) => ({ pos: ts.tokenStartOfNode(c.decl!), info: c }));
     // Localized failure: a deferred class with static field initializers
@@ -5953,7 +5940,7 @@ export function lowerFileInit(
       if (entry.deferred) {
         if (!lowerer.retryDeferredAtDeclaration(entry.deferred.symbol)) return [];
         info = lowerer.classes.get(lowerer.classNamer(entry.deferred.decl)) ?? null;
-        if (info === null || !runsStatics(info)) return [];
+        if (info === null || !classRunsStaticsInInit(lowerer, info)) return [];
       }
       return withClassInitFlag(lowerer, info!, lowerer.lowerStaticFieldInits(info!));
     };
@@ -6175,6 +6162,23 @@ export function lowerFileInit(
 /** Whether `%init.<n>` for `sf` may be cached and replayed across builds.
  * Conservative bail-out for rare dynamic global-value installers and shared
  * Node-island entry registration where whole-program lookup tables vary. */
+function classRunsStaticsInInit(lowerer: Lowerer, c: ClassInfo): boolean {
+  return (
+    lowerer.classInitFlags.has(c.def.name) ||
+    (c.decl != null && lowerer.heritageClassChecks.has(c.decl)) ||
+    c.callableBase !== undefined ||
+    c.def.baseValueGlobal !== undefined ||
+    c.runtimeStatics !== undefined ||
+    c.staticFields.length > 0 ||
+    (c.staticBlocks?.length ?? 0) > 0 ||
+    c.classDecorators !== undefined ||
+    // A legacy class with only MEMBER or constructor PARAMETER decorators
+    // still runs their applications at its statement.
+    c.legacyMemberDecorations !== undefined ||
+    c.legacyConstructorDecorations !== undefined
+  );
+}
+
 export function isInitCacheable(lowerer: Lowerer, sf: ts.SourceFile): boolean {
   if (installsGlobalValues(lowerer, sf)) return false;
   if (sf === lowerer.entry && sharedModulePlans(lowerer).length > 0) return false;
@@ -6245,9 +6249,11 @@ export function initReuseFactsKey(lowerer: Lowerer, sf: ts.SourceFile): string {
       c.decl != null &&
       ts.isClassDeclaration(c.decl) &&
       !c.mixinInstance &&
-      ts.getSourceFileOfNode(c.decl) === sf;
+      ts.getSourceFileOfNode(c.decl) === sf &&
+      classRunsStaticsInInit(lowerer, c);
     const mixinHere = c.mixinInstance?.statics?.sf === sf;
     if (!ownedDecl && !mixinHere) continue;
+    const mixinPos = mixinHere && c.mixinInstance?.statics !== undefined ? c.mixinInstance.statics.pos : -1;
     classParts.push(
       `${c.def.name}:${lowerer.classInitFlags.has(c.def.name) ? 1 : 0}:${
         c.decl != null && lowerer.heritageClassChecks.has(c.decl) ? 1 : 0
@@ -6257,7 +6263,7 @@ export function initReuseFactsKey(lowerer: Lowerer, sf: ts.SourceFile): string {
         c.classDecorators !== undefined ? 1 : 0
       }:${c.legacyMemberDecorations !== undefined ? 1 : 0}:${
         c.legacyConstructorDecorations !== undefined ? 1 : 0
-      }:${mixinHere ? c.mixinInstance!.statics!.pos : -1}`,
+      }:${mixinPos}`,
     );
   }
   let deferredStaticCount = 0;

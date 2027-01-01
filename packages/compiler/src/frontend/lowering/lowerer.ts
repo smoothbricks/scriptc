@@ -21940,6 +21940,21 @@ export class Lowerer {
         canScopePrefetch && prevFrontFacts !== null
           ? replayCachedEnumObjects(this, parts, prevFrontFacts.enumObjects, dirtyParts)
           : false;
+      // Seed cached ClassProtocols BEFORE collectProgram runs: uncached classes
+      // or functions that map a record/interface type call `classImplementedProtocol`
+      // inside `collect:classes` / `collect:fns`, which would otherwise trigger a
+      // full cold `ClassProtocols` scan across all program files before `scans`!
+      if (canScopePrefetch && prevFrontFacts !== null && !unitReuseVerify()) {
+        const cpSeed = trySeedCachedClassProtocols(
+          this,
+          prevFrontFacts.postHeaderDigest,
+          prevFrontFacts,
+          prevFrontFactsByPath,
+          dirtyParts,
+        );
+        frontStats.classProtocolsHit = cpSeed.hit;
+        frontStats.classProtocolsReason = cpSeed.reason;
+      }
       this.collectProgram(
         parts,
         collectCaptureByPath !== null
@@ -22324,15 +22339,6 @@ export class Lowerer {
               } else {
                 this.shapes.commitScansCheckpoint();
                 this.unions.commitScansCheckpoint();
-                const cpSeed = trySeedCachedClassProtocols(
-                  this,
-                  frontPostHeaderDigest,
-                  prevFrontFacts,
-                  prevFrontFactsByPath,
-                  dirtyParts,
-                );
-                frontStats.classProtocolsHit = cpSeed.hit;
-                frontStats.classProtocolsReason = cpSeed.reason;
               }
             }
           }
