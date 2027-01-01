@@ -48,9 +48,37 @@ import {
 } from "./expr-stream-bridges.js";
 
 const EMIT_CACHE_VERSION = "emit-units-v4";
-const EMIT_CACHE_MAGIC = [0x53, 0x43, 0x45, 0x43, 3] as const; // "SCEC" v3
-const SUPER_RUN_MAGIC = [0x53, 0x43, 0x53, 0x52, 7] as const; // "SCSR" v7 (raw UTF-8 byte-slice zero-decode mega-runs)
-const STACKLESS_CACHE_MAGIC = [0x53, 0x43, 0x53, 0x41, 2] as const; // "SCSA" v2
+const EMIT_CACHE_MAGIC = [0x53, 0x43, 0x45, 0x43, 4] as const; // "SCEC" v4 (zero-dup file runs)
+const SUPER_RUN_MAGIC = [0x53, 0x43, 0x53, 0x52, 8] as const; // "SCSR" v8 (slot-keyed in-place mega-runs)
+const STACKLESS_CACHE_MAGIC = [0x53, 0x43, 0x53, 0x41, 3] as const; // "SCSA" v3 (slot-keyed in-place stackless)
+/** Cache of subdirectories already created via `mkdirSync` so cold builds
+ * do not issue thousands of redundant `mkdirSync` syscalls. */
+const ensuredCacheDirs = new Set<string>();
+function writeAtomicCacheFile(
+  cacheDir: string,
+  subdir: string,
+  path: string,
+  data: Uint8Array,
+): void {
+  const dir = join(cacheDir, subdir);
+  if (!ensuredCacheDirs.has(dir)) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    ensuredCacheDirs.add(dir);
+  }
+  const stage = `${path}.${process.pid}.tmp`;
+  try {
+    writeFileSync(stage, data);
+    renameSync(stage, path);
+  } catch {
+    // Re-create the cache directory once in case it was pruned externally
+    // between builds in a long-lived resident compiler process.
+    ensuredCacheDirs.delete(dir);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    ensuredCacheDirs.add(dir);
+    writeFileSync(stage, data);
+    renameSync(stage, path);
+  }
+}
 /** Maximum functions per per-file combined run so a 1-fn edit in a huge file
  * only busts at most 64 functions instead of hundreds/thousands. */
 const FILE_RUN_MAX = 64;
@@ -73,6 +101,14 @@ interface CachedFnEntry {
 interface CachedRunEntry {
   readonly combinedKeyHex: string;
   readonly defs: readonly string[];
+  /** When set on per-file runs whose entries required no `renameChunk` during
+   * composition, `defs` are byte-identical to the per-function entries named
+   * here so `encodeRunPayload` stores only `fnNames` + `chunkBytes` (zero
+   * duplicate LLVM IR text on disk). */
+  readonly fnNames?: readonly string[];
+  /** Slot key used to name the on-disk super-run file so incremental rebuilds
+   * atomically replace the slot in place instead of leaking orphan files. */
+  readonly slotKeyHex?: string;
   /** When set (v6/v7 mega-runs), all `defCount` definitions joined as a string
    * (newly composed in memory) or as raw UTF-8 bytes (loaded zero-copy from
    * disk via `buf.subarray(...)`). */
@@ -179,6 +215,7 @@ export function clearResidentEmitCaches(): void {
   residentStacklessKeys.length = 0;
   residentStacklessHand = 0;
   residentStacklessBytes = 0;
+  ensuredCacheDirs.clear();
 }
 
 interface FnTocEntry {
@@ -216,6 +253,7 @@ interface SuperRunGroup {
   readonly startFn: number;
   readonly endFn: number;
   readonly combinedKeyHex: string;
+  readonly slotKeyHex: string;
 }
 
 function emptyCachedFileData(): CachedFileData {
@@ -469,16 +507,17 @@ function fileCachePath(cacheDir: string, fileKey: string): string {
   return join(cacheDir, "files", `${sha256HexStr(name)}.bin`);
 }
 
-function superRunCachePath(cacheDir: string, combinedKeyHex: string): string {
-  return join(cacheDir, "super-runs", `${combinedKeyHex}.bin`);
+function superRunCachePath(cacheDir: string, slotKeyHex: string): string {
+  return join(cacheDir, "super-runs", `${slotKeyHex}.bin`);
 }
 
-function stacklessCachePath(cacheDir: string, coroKeyHex: string): string {
-  return join(cacheDir, "stackless", `${coroKeyHex}.bin`);
+function stacklessCachePath(cacheDir: string, slotKeyHex: string): string {
+  return join(cacheDir, "stackless", `${slotKeyHex}.bin`);
 }
 
 function encodeFnPayload(entry: CachedFnEntry): Uint8Array {
   const w = new IrWriter();
+  w.maxInternLength = 0;
   w.str(entry.defText);
   w.blob(entry.chunkBytes);
   return w.finish();
@@ -495,17 +534,59 @@ function decodeFnPayload(keyHex: string, slice: Buffer): CachedFnEntry | null {
   }
 }
 
-function encodeRunPayload(entry: CachedRunEntry): Uint8Array {
+function encodeRunPayload(
+  entry: CachedRunEntry,
+  liveFns: ReadonlySet<string> | undefined,
+): Uint8Array {
   const w = new IrWriter();
+  w.maxInternLength = 0;
+  const fnNames = entry.fnNames;
+  let canReferenceFns = fnNames !== undefined && fnNames.length === entry.defs.length && liveFns !== undefined;
+  if (canReferenceFns) {
+    for (let i = 0; i < fnNames!.length; i++) {
+      if (!liveFns!.has(fnNames![i]!)) {
+        canReferenceFns = false;
+        break;
+      }
+    }
+  }
+  if (canReferenceFns) {
+    w.byte(1);
+    w.length(fnNames!.length);
+    for (let i = 0; i < fnNames!.length; i++) w.str(fnNames![i]!);
+    w.blob(entry.chunkBytes);
+    return w.finish();
+  }
+  w.byte(0);
   w.length(entry.defs.length);
   for (let i = 0; i < entry.defs.length; i++) w.str(entry.defs[i]!);
   w.blob(entry.chunkBytes);
   return w.finish();
 }
 
-function decodeRunPayload(combinedKeyHex: string, slice: Buffer): CachedRunEntry | null {
+function decodeRunPayload(
+  combinedKeyHex: string,
+  slice: Buffer,
+  resolveFnDef: (fnName: string) => string | undefined,
+): CachedRunEntry | null {
   try {
     const r = new IrReader(slice);
+    const mode = r.byte();
+    if (mode === 1) {
+      const defCount = r.length();
+      const fnNames: string[] = new Array<string>(defCount);
+      const defs: string[] = new Array<string>(defCount);
+      for (let i = 0; i < defCount; i++) {
+        const fnName = r.str();
+        fnNames[i] = fnName;
+        const def = resolveFnDef(fnName);
+        if (def === undefined) return null;
+        defs[i] = def;
+      }
+      const chunkBytes = r.blob();
+      return r.done() ? { combinedKeyHex, defs, fnNames, chunkBytes } : null;
+    }
+    if (mode !== 0) return null;
     const defCount = r.length();
     const defs: string[] = new Array<string>(defCount);
     for (let i = 0; i < defCount; i++) defs[i] = r.str();
@@ -532,7 +613,20 @@ function getRunFromFile(
   const start = data.payloadBase + toc.off;
   const end = start + toc.len;
   if (end > data.rawBuf.length) return undefined;
-  const entry = decodeRunPayload(combinedKeyHex, data.rawBuf.subarray(start, end));
+  const resolveFnDef = (fnName: string): string | undefined => {
+    const cached = data.decodedFns.get(fnName);
+    if (cached !== undefined) return cached.defText;
+    const fnToc = data.fnToc.get(fnName);
+    if (fnToc === undefined || data.rawBuf === null) return undefined;
+    const fStart = data.payloadBase + fnToc.off;
+    const fEnd = fStart + fnToc.len;
+    if (fEnd > data.rawBuf.length) return undefined;
+    const entry = decodeFnPayload(fnToc.keyHex, data.rawBuf.subarray(fStart, fEnd));
+    if (entry === null) return undefined;
+    data.decodedFns.set(fnName, entry);
+    return entry.defText;
+  };
+  const entry = decodeRunPayload(combinedKeyHex, data.rawBuf.subarray(start, end), resolveFnDef);
   if (entry === null || entry.defs.length !== expectedDefCount) return undefined;
   data.decodedRuns.set(combinedKeyHex, entry);
   return entry;
@@ -623,7 +717,7 @@ function encodeCachedFileV2(
     for (const runKey of liveRuns) {
       const decoded = data.decodedRuns.get(runKey);
       if (decoded !== undefined) {
-        const blob = encodeRunPayload(decoded);
+        const blob = encodeRunPayload(decoded, liveFns);
         runRecords.push({
           combinedKeyHex: runKey,
           defCount: decoded.defs.length,
@@ -692,6 +786,7 @@ function encodeCachedFileV2(
   }
 
   const tocW = new IrWriter();
+  tocW.maxInternLength = 0;
   tocW.length(runRecords.length);
   for (let i = 0; i < runRecords.length; i++) {
     const rec = runRecords[i]!;
@@ -740,10 +835,7 @@ function writeCachedFile(
 ): void {
   const path = fileCachePath(cacheDir, fileKey);
   try {
-    mkdirSync(join(cacheDir, "files"), { recursive: true, mode: 0o700 });
-    const stage = `${path}.${process.pid}.tmp`;
-    writeFileSync(stage, encodeCachedFileV2(data, liveFns, liveRuns));
-    renameSync(stage, path);
+    writeAtomicCacheFile(cacheDir, "files", path, encodeCachedFileV2(data, liveFns, liveRuns));
   } catch {
     // A failed cache write only costs the next build its reuse.
   }
@@ -751,18 +843,21 @@ function writeCachedFile(
 
 function readSuperRun(
   cacheDir: string,
+  slotKeyHex: string,
   combinedKeyHex: string,
   expectedDefCount: number,
 ): CachedRunEntry | null {
   const residentHit = getResidentSuperRun(cacheDir, combinedKeyHex, expectedDefCount);
   if (residentHit !== null) return residentHit;
   try {
-    const buf = readFileSync(superRunCachePath(cacheDir, combinedKeyHex));
+    const buf = readFileSync(superRunCachePath(cacheDir, slotKeyHex));
     if (buf.length < SUPER_RUN_MAGIC.length + 1) return null;
     for (let i = 0; i < SUPER_RUN_MAGIC.length; i++) {
       if (buf[i] !== SUPER_RUN_MAGIC[i]) return null;
     }
     const r = new IrReader(buf.subarray(SUPER_RUN_MAGIC.length));
+    const storedKeyHex = r.str();
+    if (storedKeyHex !== combinedKeyHex) return null;
     const mode = r.byte();
     let loaded: CachedRunEntry | null = null;
     if (mode === 2) {
@@ -828,12 +923,13 @@ function readSuperRun(
 }
 
 function writeSuperRun(cacheDir: string, entry: CachedRunEntry): void {
-  const path = superRunCachePath(cacheDir, entry.combinedKeyHex);
+  const path = superRunCachePath(cacheDir, entry.slotKeyHex ?? entry.combinedKeyHex);
   let residentEntry: CachedRunEntry = entry;
   try {
-    mkdirSync(join(cacheDir, "super-runs"), { recursive: true, mode: 0o700 });
     const w = new IrWriter();
+    w.maxInternLength = 0;
     for (let i = 0; i < SUPER_RUN_MAGIC.length; i++) w.byte(SUPER_RUN_MAGIC[i]!);
+    w.str(entry.combinedKeyHex);
     if (
       entry.spanCounts !== undefined &&
       (entry.joinedDefs !== undefined || entry.joinedDefsBytes !== undefined) &&
@@ -907,9 +1003,7 @@ function writeSuperRun(cacheDir: string, entry: CachedRunEntry): void {
         };
       }
     }
-    const stage = `${path}.${process.pid}.tmp`;
-    writeFileSync(stage, w.finish());
-    renameSync(stage, path);
+    writeAtomicCacheFile(cacheDir, "super-runs", path, w.finish());
     putResidentSuperRun(cacheDir, residentEntry);
   } catch {
     // Non-fatal.
@@ -2563,18 +2657,27 @@ function captureSingleFunction(
 function composeRunEntry(
   emitter: LlEmitter,
   combinedKeyHex: string,
+  fnNames: readonly string[],
   entries: readonly CachedFnEntry[],
   baseLocations: LlEmitter["locations"],
 ): CachedRunEntry {
   emitter.beginChunkCapture(baseLocations);
   const defs: string[] = new Array<string>(entries.length);
+  let anyRenamed = false;
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
     const rename = emitter.mergeChunkBytes(entry.chunkBytes);
-    defs[i] = rename !== null ? rename(entry.defText) : entry.defText;
+    if (rename !== null) {
+      anyRenamed = true;
+      defs[i] = rename(entry.defText);
+    } else {
+      defs[i] = entry.defText;
+    }
   }
   const chunkBytes = encodeChunkResult(emitter.chunkResult());
-  return { combinedKeyHex, defs, chunkBytes };
+  return anyRenamed
+    ? { combinedKeyHex, defs, chunkBytes }
+    : { combinedKeyHex, defs, fnNames, chunkBytes };
 }
 
 interface MegaRunPiece {
@@ -2588,6 +2691,7 @@ interface MegaRunPiece {
 function composeMegaRunEntry(
   emitter: LlEmitter,
   combinedKeyHex: string,
+  slotKeyHex: string,
   pieces: readonly MegaRunPiece[],
   functions: readonly IrFunction[],
   startFn: number,
@@ -2660,6 +2764,7 @@ function composeMegaRunEntry(
     if (spanCounts.length < totalDefs) {
       return {
         combinedKeyHex,
+        slotKeyHex,
         defs: EMPTY_STR_ARRAY,
         joinedDefs: spanStrings.length === 1 ? spanStrings[0]! : spanStrings.join(MEGA_RUN_SEP),
         defCount: totalDefs,
@@ -2671,13 +2776,14 @@ function composeMegaRunEntry(
   if (!hasNul) {
     return {
       combinedKeyHex,
+      slotKeyHex,
       defs: EMPTY_STR_ARRAY,
       joinedDefs: defs.join(MEGA_RUN_SEP),
       defCount: totalDefs,
       chunkBytes,
     };
   }
-  return { combinedKeyHex, defs, chunkBytes };
+  return { combinedKeyHex, slotKeyHex, defs, chunkBytes };
 }
 
 function encodeWorkerMissPacket(
@@ -2686,6 +2792,7 @@ function encodeWorkerMissPacket(
   chunks: readonly Uint8Array[],
 ): Uint8Array {
   const w = new IrWriter();
+  w.maxInternLength = 0;
   w.length(indices.length);
   for (let i = 0; i < indices.length; i++) {
     w.num(indices[i]!);
@@ -2948,6 +3055,9 @@ export function emitFunctionsWithCache(
         startFn,
         endFn,
         combinedKeyHex,
+        slotKeyHex: sha256HexStr(
+          `${emitter.mod.sourceFile}\0${emitter.targetTriple}\0${runs[r]!.fileKey}\0${functions[startFn]!.name}`,
+        ),
       };
       superRuns.push(group);
       superRunByStartRun.set(r, group);
@@ -2960,7 +3070,12 @@ export function emitFunctionsWithCache(
   let runHitFnCount = 0;
   for (let s = 0; s < superRuns.length; s++) {
     const group = superRuns[s]!;
-    const hit = readSuperRun(cacheDir, group.combinedKeyHex, group.endFn - group.startFn);
+    const hit = readSuperRun(
+      cacheDir,
+      group.slotKeyHex,
+      group.combinedKeyHex,
+      group.endFn - group.startFn,
+    );
     if (hit !== null) {
       superRunHits.set(group.startRun, hit);
       runHitFnCount += group.endFn - group.startFn;
@@ -3051,8 +3166,10 @@ export function emitFunctionsWithCache(
     if (!run.cacheable || runHits.has(r)) continue;
     const fileData = loadedFiles.get(run.fileKey)!;
     const runEntries: CachedFnEntry[] = [];
+    const runFnNames: string[] = [];
     for (let i = run.start; i < run.end; i++) {
       const fn = functions[i]!;
+      runFnNames.push(fn.name);
       const hit = fnHits.get(i);
       if (hit !== undefined) {
         runEntries.push(hit);
@@ -3069,7 +3186,13 @@ export function emitFunctionsWithCache(
       runEntries.push(entry);
     }
     if (run.end - run.start >= 2) {
-      const composed = composeRunEntry(emitter, run.combinedKeyHex, runEntries, baseLocations);
+      const composed = composeRunEntry(
+        emitter,
+        run.combinedKeyHex,
+        runFnNames,
+        runEntries,
+        baseLocations,
+      );
       fileData.decodedRuns.set(run.combinedKeyHex, composed);
       runHits.set(r, composed);
       dirtyFiles.add(run.fileKey);
@@ -3103,6 +3226,7 @@ export function emitFunctionsWithCache(
     const composed = composeMegaRunEntry(
       emitter,
       group.combinedKeyHex,
+      group.slotKeyHex,
       pieces,
       functions,
       group.startFn,
@@ -3519,16 +3643,22 @@ function putResidentStackless(
   residentStacklessBytes += approxBytes;
 }
 
-function readStacklessEntry(cacheDir: string, coroKeyHex: string): CachedStacklessEntry | null {
+function readStacklessEntry(
+  cacheDir: string,
+  slotKeyHex: string,
+  coroKeyHex: string,
+): CachedStacklessEntry | null {
   const resident = getResidentStackless(cacheDir, coroKeyHex);
   if (resident !== null) return resident;
   try {
-    const buf = readFileSync(stacklessCachePath(cacheDir, coroKeyHex));
+    const buf = readFileSync(stacklessCachePath(cacheDir, slotKeyHex));
     if (buf.length < STACKLESS_CACHE_MAGIC.length) return null;
     for (let i = 0; i < STACKLESS_CACHE_MAGIC.length; i++) {
       if (buf[i] !== STACKLESS_CACHE_MAGIC[i]) return null;
     }
     const r = new IrReader(buf.subarray(STACKLESS_CACHE_MAGIC.length));
+    const storedKeyHex = r.str();
+    if (storedKeyHex !== coroKeyHex) return null;
     const defText = r.str();
     const chunkBytes = r.blob();
     if (!r.done()) return null;
@@ -3546,19 +3676,19 @@ function readStacklessEntry(cacheDir: string, coroKeyHex: string): CachedStackle
 
 function writeStacklessEntry(
   cacheDir: string,
+  slotKeyHex: string,
   coroKeyHex: string,
   entry: CachedStacklessEntry,
 ): void {
-  const path = stacklessCachePath(cacheDir, coroKeyHex);
+  const path = stacklessCachePath(cacheDir, slotKeyHex);
   try {
-    mkdirSync(join(cacheDir, "stackless"), { recursive: true, mode: 0o700 });
     const w = new IrWriter();
+    w.maxInternLength = 0;
     for (let i = 0; i < STACKLESS_CACHE_MAGIC.length; i++) w.byte(STACKLESS_CACHE_MAGIC[i]!);
+    w.str(coroKeyHex);
     w.str(entry.defText);
     w.blob(entry.chunkBytes);
-    const stage = `${path}.${process.pid}.tmp`;
-    writeFileSync(stage, w.finish());
-    renameSync(stage, path);
+    writeAtomicCacheFile(cacheDir, "stackless", path, w.finish());
     const withDecoded: CachedStacklessEntry =
       entry.decodedChunk !== undefined
         ? entry
@@ -3653,7 +3783,10 @@ export class StacklessEmitCacheSession {
       this.inlineAwaitable,
       this.emitter.stacklessAsync,
     );
-    const hit = readStacklessEntry(this.cacheDir, coroKeyHex);
+    const slotKeyHex = sha256HexStr(
+      `${this.emitter.mod.sourceFile}\0${this.emitter.targetTriple}\0${fn.loc.file}\0${fn.name}`,
+    );
+    const hit = readStacklessEntry(this.cacheDir, slotKeyHex, coroKeyHex);
     if (hit !== null) {
       if (this.verify) {
         const fresh = this.captureCoro(fn);
@@ -3673,7 +3806,7 @@ export class StacklessEmitCacheSession {
     }
     const fresh = this.captureCoro(fn);
     if (!qualifies(fn, fresh.defText)) return undefined;
-    writeStacklessEntry(this.cacheDir, coroKeyHex, fresh);
+    writeStacklessEntry(this.cacheDir, slotKeyHex, coroKeyHex, fresh);
     const rename = this.emitter.mergeChunkBytes(fresh.chunkBytes);
     return rename !== null ? rename(fresh.defText) : fresh.defText;
   }

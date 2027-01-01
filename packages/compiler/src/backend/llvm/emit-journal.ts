@@ -607,6 +607,7 @@ function decodeTableValue(r: IrReader, table: string): unknown {
  * IrWriter (zero JSON.stringify, string-table deduplicated). */
 export function encodeChunkResult(result: ChunkResult): Buffer {
   const w = new IrWriter();
+  w.maxInternLength = 256;
   for (let i = 0; i < CHUNK_MAGIC.length; i++) w.byte(CHUNK_MAGIC[i]!);
   const f = result.flags;
   const flagBits =

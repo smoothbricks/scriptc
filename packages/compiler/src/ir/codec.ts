@@ -61,6 +61,12 @@ export class IrWriter {
   private bytes = Buffer.allocUnsafe(1 << 16);
   private size = 0;
   private readonly strings = new Map<string, number>();
+  private nextStringId = 0;
+  /** Maximum string length (UTF-16 units) interned in `this.strings`.
+   * Defaults to unlimited so `written()` reports every string written;
+   * binary cache writers that never call `written()` set this to `0` or
+   * `256` to avoid hashing multi-kilobyte LLVM IR definitions twice. */
+  maxInternLength = 0x7fffffff;
   /** The values of the string fields named `file` written so far. */
   readonly files = new Set<string>();
   private readonly scratch = Buffer.allocUnsafe(8);
@@ -256,14 +262,43 @@ export class IrWriter {
       this.hLen += len;
       return;
     }
-    const known = this.strings.get(value);
-    if (known !== undefined) {
-      this.length(known + 1);
+    const len = value.length;
+    if (len <= this.maxInternLength) {
+      const known = this.strings.get(value);
+      if (known !== undefined) {
+        this.length(known + 1);
+        return;
+      }
+      this.strings.set(value, this.nextStringId++);
+    } else {
+      this.nextStringId++;
+    }
+    this.length(0);
+    if (len === 0) {
+      this.length(0);
       return;
     }
-    this.strings.set(value, this.strings.size);
-    this.length(0);
-    const len = value.length;
+    if (len >= 32) {
+      const utf8 = Buffer.byteLength(value, "utf8");
+      if (utf8 === len) {
+        // Pure ASCII: zero-loop bulk memcpy in both native scriptc and Node.
+        this.length(len * 2);
+        this.reserve(len);
+        this.bytes.write(value, this.size, len, "utf8");
+        this.size += len;
+        return;
+      }
+      // UTF-8 cannot spell a lone surrogate, so a string with one is written
+      // as its UTF-16 code units.
+      const units = loneSurrogate(value);
+      const count = units ? len * 2 : utf8;
+      this.length(count * 2 + (units ? 1 : 0));
+      this.reserve(count);
+      if (units) this.bytes.write(value, this.size, count, "utf16le");
+      else this.bytes.write(value, this.size, count, "utf8");
+      this.size += count;
+      return;
+    }
     const savedSize = this.size;
     this.length(len * 2);
     this.reserve(len);
@@ -355,7 +390,7 @@ export class IrWriter {
     }
     this.length(bytes.length);
     this.reserve(bytes.length);
-    Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).copy(this.bytes, this.size);
+    this.bytes.set(bytes, this.size);
     this.size += bytes.length;
   }
 
@@ -368,6 +403,8 @@ export class IrWriter {
   reset(): void {
     this.size = 0;
     if (this.strings.size > 0) this.strings.clear();
+    this.nextStringId = 0;
+    this.maxInternLength = 0x7fffffff;
     if (this.files.size > 0) this.files.clear();
     this.inOrder = true;
     this.digestOnly = false;
