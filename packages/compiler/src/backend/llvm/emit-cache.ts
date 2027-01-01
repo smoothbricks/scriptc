@@ -41,8 +41,13 @@ import { parallelWorkersAvailable, runWorkerBytes } from "./parallel-workers.js"
 import type { Int32Abi } from "./int32-abi.js";
 import type { RecordUnionLayout } from "./record-union-abi.js";
 import { resultEntryName } from "./record-results.js";
+import {
+  liveBagClassOpsEligible,
+  liveClassOpsEligible,
+  runtimeStreamViewAlone,
+} from "./expr-stream-bridges.js";
 
-const EMIT_CACHE_VERSION = "emit-units-v3";
+const EMIT_CACHE_VERSION = "emit-units-v4";
 const EMIT_CACHE_MAGIC = [0x53, 0x43, 0x45, 0x43, 3] as const; // "SCEC" v3
 const SUPER_RUN_MAGIC = [0x53, 0x43, 0x53, 0x52, 7] as const; // "SCSR" v7 (raw UTF-8 byte-slice zero-decode mega-runs)
 const STACKLESS_CACHE_MAGIC = [0x53, 0x43, 0x53, 0x41, 2] as const; // "SCSA" v2
@@ -834,8 +839,7 @@ function writeSuperRun(cacheDir: string, entry: CachedRunEntry): void {
       (entry.joinedDefs !== undefined || entry.joinedDefsBytes !== undefined) &&
       entry.defCount !== undefined
     ) {
-      const joinedDefsBytes =
-        entry.joinedDefsBytes ?? bytesOfText(entry.joinedDefs ?? "");
+      const joinedDefsBytes = entry.joinedDefsBytes ?? bytesOfText(entry.joinedDefs ?? "");
       w.byte(2);
       w.length(entry.defCount);
       w.length(entry.spanCounts.length);
@@ -855,8 +859,7 @@ function writeSuperRun(cacheDir: string, entry: CachedRunEntry): void {
       (entry.joinedDefs !== undefined || entry.joinedDefsBytes !== undefined) &&
       entry.defCount !== undefined
     ) {
-      const joinedDefsBytes =
-        entry.joinedDefsBytes ?? bytesOfText(entry.joinedDefs ?? "");
+      const joinedDefsBytes = entry.joinedDefsBytes ?? bytesOfText(entry.joinedDefs ?? "");
       w.byte(1);
       w.length(entry.defCount);
       w.blob(joinedDefsBytes);
@@ -1144,6 +1147,9 @@ function staticVisitExpr(ex: IrExpr): void {
     case "instanceOf":
     case "classRef":
       scratchClasses.add(ex.className);
+      break;
+    case "caughtTest":
+      if (ex.className !== undefined) scratchClasses.add(ex.className);
       break;
     case "virtualCall":
       scratchClasses.add(ex.className);
@@ -1869,7 +1875,11 @@ class EmitKeyBuilder {
         kw.str(this.unionHash(u));
       }
       const h = kw.fastDigestHex();
-      if (this.activeClasses.size === 0 && this.activeRecords.size === 0 && this.activeUnions.size === 0) {
+      if (
+        this.activeClasses.size === 0 &&
+        this.activeRecords.size === 0 &&
+        this.activeUnions.size === 0
+      ) {
         this.typeHashMemo.set(t, h);
       }
       return h;
@@ -1909,6 +1919,55 @@ class EmitKeyBuilder {
       kw.bool(meta.tree);
       kw.bool(meta.idInRc);
       kw.bool(meta.threadSlot);
+      kw.bool(meta.hierarchy);
+      kw.bool(meta.children.length > 0);
+      kw.bool(liveClassOpsEligible(meta));
+      kw.bool(liveBagClassOpsEligible(meta));
+      kw.bool(runtimeStreamViewAlone(e, meta));
+      kw.str(def.prototypeDataHelper ?? "");
+      kw.str(def.instancePrototypeHelper ?? "");
+      kw.str(def.stringTagHelper ?? "");
+      kw.str(def.jsName ?? "");
+      kw.i32(def.jsLength ?? -1);
+      kw.bool(def.ownStaticFields === true);
+      kw.bool(def.tracksOwnFields === true);
+      kw.str(
+        def.errorNameAfter === undefined
+          ? ""
+          : def.errorNameAfter === null
+            ? "\0null"
+            : def.errorNameAfter,
+      );
+      kw.bool(def.errorBagOrder === true);
+      kw.str(def.genericOf ?? "");
+      kw.i32(def.localBaseCapture ?? -1);
+      kw.str(def.baseValueGlobal ?? "");
+      kw.str(def.arrayFields ?? "");
+      kw.str(def.arraySpecies ?? "");
+      kw.strArray(def.prototypeNames ?? EMPTY_STR_ARRAY);
+      const viewAccessors = def.viewAccessors ?? [];
+      kw.u32(viewAccessors.length);
+      for (let i = 0; i < viewAccessors.length; i++) {
+        const va = viewAccessors[i]!;
+        kw.str(va.member);
+        kw.str(va.helper);
+      }
+      const symbolFields = def.symbolFields ?? [];
+      kw.u32(symbolFields.length);
+      for (let i = 0; i < symbolFields.length; i++) {
+        const sf = symbolFields[i]!;
+        kw.str(sf.field);
+        if ("globalId" in sf) {
+          kw.u8(1);
+          kw.str(sf.globalId);
+        } else if ("wellKnown" in sf) {
+          kw.u8(2);
+          kw.str(sf.wellKnown);
+        } else {
+          kw.u8(3);
+          kw.str(sf.registry);
+        }
+      }
       kw.str(arrayElemHash);
       kw.bool(e.tracedShapes.has(`object:${className}`));
       kw.bool(e.publishedTypes?.classGuarded(className) === true);
@@ -1990,6 +2049,13 @@ class EmitKeyBuilder {
       kw.bool(views?.partialTargets.has(shapeId) === true);
       kw.bool(views?.partialSources.has(shapeId) === true);
       kw.bool(views?.marked.has(shapeId) === true);
+      kw.strArray(shape.declaredOrder ?? EMPTY_STR_ARRAY);
+      kw.strArray(shape.accessorOrder ?? EMPTY_STR_ARRAY);
+      const orderVariants = shape.orderVariants ?? [];
+      kw.u32(orderVariants.length);
+      for (let i = 0; i < orderVariants.length; i++) {
+        kw.strArray(orderVariants[i]!);
+      }
       kw.u32(shape.fields.length);
       for (let i = 0; i < shape.fields.length; i++) {
         const f = shape.fields[i]!;
@@ -2575,7 +2641,11 @@ function composeMegaRunEntry(
       }
       const file = functions[fnIdx]!.loc.file;
       let j = i + 1;
-      while (j < totalDefs && !isIsolated(startFn + j) && functions[startFn + j]!.loc.file === file) {
+      while (
+        j < totalDefs &&
+        !isIsolated(startFn + j) &&
+        functions[startFn + j]!.loc.file === file
+      ) {
         j++;
       }
       const count = j - i;
@@ -3062,9 +3132,7 @@ export function emitFunctionsWithCache(
         (hitRun.joinedDefsBytes !== undefined ? textOfPart(hitRun.joinedDefsBytes) : undefined);
       if (hitRun.spanCounts !== undefined && hitJoinedText !== undefined) {
         const spans =
-          hitRun.spanCounts.length === 1
-            ? [hitJoinedText]
-            : hitJoinedText.split(MEGA_RUN_SEP);
+          hitRun.spanCounts.length === 1 ? [hitJoinedText] : hitJoinedText.split(MEGA_RUN_SEP);
         const expanded: string[] = [];
         for (let si = 0; si < spans.length; si++) {
           const cnt = hitRun.spanCounts[si]!;
@@ -3076,8 +3144,7 @@ export function emitFunctionsWithCache(
         }
         hitDefs = expanded;
       } else {
-        hitDefs =
-          hitJoinedText !== undefined ? hitJoinedText.split(MEGA_RUN_SEP) : hitRun.defs;
+        hitDefs = hitJoinedText !== undefined ? hitJoinedText.split(MEGA_RUN_SEP) : hitRun.defs;
       }
       for (let j = 0; j < freshDefs.length; j++) {
         const fn = functions[group.startFn + j]!;

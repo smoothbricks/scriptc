@@ -64,7 +64,7 @@ import { inlineUnionCopyLines } from "./inline-unions.js";
 import { recordMayKeepSource } from "./record-sources.js";
 import { emitPerKeyOrder } from "./key-orders.js";
 import { emitLinkedRecordBranches } from "./walkers.js";
-import { registerContentReplay, registerReplay } from "./emit-journal.js";
+import { registerContentReplay } from "./emit-journal.js";
 
 /** An owned (+1) union value for a nullable-pointer class field slot `p`
  * (the unit arm's immortal instance, or a fresh box around a retained
@@ -1501,7 +1501,10 @@ export function streamTypedRefMaterializeAdapter(
  * snapshot adapter, which is how the runtime knows that it can answer a
  * question about one member from the stream's tables without building the
  * view (ScrStreamRefHooks). */
-function runtimeStreamViewAlone(host: LlvmEmitterContext, meta: LlClassMeta): boolean {
+export function runtimeStreamViewAlone(
+  host: { readonly usesDynBuiltinStream: boolean },
+  meta: LlClassMeta,
+): boolean {
   return (
     !!meta.def.runtime &&
     RUNTIME_STREAM_CLASSES.has(meta.def.name) &&
@@ -1864,7 +1867,7 @@ function liveRecordOrderSelect(
 /** Compiled classes whose instance views have no prototype object. Runtime
  * classes and JavaScript classes with prototype data answer through their
  * own views. */
-function liveClassOpsEligible(meta: LlClassMeta): boolean {
+export function liveClassOpsEligible(meta: LlClassMeta): boolean {
   return (
     !meta.def.runtime &&
     !meta.root.def.runtime &&
@@ -2118,7 +2121,7 @@ function classViewFields(meta: LlClassMeta): LlClassMeta["def"]["fields"] {
  * bag and the prototype data alone (see liveBagClassOps): JavaScript classes
  * tracking their own fields, outside the Error and runtime families, with no
  * subclass whose view another materializer builds. */
-function liveBagClassOpsEligible(meta: LlClassMeta): boolean {
+export function liveBagClassOpsEligible(meta: LlClassMeta): boolean {
   return (
     meta.def.tracksOwnFields === true &&
     (meta.def.prototypeDataHelper !== undefined ||
@@ -2382,7 +2385,7 @@ export function streamFromArrayAdapter(
 registerContentReplay("dynPromiseAdapter", (host, args) =>
   dynPromiseAdapter(host, args[0] as IrType),
 );
-registerReplay("streamTypedDesc", (host, args) =>
+registerContentReplay("streamTypedDesc", (host, args) =>
   (streamTypedDesc(host, args[0] as IrType) ?? "").slice(1),
 );
 registerContentReplay("liveDynUnionRefAdapter", (host, args) =>

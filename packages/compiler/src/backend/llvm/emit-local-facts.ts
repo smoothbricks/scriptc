@@ -1,4 +1,4 @@
-/* Persistent per-function local-fact cache (`<emitCacheDir>/emit-local-facts-v5.bin`).
+/* Persistent per-function local-fact cache (`<emitCacheDir>/emit-local-facts-v6.bin`).
  *
  * Caches purely function-local summaries used by `prepareModule`, `LlEmitter`'s
  * constructor, `ContractChecker`, and `emit-cache` (`captureFreeFunctions`,
@@ -22,7 +22,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { IrReader, IrWriter } from "../../ir/codec.js";
 
-const EMIT_LOCAL_FACTS_MAGIC = [0x53, 0x43, 0x4c, 0x46, 5] as const; // "SCLF" v5
+const EMIT_LOCAL_FACTS_MAGIC = [0x53, 0x43, 0x4c, 0x46, 6] as const; // "SCLF" v6
 const RESIDENT_LOCAL_FACTS_MAX_DIRS = 8;
 const RESIDENT_LOCAL_FACTS_MAX_ENTRIES = 65536;
 
@@ -335,7 +335,7 @@ export class EmitLocalFactsCache {
 
   constructor(emitCacheDir: string) {
     this.dir = emitCacheDir;
-    this.path = join(emitCacheDir, "emit-local-facts-v5.bin");
+    this.path = join(emitCacheDir, "emit-local-facts-v6.bin");
     this.resident = getOrLoadResidentLocalFacts(emitCacheDir, this.path);
     this.verify = process.env["SCRIPTC_EMIT_VERIFY"] === "1";
   }
@@ -926,8 +926,7 @@ function writeEmitLocalFacts(
         (rec.exposedClasses !== null ? 32 : 0) |
         (rec.callFacts !== null ? 64 : 0) |
         (rec.immutableCrossReaders !== null ? 128 : 0);
-      const retargetEmpty =
-        rec.retargetedElements !== null && rec.retargetedElements.length === 0;
+      const retargetEmpty = rec.retargetedElements !== null && rec.retargetedElements.length === 0;
       const mask4 =
         (rec.receiverReadLocal !== null ? 1 : 0) |
         (rec.refWritesLocal !== null ? 2 : 0) |

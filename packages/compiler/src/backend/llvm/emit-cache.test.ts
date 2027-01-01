@@ -2,7 +2,17 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
-import { F64, STRING, VOID, type IrClassDef, type IrFunction, type IrModule } from "../../ir/ir.js";
+import {
+  DYN,
+  F64,
+  STRING,
+  VOID,
+  type IrClassDef,
+  type IrFunction,
+  type IrModule,
+  type IrRecordShape,
+  type IrType,
+} from "../../ir/ir.js";
 import {
   clearBackendWeakMaps,
   emitLlvmModule,
@@ -535,7 +545,7 @@ test("SCRIPTC_EMIT_VERIFY=1 passes on multi-file async/generic/class/record prog
     expect(readdirSync(cacheDir)).toContain("call-lifetimes-v1.bin");
     expect(readdirSync(cacheDir)).toContain("string-lending-v1.bin");
     expect(readdirSync(cacheDir)).toContain("may-throw-v4.bin");
-    expect(readdirSync(cacheDir)).toContain("emit-local-facts-v5.bin");
+    expect(readdirSync(cacheDir)).toContain("emit-local-facts-v6.bin");
     expect(readdirSync(cacheDir)).toContain("int32-ranges-v3.bin");
     expect(readdirSync(join(cacheDir, "stackless")).length).toBeGreaterThan(0);
 
@@ -1124,7 +1134,7 @@ test("resident EmitLocalFactsCache shares in-memory map across opens and survive
     expect(c2.getRewriteMask("digest-a")).toEqual({ known: 16384, changed: 0 });
     expect(c2.getRetargetedElements("digest-a")).toEqual([]);
     c2.flush();
-    expect(readdirSync(dir)).toContain("emit-local-facts-v5.bin");
+    expect(readdirSync(dir)).toContain("emit-local-facts-v6.bin");
 
     // clearBackendWeakMaps() MUST NOT wipe resident POD local facts.
     clearBackendWeakMaps();
@@ -1289,8 +1299,356 @@ console.log(run(["doc", "x", "doc", ";", "x"]));
     expect(warmRun).toBe(uncachedRun);
     // `const cur = pending` MUST retain `pending` before `pending = []` releases it!
     expect(warmRun).toContain("call ptr @scr_arr_retain_v(");
-    const retainBeforeRelease = /@scr_arr_retain_v\(ptr %t\d+\)\n\s+store ptr %t\d+, ptr %sc_l_cur_0\n\s+%t\d+ = call ptr @scr_arr_new_small\(i32 2\)\n\s+%t\d+ = load ptr, ptr %sc_l_pending_0\n\s+call void @scr_arr_release\(ptr %t\d+\)/;
+    const retainBeforeRelease =
+      /@scr_arr_retain_v\(ptr %t\d+\)\n\s+store ptr %t\d+, ptr %sc_l_cur_0\n\s+%t\d+ = call ptr @scr_arr_new_small\(i32 2\)\n\s+%t\d+ = load ptr, ptr %sc_l_pending_0\n\s+call void @scr_arr_release\(ptr %t\d+\)/;
     expect(warmRun).toMatch(retainBeforeRelease);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("incremental emit-cache invalidates live class/record ops when class prototype helpers, tracksOwnFields, or record declaredOrder change", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-emit-cache-cops-"));
+  const cacheDir = join(dir, "emit-units-v4");
+  try {
+    delete process.env["SCRIPTC_EMIT_VERIFY"];
+    const locA = { file: "/virtual/a.ts", start: 0, end: 10 };
+    const locB = { file: "/virtual/b.ts", start: 0, end: 10 };
+    const widgetTy: IrType = { kind: "object", className: "Widget" };
+    const recTy: IrType = { kind: "record", shapeId: "r0" };
+
+    const makeMod = (opts: {
+      prototypeDataHelper?: string;
+      instancePrototypeHelper?: string;
+      tracksOwnFields?: boolean;
+      withDynProperties?: boolean;
+      declaredOrder?: string[];
+      bump?: number;
+    }): IrModule => {
+      const protoFns: IrFunction[] = [];
+      if (opts.prototypeDataHelper !== undefined) {
+        protoFns.push({
+          name: opts.prototypeDataHelper,
+          params: [],
+          returnType: DYN,
+          locals: [],
+          body: [
+            {
+              kind: "return",
+              value: { kind: "dynObjLit", fields: [], type: DYN, loc: locB },
+              loc: locB,
+            },
+          ],
+          loc: locB,
+        });
+      }
+      if (opts.instancePrototypeHelper !== undefined) {
+        protoFns.push({
+          name: opts.instancePrototypeHelper,
+          params: [{ localId: "self", name: "self", type: widgetTy }],
+          returnType: DYN,
+          locals: [{ id: "self", name: "self", type: widgetTy, mutable: false }],
+          body: [
+            {
+              kind: "return",
+              value: { kind: "dynObjLit", fields: [], type: DYN, loc: locB },
+              loc: locB,
+            },
+          ],
+          loc: locB,
+        });
+      }
+      const cls: IrClassDef = {
+        name: "Widget",
+        fields: [
+          { name: "x", type: F64 },
+          ...(opts.withDynProperties ? [{ name: "%dynProperties", type: DYN }] : []),
+        ],
+        methods: [],
+        prototypeNames: ["ping"],
+        ...(opts.prototypeDataHelper !== undefined
+          ? { prototypeDataHelper: opts.prototypeDataHelper }
+          : {}),
+        ...(opts.instancePrototypeHelper !== undefined
+          ? { instancePrototypeHelper: opts.instancePrototypeHelper }
+          : {}),
+        ...(opts.tracksOwnFields !== undefined ? { tracksOwnFields: opts.tracksOwnFields } : {}),
+        loc: locA,
+      };
+      const shape: IrRecordShape = {
+        id: "r0",
+        fields: [
+          { name: "k", type: STRING },
+          { name: "v", type: STRING },
+        ],
+        ...(opts.declaredOrder !== undefined ? { declaredOrder: opts.declaredOrder } : {}),
+      };
+      const boxWidget: IrFunction = {
+        name: "%a.boxWidget",
+        params: [{ localId: "w", name: "w", type: widgetTy }],
+        returnType: DYN,
+        locals: [{ id: "w", name: "w", type: widgetTy, mutable: false }],
+        body: [
+          {
+            kind: "return",
+            value: {
+              kind: "dynFrom",
+              value: { kind: "varRef", localId: "w", type: widgetTy, loc: locA },
+              liveRef: true,
+              type: DYN,
+              loc: locA,
+            },
+            loc: locA,
+          },
+        ],
+        loc: locA,
+      };
+      const boxRec: IrFunction = {
+        name: "%a.boxRec",
+        params: [{ localId: "r", name: "r", type: recTy }],
+        returnType: DYN,
+        locals: [{ id: "r", name: "r", type: recTy, mutable: false }],
+        body: [
+          {
+            kind: "return",
+            value: {
+              kind: "dynFrom",
+              value: { kind: "varRef", localId: "r", type: recTy, loc: locA },
+              liveRef: true,
+              type: DYN,
+              loc: locA,
+            },
+            loc: locA,
+          },
+        ],
+        loc: locA,
+      };
+      const peer: IrFunction = {
+        name: "%b.peer",
+        params: [],
+        returnType: F64,
+        locals: [],
+        body: [
+          {
+            kind: "return",
+            value: { kind: "numLit", value: opts.bump ?? 1, type: F64, loc: locB },
+            loc: locB,
+          },
+        ],
+        loc: locB,
+      };
+      const mainFn: IrFunction = {
+        name: "%main",
+        params: [],
+        returnType: VOID,
+        locals: [],
+        body: [
+          {
+            kind: "exprStmt",
+            expr: { kind: "call", callee: "%b.peer", args: [], type: F64, loc: locB },
+            loc: locB,
+          },
+        ],
+        loc: locB,
+      };
+      return {
+        irVersion: 17,
+        sourceFile: locB.file,
+        entry: "%main",
+        classes: [cls],
+        records: [shape],
+        functions: [boxWidget, boxRec, ...protoFns, peer, mainFn],
+      };
+    };
+
+    const assertEveryBoundOpsDefined = (llvm: string): void => {
+      for (const m of llvm.matchAll(
+        /call void @scr_dyn_typed_ref_bind_(?:class|bag_class|record|array)\([^,]+,\s*ptr (@\S+)\)/g,
+      )) {
+        const sym = m[1]!;
+        expect(llvm, `bound ops symbol ${sym} must be defined`).toMatch(
+          new RegExp(`^${sym.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} = `, "m"),
+        );
+      }
+    };
+
+    // 1. Cold + warm build with liveClassOpsEligible(Widget) === true and declaredOrder ["k", "v"].
+    const mod1 = makeMod({ declaredOrder: ["k", "v"] });
+    const uncached1 = emitPlain(mod1);
+    expect(uncached1).toMatch(/call void @scr_dyn_typed_ref_bind_class\(/);
+    expect(uncached1).toMatch(/call void @scr_dyn_typed_ref_bind_record\(/);
+    const cold1 = emitCached(mod1, cacheDir);
+    expect(cold1).toBe(uncached1);
+    assertEveryBoundOpsDefined(cold1);
+    // Warm resident super-run hit.
+    expect(emitCached(mod1, cacheDir)).toBe(uncached1);
+
+    // 2. Incremental edit attaches prototypeDataHelper to Widget (turning liveClassOpsEligible false)
+    //    and reorders declaredOrder on r0, without editing %a.boxWidget or %a.boxRec!
+    const mod2 = makeMod({
+      prototypeDataHelper: "%proto.Widget",
+      declaredOrder: ["v", "k"],
+      bump: 2,
+    });
+    const uncached2 = emitPlain(mod2);
+    expect(uncached2).not.toMatch(/call void @scr_dyn_typed_ref_bind_class\(/);
+    const cached2 = emitCached(mod2, cacheDir);
+    assertEveryBoundOpsDefined(cached2);
+    expect(cached2).toBe(uncached2);
+
+    // 3. Incremental edit enables bagClassOps (tracksOwnFields + %dynProperties + instancePrototypeHelper),
+    //    then disables tracksOwnFields — neither transition may leave an undefined @_bops reference.
+    const mod3 = makeMod({
+      instancePrototypeHelper: "%instProto.Widget",
+      tracksOwnFields: true,
+      withDynProperties: true,
+      bump: 3,
+    });
+    const uncached3 = emitPlain(mod3);
+    expect(uncached3).toMatch(/call void @scr_dyn_typed_ref_bind_bag_class\(/);
+    const cached3 = emitCached(mod3, cacheDir);
+    assertEveryBoundOpsDefined(cached3);
+    expect(cached3).toBe(uncached3);
+
+    const mod4 = makeMod({
+      instancePrototypeHelper: "%instProto.Widget",
+      tracksOwnFields: false,
+      withDynProperties: true,
+      bump: 4,
+    });
+    const uncached4 = emitPlain(mod4);
+    expect(uncached4).not.toMatch(/call void @scr_dyn_typed_ref_bind_bag_class\(/);
+    const cached4 = emitCached(mod4, cacheDir);
+    assertEveryBoundOpsDefined(cached4);
+    expect(cached4).toBe(uncached4);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("multi-chunk composed run and mega-run replay preserves @sc_ldr_*_materialize_cops across union + direct class adapters", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-emit-cache-cops-compose-"));
+  const cacheDir = join(dir, "emit-units-v4");
+  try {
+    process.env["SCRIPTC_EMIT_VERIFY"] = "1";
+    const locA = { file: "/virtual/hier.ts", start: 0, end: 10 };
+    const locB = { file: "/virtual/driver.ts", start: 0, end: 10 };
+    const baseTy: IrType = { kind: "object", className: "Base" };
+    const subTy: IrType = { kind: "object", className: "Derived" };
+    const unionTy: IrType = { kind: "union", unionId: "u0" };
+
+    const makeMod = (bump: number): IrModule => ({
+      irVersion: 17,
+      sourceFile: locB.file,
+      entry: "%main",
+      classes: [
+        { name: "Base", fields: [{ name: "a", type: STRING }], prototypeNames: ["m"], loc: locA },
+        {
+          name: "Derived",
+          base: "Base",
+          fields: [
+            { name: "a", type: STRING },
+            { name: "b", type: F64 },
+          ],
+          prototypeNames: ["n"],
+          loc: locA,
+        },
+      ],
+      unions: [{ id: "u0", arms: [baseTy, STRING] }],
+      functions: [
+        // Function 1 invokes liveDynUnionRefAdapter (allocates Base + Derived while open.length > 0).
+        {
+          name: "%hier.boxUnion",
+          params: [{ localId: "u", name: "u", type: unionTy }],
+          returnType: DYN,
+          locals: [{ id: "u", name: "u", type: unionTy, mutable: false }],
+          body: [
+            {
+              kind: "return",
+              value: {
+                kind: "dynFrom",
+                value: { kind: "varRef", localId: "u", type: unionTy, loc: locA },
+                liveRef: true,
+                type: DYN,
+                loc: locA,
+              },
+              loc: locA,
+            },
+          ],
+          loc: locA,
+        },
+        // Function 2 directly calls liveDynRefAdapter(Derived) and emits scr_dyn_typed_ref_bind_class.
+        {
+          name: "%hier.boxDerived",
+          params: [{ localId: "d", name: "d", type: subTy }],
+          returnType: DYN,
+          locals: [{ id: "d", name: "d", type: subTy, mutable: false }],
+          body: [
+            {
+              kind: "return",
+              value: {
+                kind: "dynFrom",
+                value: { kind: "varRef", localId: "d", type: subTy, loc: locA },
+                liveRef: true,
+                type: DYN,
+                loc: locA,
+              },
+              loc: locA,
+            },
+          ],
+          loc: locA,
+        },
+        // Function 3 in same file gets edited to force single-fn cache hits + composeRunEntry + composeMegaRunEntry.
+        {
+          name: "%hier.bump",
+          params: [],
+          returnType: F64,
+          locals: [],
+          body: [
+            {
+              kind: "return",
+              value: { kind: "numLit", value: bump, type: F64, loc: locA },
+              loc: locA,
+            },
+          ],
+          loc: locA,
+        },
+        {
+          name: "%main",
+          params: [],
+          returnType: VOID,
+          locals: [],
+          body: [
+            {
+              kind: "exprStmt",
+              expr: { kind: "call", callee: "%hier.bump", args: [], type: F64, loc: locB },
+              loc: locB,
+            },
+          ],
+          loc: locB,
+        },
+      ],
+    });
+
+    const mod1 = makeMod(1);
+    const uncached1 = emitPlain(mod1);
+    expect(uncached1).toMatch(/call void @scr_dyn_typed_ref_bind_class\(/);
+    expect(emitCached(mod1, cacheDir)).toBe(uncached1);
+
+    // Edit %hier.bump: %hier.boxUnion and %hier.boxDerived hit single-fn cache and compose into a new run/mega-run.
+    const mod2 = makeMod(2);
+    const uncached2 = emitPlain(mod2);
+    const cached2 = emitCached(mod2, cacheDir);
+    expect(cached2).toBe(uncached2);
+    for (const m of cached2.matchAll(
+      /call void @scr_dyn_typed_ref_bind_class\([^,]+,\s*ptr (@\S+)\)/g,
+    )) {
+      const sym = m[1]!;
+      expect(cached2).toMatch(new RegExp(`^${sym.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} = `, "m"));
+    }
+
+    // Warm hit of composed mega-run.
+    expect(emitCached(mod2, cacheDir)).toBe(uncached2);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
