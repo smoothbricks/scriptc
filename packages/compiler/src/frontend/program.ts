@@ -5529,7 +5529,12 @@ export function isCjsJsFile(sf: ts.SourceFile, program?: ts.Program): boolean {
  * the comments in front of the directive (getText()), and one file-level
  * prologue is asked about for every unresolved write in its scope. Keys are
  * per-parse statement lists, so an entry dies with its AST. */
-const strictPrologueAnswers = new WeakMap<readonly ts.Statement[], boolean>();
+let strictPrologueAnswers = new WeakMap<readonly ts.Statement[], boolean>();
+
+/** Releases WeakMap-cached strict prologue answers between embed sessions. */
+export function clearStrictPrologueCache(): void {
+  strictPrologueAnswers = new WeakMap<readonly ts.Statement[], boolean>();
+}
 
 /** Whether a statement list opens with a "use strict" directive, from the
  * literal's source text — the same rule the early-error pass applies, so the

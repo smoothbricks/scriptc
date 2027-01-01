@@ -72,7 +72,8 @@ import { IR_CODEC_LAYOUT } from "../ir/codec.generated.js";
 import { initBodySymbols } from "../backend/llvm/emit-module.js";
 import { clearDtsPathCaches, setDeclarationRoot } from "../frontend/dts-paths.js";
 import { clearNodeIndexCaches, invalidateNodeIndex } from "../ir/node-index.js";
-import { clearCjsExportCaches } from "../frontend/program.js";
+import { clearCjsExportCaches, clearStrictPrologueCache } from "../frontend/program.js";
+import { clearArgumentsUsageCache } from "../frontend/arguments-usage.js";
 import { clearBindingSourceCaches } from "../frontend/lowering/binding-sources.js";
 import { clearBuiltinMemberReaderCaches } from "../frontend/lowering/builtin-member-readers.js";
 import { clearValueExportBindingCaches } from "../frontend/lowering/lower-stmts.js";
@@ -148,6 +149,7 @@ function ensureEmbedDisposedHook(): void {
   if (embedDisposedHookInstalled) return;
   embedDisposedHookInstalled = true;
   setFrontendDisposedHook(() => {
+    resetEmbedFrontendCaches();
     scriptcEmbedCollectCycles();
   });
 }
@@ -1203,6 +1205,30 @@ function embedUnits(req: EmbedLowerRequest): LoweringUnits | string | undefined 
   };
 }
 
+/** Resolves the sibling `emit-units-v1` cache directory and compiler digest
+ * when the request configures an absolute directory `unitStore` and this
+ * embed archive carries a compiler digest. */
+function resolveEmbedEmitCacheDir(
+  build: EmbedBuild,
+): { readonly emitCacheDir: string; readonly compilerDigest: string } | undefined {
+  const { req } = build;
+  const unitStoreDir =
+    req.unitStore !== undefined &&
+    req.unitStore !== null &&
+    typeof req.unitStore.directory === "string" &&
+    req.unitStore.directory !== "" &&
+    isAbsolute(req.unitStore.directory)
+      ? req.unitStore.directory
+      : null;
+  if (unitStoreDir === null) return undefined;
+  const compilerDigest = embedCompilerDigest();
+  if (compilerDigest === "") return undefined;
+  return {
+    emitCacheDir: join(unitStoreDir, "..", "emit-units-v1"),
+    compilerDigest,
+  };
+}
+
 /** Borrows the caller's program, runs the lowering phase over it, and
  * answers `next` of its result while the frontend is alive. A refusal is
  * stored as the call's result instead. */
@@ -1314,11 +1340,13 @@ function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) =
           },
         }).create(req.entryPath);
     try {
+      const emitCache = resolveEmbedEmitCacheDir(build);
       const tLower0 = Date.now();
       const lowered = lowerToIr(fe, {
         lowerOptions: (frontend) => embedLowerOptions(build, frontend),
         facts: provenFacts,
         units,
+        ...(emitCache !== undefined ? { emitCacheDir: emitCache.emitCacheDir } : {}),
       });
       if (!lowered.ok) {
         hasFailure = true;
@@ -1441,25 +1469,16 @@ function emitEmbedLowered(build: EmbedBuild, lowered: EmbedLowered): Int32 {
       }
     : undefined;
   const stdlibLibSymbols = stdlibOverrideLibSymbols(req.stdlibOverrides);
-  const unitStoreDir =
-    req.unitStore !== undefined &&
-    req.unitStore !== null &&
-    typeof req.unitStore.directory === "string" &&
-    req.unitStore.directory !== "" &&
-    isAbsolute(req.unitStore.directory)
-      ? req.unitStore.directory
-      : null;
-  const compilerDigest = unitStoreDir !== null ? embedCompilerDigest() : "";
-  const emitCacheDir =
-    unitStoreDir !== null && compilerDigest !== ""
-      ? join(unitStoreDir, "..", "emit-units-v1")
-      : undefined;
+  const emitCache = resolveEmbedEmitCacheDir(build);
   try {
     const parts = emitLoweredIr(lowered, {
       ...(emitTiming !== undefined ? { timing: emitTiming } : {}),
       ...(stdlibLibSymbols !== undefined ? { stdlibLibSymbols } : {}),
-      ...(emitCacheDir !== undefined
-        ? { emitCacheDir, emitCacheCompilerDigest: compilerDigest }
+      ...(emitCache !== undefined
+        ? {
+            emitCacheDir: emitCache.emitCacheDir,
+            emitCacheCompilerDigest: emitCache.compilerDigest,
+          }
         : {}),
       targetTriple: target.llvmTriple,
       pointerBits: target.pointerBits,
@@ -1720,11 +1739,10 @@ export function scriptcEmbedCopyIrAt(dst: Uint8Array, offset: Int32, cap: Int32)
   return total | 0;
 }
 
-/** Clears transient module-level frontend/lowering caches that would otherwise
- * pin 16 KiB pages across `scriptcEmbedLowerBorrowed` calls. Called before
- * `scriptcEmbedCollectCycles()` so cycle collection and `scr_heap_trim()` can
- * return all freed pages immediately. */
-export function resetEmbedSessionCaches(): void {
+/** Clears transient module-level frontend/AST/lowering caches right after the
+ * frontend is disposed (Trim 1) and before `emitEmbedLowered` allocates, while
+ * keeping IR-level caches (e.g. `node-index`) intact for emission. */
+export function resetEmbedFrontendCaches(): void {
   resetIslandSubclasses();
   resetTypedRetryFirstAttempts();
   clearResolveCaches();
@@ -1741,13 +1759,23 @@ export function resetEmbedSessionCaches(): void {
   clearWorkspaceRegistryCaches();
   clearDtsPathCaches();
   clearCjsExportCaches();
+  clearStrictPrologueCache();
+  clearArgumentsUsageCache();
   clearBindingSourceCaches();
   clearBuiltinMemberReaderCaches();
   clearValueExportBindingCaches();
   clearWidthCopyCaches();
-  clearNodeIndexCaches();
   resetDeclOriginVersions();
   resetDeclBoundaryOrigins();
+}
+
+/** Clears transient module-level frontend/lowering/IR caches that would
+ * otherwise pin 16 KiB pages across `scriptcEmbedLowerBorrowed` calls. Called
+ * before `scriptcEmbedCollectCycles()` so cycle collection and
+ * `scr_heap_trim()` can return all freed pages immediately. */
+export function resetEmbedSessionCaches(): void {
+  resetEmbedFrontendCaches();
+  clearNodeIndexCaches();
 }
 
 export function scriptcEmbedResetResult(): void {

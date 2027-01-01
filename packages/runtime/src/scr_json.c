@@ -2913,6 +2913,7 @@ typedef struct {
 static SCR_TL ScrInstanceProto *scr_instance_protos; /* open addressing, linear probes */
 static SCR_TL size_t scr_instance_proto_capacity;      /* a power of two, or 0 */
 static void scr_dispose_observers(void *object);
+static void scr_weak_phase_stats(size_t *weak_used, size_t *rec_src, size_t *rec_lnk);
 
 static inline size_t scr_instance_proto_bucket(const void *instance) {
   uintptr_t h = (uintptr_t)instance >> 4;
@@ -8788,6 +8789,7 @@ static void scr_record_source_put(const ScrRecordSource *entry) {
   scr_record_source_count++;
   scr_dispose_note(entry->rec);
   scr_weak_dispose_hook = &scr_dispose_observers;
+  scr_cyc_weak_stats_hook = &scr_weak_phase_stats;
   if (scr_tp_task_active) scr_tp_task_drain_hook = &scr_record_task_drain;
 }
 
@@ -9040,6 +9042,7 @@ void scr_record_link(void *copy, void *source, void (*release)(void *), uint32_t
   scr_record_link_count++;
   scr_dispose_note(copy);
   scr_weak_dispose_hook = &scr_dispose_observers;
+  scr_cyc_weak_stats_hook = &scr_weak_phase_stats;
   if (scr_tp_task_active) scr_tp_task_drain_hook = &scr_record_task_drain;
 }
 
@@ -34131,7 +34134,25 @@ static size_t scr_weak_phase_sweep(void) {
   return reclaimed;
 }
 
+static void scr_weak_phase_stats(size_t *weak_used, size_t *rec_src, size_t *rec_lnk) {
+  if (weak_used) *weak_used = scr_weak_index_used;
+  if (rec_src) *rec_src = scr_record_source_count;
+  if (rec_lnk) *rec_lnk = scr_record_link_count;
+}
+
+static void scr_weak_install_tls_hooks(void) {
+  scr_weak_observing = true;
+  scr_weak_dispose_hook = &scr_dispose_observers;
+  scr_cyc_pass_hook = &scr_weak_pass_hook;
+  scr_cyc_weak_sweep_hook = &scr_weak_phase_sweep;
+  scr_cyc_weak_stats_hook = &scr_weak_phase_stats;
+}
+
 static bool scr_weak_set(ScrWeakMap *map, ScrDyn *key, ScrDyn *value) {
+  /* Module-global WeakMaps created during single-threaded library init only
+   * armed TLS hooks on the init thread. Re-arm them on the first write on any
+   * worker / embed OS thread so dispose observers and phase sweeps run here. */
+  if (!scr_cyc_weak_sweep_hook || !scr_weak_dispose_hook) scr_weak_install_tls_hooks();
   if (scr_weak_island_key(key)) return scr_ni_dyn_ops->weak_set(&map->island, map->is_set, key, value);
   /* The caller holds the key and the value, and no entry is half made. */
   if (map != scr_weak_promise_cells) scr_weak_judge_due();
@@ -34260,10 +34281,7 @@ static ScrDyn *scr_weak_collection_new(ScrDyn *seed, bool is_set) {
     &scr_weak_map_get, &scr_weak_map_write, NULL, NULL,
   };
   ScrDynHandleTag tag = is_set ? SCR_DYNH_WEAK_SET : SCR_DYNH_WEAK_MAP;
-  scr_weak_observing = true;
-  scr_weak_dispose_hook = &scr_dispose_observers;
-  scr_cyc_pass_hook = &scr_weak_pass_hook;
-  scr_cyc_weak_sweep_hook = &scr_weak_phase_sweep;
+  scr_weak_install_tls_hooks();
   scr_dyn_handle_install(tag, is_set ? &set_ops : &map_ops);
   static ScrCycType cyc_type = { &scr_weak_map_trace, &scr_weak_map_gcfree, SCR_CYC_KIND_WEAK_MAP };
   ScrWeakMap *map = scr_cyc_alloc(sizeof *map, &cyc_type);

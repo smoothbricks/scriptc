@@ -238,6 +238,9 @@ function hexWord(value: number): string {
   return result;
 }
 
+const EMPTY_WIRE_BYTES = new Uint8Array(0);
+const EMPTY_WIRE_WORDS = new Uint32Array(0);
+
 /** A checked view of one immutable response. Node indices, rather than
  * object pointers, preserve the server's identity and avoid creating parent
  * cycles merely to inspect the tree. Object materialization sits above this
@@ -260,15 +263,17 @@ export class AstWireFile {
   private readonly structured: number;
   private readonly nodes: number;
   /** The node table as 32-bit words (astWords). */
-  private readonly words: Uint32Array;
+  private words: Uint32Array;
   /** The string table's start and end offsets, two words per string
    * (astWords). */
-  private readonly stringWords: Uint32Array;
+  private stringWords: Uint32Array;
   /** Decoded strings by string word index / 2. */
   private readonly stringCache: (string | undefined)[];
   private preorderTree: AstPreorder | null | undefined;
+  private bytes: Uint8Array;
 
-  constructor(private readonly bytes: Uint8Array) {
+  constructor(bytes: Uint8Array) {
+    this.bytes = bytes;
     astBounds(bytes, 0, HEADER_SIZE);
     const metadata = astU32(bytes, HEADER_OFFSET_METADATA);
     const protocol = metadata >>> 24;
@@ -349,6 +354,20 @@ export class AstWireFile {
       return kind >= INFER_KEYWORD_7_1_2 + 1 ? kind - 1 : kind;
     }
     return kind;
+  }
+
+  /** Releases backing wire buffers and decoded caches so RC frees wire
+   * storage immediately when the owning AstFile is disposed. */
+  dispose(): void {
+    this.bytes = EMPTY_WIRE_BYTES;
+    this.words = EMPTY_WIRE_WORDS;
+    this.stringWords = EMPTY_WIRE_WORDS;
+    this.stringCache.length = 0;
+    this.preorderTree = undefined;
+    if (this.semanticChildrenCache !== undefined) {
+      this.semanticChildrenCache.clear();
+      this.semanticChildrenCache = undefined;
+    }
   }
 
   /** The first word of node `index`. `index >>> 0 === index` accepts exactly

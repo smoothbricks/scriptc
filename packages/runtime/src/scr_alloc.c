@@ -2184,8 +2184,25 @@ static void scr_sa_next_hole(unsigned c, size_t sz) {
   }
 }
 
-/* With SCR_SA_STATS=1: carved, free and returned bytes of the parking thread. */
-static _Thread_local size_t scr_sa_trim_stats[3];
+/* With SCR_SA_STATS=1: carved, free, returned and hole bytes of the thread. */
+static _Thread_local size_t scr_sa_trim_stats[4];
+
+/* Bytes currently held in already-returned hole runs (including the active
+ * hole region when h->lim is set) and unlinked straddlers for class c. */
+static size_t scr_sa_class_hole_bytes(const ScrSaHoles *h, unsigned c, size_t sz) {
+  size_t holes = h->nunlinked * sz;
+  if (h->lim && scr_sa.lim[c] > scr_sa.bump[c]) {
+    size_t rem = (size_t)(scr_sa.lim[c] - scr_sa.bump[c]);
+    holes += (rem / sz) * sz;
+  }
+  for (size_t r = 0; r < h->n; r++) {
+    if (h->runs[r].hi > h->runs[r].lo) {
+      size_t rem = (size_t)(h->runs[r].hi - h->runs[r].lo);
+      holes += (rem / sz) * sz;
+    }
+  }
+  return holes;
+}
 
 static bool scr_sa_hole_found(void *ctx, char *lo, char *hi) {
   return scr_sa_push_run((ScrSaHoles *)ctx, lo, hi);
@@ -2210,6 +2227,7 @@ static void scr_sa_trim_class(unsigned c, size_t page) {
   size_t sz = scr_sa_class_size(c);
   if (!scr_sa.free[c]) {
     scr_sa_trim_stats[0] += scr_sa_class_carved(c, h->lim ? h->bump : scr_sa.bump[c]);
+    scr_sa_trim_stats[3] += scr_sa_class_hole_bytes(h, c, sz);
     return;
   }
   /* Close the region being carved: its rest is still zero. */
@@ -2249,6 +2267,7 @@ static void scr_sa_trim_class(unsigned c, size_t page) {
   }
   scr_sa_trim_stats[0] += scr_sa_class_carved(c, top);
   scr_sa_trim_stats[1] += nfree * sz;
+  scr_sa_trim_stats[3] += scr_sa_class_hole_bytes(h, c, sz);
   h->n = 0;
   h->nunlinked = 0;
   scr_sa_trim_stats[2] += scr_sa_marks_return(&m, c, top, page, scr_sa_hole_found, scr_sa_hole_unlinked, h);
@@ -2299,9 +2318,11 @@ static bool scr_sa_trim_arena(bool force) {
   if (!trim && stats && stats[0] == '1')
     for (unsigned c = 0; c < SCR_SA_NCLASS; c++) {
       if (!scr_sa.lim[c]) continue;
+      const ScrSaHoles *h = &scr_sa_holes[scr_sa_arena][c];
       size_t sz = scr_sa_class_size(c);
-      scr_sa_trim_stats[0] += scr_sa_class_carved(c, scr_sa.bump[c]);
+      scr_sa_trim_stats[0] += scr_sa_class_carved(c, h->lim ? h->bump : scr_sa.bump[c]);
       for (ScrSaBlock *b = scr_sa.free[c]; b; b = b->next) scr_sa_trim_stats[1] += sz;
+      scr_sa_trim_stats[3] += scr_sa_class_hole_bytes(h, c, sz);
     }
   if (trim) {
     long page = sysconf(_SC_PAGESIZE);
@@ -2316,10 +2337,16 @@ static bool scr_sa_trim_arena(bool force) {
 #elif defined(__APPLE__) && !defined(SCR_HEAP_SANITIZER)
   if (trim) malloc_zone_pressure_relief(NULL, 0);
 #endif
-  if (stats && stats[0] == '1')
-    fprintf(stderr, "scr_sa: %s arena %d trim %d carved %zu MB free %zu MB returned %zu MB\n",
-            force ? "explicit" : "park", scr_sa_arena, (int)trim, scr_sa_trim_stats[0] >> 20,
-            scr_sa_trim_stats[1] >> 20, scr_sa_trim_stats[2] >> 20);
+  if (stats && stats[0] == '1') {
+    size_t carved = scr_sa_trim_stats[0];
+    size_t free_b = scr_sa_trim_stats[1];
+    size_t holes = scr_sa_trim_stats[3];
+    size_t live = carved > free_b + holes ? carved - free_b - holes : 0;
+    fprintf(stderr,
+            "scr_sa: %s arena %d trim %d carved %zu MB free %zu MB holes %zu MB live %zu MB returned %zu MB\n",
+            force ? "explicit" : "park", scr_sa_arena, (int)trim, carved >> 20, free_b >> 20,
+            holes >> 20, live >> 20, scr_sa_trim_stats[2] >> 20);
+  }
   return trim;
 }
 
@@ -3986,7 +4013,11 @@ void scr_heap_stats(double *total, double *used) {
 #endif
 #ifdef SCR_SA_TEST
 static _Thread_local size_t scr_sa_test_returned_bytes;
+static _Thread_local size_t scr_sa_test_hole_bytes;
+static _Thread_local size_t scr_sa_test_live_bytes;
 size_t scr_sa_test_last_trim_returned(void) { return scr_sa_test_returned_bytes; }
+size_t scr_sa_test_last_trim_holes(void) { return scr_sa_test_hole_bytes; }
+size_t scr_sa_test_last_trim_live(void) { return scr_sa_test_live_bytes; }
 size_t scr_sa_test_class_carved(unsigned c) {
 #if SCR_SMALL_ALLOC
   if (!scr_sa.lim[c]) return 0;
@@ -4037,6 +4068,8 @@ static size_t scr_sa_return_free_pages(unsigned c, size_t page) {
 void scr_heap_trim(void) {
 #ifdef SCR_SA_TEST
   scr_sa_test_returned_bytes = 0;
+  scr_sa_test_hole_bytes = 0;
+  scr_sa_test_live_bytes = 0;
 #endif
 #ifdef SCR_SA_TRIM
   /* Explicit trim: release small-class frontiers and return all free pages
@@ -4050,6 +4083,11 @@ void scr_heap_trim(void) {
     trimmed = scr_sa_trim_arena(true);
 #ifdef SCR_SA_TEST
     scr_sa_test_returned_bytes = scr_sa_trim_stats[2];
+    scr_sa_test_hole_bytes = scr_sa_trim_stats[3];
+    scr_sa_test_live_bytes =
+        scr_sa_trim_stats[0] > scr_sa_trim_stats[1] + scr_sa_trim_stats[3]
+            ? scr_sa_trim_stats[0] - scr_sa_trim_stats[1] - scr_sa_trim_stats[3]
+            : 0;
 #endif
   }
 #elif SCR_SMALL_ALLOC && !defined(SCR_WORKERS) && defined(SCR_SA_CAN_RETURN_PAGES)

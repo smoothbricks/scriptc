@@ -1020,8 +1020,14 @@ extern SCR_TL void (*scr_cyc_pass_hook)(void);
 /* Runs during full-heap sweeps (scr_collect_cycles / scr_collect_cycles_phase)
  * to force an unconditional ephemeron WeakMap sweep regardless of the
  * growth-based heuristic in scr_weak_judge_due(), returning the number of
- * weak entries unlinked. NULL until the thread creates a weak collection. */
+ * weak entries unlinked. NULL until the thread creates or populates a weak
+ * collection. */
 extern SCR_TL size_t (*scr_cyc_weak_sweep_hook)(void);
+/* Optional telemetry hook for scr_collect_cycles_phase() when SCR_SA_STATS=1:
+ * reports current thread-local weak-entry, record-source, and record-link
+ * counts. NULL until scr_json.c installs it, keeping zero unresolved symbols
+ * in builds that do not link scr_json.c. */
+extern SCR_TL void (*scr_cyc_weak_stats_hook)(size_t *weak_used, size_t *rec_src, size_t *rec_lnk);
 
 /* Full sweep: trial-deletion passes over EVERY generation, to a fixpoint.
  * This is the exit / session-reset entry point (the RC audit runs straight

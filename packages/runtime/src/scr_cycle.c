@@ -2478,6 +2478,7 @@ static SCR_CYC_COMPACT void scr_cyc_doom_components(void) {
 
 SCR_TL void (*scr_cyc_pass_hook)(void) = NULL;
 SCR_TL size_t (*scr_cyc_weak_sweep_hook)(void) = NULL;
+SCR_TL void (*scr_cyc_weak_stats_hook)(size_t *weak_used, size_t *rec_src, size_t *rec_lnk) = NULL;
 
 static size_t scr_cyc_pass(unsigned gen_limit, bool routed) {
   if (scr_collecting) return 0;
@@ -2721,35 +2722,48 @@ size_t scr_cyc_collect_set(const ScrCycSet *set, unsigned gen) {
   return freed;
 }
 
-void scr_collect_cycles(void) {
-  if (scr_collecting) return;
-  /* The full pass, run to a fixpoint. A teardown's releases can drop the
-   * last reference to a further cycle, so one pass does not always drain
-   * everything reclaimable — and the callers that matter (program exit,
-   * library session reset) are immediately followed by the RC audit and
-   * want nothing reclaimable left behind. Only a pass that freed something
-   * can have buffered anything new, so a pass that comes up empty ends
-   * this; and since each repeat needs a strictly smaller live heap to
-   * continue, it terminates.
-   *
-   * After old-gen trial deletion settles, scr_cyc_weak_sweep_hook (when
-   * installed) forces an unconditional ephemeron WeakMap sweep regardless
-   * of scr_weak_judge_due()'s growth backoff. Unlinking dead weak entries
-   * can drop external references to further cycles or keys, so we alternate
-   * cycle passes and weak sweeps to a bounded fixpoint. */
+static void scr_collect_cycles_stats(size_t *cyc_freed_out, size_t *weak_reclaimed_out) {
+  size_t cyc_freed = 0;
+  size_t weak_reclaimed = 0;
+  if (!scr_collecting) {
+    /* The full pass, run to a fixpoint. A teardown's releases can drop the
+     * last reference to a further cycle, so one pass does not always drain
+     * everything reclaimable — and the callers that matter (program exit,
+     * library session reset) are immediately followed by the RC audit and
+     * want nothing reclaimable left behind. Only a pass that freed something
+     * can have buffered anything new, so a pass that comes up empty ends
+     * this; and since each repeat needs a strictly smaller live heap to
+     * continue, it terminates.
+     *
+     * After old-gen trial deletion settles, scr_cyc_weak_sweep_hook (when
+     * installed) forces an unconditional ephemeron WeakMap sweep regardless
+     * of scr_weak_judge_due()'s growth backoff. Unlinking dead weak entries
+     * can drop external references to further cycles or keys, so we alternate
+     * cycle passes and weak sweeps to a bounded fixpoint. */
 #ifdef SCR_YIN
-  /* The nursery first: afterwards no young object is left (a teardown
-   * never allocates one), so the passes see every object. */
-  scr_yin_collect();
+    /* The nursery first: afterwards no young object is left (a teardown
+     * never allocates one), so the passes see every object. */
+    cyc_freed += scr_yin_collect();
 #endif
-  for (unsigned round = 0; round < 8; round++) {
-    if (round == 0 || scr_cyc_buffered()) {
-      while (scr_cyc_pass(SCR_CYC_OLD, false) && scr_cyc_buffered()) {
+    for (unsigned round = 0; round < 8; round++) {
+      if (round == 0 || scr_cyc_buffered()) {
+        for (;;) {
+          size_t freed = scr_cyc_pass(SCR_CYC_OLD, false);
+          cyc_freed += freed;
+          if (!freed || !scr_cyc_buffered()) break;
+        }
       }
+      size_t wr = scr_cyc_weak_sweep_hook ? scr_cyc_weak_sweep_hook() : 0;
+      weak_reclaimed += wr;
+      if (wr == 0 && !scr_cyc_buffered()) break;
     }
-    size_t weak_reclaimed = scr_cyc_weak_sweep_hook ? scr_cyc_weak_sweep_hook() : 0;
-    if (weak_reclaimed == 0 && !scr_cyc_buffered()) break;
   }
+  if (cyc_freed_out) *cyc_freed_out = cyc_freed;
+  if (weak_reclaimed_out) *weak_reclaimed_out = weak_reclaimed;
+}
+
+void scr_collect_cycles(void) {
+  scr_collect_cycles_stats(NULL, NULL);
 }
 
 /* The full sweep, for a caller that knows a phase's data has just died (a
@@ -2763,12 +2777,24 @@ void scr_collect_cycles(void) {
  * the next phase allocates other sizes than the dead data held, so it would
  * reuse little of it and grow its resident memory on top. */
 void scr_collect_cycles_phase(void) {
-  scr_collect_cycles();
+  size_t cyc_freed = 0;
+  size_t weak_reclaimed = 0;
+  scr_collect_cycles_stats(&cyc_freed, &weak_reclaimed);
   for (unsigned gen = SCR_CYC_MATURE; gen < SCR_CYC_NGENS; gen++) {
     scr_cyc_growth_shift[gen] = 0;
     scr_cyc_growth_streak[gen] = 0;
   }
   scr_cyc_death_shift = 0;
+#if !(defined(__wasm__) && !defined(__wasi__))
+  const char *stats = scr_getenv("SCR_SA_STATS");
+  if (stats && stats[0] == '1') {
+    size_t weak_used = 0, rec_src = 0, rec_lnk = 0;
+    if (scr_cyc_weak_stats_hook) scr_cyc_weak_stats_hook(&weak_used, &rec_src, &rec_lnk);
+    fprintf(stderr,
+            "scr_cyc: phase live=%zu cyc_freed=%zu weak_used=%zu weak_reclaimed=%zu rec_src=%zu rec_lnk=%zu\n",
+            scr_cyc_live, cyc_freed, weak_used, weak_reclaimed, rec_src, rec_lnk);
+  }
+#endif
   scr_heap_trim();
 }
 

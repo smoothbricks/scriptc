@@ -43,7 +43,12 @@ function walkArgumentsScope(roots: readonly ts.Node[], read: (node: ts.Node) => 
   }
 }
 
-const sourceFileMentionsArguments = new WeakMap<ts.SourceFile, boolean>();
+let sourceFileMentionsArguments = new WeakMap<ts.SourceFile, boolean>();
+
+/** Releases WeakMap-cached source-file arguments mentions between embed sessions. */
+export function clearArgumentsUsageCache(): void {
+  sourceFileMentionsArguments = new WeakMap<ts.SourceFile, boolean>();
+}
 
 function fileMentionsArguments(sf: ts.SourceFile): boolean {
   let hit = sourceFileMentionsArguments.get(sf);

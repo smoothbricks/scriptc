@@ -566,7 +566,7 @@ const NO_CHILD_NODES: AstNode[] = [];
 
 export class AstFile {
   readonly wire: AstWireFile;
-  readonly root: AstNode;
+  private rootNode: AstNode | undefined;
   // Wire ids are bounded dense indices. Holes mark unresolved slots; present
   // entries hold concrete nodes/lists without an optional payload wrapper.
   private readonly nodes: AstNode[];
@@ -595,16 +595,26 @@ export class AstFile {
     this.wire = new AstWireFile(bytes);
     this.nodes = new Array<AstNode>(this.wire.nodeCount);
     this.lists = new Array<AstNode[]>(this.wire.nodeCount);
-    this.root = new AstNode(this, 1);
-    this.nodes[1] = this.root;
+    this.rootNode = new AstNode(this, 1);
+    this.nodes[1] = this.rootNode;
   }
 
-  /** Releases materialized node/list caches and breaks AstFile <-> AstNode
-   * cycles so RC can reclaim AST objects immediately at phase boundaries. */
+  get root(): AstNode {
+    if (this.rootNode === undefined) throw new AstDecodeError("AstFile has been disposed");
+    return this.rootNode;
+  }
+
+  /** Releases materialized node/list caches, backing wire storage, and breaks
+   * AstFile <-> AstNode cycles so RC can reclaim AST objects immediately at
+   * phase boundaries. */
   dispose(): void {
     for (let i = 0; i < this.nodes.length; i++) {
       const node: AstNode | undefined = this.nodes[i];
       if (node !== undefined) node.disposeLinks();
+    }
+    if (this.rootNode !== undefined) {
+      this.rootNode.disposeLinks();
+      this.rootNode = undefined;
     }
     this.nodes.length = 0;
     this.lists.length = 0;
@@ -613,7 +623,9 @@ export class AstFile {
     this.strings.clear();
     this.lines = undefined;
     this.childIndices = NO_CHILD_INDICES;
+    this.rootFileName = undefined;
     this.materialized = undefined;
+    this.wire.dispose();
   }
 
   /** Checker factories also return AST fragments. Only source-file
@@ -729,7 +741,7 @@ export class AstFile {
 
   /** Whether the root is a source file (not a checker-made fragment). */
   isSourceFile(): boolean {
-    return this.root.kind === SyntaxKind.SourceFile;
+    return this.rootNode !== undefined && this.rootNode.kind === SyntaxKind.SourceFile;
   }
 
   /** The root's text, without reporting a read: for this layer's own
@@ -884,11 +896,13 @@ export class AstNode {
     this.data = wire.data(index);
   }
 
-  /** Breaks cached parent/child node links on AstFile disposal so RC reclaims
-   * materialized nodes immediately without trial deletion. */
+  /** Breaks cached parent/child node links and cached text on AstFile disposal
+   * so RC reclaims materialized nodes immediately without trial deletion. */
   disposeLinks(): void {
     this.parentCache = undefined;
     this.parentResolved = false;
+    this.textCache = undefined;
+    this.textResolved = false;
     this.childNodes = NO_CHILD_NODES;
   }
 

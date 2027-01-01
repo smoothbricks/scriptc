@@ -57,6 +57,8 @@ extern bool scr_sa_test_fail_move_back;
 extern bool scr_sa_test_keep_has(const void *p);
 extern size_t scr_sa_test_keep_count(const void *p);
 extern size_t scr_sa_test_last_trim_returned(void);
+extern size_t scr_sa_test_last_trim_holes(void);
+extern size_t scr_sa_test_last_trim_live(void);
 extern size_t scr_sa_test_class_carved(unsigned c);
 #endif
 
@@ -2151,6 +2153,9 @@ static void check_small_class_trim_chunks_and_idempotence(void) {
     /* Start from a clean class state. */
     scr_heap_trim();
     size_t base_carved = scr_sa_test_class_carved(c);
+#ifdef SCR_WORKERS
+    size_t base_live = scr_sa_test_last_trim_live();
+#endif
 
     /* Allocate >9 MiB (at least 2 full 4 MiB chunks + partial 3rd chunk). */
     size_t count = ((size_t)9 << 20) / blk_sz;
@@ -2175,6 +2180,13 @@ static void check_small_class_trim_chunks_and_idempotence(void) {
     /* Back-to-back trim with zero allocations: must return 0 bytes! */
     scr_heap_trim();
     assert(scr_sa_test_last_trim_returned() == 0);
+#ifdef SCR_WORKERS
+    /* Returned pages from the first trim are now tracked as holes rather than
+     * live memory, so live bytes stay anchored to base_live (plus the single
+     * live block / page-alignment remainder) instead of a multi-MiB mirage. */
+    assert(scr_sa_test_last_trim_holes() >= ((size_t)3 << 20));
+    assert(scr_sa_test_last_trim_live() <= base_live + 65536);
+#endif
 
     /* Free the last remaining object and trim again. */
     scr_mem_free(ptrs[0]);

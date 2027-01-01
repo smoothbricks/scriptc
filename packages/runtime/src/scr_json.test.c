@@ -320,6 +320,58 @@ static void weak_phase_sweep_reclaims_idle_ephemeron_cycles(ScrDyn *witness) {
   scr_dyn_release(map);
 }
 
+/* Simulates a worker / embed OS thread inheriting a module-global WeakMap
+ * created during single-threaded library init on another thread: all four
+ * TLS weak hooks start NULL on the worker thread. Calling scr_weak_set()
+ * must re-arm scr_weak_dispose_hook, scr_cyc_pass_hook,
+ * scr_cyc_weak_sweep_hook, and scr_cyc_weak_stats_hook so both non-cyclic
+ * key disposal and phase-boundary ephemeron sweeps reclaim dead entries. */
+static void weak_set_rearms_tls_hooks_for_cross_thread_weakmap(ScrDyn *witness) {
+  size_t idle = witness->rc;
+  ScrDyn *map = scr_weak_map_new(scr_dyn_undefined());
+
+  /* Simulate running on a fresh OS thread whose TLS weak hooks are unset. */
+  scr_weak_dispose_hook = NULL;
+  scr_cyc_pass_hook = NULL;
+  scr_cyc_weak_sweep_hook = NULL;
+  scr_cyc_weak_stats_hook = NULL;
+
+  ScrDyn *plain_key = scr_dyn_new_obj();
+  ScrDyn *plain_val = holder(NULL, witness);
+  put(map, plain_key, plain_val);
+  scr_dyn_release(plain_val);
+
+  assert(scr_weak_dispose_hook != NULL);
+  assert(scr_cyc_pass_hook != NULL);
+  assert(scr_cyc_weak_sweep_hook != NULL);
+  assert(scr_cyc_weak_stats_hook != NULL);
+
+  ScrDyn *cyc_key = scr_dyn_new_obj();
+  ScrDyn *cyc_val = holder(cyc_key, witness);
+  put(map, cyc_key, cyc_val);
+  scr_dyn_release(cyc_val);
+
+  size_t weak_used = 0, rec_src = 0, rec_lnk = 0;
+  scr_cyc_weak_stats_hook(&weak_used, &rec_src, &rec_lnk);
+  assert(weak_used == 2);
+  assert(witness->rc == idle + 2);
+
+  /* Non-cyclic key dies immediately via re-armed scr_weak_dispose_hook. */
+  scr_dyn_release(plain_key);
+  assert(witness->rc == idle + 1);
+
+  /* Cyclic ephemeron entry is reclaimed by re-armed scr_cyc_weak_sweep_hook. */
+  scr_dyn_release(cyc_key);
+  assert(witness->rc == idle + 1);
+  scr_collect_cycles_phase();
+  assert(witness->rc == idle);
+
+  scr_cyc_weak_stats_hook(&weak_used, &rec_src, &rec_lnk);
+  assert(weak_used == 0);
+
+  scr_dyn_release(map);
+}
+
 size_t scr_cyc_pass_at(unsigned gen);
 
 static void count_trace_visit(void *ptr, void *ctx) {
@@ -3247,6 +3299,7 @@ int main(void) {
   weak_entries_held_by_their_values(first);
   weak_collection_freed_by_drain(first);
   weak_phase_sweep_reclaims_idle_ephemeron_cycles(first);
+  weak_set_rearms_tls_hooks_for_cross_thread_weakmap(first);
   scr_dyn_release(first);
   assert(!scr_exc_pending());
   puts("checked storage and weak metadata lifetime checks passed");

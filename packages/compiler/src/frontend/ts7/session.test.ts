@@ -445,6 +445,9 @@ for (const server of ts7TestServers())
       expect(stmts.length).toBe(1);
       expect(stmts[0]!.parent).toBe(sf);
       session.close();
+      // AstFile.root <-> AstNode.file cycle is broken and wire buffers are released.
+      expect(sf.file.isSourceFile()).toBe(false);
+      expect(() => sf.file.root).toThrow("AstFile has been disposed");
       // Calling dispose() again is idempotent and never throws.
       expect(() => sf.file.dispose()).not.toThrow();
     } finally {
