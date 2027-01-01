@@ -697,20 +697,24 @@ export class IrNodeIndex {
   constructor(mod: IrModule, previous?: IrNodeIndex, cloneFrom?: IrNodeIndex) {
     this.mod = mod;
     if (cloneFrom !== undefined) {
-      cloneFrom.shared = true;
-      this.shared = true;
-      this.typeList = cloneFrom.typeList;
-      this.fnSeg = cloneFrom.fnSeg;
-      this.fnStart = cloneFrom.fnStart;
-      this.fnEnd = cloneFrom.fnEnd;
-      this.fnExprStart = cloneFrom.fnExprStart;
-      this.fnExprEnd = cloneFrom.fnExprEnd;
-      this.fnStmtStart = cloneFrom.fnStmtStart;
-      this.fnStmtEnd = cloneFrom.fnStmtEnd;
-      this.singleSegment = cloneFrom.singleSegment;
-      this.functionIndex = cloneFrom.functionIndex;
-      this.present = cloneFrom.present;
-      return;
+      if (cloneFrom === null) {
+        // Unreachable guard for TypeScript narrowing.
+      } else {
+        cloneFrom.shared = true;
+        this.shared = true;
+        this.typeList = cloneFrom.typeList;
+        this.fnSeg = cloneFrom.fnSeg;
+        this.fnStart = cloneFrom.fnStart;
+        this.fnEnd = cloneFrom.fnEnd;
+        this.fnExprStart = cloneFrom.fnExprStart;
+        this.fnExprEnd = cloneFrom.fnExprEnd;
+        this.fnStmtStart = cloneFrom.fnStmtStart;
+        this.fnStmtEnd = cloneFrom.fnStmtEnd;
+        this.singleSegment = cloneFrom.singleSegment;
+        this.functionIndex = cloneFrom.functionIndex;
+        this.present = cloneFrom.present;
+        return;
+      }
     }
     const functions = mod.functions;
     // Fast path: when a pass only updated non-function module tables (globals,
@@ -948,12 +952,50 @@ export class IrNodeIndex {
     this.shared = true;
   }
 
+  /** Returns an exclusively owned (`!shared`) copy of this index whose
+   * per-function tables can be patched in place by `updateFor` without
+   * mutating the original shared index or re-walking any function bodies. */
+  cloneUnshared(): IrNodeIndex {
+    if (!this.shared) return this;
+    const copy = new IrNodeIndex(this.mod, undefined, this);
+    copy.shared = false;
+    copy.fnSeg = this.fnSeg.slice();
+    copy.fnStart = this.fnStart.slice();
+    copy.fnEnd = this.fnEnd.slice();
+    copy.fnExprStart = this.fnExprStart.slice();
+    copy.fnExprEnd = this.fnExprEnd.slice();
+    copy.fnStmtStart = this.fnStmtStart.slice();
+    copy.fnStmtEnd = this.fnStmtEnd.slice();
+    copy.present = this.present.slice();
+    const fnMap = new Map<IrFunction, number>();
+    for (const [k, v] of this.functionIndex) fnMap.set(k, v);
+    copy.functionIndex = fnMap;
+    return copy;
+  }
+
+  /** Fast flat-array scan checking whether any expression in `fn` satisfies
+   * `predicate`. Returns `undefined` when `fn` is not in this index. */
+  anyExpr(fn: IrFunction, predicate: (e: IrExpr) => boolean): boolean | undefined {
+    const f = this.functionIndex.get(fn);
+    if (f === undefined) return undefined;
+    const seg = this.fnSeg[f];
+    if (seg === undefined) return undefined;
+    const exprs = seg.exprNodes;
+    const start = this.fnExprStart[f]!;
+    const end = this.fnExprEnd[f]!;
+    for (let i = start; i < end; i++) {
+      if (predicate(exprs[i]!)) return true;
+    }
+    return false;
+  }
+
   /** Fast incremental update for sequential module rewrites (e.g. `prepareModule`).
    * When this index is exclusively owned (`!this.shared`) and `nextMod` only
-   * rewrote a small subset of slots or appended new functions at the tail,
-   * patches those slots in place in O(changed + appended) instead of rebuilding
-   * the full `Map<IrFunction, number>` from scratch. Falls back to constructing
-   * a fresh `IrNodeIndex(nextMod, this)` whenever shared or broadly reshaped. */
+   * rewrote a small subset of slots, appended new functions at the tail, or
+   * dropped functions while preserving the order of remaining ones, patches
+   * those slots in place instead of rebuilding the full `Map<IrFunction, number>`
+   * from scratch. Falls back to constructing a fresh `IrNodeIndex(nextMod, this)`
+   * whenever shared or broadly reshaped. */
   updateFor(nextMod: IrModule): IrNodeIndex {
     if (nextMod === this.mod) return this;
     const prevFns = this.mod.functions;
@@ -969,50 +1011,132 @@ export class IrNodeIndex {
     if (this.shared) return new IrNodeIndex(nextMod, this);
     const prevLen = prevFns.length;
     const nextLen = nextFns.length;
-    if (nextLen < prevLen) return new IrNodeIndex(nextMod, this);
-    const appended = nextLen - prevLen;
     const maxPatch = Math.max(64, prevLen >>> 2);
-    if (appended > maxPatch) return new IrNodeIndex(nextMod, this);
     const changedSlots: number[] = [];
-    for (let f = 0; f < prevLen; f++) {
-      if (nextFns[f] !== prevFns[f]) {
-        changedSlots.push(f);
-        if (changedSlots.length + appended > maxPatch) {
-          return new IrNodeIndex(nextMod, this);
+    let appended = 0;
+
+    if (nextLen < prevLen) {
+      // Shrinking / deletion path (e.g. `dropUnusedModuleInitializers` or
+      // `dropUnwrittenPropertyBags`): compact surviving monotonic slots in
+      // place in O(N) without re-walking unchanged bodies or rebuilding
+      // `functionIndex` from scratch.
+      const sourceSlots = new Int32Array(nextLen);
+      let prevOldSlot = -1;
+      let newToWalk = 0;
+      for (let n = 0; n < nextLen; n++) {
+        const fn = nextFns[n]!;
+        const oldSlot = this.functionIndex.get(fn);
+        if (oldSlot !== undefined) {
+          if (oldSlot < n || oldSlot <= prevOldSlot) {
+            return new IrNodeIndex(nextMod, this);
+          }
+          sourceSlots[n] = oldSlot;
+          prevOldSlot = oldSlot;
+        } else {
+          sourceSlots[n] = -1;
+          newToWalk++;
+          if (newToWalk > maxPatch) return new IrNodeIndex(nextMod, this);
         }
       }
-    }
-    if (changedSlots.length === 0 && appended === 0) {
-      this.mod = nextMod;
-      this.typeList = undefined;
-      return this;
-    }
-
-    // Grow per-function arrays via typed-array bulk copy when functions were appended.
-    if (appended > 0) {
-      const growI32 = (old: Int32Array): Int32Array => {
-        const next = new Int32Array(nextLen);
-        next.set(old);
-        return next;
-      };
+      const keptPrev = new Uint8Array(prevLen);
+      for (let n = 0; n < nextLen; n++) {
+        const oldSlot = sourceSlots[n]!;
+        if (oldSlot >= 0) keptPrev[oldSlot] = 1;
+      }
+      for (let p = 0; p < prevLen; p++) {
+        if (keptPrev[p] === 0) {
+          const oldFn = prevFns[p]!;
+          if (this.functionIndex.get(oldFn) === p) this.functionIndex.delete(oldFn);
+        }
+      }
+      const fnSeg = this.fnSeg;
+      const fnStart = this.fnStart;
+      const fnEnd = this.fnEnd;
+      const fnExprStart = this.fnExprStart;
+      const fnExprEnd = this.fnExprEnd;
+      const fnStmtStart = this.fnStmtStart;
+      const fnStmtEnd = this.fnStmtEnd;
+      const present = this.present;
+      for (let n = 0; n < nextLen; n++) {
+        const oldSlot = sourceSlots[n]!;
+        if (oldSlot >= 0) {
+          if (oldSlot !== n) {
+            fnSeg[n] = fnSeg[oldSlot]!;
+            fnStart[n] = fnStart[oldSlot]!;
+            fnEnd[n] = fnEnd[oldSlot]!;
+            fnExprStart[n] = fnExprStart[oldSlot]!;
+            fnExprEnd[n] = fnExprEnd[oldSlot]!;
+            fnStmtStart[n] = fnStmtStart[oldSlot]!;
+            fnStmtEnd[n] = fnStmtEnd[oldSlot]!;
+            const dstP = n * PRESENT_WORDS;
+            const srcP = oldSlot * PRESENT_WORDS;
+            present[dstP] = present[srcP]!;
+            present[dstP + 1] = present[srcP + 1]!;
+            present[dstP + 2] = present[srcP + 2]!;
+            present[dstP + 3] = present[srcP + 3]!;
+            this.functionIndex.set(nextFns[n]!, n);
+          }
+        } else {
+          changedSlots.push(n);
+        }
+      }
       this.fnSeg.length = nextLen;
-      this.fnStart = growI32(this.fnStart);
-      this.fnEnd = growI32(this.fnEnd);
-      this.fnExprStart = growI32(this.fnExprStart);
-      this.fnExprEnd = growI32(this.fnExprEnd);
-      this.fnStmtStart = growI32(this.fnStmtStart);
-      this.fnStmtEnd = growI32(this.fnStmtEnd);
-      const nextPresent = new Uint32Array(nextLen * PRESENT_WORDS);
-      nextPresent.set(this.present);
-      this.present = nextPresent;
-    }
+      this.fnStart = fnStart.subarray(0, nextLen);
+      this.fnEnd = fnEnd.subarray(0, nextLen);
+      this.fnExprStart = fnExprStart.subarray(0, nextLen);
+      this.fnExprEnd = fnExprEnd.subarray(0, nextLen);
+      this.fnStmtStart = fnStmtStart.subarray(0, nextLen);
+      this.fnStmtEnd = fnStmtEnd.subarray(0, nextLen);
+      this.present = present.subarray(0, nextLen * PRESENT_WORDS);
+      if (changedSlots.length === 0) {
+        this.mod = nextMod;
+        this.typeList = undefined;
+        this.singleSegment = null;
+        return this;
+      }
+    } else {
+      appended = nextLen - prevLen;
+      if (appended > maxPatch) return new IrNodeIndex(nextMod, this);
+      for (let f = 0; f < prevLen; f++) {
+        if (nextFns[f] !== prevFns[f]) {
+          changedSlots.push(f);
+          if (changedSlots.length + appended > maxPatch) {
+            return new IrNodeIndex(nextMod, this);
+          }
+        }
+      }
+      if (changedSlots.length === 0 && appended === 0) {
+        this.mod = nextMod;
+        this.typeList = undefined;
+        return this;
+      }
 
-    // Remove replaced function identities from `functionIndex` first so a
-    // swapped slot never deletes another slot's new entry.
-    for (let i = 0; i < changedSlots.length; i++) {
-      const f = changedSlots[i]!;
-      const oldFn = prevFns[f]!;
-      if (this.functionIndex.get(oldFn) === f) this.functionIndex.delete(oldFn);
+      // Grow per-function arrays via typed-array bulk copy when functions were appended.
+      if (appended > 0) {
+        const growI32 = (old: Int32Array): Int32Array => {
+          const next = new Int32Array(nextLen);
+          next.set(old);
+          return next;
+        };
+        this.fnSeg.length = nextLen;
+        this.fnStart = growI32(this.fnStart);
+        this.fnEnd = growI32(this.fnEnd);
+        this.fnExprStart = growI32(this.fnExprStart);
+        this.fnExprEnd = growI32(this.fnExprEnd);
+        this.fnStmtStart = growI32(this.fnStmtStart);
+        this.fnStmtEnd = growI32(this.fnStmtEnd);
+        const nextPresent = new Uint32Array(nextLen * PRESENT_WORDS);
+        nextPresent.set(this.present);
+        this.present = nextPresent;
+      }
+
+      // Remove replaced function identities from `functionIndex` first so a
+      // swapped slot never deletes another slot's new entry.
+      for (let i = 0; i < changedSlots.length; i++) {
+        const f = changedSlots[i]!;
+        const oldFn = prevFns[f]!;
+        if (this.functionIndex.get(oldFn) === f) this.functionIndex.delete(oldFn);
+      }
     }
 
     // Collect all slots needing index updates (changed + appended).

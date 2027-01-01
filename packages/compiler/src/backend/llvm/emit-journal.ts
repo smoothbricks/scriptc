@@ -1023,8 +1023,80 @@ function renameNames(
   prefixes: ReadonlySet<string>,
   char3Allowed: Uint8Array,
 ): string {
-  const parts: string[] = [];
   const len = text.length;
+  // Fast path: when only a few counter prefixes actually got renumbered
+  // (typically 1-2, e.g. `sc_ics_` / `sc_dyn_`), search for those exact prefix
+  // strings instead of generic `"sc_"` (100x fewer false hits over 500MB IR).
+  if (prefixes.size <= 4) {
+    const prefixList: string[] = [];
+    for (const p of prefixes) prefixList.push(p);
+    if (prefixList.length === 1) {
+      const p0 = prefixList[0]!;
+      const pLen = p0.length;
+      const parts: string[] = [];
+      let copied = 0;
+      for (let at = text.indexOf(p0); at >= 0; at = text.indexOf(p0, at + pLen)) {
+        if (at > 0 && isNameChar(text.charCodeAt(at - 1))) continue;
+        const end = at + pLen;
+        if (end >= len || !isDigit(text.charCodeAt(end))) continue;
+        let last = end;
+        while (last < len && isDigit(text.charCodeAt(last))) last++;
+        const own = names.get(text.slice(at, last));
+        if (own === undefined) continue;
+        parts.push(text.slice(copied, at), own);
+        copied = last;
+      }
+      if (copied === 0) return text;
+      parts.push(text.slice(copied));
+      return parts.join("");
+    }
+    const k = prefixList.length;
+    const nextPos = new Int32Array(k);
+    for (let i = 0; i < k; i++) nextPos[i] = text.indexOf(prefixList[i]!);
+    const parts: string[] = [];
+    let copied = 0;
+    for (;;) {
+      let bestIdx = -1;
+      let bestPos = len;
+      for (let i = 0; i < k; i++) {
+        const pos = nextPos[i]!;
+        if (pos >= 0 && pos < bestPos) {
+          bestPos = pos;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx < 0) break;
+      const p = prefixList[bestIdx]!;
+      const pLen = p.length;
+      const at = bestPos;
+      let advance = at + pLen;
+      if (at >= copied && (at === 0 || !isNameChar(text.charCodeAt(at - 1)))) {
+        const end = at + pLen;
+        if (end < len && isDigit(text.charCodeAt(end))) {
+          let last = end;
+          while (last < len && isDigit(text.charCodeAt(last))) last++;
+          const own = names.get(text.slice(at, last));
+          if (own !== undefined) {
+            parts.push(text.slice(copied, at), own);
+            copied = last;
+            advance = last;
+          }
+        }
+      }
+      nextPos[bestIdx] = text.indexOf(p, advance);
+      if (copied > at) {
+        for (let i = 0; i < k; i++) {
+          const pos = nextPos[i]!;
+          if (pos >= 0 && pos < copied) nextPos[i] = text.indexOf(prefixList[i]!, copied);
+        }
+      }
+    }
+    if (copied === 0) return text;
+    parts.push(text.slice(copied));
+    return parts.join("");
+  }
+
+  const parts: string[] = [];
   let copied = 0;
   for (let at = text.indexOf("sc_"); at >= 0; at = text.indexOf("sc_", at + 3)) {
     const nextIdx = at + 3;

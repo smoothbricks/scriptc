@@ -4,7 +4,11 @@ import {
   FUNCTION_REFERENCE_KINDS,
   moduleFunctionReferences,
 } from "./function-references.js";
-import { dynamicFieldStores } from "./int32-slots.js";
+import {
+  dynamicFieldStores,
+  type DynamicFieldStores,
+  type DynamicFieldStoresLocalFactsCache,
+} from "./int32-slots.js";
 import {
   DYN_CLASS_PROPERTIES,
   type IrClassDef,
@@ -306,7 +310,12 @@ function moduleGlobalDefinitions(
  * undefined, and the uncalled bag-writing accessors are removed. Library
  * builds keep every bag. `nodes`, an index of `mod`, gives the nodes the
  * analysis reads without walking the bodies. */
-export function dropUnwrittenPropertyBags(mod: IrModule, nodes?: IrNodeIndex): IrModule {
+export function dropUnwrittenPropertyBags(
+  mod: IrModule,
+  nodes?: IrNodeIndex,
+  precomputedStores?: DynamicFieldStores,
+  localFactsCache?: DynamicFieldStoresLocalFactsCache,
+): IrModule {
   if (mod.lib !== undefined) return mod;
   const classes = mod.classes ?? [];
   if (!classes.some((cls) => cls.fields.some((field) => field.name === DYN_CLASS_PROPERTIES)))
@@ -326,7 +335,8 @@ export function dropUnwrittenPropertyBags(mod: IrModule, nodes?: IrNodeIndex): I
   };
   const unions = new Map((mod.unions ?? []).map((union) => [union.id, union.arms]));
 
-  const stores = dynamicFieldStores(mod, undefined, undefined, nodes);
+  const stores =
+    precomputedStores ?? dynamicFieldStores(mod, undefined, undefined, nodes, localFactsCache);
   const hasStores = stores.all || stores.names.size > 0;
 
   // The bag field sets of every function, the functions it calls, and the

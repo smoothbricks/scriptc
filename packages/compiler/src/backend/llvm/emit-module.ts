@@ -19,6 +19,7 @@ import { JS_GROUP_WORDS } from "./js-groups.js";
 import { JS_IC_WORDS } from "./js-ic.js";
 import {
   mangleAsyncSpawn,
+  mangleBorrowedFunction,
   mangleClassObj,
   mangleFnClosure,
   mangleFunction,
@@ -493,6 +494,8 @@ function writeDefinitions(
   roots: readonly string[] = [],
   startupSection = false,
   onFnDefOut?: (fnIndex: number, outIndex: number) => void,
+  joinedSpanOwner?: Int32Array | null,
+  forceGroupPerFn = false,
 ): string[] {
   const tierLine = (tier: number) => `${PARTITION_GROUP_END} layout-${tier}`;
   const listed = new Map<number, string[]>();
@@ -576,13 +579,30 @@ function writeDefinitions(
   }
   for (const tier of [...listed.keys()].sort((a, b) => a - b))
     for (const line of listed.get(tier)!) out.push(line);
-  for (const [k, i] of unlisted.entries()) {
-    if (k > 0 || listed.size > 0) out.push("");
-    if (entries[i]) out.push(PARTITION_ENTRY_LINE);
-    out.push(groups[i] ?? PARTITION_GROUP_END);
+  let lastGroup = "";
+  let emittedUnlisted = 0;
+  for (let u = 0; u < unlisted.length; u++) {
+    const i = unlisted[u]!;
+    if (
+      joinedSpanOwner !== undefined &&
+      joinedSpanOwner !== null &&
+      joinedSpanOwner[i]! >= 0 &&
+      joinedSpanOwner[i]! !== i
+    ) {
+      continue;
+    }
+    if (emittedUnlisted > 0 || listed.size > 0) out.push("");
+    const isEntry = entries[i] === true;
+    const group = groups[i] ?? PARTITION_GROUP_END;
+    if (isEntry) out.push(PARTITION_ENTRY_LINE);
+    if (forceGroupPerFn || isEntry || group !== lastGroup) {
+      out.push(group);
+      lastGroup = group;
+    }
     const outIdx = out.length;
     out.push(fnDefs[i]!);
     onFnDefOut?.(i, outIdx);
+    emittedUnlisted++;
   }
   return startupSymbols;
 }
@@ -824,6 +844,8 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       relieveHeapPressure();
     }
   }
+  // Safety-net flush when emit-cache did not run (no-op if already flushed).
+  emitter.localFactsCache?.flush();
   const store = texts;
   const spillText = store === null ? undefined : (text: string): TextPart => store.add(text);
   const tPost0 = Date.now();
@@ -1414,9 +1436,27 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       const borrowed = emitter.callLifetimes.borrowed.get(fn.name);
       if (!borrowed) return;
       if (!referencedOwned.has(mangleFunction(fn.name))) return;
-      const original = fnDefs[index]!;
       const adapter = emitter.emitOwnedCallAdapter(fn, borrowed);
       emitter.recordFunctionReleaseBurst(fn.name, adapter);
+      const ownerStart =
+        emitter.joinedSpanOwner !== null ? (emitter.joinedSpanOwner[index] ?? -1) : -1;
+      if (ownerStart >= 0) {
+        const spanOriginal = fnDefs[ownerStart]!;
+        const spanText = textOfPart(spanOriginal);
+        const borrowedSym = `@${mangleBorrowedFunction(fn.name)}(`;
+        const symPos = spanText.indexOf(borrowedSym);
+        if (symPos >= 0) {
+          const closePos = spanText.indexOf("\n}", symPos);
+          if (closePos >= 0) {
+            const insertAt = closePos + 2;
+            const spliced = `${spanText.slice(0, insertAt)}\n${adapter}${spanText.slice(insertAt)}`;
+            fnDefs[ownerStart] =
+              typeof spanOriginal === "string" ? spliced : bytesOfText(spliced);
+            return;
+          }
+        }
+      }
+      const original = fnDefs[index]!;
       const text = `${textOfPart(original)}\n${adapter}`;
       const adapted: TextPart = typeof original === "string" ? text : bytesOfText(text);
       fnDefs[index] = adapted;
@@ -2070,12 +2110,19 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     }),
     emitter.targetOptions.startupSection === true,
     (fnIndex, outIndex) => {
-      const fn = emitter.mod.functions[fnIndex]!;
-      if (!emitter.integerClones.members.has(fn.name)) preAlignedIndices.push(outIndex);
-      if (fnDefsScannedAtEmit && !emitter.fnHasReleaseBurst.has(fn.name)) {
-        cleanRcIndices.push(outIndex);
+      const spanEnd = emitter.joinedSpanEnd?.get(fnIndex) ?? fnIndex + 1;
+      let allPreAligned = true;
+      let allCleanRc = fnDefsScannedAtEmit;
+      for (let j = fnIndex; j < spanEnd; j++) {
+        const fn = emitter.mod.functions[j]!;
+        if (allPreAligned && emitter.integerClones.members.has(fn.name)) allPreAligned = false;
+        if (allCleanRc && emitter.fnHasReleaseBurst.has(fn.name)) allCleanRc = false;
       }
+      if (allPreAligned) preAlignedIndices.push(outIndex);
+      if (allCleanRc) cleanRcIndices.push(outIndex);
     },
+    emitter.joinedSpanOwner,
+    emitter.cpuDispatch || emitter.cpuCopies !== null,
   );
   emitter.rawModuleParts = out;
   emitter.preAlignedPartIndices = preAlignedIndices;

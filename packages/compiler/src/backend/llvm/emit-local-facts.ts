@@ -1,19 +1,20 @@
-/* Persistent per-function local-fact cache (`<emitCacheDir>/emit-local-facts-v2.bin`).
+/* Persistent per-function local-fact cache (`<emitCacheDir>/emit-local-facts-v3.bin`).
  *
  * Caches purely function-local summaries used by `prepareModule`, `LlEmitter`'s
- * constructor, and `emit-cache` (`captureFreeFunctions`, `ReferenceEffects`,
- * `findWalkBorrows` syntactic pre-check, `findReboundParameters`,
- * `StaticFunctionRefs`, `stackCheckGraph` raw edges, `findBytesHeaderMutators`
- * per-fn facts, `findLoopCallees` per-fn shapes, `computeConstructionFacts`
- * ctor-use facts, and `prepareModule` function-local `rewriteEligibilityMask`)
- * keyed by `functionDigestCached(fn)`.
+ * constructor, `ContractChecker`, and `emit-cache` (`captureFreeFunctions`,
+ * `ReferenceEffects`, `findWalkBorrows` syntactic pre-check,
+ * `findReboundParameters`, `StaticFunctionRefs`, `stackCheckGraph` raw edges,
+ * `findBytesHeaderMutators` per-fn facts, `findLoopCallees` per-fn shapes,
+ * `computeConstructionFacts` ctor-use facts, `dynamicFieldStores` candidate
+ * libCall flag, `analyzeInt32Slots` per-fn census, and `prepareModule`
+ * function-local `rewriteEligibilityMask`) keyed by `functionDigestCached(fn)`.
  * Loaded once per build, written atomically if dirty, and never retained in
  * memory across builds. */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { IrReader, IrWriter } from "../../ir/codec.js";
 
-const EMIT_LOCAL_FACTS_MAGIC = [0x53, 0x43, 0x4c, 0x46, 2] as const; // "SCLF" v2
+const EMIT_LOCAL_FACTS_MAGIC = [0x53, 0x43, 0x4c, 0x46, 3] as const; // "SCLF" v3
 
 export interface CachedCaptureFreeFact {
   readonly fnNoThrow: boolean;
@@ -80,6 +81,30 @@ export interface CachedRewriteMask {
   changed: number;
 }
 
+/** Purely function-local census summary used by `analyzeInt32Slots` so warm
+ * builds skip re-scanning unchanged function bodies in the census pass. */
+export interface CachedInt32CensusFact {
+  /** Deduplicated direct `(callee, argCount)` pairs. */
+  readonly callNames: readonly string[];
+  readonly callArities: readonly number[];
+  /** Deduplicated direct `new` `(className, argCount)` pairs. */
+  readonly newClasses: readonly string[];
+  readonly newArities: readonly number[];
+  /** Unique `varRef` localIds that are either boxed in `fn` or not a local of
+   * `fn` (so potentially a module global). */
+  readonly varRefs: readonly string[];
+  /** Unique `fieldGet` `${className}\0${field}` keys. */
+  readonly fieldGets: readonly string[];
+  /** Unique `fieldIncDec` `${className}\0${field}` keys. */
+  readonly fieldIncDecs: readonly string[];
+  /** `closure` `${fnName}\0${capture0}\0${capture1}...` entries. */
+  readonly closures: readonly string[];
+  /** Unique `classRef` capture localIds. */
+  readonly classRefCaptures: readonly string[];
+  /** Unique `incDec`, `forOf`, `tryCatch` localIds (unstable boxes / globals). */
+  readonly unstableIds: readonly string[];
+}
+
 interface EmitLocalFactRecord {
   reboundRaw: readonly string[] | null;
   walkNoCandidate: boolean | null;
@@ -91,6 +116,8 @@ interface EmitLocalFactRecord {
   loopShape: CachedLoopShapeFact | null;
   ctorUse: CachedCtorUseFact | null;
   rewriteMask: CachedRewriteMask | null;
+  hasCandidateDynLibCall: boolean | null;
+  int32Census: CachedInt32CensusFact | null;
 }
 
 const EMPTY_STR_LIST: readonly string[] = [];
@@ -112,6 +139,8 @@ function emptyRecord(): EmitLocalFactRecord {
     loopShape: null,
     ctorUse: null,
     rewriteMask: null,
+    hasCandidateDynLibCall: null,
+    int32Census: null,
   };
 }
 
@@ -151,7 +180,7 @@ export class EmitLocalFactsCache {
 
   constructor(emitCacheDir: string) {
     this.dir = emitCacheDir;
-    this.path = join(emitCacheDir, "emit-local-facts-v2.bin");
+    this.path = join(emitCacheDir, "emit-local-facts-v3.bin");
     this.prev = readEmitLocalFacts(this.path);
     this.verify = process.env["SCRIPTC_EMIT_VERIFY"] === "1";
   }
@@ -176,6 +205,8 @@ export class EmitLocalFactsCache {
                 prior.rewriteMask !== null
                   ? { known: prior.rewriteMask.known, changed: prior.rewriteMask.changed }
                   : null,
+              hasCandidateDynLibCall: prior.hasCandidateDynLibCall,
+              int32Census: prior.int32Census,
             }
           : emptyRecord();
       this.live.set(digest, rec);
@@ -324,6 +355,34 @@ export class EmitLocalFactsCache {
     }
   }
 
+  getHasCandidateDynLibCall(digest: string): boolean | null {
+    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    if (rec === undefined || rec.hasCandidateDynLibCall === null) return null;
+    this.liveEntry(digest);
+    return rec.hasCandidateDynLibCall;
+  }
+
+  setHasCandidateDynLibCall(digest: string, value: boolean): void {
+    const rec = this.liveEntry(digest);
+    if (rec.hasCandidateDynLibCall !== value) {
+      rec.hasCandidateDynLibCall = value;
+      this.dirty = true;
+    }
+  }
+
+  getInt32Census(digest: string): CachedInt32CensusFact | null {
+    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    if (rec === undefined || rec.int32Census === null) return null;
+    this.liveEntry(digest);
+    return rec.int32Census;
+  }
+
+  setInt32Census(digest: string, fact: CachedInt32CensusFact): void {
+    const rec = this.liveEntry(digest);
+    rec.int32Census = fact;
+    this.dirty = true;
+  }
+
   flush(): void {
     if (!this.dirty || this.live.size === 0) return;
     writeEmitLocalFacts(this.path, this.dir, this.live);
@@ -438,6 +497,32 @@ function readEmitLocalFacts(cachePath: string): Map<string, EmitLocalFactRecord>
         const changed = r.length();
         rewriteMask = { known, changed };
       }
+      const hasCandidateDynLibCall = (mask2 & 16) !== 0 ? (mask2 & 32) !== 0 : null;
+      let int32Census: CachedInt32CensusFact | null = null;
+      if ((mask2 & 64) !== 0) {
+        const callNames = readStrList(r);
+        const callArities = readNumList(r);
+        const newClasses = readStrList(r);
+        const newArities = readNumList(r);
+        const varRefs = readStrList(r);
+        const fieldGets = readStrList(r);
+        const fieldIncDecs = readStrList(r);
+        const closures = readStrList(r);
+        const classRefCaptures = readStrList(r);
+        const unstableIds = readStrList(r);
+        int32Census = {
+          callNames,
+          callArities,
+          newClasses,
+          newArities,
+          varRefs,
+          fieldGets,
+          fieldIncDecs,
+          closures,
+          classRefCaptures,
+          unstableIds,
+        };
+      }
       out.set(digest, {
         reboundRaw,
         walkNoCandidate,
@@ -449,6 +534,8 @@ function readEmitLocalFacts(cachePath: string): Map<string, EmitLocalFactRecord>
         loopShape,
         ctorUse,
         rewriteMask,
+        hasCandidateDynLibCall,
+        int32Census,
       });
     }
     return r.done() ? out : new Map();
@@ -484,7 +571,9 @@ function writeEmitLocalFacts(
       const mask2 =
         (rec.loopShape !== null ? 1 : 0) |
         (rec.ctorUse !== null ? 2 | (ctorEmpty ? 4 : 0) : 0) |
-        (rec.rewriteMask !== null ? 8 : 0);
+        (rec.rewriteMask !== null ? 8 : 0) |
+        (rec.hasCandidateDynLibCall !== null ? 16 | (rec.hasCandidateDynLibCall ? 32 : 0) : 0) |
+        (rec.int32Census !== null ? 64 : 0);
       w.byte(mask);
       w.byte(mask2);
       if (rec.reboundRaw !== null) writeStrList(w, rec.reboundRaw);
@@ -552,6 +641,19 @@ function writeEmitLocalFacts(
       if (rec.rewriteMask !== null) {
         w.length(rec.rewriteMask.known);
         w.length(rec.rewriteMask.changed);
+      }
+      if (rec.int32Census !== null) {
+        const ic = rec.int32Census;
+        writeStrList(w, ic.callNames);
+        writeNumList(w, ic.callArities);
+        writeStrList(w, ic.newClasses);
+        writeNumList(w, ic.newArities);
+        writeStrList(w, ic.varRefs);
+        writeStrList(w, ic.fieldGets);
+        writeStrList(w, ic.fieldIncDecs);
+        writeStrList(w, ic.closures);
+        writeStrList(w, ic.classRefCaptures);
+        writeStrList(w, ic.unstableIds);
       }
     }
     const stage = `${cachePath}.${process.pid}.tmp`;

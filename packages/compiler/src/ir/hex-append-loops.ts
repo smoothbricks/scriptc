@@ -1,4 +1,8 @@
-import { findBytesHeaderMutators } from "./bytes-header-mutators.js";
+import {
+  findBytesHeaderMutators,
+  type BytesHeaderLocalFactsCache,
+} from "./bytes-header-mutators.js";
+import { functionDigestCached } from "./codec.js";
 import { optionalCharRead } from "./char-unit-locals.js";
 import { singleLiteralGlobals } from "./constant-globals.js";
 import { walkStmtFields } from "./fields.generated.js";
@@ -54,24 +58,78 @@ const CONCAT_KINDS: readonly IrNodeKind[] = ["strConcat"];
  * SCR_BYTES_SNAPSHOT) and programs whose view headers may change keep their
  * loops. `nodes`, an index of `mod`, lets the pass skip the functions
  * without a string concatenation. */
-export function encodeHexAppendLoops(mod: IrModule, nodes?: IrNodeIndex): IrModule {
+export interface HexAppendLocalFactsCache extends BytesHeaderLocalFactsCache {
+  getRewriteMask(digest: string): { readonly known: number; readonly changed: number } | null;
+  setRewriteMaskBit(digest: string, bit: number, changed: boolean): void;
+}
+
+const REWRITE_BIT_HEX_APPEND = 64;
+
+export function encodeHexAppendLoops(
+  mod: IrModule,
+  nodes?: IrNodeIndex,
+  localFactsCache?: HexAppendLocalFactsCache,
+): IrModule {
   if (mod.workers === true || mod.threadInstances === true || mod.bytesHeadersMutable === true)
     return mod;
-  const headerMutators = findBytesHeaderMutators(mod);
   const concats = nodes?.scan(CONCAT_KINDS);
+  let headerMutators: ReadonlySet<string> | undefined;
   let tables: ReadonlyMap<string, true> | undefined;
-  const digitTables = (): ReadonlyMap<string, true> =>
-    (tables ??= singleLiteralGlobals(
+  let consultedGlobals = false;
+  const digitTables = (): ReadonlyMap<string, true> => {
+    consultedGlobals = true;
+    return (tables ??= singleLiteralGlobals(
       mod,
       (g) => g.type.kind === "string",
       (value) => (value.kind === "strLit" && value.value === HEX_DIGITS ? true : null),
       nodes,
     ));
+  };
   let changed = false;
   const functions = mod.functions.map((fn) => {
-    if (headerMutators.has(fn.name) || lacksKinds(fn, concats)) return fn;
+    const bodyStmts = fn.body;
+    const k = bodyStmts.length - 2;
+    const tailLoop = k >= 0 ? bodyStmts[k] : undefined;
+    const tailRet = k >= 0 ? bodyStmts[k + 1] : undefined;
+    const hasTailShape =
+      tailLoop?.kind === "for" &&
+      tailRet?.kind === "return" &&
+      tailRet.value?.kind === "varRef";
+    if (!hasTailShape || lacksKinds(fn, concats)) return fn;
+    let digest: string | null = null;
+    if (localFactsCache !== undefined) {
+      digest = functionDigestCached(fn);
+      const mask = localFactsCache.getRewriteMask(digest);
+      if (
+        !localFactsCache.verify &&
+        mask !== null &&
+        (mask.known & REWRITE_BIT_HEX_APPEND) !== 0 &&
+        (mask.changed & REWRITE_BIT_HEX_APPEND) === 0
+      ) {
+        return fn;
+      }
+    }
+    consultedGlobals = false;
     const body = hexEncodingBody(fn, digitTables);
+    if (localFactsCache !== undefined && digest !== null) {
+      const locallyIneligible = body === null && !consultedGlobals;
+      if (localFactsCache.verify && !locallyIneligible) {
+        const prev = localFactsCache.getRewriteMask(digest);
+        if (
+          prev !== null &&
+          (prev.known & REWRITE_BIT_HEX_APPEND) !== 0 &&
+          (prev.changed & REWRITE_BIT_HEX_APPEND) === 0
+        ) {
+          throw new Error(
+            `emit-local-facts rewriteEligibilityMask verify mismatch (bit=${REWRITE_BIT_HEX_APPEND}) in ${fn.name}`,
+          );
+        }
+      }
+      localFactsCache.setRewriteMaskBit(digest, REWRITE_BIT_HEX_APPEND, !locallyIneligible);
+    }
     if (body === null) return fn;
+    headerMutators ??= findBytesHeaderMutators(mod, nodes, localFactsCache);
+    if (headerMutators.has(fn.name)) return fn;
     changed = true;
     return { ...fn, body };
   });

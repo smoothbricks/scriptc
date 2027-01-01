@@ -49,10 +49,15 @@ const STORE_KINDS: readonly IrNodeKind[] = [
   "recordSet",
 ];
 
-export function findAppendedArrayLiterals(
+export interface AppendedArrayLiteralsResult {
+  readonly literals: ReadonlySet<IrExpr>;
+  readonly functions: ReadonlySet<string>;
+}
+
+export function findAppendedArrayLiteralsWithFunctions(
   module: IrModule,
   index?: IrNodeIndex,
-): ReadonlySet<IrExpr> {
+): AppendedArrayLiteralsResult {
   // Bindings are function-scoped by id; module globals are shared. Build each
   // function's local set lazily only when a scan actually visits nodes in it.
   const localsOf = new Map<string, ReadonlySet<string>>();
@@ -119,30 +124,43 @@ export function findAppendedArrayLiterals(
     for (const field of fieldAliases.get(binding) ?? []) appendedFields.add(field);
 
   const result = new Set<IrExpr>();
-  if (appendedBindings.size === 0 && appendedFields.size === 0) return result;
-  const consider = (value: IrExpr | null, appended: boolean): void => {
-    if (value && appended && isEmptyLiteral(value)) result.add(value);
+  const functions = new Set<string>();
+  if (appendedBindings.size === 0 && appendedFields.size === 0) {
+    return { literals: result, functions };
+  }
+  const consider = (fnName: string, value: IrExpr | null, appended: boolean): void => {
+    if (value && appended && isEmptyLiteral(value)) {
+      result.add(value);
+      functions.add(fnName);
+    }
   };
   const stores = index?.scan(STORE_KINDS);
   const visitStore = (node: IrExpr | IrStmt): void => {
     const fnName = currentFn!.name;
     if (node.kind === "assignExpr")
-      consider(node.value, appendedBindings.has(bindingKey(fnName, node.localId)));
+      consider(fnName, node.value, appendedBindings.has(bindingKey(fnName, node.localId)));
     else if (node.kind === "varDecl")
-      consider(node.init, appendedBindings.has(bindingKey(fnName, node.localId)));
+      consider(fnName, node.init, appendedBindings.has(bindingKey(fnName, node.localId)));
     else if (node.kind === "assign")
-      consider(node.value, appendedBindings.has(bindingKey(fnName, node.localId)));
+      consider(fnName, node.value, appendedBindings.has(bindingKey(fnName, node.localId)));
     else if (node.kind === "fieldSet")
-      consider(node.value, appendedFields.has(fieldKey(node.className, node.field)));
+      consider(fnName, node.value, appendedFields.has(fieldKey(node.className, node.field)));
     else if (node.kind === "recordSet")
-      consider(node.value, appendedFields.has(fieldKey(node.shapeId, node.field)));
+      consider(fnName, node.value, appendedFields.has(fieldKey(node.shapeId, node.field)));
   };
   for (const fn of module.functions) {
     currentFn = fn;
     currentLocals = undefined;
     eachNodeOfKinds(fn, stores, visitStore);
   }
-  return result;
+  return { literals: result, functions };
+}
+
+export function findAppendedArrayLiterals(
+  module: IrModule,
+  index?: IrNodeIndex,
+): ReadonlySet<IrExpr> {
+  return findAppendedArrayLiteralsWithFunctions(module, index).literals;
 }
 
 /** The capacity an empty literal is constructed with: `length`, evaluated

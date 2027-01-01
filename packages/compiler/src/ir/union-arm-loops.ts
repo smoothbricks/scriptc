@@ -1,3 +1,4 @@
+import { functionDigestCached } from "./codec.js";
 import {
   BOOL,
   isUnitType,
@@ -87,7 +88,19 @@ const MAX_ARMS = 4;
 
 type LoopStmt = IrStmt & { kind: "for" | "while" | "doWhile" };
 
-export function versionUnionArmLoops(mod: IrModule, nodes?: IrNodeIndex): IrModule {
+export interface UnionArmLoopsLocalFactsCache {
+  readonly verify: boolean;
+  getRewriteMask(digest: string): { readonly known: number; readonly changed: number } | null;
+  setRewriteMaskBit(digest: string, bit: number, changed: boolean): void;
+}
+
+const REWRITE_BIT_UNION_ARM_LOOPS = 128;
+
+export function versionUnionArmLoops(
+  mod: IrModule,
+  nodes?: IrNodeIndex,
+  localFactsCache?: UnionArmLoopsLocalFactsCache,
+): IrModule {
   if ((mod.unions?.length ?? 0) === 0) return mod;
   const unions = new Map((mod.unions ?? []).map((u) => [u.id, u]));
   const scan = nodes?.scan(NARROW_KINDS);
@@ -106,7 +119,43 @@ export function versionUnionArmLoops(mod: IrModule, nodes?: IrNodeIndex): IrModu
       }
     }
     if (!hasUnionLocal) return fn;
-    const next = rewriteFunction(fn, unions, factsScan);
+    let digest: string | null = null;
+    if (localFactsCache !== undefined) {
+      digest = functionDigestCached(fn);
+      const mask = localFactsCache.getRewriteMask(digest);
+      if (
+        !localFactsCache.verify &&
+        mask !== null &&
+        (mask.known & REWRITE_BIT_UNION_ARM_LOOPS) !== 0 &&
+        (mask.changed & REWRITE_BIT_UNION_ARM_LOOPS) === 0
+      ) {
+        return fn;
+      }
+    }
+    let consultedUnion = false;
+    const onUnionLookup =
+      localFactsCache !== undefined
+        ? (): void => {
+            consultedUnion = true;
+          }
+        : undefined;
+    const next = rewriteFunction(fn, unions, factsScan, onUnionLookup);
+    if (localFactsCache !== undefined && digest !== null) {
+      const locallyIneligible = next === fn && !consultedUnion;
+      if (localFactsCache.verify && !locallyIneligible) {
+        const prev = localFactsCache.getRewriteMask(digest);
+        if (
+          prev !== null &&
+          (prev.known & REWRITE_BIT_UNION_ARM_LOOPS) !== 0 &&
+          (prev.changed & REWRITE_BIT_UNION_ARM_LOOPS) === 0
+        ) {
+          throw new Error(
+            `emit-local-facts rewriteEligibilityMask verify mismatch (bit=${REWRITE_BIT_UNION_ARM_LOOPS}) in ${fn.name}`,
+          );
+        }
+      }
+      localFactsCache.setRewriteMaskBit(digest, REWRITE_BIT_UNION_ARM_LOOPS, !locallyIneligible);
+    }
     if (next !== fn) changed = true;
     return next;
   });
@@ -235,6 +284,7 @@ function nodeCount(loop: LoopStmt): number {
 
 interface Context {
   unions: ReadonlyMap<string, IrUnionDef>;
+  onUnionLookup?: (() => void) | undefined;
   locals: ReadonlyMap<string, IrLocal>;
   written: ReadonlySet<string>;
   used: Set<string>;
@@ -252,12 +302,14 @@ function rewriteFunction(
   fn: IrFunction,
   unions: ReadonlyMap<string, IrUnionDef>,
   factsScan?: IrKindScan,
+  onUnionLookup?: () => void,
 ): IrFunction {
   const facts = functionFacts(fn, factsScan);
   if (facts.narrows === 0) return fn;
   let changed = false;
   const context: Context = {
     unions,
+    ...(onUnionLookup !== undefined ? { onUnionLookup } : {}),
     locals: new Map(fn.locals.map((l) => [l.id, l])),
     written: facts.written,
     used: new Set(fn.locals.map((l) => l.id)),
@@ -293,6 +345,7 @@ function versionLoop(loop: LoopStmt, context: Context): IrStmt | null {
   if (local === undefined || local.boxed === true || local.tdz === true) return null;
   if (context.written.has(source.id)) return null;
   if (local.type.kind !== "union" || local.type.unionId !== source.unionId) return null;
+  context.onUnionLookup?.();
   const union = context.unions.get(source.unionId);
   if (union === undefined) return null;
   const arms = union.arms;
