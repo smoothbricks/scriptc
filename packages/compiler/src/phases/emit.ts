@@ -4,7 +4,11 @@
  * decoded and validated before any emission reads it (readLoweredIr), and a
  * refusal is a diagnostic: bytes that fail are never emitted, and nothing
  * falls back to lowering the program again. */
-import { emitLlvmModuleParts, type LlvmTargetOptions } from "../backend/llvm/emitter.js";
+import {
+  emitLlvmModuleParts,
+  emitLlvmModuleTextParts,
+  type LlvmTargetOptions,
+} from "../backend/llvm/emitter.js";
 import type { TextPart } from "../text-parts.js";
 import {
   decodeLoweredIr,
@@ -45,8 +49,8 @@ export function emitLoweredIr(
 export function emitLoweredIrTextParts(
   lowered: Pick<LoweredIr, "module" | "sourceTexts">,
   options: LlvmTargetOptions,
-): TextPart[] {
-  return emitLlvmModuleParts(lowered.module, {
+): readonly TextPart[] {
+  return emitLlvmModuleTextParts(lowered.module, {
     ...options,
     positionSources: lowered.sourceTexts,
   });

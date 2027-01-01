@@ -1981,9 +1981,10 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
     for (let p = 0; p < nPasses; p++) {
       const { bit, pass } = passes[p]!;
       const curFns = cur.functions;
-      const eligible = eligibleByPass[p]!;
-      const eligibleIdx = eligibleIdxByPass[p]!;
-      const digests = digestsByPass[p]!;
+      const eligible = eligibleByPass[p];
+      const eligibleIdx = eligibleIdxByPass[p];
+      const digests = digestsByPass[p];
+      if (eligible === undefined || eligibleIdx === undefined || digests === undefined) continue;
       if (mutatedIndices !== null) {
         const idxSet = new Set<number>(eligibleIdx);
         for (const mi of mutatedIndices) {
