@@ -1,5 +1,10 @@
 import type { TargetCpu } from "../target-cpu.js";
-import { loopEntryInlines } from "./loop-entry-versions.js";
+import {
+  loopEntryInlines,
+  precomputeLoopEntryData,
+  seedLoopEntryData,
+  type SharedLoopEntryData,
+} from "./loop-entry-versions.js";
 import { alignFunctionEntries, FUNCTION_ENTRY_ALIGNMENT } from "./function-alignment.js";
 import { clearEmitCacheWeakMaps, StacklessEmitCacheSession } from "./emit-cache.js";
 import type { FunctionLayout } from "./function-layout.js";
@@ -876,6 +881,7 @@ export interface SharedEmitContext {
   readonly stackPositions: boolean;
   readonly conversionTrace: boolean;
   readonly sourcePathMap: SourcePathMap | undefined;
+  readonly loopEntry: SharedLoopEntryData;
 }
 
 export interface LlvmTargetOptions {
@@ -1552,10 +1558,7 @@ function revisedAnalysis(
   if (sameShape && prevLibScan !== undefined) {
     for (let i = 0; i < changedIndices.length; i++) {
       const oldFn = prevFns[changedIndices[i]!]!;
-      if (
-        oldFn.name.startsWith("%dyn.") ||
-        !analysis.nodeIndex.lacksKinds(oldFn, prevLibScan)
-      ) {
+      if (oldFn.name.startsWith("%dyn.") || !analysis.nodeIndex.lacksKinds(oldFn, prevLibScan)) {
         prevRevisedHasLibCall = true;
         break;
       }
@@ -1899,7 +1902,12 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
         const didChange = next.functions[i] !== fns[i];
         if (localFactsCache.verify) {
           const prev = localFactsCache.getRewriteMask(digests[i]!);
-          if (prev !== null && (prev.known & bit) !== 0 && (prev.changed & bit) === 0 && didChange) {
+          if (
+            prev !== null &&
+            (prev.known & bit) !== 0 &&
+            (prev.changed & bit) === 0 &&
+            didChange
+          ) {
             throw new InternalCompilerError(
               `emit-local-facts rewriteEligibilityMask verify mismatch (bit=${bit}) in ${fns[i]!.name}`,
             );
@@ -1930,7 +1938,10 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
     }
   };
   const runLocalMaskedBatch = (
-    passes: readonly { readonly bit: number; readonly pass: (m: IrModule, nodes: IrNodeIndex) => IrModule }[],
+    passes: readonly {
+      readonly bit: number;
+      readonly pass: (m: IrModule, nodes: IrNodeIndex) => IrModule;
+    }[],
   ): void => {
     if (localFactsCache === undefined) {
       for (let p = 0; p < passes.length; p++) run(passes[p]!.pass(cur, curNodes));
@@ -2008,7 +2019,12 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
           const didChange = next.functions[i] !== curFns[i];
           if (localFactsCache.verify) {
             const prev = localFactsCache.getRewriteMask(digests[i]!);
-            if (prev !== null && (prev.known & bit) !== 0 && (prev.changed & bit) === 0 && didChange) {
+            if (
+              prev !== null &&
+              (prev.known & bit) !== 0 &&
+              (prev.changed & bit) === 0 &&
+              didChange
+            ) {
               throw new InternalCompilerError(
                 `emit-local-facts rewriteEligibilityMask verify mismatch (bit=${bit}) in ${curFns[i]!.name}`,
               );
@@ -2985,6 +3001,9 @@ const DISPOSED_REFERENCE_EFFECTS = new ReferenceEffects(null, () => false);
 export class LlEmitter {
   /** Per-feature state (emitter-state.ts), indexed by each key's slot. */
   readonly moduleStates: unknown[] = [];
+  /** Precomputed loop-entry call/cost data shared across worker forks and
+   * chunk captures (survives `resetChunkState()` clearing `moduleStates`). */
+  loopEntryData: SharedLoopEntryData | null = null;
   /** The names of the functions that `versionLoopBoundParameters` versions
    * for int32 loop bounds: the ones that keep their name and call the copy
    * and the fallback. Computed on first use. */
@@ -4730,6 +4749,14 @@ export class LlEmitter {
       if (mainThreadParent.shapeHost.lentClasses !== undefined) {
         this.shapeHost.lentClasses = mainThreadParent.shapeHost.lentClasses;
       }
+      const loopEntry =
+        mainThreadParent.loopEntryData ??
+        (mainThreadParent.loopEntryData = precomputeLoopEntryData(
+          this.mod,
+          mainThreadParent.nodeIndex,
+        ));
+      this.loopEntryData = loopEntry;
+      seedLoopEntryData(this, loopEntry);
       this.initialWeakTracesLen = 0;
       return;
     }
@@ -4992,6 +5019,8 @@ export class LlEmitter {
       }
       if (shared.lentShapes !== undefined) this.shapeHost.lentShapes = shared.lentShapes;
       if (shared.lentClasses !== undefined) this.shapeHost.lentClasses = shared.lentClasses;
+      this.loopEntryData = shared.loopEntry;
+      seedLoopEntryData(this, shared.loopEntry);
       this.initialWeakTracesLen = 0;
       return;
     }
@@ -5543,7 +5572,10 @@ export class LlEmitter {
         if (walks === null) {
           let cacheableWalk = true;
           const seenUnions = new Map<string, boolean>();
-          const seenFieldGets = new Map<string, { className: string; field: string; ok: boolean }>();
+          const seenFieldGets = new Map<
+            string,
+            { className: string; field: string; ok: boolean }
+          >();
           const seenRecordGets = new Map<string, { shapeId: string; field: string; ok: boolean }>();
           const baseHost: WalkBorrowHost = preserving ? host : this.unwrittenWalkHost(fn, host);
           const baseUnwritten = baseHost.unwritten;
@@ -6395,6 +6427,9 @@ export class LlEmitter {
     const jsIcSites = this.jsIcSites;
     this.nodeIndex.prewarmForWorkers();
     this.receiverReaders.prewarm();
+    const loopEntry = this.loopEntryData ?? precomputeLoopEntryData(this.mod, this.nodeIndex);
+    this.loopEntryData = loopEntry;
+    seedLoopEntryData(this, loopEntry);
     const factsSnapshot =
       this.factsIndex !== null ? this.factsIndex.snapshotForWorkers(this.mod.functions) : null;
     const writtenPositions = this.writtenPositions?.snapshotForWorkers() ?? null;
@@ -6632,6 +6667,7 @@ export class LlEmitter {
       stackPositions: this.stackPositions,
       conversionTrace: this.conversionTrace,
       sourcePathMap: this.sourcePathMap,
+      loopEntry,
     };
   }
 
@@ -11707,10 +11743,7 @@ export class LlEmitter {
   }
 
   /** Used by `replayChunkBytes` to replay debug metadata requests. */
-  replayDebugRequests(
-    debugRequests: readonly DebugRequest[],
-    debugIds: Map<string, string>,
-  ): void {
+  replayDebugRequests(debugRequests: readonly DebugRequest[], debugIds: Map<string, string>): void {
     this.locations?.replay(debugRequests, (name) => this.functionNamed(name), debugIds);
   }
 
@@ -12242,6 +12275,7 @@ export class LlEmitter {
     this.scannedOwnedRefs.clear();
     this.fnHasSite.clear();
     this.fnHasReleaseBurst.clear();
+    this.loopEntryData = null;
   }
 
   private computeGlobalWritersMap(): Map<string, Set<string>> {

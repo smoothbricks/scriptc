@@ -3,15 +3,27 @@
  * two copies. A test on entry checks that each such local holds an integer
  * in its assumed range; the fast copy is emitted under the facts that hold
  * then, and the other copy is the loop as it would be emitted otherwise. */
-import type { IrFunction, IrModule, IrStmt } from "../../ir/ir.js";
+import type { IrExpr, IrFunction, IrModule, IrStmt } from "../../ir/ir.js";
 import { everyStmt, everyStmtList } from "../../ir/traverse.js";
-import { exprFunctionReference, moduleFunctionReferences } from "../../ir/function-references.js";
+import {
+  FUNCTION_REFERENCE_KINDS,
+  moduleFunctionReferences,
+} from "../../ir/function-references.js";
+import { eachExprOfKinds, type IrNodeIndex } from "../../ir/node-index.js";
 import type { IntegerRange, IntegerRangeFacts, IntegerSlotFacts } from "../../ir/integer-ranges.js";
 import { findLoopEntryVersions, type LoopEntryVersion } from "../../ir/loop-entry-ranges.js";
 import { f64Lit } from "./common.js";
 import type { LlEmitter } from "./emitter.js";
 import { defineModuleState } from "./emitter-state.js";
 import { expandedNodes, type InlineCost } from "./inline-budget.js";
+
+/** Precomputed, read-only whole-module data shared across worker emitters
+ * via `SharedEmitContext` (zero closures, safe for `scr_pin`). */
+export interface SharedLoopEntryData {
+  readonly calls: ReadonlyMap<string, number>;
+  readonly costs: ReadonlyMap<string, InlineCost>;
+  readonly syncFnNames: ReadonlySet<string>;
+}
 
 interface LoopEntryState {
   fn: IrFunction | null;
@@ -23,23 +35,62 @@ interface LoopEntryState {
   readonly versioning: Set<IrStmt>;
   /** Direct calls per module function, or -1 for a function some value or
    * the module's metadata references. */
-  calls: Map<string, number> | null;
+  calls: ReadonlyMap<string, number> | null;
   /** Each module function's own nodes and direct calls (inlineCosts). */
-  costs: Map<string, InlineCost> | null;
+  costs: ReadonlyMap<string, InlineCost> | null;
+  /** Names of synchronous non-generator module functions. */
+  syncFnNames: ReadonlySet<string> | null;
   /** The callees whose calls the fast copy being emitted inlines. */
   inlined: ReadonlySet<string> | null;
 }
 
-const ENTRY_VERSIONS = defineModuleState<LoopEntryState>(() => ({
-  fn: null,
-  facts: null,
-  slots: {},
-  versions: null,
-  versioning: new Set<IrStmt>(),
-  calls: null,
-  costs: null,
-  inlined: null,
-}));
+const ENTRY_VERSIONS = defineModuleState<LoopEntryState>((emitter) => {
+  const shared = emitter.loopEntryData;
+  return {
+    fn: null,
+    facts: null,
+    slots: {},
+    versions: null,
+    versioning: new Set<IrStmt>(),
+    calls: shared !== null ? shared.calls : null,
+    costs: shared !== null ? shared.costs : null,
+    syncFnNames: shared !== null ? shared.syncFnNames : null,
+    inlined: null,
+  };
+});
+
+const CALL_AND_REF_KINDS: readonly IrExpr["kind"][] = ["call", ...FUNCTION_REFERENCE_KINDS];
+const CALL_KIND: readonly IrExpr["kind"][] = ["call"];
+
+/** Precomputes `calls`, `costs`, and `syncFnNames` once on the main thread
+ * before `scr_pin` so worker emitters reuse them without re-walking `mod`. */
+export function precomputeLoopEntryData(mod: IrModule, index?: IrNodeIndex): SharedLoopEntryData {
+  const calls = countCalls(mod, index);
+  const costs = inlineCosts(mod, index);
+  const syncFnNames = new Set<string>();
+  for (let i = 0; i < mod.functions.length; i++) {
+    const fn = mod.functions[i];
+    if (fn !== undefined && !fn.async && !fn.generator) syncFnNames.add(fn.name);
+  }
+  return { calls, costs, syncFnNames };
+}
+
+/** Seeds `ENTRY_VERSIONS` on `emitter` with precomputed read-only module data
+ * from `SharedEmitContext` or a parent emitter. */
+export function seedLoopEntryData(emitter: LlEmitter, data: SharedLoopEntryData): void {
+  const state = ENTRY_VERSIONS.of(emitter);
+  state.calls = data.calls;
+  state.costs = data.costs;
+  state.syncFnNames = data.syncFnNames;
+}
+
+/** Returns the cached `SharedLoopEntryData` held by `ENTRY_VERSIONS` on
+ * `emitter`, or null if not yet populated. */
+export function currentLoopEntryData(emitter: LlEmitter): SharedLoopEntryData | null {
+  const state = ENTRY_VERSIONS.of(emitter);
+  if (state.calls === null || state.costs === null || state.syncFnNames === null) return null;
+  return { calls: state.calls, costs: state.costs, syncFnNames: state.syncFnNames };
+}
 
 /** The most IR nodes a callee may expand to for its call in a fast copy to
  * be inlined (singleCallees): its own body plus every body it calls, once
@@ -204,30 +255,41 @@ function singleCallees(emitter: LlEmitter, state: LoopEntryState, loop: IrStmt):
   });
   const result = new Set<string>();
   if (callees.size === 0) return result;
-  state.calls ??= countCalls(emitter.mod);
-  state.costs ??= inlineCosts(emitter.mod);
+  if (state.calls === null || state.costs === null || state.syncFnNames === null) {
+    const data =
+      emitter.loopEntryData ??
+      (emitter.loopEntryData = precomputeLoopEntryData(emitter.mod, emitter.nodeIndex));
+    state.calls = data.calls;
+    state.costs = data.costs;
+    state.syncFnNames = data.syncFnNames;
+  }
   for (const name of callees) {
     if (state.calls.get(name) !== 1 || name === state.fn?.name) continue;
-    const fn = emitter.mod.functions.find((f) => f.name === name);
-    if (!fn || fn.async || fn.generator) continue;
+    if (!state.syncFnNames.has(name)) continue;
     if (expandedNodes(name, state.costs, MAX_INLINED_NODES) !== null) result.add(name);
   }
   return result;
 }
 
-function countCalls(mod: IrModule): Map<string, number> {
+export function countCalls(mod: IrModule, index?: IrNodeIndex): Map<string, number> {
   const calls = new Map<string, number>();
   const referenced = new Set(moduleFunctionReferences(mod));
-  for (const fn of mod.functions)
-    everyStmtList(fn.body, {
-      expr: (e) => {
-        if (e.kind === "call") calls.set(e.callee, (calls.get(e.callee) ?? 0) + 1);
-        const name = exprFunctionReference(e);
-        if (name !== undefined) referenced.add(name);
-        return true;
-      },
-      stmt: () => true,
-    });
+  const scan = index !== undefined ? index.scan(CALL_AND_REF_KINDS) : undefined;
+  const onExpr = (e: IrExpr): void => {
+    if (e.kind === "call") {
+      calls.set(e.callee, (calls.get(e.callee) ?? 0) + 1);
+    } else if (e.kind === "closure") {
+      referenced.add(e.fnName);
+    } else if (e.kind === "orDefault") {
+      if (e.retag !== undefined) referenced.add(e.retag);
+    } else if (e.kind === "viewOf" || e.kind === "viewSource") {
+      if (e.adapter !== null) referenced.add(e.adapter);
+    }
+  };
+  for (let i = 0; i < mod.functions.length; i++) {
+    const fn = mod.functions[i];
+    if (fn !== undefined) eachExprOfKinds(fn, scan, onExpr);
+  }
   for (const name of referenced) calls.set(name, -1);
   return calls;
 }
@@ -237,21 +299,53 @@ function countCalls(mod: IrModule): Map<string, number> {
  * a caller, so a call to one adds nothing. Counting stops at
  * MAX_INLINED_NODES, where the expansion check rejects the function
  * anyway. */
-function inlineCosts(mod: IrModule): Map<string, InlineCost> {
+export function inlineCosts(mod: IrModule, index?: IrNodeIndex): Map<string, InlineCost> {
   const costs = new Map<string, InlineCost>();
-  for (const fn of mod.functions) {
-    if (fn.async || fn.generator) continue;
+  const emptyCalls: ReadonlyMap<string, number> = Object.freeze(new Map<string, number>());
+  const callScan = index !== undefined ? index.scan(CALL_KIND) : undefined;
+  const acc: { calls: Map<string, number> | null } = { calls: null };
+  const onCall = (e: IrExpr): void => {
+    if (e.kind !== "call") return;
+    let map = acc.calls;
+    if (map === null) {
+      map = new Map<string, number>();
+      acc.calls = map;
+    }
+    map.set(e.callee, (map.get(e.callee) ?? 0) + 1);
+  };
+  for (let i = 0; i < mod.functions.length; i++) {
+    const fn = mod.functions[i];
+    if (fn === undefined || fn.async || fn.generator) continue;
+    const totalNodes = index !== undefined ? index.nodeCount(fn) : undefined;
+    if (totalNodes !== undefined && index !== undefined && callScan !== undefined) {
+      if (totalNodes > MAX_INLINED_NODES) {
+        costs.set(fn.name, { nodes: MAX_INLINED_NODES + 1, calls: emptyCalls });
+        continue;
+      }
+      if (index.lacksKinds(fn, callScan)) {
+        costs.set(fn.name, { nodes: totalNodes, calls: emptyCalls });
+        continue;
+      }
+      acc.calls = null;
+      index.visitExprs(fn, callScan, onCall);
+      costs.set(fn.name, { nodes: totalNodes, calls: acc.calls ?? emptyCalls });
+      continue;
+    }
     let nodes = 0;
-    const calls = new Map<string, number>();
+    acc.calls = null;
     const visit = (): boolean => ++nodes <= MAX_INLINED_NODES;
     everyStmtList(fn.body, {
       expr: (e) => {
-        if (e.kind === "call") calls.set(e.callee, (calls.get(e.callee) ?? 0) + 1);
+        if (e.kind === "call") onCall(e);
         return visit();
       },
       stmt: visit,
     });
-    costs.set(fn.name, { nodes, calls });
+    if (nodes > MAX_INLINED_NODES) {
+      costs.set(fn.name, { nodes: MAX_INLINED_NODES + 1, calls: emptyCalls });
+    } else {
+      costs.set(fn.name, { nodes, calls: acc.calls ?? emptyCalls });
+    }
   }
   return costs;
 }

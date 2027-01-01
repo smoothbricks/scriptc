@@ -380,52 +380,87 @@ export interface IrModuleVisitor extends IrVisitor {
   type: (type: IrType, loc: SrcLoc) => boolean;
 }
 
+let activeModuleVisitor: IrModuleVisitor | null = null;
+let activeModuleTypeLoc: SrcLoc | null = null;
+
+function walkActiveModuleType(node: IrType): boolean {
+  const v = activeModuleVisitor;
+  const loc = activeModuleTypeLoc;
+  if (v === null || loc === null) return false;
+  return v.type(node, loc) && everyTypeChild(node, walkActiveModuleType);
+}
+
+function walkActiveModuleTypeAt(node: IrType, loc: SrcLoc): boolean {
+  activeModuleTypeLoc = loc;
+  return walkActiveModuleType(node);
+}
+
+function walkActiveModuleExpr(node: IrExpr): boolean {
+  const v = activeModuleVisitor;
+  if (v === null) return false;
+  return (
+    v.expr(node) &&
+    everyExprChild(node, walkActiveModuleExpr, walkActiveModuleStmt) &&
+    walkActiveModuleTypeAt(node.type, node.loc)
+  );
+}
+
+function walkActiveModuleStmt(node: IrStmt): boolean {
+  const v = activeModuleVisitor;
+  if (v === null) return false;
+  return v.stmt(node) && everyStmtChild(node, walkActiveModuleExpr, walkActiveModuleStmt);
+}
+
 /** Inspect executable nodes and every typed slot without reflecting over
  * source text, locations, labels, or other metadata. A false predicate stops
  * the whole walk. Results are never retained across mutable compiler passes. */
 export function everyModuleNode(mod: IrModule, visitor: IrModuleVisitor): boolean {
-  // Every node of one type tree reports the tree's location: one shared
-  // child callback serves them all.
-  let typeLoc: SrcLoc;
-  const typeNode = (node: IrType): boolean =>
-    visitor.type(node, typeLoc) && everyTypeChild(node, typeNode);
-  const type = (node: IrType, loc: SrcLoc): boolean => {
-    typeLoc = loc;
-    return typeNode(node);
-  };
-  const expr = (node: IrExpr): boolean =>
-    visitor.expr(node) && everyExprChild(node, expr, stmt) && type(node.type, node.loc);
-  const stmt = (node: IrStmt): boolean => visitor.stmt(node) && everyStmtChild(node, expr, stmt);
+  const prevVisitor = activeModuleVisitor;
+  const prevLoc = activeModuleTypeLoc;
+  activeModuleVisitor = visitor;
   const entryLoc: SrcLoc = { file: mod.sourceFile, start: 0, end: 0 };
-  for (const fn of mod.functions) {
-    for (const param of fn.params) if (!type(param.type, fn.loc)) return false;
-    if (!type(fn.returnType, fn.loc)) return false;
-    for (const local of fn.locals) if (!type(local.type, local.source?.loc ?? fn.loc)) return false;
-    for (const capture of fn.captures ?? []) if (!type(capture.type, fn.loc)) return false;
-    for (const capture of fn.classCaptures ?? []) if (!type(capture.type, fn.loc)) return false;
-    if (
-      fn.generator !== undefined &&
-      (!type(fn.generator.yieldT, fn.loc) ||
-        !type(fn.generator.nextT, fn.loc) ||
-        !type(fn.generator.resultType, fn.loc))
-    )
-      return false;
-    for (const node of fn.body) if (!stmt(node)) return false;
+  try {
+    for (const fn of mod.functions) {
+      for (const param of fn.params) if (!walkActiveModuleTypeAt(param.type, fn.loc)) return false;
+      if (!walkActiveModuleTypeAt(fn.returnType, fn.loc)) return false;
+      for (const local of fn.locals)
+        if (!walkActiveModuleTypeAt(local.type, local.source?.loc ?? fn.loc)) return false;
+      for (const capture of fn.captures ?? [])
+        if (!walkActiveModuleTypeAt(capture.type, fn.loc)) return false;
+      for (const capture of fn.classCaptures ?? [])
+        if (!walkActiveModuleTypeAt(capture.type, fn.loc)) return false;
+      if (
+        fn.generator !== undefined &&
+        (!walkActiveModuleTypeAt(fn.generator.yieldT, fn.loc) ||
+          !walkActiveModuleTypeAt(fn.generator.nextT, fn.loc) ||
+          !walkActiveModuleTypeAt(fn.generator.resultType, fn.loc))
+      )
+        return false;
+      for (const node of fn.body) if (!walkActiveModuleStmt(node)) return false;
+    }
+    for (const cls of mod.classes ?? []) {
+      for (const capture of cls.localCaptures ?? [])
+        if (!walkActiveModuleTypeAt(capture.type, cls.loc)) return false;
+      for (const field of cls.fields)
+        if (!walkActiveModuleTypeAt(field.type, cls.loc)) return false;
+      if (cls.arrayElem !== undefined && !walkActiveModuleTypeAt(cls.arrayElem, cls.loc))
+        return false;
+    }
+    for (const global of mod.globals ?? [])
+      if (!walkActiveModuleTypeAt(global.type, global.source?.loc ?? entryLoc)) return false;
+    for (const record of mod.records ?? []) {
+      for (const field of record.fields)
+        if (!walkActiveModuleTypeAt(field.type, entryLoc)) return false;
+      if (record.indexValue !== undefined && !walkActiveModuleTypeAt(record.indexValue, entryLoc))
+        return false;
+    }
+    for (const union of mod.unions ?? [])
+      for (const arm of union.arms) if (!walkActiveModuleTypeAt(arm, entryLoc)) return false;
+    return true;
+  } finally {
+    activeModuleVisitor = prevVisitor;
+    activeModuleTypeLoc = prevLoc;
   }
-  for (const cls of mod.classes ?? []) {
-    for (const capture of cls.localCaptures ?? []) if (!type(capture.type, cls.loc)) return false;
-    for (const field of cls.fields) if (!type(field.type, cls.loc)) return false;
-    if (cls.arrayElem !== undefined && !type(cls.arrayElem, cls.loc)) return false;
-  }
-  for (const global of mod.globals ?? [])
-    if (!type(global.type, global.source?.loc ?? entryLoc)) return false;
-  for (const record of mod.records ?? []) {
-    for (const field of record.fields) if (!type(field.type, entryLoc)) return false;
-    if (record.indexValue !== undefined && !type(record.indexValue, entryLoc)) return false;
-  }
-  for (const union of mod.unions ?? [])
-    for (const arm of union.arms) if (!type(arm, entryLoc)) return false;
-  return true;
 }
 
 /** Typed structural traversal of executable IR. Types, source locations,
@@ -1669,52 +1704,107 @@ export function mapStmtChildren(
   throw new Error("unhandled IR node");
 }
 
-/** Preorder traversal. A false predicate stops the complete walk. */
-function traversal(visitor: IrVisitor): IrVisitor {
-  // Allocate the mutually recursive callbacks once per walk. Creating them
-  // at every node makes native traversals allocate and retain their captures
-  // in proportion to the tree size, even when the visitor only reads it.
-  const expr = (node: IrExpr): boolean => visitor.expr(node) && everyExprChild(node, expr, stmt);
-  const stmt = (node: IrStmt): boolean => visitor.stmt(node) && everyStmtChild(node, expr, stmt);
-  return { expr, stmt };
+// Active visitor / transform slots for top-level non-cyclic traversal dispatch.
+// In native worker builds (`threadLocalCode = true`) module globals are
+// `thread_local`, and nested walks save/restore the previous slot in `finally`.
+// Passing top-level functions to `everyExprChild` / `everyStmtChild` /
+// `mapExprChildren` / `mapStmtChildren` avoids allocating mutually-capturing
+// closures that form RC reference cycles on every walk.
+let activeVisitor: IrVisitor | null = null;
+
+function walkActiveExpr(node: IrExpr): boolean {
+  const v = activeVisitor;
+  if (v === null) return false;
+  return v.expr(node) && everyExprChild(node, walkActiveExpr, walkActiveStmt);
 }
 
+function walkActiveStmt(node: IrStmt): boolean {
+  const v = activeVisitor;
+  if (v === null) return false;
+  return v.stmt(node) && everyStmtChild(node, walkActiveExpr, walkActiveStmt);
+}
+
+/** Preorder traversal. A false predicate stops the complete walk. */
 export function everyExpr(node: IrExpr, visitor: IrVisitor): boolean {
-  return traversal(visitor).expr(node);
+  const prev = activeVisitor;
+  activeVisitor = visitor;
+  try {
+    return walkActiveExpr(node);
+  } finally {
+    activeVisitor = prev;
+  }
 }
 
 export function everyStmt(node: IrStmt, visitor: IrVisitor): boolean {
-  return traversal(visitor).stmt(node);
+  const prev = activeVisitor;
+  activeVisitor = visitor;
+  try {
+    return walkActiveStmt(node);
+  } finally {
+    activeVisitor = prev;
+  }
 }
 
 export function everyStmtList(body: IrStmt[], visitor: IrVisitor): boolean {
   const len = body.length;
   if (len === 0) return true;
-  const walkStmt = traversal(visitor).stmt;
-  for (let i = 0; i < len; i++) {
-    if (!walkStmt(body[i]!)) return false;
+  const prev = activeVisitor;
+  activeVisitor = visitor;
+  try {
+    for (let i = 0; i < len; i++) {
+      const stmt = body[i];
+      if (stmt !== undefined && !walkActiveStmt(stmt)) return false;
+    }
+    return true;
+  } finally {
+    activeVisitor = prev;
   }
-  return true;
+}
+
+let activeTransform: IrTransform | null = null;
+
+function transformActiveExpr(node: IrExpr): IrExpr {
+  const t = activeTransform;
+  if (t === null) return node;
+  return mapExprChildren(t.expr(node), transformActiveExpr, transformActiveStmt);
+}
+
+function transformActiveStmt(node: IrStmt): IrStmt {
+  const t = activeTransform;
+  if (t === null) return node;
+  return mapStmtChildren(t.stmt(node), transformActiveExpr, transformActiveStmt);
 }
 
 /** Preorder rewrite: traverse the replacement's children, never mutate
  * the input tree, and leave type/loc/label metadata to the caller. */
-function transformation(transform: IrTransform): IrTransform {
-  const expr = (node: IrExpr): IrExpr => mapExprChildren(transform.expr(node), expr, stmt);
-  const stmt = (node: IrStmt): IrStmt => mapStmtChildren(transform.stmt(node), expr, stmt);
-  return { expr, stmt };
-}
-
 export function transformExpr(node: IrExpr, transform: IrTransform): IrExpr {
-  return transformation(transform).expr(node);
+  const prev = activeTransform;
+  activeTransform = transform;
+  try {
+    return transformActiveExpr(node);
+  } finally {
+    activeTransform = prev;
+  }
 }
 
 export function transformStmt(node: IrStmt, transform: IrTransform): IrStmt {
-  return transformation(transform).stmt(node);
+  const prev = activeTransform;
+  activeTransform = transform;
+  try {
+    return transformActiveStmt(node);
+  } finally {
+    activeTransform = prev;
+  }
 }
 
 export function transformStmtList(body: IrStmt[], transform: IrTransform): IrStmt[] {
   // A rewrite that touches nothing returns the list itself, so the caller's
   // body (and any summary validated against its identity) stays as it was.
-  return mapStmtOf(body, transformation(transform).stmt);
+  const prev = activeTransform;
+  activeTransform = transform;
+  try {
+    return mapStmtOf(body, transformActiveStmt);
+  } finally {
+    activeTransform = prev;
+  }
 }

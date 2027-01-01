@@ -384,3 +384,81 @@ test("first-byte dispatch tables match every IR expr and stmt kind and dispatch 
   expect(Object.keys(EXPR_KIND_FIRST_BYTE).length).toBeGreaterThanOrEqual(99);
   expect(Object.keys(STMT_KIND_FIRST_BYTE).length).toBeGreaterThanOrEqual(27);
 });
+
+test("re-entrant nested traversals and transforms restore outer active state on early stop and throw", () => {
+  const innerBody: IrStmt[] = [statement(10), statement(20)];
+  const outerBody: IrStmt[] = [statement(1), statement(2), statement(3)];
+
+  // Nested everyStmtList with early stop in inner walk must not disturb outer walk.
+  const outerSeen: number[] = [];
+  const innerSeen: number[] = [];
+  expect(
+    everyStmtList(outerBody, {
+      stmt: () => true,
+      expr: (e) => {
+        if (e.kind === "numLit") {
+          outerSeen.push(e.value);
+          if (e.value === 1) {
+            expect(
+              everyStmtList(innerBody, {
+                stmt: () => true,
+                expr: (ie) => {
+                  if (ie.kind === "numLit") {
+                    innerSeen.push(ie.value);
+                    return false;
+                  }
+                  return true;
+                },
+              }),
+            ).toBe(false);
+          }
+        }
+        return true;
+      },
+    }),
+  ).toBe(true);
+  expect(outerSeen).toEqual([1, 2, 3]);
+  expect(innerSeen).toEqual([10]);
+
+  // Thrown exception inside inner traversal restores outer traversal cleanly.
+  const afterThrowSeen: number[] = [];
+  expect(
+    everyStmtList(outerBody, {
+      stmt: () => true,
+      expr: (e) => {
+        if (e.kind === "numLit") {
+          afterThrowSeen.push(e.value);
+          if (e.value === 2) {
+            expect(() =>
+              everyStmtList(innerBody, {
+                stmt: () => {
+                  throw new Error("boom");
+                },
+                expr: () => true,
+              }),
+            ).toThrow("boom");
+          }
+        }
+        return true;
+      },
+    }),
+  ).toBe(true);
+  expect(afterThrowSeen).toEqual([1, 2, 3]);
+
+  // Nested transformStmtList restores outer transform cleanly.
+  const rewritten = transformStmtList(outerBody, {
+    stmt: (s) => s,
+    expr: (e) => {
+      if (e.kind === "numLit") {
+        const inner = transformStmtList(innerBody, {
+          stmt: (s) => s,
+          expr: (ie) => (ie.kind === "numLit" ? num(ie.value + 1) : ie),
+        });
+        expect(inner).toEqual([statement(11), statement(21)]);
+        return num(e.value * 10);
+      }
+      return e;
+    },
+  });
+  expect(rewritten).toEqual([statement(10), statement(20), statement(30)]);
+});
