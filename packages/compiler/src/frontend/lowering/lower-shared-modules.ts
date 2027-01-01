@@ -443,6 +443,17 @@ export function sharedModulePlans(lowerer: Lowerer): SharedModulePlan[] {
   if (lowerer.sharedModules !== null) return lowerer.sharedModules;
   const plans: SharedModulePlan[] = [];
   lowerer.sharedModules = plans;
+  const hasIslands =
+    lowerer.nodeIslands !== null &&
+    (lowerer.nodeIslands.packages.size > 0 || lowerer.nodeIslands.modules.size > 0);
+  if (
+    !hasIslands &&
+    !lowerer.moduleOrder.some(
+      (sf) => !sf.isDeclarationFile && ts.sourceTextIncludes(sf, "requireModule"),
+    )
+  ) {
+    return plans;
+  }
   const compiled = new Map<string, ts.SourceFile>();
   for (const sf of lowerer.moduleOrder) {
     if (sf.isDeclarationFile) continue;

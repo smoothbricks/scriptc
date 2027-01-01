@@ -188,7 +188,7 @@ interface ResidentFunctionFacts {
   readonly hasVariadicFuncType: boolean;
 }
 
-const RESIDENT_FUNCTION_FACTS_MAX = 16384;
+const RESIDENT_FUNCTION_FACTS_MAX = 65536;
 const residentFunctionFacts = new Map<string, ResidentFunctionFacts>();
 
 export class FunctionCensus {

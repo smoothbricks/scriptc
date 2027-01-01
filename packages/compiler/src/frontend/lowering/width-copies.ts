@@ -174,8 +174,43 @@ interface CopyEffect {
  * module. */
 type CopySite = Omit<WidthCopyFact, "observed"> & {
   call?: IrExpr & { kind: "call" };
+  callTypeKey?: string;
   owner?: IrFunction;
 };
+
+interface ResidentHelperCallSite {
+  readonly callee: string;
+  readonly callTypeKey: string;
+  readonly loc: SrcLoc;
+  readonly slot: string;
+  /** Static freshness of `arg` (`true`/`false`), or `null` when freshness
+   * depends on `freshCallees.every((name) => returnsFresh(name))`. */
+  readonly freshKnown: boolean | null;
+  readonly freshCallees: readonly string[] | null;
+  readonly deepFresh: boolean;
+}
+
+interface ResidentHelperClosureSite {
+  readonly fnName: string;
+  readonly loc: SrcLoc;
+}
+
+interface ResidentCheckedSite {
+  readonly from: IrType;
+  readonly to: IrType;
+  readonly loc: SrcLoc;
+  readonly slot: string;
+  readonly aliasable: boolean;
+}
+
+interface ResidentFnCopyScan {
+  readonly calls: readonly ResidentHelperCallSite[];
+  readonly closures: readonly ResidentHelperClosureSite[];
+  readonly checked: readonly ResidentCheckedSite[] | null;
+}
+
+const RESIDENT_COPY_SITES_MAX = 65536;
+const residentCopySites = new Map<string, ResidentFnCopyScan>();
 
 function copyKindOf(name: string): WidthCopyKind | null {
   if (name.charCodeAt(0) !== 37 /* % */) return null;
@@ -341,6 +376,7 @@ function collectCopies(
       checked,
       (id) => lowerer.unions.get(id)?.arms,
       census,
+      (fn) => lowerer.unmutatedFnDigest(fn),
     );
   if (!checked) {
     reusableCopyScans.set(lowerer, {
@@ -362,8 +398,16 @@ function collectCopies(
     const key = `${site.loc.file}\0${site.loc.start}\0${site.kind}\0${site.depth}\0${site.routed ? 1 : 0}\0${typeKey(site.from)}\0${typeKey(site.to)}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    const fact: CopySite = { ...site };
-    delete fact.call;
+    const fact: Omit<WidthCopyFact, "observed"> = {
+      kind: site.kind,
+      from: site.from,
+      to: site.to,
+      loc: site.loc,
+      depth: site.depth,
+      aliasable: site.aliasable,
+      slot: site.slot,
+      routed: site.routed,
+    };
     if (!site.aliasable) {
       facts.push({ ...fact, observed: null });
       continue;
@@ -435,11 +479,12 @@ export function viewObservedRecordCopies(
       false,
       (id) => lowerer.unions.get(id)?.arms,
       census,
+      (fn) => lowerer.unmutatedFnDigest(fn),
     );
   const allSites = scan.sites();
   const sites = allSites.filter(
     (site) =>
-      site.call !== undefined &&
+      site.callTypeKey !== undefined &&
       site.kind === "width" &&
       site.depth === "value" &&
       !site.routed &&
@@ -451,7 +496,7 @@ export function viewObservedRecordCopies(
       !collectionSlot(site.slot) &&
       // The call must be the conversion itself, not a routing helper whose
       // result is another type.
-      typeKey(site.call.type) === typeKey(site.to),
+      site.callTypeKey === typeKey(site.to),
   );
   if (sites.length === 0) {
     reusableCopyScans.set(lowerer, {
@@ -581,11 +626,35 @@ export function viewObservedRecordCopies(
   if (observed.size === 0) return 0;
   const views = new Map<IrExpr, IrType>();
   const owners = new Set<IrFunction>();
+  const ownersNeedingLiveCalls = new Set<IrFunction>();
   for (const site of sites) {
-    if (site.call === undefined || !site.aliasable) continue;
+    if (!site.aliasable) continue;
     if (!observed.has(pairOf(site))) continue;
-    views.set(site.call, site.to);
-    if (site.owner !== undefined) owners.add(site.owner);
+    if (site.call !== undefined) {
+      views.set(site.call, site.to);
+      if (site.owner !== undefined) owners.add(site.owner);
+    } else if (site.owner !== undefined) {
+      ownersNeedingLiveCalls.add(site.owner);
+      owners.add(site.owner);
+    }
+  }
+  if (ownersNeedingLiveCalls.size > 0) {
+    for (const owner of ownersNeedingLiveCalls) {
+      for (const live of scan.rescanOwnerSites(owner)) {
+        if (
+          live.call === undefined ||
+          !live.aliasable ||
+          live.kind !== "width" ||
+          live.depth !== "value" ||
+          live.routed ||
+          collectionSlot(live.slot) ||
+          live.callTypeKey !== typeKey(live.to)
+        )
+          continue;
+        if (!observed.has(pairOf(live))) continue;
+        views.set(live.call, live.to);
+      }
+    }
   }
   if (views.size === 0) {
     reusableCopyScans.set(lowerer, {
@@ -1072,6 +1141,7 @@ class CopyScan {
     private readonly withChecked: boolean,
     private readonly unionArms: (unionId: string) => readonly IrType[] | undefined,
     private readonly census?: FunctionCensus,
+    private readonly fnDigestOf?: (fn: IrFunction) => string | null,
   ) {
     for (const fn of functions) if (!this.byName.has(fn.name)) this.byName.set(fn.name, fn);
   }
@@ -1096,6 +1166,69 @@ class CopyScan {
         (!this.withChecked || !this.census.hasExpr(fn, "dynCheck"))
       )
         continue;
+      const digest = this.fnDigestOf !== undefined ? this.fnDigestOf(fn) : null;
+      if (digest !== null) {
+        const cached = residentCopySites.get(digest);
+        if (cached !== undefined && (!this.withChecked || cached.checked !== null)) {
+          this.emitFromResident(fn, cached);
+          continue;
+        }
+      }
+      if (digest !== null) {
+        const recCalls: ResidentHelperCallSite[] = [];
+        const recClosures: ResidentHelperClosureSite[] = [];
+        const recChecked: ResidentCheckedSite[] | null = this.withChecked ? [] : null;
+        this.walkAllHelpers(
+          fn.body,
+          (call, slot) => {
+            const arg = call.args[0];
+            if (arg !== undefined) {
+              const freshness = this.classifyFresh(arg);
+              recCalls.push({
+                callee: call.callee,
+                callTypeKey: typeKey(call.type),
+                loc: call.loc,
+                slot,
+                freshKnown: freshness.known,
+                freshCallees: freshness.callees,
+                deepFresh: this.deepFresh(arg),
+              });
+            }
+            if (this.helpers.has(call.callee)) this.site(call, slot, fn);
+          },
+          (closure) => {
+            recClosures.push({ fnName: closure.fnName, loc: closure.loc });
+            if (this.helpers.has(closure.fnName)) this.valued(closure);
+          },
+          recChecked !== null
+            ? (check, slot) => {
+                let inner = check.value;
+                while (inner.kind === "seqExpr") inner = inner.result;
+                if (inner.kind === "dynFrom") {
+                  recChecked.push({
+                    from: inner.value.type,
+                    to: check.type,
+                    loc: check.loc,
+                    slot,
+                    aliasable: !this.deepFresh(inner.value),
+                  });
+                }
+                this.checked(check, slot);
+              }
+            : undefined,
+        );
+        const existing = residentCopySites.get(digest);
+        if (existing === undefined && residentCopySites.size >= RESIDENT_COPY_SITES_MAX) {
+          const oldest = residentCopySites.keys().next();
+          if (!oldest.done) residentCopySites.delete(oldest.value);
+        }
+        residentCopySites.set(digest, {
+          calls: recCalls,
+          closures: recClosures,
+          checked: recChecked ?? existing?.checked ?? null,
+        });
+        continue;
+      }
       this.walk(
         fn.body,
         (call, slot) => this.site(call, slot, fn),
@@ -1103,6 +1236,161 @@ class CopyScan {
       );
     }
     return this.out;
+  }
+
+  /** Re-walks one owner function to materialize live `call` expression
+   * references when `viewObservedRecordCopies` rewrites a site replayed from
+   * `residentCopySites`. */
+  rescanOwnerSites(owner: IrFunction): CopySite[] {
+    const collected: CopySite[] = [];
+    this.walk(owner.body, (call, slot) => {
+      const arg = call.args[0];
+      if (arg === undefined) return;
+      for (const effect of this.effectsOf(call.callee)) {
+        const unseen =
+          effect.depth === "value"
+            ? this.fresh(arg) || PROJECTING_SLOTS.has(slot)
+            : this.deepFresh(arg);
+        collected.push({
+          ...effect,
+          loc: call.loc,
+          aliasable: !unseen,
+          slot,
+          ...(effect.depth === "value"
+            ? { call, callTypeKey: typeKey(call.type), owner }
+            : {}),
+        });
+      }
+    });
+    return collected;
+  }
+
+  private emitFromResident(owner: IrFunction, cached: ResidentFnCopyScan): void {
+    for (const c of cached.calls) {
+      if (!this.helpers.has(c.callee)) continue;
+      let isFresh: boolean;
+      if (c.freshKnown !== null) {
+        isFresh = c.freshKnown;
+      } else {
+        isFresh = true;
+        const callees = c.freshCallees;
+        if (callees !== null) {
+          for (const callee of callees) {
+            if (!this.returnsFresh(callee)) {
+              isFresh = false;
+              break;
+            }
+          }
+        }
+      }
+      for (const effect of this.effectsOf(c.callee)) {
+        const unseen =
+          effect.depth === "value" ? isFresh || PROJECTING_SLOTS.has(c.slot) : c.deepFresh;
+        this.out.push({
+          ...effect,
+          loc: c.loc,
+          aliasable: !unseen,
+          slot: c.slot,
+          ...(effect.depth === "value" ? { callTypeKey: c.callTypeKey, owner } : {}),
+        });
+      }
+    }
+    for (const cl of cached.closures) {
+      if (!this.helpers.has(cl.fnName)) continue;
+      for (const effect of this.effectsOf(cl.fnName)) {
+        this.out.push({ ...effect, loc: cl.loc, aliasable: true, slot: "closure" });
+      }
+    }
+    if (this.withChecked && cached.checked !== null) {
+      for (const ch of cached.checked) {
+        const pairs: [IrType, IrType][] = [];
+        this.layoutPairs(ch.from, ch.to, pairs, new Set());
+        for (const pair of pairs) {
+          this.out.push({
+            kind: "checked",
+            from: pair[0],
+            to: pair[1],
+            depth: "member",
+            loc: ch.loc,
+            aliasable: ch.aliasable,
+            slot: ch.slot,
+            routed: false,
+          });
+        }
+      }
+    }
+  }
+
+  private walkAllHelpers(
+    body: readonly IrStmt[],
+    visit: (call: IrExpr & { kind: "call" }, slot: string) => void,
+    visitClosure: (closure: IrExpr & { kind: "closure" }) => void,
+    checked?: (check: IrExpr & { kind: "dynCheck" }, slot: string) => void,
+  ): void {
+    let slot = "";
+    const expr = (e: IrExpr): boolean => {
+      if (e.kind === "call" && isConversionHelper(e.callee)) visit(e, slot);
+      else if (e.kind === "closure" && isConversionHelper(e.fnName)) visitClosure(e);
+      else if (e.kind === "dynCheck" && checked !== undefined) checked(e, slot);
+      const outer = slot;
+      slot = slotOf(e);
+      const all = everyExprChild(e, expr, stmt);
+      slot = outer;
+      return all;
+    };
+    const stmt = (s: IrStmt): boolean => {
+      const outer = slot;
+      slot = s.kind;
+      const all = everyStmtChild(s, expr, stmt);
+      slot = outer;
+      return all;
+    };
+    for (const s of body) stmt(s);
+  }
+
+  /** Reduces `fresh(e)` to either a pure boolean or a conjunction of
+   * `returnsFresh(callee)` queries, so the result can be cached across builds. */
+  private classifyFresh(e: IrExpr): {
+    readonly known: boolean | null;
+    readonly callees: readonly string[] | null;
+  } {
+    let callees: string[] | null = null;
+    const visit = (node: IrExpr): boolean => {
+      switch (node.kind) {
+        case "recordLit":
+        case "arrayLit":
+        case "arrayNewLen":
+        case "recordClone":
+          return true;
+        case "ternary":
+          return visit(node.then) && visit(node.else_);
+        case "seqExpr":
+          return visit(node.result);
+        case "unionWrap":
+        case "unionRetype":
+        case "unionNarrow":
+          return visit(node.value);
+        case "call": {
+          if (
+            copyKindOf(node.callee) !== null ||
+            hasPrefix(node.callee, ROUTING_PREFIXES) ||
+            node.callee.startsWith(EXTRACTION_PREFIX)
+          ) {
+            const arg = node.args[0];
+            return arg === undefined || visit(arg);
+          }
+          if (callees === null) callees = [node.callee];
+          else if (!callees.includes(node.callee)) callees.push(node.callee);
+          return true;
+        }
+        default:
+          return isValueType(node.type);
+      }
+    };
+    const ok = visit(e);
+    if (!ok) return { known: false, callees: null };
+    if (callees === null) return { known: true, callees: null };
+    return { known: null, callees };
   }
 
   private site(call: IrExpr & { kind: "call" }, slot: string, owner: IrFunction): void {
@@ -1120,7 +1408,9 @@ class CopyScan {
         loc: call.loc,
         aliasable: !unseen,
         slot,
-        ...(effect.depth === "value" ? { call, owner } : {}),
+        ...(effect.depth === "value"
+          ? { call, callTypeKey: typeKey(call.type), owner }
+          : {}),
       });
     }
   }

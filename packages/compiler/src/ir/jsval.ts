@@ -166,7 +166,7 @@ export function promoteJsvals(mod: IrModule, census?: JsvalCensus): number {
   const candidates = entryCandidates(mod, direct, sites, census);
   const params = jsvalParams(mod, direct, candidates, results, sites, storesJs);
   splitEntries(mod, candidates, params, results);
-  const jsDynArguments = closureEntries(mod, params, results, storesJs);
+  const jsDynArguments = closureEntries(mod, params, results, storesJs, census);
   const globals = promotableGlobals(mod, results, params, storesJs, jsDynArguments);
   let count = 0;
   for (const fn of mod.functions)
@@ -467,10 +467,12 @@ function closureEntries(
   params: Map<string, boolean[]>,
   results: Set<string>,
   storesJs: (e: IrExpr) => boolean,
+  census?: JsvalCensus,
 ): boolean {
   const boxed = new Set<string>();
   const variadic = new Set<string>();
   for (const fn of mod.functions) {
+    if (census !== undefined && !census.hasExpr(fn, "closure")) continue;
     everyStmtList(fn.body, {
       expr: (e) => {
         if (e.kind === "closure") {

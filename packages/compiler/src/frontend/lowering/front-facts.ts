@@ -96,6 +96,7 @@ import type { EnumObject } from "./enum-objects.js";
 import { globalObjectType } from "./global-object-names.js";
 import { scanFileGlobalObjectWrites } from "./global-object-writes.js";
 import { fileHoldsConstructorValue } from "./held-constructors.js";
+import { fileTouchesInspectTables } from "./inspect-tables.js";
 import { fileDeletedPropertyNames } from "./js-class-fields.js";
 import type { ClassInfo, ClassMethodSignature } from "./lower-classes.js";
 import { fileConstructsOptionConsole } from "./lower-console.js";
@@ -114,7 +115,7 @@ const FRONT_FACTS_PREFIX_0 = 0x53;
 const FRONT_FACTS_PREFIX_1 = 0x43;
 const FRONT_FACTS_PREFIX_2 = 0x46;
 const FRONT_FACTS_PREFIX_3 = 0x46;
-const FRONT_FACTS_MAGIC = "scriptc-front-facts-v7";
+const FRONT_FACTS_MAGIC = "scriptc-front-facts-v8";
 
 /** Maximum number of dirty files eligible for scoped-dirty prefetch + scans. */
 export const FRONT_FACTS_MAX_DIRTY_FILES = 16;
@@ -220,6 +221,8 @@ export interface FrontFactsWholeProgramFile {
   readonly hasMockTrackerCall: boolean;
   readonly hasReceiverReaderFn: boolean;
   readonly hasNpmOrIslandImport: boolean;
+  readonly touchesInspectTables: boolean;
+  readonly hasNewProxy: boolean;
 }
 
 export interface FrontFactsEarlyBinding {
@@ -2883,7 +2886,9 @@ export function encodeFrontFacts(snap: FrontFactsSnapshot): Buffer {
         (wp.deletedPropAny ? 4 : 0) |
         (wp.hasMockTrackerCall ? 8 : 0) |
         (wp.hasReceiverReaderFn ? 16 : 0) |
-        (wp.hasNpmOrIslandImport ? 32 : 0);
+        (wp.hasNpmOrIslandImport ? 32 : 0) |
+        (wp.touchesInspectTables ? 64 : 0) |
+        (wp.hasNewProxy ? 128 : 0);
       body.byte(flags);
       body.byte(flags2);
       writeStrArray(body, wp.builtinWrittenMemberKeys);
@@ -3326,6 +3331,8 @@ export function decodeFrontFacts(bytes: Uint8Array | null): FrontFactsSnapshot |
           hasMockTrackerCall: (wpFlags2 & 8) !== 0,
           hasReceiverReaderFn: (wpFlags2 & 16) !== 0,
           hasNpmOrIslandImport: (wpFlags2 & 32) !== 0,
+          touchesInspectTables: (wpFlags2 & 64) !== 0,
+          hasNewProxy: (wpFlags2 & 128) !== 0,
         };
       }
       let moduleEarlyBindingsEntry: FrontFactsEarlyBinding[] | null = null;
@@ -3933,6 +3940,24 @@ export function captureEarlyBindingsFromMemo(
   };
 }
 
+/** Pure-AST check whether `sf` contains any `new Proxy(...)` syntax. */
+function fileHasNewProxy(sf: ts.SourceFile): boolean {
+  if (sf.isDeclarationFile || !ts.sourceTextIncludes(sf, "Proxy")) return false;
+  let found = false;
+  ts.walkPreorder(sf, (node) => {
+    if (
+      ts.isNewExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "Proxy"
+    ) {
+      found = true;
+      return "stop";
+    }
+    return undefined;
+  });
+  return found;
+}
+
 /** Scans union-additive whole-program facts for a single source file. */
 export function scanFileWholeProgramFacts(
   lowerer: Lowerer,
@@ -3964,6 +3989,8 @@ export function scanFileWholeProgramFacts(
     hasMockTrackerCall: mcr.mockCreated,
     hasReceiverReaderFn: mcr.hasReader,
     hasNpmOrIslandImport,
+    touchesInspectTables: fileTouchesInspectTables(lowerer, sf),
+    hasNewProxy: fileHasNewProxy(sf),
   };
 }
 
@@ -4003,6 +4030,8 @@ export function applyCachedWholeProgramFacts(
   let anyMockTrackerCall = false;
   let anyReceiverReaderFn = false;
   let dirtyHasReceiverSignal = false;
+  let touchesInspectTables = false;
+  let anyHasNewProxy = false;
 
   const partFiles = new Set<ts.SourceFile>();
   const merge = (
@@ -4037,6 +4066,8 @@ export function applyCachedWholeProgramFacts(
       anyReceiverReaderFn = true;
       if (isDirty) dirtyHasReceiverSignal = true;
     }
+    if (wp.touchesInspectTables) touchesInspectTables = true;
+    if (wp.hasNewProxy) anyHasNewProxy = true;
   };
 
   for (let i = 0; i < parts.length; i++) {
@@ -4067,6 +4098,8 @@ export function applyCachedWholeProgramFacts(
   lowerer.thenablesMayBeDefined = thenablesMayBeDefined;
   lowerer.compressionStreams = usesCompressionStreams;
   lowerer.typedWebStreams = usesTypedWebStreams;
+  lowerer.inspectTablesTouched = touchesInspectTables;
+  if (!anyHasNewProxy) lowerer.seedNoNativeProxyTargets();
   lowerer.setDeletedPropertyNames(deletedPropAny ? null : deletedPropNames);
   if (anyMockTrackerCall) {
     seedMemberCallReceivers(lowerer, { any: true, all: true, names: [], keyed: true });

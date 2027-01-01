@@ -28,6 +28,7 @@
  * alias, which the census counts. */
 import * as ts from "../ts7/adapter.js";
 import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
+import { canonicalBuiltinModule } from "../program.js";
 import type { Lowerer } from "./lowerer.js";
 
 /** Whether the program reads util.inspect's function value anywhere, so a
@@ -81,28 +82,94 @@ function unreachableUse(node: ts.Node): boolean {
   return false;
 }
 
+/** Collects the local identifier names that ESM imports in `file` could bind to
+ * `util.inspect` (either directly from `"util"`/`"node:util"` or through a
+ * non-builtin re-export facade). Returns `null` when the file mentions
+ * `"require"`, so CommonJS require/destructuring bindings fall back to checking
+ * identifiers directly. */
+function candidateInspectIdentifierNames(
+  file: ts.SourceFile,
+  hasInspect: boolean,
+): Set<string> | null {
+  if (ts.sourceTextIncludes(file, "require")) return null;
+  const names = new Set<string>();
+  const statements = file.statements.nodes;
+  for (let i = 0; i < statements.length; i++) {
+    const stmt = statements[i];
+    if (stmt === undefined || !ts.isImportDeclaration(stmt)) continue;
+    if (!ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+    const bindings = stmt.importClause?.namedBindings;
+    if (bindings === undefined || !ts.isNamedImports(bindings)) continue;
+    const spec = stmt.moduleSpecifier.text;
+    const builtin = canonicalBuiltinModule(spec);
+    if (builtin === "util") {
+      const elements = bindings.elements.nodes;
+      for (let j = 0; j < elements.length; j++) {
+        const el = elements[j];
+        if (el === undefined) continue;
+        const imported = el.propertyName !== undefined ? el.propertyName.text : el.name.text;
+        if (imported === "inspect") names.add(el.name.text);
+      }
+    } else if (builtin === null && (hasInspect || spec.includes("util"))) {
+      const elements = bindings.elements.nodes;
+      for (let j = 0; j < elements.length; j++) {
+        const el = elements[j];
+        if (el !== undefined) names.add(el.name.text);
+      }
+    }
+  }
+  return names;
+}
+
+/** Whether a single source file reads `util.inspect`'s function value in a
+ * position that can reach its tables. Used by both whole-program `census` and
+ * per-file `front-facts` caching. */
+export function fileTouchesInspectTables(lowerer: Lowerer, file: ts.SourceFile): boolean {
+  if (file.isDeclarationFile) return false;
+  const hasUtil = ts.sourceTextIncludes(file, "util");
+  const hasInspect = ts.sourceTextIncludes(file, "inspect");
+  if (!hasUtil && !hasInspect) return false;
+  const candidates = candidateInspectIdentifierNames(file, hasInspect);
+  if (candidates !== null && candidates.size === 0 && !hasInspect) return false;
+  let found = false;
+  // The walk is iterative: an expression nested thousands of levels deep
+  // must not overflow the JS stack before the expression lowering's own
+  // named depth fence can fire.
+  ts.walkPreorder(file, (node) => {
+    if (ts.isIdentifier(node)) {
+      if (candidates !== null) {
+        if (!candidates.has(node.text)) return undefined;
+      } else if (!hasUtil && node.text !== "inspect") {
+        return undefined;
+      }
+      if (!unreachableUse(node) && isInspectValue(lowerer, node)) {
+        found = true;
+        return "stop";
+      }
+      return undefined;
+    }
+    if (
+      hasInspect &&
+      ts.isPropertyAccessExpression(node) &&
+      node.name.text === "inspect" &&
+      !unreachableUse(node) &&
+      isInspectValue(lowerer, node)
+    ) {
+      found = true;
+      return "stop";
+    }
+    return undefined;
+  });
+  return found;
+}
+
 /** Whether any source file of the program reads the inspect value in a
  * position that can reach its tables. */
 function census(lowerer: Lowerer): boolean {
   // Implementation files only: a declaration writes no expression, and the
   // narrower call never fetches a declaration's syntax tree.
   for (const file of lowerer.program.getImplementationSourceFiles()) {
-    let found = false;
-    // The walk is iterative: an expression nested thousands of levels deep
-    // must not overflow the JS stack before the expression lowering's own
-    // named depth fence can fire.
-    ts.walkPreorder(file, (node) => {
-      if (
-        (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) &&
-        isInspectValue(lowerer, node) &&
-        !unreachableUse(node)
-      ) {
-        found = true;
-        return "stop";
-      }
-      return undefined;
-    });
-    if (found) return true;
+    if (fileTouchesInspectTables(lowerer, file)) return true;
   }
   return false;
 }

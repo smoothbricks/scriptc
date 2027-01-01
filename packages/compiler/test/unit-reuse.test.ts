@@ -1534,3 +1534,60 @@ console.log(useBox() + other());
     await workspace.dispose();
   }
 }, 300_000);
+
+test("out-of-order classDemand replays cleanly via supplemented genericClassInstances", async () => {
+  const workspace = await Workspace.create({
+    "box.ts": `export class Box<T> {
+  value: T;
+  constructor(value: T) {
+    this.value = value;
+  }
+  get(): T {
+    return this.value;
+  }
+}
+`,
+    "first.ts": `import { Box } from "./box.js";
+export function makeFirst(): number {
+  const b = new Box<number>(11);
+  return b.get();
+}
+`,
+    "second.ts": `import { Box } from "./box.js";
+export function makeSecond(): number {
+  const b = new Box<number>(22);
+  return b.get();
+}
+`,
+    "main.ts": `import { makeFirst } from "./first.js";
+import { makeSecond } from "./second.js";
+console.log(makeFirst() + makeSecond());
+`,
+  });
+  try {
+    // Build 0 (seed) + Build 1 (record: makeFirst creates Box<number> first;
+    // makeSecond also demands Box<number> via classDemand).
+    await workspace.build();
+    await workspace.build();
+
+    // Build 2: edit first.ts so makeFirst no longer instantiates Box<number>.
+    // makeSecond is unchanged and MUST still replay cleanly (creating
+    // Box<number> from its supplemented genericClassInstances entry instead of
+    // missing with stored:event:classDemand) and pass SCRIPTC_INCR_VERIFY=1!
+    await workspace.write(
+      "first.ts",
+      `import { Box } from "./box.js";
+export function makeFirst(): number {
+  void Box;
+  return 99;
+}
+`,
+    );
+    const applied = await workspace.build();
+    expect(has(applied, "makeSecond")).toBe(true);
+    expect(applied.some((u) => u.includes("Box%") && u.endsWith(".constructor"))).toBe(true);
+    expect(applied.some((u) => u.includes("Box%") && u.endsWith(".get"))).toBe(true);
+  } finally {
+    await workspace.dispose();
+  }
+}, 300_000);

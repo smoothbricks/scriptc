@@ -58,7 +58,13 @@ import { frontendDisposed, setFrontendDisposedHook } from "../frontend/dispose-h
 import { FrontendServices } from "../frontend/services.js";
 import { clearBackendWeakMaps, lowRegionTarget } from "../backend/llvm/emitter.js";
 import { lowerToIr, type LoweredUnits, type LoweringUnits } from "../phases/lower.js";
-import { emitLoweredIr, readLoweredIr } from "../phases/emit.js";
+import { emitLoweredIrTextParts, readLoweredIr } from "../phases/emit.js";
+import {
+  isFileTextPart,
+  readPartBytes,
+  releaseTextParts,
+  type TextPart,
+} from "../text-parts.js";
 import {
   contractsDigest,
   encodeLoweredIr,
@@ -156,7 +162,6 @@ function ensureEmbedDisposedHook(): void {
   embedDisposedHookInstalled = true;
   setFrontendDisposedHook(() => {
     resetEmbedFrontendCaches();
-    scriptcEmbedCollectCycles();
   });
 }
 
@@ -165,6 +170,17 @@ function ensureEmbedDisposedHook(): void {
  * CheckerFacade, or Lowerer) keyed by (canonicalPath, parseOptionsKey) and
  * validated against host-supplied fileDigests + Protocol-10 sourceFileId. */
 const residentAstCache = new Ts7ResidentAstCache();
+
+/** Compact materialized child AST nodes only when the resident cache nears its
+ * wire-byte budget (75% of the 256 MiB cap), instead of discarding all parsed
+ * ASTs between back-to-back builds. */
+const RESIDENT_AST_COMPACT_WATERMARK_BYTES = 192 * 1024 * 1024;
+
+/** Compacts unpinned AstFiles held in the embed resident AST cache (for idle
+ * memory trimming outside the hot build loop). */
+export function compactResidentAstCache(): void {
+  residentAstCache.compactAll();
+}
 
 /** Evicts and disposes every AstFile held in the embed resident AST cache. */
 export function clearResidentAstCache(): void {
@@ -747,7 +763,7 @@ const EMPTY_BYTES = new Uint8Array(0);
 
 let lastResponseVo1 = false;
 let lastMetaBytes: Uint8Array = EMPTY_BYTES;
-let lastLlvmParts: readonly string[] = EMPTY_STRS;
+let lastLlvmParts: readonly TextPart[] = EMPTY_STRS;
 let lastLlvmTotalBytes: Int32 = 0;
 /** The `SCMF01` structured binary module index sidecar for `lastLlvmParts`. */
 let lastIrIndexBytes: Uint8Array = EMPTY_BYTES;
@@ -937,7 +953,7 @@ function embedLowerMetaToVo1(meta: EmbedLowerMeta): Vo1EmbedLowerMeta {
 
 function storeMeta(
   meta: EmbedLowerMeta,
-  llvmParts: readonly string[],
+  llvmParts: readonly TextPart[],
   irIndexBytes: Uint8Array = EMPTY_BYTES,
 ): Int32 {
   if (lastResponseVo1) {
@@ -953,7 +969,11 @@ function storeMeta(
   lastIrIndexBytes = irIndexBytes;
   let total = 0;
   for (let i = 0; i < llvmParts.length; i += 1) {
-    total += Buffer.byteLength(llvmParts[i]!, "utf8");
+    const part = llvmParts[i];
+    if (part === undefined) continue;
+    if (typeof part === "string") total += Buffer.byteLength(part, "utf8");
+    else if (isFileTextPart(part)) total += part.length;
+    else total += part.byteLength;
   }
   lastLlvmTotalBytes = total | 0;
   return 0;
@@ -1523,7 +1543,7 @@ function emitEmbedLowered(build: EmbedBuild, lowered: EmbedLowered): Int32 {
     }
   }
   try {
-    const parts = emitLoweredIr(lowered, {
+    const parts = emitLoweredIrTextParts(lowered, {
       ...(emitTiming !== undefined ? { timing: emitTiming } : {}),
       ...(stdlibLibSymbols !== undefined ? { stdlibLibSymbols } : {}),
       ...(sourceDigests !== undefined ? { sourceDigests } : {}),
@@ -1761,10 +1781,22 @@ export function scriptcEmbedCopyLlvmAt(dst: Uint8Array, offset: Int32, cap: Int3
   const total = lastLlvmTotalBytes;
   if (offset < 0 || cap < total || offset + total > dst.length) return -2;
   if (total === 0) return 0;
-  const dstBuf = Buffer.from(dst.buffer, dst.byteOffset + offset, total);
+  let dstBuf: Buffer | null = null;
   let written = 0;
   for (let i = 0; i < lastLlvmParts.length; i += 1) {
-    written += dstBuf.write(lastLlvmParts[i]!, written, "utf8");
+    const part = lastLlvmParts[i];
+    if (part === undefined) continue;
+    if (typeof part === "string") {
+      if (dstBuf === null) dstBuf = Buffer.from(dst.buffer, dst.byteOffset + offset, total);
+      written += dstBuf.write(part, written, "utf8");
+    } else if (isFileTextPart(part)) {
+      const bytes = readPartBytes(part);
+      dst.set(bytes, offset + written);
+      written += bytes.byteLength;
+    } else {
+      dst.set(part, offset + written);
+      written += part.byteLength;
+    }
   }
   return written | 0;
 }
@@ -1833,8 +1865,10 @@ export function resetEmbedFrontendCaches(): void {
  * otherwise pin 16 KiB pages across `scriptcEmbedLowerBorrowed` calls. Called
  * before `scriptcEmbedCollectCycles()` so cycle collection and
  * `scr_heap_trim()` can return all freed pages immediately. */
-export function resetEmbedSessionCaches(): void {
-  residentAstCache.compactAll();
+export function resetEmbedSessionCaches(compactAsts = false): void {
+  if (compactAsts || residentAstCache.bytes >= RESIDENT_AST_COMPACT_WATERMARK_BYTES) {
+    residentAstCache.compactAll();
+  }
   resetEmbedFrontendCaches();
   clearNodeIndexCaches();
   clearBackendWeakMaps();
@@ -1846,12 +1880,14 @@ export function scriptcEmbedResetResult(): void {
     lastLlvmParts.length > 0 ||
     lastIrIndexBytes.length > 0 ||
     lastIrBytes.length > 0;
+  const prevParts = lastLlvmParts;
   lastResponseVo1 = false;
   lastMetaBytes = EMPTY_BYTES;
   lastLlvmParts = EMPTY_STRS;
   lastLlvmTotalBytes = 0;
   lastIrIndexBytes = EMPTY_BYTES;
   lastIrBytes = EMPTY_BYTES;
+  if (prevParts.length > 0) releaseTextParts(prevParts);
   resetEmbedSessionCaches();
   if (hadResult) {
     scriptcEmbedCollectCycles();

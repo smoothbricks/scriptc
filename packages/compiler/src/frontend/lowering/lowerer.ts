@@ -52,6 +52,7 @@ import {
   recordApplies,
   recordLine,
   recordUnit,
+  updateDigestCacheForAppliedEntries,
   type WaveReuse,
   mapOfSetsTable,
   mapTable,
@@ -7974,7 +7975,27 @@ export class Lowerer {
       setTable("coercions.widenedReturns", this.coercions.widenedReturns),
       mapTable("valueHelpers", this.valueHelpers),
       irDataTable("builtinNamespaceBoxKeys", this.builtinNamespaceBoxKeys),
-      countTable("keyedNameKeys", this.keyedNameKeys),
+      {
+        ...countTable("keyedNameKeys", this.keyedNameKeys),
+        supplement: (events, existing) => {
+          let seen: Set<string> | null = null;
+          let out: string[] | null = null;
+          for (const ev of events) {
+            if (ev.kind !== "classDemand") continue;
+            const hash = this.keyedNameKeys.get(ev.name);
+            if (hash === undefined) continue;
+            const entry = `${JSON.stringify(ev.name)}\n${hash}`;
+            if (seen === null) {
+              seen = new Set<string>(existing);
+            }
+            if (seen.has(entry)) continue;
+            seen.add(entry);
+            if (out === null) out = [];
+            out.push(entry);
+          }
+          return out;
+        },
+      },
       mapTable("assertHelpers", this.assertHelpers),
       mapTable("inspectHelpers", this.inspectHelpers),
       setTable("classMethodValueHelpers", this.classMethodValueHelpers),
@@ -9668,6 +9689,8 @@ export class Lowerer {
           };
           return JSON.stringify(req);
         };
+        let lastEntries: readonly string[] | null = null;
+        let lastParsed: GenericClsInstReq[] | null = null;
         const table: JournalTable = {
           name: "genericClassInstances",
           size: () => this.genericClassInstances.length,
@@ -9680,24 +9703,66 @@ export class Lowerer {
             }
             return out;
           },
+          supplement: (events, existing) => {
+            let seen: Set<string> | null = null;
+            let out: string[] | null = null;
+            for (const ev of events) {
+              if (ev.kind !== "classDemand") continue;
+              if (seen === null) {
+                seen = new Set<string>();
+                if (existing !== undefined) {
+                  for (const entry of existing) {
+                    seen.add((JSON.parse(entry) as GenericClsInstReq).name);
+                  }
+                }
+              }
+              if (seen.has(ev.name)) continue;
+              seen.add(ev.name);
+              const info = this.classes.get(ev.name);
+              if (info === undefined || info.def.name !== ev.name) continue;
+              const encoded = encodeInst(info);
+              if (encoded === null) continue;
+              if (out === null) out = [];
+              out.push(encoded);
+            }
+            return out;
+          },
           holds: (entry) => {
             const req = JSON.parse(entry) as GenericClsInstReq;
             return this.classes.has(req.name);
           },
           agrees: (entries) => {
-            for (let i = 0; i < entries.length; i++) {
-              const req = JSON.parse(entries[i]!) as GenericClsInstReq;
+            const parsedList: GenericClsInstReq[] = [];
+            for (const entry of entries) {
+              const req = JSON.parse(entry) as GenericClsInstReq;
+              parsedList.push(req);
               const family = this.classes.get(req.familyName);
               const gci = family?.generic;
-              if (gci === undefined) return false;
+              if (gci === undefined) {
+                lastEntries = null;
+                lastParsed = null;
+                return false;
+              }
               const existing = gci.instances.get(req.key);
-              if (existing !== undefined && existing.name !== req.name) return false;
+              if (existing !== undefined && existing.name !== req.name) {
+                lastEntries = null;
+                lastParsed = null;
+                return false;
+              }
             }
+            lastEntries = entries;
+            lastParsed = parsedList;
             return true;
           },
           apply: (entries) => {
+            const cached = entries === lastEntries ? lastParsed : null;
+            lastEntries = null;
+            lastParsed = null;
             for (let i = 0; i < entries.length; i++) {
-              const req = JSON.parse(entries[i]!) as GenericClsInstReq;
+              const entry = entries[i];
+              if (entry === undefined) continue;
+              const pre = cached !== null ? cached[i] : undefined;
+              const req = pre ?? (JSON.parse(entry) as GenericClsInstReq);
               if (this.classes.has(req.name)) continue;
               const family = this.classes.get(req.familyName);
               const gci = family?.generic;
@@ -11638,6 +11703,12 @@ export class Lowerer {
     );
   }
 
+  /** Pre-seeds an empty native Proxy target symbol set when whole-program
+   * front-facts proved no implementation file contains `new Proxy(...)`. */
+  seedNoNativeProxyTargets(): void {
+    this.nativeProxyTargetSymbolsCache = new Set();
+  }
+
   /** Whether `symbol` names a binding a `new Proxy(binding, …)` uses as its
    * TARGET. The target is the Proxy's own property table: a typed record
    * would reach the runtime as a capsule the traps cannot enter, so the
@@ -11646,7 +11717,7 @@ export class Lowerer {
     if (this.nativeProxyTargetSymbolsCache === null) {
       const targets = new Set<ts.Symbol>();
       for (const sf of this.program.getImplementationSourceFiles()) {
-        if (sf.isDeclarationFile) continue;
+        if (sf.isDeclarationFile || !ts.sourceTextIncludes(sf, "Proxy")) continue;
         const visit = (node: ts.Node): void => {
           if (
             ts.isNewExpression(node) &&
@@ -14272,19 +14343,24 @@ export class Lowerer {
     }
     // The modules whose real `module.exports` object some code takes as a
     // value hold it in one global each (cjs-exports-object-value.ts).
-    const exportsObjectModules = cjsExportsObjectModules(this);
-    for (const fp of parts) {
-      if (!exportsObjectModules.has(fp.sf)) continue;
-      const rawTag = this.fileTag.get(fp.sf) ?? "";
-      const tag = rawTag === "" ? "e." : rawTag.replace(/^%/, "");
-      const exportsObject: IrGlobal = {
-        id: `%g.${tag}%exportsObj`,
-        name: "%exportsObj",
-        type: DYN,
-        mutable: true,
-      };
-      this.globalsList.push(exportsObject);
-      this.cjsExportsObjects.set(fp.sf, exportsObject);
+    const hasCjsPart =
+      this.programHasJsFiles ||
+      parts.some((fp) => !fp.sf.isDeclarationFile && !isNodeEsmFile(fp.sf, this.program));
+    const exportsObjectModules = hasCjsPart ? cjsExportsObjectModules(this) : null;
+    if (exportsObjectModules !== null) {
+      for (const fp of parts) {
+        if (!exportsObjectModules.has(fp.sf)) continue;
+        const rawTag = this.fileTag.get(fp.sf) ?? "";
+        const tag = rawTag === "" ? "e." : rawTag.replace(/^%/, "");
+        const exportsObject: IrGlobal = {
+          id: `%g.${tag}%exportsObj`,
+          name: "%exportsObj",
+          type: DYN,
+          mutable: true,
+        };
+        this.globalsList.push(exportsObject);
+        this.cjsExportsObjects.set(fp.sf, exportsObject);
+      }
     }
 
     // A module is intrinsically async when an await/for-await occurs
@@ -14295,6 +14371,7 @@ export class Lowerer {
     // require(esm) when the graph contains top-level await, and the call
     // sites below keep that as a named unsupported boundary.
     for (const fp of parts) {
+      if (!ts.sourceTextIncludes(fp.sf, "await")) continue;
       let found = false;
       ts.walkPreorder(fp.sf, (node) => {
         if (node !== fp.sf && ts.isFunctionLike(node)) return "skip";
@@ -22268,6 +22345,8 @@ export class Lowerer {
                   readonly thenablesMayBeDefined: boolean | null;
                   readonly compressionStreams: boolean | undefined;
                   readonly typedWebStreams: boolean | undefined;
+                  readonly inspectTablesTouched: boolean | null;
+                  readonly noNativeProxyTargets: boolean;
                   readonly deletedProps: readonly string[] | null;
                 } => {
                   const del = this.getDeletedPropertyNames();
@@ -22288,6 +22367,10 @@ export class Lowerer {
                     thenablesMayBeDefined: this.thenablesMayBeDefined,
                     compressionStreams: this.compressionStreams,
                     typedWebStreams: this.typedWebStreams,
+                    inspectTablesTouched: this.inspectTablesTouched,
+                    noNativeProxyTargets:
+                      this.nativeProxyTargetSymbolsCache !== null &&
+                      this.nativeProxyTargetSymbolsCache.size === 0,
                     deletedProps: del === null ? null : [...del].sort(),
                   };
                 };
@@ -22318,6 +22401,8 @@ export class Lowerer {
                 this.thenablesMayBeDefined = null;
                 this.compressionStreams = undefined;
                 this.typedWebStreams = undefined;
+                this.inspectTablesTouched = null;
+                this.nativeProxyTargetSymbolsCache = null;
                 this.resetDeletedPropertyNames();
                 this.program.analysis.memberCallReceivers = null;
                 frontSeedForLazy = null;
@@ -25133,7 +25218,7 @@ export class Lowerer {
         }
       },
       transactionTable: "instantiationQueue",
-      applyTransactions: (_record, before) => {
+      applyTransactions: (_record, before, _tables, digestCache) => {
         if (storedGenericInstance === undefined || instTableIndex < 0) return [];
         const instBefore = before[instTableIndex]!;
         if (this.instantiationQueue.length <= instBefore) return [];
@@ -25157,13 +25242,16 @@ export class Lowerer {
             rollbackStaged();
             return [`genericInstance:${inst.name}`];
           }
-          const instReasons = recordApplies(hostObj, storedInst.record);
+          const instReasons = recordApplies(hostObj, storedInst.record, digestCache);
           if (instReasons.length > 0) {
             rollbackStaged();
             return [`genericInstance:${inst.name}:${instReasons[0]}`];
           }
           for (const [tableName, entries] of Object.entries(storedInst.record.tables)) {
-            tableByName.get(tableName)!.apply!(entries);
+            const table = tableByName.get(tableName);
+            if (table === undefined || table.apply === undefined) continue;
+            table.apply(entries);
+            updateDigestCacheForAppliedEntries(digestCache, table, entries);
           }
           const instFn = storedInst.record.poisoned ? null : storedInst.fn();
           const declFile = ts.getSourceFileOfNode(info.decl).fileName;

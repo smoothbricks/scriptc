@@ -249,7 +249,7 @@ const PROGRAM_BIN_PREFIX = [0x53, 0x43, 0x55, 0x50] as const;
  * maps keyed by `files/<sha256>` entry name. Stores ONLY plain scalar/string/
  * Uint8Array/JournalEvent summaries (zero `AstNode`/`IrFunction`/`IrModule`
  * references) and evicts FIFO past `RESIDENT_FILE_ENTRIES_MAX`. */
-const RESIDENT_FILE_ENTRIES_MAX = 1024;
+const RESIDENT_FILE_ENTRIES_MAX = 4096;
 const residentFileEntries = new Map<string, Map<string, StoredUnit>>();
 
 function residentFileEntryGet(entryName: string): Map<string, StoredUnit> | undefined {

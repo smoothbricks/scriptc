@@ -67,6 +67,8 @@ function cjsGlobal(lowerer: Lowerer, node: ts.Expression, name: "module" | "requ
 }
 
 function graphSyntax(lowerer: Lowerer, sf: ts.SourceFile): boolean {
+  if (sf.isDeclarationFile || isNodeEsmFile(sf, lowerer.program)) return false;
+  if (!ts.sourceTextIncludes(sf, "module") && !ts.sourceTextIncludes(sf, "require")) return false;
   let found = false;
   ts.walkPreorder(sf, (node) => {
     if (ts.isPropertyAccessExpression(node)) {

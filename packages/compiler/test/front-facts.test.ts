@@ -341,6 +341,8 @@ test("front-facts-v1 binary codec round-trips every section faithfully", () => {
           hasMockTrackerCall: false,
           hasReceiverReaderFn: false,
           hasNpmOrIslandImport: false,
+          touchesInspectTables: true,
+          hasNewProxy: false,
         },
         moduleEarlyBindings: [
           {
@@ -1494,6 +1496,67 @@ test("ClassProtocols seeds before collect:classes and same-file class inheritanc
     expect(scoped.stats.bailReasons?.["miss:cls:replayFalse"]).toBeUndefined();
     expect(scoped.stats.classesHits).toBeGreaterThanOrEqual(2);
     expect(scoped.verifyStats.verified).toBe(true);
+  } finally {
+    await ws.dispose();
+  }
+});
+
+test("wholeProgramFacts seeds touchesInspectTables and hasNewProxy cleanly across scoped edits", async () => {
+  const ws = await FrontFactsWorkspace.create({
+    "helper.ts": [
+      "export function formatVal(n: number): string {",
+      '  return "val:" + String(n);',
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { inspect } from "node:util";',
+      'import { formatVal } from "./helper.js";',
+      "function run(): string {",
+      '  const obj = { a: 1, tag: formatVal(1) };',
+      "  return inspect(obj);",
+      "}",
+      "console.log(run());",
+      "",
+    ].join("\n"),
+  });
+  try {
+    await ws.buildReuseOnly();
+    await ws.buildReuseOnly();
+
+    // Edit main.ts to touch inspect.defaultOptions AND create a Proxy:
+    // scoped wholeProgramFacts must flip both flags and pass SCRIPTC_INCR_VERIFY=1.
+    await ws.edit(
+      "main.ts",
+      '  const obj = { a: 1, tag: formatVal(1) };\n  return inspect(obj);',
+      [
+        "  inspect.defaultOptions.depth = 1;",
+        "  const target = { a: 2, tag: formatVal(2) };",
+        "  const proxied = new Proxy(target, {});",
+        "  return inspect(proxied);",
+      ].join("\n"),
+    );
+    const scoped = await ws.buildInspectAndVerify();
+    expect(scoped.stats.mode).toBe("scoped");
+    expect(scoped.stats.dirtyFiles).toBe(1);
+    expect(scoped.verifyStats.verified).toBe(true);
+
+    // Edit main.ts back to neither touching inspect tables nor creating Proxy:
+    // both flags must clear cleanly and match full scans under SCRIPTC_INCR_VERIFY=1.
+    await ws.edit(
+      "main.ts",
+      [
+        "  inspect.defaultOptions.depth = 1;",
+        "  const target = { a: 2, tag: formatVal(2) };",
+        "  const proxied = new Proxy(target, {});",
+        "  return inspect(proxied);",
+      ].join("\n"),
+      '  const obj = { a: 3, tag: formatVal(3) };\n  return inspect(obj);',
+    );
+    const scopedBack = await ws.buildInspectAndVerify();
+    expect(scopedBack.stats.mode).toBe("scoped");
+    expect(scopedBack.stats.dirtyFiles).toBe(1);
+    expect(scopedBack.verifyStats.verified).toBe(true);
   } finally {
     await ws.dispose();
   }

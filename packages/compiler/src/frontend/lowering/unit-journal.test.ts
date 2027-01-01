@@ -852,3 +852,108 @@ test("applyRecord preserves digests for append-only tables and selectively inval
   // keyOrder only appeared in u2's record.tables -> attach invoked once, not 3 times!
   expect(attachCalls).toBe(1);
 });
+
+test("applyRecord preserves digestCache across applyTransactions for unchanged and append-only tables", () => {
+  const shapeData = new Map<string, string>([["r_111111111111", "v1"]]);
+  const unionData = new Map<string, string>([["u_111111111111", "uv1"]]);
+  const instQueue: string[] = [];
+  let r1Calls = 0;
+  let u1Calls = 0;
+
+  const shapesTable: JournalTable = {
+    name: "shapes",
+    size: () => shapeData.size,
+    digest: (key: string) => {
+      if (key === "r_111111111111") r1Calls++;
+      const v = shapeData.get(key);
+      return v === undefined ? null : contentDigest(v);
+    },
+    agrees: () => true,
+    apply: () => {},
+  };
+  const unionsTable: JournalTable = {
+    name: "unions",
+    appendOnlyDigest: true,
+    size: () => unionData.size,
+    digest: (key: string) => {
+      if (key === "u_111111111111") u1Calls++;
+      const v = unionData.get(key);
+      return v === undefined ? null : contentDigest(v);
+    },
+    agrees: () => true,
+    apply: () => {},
+  };
+  const instTable: JournalTable = {
+    name: "instantiationQueue",
+    size: () => instQueue.length,
+    agrees: () => true,
+    apply: (entries: readonly string[]) => {
+      for (const e of entries) instQueue.push(e);
+    },
+    truncate: (from: number) => {
+      instQueue.length = from;
+    },
+  };
+  const subject: WaveHost = {
+    tables: [shapesTable, unionsTable, instTable],
+    scalars: [],
+    lowerRecorded: (name) => ({ fn: fn(`%${name}`), poisoned: false }),
+    store: () => {},
+    statementCounts: () => ({ total: 0, failed: 0, other: 0 }),
+    resolves: () => true,
+    transactionTable: "instantiationQueue",
+    applyTransactions: () => {
+      // Appends a new union during transaction while leaving shapes untouched.
+      unionData.set("u_222222222222", "uv2");
+      return [];
+    },
+    keep: () => {},
+  };
+  const dR1 = contentDigest("v1");
+  const dU1 = contentDigest("uv1");
+  const stored = new Map<string, UnitRecord>([
+    [
+      "u1",
+      {
+        name: "u1",
+        fn: null,
+        poisoned: false,
+        events: [],
+        tables: { instantiationQueue: ['{"name":"%g$1"}'] },
+        reads: {
+          shapes: [["r_111111111111", dR1]],
+          unions: [["u_111111111111", dU1]],
+        },
+      },
+    ],
+    [
+      "u2",
+      {
+        name: "u2",
+        fn: null,
+        poisoned: false,
+        events: [],
+        tables: {},
+        reads: {
+          shapes: [["r_111111111111", dR1]],
+          unions: [["u_111111111111", dU1]],
+        },
+      },
+    ],
+  ]);
+  const stats = waveStats();
+  lowerWaveRecorded(subject, ["u1", "u2"], stats, null, {
+    stored: (name) => {
+      const rec = stored.get(name);
+      return rec === undefined ? null : { record: rec, fn: () => null };
+    },
+    verify: false,
+    note: () => {},
+    check: () => {},
+  });
+  expect(stats.applied).toBe(2);
+  // Both shapes (untouched) and unions (appendOnlyDigest) must hit digestCache
+  // on u2 with ZERO re-digest after u1's applyTransactions!
+  expect(r1Calls).toBe(1);
+  expect(u1Calls).toBe(1);
+});

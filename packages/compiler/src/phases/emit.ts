@@ -5,6 +5,7 @@
  * refusal is a diagnostic: bytes that fail are never emitted, and nothing
  * falls back to lowering the program again. */
 import { emitLlvmModuleParts, type LlvmTargetOptions } from "../backend/llvm/emitter.js";
+import type { TextPart } from "../text-parts.js";
 import {
   decodeLoweredIr,
   validateLoweredIr,
@@ -32,6 +33,19 @@ export function emitLoweredIr(
   lowered: Pick<LoweredIr, "module" | "sourceTexts">,
   options: LlvmTargetOptions,
 ): string[] {
+  return emitLlvmModuleParts(lowered.module, {
+    ...options,
+    positionSources: lowered.sourceTexts,
+  });
+}
+
+/** The LLVM output of a lowered module as `TextPart[]` (strings or UTF-8
+ * `Uint8Array` chunks), avoiding string decode/re-encode round-trips on the
+ * embed boundary. */
+export function emitLoweredIrTextParts(
+  lowered: Pick<LoweredIr, "module" | "sourceTexts">,
+  options: LlvmTargetOptions,
+): TextPart[] {
   return emitLlvmModuleParts(lowered.module, {
     ...options,
     positionSources: lowered.sourceTexts,

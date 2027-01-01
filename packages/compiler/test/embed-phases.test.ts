@@ -10,12 +10,15 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { beforeAll, expect, test } from "vitest";
 import {
+  compactResidentAstCache,
   scriptcEmbedCopyIrAt,
   scriptcEmbedEmitIr,
   scriptcEmbedIrTotalLen,
   scriptcEmbedLowerBorrowed,
   scriptcEmbedLowerIrBorrowed,
 } from "../src/embed/borrowed-lower.js";
+import { emitLoweredIr, emitLoweredIrTextParts } from "../src/phases/emit.js";
+import { textOfPart } from "../src/text-parts.js";
 import {
   EmbedTestHost,
   encodeEmbedModuleFacts,
@@ -382,4 +385,13 @@ test("a lowered IR is refused by a build with other lowering options", () => {
   const result = emit(unit, unit.ir, host.request({ keepExports: true }));
   expect(refusalCodes(result)).toEqual(["SC3002"]);
   expect(JSON.stringify(result.meta)).toContain("keepExports");
+});
+
+test("emitLoweredIrTextParts matches emitLoweredIr byte-for-byte and compactResidentAstCache is safe", () => {
+  const unit = unitOf("101-arithmetic.ts (executable)");
+  const lowered = decoded(unit);
+  const strParts = emitLoweredIr(lowered, {});
+  const textParts = emitLoweredIrTextParts(lowered, {});
+  expect(textParts.map((part) => textOfPart(part)).join("")).toBe(strParts.join(""));
+  compactResidentAstCache();
 });

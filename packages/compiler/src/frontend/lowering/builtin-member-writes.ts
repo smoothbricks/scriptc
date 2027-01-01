@@ -1306,15 +1306,26 @@ export function builtinUnknownKeyPrototypeWrites(
     // A whole-program census owns no refusal: a type query here reports what
     // it cannot answer instead of poisoning the statement being lowered.
     lowerer.speculativeTypeQueries(() => {
-      for (const file of files)
-        ts.walkPreorder(file, (node) => {
-          const hit = unknownKeyWriteOwnerOf(lowerer, node);
-          if (hit === null) return undefined;
-          const nodes = writes.get(hit);
-          if (nodes === undefined) writes.set(hit, [node]);
-          else nodes.push(node);
-          return undefined;
-        });
+      for (const file of files) {
+        if (
+          !ts.sourceTextIncludes(file, "prototype") &&
+          !ts.sourceTextIncludes(file, "getPrototypeOf") &&
+          !ts.sourceTextIncludes(file, "__proto__")
+        )
+          continue;
+        ts.walkPreorder(
+          file,
+          (node) => {
+            const hit = unknownKeyWriteOwnerOf(lowerer, node);
+            if (hit === null) return undefined;
+            const nodes = writes.get(hit);
+            if (nodes === undefined) writes.set(hit, [node]);
+            else nodes.push(node);
+            return undefined;
+          },
+          WRITE_KINDS,
+        );
+      }
     });
     found = writes;
     lowerer.builtinUnknownKeyPrototypeWrites = found;

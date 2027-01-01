@@ -170,7 +170,7 @@ interface ResidentFunctionSites {
   readonly jsonReplacer: boolean;
 }
 
-const RESIDENT_DISPATCH_SITES_MAX = 16384;
+const RESIDENT_DISPATCH_SITES_MAX = 65536;
 const residentDispatchSites = new Map<string, ResidentFunctionSites>();
 
 /** The function summaries (FunctionSites) of one class dispatch pass, kept

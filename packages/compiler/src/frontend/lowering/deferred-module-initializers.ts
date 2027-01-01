@@ -33,7 +33,10 @@ interface DeferredJournalEntry {
 }
 
 export class DeferredModuleInitializers {
-  private readonly pending = new Map<string, { loc: IrStmt["loc"]; lower: () => IrStmt[] }[]>();
+  private readonly pending = new Map<
+    string,
+    { loc: IrStmt["loc"]; stmt: ts.Statement; lower: () => IrStmt[] }[]
+  >();
   private readonly registryGlobals = new Set<string>();
   /** Every key ever deferred, pending or materialized. */
   private readonly deferredKeys = new Set<string>();
@@ -42,6 +45,13 @@ export class DeferredModuleInitializers {
   private readonly forgotten = new Set<IrFunction>();
   /** Append-only log of deferred entries added during root-wave for unit journaling. */
   private readonly journalLog: DeferredJournalEntry[] = [];
+  /** Memoized transitive class references of record shapes and unions, keyed by
+   * `(shapesRevision, unionsRevision)` so cached `ResidentDeferredScan`
+   * templates resolve indirect types in O(1) without walking function bodies. */
+  private indirectShapesRev = -1;
+  private indirectUnionsRev = -1;
+  private readonly resolvedShapeClasses = new Map<string, readonly ClassScanEvent[]>();
+  private readonly resolvedUnionClasses = new Map<string, readonly ClassScanEvent[]>();
 
   /** The sizes of the deferral tables (unit-journal.ts). */
   journalSizes(): number[] {
@@ -169,6 +179,7 @@ export class DeferredModuleInitializers {
           const list = existing ?? [];
           list.push({
             loc,
+            stmt,
             lower: () => {
               const initFn = initUnits?.get(parsed.initName);
               const ctx = newFnCtx(false, null, null, VOID);
@@ -314,6 +325,7 @@ export class DeferredModuleInitializers {
     const initializers = this.pending.get(key) ?? [];
     initializers.push({
       loc: block.loc,
+      stmt: statement,
       lower: () => {
         const previousClass = lowerer.currentClass;
         lowerer.currentClass = null;
@@ -409,6 +421,15 @@ export class DeferredModuleInitializers {
     functions.forEach((fn, index) => {
       for (const block of scans[index]!.placeholders) if (block.body.length === 0) add(block, [fn]);
     });
+    const demandedStmts: ts.Statement[] = [];
+    for (const id of demanded) {
+      const initialize = this.pending.get(id);
+      if (initialize === undefined) continue;
+      for (const item of initialize) {
+        demandedStmts.push(item.stmt);
+      }
+    }
+    if (demandedStmts.length > 0) lowerer.checker.prefetchRoots(demandedStmts);
     for (const id of demanded) {
       const initialize = this.pending.get(id)!;
       this.pending.delete(id);
@@ -494,6 +515,158 @@ export class DeferredModuleInitializers {
     return demanded;
   }
 
+  private syncIndirectRevisions(shapesRevision: number, unionsRevision: number): void {
+    if (this.indirectShapesRev === shapesRevision && this.indirectUnionsRev === unionsRevision) {
+      return;
+    }
+    this.indirectShapesRev = shapesRevision;
+    this.indirectUnionsRev = unionsRevision;
+    this.resolvedShapeClasses.clear();
+    this.resolvedUnionClasses.clear();
+  }
+
+  private resolveShapeClasses(
+    lowerer: Lowerer,
+    shapeId: string,
+    shapesRevision: number,
+    unionsRevision: number,
+  ): readonly ClassScanEvent[] {
+    this.syncIndirectRevisions(shapesRevision, unionsRevision);
+    const cached = this.resolvedShapeClasses.get(shapeId);
+    if (cached !== undefined) return cached;
+    const events: ClassScanEvent[] = [];
+    const seen = new Set<IrType>();
+    const classes = new Set<string>();
+    const visit = (type: IrType): void => {
+      if (seen.has(type)) return;
+      seen.add(type);
+      if (type.kind === "object" || type.kind === "classval") {
+        const key = `${type.kind}:${type.className}`;
+        if (!classes.has(key)) {
+          classes.add(key);
+          events.push({ kind: type.kind, className: type.className });
+        }
+      } else if (type.kind === "array") {
+        visit(type.elem);
+      } else if (type.kind === "union") {
+        const arms = lowerer.unions.get(type.unionId)?.arms;
+        if (arms !== undefined) {
+          for (const arm of arms) visit(arm);
+        }
+      } else if (type.kind === "record") {
+        const shape = lowerer.shapes.get(type.shapeId);
+        if (shape !== undefined) {
+          for (const field of shape.fields) visit(field.type);
+          if (shape.indexValue !== undefined) visit(shape.indexValue);
+        }
+      } else if (type.kind === "func") {
+        for (const param of type.params) visit(param);
+        visit(type.ret);
+      } else if (type.kind === "promise") {
+        visit(type.inner);
+      }
+    };
+    const rootShape = lowerer.shapes.get(shapeId);
+    if (rootShape !== undefined) {
+      for (const field of rootShape.fields) visit(field.type);
+      if (rootShape.indexValue !== undefined) visit(rootShape.indexValue);
+    }
+    const result = events.length === 0 ? EMPTY_CLASS_EVENTS : events;
+    this.resolvedShapeClasses.set(shapeId, result);
+    return result;
+  }
+
+  private resolveUnionClasses(
+    lowerer: Lowerer,
+    unionId: string,
+    shapesRevision: number,
+    unionsRevision: number,
+  ): readonly ClassScanEvent[] {
+    this.syncIndirectRevisions(shapesRevision, unionsRevision);
+    const cached = this.resolvedUnionClasses.get(unionId);
+    if (cached !== undefined) return cached;
+    const events: ClassScanEvent[] = [];
+    const seen = new Set<IrType>();
+    const classes = new Set<string>();
+    const visit = (type: IrType): void => {
+      if (seen.has(type)) return;
+      seen.add(type);
+      if (type.kind === "object" || type.kind === "classval") {
+        const key = `${type.kind}:${type.className}`;
+        if (!classes.has(key)) {
+          classes.add(key);
+          events.push({ kind: type.kind, className: type.className });
+        }
+      } else if (type.kind === "array") {
+        visit(type.elem);
+      } else if (type.kind === "union") {
+        const arms = lowerer.unions.get(type.unionId)?.arms;
+        if (arms !== undefined) {
+          for (const arm of arms) visit(arm);
+        }
+      } else if (type.kind === "record") {
+        const shape = lowerer.shapes.get(type.shapeId);
+        if (shape !== undefined) {
+          for (const field of shape.fields) visit(field.type);
+          if (shape.indexValue !== undefined) visit(shape.indexValue);
+        }
+      } else if (type.kind === "func") {
+        for (const param of type.params) visit(param);
+        visit(type.ret);
+      } else if (type.kind === "promise") {
+        visit(type.inner);
+      }
+    };
+    const rootArms = lowerer.unions.get(unionId)?.arms;
+    if (rootArms !== undefined) {
+      for (const arm of rootArms) visit(arm);
+    }
+    const result = events.length === 0 ? EMPTY_CLASS_EVENTS : events;
+    this.resolvedUnionClasses.set(unionId, result);
+    return result;
+  }
+
+  private expandRawEvents(
+    lowerer: Lowerer,
+    raw: readonly ResidentScanEvent[],
+    shapesRevision: number,
+    unionsRevision: number,
+  ): ScanEvent[] {
+    const out: ScanEvent[] = [];
+    const classes = new Set<string>();
+    const emitClass = (ev: ClassScanEvent): void => {
+      const key = `${ev.kind}:${ev.className}`;
+      if (!classes.has(key)) {
+        classes.add(key);
+        out.push(ev);
+      }
+    };
+    for (const ev of raw) {
+      if (ev.kind === "read" || ev.kind === "call") {
+        out.push(ev);
+      } else if (ev.kind === "object" || ev.kind === "classval") {
+        emitClass(ev);
+      } else if (ev.kind === "shape") {
+        const resolved = this.resolveShapeClasses(
+          lowerer,
+          ev.shapeId,
+          shapesRevision,
+          unionsRevision,
+        );
+        for (const item of resolved) emitClass(item);
+      } else if (ev.kind === "union") {
+        const resolved = this.resolveUnionClasses(
+          lowerer,
+          ev.unionId,
+          shapesRevision,
+          unionsRevision,
+        );
+        for (const item of resolved) emitClass(item);
+      }
+    }
+    return out;
+  }
+
   /** What `fn` references that can demand an initializer, in the order a
    * walk of it meets them. A function's scan is reused while its statement
    * list is the same array with the same length and boundary statements,
@@ -527,52 +700,109 @@ export class DeferredModuleInitializers {
     if (digest !== null) {
       const res = residentDeferredScans.get(digest);
       if (res !== undefined && (bindingsOnly || res.includesClasses)) {
+        const hasIndirect =
+          res.indirectShapeIds.length > 0 || res.indirectUnionIds.length > 0;
+        let signature = res.signature;
+        let body = res.body;
+        if (!bindingsOnly && hasIndirect) {
+          let anyResolved = false;
+          for (const shapeId of res.indirectShapeIds) {
+            if (
+              this.resolveShapeClasses(lowerer, shapeId, shapesRevision, unionsRevision).length > 0
+            ) {
+              anyResolved = true;
+              break;
+            }
+          }
+          if (!anyResolved) {
+            for (const unionId of res.indirectUnionIds) {
+              if (
+                this.resolveUnionClasses(lowerer, unionId, shapesRevision, unionsRevision).length >
+                0
+              ) {
+                anyResolved = true;
+                break;
+              }
+            }
+          }
+          if (anyResolved) {
+            if (res.rawSignature !== null) {
+              signature = this.expandRawEvents(
+                lowerer,
+                res.rawSignature,
+                shapesRevision,
+                unionsRevision,
+              );
+            }
+            if (res.rawBody !== null) {
+              body = this.expandRawEvents(lowerer, res.rawBody, shapesRevision, unionsRevision);
+            }
+          }
+        }
         const reused: FunctionScan = {
           statements: fn.body,
           length: fn.body.length,
           first: fn.body[0],
           last: fn.body[fn.body.length - 1],
           includesClasses: res.includesClasses,
-          hasIndirectTypes: false,
+          hasIndirectTypes: hasIndirect,
           shapesRevision,
           unionsRevision,
-          signature: res.signature,
-          body: res.body,
+          signature,
+          body,
           placeholders: EMPTY_PLACEHOLDERS,
         };
         this.scans.set(fn, reused);
         return reused;
       }
     }
-    const scan = scanFunction(lowerer, fn, bindingsOnly, shapesRevision, unionsRevision);
+    const captureTemplate = digest !== null;
+    const scanned = scanFunctionWithTemplate(
+      lowerer,
+      fn,
+      bindingsOnly,
+      shapesRevision,
+      unionsRevision,
+      captureTemplate,
+    );
+    const scan = scanned.scan;
     this.scans.set(fn, scan);
-    if (digest !== null && scan.placeholders.length === 0 && !scan.hasIndirectTypes) {
+    if (digest !== null && scan.placeholders.length === 0 && scanned.template !== null) {
       const existing = residentDeferredScans.get(digest);
       if (existing === undefined || (scan.includesClasses && !existing.includesClasses)) {
         if (existing === undefined && residentDeferredScans.size >= RESIDENT_DEFERRED_SCANS_MAX) {
           const oldest = residentDeferredScans.keys().next();
           if (!oldest.done) residentDeferredScans.delete(oldest.value);
         }
-        residentDeferredScans.set(digest, {
-          includesClasses: scan.includesClasses,
-          signature: scan.signature,
-          body: scan.body,
-        });
+        residentDeferredScans.set(digest, scanned.template);
       }
     }
     return scan;
   }
 }
 
+type ClassScanEvent = { readonly kind: "object" | "classval"; readonly className: string };
+
+type ResidentScanEvent =
+  | ScanEvent
+  | { readonly kind: "shape"; readonly shapeId: string }
+  | { readonly kind: "union"; readonly unionId: string };
+
 interface ResidentDeferredScan {
   readonly includesClasses: boolean;
   readonly signature: readonly ScanEvent[];
   readonly body: readonly ScanEvent[];
+  readonly rawSignature: readonly ResidentScanEvent[] | null;
+  readonly rawBody: readonly ResidentScanEvent[] | null;
+  readonly indirectShapeIds: readonly string[];
+  readonly indirectUnionIds: readonly string[];
 }
 
-const RESIDENT_DEFERRED_SCANS_MAX = 16384;
+const RESIDENT_DEFERRED_SCANS_MAX = 65536;
 const residentDeferredScans = new Map<string, ResidentDeferredScan>();
 const EMPTY_PLACEHOLDERS: PlaceholderBlock[] = [];
+const EMPTY_CLASS_EVENTS: readonly ClassScanEvent[] = [];
+const EMPTY_STR_IDS: readonly string[] = [];
 
 type PlaceholderBlock = Extract<IrStmt, { kind: "block" }>;
 
@@ -624,11 +854,36 @@ function scanFunction(
   shapesRevision = 0,
   unionsRevision = 0,
 ): FunctionScan {
+  return scanFunctionWithTemplate(lowerer, fn, bindingsOnly, shapesRevision, unionsRevision, false)
+    .scan;
+}
+
+interface RawTypeCapture {
+  readonly direct: ScanEvent[];
+  readonly raw: ResidentScanEvent[];
+  readonly indirectShapes: Set<string>;
+  readonly indirectUnions: Set<string>;
+}
+
+function scanFunctionWithTemplate(
+  lowerer: Lowerer,
+  fn: IrFunction,
+  bindingsOnly: boolean,
+  shapesRevision: number,
+  unionsRevision: number,
+  captureTemplate: boolean,
+): { readonly scan: FunctionScan; readonly template: ResidentDeferredScan | null } {
   const signature: ScanEvent[] = [];
   let hasIndirectTypes = false;
+  const indirectShapes = captureTemplate && !bindingsOnly ? new Set<string>() : null;
+  const indirectUnions = captureTemplate && !bindingsOnly ? new Set<string>() : null;
+  const sigCapture: RawTypeCapture | null =
+    indirectShapes !== null && indirectUnions !== null
+      ? { direct: [], raw: [], indirectShapes, indirectUnions }
+      : null;
   if (!bindingsOnly) {
     const sigState = { hasIndirectTypes: false };
-    const typeEvents = typeScanner(lowerer, signature, sigState);
+    const typeEvents = typeScanner(lowerer, signature, sigState, sigCapture);
     for (const param of fn.params) typeEvents(param.type);
     typeEvents(fn.returnType);
     if (sigState.hasIndirectTypes) hasIndirectTypes = true;
@@ -639,14 +894,19 @@ function scanFunction(
   if (fn.captures !== undefined) {
     for (let i = 0; i < fn.captures.length; i++) ownLocals.add(fn.captures[i]!.localId);
   }
+  const bodyCapture: RawTypeCapture | null =
+    indirectShapes !== null && indirectUnions !== null
+      ? { direct: [], raw: [], indirectShapes, indirectUnions }
+      : null;
   const { body, placeholders, hasIndirectTypes: bodyIndirect } = scanStatements(
     fn.body,
     lowerer,
     ownLocals,
     bindingsOnly,
+    bodyCapture,
   );
   if (bodyIndirect) hasIndirectTypes = true;
-  return {
+  const scan: FunctionScan = {
     statements: fn.body,
     length: fn.body.length,
     first: fn.body[0],
@@ -659,6 +919,52 @@ function scanFunction(
     body,
     placeholders,
   };
+  if (!captureTemplate || placeholders.length > 0) {
+    return { scan, template: null };
+  }
+  if (
+    bindingsOnly ||
+    indirectShapes === null ||
+    indirectUnions === null ||
+    (indirectShapes.size === 0 && indirectUnions.size === 0)
+  ) {
+    return {
+      scan,
+      template: {
+        includesClasses: !bindingsOnly,
+        signature,
+        body,
+        rawSignature: null,
+        rawBody: null,
+        indirectShapeIds: EMPTY_STR_IDS,
+        indirectUnionIds: EMPTY_STR_IDS,
+      },
+    };
+  }
+  let indirectShapeIds: readonly string[] = EMPTY_STR_IDS;
+  if (indirectShapes.size > 0) {
+    const out: string[] = [];
+    for (const id of indirectShapes) out.push(id);
+    indirectShapeIds = out;
+  }
+  let indirectUnionIds: readonly string[] = EMPTY_STR_IDS;
+  if (indirectUnions.size > 0) {
+    const out: string[] = [];
+    for (const id of indirectUnions) out.push(id);
+    indirectUnionIds = out;
+  }
+  return {
+    scan,
+    template: {
+      includesClasses: true,
+      signature: sigCapture !== null ? sigCapture.direct : signature,
+      body: bodyCapture !== null ? bodyCapture.direct : body,
+      rawSignature: sigCapture !== null && sigCapture.raw.length > 0 ? sigCapture.raw : null,
+      rawBody: bodyCapture !== null && bodyCapture.raw.length > 0 ? bodyCapture.raw : null,
+      indirectShapeIds,
+      indirectUnionIds,
+    },
+  };
 }
 
 /** Records, once each, the classes the types it is given reach. */
@@ -666,10 +972,15 @@ function typeScanner(
   lowerer: Lowerer,
   events: ScanEvent[],
   state?: { hasIndirectTypes: boolean },
+  capture?: RawTypeCapture | null,
 ): (type: IrType) => void {
   const seen = new Set<IrType>();
   const classes = new Set<string>();
-  const visit = (type: IrType): void => {
+  const seenTop = capture != null ? new Set<IrType>() : null;
+  const directClasses = capture != null ? new Set<string>() : null;
+  const rawSeenShapes = capture != null ? new Set<string>() : null;
+  const rawSeenUnions = capture != null ? new Set<string>() : null;
+  const visitFull = (type: IrType): void => {
     if (seen.has(type)) return;
     seen.add(type);
     if (type.kind === "object" || type.kind === "classval") {
@@ -678,21 +989,67 @@ function typeScanner(
         classes.add(key);
         events.push({ kind: type.kind, className: type.className });
       }
-    } else if (type.kind === "array") visit(type.elem);
+    } else if (type.kind === "array") visitFull(type.elem);
     else if (type.kind === "union") {
       if (state !== undefined) state.hasIndirectTypes = true;
-      lowerer.unions.get(type.unionId)?.arms.forEach(visit);
+      lowerer.unions.get(type.unionId)?.arms.forEach(visitFull);
     } else if (type.kind === "record") {
       if (state !== undefined) state.hasIndirectTypes = true;
       const shape = lowerer.shapes.get(type.shapeId);
-      shape?.fields.forEach((field) => visit(field.type));
-      if (shape?.indexValue) visit(shape.indexValue);
+      shape?.fields.forEach((field) => visitFull(field.type));
+      if (shape?.indexValue) visitFull(shape.indexValue);
     } else if (type.kind === "func") {
-      type.params.forEach(visit);
-      visit(type.ret);
-    } else if (type.kind === "promise") visit(type.inner);
+      type.params.forEach(visitFull);
+      visitFull(type.ret);
+    } else if (type.kind === "promise") visitFull(type.inner);
   };
-  return visit;
+  if (
+    capture == null ||
+    seenTop === null ||
+    directClasses === null ||
+    rawSeenShapes === null ||
+    rawSeenUnions === null
+  ) {
+    return visitFull;
+  }
+  const visitTop = (type: IrType): void => {
+    if (seenTop.has(type)) return;
+    seenTop.add(type);
+    if (type.kind === "object" || type.kind === "classval") {
+      const key = `${type.kind}:${type.className}`;
+      if (!directClasses.has(key)) {
+        directClasses.add(key);
+        const ev: ClassScanEvent = { kind: type.kind, className: type.className };
+        capture.direct.push(ev);
+        capture.raw.push(ev);
+      }
+      visitFull(type);
+    } else if (type.kind === "array") {
+      visitTop(type.elem);
+    } else if (type.kind === "union") {
+      if (state !== undefined) state.hasIndirectTypes = true;
+      if (!rawSeenUnions.has(type.unionId)) {
+        rawSeenUnions.add(type.unionId);
+        capture.indirectUnions.add(type.unionId);
+        capture.raw.push({ kind: "union", unionId: type.unionId });
+      }
+      visitFull(type);
+    } else if (type.kind === "record") {
+      if (state !== undefined) state.hasIndirectTypes = true;
+      if (!rawSeenShapes.has(type.shapeId)) {
+        rawSeenShapes.add(type.shapeId);
+        capture.indirectShapes.add(type.shapeId);
+        capture.raw.push({ kind: "shape", shapeId: type.shapeId });
+      }
+      visitFull(type);
+    } else if (type.kind === "func") {
+      for (const param of type.params) visitTop(param);
+      visitTop(type.ret);
+    } else if (type.kind === "promise") {
+      visitTop(type.inner);
+    }
+  };
+  return visitTop;
 }
 
 /** The references and placeholders of a statement list. Without a lowerer
@@ -702,17 +1059,24 @@ function scanStatements(
   lowerer?: Lowerer,
   ownLocals?: ReadonlySet<string>,
   bindingsOnly = false,
+  capture?: RawTypeCapture | null,
 ): { body: ScanEvent[]; placeholders: PlaceholderBlock[]; hasIndirectTypes: boolean } {
   const body: ScanEvent[] = [];
   const placeholders: PlaceholderBlock[] = [];
   const typeState = { hasIndirectTypes: false };
-  const typeEvents = lowerer && !bindingsOnly ? typeScanner(lowerer, body, typeState) : null;
+  const typeEvents =
+    lowerer && !bindingsOnly ? typeScanner(lowerer, body, typeState, capture) : null;
   const trackReads = lowerer !== undefined && ownLocals !== undefined;
   const reads = new Set<string>();
   const observe = (id: string): void => {
     if (ownLocals !== undefined && !ownLocals.has(id) && !reads.has(id)) {
       reads.add(id);
-      body.push({ kind: "read", id });
+      const ev: ScanEvent = { kind: "read", id };
+      body.push(ev);
+      if (capture != null) {
+        capture.direct.push(ev);
+        capture.raw.push(ev);
+      }
     }
   };
   everyStmtList(statements, {
@@ -730,8 +1094,14 @@ function scanStatements(
         !bindingsOnly &&
         expr.kind === "call" &&
         CLASS_HELPER_PREFIXES.some((prefix) => expr.callee.startsWith(prefix))
-      )
-        body.push({ kind: "call", callee: expr.callee });
+      ) {
+        const ev: ScanEvent = { kind: "call", callee: expr.callee };
+        body.push(ev);
+        if (capture != null) {
+          capture.direct.push(ev);
+          capture.raw.push(ev);
+        }
+      }
       return true;
     },
   });

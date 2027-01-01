@@ -441,7 +441,7 @@ export function programPatchesHrtime(lowerer: Lowerer): boolean {
     ts.forEachChild(node, walk);
   };
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
-    if (sf.isDeclarationFile) continue;
+    if (sf.isDeclarationFile || !ts.sourceTextIncludes(sf, "hrtime")) continue;
     walk(sf);
     if (found) break;
   }

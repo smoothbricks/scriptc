@@ -567,15 +567,17 @@ function dynamicProgramImportsOf(ctx: SpecifierBoundContext, sf: ts.SourceFile):
     if (!ts.isStringLiteralLike(specifier)) continue;
     add(dynamicImportProgramTargetOf(ctx.program, sf, specifier.text));
   }
-  for (const call of moduleSourceCandidates(ctx.program, sf).calls) {
-    if (call.expression.kind !== ts.SyntaxKind.ImportKeyword) continue;
-    const arg = call.arguments.nodes[0];
-    if (arg === undefined || ts.isStringLiteralLike(arg)) continue;
-    const bound = boundSpecifier(ctx, arg as ts.Expression);
-    if (bound.kind !== "set") continue;
-    for (const value of bound.values) {
-      if (!isPathSpecifier(value)) continue;
-      add(orderableDynamicTarget(ctx.program, boundedProgramTargetOf(ctx.program, sf, value)));
+  if (ts.sourceTextIncludes(sf, "import(")) {
+    for (const call of moduleSourceCandidates(ctx.program, sf).calls) {
+      if (call.expression.kind !== ts.SyntaxKind.ImportKeyword) continue;
+      const arg = call.arguments.nodes[0];
+      if (arg === undefined || ts.isStringLiteralLike(arg)) continue;
+      const bound = boundSpecifier(ctx, arg as ts.Expression);
+      if (bound.kind !== "set") continue;
+      for (const value of bound.values) {
+        if (!isPathSpecifier(value)) continue;
+        add(orderableDynamicTarget(ctx.program, boundedProgramTargetOf(ctx.program, sf, value)));
+      }
     }
   }
   return out;
@@ -6329,6 +6331,7 @@ function importRetryModules(lowerer: Lowerer): ReadonlySet<ts.SourceFile> {
   };
   const ctx = lowerer.specifierBoundContext();
   for (const sf of lowerer.moduleOrder) {
+    if (!ts.sourceTextIncludes(sf, "import(")) continue;
     for (const dep of dynamicProgramImportsOf(ctx, sf)) visit(dep);
   }
   lowerer.importRetryModules = out;

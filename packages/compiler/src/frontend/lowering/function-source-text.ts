@@ -96,7 +96,7 @@ export function noteFunctionSourceNode(lowerer: Lowerer, fn: IrFunction, node: t
   });
 }
 
-const RESIDENT_ERASED_TEXT_MAX = 8192;
+const RESIDENT_ERASED_TEXT_MAX = 32768;
 const residentErasedFunctionText = new Map<string, string>();
 
 /** Gives every function this module boxes into a checked value its source

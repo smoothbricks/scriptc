@@ -226,6 +226,13 @@ export interface JournalTable {
    * the digest of already-existing keys, so cached non-null digests remain
    * valid across `apply` without wiping the table's digest cache. */
   readonly appendOnlyDigest?: boolean;
+  /** Optional hook that returns extra idempotent entries required for
+   * out-of-order replay of `events` (for example, generic class instantiations
+   * demanded via `classDemand` that an earlier unit already created). */
+  readonly supplement?: (
+    events: readonly JournalEvent[],
+    existing: readonly string[] | undefined,
+  ) => string[] | null;
 }
 
 /** The content of a table's entries at one point (JournalTable.contents). */
@@ -420,6 +427,7 @@ export interface WaveHost {
     record: UnitRecord,
     before: readonly number[],
     tables: readonly JournalTable[],
+    digestCache?: DigestCache,
   ) => string[];
   /** Keeps a unit's function from its record and makes the record's events
    * again, under the unit's generic demand owner and declared-order
@@ -581,6 +589,7 @@ interface TableIndex {
   readonly byName: ReadonlyMap<string, JournalTable>;
   readonly indexByName: ReadonlyMap<string, number>;
   readonly withAttach: readonly JournalTable[];
+  readonly withSupplement: readonly JournalTable[];
   readonly withDigest: readonly {
     readonly index: number;
     readonly table: JournalTable;
@@ -603,6 +612,7 @@ function tableIndexOf(tables: readonly JournalTable[]): TableIndex {
   const byName = new Map<string, JournalTable>();
   const indexByName = new Map<string, number>();
   const withAttach: JournalTable[] = [];
+  const withSupplement: JournalTable[] = [];
   const withDigest: {
     readonly index: number;
     readonly table: JournalTable;
@@ -614,6 +624,7 @@ function tableIndexOf(tables: readonly JournalTable[]): TableIndex {
     byName.set(table.name, table);
     indexByName.set(table.name, i);
     if (table.attach !== undefined) withAttach.push(table);
+    if (table.supplement !== undefined) withSupplement.push(table);
     if (table.digest !== undefined) {
       const keyFilter =
         table.name === "shapes"
@@ -627,7 +638,7 @@ function tableIndexOf(tables: readonly JournalTable[]): TableIndex {
     }
     if (table.contents !== undefined) withContents.push(i);
   }
-  cached = { byName, indexByName, withAttach, withDigest, withContents };
+  cached = { byName, indexByName, withAttach, withSupplement, withDigest, withContents };
   tableIndexCache.set(tables, cached);
   return cached;
 }
@@ -710,14 +721,46 @@ export function recordUnit(
   const encoded = fn === null ? null : encodeRecordFunction(fn);
   if (fn !== null && encoded === null) reasons.push("encoding");
   const added: Record<string, readonly string[]> = {};
-  if (reasons.length === 0)
-    for (let g = 0; g < grown.length; g++) {
-      const index = grown[g]!;
-      const table = tables[index]!;
-      const entries = table.entries!(before[index]!);
-      if (entries === null) reasons.push(`${table.name}:encoding`);
-      else added[table.name] = entries;
+  const supplementedExtras: string[] = [];
+  if (reasons.length === 0) {
+    const grownSet = tableIdx.withSupplement.length > 0 ? new Set<number>(grown) : null;
+    if (grownSet === null) {
+      for (const index of grown) {
+        const table = tables[index];
+        const beforeSize = before[index];
+        if (table === undefined || beforeSize === undefined || table.entries === undefined)
+          continue;
+        const entries = table.entries(beforeSize);
+        if (entries === null) reasons.push(`${table.name}:encoding`);
+        else added[table.name] = entries;
+      }
+    } else {
+      for (let index = 0; index < tableCount; index++) {
+        const table = tables[index];
+        if (table === undefined) continue;
+        let base: string[] | undefined;
+        if (grownSet.has(index)) {
+          const beforeSize = before[index];
+          if (beforeSize !== undefined && table.entries !== undefined) {
+            const entries = table.entries(beforeSize);
+            if (entries === null) {
+              reasons.push(`${table.name}:encoding`);
+              continue;
+            }
+            base = entries;
+          }
+        }
+        if (table.supplement !== undefined) {
+          const extra = table.supplement(events, base);
+          if (extra !== null && extra.length > 0) {
+            base = base === undefined ? extra : [...base, ...extra];
+            for (const entry of extra) supplementedExtras.push(entry);
+          }
+        }
+        if (base !== undefined) added[table.name] = base;
+      }
     }
+  }
   // A unit uses the entries its IR and new entries name: it reads them, and
   // a unit that changes one in place changes one it names.
   const texts: string[] = [];
@@ -742,6 +785,7 @@ export function recordUnit(
     const entries = added[table.name] ?? table.entries!(before[index]!);
     if (entries !== null) for (const entry of entries) texts.push(entry);
   }
+  for (const extraText of supplementedExtras) texts.push(extraText);
   // A unit names every entry it writes: the ones its function shows, and the
   // ones it changed in place (UnitEvents.touch), which a function cannot.
   const names = quotedStrings(texts);
@@ -984,6 +1028,39 @@ export class HeldTables {
  * same content. Applying adds its entries, keeps its function (`stored`'s,
  * when the store keeps it apart from the record) and makes its events
  * again. */
+/** Updates `digestCache` after `table.apply(entries)` without wiping unrelated
+ * table buckets. */
+export function updateDigestCacheForAppliedEntries(
+  digestCache: DigestCache | undefined,
+  table: JournalTable,
+  entries: readonly string[],
+): void {
+  if (digestCache === undefined) return;
+  const bucket = digestCache.get(table);
+  if (bucket === undefined) return;
+  if (table.name === "shapes") {
+    let invalidateAll = false;
+    for (const entry of entries) {
+      const mutatedId = extractShapeMutatedId(entry);
+      if (mutatedId === undefined) {
+        invalidateAll = true;
+        break;
+      }
+      if (mutatedId !== null) bucket.entries.delete(mutatedId);
+    }
+    if (invalidateAll) digestCache.delete(table);
+    else bucket.size = table.size();
+  } else if (
+    table.appendOnlyDigest === true ||
+    table.name === "unions" ||
+    table.name === "recordLinks"
+  ) {
+    bucket.size = table.size();
+  } else {
+    digestCache.delete(table);
+  }
+}
+
 export function applyRecord(
   host: WaveHost,
   record: UnitRecord,
@@ -1002,36 +1079,17 @@ export function applyRecord(
     const table = idx.byName.get(name);
     if (table === undefined || table.apply === undefined) continue;
     table.apply(entries);
-    if (digestCache !== undefined) {
-      const bucket = digestCache.get(table);
-      if (bucket !== undefined) {
-        if (table.name === "shapes") {
-          let invalidateAll = false;
-          for (let i = 0; i < entries.length; i++) {
-            const mutatedId = extractShapeMutatedId(entries[i]!);
-            if (mutatedId === undefined) {
-              invalidateAll = true;
-              break;
-            }
-            if (mutatedId !== null) bucket.entries.delete(mutatedId);
-          }
-          if (invalidateAll) digestCache.delete(table);
-          else bucket.size = table.size();
-        } else if (
-          table.appendOnlyDigest === true ||
-          table.name === "unions" ||
-          table.name === "recordLinks"
-        ) {
-          bucket.size = table.size();
-        } else {
-          digestCache.delete(table);
-        }
-      }
-    }
+    updateDigestCacheForAppliedEntries(digestCache, table, entries);
   }
   if (runTransactions && before !== null) {
-    if (digestCache !== undefined) digestCache.clear();
-    const txReasons = host.applyTransactions!(record, before, host.tables);
+    let txTracked: { readonly table: JournalTable; readonly size: number }[] | null = null;
+    if (digestCache !== undefined && digestCache.size > 0) {
+      txTracked = [];
+      for (const table of digestCache.keys()) {
+        txTracked.push({ table, size: table.size() });
+      }
+    }
+    const txReasons = host.applyTransactions!(record, before, host.tables, digestCache);
     if (txReasons.length > 0) {
       for (let i = host.tables.length - 1; i >= 0; i--) {
         const table = host.tables[i]!;
@@ -1039,7 +1097,25 @@ export function applyRecord(
           table.truncate(before[i]!);
         }
       }
+      if (digestCache !== undefined) digestCache.clear();
       return txReasons;
+    }
+    if (txTracked !== null && digestCache !== undefined) {
+      for (const tracked of txTracked) {
+        const nowSize = tracked.table.size();
+        if (nowSize === tracked.size) continue;
+        const bucket = digestCache.get(tracked.table);
+        if (bucket === undefined || bucket.size === nowSize) continue;
+        if (
+          tracked.table.appendOnlyDigest === true ||
+          tracked.table.name === "unions" ||
+          tracked.table.name === "recordLinks"
+        ) {
+          bucket.size = nowSize;
+        } else {
+          digestCache.delete(tracked.table);
+        }
+      }
     }
   }
   const fn = record.poisoned
@@ -1070,7 +1146,14 @@ export function pendingEntries(
     const entries = record.tables[name]!;
     const table = idx.byName.get(name);
     if (table === undefined) continue;
-    const pending = entries.filter((entry) => table.holds?.(entry) !== true);
+    const supplemented =
+      table.supplement !== undefined
+        ? new Set<string>(table.supplement(record.events, undefined) ?? [])
+        : null;
+    const pending = entries.filter(
+      (entry) =>
+        table.holds?.(entry) !== true || (supplemented !== null && supplemented.has(entry)),
+    );
     if (pending.length > 0) out[name] = pending;
   }
   return out;
