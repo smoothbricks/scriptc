@@ -380,11 +380,66 @@ class Search {
     return null;
   }
 
-  /** The program's TypeScript sources that spell `name`. */
-  private filesNaming(name: string): ts.SourceFile[] {
-    return this.lowerer.program
-      .getImplementationSourceFiles()
-      .filter((file) => !isJsSourceFile(file) && file.text.includes(name));
+  /** The program's TypeScript sources that spell `name`, cached per name
+   * across empty-array searches using the AST file's cached `sourceTextIncludes`. */
+  private filesNaming(name: string): readonly ts.SourceFile[] {
+    const places = this.lowerer.emptyArrayPlaces;
+    const cached = places.filesByName.get(name);
+    if (cached !== undefined) return cached;
+    let tsFiles = places.tsFiles;
+    if (tsFiles === null) {
+      tsFiles = this.lowerer.program
+        .getImplementationSourceFiles()
+        .filter((file) => !isJsSourceFile(file));
+      places.tsFiles = tsFiles;
+    }
+    const matched: ts.SourceFile[] = [];
+    for (let i = 0; i < tsFiles.length; i++) {
+      const file = tsFiles[i]!;
+      if (ts.sourceTextIncludes(file, name)) matched.push(file);
+    }
+    places.filesByName.set(name, matched);
+    return matched;
+  }
+
+  /** Exported symbols of `home` (including aliased targets), or null when
+   * `home` is not a module or its export surface cannot be closed statically. */
+  private exportedSymbolsOf(home: ts.SourceFile): ReadonlySet<ts.Symbol> | null {
+    const places = this.lowerer.emptyArrayPlaces;
+    const cached = places.exportedSymbols.get(home);
+    if (cached !== undefined) return cached;
+    const { checker } = this;
+    const modSym = panicSafe(() => checker.getSymbolAtLocation(home), undefined);
+    if (modSym === undefined) {
+      places.exportedSymbols.set(home, null);
+      return null;
+    }
+    const exports = panicSafe(() => checker.getExportsOfModule(modSym), null);
+    if (exports === null) {
+      places.exportedSymbols.set(home, null);
+      return null;
+    }
+    const set = new Set<ts.Symbol>();
+    for (let i = 0; i < exports.length; i++) {
+      const exp = exports[i]!;
+      set.add(exp);
+      if ((exp.flags & ts.SymbolFlags.Alias) !== 0) {
+        const aliased = panicSafe(() => checker.getAliasedSymbol(exp), undefined);
+        if (aliased !== undefined) set.add(aliased);
+      }
+      const decl = exp.valueDeclaration;
+      if (decl !== undefined && ts.isExportAssignment(decl)) {
+        if (ts.isIdentifier(decl.expression)) {
+          const target = panicSafe(() => checker.getSymbolAtLocation(decl.expression), undefined);
+          if (target !== undefined) set.add(target);
+        } else {
+          places.exportedSymbols.set(home, null);
+          return null;
+        }
+      }
+    }
+    places.exportedSymbols.set(home, set);
+    return set;
   }
 
   /** Every expression that reads the binding declared by `name`: in its own
@@ -408,6 +463,8 @@ class Search {
     while (scope !== undefined && !ts.isFunctionLike(scope) && !ts.isSourceFile(scope))
       scope = scope.parent;
     if (scope === undefined || !ts.isSourceFile(scope)) return out;
+    const exported = this.exportedSymbolsOf(home);
+    if (exported !== null && !exported.has(symbol)) return out;
     for (const file of this.filesNaming(name.text)) {
       if (file === home) continue;
       for (const id of identifiersNamed(this.lowerer, file, name.text)) {

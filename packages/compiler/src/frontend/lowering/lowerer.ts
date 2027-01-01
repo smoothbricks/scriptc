@@ -6696,6 +6696,9 @@ export class Lowerer {
     decided: new Map<EmptyArrayOrigin, IrType | null>(),
     active: new Set<EmptyArrayOrigin>(),
     reentered: new Set<EmptyArrayOrigin>(),
+    tsFiles: null as readonly ts.SourceFile[] | null,
+    filesByName: new Map<string, readonly ts.SourceFile[]>(),
+    exportedSymbols: new Map<ts.SourceFile, ReadonlySet<ts.Symbol> | null>(),
   };
   /** STORED numeric value iterators: `const it = numbers.values()` (and
    * the equivalent `[Symbol.iterator]()` spelling) over number[] or a
@@ -10372,6 +10375,9 @@ export class Lowerer {
     "emptyArrayPlaces.decided",
     "emptyArrayPlaces.active",
     "emptyArrayPlaces.reentered",
+    "emptyArrayPlaces.tsFiles",
+    "emptyArrayPlaces.filesByName",
+    "emptyArrayPlaces.exportedSymbols",
     "typeMemo",
     "sharedTypeMemo",
     "scopedTypeMemos",

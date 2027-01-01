@@ -7395,6 +7395,8 @@ export function seedCycleEarlyBindings(
   program.analysis.cycleEarlyBindings = { key, bindings };
 }
 
+const CYCLE_EARLY_REF_KINDS: ReadonlySet<ts.SyntaxKind> = new Set([ts.SyntaxKind.Identifier]);
+
 function computeCycleEarlyBindings7(
   program: ts.Program,
   entry: ts.SourceFile,
@@ -7542,18 +7544,31 @@ function computeCycleEarlyBindings7(
         }
       }
       const refs: ts.Identifier[] = [];
-      ts.walkPreorderNodes(sf, (node) => {
-        if (ts.isImportDeclaration(node)) return "skip";
-        if (ts.isIdentifier(node) && (names.has(node.text) || local.has(node.text)))
-          refs.push(node);
-        return undefined;
-      });
+      ts.walkPreorderNodes(
+        sf,
+        (node) => {
+          const id = node as ts.Identifier;
+          if (!names.has(id.text) && !local.has(id.text)) return undefined;
+          const parent = id.parent;
+          if (
+            parent !== undefined &&
+            (ts.isImportSpecifier(parent) ||
+              ts.isImportClause(parent) ||
+              ts.isNamespaceImport(parent) ||
+              ts.isExportSpecifier(parent) ||
+              parent.kind === ts.SyntaxKind.ImportAttribute)
+          )
+            return undefined;
+          if (inTypePosition7(id)) return undefined;
+          refs.push(id);
+          return undefined;
+        },
+        CYCLE_EARLY_REF_KINDS,
+      );
       if (refs.length === 0) continue;
       checker.prefetchSymbolNodesExact(refs);
       for (const ref of refs) {
         const parent = ref.parent;
-        if (parent !== undefined && ts.isExportSpecifier(parent)) continue;
-        if (inTypePosition7(ref)) continue;
         let symbol = checker.getSymbolAtLocation(ref);
         if (
           parent !== undefined &&
@@ -8832,8 +8847,7 @@ function registerWorkspaceEdges(load: LoadResult): void {
     };
     for (const sf of program.getImplementationSourceFiles()) {
       if (sf.isDeclarationFile || sf.fileName.endsWith(".json")) continue;
-      for (const specifier of moduleSourceSpecifiers(program, sf))
-        probe(sf.fileName, specifier);
+      for (const specifier of moduleSourceSpecifiers(program, sf)) probe(sf.fileName, specifier);
     }
   }
 }

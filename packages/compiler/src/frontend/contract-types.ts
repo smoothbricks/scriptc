@@ -361,22 +361,68 @@ export function isTransparentWrapperAlias(
   return isTransparentWrapperAliasInner(checker, ref, new Set(), 0);
 }
 
+function endsWithPathSegment(fileName: string, suffix: string): boolean {
+  if (!fileName.endsWith(suffix)) return false;
+  if (fileName.length === suffix.length) return true;
+  const prev = fileName.charCodeAt(fileName.length - suffix.length - 1);
+  return prev === 47 /* / */ || prev === 92; /* \ */
+}
+
 /** The module a declaration file is the entry of: the contract packages'
  * `index.d.ts`, in the workspace (`packages/<name>/index.d.ts`) or installed
  * (`node_modules/@scriptc/<name>/index.d.ts`). */
 function contractModuleOfFile(fileName: string): string | null {
   if (
-    /(?:^|[\\/])(?:@scriptc[\\/]types|packages[\\/]types)[\\/]index\.d\.ts$/.test(fileName) ||
-    /(?:^|[\\/])__scriptc_decl_boundary__\.d\.ts$/.test(fileName)
+    endsWithPathSegment(fileName, "@scriptc/types/index.d.ts") ||
+    endsWithPathSegment(fileName, "packages/types/index.d.ts") ||
+    endsWithPathSegment(fileName, "__scriptc_decl_boundary__.d.ts") ||
+    endsWithPathSegment(fileName, "@scriptc\\types\\index.d.ts") ||
+    endsWithPathSegment(fileName, "packages\\types\\index.d.ts")
   )
     return CONTRACT_TYPES_MODULE;
   if (
-    /(?:^|[\\/])(?:@scriptc[\\/]experimental|packages[\\/]experimental)[\\/]index\.d\.ts$/.test(
-      fileName,
-    )
+    endsWithPathSegment(fileName, "@scriptc/experimental/index.d.ts") ||
+    endsWithPathSegment(fileName, "packages/experimental/index.d.ts") ||
+    endsWithPathSegment(fileName, "@scriptc\\experimental\\index.d.ts") ||
+    endsWithPathSegment(fileName, "packages\\experimental\\index.d.ts")
   )
     return EXPERIMENTAL_MODULE;
+  if (fileName.includes("\\") && fileName.includes("/")) {
+    const norm = fileName.replaceAll("\\", "/");
+    if (
+      endsWithPathSegment(norm, "@scriptc/types/index.d.ts") ||
+      endsWithPathSegment(norm, "packages/types/index.d.ts") ||
+      endsWithPathSegment(norm, "__scriptc_decl_boundary__.d.ts")
+    )
+      return CONTRACT_TYPES_MODULE;
+    if (
+      endsWithPathSegment(norm, "@scriptc/experimental/index.d.ts") ||
+      endsWithPathSegment(norm, "packages/experimental/index.d.ts")
+    )
+      return EXPERIMENTAL_MODULE;
+  }
   return null;
+}
+
+interface ContractMarkerCache {
+  readonly unqualified: Map<ts.Symbol, MarkerResolution | null>;
+  readonly qualified: Map<ts.Symbol, Map<string, MarkerResolution | null>>;
+  readonly aliasValueContract: Map<ts.TypeAliasDeclaration, ValueContractSpec | null>;
+}
+
+const contractMarkerCaches = new WeakMap<ts.TypeChecker, ContractMarkerCache>();
+
+function contractMarkerCacheOf(checker: ts.TypeChecker): ContractMarkerCache {
+  let cache = contractMarkerCaches.get(checker);
+  if (cache === undefined) {
+    cache = {
+      unqualified: new Map(),
+      qualified: new Map(),
+      aliasValueContract: new Map(),
+    };
+    contractMarkerCaches.set(checker, cache);
+  }
+  return cache;
 }
 
 function symbolAt(checker: ts.TypeChecker, node: ts.Node): ts.Symbol | undefined {
@@ -424,8 +470,9 @@ function resolveUserTypeAliasDecl(
   qualified: boolean,
   member: string | undefined,
   seen: Set<ts.Symbol>,
+  initialSymbol?: ts.Symbol,
 ): ts.TypeAliasDeclaration | null {
-  let current = symbolAt(checker, ident);
+  let current = initialSymbol ?? symbolAt(checker, ident);
   for (let step = 0; current !== undefined && step < 8; step++) {
     if (seen.has(current)) break;
     seen.add(current);
@@ -590,13 +637,18 @@ function extractAliasValueContract(
   checker: ts.TypeChecker,
   decl: ts.TypeAliasDeclaration,
 ): ValueContractSpec | null {
+  const cache = contractMarkerCacheOf(checker).aliasValueContract;
+  const cached = cache.get(decl);
+  if (cached !== undefined) return cached;
   const seen = new Set<ts.Symbol>();
   const sym = symbolAt(checker, decl.name);
   if (sym !== undefined) seen.add(sym);
   const paramNames = new Set((decl.typeParameters?.nodes ?? []).map((p) => p.name.text));
   const res = extractTypeNodeValueContract(checker, decl.type, paramNames, seen, 0);
-  if (res === null || res.invalid) return null;
-  return { marker: res.marker, elements: res.elements };
+  const value: ValueContractSpec | null =
+    res === null || res.invalid ? null : { marker: res.marker, elements: res.elements };
+  cache.set(decl, value);
+  return value;
 }
 
 function markerNamed(
@@ -605,15 +657,52 @@ function markerNamed(
   qualified: boolean,
   member?: string,
 ): MarkerResolution | null {
-  const direct = directPackageMarkerNamed(checker, ident, qualified, member);
-  if (direct !== null) return direct;
-  const aliasDecl = resolveUserTypeAliasDecl(checker, ident, qualified, member, new Set());
-  if (aliasDecl === null) return null;
-  const spec = extractAliasValueContract(checker, aliasDecl);
-  if (spec === null) return null;
-  return spec.elements
-    ? { kind: "marker", marker: spec.marker, elements: true }
-    : { kind: "marker", marker: spec.marker };
+  const symbol = symbolAt(checker, ident);
+  if (symbol === undefined) return null;
+  const canCache = symbol.declarations?.[0] !== undefined;
+  let cache: ContractMarkerCache | undefined;
+  if (canCache) {
+    cache = contractMarkerCacheOf(checker);
+    if (!qualified) {
+      const hit = cache.unqualified.get(symbol);
+      if (hit !== undefined) return hit;
+    } else if (member !== undefined) {
+      const hit = cache.qualified.get(symbol)?.get(member);
+      if (hit !== undefined) return hit;
+    }
+  }
+  let result = directPackageMarkerNamed(checker, ident, qualified, member, symbol);
+  if (result === null) {
+    const aliasDecl = resolveUserTypeAliasDecl(
+      checker,
+      ident,
+      qualified,
+      member,
+      new Set(),
+      symbol,
+    );
+    if (aliasDecl !== null) {
+      const spec = extractAliasValueContract(checker, aliasDecl);
+      if (spec !== null) {
+        result = spec.elements
+          ? { kind: "marker", marker: spec.marker, elements: true }
+          : { kind: "marker", marker: spec.marker };
+      }
+    }
+  }
+  if (cache !== undefined) {
+    if (!qualified) {
+      cache.unqualified.set(symbol, result);
+    } else if (member !== undefined) {
+      let byMember = cache.qualified.get(symbol);
+      if (byMember === undefined) {
+        byMember = new Map();
+        cache.qualified.set(symbol, byMember);
+      }
+      byMember.set(member, result);
+    }
+  }
+  return result;
 }
 
 function directPackageMarkerNamed(
@@ -621,8 +710,9 @@ function directPackageMarkerNamed(
   ident: ts.Identifier,
   qualified: boolean,
   member?: string,
+  initialSymbol?: ts.Symbol,
 ): MarkerResolution | null {
-  const symbol = symbolAt(checker, ident);
+  const symbol = initialSymbol ?? symbolAt(checker, ident);
   if (symbol === undefined) return null;
   const seen = new Set<ts.Symbol>();
   let current: ts.Symbol | undefined = symbol;
@@ -889,7 +979,39 @@ interface PendingInterfaceMethod {
 /** Collect every contract annotation in the program's own TypeScript
  * modules. A file is walked when it can name a marker, directly or through
  * a re-export. */
-const JSDOC_TAG_LINE_PREFIX = /^(?:\/\*\*+|[ \t]*\*+)?[ \t]*$/;
+/** Matches `/^(?:\/\*\*+|[ \t]*\*+)?[ \t]*$/` over `text[from..to)` without RegExp. */
+function isJsDocTagLinePrefix(text: string, from: number, to: number): boolean {
+  let i = from;
+  if (
+    i + 2 < to &&
+    text.charCodeAt(i) === 47 /* / */ &&
+    text.charCodeAt(i + 1) === 42 /* * */ &&
+    text.charCodeAt(i + 2) === 42 /* * */
+  ) {
+    i += 3;
+    while (i < to && text.charCodeAt(i) === 42 /* * */) i++;
+  } else {
+    while (i < to) {
+      const c = text.charCodeAt(i);
+      if (c === 32 || c === 9) i++;
+      else break;
+    }
+    while (i < to && text.charCodeAt(i) === 42 /* * */) i++;
+  }
+  while (i < to) {
+    const c = text.charCodeAt(i);
+    if (c === 32 || c === 9) i++;
+    else return false;
+  }
+  return true;
+}
+
+function isJsWhitespaceChar(text: string, index: number): boolean {
+  const c = text.charCodeAt(index);
+  if (c === 32 || (c >= 9 && c <= 13)) return true;
+  if (c < 128) return false;
+  return /\s/.test(text[index]!);
+}
 
 function lastJsDocHasCheckFreeTag(node: ts.Node): boolean {
   const docs = node.jsDoc;
@@ -911,11 +1033,11 @@ function lastJsDocHasCheckFreeTag(node: ts.Node): boolean {
       const at = text.indexOf("@", tag.pos);
       if (at < blockStart || at >= tag.end) continue;
       const lineStart = Math.max(blockStart, text.lastIndexOf("\n", at - 1) + 1);
-      if (!JSDOC_TAG_LINE_PREFIX.test(text.slice(lineStart, at))) continue;
+      if (!isJsDocTagLinePrefix(text, lineStart, at)) continue;
       const after = at + "@checkfree".length;
       if (!text.startsWith("@checkfree", at)) continue;
-      const next = text[after];
-      if (next !== undefined && !/\s/.test(next) && !text.startsWith("*/", after)) continue;
+      if (after < text.length && !isJsWhitespaceChar(text, after) && !text.startsWith("*/", after))
+        continue;
       return true;
     }
   }
@@ -1020,20 +1142,22 @@ export function collectContractAnnotations(
     ts.SyntaxKind.ExpressionWithTypeArguments,
   ]);
   const interesting = contractFiles(checker, files);
+  const candidateNodes: ts.Node[] = [];
+  const candidateIdents: ts.Node[] = [];
+  const fnKinds = new Set<ts.SyntaxKind>([
+    ts.SyntaxKind.FunctionDeclaration,
+    ts.SyntaxKind.MethodDeclaration,
+    ts.SyntaxKind.FunctionExpression,
+    ts.SyntaxKind.ArrowFunction,
+    ts.SyntaxKind.GetAccessor,
+    ts.SyntaxKind.SetAccessor,
+  ]);
   for (const sf of files) {
     if (sf.isDeclarationFile) continue;
     // Recognize `/** @checkfree */` JSDoc on function/method declarations even
     // in files that do not import `@scriptc/types`. `sourceTextIncludes` is
     // strictly a prefilter; the fact itself comes from parsed JSDoc tags.
     if (ts.sourceTextIncludes(sf, "@checkfree")) {
-      const fnKinds = new Set<ts.SyntaxKind>([
-        ts.SyntaxKind.FunctionDeclaration,
-        ts.SyntaxKind.MethodDeclaration,
-        ts.SyntaxKind.FunctionExpression,
-        ts.SyntaxKind.ArrowFunction,
-        ts.SyntaxKind.GetAccessor,
-        ts.SyntaxKind.SetAccessor,
-      ]);
       ts.walkPreorderNodes(
         sf,
         (node) => {
@@ -1059,41 +1183,72 @@ export function collectContractAnnotations(
     ts.walkPreorderNodes(
       sf,
       (node) => {
-        const heritage = isHeritageElement(node);
-        const resolution = heritage
-          ? markerOfHeritage(checker, node)
-          : ts.isTypeReferenceNode(node)
-            ? markerOf(checker, node)
-            : null;
-        if (resolution === null) return;
-        if (resolution.kind === "unresolved") {
-          out.diagnostics.push(unresolvedMarker(node, resolution.name, resolution.module));
+        if (ts.isTypeReferenceNode(node)) {
+          const name = node.typeName;
+          if (ts.isIdentifier(name)) {
+            candidateNodes.push(node);
+            candidateIdents.push(name);
+          } else if (ts.isQualifiedName(name) && ts.isIdentifier(name.left)) {
+            candidateNodes.push(node);
+            candidateIdents.push(name.left);
+          }
           return;
         }
-        const marker = resolution.marker;
-        out.count++;
-        if (heritage) {
-          placeHeritage(out, checker, node as HeritageElement, marker, resolveUnit);
-          return;
+        if (isHeritageElement(node)) {
+          const expr = node.expression;
+          if (ts.isIdentifier(expr)) {
+            candidateNodes.push(node);
+            candidateIdents.push(expr);
+          } else if (
+            ts.isPropertyAccessExpression(expr) &&
+            ts.isIdentifier(expr.expression) &&
+            ts.isIdentifier(expr.name)
+          ) {
+            candidateNodes.push(node);
+            candidateIdents.push(expr.expression);
+          }
         }
-        if (!ts.isTypeReferenceNode(node)) return;
-        if (marker === "Acyclic") placeAcyclicAlias(out, checker, node, resolveUnit);
-        else if (marker === "ProgramLifetime" || marker === SINGLE_OWNER_MARKER)
-          unsupported(out, node, marker);
-        else if (marker === INLINE_ARRAY_MARKER) placeInlineArray(out, node);
-        else
-          place(
-            out,
-            checker,
-            node,
-            marker,
-            resolution.elements === true,
-            resolveUnit,
-            pendingInterfaceMethods,
-          );
       },
       kinds,
     );
+  }
+  if (candidateIdents.length > 0) {
+    checker.prefetchSymbolNodesExact(candidateIdents);
+  }
+  for (let i = 0; i < candidateNodes.length; i++) {
+    const node = candidateNodes[i]!;
+    const heritage = isHeritageElement(node);
+    const resolution = heritage
+      ? markerOfHeritage(checker, node)
+      : ts.isTypeReferenceNode(node)
+        ? markerOf(checker, node)
+        : null;
+    if (resolution === null) continue;
+    if (resolution.kind === "unresolved") {
+      out.diagnostics.push(unresolvedMarker(node, resolution.name, resolution.module));
+      continue;
+    }
+    const marker = resolution.marker;
+    out.count++;
+    if (heritage) {
+      placeHeritage(out, checker, node as HeritageElement, marker, resolveUnit);
+      continue;
+    }
+    if (!ts.isTypeReferenceNode(node)) continue;
+    if (marker === "Acyclic") placeAcyclicAlias(out, checker, node, resolveUnit);
+    else if (marker === "ProgramLifetime" || marker === SINGLE_OWNER_MARKER)
+      unsupported(out, node, marker);
+    else if (marker === INLINE_ARRAY_MARKER) placeInlineArray(out, node);
+    else
+      place(
+        out,
+        checker,
+        node,
+        marker,
+        resolution.elements === true,
+        resolveUnit,
+        pendingInterfaceMethods,
+      );
   }
   if (pendingInterfaceMethods.length > 0) {
     const classKeysByIface = new Map<ts.Symbol, string[]>();

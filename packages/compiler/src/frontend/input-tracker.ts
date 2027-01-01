@@ -180,6 +180,9 @@ interface CachedRead {
 interface CachedListing {
   files: string[];
   directories: string[];
+  fileSet?: ReadonlySet<string>;
+  dirSet?: ReadonlySet<string>;
+  allNames?: ReadonlySet<string>;
 }
 
 /** The value of a host fact by name: `env:<NAME>` is that environment
@@ -370,6 +373,10 @@ export class FrontendInputTracker {
   private readonly byteReads = new Map<string, Uint8Array | null>();
   private readonly realpaths = new Map<string, string | null>();
   private readonly listings = new Map<string, CachedListing | null>();
+  /** Snapshot of `SCRIPTC_SOURCE_OVERLAY` taken once for this compile so hot
+   * `trackedFileExists`/`trackedDirectoryExists`/`trackedReadSource` probes
+   * do not call `getenv` (`__findenv_locked`) on every lookup. */
+  readonly overlayMap: Map<string, string> | null;
 
   /** `previous` is the snapshot of an earlier run whose cache entry is being
    * rebuilt: a file whose settled identity has not changed since then has the
@@ -378,6 +385,7 @@ export class FrontendInputTracker {
     previous?: FrontendInputSnapshot,
     readonly readPackageJson?: (path: string) => string | null,
   ) {
+    this.overlayMap = envSourceOverlayMap();
     for (const probe of previous?.probes ?? [])
       if (probe.op === "file" && probe.identity !== undefined)
         this.known.set(probe.path, { identity: probe.identity, digest: probe.digest });
@@ -432,6 +440,13 @@ export class FrontendInputTracker {
     this.listings.set(path, listing);
   }
 
+  /** Classifies `path` from already-cached directory listings or known missing/
+   * non-directory ancestors without issuing a `stat` syscall. Returns `undefined`
+   * when no cached observation settles `path`. */
+  inferKind(path: string): FrontendPathKind | undefined {
+    return inferKindFromCaches(path, this.kinds, this.listings);
+  }
+
   /** Drops every answer cached for `path`, and its directory's listing when
    * the path names that directory or an entry in it. */
   forget(path: string): void {
@@ -441,6 +456,7 @@ export class FrontendInputTracker {
     this.realpaths.delete(path);
     this.listings.delete(path);
     this.listings.delete(dirname(path));
+    clearMissingAncestors(path, this.kinds);
   }
 
   /** Drops every cached answer: the filesystem changed under this compile. */
@@ -792,6 +808,56 @@ interface BorrowedFsCache {
 let borrowedFsCache: BorrowedFsCache | null = null;
 let borrowedFsDepth = 0;
 
+function inferKindFromCaches(
+  path: string,
+  kinds: ReadonlyMap<string, FrontendPathKind>,
+  listings: ReadonlyMap<string, CachedListing | null>,
+): FrontendPathKind | undefined {
+  const parent = dirname(path);
+  if (parent === path) return undefined;
+  if (listings.size > 0) {
+    const parentListing = listings.get(parent);
+    if (
+      parentListing !== undefined &&
+      parentListing !== null &&
+      parentListing.allNames !== undefined
+    ) {
+      const base = basename(path);
+      if (parentListing.fileSet!.has(base)) return "file";
+      if (parentListing.dirSet!.has(base)) return "directory";
+      if (!parentListing.allNames.has(base)) return "missing";
+    }
+  }
+  const parentKind = kinds.get(parent);
+  if (parentKind === "missing" || parentKind === "file") return "missing";
+  if (parentKind === "directory") return undefined;
+  // Check up to 2 ancestor levels (e.g. missing node_modules/@types/pkg)
+  // without repeatedly walking all the way to '/' on every cold probe.
+  const gp = dirname(parent);
+  if (gp !== parent) {
+    const gpKind = kinds.get(gp);
+    if (gpKind === "missing" || gpKind === "file") return "missing";
+    if (gpKind !== "directory") {
+      const ggp = dirname(gp);
+      if (ggp !== gp) {
+        const ggpKind = kinds.get(ggp);
+        if (ggpKind === "missing" || ggpKind === "file") return "missing";
+      }
+    }
+  }
+  return undefined;
+}
+
+function clearMissingAncestors(path: string, kinds: Map<string, FrontendPathKind>): void {
+  let cur = dirname(path);
+  for (;;) {
+    if (kinds.get(cur) === "missing") kinds.delete(cur);
+    const next = dirname(cur);
+    if (next === cur) break;
+    cur = next;
+  }
+}
+
 function forgetBorrowedFsPath(cache: BorrowedFsCache, path: string): void {
   cache.kind.delete(path);
   cache.read.delete(path);
@@ -799,6 +865,7 @@ function forgetBorrowedFsPath(cache: BorrowedFsCache, path: string): void {
   cache.realpath.delete(path);
   cache.listing.delete(path);
   cache.listing.delete(dirname(path));
+  clearMissingAncestors(path, cache.kind);
 }
 
 function clearBorrowedFsCache(cache: BorrowedFsCache): void {
@@ -843,7 +910,7 @@ function kindOf(path: string, tracked: boolean): FrontendPathKind {
   if (tracker !== undefined) {
     const cached = tracker.kindFor(path);
     if (cached !== undefined) return cached;
-    const kind = pathKind(path);
+    const kind = tracker.inferKind(path) ?? pathKind(path);
     tracker.rememberKind(path, kind);
     if (tracked) record({ op: "kind", path, kind });
     return kind;
@@ -852,7 +919,7 @@ function kindOf(path: string, tracked: boolean): FrontendPathKind {
   if (borrowed !== null) {
     const cached = borrowed.kind.get(path);
     if (cached !== undefined) return cached;
-    const kind = pathKind(path);
+    const kind = inferKindFromCaches(path, borrowed.kind, borrowed.listing) ?? pathKind(path);
     borrowed.kind.set(path, kind);
     return kind;
   }
@@ -987,7 +1054,8 @@ export function hasSourceOverlay(): boolean {
 }
 
 function envSourceOverlayText(path: string): string | undefined {
-  const map = envSourceOverlayMap();
+  const tracker = activeFrontendTracker();
+  const map = tracker !== undefined ? tracker.overlayMap : envSourceOverlayMap();
   if (map === null || map.size === 0) return undefined;
   const direct = map.get(path);
   if (direct !== undefined) return direct;
@@ -1168,6 +1236,12 @@ export function trackedRealpath(path: string): string | null {
   }
   const cached = tracker.realpathFor(path);
   if (cached !== undefined) return cached;
+  const knownKind = tracker.kindFor(path) ?? tracker.inferKind(path);
+  if (knownKind === "missing") {
+    tracker.rememberRealpath(path, null);
+    record({ op: "realpath", path, target: null });
+    return null;
+  }
   try {
     const target = systemRealpath(path);
     tracker.rememberRealpath(path, target);
@@ -1195,21 +1269,53 @@ export function trackedAccessibleEntries(
   let files: string[];
   let directories: string[];
   if (cached === undefined) {
+    const knownKind =
+      tracker !== undefined
+        ? (tracker.kindFor(path) ?? tracker.inferKind(path))
+        : borrowed !== null
+          ? (borrowed.kind.get(path) ?? inferKindFromCaches(path, borrowed.kind, borrowed.listing))
+          : undefined;
+    if (knownKind === "missing" || knownKind === "file") {
+      if (tracker !== undefined) {
+        tracker.rememberListing(path, null);
+        record({ op: "entries-error", path });
+      } else if (borrowed !== null) {
+        borrowed.listing.set(path, null);
+      }
+      return null;
+    }
     try {
       files = [];
       directories = [];
+      const fileSet = new Set<string>();
+      const dirSet = new Set<string>();
+      const allNames = new Set<string>();
       for (const entry of readdirSync(path, { withFileTypes: true })) {
+        allNames.add(entry.name);
         const kind = entry.isSymbolicLink() ? kindOf(resolve(path, entry.name), false) : null;
-        if (entry.isFile() || kind === "file") files.push(entry.name);
-        if (entry.isDirectory() || kind === "directory") directories.push(entry.name);
+        if (entry.isFile() || kind === "file") {
+          files.push(entry.name);
+          fileSet.add(entry.name);
+        }
+        if (entry.isDirectory() || kind === "directory") {
+          directories.push(entry.name);
+          dirSet.add(entry.name);
+        }
       }
       files.sort();
       directories.sort();
+      const entryCache: CachedListing = {
+        files: [...files],
+        directories: [...directories],
+        fileSet,
+        dirSet,
+        allNames,
+      };
       if (tracker !== undefined) {
         record({ op: "entries", path, files: [...files], directories });
-        tracker.rememberListing(path, { files: [...files], directories: [...directories] });
+        tracker.rememberListing(path, entryCache);
       } else if (borrowed !== null) {
-        borrowed.listing.set(path, { files: [...files], directories: [...directories] });
+        borrowed.listing.set(path, entryCache);
       }
     } catch {
       // Enumeration can fail even while the path remains a directory. Preserve
@@ -1231,11 +1337,16 @@ export function trackedAccessibleEntries(
   }
   // The shadow's sources are not part of the disk listing, so they are added
   // to every answer, cached or fresh, and to the caller's own arrays.
-  for (const virtual of virtualSources.keys()) {
-    if (dirname(virtual) === path && !files.includes(basename(virtual)))
-      files.push(basename(virtual));
+  if (virtualSources.size > 0) {
+    let added = false;
+    for (const virtual of virtualSources.keys()) {
+      if (dirname(virtual) === path && !files.includes(basename(virtual))) {
+        files.push(basename(virtual));
+        added = true;
+      }
+    }
+    if (added) files.sort();
   }
-  files.sort();
   return { files, directories };
 }
 

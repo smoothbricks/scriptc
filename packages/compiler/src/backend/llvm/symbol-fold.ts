@@ -220,16 +220,92 @@ function coarseKey(text: string, entity: Entity): number {
   return feedNormalized(hash, text, entity.headerEnd, entity.end);
 }
 
-const RE_FOLDABLE_LINKAGE = /\b(?:internal|private)\b/;
-const RE_OTHER_LINKAGE =
-  /\b(?:external|available_externally|weak|weak_odr|linkonce|linkonce_odr|common|appending|extern_weak)\b/;
-const RE_GLOBAL_EXCLUDED =
-  /\b(?:external|available_externally|weak|weak_odr|linkonce|linkonce_odr|common|appending|extern_weak|section|comdat|thread_local|alias|ifunc)\b/;
-const RE_SECTION_ATTR = /\bsection\s+"/;
-const RE_INTERNAL = /\binternal\b/;
-const RE_EXTERNAL = /\bexternal\b/;
-const RE_CONSTANT = /\bconstant\b/;
-const RE_CYCLE_TYPE_NAME = /^sc_rtrace_[A-Za-z0-9]+\.cyctype$/;
+function isAsciiWordByte(c: number): boolean {
+  return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95;
+}
+
+function hasWord(text: string, word: string): boolean {
+  const wlen = word.length;
+  let pos = text.indexOf(word);
+  while (pos >= 0) {
+    const beforeOk = pos === 0 || !isAsciiWordByte(text.charCodeAt(pos - 1));
+    const afterIdx = pos + wlen;
+    const afterOk = afterIdx >= text.length || !isAsciiWordByte(text.charCodeAt(afterIdx));
+    if (beforeOk && afterOk) return true;
+    pos = text.indexOf(word, pos + 1);
+  }
+  return false;
+}
+
+const OTHER_LINKAGE_WORDS = new Set([
+  "external",
+  "available_externally",
+  "weak",
+  "weak_odr",
+  "linkonce",
+  "linkonce_odr",
+  "common",
+  "appending",
+  "extern_weak",
+]);
+
+const GLOBAL_EXCLUDED_WORDS = new Set([
+  "external",
+  "available_externally",
+  "weak",
+  "weak_odr",
+  "linkonce",
+  "linkonce_odr",
+  "common",
+  "appending",
+  "extern_weak",
+  "section",
+  "comdat",
+  "thread_local",
+  "alias",
+  "ifunc",
+]);
+
+function hasWordInSet(text: string, words: ReadonlySet<string>): boolean {
+  const len = text.length;
+  let i = 0;
+  while (i < len) {
+    const ch = text.charCodeAt(i);
+    if (!isAsciiWordByte(ch)) {
+      i++;
+      continue;
+    }
+    const start = i;
+    i++;
+    while (i < len && isAsciiWordByte(text.charCodeAt(i))) i++;
+    const wlen = i - start;
+    if (wlen >= 4 && wlen <= 20 && words.has(text.slice(start, i))) return true;
+  }
+  return false;
+}
+
+function hasSectionAttr(header: string): boolean {
+  let pos = header.indexOf("section");
+  while (pos >= 0) {
+    const beforeOk = pos === 0 || !isAsciiWordByte(header.charCodeAt(pos - 1));
+    if (beforeOk) {
+      let j = pos + 7;
+      let sawSpace = false;
+      while (j < header.length) {
+        const c = header.charCodeAt(j);
+        if (c === 32 || (c >= 9 && c <= 13)) {
+          sawSpace = true;
+          j++;
+        } else {
+          break;
+        }
+      }
+      if (sawSpace && j < header.length && header.charCodeAt(j) === 34 /* " */) return true;
+    }
+    pos = header.indexOf("section", pos + 1);
+  }
+  return false;
+}
 
 function genericName(name: string): boolean {
   if (name.includes("_x25_")) return true;
@@ -248,23 +324,30 @@ function functionFoldable(header: string, name: string): boolean {
   if (!genericName(name)) return false;
   const paren = header.indexOf("(");
   const prefix = paren < 0 ? header : header.slice(0, paren);
-  if (!RE_FOLDABLE_LINKAGE.test(prefix)) return false;
-  if (RE_OTHER_LINKAGE.test(prefix)) return false;
-  return !RE_SECTION_ATTR.test(header) && !header.includes('"scriptc-fallback"');
+  if (!hasWord(prefix, "internal") && !hasWord(prefix, "private")) return false;
+  if (hasWordInSet(prefix, OTHER_LINKAGE_WORDS)) return false;
+  return !hasSectionAttr(header) && !header.includes('"scriptc-fallback"');
 }
 
 function cycleTypeName(name: string): boolean {
-  return name.startsWith("sc_rtrace_") && name.endsWith(".cyctype") && RE_CYCLE_TYPE_NAME.test(name);
+  if (!name.startsWith("sc_rtrace_") || !name.endsWith(".cyctype")) return false;
+  const end = name.length - 8; // ".cyctype".length
+  if (end <= 10) return false; // "sc_rtrace_".length
+  for (let i = 10; i < end; i++) {
+    const c = name.charCodeAt(i);
+    if (!((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57))) return false;
+  }
+  return true;
 }
 
 function globalFoldable(definition: string, name: string): boolean {
   const at = definition.indexOf("=");
   if (at < 0) return false;
   const rest = definition.slice(at + 1);
-  if (cycleTypeName(name)) return RE_INTERNAL.test(rest) && !RE_EXTERNAL.test(rest);
-  if (!RE_FOLDABLE_LINKAGE.test(rest)) return false;
-  if (!RE_CONSTANT.test(rest)) return false;
-  if (RE_GLOBAL_EXCLUDED.test(rest)) return false;
+  if (cycleTypeName(name)) return hasWord(rest, "internal") && !hasWord(rest, "external");
+  if (!hasWord(rest, "internal") && !hasWord(rest, "private")) return false;
+  if (!hasWord(rest, "constant")) return false;
+  if (hasWordInSet(rest, GLOBAL_EXCLUDED_WORDS)) return false;
   return true;
 }
 
@@ -329,7 +412,10 @@ function scanDefinitions(text: string, computeKeys = true): Entity[] {
         let bodyPos = next;
         let closeEnd = -1;
         while (bodyPos < len) {
-          if (text.charCodeAt(bodyPos) === 125 /* } */ && (bodyPos + 1 === len || text.charCodeAt(bodyPos + 1) === 10)) {
+          if (
+            text.charCodeAt(bodyPos) === 125 /* } */ &&
+            (bodyPos + 1 === len || text.charCodeAt(bodyPos + 1) === 10)
+          ) {
             closeEnd = bodyPos + 1 === len ? len + 1 : bodyPos + 2;
             break;
           }
@@ -589,8 +675,7 @@ function initializerFields(definition: string): string[] | null {
 
 const DEDUPE_VALUE_BODY =
   /^entry:\n  %dedupe = call [^\n]* @([.$A-Za-z0-9_-]+)\(([^\n]*)\)\n  ret [^\n]* %dedupe\n\}$/;
-const DEDUPE_VOID_BODY =
-  /^entry:\n  call void @([.$A-Za-z0-9_-]+)\(([^\n]*)\)\n  ret void\n\}$/;
+const DEDUPE_VOID_BODY = /^entry:\n  call void @([.$A-Za-z0-9_-]+)\(([^\n]*)\)\n  ret void\n\}$/;
 
 /** Parameter list inside a define header's outer `(...)` (normalized without
  * its symbol name). */
@@ -627,11 +712,7 @@ function dedupeWrapperTarget(text: string): { header: string; target: string } |
 /** Whether `wrapperText` is a `function-dedupe.ts` forwarding wrapper whose
  * target is `targetKey` and whose header matches `targetText`'s header (apart
  * from `alwaysinline`, which `function-dedupe.ts` strips on canonical bodies). */
-function isDedupeWrapperFor(
-  wrapperText: string,
-  targetKey: string,
-  targetText: string,
-): boolean {
+function isDedupeWrapperFor(wrapperText: string, targetKey: string, targetText: string): boolean {
   const info = dedupeWrapperTarget(wrapperText);
   if (info === null || info.target !== targetKey) return false;
   const targetNl = targetText.indexOf("\n");
@@ -700,8 +781,7 @@ function compareDefinitions(
     if (
       ea.kind === "function" &&
       eb.kind === "function" &&
-      (isDedupeWrapperFor(textA, keyOf(eb), textB) ||
-        isDedupeWrapperFor(textB, keyOf(ea), textA))
+      (isDedupeWrapperFor(textA, keyOf(eb), textB) || isDedupeWrapperFor(textB, keyOf(ea), textA))
     )
       return true;
     return compareTexts(textA, textB, proof, map, work);
@@ -1092,7 +1172,10 @@ function foldSymbolIdenticalBodiesPartsInternal(
   }
   if (at < source.length) keptSpans.push({ start: at, end: source.length });
   const useWorkers =
-    parallelWorkersAvailable() && workers !== undefined && workers >= 2 && source.length >= 4 * 1024 * 1024;
+    parallelWorkersAvailable() &&
+    workers !== undefined &&
+    workers >= 2 &&
+    source.length >= 4 * 1024 * 1024;
   if (!useWorkers) {
     const outParts: string[] = [];
     for (const span of keptSpans)
