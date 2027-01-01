@@ -1,20 +1,19 @@
-/* Persistent per-function `analyzeIntegerRanges` transfer cache
- * (`<emitCacheDir>/int32-ranges-v1.bin`).
+/* Persistent per-function `analyzeIntegerRanges` transfer & worklist-effect
+ * cache (`<emitCacheDir>/int32-ranges-v2.bin`).
  *
- * Memoizes the exact per-function integer-range transfer step inside
- * `analyzeInt32Slots` (main fixpoint, `rangedParameters`, and
- * `narrowSlotRanges`), preserving 100% bit-for-bit greatest-fixpoint parity.
- * Keyed by `ownDigest = functionDigestCached(fn)` and a BLAKE3 digest of ONLY
- * the external `IntegerSlotFacts` that `fn`'s body actually consults (`params`,
- * `field`, `call`, `dispatchTargets`, `boxed`, `locals`, `elements`, and
- * `narrowedReads`).
+ * Memoizes the exact per-function integer-range transfer step AND pre-aggregated
+ * worklist slot-write effects (`callArgs`, `boxGlobalWrites`, `fieldSets`,
+ * `retRange`) inside `analyzeInt32Slots` (main fixpoint, `rangedParameters`,
+ * and `narrowSlotRanges`), preserving 100% bit-for-bit greatest-fixpoint
+ * parity while eliminating AST walks and `reconstructed` Map allocations on
+ * warm worklist cache hits.
  *
  * Loaded once per build, written atomically if dirty, and never retained in
  * memory across builds. Verified bit-for-bit under `SCRIPTC_INT32_VERIFY=1`
  * or `SCRIPTC_EMIT_VERIFY=1`. */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { blake3Hex } from "../blake3.js";
+import { fastDigest128Hex } from "../blake3.js";
 import { IrReader, IrWriter } from "./codec.js";
 import {
   INT32_RANGE,
@@ -24,9 +23,10 @@ import {
 } from "./integer-ranges.js";
 import type { IrExpr, IrFunction } from "./ir.js";
 
-const INT32_RANGE_CACHE_MAGIC = [0x53, 0x43, 0x49, 0x52, 1] as const; // "SCIR" v1
+const INT32_RANGE_CACHE_MAGIC = [0x53, 0x43, 0x49, 0x52, 2] as const; // "SCIR" v2
 const MAX_RESULTS_PER_FN = 4;
 const EMPTY_STR_LIST: readonly string[] = [];
+const EMPTY_NUM_LIST: readonly number[] = [];
 
 export interface RangeTransferKeys {
   readonly fields: readonly string[];
@@ -37,10 +37,42 @@ export interface RangeTransferKeys {
   readonly elements: readonly string[];
 }
 
+export interface CachedCallArgEffect {
+  readonly callee: string;
+  readonly paramIdx: number;
+  readonly range: IntegerRange | null;
+}
+
+export interface CachedBoxGlobalEffect {
+  readonly localId: string;
+  readonly isVarDecl: boolean;
+  readonly range: IntegerRange | null;
+  readonly globalRange: IntegerRange | null;
+}
+
+export interface CachedFieldSetEffect {
+  readonly className: string;
+  readonly field: string;
+  readonly allOk: boolean;
+  readonly provenOrdinals: readonly number[];
+}
+
+/** Pre-aggregated per-function worklist effects so cache hits apply slot
+ * drops, demotions, `lastWrites`, and `provenWriteOrdinals` directly with
+ * ZERO AST walks and ZERO `reconstructed` Map allocations. */
+export interface RangeWorklistEffects {
+  readonly callArgs: readonly CachedCallArgEffect[];
+  readonly boxGlobalWrites: readonly CachedBoxGlobalEffect[];
+  readonly fieldSets: readonly CachedFieldSetEffect[];
+  readonly hasReturn: boolean;
+  readonly retRange: IntegerRange | null;
+}
+
 export interface RangeTransferEntry {
   readonly factsHash: string;
   readonly rangesNonEmpty: boolean;
   readonly writeRanges: readonly (IntegerRange | null)[];
+  readonly effects: RangeWorklistEffects | null;
 }
 
 export interface RangeTransferRecord {
@@ -178,7 +210,7 @@ class FactsHashWriter {
   }
 
   digestHex(): string {
-    return blake3Hex(this.buf.subarray(0, this.pos));
+    return fastDigest128Hex(this.buf, this.pos);
   }
 }
 
@@ -195,42 +227,133 @@ function writeStrList(w: IrWriter, list: readonly string[]): void {
   for (let i = 0; i < list.length; i++) w.str(list[i]!);
 }
 
+function readOneRange(r: IrReader): IntegerRange | null {
+  const tag = r.byte();
+  if (tag === 0) return null;
+  if (tag === 1) return INT32_RANGE;
+  if (tag === 2) return NON_NEGATIVE_INT32_RANGE;
+  const min = r.num();
+  const max = r.num();
+  return { min, max };
+}
+
+function writeOneRange(w: IrWriter, r: IntegerRange | null | undefined): void {
+  if (r === null || r === undefined) {
+    w.byte(0);
+  } else if (r.min === INT32_RANGE.min && r.max === INT32_RANGE.max) {
+    w.byte(1);
+  } else if (
+    r.min === NON_NEGATIVE_INT32_RANGE.min &&
+    r.max === NON_NEGATIVE_INT32_RANGE.max
+  ) {
+    w.byte(2);
+  } else {
+    w.byte(3);
+    w.num(r.min);
+    w.num(r.max);
+  }
+}
+
+function readNumList(r: IrReader): readonly number[] {
+  const len = r.length();
+  if (len === 0) return EMPTY_NUM_LIST;
+  const out: number[] = new Array<number>(len);
+  for (let i = 0; i < len; i++) out[i] = r.length();
+  return out;
+}
+
+function writeNumList(w: IrWriter, list: readonly number[]): void {
+  w.length(list.length);
+  for (let i = 0; i < list.length; i++) w.length(list[i]!);
+}
+
+const EMPTY_CALL_ARGS: readonly CachedCallArgEffect[] = [];
+const EMPTY_BOX_GLOBALS: readonly CachedBoxGlobalEffect[] = [];
+const EMPTY_FIELD_SETS: readonly CachedFieldSetEffect[] = [];
+
+function readEffects(r: IrReader): RangeWorklistEffects | null {
+  if (r.byte() === 0) return null;
+  const cLen = r.length();
+  const callArgs: CachedCallArgEffect[] =
+    cLen === 0 ? (EMPTY_CALL_ARGS as CachedCallArgEffect[]) : new Array<CachedCallArgEffect>(cLen);
+  for (let i = 0; i < cLen; i++) {
+    const callee = r.str();
+    const paramIdx = r.length();
+    const range = readOneRange(r);
+    callArgs[i] = { callee, paramIdx, range };
+  }
+  const bLen = r.length();
+  const boxGlobalWrites: CachedBoxGlobalEffect[] =
+    bLen === 0
+      ? (EMPTY_BOX_GLOBALS as CachedBoxGlobalEffect[])
+      : new Array<CachedBoxGlobalEffect>(bLen);
+  for (let i = 0; i < bLen; i++) {
+    const localId = r.str();
+    const isVarDecl = r.byte() !== 0;
+    const range = readOneRange(r);
+    const globalRange = isVarDecl ? null : readOneRange(r);
+    boxGlobalWrites[i] = { localId, isVarDecl, range, globalRange };
+  }
+  const fLen = r.length();
+  const fieldSets: CachedFieldSetEffect[] =
+    fLen === 0
+      ? (EMPTY_FIELD_SETS as CachedFieldSetEffect[])
+      : new Array<CachedFieldSetEffect>(fLen);
+  for (let i = 0; i < fLen; i++) {
+    const className = r.str();
+    const field = r.str();
+    const allOk = r.byte() !== 0;
+    const provenOrdinals = readNumList(r);
+    fieldSets[i] = { className, field, allOk, provenOrdinals };
+  }
+  const hasReturn = r.byte() !== 0;
+  const retRange = hasReturn ? readOneRange(r) : null;
+  return { callArgs, boxGlobalWrites, fieldSets, hasReturn, retRange };
+}
+
+function writeEffects(w: IrWriter, effects: RangeWorklistEffects | null): void {
+  if (effects === null) {
+    w.byte(0);
+    return;
+  }
+  w.byte(1);
+  w.length(effects.callArgs.length);
+  for (let i = 0; i < effects.callArgs.length; i++) {
+    const c = effects.callArgs[i]!;
+    w.str(c.callee);
+    w.length(c.paramIdx);
+    writeOneRange(w, c.range);
+  }
+  w.length(effects.boxGlobalWrites.length);
+  for (let i = 0; i < effects.boxGlobalWrites.length; i++) {
+    const b = effects.boxGlobalWrites[i]!;
+    w.str(b.localId);
+    w.byte(b.isVarDecl ? 1 : 0);
+    writeOneRange(w, b.range);
+    if (!b.isVarDecl) writeOneRange(w, b.globalRange);
+  }
+  w.length(effects.fieldSets.length);
+  for (let i = 0; i < effects.fieldSets.length; i++) {
+    const f = effects.fieldSets[i]!;
+    w.str(f.className);
+    w.str(f.field);
+    w.byte(f.allOk ? 1 : 0);
+    writeNumList(w, f.provenOrdinals);
+  }
+  w.byte(effects.hasReturn ? 1 : 0);
+  if (effects.hasReturn) writeOneRange(w, effects.retRange);
+}
+
 function readRangeList(r: IrReader): readonly (IntegerRange | null)[] {
   const len = r.length();
   const out: (IntegerRange | null)[] = new Array<IntegerRange | null>(len);
-  for (let i = 0; i < len; i++) {
-    const tag = r.byte();
-    if (tag === 0) out[i] = null;
-    else if (tag === 1) out[i] = INT32_RANGE;
-    else if (tag === 2) out[i] = NON_NEGATIVE_INT32_RANGE;
-    else {
-      const min = r.num();
-      const max = r.num();
-      out[i] = { min, max };
-    }
-  }
+  for (let i = 0; i < len; i++) out[i] = readOneRange(r);
   return out;
 }
 
 function writeRangeList(w: IrWriter, list: readonly (IntegerRange | null)[]): void {
   w.length(list.length);
-  for (let i = 0; i < list.length; i++) {
-    const r = list[i];
-    if (r === null || r === undefined) {
-      w.byte(0);
-    } else if (r.min === INT32_RANGE.min && r.max === INT32_RANGE.max) {
-      w.byte(1);
-    } else if (
-      r.min === NON_NEGATIVE_INT32_RANGE.min &&
-      r.max === NON_NEGATIVE_INT32_RANGE.max
-    ) {
-      w.byte(2);
-    } else {
-      w.byte(3);
-      w.num(r.min);
-      w.num(r.max);
-    }
-  }
+  for (let i = 0; i < list.length; i++) writeOneRange(w, list[i]);
 }
 
 function mergeSortedUnique(a: readonly string[], b: readonly string[]): readonly string[] {
@@ -263,7 +386,7 @@ export class Int32RangeTransferCache {
 
   constructor(emitCacheDir: string) {
     this.dir = emitCacheDir;
-    this.path = join(emitCacheDir, "int32-ranges-v1.bin");
+    this.path = join(emitCacheDir, "int32-ranges-v2.bin");
     this.prev = readRangeCache(this.path);
     this.verify =
       process.env["SCRIPTC_INT32_VERIFY"] === "1" || process.env["SCRIPTC_EMIT_VERIFY"] === "1";
@@ -375,6 +498,7 @@ export class Int32RangeTransferCache {
     readonly writeRanges: readonly (IntegerRange | null)[];
     readonly rangesNonEmpty: boolean;
     readonly factsHash: string;
+    readonly effects: RangeWorklistEffects | null;
   } | null {
     const rec = this.getRecord(digest);
     if (rec === null) return null;
@@ -386,6 +510,7 @@ export class Int32RangeTransferCache {
           writeRanges: entry.writeRanges,
           rangesNonEmpty: entry.rangesNonEmpty,
           factsHash,
+          effects: entry.effects,
         };
       }
     }
@@ -401,13 +526,14 @@ export class Int32RangeTransferCache {
     familyOf: (className: string, field: string) => string | null,
     rangesNonEmpty: boolean,
     writeRanges: readonly (IntegerRange | null)[],
+    effects: RangeWorklistEffects | null = null,
   ): void {
     const existing = this.getRecord(digest);
     if (existing === null) {
       const factsHash = this.computeFactsHash(fn, usedKeys, facts, hasElementSlot, familyOf);
       this.live.set(digest, {
         keys: usedKeys,
-        results: [{ factsHash, rangesNonEmpty, writeRanges }],
+        results: [{ factsHash, rangesNonEmpty, writeRanges, effects }],
       });
       this.dirty = true;
       return;
@@ -438,12 +564,24 @@ export class Int32RangeTransferCache {
     }
     const factsHash = this.computeFactsHash(fn, existing.keys, facts, hasElementSlot, familyOf);
     for (let i = 0; i < existing.results.length; i++) {
-      if (existing.results[i]!.factsHash === factsHash) return;
+      const cur = existing.results[i]!;
+      if (cur.factsHash === factsHash) {
+        if (cur.effects === null && effects !== null) {
+          existing.results[i] = {
+            factsHash: cur.factsHash,
+            rangesNonEmpty: cur.rangesNonEmpty,
+            writeRanges: cur.writeRanges,
+            effects,
+          };
+          this.dirty = true;
+        }
+        return;
+      }
     }
     if (existing.results.length >= MAX_RESULTS_PER_FN) {
       existing.results.shift();
     }
-    existing.results.push({ factsHash, rangesNonEmpty, writeRanges });
+    existing.results.push({ factsHash, rangesNonEmpty, writeRanges, effects });
     this.dirty = true;
   }
 
@@ -479,7 +617,8 @@ function readRangeCache(cachePath: string): Map<string, RangeTransferRecord> {
         const factsHash = r.str();
         const rangesNonEmpty = r.byte() !== 0;
         const writeRanges = readRangeList(r);
-        results[j] = { factsHash, rangesNonEmpty, writeRanges };
+        const effects = readEffects(r);
+        results[j] = { factsHash, rangesNonEmpty, writeRanges, effects };
       }
       out.set(digest, {
         keys: { fields, calls, virtuals, boxed, locals, elements },
@@ -516,6 +655,7 @@ function writeRangeCache(
         w.str(entry.factsHash);
         w.byte(entry.rangesNonEmpty ? 1 : 0);
         writeRangeList(w, entry.writeRanges);
+        writeEffects(w, entry.effects);
       }
     }
     const stage = `${cachePath}.${process.pid}.tmp`;

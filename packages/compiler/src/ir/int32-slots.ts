@@ -40,8 +40,12 @@ import {
 import { functionDigestCached } from "./codec.js";
 import {
   elementFactCacheKey,
+  type CachedBoxGlobalEffect,
+  type CachedCallArgEffect,
+  type CachedFieldSetEffect,
   type Int32RangeTransferCache,
   type RangeTransferKeys,
+  type RangeWorklistEffects,
 } from "./int32-range-cache.js";
 import { everyExprChild, everyStmtChild, everyStmtList } from "./traverse.js";
 import { VirtualTargets } from "./virtual-targets.js";
@@ -96,6 +100,7 @@ export interface Int32CensusLocalFactsCache {
 
 const EMPTY_STR_ARRAY_SLOTS: readonly string[] = [];
 const EMPTY_NUM_ARRAY_SLOTS: readonly number[] = [];
+const EMPTY_INT_RANGES: IntegerRanges = new Map();
 
 /** Strictly function-local conservative check: whether `type` could possibly
  * contain a dynamic value (`dyn`, `jsval`, `caught`, or any `record`/`union`
@@ -4777,56 +4782,199 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
   };
   const hasElemSlot = (key: string): boolean => slots.hasInt32ElementSlot(key);
   const familyOf = (cls: string, fld: string): string | null => slots.family(cls, fld);
+  const fnHasProvenBytes = (fn: IrFunction): boolean => {
+    if (inputs.provenBytesGets === undefined) return false;
+    const p = inputs.provenBytesGets(fn);
+    return (
+      (p.provenBytesGets !== undefined && p.provenBytesGets.size > 0) ||
+      p.provenBytesGetsCheckFree === true ||
+      (p.exprRanges !== undefined && p.exprRanges.size > 0)
+    );
+  };
+  const computeWorklistEffects = (
+    fn: IrFunction,
+    ranges: IntegerRanges,
+  ): RangeWorklistEffects => {
+    const callArgMap = new Map<string, { callee: string; paramIdx: number; range: IntegerRange | null }>();
+    const boxGlobalMap = new Map<
+      string,
+      {
+        localId: string;
+        isVarDecl: boolean;
+        range: IntegerRange | null;
+        globalRange: IntegerRange | null;
+      }
+    >();
+    const fieldSetMap = new Map<
+      string,
+      { className: string; field: string; allOk: boolean; provenOrdinals: number[] }
+    >();
+    let hasReturn = false;
+    let retRange: IntegerRange | null = null;
+    const recordCallArg = (callee: string, paramIdx: number, arg: IrExpr): void => {
+      const r = ranges.get(arg) ?? null;
+      const k = `${callee}\0${paramIdx}`;
+      const prev = callArgMap.get(k);
+      if (prev === undefined) {
+        callArgMap.set(k, { callee, paramIdx, range: r });
+      } else {
+        prev.range = joinRanges(prev.range, r);
+      }
+    };
+    const recordBoxGlobal = (localId: string, isVarDecl: boolean, value: IrExpr): void => {
+      const r = ranges.get(value) ?? null;
+      const gr =
+        isVarDecl
+          ? null
+          : (r ??
+            (value.kind === "numLit" &&
+            Number.isSafeInteger(value.value) &&
+            !Object.is(value.value, -0)
+              ? { min: value.value, max: value.value }
+              : null));
+      const k = `${isVarDecl ? "v" : "a"}\0${localId}`;
+      const prev = boxGlobalMap.get(k);
+      if (prev === undefined) {
+        boxGlobalMap.set(k, { localId, isVarDecl, range: r, globalRange: gr });
+      } else {
+        prev.range = joinRanges(prev.range, r);
+        if (!isVarDecl) prev.globalRange = joinRanges(prev.globalRange, gr);
+      }
+    };
+    // Track exact write-site ordinals matching `getWriteSites(fn)` (`[...exprSites, ...stmtSites]`).
+    let exprSiteCount = 0;
+    const pendingFieldSets: {
+      className: string;
+      field: string;
+      ok: boolean;
+      stmtOrd: number;
+    }[] = [];
+    let stmtSiteOrd = 0;
+    walkFunction(fn, candidateWrites, {
+      expr: (e) => {
+        if (e.kind === "call") {
+          for (let i = 0; i < e.args.length; i++) {
+            recordCallArg(e.callee, i, e.args[i]!);
+            exprSiteCount++;
+          }
+        } else if (e.kind === "new") {
+          const ctor = `%${e.className}.constructor`;
+          for (let i = 0; i < e.args.length; i++) {
+            recordCallArg(ctor, i + 1, e.args[i]!);
+            exprSiteCount++;
+          }
+        } else if (e.kind === "assignExpr") {
+          recordBoxGlobal(e.localId, false, e.value);
+          exprSiteCount++;
+        }
+      },
+      stmt: (s) => {
+        if (s.kind === "assign") {
+          recordBoxGlobal(s.localId, false, s.value);
+          stmtSiteOrd++;
+        } else if (s.kind === "varDecl" && s.init !== null) {
+          recordBoxGlobal(s.localId, true, s.init);
+          stmtSiteOrd++;
+        } else if (s.kind === "fieldSet") {
+          const ok = withinInt32(ranges.get(s.value)) || s.value.kind === "dynCheck";
+          pendingFieldSets.push({
+            className: s.className,
+            field: s.field,
+            ok,
+            stmtOrd: stmtSiteOrd,
+          });
+          stmtSiteOrd++;
+        } else if (s.kind === "return") {
+          const r = s.value !== null ? (ranges.get(s.value) ?? null) : null;
+          retRange = hasReturn ? joinRanges(retRange, r) : r;
+          hasReturn = true;
+          if (s.value !== null) stmtSiteOrd++;
+        }
+      },
+    });
+    for (let i = 0; i < pendingFieldSets.length; i++) {
+      const pf = pendingFieldSets[i]!;
+      const k = `${pf.className}\0${pf.field}`;
+      let entry = fieldSetMap.get(k);
+      if (entry === undefined) {
+        entry = { className: pf.className, field: pf.field, allOk: true, provenOrdinals: [] };
+        fieldSetMap.set(k, entry);
+      }
+      if (pf.ok) entry.provenOrdinals.push(exprSiteCount + pf.stmtOrd);
+      else entry.allOk = false;
+    }
+    const callArgs: CachedCallArgEffect[] = [];
+    for (const v of callArgMap.values()) callArgs.push(v);
+    const boxGlobalWrites: CachedBoxGlobalEffect[] = [];
+    for (const v of boxGlobalMap.values()) boxGlobalWrites.push(v);
+    const fieldSets: CachedFieldSetEffect[] = [];
+    for (const v of fieldSetMap.values()) fieldSets.push(v);
+    return { callArgs, boxGlobalWrites, fieldSets, hasReturn, retRange };
+  };
   const analyzeRangesCached = (
     fn: IrFunction,
     facts: IntegerSlotFacts,
     allowCache: boolean,
-  ): { readonly ranges: IntegerRanges; readonly nonEmpty: boolean } => {
+    wantEffects = false,
+  ): {
+    readonly ranges: IntegerRanges;
+    readonly nonEmpty: boolean;
+    readonly effects: RangeWorklistEffects | null;
+  } => {
     if (
       !allowCache ||
       rangeCache === undefined ||
-      inputs.provenBytesGets !== undefined ||
-      (bindings.get(fn.name)?.length ?? 0) > 0
+      (bindings.get(fn.name)?.length ?? 0) > 0 ||
+      fnHasProvenBytes(fn)
     ) {
       const numericFn = numeric(fn);
       const r = analyzeIntegerRanges(numericFn, {
         ...facts,
         ...inputs.provenBytesGets?.(numericFn),
       });
-      return { ranges: r, nonEmpty: r.size > 0 };
+      return { ranges: r, nonEmpty: r.size > 0, effects: null };
     }
     const digest = functionDigestCached(fn);
-    const writeSites = getWriteSites(fn);
     const hit = rangeCache.lookup(digest, fn, facts, hasElemSlot, familyOf);
-    if (hit !== null && hit.writeRanges.length === writeSites.length) {
-      if (rangeCache.verify) {
-        const fresh = analyzeIntegerRanges(fn, facts);
-        if ((fresh.size > 0) !== hit.rangesNonEmpty) {
-          throw new Error(
-            `int32-ranges cache verify mismatch (nonEmpty) in ${fn.name}: cached=${hit.rangesNonEmpty} fresh=${fresh.size > 0}`,
-          );
-        }
-        for (let i = 0; i < writeSites.length; i++) {
-          const e = writeSites[i]!;
-          const got = hit.writeRanges[i] ?? null;
-          const want = fresh.get(e) ?? null;
-          if (
-            (got === null) !== (want === null) ||
-            (got !== null && want !== null && (got.min !== want.min || got.max !== want.max))
-          ) {
+    if (hit !== null) {
+      // Fast worklist hit: when `wantEffects` is true and cached `effects` exist
+      // (and not verifying), return immediately with ZERO AST walks and ZERO
+      // `reconstructed` Map allocations!
+      if (wantEffects && hit.effects !== null && !rangeCache.verify) {
+        return { ranges: EMPTY_INT_RANGES, nonEmpty: hit.rangesNonEmpty, effects: hit.effects };
+      }
+      const writeSites = getWriteSites(fn);
+      if (hit.writeRanges.length === writeSites.length) {
+        if (rangeCache.verify) {
+          const fresh = analyzeIntegerRanges(fn, facts);
+          if ((fresh.size > 0) !== hit.rangesNonEmpty) {
             throw new Error(
-              `int32-ranges cache verify mismatch in ${fn.name} at site ${i}: cached=${JSON.stringify(got)} fresh=${JSON.stringify(want)}`,
+              `int32-ranges cache verify mismatch (nonEmpty) in ${fn.name}: cached=${hit.rangesNonEmpty} fresh=${fresh.size > 0}`,
             );
           }
+          for (let i = 0; i < writeSites.length; i++) {
+            const e = writeSites[i]!;
+            const got = hit.writeRanges[i] ?? null;
+            const want = fresh.get(e) ?? null;
+            if (
+              (got === null) !== (want === null) ||
+              (got !== null && want !== null && (got.min !== want.min || got.max !== want.max))
+            ) {
+              throw new Error(
+                `int32-ranges cache verify mismatch in ${fn.name} at site ${i}: cached=${JSON.stringify(got)} fresh=${JSON.stringify(want)}`,
+              );
+            }
+          }
         }
+        const reconstructed = new Map<IrExpr, IntegerRange | null>();
+        for (let i = 0; i < writeSites.length; i++) {
+          const r = hit.writeRanges[i];
+          if (r !== null && r !== undefined) reconstructed.set(writeSites[i]!, r);
+        }
+        return { ranges: reconstructed, nonEmpty: hit.rangesNonEmpty, effects: hit.effects };
       }
-      const reconstructed = new Map<IrExpr, IntegerRange | null>();
-      for (let i = 0; i < writeSites.length; i++) {
-        const r = hit.writeRanges[i];
-        if (r !== null && r !== undefined) reconstructed.set(writeSites[i]!, r);
-      }
-      return { ranges: reconstructed, nonEmpty: hit.rangesNonEmpty };
     }
+    const writeSites = getWriteSites(fn);
     const usedFields = new Set<string>();
     const usedCalls = new Set<string>();
     const usedVirtuals = new Set<string>();
@@ -4912,6 +5060,7 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
     for (let i = 0; i < writeSites.length; i++) {
       writeRanges[i] = ranges.get(writeSites[i]!) ?? null;
     }
+    const effects = wantEffects ? computeWorklistEffects(fn, ranges) : null;
     rangeCache.record(
       digest,
       fn,
@@ -4921,9 +5070,11 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
       familyOf,
       ranges.size > 0,
       writeRanges,
+      effects,
     );
-    return { ranges, nonEmpty: ranges.size > 0 };
+    return { ranges, nonEmpty: ranges.size > 0, effects };
   };
+  const provenOrdinalsByFunction = new Map<string, readonly number[]>();
   // First in, first out: a function whose slots change while others wait
   // goes after them, so a caller of many callees is analyzed again once
   // for all of their changes, not once for each.
@@ -4942,14 +5093,114 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
     const hasDynWrites = dynamicFamiliesByFunction.get(fn.name) !== undefined;
     let ranges: IntegerRanges;
     let rangesNonEmpty: boolean;
+    let cachedEffects: RangeWorklistEffects | null = null;
     if (candidate) {
-      const analyzed = analyzeRangesCached(fn, slots.facts(fn.name), !hasArrays && !hasDynWrites);
+      const allowFastWorklist = !hasArrays && !hasDynWrites;
+      const analyzed = analyzeRangesCached(fn, slots.facts(fn.name), allowFastWorklist, allowFastWorklist);
       ranges = analyzed.ranges;
       rangesNonEmpty = analyzed.nonEmpty;
+      if (allowFastWorklist && analyzed.effects !== null && ranges === EMPTY_INT_RANGES) {
+        cachedEffects = analyzed.effects;
+      }
     } else {
-      ranges = new Map();
+      ranges = EMPTY_INT_RANGES;
       rangesNonEmpty = false;
     }
+    if (cachedEffects !== null) {
+      // Zero-AST-walk worklist fast path from cached `RangeWorklistEffects`!
+      if (rangesNonEmpty) {
+        const lw = new Map<string, IntegerRange | null>();
+        if (cachedEffects.hasReturn) lw.set(`ret:${fn.name}`, cachedEffects.retRange);
+        const cArgs = cachedEffects.callArgs;
+        for (let i = 0; i < cArgs.length; i++) {
+          const ca = cArgs[i]!;
+          const callee = functions.get(ca.callee);
+          if (callee === undefined) continue;
+          const param = callee.params[ca.paramIdx];
+          if (param === undefined) continue;
+          const key = `param:${callee.name}\0${param.localId}`;
+          const prev = lw.get(key);
+          lw.set(key, prev === undefined ? ca.range : joinRanges(prev, ca.range));
+        }
+        lastWrites.set(fn.name, lw);
+      } else {
+        lastWrites.delete(fn.name);
+      }
+      const settleRange = (slot: string, range: IntegerRange | null): void => {
+        if (!slots.isNonNegative(slot) || (range?.min ?? -1) >= 0) return;
+        slots.demote(slot);
+        invalidate(slot);
+        const group = boxOrigin.get(slot);
+        if (group !== undefined && slots.demote(`box:${group}`)) invalidate(`box:${group}`);
+      };
+      const cArgs = cachedEffects.callArgs;
+      for (let i = 0; i < cArgs.length; i++) {
+        const ca = cArgs[i]!;
+        const callee = functions.get(ca.callee);
+        if (callee === undefined) continue;
+        const param = callee.params[ca.paramIdx];
+        if (param === undefined || !slots.hasParam(callee.name, param.localId)) continue;
+        const slot = `param:${callee.name}\0${param.localId}`;
+        if (withinInt32(ca.range)) {
+          settleRange(slot, ca.range);
+        } else {
+          if (dropParam(callee.name, param.localId, `argument in ${fn.name} is not int32`)) {
+            invalidate(slot);
+            if (candidates.has(fn.name)) retry.add(`${callee.name}\0${param.localId}`);
+          }
+          const group = boxOrigin.get(slot) ?? null;
+          if (dropBox(group, `parameter ${param.localId} is not int32`)) invalidate(`box:${group}`);
+        }
+      }
+      const bgWrites = cachedEffects.boxGlobalWrites;
+      for (let i = 0; i < bgWrites.length; i++) {
+        const bg = bgWrites[i]!;
+        const group = slots.boxGroup(fn.name, bg.localId);
+        if (slots.hasBox(group)) {
+          if (withinInt32(bg.range)) settleRange(`box:${group}`, bg.range);
+          else if (dropBox(group, `write in ${fn.name} is not int32`)) invalidate(`box:${group}`);
+        }
+        if (!bg.isVarDecl && slots.hasGlobal(bg.localId)) {
+          const gKey = `global:${bg.localId}`;
+          if (!withinInt32(bg.globalRange)) {
+            if (dropGlobal(bg.localId, `write in ${fn.name} is not int32`)) invalidate(gKey);
+          } else if (bg.globalRange!.min < 0 && slots.demote(gKey)) {
+            invalidate(gKey);
+          }
+        }
+      }
+      const fSets = cachedEffects.fieldSets;
+      let fnProvenOrds: number[] | null = null;
+      for (let i = 0; i < fSets.length; i++) {
+        const fs = fSets[i]!;
+        const family = slots.family(fs.className, fs.field);
+        if (!family || !slots.hasFamily(family)) continue;
+        if (fs.provenOrdinals.length > 0) {
+          if (fnProvenOrds === null) fnProvenOrds = [];
+          for (let oi = 0; oi < fs.provenOrdinals.length; oi++) {
+            fnProvenOrds.push(fs.provenOrdinals[oi]!);
+          }
+        }
+        if (!fs.allOk) {
+          dropFamily(family, `write in ${fn.name} is not int32`);
+          invalidate(`field:${family}`);
+        }
+      }
+      if (cachedEffects.hasReturn && slots.hasReturn(fn.name)) {
+        if (withinInt32(cachedEffects.retRange)) {
+          settleRange(`ret:${fn.name}`, cachedEffects.retRange);
+        } else if (!(fn.name.startsWith("%dyn.class.protocol.") && slots.isPinned(`ret:${fn.name}`))) {
+          reason(`ret:${fn.name}`, "return is not int32");
+          slots.dropReturn(fn.name);
+          invalidate(`ret:${fn.name}`);
+        }
+      }
+      provenByFunction.delete(fn.name);
+      if (fnProvenOrds !== null) provenOrdinalsByFunction.set(fn.name, fnProvenOrds);
+      else provenOrdinalsByFunction.delete(fn.name);
+      continue;
+    }
+    provenOrdinalsByFunction.delete(fn.name);
     if (rangesNonEmpty) lastWrites.set(fn.name, slotWrites(fn, ranges, functions, slotWriteScan));
     else lastWrites.delete(fn.name);
     const proven: IrExpr[] = [];
@@ -5184,6 +5435,17 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
     if (proven.length > 0) {
       slots.provenWriteFunctions.add(fnName);
       for (const value of proven) slots.provenWrites.add(value);
+    }
+  }
+  for (const [fnName, ordinals] of provenOrdinalsByFunction) {
+    if (ordinals.length === 0) continue;
+    const fn = functions.get(fnName);
+    if (fn === undefined) continue;
+    const writeSites = getWriteSites(fn);
+    slots.provenWriteFunctions.add(fnName);
+    for (let i = 0; i < ordinals.length; i++) {
+      const site = writeSites[ordinals[i]!];
+      if (site !== undefined) slots.provenWrites.add(site);
     }
   }
   for (const key of arrayKeys)
