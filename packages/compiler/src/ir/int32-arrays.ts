@@ -1051,6 +1051,8 @@ export interface Int32ArrayProof {
  * follow a revision answers null; then each round marks the module, proves
  * it without revisions, and marks again without the dropped candidates,
  * until a round keeps every candidate it marks (four rounds at most). */
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+
 export function selectInt32Arrays(
   mod: IrModule,
   prove: (marked: IrModule, revise: Int32ArrayRevision | null) => Int32ArrayProof | null,
@@ -1060,12 +1062,19 @@ export function selectInt32Arrays(
   const others = redirected(mod);
   const marking = markCandidates(mod, null, others, nodes);
   if (marking === null) return mod;
-  const original = new Map(mod.functions.map((fn) => [fn.name, fn]));
-  const markedFunctions = new Map(marking.mod.functions.map((fn) => [fn.name, fn]));
+  const original = new Map<string, IrFunction>();
+  const markedFunctions = new Map<string, IrFunction>();
+  for (let i = 0; i < mod.functions.length; i++) {
+    const fn = mod.functions[i]!;
+    if (marking.candidates.has(fn.name)) {
+      original.set(fn.name, fn);
+      markedFunctions.set(fn.name, marking.mod.functions[i]!);
+    }
+  }
   // Each function's latest revision and the candidates it is marked for.
   const revisions = new Map<string, { fn: IrFunction; ids: ReadonlySet<string> }>();
   const revise: Int32ArrayRevision = (fnName, dropped) => {
-    const candidates = marking.candidates.get(fnName) ?? new Set<string>();
+    const candidates = marking.candidates.get(fnName) ?? EMPTY_STRING_SET;
     const ids = new Set<string>();
     for (const id of candidates) if (!dropped.has(int32ArrayKey(fnName, id))) ids.add(id);
     const latest = revisions.get(fnName);
@@ -1135,7 +1144,7 @@ function settleRevisions(
     const proved = functions[i]!;
     const candidates = all.get(fn.name);
     const revision = revisions.get(fn.name);
-    const marked = revision?.ids ?? marking.candidates.get(fn.name) ?? new Set<string>();
+    const marked = revision?.ids ?? marking.candidates.get(fn.name) ?? EMPTY_STRING_SET;
     if ((candidates?.size ?? 0) !== marked.size) return null;
     if (candidates !== undefined)
       for (const id of candidates) {

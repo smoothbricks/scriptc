@@ -491,6 +491,56 @@ export function canBorrowReceiver(emitter: LlEmitter, e: IrExpr): boolean {
  * walk arguments is itself a walk; walk facts are then recomputed with
  * the final set, admitting only parameters whose convention borrows. */
 const RECEIVER_CALL_KINDS: readonly IrNodeKind[] = ["call"];
+const BORROWED_RETURN_PRECHECK_KINDS: readonly IrNodeKind[] = ["return", "tryCatch"];
+const AFFECTED_WALK_DEF_KINDS: readonly IrNodeKind[] = ["varDecl", "assign"];
+
+function isSyntacticBorrowedReturnExpr(
+  e: IrExpr,
+  plainLocalIds: ReadonlySet<string>,
+  candidateNames: ReadonlySet<string>,
+): boolean {
+  if (e.kind === "strLit") return true;
+  if (e.kind === "libCall" && e.fn === "error.nodeThrow") return true;
+  return isSyntacticWalkExpr(e, plainLocalIds, candidateNames);
+}
+
+function isSyntacticWalkExpr(
+  e: IrExpr,
+  plainLocalIds: ReadonlySet<string>,
+  candidateNames: ReadonlySet<string>,
+): boolean {
+  switch (e.kind) {
+    case "varRef":
+      return plainLocalIds.has(e.localId);
+    case "fieldGet":
+    case "recordGet":
+      return isSyntacticWalkExpr(e.obj, plainLocalIds, candidateNames);
+    case "arrayGet":
+      return isSyntacticWalkExpr(e.arr, plainLocalIds, candidateNames);
+    case "unionNarrow":
+    case "downcast":
+    case "upcast":
+      return isSyntacticWalkExpr(e.value, plainLocalIds, candidateNames);
+    case "unionWrap":
+      return e.value.kind === "unitLit" || isSyntacticWalkExpr(e.value, plainLocalIds, candidateNames);
+    case "ternary":
+      return (
+        ((e.then.kind === "libCall" && e.then.fn === "error.nodeThrow") ||
+          isSyntacticWalkExpr(e.then, plainLocalIds, candidateNames)) &&
+        ((e.else_.kind === "libCall" && e.else_.fn === "error.nodeThrow") ||
+          isSyntacticWalkExpr(e.else_, plainLocalIds, candidateNames))
+      );
+    case "call":
+      return (
+        candidateNames.has(e.callee) &&
+        e.args.every(
+          (arg) => !isRefCounted(arg.type) || isSyntacticWalkExpr(arg, plainLocalIds, candidateNames),
+        )
+      );
+    default:
+      return false;
+  }
+}
 
 export function analyzeBorrowedReturns(emitter: LlEmitter): void {
   const pointer = (type: IrType): boolean => emitter.plainReference(type);
@@ -511,59 +561,98 @@ export function analyzeBorrowedReturns(emitter: LlEmitter): void {
       ? host
       : emitter.unwrittenWalkHost(fn, host);
   };
-  // With ReferenceWrites, a body that writes none of its walks' locations
-  // qualifies like one that preserves every edge.
-  const preserving = [...emitter.fnByName.values()].filter(
-    (fn) => emitter.referenceEffects.functions.has(fn.name) || emitter.referenceWrites !== null,
-  );
-  const candidates = preserving.filter((fn) => {
+  // With ReferenceWrites enabled, a body that writes none of its walks'
+  // locations qualifies like one that preserves every edge — check the
+  // boolean flag without eagerly materializing `emitter.referenceWrites`.
+  const rwEnabled = emitter.referenceWritesEnabled;
+  const initialCandidates: IrFunction[] = [];
+  for (const fn of emitter.fnByName.values()) {
+    if (!rwEnabled && !emitter.referenceEffects.functions.has(fn.name)) continue;
     if (
       !pointer(fn.returnType) ||
       fn.async ||
       fn.generator ||
       fn.captures ||
+      fn.classCaptures ||
       fn.params.some((p) => p.byRef !== undefined)
     )
-      return false;
+      continue;
     // A borrowing vtable slot dispatches to the borrowing body (or its
     // virtual adapter) directly, and virtual callers own the result.
-    if (emitter.implSlotBorrowed(fn.name).size > 0) return false;
+    if (emitter.implSlotBorrowed(fn.name).size > 0) continue;
     const indexes = emitter.callLifetimes.borrowed.get(fn.name);
-    return (
-      indexes !== undefined &&
-      indexes.size > 0 &&
-      fn.params.every((p, i) => !isRefCounted(p.type) || indexes.has(i))
-    );
-  });
+    if (
+      indexes === undefined ||
+      indexes.size === 0 ||
+      !fn.params.every((p, i) => !isRefCounted(p.type) || indexes.has(i))
+    )
+      continue;
+    initialCandidates.push(fn);
+  }
+  if (initialCandidates.length === 0) return;
+
+  // Syntactically pre-filter candidates BEFORE touching `ReferenceWrites` or
+  // building caller graphs: a function with a `tryCatch`, zero `return`s, or
+  // any return expression that cannot syntactically be a constant/walk can
+  // never qualify for `returnsWalk`.
+  const initialCandidateNames = new Set(initialCandidates.map((fn) => fn.name));
+  const precheckScan = emitter.nodeIndex.scan(BORROWED_RETURN_PRECHECK_KINDS);
+  const candidates: IrFunction[] = [];
+  for (let i = 0; i < initialCandidates.length; i++) {
+    const fn = initialCandidates[i]!;
+    if (emitter.nodeIndex.lacksKinds(fn, precheckScan)) continue;
+    let plainLocalIds: Set<string> | null = null;
+    const getPlainLocals = (): Set<string> => {
+      if (plainLocalIds === null) {
+        plainLocalIds = new Set();
+        for (let l = 0; l < fn.locals.length; l++) {
+          const local = fn.locals[l]!;
+          if (!local.boxed && !local.tdz && pointer(local.type)) plainLocalIds.add(local.id);
+        }
+      }
+      return plainLocalIds;
+    };
+    let ok = true;
+    let returnCount = 0;
+    eachNodeOfKinds(fn, precheckScan, (node) => {
+      if (node.kind === "tryCatch") {
+        ok = false;
+        return false;
+      }
+      if (node.kind === "return") {
+        returnCount++;
+        if (
+          node.value === null ||
+          !isSyntacticBorrowedReturnExpr(node.value, getPlainLocals(), initialCandidateNames)
+        ) {
+          ok = false;
+          return false;
+        }
+      }
+      return true;
+    });
+    if (ok && returnCount > 0) candidates.push(fn);
+  }
   if (candidates.length === 0) return;
 
-  const candidateSet = new Set(candidates);
   const candidateNames = new Set(candidates.map((fn) => fn.name));
   const candidateCallers = new Map<string, IrFunction[]>();
-  const preservingCallers = new Map<string, IrFunction[]>();
   const callScan = emitter.nodeIndex.scan(RECEIVER_CALL_KINDS);
-  for (const fn of preserving) {
-    const isCand = candidateSet.has(fn);
+  for (let i = 0; i < candidates.length; i++) {
+    const fn = candidates[i]!;
+    if (emitter.nodeIndex.lacksKinds(fn, callScan)) continue;
     let seen: Set<string> | null = null;
     eachNodeOfKinds(fn, callScan, (node) => {
       if (node.kind !== "call" || !candidateNames.has(node.callee)) return;
       if (seen === null) seen = new Set();
       if (seen.has(node.callee)) return;
       seen.add(node.callee);
-      let pList = preservingCallers.get(node.callee);
-      if (pList === undefined) {
-        pList = [];
-        preservingCallers.set(node.callee, pList);
+      let cList = candidateCallers.get(node.callee);
+      if (cList === undefined) {
+        cList = [];
+        candidateCallers.set(node.callee, cList);
       }
-      pList.push(fn);
-      if (isCand) {
-        let cList = candidateCallers.get(node.callee);
-        if (cList === undefined) {
-          cList = [];
-          candidateCallers.set(node.callee, cList);
-        }
-        cList.push(fn);
-      }
+      cList.push(fn);
     });
   }
 
@@ -576,9 +665,10 @@ export function analyzeBorrowedReturns(emitter: LlEmitter): void {
       worklist.push(caller);
     }
   };
-  for (const fn of candidates) {
+  for (let i = 0; i < candidates.length; i++) {
+    const fn = candidates[i]!;
     if (emitter.borrowedReturns.has(fn.name)) continue;
-    if (!analyzeWalks(fn, hostFor(fn)).returnsWalk) continue;
+    if (!analyzeWalks(fn, hostFor(fn), true).returnsWalk) continue;
     emitter.borrowedReturns.add(fn.name);
     // Nested borrowed returns extend the locations a caller depends on.
     emitter.borrowedReturnKeyCache.clear();
@@ -588,17 +678,45 @@ export function analyzeBorrowedReturns(emitter: LlEmitter): void {
     const fn = worklist[head]!;
     queued.delete(fn);
     if (emitter.borrowedReturns.has(fn.name)) continue;
-    if (!analyzeWalks(fn, hostFor(fn)).returnsWalk) continue;
+    if (!analyzeWalks(fn, hostFor(fn), true).returnsWalk) continue;
     emitter.borrowedReturns.add(fn.name);
     emitter.borrowedReturnKeyCache.clear();
     enqueueCallers(fn.name);
   }
   if (emitter.borrowedReturns.size === 0) return;
-  const affected = new Set<IrFunction>();
-  for (const callee of emitter.borrowedReturns) {
-    for (const caller of preservingCallers.get(callee) ?? []) affected.add(caller);
+
+  // Only scan callers of actual borrowed-return functions (deferred until
+  // `borrowedReturns` is non-empty, skipping bodies without walk defs or
+  // plain pointer locals).
+  const walkDefScan = emitter.nodeIndex.scan(AFFECTED_WALK_DEF_KINDS);
+  const affected: IrFunction[] = [];
+  for (const fn of emitter.fnByName.values()) {
+    if (!rwEnabled && !emitter.referenceEffects.functions.has(fn.name)) continue;
+    if (fn.async || fn.generator || fn.captures !== undefined || fn.classCaptures !== undefined)
+      continue;
+    if (emitter.nodeIndex.lacksKinds(fn, callScan) || emitter.nodeIndex.lacksKinds(fn, walkDefScan))
+      continue;
+    let hasPlainLocal = false;
+    for (let i = 0; i < fn.locals.length; i++) {
+      const l = fn.locals[i]!;
+      if (!l.boxed && !l.tdz && pointer(l.type)) {
+        hasPlainLocal = true;
+        break;
+      }
+    }
+    if (!hasPlainLocal) continue;
+    let callsBorrowed = false;
+    eachNodeOfKinds(fn, callScan, (node) => {
+      if (node.kind === "call" && emitter.borrowedReturns.has(node.callee)) {
+        callsBorrowed = true;
+        return false;
+      }
+      return true;
+    });
+    if (callsBorrowed) affected.push(fn);
   }
-  for (const fn of affected) {
+  for (let i = 0; i < affected.length; i++) {
+    const fn = affected[i]!;
     const walks = analyzeWalks(fn, hostFor(fn)).locals;
     if (walks.size > 0) emitter.walkBorrowsByFunction.set(fn.name, walks);
   }

@@ -478,7 +478,13 @@ interface StringLendingSummary {
 
 const STRING_LENDING_MAGIC = [0x53, 0x43, 0x53, 0x4c, 1] as const; // "SCSL" v1
 const EMPTY_LENT_STRINGS: LentStringParameters = new Map();
-const stringLendingMemo = new WeakMap<IrFunction, StringLendingSummary>();
+let stringLendingMemo = new WeakMap<IrFunction, StringLendingSummary>();
+
+/** Releases all entries in `string-slices.ts` WeakMaps so GC can reclaim dead
+ * IR functions across embed sessions. */
+export function clearStringSlicesWeakMaps(): void {
+  stringLendingMemo = new WeakMap<IrFunction, StringLendingSummary>();
+}
 
 function summarizeStringParamLending(fn: IrFunction): StringLendingSummary {
   const cached = stringLendingMemo.get(fn);

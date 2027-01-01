@@ -143,7 +143,11 @@ export function findWalkBorrows(fn: IrFunction, host: WalkBorrowHost): ReadonlyS
   return analyzeWalks(fn, host).locals;
 }
 
-export function analyzeWalks(fn: IrFunction, host: WalkBorrowHost): WalkFacts {
+export function analyzeWalks(
+  fn: IrFunction,
+  host: WalkBorrowHost,
+  returnsOnly = false,
+): WalkFacts {
   const result = new Set<string>();
   if (fn.async || fn.generator || fn.captures || fn.classCaptures)
     return { locals: result, returnsWalk: false };
@@ -191,6 +195,9 @@ export function analyzeWalks(fn: IrFunction, host: WalkBorrowHost): WalkFacts {
         break;
     }
   });
+  if (returnsOnly && (guarded || returns.length === 0)) {
+    return { locals: result, returnsWalk: false };
+  }
   const plain = (id: string): boolean => {
     const local = locals.get(id);
     return (
@@ -250,6 +257,20 @@ export function analyzeWalks(fn: IrFunction, host: WalkBorrowHost): WalkFacts {
   const isThrow = (e: IrExpr): boolean => e.kind === "libCall" && e.fn === "error.nodeThrow";
   const walkOrThrow = (e: IrExpr): boolean => isThrow(e) || walk(e);
   const constant = (e: IrExpr): boolean => isThrow(e) || e.kind === "strLit";
+  if (returnsOnly) {
+    // Reject bodies whose return values cannot even be a walk BEFORE running
+    // the candidate fixpoint (which would otherwise invoke `host.unwritten`
+    // and materialize `ReferenceWrites` on doomed candidates).
+    let allConstant = true;
+    for (let i = 0; i < returns.length; i++) {
+      const value = returns[i];
+      if (value === null || value === undefined) return { locals: result, returnsWalk: false };
+      if (constant(value)) continue;
+      allConstant = false;
+      if (!walk(value)) return { locals: result, returnsWalk: false };
+    }
+    if (allConstant) return { locals: result, returnsWalk: true };
+  }
   for (let changed = true; changed;) {
     changed = false;
     for (const id of candidates) {

@@ -1,6 +1,8 @@
-import type { IrExpr, IrModule, IrStmt } from "../../ir/ir.js";
+import { functionDigestCached } from "../../ir/codec.js";
+import type { IrExpr, IrFunction, IrModule, IrStmt } from "../../ir/ir.js";
 import { lacksNode, type IrNodeIndex, type IrNodeKind } from "../../ir/node-index.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
+import type { CachedLoopShapeFact, EmitLocalFactsCache } from "./emit-local-facts.js";
 import { expandedNodes, type InlineCost } from "./inline-budget.js";
 
 const LOOP_CALL_KINDS: readonly IrNodeKind[] = ["call"];
@@ -100,7 +102,70 @@ interface Shape {
  * those of every body it reaches, once per call site — stays within
  * MAX_EXPANDED_NODES. A chain past the budget keeps LLVM's cost model at
  * its call sites instead of being expanded. */
-export function findLoopCallees(mod: IrModule, nodes?: IrNodeIndex): LoopInlining {
+const EMPTY_CALL_NAMES: readonly string[] = [];
+const EMPTY_CALL_COUNTS: readonly number[] = [];
+
+function computeLoopShapeFact(fn: IrFunction): CachedLoopShapeFact {
+  let statements = 0;
+  let nodeCount = 0;
+  let loops = 0;
+  let leaf = true;
+  let directCalls = true;
+  const calls = new Map<string, number>();
+  const expr = (e: IrExpr): boolean => {
+    nodeCount++;
+    if (CALLS.has(e.kind)) {
+      leaf = false;
+      if (e.kind === "call") calls.set(e.callee, (calls.get(e.callee) ?? 0) + 1);
+      else directCalls = false;
+    }
+    return everyExprChild(e, expr, stmt);
+  };
+  const stmt = (s: IrStmt): boolean => {
+    statements++;
+    nodeCount++;
+    if (isLoop(s)) loops++;
+    return statements <= MAX_STATEMENTS && loops <= 1 && everyStmtChild(s, expr, stmt);
+  };
+  fn.body.every(stmt);
+  const bounded = statements <= MAX_STATEMENTS && loops <= 1;
+  if (!bounded || !directCalls || leaf || calls.size === 0) {
+    return {
+      bounded,
+      leaf,
+      directCalls,
+      nodes: nodeCount,
+      callNames: EMPTY_CALL_NAMES,
+      callCounts: EMPTY_CALL_COUNTS,
+    };
+  }
+  const callNames = [...calls.keys()];
+  if (callNames.length > 1) callNames.sort();
+  const callCounts: number[] = new Array<number>(callNames.length);
+  for (let i = 0; i < callNames.length; i++) callCounts[i] = calls.get(callNames[i]!)!;
+  return { bounded, leaf, directCalls, nodes: nodeCount, callNames, callCounts };
+}
+
+function loopShapeFactsEqual(a: CachedLoopShapeFact, b: CachedLoopShapeFact): boolean {
+  if (
+    a.bounded !== b.bounded ||
+    a.leaf !== b.leaf ||
+    a.directCalls !== b.directCalls ||
+    a.nodes !== b.nodes ||
+    a.callNames.length !== b.callNames.length
+  )
+    return false;
+  for (let i = 0; i < a.callNames.length; i++) {
+    if (a.callNames[i] !== b.callNames[i] || a.callCounts[i] !== b.callCounts[i]) return false;
+  }
+  return true;
+}
+
+export function findLoopCallees(
+  mod: IrModule,
+  nodes?: IrNodeIndex,
+  localFactsCache?: EmitLocalFactsCache,
+): LoopInlining {
   if (mod.lib !== undefined) return NOTHING_INLINED;
   const shapes = new Map<string, Shape>();
   for (const fn of mod.functions) {
@@ -109,35 +174,36 @@ export function findLoopCallees(mod: IrModule, nodes?: IrNodeIndex): LoopInlinin
     if (!inlinable) continue;
     const totalNodes = nodes?.nodeCount(fn);
     if (totalNodes !== undefined && totalNodes > MAX_EXPANDED_NODES) continue;
-    let statements = 0;
-    let nodeCount = 0;
-    let loops = 0;
-    let leaf = true;
-    let directCalls = true;
-    const calls = new Map<string, number>();
-    const expr = (e: IrExpr): boolean => {
-      nodeCount++;
-      if (CALLS.has(e.kind)) {
-        leaf = false;
-        if (e.kind === "call") calls.set(e.callee, (calls.get(e.callee) ?? 0) + 1);
-        else directCalls = false;
+    let fact: CachedLoopShapeFact;
+    if (localFactsCache !== undefined) {
+      const digest = functionDigestCached(fn);
+      const hit = localFactsCache.getLoopShape(digest);
+      if (hit !== null) {
+        if (localFactsCache.verify) {
+          const fresh = computeLoopShapeFact(fn);
+          if (!loopShapeFactsEqual(hit, fresh)) {
+            throw new Error(`emit-local-facts loopShape verify mismatch in ${fn.name}`);
+          }
+        }
+        fact = hit;
+      } else {
+        fact = computeLoopShapeFact(fn);
+        localFactsCache.setLoopShape(digest, fact);
       }
-      return everyExprChild(e, expr, stmt);
-    };
-    const stmt = (s: IrStmt): boolean => {
-      statements++;
-      nodeCount++;
-      if (isLoop(s)) loops++;
-      return statements <= MAX_STATEMENTS && loops <= 1 && everyStmtChild(s, expr, stmt);
-    };
-    fn.body.every(stmt);
+    } else {
+      fact = computeLoopShapeFact(fn);
+    }
+    const calls = new Map<string, number>();
+    for (let i = 0; i < fact.callNames.length; i++) {
+      calls.set(fact.callNames[i]!, fact.callCounts[i]!);
+    }
     shapes.set(fn.name, {
       inlinable,
-      bounded: statements <= MAX_STATEMENTS && loops <= 1,
-      leaf,
-      directCalls,
+      bounded: fact.bounded,
+      leaf: fact.leaf,
+      directCalls: fact.directCalls,
       calls,
-      nodes: nodeCount,
+      nodes: fact.nodes,
     });
   }
   // Bodies a loop may hold: leaves first, then each small function whose

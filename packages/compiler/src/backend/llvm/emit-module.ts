@@ -739,7 +739,13 @@ function classTypeKeyRegistrationLines(emitter: LlEmitter): string[] {
   return calls;
 }
 
-const runtimeSymbolDeclMemo = new WeakMap<readonly TextPart[], boolean>();
+let runtimeSymbolDeclMemo = new WeakMap<readonly TextPart[], boolean>();
+
+/** Releases all entries in `emit-module.ts` WeakMaps so GC can reclaim dead
+ * emitted `TextPart[]` arrays across embed sessions. */
+export function clearEmitModuleWeakMaps(): void {
+  runtimeSymbolDeclMemo = new WeakMap<readonly TextPart[], boolean>();
+}
 
 /** O(1) lookup recorded at emit time from the emitter's declaration table so
  * callers never decode spilled `TextPart`s to check for runtime declarations. */
