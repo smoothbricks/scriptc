@@ -1432,6 +1432,10 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     scanRefs(ffiCallbacks.globals);
     scanRefs(emitter.resolveThunkDefs);
     scanRefs(helpers);
+    // Collect owned-call adapters per zero-split mega-run span and splice each
+    // modified span in ONE linear pass (eliminating O(K * spanLen) quadratic
+    // string concatenation on 3MB mega-runs).
+    const pendingSpanAdapters = new Map<number, { fn: IrFunction; adapter: string }[]>();
     emitter.mod.functions.forEach((fn, index) => {
       const borrowed = emitter.callLifetimes.borrowed.get(fn.name);
       if (!borrowed) return;
@@ -1441,20 +1445,13 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       const ownerStart =
         emitter.joinedSpanOwner !== null ? (emitter.joinedSpanOwner[index] ?? -1) : -1;
       if (ownerStart >= 0) {
-        const spanOriginal = fnDefs[ownerStart]!;
-        const spanText = textOfPart(spanOriginal);
-        const borrowedSym = `@${mangleBorrowedFunction(fn.name)}(`;
-        const symPos = spanText.indexOf(borrowedSym);
-        if (symPos >= 0) {
-          const closePos = spanText.indexOf("\n}", symPos);
-          if (closePos >= 0) {
-            const insertAt = closePos + 2;
-            const spliced = `${spanText.slice(0, insertAt)}\n${adapter}${spanText.slice(insertAt)}`;
-            fnDefs[ownerStart] =
-              typeof spanOriginal === "string" ? spliced : bytesOfText(spliced);
-            return;
-          }
+        let list = pendingSpanAdapters.get(ownerStart);
+        if (list === undefined) {
+          list = [];
+          pendingSpanAdapters.set(ownerStart, list);
         }
+        list.push({ fn, adapter });
+        return;
       }
       const original = fnDefs[index]!;
       const text = `${textOfPart(original)}\n${adapter}`;
@@ -1462,6 +1459,39 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       fnDefs[index] = adapted;
       emitter.fnDefText.set(fn.name, adapted);
     });
+    for (const [ownerStart, list] of pendingSpanAdapters) {
+      const spanOriginal = fnDefs[ownerStart]!;
+      const spanText = textOfPart(spanOriginal);
+      const inserts: { insertAt: number; adapter: string }[] = [];
+      let searchFrom = 0;
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i]!;
+        const borrowedSym = `@${mangleBorrowedFunction(item.fn.name)}(`;
+        let symPos = spanText.indexOf(borrowedSym, searchFrom);
+        if (symPos < 0 && searchFrom > 0) symPos = spanText.indexOf(borrowedSym);
+        if (symPos >= 0) {
+          const closePos = spanText.indexOf("\n}", symPos);
+          if (closePos >= 0) {
+            const insertAt = closePos + 2;
+            inserts.push({ insertAt, adapter: item.adapter });
+            searchFrom = insertAt;
+            continue;
+          }
+        }
+        inserts.push({ insertAt: spanText.length, adapter: item.adapter });
+      }
+      if (inserts.length > 1) inserts.sort((a, b) => a.insertAt - b.insertAt);
+      const parts: string[] = [];
+      let cursor = 0;
+      for (let i = 0; i < inserts.length; i++) {
+        const ins = inserts[i]!;
+        parts.push(spanText.slice(cursor, ins.insertAt), "\n", ins.adapter);
+        cursor = ins.insertAt;
+      }
+      parts.push(spanText.slice(cursor));
+      const spliced = parts.join("");
+      fnDefs[ownerStart] = typeof spanOriginal === "string" ? spliced : bytesOfText(spliced);
+    }
   }
   if (emitter.constantNumericTables.size > 0)
     emitter.declare(`declare double @scr_arr_get_number(ptr, double)`);

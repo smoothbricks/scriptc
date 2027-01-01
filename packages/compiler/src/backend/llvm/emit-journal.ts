@@ -838,6 +838,158 @@ export function decodeChunkResult(bytes: Uint8Array): ChunkResult {
   };
 }
 
+/** Replays a binary `ChunkResult` written by `encodeChunkResult` directly from
+ * `IrReader` into `emitter` without allocating intermediate `ChunkResult`,
+ * `JournalEntry[]`, or string arrays. Returns `null` when the rename is the
+ * identity function (zero numbered name collisions, zero TBAA tag renames,
+ * zero debug ID renames) so callers can pass raw UTF-8 `Uint8Array` slices
+ * straight through without decoding or scanning! */
+export function replayChunkBytes(
+  emitter: LlEmitter,
+  bytes: Uint8Array,
+): ((text: string) => string) | null {
+  const buf = Buffer.isBuffer(bytes)
+    ? bytes
+    : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const r = new IrReader(buf);
+  for (let i = 0; i < CHUNK_MAGIC.length; i++) {
+    if (r.byte() !== CHUNK_MAGIC[i]) throw new Error("chunk codec: invalid header");
+  }
+  const flagBits = r.length();
+  const traceStubs = readStrArray(r);
+  const publishedNamesSym = readNullableStr(r);
+  const rcHelpers = readStrArray(r);
+  const immortalValues = readStrArray(r);
+  const fnValues = readStrArray(r);
+  const arraySearchKinds = readStrArray(r);
+  const recordCloneShapes = readStrArray(r);
+  const elfProbeSemaphores = readStrArray(r);
+  const awaitCallees = readStrArray(r);
+  const adoptCallees = readStrArray(r);
+  const directAwaitCallees = readStrArray(r);
+  const inlineAwaitCallees = readStrArray(r);
+  const fnHasSite = readStrArray(r);
+  const ownedRefs = readStrArray(r);
+  const fnHasReleaseBurst = readStrArray(r);
+  const parkingScanCount = r.length();
+  const fnParkingScan: {
+    readonly fn: string;
+    readonly parks: boolean;
+    readonly mentions: readonly string[];
+  }[] = new Array(parkingScanCount);
+  for (let i = 0; i < parkingScanCount; i++) {
+    const fn = r.str();
+    const parks = r.bool();
+    const mentions = readStrArray(r);
+    fnParkingScan[i] = { fn, parks, mentions };
+  }
+
+  // Stream-replay journal entries directly without allocating `JournalEntry[]`.
+  const names = new Map<string, string>();
+  const tags = new Map<number, number>();
+  const entryCount = r.length();
+  for (let i = 0; i < entryCount; i++) {
+    const kind = r.byte();
+    if (kind === 0) {
+      const table = r.str();
+      const key = r.str();
+      const value = decodeTableValue(r, table);
+      emitter.applyJournalEntry(table, key, value, names, tags);
+    } else if (kind === 1) {
+      const name = r.str();
+      const op = r.str();
+      const file = r.byte() === 0 ? undefined : r.str();
+      const args = decodeOpArgs(r, op);
+      const replay = replays.get(op);
+      if (replay === undefined)
+        throw new Error(`llvm emitter bug: no replay for journal entry ${op}`);
+      const previousFile = emitter.currentFunctionFile;
+      if (file !== undefined) emitter.currentFunctionFile = file;
+      let replayed: string;
+      try {
+        replayed = replay(emitter, args);
+      } finally {
+        emitter.currentFunctionFile = previousFile;
+      }
+      const own = stripSigil(replayed);
+      const local = stripSigil(name);
+      if (contentOps.has(op)) {
+        if (own !== local)
+          throw new InternalCompilerError(
+            `llvm emitter bug: replaying ${op} answered ${own}, journaled as ${local}`,
+          );
+      } else if (own !== local) {
+        names.set(local, own);
+      }
+    } else {
+      throw new Error(`chunk codec: invalid journal entry kind ${kind}`);
+    }
+  }
+
+  const debugCount = r.length();
+  const debugIds = new Map<string, string>();
+  if (debugCount > 0) {
+    const debugRequests = new Array<DebugRequest>(debugCount);
+    for (let i = 0; i < debugCount; i++) {
+      const op = r.byte();
+      if (op === 0) {
+        const fn = r.str();
+        const symbol = r.byte() === 0 ? undefined : r.str();
+        const result = r.str();
+        debugRequests[i] =
+          symbol === undefined
+            ? { op: "function", fn, result }
+            : { op: "function", fn, symbol, result };
+      } else if (op === 1) {
+        const local = decodeIrLocal(r);
+        const fn = r.str();
+        const arg = r.num();
+        const captured = r.bool();
+        const variable = r.str();
+        const location = r.str();
+        debugRequests[i] = {
+          op: "local",
+          local,
+          fn,
+          arg,
+          captured,
+          result: { variable, location },
+        };
+      } else if (op === 2) {
+        const loc = r.byte() === 0 ? null : decodeSrcLoc(r);
+        const fn = r.str();
+        const result = r.str();
+        debugRequests[i] = { op: "location", loc, fn, result };
+      } else {
+        throw new Error(`chunk codec: invalid debug request kind ${op}`);
+      }
+    }
+    emitter.replayDebugRequests(debugRequests, debugIds);
+  }
+  if (!r.done()) throw new Error("chunk codec: trailing bytes after chunk result");
+
+  emitter.applyChunkMetadata(
+    flagBits,
+    traceStubs,
+    publishedNamesSym,
+    rcHelpers,
+    immortalValues,
+    fnValues,
+    arraySearchKinds,
+    recordCloneShapes,
+    elfProbeSemaphores,
+    awaitCallees,
+    adoptCallees,
+    directAwaitCallees,
+    inlineAwaitCallees,
+    fnHasSite,
+    ownedRefs,
+    fnHasReleaseBurst,
+    fnParkingScan,
+  );
+  return renameChunkNullable(names, tags, debugIds);
+}
+
 /** Replays a range's entries on the merging emitter, in record order, and
  * records the renames from the range's names to its own in `names`. */
 export function replayJournal(
@@ -885,11 +1037,15 @@ export function replayJournal(
  * `!N`). One scan for each kind of name: a numbered name starts `sc_`
  * after a character that cannot be part of a name, and ends at the last
  * digit after its counter prefix. */
-export function renameChunk(
+/** Nullable variant of `renameChunk`: returns `null` when the rename is the
+ * exact identity function (zero numbered name renames, zero TBAA tag renames,
+ * zero debug ID renames) so callers can pass raw UTF-8 `Uint8Array` slices
+ * through with zero decoding or scanning. */
+export function renameChunkNullable(
   names: ReadonlyMap<string, string>,
   tags: ReadonlyMap<number, number>,
   debugIds: ReadonlyMap<string, string> = new Map(),
-): (text: string) => string {
+): ((text: string) => string) | null {
   const prefixes = new Set<string>();
   const char3Allowed = new Uint8Array(128);
   for (const [name, own] of names) {
@@ -931,13 +1087,22 @@ export function renameChunk(
       }
     }
   }
-  if (prefixes.size === 0 && !hasTagRename && debugIdTable === null) return (text) => text;
+  if (prefixes.size === 0 && !hasTagRename && debugIdTable === null) return null;
   return (text) => {
     let out = prefixes.size === 0 ? text : renameNames(text, names, prefixes, char3Allowed);
     if (hasTagRename) out = renameTags(out, tags);
     if (debugIdTable !== null) out = renameDebugIds(out, debugIdTable, debugIdMax);
     return out;
   };
+}
+
+export function renameChunk(
+  names: ReadonlyMap<string, string>,
+  tags: ReadonlyMap<number, number>,
+  debugIds: ReadonlyMap<string, string> = new Map(),
+): (text: string) => string {
+  const fn = renameChunkNullable(names, tags, debugIds);
+  return fn !== null ? fn : (text) => text;
 }
 
 /** Renames metadata references `!N` outside string literals and comments.
