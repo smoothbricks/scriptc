@@ -92,6 +92,40 @@ export function guessedOverloadValue(lowerer: Lowerer, expr: ts.Expression): boo
  * overloads) is a type-world claim the value need not match. Such a call's
  * result is checked-dynamic wherever the checker's inferred type would
  * otherwise carry the guess into a binding, member read or return. */
+const bodyReturnsDynamicCache = new WeakMap<Lowerer, Map<ts.Symbol, boolean>>();
+
+function symbolBodyReturnsDynamic(lowerer: Lowerer, symbol: ts.Symbol): boolean {
+  let cache = bodyReturnsDynamicCache.get(lowerer);
+  if (cache === undefined) {
+    cache = new Map<ts.Symbol, boolean>();
+    bodyReturnsDynamicCache.set(lowerer, cache);
+  }
+  const cached = cache.get(symbol);
+  if (cached !== undefined) return cached;
+  const checker = lowerer.checker;
+  let returnsDyn = false;
+  for (const decl of symbol.declarations ?? []) {
+    if (!ts.isFunctionDeclaration(decl) && !ts.isMethodDeclaration(decl)) continue;
+    if (!decl.body) continue;
+    const signature = checker.getSignatureFromDeclaration(decl);
+    if (!signature) continue;
+    const returned = checker.getReturnTypeOfSignature(signature);
+    // Only a checked-dynamic implementation result is a guess under a
+    // static overload return. `any`/`unknown` have no mapping of their own
+    // but are exactly the checked-dynamic result; an unmappable generic
+    // (`T[]` before instantiation) says nothing about the call's result.
+    if (
+      (returned.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 ||
+      lowerer.mapTypeOf(returned)?.kind === "dyn"
+    ) {
+      returnsDyn = true;
+      break;
+    }
+  }
+  cache.set(symbol, returnsDyn);
+  return returnsDyn;
+}
+
 export function overloadImplementationReturnsDynamic(
   lowerer: Lowerer,
   expr: ts.CallExpression | ts.NewExpression,
@@ -105,6 +139,10 @@ export function overloadImplementationReturnsDynamic(
     );
   else return false;
   if (symbol === undefined) return false;
+  // Fast reject without fetching calleeType or call/construct signatures:
+  // only symbols with a FunctionDeclaration/MethodDeclaration body whose
+  // implementation signature returns dyn/any/unknown can ever match.
+  if (!symbolBodyReturnsDynamic(lowerer, symbol)) return false;
   const calleeType = checker.getTypeAtLocation(callee);
   const signatures = ts.isNewExpression(expr)
     ? checker.getConstructSignatures(calleeType)
@@ -115,20 +153,7 @@ export function overloadImplementationReturnsDynamic(
   const resolvedReturn = lowerer.mapTypeOf(checker.getReturnTypeOfSignature(resolved));
   if (!resolvedReturn || resolvedReturn.kind === "dyn" || resolvedReturn.kind === "void")
     return false;
-  for (const decl of symbol.declarations ?? []) {
-    if (!ts.isFunctionDeclaration(decl) && !ts.isMethodDeclaration(decl)) continue;
-    if (!decl.body) continue;
-    const signature = checker.getSignatureFromDeclaration(decl);
-    if (!signature) continue;
-    const returned = checker.getReturnTypeOfSignature(signature);
-    // Only a checked-dynamic implementation result is a guess under a
-    // static overload return. `any`/`unknown` have no mapping of their own
-    // but are exactly the checked-dynamic result; an unmappable generic
-    // (`T[]` before instantiation) says nothing about the call's result.
-    if (lowerer.mapTypeOf(returned)?.kind === "dyn") return true;
-    if ((returned.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return true;
-  }
-  return false;
+  return true;
 }
 
 /** Whether an identifier, as a binding's declared name or as a read,

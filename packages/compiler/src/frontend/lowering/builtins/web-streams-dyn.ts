@@ -548,6 +548,8 @@ function programUsesWebStreamOnlyMembers(lowerer: Lowerer, functions: IrFunction
  * a program that uses them links it (zlib.compressionStream turns the zlib
  * feature on, which links scr_zlib.c and its archive). */
 /** Per-file check for `programUsesCompressionStreams` (used by `front-facts-v5`). */
+const KINDS_IDENTIFIER = new Set<ts.SyntaxKind>([ts.SyntaxKind.Identifier]);
+
 export function fileUsesCompressionStreams(lowerer: Lowerer, file: ts.SourceFile): boolean {
   if (
     !ts.sourceTextIncludes(file, "CompressionStream") &&
@@ -556,18 +558,24 @@ export function fileUsesCompressionStreams(lowerer: Lowerer, file: ts.SourceFile
     return false;
   }
   const identifiers: ts.Node[] = [];
-  ts.walkPreorderNodes(file, (node) => {
-    if (ts.isIdentifier(node)) identifiers.push(node);
-    return undefined;
-  });
+  ts.walkPreorderNodes(
+    file,
+    (node) => {
+      identifiers.push(node);
+      return undefined;
+    },
+    KINDS_IDENTIFIER,
+  );
+  if (identifiers.length === 0) return false;
   lowerer.checker.prefetchSymbolsAtExact(identifiers);
   let found = false;
-  ts.walkPreorderNodes(file, (node) => {
-    if (!ts.isIdentifier(node)) return undefined;
-    const name = stdlibGlobalNameOf(lowerer, node);
-    if (name === "CompressionStream" || name === "DecompressionStream") found = true;
-    return found ? "stop" : undefined;
-  });
+  for (let i = 0; i < identifiers.length; i++) {
+    const name = stdlibGlobalNameOf(lowerer, identifiers[i] as ts.Identifier);
+    if (name === "CompressionStream" || name === "DecompressionStream") {
+      found = true;
+      break;
+    }
+  }
   return found;
 }
 
@@ -576,34 +584,15 @@ export function programUsesCompressionStreams(lowerer: Lowerer): boolean {
   if (cached !== undefined) return cached;
   let found = false;
   const files = lowerer.program.getImplementationSourceFiles();
-  if (
-    !files.some(
-      (file) =>
-        ts.sourceTextIncludes(file, "CompressionStream") ||
-        ts.sourceTextIncludes(file, "DecompressionStream"),
-    )
-  ) {
-    lowerer.compressionStreams = false;
-    return false;
-  }
-  // The scan asks every identifier for the symbol it reads; one batch
-  // answers them before the walk.
-  const identifiers: ts.Node[] = [];
-  for (const file of files) {
-    ts.walkPreorderNodes(file, (node) => {
-      if (ts.isIdentifier(node)) identifiers.push(node);
-      return undefined;
-    });
-  }
-  lowerer.checker.prefetchSymbolsAtExact(identifiers);
-  for (const file of files) {
-    ts.walkPreorderNodes(file, (node) => {
-      if (!ts.isIdentifier(node)) return undefined;
-      const name = stdlibGlobalNameOf(lowerer, node);
-      if (name === "CompressionStream" || name === "DecompressionStream") found = true;
-      return found ? "stop" : undefined;
-    });
-    if (found) break;
+  // Any alias (`const C = CompressionStream`, `import { CompressionStream as C }`)
+  // or direct reference originates in a file whose source text contains
+  // `CompressionStream` or `DecompressionStream`, so files without either stem
+  // cannot introduce the first reference.
+  for (let i = 0; i < files.length; i++) {
+    if (fileUsesCompressionStreams(lowerer, files[i]!)) {
+      found = true;
+      break;
+    }
   }
   lowerer.compressionStreams = found;
   return found;

@@ -268,7 +268,9 @@ function childAdditions(lowerer: Lowerer): ChildAdditions {
   for (const sf of spawns ? files : []) {
     // Iterative: a whole-file walk must not recurse (a 7000-level
     // expression is a named deferred fence, not a stack overflow).
-    walkFile(sf, (node) => {
+    walkFile(
+      sf,
+      (node) => {
       if (
         ts.isBinaryExpression(node) &&
         node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
@@ -315,7 +317,9 @@ function childAdditions(lowerer: Lowerer): ChildAdditions {
         }
       }
       return true;
-    });
+      },
+      KINDS_CHILD_ADD,
+    );
   }
   known = { written, everyName, any: written.size > 0 || everyName };
   lowerer.childAdditions = known;
@@ -406,18 +410,22 @@ function buildsCryptoHandle(lowerer: Lowerer, files: readonly ts.SourceFile[]): 
   // `opaque = false` below already rejects).
   if (!files.some(sourceMayMentionCryptoHandle)) return false;
   for (const sf of files) {
-    let built = false;
-    walkFile(sf, (node) => {
-      if (
-        (ts.isCallExpression(node) || ts.isNewExpression(node)) &&
-        typeCarriesClass(lowerer, lowerer.typeOf(node), CRYPTO_HANDLE_CLASSES, false)
-      ) {
-        built = true;
-        return false;
+    const calls: (ts.CallExpression | ts.NewExpression)[] = [];
+    walkFile(
+      sf,
+      (node) => {
+        calls.push(node as ts.CallExpression | ts.NewExpression);
+        return true;
+      },
+      KINDS_CALL_OR_NEW,
+    );
+    if (calls.length === 0) continue;
+    lowerer.checker.prefetchCollectionTypes(calls);
+    for (let i = 0; i < calls.length; i++) {
+      if (typeCarriesClass(lowerer, lowerer.typeOf(calls[i]!), CRYPTO_HANDLE_CLASSES, false)) {
+        return true;
       }
-      return true;
-    });
-    if (built) return true;
+    }
   }
   return false;
 }
@@ -426,15 +434,39 @@ function buildsCryptoHandle(lowerer: Lowerer, files: readonly ts.SourceFile[]): 
  * walk every body before reachability is known, and a recursively nested
  * expression (a 7000-level chain is a named deferred fence at lowering,
  * not a compiler stack overflow) must not overflow here either. */
-function walkFile(sf: ts.SourceFile, visit: (node: ts.Node) => boolean): void {
-  const stack: ts.Node[] = [sf];
-  while (stack.length > 0) {
-    const node = stack.pop()!;
-    if (!visit(node)) return;
-    ts.forEachChild(node, (child) => {
-      stack.push(child);
-    });
-  }
+const KINDS_CHILD_ADD = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.BinaryExpression,
+  ts.SyntaxKind.CallExpression,
+]);
+const KINDS_CALL_OR_NEW = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.CallExpression,
+  ts.SyntaxKind.NewExpression,
+]);
+const KINDS_CRYPTO_IMPORT = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.ImportDeclaration,
+  ts.SyntaxKind.CallExpression,
+]);
+const KINDS_HANDLE_WRITE = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.BinaryExpression,
+  ts.SyntaxKind.DeleteExpression,
+  ts.SyntaxKind.CallExpression,
+]);
+const KINDS_DELETE_TARGET = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.DeleteExpression,
+  ts.SyntaxKind.PropertyAccessExpression,
+  ts.SyntaxKind.ElementAccessExpression,
+]);
+
+function walkFile(
+  sf: ts.SourceFile,
+  visit: (node: ts.Node) => boolean,
+  kinds?: ReadonlySet<ts.SyntaxKind>,
+): void {
+  ts.walkPreorderNodes(
+    sf,
+    (node) => (visit(node) ? undefined : "stop"),
+    kinds,
+  );
 }
 
 /** The built-in `Object` or `Reflect` object the expression `expr` names: the
@@ -662,19 +694,23 @@ function handleAdditions(lowerer: Lowerer): HandleAdditions {
   const usesCrypto = sourceFiles.some((sf) => {
     if (!ts.sourceTextIncludes(sf, "crypto")) return false;
     let found = false;
-    walkFile(sf, (node) => {
-      if (found) return false;
-      if (ts.isImportDeclaration(node) && cryptoSpecifier(node.moduleSpecifier)) found = true;
-      else if (
-        ts.isCallExpression(node) &&
-        ts.isIdentifier(node.expression) &&
-        node.expression.text === "require" &&
-        node.arguments.nodes.length === 1 &&
-        cryptoSpecifier(node.arguments.nodes[0])
-      )
-        found = true;
-      return !found;
-    });
+    walkFile(
+      sf,
+      (node) => {
+        if (found) return false;
+        if (ts.isImportDeclaration(node) && cryptoSpecifier(node.moduleSpecifier)) found = true;
+        else if (
+          ts.isCallExpression(node) &&
+          ts.isIdentifier(node.expression) &&
+          node.expression.text === "require" &&
+          node.arguments.nodes.length === 1 &&
+          cryptoSpecifier(node.arguments.nodes[0])
+        )
+          found = true;
+        return !found;
+      },
+      KINDS_CRYPTO_IMPORT,
+    );
     return found;
   });
   const integrity = new Set([
@@ -751,8 +787,10 @@ function handleAdditions(lowerer: Lowerer): HandleAdditions {
   lowerer.speculativeTypeQueries(() => {
     const cryptoHandles = usesCrypto && buildsCryptoHandle(lowerer, dynamicFiles);
     for (const sf of files) {
-      walkFile(sf, (node) => {
-        const removed = ts.isDeleteExpression(node) ? deletedAccess(node) : null;
+      walkFile(
+        sf,
+        (node) => {
+          const removed = ts.isDeleteExpression(node) ? deletedAccess(node) : null;
         if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
           const written = (
             access: ts.PropertyAccessExpression | ts.ElementAccessExpression,
@@ -803,11 +841,15 @@ function handleAdditions(lowerer: Lowerer): HandleAdditions {
           }
         }
         return true;
-      });
+        },
+        KINDS_HANDLE_WRITE,
+      );
     }
     for (const sf of cryptoHandles ? dynamicFiles : []) {
-      walkFile(sf, (node) => {
-        if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
+      walkFile(
+        sf,
+        (node) => {
+          if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
           const written = (
             access: ts.PropertyAccessExpression | ts.ElementAccessExpression,
           ): void => {
@@ -839,8 +881,10 @@ function handleAdditions(lowerer: Lowerer): HandleAdditions {
           const receiver = node.arguments.nodes[0];
           if (receiver !== undefined && mayCarryCryptoHandle(lowerer, receiver)) any = true;
         }
-        return true;
-      });
+          return true;
+        },
+        KINDS_HANDLE_WRITE,
+      );
     }
   });
   const frozen = { grants, any } as HandleAdditions;
@@ -924,15 +968,19 @@ export function programDeletesHandleProperties(lowerer: Lowerer): boolean {
     for (const sf of lowerer.program.getImplementationSourceFiles()) {
       if (sf.isDeclarationFile) continue;
       if (!sourceMayHaveDeleteOp(sf)) continue;
-      walkFile(sf, (node) => {
-        const target = deleteTarget(lowerer, node);
-        const type =
-          target === null || target === "reflect"
-            ? null
-            : lowerer.mapTypeOf(lowerer.typeOf(target));
-        if (target === "reflect" || (type !== null && typeMayBeHandle(type))) deleting = true;
-        return !deleting;
-      });
+      walkFile(
+        sf,
+        (node) => {
+          const target = deleteTarget(lowerer, node);
+          const type =
+            target === null || target === "reflect"
+              ? null
+              : lowerer.mapTypeOf(lowerer.typeOf(target));
+          if (target === "reflect" || (type !== null && typeMayBeHandle(type))) deleting = true;
+          return !deleting;
+        },
+        KINDS_DELETE_TARGET,
+      );
     }
   });
   lowerer.handleDeletes = deleting;
@@ -1204,20 +1252,24 @@ function fetchAdditions(lowerer: Lowerer): FetchAdditions {
   lowerer.speculativeTypeQueries(() => {
     for (const sf of files) {
       if (sf.isDeclarationFile || everyName) continue;
-      walkFile(sf, (node) => {
-        if (everyName) return false;
-        const removed = ts.isDeleteExpression(node) ? deletedAccess(node) : null;
-        if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
-          if (ts.isPropertyAccessExpression(node.left) || ts.isElementAccessExpression(node.left))
-            target(node.left);
-          else destructuredTargets(node.left, target);
-        } else if (removed !== null) {
-          target(removed);
-        } else if (ts.isCallExpression(node)) {
-          calls(node);
-        }
-        return !everyName;
-      });
+      walkFile(
+        sf,
+        (node) => {
+          if (everyName) return false;
+          const removed = ts.isDeleteExpression(node) ? deletedAccess(node) : null;
+          if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
+            if (ts.isPropertyAccessExpression(node.left) || ts.isElementAccessExpression(node.left))
+              target(node.left);
+            else destructuredTargets(node.left, target);
+          } else if (removed !== null) {
+            target(removed);
+          } else if (ts.isCallExpression(node)) {
+            calls(node);
+          }
+          return !everyName;
+        },
+        KINDS_HANDLE_WRITE,
+      );
     }
   });
   const frozen = { written, everyName } as FetchAdditions;
