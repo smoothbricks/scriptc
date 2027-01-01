@@ -1297,14 +1297,37 @@ function checkedTwinSignature(fn: BuiltinModuleFn): {
  * slot, an array element, a generic helper's result, an untyped value). A
  * module that makes only one of the two has nothing to reconcile and is
  * left as it is. */
-export function shareBuiltinValueIdentities(lowerer: Lowerer, functions: IrFunction[]): void {
+export function shareBuiltinValueIdentities(
+  lowerer: Lowerer,
+  functions: IrFunction[],
+  census?: FunctionCensus,
+): void {
   if (lowerer.builtinCheckedValues.size === 0) return;
   const entryInit = lowerer.initNameOf.get(lowerer.entry);
   const entry = functions.find((fn) => fn.name === entryInit);
   if (entry === undefined) return;
+  const candidates: {
+    adapter: string;
+    twinName: string;
+    fn: BuiltinModuleFn;
+    type: IrType;
+    twinFuncType: IrType & { kind: "func" };
+  }[] = [];
+  const wanted = new Set<string>();
+  for (const [adapter, { fn, type }] of lowerer.builtinCheckedValues) {
+    const twin = checkedTwinSignature(fn);
+    const twinName = lowerer.builtinCallableValueFns.get(twin.key);
+    if (twinName === undefined || twinName === adapter) continue;
+    candidates.push({ adapter, twinName, fn, type, twinFuncType: twin.funcType });
+    wanted.add(adapter);
+    wanted.add(twinName);
+  }
+  if (candidates.length === 0) return;
   // The function values the module's code makes, by function name.
   const made = new Set<string>();
-  for (const fn of functions)
+  for (const fn of functions) {
+    if (census !== undefined && (!census.hasExpr(fn, "closure") || !census.hasAnyCallee(fn, wanted)))
+      continue;
     everyStmtList(fn.body, {
       expr: (expr) => {
         if (expr.kind === "closure" && expr.captures.length === 0) made.add(expr.fnName);
@@ -1312,12 +1335,10 @@ export function shareBuiltinValueIdentities(lowerer: Lowerer, functions: IrFunct
       },
       stmt: () => true,
     });
+  }
   const shares: IrStmt[] = [];
   const loc: SrcLoc = { ...entry.loc, end: entry.loc.start };
-  for (const [adapter, { fn, type }] of lowerer.builtinCheckedValues) {
-    const twin = checkedTwinSignature(fn);
-    const twinName = lowerer.builtinCallableValueFns.get(twin.key);
-    if (twinName === undefined || twinName === adapter) continue;
+  for (const { adapter, twinName, fn, type, twinFuncType } of candidates) {
     if (!made.has(adapter) || !made.has(twinName)) continue;
     shares.push({
       kind: "exprStmt",
@@ -1326,7 +1347,7 @@ export function shareBuiltinValueIdentities(lowerer: Lowerer, functions: IrFunct
         fn: "closure.shareIdentity",
         args: [
           { kind: "closure", fnName: adapter, captures: [], type, loc },
-          { kind: "closure", fnName: twinName, captures: [], type: twin.funcType, loc },
+          { kind: "closure", fnName: twinName, captures: [], type: twinFuncType, loc },
           // Node's `length` for the builtin: a rest parameter does not count.
           numLit(
             fn.valueLength ??
@@ -1340,7 +1361,10 @@ export function shareBuiltinValueIdentities(lowerer: Lowerer, functions: IrFunct
       loc,
     });
   }
-  entry.body.unshift(...shares);
+  if (shares.length > 0) {
+    entry.body.unshift(...shares);
+    census?.forget(entry);
+  }
 }
 
 /** Every builtin function value that becomes untyped boxes as its checked

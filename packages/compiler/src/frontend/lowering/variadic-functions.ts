@@ -114,6 +114,7 @@ import { typeKey } from "../type-mapper.js";
 import { isThisParameter } from "./call-signatures.js";
 import { namesDeclaredFunction } from "./callback-arg.js";
 import { VARIADIC_ADAPTER_PREFIX } from "./coercions/function-adapters.js";
+import type { FunctionCensus } from "./function-census.js";
 import type { Lowerer } from "./lowerer.js";
 
 type FuncType = IrType & { kind: "func" };
@@ -264,9 +265,10 @@ export function checkVariadicFunctions(
   lowerer: Lowerer,
   functions: readonly IrFunction[],
   bodies?: FinishedBodies,
+  census?: FunctionCensus,
 ): void {
   if (bodies === undefined || !nothingToRefuse(lowerer, functions, bodies)) {
-    walkVariadicFunctions(lowerer, functions);
+    walkVariadicFunctions(lowerer, functions, census);
     return;
   }
   if (!checkSkip) return;
@@ -281,7 +283,7 @@ export function checkVariadicFunctions(
       );
   }
   const before = lowerer.diags.length;
-  walkVariadicFunctions(lowerer, functions);
+  walkVariadicFunctions(lowerer, functions, census);
   if (lowerer.diags.length !== before)
     throw new InternalCompilerError(
       `the variadic check was skipped for a program it refuses: ${lowerer.diags[before]!.message}`,
@@ -289,7 +291,11 @@ export function checkVariadicFunctions(
 }
 
 /** The checks of this file's head, in one walk of the finished IR. */
-function walkVariadicFunctions(lowerer: Lowerer, functions: readonly IrFunction[]): void {
+function walkVariadicFunctions(
+  lowerer: Lowerer,
+  functions: readonly IrFunction[],
+  census?: FunctionCensus,
+): void {
   const factories = new Map<string, { from: FuncType; to: FuncType }>();
   const variadicFactories = new Map<string, FuncType>();
   const byName = new Map<string, IrFunction>();
@@ -392,6 +398,15 @@ function walkVariadicFunctions(lowerer: Lowerer, functions: readonly IrFunction[
   // comparison (`f === g`), the receiver of a call.
   const compared = new Set<IrExpr>();
   for (const fn of functions) {
+    if (
+      census !== undefined &&
+      !census.hasVariadicFuncType(fn) &&
+      !census.hasExpr(fn, "dynFrom") &&
+      !census.hasExpr(fn, "upcast") &&
+      !census.hasAnyCalleeKey(fn, variadicFactories) &&
+      !census.hasAnyCalleeKey(fn, factories)
+    )
+      continue;
     everyStmtList(fn.body, {
       stmt: () => true,
       expr: (node) => {

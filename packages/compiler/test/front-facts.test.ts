@@ -246,7 +246,9 @@ test("front-facts-v1 binary codec round-trips every section faithfully", () => {
       viewKeys: ["f64", "string"],
       factOwners: [{ fact: "u:f64", files: ["/app/a.ts"] }],
       crossFileParamTargetFiles: ["/app/b.ts"],
+      crossFileParamCaptureKeys: ["fn:%b.take#p0"],
       unindexedParamCrossFiles: [],
+      unindexedParamCrossPeers: [],
     },
     optionalElementKeys: ["f64"],
     foreignElementKeys: [],
@@ -255,6 +257,7 @@ test("front-facts-v1 binary codec round-trips every section faithfully", () => {
     recordFlowCrossFiles: [],
     ownedPrivateFieldFiles: [],
     hasAnyOwnedPrivateField: false,
+    crossRiskPeers: [["/app/a.ts", ["/app/b.ts"]]],
     files: [
       {
         path: "/app/a.ts",
@@ -798,6 +801,106 @@ test("zero-export leaf calling imported helper with regex capture and closed rec
     const newCapture = await ws.buildInspectAndVerify();
     expect(newCapture.stats.mode).toBe("fallback");
     expect(newCapture.stats.reason).toContain("outbound-changed:");
+  } finally {
+    await ws.dispose();
+  }
+});
+
+test("CaptureReturns per-query budget and negative caching keep 0-importer leaf edit scoped with zero outbound-changed fallback", async () => {
+  const helperFns: string[] = [];
+  helperFns.push("export function leafStr(x: string): string[] { return [x, x]; }");
+  for (let i = 0; i < 25; i++) {
+    const prev = i === 0 ? "leafStr(x)" : `chain${i - 1}(x)`;
+    helperFns.push(`export function chain${i}(x: string): string[] { return ${prev}; }`);
+  }
+  const ws = await FrontFactsWorkspace.create({
+    "chains.ts": helperFns.join("\n") + "\n",
+    "sink.ts": [
+      "export function consume(xs: string[]): number {",
+      "  return xs.length + (xs[0] ? xs[0].length : 0);",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { chain24 } from "./chains.js";',
+      'import { consume } from "./sink.js";',
+      "const items = chain24('hello');",
+      "console.log(consume(items));",
+      "",
+    ].join("\n"),
+  });
+  try {
+    await ws.buildReuseOnly();
+    await ws.buildReuseOnly();
+
+    // Appending a new top-level statement in 0-importer leaf main.ts must stay
+    // mode="scoped" with 0 fallback and SCRIPTC_INCR_VERIFY=1 parity.
+    await ws.edit(
+      "main.ts",
+      "console.log(consume(items));",
+      'const __tag = "new-literal";\nvoid __tag;\nconsole.log(consume(items));',
+    );
+    const scoped = await ws.buildInspectAndVerify();
+    expect(scoped.stats.mode).toBe("scoped");
+    expect(scoped.stats.dirtyFiles).toBe(1);
+    expect(scoped.stats.scannedFiles).toBe(1);
+    expect(scoped.stats.lazyScannedFiles).toBe(0);
+
+    await ws.edit("main.ts", 'const __tag = "new-literal";', 'const __tag = "second-literal";');
+    const verified = await ws.buildReuseOnly(true);
+    expect(verified?.mode).toBe("scoped");
+    expect(verified?.verified).toBe(true);
+  } finally {
+    await ws.dispose();
+  }
+});
+
+test("dirtyFiles=0 build with unrecorded unit in crossFileParamTargetFile scans only that file, not unrelated files", async () => {
+  const ws = await FrontFactsWorkspace.create({
+    "unrelated1.ts": "export function u1(n: number): number { return n + 1; }\n",
+    "unrelated2.ts": "export function u2(n: number): number { return n + 2; }\n",
+    "unrelated3.ts": "export function u3(n: number): number { return n + 3; }\n",
+    "receiver.ts": [
+      "export function consumeCapture(parts: string[]): string {",
+      "  class LocalWrap {",
+      "    constructor(readonly text: string) {}",
+      "  }",
+      '  const val = parts[1] ?? "absent";',
+      "  return new LocalWrap(val).text;",
+      "}",
+      "",
+    ].join("\n"),
+    "caller.ts": [
+      'import { consumeCapture } from "./receiver.js";',
+      "export function runCaller(input: string): string {",
+      "  const m = /(foo)(bar)?/.exec(input);",
+      '  return m !== null ? consumeCapture(m) : "none";',
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { u1 } from "./unrelated1.js";',
+      'import { u2 } from "./unrelated2.js";',
+      'import { u3 } from "./unrelated3.js";',
+      'import { runCaller } from "./caller.js";',
+      'console.log(runCaller("foo"), u1(1) + u2(2) + u3(3));',
+      "",
+    ].join("\n"),
+  });
+  try {
+    // Warm up front-facts + unit records (receiver.ts has cross-file param capture
+    // AND its consumeCapture unit is unrecorded due to LocalWrap).
+    await ws.buildReuseOnly();
+    await ws.buildReuseOnly();
+
+    // No-op (dirtyFiles=0) build: consumeCapture misses unit-reuse and triggers
+    // lazy scan of receiver.ts. Because crossFileParamCaptureKeys is seeded,
+    // lazyScannedFiles must scan ONLY receiver.ts (1 file), NOT all 6 files!
+    const noop = await ws.buildInspectAndVerify();
+    expect(noop.stats.mode).toBe("noop");
+    expect(noop.stats.dirtyFiles).toBe(0);
+    expect(noop.stats.lazyScannedFiles).toBe(1);
+    expect(noop.stats.totalFiles).toBe(6);
   } finally {
     await ws.dispose();
   }

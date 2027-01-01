@@ -44,6 +44,9 @@ export interface FunctionFacts {
   percentStrLits: ReadonlySet<string>;
   /** Class names referenced by `fieldGet`, `fieldIncDec`, or `fieldSet`. */
   fieldClasses: ReadonlySet<string>;
+  /** Class names referenced by `{ kind: "object", className }` inside any
+   * expression type in the body (including nested container/func/promise/generator types). */
+  objectClasses: ReadonlySet<string>;
   /** Whether any type in the function's signature, locals, or body reaches a
    * child_process handle/result type (`child`, `childStream`, `childWriter`, `spawnRes`). */
   hasChildProcessType: boolean;
@@ -51,6 +54,10 @@ export interface FunctionFacts {
   hasDynLogical: boolean;
   /** Whether the body holds a direct `call` to a `%dyn.*` helper. */
   hasDynHelperCall: boolean;
+  /** Whether any expression in the body has an untyped IR type (`dyn`, `jsval`, `caught`). */
+  hasUntypedType: boolean;
+  /** Whether any expression in the body has a variadic function type (`rest && restAbi === undefined`). */
+  hasVariadicFuncType: boolean;
 }
 
 const CHECK_CENSUS = process.env["SCRIPTC_CHECK_FUNCTION_CENSUS"] === "1";
@@ -334,6 +341,24 @@ export class FunctionCensus {
     return this.of(fn).hasChildProcessType;
   }
 
+  /** Whether any expression type in the body references a class not accepted by `hasClass`. */
+  hasUnregisteredObject(fn: IrFunction, hasClass: (name: string) => boolean): boolean {
+    const classes = this.of(fn).objectClasses;
+    if (classes.size === 0) return false;
+    for (const name of classes) if (!hasClass(name)) return true;
+    return false;
+  }
+
+  /** Whether any expression in the body has an untyped IR type (`dyn`, `jsval`, `caught`). */
+  hasUntypedType(fn: IrFunction): boolean {
+    return this.of(fn).hasUntypedType;
+  }
+
+  /** Whether any expression in the body has a variadic function type (`rest && restAbi === undefined`). */
+  hasVariadicFuncType(fn: IrFunction): boolean {
+    return this.of(fn).hasVariadicFuncType;
+  }
+
   /** Drops the census of a function whose body changed inside an unchanged
    * statement list. */
   forget(fn: IrFunction): void {
@@ -393,9 +418,51 @@ let sIntrinsics: Set<string> | null = null;
 let sCallees: Set<string> | null = null;
 let sPercentStrLits: Set<string> | null = null;
 let sFieldClasses: Set<string> | null = null;
+let sObjectClasses: Set<string> | null = null;
 let sHasChildProcessType = false;
 let sHasDynLogical = false;
 let sHasDynHelperCall = false;
+let sHasUntypedType = false;
+let sHasVariadicFuncType = false;
+
+function scanExprTypeShared(type: IrType): void {
+  switch (type.kind) {
+    case "object":
+      if (sObjectClasses === null) sObjectClasses = new Set();
+      sObjectClasses.add(type.className);
+      return;
+    case "child":
+    case "childStream":
+    case "childWriter":
+    case "spawnRes":
+      sHasChildProcessType = true;
+      return;
+    case "array":
+    case "set":
+      scanExprTypeShared(type.elem);
+      return;
+    case "map":
+      scanExprTypeShared(type.key);
+      scanExprTypeShared(type.value);
+      return;
+    case "promise":
+      scanExprTypeShared(type.inner);
+      return;
+    case "generator":
+      scanExprTypeShared(type.yieldT);
+      scanExprTypeShared(type.retT);
+      scanExprTypeShared(type.nextT);
+      return;
+    case "func": {
+      const params = type.params;
+      for (let i = 0; i < params.length; i++) scanExprTypeShared(params[i]!);
+      scanExprTypeShared(type.ret);
+      return;
+    }
+    default:
+      return;
+  }
+}
 
 function scanExprShared(node: IrExpr): boolean {
   const code = irExprKindCode(node.kind);
@@ -419,7 +486,27 @@ function scanExprShared(node: IrExpr): boolean {
     if (sExtraExprKinds === null) sExtraExprKinds = new Set();
     sExtraExprKinds.add(node.kind);
   }
-  if (!sHasChildProcessType && typeHasChildProcess(node.type)) sHasChildProcessType = true;
+  const nodeType = node.type;
+  const typeKind = nodeType.kind;
+  if (typeKind === "dyn" || typeKind === "jsval" || typeKind === "caught") {
+    sHasUntypedType = true;
+  } else if (typeKind === "func") {
+    if (nodeType.rest === true && nodeType.restAbi === undefined) sHasVariadicFuncType = true;
+    scanExprTypeShared(nodeType);
+  } else if (
+    typeKind === "object" ||
+    typeKind === "array" ||
+    typeKind === "set" ||
+    typeKind === "map" ||
+    typeKind === "promise" ||
+    typeKind === "generator" ||
+    typeKind === "child" ||
+    typeKind === "childStream" ||
+    typeKind === "childWriter" ||
+    typeKind === "spawnRes"
+  ) {
+    scanExprTypeShared(nodeType);
+  }
   if (node.kind === "libCall") {
     if (sLibFns === null) sLibFns = new Set();
     sLibFns.add(node.fn);
@@ -507,9 +594,50 @@ function scanFactsReentrant(fn: IrFunction): FunctionFacts {
   let callees: Set<string> | null = null;
   let percentStrLits: Set<string> | null = null;
   let fieldClasses: Set<string> | null = null;
+  let objectClasses: Set<string> | null = null;
   let hasChildProcessType = headerHasChildProcessType(fn);
   let hasDynLogical = false;
   let hasDynHelperCall = false;
+  let hasUntypedType = false;
+  let hasVariadicFuncType = false;
+  const scanExprType = (type: IrType): void => {
+    switch (type.kind) {
+      case "object":
+        if (objectClasses === null) objectClasses = new Set();
+        objectClasses.add(type.className);
+        return;
+      case "child":
+      case "childStream":
+      case "childWriter":
+      case "spawnRes":
+        hasChildProcessType = true;
+        return;
+      case "array":
+      case "set":
+        scanExprType(type.elem);
+        return;
+      case "map":
+        scanExprType(type.key);
+        scanExprType(type.value);
+        return;
+      case "promise":
+        scanExprType(type.inner);
+        return;
+      case "generator":
+        scanExprType(type.yieldT);
+        scanExprType(type.retT);
+        scanExprType(type.nextT);
+        return;
+      case "func": {
+        const params = type.params;
+        for (let i = 0; i < params.length; i++) scanExprType(params[i]!);
+        scanExprType(type.ret);
+        return;
+      }
+      default:
+        return;
+    }
+  };
   const expr = (node: IrExpr): boolean => {
     const code = irExprKindCode(node.kind);
     if (code >= 0 && code < 128) {
@@ -532,7 +660,27 @@ function scanFactsReentrant(fn: IrFunction): FunctionFacts {
       if (extraExprKinds === null) extraExprKinds = new Set();
       extraExprKinds.add(node.kind);
     }
-    if (!hasChildProcessType && typeHasChildProcess(node.type)) hasChildProcessType = true;
+    const nodeType = node.type;
+    const typeKind = nodeType.kind;
+    if (typeKind === "dyn" || typeKind === "jsval" || typeKind === "caught") {
+      hasUntypedType = true;
+    } else if (typeKind === "func") {
+      if (nodeType.rest === true && nodeType.restAbi === undefined) hasVariadicFuncType = true;
+      scanExprType(nodeType);
+    } else if (
+      typeKind === "object" ||
+      typeKind === "array" ||
+      typeKind === "set" ||
+      typeKind === "map" ||
+      typeKind === "promise" ||
+      typeKind === "generator" ||
+      typeKind === "child" ||
+      typeKind === "childStream" ||
+      typeKind === "childWriter" ||
+      typeKind === "spawnRes"
+    ) {
+      scanExprType(nodeType);
+    }
     if (node.kind === "libCall") {
       if (libFns === null) libFns = new Set();
       libFns.add(node.fn);
@@ -611,9 +759,12 @@ function scanFactsReentrant(fn: IrFunction): FunctionFacts {
     callees: callees ?? EMPTY,
     percentStrLits: percentStrLits ?? EMPTY,
     fieldClasses: fieldClasses ?? EMPTY,
+    objectClasses: objectClasses ?? EMPTY,
     hasChildProcessType,
     hasDynLogical,
     hasDynHelperCall,
+    hasUntypedType,
+    hasVariadicFuncType,
   };
 }
 
@@ -631,9 +782,12 @@ function scanFacts(fn: IrFunction): FunctionFacts {
   sCallees = null;
   sPercentStrLits = null;
   sFieldClasses = null;
+  sObjectClasses = null;
   sHasChildProcessType = headerHasChildProcessType(fn);
   sHasDynLogical = false;
   sHasDynHelperCall = false;
+  sHasUntypedType = false;
+  sHasVariadicFuncType = false;
   const statements = fn.body;
   try {
     for (let i = 0; i < statements.length; i++) scanStmtShared(statements[i]!);
@@ -653,9 +807,12 @@ function scanFacts(fn: IrFunction): FunctionFacts {
       callees: sCallees ?? EMPTY,
       percentStrLits: sPercentStrLits ?? EMPTY,
       fieldClasses: sFieldClasses ?? EMPTY,
+      objectClasses: sObjectClasses ?? EMPTY,
       hasChildProcessType: sHasChildProcessType,
       hasDynLogical: sHasDynLogical,
       hasDynHelperCall: sHasDynHelperCall,
+      hasUntypedType: sHasUntypedType,
+      hasVariadicFuncType: sHasVariadicFuncType,
     };
   } finally {
     sExtraExprKinds = null;
@@ -665,6 +822,7 @@ function scanFacts(fn: IrFunction): FunctionFacts {
     sCallees = null;
     sPercentStrLits = null;
     sFieldClasses = null;
+    sObjectClasses = null;
     scanActive = false;
   }
 }
@@ -690,12 +848,15 @@ function sameFacts(left: FunctionFacts, right: FunctionFacts): boolean {
     left.hasChildProcessType === right.hasChildProcessType &&
     left.hasDynLogical === right.hasDynLogical &&
     left.hasDynHelperCall === right.hasDynHelperCall &&
+    left.hasUntypedType === right.hasUntypedType &&
+    left.hasVariadicFuncType === right.hasVariadicFuncType &&
     sameNullableSet(left.extraExprKinds, right.extraExprKinds) &&
     sameNullableSet(left.extraStmtKinds, right.extraStmtKinds) &&
     sameSet(left.libFns, right.libFns) &&
     sameSet(left.intrinsics, right.intrinsics) &&
     sameSet(left.callees, right.callees) &&
     sameSet(left.percentStrLits, right.percentStrLits) &&
-    sameSet(left.fieldClasses, right.fieldClasses)
+    sameSet(left.fieldClasses, right.fieldClasses) &&
+    sameSet(left.objectClasses, right.objectClasses)
   );
 }

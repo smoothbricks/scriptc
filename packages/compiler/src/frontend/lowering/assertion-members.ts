@@ -40,8 +40,19 @@ export interface AssertedRecordMemberOptions {
    * so keepStoredTypeOfAssertedGlobals must run on `files` even if `files` itself
    * adds no new extensions. */
   readonly priorAdditions?: boolean;
+  /** Fields already replayed onto shapes from front-facts (`shapeId -> fieldName -> type`),
+   * so scoped-dirty scans still observe matching re-contributions for outbound digests
+   * without re-extending or treating them as new extensions. */
+  readonly replayedFieldsByShape?: ReadonlyMap<string, ReadonlyMap<string, IrType>>;
   /** Called for each shape extended during this pass with its contributing files. */
   readonly onExtension?: (
+    shapeId: string,
+    fields: readonly { name: string; type: IrType }[],
+    files: readonly string[],
+  ) => void;
+  /** Called for each shape extension observed in `files` that already matched
+   * `replayedFieldsByShape` (exact same field name and type). */
+  readonly onObservedExtension?: (
     shapeId: string,
     fields: readonly { name: string; type: IrType }[],
     files: readonly string[],
@@ -56,6 +67,13 @@ export function extendAssertedRecordMembers(
   const additions = new Map<string, Map<string, IrType>>();
   const additionFiles = new Map<string, Set<string>>();
   const conflicts = new Set<string>();
+  const replayedByShape = options?.replayedFieldsByShape;
+  const isBaseShapeField = (shapeId: string, name: string): boolean => {
+    const shape = lowerer.shapes.get(shapeId);
+    if (shape === undefined) return false;
+    if (replayedByShape?.get(shapeId)?.has(name) === true) return false;
+    return shape.fields.some((f) => f.name === name);
+  };
   const consider = (sf: ts.SourceFile, node: ts.AsExpression | ts.TypeAssertion): void => {
     let typeNode: ts.TypeNode = node.type;
     while (ts.isParenthesizedTypeNode(typeNode)) typeNode = typeNode.type;
@@ -123,8 +141,7 @@ export function extendAssertedRecordMembers(
     }
     const members: { name: string; type: IrType }[] = [];
     for (const { name, type } of memberNodes) {
-      if (shapeIds.every((id) => lowerer.shapes.get(id)!.fields.some((f) => f.name === name)))
-        continue;
+      if (shapeIds.every((id) => isBaseShapeField(id, name))) continue;
       const mapped = lowerer.mapTypeOf(lowerer.checker.getTypeFromTypeNode(type));
       if (!mapped || mapped.kind === "void") return;
       const optional = lowerer.withUndefinedArmOf(mapped);
@@ -132,9 +149,8 @@ export function extendAssertedRecordMembers(
       members.push({ name, type: optional });
     }
     for (const shapeId of shapeIds) {
-      const shape = lowerer.shapes.get(shapeId)!;
       for (const member of members) {
-        if (shape.fields.some((f) => f.name === member.name)) continue;
+        if (isBaseShapeField(shapeId, member.name)) continue;
         let added = additions.get(shapeId);
         if (!added) additions.set(shapeId, (added = new Map()));
         let contributors = additionFiles.get(shapeId);
@@ -164,11 +180,34 @@ export function extendAssertedRecordMembers(
       .filter(([name]) => !conflicts.has(`${shapeId}:${name}`))
       .map(([name, type]) => ({ name, type }));
     if (extra.length === 0) continue;
-    lowerer.shapes.extendShape(shapeId, extra);
-    if (options?.onExtension !== undefined) {
-      const fileSet = additionFiles.get(shapeId);
-      const contributors: string[] = fileSet !== undefined ? Array.from(fileSet).sort() : [];
-      options.onExtension(shapeId, extra, contributors);
+    const fileSet = additionFiles.get(shapeId);
+    const contributors: string[] = fileSet !== undefined ? Array.from(fileSet).sort() : [];
+    const replayedFields = replayedByShape?.get(shapeId);
+    if (replayedFields === undefined) {
+      lowerer.shapes.extendShape(shapeId, extra);
+      if (options?.onExtension !== undefined) {
+        options.onExtension(shapeId, extra, contributors);
+      }
+      continue;
+    }
+    const newFields: { name: string; type: IrType }[] = [];
+    const toExtend: { name: string; type: IrType }[] = [];
+    const matchedFields: { name: string; type: IrType }[] = [];
+    for (const field of extra) {
+      const priorType = replayedFields.get(field.name);
+      if (priorType !== undefined && typeEquals(priorType, field.type)) {
+        matchedFields.push(field);
+      } else {
+        newFields.push(field);
+        if (priorType === undefined) toExtend.push(field);
+      }
+    }
+    if (toExtend.length > 0) lowerer.shapes.extendShape(shapeId, toExtend);
+    if (newFields.length > 0 && options?.onExtension !== undefined) {
+      options.onExtension(shapeId, newFields, contributors);
+    }
+    if (matchedFields.length > 0 && options?.onObservedExtension !== undefined) {
+      options.onObservedExtension(shapeId, matchedFields, contributors);
     }
   }
   if (additions.size > 0 || options?.priorAdditions === true)

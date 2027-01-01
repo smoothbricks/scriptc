@@ -522,7 +522,11 @@ export class GeneratorDynamicDispatch {
    * sync generator awaits once for the result and, reached through
    * Symbol.iterator, once for the value. */
   private stepUntypedLoops(lowerer: Lowerer, functions: readonly IrFunction[]): boolean {
-    if (this.generators.size === 0 || lowerer.untypedLoops.size === 0) return false;
+    if (
+      this.generators.size === 0 ||
+      (lowerer.untypedLoops.size === 0 && lowerer.pendingUntypedLoops.size === 0)
+    )
+      return false;
     // The loop reads next through the getter only once it exists.
     if (!this.methodHelpers.has("next")) return false;
     let changed = false;
@@ -531,7 +535,9 @@ export class GeneratorDynamicDispatch {
       const byKind = new Map<string, UntypedLoopSite>();
       const byValue = new Map<string, UntypedLoopSite>();
       for (const local of fn.locals) {
-        const site = lowerer.untypedLoops.get(local);
+        const site =
+          lowerer.untypedLoops.get(`${fn.name}\0${local.id}`) ??
+          lowerer.pendingUntypedLoops.get(local);
         if (site === undefined) continue;
         byKind.set(site.kind, site);
         byValue.set(site.value, site);

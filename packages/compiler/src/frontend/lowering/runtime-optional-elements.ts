@@ -185,9 +185,14 @@ export interface ElementStatesGlobalSnapshot extends ElementStatesGlobalSeed {
   /** Callee target files (`paramFile` only, not caller `siteFile`) that receive
    * an indexed cross-file capture `parameterContents` transfer. */
   readonly crossFileParamTargetFiles: readonly string[];
+  /** Indexed `FrontDeclIndex` `declKey`s whose `parameterContents` received
+   * `{ undefined: true }` from a cross-file caller (seeded directly on replay/lazy scans). */
+  readonly crossFileParamCaptureKeys: readonly string[];
   /** Files (`siteFile` and `paramFile`) involved in cross-file capture
    * `parameterContents` transfer whose parameter could not be uniquely keyed. */
   readonly unindexedParamCrossFiles: readonly string[];
+  /** Exact peer-file adjacency for `unindexedParamCrossFiles`. */
+  readonly unindexedParamCrossPeers: readonly (readonly [string, readonly string[]])[];
 }
 
 export class ArrayElementStates {
@@ -208,8 +213,12 @@ export class ArrayElementStates {
   private readonly factOwners = new Map<string, string[]>();
   /** Target files (`paramFile` only) receiving indexed cross-file capture edges. */
   private readonly crossFileParamTargetFiles = new Set<string>();
+  /** Indexed `FrontDeclIndex` parameter keys receiving cross-file capture edges. */
+  private readonly crossFileParamCaptureKeys = new Set<string>();
   /** Files involved in unindexed cross-file capture parameterContents edges. */
   private readonly unindexedParamCrossFiles = new Set<string>();
+  /** Bidirectional peer files for unindexed cross-file capture edges. */
+  private readonly unindexedParamCrossPeers = new Map<string, Set<string>>();
   /** Facts of arrays owned by one storage slot. */
   private readonly undefinedOwners = new Set<ts.Symbol>();
   private readonly holeyOwners = new Set<ts.Symbol>();
@@ -283,6 +292,13 @@ export class ArrayElementStates {
     if (seed.viewKeys !== null) this.viewKeys = new Set(seed.viewKeys);
   }
 
+  /** Seeds cross-file capture `parameterContents` from front-facts before dirty/lazy scans. */
+  seedParameterCaptures(symbols: Iterable<ts.Symbol>): void {
+    for (const symbol of symbols) {
+      this.parameterContents.set(symbol, { undefined: true, holes: false });
+    }
+  }
+
   /** Captures program-wide facts and per-fact contributor lists after the fixed point. */
   snapshotGlobalFacts(): ElementStatesGlobalSnapshot {
     const factOwners: { fact: string; files: string[] }[] = [];
@@ -290,6 +306,11 @@ export class ArrayElementStates {
       factOwners.push({ fact, files: [...files].sort() });
     }
     factOwners.sort((a, b) => (a.fact < b.fact ? -1 : a.fact > b.fact ? 1 : 0));
+    const unindexedParamCrossPeers: [string, string[]][] = [];
+    for (const [file, peers] of this.unindexedParamCrossPeers) {
+      unindexedParamCrossPeers.push([file, [...peers].sort()]);
+    }
+    unindexedParamCrossPeers.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
     return {
       undefinedKeys: [...this.undefinedKeys].sort(),
       holeyKeys: [...this.holeyKeys].sort(),
@@ -300,7 +321,9 @@ export class ArrayElementStates {
       viewKeys: this.viewKeys === null ? null : [...this.viewKeys].sort(),
       factOwners,
       crossFileParamTargetFiles: [...this.crossFileParamTargetFiles].sort(),
+      crossFileParamCaptureKeys: [...this.crossFileParamCaptureKeys].sort(),
       unindexedParamCrossFiles: [...this.unindexedParamCrossFiles].sort(),
+      unindexedParamCrossPeers,
     };
   }
 
@@ -1255,9 +1278,17 @@ export class ArrayElementStates {
                 this.host.noteCrossFileParamCapture?.(siteFile, paramFile, parameter) ?? null;
               if (paramKey !== null) {
                 this.crossFileParamTargetFiles.add(paramFile);
+                this.crossFileParamCaptureKeys.add(paramKey);
               } else {
                 this.unindexedParamCrossFiles.add(siteFile);
                 this.unindexedParamCrossFiles.add(paramFile);
+                let p1 = this.unindexedParamCrossPeers.get(siteFile);
+                if (p1 === undefined) this.unindexedParamCrossPeers.set(siteFile, (p1 = new Set()));
+                p1.add(paramFile);
+                let p2 = this.unindexedParamCrossPeers.get(paramFile);
+                if (p2 === undefined)
+                  this.unindexedParamCrossPeers.set(paramFile, (p2 = new Set()));
+                p2.add(siteFile);
               }
             }
           }

@@ -336,6 +336,18 @@ export class NanCodedReads {
   private analyzed = false;
   /** Lazily-scanned unchanged file analyzers attached after the initial dirty scan. */
   private extraByFile: Map<ts.SourceFile, NanCodedReads> | null = null;
+  /** Bidirectional cross-file peer edges observed during analysis (including rejections). */
+  private readonly observedCrossPeers = new Map<string, Set<string>>();
+
+  private noteCrossPeer(fileA: string, fileB: string): void {
+    if (fileA === fileB) return;
+    let a = this.observedCrossPeers.get(fileA);
+    if (a === undefined) this.observedCrossPeers.set(fileA, (a = new Set()));
+    a.add(fileB);
+    let b = this.observedCrossPeers.get(fileB);
+    if (b === undefined) this.observedCrossPeers.set(fileB, (b = new Set()));
+    b.add(fileA);
+  }
 
   constructor(
     private readonly host: NanCodedHost,
@@ -365,17 +377,25 @@ export class NanCodedReads {
     return decl === undefined ? undefined : this.extraByFile.get(ts.getSourceFileOfNode(decl));
   }
 
-  /** Files that participated in any cross-file NaN-coded slot or read (for front-facts-v1). */
-  crossFileFiles(): Set<string> {
-    const out = new Set<string>();
+  /** Exact cross-file peer adjacency for files participating in NaN-coded reads/slots. */
+  crossFilePeers(): Map<string, Set<string>> {
+    const out = new Map<string, Set<string>>();
+    const addEdge = (fileA: string, fileB: string): void => {
+      if (fileA === fileB) return;
+      let a = out.get(fileA);
+      if (a === undefined) out.set(fileA, (a = new Set()));
+      a.add(fileB);
+      let b = out.get(fileB);
+      if (b === undefined) out.set(fileB, (b = new Set()));
+      b.add(fileA);
+    };
     const noteNode = (fileA: string, node: ts.Node | null | undefined): void => {
       if (node === null || node === undefined) return;
-      const fileB = ts.getSourceFileOfNode(node).fileName;
-      if (fileA !== fileB) {
-        out.add(fileA);
-        out.add(fileB);
-      }
+      addEdge(fileA, ts.getSourceFileOfNode(node).fileName);
     };
+    for (const [fileA, peers] of this.observedCrossPeers) {
+      for (const fileB of peers) addEdge(fileA, fileB);
+    }
     for (const read of this.reads.keys()) {
       const readFile = ts.getSourceFileOfNode(read).fileName;
       const recv = withoutParenthesesTypeWrappers(read.expression);
@@ -406,6 +426,11 @@ export class NanCodedReads {
     for (const slot of this.bindings.values()) inspectSlot(slot);
     for (const slot of this.returns.values()) inspectSlot(slot);
     return out;
+  }
+
+  /** Files that participated in any cross-file NaN-coded slot or read (for front-facts-v1). */
+  crossFileFiles(): Set<string> {
+    return new Set(this.crossFilePeers().keys());
   }
 
   /** Whether any read or reached slot in this scoped analyzer could interact with
@@ -1187,8 +1212,10 @@ export class NanCodedReads {
     )
       return null;
     const name = decl.name;
+    const declFile = ts.getSourceFileOfNode(decl).fileName;
     for (const id of this.names.get(name.text) ?? []) {
       if (id === name || this.symbolOf(id) !== symbol) continue;
+      this.noteCrossPeer(declFile, ts.getSourceFileOfNode(id).fileName);
       let n: ts.Node = id;
       let p = n.parent;
       while (p && ts.isParenthesizedExpression(p)) {
@@ -1269,6 +1296,7 @@ export class NanCodedReads {
     if (known !== undefined) return known;
     const calls: ts.CallExpression[] = [];
     let ok = true;
+    const declFile = ts.getSourceFileOfNode(declName).fileName;
     for (const id of this.names.get(declName.text) ?? []) {
       if (id === declName) continue;
       // Import and export specifiers only alias the function.
@@ -1279,6 +1307,7 @@ export class NanCodedReads {
       )
         continue;
       if (this.symbolOf(id) !== symbol) continue;
+      this.noteCrossPeer(declFile, ts.getSourceFileOfNode(id).fileName);
       let callee: ts.Expression = id;
       const p = id.parent;
       if (p && ts.isPropertyAccessExpression(p) && p.name === id) {
@@ -1391,7 +1420,15 @@ export class NanCodedReads {
       }
       this.references.set(text, bySymbol);
     }
-    return bySymbol.get(symbol) ?? [];
+    const list = bySymbol.get(symbol) ?? [];
+    const decl = this.host.declarationOf(symbol);
+    if (decl !== undefined && list.length > 0) {
+      const declFile = ts.getSourceFileOfNode(decl).fileName;
+      for (let i = 0; i < list.length; i++) {
+        this.noteCrossPeer(declFile, ts.getSourceFileOfNode(list[i]!).fileName);
+      }
+    }
+    return list;
   }
 
   /** How an identifier reference touches its binding. */

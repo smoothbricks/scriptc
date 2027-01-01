@@ -7,7 +7,6 @@ import {
   DYN,
   STRING,
   type IrExpr,
-  type IrGlobal,
   type IrStmt,
   type SrcLoc,
   VOID,
@@ -195,14 +194,12 @@ function buildImportMetaObject(lowerer: Lowerer, node: ts.Node, loc: SrcLoc): Ir
 export function importMetaValue(lowerer: Lowerer, node: ts.Node): IrExpr {
   const sf = ts.getSourceFileOfNode(node);
   const loc = locOf(node);
-  let meta = lowerer.importMetaObjects.get(sf);
+  let meta = lowerer.importMetaObjects.get(sf.fileName);
   if (meta === undefined) {
     const id = keyedHelperName(lowerer, "%g.importMeta", sf.fileName);
     const loadedId = `${id}%loaded`;
-    const global: IrGlobal = { id, name: "%importMeta", type: DYN, mutable: true };
-    lowerer.globalsList.push(global, { id: loadedId, name: "%loaded", type: BOOL, mutable: true });
-    meta = { global, loadedId, build: () => buildImportMetaObject(lowerer, node, loc) };
-    lowerer.importMetaObjects.set(sf, meta);
+    meta = { id, loadedId };
+    lowerer.importMetaObjects.set(sf.fileName, meta);
   }
   /* The first read builds the object and stores it in the module global; every
    * later read answers that same object. Each site carries the lazy
@@ -227,13 +224,13 @@ export function importMetaValue(lowerer: Lowerer, node: ts.Node): IrExpr {
             value: { kind: "boolLit", value: true, type: BOOL, loc },
             loc,
           },
-          { kind: "assign", localId: meta.global.id, value: meta.build(), loc },
+          { kind: "assign", localId: meta.id, value: buildImportMetaObject(lowerer, node, loc), loc },
         ],
         else_: null,
         loc,
       },
     ],
-    result: varRef(meta.global.id, DYN, loc),
+    result: varRef(meta.id, DYN, loc),
     type: DYN,
     loc,
   };

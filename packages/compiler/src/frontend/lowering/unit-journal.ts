@@ -173,6 +173,10 @@ export interface JournalTable {
    * a table whose entries name nodes of them. Called once the unit's
    * function is kept. */
   readonly attach?: () => void;
+  /** True when `apply(entries)` only appends new entries and never mutates
+   * the digest of already-existing keys, so cached non-null digests remain
+   * valid across `apply` without wiping the table's digest cache. */
+  readonly appendOnlyDigest?: boolean;
 }
 
 /** The content of a table's entries at one point (JournalTable.contents). */
@@ -493,14 +497,29 @@ export interface RecordedUnit {
   readonly files: readonly string[] | null;
 }
 
-/** Per-wave cache of `table.digest(key, size)` answers across consecutive
- * `applyRecord` hits, keyed by `JournalTable` and guarded by `table.size()`.
- * Invalidated per table whenever `table.apply` or `table.truncate` runs, and
- * cleared whenever a unit lowers (`recordUnit`) or `beforeLower` runs. */
-export type DigestCache = Map<
-  JournalTable,
-  { size: number; entries: Map<string, string | null> }
->;
+/** Per-wave cache of non-null `table.digest(key, size)` answers across
+ * consecutive `applyRecord` hits, keyed by `JournalTable` and guarded by
+ * `table.size()`. Append-only tables preserve cached non-null digests across
+ * `apply`; `shapes` invalidates only mutated shape IDs; other tables wipe
+ * per-table on `apply`; lowering a unit (`recordUnit`) or `beforeLower`
+ * clears the whole cache. */
+export type DigestCache = Map<JournalTable, { size: number; entries: Map<string, string> }>;
+
+/** Extracts the shape ID mutated by a `shapes` journal entry, returning `null`
+ * for pure `"intern"` appends (which never change existing shapes' digests) or
+ * `undefined` if the entry format is unrecognized (triggering full-table invalidation). */
+function extractShapeMutatedId(entry: string): string | null | undefined {
+  if (entry.startsWith('{"k":"intern",')) return null;
+  const idIdx = entry.indexOf('"id":"');
+  if (idIdx < 0) return undefined;
+  const start = idIdx + 6;
+  for (let i = start; i < entry.length; i++) {
+    const ch = entry.charCodeAt(i);
+    if (ch === 0x5c /* \\ */) return undefined;
+    if (ch === 0x22 /* " */) return entry.slice(start, i);
+  }
+  return undefined;
+}
 
 /** Cached lookup structures over a `WaveHost`'s `tables` array, avoiding
  * repeated O(tables.length) scans and plain-object dynamic key lookups on
@@ -517,7 +536,13 @@ interface TableIndex {
   readonly withContents: readonly number[];
 }
 
-const tableIndexCache = new WeakMap<readonly JournalTable[], TableIndex>();
+let tableIndexCache = new WeakMap<readonly JournalTable[], TableIndex>();
+
+/** Releases cached `WaveHost.tables` index entries between embed sessions
+ * (table closures hold `Lowerer`, so clearing the WeakMap drops them immediately). */
+export function clearUnitJournalWeakMaps(): void {
+  tableIndexCache = new WeakMap<readonly JournalTable[], TableIndex>();
+}
 
 function tableIndexOf(tables: readonly JournalTable[]): TableIndex {
   let cached = tableIndexCache.get(tables);
@@ -800,7 +825,11 @@ export function lowerWaveRecorded(
     host.store(name, fn);
     // The record's function replaced what lowering made; a table whose
     // entries name its nodes attaches them to it (JournalTable.attach).
-    for (const table of tableIdx.withAttach) table.attach!();
+    if (reuse === null) {
+      for (const table of tableIdx.withAttach) {
+        if (record.tables[table.name] !== undefined) table.attach!();
+      }
+    }
     if (stored !== null && reuse!.verify) reuse!.check(name, stored, pending, unit);
     reuse?.note(name, record, false, unit.files);
   }
@@ -896,7 +925,32 @@ export function applyRecord(
     const table = idx.byName.get(name);
     if (table === undefined || table.apply === undefined) continue;
     table.apply(entries);
-    if (digestCache !== undefined) digestCache.delete(table);
+    if (digestCache !== undefined) {
+      const bucket = digestCache.get(table);
+      if (bucket !== undefined) {
+        if (table.name === "shapes") {
+          let invalidateAll = false;
+          for (let i = 0; i < entries.length; i++) {
+            const mutatedId = extractShapeMutatedId(entries[i]!);
+            if (mutatedId === undefined) {
+              invalidateAll = true;
+              break;
+            }
+            if (mutatedId !== null) bucket.entries.delete(mutatedId);
+          }
+          if (invalidateAll) digestCache.delete(table);
+          else bucket.size = table.size();
+        } else if (
+          table.appendOnlyDigest === true ||
+          table.name === "unions" ||
+          table.name === "recordLinks"
+        ) {
+          bucket.size = table.size();
+        } else {
+          digestCache.delete(table);
+        }
+      }
+    }
   }
   if (runTransactions && before !== null) {
     if (digestCache !== undefined) digestCache.clear();
@@ -921,7 +975,9 @@ export function applyRecord(
   host.keep(record.name, fn, record.events);
   // A table whose entries name nodes of the functions this build keeps
   // attaches them once they are kept (JournalTable.attach).
-  for (const table of idx.withAttach) table.attach!();
+  for (const table of idx.withAttach) {
+    if (record.tables[table.name] !== undefined) table.attach!();
+  }
   return [];
 }
 
@@ -977,7 +1033,7 @@ export function recordApplies(
     }
     if (table.digest === undefined) return [`unknown read:${name}`];
     const size = table.size();
-    let tableCache: Map<string, string | null> | undefined;
+    let tableCache: Map<string, string> | undefined;
     if (digestCache !== undefined) {
       let bucket = digestCache.get(table);
       if (bucket === undefined || bucket.size !== size) {
@@ -997,7 +1053,7 @@ export function recordApplies(
           actual = cached;
         } else {
           actual = table.digest(key, size);
-          tableCache.set(key, actual);
+          if (actual !== null) tableCache.set(key, actual);
         }
       } else {
         actual = table.digest(key, size);
@@ -1390,6 +1446,7 @@ export function functionTable(
   };
   return {
     name,
+    appendOnlyDigest: true,
     size: () => functions.length,
     digest: (key, before) => {
       const index = indexOf(key);

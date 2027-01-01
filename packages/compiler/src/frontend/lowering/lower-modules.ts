@@ -4989,7 +4989,12 @@ function registerRequireDeclBindings(
  * scope). Registration mirrors the main path's identifier story:
  * JS-unmappable types register nothing (per-site fences own the
  * references), everything else gets a mutable global. */
-const sourceFileMentionsVar = new WeakMap<ts.SourceFile, boolean>();
+let sourceFileMentionsVar = new WeakMap<ts.SourceFile, boolean>();
+
+/** Releases cached per-file `var` text-scan results between embed sessions. */
+export function clearLowerModulesWeakMaps(): void {
+  sourceFileMentionsVar = new WeakMap<ts.SourceFile, boolean>();
+}
 
 function fileMentionsVar(sf: ts.SourceFile): boolean {
   let hit = sourceFileMentionsVar.get(sf);

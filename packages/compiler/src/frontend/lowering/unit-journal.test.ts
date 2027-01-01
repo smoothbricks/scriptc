@@ -16,6 +16,7 @@ import {
   recordUnit,
   setTable,
   waveStats,
+  type JournalTable,
   type UnitRecord,
   type WaveHost,
   type WaveReuse,
@@ -699,4 +700,155 @@ test("functionTable does not invoke changed on append-only apply, only on trunca
   table.truncate!(1);
   expect(changedCalls).toBe(1);
   expect(table.digest!("%b", 2)).toBeNull();
+});
+
+test("applyRecord preserves digests for append-only tables and selectively invalidates shapes, and skips attach when table absent", () => {
+  const shapeData = new Map<string, string>([
+    ["r_111111111111", "v1"],
+    ["r_222222222222", "v2"],
+  ]);
+  const unionData = new Map<string, string>([["u_111111111111", "uv1"]]);
+  let r1Calls = 0;
+  let r2Calls = 0;
+  let u1Calls = 0;
+  let attachCalls = 0;
+
+  const shapesTable: JournalTable = {
+    name: "shapes",
+    size: () => shapeData.size,
+    digest: (key: string) => {
+      if (key === "r_111111111111") r1Calls++;
+      if (key === "r_222222222222") r2Calls++;
+      const v = shapeData.get(key);
+      return v === undefined ? null : contentDigest(v);
+    },
+    agrees: () => true,
+    apply: (entries: readonly string[]) => {
+      for (const e of entries) {
+        const op = JSON.parse(e) as { k: string; id: string };
+        if (op.k === "intern") shapeData.set(op.id, "new");
+        else if (op.k === "extend") shapeData.set(op.id, "v2_ext");
+      }
+    },
+  };
+  const unionsTable: JournalTable = {
+    name: "unions",
+    size: () => unionData.size,
+    digest: (key: string) => {
+      if (key === "u_111111111111") u1Calls++;
+      const v = unionData.get(key);
+      return v === undefined ? null : contentDigest(v);
+    },
+    agrees: () => true,
+    apply: (entries: readonly string[]) => {
+      for (const e of entries) {
+        const def = JSON.parse(e) as { id: string };
+        unionData.set(def.id, "new_u");
+      }
+    },
+  };
+  const keyOrderTable: JournalTable = {
+    name: "keyOrder",
+    size: () => 0,
+    agrees: () => true,
+    apply: () => {},
+    attach: () => {
+      attachCalls++;
+    },
+  };
+  const subject: WaveHost = {
+    tables: [shapesTable, unionsTable, keyOrderTable],
+    scalars: [],
+    lowerRecorded: (name) => ({ fn: fn(`%${name}`), poisoned: false }),
+    store: () => {},
+    statementCounts: () => ({ total: 0, failed: 0, other: 0 }),
+    resolves: () => true,
+    keep: () => {},
+  };
+
+  const dR1 = contentDigest("v1");
+  const dR2 = contentDigest("v2");
+  const dR2Ext = contentDigest("v2_ext");
+  const dU1 = contentDigest("uv1");
+
+  const stored = new Map<string, UnitRecord>([
+    [
+      "u1",
+      {
+        name: "u1",
+        fn: null,
+        poisoned: false,
+        events: [],
+        tables: {
+          shapes: ['{"k":"intern","id":"r_333333333333"}'],
+          unions: ['{"id":"u_222222222222"}'],
+        },
+        reads: {
+          shapes: [
+            ["r_111111111111", dR1],
+            ["r_222222222222", dR2],
+          ],
+          unions: [["u_111111111111", dU1]],
+        },
+      },
+    ],
+    [
+      "u2",
+      {
+        name: "u2",
+        fn: null,
+        poisoned: false,
+        events: [],
+        tables: {
+          shapes: ['{"k":"extend","id":"r_222222222222"}'],
+          keyOrder: ['{"k":"observe","s":"r_111111111111"}'],
+        },
+        reads: {
+          shapes: [
+            ["r_111111111111", dR1],
+            ["r_222222222222", dR2],
+          ],
+          unions: [["u_111111111111", dU1]],
+        },
+      },
+    ],
+    [
+      "u3",
+      {
+        name: "u3",
+        fn: null,
+        poisoned: false,
+        events: [],
+        tables: {},
+        reads: {
+          shapes: [
+            ["r_111111111111", dR1],
+            ["r_222222222222", dR2Ext],
+          ],
+          unions: [["u_111111111111", dU1]],
+        },
+      },
+    ],
+  ]);
+
+  const reuse: WaveReuse = {
+    stored: (name) => {
+      const rec = stored.get(name);
+      return rec === undefined ? null : { record: rec, fn: () => null };
+    },
+    verify: false,
+    check: () => {},
+    note: () => {},
+  };
+  const stats = waveStats();
+  lowerWaveRecorded(subject, ["u1", "u2", "u3"], stats, null, reuse);
+  expect(stats.applied).toBe(3);
+  // r_111111111111 was never mutated: computed once on u1, cached on u2 & u3!
+  expect(r1Calls).toBe(1);
+  // r_222222222222 was extended in u2: computed on u1, cached on u2, recomputed on u3!
+  expect(r2Calls).toBe(2);
+  // u_111111111111 (append-only unions): computed once on u1, cached on u2 & u3!
+  expect(u1Calls).toBe(1);
+  // keyOrder only appeared in u2's record.tables -> attach invoked once, not 3 times!
+  expect(attachCalls).toBe(1);
 });
