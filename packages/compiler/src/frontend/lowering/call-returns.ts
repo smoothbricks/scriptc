@@ -21,7 +21,7 @@
  * lowering. */
 
 import * as ts from "../ts7/adapter.js";
-import { bindingSourceFacts } from "./binding-sources.js";
+import { bindingSourceFacts, type PrefetchSymbols } from "./binding-sources.js";
 
 type Resolve = (ident: ts.Identifier) => ts.Symbol | null | undefined;
 type SymbolAt = (node: ts.Node) => ts.Symbol | undefined;
@@ -35,9 +35,12 @@ interface BoundArgument {
 }
 
 /** The call's values for one function body: parameter symbol -> the
- * argument expression the call supplied. */
+ * argument expression the call supplied. `shape` is memoized directly on the
+ * ephemeral Environment (-2 = uncomputed) so ephemeral call environments are
+ * never retained in a persistent Map. */
 interface Environment {
   readonly arguments: ReadonlyMap<ts.Symbol, BoundArgument>;
+  shape: number;
 }
 
 /** The most analysis steps one top-level capture query may take before the
@@ -60,8 +63,9 @@ export function createCaptureReturns(
   resolve: Resolve,
   symbolAt: SymbolAt,
   isCaptureArray: IsCaptureArray,
+  prefetchSymbols?: PrefetchSymbols,
 ): CaptureReturnsAnalyzer {
-  return new CaptureReturns(resolve, symbolAt, isCaptureArray);
+  return new CaptureReturns(resolve, symbolAt, isCaptureArray, prefetchSymbols);
 }
 
 /** Whether the call's result can be a regex match array. `resolve` reads an
@@ -96,15 +100,21 @@ class CaptureReturns {
     private readonly resolve: Resolve,
     private readonly symbolAt: SymbolAt,
     private readonly isCaptureArray: IsCaptureArray,
+    private readonly prefetchSymbols?: PrefetchSymbols,
   ) {}
 
+  /** Top-level call expressions whose exact capture answer was settled
+   * without exhausting the query budget. */
+  private readonly callCache = new Map<ts.CallExpression, boolean>();
+  /** Functions whose exact capture answer did not inspect any parameter and
+   * therefore holds identically for every call site regardless of arguments. */
+  private readonly envIndependentReturnsCache = new Map<ts.FunctionLikeDeclaration, boolean>();
   /** (callee, argument shape) pairs whose exact capture answer was settled
    * without exhausting the query budget or depending on an active cycle. */
   private readonly returnsCache = new Map<string, boolean>();
   /** Top-level / zero-env binding symbols whose exact capture answer was
    * settled without exhausting the query budget or depending on a cycle. */
   private readonly bindingCache = new Map<ts.Symbol, boolean>();
-  private readonly environmentShapes = new Map<Environment, number>();
   private readonly nodeIds = new Map<ts.Node, number>();
   private readonly symbolIds = new Map<ts.Symbol, number>();
   /** Interned shape keys, by their small canonical key. */
@@ -121,6 +131,9 @@ class CaptureReturns {
   /** Monotonic counter incremented whenever a cycle guard (`visited.has`)
    * short-circuits to false; prevents caching cycle-dependent false results. */
   private cycleEvents = 0;
+  /** Monotonic counter incremented whenever a walk reads a parameter symbol;
+   * allows caching parameter-independent callees across all argument shapes. */
+  private paramReads = 0;
 
   private withQueryBudget<T>(run: () => T): T {
     const isTop = this.queryDepth === 0;
@@ -138,7 +151,13 @@ class CaptureReturns {
 
   callReturnsCaptureArray(call: ts.CallExpression | ts.NewExpression): boolean {
     if (!ts.isCallExpression(call)) return false;
-    return this.withQueryBudget(() => this.callLikeReturnsCapture(call, null, new Set()));
+    const cached = this.callCache.get(call);
+    if (cached !== undefined) return cached;
+    return this.withQueryBudget(() => {
+      const result = this.callLikeReturnsCapture(call, null, new Set());
+      if (!this.queryExhausted) this.callCache.set(call, result);
+      return result;
+    });
   }
 
   bindingMayBeCapture(ident: ts.Identifier): boolean {
@@ -196,11 +215,15 @@ class CaptureReturns {
     if (ts.isIdentifier(e)) {
       const symbol = this.resolve(e);
       if (symbol === null || symbol === undefined) return this.internShape(`?${this.nodeId(e)}`);
+      const declaration = symbol.valueDeclaration;
+      if (declaration !== undefined && ts.isParameter(declaration)) this.paramReads++;
       const bound = env?.arguments.get(symbol);
-      if (bound !== undefined) return this.valueShapeSeen(bound.expression, bound.env, seen);
+      if (bound !== undefined) {
+        this.paramReads++;
+        return this.valueShapeSeen(bound.expression, bound.env, seen);
+      }
       // A const local alias names the value it aliases, so the same value
       // reached through an alias and directly has one shape.
-      const declaration = symbol.valueDeclaration;
       if (
         !seen.has(symbol) &&
         declaration !== undefined &&
@@ -223,8 +246,7 @@ class CaptureReturns {
    * budget. -1 once the budget is spent. */
   private shapeOf(env: Environment | null): number {
     if (env === null || env.arguments.size === 0) return 0;
-    const cached = this.environmentShapes.get(env);
-    if (cached !== undefined) return cached;
+    if (env.shape !== -2) return env.shape;
     if (this.overBudget()) return -1;
     const parts: string[] = [];
     for (const [symbol, bound] of env.arguments) {
@@ -234,7 +256,7 @@ class CaptureReturns {
     }
     parts.sort();
     const id = this.internShape(parts.join(","));
-    this.environmentShapes.set(env, id);
+    env.shape = id;
     return id;
   }
 
@@ -266,9 +288,11 @@ class CaptureReturns {
     const callees = this.functionValues(call.expression, env, new Set());
     if (callees.unknown) return true;
     const args = call.arguments?.nodes ?? [];
-    return callees.values.some((fn) =>
-      this.returnsCapture(fn, this.argumentsOf(fn, args, env), visited),
-    );
+    return callees.values.some((fn) => {
+      const indep = this.envIndependentReturnsCache.get(fn);
+      if (indep !== undefined) return indep;
+      return this.returnsCapture(fn, this.argumentsOf(fn, args, env), visited);
+    });
   }
 
   valueMayBeCapture(
@@ -305,11 +329,22 @@ class CaptureReturns {
       );
     if (ts.isIdentifier(e)) {
       const symbol = this.resolve(e);
+      if (
+        symbol !== null &&
+        symbol !== undefined &&
+        symbol.valueDeclaration !== undefined &&
+        ts.isParameter(symbol.valueDeclaration)
+      ) {
+        this.paramReads++;
+      }
       const bound =
         symbol === null || symbol === undefined ? undefined : env?.arguments.get(symbol);
       // A parameter reads the argument the call passed, evaluated in the
       // caller's scope; a local alias of it expands the same way.
-      if (bound !== undefined) return this.valueMayBeCapture(bound.expression, bound.env, visited);
+      if (bound !== undefined) {
+        this.paramReads++;
+        return this.valueMayBeCapture(bound.expression, bound.env, visited);
+      }
       // The same local identifier appears in one function body under every
       // call's environment; the visit is per argument shape, so a second call
       // with different arguments still reads its own values (a returned local
@@ -326,7 +361,7 @@ class CaptureReturns {
         return false;
       }
       visited.add(visitKey);
-      const sources = bindingSourceFacts(this.resolve, e);
+      const sources = bindingSourceFacts(this.resolve, e, this.prefetchSymbols);
       if (sources === null) return false;
       // A write the sources cannot model may store a match array.
       if (sources.unknown) return true;
@@ -353,6 +388,13 @@ class CaptureReturns {
     env: Environment | null,
     visited: Set<ts.Node | string>,
   ): boolean {
+    const indep = this.envIndependentReturnsCache.get(fn);
+    if (indep !== undefined) return indep;
+    const returns = this.returnExpressions(fn);
+    if (returns.length === 0) {
+      this.envIndependentReturnsCache.set(fn, false);
+      return false;
+    }
     if (this.overBudget()) return true;
     const shape = this.shapeOf(env);
     if (shape < 0) return true;
@@ -368,11 +410,14 @@ class CaptureReturns {
     }
     visited.add(key);
     const cyclesBefore = this.cycleEvents;
-    const result = this.returnExpressions(fn).some((value) =>
-      this.valueMayBeCapture(value, env, visited),
-    );
+    const paramReadsBefore = this.paramReads;
+    const result = returns.some((value) => this.valueMayBeCapture(value, env, visited));
     if (!this.queryExhausted && (result || this.cycleEvents === cyclesBefore)) {
-      this.returnsCache.set(key, result);
+      if (this.paramReads === paramReadsBefore) {
+        this.envIndependentReturnsCache.set(fn, result);
+      } else {
+        this.returnsCache.set(key, result);
+      }
     }
     return result;
   }
@@ -389,13 +434,24 @@ class CaptureReturns {
     if (ts.isArrowFunction(e) || ts.isFunctionExpression(e)) return { values: [e], unknown: false };
     if (ts.isIdentifier(e)) {
       const symbol = this.resolve(e);
+      if (
+        symbol !== null &&
+        symbol !== undefined &&
+        symbol.valueDeclaration !== undefined &&
+        ts.isParameter(symbol.valueDeclaration)
+      ) {
+        this.paramReads++;
+      }
       const bound =
         symbol === null || symbol === undefined ? undefined : env?.arguments.get(symbol);
-      if (bound !== undefined) return this.functionValues(bound.expression, bound.env, seen);
+      if (bound !== undefined) {
+        this.paramReads++;
+        return this.functionValues(bound.expression, bound.env, seen);
+      }
       if (symbol === null || symbol === undefined || seen.has(symbol))
         return { values: [], unknown: false };
       seen.add(symbol);
-      const sources = bindingSourceFacts(this.resolve, e);
+      const sources = bindingSourceFacts(this.resolve, e, this.prefetchSymbols);
       if (sources !== null) {
         if (sources.unknown) return { values: [], unknown: true };
         const values: ts.FunctionLikeDeclaration[] = [];
@@ -443,18 +499,22 @@ class CaptureReturns {
     fn: ts.FunctionLikeDeclaration,
     args: readonly ts.Expression[],
     env: Environment | null,
-  ): Environment {
-    const bound = new Map<ts.Symbol, BoundArgument>();
+  ): Environment | null {
     const parameters = fn.parameters.nodes;
+    if (args.length === 0 || parameters.length === 0) return null;
+    let bound: Map<ts.Symbol, BoundArgument> | null = null;
     for (let i = 0; i < parameters.length; i++) {
       const parameter = parameters[i]!;
       if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken !== undefined) continue;
       const argument = args[i];
       if (argument === undefined || ts.isSpreadElement(argument)) continue;
       const symbol = this.resolve(parameter.name);
-      if (symbol !== null && symbol !== undefined) bound.set(symbol, { expression: argument, env });
+      if (symbol !== null && symbol !== undefined) {
+        if (bound === null) bound = new Map<ts.Symbol, BoundArgument>();
+        bound.set(symbol, { expression: argument, env });
+      }
     }
-    return { arguments: bound };
+    return bound === null ? null : { arguments: bound, shape: -2 };
   }
 
   private readonly returnsByFunction = new Map<ts.Node, readonly ts.Expression[]>();
@@ -468,6 +528,19 @@ class CaptureReturns {
   }
 }
 
+const KINDS_RETURN_SCAN = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.ReturnStatement,
+  ts.SyntaxKind.FunctionDeclaration,
+  ts.SyntaxKind.FunctionExpression,
+  ts.SyntaxKind.ArrowFunction,
+  ts.SyntaxKind.MethodDeclaration,
+  ts.SyntaxKind.GetAccessor,
+  ts.SyntaxKind.SetAccessor,
+  ts.SyntaxKind.Constructor,
+  ts.SyntaxKind.ClassDeclaration,
+  ts.SyntaxKind.ClassExpression,
+]);
+
 /** Every expression the function can return: its return statements, and an
  * expression-bodied arrow's body. Nested functions and classes return their
  * own values. */
@@ -479,16 +552,18 @@ function collectReturnExpressions(fn: ts.FunctionLikeDeclaration): readonly ts.E
   } else if (!ts.isBlock(body)) {
     values.push(body);
   } else {
-    const visit = (node: ts.Node): void => {
-      if (node !== body && ts.isFunctionLike(node)) return;
-      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) return;
-      if (ts.isReturnStatement(node)) {
-        if (node.expression !== undefined) values.push(node.expression);
-        return;
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(body);
+    ts.walkPreorderNodes(
+      body,
+      (node) => {
+        if (ts.isReturnStatement(node)) {
+          if (node.expression !== undefined) values.push(node.expression);
+          return "skip";
+        }
+        if (node !== body) return "skip";
+        return undefined;
+      },
+      KINDS_RETURN_SCAN,
+    );
   }
   return values;
 }

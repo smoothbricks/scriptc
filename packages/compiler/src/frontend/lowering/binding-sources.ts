@@ -28,12 +28,24 @@ export function clearBindingSourceCaches(): void {
   byFile = new WeakMap<ts.SourceFile, Map<ts.Symbol, BindingSourceFacts>>();
 }
 
+export type PrefetchSymbols = (nodes: readonly ts.Node[]) => void;
+
+const KINDS_BINDING_SOURCES = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.VariableDeclaration,
+  ts.SyntaxKind.BinaryExpression,
+  ts.SyntaxKind.PrefixUnaryExpression,
+  ts.SyntaxKind.PostfixUnaryExpression,
+  ts.SyntaxKind.ForOfStatement,
+  ts.SyntaxKind.ForInStatement,
+]);
+
 /** The values the local binding `ident` names can hold, or null when it is
  * not a single-identifier variable declaration (a parameter, a destructured
  * binding, an import, an unresolvable name). */
 export function bindingSourceFacts(
   resolve: (ident: ts.Identifier) => ts.Symbol | null | undefined,
   ident: ts.Identifier,
+  prefetch?: PrefetchSymbols,
 ): BindingSourceFacts | null {
   const symbol = resolve(ident);
   const decl = symbol === null || symbol === undefined ? undefined : symbol.valueDeclaration;
@@ -42,7 +54,7 @@ export function bindingSourceFacts(
   const file = ts.getSourceFileOfNode(decl);
   let index = byFile.get(file);
   if (index === undefined) {
-    index = indexBindings(file, resolve);
+    index = indexBindings(file, resolve, prefetch);
     byFile.set(file, index);
   }
   return index.get(symbol) ?? null;
@@ -51,6 +63,7 @@ export function bindingSourceFacts(
 function indexBindings(
   file: ts.SourceFile,
   resolve: (ident: ts.Identifier) => ts.Symbol | null | undefined,
+  prefetch?: PrefetchSymbols,
 ): Map<ts.Symbol, BindingSourceFacts> {
   const index = new Map<ts.Symbol, BindingSourceFacts>();
   const facts = (symbol: ts.Symbol): BindingSourceFacts => {
@@ -61,69 +74,82 @@ function indexBindings(
     }
     return entry;
   };
-  /** A write target: an identifier is one value, a pattern can name any of
-   * its bindings and nothing says which value the pattern stores. */
-  const markTarget = (target: ts.Expression): void => {
+  const targets: ts.Identifier[] = [];
+  const values: (ts.Expression | null)[] = [];
+  const recordTarget = (target: ts.Expression, rhs: ts.Expression | null): void => {
     let value = target;
     while (ts.isParenthesizedExpression(value)) value = value.expression;
-    const symbol = ts.isIdentifier(value) ? (resolve(value) ?? null) : null;
-    if (symbol !== null) {
-      facts(symbol).unknown = true;
+    if (ts.isIdentifier(value)) {
+      targets.push(value);
+      values.push(rhs);
       return;
     }
     if (!ts.isArrayLiteralExpression(value) && !ts.isObjectLiteralExpression(value)) return;
-    const walk = (node: ts.Node): void => {
-      const named = ts.isIdentifier(node) ? (resolve(node) ?? null) : null;
-      if (named !== null) facts(named).unknown = true;
-      else ts.forEachChild(node, walk);
-    };
-    walk(value);
-  };
-  const visit = (node: ts.Node): void => {
-    if (
-      ts.isVariableDeclaration(node) &&
-      ts.isIdentifier(node.name) &&
-      node.initializer !== undefined
-    ) {
-      const symbol = resolve(node.name);
-      if (symbol !== null && symbol !== undefined)
-        facts(symbol).values.push(assignedValue(node.initializer));
-    } else if (ts.isBinaryExpression(node)) {
-      const operator = node.operatorToken.kind;
-      if (operator < ts.SyntaxKind.FirstAssignment || operator > ts.SyntaxKind.LastAssignment) {
-        ts.forEachChild(node, visit);
-        return;
+    ts.walkPreorderNodes(value, (node) => {
+      if (ts.isIdentifier(node)) {
+        targets.push(node);
+        values.push(null);
+        return "skip";
       }
-      const target = withoutParens(node.left);
-      const symbol = ts.isIdentifier(target) ? (resolve(target) ?? null) : null;
-      if (symbol === null) {
-        if (ts.isArrayLiteralExpression(target) || ts.isObjectLiteralExpression(target))
-          markTarget(target);
-      } else if (
-        operator === ts.SyntaxKind.EqualsToken ||
-        operator === ts.SyntaxKind.QuestionQuestionEqualsToken ||
-        operator === ts.SyntaxKind.BarBarEqualsToken ||
-        operator === ts.SyntaxKind.AmpersandAmpersandEqualsToken
+      return undefined;
+    });
+  };
+  ts.walkPreorderNodes(
+    file,
+    (node) => {
+      if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.initializer !== undefined
       ) {
-        facts(symbol).values.push(assignedValue(node.right));
-      } else {
-        facts(symbol).unknown = true;
+        targets.push(node.name);
+        values.push(assignedValue(node.initializer));
+      } else if (ts.isBinaryExpression(node)) {
+        const operator = node.operatorToken.kind;
+        if (operator < ts.SyntaxKind.FirstAssignment || operator > ts.SyntaxKind.LastAssignment) {
+          return undefined;
+        }
+        const target = withoutParens(node.left);
+        if (ts.isIdentifier(target)) {
+          if (
+            operator === ts.SyntaxKind.EqualsToken ||
+            operator === ts.SyntaxKind.QuestionQuestionEqualsToken ||
+            operator === ts.SyntaxKind.BarBarEqualsToken ||
+            operator === ts.SyntaxKind.AmpersandAmpersandEqualsToken
+          ) {
+            targets.push(target);
+            values.push(assignedValue(node.right));
+          } else {
+            targets.push(target);
+            values.push(null);
+          }
+        } else if (ts.isArrayLiteralExpression(target) || ts.isObjectLiteralExpression(target)) {
+          recordTarget(target, null);
+        }
+      } else if (
+        (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+        (node.operator === ts.SyntaxKind.PlusPlusToken ||
+          node.operator === ts.SyntaxKind.MinusMinusToken)
+      ) {
+        recordTarget(node.operand as ts.Expression, null);
+      } else if (
+        (ts.isForOfStatement(node) || ts.isForInStatement(node)) &&
+        !ts.isVariableDeclarationList(node.initializer)
+      ) {
+        recordTarget(node.initializer as ts.Expression, null);
       }
-    } else if (
-      (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
-      (node.operator === ts.SyntaxKind.PlusPlusToken ||
-        node.operator === ts.SyntaxKind.MinusMinusToken)
-    ) {
-      markTarget(node.operand as ts.Expression);
-    } else if (
-      (ts.isForOfStatement(node) || ts.isForInStatement(node)) &&
-      !ts.isVariableDeclarationList(node.initializer)
-    ) {
-      markTarget(node.initializer as ts.Expression);
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(file);
+      return undefined;
+    },
+    KINDS_BINDING_SOURCES,
+  );
+  if (prefetch !== undefined && targets.length > 0) prefetch(targets);
+  for (let i = 0; i < targets.length; i++) {
+    const symbol = resolve(targets[i]!);
+    if (symbol === null || symbol === undefined) continue;
+    const rhs = values[i];
+    if (rhs !== null && rhs !== undefined) facts(symbol).values.push(rhs);
+    else facts(symbol).unknown = true;
+  }
   return index;
 }
 

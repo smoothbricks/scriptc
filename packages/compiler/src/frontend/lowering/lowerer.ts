@@ -18605,10 +18605,14 @@ export class Lowerer {
     };
     // One analysis for the program: a callee reached through many paths with
     // the same argument shape is analysed once, and its work is capped.
+    const prefetchSymbols = (nodes: readonly ts.Node[]): void => {
+      this.checker.prefetchSymbolNodesExact(nodes);
+    };
     const captureReturns = createCaptureReturns(
       (ident) => this.resolveValueSymbol(ident),
       (node) => this.checker.getSymbolAtLocation(node),
       buildsCaptureArray,
+      prefetchSymbols,
     );
     // Whether a value's provenance is visible and free of regex capture
     // arrays: array literals of proven elements, Array constructions, and
@@ -18638,7 +18642,11 @@ export class Lowerer {
             )
           );
         if (!ts.isIdentifier(e)) return false;
-        const sources = bindingSourceFacts((ident) => this.resolveValueSymbol(ident), e);
+        const sources = bindingSourceFacts(
+          (ident) => this.resolveValueSymbol(ident),
+          e,
+          prefetchSymbols,
+        );
         if (sources === null || sources.unknown) return false;
         return sources.values.every((source) => provenNonCapture(source));
       } finally {
