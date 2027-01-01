@@ -2448,7 +2448,7 @@ function hoistVarBinding(
     // Reads answer the stored value instead of narrowing it to the
     // checker's inferred type (isJsWidenedBinding in identifiers.ts).
     lowerer.jsWidenedBindings.add(symbol);
-    lowerer.runtimeOptionalBindingTypes.set(symbol, DYN);
+    lowerer.setUnitLocalRuntimeOptionalBinding(symbol, DYN);
   }
   if (!type) lowerer.badType(nameNode, lowerer.typeOf(nameNode));
   const root = lowerer.activeStmtLists.find((e) => e.ctx === lowerer.ctx);
@@ -3379,7 +3379,7 @@ function lowerRequireDeclaration(
         });
         return out;
       }
-      lowerer.runtimeOptionalBindingTypes.set(symbol!, DYN);
+      lowerer.setUnitLocalRuntimeOptionalBinding(symbol!, DYN);
       lowerer.jsWidenedBindings.add(symbol!);
       const local = hoistVarBinding(lowerer, symbol!, decl.name, stored!.type);
       if (local.type.kind !== "dyn") {
@@ -3631,7 +3631,7 @@ function lowerVarDeclarator(
     if (req !== null && lowerer.cjsRuntimeWholeExportModule(req.dep)) {
       const symbol = lowerer.resolveValueSymbol(decl.name);
       if (symbol !== null) {
-        lowerer.runtimeOptionalBindingTypes.set(symbol, DYN);
+        lowerer.setUnitLocalRuntimeOptionalBinding(symbol, DYN);
         lowerer.jsWidenedBindings.add(symbol);
         lowerer.cjsRuntimeRequireBindings.add(symbol);
       }
@@ -3764,7 +3764,7 @@ function lowerVarDeclarator(
   ) {
     const symbol = lowerer.resolveValueSymbol(decl.name);
     if (symbol !== null) {
-      lowerer.runtimeOptionalBindingTypes.set(symbol, DYN);
+      lowerer.setUnitLocalRuntimeOptionalBinding(symbol, DYN);
       // Read as the storage holds it: the truthiness expression's value is
       // checked-dynamic, not the checker's declared type.
       if (initializerAnswersCheckedDynamic(lowerer, decl.initializer))
@@ -8709,8 +8709,8 @@ export function inferredEvolvingLetType(
   // The binding's storage carries an absent arm the checker's narrowed
   // reads drop; presence tests and consumers must observe the stored value.
   if (storage.kind === "union" && lowerer.armTag(storage.unionId, UNDEFINED_T) >= 0) {
-    lowerer.runtimeOptionalBindingTypes.set(symbol, storage);
-    lowerer.runtimeOptionalAssignedSymbols.add(symbol);
+    lowerer.setUnitLocalRuntimeOptionalBinding(symbol, storage);
+    lowerer.addUnitLocalRuntimeOptionalAssigned(symbol);
   }
   // A narrowed read sees an arm, or a sub-union of arms, of the storage.
   if (
@@ -10417,7 +10417,7 @@ export function lowerVarDecl(
         // Reads answer the stored value instead of narrowing it to the
         // checker's inferred type (isJsWidenedBinding in identifiers.ts).
         lowerer.jsWidenedBindings.add(declSymbol);
-        lowerer.runtimeOptionalBindingTypes.set(declSymbol, DYN);
+        lowerer.setUnitLocalRuntimeOptionalBinding(declSymbol, DYN);
       }
     }
   }
@@ -18784,7 +18784,7 @@ function lowerForOfDyn(
   const error = lowerer.declareHiddenLocal("%dofError", CAUGHT);
   const syncIterator = asyncLoop ? lowerer.declareHiddenLocal("%dofSync", BOOL) : null;
   const array = asyncLoop ? null : arrayLoop(lowerer);
-  lowerer.untypedLoops.set(generator, {
+  lowerer.pendingUntypedLoops.set(generator, {
     kind: generator.id,
     value: value.id,
     iterator: iterator.id,

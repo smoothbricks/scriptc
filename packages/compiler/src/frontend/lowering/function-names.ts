@@ -14,6 +14,7 @@ import * as ts from "../ts7/adapter.js";
 import type { IrFunction, IrType } from "../../ir/ir.js";
 import { typeKey } from "../../ir/ir.js";
 import { everyStmtList } from "../../ir/traverse.js";
+import type { FunctionCensus } from "./function-census.js";
 import type { Lowerer } from "./lowerer.js";
 
 /** The `name` of a function declared under `key`, as Node gives it: an
@@ -77,12 +78,17 @@ function namingKey(node: ts.Node): ts.PropertyName | null {
 
 /** Gives the noted methods their displayName when the module boxes a
  * function without a static name, or a value that can hold one. */
-export function finalizeFunctionNames(lowerer: Lowerer, functions: readonly IrFunction[]): void {
-  finalizeHeldFunctionNames(lowerer, functions);
+export function finalizeFunctionNames(
+  lowerer: Lowerer,
+  functions: readonly IrFunction[],
+  census?: FunctionCensus,
+): void {
+  finalizeHeldFunctionNames(lowerer, functions, census);
   if (lowerer.objectMethodNames.size === 0) return;
   const seen = new Map<string, boolean>();
   let boxes = false;
   for (const fn of functions) {
+    if (census !== undefined && !census.hasExpr(fn, "dynFrom")) continue;
     everyStmtList(fn.body, {
       stmt: () => !boxes,
       expr: (e) => {
@@ -113,10 +119,20 @@ export function finalizeFunctionNames(lowerer: Lowerer, functions: readonly IrFu
  * from the function. A program that prints none keeps its functions as
  * they were. A method read as a value, static or not, is named with the
  * other methods above. */
-function finalizeHeldFunctionNames(lowerer: Lowerer, functions: readonly IrFunction[]): void {
+function finalizeHeldFunctionNames(
+  lowerer: Lowerer,
+  functions: readonly IrFunction[],
+  census?: FunctionCensus,
+): void {
   if (lowerer.heldFunctionNames.size === 0) return;
   let prints = false;
   for (const fn of functions) {
+    if (
+      census !== undefined &&
+      (!census.hasExpr(fn, "dynFrom") ||
+        (!census.hasLibFn(fn, "insp.dyn") && !census.hasLibFn(fn, "insp.dynS")))
+    )
+      continue;
     everyStmtList(fn.body, {
       stmt: () => !prints,
       expr: (e) => {

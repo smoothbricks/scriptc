@@ -37,6 +37,7 @@ import { boolLit, varRef } from "../../ir/build.js";
 import { ALWAYS_THROW_LIB_FNS } from "../../ir/builtin-effects.js";
 import type { IrLibFn } from "../../ir/builtin-signatures.js";
 import type { Lowerer } from "./lowerer.js";
+import type { FunctionCensus } from "./function-census.js";
 import { isPerfEntryType } from "./builtins/performance.js";
 import { X509_PUBLIC_KEY_FIELD } from "../type-mapper.js";
 
@@ -375,11 +376,23 @@ function functionConvertsIntoKeptRecords(
 export function programKeepsRecordSources(
   lowerer: Lowerer,
   functions: readonly IrFunction[],
+  census?: FunctionCensus,
 ): boolean {
   const scan: KeepsSourceScan = { memo: new Map(), visiting: new Set() };
   return (
-    functions.some((fn) => functionConvertsIntoKeptRecords(lowerer, fn, scan)) &&
-    functions.some((fn) => functionKeepsRecordSources(lowerer, fn, scan))
+    functions.some(
+      (fn) =>
+        (census === undefined || census.hasExpr(fn, "dynCheck")) &&
+        functionConvertsIntoKeptRecords(lowerer, fn, scan),
+    ) &&
+    functions.some(
+      (fn) =>
+        (census === undefined ||
+          census.hasUntypedType(fn) ||
+          census.hasStmt(fn, "throw") ||
+          census.libFnsOf(fn).size > 0) &&
+        functionKeepsRecordSources(lowerer, fn, scan),
+    )
   );
 }
 
@@ -393,9 +406,29 @@ export function programKeepsRecordSources(
 export function foldRecordSourceTests(
   lowerer: Lowerer,
   functions: readonly IrFunction[],
+  census?: FunctionCensus,
 ): string[] | null {
+  if (census !== undefined) {
+    let anyTest = false;
+    for (let i = 0; i < functions.length; i++) {
+      if (census.hasLibFn(functions[i]!, "record.sourceHas")) {
+        anyTest = true;
+        break;
+      }
+    }
+    if (!anyTest) return null;
+  }
   const scan: KeepsSourceScan = { memo: new Map(), visiting: new Set(), tests: 0 };
-  for (const fn of functions) if (functionKeepsRecordSources(lowerer, fn, scan)) return null;
+  for (const fn of functions) {
+    if (
+      census !== undefined &&
+      !census.hasUntypedType(fn) &&
+      !census.hasStmt(fn, "throw") &&
+      census.libFnsOf(fn).size === 0
+    )
+      continue;
+    if (functionKeepsRecordSources(lowerer, fn, scan)) return null;
+  }
   if (scan.tests === 0) return null;
   const folded = new Set<string>();
   // The `false` each removed test became. Only these decide a branch: a
@@ -449,6 +482,7 @@ export function foldRecordSourceTests(
   const tests = (e: IrExpr): boolean => !isLocalSourceTest(e) && everyExprChild(e, tests, inStmt);
   const inStmt = (s: IrStmt): boolean => everyStmtChild(s, tests, inStmt);
   for (const fn of functions) {
+    if (census !== undefined && !census.hasLibFn(fn, "record.sourceHas")) continue;
     if (fn.body.every(inStmt)) continue;
     fn.body = live(fn.body.map(stmt));
   }

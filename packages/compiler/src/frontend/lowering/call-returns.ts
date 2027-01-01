@@ -40,10 +40,11 @@ interface Environment {
   readonly arguments: ReadonlyMap<ts.Symbol, BoundArgument>;
 }
 
-/** The most analysis steps one program's capture queries may take before the
- * walk answers "may be a capture array". An unmodelled write could have
- * stored one, so a capped answer only widens the checks a program keeps. */
-const MAX_ANALYSIS_STEPS = 200_000;
+/** The most analysis steps one top-level capture query may take before the
+ * walk answers "may be a capture array". Budgeting per top-level query (instead
+ * of a single shared program-wide counter) guarantees identical, order-independent
+ * answers between a full-program scan and a scoped-dirty single-file scan. */
+const MAX_QUERY_STEPS = 16_384;
 
 /** One program's capture-return analysis. */
 export interface CaptureReturnsAnalyzer {
@@ -97,10 +98,12 @@ class CaptureReturns {
     private readonly isCaptureArray: IsCaptureArray,
   ) {}
 
-  /** (callee, argument shape) pairs a query already found a capture in. A
-   * positive answer does not depend on the path that found it, so later
-   * calls with the same arguments reuse it. */
-  private readonly carried = new Set<string>();
+  /** (callee, argument shape) pairs whose exact capture answer was settled
+   * without exhausting the query budget or depending on an active cycle. */
+  private readonly returnsCache = new Map<string, boolean>();
+  /** Top-level / zero-env binding symbols whose exact capture answer was
+   * settled without exhausting the query budget or depending on a cycle. */
+  private readonly bindingCache = new Map<ts.Symbol, boolean>();
   private readonly environmentShapes = new Map<Environment, number>();
   private readonly nodeIds = new Map<ts.Node, number>();
   private readonly symbolIds = new Map<ts.Symbol, number>();
@@ -109,24 +112,58 @@ class CaptureReturns {
   private nextNodeId = 1;
   private nextSymbolId = 1;
   private nextShapeId = 1;
-  /** Analysis steps left before the walk answers conservatively. */
-  private stepsLeft = MAX_ANALYSIS_STEPS;
+  /** Analysis steps left in the current top-level query. */
+  private stepsLeft = MAX_QUERY_STEPS;
+  /** Re-entrant depth of top-level queries so nested calls share the budget. */
+  private queryDepth = 0;
+  /** True once the current top-level query exhausted its step budget. */
+  private queryExhausted = false;
+  /** Monotonic counter incremented whenever a cycle guard (`visited.has`)
+   * short-circuits to false; prevents caching cycle-dependent false results. */
+  private cycleEvents = 0;
+
+  private withQueryBudget<T>(run: () => T): T {
+    const isTop = this.queryDepth === 0;
+    if (isTop) {
+      this.stepsLeft = MAX_QUERY_STEPS;
+      this.queryExhausted = false;
+    }
+    this.queryDepth++;
+    try {
+      return run();
+    } finally {
+      this.queryDepth--;
+    }
+  }
 
   callReturnsCaptureArray(call: ts.CallExpression | ts.NewExpression): boolean {
     if (!ts.isCallExpression(call)) return false;
-    return this.callLikeReturnsCapture(call, null, new Set());
+    return this.withQueryBudget(() => this.callLikeReturnsCapture(call, null, new Set()));
   }
 
   bindingMayBeCapture(ident: ts.Identifier): boolean {
-    return this.valueMayBeCapture(ident, null, new Set());
+    if (this.isCaptureArray(ident)) return true;
+    const symbol = this.resolve(ident);
+    if (symbol !== null && symbol !== undefined) {
+      const cached = this.bindingCache.get(symbol);
+      if (cached !== undefined) return cached;
+    }
+    return this.withQueryBudget(() => {
+      const result = this.valueMayBeCapture(ident, null, new Set());
+      if (symbol !== null && symbol !== undefined && !this.queryExhausted) {
+        this.bindingCache.set(symbol, result);
+      }
+      return result;
+    });
   }
 
-  /** Spends one analysis step; true once the budget is exhausted. */
+  /** Spends one analysis step; true once the current query's budget is exhausted. */
   private overBudget(): boolean {
     if (this.stepsLeft > 0) {
       this.stepsLeft--;
       return false;
     }
+    this.queryExhausted = true;
     return true;
   }
 
@@ -279,14 +316,32 @@ class CaptureReturns {
       // alias of a parameter included).
       const shape = this.shapeOf(env);
       if (shape < 0) return true;
+      if (shape === 0 && symbol !== null && symbol !== undefined) {
+        const cached = this.bindingCache.get(symbol);
+        if (cached !== undefined) return cached;
+      }
       const visitKey = `i${this.nodeId(e)}:${shape}`;
-      if (visited.has(visitKey)) return false;
+      if (visited.has(visitKey)) {
+        this.cycleEvents++;
+        return false;
+      }
       visited.add(visitKey);
       const sources = bindingSourceFacts(this.resolve, e);
       if (sources === null) return false;
       // A write the sources cannot model may store a match array.
       if (sources.unknown) return true;
-      return sources.values.some((value) => this.valueMayBeCapture(value, env, visited));
+      const cyclesBefore = this.cycleEvents;
+      const result = sources.values.some((value) => this.valueMayBeCapture(value, env, visited));
+      if (
+        shape === 0 &&
+        symbol !== null &&
+        symbol !== undefined &&
+        !this.queryExhausted &&
+        (result || this.cycleEvents === cyclesBefore)
+      ) {
+        this.bindingCache.set(symbol, result);
+      }
+      return result;
     }
     if (ts.isCallExpression(e) || ts.isNewExpression(e))
       return this.callLikeReturnsCapture(e, env, visited);
@@ -302,16 +357,23 @@ class CaptureReturns {
     const shape = this.shapeOf(env);
     if (shape < 0) return true;
     const key = `${this.nodeId(fn)}:${shape}`;
-    if (this.carried.has(key)) return true;
+    const cached = this.returnsCache.get(key);
+    if (cached !== undefined) return cached;
     // Suppress one (callee, argument shape) path, not the callee: two return
     // branches that call the same helper with different arguments each carry
     // their own facts.
-    if (visited.has(key)) return false;
+    if (visited.has(key)) {
+      this.cycleEvents++;
+      return false;
+    }
     visited.add(key);
+    const cyclesBefore = this.cycleEvents;
     const result = this.returnExpressions(fn).some((value) =>
       this.valueMayBeCapture(value, env, visited),
     );
-    if (result) this.carried.add(key);
+    if (!this.queryExhausted && (result || this.cycleEvents === cyclesBefore)) {
+      this.returnsCache.set(key, result);
+    }
     return result;
   }
 

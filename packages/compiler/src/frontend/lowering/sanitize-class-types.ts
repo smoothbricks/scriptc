@@ -7,6 +7,14 @@ import {
   typeEquals,
 } from "../../ir/ir.js";
 import { everyStmtList } from "../../ir/traverse.js";
+import type { FunctionCensus } from "./function-census.js";
+
+const RETAG_EXPR_KINDS: readonly IrExpr["kind"][] = [
+  "unionWrap",
+  "unionNarrow",
+  "unionFuncEq",
+  "unionIsTag",
+];
 
 /** Replace inert instance slots left by runtime-fenced class declarations.
  * Construction of an unregistered class already traps, but its remaining
@@ -17,6 +25,7 @@ import { everyStmtList } from "../../ir/traverse.js";
 export function sanitizeUnregisteredClassTypes(
   module: IrModule,
   hasClass: (name: string) => boolean,
+  census?: FunctionCensus,
 ): void {
   const rewrite = (type: IrType): IrType => {
     switch (type.kind) {
@@ -128,6 +137,11 @@ export function sanitizeUnregisteredClassTypes(
       fn.generator.nextT = rewrite(fn.generator.nextT);
       // resultType is a record reference; its fields are visited above.
     }
+    if (census !== undefined) {
+      const needsRetag = tagMoves.size > 0 && census.hasAnyExpr(fn, RETAG_EXPR_KINDS);
+      const needsRewrite = census.hasUnregisteredObject(fn, hasClass);
+      if (!needsRetag && !needsRewrite) continue;
+    }
     everyStmtList(fn.body, {
       expr: (expr) => {
         retag(expr);
@@ -136,5 +150,6 @@ export function sanitizeUnregisteredClassTypes(
       },
       stmt: () => true,
     });
+    census?.forget(fn);
   }
 }

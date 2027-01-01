@@ -4496,6 +4496,18 @@ export class Lowerer {
       .map((index) => all[index]!)
       .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
     slots.forEach((slot, index) => (all[slot] = sorted[index]!));
+    if (this.importMetaObjects.size > 0) {
+      const metas = [...this.importMetaObjects.values()].sort((a, b) =>
+        a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+      );
+      for (let i = 0; i < metas.length; i++) {
+        const meta = metas[i]!;
+        all.push(
+          { id: meta.id, name: "%importMeta", type: DYN, mutable: true },
+          { id: meta.loadedId, name: "%loaded", type: BOOL, mutable: true },
+        );
+      }
+    }
     return all;
   }
 
@@ -5177,6 +5189,10 @@ export class Lowerer {
   elementFacts: {
     sourcesHoldMissing(sources: readonly ts.Expression[]): boolean;
     keyHoldsMissing(key: string): boolean;
+    attachFileSources?(
+      files: readonly ts.SourceFile[],
+      handler: (sources: readonly ts.Expression[]) => boolean,
+    ): void;
   } | null = null;
   /** Element keys (typeKey of the element type) of native arrays that can
    * hold elements outside their element type, stored through dynamic views
@@ -5972,10 +5988,96 @@ export class Lowerer {
     return this.withUndefinedArm(t);
   }
 
+  private unitLocalRuntimeOptionalBindings:
+    | { symbol: ts.Symbol; prev: IrType | undefined }[]
+    | null = null;
+  private unitLocalRuntimeOptionalAssigned: ts.Symbol[] | null = null;
+
+  /** Records a function-local entry in `runtimeOptionalBindingTypes` while
+   * lowering a unit, automatically restoring the prior entry when the unit
+   * exits so function-local widenings never trip `checkedTable`. Module
+   * globals persist as before. */
+  setUnitLocalRuntimeOptionalBinding(symbol: ts.Symbol, type: IrType): void {
+    if (this.unitLocalRuntimeOptionalBindings !== null && !this.globalsBySymbol.has(symbol)) {
+      this.unitLocalRuntimeOptionalBindings.push({
+        symbol,
+        prev: this.runtimeOptionalBindingTypes.get(symbol),
+      });
+    }
+    this.runtimeOptionalBindingTypes.set(symbol, type);
+  }
+
+  /** Records a function-local entry in `runtimeOptionalAssignedSymbols` while
+   * lowering a unit, automatically removing it on unit exit. */
+  addUnitLocalRuntimeOptionalAssigned(symbol: ts.Symbol): void {
+    if (
+      this.unitLocalRuntimeOptionalAssigned !== null &&
+      !this.globalsBySymbol.has(symbol) &&
+      !this.runtimeOptionalAssignedSymbols.has(symbol)
+    ) {
+      this.unitLocalRuntimeOptionalAssigned.push(symbol);
+    }
+    this.runtimeOptionalAssignedSymbols.add(symbol);
+  }
+
+  private beginUnitLocalState(): void {
+    this.unitLocalRuntimeOptionalBindings = [];
+    this.unitLocalRuntimeOptionalAssigned = [];
+  }
+
+  private finishUnitLocalState(
+    produced: readonly IrFunction[],
+    exprClassesGrew: boolean,
+  ): void {
+    if (this.pendingUntypedLoops.size > 0) {
+      for (let i = 0; i < produced.length; i++) {
+        const f = produced[i]!;
+        for (let j = 0; j < f.locals.length; j++) {
+          const local = f.locals[j]!;
+          const site = this.pendingUntypedLoops.get(local);
+          if (site !== undefined) {
+            this.untypedLoops.set(`${f.name}\0${local.id}`, site);
+            this.pendingUntypedLoops.delete(local);
+          }
+        }
+      }
+      this.pendingUntypedLoops.clear();
+    }
+    const bindings = this.unitLocalRuntimeOptionalBindings;
+    const assigned = this.unitLocalRuntimeOptionalAssigned;
+    this.unitLocalRuntimeOptionalBindings = null;
+    this.unitLocalRuntimeOptionalAssigned = null;
+    if (!exprClassesGrew) {
+      if (bindings !== null) {
+        for (let i = bindings.length - 1; i >= 0; i--) {
+          const entry = bindings[i]!;
+          if (entry.prev === undefined) this.runtimeOptionalBindingTypes.delete(entry.symbol);
+          else this.runtimeOptionalBindingTypes.set(entry.symbol, entry.prev);
+        }
+      }
+      if (assigned !== null) {
+        for (let i = assigned.length - 1; i >= 0; i--) {
+          this.runtimeOptionalAssignedSymbols.delete(assigned[i]!);
+        }
+      }
+    }
+  }
+
   promoteRuntimeOptionalParameter(node: ts.Node, type: IrType): IrType {
     const widened = this.runtimeOptionalType(type);
     const symbol = this.checker.getSymbolAtLocation(node);
-    if (symbol) this.runtimeOptionalBindingTypes.set(symbol, widened);
+    if (symbol) {
+      const parent = node.parent?.parent;
+      if (
+        this.unitLocalRuntimeOptionalBindings !== null &&
+        parent !== undefined &&
+        (ts.isArrowFunction(parent) || ts.isFunctionExpression(parent))
+      ) {
+        this.setUnitLocalRuntimeOptionalBinding(symbol, widened);
+      } else {
+        this.runtimeOptionalBindingTypes.set(symbol, widened);
+      }
+    }
     return widened;
   }
 
@@ -6632,12 +6734,9 @@ export class Lowerer {
   readonly jsonRequireModules = new Map<string, JsonRequireModule>();
   readonly jsonRequireCalls = new Map<ts.CallExpression, JsonRequireModule>();
   /** The module's `import.meta` object read as a value: one checked-dynamic
-   * object per source file, created in that file's %init prelude on first use
-   * (import-meta.ts). */
-  readonly importMetaObjects = new Map<
-    ts.SourceFile,
-    { global: IrGlobal; loadedId: string; build: () => IrExpr }
-  >();
+   * object per source file, keyed by fileName and emitted in `globalsInTableOrder`
+   * (import-meta.ts). Journaled so units reading `import.meta` record and replay. */
+  readonly importMetaObjects = new Map<string, { id: string; loadedId: string }>();
   /** `module.builtinModules` as a value: one frozen string[] global per
    * program (builtinModulesValue), so every read — the named binding, the
    * namespace member, the boxed namespace and a dynamic import — answers
@@ -7185,11 +7284,14 @@ export class Lowerer {
    * rewrite a helper in place, so the settle step compares what it builds
    * with this. A cache: a helper it lacks is built again once. */
   readonly classIdentityBuilt = new Map<string, string>();
-  /** `for … of` and `for await` loops over untyped iterables, by their
-   * generator-kind local (generator-dynamic-dispatch.ts steps the program's
-   * own generators there on the typed path). Local ids repeat across
-   * functions; the local itself is in its function's locals. */
-  readonly untypedLoops = new Map<IrLocal, UntypedLoopSite>();
+  /** `for … of` and `for await` loops over untyped iterables, keyed by
+   * `${fn.name}\0${local.id}` (generator-dynamic-dispatch.ts steps the
+   * program's own generators there on the typed path). Journaled so units
+   * with untyped loops record and replay cleanly. */
+  readonly untypedLoops = new Map<string, UntypedLoopSite>();
+  /** Scratch untyped-loop sites added while lowering the current unit before
+   * its `IrFunction`s are flushed into `untypedLoops` by `${fn.name}\0${id}`. */
+  readonly pendingUntypedLoops = new Map<IrLocal, UntypedLoopSite>();
   /** global-values.ts's answer per JavaScript source: the receiver of its
    * first read of the global object by a computed name, or null. */
   readonly computedGlobalReads = new Map<ts.SourceFile, ts.Expression | null>();
@@ -7642,8 +7744,8 @@ export class Lowerer {
     if (seen.has(inst.name)) return false;
     seen.add(inst.name);
     const { file, pos, end, parent } = inst.site;
-    let prevBindings = this.typeParamBindings;
-    let prevTsBindings = this.typeParamTsBindings;
+    const prevBindings = this.typeParamBindings;
+    const prevTsBindings = this.typeParamTsBindings;
     let installedParent = false;
     if (parent !== undefined) {
       const parentEntry = this.instantiationQueue.find((e) => e.inst.name === parent);
@@ -8481,7 +8583,7 @@ export class Lowerer {
       checkedTable("jsonInitActions", () => this.jsonInitActions.size),
       checkedTable("jsonRequireModules", () => this.jsonRequireModules.size),
       checkedTable("jsonRequireCalls", () => this.jsonRequireCalls.size),
-      checkedTable("importMetaObjects", () => this.importMetaObjects.size),
+      irDataTable("importMetaObjects", this.importMetaObjects),
       checkedTable("builtinModulesEntry", () => this.builtinModulesEntry.size),
       checkedTable("dynImports", () => this.dynImports.size),
       checkedTable("createRequireImports", () => this.createRequireImports.size),
@@ -8582,7 +8684,7 @@ export class Lowerer {
       checkedTable("castGlobalAliases", () => this.castGlobalAliases.size),
       checkedTable("methodAccessSites", () => this.methodAccessSites.size),
       checkedTable("checkedJsOverrideMethods", () => this.checkedJsOverrideMethods.size),
-      checkedTable("untypedLoops", () => this.untypedLoops.size),
+      irDataTable("untypedLoops", this.untypedLoops),
       checkedTable("classBagInitializers", () => this.classBagInitializers.size),
       checkedTable("degradedTypes", () => this.degradedTypes.size),
       checkedTable("rejectedGroups", () => this.rejectedGroups.size),
@@ -8648,6 +8750,9 @@ export class Lowerer {
     "implicitFnsLast",
     "genericInfoByName",
     "genericInfoIndexSig",
+    "unitLocalRuntimeOptionalBindings",
+    "unitLocalRuntimeOptionalAssigned",
+    "pendingUntypedLoops",
     // Pure deterministic memoization caches with zero cross-unit mutation side effects.
     "protocolOwnedBindings",
     "structuralFnInfos",
@@ -17670,6 +17775,7 @@ export class Lowerer {
     });
     if (seed !== undefined) {
       elementStates.seedGlobalFacts(seed.elementStates);
+      elementStates.seedParameterCaptures(seed.parameterCaptureSymbols);
       elementStates.seedGenericBuilders(seed.genericBuilderNodes);
     }
     // Each pass revisits every array callback site; the last visit holds
@@ -17961,14 +18067,16 @@ export class Lowerer {
                 provenance?.note("static-field", node.left, node.right);
                 changed = true;
               }
-            } else if (field && !optionalSymbols.has(field) && optionalInstanceField(field)) {
+            } else if (field && optionalInstanceField(field)) {
               // The checker narrows the field to the assigned read's bare
               // type, but the stored value can be undefined: reads keep the
               // stored union (runtimeOptionalClassField).
               noteOutbound(currentScanFile, "instField", field);
-              optionalSymbols.add(field);
-              provenance?.note("assigned-field", node.left, node.right);
-              changed = true;
+              if (!optionalSymbols.has(field)) {
+                optionalSymbols.add(field);
+                provenance?.note("assigned-field", node.left, node.right);
+                changed = true;
+              }
             } else if (ts.isIdentifier(node.left.expression)) {
               const symbol = symbolOf(node.left.expression);
               if (symbol && noteFieldSymbol(symbol, node.left.name.text)) {
@@ -18732,32 +18840,56 @@ export class Lowerer {
     for (const [loop, present] of presentLoops) if (present) this.presentElementLoops.add(loop);
     for (const [loop, sources] of loopSources)
       if (sources.length > 0) this.instanceElementLoops.set(loop, sources);
+    const sourcesHoldMissingThisScan = (sources: readonly ts.Expression[]): boolean => {
+      instanceQuery = true;
+      try {
+        return elementStates.sourcesMayHoldMissing(sources);
+      } finally {
+        instanceQuery = false;
+      }
+    };
     if (!lazyUnchanged) {
+      const sourcesByFile = new Map<
+        ts.SourceFile,
+        (sources: readonly ts.Expression[]) => boolean
+      >();
+      for (const sf of sourceFiles) sourcesByFile.set(sf, sourcesHoldMissingThisScan);
       this.elementFacts = {
         sourcesHoldMissing: (sources) => {
-          instanceQuery = true;
-          try {
-            return elementStates.sourcesMayHoldMissing(sources);
-          } finally {
-            instanceQuery = false;
-          }
+          if (sources.length === 0) return false;
+          const handler = sourcesByFile.get(ts.getSourceFileOfNode(sources[0]!));
+          return handler !== undefined ? handler(sources) : sourcesHoldMissingThisScan(sources);
         },
         keyHoldsMissing: (key) => elementStates.keyMayHoldMissing(key),
+        attachFileSources: (files, handler) => {
+          for (const sf of files) sourcesByFile.set(sf, handler);
+        },
       };
       this.foreignElementKeys = elementStates.foreignKeys();
+    } else if (this.elementFacts?.attachFileSources !== undefined) {
+      this.elementFacts.attachFileSources(sourceFiles, sourcesHoldMissingThisScan);
     } else {
       const prevFacts = this.elementFacts;
+      const sourcesByFile = new Map<
+        ts.SourceFile,
+        (sources: readonly ts.Expression[]) => boolean
+      >();
+      for (const sf of sourceFiles) sourcesByFile.set(sf, sourcesHoldMissingThisScan);
       this.elementFacts = {
         sourcesHoldMissing: (sources) => {
-          instanceQuery = true;
-          try {
-            return elementStates.sourcesMayHoldMissing(sources);
-          } finally {
-            instanceQuery = false;
-          }
+          if (sources.length === 0) return false;
+          const handler = sourcesByFile.get(ts.getSourceFileOfNode(sources[0]!));
+          return handler !== undefined
+            ? handler(sources)
+            : prevFacts !== null
+              ? prevFacts.sourcesHoldMissing(sources)
+              : sourcesHoldMissingThisScan(sources);
         },
         keyHoldsMissing: (key) =>
           prevFacts !== null ? prevFacts.keyHoldsMissing(key) : elementStates.keyMayHoldMissing(key),
+        attachFileSources: (files, handler) => {
+          for (const sf of files) sourcesByFile.set(sf, handler);
+        },
       };
     }
     const globalsById = new Map(this.globalsList.map((global) => [global.id, global]));
@@ -19130,6 +19262,19 @@ export class Lowerer {
         }
       }
     }
+    const crossRiskPeers = new Map<string, Set<string>>();
+    if (seed === undefined) {
+      const mergePeers = (peersMap: ReadonlyMap<string, ReadonlySet<string>>): void => {
+        for (const [file, peers] of peersMap) {
+          let dst = crossRiskPeers.get(file);
+          if (dst === undefined) crossRiskPeers.set(file, (dst = new Set()));
+          for (const p of peers) dst.add(p);
+        }
+      };
+      mergePeers(nanCoded.crossFilePeers());
+      mergePeers(recordFlows.activeCrossFilePeers(activeRecordClasses));
+      mergePeers(ownership.crossFilePeers());
+    }
     return {
       optionalReturns,
       arithmeticReturns,
@@ -19151,6 +19296,7 @@ export class Lowerer {
       ownershipQueriedPrivateField:
         seed !== undefined ? ownership.hasQueriedPrivateField() : false,
       freshDynamicExternalQuery,
+      crossRiskPeers,
       outboundByFile: outboundByFile ?? new Map<string, Set<string>>(),
     };
   }
@@ -19482,7 +19628,9 @@ export class Lowerer {
     // devirtualization found in them) answers for a program that holds no
     // variadic function without another walk of its IR; the one step since,
     // settleLoaderShareEnv above, stores a boxed symbol and no function.
-    this.timedPass("checkVariadicFunctions", () => checkVariadicFunctions(this, functions, bodies));
+    this.timedPass("checkVariadicFunctions", () =>
+      checkVariadicFunctions(this, functions, bodies, census),
+    );
     // Before the links are pruned to the observed ones: an unlinked copy
     // is a copy all the same.
     this.timedPass("refuseSourceFieldDeletes", () => refuseSourceFieldDeletes(this, functions));
@@ -19498,7 +19646,9 @@ export class Lowerer {
       refuseBorrowedViewEscapes(this, functions),
     );
     this.timedPass("finalizeRecordLinks", () => finalizeRecordLinks(this, functions, census));
-    this.timedPass("finalizeGeneratorArrays", () => finalizeGeneratorArrays(this, functions));
+    this.timedPass("finalizeGeneratorArrays", () =>
+      finalizeGeneratorArrays(this, functions, census),
+    );
     // The statics lookup installs before value boxing, so the function
     // values it adds to the entry module are boxed with the rest.
     if (!library)
@@ -19509,9 +19659,9 @@ export class Lowerer {
       boxBuiltinValuesChecked(this, functions, census),
     );
     this.timedPass("shareBuiltinValueIdentities", () =>
-      shareBuiltinValueIdentities(this, functions),
+      shareBuiltinValueIdentities(this, functions, census),
     );
-    this.timedPass("finalizeFunctionNames", () => finalizeFunctionNames(this, functions));
+    this.timedPass("finalizeFunctionNames", () => finalizeFunctionNames(this, functions, census));
     this.timedPass("finalizeFunctionSourceText", () =>
       finalizeFunctionSourceText(this, functions, census),
     );
@@ -19729,7 +19879,9 @@ export class Lowerer {
       const preFolded =
         library || this.recordSourcesPossible
           ? null
-          : foldRecordSourceTests(this, module.functions);
+          : this.timedPass("foldRecordSourceTests", () =>
+              foldRecordSourceTests(this, module.functions, census),
+            );
       if (preFolded !== null) {
         module.recordSourcesFolded = preFolded;
         module.functions = withoutUnreachedFunctions(module, lifted, census).functions;
@@ -19737,7 +19889,9 @@ export class Lowerer {
         const beforePrune = module.functions.length;
         module.functions = withoutUnreachedFunctions(module, lifted, census).functions;
         if (!library && !this.recordSourcesPossible && module.functions.length < beforePrune) {
-          const folded = foldRecordSourceTests(this, module.functions);
+          const folded = this.timedPass("foldRecordSourceTests", () =>
+            foldRecordSourceTests(this, module.functions, census),
+          );
           if (folded !== null) {
             module.recordSourcesFolded = folded;
             module.functions = withoutUnreachedFunctions(module, lifted, census).functions;
@@ -19785,7 +19939,10 @@ export class Lowerer {
         if (ownEscapingLocals(fn)) census.forget(fn);
       }
     }
-    if (module) sanitizeUnregisteredClassTypes(module, (name) => this.classes.has(name));
+    if (module)
+      this.timedPass("sanitizeUnregisteredClassTypes", () =>
+        sanitizeUnregisteredClassTypes(module, (name) => this.classes.has(name), census),
+      );
     // Before the origin table is compacted: the claims index the lowering's.
     if (this.typeClaims) {
       const globals = new Map<string, IrGlobal>();
@@ -20299,14 +20456,14 @@ export class Lowerer {
   ): { reachable: Set<string>; result: LowerResult } {
     try {
       return this.emitReachablePass(extraRoots, stored);
-    } catch (e) {
-      if (!(e instanceof StreamFlagsAbort)) throw e;
-      // The pass unwound before it cleared the hooks it installed for the
-      // pass; the next pass must not observe this one's record literals or
-      // feed its edge sink.
+    } finally {
+      // Break self-capturing hook closures on every exit (normal return,
+      // StreamFlagsAbort, PoisonError, or unexpected error) so Lowerer and its
+      // pass-local unit maps can be reclaimed immediately.
       observeRecordLiteralRebuilds(null);
       this.onEdge = null;
-      throw e;
+      this.onExprClassCollected = null;
+      this.onDeclarationRegistered = null;
     }
   }
 
@@ -20681,6 +20838,14 @@ export class Lowerer {
               scopedAccepted = true;
             } else {
               const dirtyExtensions: FrontFactsShapeExtension[] = [];
+              const dirtyObservedExtensions: FrontFactsShapeExtension[] = [];
+              const replayedFieldsByShape = new Map<string, Map<string, IrType>>();
+              for (const ext of prevFrontFacts.shapeExtensions) {
+                let byName = replayedFieldsByShape.get(ext.shapeId);
+                if (byName === undefined)
+                  replayedFieldsByShape.set(ext.shapeId, (byName = new Map()));
+                for (const f of ext.fields) byName.set(f.name, f.type);
+              }
               let dirtyCapture: RuntimeOptionalScanCapture | null = null;
               this.speculativeTypeQueries(() => {
                 extendAssertedRecordMembers(
@@ -20688,8 +20853,12 @@ export class Lowerer {
                   dirtyParts.map((fp) => fp.sf),
                   {
                     priorAdditions: prevFrontFacts.shapeExtensions.length > 0,
+                    replayedFieldsByShape,
                     onExtension: (shapeId, fields, files) => {
                       dirtyExtensions.push({ shapeId, fields, files });
+                    },
+                    onObservedExtension: (shapeId, fields, files) => {
+                      dirtyObservedExtensions.push({ shapeId, fields, files });
                     },
                   },
                 );
@@ -20719,6 +20888,7 @@ export class Lowerer {
                       dirtyParts.map((fp) => fp.sf),
                       dirtyFileSet,
                       dirtyExtensions,
+                      dirtyObservedExtensions,
                       dirtyCapture,
                       dirtyLeafFiles,
                     );
@@ -21154,39 +21324,59 @@ export class Lowerer {
     const onEdge = this.onEdge;
     for (const name of collectionEdges) onEdge(name);
     const partsBySf = new Map<ts.SourceFile, FileParts>();
-    for (const fp of parts) partsBySf.set(fp.sf, fp);
-    const crossRiskFiles =
-      prevFrontFacts === null
-        ? null
-        : new Set<string>([
-            ...prevFrontFacts.nanCodedCrossFiles,
-            ...prevFrontFacts.recordFlowCrossFiles,
-            ...prevFrontFacts.ownedPrivateFieldFiles,
-            ...prevFrontFacts.elementStates.crossFileParamTargetFiles,
-            ...prevFrontFacts.elementStates.unindexedParamCrossFiles,
-          ]);
+    const partsByPath = new Map<string, FileParts>();
+    for (const fp of parts) {
+      partsBySf.set(fp.sf, fp);
+      partsByPath.set(fp.sf.fileName, fp);
+    }
+    const crossRiskPeerMap = new Map<string, readonly string[]>();
+    if (prevFrontFacts !== null) {
+      for (const pair of prevFrontFacts.crossRiskPeers) {
+        crossRiskPeerMap.set(pair[0], pair[1]);
+      }
+    }
     const ensureFilesScanned = (files: readonly (ts.SourceFile | null | undefined)[]): boolean => {
       if (scannedFiles === null || frontSeedForLazy === null || frontDeclIndex === null)
         return false;
-      const missing: ts.SourceFile[] = [];
-      const seenMissing = new Set<ts.SourceFile>();
+      const toScan: ts.SourceFile[] = [];
+      const seenToScan = new Set<ts.SourceFile>();
+      const queueSf: ts.SourceFile[] = [];
       let needsAll = false;
       for (let i = 0; i < files.length; i++) {
         const sf = files[i];
         if (sf === null || sf === undefined) continue;
-        if (scannedFiles.has(sf) || seenMissing.has(sf) || !partsBySf.has(sf)) continue;
-        seenMissing.add(sf);
-        missing.push(sf);
-        if (crossRiskFiles !== null && crossRiskFiles.has(sf.fileName)) needsAll = true;
+        if (scannedFiles.has(sf) || seenToScan.has(sf) || !partsBySf.has(sf)) continue;
+        seenToScan.add(sf);
+        toScan.push(sf);
+        queueSf.push(sf);
       }
-      if (missing.length === 0) return false;
-      const toScan: ts.SourceFile[] = [];
+      if (toScan.length === 0) return false;
+      // Expand only to exact connected peer files (2-5 files instead of all 748);
+      // fall back to all files only for a truly global `"*"` peer sentinel.
+      for (let qi = 0; qi < queueSf.length && !needsAll; qi++) {
+        const cur = queueSf[qi]!;
+        const peers = crossRiskPeerMap.get(cur.fileName);
+        if (peers === undefined) continue;
+        for (let pi = 0; pi < peers.length; pi++) {
+          const peerPath = peers[pi]!;
+          if (peerPath === "*") {
+            needsAll = true;
+            break;
+          }
+          const peerFp = partsByPath.get(peerPath);
+          if (peerFp === undefined) continue;
+          if (!seenToScan.has(peerFp.sf)) {
+            seenToScan.add(peerFp.sf);
+            if (!scannedFiles.has(peerFp.sf)) toScan.push(peerFp.sf);
+            queueSf.push(peerFp.sf);
+          }
+        }
+      }
       if (needsAll) {
+        toScan.length = 0;
         for (const fp of parts) {
           if (!scannedFiles.has(fp.sf)) toScan.push(fp.sf);
         }
-      } else {
-        for (const sf of missing) toScan.push(sf);
       }
       if (toScan.length === 0) return false;
       const unprefetched: ts.SourceFile[] = [];
@@ -21466,6 +21656,7 @@ export class Lowerer {
                     const implicit = this.implicitFns.length;
                     const exprClassesBefore = this.exprClasses.length;
                     this.keyOrder.beginUnit();
+                    this.beginUnitLocalState();
                     let fn: IrFunction | null = null;
                     try {
                       fn = this.withGenericDemandOwner(owner, () =>
@@ -21479,18 +21670,21 @@ export class Lowerer {
                       if (!(e instanceof PoisonError)) throw e;
                       return { fn: null, poisoned: true };
                     } finally {
-                      this.keyOrder.noteUnit(unitName, [
+                      const produced = [
                         ...(fn === null ? [] : [fn]),
                         ...this.liftedFns.slice(lifted),
                         ...this.implicitFns.slice(implicit),
-                      ]);
+                      ];
+                      this.keyOrder.noteUnit(unitName, produced);
                       this.layoutKeptNodes.clear();
-                      if (this.exprClasses.length > exprClassesBefore) {
+                      const exprClassesGrew = this.exprClasses.length > exprClassesBefore;
+                      if (exprClassesGrew) {
                         for (const [sym, ty] of this.localPreservedLayoutTypes) {
                           this.preservedLayoutTypes.set(sym, ty);
                         }
                       }
                       this.localPreservedLayoutTypes.clear();
+                      this.finishUnitLocalState(produced, exprClassesGrew);
                       this.unitEvents = null;
                     }
                   },
@@ -21741,6 +21935,7 @@ export class Lowerer {
                   const implicit = this.implicitFns.length;
                   const exprClassesBefore = this.exprClasses.length;
                   this.keyOrder.beginUnit();
+                  this.beginUnitLocalState();
                   let fn: IrFunction | null = null;
                   try {
                     fn = this.lowerUnitDegrading(() =>
@@ -21758,18 +21953,21 @@ export class Lowerer {
                     if (!(e instanceof PoisonError)) throw e;
                     return { fn: null, poisoned: true };
                   } finally {
-                    this.keyOrder.noteUnit(unitName, [
+                    const produced = [
                       ...(fn === null ? [] : [fn]),
                       ...this.liftedFns.slice(lifted),
                       ...this.implicitFns.slice(implicit),
-                    ]);
+                    ];
+                    this.keyOrder.noteUnit(unitName, produced);
                     this.layoutKeptNodes.clear();
-                    if (this.exprClasses.length > exprClassesBefore) {
+                    const exprClassesGrew = this.exprClasses.length > exprClassesBefore;
+                    if (exprClassesGrew) {
                       for (const [sym, ty] of this.localPreservedLayoutTypes) {
                         this.preservedLayoutTypes.set(sym, ty);
                       }
                     }
                     this.localPreservedLayoutTypes.clear();
+                    this.finishUnitLocalState(produced, exprClassesGrew);
                     this.unitEvents = null;
                   }
                 },
@@ -22306,6 +22504,7 @@ export class Lowerer {
             const implicit = this.implicitFns.length;
             const exprClassesBefore = this.exprClasses.length;
             this.keyOrder.beginUnit();
+            this.beginUnitLocalState();
             let fn: IrFunction | null = null;
             try {
               fn = this.withGenericDemandOwner(owner, () =>
@@ -22318,18 +22517,21 @@ export class Lowerer {
               relieveHeapPressure();
               return { fn, poisoned: false };
             } finally {
-              this.keyOrder.noteUnit(unitName, [
+              const produced = [
                 ...(fn === null ? [] : [fn]),
                 ...this.liftedFns.slice(lifted),
                 ...this.implicitFns.slice(implicit),
-              ]);
+              ];
+              this.keyOrder.noteUnit(unitName, produced);
               this.layoutKeptNodes.clear();
-              if (this.exprClasses.length > exprClassesBefore) {
+              const exprClassesGrew = this.exprClasses.length > exprClassesBefore;
+              if (exprClassesGrew) {
                 for (const [sym, ty] of this.localPreservedLayoutTypes) {
                   this.preservedLayoutTypes.set(sym, ty);
                 }
               }
               this.localPreservedLayoutTypes.clear();
+              this.finishUnitLocalState(produced, exprClassesGrew);
               this.unitEvents = null;
             }
           },
@@ -22797,7 +22999,8 @@ export class Lowerer {
     // consult one keep their static copy (record-sources.ts). Decided before
     // the key-order pass, which reads the fact (a same-shape copy of a kept
     // record keeps its keys; the `"k" in r` sites answer through the view).
-    if (programKeepsRecordSources(this, keyOrderFunctions)) this.recordSourcesPossible = true;
+    if (programKeepsRecordSources(this, keyOrderFunctions, census))
+      this.recordSourcesPossible = true;
     applyKeyOrderWitnesses(this, keyOrderFunctions, census);
     // A declared spread merge that kept the copy's own order holds a source
     // view too, so the captures that consult one must be active for it.
@@ -23300,6 +23503,7 @@ export class Lowerer {
         const implicit = this.implicitFns.length;
         const exprClassesBefore = this.exprClasses.length;
         this.keyOrder.beginUnit();
+        this.beginUnitLocalState();
         let fn: IrFunction | null = null;
         try {
           fn = lowerUnitBody(name);
@@ -23311,18 +23515,21 @@ export class Lowerer {
         } finally {
           // The unit's notes name the functions it produced: its own, and
           // the lifted and implicit functions its lowering added.
-          this.keyOrder.noteUnit(name, [
+          const produced = [
             ...(fn === null ? [] : [fn]),
             ...this.liftedFns.slice(lifted),
             ...this.implicitFns.slice(implicit),
-          ]);
+          ];
+          this.keyOrder.noteUnit(name, produced);
           this.layoutKeptNodes.clear();
-          if (this.exprClasses.length > exprClassesBefore) {
+          const exprClassesGrew = this.exprClasses.length > exprClassesBefore;
+          if (exprClassesGrew) {
             for (const [sym, ty] of this.localPreservedLayoutTypes) {
               this.preservedLayoutTypes.set(sym, ty);
             }
           }
           this.localPreservedLayoutTypes.clear();
+          this.finishUnitLocalState(produced, exprClassesGrew);
           this.unitEvents = null;
         }
       },
@@ -27197,7 +27404,7 @@ export class Lowerer {
    * union, and `*` for a key that is a checked value already. Functions and
    * promises always carry the collector header, and a container carries it
    * exactly when its elements do, so those need no record. */
-  noteWeakKey(type: IrType): void {
+  noteWeakKey(type: IrType, seen?: Set<string>): void {
     switch (type.kind) {
       case "dyn":
         this.weakKeys.add("*");
@@ -27208,10 +27415,17 @@ export class Lowerer {
       case "object":
         this.weakKeys.add(`object:${type.className}`);
         break;
-      case "union":
-        for (const arm of this.unions.get(type.unionId)?.arms ?? [])
-          if (arm.kind !== "union") this.noteWeakKey(arm);
+      case "array":
+        this.noteWeakKey(type.elem, seen);
         break;
+      case "union": {
+        const visited = seen ?? new Set<string>();
+        if (visited.has(type.unionId)) break;
+        visited.add(type.unionId);
+        for (const arm of this.unions.get(type.unionId)?.arms ?? [])
+          if (arm.kind !== "union") this.noteWeakKey(arm, visited);
+        break;
+      }
     }
   }
 
@@ -27333,7 +27547,11 @@ export class Lowerer {
     if (expected.kind === "dyn") {
       const kind = expr.type.kind;
       if (
-        (kind === "dyn" || kind === "record" || kind === "object" || kind === "union") &&
+        (kind === "dyn" ||
+          kind === "record" ||
+          kind === "object" ||
+          kind === "union" ||
+          kind === "array") &&
         this.isWeakKeyArgument(node, true)
       )
         this.noteWeakKey(expr.type);

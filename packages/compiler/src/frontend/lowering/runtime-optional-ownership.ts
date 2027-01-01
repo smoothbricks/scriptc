@@ -109,6 +109,33 @@ export class ArrayOwnership {
   private readonly queriedPrivateFieldFiles = new Set<string>();
   /** Files declaring private/protected array fields proven owned. */
   private readonly ownedPrivateFiles = new Set<string>();
+  /** Exact cross-file peer edges for private/protected field references or exposures. */
+  private readonly crossPeers = new Map<string, Set<string>>();
+
+  private noteCrossPeer(fileA: string, fileB: string): void {
+    if (fileA === fileB) return;
+    let a = this.crossPeers.get(fileA);
+    if (a === undefined) this.crossPeers.set(fileA, (a = new Set()));
+    a.add(fileB);
+    let b = this.crossPeers.get(fileB);
+    if (b === undefined) this.crossPeers.set(fileB, (b = new Set()));
+    b.add(fileA);
+  }
+
+  private noteGlobalPeer(fileA: string): void {
+    let a = this.crossPeers.get(fileA);
+    if (a === undefined) this.crossPeers.set(fileA, (a = new Set()));
+    a.add("*");
+  }
+
+  /** Cross-file peer adjacency for private/protected array field ownership. */
+  crossFilePeers(): Map<string, Set<string>> {
+    const out = new Map<string, Set<string>>();
+    for (const [file, peers] of this.crossPeers) {
+      out.set(file, new Set(peers));
+    }
+    return out;
+  }
 
   constructor(
     private readonly files: readonly ts.SourceFile[],
@@ -216,8 +243,15 @@ export class ArrayOwnership {
   }
 
   private computeOwned(root: Root): boolean {
-    for (const reference of this.referencesOf(root))
-      if (!this.ownedUse(reference, root)) return false;
+    const refs = this.referencesOf(root);
+    const declFile = root.field !== null ? ts.getSourceFileOfNode(root.field).fileName : null;
+    if (declFile !== null) {
+      for (const reference of refs) {
+        const refFile = ts.getSourceFileOfNode(reference).fileName;
+        if (refFile !== declFile) this.noteCrossPeer(declFile, refFile);
+      }
+    }
+    for (const reference of refs) if (!this.ownedUse(reference, root)) return false;
     return root.field === null || this.unexposed(root, root.field);
   }
 
@@ -309,6 +343,7 @@ export class ArrayOwnership {
   /** Nothing reaches the field's array without naming the field. */
   private unexposed(root: Root, field: ts.PropertyDeclaration): boolean {
     const owner = field.parent as ts.ClassLikeDeclaration;
+    const declFile = ts.getSourceFileOfNode(field).fileName;
     const mayHoldInstance = (node: ts.Node): boolean => {
       const type = this.host.typeOf(node);
       if (type === null) return true;
@@ -330,11 +365,27 @@ export class ArrayOwnership {
     ]) {
       // Only a declaration's initializer names the destructured value.
       const owner = pattern.parent;
-      if (!ts.isVariableDeclaration(owner) || !owner.initializer) return false;
-      if (mayHoldInstance(owner.initializer)) return false;
+      if (!ts.isVariableDeclaration(owner) || !owner.initializer) {
+        this.noteCrossPeer(declFile, ts.getSourceFileOfNode(pattern).fileName);
+        return false;
+      }
+      if (mayHoldInstance(owner.initializer)) {
+        this.noteCrossPeer(declFile, ts.getSourceFileOfNode(pattern).fileName);
+        return false;
+      }
     }
-    if (this.copiedObjects.some(mayHoldInstance)) return false;
-    if ((this.literalKeyAccesses.get(root.name) ?? []).some(mayHoldInstance)) return false;
+    for (const copied of this.copiedObjects) {
+      if (mayHoldInstance(copied)) {
+        this.noteCrossPeer(declFile, ts.getSourceFileOfNode(copied).fileName);
+        return false;
+      }
+    }
+    for (const lit of this.literalKeyAccesses.get(root.name) ?? []) {
+      if (mayHoldInstance(lit)) {
+        this.noteCrossPeer(declFile, ts.getSourceFileOfNode(lit).fileName);
+        return false;
+      }
+    }
     // A dynamic read can only reach the field through a value whose type
     // admits the instance; its `any` result must then become a native
     // array again.
@@ -342,13 +393,32 @@ export class ArrayOwnership {
       const type = this.host.typeOf(node);
       return type === null || (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.TypeParameter)) !== 0;
     };
-    const reflectedReads =
-      this.reflected.some(mayHoldInstance) ||
-      (this.namedAccesses.get(root.name) ?? []).some(dynamic);
-    if (!reflectedReads) return true;
+    let reflectedNode: ts.Expression | null = null;
+    for (const r of this.reflected) {
+      if (mayHoldInstance(r)) {
+        reflectedNode = r;
+        break;
+      }
+    }
+    if (reflectedNode === null) {
+      for (const n of this.namedAccesses.get(root.name) ?? []) {
+        if (dynamic(n)) {
+          reflectedNode = n;
+          break;
+        }
+      }
+    }
+    if (reflectedNode === null) return true;
     const views = this.host.dynamicViewKeys();
-    if (views.has("*")) return false;
-    return this.host.fieldKeys(field).every((key) => !views.has(key));
+    const blocked =
+      views.has("*") || !this.host.fieldKeys(field).every((key) => !views.has(key));
+    if (blocked) {
+      const siteFile = ts.getSourceFileOfNode(reflectedNode).fileName;
+      if (siteFile !== declFile) this.noteCrossPeer(declFile, siteFile);
+      this.noteGlobalPeer(declFile);
+      return false;
+    }
+    return true;
   }
 
   private isFreshArray(node: ts.Expression): boolean {

@@ -73,7 +73,7 @@ const FRONT_FACTS_PREFIX_0 = 0x53;
 const FRONT_FACTS_PREFIX_1 = 0x43;
 const FRONT_FACTS_PREFIX_2 = 0x46;
 const FRONT_FACTS_PREFIX_3 = 0x46;
-const FRONT_FACTS_MAGIC = "scriptc-front-facts-v2";
+const FRONT_FACTS_MAGIC = "scriptc-front-facts-v3";
 
 /** Maximum number of dirty files eligible for scoped-dirty prefetch + scans. */
 export const FRONT_FACTS_MAX_DIRTY_FILES = 16;
@@ -189,6 +189,10 @@ export interface FrontFactsSnapshot {
   readonly recordFlowCrossFiles: readonly string[];
   readonly ownedPrivateFieldFiles: readonly string[];
   readonly hasAnyOwnedPrivateField: boolean;
+  /** Exact connected peer-file edges for cross-file risk analyses (`nanCoded`,
+   * `recordFlows`, `ownedPrivateField`, `unindexedParamCross`) so lazy scans
+   * expand only to peer components instead of scanning all program files. */
+  readonly crossRiskPeers: readonly (readonly [string, readonly string[]])[];
   readonly files: readonly FrontFactsFileEntry[];
 }
 
@@ -623,6 +627,8 @@ export interface RuntimeOptionalScanCapture {
   readonly ownedPrivateFieldFiles: ReadonlySet<string>;
   readonly ownershipQueriedPrivateField: boolean;
   readonly freshDynamicExternalQuery: boolean;
+  /** Exact peer-file adjacency across `nanCoded`, `recordFlows`, `ownership`. */
+  readonly crossRiskPeers: ReadonlyMap<string, ReadonlySet<string>>;
   /** Cross-file outbound effects observed per source file during the scan. */
   readonly outboundByFile: Map<string, Set<string>>;
 }
@@ -644,6 +650,7 @@ export interface RuntimeOptionalScanSeed {
   readonly reassigned: ReadonlySet<ts.Symbol>;
   readonly elementStates: ElementStatesGlobalSnapshot;
   readonly optionalElementKeys: readonly string[];
+  readonly parameterCaptureSymbols: ReadonlySet<ts.Symbol>;
   readonly genericBuilderNodes: ReadonlySet<ts.Node>;
   /** All program parts (so `functionDeclBySymbol` knows declarations across files
    * without walking unchanged file bodies). */
@@ -1440,6 +1447,25 @@ export function buildFrontFactsSnapshot(
     });
   }
 
+  const mergedPeers = new Map<string, Set<string>>();
+  const addPeer = (file: string, peer: string): void => {
+    if (file === peer) return;
+    let set = mergedPeers.get(file);
+    if (set === undefined) mergedPeers.set(file, (set = new Set()));
+    set.add(peer);
+  };
+  for (const [file, peers] of capture.crossRiskPeers) {
+    for (const peer of peers) addPeer(file, peer);
+  }
+  for (const [file, peers] of capture.elementStates.unindexedParamCrossPeers) {
+    for (const peer of peers) addPeer(file, peer);
+  }
+  const crossRiskPeers: [string, string[]][] = [];
+  for (const [file, peers] of mergedPeers) {
+    crossRiskPeers.push([file, [...peers].sort()]);
+  }
+  crossRiskPeers.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+
   return {
     preHeaderDigest,
     postHeaderDigest,
@@ -1460,6 +1486,7 @@ export function buildFrontFactsSnapshot(
     recordFlowCrossFiles: [...capture.recordFlowCrossFiles].sort(),
     ownedPrivateFieldFiles: [...capture.ownedPrivateFieldFiles].sort(),
     hasAnyOwnedPrivateField: capture.ownedPrivateFieldFiles.size > 0,
+    crossRiskPeers,
     files,
   };
 }
@@ -1665,8 +1692,16 @@ export function replayFrontFactsGlobalState(
     const node = declIndex.keyToNode.get(key);
     if (node !== undefined) genericBuilderNodes.add(node);
   }
+  const parameterCaptureSymbols = new Set<ts.Symbol>();
+  for (const key of snapshot.elementStates.crossFileParamCaptureKeys) {
+    const file = declIndex.keyToFile.get(key);
+    if (file !== undefined && dirtyLeafFiles?.has(file) === true) continue;
+    const sym = declIndex.keyToSym.get(key);
+    if (sym === undefined) return fail(`paramCapture:${key}`);
+    parameterCaptureSymbols.add(sym);
+  }
 
-  // 9. Replay foreignElementKeys & seed elementFacts (overwritten if dirty scan runs)
+  // 9. Replay foreignElementKeys & seed elementFacts (with per-file source dispatch)
   lowerer.foreignElementKeys = new Set(snapshot.foreignElementKeys);
   const uKeys = new Set(snapshot.elementStates.undefinedKeys);
   const hKeys = new Set(snapshot.elementStates.holeyKeys);
@@ -1687,9 +1722,17 @@ export function replayFrontFactsGlobalState(
     optElemKeys.has(key) ||
     (vH && isViewed(key)) ||
     (vV && (key === "f64" || key === "string") && isViewed(key));
+  const sourcesByFile = new Map<ts.SourceFile, (sources: readonly ts.Expression[]) => boolean>();
   lowerer.elementFacts = {
-    sourcesHoldMissing: () => true,
+    sourcesHoldMissing: (sources) => {
+      if (sources.length === 0) return false;
+      const handler = sourcesByFile.get(ts.getSourceFileOfNode(sources[0]!));
+      return handler !== undefined ? handler(sources) : true;
+    },
     keyHoldsMissing,
+    attachFileSources: (files, handler) => {
+      for (const sf of files) sourcesByFile.set(sf, handler);
+    },
   };
 
   return {
@@ -1704,6 +1747,7 @@ export function replayFrontFactsGlobalState(
     reassigned,
     elementStates: snapshot.elementStates,
     optionalElementKeys: snapshot.optionalElementKeys,
+    parameterCaptureSymbols,
     genericBuilderNodes,
     allParts,
     ...(dirtyLeafFiles !== undefined ? { dirtyLeafFiles } : {}),
@@ -1787,6 +1831,7 @@ export function checkDirtyPostScanSafety(
   dirtyFiles: readonly ts.SourceFile[],
   dirtyFileSet: ReadonlySet<string>,
   dirtyShapeExtensions: readonly FrontFactsShapeExtension[],
+  dirtyObservedShapeExtensions: readonly FrontFactsShapeExtension[],
   capture: RuntimeOptionalScanCapture,
   dirtyLeafFiles?: ReadonlySet<string>,
 ): string | null {
@@ -1841,7 +1886,11 @@ export function checkDirtyPostScanSafety(
   const prevByPath = new Map<string, FrontFactsFileEntry>();
   for (const f of prev.files) prevByPath.set(f.path, f);
 
-  const dirtyExtByFile = indexShapeExtensionsByFile(dirtyShapeExtensions);
+  const dirtyExtByFile = indexShapeExtensionsByFile(
+    dirtyObservedShapeExtensions.length === 0
+      ? dirtyShapeExtensions
+      : [...dirtyShapeExtensions, ...dirtyObservedShapeExtensions],
+  );
   const dirtyExtracted = extractPostScansDeltas(lowerer, pre, declIndex, capture, dirtyFileSet);
   for (const sf of dirtyFiles) {
     const path = sf.fileName;
@@ -2410,7 +2459,14 @@ export function encodeFrontFacts(snap: FrontFactsSnapshot): Buffer {
     writeStrArray(body, owner.files);
   }
   writeStrArray(body, es.crossFileParamTargetFiles);
+  writeStrArray(body, es.crossFileParamCaptureKeys);
   writeStrArray(body, es.unindexedParamCrossFiles);
+  body.length(es.unindexedParamCrossPeers.length);
+  for (let i = 0; i < es.unindexedParamCrossPeers.length; i++) {
+    const pair = es.unindexedParamCrossPeers[i]!;
+    body.str(pair[0]);
+    writeStrArray(body, pair[1]);
+  }
 
   writeStrArray(body, snap.optionalElementKeys);
   writeStrArray(body, snap.foreignElementKeys);
@@ -2419,6 +2475,12 @@ export function encodeFrontFacts(snap: FrontFactsSnapshot): Buffer {
   writeStrArray(body, snap.recordFlowCrossFiles);
   writeStrArray(body, snap.ownedPrivateFieldFiles);
   body.bool(snap.hasAnyOwnedPrivateField);
+  body.length(snap.crossRiskPeers.length);
+  for (let i = 0; i < snap.crossRiskPeers.length; i++) {
+    const pair = snap.crossRiskPeers[i]!;
+    body.str(pair[0]);
+    writeStrArray(body, pair[1]);
+  }
 
   // files (pruned to current parts)
   body.length(snap.files.length);
@@ -2614,7 +2676,15 @@ export function decodeFrontFacts(bytes: Uint8Array | null): FrontFactsSnapshot |
       factOwners.push({ fact, files });
     }
     const crossFileParamTargetFiles = readStrArray(r);
+    const crossFileParamCaptureKeys = readStrArray(r);
     const unindexedParamCrossFiles = readStrArray(r);
+    const upPeerCount = r.length();
+    const unindexedParamCrossPeers: [string, string[]][] = [];
+    for (let i = 0; i < upPeerCount; i++) {
+      const f = r.str();
+      const peers = readStrArray(r);
+      unindexedParamCrossPeers.push([f, peers]);
+    }
     const elementStates: ElementStatesGlobalSnapshot = {
       undefinedKeys,
       holeyKeys,
@@ -2625,7 +2695,9 @@ export function decodeFrontFacts(bytes: Uint8Array | null): FrontFactsSnapshot |
       viewKeys,
       factOwners,
       crossFileParamTargetFiles,
+      crossFileParamCaptureKeys,
       unindexedParamCrossFiles,
+      unindexedParamCrossPeers,
     };
 
     const optionalElementKeys = readStrArray(r);
@@ -2635,6 +2707,13 @@ export function decodeFrontFacts(bytes: Uint8Array | null): FrontFactsSnapshot |
     const recordFlowCrossFiles = readStrArray(r);
     const ownedPrivateFieldFiles = readStrArray(r);
     const hasAnyOwnedPrivateField = r.bool();
+    const crPeerCount = r.length();
+    const crossRiskPeers: [string, string[]][] = [];
+    for (let i = 0; i < crPeerCount; i++) {
+      const f = r.str();
+      const peers = readStrArray(r);
+      crossRiskPeers.push([f, peers]);
+    }
 
     const fileCount = r.length();
     const files: FrontFactsFileEntry[] = [];
@@ -2670,6 +2749,7 @@ export function decodeFrontFacts(bytes: Uint8Array | null): FrontFactsSnapshot |
       recordFlowCrossFiles,
       ownedPrivateFieldFiles,
       hasAnyOwnedPrivateField,
+      crossRiskPeers,
       files,
     };
   } catch {

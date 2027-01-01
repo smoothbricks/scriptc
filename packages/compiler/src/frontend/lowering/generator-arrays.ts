@@ -37,6 +37,7 @@ import {
   type IrType,
 } from "../../ir/ir.js";
 import { everyStmtList, transformStmtList } from "../../ir/traverse.js";
+import type { FunctionCensus } from "./function-census.js";
 import { ITERATOR_ADAPTER_KEY } from "./iterator-adapters.js";
 import type { Lowerer } from "./lowerer.js";
 import { keyedHelperName } from "./stable-names.js";
@@ -45,7 +46,11 @@ import { keyedHelperName } from "./stable-names.js";
  * (DegradedType.generatorArray): refuses them in a program that can hand a
  * value to a Node island, and otherwise makes the conversions into
  * generator-typed slots keep a native generator's identity. */
-export function finalizeGeneratorArrays(lowerer: Lowerer, functions: IrFunction[]): void {
+export function finalizeGeneratorArrays(
+  lowerer: Lowerer,
+  functions: IrFunction[],
+  census?: FunctionCensus,
+): void {
   const slots = [...lowerer.degradedTypes.values()].flatMap((degraded) =>
     degraded.generatorArray === undefined ? [] : [degraded.generatorArray],
   );
@@ -65,13 +70,17 @@ export function finalizeGeneratorArrays(lowerer: Lowerer, functions: IrFunction[
     }
     return;
   }
-  takeNativeGenerators(lowerer, functions);
+  takeNativeGenerators(lowerer, functions, census);
 }
 
 /** Replaces each call of an iterator adapter over a checked-dynamic value
  * by a call of `%iter.exact.<n>(source)`: the source itself when it is the
  * native generator of the slot's type, else the adapter over it. */
-function takeNativeGenerators(lowerer: Lowerer, functions: IrFunction[]): void {
+function takeNativeGenerators(
+  lowerer: Lowerer,
+  functions: IrFunction[],
+  census?: FunctionCensus,
+): void {
   const adapters = new Set<string>();
   for (const [key, name] of lowerer.valueHelpers)
     if (key.startsWith(ITERATOR_ADAPTER_KEY)) adapters.add(name);
@@ -130,6 +139,11 @@ function takeNativeGenerators(lowerer: Lowerer, functions: IrFunction[]): void {
     return fn.name;
   };
   for (const fn of functions) {
+    if (
+      census !== undefined &&
+      (!census.hasExpr(fn, "call") || !census.hasAnyCallee(fn, adapters))
+    )
+      continue;
     const calls = !everyStmtList(fn.body, { stmt: () => true, expr: (e) => !adapted(e) });
     if (!calls) continue;
     fn.body = transformStmtList(fn.body, {

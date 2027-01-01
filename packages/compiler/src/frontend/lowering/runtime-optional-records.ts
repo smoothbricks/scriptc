@@ -207,12 +207,9 @@ export class RecordFlowClasses {
     return out;
   }
 
-  /** All source file paths containing any slot belonging to a cross-file class
-   * (`files.size > 1`) that is either active (has optional-field widening) or open
-   * (escapes/mixes dynamically). Closed, non-active cross-file record classes
-   * carry no widening side effects and do not trigger front-facts fallbacks. */
-  activeCrossFileFiles(activeClasses: ReadonlySet<number>): Set<string> {
-    const out = new Set<string>();
+  /** Exact peer-file adjacency for active/open cross-file record classes. */
+  activeCrossFilePeers(activeClasses: ReadonlySet<number>): Map<string, Set<string>> {
+    const out = new Map<string, Set<string>>();
     const filesByRoot = new Map<number, Set<string>>();
     for (let slot = 0; slot < this.parent.length; slot++) {
       const root = this.find(slot);
@@ -228,10 +225,24 @@ export class RecordFlowClasses {
     }
     for (const [root, files] of filesByRoot) {
       if (files.size > 1 && (activeClasses.has(root) || this.open[root])) {
-        for (const f of files) out.add(f);
+        for (const f1 of files) {
+          let peers = out.get(f1);
+          if (peers === undefined) out.set(f1, (peers = new Set()));
+          for (const f2 of files) {
+            if (f2 !== f1) peers.add(f2);
+          }
+        }
       }
     }
     return out;
+  }
+
+  /** All source file paths containing any slot belonging to a cross-file class
+   * (`files.size > 1`) that is either active (has optional-field widening) or open
+   * (escapes/mixes dynamically). Closed, non-active cross-file record classes
+   * carry no widening side effects and do not trigger front-facts fallbacks. */
+  activeCrossFileFiles(activeClasses: ReadonlySet<number>): Set<string> {
+    return new Set(this.activeCrossFilePeers(activeClasses).keys());
   }
 
   private newSlot(node: ts.Node, isReturn = false): number {
