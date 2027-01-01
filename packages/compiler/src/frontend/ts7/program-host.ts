@@ -769,6 +769,87 @@ export class Ts7Program {
  * the merged file map restores the checker's file order, and the global
  * diagnostics still come from getGlobalDiagnostics, so the answer matches
  * the single full check. */
+const RESIDENT_SYNTACTIC_CLEAN_MAX = 16384;
+
+/** Bounded resident cache of clean (zero syntactic diagnostic) source files
+ * keyed by `fileName -> contentDigest` (pure strings, ZERO AST/SourceFile or
+ * Diagnostic references). Used when `skipSemanticDiagnostics === true` and
+ * `program.fileDigests` is supplied so unchanged files skip syntactic
+ * diagnostics RPCs on warm resident builds. */
+const residentCleanSyntacticByFile = new Map<string, string>();
+
+export function clearResidentSyntacticDiagnosticsCache(): void {
+  residentCleanSyntacticByFile.clear();
+}
+
+function recordCleanSyntacticFile(fileName: string, digest: string): void {
+  if (
+    !residentCleanSyntacticByFile.has(fileName) &&
+    residentCleanSyntacticByFile.size >= RESIDENT_SYNTACTIC_CLEAN_MAX
+  ) {
+    const oldest = residentCleanSyntacticByFile.keys().next();
+    if (!oldest.done) residentCleanSyntacticByFile.delete(oldest.value);
+  }
+  residentCleanSyntacticByFile.set(fileName, digest);
+}
+
+function cachedSyntacticDiagnostics(program: Ts7Program): readonly Diagnostic[] {
+  const digests = program.fileDigests;
+  if (digests === undefined || digests.size === 0) {
+    return program.getSyntacticDiagnostics();
+  }
+  const fileNames = program.getSourceFileNames();
+  const dirtyFiles: string[] = [];
+  for (let i = 0; i < fileNames.length; i++) {
+    const name = fileNames[i];
+    if (name === undefined) continue;
+    const digest = digests.get(name);
+    if (digest === undefined || residentCleanSyntacticByFile.get(name) !== digest) {
+      dirtyFiles.push(name);
+    }
+  }
+  if (dirtyFiles.length === 0) return [];
+  // When only a small fraction of files changed, query only dirty files;
+  // on cold builds or large invalidations, run the single batched RPC once.
+  if (dirtyFiles.length * 4 <= fileNames.length) {
+    const out: Diagnostic[] = [];
+    for (let i = 0; i < dirtyFiles.length; i++) {
+      const name = dirtyFiles[i];
+      if (name === undefined) continue;
+      const diags = program.project.program.getSyntacticDiagnostics(name);
+      const digest = digests.get(name);
+      if (diags.length === 0) {
+        if (digest !== undefined) recordCleanSyntacticFile(name, digest);
+      } else {
+        residentCleanSyntacticByFile.delete(name);
+        for (let j = 0; j < diags.length; j++) {
+          const d = diags[j];
+          if (d !== undefined) out.push(d);
+        }
+      }
+    }
+    return out;
+  }
+  const all = program.getSyntacticDiagnostics();
+  const filesWithErrors = new Set<string>();
+  for (let i = 0; i < all.length; i++) {
+    const d = all[i];
+    const fn = d?.fileName;
+    if (fn !== undefined) filesWithErrors.add(fn);
+  }
+  for (let i = 0; i < fileNames.length; i++) {
+    const name = fileNames[i];
+    if (name === undefined) continue;
+    if (filesWithErrors.has(name)) {
+      residentCleanSyntacticByFile.delete(name);
+    } else {
+      const digest = digests.get(name);
+      if (digest !== undefined) recordCleanSyntacticFile(name, digest);
+    }
+  }
+  return all;
+}
+
 export function getPreEmitDiagnostics(
   program: Ts7Program,
   keep?: (fileName: string) => boolean,
@@ -780,7 +861,7 @@ export function getPreEmitDiagnostics(
       ...config,
       ...options,
       ...program.getGlobalDiagnostics(),
-      ...program.getSyntacticDiagnostics(),
+      ...cachedSyntacticDiagnostics(program),
     ];
   }
   const all = program.getSourceFileNames();

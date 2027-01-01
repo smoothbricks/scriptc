@@ -36,7 +36,7 @@ import { everyStmtList } from "../../ir/traverse.js";
 import { relieveHeapPressure } from "../../heap-pressure.js";
 import { bytesOfText, textOfPart, type TextPart } from "../../text-parts.js";
 import { LlEmitter, type SharedEmitContext } from "./emitter.js";
-import { encodeChunkResult } from "./emit-journal.js";
+import { decodeChunkForReplay, encodeChunkResult, type DecodedChunk } from "./emit-journal.js";
 import { parallelWorkersAvailable, runWorkerBytes } from "./parallel-workers.js";
 import type { Int32Abi } from "./int32-abi.js";
 import type { RecordUnionLayout } from "./record-union-abi.js";
@@ -81,6 +81,99 @@ interface CachedRunEntry {
    * `Uint8Array` straight to `fnDefs` with zero UTF-8 decode and zero split! */
   readonly spanCounts?: readonly number[];
   readonly chunkBytes: Uint8Array;
+  /** Pre-decoded POD `DecodedChunk` for resident super-run entries so warm
+   * merges replay directly without re-running `IrReader.str()`. */
+  readonly decodedChunk?: DecodedChunk;
+}
+
+/** Bounded resident SIEVE cache for decoded super-runs (zero AST/IR refs; NOT
+ * cleared by `clearEmitCacheWeakMaps()`). */
+const SUPER_RUN_RESIDENT_MAX_BYTES = 768 * 1024 * 1024;
+interface ResidentSuperRunSlot {
+  readonly entry: CachedRunEntry;
+  readonly approxBytes: number;
+  visited: boolean;
+}
+const residentSuperRunMap = new Map<string, ResidentSuperRunSlot>();
+const residentSuperRunKeys: string[] = [];
+let residentSuperRunHand = 0;
+let residentSuperRunBytes = 0;
+
+function estimateSuperRunBytes(entry: CachedRunEntry): number {
+  let bytes = entry.chunkBytes.byteLength * 2;
+  if (entry.joinedDefsBytes !== undefined) {
+    bytes += entry.joinedDefsBytes.byteLength;
+  } else if (entry.joinedDefs !== undefined) {
+    bytes += entry.joinedDefs.length * 2;
+  } else {
+    for (let i = 0; i < entry.defs.length; i++) {
+      const def = entry.defs[i];
+      if (def !== undefined) bytes += def.length * 2;
+    }
+  }
+  return bytes;
+}
+
+function getResidentSuperRun(
+  cacheDir: string,
+  combinedKeyHex: string,
+  expectedDefCount: number,
+): CachedRunEntry | null {
+  const cacheKey = `${cacheDir}\0${combinedKeyHex}`;
+  const slot = residentSuperRunMap.get(cacheKey);
+  if (slot === undefined) return null;
+  const entry = slot.entry;
+  const count = entry.defCount !== undefined ? entry.defCount : entry.defs.length;
+  if (count !== expectedDefCount) return null;
+  slot.visited = true;
+  return entry;
+}
+
+function putResidentSuperRun(cacheDir: string, entry: CachedRunEntry): void {
+  const cacheKey = `${cacheDir}\0${entry.combinedKeyHex}`;
+  const existing = residentSuperRunMap.get(cacheKey);
+  if (existing !== undefined) {
+    existing.visited = true;
+    return;
+  }
+  const approxBytes = estimateSuperRunBytes(entry);
+  if (approxBytes > SUPER_RUN_RESIDENT_MAX_BYTES) return;
+  // SIEVE eviction until we fit within the byte cap.
+  while (
+    residentSuperRunBytes + approxBytes > SUPER_RUN_RESIDENT_MAX_BYTES &&
+    residentSuperRunKeys.length > 0
+  ) {
+    if (residentSuperRunHand >= residentSuperRunKeys.length) residentSuperRunHand = 0;
+    const victimKey = residentSuperRunKeys[residentSuperRunHand];
+    if (victimKey === undefined) break;
+    const victim = residentSuperRunMap.get(victimKey);
+    if (victim === undefined) {
+      residentSuperRunKeys.splice(residentSuperRunHand, 1);
+      continue;
+    }
+    if (victim.visited) {
+      victim.visited = false;
+      residentSuperRunHand++;
+      continue;
+    }
+    residentSuperRunMap.delete(victimKey);
+    residentSuperRunBytes -= victim.approxBytes;
+    residentSuperRunKeys.splice(residentSuperRunHand, 1);
+  }
+  residentSuperRunMap.set(cacheKey, { entry, approxBytes, visited: false });
+  residentSuperRunKeys.push(cacheKey);
+  residentSuperRunBytes += approxBytes;
+}
+
+export function clearResidentEmitCaches(): void {
+  residentSuperRunMap.clear();
+  residentSuperRunKeys.length = 0;
+  residentSuperRunHand = 0;
+  residentSuperRunBytes = 0;
+  residentStacklessMap.clear();
+  residentStacklessKeys.length = 0;
+  residentStacklessHand = 0;
+  residentStacklessBytes = 0;
 }
 
 interface FnTocEntry {
@@ -656,6 +749,8 @@ function readSuperRun(
   combinedKeyHex: string,
   expectedDefCount: number,
 ): CachedRunEntry | null {
+  const residentHit = getResidentSuperRun(cacheDir, combinedKeyHex, expectedDefCount);
+  if (residentHit !== null) return residentHit;
   try {
     const buf = readFileSync(superRunCachePath(cacheDir, combinedKeyHex));
     if (buf.length < SUPER_RUN_MAGIC.length + 1) return null;
@@ -664,6 +759,7 @@ function readSuperRun(
     }
     const r = new IrReader(buf.subarray(SUPER_RUN_MAGIC.length));
     const mode = r.byte();
+    let loaded: CachedRunEntry | null = null;
     if (mode === 2) {
       const defCount = r.length();
       if (defCount !== expectedDefCount) return null;
@@ -678,35 +774,49 @@ function readSuperRun(
       if (sum !== expectedDefCount) return null;
       const joinedDefsBytes = r.blob();
       const chunkBytes = r.blob();
-      return r.done()
-        ? {
-            combinedKeyHex,
-            defs: EMPTY_STR_ARRAY,
-            joinedDefsBytes,
-            defCount,
-            spanCounts,
-            chunkBytes,
-          }
-        : null;
-    }
-    if (mode === 1) {
+      if (r.done()) {
+        loaded = {
+          combinedKeyHex,
+          defs: EMPTY_STR_ARRAY,
+          joinedDefsBytes,
+          defCount,
+          spanCounts,
+          chunkBytes,
+          decodedChunk: decodeChunkForReplay(chunkBytes),
+        };
+      }
+    } else if (mode === 1) {
       const defCount = r.length();
       if (defCount !== expectedDefCount) return null;
       const joinedDefsBytes = r.blob();
       const chunkBytes = r.blob();
-      return r.done()
-        ? { combinedKeyHex, defs: EMPTY_STR_ARRAY, joinedDefsBytes, defCount, chunkBytes }
-        : null;
-    }
-    if (mode === 0) {
+      if (r.done()) {
+        loaded = {
+          combinedKeyHex,
+          defs: EMPTY_STR_ARRAY,
+          joinedDefsBytes,
+          defCount,
+          chunkBytes,
+          decodedChunk: decodeChunkForReplay(chunkBytes),
+        };
+      }
+    } else if (mode === 0) {
       const defCount = r.length();
       if (defCount !== expectedDefCount) return null;
       const defs: string[] = new Array<string>(defCount);
       for (let i = 0; i < defCount; i++) defs[i] = r.str();
       const chunkBytes = r.blob();
-      return r.done() ? { combinedKeyHex, defs, chunkBytes } : null;
+      if (r.done()) {
+        loaded = {
+          combinedKeyHex,
+          defs,
+          chunkBytes,
+          decodedChunk: decodeChunkForReplay(chunkBytes),
+        };
+      }
     }
-    return null;
+    if (loaded !== null) putResidentSuperRun(cacheDir, loaded);
+    return loaded;
   } catch {
     return null;
   }
@@ -714,6 +824,7 @@ function readSuperRun(
 
 function writeSuperRun(cacheDir: string, entry: CachedRunEntry): void {
   const path = superRunCachePath(cacheDir, entry.combinedKeyHex);
+  let residentEntry: CachedRunEntry = entry;
   try {
     mkdirSync(join(cacheDir, "super-runs"), { recursive: true, mode: 0o700 });
     const w = new IrWriter();
@@ -723,20 +834,41 @@ function writeSuperRun(cacheDir: string, entry: CachedRunEntry): void {
       (entry.joinedDefs !== undefined || entry.joinedDefsBytes !== undefined) &&
       entry.defCount !== undefined
     ) {
+      const joinedDefsBytes =
+        entry.joinedDefsBytes ?? bytesOfText(entry.joinedDefs ?? "");
       w.byte(2);
       w.length(entry.defCount);
       w.length(entry.spanCounts.length);
       for (let i = 0; i < entry.spanCounts.length; i++) w.length(entry.spanCounts[i]!);
-      w.blob(entry.joinedDefsBytes ?? bytesOfText(entry.joinedDefs!));
+      w.blob(joinedDefsBytes);
       w.blob(entry.chunkBytes);
+      residentEntry = {
+        combinedKeyHex: entry.combinedKeyHex,
+        defs: EMPTY_STR_ARRAY,
+        joinedDefsBytes,
+        defCount: entry.defCount,
+        spanCounts: entry.spanCounts,
+        chunkBytes: entry.chunkBytes,
+        decodedChunk: entry.decodedChunk ?? decodeChunkForReplay(entry.chunkBytes),
+      };
     } else if (
       (entry.joinedDefs !== undefined || entry.joinedDefsBytes !== undefined) &&
       entry.defCount !== undefined
     ) {
+      const joinedDefsBytes =
+        entry.joinedDefsBytes ?? bytesOfText(entry.joinedDefs ?? "");
       w.byte(1);
       w.length(entry.defCount);
-      w.blob(entry.joinedDefsBytes ?? bytesOfText(entry.joinedDefs!));
+      w.blob(joinedDefsBytes);
       w.blob(entry.chunkBytes);
+      residentEntry = {
+        combinedKeyHex: entry.combinedKeyHex,
+        defs: EMPTY_STR_ARRAY,
+        joinedDefsBytes,
+        defCount: entry.defCount,
+        chunkBytes: entry.chunkBytes,
+        decodedChunk: entry.decodedChunk ?? decodeChunkForReplay(entry.chunkBytes),
+      };
     } else {
       let hasNul = false;
       for (let i = 0; i < entry.defs.length; i++) {
@@ -746,20 +878,36 @@ function writeSuperRun(cacheDir: string, entry: CachedRunEntry): void {
         }
       }
       if (!hasNul) {
+        const joinedDefsBytes = bytesOfText(entry.defs.join(MEGA_RUN_SEP));
         w.byte(1);
         w.length(entry.defs.length);
-        w.blob(bytesOfText(entry.defs.join(MEGA_RUN_SEP)));
+        w.blob(joinedDefsBytes);
         w.blob(entry.chunkBytes);
+        residentEntry = {
+          combinedKeyHex: entry.combinedKeyHex,
+          defs: EMPTY_STR_ARRAY,
+          joinedDefsBytes,
+          defCount: entry.defs.length,
+          chunkBytes: entry.chunkBytes,
+          decodedChunk: entry.decodedChunk ?? decodeChunkForReplay(entry.chunkBytes),
+        };
       } else {
         w.byte(0);
         w.length(entry.defs.length);
         for (let i = 0; i < entry.defs.length; i++) w.str(entry.defs[i]!);
         w.blob(entry.chunkBytes);
+        residentEntry = {
+          combinedKeyHex: entry.combinedKeyHex,
+          defs: entry.defs,
+          chunkBytes: entry.chunkBytes,
+          decodedChunk: entry.decodedChunk ?? decodeChunkForReplay(entry.chunkBytes),
+        };
       }
     }
     const stage = `${path}.${process.pid}.tmp`;
     writeFileSync(stage, w.finish());
     renameSync(stage, path);
+    putResidentSuperRun(cacheDir, residentEntry);
   } catch {
     // Non-fatal.
   }
@@ -3029,7 +3177,10 @@ export function emitFunctionsWithCache(
     if (superGroup !== undefined) {
       const hitSuper = superRunHits.get(r);
       if (hitSuper !== undefined) {
-        const rename = emitter.mergeChunkBytes(hitSuper.chunkBytes);
+        const rename =
+          hitSuper.decodedChunk !== undefined
+            ? emitter.mergeDecodedChunk(hitSuper.decodedChunk)
+            : emitter.mergeChunkBytes(hitSuper.chunkBytes);
         const hasJoined =
           hitSuper.joinedDefs !== undefined || hitSuper.joinedDefsBytes !== undefined;
         if (hitSuper.spanCounts !== undefined && hasJoined) {
@@ -3236,9 +3387,70 @@ export function emitFunctionsWithCache(
 interface CachedStacklessEntry {
   readonly defText: string;
   readonly chunkBytes: Uint8Array;
+  readonly decodedChunk?: DecodedChunk;
+}
+
+const STACKLESS_RESIDENT_MAX_BYTES = 64 * 1024 * 1024;
+interface ResidentStacklessSlot {
+  readonly entry: CachedStacklessEntry;
+  readonly approxBytes: number;
+  visited: boolean;
+}
+const residentStacklessMap = new Map<string, ResidentStacklessSlot>();
+const residentStacklessKeys: string[] = [];
+let residentStacklessHand = 0;
+let residentStacklessBytes = 0;
+
+function getResidentStackless(cacheDir: string, coroKeyHex: string): CachedStacklessEntry | null {
+  const key = `${cacheDir}\0${coroKeyHex}`;
+  const slot = residentStacklessMap.get(key);
+  if (slot === undefined) return null;
+  slot.visited = true;
+  return slot.entry;
+}
+
+function putResidentStackless(
+  cacheDir: string,
+  coroKeyHex: string,
+  entry: CachedStacklessEntry,
+): void {
+  const key = `${cacheDir}\0${coroKeyHex}`;
+  const existing = residentStacklessMap.get(key);
+  if (existing !== undefined) {
+    existing.visited = true;
+    return;
+  }
+  const approxBytes = entry.defText.length * 2 + entry.chunkBytes.byteLength * 2;
+  if (approxBytes > STACKLESS_RESIDENT_MAX_BYTES) return;
+  while (
+    residentStacklessBytes + approxBytes > STACKLESS_RESIDENT_MAX_BYTES &&
+    residentStacklessKeys.length > 0
+  ) {
+    if (residentStacklessHand >= residentStacklessKeys.length) residentStacklessHand = 0;
+    const victimKey = residentStacklessKeys[residentStacklessHand];
+    if (victimKey === undefined) break;
+    const victim = residentStacklessMap.get(victimKey);
+    if (victim === undefined) {
+      residentStacklessKeys.splice(residentStacklessHand, 1);
+      continue;
+    }
+    if (victim.visited) {
+      victim.visited = false;
+      residentStacklessHand++;
+      continue;
+    }
+    residentStacklessMap.delete(victimKey);
+    residentStacklessBytes -= victim.approxBytes;
+    residentStacklessKeys.splice(residentStacklessHand, 1);
+  }
+  residentStacklessMap.set(key, { entry, approxBytes, visited: false });
+  residentStacklessKeys.push(key);
+  residentStacklessBytes += approxBytes;
 }
 
 function readStacklessEntry(cacheDir: string, coroKeyHex: string): CachedStacklessEntry | null {
+  const resident = getResidentStackless(cacheDir, coroKeyHex);
+  if (resident !== null) return resident;
   try {
     const buf = readFileSync(stacklessCachePath(cacheDir, coroKeyHex));
     if (buf.length < STACKLESS_CACHE_MAGIC.length) return null;
@@ -3248,7 +3460,14 @@ function readStacklessEntry(cacheDir: string, coroKeyHex: string): CachedStackle
     const r = new IrReader(buf.subarray(STACKLESS_CACHE_MAGIC.length));
     const defText = r.str();
     const chunkBytes = r.blob();
-    return r.done() ? { defText, chunkBytes } : null;
+    if (!r.done()) return null;
+    const loaded: CachedStacklessEntry = {
+      defText,
+      chunkBytes,
+      decodedChunk: decodeChunkForReplay(chunkBytes),
+    };
+    putResidentStackless(cacheDir, coroKeyHex, loaded);
+    return loaded;
   } catch {
     return null;
   }
@@ -3269,6 +3488,15 @@ function writeStacklessEntry(
     const stage = `${path}.${process.pid}.tmp`;
     writeFileSync(stage, w.finish());
     renameSync(stage, path);
+    const withDecoded: CachedStacklessEntry =
+      entry.decodedChunk !== undefined
+        ? entry
+        : {
+            defText: entry.defText,
+            chunkBytes: entry.chunkBytes,
+            decodedChunk: decodeChunkForReplay(entry.chunkBytes),
+          };
+    putResidentStackless(cacheDir, coroKeyHex, withDecoded);
   } catch {
     // Non-fatal.
   }
@@ -3366,7 +3594,10 @@ export class StacklessEmitCacheSession {
           fresh.chunkBytes,
         );
       }
-      const rename = this.emitter.mergeChunkBytes(hit.chunkBytes);
+      const rename =
+        hit.decodedChunk !== undefined
+          ? this.emitter.mergeDecodedChunk(hit.decodedChunk)
+          : this.emitter.mergeChunkBytes(hit.chunkBytes);
       return rename !== null ? rename(hit.defText) : hit.defText;
     }
     const fresh = this.captureCoro(fn);

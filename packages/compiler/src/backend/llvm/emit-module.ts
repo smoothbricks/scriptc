@@ -19,7 +19,6 @@ import { JS_GROUP_WORDS } from "./js-groups.js";
 import { JS_IC_WORDS } from "./js-ic.js";
 import {
   mangleAsyncSpawn,
-  mangleBorrowedFunction,
   mangleClassObj,
   mangleFnClosure,
   mangleFunction,
@@ -771,6 +770,39 @@ let runtimeSymbolDeclMemo = new WeakMap<readonly TextPart[], boolean>();
 
 /** Releases all entries in `emit-module.ts` WeakMaps so GC can reclaim dead
  * emitted `TextPart[]` arrays across embed sessions. */
+const RESIDENT_LITERAL_LINES_MAX = 131072;
+interface CachedLiteralLine {
+  readonly text: string;
+  readonly line: string;
+}
+/** Bounded resident caches of rendered immortal ScrStr LLVM constant lines
+ * keyed by content-addressed `lit.sym` (separate maps for i64 vs i32 targets).
+ * Pure strings, zero IR/AST refs; NOT cleared by `clearEmitModuleWeakMaps()`. */
+const residentLiteralLines64 = new Map<string, CachedLiteralLine>();
+const residentLiteralLines32 = new Map<string, CachedLiteralLine>();
+
+function getOrRenderLiteralLine(
+  sizeType: "i64" | "i32",
+  sym: string,
+  len: number,
+  text: string,
+): string {
+  const cache = sizeType === "i64" ? residentLiteralLines64 : residentLiteralLines32;
+  const cached = cache.get(sym);
+  if (cached !== undefined && cached.text === text) return cached.line;
+  const bytes = wtf8Bytes(text);
+  const capWord = sizeType === "i64" ? literalCapWord(bytes) : literalCapWord32(bytes);
+  const line =
+    `@${sym} = internal constant { ${sizeType}, ${sizeType}, ${sizeType}, [${len + 1} x i8] } ` +
+    `{ ${sizeType} -1, ${sizeType} ${len}, ${sizeType} ${capWord}, [${len + 1} x i8] c"${llvmBytes(bytes)}" }`;
+  if (residentLiteralLines64.size + residentLiteralLines32.size >= RESIDENT_LITERAL_LINES_MAX) {
+    const oldest = cache.keys().next();
+    if (!oldest.done) cache.delete(oldest.value);
+  }
+  cache.set(sym, { text, line });
+  return line;
+}
+
 export function clearEmitModuleWeakMaps(): void {
   runtimeSymbolDeclMemo = new WeakMap<readonly TextPart[], boolean>();
 }
@@ -1411,6 +1443,11 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // library exports). Direct calls already target @sc_bf_<name>. Serial builds
   // already collected `@sc_f_*` refs from each function body before spilling so
   // spilled `FileTextPart`s are never decoded back off disk.
+  // Owned-call adapters emitted into a separate list appended right after
+  // `fnDefs` (LLVM IR function definitions are order-independent), avoiding
+  // UTF-8 decode + re-encode of 3 MB `Uint8Array` mega-run spans while keeping
+  // cold and cached builds 100% byte-identical.
+  const ownedAdapters: string[] = [];
   if (emitter.callLifetimes.borrowed.size > 0) {
     const referencedOwned = new Set<string>([
       ...emitter.scannedOwnedRefs,
@@ -1440,65 +1477,15 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     scanRefs(ffiCallbacks.globals);
     scanRefs(emitter.resolveThunkDefs);
     scanRefs(helpers);
-    // Collect owned-call adapters per zero-split mega-run span and splice each
-    // modified span in ONE linear pass (eliminating O(K * spanLen) quadratic
-    // string concatenation on 3MB mega-runs).
-    const pendingSpanAdapters = new Map<number, { fn: IrFunction; adapter: string }[]>();
-    emitter.mod.functions.forEach((fn, index) => {
+    for (let index = 0; index < emitter.mod.functions.length; index++) {
+      const fn = emitter.mod.functions[index];
+      if (fn === undefined) continue;
       const borrowed = emitter.callLifetimes.borrowed.get(fn.name);
-      if (!borrowed) return;
-      if (!referencedOwned.has(mangleFunction(fn.name))) return;
+      if (!borrowed) continue;
+      if (!referencedOwned.has(mangleFunction(fn.name))) continue;
       const adapter = emitter.emitOwnedCallAdapter(fn, borrowed);
       emitter.recordFunctionReleaseBurst(fn.name, adapter);
-      const ownerStart =
-        emitter.joinedSpanOwner !== null ? (emitter.joinedSpanOwner[index] ?? -1) : -1;
-      if (ownerStart >= 0) {
-        let list = pendingSpanAdapters.get(ownerStart);
-        if (list === undefined) {
-          list = [];
-          pendingSpanAdapters.set(ownerStart, list);
-        }
-        list.push({ fn, adapter });
-        return;
-      }
-      const original = fnDefs[index]!;
-      const text = `${textOfPart(original)}\n${adapter}`;
-      const adapted: TextPart = typeof original === "string" ? text : bytesOfText(text);
-      fnDefs[index] = adapted;
-      emitter.fnDefText.set(fn.name, adapted);
-    });
-    for (const [ownerStart, list] of pendingSpanAdapters) {
-      const spanOriginal = fnDefs[ownerStart]!;
-      const spanText = textOfPart(spanOriginal);
-      const inserts: { insertAt: number; adapter: string }[] = [];
-      let searchFrom = 0;
-      for (let i = 0; i < list.length; i++) {
-        const item = list[i]!;
-        const borrowedSym = `@${mangleBorrowedFunction(item.fn.name)}(`;
-        let symPos = spanText.indexOf(borrowedSym, searchFrom);
-        if (symPos < 0 && searchFrom > 0) symPos = spanText.indexOf(borrowedSym);
-        if (symPos >= 0) {
-          const closePos = spanText.indexOf("\n}", symPos);
-          if (closePos >= 0) {
-            const insertAt = closePos + 2;
-            inserts.push({ insertAt, adapter: item.adapter });
-            searchFrom = insertAt;
-            continue;
-          }
-        }
-        inserts.push({ insertAt: spanText.length, adapter: item.adapter });
-      }
-      if (inserts.length > 1) inserts.sort((a, b) => a.insertAt - b.insertAt);
-      const parts: string[] = [];
-      let cursor = 0;
-      for (let i = 0; i < inserts.length; i++) {
-        const ins = inserts[i]!;
-        parts.push(spanText.slice(cursor, ins.insertAt), "\n", ins.adapter);
-        cursor = ins.insertAt;
-      }
-      parts.push(spanText.slice(cursor));
-      const spliced = parts.join("");
-      fnDefs[ownerStart] = typeof spanOriginal === "string" ? spliced : bytesOfText(spliced);
+      ownedAdapters.push(adapter);
     }
   }
   if (emitter.constantNumericTables.size > 0)
@@ -1933,14 +1920,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     // Immortal strings are never mutated by scr_string.c or scr_map.c, so
     // emitting them as `internal constant` enables read-only placement and
     // per-shard localization in ThinLTO / LLVM sharding.
-    const capWord =
-      emitter.sizeType === "i64"
-        ? literalCapWord(wtf8Bytes(text))
-        : literalCapWord32(wtf8Bytes(text));
-    out.push(
-      `@${lit.sym} = internal constant { ${emitter.sizeType}, ${emitter.sizeType}, ${emitter.sizeType}, [${lit.len + 1} x i8] } ` +
-        `{ ${emitter.sizeType} -1, ${emitter.sizeType} ${lit.len}, ${emitter.sizeType} ${capWord}, [${lit.len + 1} x i8] c"${llStrBytes(text)}" }`,
-    );
+    out.push(getOrRenderLiteralLine(emitter.sizeType, lit.sym, lit.len, text));
   }
   if (emitter.literals.size > 0) out.push(``);
   for (const lit of [...emitter.bigintLiterals.values()].sort((a, b) => cmpSym(a.sym, b.sym))) {
@@ -2162,6 +2142,13 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     emitter.joinedSpanOwner,
     emitter.cpuDispatch || emitter.cpuCopies !== null,
   );
+  if (ownedAdapters.length > 0) {
+    out.push("", PARTITION_GROUP_END);
+    for (let i = 0; i < ownedAdapters.length; i++) {
+      const adapter = ownedAdapters[i];
+      if (adapter !== undefined) out.push("", adapter);
+    }
+  }
   emitter.rawModuleParts = out;
   emitter.preAlignedPartIndices = preAlignedIndices;
   emitter.cleanRcPartIndices = cleanRcIndices;

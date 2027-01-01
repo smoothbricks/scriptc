@@ -40,9 +40,11 @@
 
 import { isFrontendIsland } from "../node-islands/boundary.js";
 import type { IrWrittenSource } from "../ir/ir.js";
+import { statSync } from "node:fs";
 import { builtinModules } from "node:module";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { fastDigest128Hex } from "../blake3.js";
 import * as ts from "./ts7/adapter.js";
 import { opensWithUseStrict } from "./directive-prologue.js";
 import { withoutParenthesesTypeWrappers } from "./outer-expressions.js";
@@ -205,7 +207,13 @@ import {
   typeOnlyNamedImport,
   typeOnlyReachedFiles,
 } from "./type-only-imports.js";
-import { moduleSourceCandidates } from "./module-source-candidates.js";
+import {
+  lookupCachedEsmMarkerLoc,
+  moduleSourceCandidates,
+  moduleSourceSpecifiers,
+  setCachedEsmMarkerLoc,
+  type CachedEsmMarkerLoc,
+} from "./module-source-candidates.js";
 import {
   elideProgramImports,
   importElisionOptions,
@@ -5484,6 +5492,21 @@ function nodeEsmSyntaxMarker7(sf: ts.SourceFile): ts.Node | null {
   return found;
 }
 
+function cachedNodeEsmSyntaxMarkerLoc7(
+  sf: ts.SourceFile,
+  program?: ts.Program,
+): CachedEsmMarkerLoc | null {
+  if (program !== undefined) {
+    const cached = lookupCachedEsmMarkerLoc(program, sf);
+    if (cached !== undefined) return cached;
+  }
+  const marker = nodeEsmSyntaxMarker7(sf);
+  const loc: CachedEsmMarkerLoc | null =
+    marker !== null ? { start: ts.tokenStartOfNode(marker), end: marker.end } : null;
+  if (program !== undefined) setCachedEsmMarkerLoc(program, sf, loc);
+  return loc;
+}
+
 /** True when Node would treat this file as an ES MODULE (never defining
  * require/__dirname there): fixed extensions first, then an explicit
  * nearest-package type, then Node's syntax markers for ambiguous .js/.ts
@@ -5504,7 +5527,7 @@ function isNodeEsmFile7(sf: ts.SourceFile, program?: ts.Program): boolean {
         ? true
         : packageType === "commonjs"
           ? false
-          : nodeEsmSyntaxMarker7(sf) !== null;
+          : cachedNodeEsmSyntaxMarkerLoc7(sf, program) !== null;
   }
   program?.analysis.nodeEsmFiles.set(sf, result);
   return result;
@@ -8475,6 +8498,86 @@ export function resolveBorrowedModule(
   const resolver = program.borrowedModuleResolver;
   return resolver === undefined ? undefined : resolver(from, specifier, kind);
 }
+const RESIDENT_RESOLVE_MAX = 65536;
+let residentResolveEpoch = "";
+const residentProjectResolveMap = new Map<string, string | null>();
+const programResolveEpochCache = new WeakMap<ts.Program, string>();
+const programPkgStampCache = new WeakMap<ts.Program, Map<string, string>>();
+
+function computeProgramResolveEpoch(program: ts.Program): string {
+  const cached = programResolveEpochCache.get(program);
+  if (cached !== undefined) return cached;
+  const names = program.getSourceFileNames().slice();
+  names.sort();
+  const optionsJson = JSON.stringify(program.getCompilerOptions());
+  const parts: string[] = [
+    optionsJson,
+    npmStaticActive() ? "1" : "0",
+    hasProjectCustomConditions() ? projectModeConditions().join(",") : "",
+    JSON.stringify(provenancePaths() ?? {}),
+  ];
+  for (let i = 0; i < names.length; i++) {
+    const n = names[i];
+    if (n === undefined) continue;
+    parts.push(n);
+    if (n.endsWith(".json")) {
+      const digest = program.fileDigests?.get(n);
+      if (digest !== undefined) parts.push(`=${digest}`);
+    }
+  }
+  const utf8 = Buffer.from(parts.join("\n"), "utf8");
+  const epoch = fastDigest128Hex(utf8, utf8.byteLength);
+  programResolveEpochCache.set(program, epoch);
+  return epoch;
+}
+
+function packageJsonStampFor(program: ts.Program, fromFile: string): string {
+  let byDir = programPkgStampCache.get(program);
+  if (byDir === undefined) {
+    byDir = new Map();
+    programPkgStampCache.set(program, byDir);
+  }
+  const dir = dirname(fromFile);
+  const cached = byDir.get(dir);
+  if (cached !== undefined) return cached;
+  const pkgPath = nearestPkgJsonPath(fromFile);
+  let stamp = "";
+  if (pkgPath !== null) {
+    try {
+      const st = statSync(pkgPath);
+      stamp = `${pkgPath}:${st.mtimeMs}:${st.size}`;
+    } catch {
+      stamp = `${pkgPath}:missing`;
+    }
+  }
+  byDir.set(dir, stamp);
+  return stamp;
+}
+
+function resolveProjectModuleCached(
+  program: ts.Program,
+  fromFile: string,
+  specifier: string,
+  resolutionKind: "import" | "require",
+): string | null {
+  const epoch = computeProgramResolveEpoch(program);
+  if (epoch !== residentResolveEpoch) {
+    residentResolveEpoch = epoch;
+    residentProjectResolveMap.clear();
+  }
+  const pkgStamp = packageJsonStampFor(program, fromFile);
+  const key = `${fromFile}\0${specifier}\0${resolutionKind}\0${pkgStamp}`;
+  const hit = residentProjectResolveMap.get(key);
+  if (hit !== undefined) return hit;
+  const resolved = resolveProjectModule(fromFile, specifier, resolutionKind);
+  if (residentProjectResolveMap.size >= RESIDENT_RESOLVE_MAX) {
+    const oldest = residentProjectResolveMap.keys().next();
+    if (!oldest.done) residentProjectResolveMap.delete(oldest.value);
+  }
+  residentProjectResolveMap.set(key, resolved);
+  return resolved;
+}
+
 /** Resolves an import specifier from `from` to a source file of the
  * program, or null (unresolvable / outside the program). Exported (as
  * resolveImport) for the lowering: CommonJS require statements lower to
@@ -8492,7 +8595,7 @@ function resolveImport7(
 ): ts.SourceFile | null {
   const borrowed = resolveBorrowedModule(program, from, specifier, resolutionKind);
   if (borrowed !== undefined) return borrowed;
-  const resolved = resolveProjectModule(from.fileName, specifier, resolutionKind);
+  const resolved = resolveProjectModuleCached(program, from.fileName, specifier, resolutionKind);
   if (resolved !== null) return program.getSourceFile(resolved) ?? null;
   // A JSON document is data, not a package's module surface: Node reads it in
   // any module system, and a compiled package requires its own data files
@@ -8729,7 +8832,7 @@ function registerWorkspaceEdges(load: LoadResult): void {
     };
     for (const sf of program.getImplementationSourceFiles()) {
       if (sf.isDeclarationFile || sf.fileName.endsWith(".json")) continue;
-      for (const specifier of moduleSourceCandidates(program, sf).specifiers)
+      for (const specifier of moduleSourceSpecifiers(program, sf))
         probe(sf.fileName, specifier);
     }
   }
@@ -8881,8 +8984,16 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
       continue;
     }
     if (!isNodeEsmFile7(sf, program)) {
-      const marker = nodeEsmSyntaxMarker7(sf);
-      if (marker !== null) diags.push(commonJsModuleSyntaxDiag(locOf7(marker)));
+      const markerLoc = cachedNodeEsmSyntaxMarkerLoc7(sf, program);
+      if (markerLoc !== null) {
+        diags.push(
+          commonJsModuleSyntaxDiag({
+            file: sf.fileName,
+            start: markerLoc.start,
+            end: markerLoc.end,
+          }),
+        );
+      }
     }
   }
 

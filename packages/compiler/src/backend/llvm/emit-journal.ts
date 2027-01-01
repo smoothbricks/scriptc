@@ -838,6 +838,219 @@ export function decodeChunkResult(bytes: Uint8Array): ChunkResult {
   };
 }
 
+/** Pre-decoded POD representation of a binary `ChunkResult` cached in resident
+ * super-run / stackless entries so repeated merges replay directly from
+ * pre-decoded arrays without re-running `IrReader.str()` across 21K functions.
+ * Holds only plain strings/numbers/booleans and `JournalEntry` / `DebugRequest`
+ * PODs (zero `IrModule` / `IrFunction` / AST references). */
+export interface DecodedChunk {
+  readonly flagBits: number;
+  readonly traceStubs: readonly string[];
+  readonly publishedNamesSym: string | null;
+  readonly rcHelpers: readonly string[];
+  readonly immortalValues: readonly string[];
+  readonly fnValues: readonly string[];
+  readonly arraySearchKinds: readonly string[];
+  readonly recordCloneShapes: readonly string[];
+  readonly elfProbeSemaphores: readonly string[];
+  readonly awaitCallees: readonly string[];
+  readonly adoptCallees: readonly string[];
+  readonly directAwaitCallees: readonly string[];
+  readonly inlineAwaitCallees: readonly string[];
+  readonly fnHasSite: readonly string[];
+  readonly ownedRefs: readonly string[];
+  readonly fnHasReleaseBurst: readonly string[];
+  readonly fnParkingScan: readonly {
+    readonly fn: string;
+    readonly parks: boolean;
+    readonly mentions: readonly string[];
+  }[];
+  readonly entries: readonly JournalEntry[];
+  readonly debugRequests: readonly DebugRequest[];
+}
+
+/** Decodes binary `ChunkResult` bytes once into a reusable POD `DecodedChunk`. */
+export function decodeChunkForReplay(bytes: Uint8Array): DecodedChunk {
+  const buf = Buffer.isBuffer(bytes)
+    ? bytes
+    : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const r = new IrReader(buf);
+  for (let i = 0; i < CHUNK_MAGIC.length; i++) {
+    if (r.byte() !== CHUNK_MAGIC[i]) throw new Error("chunk codec: invalid header");
+  }
+  const flagBits = r.length();
+  const traceStubs = readStrArray(r);
+  const publishedNamesSym = readNullableStr(r);
+  const rcHelpers = readStrArray(r);
+  const immortalValues = readStrArray(r);
+  const fnValues = readStrArray(r);
+  const arraySearchKinds = readStrArray(r);
+  const recordCloneShapes = readStrArray(r);
+  const elfProbeSemaphores = readStrArray(r);
+  const awaitCallees = readStrArray(r);
+  const adoptCallees = readStrArray(r);
+  const directAwaitCallees = readStrArray(r);
+  const inlineAwaitCallees = readStrArray(r);
+  const fnHasSite = readStrArray(r);
+  const ownedRefs = readStrArray(r);
+  const fnHasReleaseBurst = readStrArray(r);
+  const parkingScanCount = r.length();
+  const fnParkingScan = new Array<{
+    readonly fn: string;
+    readonly parks: boolean;
+    readonly mentions: readonly string[];
+  }>(parkingScanCount);
+  for (let i = 0; i < parkingScanCount; i++) {
+    const fn = r.str();
+    const parks = r.bool();
+    const mentions = readStrArray(r);
+    fnParkingScan[i] = { fn, parks, mentions };
+  }
+  const entryCount = r.length();
+  const entries = new Array<JournalEntry>(entryCount);
+  for (let i = 0; i < entryCount; i++) {
+    const kind = r.byte();
+    if (kind === 0) {
+      const table = r.str();
+      const key = r.str();
+      const value = decodeTableValue(r, table);
+      entries[i] = { kind: "entry", table, key, value };
+    } else if (kind === 1) {
+      const name = r.str();
+      const op = r.str();
+      const file = r.byte() === 0 ? undefined : r.str();
+      const args = decodeOpArgs(r, op);
+      entries[i] =
+        file === undefined ? { kind: "op", name, op, args } : { kind: "op", name, op, args, file };
+    } else {
+      throw new Error(`chunk codec: invalid journal entry kind ${kind}`);
+    }
+  }
+  const debugCount = r.length();
+  const debugRequests = new Array<DebugRequest>(debugCount);
+  for (let i = 0; i < debugCount; i++) {
+    const op = r.byte();
+    if (op === 0) {
+      const fn = r.str();
+      const symbol = r.byte() === 0 ? undefined : r.str();
+      const result = r.str();
+      debugRequests[i] =
+        symbol === undefined
+          ? { op: "function", fn, result }
+          : { op: "function", fn, symbol, result };
+    } else if (op === 1) {
+      const local = decodeIrLocal(r);
+      const fn = r.str();
+      const arg = r.num();
+      const captured = r.bool();
+      const variable = r.str();
+      const location = r.str();
+      debugRequests[i] = {
+        op: "local",
+        local,
+        fn,
+        arg,
+        captured,
+        result: { variable, location },
+      };
+    } else if (op === 2) {
+      const loc = r.byte() === 0 ? null : decodeSrcLoc(r);
+      const fn = r.str();
+      const result = r.str();
+      debugRequests[i] = { op: "location", loc, fn, result };
+    } else {
+      throw new Error(`chunk codec: invalid debug request kind ${op}`);
+    }
+  }
+  if (!r.done()) throw new Error("chunk codec: trailing bytes after chunk result");
+  return {
+    flagBits,
+    traceStubs,
+    publishedNamesSym,
+    rcHelpers,
+    immortalValues,
+    fnValues,
+    arraySearchKinds,
+    recordCloneShapes,
+    elfProbeSemaphores,
+    awaitCallees,
+    adoptCallees,
+    directAwaitCallees,
+    inlineAwaitCallees,
+    fnHasSite,
+    ownedRefs,
+    fnHasReleaseBurst,
+    fnParkingScan,
+    entries,
+    debugRequests,
+  };
+}
+
+/** Replays a pre-decoded `DecodedChunk` directly into `emitter` with zero
+ * `IrReader` decoding. Produces the exact same emitter state and rename
+ * function as `replayChunkBytes`. */
+export function replayDecodedChunk(
+  emitter: LlEmitter,
+  decoded: DecodedChunk,
+): ((text: string) => string) | null {
+  const names = new Map<string, string>();
+  const tags = new Map<number, number>();
+  const entries = decoded.entries;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry === undefined) continue;
+    if (entry.kind === "entry") {
+      emitter.applyJournalEntry(entry.table, entry.key, entry.value, names, tags);
+      continue;
+    }
+    const replay = replays.get(entry.op);
+    if (replay === undefined)
+      throw new Error(`llvm emitter bug: no replay for journal entry ${entry.op}`);
+    const previousFile = emitter.currentFunctionFile;
+    if (entry.file !== undefined) emitter.currentFunctionFile = entry.file;
+    let replayed: string;
+    try {
+      replayed = replay(emitter, entry.args);
+    } finally {
+      emitter.currentFunctionFile = previousFile;
+    }
+    const own = stripSigil(replayed);
+    const local = stripSigil(entry.name);
+    if (contentOps.has(entry.op)) {
+      if (own !== local)
+        throw new InternalCompilerError(
+          `llvm emitter bug: replaying ${entry.op} answered ${own}, journaled as ${local}`,
+        );
+    } else if (own !== local) {
+      names.set(local, own);
+    }
+  }
+  const debugIds = new Map<string, string>();
+  if (decoded.debugRequests.length > 0) {
+    emitter.replayDebugRequests(decoded.debugRequests, debugIds);
+  }
+  emitter.applyChunkMetadata(
+    decoded.flagBits,
+    decoded.traceStubs,
+    decoded.publishedNamesSym,
+    decoded.rcHelpers,
+    decoded.immortalValues,
+    decoded.fnValues,
+    decoded.arraySearchKinds,
+    decoded.recordCloneShapes,
+    decoded.elfProbeSemaphores,
+    decoded.awaitCallees,
+    decoded.adoptCallees,
+    decoded.directAwaitCallees,
+    decoded.inlineAwaitCallees,
+    decoded.fnHasSite,
+    decoded.ownedRefs,
+    decoded.fnHasReleaseBurst,
+    decoded.fnParkingScan,
+  );
+  return renameChunkNullable(names, tags, debugIds);
+}
+
 /** Replays a binary `ChunkResult` written by `encodeChunkResult` directly from
  * `IrReader` into `emitter` without allocating intermediate `ChunkResult`,
  * `JournalEntry[]`, or string arrays. Returns `null` when the rename is the

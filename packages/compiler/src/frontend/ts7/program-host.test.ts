@@ -5,10 +5,12 @@ import { afterEach, expect, test, vi } from "vitest";
 import { Ts7Api } from "./rpc-api.js";
 import { Ts7Session } from "./session.js";
 import {
+  clearResidentSyntacticDiagnosticsCache,
   getPreEmitDiagnostics,
   Ts7Host,
   type Ts7ApiOptions,
   type Ts7CompilerOptions,
+  type Ts7Program,
   type Ts7ProjectLineage,
 } from "./program-host.js";
 import { ModuleDetectionKind, ModuleKind, ModuleResolutionKind, ScriptTarget } from "./enums.js";
@@ -580,5 +582,48 @@ test("a tsc-ts diagnostics request asks for no formatting context", () => {
     else process.env["SCRIPTC_CHECKER"] = previous;
     binary.mockRestore();
     program.dispose();
+  }
+});
+
+test("skipSemanticDiagnostics caches clean syntactic diagnostics by file digest and re-checks edited files", () => {
+  clearResidentSyntacticDiagnosticsCache();
+  const { directory, entry } = fixture();
+  const other = join(directory, "other.ts");
+  writeFileSync(other, "export const a = 1;\n");
+  writeFileSync(entry, 'import { a } from "./other.js";\nexport const b = a + 1;\n');
+  const { host } = makeHost(directory);
+  const p1 = host.createProgram([entry], options);
+  const syntaxSpy = vi.spyOn(p1.project.program, "getSyntacticDiagnostics");
+  try {
+    const digests1 = new Map<string, string>();
+    for (const name of p1.getSourceFileNames()) digests1.set(name, `d1:${name}`);
+    const fakeSkip1 = Object.create(p1) as Ts7Program;
+    Object.defineProperty(fakeSkip1, "skipsSemanticDiagnostics", { value: true });
+    Object.defineProperty(fakeSkip1, "fileDigests", { value: digests1 });
+
+    // Cold call runs batched syntactic diagnostics once and populates clean cache.
+    expect(getPreEmitDiagnostics(fakeSkip1)).toEqual([]);
+    expect(syntaxSpy).toHaveBeenCalledTimes(1);
+
+    // Warm call with identical digests skips syntactic diagnostics RPC completely!
+    syntaxSpy.mockClear();
+    expect(getPreEmitDiagnostics(fakeSkip1)).toEqual([]);
+    expect(syntaxSpy).toHaveBeenCalledTimes(0);
+
+    // Change 1 file's digest: queries only that dirty file!
+    const digests2 = new Map(digests1);
+    const entryName = p1.getSourceFileNames().find((n) => n.endsWith("entry.ts"))!;
+    digests2.set(entryName, "d2:edited");
+    const fakeSkip2 = Object.create(p1) as Ts7Program;
+    Object.defineProperty(fakeSkip2, "skipsSemanticDiagnostics", { value: true });
+    Object.defineProperty(fakeSkip2, "fileDigests", { value: digests2 });
+    syntaxSpy.mockClear();
+    expect(getPreEmitDiagnostics(fakeSkip2)).toEqual([]);
+    expect(syntaxSpy).toHaveBeenCalledTimes(1);
+    expect(syntaxSpy).toHaveBeenCalledWith(entryName);
+  } finally {
+    syntaxSpy.mockRestore();
+    p1.dispose();
+    host.close();
   }
 });

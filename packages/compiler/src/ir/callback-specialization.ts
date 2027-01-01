@@ -220,10 +220,19 @@ interface Candidate {
  * whose direct calls all pass the same targets keeps its single body, which
  * the backend already specializes. `index`, an index of `mod`, gives the
  * body facts of the functions it records without walking them. */
+export interface CallbackCallLocalFactsCache {
+  readonly verify: boolean;
+  getRewriteMask(digest: string): { readonly known: number; readonly changed: number } | null;
+  setRewriteMaskBit(digest: string, bit: number, changed: boolean): void;
+}
+
+const REWRITE_BIT_CB_CALL_CAND = 131072;
+
 export function specializeCallbackCalls(
   mod: IrModule,
   symbolName: (name: string) => string = (name) => name,
   index?: IrNodeIndex,
+  localFactsCache?: CallbackCallLocalFactsCache,
 ): IrModule {
   const functions = new Map(mod.functions.map((fn) => [fn.name, fn]));
   const copies = new Map<string, IrFunction>();
@@ -295,6 +304,13 @@ export function specializeCallbackCalls(
       continue;
     }
     if (lacksKinds(fn, phase1Scan)) {
+      if (localFactsCache !== undefined) {
+        localFactsCache.setRewriteMaskBit(
+          functionDigestCached(fn),
+          REWRITE_BIT_CB_CALL_CAND,
+          false,
+        );
+      }
       each[i] = {
         fn,
         nodes: Math.min(recNodes, MAX_FUNCTION_NODES + 1),
@@ -305,34 +321,84 @@ export function specializeCallbackCalls(
       };
       continue;
     }
+    let digest: string | null = null;
+    if (localFactsCache !== undefined) {
+      digest = functionDigestCached(fn);
+      const mask = localFactsCache.getRewriteMask(digest);
+      if (
+        !localFactsCache.verify &&
+        mask !== null &&
+        (mask.known & REWRITE_BIT_CB_CALL_CAND) !== 0 &&
+        (mask.changed & REWRITE_BIT_CB_CALL_CAND) === 0
+      ) {
+        each[i] = {
+          fn,
+          nodes: Math.min(recNodes, MAX_FUNCTION_NODES + 1),
+          own: EMPTY_REBINDINGS,
+          values: emptyValues,
+          counts: emptyCounts,
+          calls: emptyCalls,
+        };
+        continue;
+      }
+    }
     let fnCallsHelper = false;
+    let hasLocalCbRelevant = false;
     eachTypedNodeOfKinds(
       fn,
       phase1Scan,
       (expr) => {
-        if (expr.kind === "call" && helpers.has(expr.callee)) fnCallsHelper = true;
-        if (
-          funcGlobalIds.size > 0 &&
-          (expr.kind === "assignExpr" || expr.kind === "incDec") &&
-          funcGlobalIds.has(expr.localId)
-        ) {
-          globalWrites.set(expr.localId, []);
+        if (expr.kind === "call") {
+          if (helpers.has(expr.callee)) fnCallsHelper = true;
+          if (!hasLocalCbRelevant) {
+            for (let ai = 0; ai < expr.args.length; ai++) {
+              const arg = expr.args[ai];
+              if (arg !== undefined && (arg.type.kind === "func" || arg.kind === "closure")) {
+                hasLocalCbRelevant = true;
+                break;
+              }
+            }
+          }
+        }
+        if (expr.kind === "assignExpr" || expr.kind === "incDec") {
+          if (expr.localId.startsWith("%g.")) hasLocalCbRelevant = true;
+          if (funcGlobalIds.size > 0 && funcGlobalIds.has(expr.localId)) {
+            globalWrites.set(expr.localId, []);
+          }
         }
         const name = exprFunctionReference(expr);
-        if (name !== undefined) referenced.add(name);
+        if (name !== undefined) {
+          hasLocalCbRelevant = true;
+          referenced.add(name);
+        }
       },
       (stmt) => {
-        if (
-          funcGlobalIds.size > 0 &&
-          stmt.kind === "assign" &&
-          funcGlobalIds.has(stmt.localId)
-        ) {
-          const list = globalWrites.get(stmt.localId);
-          if (list === undefined) globalWrites.set(stmt.localId, [stmt.value]);
-          else list.push(stmt.value);
+        if (stmt.kind === "assign") {
+          if (stmt.localId.startsWith("%g.")) hasLocalCbRelevant = true;
+          if (funcGlobalIds.size > 0 && funcGlobalIds.has(stmt.localId)) {
+            const list = globalWrites.get(stmt.localId);
+            if (list === undefined) globalWrites.set(stmt.localId, [stmt.value]);
+            else list.push(stmt.value);
+          }
         }
       },
     );
+    if (localFactsCache !== undefined) {
+      const fnDigest = digest ?? functionDigestCached(fn);
+      const prev = localFactsCache.getRewriteMask(fnDigest);
+      if (
+        localFactsCache.verify &&
+        prev !== null &&
+        (prev.known & REWRITE_BIT_CB_CALL_CAND) !== 0 &&
+        (prev.changed & REWRITE_BIT_CB_CALL_CAND) === 0 &&
+        hasLocalCbRelevant
+      ) {
+        throw new Error(
+          `emit-local-facts rewriteEligibilityMask verify mismatch (bit=${REWRITE_BIT_CB_CALL_CAND}) in ${fn.name}`,
+        );
+      }
+      localFactsCache.setRewriteMaskBit(fnDigest, REWRITE_BIT_CB_CALL_CAND, hasLocalCbRelevant);
+    }
     if (fnCallsHelper) {
       needsDetailed[i] = 1;
       hasAnyCall[i] = 1;

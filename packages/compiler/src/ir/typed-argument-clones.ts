@@ -941,18 +941,17 @@ export function specializeTypedArguments(
 
   function rewriteFunction(fn: IrFunction): IrFunction {
     let digest: string | null = null;
-    if (localFactsCache !== undefined && !localFactsCache.verify) {
+    if (localFactsCache !== undefined) {
       digest = functionDigestCached(fn);
       const mask = localFactsCache.getRewriteMask(digest);
       if (
+        !localFactsCache.verify &&
         mask !== null &&
         (mask.known & REWRITE_BIT_TYPED_ARG_CAND) !== 0 &&
         (mask.changed & REWRITE_BIT_TYPED_ARG_CAND) === 0
       ) {
         return fn;
       }
-    }
-    if (localFactsCache !== undefined) {
       let anyRecordArg = false;
       eachExprOfKinds(fn, callScan, (expr) => {
         if (expr.kind === "call" && hasRecordCallArg(expr)) {
@@ -961,11 +960,18 @@ export function specializeTypedArguments(
         }
         return true;
       });
-      localFactsCache.setRewriteMaskBit(
-        digest ?? functionDigestCached(fn),
-        REWRITE_BIT_TYPED_ARG_CAND,
-        anyRecordArg,
-      );
+      if (
+        localFactsCache.verify &&
+        mask !== null &&
+        (mask.known & REWRITE_BIT_TYPED_ARG_CAND) !== 0 &&
+        (mask.changed & REWRITE_BIT_TYPED_ARG_CAND) === 0 &&
+        anyRecordArg
+      ) {
+        throw new Error(
+          `emit-local-facts rewriteEligibilityMask verify mismatch (bit=${REWRITE_BIT_TYPED_ARG_CAND}) in ${fn.name}`,
+        );
+      }
+      localFactsCache.setRewriteMaskBit(digest, REWRITE_BIT_TYPED_ARG_CAND, anyRecordArg);
       if (!anyRecordArg) return fn;
     }
     if (lacksExprMatch(fn, callScan, (e) => e.kind === "call" && dynParamFns.has(e.callee)))

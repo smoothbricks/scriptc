@@ -1,4 +1,4 @@
-/* Persistent per-function local-fact cache (`<emitCacheDir>/emit-local-facts-v4.bin`).
+/* Persistent per-function local-fact cache (`<emitCacheDir>/emit-local-facts-v5.bin`).
  *
  * Caches purely function-local summaries used by `prepareModule`, `LlEmitter`'s
  * constructor, `ContractChecker`, and `emit-cache` (`captureFreeFunctions`,
@@ -12,15 +12,19 @@
  * `analyzeFinalFields` per-fn field writes, `globalWriters` + global/field
  * refs, `dynamicallyExposedClasses` per-fn facts, `functionCallFacts` per-fn
  * facts, `getImmutableCrossSlotReaders` per-fn slot reads,
- * `AmbientReceiverReaders` / `writtenLocals` per-fn facts, and
- * `ReferenceWrites` per-fn local write-effect summaries) keyed by
- * `functionDigestCached(fn)`. Loaded once per build, written atomically if
- * dirty, and never retained in memory across builds. */
+ * `AmbientReceiverReaders` / `writtenLocals` per-fn facts,
+ * `ReferenceWrites` per-fn local write-effect summaries, and
+ * `retargetedElements` per-fn arrayRetype summaries) keyed by
+ * `functionDigestCached(fn)`. Backed by a bounded resident in-memory POD map
+ * shared across `ContractChecker` and `LlEmitter` and across builds; flushed
+ * atomically to disk only when dirty. */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { IrReader, IrWriter } from "../../ir/codec.js";
 
-const EMIT_LOCAL_FACTS_MAGIC = [0x53, 0x43, 0x4c, 0x46, 4] as const; // "SCLF" v4
+const EMIT_LOCAL_FACTS_MAGIC = [0x53, 0x43, 0x4c, 0x46, 5] as const; // "SCLF" v5
+const RESIDENT_LOCAL_FACTS_MAX_DIRS = 8;
+const RESIDENT_LOCAL_FACTS_MAX_ENTRIES = 65536;
 
 export interface CachedCaptureFreeFact {
   readonly fnNoThrow: boolean;
@@ -220,6 +224,8 @@ interface EmitLocalFactRecord {
   immutableCrossReaders: readonly string[] | null;
   receiverReadLocal: CachedReceiverReadFact | null;
   refWritesLocal: CachedRefWritesLocalFact | null;
+  /** Deduplicated `${elemTypeKey}\0${unionId}\0${tag}` entries from `arrayRetype` nodes in `fn`. */
+  retargetedElements: readonly string[] | null;
 }
 
 const EMPTY_STR_LIST: readonly string[] = [];
@@ -256,6 +262,7 @@ function emptyRecord(): EmitLocalFactRecord {
     immutableCrossReaders: null,
     receiverReadLocal: null,
     refWritesLocal: null,
+    retargetedElements: null,
   };
 }
 
@@ -285,180 +292,179 @@ function writeNumList(w: IrWriter, list: readonly number[]): void {
   for (let i = 0; i < list.length; i++) w.length(list[i]!);
 }
 
+interface ResidentLocalFactsDir {
+  readonly entries: Map<string, EmitLocalFactRecord>;
+  dirty: boolean;
+}
+
+/** Bounded resident POD cache shared across `ContractChecker`, `LlEmitter`,
+ * and consecutive builds in the same process. Holds only plain digest-keyed
+ * strings/numbers/booleans (zero AST/IR references) and is intentionally NOT
+ * cleared by `clearBackendWeakMaps()`. */
+const residentLocalFactsByDir = new Map<string, ResidentLocalFactsDir>();
+
+export function clearResidentEmitLocalFacts(emitCacheDir?: string): void {
+  if (emitCacheDir === undefined) {
+    residentLocalFactsByDir.clear();
+  } else {
+    residentLocalFactsByDir.delete(emitCacheDir);
+  }
+}
+
+function getOrLoadResidentLocalFacts(
+  emitCacheDir: string,
+  cachePath: string,
+): ResidentLocalFactsDir {
+  const existing = residentLocalFactsByDir.get(emitCacheDir);
+  if (existing !== undefined) return existing;
+  const loaded = readEmitLocalFacts(cachePath);
+  if (residentLocalFactsByDir.size >= RESIDENT_LOCAL_FACTS_MAX_DIRS) {
+    const oldest = residentLocalFactsByDir.keys().next();
+    if (!oldest.done) residentLocalFactsByDir.delete(oldest.value);
+  }
+  const dirEntry: ResidentLocalFactsDir = { entries: loaded, dirty: false };
+  residentLocalFactsByDir.set(emitCacheDir, dirEntry);
+  return dirEntry;
+}
+
 export class EmitLocalFactsCache {
   private readonly path: string;
   private readonly dir: string;
-  private readonly prev: Map<string, EmitLocalFactRecord>;
-  private readonly live = new Map<string, EmitLocalFactRecord>();
-  private dirty = false;
+  private readonly resident: ResidentLocalFactsDir;
   readonly verify: boolean;
 
   constructor(emitCacheDir: string) {
     this.dir = emitCacheDir;
-    this.path = join(emitCacheDir, "emit-local-facts-v4.bin");
-    this.prev = readEmitLocalFacts(this.path);
+    this.path = join(emitCacheDir, "emit-local-facts-v5.bin");
+    this.resident = getOrLoadResidentLocalFacts(emitCacheDir, this.path);
     this.verify = process.env["SCRIPTC_EMIT_VERIFY"] === "1";
   }
 
   private liveEntry(digest: string): EmitLocalFactRecord {
-    let rec = this.live.get(digest);
+    const entries = this.resident.entries;
+    let rec = entries.get(digest);
     if (rec === undefined) {
-      const prior = this.prev.get(digest);
-      rec =
-        prior !== undefined
-          ? {
-              reboundRaw: prior.reboundRaw,
-              walkNoCandidate: prior.walkNoCandidate,
-              captureFree: prior.captureFree,
-              refEffects: prior.refEffects,
-              staticRefs: prior.staticRefs,
-              stackCheck: prior.stackCheck,
-              bytesHeader: prior.bytesHeader,
-              loopShape: prior.loopShape,
-              ctorUse: prior.ctorUse,
-              rewriteMask:
-                prior.rewriteMask !== null
-                  ? { known: prior.rewriteMask.known, changed: prior.rewriteMask.changed }
-                  : null,
-              hasCandidateDynLibCall: prior.hasCandidateDynLibCall,
-              int32Census: prior.int32Census,
-              runtimeFeatures: prior.runtimeFeatures,
-              stackObs: prior.stackObs,
-              finalFieldWrites: prior.finalFieldWrites,
-              globalFieldRefs: prior.globalFieldRefs,
-              exposedClasses: prior.exposedClasses,
-              callFacts: prior.callFacts,
-              immutableCrossReaders: prior.immutableCrossReaders,
-              receiverReadLocal: prior.receiverReadLocal,
-              refWritesLocal: prior.refWritesLocal,
-            }
-          : emptyRecord();
-      this.live.set(digest, rec);
+      if (entries.size >= RESIDENT_LOCAL_FACTS_MAX_ENTRIES) {
+        const oldest = entries.keys().next();
+        if (!oldest.done) entries.delete(oldest.value);
+      }
+      rec = emptyRecord();
+      entries.set(digest, rec);
     }
     return rec;
   }
 
   getCaptureFree(digest: string): CachedCaptureFreeFact | null {
-    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    const rec = this.resident.entries.get(digest);
     if (rec === undefined || rec.captureFree === null) return null;
-    this.liveEntry(digest);
     return rec.captureFree;
   }
 
   setCaptureFree(digest: string, fact: CachedCaptureFreeFact): void {
     const rec = this.liveEntry(digest);
     rec.captureFree = fact;
-    this.dirty = true;
+    this.resident.dirty = true;
   }
 
   getRefEffects(digest: string): CachedRefEffectsFact | null {
-    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    const rec = this.resident.entries.get(digest);
     if (rec === undefined || rec.refEffects === null) return null;
-    this.liveEntry(digest);
     return rec.refEffects;
   }
 
   setRefEffects(digest: string, fact: CachedRefEffectsFact): void {
     const rec = this.liveEntry(digest);
     rec.refEffects = fact;
-    this.dirty = true;
+    this.resident.dirty = true;
   }
 
   getWalkNoCandidate(digest: string): boolean | null {
-    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    const rec = this.resident.entries.get(digest);
     if (rec === undefined || rec.walkNoCandidate === null) return null;
-    this.liveEntry(digest);
     return rec.walkNoCandidate;
   }
 
   setWalkNoCandidate(digest: string, noCandidate: boolean): void {
     const rec = this.liveEntry(digest);
     rec.walkNoCandidate = noCandidate;
-    this.dirty = true;
+    this.resident.dirty = true;
   }
 
   getReboundRaw(digest: string): readonly string[] | null {
-    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    const rec = this.resident.entries.get(digest);
     if (rec === undefined || rec.reboundRaw === null) return null;
-    this.liveEntry(digest);
     return rec.reboundRaw;
   }
 
   setReboundRaw(digest: string, reboundRaw: readonly string[]): void {
     const rec = this.liveEntry(digest);
     rec.reboundRaw = reboundRaw;
-    this.dirty = true;
+    this.resident.dirty = true;
   }
 
   getStaticRefs(digest: string): CachedStaticRefsFact | null {
-    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    const rec = this.resident.entries.get(digest);
     if (rec === undefined || rec.staticRefs === null) return null;
-    this.liveEntry(digest);
     return rec.staticRefs;
   }
 
   setStaticRefs(digest: string, fact: CachedStaticRefsFact): void {
     const rec = this.liveEntry(digest);
     rec.staticRefs = fact;
-    this.dirty = true;
+    this.resident.dirty = true;
   }
 
   getStackCheck(digest: string): CachedStackCheckFact | null {
-    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    const rec = this.resident.entries.get(digest);
     if (rec === undefined || rec.stackCheck === null) return null;
-    this.liveEntry(digest);
     return rec.stackCheck;
   }
 
   setStackCheck(digest: string, fact: CachedStackCheckFact): void {
     const rec = this.liveEntry(digest);
     rec.stackCheck = fact;
-    this.dirty = true;
+    this.resident.dirty = true;
   }
 
   getBytesHeader(digest: string): CachedBytesHeaderFact | null {
-    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    const rec = this.resident.entries.get(digest);
     if (rec === undefined || rec.bytesHeader === null) return null;
-    this.liveEntry(digest);
     return rec.bytesHeader;
   }
 
   setBytesHeader(digest: string, fact: CachedBytesHeaderFact): void {
     const rec = this.liveEntry(digest);
     rec.bytesHeader = fact;
-    this.dirty = true;
+    this.resident.dirty = true;
   }
 
   getLoopShape(digest: string): CachedLoopShapeFact | null {
-    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    const rec = this.resident.entries.get(digest);
     if (rec === undefined || rec.loopShape === null) return null;
-    this.liveEntry(digest);
     return rec.loopShape;
   }
 
   setLoopShape(digest: string, fact: CachedLoopShapeFact): void {
     const rec = this.liveEntry(digest);
     rec.loopShape = fact;
-    this.dirty = true;
+    this.resident.dirty = true;
   }
 
   getCtorUse(digest: string): CachedCtorUseFact | null {
-    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    const rec = this.resident.entries.get(digest);
     if (rec === undefined || rec.ctorUse === null) return null;
-    this.liveEntry(digest);
     return rec.ctorUse;
   }
 
   setCtorUse(digest: string, fact: CachedCtorUseFact): void {
     const rec = this.liveEntry(digest);
     rec.ctorUse = fact;
-    this.dirty = true;
+    this.resident.dirty = true;
   }
 
   getRewriteMask(digest: string): Readonly<CachedRewriteMask> | null {
-    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    const rec = this.resident.entries.get(digest);
     if (rec === undefined || rec.rewriteMask === null) return null;
-    this.liveEntry(digest);
     return rec.rewriteMask;
   }
 
@@ -467,7 +473,7 @@ export class EmitLocalFactsCache {
     const cur = rec.rewriteMask;
     if (cur === null) {
       rec.rewriteMask = { known: bit, changed: changed ? bit : 0 };
-      this.dirty = true;
+      this.resident.dirty = true;
       return;
     }
     const nextKnown = cur.known | bit;
@@ -475,14 +481,13 @@ export class EmitLocalFactsCache {
     if (nextKnown !== cur.known || nextChanged !== cur.changed) {
       cur.known = nextKnown;
       cur.changed = nextChanged;
-      this.dirty = true;
+      this.resident.dirty = true;
     }
   }
 
   getHasCandidateDynLibCall(digest: string): boolean | null {
-    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    const rec = this.resident.entries.get(digest);
     if (rec === undefined || rec.hasCandidateDynLibCall === null) return null;
-    this.liveEntry(digest);
     return rec.hasCandidateDynLibCall;
   }
 
@@ -490,144 +495,146 @@ export class EmitLocalFactsCache {
     const rec = this.liveEntry(digest);
     if (rec.hasCandidateDynLibCall !== value) {
       rec.hasCandidateDynLibCall = value;
-      this.dirty = true;
+      this.resident.dirty = true;
     }
   }
 
   getInt32Census(digest: string): CachedInt32CensusFact | null {
-    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    const rec = this.resident.entries.get(digest);
     if (rec === undefined || rec.int32Census === null) return null;
-    this.liveEntry(digest);
     return rec.int32Census;
   }
 
   setInt32Census(digest: string, fact: CachedInt32CensusFact): void {
     const rec = this.liveEntry(digest);
     rec.int32Census = fact;
-    this.dirty = true;
+    this.resident.dirty = true;
   }
 
   getRuntimeFeatures(digest: string): CachedRuntimeFeaturesFact | null {
-    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    const rec = this.resident.entries.get(digest);
     if (rec === undefined || rec.runtimeFeatures === null) return null;
-    this.liveEntry(digest);
     return rec.runtimeFeatures;
   }
 
   setRuntimeFeatures(digest: string, fact: CachedRuntimeFeaturesFact): void {
     const rec = this.liveEntry(digest);
     rec.runtimeFeatures = fact;
-    this.dirty = true;
+    this.resident.dirty = true;
   }
 
   getStackObs(digest: string): CachedStackObsFact | null {
-    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    const rec = this.resident.entries.get(digest);
     if (rec === undefined || rec.stackObs === null) return null;
-    this.liveEntry(digest);
     return rec.stackObs;
   }
 
   setStackObs(digest: string, fact: CachedStackObsFact): void {
     const rec = this.liveEntry(digest);
     rec.stackObs = fact;
-    this.dirty = true;
+    this.resident.dirty = true;
   }
 
   getFinalFieldWrites(digest: string): CachedFinalFieldWritesFact | null {
-    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    const rec = this.resident.entries.get(digest);
     if (rec === undefined || rec.finalFieldWrites === null) return null;
-    this.liveEntry(digest);
     return rec.finalFieldWrites;
   }
 
   setFinalFieldWrites(digest: string, fact: CachedFinalFieldWritesFact): void {
     const rec = this.liveEntry(digest);
     rec.finalFieldWrites = fact;
-    this.dirty = true;
+    this.resident.dirty = true;
   }
 
   getGlobalFieldRefs(digest: string): CachedGlobalFieldRefsFact | null {
-    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    const rec = this.resident.entries.get(digest);
     if (rec === undefined || rec.globalFieldRefs === null) return null;
-    this.liveEntry(digest);
     return rec.globalFieldRefs;
   }
 
   setGlobalFieldRefs(digest: string, fact: CachedGlobalFieldRefsFact): void {
     const rec = this.liveEntry(digest);
     rec.globalFieldRefs = fact;
-    this.dirty = true;
+    this.resident.dirty = true;
   }
 
   getExposedClasses(digest: string): CachedExposedClassesFact | null {
-    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    const rec = this.resident.entries.get(digest);
     if (rec === undefined || rec.exposedClasses === null) return null;
-    this.liveEntry(digest);
     return rec.exposedClasses;
   }
 
   setExposedClasses(digest: string, fact: CachedExposedClassesFact): void {
     const rec = this.liveEntry(digest);
     rec.exposedClasses = fact;
-    this.dirty = true;
+    this.resident.dirty = true;
   }
 
   getCallFacts(digest: string): CachedFunctionCallFacts | null {
-    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    const rec = this.resident.entries.get(digest);
     if (rec === undefined || rec.callFacts === null) return null;
-    this.liveEntry(digest);
     return rec.callFacts;
   }
 
   setCallFacts(digest: string, fact: CachedFunctionCallFacts): void {
     const rec = this.liveEntry(digest);
     rec.callFacts = fact;
-    this.dirty = true;
+    this.resident.dirty = true;
   }
 
   getImmutableCrossReaders(digest: string): readonly string[] | null {
-    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    const rec = this.resident.entries.get(digest);
     if (rec === undefined || rec.immutableCrossReaders === null) return null;
-    this.liveEntry(digest);
     return rec.immutableCrossReaders;
   }
 
   setImmutableCrossReaders(digest: string, slots: readonly string[]): void {
     const rec = this.liveEntry(digest);
     rec.immutableCrossReaders = slots;
-    this.dirty = true;
+    this.resident.dirty = true;
   }
 
   getReceiverReadLocal(digest: string): CachedReceiverReadFact | null {
-    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    const rec = this.resident.entries.get(digest);
     if (rec === undefined || rec.receiverReadLocal === null) return null;
-    this.liveEntry(digest);
     return rec.receiverReadLocal;
   }
 
   setReceiverReadLocal(digest: string, fact: CachedReceiverReadFact): void {
     const rec = this.liveEntry(digest);
     rec.receiverReadLocal = fact;
-    this.dirty = true;
+    this.resident.dirty = true;
   }
 
   getRefWritesLocal(digest: string): CachedRefWritesLocalFact | null {
-    const rec = this.live.get(digest) ?? this.prev.get(digest);
+    const rec = this.resident.entries.get(digest);
     if (rec === undefined || rec.refWritesLocal === null) return null;
-    this.liveEntry(digest);
     return rec.refWritesLocal;
   }
 
   setRefWritesLocal(digest: string, fact: CachedRefWritesLocalFact): void {
     const rec = this.liveEntry(digest);
     rec.refWritesLocal = fact;
-    this.dirty = true;
+    this.resident.dirty = true;
+  }
+
+  getRetargetedElements(digest: string): readonly string[] | null {
+    const rec = this.resident.entries.get(digest);
+    if (rec === undefined || rec.retargetedElements === null) return null;
+    return rec.retargetedElements;
+  }
+
+  setRetargetedElements(digest: string, list: readonly string[]): void {
+    const rec = this.liveEntry(digest);
+    rec.retargetedElements = list.length === 0 ? EMPTY_STR_LIST : list;
+    this.resident.dirty = true;
   }
 
   flush(): void {
-    if (!this.dirty || this.live.size === 0) return;
-    writeEmitLocalFacts(this.path, this.dir, this.live);
-    this.dirty = false;
+    if (!this.resident.dirty || this.resident.entries.size === 0) return;
+    writeEmitLocalFacts(this.path, this.dir, this.resident.entries);
+    this.resident.dirty = false;
   }
 }
 
@@ -840,29 +847,36 @@ function readEmitLocalFacts(cachePath: string): Map<string, EmitLocalFactRecord>
         const closures = readStrList(r);
         refWritesLocal = { flags, writeKeys, extWriteKeys, callEdges, closures };
       }
-      out.set(digest, {
-        reboundRaw,
-        walkNoCandidate,
-        captureFree,
-        refEffects,
-        staticRefs,
-        stackCheck,
-        bytesHeader,
-        loopShape,
-        ctorUse,
-        rewriteMask,
-        hasCandidateDynLibCall,
-        int32Census,
-        runtimeFeatures,
-        stackObs,
-        finalFieldWrites,
-        globalFieldRefs,
-        exposedClasses,
-        callFacts,
-        immutableCrossReaders,
-        receiverReadLocal,
-        refWritesLocal,
-      });
+      let retargetedElements: readonly string[] | null = null;
+      if ((mask4 & 4) !== 0) {
+        retargetedElements = (mask4 & 8) !== 0 ? EMPTY_STR_LIST : readStrList(r);
+      }
+      if (out.size < RESIDENT_LOCAL_FACTS_MAX_ENTRIES) {
+        out.set(digest, {
+          reboundRaw,
+          walkNoCandidate,
+          captureFree,
+          refEffects,
+          staticRefs,
+          stackCheck,
+          bytesHeader,
+          loopShape,
+          ctorUse,
+          rewriteMask,
+          hasCandidateDynLibCall,
+          int32Census,
+          runtimeFeatures,
+          stackObs,
+          finalFieldWrites,
+          globalFieldRefs,
+          exposedClasses,
+          callFacts,
+          immutableCrossReaders,
+          receiverReadLocal,
+          refWritesLocal,
+          retargetedElements,
+        });
+      }
     }
     return r.done() ? out : new Map();
   } catch {
@@ -912,8 +926,12 @@ function writeEmitLocalFacts(
         (rec.exposedClasses !== null ? 32 : 0) |
         (rec.callFacts !== null ? 64 : 0) |
         (rec.immutableCrossReaders !== null ? 128 : 0);
+      const retargetEmpty =
+        rec.retargetedElements !== null && rec.retargetedElements.length === 0;
       const mask4 =
-        (rec.receiverReadLocal !== null ? 1 : 0) | (rec.refWritesLocal !== null ? 2 : 0);
+        (rec.receiverReadLocal !== null ? 1 : 0) |
+        (rec.refWritesLocal !== null ? 2 : 0) |
+        (rec.retargetedElements !== null ? 4 | (retargetEmpty ? 8 : 0) : 0);
       w.byte(mask);
       w.byte(mask2);
       w.byte(mask3);
@@ -1051,6 +1069,9 @@ function writeEmitLocalFacts(
         writeStrList(w, rw.extWriteKeys);
         writeStrList(w, rw.callEdges);
         writeStrList(w, rw.closures);
+      }
+      if (rec.retargetedElements !== null && !retargetEmpty) {
+        writeStrList(w, rec.retargetedElements);
       }
     }
     const stage = `${cachePath}.${process.pid}.tmp`;

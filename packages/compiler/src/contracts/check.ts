@@ -83,7 +83,7 @@ import {
   type DynamicStoreWrite,
 } from "../ir/int32-slots.js";
 import { functionDigestCached } from "../ir/codec.js";
-import { elementFactCacheKey } from "../ir/int32-range-cache.js";
+import { elementFactCacheKey, provenBytesFactsDigest } from "../ir/int32-range-cache.js";
 import { provenCharCodeReads } from "../ir/string-index-bounds.js";
 import {
   computeMayThrow,
@@ -123,6 +123,21 @@ export interface ProofCheckOptions {
   requireProofs?: boolean;
   /** Optional emit-cache directory so `checkNoThrow` reuses `may-throw-v2.bin`. */
   emitCacheDir?: string;
+}
+
+const RESIDENT_CONTRACT_CACHE_MAX_DIRS = 8;
+const residentContractCacheByDir = new Map<string, Int32ContractCache>();
+
+function getResidentContractCache(cacheDir: string): Int32ContractCache {
+  const existing = residentContractCacheByDir.get(cacheDir);
+  if (existing !== undefined) return existing;
+  const created = new Int32ContractCache(cacheDir);
+  if (residentContractCacheByDir.size >= RESIDENT_CONTRACT_CACHE_MAX_DIRS) {
+    const oldest = residentContractCacheByDir.keys().next();
+    if (!oldest.done) residentContractCacheByDir.delete(oldest.value);
+  }
+  residentContractCacheByDir.set(cacheDir, created);
+  return created;
 }
 
 /** The largest array index: 2^32 - 2 (ECMA-262 array index). */
@@ -2693,8 +2708,10 @@ class Int32Contracts {
     }[] = [];
     const contractCache =
       c.cacheDir !== undefined && c.cacheDir !== ""
-        ? new Int32ContractCache(c.cacheDir)
+        ? getResidentContractCache(c.cacheDir)
         : null;
+    const verifyContractCache =
+      contractCache !== null && (contractCache.verify || process.env["SCRIPTC_EMIT_VERIFY"] === "1");
     let unionsById: Map<string, readonly IrType[]> | null = null;
     const getUnionArms = (unionId: string): readonly IrType[] | undefined => {
       if (unionsById === null) {
@@ -2720,9 +2737,14 @@ class Int32Contracts {
         }
       }
     };
-    const computeContextDigest = (fn: IrFunction, refs: Int32ContractRefs): string => {
+    const computeContextDigest = (
+      fn: IrFunction,
+      refs: Int32ContractRefs,
+      provenDigest: string,
+    ): string => {
       const w = contractCache!.hashWriter;
       w.reset();
+      w.str(provenDigest);
       const initBindings = bindingsFor(fn);
       w.u32(initBindings.length);
       for (let i = 0; i < initBindings.length; i++) {
@@ -2847,21 +2869,33 @@ class Int32Contracts {
         const intactUnexposed = this.exposed.intactUnexposedRoots;
         const filterGuards =
           !filterBranches && intactUnexposed !== undefined && intactUnexposed.size > 0;
+        const numeric = withInitializerBindings(fn, bindingsFor(fn));
+        const fnFacts = c.factsIndex?.functionFor(fn) ?? null;
+        const provenGets =
+          c.factsIndex !== null
+            ? c.factsIndex.provenBytesGetsFor(
+                numeric,
+                (c.mod.workerThreads ?? c.mod.workers === true) !== true &&
+                  fnFacts?.checkFree === true,
+                undefined,
+                fnFacts,
+              )
+            : {};
+        const provenDigest = provenBytesFactsDigest(numeric, provenGets);
         const cacheEligible =
           contractCache !== null &&
           !elementFunctions.has(fn.name) &&
           !dynamicWritesByFn.has(fn.name) &&
-          !filterBranches &&
-          (c.factsIndex === null || c.factsIndex.functionFor(fn) === null);
+          !filterBranches;
         let ownDigest: string | null = null;
         let verifyHit = false;
         if (cacheEligible) {
           ownDigest = functionDigestCached(fn);
           const cached = contractCache.get(ownDigest);
           if (cached !== null) {
-            const ctxDigest = computeContextDigest(fn, cached.refs);
+            const ctxDigest = computeContextDigest(fn, cached.refs, provenDigest);
             if (ctxDigest === cached.contextDigest) {
-              if (!contractCache.verify) continue;
+              if (!verifyContractCache) continue;
               verifyHit = true;
             }
           }
@@ -2882,7 +2916,6 @@ class Int32Contracts {
           }
           return fnLocalIds.has(id);
         };
-        const numeric = withInitializerBindings(fn, bindingsFor(fn));
         // A `charCodeAt` whose index is proven inside the string reads a code unit, not NaN (string-index-bounds.ts).
         const reads = c.nodes.lacksKinds(fn, strIntrinsicScan)
           ? emptyCharCodeReads
@@ -2915,17 +2948,6 @@ class Int32Contracts {
               },
             }
           : baseFacts;
-        const fnFacts = c.factsIndex?.functionFor(fn) ?? null;
-        const provenGets =
-          c.factsIndex !== null
-            ? c.factsIndex.provenBytesGetsFor(
-                numeric,
-                (c.mod.workerThreads ?? c.mod.workers === true) !== true &&
-                  fnFacts?.checkFree === true,
-                undefined,
-                fnFacts,
-              )
-            : {};
         const mergedExprRanges =
           reads.size === 0
             ? provenGets.exprRanges
@@ -3200,7 +3222,7 @@ class Int32Contracts {
           };
           contractCache!.set(ownDigest, {
             refs,
-            contextDigest: computeContextDigest(fn, refs),
+            contextDigest: computeContextDigest(fn, refs, provenDigest),
           });
         }
       }

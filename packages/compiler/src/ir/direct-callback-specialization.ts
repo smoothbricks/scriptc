@@ -1,5 +1,6 @@
 import { writtenLocals } from "./callback-specialization.js";
 import { extendContractsForClones } from "./clone-contracts.js";
+import { functionDigestCached } from "./codec.js";
 import {
   CLASS_NORMALIZER,
   ERROR_READER_PROPERTIES,
@@ -281,12 +282,30 @@ function walkBodyWithParent(
  *   runtime box accessors; components shared with an escaping closure keep
  *   their existing `%ScrBox` (`byRef: "box"`) while still eliminating the
  *   callback closure allocation and indirect call. */
+export interface DirectCallbackLocalFactsCache extends ReceiverReadLocalFactsCache {
+  getRewriteMask?(digest: string): { readonly known: number; readonly changed: number } | null;
+  setRewriteMaskBit?(digest: string, bit: number, changed: boolean): void;
+}
+
+const REWRITE_BIT_DIRECT_CB_CAND = 65536;
+const REWRITE_BIT_HAS_CLOSURE = 524288;
+const REWRITE_BIT_HAS_CALL_VALUE = 1048576;
+
+function callHasFuncArg(expr: IrExpr): boolean {
+  if (expr.kind !== "call") return false;
+  for (let i = 0; i < expr.args.length; i++) {
+    const arg = expr.args[i];
+    if (arg !== undefined && (arg.type.kind === "func" || arg.kind === "closure")) return true;
+  }
+  return false;
+}
+
 export function specializeDirectCallbacks(
   mod: IrModule,
   symbolName: (name: string) => string = (name) => name,
   index?: IrNodeIndex,
   sharedReceiverReaders?: AmbientReceiverReaders,
-  localFactsCache?: ReceiverReadLocalFactsCache,
+  localFactsCache?: DirectCallbackLocalFactsCache,
 ): IrModule {
   const callValueScan = index?.scan(CALL_VALUE_KINDS);
   if (callValueScan !== undefined) {
@@ -1502,10 +1521,54 @@ export function specializeDirectCallbacks(
   const modifiedFns = new Set<string>();
   let anyChanged = false;
 
+  const getRewriteMask = localFactsCache?.getRewriteMask;
+  const setRewriteMaskBit = localFactsCache?.setRewriteMaskBit;
   const functionsOut: IrFunction[] = mod.functions.map((fn) => {
     if (!hasCalls.has(fn.name) && !hasCallValues.has(fn.name)) return fn;
+    const fnHasCv = hasCallValues.has(fn.name);
     if (
-      !hasCallValues.has(fn.name) &&
+      localFactsCache !== undefined &&
+      getRewriteMask !== undefined &&
+      setRewriteMaskBit !== undefined
+    ) {
+      const digest = functionDigestCached(fn);
+      const mask = getRewriteMask.call(localFactsCache, digest);
+      if (
+        !localFactsCache.verify &&
+        mask !== null &&
+        (mask.known & REWRITE_BIT_DIRECT_CB_CAND) !== 0 &&
+        (mask.changed & REWRITE_BIT_DIRECT_CB_CAND) === 0
+      ) {
+        return fn;
+      }
+      const hasCand =
+        fnHasCv ||
+        !lacksExprMatch(fn, callScan, callHasFuncArg);
+      if (
+        localFactsCache.verify &&
+        mask !== null &&
+        (mask.known & REWRITE_BIT_DIRECT_CB_CAND) !== 0 &&
+        (mask.changed & REWRITE_BIT_DIRECT_CB_CAND) === 0 &&
+        hasCand
+      ) {
+        throw new Error(
+          `emit-local-facts rewriteEligibilityMask verify mismatch (bit=${REWRITE_BIT_DIRECT_CB_CAND}) in ${fn.name}`,
+        );
+      }
+      setRewriteMaskBit.call(localFactsCache, digest, REWRITE_BIT_DIRECT_CB_CAND, hasCand);
+      setRewriteMaskBit.call(localFactsCache, digest, REWRITE_BIT_HAS_CALL_VALUE, fnHasCv);
+      if (index !== undefined && closureClassRefScan !== undefined) {
+        setRewriteMaskBit.call(
+          localFactsCache,
+          digest,
+          REWRITE_BIT_HAS_CLOSURE,
+          !index.lacksKinds(fn, closureClassRefScan),
+        );
+      }
+      if (!hasCand) return fn;
+    }
+    if (
+      !fnHasCv &&
       (candidates.size === 0 ||
         lacksExprMatch(fn, callScan, (e) => e.kind === "call" && candidates.has(e.callee)))
     )

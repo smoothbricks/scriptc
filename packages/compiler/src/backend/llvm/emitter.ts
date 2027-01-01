@@ -108,11 +108,13 @@ import { specializeCallbackCalls } from "../../ir/callback-specialization.js";
 import { specializeDirectCallbacks } from "../../ir/direct-callback-specialization.js";
 import {
   type ChunkResult,
+  type DecodedChunk,
   EmitJournal,
   registerContentReplay,
   registerReplay,
   renameChunk,
   replayChunkBytes,
+  replayDecodedChunk,
   replayJournal,
 } from "./emit-journal.js";
 import type { DebugRequest } from "./debug-info.js";
@@ -240,7 +242,7 @@ import {
   findBytesHeaderMutators,
 } from "../../ir/bytes-header-mutators.js";
 import { VirtualTargets } from "../../ir/virtual-targets.js";
-import { clearMayThrowMemoryCache, computeMayThrow } from "../may-throw.js";
+import { computeMayThrow } from "../may-throw.js";
 import { deferClosedInitializers, initializerTrace } from "../lazy-initializers.js";
 import { dropUnusedModuleInitializers } from "../unused-module-inits.js";
 import {
@@ -1092,6 +1094,298 @@ export function lowRegionTarget(platform: string, sanitize: boolean): boolean {
   return (platform === "linux" || platform === "darwin") && !sanitize;
 }
 
+const VERSION_LOOP_KINDS: readonly IrNodeKind[] = ["for", "while", "doWhile"];
+const REWRITE_BIT_VERSION_PARAMS_CAND = 262144;
+const ARRAY_RETYPE_KINDS_EMITTER: readonly IrNodeKind[] = ["arrayRetype"];
+
+/** Bounded resident cache of `findWalkBorrows` results keyed by
+ * `(fnDigest, preserving)` with exact per-function host-predicate checks so
+ * unchanged functions skip `findWalkBorrows` in O(1) across builds. Holds only
+ * plain strings/booleans (zero AST/IR references) and is NOT cleared by
+ * `clearBackendWeakMaps()`. */
+const RESIDENT_WALK_BORROWS_MAX = 65536;
+interface ResidentWalkBorrowEntry {
+  readonly walks: readonly string[];
+  readonly unions: readonly { readonly id: string; readonly plain: boolean }[];
+  readonly fieldGets: readonly {
+    readonly className: string;
+    readonly field: string;
+    readonly ok: boolean;
+  }[];
+  readonly recordGets: readonly {
+    readonly shapeId: string;
+    readonly field: string;
+    readonly ok: boolean;
+  }[];
+}
+const residentWalkBorrowsCache = new Map<string, ResidentWalkBorrowEntry>();
+
+/** Cached per-function `findRetargetedElements` backed by `EmitLocalFactsCache`
+ * so warm builds skip scanning 22K functions for `arrayRetype` nodes. */
+function computeRetargetedElements(
+  mod: IrModule,
+  nodes: IrNodeIndex,
+  localFactsCache?: EmitLocalFactsCache,
+): ReadonlyMap<string, readonly RetargetedView[]> {
+  if (localFactsCache === undefined) return findRetargetedElements(mod, nodes);
+  const views = new Map<string, RetargetedView[]>();
+  const addView = (key: string, unionId: string, tag: number): void => {
+    const list = views.get(key);
+    if (list === undefined) {
+      views.set(key, [{ unionId, tag }]);
+      return;
+    }
+    for (let i = 0; i < list.length; i++) {
+      const seen = list[i];
+      if (seen !== undefined && seen.unionId === unionId && seen.tag === tag) return;
+    }
+    list.push({ unionId, tag });
+  };
+  let scan: ReturnType<IrNodeIndex["scan"]> | undefined;
+  for (let i = 0; i < mod.functions.length; i++) {
+    const fn = mod.functions[i];
+    if (fn === undefined) continue;
+    const digest = functionDigestCached(fn);
+    const cached = localFactsCache.getRetargetedElements(digest);
+    if (cached !== null && !localFactsCache.verify) {
+      for (let j = 0; j < cached.length; j++) {
+        const entry = cached[j];
+        if (entry === undefined) continue;
+        const cut1 = entry.indexOf("\0");
+        const cut2 = entry.indexOf("\0", cut1 + 1);
+        if (cut1 >= 0 && cut2 > cut1) {
+          addView(entry.slice(0, cut1), entry.slice(cut1 + 1, cut2), Number(entry.slice(cut2 + 1)));
+        }
+      }
+      continue;
+    }
+    scan ??= nodes.scan(ARRAY_RETYPE_KINDS_EMITTER);
+    const localEntries: string[] = [];
+    const seenLocal = new Set<string>();
+    if (!nodes.lacksKinds(fn, scan)) {
+      eachNodeOfKinds(fn, scan, (e) => {
+        if (
+          e.kind === "arrayRetype" &&
+          e.value.type.kind === "array" &&
+          e.value.type.elem.kind !== "dyn"
+        ) {
+          const key = typeKey(e.value.type.elem);
+          const encoded = `${key}\0${e.unionId}\0${e.tag}`;
+          if (!seenLocal.has(encoded)) {
+            seenLocal.add(encoded);
+            localEntries.push(encoded);
+          }
+          addView(key, e.unionId, e.tag);
+        }
+      });
+    }
+    if (localFactsCache.verify && cached !== null) {
+      const match =
+        cached.length === localEntries.length &&
+        cached.every((entry, idx) => entry === localEntries[idx]);
+      if (!match) {
+        throw new InternalCompilerError(
+          `emit-local-facts retargetedElements verify mismatch in ${fn.name}`,
+        );
+      }
+    }
+    localFactsCache.setRetargetedElements(digest, localEntries);
+  }
+  return views;
+}
+
+/** Filters `findUInt64Globals` to only functions whose cached `globalFieldRefs`
+ * write an immutable bigint candidate global (or lack cached facts). */
+function computeUInt64Globals(
+  mod: IrModule,
+  nodes: IrNodeIndex,
+  localFactsCache?: EmitLocalFactsCache,
+): Map<string, bigint | null> {
+  const uint64Locals = mod.contracts?.uint64Locals;
+  if (uint64Locals === undefined || uint64Locals.length === 0) return new Map();
+  if (localFactsCache === undefined || localFactsCache.verify) {
+    return findUInt64Globals(mod, nodes);
+  }
+  const declared = new Set<string>();
+  for (let i = 0; i < uint64Locals.length; i++) {
+    const key = uint64Locals[i];
+    if (key !== undefined && key.startsWith("\0")) declared.add(key.slice(1));
+  }
+  if (declared.size === 0) return new Map();
+  const immutableBigInts = new Set<string>();
+  let hasDeclared = false;
+  const globals = mod.globals ?? [];
+  for (let i = 0; i < globals.length; i++) {
+    const g = globals[i];
+    if (
+      g !== undefined &&
+      !g.mutable &&
+      g.tdz !== true &&
+      g.initFlag === undefined &&
+      g.type.kind === "bigint"
+    ) {
+      immutableBigInts.add(g.id);
+      if (declared.has(g.id)) hasDeclared = true;
+    }
+  }
+  if (!hasDeclared) return new Map();
+  const writers: IrFunction[] = [];
+  for (let i = 0; i < mod.functions.length; i++) {
+    const fn = mod.functions[i];
+    if (fn === undefined) continue;
+    const fact = localFactsCache.getGlobalFieldRefs(functionDigestCached(fn));
+    if (fact === null) {
+      writers.push(fn);
+      continue;
+    }
+    const wg = fact.writtenGlobals;
+    for (let j = 0; j < wg.length; j++) {
+      const gid = wg[j];
+      if (gid !== undefined && immutableBigInts.has(gid)) {
+        writers.push(fn);
+        break;
+      }
+    }
+  }
+  if (writers.length === mod.functions.length) return findUInt64Globals(mod, nodes);
+  return findUInt64Globals({ ...mod, functions: writers }, nodes);
+}
+
+/** Fast conservative pre-check for `dropUnusedModuleInitializers` using
+ * `localFactsCache` (`globalFieldRefs` + `staticRefs`): when every `%init.*`
+ * candidate module is already proven referenced by a non-candidate function
+ * (or transitively from live modules), returns `mod` unchanged in O(F) without
+ * running the full `REFERRER_KINDS` scan across 22K functions. Falls through
+ * to `dropUnusedModuleInitializers` whenever any candidate is not proven live
+ * or `localFactsCache.verify` is enabled. */
+function dropUnusedModuleInitializersCached(
+  mod: IrModule,
+  nodes: IrNodeIndex,
+  localFactsCache?: EmitLocalFactsCache,
+): IrModule {
+  if (mod.lib !== undefined || mod.workers === true || mod.functions.length === 0) return mod;
+  if (localFactsCache === undefined) return dropUnusedModuleInitializers(mod, nodes);
+  let entryFile: string | undefined;
+  const candidateFiles = new Set<string>();
+  const nonRuntimeClassFiles = new Set<string>();
+  const classes = mod.classes ?? [];
+  for (let i = 0; i < classes.length; i++) {
+    const cls = classes[i];
+    if (cls !== undefined && cls.runtime !== true && cls.loc?.file !== undefined) {
+      nonRuntimeClassFiles.add(cls.loc.file);
+    }
+  }
+  for (let i = 0; i < mod.functions.length; i++) {
+    const fn = mod.functions[i];
+    if (fn !== undefined && fn.name === mod.entry) {
+      entryFile = fn.loc.file;
+      break;
+    }
+  }
+  for (let i = 0; i < mod.functions.length; i++) {
+    const fn = mod.functions[i];
+    if (fn === undefined) continue;
+    if (
+      fn.name.startsWith("%init.") &&
+      fn.loc.file !== entryFile &&
+      !nonRuntimeClassFiles.has(fn.loc.file)
+    ) {
+      candidateFiles.add(fn.loc.file);
+    }
+  }
+  if (candidateFiles.size === 0) return mod;
+
+  // Map every function & global belonging to a candidate file back to its file.
+  const fnOwnerFile = new Map<string, string>();
+  const globalOwnerFile = new Map<string, string>();
+  for (let i = 0; i < mod.functions.length; i++) {
+    const fn = mod.functions[i];
+    if (fn === undefined || fn.name.startsWith("%init.")) continue;
+    if (candidateFiles.has(fn.loc.file)) fnOwnerFile.set(fn.name, fn.loc.file);
+  }
+  const globals = mod.globals ?? [];
+  for (let i = 0; i < globals.length; i++) {
+    const g = globals[i];
+    const file = g?.source?.loc.file;
+    if (g !== undefined && file !== undefined && candidateFiles.has(file)) {
+      globalOwnerFile.set(g.id, file);
+    }
+  }
+  const fnsByCandidateFile = new Map<string, IrFunction[]>();
+  const nonCandidateFns: IrFunction[] = [];
+  for (let i = 0; i < mod.functions.length; i++) {
+    const fn = mod.functions[i];
+    if (fn === undefined) continue;
+    if (candidateFiles.has(fn.loc.file)) {
+      let list = fnsByCandidateFile.get(fn.loc.file);
+      if (list === undefined) {
+        list = [];
+        fnsByCandidateFile.set(fn.loc.file, list);
+      }
+      list.push(fn);
+    } else {
+      nonCandidateFns.push(fn);
+    }
+  }
+
+  // BFS from non-candidate functions using cached `globalFieldRefs` + `staticRefs`.
+  const liveFiles = new Set<string>();
+  const queue: IrFunction[] = nonCandidateFns.slice();
+  const markFileLive = (file: string | undefined, fromFile: string): void => {
+    if (file === undefined || file === fromFile || liveFiles.has(file)) return;
+    liveFiles.add(file);
+    const list = fnsByCandidateFile.get(file);
+    if (list !== undefined) {
+      for (let i = 0; i < list.length; i++) {
+        const f = list[i];
+        if (f !== undefined) queue.push(f);
+      }
+    }
+  };
+  let allFactsPresent = true;
+  for (let q = 0; q < queue.length && liveFiles.size < candidateFiles.size; q++) {
+    const fn = queue[q];
+    if (fn === undefined) continue;
+    const digest = functionDigestCached(fn);
+    const gfr = localFactsCache.getGlobalFieldRefs(digest);
+    const sr = localFactsCache.getStaticRefs(digest);
+    if (gfr === null && sr === null) {
+      allFactsPresent = false;
+      continue;
+    }
+    const fromFile = fn.loc.file;
+    if (gfr !== null) {
+      for (let i = 0; i < gfr.readGlobals.length; i++) {
+        const gid = gfr.readGlobals[i];
+        if (gid !== undefined) markFileLive(globalOwnerFile.get(gid), fromFile);
+      }
+      for (let i = 0; i < gfr.writtenGlobals.length; i++) {
+        const gid = gfr.writtenGlobals[i];
+        if (gid !== undefined) markFileLive(globalOwnerFile.get(gid), fromFile);
+      }
+    }
+    if (sr !== null) {
+      for (let i = 0; i < sr.callees.length; i++) {
+        const callee = sr.callees[i];
+        if (callee !== undefined) markFileLive(fnOwnerFile.get(callee), fromFile);
+      }
+    }
+  }
+
+  const allProvenUsed = liveFiles.size === candidateFiles.size;
+  if (allProvenUsed && !localFactsCache.verify) {
+    return mod;
+  }
+  const actual = dropUnusedModuleInitializers(mod, nodes);
+  if (allProvenUsed && localFactsCache.verify && actual !== mod) {
+    throw new InternalCompilerError(
+      "emit-local-facts dropUnusedModuleInitializersCached verify mismatch: fast skip predicted no drops",
+    );
+  }
+  void allFactsPresent;
+  return actual;
+}
+
 /** Function versions on loop-bounding number parameters
  * (ir/parameter-versions.ts). Library builds have no int32 entries, and a
  * module that observes call stacks could see the version's frame. */
@@ -1101,6 +1395,65 @@ function versionParameters(
   localFactsCache?: EmitLocalFactsCache,
 ): IrModule {
   if (mod.lib !== undefined || observesStacks(mod, nodes, localFactsCache)) return mod;
+  if (localFactsCache !== undefined) {
+    let loopScan: ReturnType<IrNodeIndex["scan"]> | undefined;
+    let anyCandidate = false;
+    for (let i = 0; i < mod.functions.length; i++) {
+      const fn = mod.functions[i];
+      if (fn === undefined) continue;
+      if (
+        fn.async ||
+        fn.generator !== undefined ||
+        fn.captures !== undefined ||
+        (fn.classCaptures !== undefined && fn.classCaptures.length > 0)
+      ) {
+        continue;
+      }
+      const digest = functionDigestCached(fn);
+      const mask = localFactsCache.getRewriteMask(digest);
+      if (
+        !localFactsCache.verify &&
+        mask !== null &&
+        (mask.known & REWRITE_BIT_VERSION_PARAMS_CAND) !== 0
+      ) {
+        if ((mask.changed & REWRITE_BIT_VERSION_PARAMS_CAND) !== 0) {
+          anyCandidate = true;
+          break;
+        }
+        continue;
+      }
+      let hasF64Param = false;
+      for (let p = 0; p < fn.params.length; p++) {
+        const param = fn.params[p];
+        if (param !== undefined && param.type.kind === "f64") {
+          hasF64Param = true;
+          break;
+        }
+      }
+      let isCand = false;
+      if (hasF64Param && (nodes.nodeCount(fn) ?? 0) <= 2048) {
+        loopScan ??= nodes.scan(VERSION_LOOP_KINDS);
+        isCand = !nodes.lacksKinds(fn, loopScan);
+      }
+      if (
+        localFactsCache.verify &&
+        mask !== null &&
+        (mask.known & REWRITE_BIT_VERSION_PARAMS_CAND) !== 0 &&
+        (mask.changed & REWRITE_BIT_VERSION_PARAMS_CAND) === 0 &&
+        isCand
+      ) {
+        throw new InternalCompilerError(
+          `emit-local-facts rewriteEligibilityMask verify mismatch (bit=${REWRITE_BIT_VERSION_PARAMS_CAND}) in ${fn.name}`,
+        );
+      }
+      localFactsCache.setRewriteMaskBit(digest, REWRITE_BIT_VERSION_PARAMS_CAND, isCand);
+      if (isCand) {
+        anyCandidate = true;
+        if (!localFactsCache.verify) break;
+      }
+    }
+    if (!anyCandidate) return mod;
+  }
   return versionLoopBoundParameters(mod, mangleFunction, nodes);
 }
 
@@ -1358,6 +1711,13 @@ const REWRITE_BIT_ROLL_TABLES = 32;
 const REWRITE_BIT_PAIRED_WHILE_HAS_LOOP = 1024;
 // Bit 2048: field-values (`REWRITE_BIT_HOIST_FINAL_CAND`).
 // Bit 8192: typed-argument-clones (`REWRITE_BIT_TYPED_ARG_CAND`).
+// Bit 16384: constant-length-clones (`REWRITE_BIT_CONST_LEN_CAND`).
+// Bit 32768: numeric-call-specialization (`REWRITE_BIT_NUMERIC_CALL_CAND`).
+// Bit 65536: direct-callback-specialization (`REWRITE_BIT_DIRECT_CB_CAND`).
+// Bit 131072: callback-specialization (`REWRITE_BIT_CB_CALL_CAND`).
+// Bit 262144: version-parameters (`REWRITE_BIT_VERSION_PARAMS_CAND`).
+// Bit 524288: has-closure (`REWRITE_BIT_HAS_CLOSURE`).
+// Bit 1048576: has-call-value (`REWRITE_BIT_HAS_CALL_VALUE`).
 const WHILE_LOOP_KINDS: readonly IrNodeKind[] = ["while"];
 
 /** `input` after the module passes every emission runs. */
@@ -1482,7 +1842,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   // before the initializer passes see it. Library-style kept-export /
   // export-init objects run all module initializers eagerly inside
   // `exportInit` so steady exports never pay lazy-init guards.
-  const prunedMod = dropUnusedModuleInitializers(folded, foldedNodes);
+  const prunedMod = dropUnusedModuleInitializersCached(folded, foldedNodes, localFactsCache);
   const prunedNodes = foldedNodes.updateFor(prunedMod);
   const msDropUnusedInit = markRw();
   const mod =
@@ -1621,9 +1981,9 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
     for (let p = 0; p < nPasses; p++) {
       const { bit, pass } = passes[p]!;
       const curFns = cur.functions;
-      let eligible = eligibleByPass[p]!;
-      let eligibleIdx = eligibleIdxByPass[p]!;
-      let digests = digestsByPass[p]!;
+      const eligible = eligibleByPass[p]!;
+      const eligibleIdx = eligibleIdxByPass[p]!;
+      const digests = digestsByPass[p]!;
       if (mutatedIndices !== null) {
         const idxSet = new Set<number>(eligibleIdx);
         for (const mi of mutatedIndices) {
@@ -1775,7 +2135,25 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
     curNodes,
     localFactsCache,
   );
-  run(copyStableCaptures(cur, curNodes, sharedReceiverReaders, localFactsCache));
+  let hasAnyCapturesOrBoxed = false;
+  for (let i = 0; i < cur.functions.length; i++) {
+    const fn = cur.functions[i];
+    if (fn === undefined) continue;
+    if (fn.captures !== undefined) {
+      hasAnyCapturesOrBoxed = true;
+      break;
+    }
+    for (let li = 0; li < fn.locals.length; li++) {
+      if (fn.locals[li]?.boxed === true) {
+        hasAnyCapturesOrBoxed = true;
+        break;
+      }
+    }
+    if (hasAnyCapturesOrBoxed) break;
+  }
+  if (hasAnyCapturesOrBoxed) {
+    run(copyStableCaptures(cur, curNodes, sharedReceiverReaders, localFactsCache));
+  }
   const msStableCaptures = markRw();
   if (freezeChanged) run(foldConstantGlobals(cur, curNodes, localFactsCache));
   run(dropUnusedConstantGlobals(cur, curNodes, localFactsCache));
@@ -1796,8 +2174,8 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   ]);
   const msLoopJams = markRw();
   run(specializeTypedArguments(cur, mangleFunction, curNodes, localFactsCache));
-  run(specializeConstantArrayLengths(cur, mangleFunction, curNodes));
-  run(specializeNumericCalls(cur, mangleFunction, curNodes));
+  run(specializeConstantArrayLengths(cur, mangleFunction, curNodes, localFactsCache));
+  run(specializeNumericCalls(cur, mangleFunction, curNodes, localFactsCache));
   run(
     specializeDirectCallbacks(
       cur,
@@ -1807,7 +2185,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
       localFactsCache,
     ),
   );
-  run(specializeCallbackCalls(cur, mangleFunction, curNodes));
+  run(specializeCallbackCalls(cur, mangleFunction, curNodes, localFactsCache));
   const msSpecialize = markRw();
   run(scalarizeNumericRecords(cur, curNodes));
   run(scalarizeLiteralResults(cur, curNodes));
@@ -2125,7 +2503,9 @@ function emitModuleText(input: IrModule, options: LlvmTargetOptions): TextPart[]
 
 /** Releases all backend & IR WeakMap/WeakSet caches so GC can reclaim dead
  * `IrModule` / `IrFunction` / `TextPart[]` / `Int32Slots` graphs across embed
- * sessions. */
+ * sessions. Resident digest-keyed POD caches (`EmitLocalFactsCache`,
+ * `sharedMayThrowCache`, `Int32RangeTransferCache`, super-run cache) hold zero
+ * AST/IR references and remain resident across builds. */
 export function clearBackendWeakMaps(): void {
   clearCodecWeakMaps();
   clearEmitCacheWeakMaps();
@@ -2134,7 +2514,6 @@ export function clearBackendWeakMaps(): void {
   clearUnshareWeakSets();
   clearBytesHeaderMutatorWeakMaps();
   clearInt32SlotsWeakMaps();
-  clearMayThrowMemoryCache();
 }
 
 /** How many of the functions a retry moves to the pending flag its timing
@@ -2201,14 +2580,33 @@ export function emitLlvmModule(input: IrModule, options: LlvmTargetOptions = {})
   return text;
 }
 
+/** emitLlvmModule's text as zero-decode `TextPart`s (`string | Uint8Array`)
+ * separated by `"\n"` parts, preserving raw UTF-8 `Uint8Array` slices
+ * end-to-end without UTF-16 decoding. */
+export function emitLlvmModuleTextParts(
+  input: IrModule,
+  options: LlvmTargetOptions = {},
+): readonly TextPart[] {
+  const parts = emitModuleText(input, options);
+  const hasRuntime = moduleDeclaresRuntimeSymbol(parts);
+  const out: TextPart[] = [];
+  for (let index = 0; index < parts.length; index++) {
+    if (index > 0) out.push("\n");
+    const part = parts[index];
+    if (part !== undefined) out.push(part);
+  }
+  if (hasRuntime !== undefined) recordModuleDeclaresRuntimeSymbol(out, hasRuntime);
+  return out;
+}
+
 /** emitLlvmModule's text as parts that concatenate to it, without the copy
  * that joining them makes: a large program's text is 150 MB. */
 export function emitLlvmModuleParts(input: IrModule, options: LlvmTargetOptions = {}): string[] {
-  const parts = emitModuleText(input, options);
+  const parts = emitLlvmModuleTextParts(input, options);
   const out: string[] = [];
   for (let index = 0; index < parts.length; index++) {
-    if (index > 0) out.push("\n");
-    out.push(textOfPart(parts[index]!));
+    const part = parts[index];
+    if (part !== undefined) out.push(textOfPart(part));
   }
   releaseTextParts(parts);
   return out;
@@ -4727,7 +5125,7 @@ export class LlEmitter {
       !dynamicStores.all &&
       dynamicStores.names.size === 0;
     this.foreignElementKeys = new Set(mod.foreignElementKeys ?? []);
-    this.retargetedElements = findRetargetedElements(mod, this.nodeIndex);
+    this.retargetedElements = computeRetargetedElements(mod, this.nodeIndex, localFactsCache);
     const int32AbisMap =
       this.debug === null
         ? findInt32Abis(mod, this.int32Slots, this.nodeIndex)
@@ -4736,7 +5134,7 @@ export class LlEmitter {
     this.immortalGlobals = new Set(mod.contracts?.immortalGlobals ?? []);
     this.uint64Globals =
       this.debug === null
-        ? findUInt64Globals(mod, this.nodeIndex)
+        ? computeUInt64Globals(mod, this.nodeIndex, localFactsCache)
         : new Map<string, bigint | null>();
     this.programLifetime = new Set(mod.contracts?.programLifetime ?? []);
     this.finalFields = analyzeFinalFields(
@@ -5085,7 +5483,154 @@ export class LlEmitter {
           }
         }
         if (walkSkip) continue;
-        const walks = findWalkBorrows(fn, preserving ? host : this.unwrittenWalkHost(fn, host));
+        const walkDigest = fnDigest ?? functionDigestCached(fn);
+        const walkCacheKey = `${walkDigest}\0${preserving ? "1" : "0"}`;
+        const cachedWalk = residentWalkBorrowsCache.get(walkCacheKey);
+        let walks: ReadonlySet<string> | null = null;
+        if (cachedWalk !== undefined) {
+          let valid = true;
+          for (let ui = 0; ui < cachedWalk.unions.length; ui++) {
+            const u = cachedWalk.unions[ui];
+            if (u === undefined) continue;
+            if (this.plainReference({ kind: "union", unionId: u.id }) !== u.plain) {
+              valid = false;
+              break;
+            }
+          }
+          if (valid) {
+            for (let fi = 0; fi < cachedWalk.fieldGets.length; fi++) {
+              const fg = cachedWalk.fieldGets[fi];
+              if (fg === undefined) continue;
+              const ok =
+                this.nullableFields.get(fg.className, fg.field) === null &&
+                this.inlineArrays.classes.get(fg.className)?.field !== fg.field;
+              if (ok !== fg.ok) {
+                valid = false;
+                break;
+              }
+            }
+          }
+          if (valid) {
+            for (let ri = 0; ri < cachedWalk.recordGets.length; ri++) {
+              const rg = cachedWalk.recordGets[ri];
+              if (rg === undefined) continue;
+              const ok = !this.partialFieldUnwritten(rg.shapeId, rg.field);
+              if (ok !== rg.ok) {
+                valid = false;
+                break;
+              }
+            }
+          }
+          if (valid) {
+            const hitSet = new Set<string>(cachedWalk.walks);
+            if (localFactsCache?.verify === true) {
+              const freshWalks = findWalkBorrows(
+                fn,
+                preserving ? host : this.unwrittenWalkHost(fn, host),
+              );
+              const eq =
+                freshWalks.size === hitSet.size && [...freshWalks].every((id) => hitSet.has(id));
+              if (!eq) {
+                throw new InternalCompilerError(
+                  `resident walkBorrows cache verify mismatch in ${fn.name}`,
+                );
+              }
+            }
+            walks = hitSet;
+          }
+        }
+        if (walks === null) {
+          let cacheableWalk = true;
+          const seenUnions = new Map<string, boolean>();
+          const seenFieldGets = new Map<string, { className: string; field: string; ok: boolean }>();
+          const seenRecordGets = new Map<string, { shapeId: string; field: string; ok: boolean }>();
+          const baseHost: WalkBorrowHost = preserving ? host : this.unwrittenWalkHost(fn, host);
+          const baseUnwritten = baseHost.unwritten;
+          const trackedHost: WalkBorrowHost = {
+            pointerLocal: (local) => {
+              const ok = baseHost.pointerLocal(local);
+              if (local.type.kind === "union") seenUnions.set(local.type.unionId, ok);
+              return ok;
+            },
+            borrowsWithoutOwning: (e) => {
+              const ok = baseHost.borrowsWithoutOwning(e);
+              if (e.kind === "fieldGet") {
+                if (e.type.kind === "union") {
+                  seenUnions.set(e.type.unionId, this.plainReference(e.type));
+                }
+                if (
+                  isRefCounted(e.type) &&
+                  !this.isStackUnionSource(e) &&
+                  !matchMapRead(e, this.boxedUnionsById)
+                ) {
+                  seenFieldGets.set(`${e.className}\0${e.field}`, {
+                    className: e.className,
+                    field: e.field,
+                    ok,
+                  });
+                } else {
+                  cacheableWalk = false;
+                }
+              } else if (e.kind === "recordGet") {
+                if (
+                  isRefCounted(e.type) &&
+                  !this.isStackUnionSource(e) &&
+                  !matchMapRead(e, this.boxedUnionsById)
+                ) {
+                  seenRecordGets.set(`${e.shapeId}\0${e.field}`, {
+                    shapeId: e.shapeId,
+                    field: e.field,
+                    ok,
+                  });
+                } else {
+                  cacheableWalk = false;
+                }
+              } else if (e.kind !== "upcast" && e.kind !== "downcast") {
+                cacheableWalk = false;
+              }
+              return ok;
+            },
+            nodes: this.nodeIndex,
+            ...(baseUnwritten !== undefined
+              ? {
+                  unwritten: (value, candidates) => {
+                    cacheableWalk = false;
+                    return baseUnwritten(value, candidates);
+                  },
+                }
+              : {}),
+          };
+          walks = findWalkBorrows(fn, trackedHost);
+          if (cacheableWalk) {
+            if (
+              !residentWalkBorrowsCache.has(walkCacheKey) &&
+              residentWalkBorrowsCache.size >= RESIDENT_WALK_BORROWS_MAX
+            ) {
+              const oldest = residentWalkBorrowsCache.keys().next();
+              if (!oldest.done) residentWalkBorrowsCache.delete(oldest.value);
+            }
+            const unionsArr: { readonly id: string; readonly plain: boolean }[] = [];
+            for (const [id, plain] of seenUnions) unionsArr.push({ id, plain });
+            const fgArr: {
+              readonly className: string;
+              readonly field: string;
+              readonly ok: boolean;
+            }[] = [];
+            for (const entry of seenFieldGets.values()) fgArr.push(entry);
+            const rgArr: {
+              readonly shapeId: string;
+              readonly field: string;
+              readonly ok: boolean;
+            }[] = [];
+            for (const entry of seenRecordGets.values()) rgArr.push(entry);
+            residentWalkBorrowsCache.set(walkCacheKey, {
+              walks: walks.size === 0 ? [] : [...walks],
+              unions: unionsArr,
+              fieldGets: fgArr,
+              recordGets: rgArr,
+            });
+          }
+        }
         if (walks.size === 0) continue;
         this.walkBorrowsByFunction.set(fn.name, walks);
         const indexes = new Set<number>();
@@ -11151,6 +11696,13 @@ export class LlEmitter {
    * without decoding or scanning. */
   mergeChunkBytes(bytes: Uint8Array): ((text: string) => string) | null {
     return replayChunkBytes(this, bytes);
+  }
+
+  /** Replays a pre-decoded POD `DecodedChunk` directly into this emitter
+   * without running `IrReader` decoding. Returns `null` when the rename is the
+   * exact identity function. */
+  mergeDecodedChunk(decoded: DecodedChunk): ((text: string) => string) | null {
+    return replayDecodedChunk(this, decoded);
   }
 
   /** Used by `replayChunkBytes` to replay debug metadata requests. */

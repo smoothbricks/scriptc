@@ -3,9 +3,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
 import { F64, STRING, VOID, type IrClassDef, type IrFunction, type IrModule } from "../../ir/ir.js";
-import { clearBackendWeakMaps, emitLlvmModuleParts, LlEmitter } from "./emitter.js";
+import {
+  clearBackendWeakMaps,
+  emitLlvmModuleParts,
+  emitLlvmModuleTextParts,
+  LlEmitter,
+} from "./emitter.js";
 import { emitFunctionsWithCache, type EmitCacheStats } from "./emit-cache.js";
-import { EmitLocalFactsCache } from "./emit-local-facts.js";
+import { clearResidentEmitLocalFacts, EmitLocalFactsCache } from "./emit-local-facts.js";
+import { Int32RangeTransferCache } from "../../ir/int32-range-cache.js";
+import { analyzeInt32Slots } from "../../ir/int32-slots.js";
 import { functionDigestCached, seedFunctionDigest } from "../../ir/codec.js";
 import { renameChunk } from "./emit-journal.js";
 import { textOfPart } from "../../text-parts.js";
@@ -525,9 +532,9 @@ test("SCRIPTC_EMIT_VERIFY=1 passes on multi-file async/generic/class/record prog
     // Persistent analysis caches and stackless coroutine cache were populated.
     expect(readdirSync(cacheDir)).toContain("call-lifetimes-v1.bin");
     expect(readdirSync(cacheDir)).toContain("string-lending-v1.bin");
-    expect(readdirSync(cacheDir)).toContain("may-throw-v3.bin");
-    expect(readdirSync(cacheDir)).toContain("emit-local-facts-v4.bin");
-    expect(readdirSync(cacheDir)).toContain("int32-ranges-v2.bin");
+    expect(readdirSync(cacheDir)).toContain("may-throw-v4.bin");
+    expect(readdirSync(cacheDir)).toContain("emit-local-facts-v5.bin");
+    expect(readdirSync(cacheDir)).toContain("int32-ranges-v3.bin");
     expect(readdirSync(join(cacheDir, "stackless")).length).toBeGreaterThan(0);
 
     // Edit one function in async-work.ts and verify partial hit + byte-identical output
@@ -1001,6 +1008,203 @@ test("large single-file runs sub-chunk at 64 functions, use zero-split mega-runs
     }).join("");
     expect(warmEdited).toBe(emitPlain(edited));
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("emitLlvmModuleTextParts preserves zero-decode Uint8Array parts and matches emitLlvmModuleParts", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-text-parts-"));
+  try {
+    const cacheDir = join(dir, "cache");
+    const file = "/virtual/same-file-mega.ts";
+    const loc = { file, start: 0, end: 10 };
+    const fns: IrFunction[] = [];
+    // 70 same-file functions produce a 64+6 single-span mega-run (`spanCounts = [70]`).
+    for (let i = 0; i < 70; i++) {
+      fns.push({
+        name: `%m.f${i}`,
+        params: [{ localId: "x", name: "x", type: F64 }],
+        returnType: F64,
+        locals: [{ id: "x", name: "x", type: F64, mutable: false }],
+        body: [
+          {
+            kind: "return",
+            value: {
+              kind: "bin",
+              op: "+",
+              left: { kind: "varRef", localId: "x", type: F64, loc },
+              right: { kind: "numLit", value: i, type: F64, loc },
+              type: F64,
+              loc,
+            },
+            loc,
+          },
+        ],
+        loc,
+      });
+    }
+    const entryLoc = { file: "/virtual/entry.ts", start: 0, end: 10 };
+    fns.push(
+      {
+        name: "%entry.helper",
+        params: [{ localId: "y", name: "y", type: F64 }],
+        returnType: F64,
+        locals: [{ id: "y", name: "y", type: F64, mutable: false }],
+        body: [
+          {
+            kind: "return",
+            value: {
+              kind: "call",
+              callee: "%m.f0",
+              args: [{ kind: "varRef", localId: "y", type: F64, loc: entryLoc }],
+              type: F64,
+              loc: entryLoc,
+            },
+            loc: entryLoc,
+          },
+        ],
+        loc: entryLoc,
+      },
+      {
+        name: "%main",
+        params: [],
+        returnType: VOID,
+        locals: [],
+        body: [
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "call",
+              callee: "%entry.helper",
+              args: [{ kind: "numLit", value: 1, type: F64, loc: entryLoc }],
+              type: F64,
+              loc: entryLoc,
+            },
+            loc: entryLoc,
+          },
+        ],
+        loc: entryLoc,
+      },
+    );
+    const mod: IrModule = {
+      irVersion: 17,
+      sourceFile: "/virtual/entry.ts",
+      entry: "%main",
+      functions: fns,
+    };
+    const uncached = emitLlvmModuleParts(mod, { noBodyFold: true }).join("");
+    const coldParts = emitLlvmModuleParts(mod, {
+      noBodyFold: true,
+      emitCacheDir: cacheDir,
+      emitCacheCompilerDigest: "text-parts-v1",
+    });
+    expect(coldParts.join("")).toBe(uncached);
+    const warmTextParts = emitLlvmModuleTextParts(mod, {
+      noBodyFold: true,
+      emitCacheDir: cacheDir,
+      emitCacheCompilerDigest: "text-parts-v1",
+    });
+    expect(warmTextParts.some((p) => p instanceof Uint8Array)).toBe(true);
+    expect(warmTextParts.map(textOfPart).join("")).toBe(uncached);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resident EmitLocalFactsCache shares in-memory map across opens and survives clearBackendWeakMaps", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-resident-local-facts-"));
+  try {
+    const c1 = new EmitLocalFactsCache(dir);
+    c1.setRewriteMaskBit("digest-a", 16384, false);
+    c1.setRetargetedElements("digest-a", []);
+    // Second open adopts the exact same resident map BEFORE flush().
+    const c2 = new EmitLocalFactsCache(dir);
+    expect(c2.getRewriteMask("digest-a")).toEqual({ known: 16384, changed: 0 });
+    expect(c2.getRetargetedElements("digest-a")).toEqual([]);
+    c2.flush();
+    expect(readdirSync(dir)).toContain("emit-local-facts-v5.bin");
+
+    // clearBackendWeakMaps() MUST NOT wipe resident POD local facts.
+    clearBackendWeakMaps();
+    const c3 = new EmitLocalFactsCache(dir);
+    expect(c3.getRewriteMask("digest-a")).toEqual({ known: 16384, changed: 0 });
+
+    // Disk reload after clearing resident map restores v5 entries intact.
+    clearResidentEmitLocalFacts(dir);
+    const c4 = new EmitLocalFactsCache(dir);
+    expect(c4.getRewriteMask("digest-a")).toEqual({ known: 16384, changed: 0 });
+    expect(c4.getRetargetedElements("digest-a")).toEqual([]);
+  } finally {
+    clearResidentEmitLocalFacts(dir);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Int32RangeTransferCache v3 caches proven-facts functions and invalidates when proven facts change", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-int32-proven-cache-"));
+  const prevVerify = process.env["SCRIPTC_INT32_VERIFY"];
+  try {
+    process.env["SCRIPTC_INT32_VERIFY"] = "1";
+    const loc = { file: "/virtual/proven.ts", start: 0, end: 10 };
+    const xRef = { kind: "varRef" as const, localId: "x", type: F64, loc };
+    const fn: IrFunction = {
+      name: "%m0.provenAdd",
+      params: [{ localId: "x", name: "x", type: F64 }],
+      returnType: F64,
+      locals: [{ id: "x", name: "x", type: F64, mutable: false }],
+      body: [
+        {
+          kind: "return",
+          value: {
+            kind: "bin",
+            op: "+",
+            left: xRef,
+            right: { kind: "numLit", value: 1, type: F64, loc },
+            type: F64,
+            loc,
+          },
+          loc,
+        },
+      ],
+      loc,
+    };
+    const mod: IrModule = {
+      irVersion: 17,
+      sourceFile: "/virtual/proven.ts",
+      entry: "%m0.provenAdd",
+      functions: [fn],
+    };
+
+    const cache1 = new Int32RangeTransferCache(dir);
+    // 1. Proven range x in [0, 100]: return is provably int32!
+    const slotsProven = analyzeInt32Slots(mod, {
+      rangeCache: cache1,
+      provenBytesGets: (f) =>
+        f === fn ? { exprRanges: new Map([[xRef, { min: 0, max: 100 }]]) } : {},
+    });
+    cache1.flush();
+    expect(slotsProven.hasReturn("%m0.provenAdd")).toBe(true);
+    expect(readdirSync(dir)).toContain("int32-ranges-v3.bin");
+
+    // 2. Warm resident hit with identical proven range (verified by SCRIPTC_INT32_VERIFY=1).
+    const cache2 = new Int32RangeTransferCache(dir);
+    const slotsWarm = analyzeInt32Slots(mod, {
+      rangeCache: cache2,
+      provenBytesGets: (f) =>
+        f === fn ? { exprRanges: new Map([[xRef, { min: 0, max: 100 }]]) } : {},
+    });
+    expect(slotsWarm.hasReturn("%m0.provenAdd")).toBe(true);
+
+    // 3. Change proven range to exceed int32 ([0, 1e12]): MUST miss and drop return!
+    const slotsWide = analyzeInt32Slots(mod, {
+      rangeCache: cache2,
+      provenBytesGets: (f) =>
+        f === fn ? { exprRanges: new Map([[xRef, { min: 0, max: 1e12 }]]) } : {},
+    });
+    expect(slotsWide.hasReturn("%m0.provenAdd")).toBe(false);
+  } finally {
+    if (prevVerify === undefined) delete process.env["SCRIPTC_INT32_VERIFY"];
+    else process.env["SCRIPTC_INT32_VERIFY"] = prevVerify;
     rmSync(dir, { recursive: true, force: true });
   }
 });

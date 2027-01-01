@@ -1649,7 +1649,7 @@ test("may-throw-v2.bin matches uncached computeMayThrow across tdzGlobals, publi
     // 1. Cold write with TDZ=true + published=non-null + bytesHeadersMutable=true
     const mod1 = makeMod({ tdz: true, withPublish: true, bytesHeadersMutable: true });
     assertExact(mod1);
-    expect(readdirSync(dir)).toContain("may-throw-v3.bin");
+    expect(readdirSync(dir)).toContain("may-throw-v4.bin");
 
     // 2. Warm hit with SAME flags (SCRIPTC_EMIT_VERIFY=1 verifies every hit!)
     assertExact(mod1);
@@ -1705,6 +1705,37 @@ test("may-throw-v2.bin matches uncached computeMayThrow across tdzGlobals, publi
       mod3.classes,
     );
     assertExact(mod3, { facts: mockFacts, requireProofs: true });
+    // Second warm call with identical proven facts hits the resident cache and
+    // passes SCRIPTC_EMIT_VERIFY=1 parity check!
+    assertExact(mod3, { facts: mockFacts, requireProofs: true });
+    // Proven facts with checkFree=true on a non-CheckFree-contract fn also
+    // match uncached output cleanly via fnContextFlags separation.
+    const mockFactsCheckFree = new FactsIndex(
+      {
+        identity: new Uint8Array([4, 5, 6]),
+        module: (file) =>
+          file === "t.ts"
+            ? {
+                function: (site) =>
+                  site.names.includes("pureAdd")
+                    ? {
+                        checkFree: true,
+                        requirements: { established: true, facts: [] },
+                        disjointParams: [],
+                        inBounds: () => true,
+                        nonZero: () => true,
+                        stepLocal: () => false,
+                        byteSearch: () => undefined,
+                      }
+                    : undefined,
+              }
+            : undefined,
+      },
+      new SourceLocations(new Map([["t.ts", "function pureAdd() { return 1; }\n"]])),
+      mod3.classes,
+    );
+    assertExact(mod3, { facts: mockFactsCheckFree, requireProofs: true });
+    assertExact(mod3, { facts: mockFactsCheckFree, requireProofs: true });
   } finally {
     if (prevVerify === undefined) delete process.env["SCRIPTC_EMIT_VERIFY"];
     else process.env["SCRIPTC_EMIT_VERIFY"] = prevVerify;

@@ -1,5 +1,5 @@
 /* Persistent per-function `analyzeIntegerRanges` transfer & worklist-effect
- * cache (`<emitCacheDir>/int32-ranges-v2.bin`).
+ * cache (`<emitCacheDir>/int32-ranges-v3.bin`).
  *
  * Memoizes the exact per-function integer-range transfer step AND pre-aggregated
  * worklist slot-write effects (`callArgs`, `boxGlobalWrites`, `fieldSets`,
@@ -8,9 +8,11 @@
  * parity while eliminating AST walks and `reconstructed` Map allocations on
  * warm worklist cache hits.
  *
- * Loaded once per build, written atomically if dirty, and never retained in
- * memory across builds. Verified bit-for-bit under `SCRIPTC_INT32_VERIFY=1`
- * or `SCRIPTC_EMIT_VERIFY=1`. */
+ * Backed by a bounded resident in-memory POD map across builds (flushed
+ * atomically to disk only when dirty) and folds per-function proven facts
+ * (`provenBytesGets` / `exprRanges`) into `factsHash` so proven functions cache
+ * and hit safely. Verified bit-for-bit under `SCRIPTC_INT32_VERIFY=1` or
+ * `SCRIPTC_EMIT_VERIFY=1`. */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fastDigest128Hex } from "../blake3.js";
@@ -21,12 +23,49 @@ import {
   type IntegerRange,
   type IntegerSlotFacts,
 } from "./integer-ranges.js";
-import type { IrExpr, IrFunction } from "./ir.js";
+import type { IrExpr, IrFunction, IrStmt } from "./ir.js";
+import { everyStmtList } from "./traverse.js";
 
-const INT32_RANGE_CACHE_MAGIC = [0x53, 0x43, 0x49, 0x52, 2] as const; // "SCIR" v2
+const INT32_RANGE_CACHE_MAGIC = [0x53, 0x43, 0x49, 0x52, 3] as const; // "SCIR" v3
 const MAX_RESULTS_PER_FN = 4;
+const RESIDENT_RANGE_CACHE_MAX_DIRS = 8;
+const RESIDENT_RANGE_CACHE_MAX_ENTRIES = 65536;
 const EMPTY_STR_LIST: readonly string[] = [];
 const EMPTY_NUM_LIST: readonly number[] = [];
+
+interface ResidentRangeCacheDir {
+  readonly entries: Map<string, RangeTransferRecord>;
+  dirty: boolean;
+}
+
+/** Bounded resident POD cache for `Int32RangeTransferCache` across builds.
+ * Holds only plain digest-keyed numbers/strings/ranges (zero AST/IR refs) and
+ * is intentionally NOT cleared by `clearBackendWeakMaps()`. */
+const residentRangeCacheByDir = new Map<string, ResidentRangeCacheDir>();
+
+export function clearResidentRangeCache(emitCacheDir?: string): void {
+  if (emitCacheDir === undefined) {
+    residentRangeCacheByDir.clear();
+  } else {
+    residentRangeCacheByDir.delete(emitCacheDir);
+  }
+}
+
+function getOrLoadResidentRangeCache(
+  emitCacheDir: string,
+  cachePath: string,
+): ResidentRangeCacheDir {
+  const existing = residentRangeCacheByDir.get(emitCacheDir);
+  if (existing !== undefined) return existing;
+  const loaded = readRangeCache(cachePath);
+  if (residentRangeCacheByDir.size >= RESIDENT_RANGE_CACHE_MAX_DIRS) {
+    const oldest = residentRangeCacheByDir.keys().next();
+    if (!oldest.done) residentRangeCacheByDir.delete(oldest.value);
+  }
+  const dirEntry: ResidentRangeCacheDir = { entries: loaded, dirty: false };
+  residentRangeCacheByDir.set(emitCacheDir, dirEntry);
+  return dirEntry;
+}
 
 export interface RangeTransferKeys {
   readonly fields: readonly string[];
@@ -214,6 +253,62 @@ class FactsHashWriter {
   }
 }
 
+const sharedProvenHashWriter = new FactsHashWriter();
+
+/** Computes a deterministic, node-identity-independent BLAKE3 digest of
+ * `proven` (`provenBytesGets`, `provenBytesGetsCheckFree`, `exprRanges`) bound
+ * to `fn`, using `everyStmtList` preorder ordinals. Returns `""` in O(1) when
+ * `proven` carries no facts. */
+export function provenBytesFactsDigest(
+  fn: IrFunction,
+  proven:
+    | Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree" | "exprRanges">
+    | undefined,
+): string {
+  if (proven === undefined) return "";
+  const gets = proven.provenBytesGets;
+  const ranges = proven.exprRanges;
+  const checkFree = proven.provenBytesGetsCheckFree === true;
+  const hasGets = gets !== undefined && gets.size > 0;
+  const hasRanges = ranges !== undefined && ranges.size > 0;
+  if (!hasGets && !hasRanges && !checkFree) return "";
+  const w = sharedProvenHashWriter;
+  w.reset();
+  w.u8(checkFree ? 1 : 0);
+  if (hasGets || hasRanges) {
+    let exprOrd = 0;
+    let stmtOrd = 0;
+    everyStmtList(fn.body, {
+      expr: (e: IrExpr) => {
+        const ord = exprOrd++;
+        if (hasGets && gets.has(e)) {
+          w.u8(1);
+          w.u32(ord);
+        }
+        if (hasRanges) {
+          const r = ranges.get(e);
+          if (r !== undefined) {
+            w.u8(2);
+            w.u32(ord);
+            w.f64(r.min);
+            w.f64(r.max);
+          }
+        }
+        return true;
+      },
+      stmt: (s: IrStmt) => {
+        const ord = stmtOrd++;
+        if (hasGets && gets.has(s)) {
+          w.u8(3);
+          w.u32(ord);
+        }
+        return true;
+      },
+    });
+  }
+  return w.digestHex();
+}
+
 function readStrList(r: IrReader): readonly string[] {
   const len = r.length();
   if (len === 0) return EMPTY_STR_LIST;
@@ -378,31 +473,32 @@ function mergeSortedUnique(a: readonly string[], b: readonly string[]): readonly
 export class Int32RangeTransferCache {
   private readonly path: string;
   private readonly dir: string;
-  private readonly prev: Map<string, RangeTransferRecord>;
-  private readonly live = new Map<string, RangeTransferRecord>();
+  private readonly resident: ResidentRangeCacheDir;
   private readonly hashWriter = new FactsHashWriter();
-  private dirty = false;
   readonly verify: boolean;
 
   constructor(emitCacheDir: string) {
     this.dir = emitCacheDir;
-    this.path = join(emitCacheDir, "int32-ranges-v2.bin");
-    this.prev = readRangeCache(this.path);
+    this.path = join(emitCacheDir, "int32-ranges-v3.bin");
+    this.resident = getOrLoadResidentRangeCache(emitCacheDir, this.path);
     this.verify =
       process.env["SCRIPTC_INT32_VERIFY"] === "1" || process.env["SCRIPTC_EMIT_VERIFY"] === "1";
   }
 
   /** Computes the restricted BLAKE3 digest of ONLY the external slot facts
-   * named in `keys`, plus `fn`'s own parameter facts and `narrowedReads`. */
+   * named in `keys`, plus `fn`'s own parameter facts, `narrowedReads`, and
+   * `provenFactsDigest`. */
   computeFactsHash(
     fn: IrFunction,
     keys: RangeTransferKeys,
     facts: IntegerSlotFacts,
     hasElementSlot: (slotKey: string) => boolean,
     familyOf: (className: string, field: string) => string | null,
+    provenFactsDigest = "",
   ): string {
     const w = this.hashWriter;
     w.reset();
+    w.str(provenFactsDigest);
     w.u8(facts.narrowedReads === true ? 1 : 0);
     // Own parameter ranges
     const params = facts.params;
@@ -476,16 +572,7 @@ export class Int32RangeTransferCache {
   }
 
   getRecord(digest: string): RangeTransferRecord | null {
-    let rec = this.live.get(digest);
-    if (rec !== undefined) return rec;
-    const prior = this.prev.get(digest);
-    if (prior === undefined) return null;
-    rec = {
-      keys: prior.keys,
-      results: prior.results.slice(),
-    };
-    this.live.set(digest, rec);
-    return rec;
+    return this.resident.entries.get(digest) ?? null;
   }
 
   lookup(
@@ -494,6 +581,7 @@ export class Int32RangeTransferCache {
     facts: IntegerSlotFacts,
     hasElementSlot: (slotKey: string) => boolean,
     familyOf: (className: string, field: string) => string | null,
+    provenFactsDigest = "",
   ): {
     readonly writeRanges: readonly (IntegerRange | null)[];
     readonly rangesNonEmpty: boolean;
@@ -502,10 +590,17 @@ export class Int32RangeTransferCache {
   } | null {
     const rec = this.getRecord(digest);
     if (rec === null) return null;
-    const factsHash = this.computeFactsHash(fn, rec.keys, facts, hasElementSlot, familyOf);
+    const factsHash = this.computeFactsHash(
+      fn,
+      rec.keys,
+      facts,
+      hasElementSlot,
+      familyOf,
+      provenFactsDigest,
+    );
     for (let i = 0; i < rec.results.length; i++) {
-      const entry = rec.results[i]!;
-      if (entry.factsHash === factsHash) {
+      const entry = rec.results[i];
+      if (entry !== undefined && entry.factsHash === factsHash) {
         return {
           writeRanges: entry.writeRanges,
           rangesNonEmpty: entry.rangesNonEmpty,
@@ -527,15 +622,28 @@ export class Int32RangeTransferCache {
     rangesNonEmpty: boolean,
     writeRanges: readonly (IntegerRange | null)[],
     effects: RangeWorklistEffects | null = null,
+    provenFactsDigest = "",
   ): void {
-    const existing = this.getRecord(digest);
-    if (existing === null) {
-      const factsHash = this.computeFactsHash(fn, usedKeys, facts, hasElementSlot, familyOf);
-      this.live.set(digest, {
+    const entries = this.resident.entries;
+    const existing = entries.get(digest);
+    if (existing === undefined) {
+      const factsHash = this.computeFactsHash(
+        fn,
+        usedKeys,
+        facts,
+        hasElementSlot,
+        familyOf,
+        provenFactsDigest,
+      );
+      if (entries.size >= RESIDENT_RANGE_CACHE_MAX_ENTRIES) {
+        const oldest = entries.keys().next();
+        if (!oldest.done) entries.delete(oldest.value);
+      }
+      entries.set(digest, {
         keys: usedKeys,
         results: [{ factsHash, rangesNonEmpty, writeRanges, effects }],
       });
-      this.dirty = true;
+      this.resident.dirty = true;
       return;
     }
     const mergedFields = mergeSortedUnique(existing.keys.fields, usedKeys.fields);
@@ -562,10 +670,17 @@ export class Int32RangeTransferCache {
       };
       existing.results.length = 0;
     }
-    const factsHash = this.computeFactsHash(fn, existing.keys, facts, hasElementSlot, familyOf);
+    const factsHash = this.computeFactsHash(
+      fn,
+      existing.keys,
+      facts,
+      hasElementSlot,
+      familyOf,
+      provenFactsDigest,
+    );
     for (let i = 0; i < existing.results.length; i++) {
-      const cur = existing.results[i]!;
-      if (cur.factsHash === factsHash) {
+      const cur = existing.results[i];
+      if (cur !== undefined && cur.factsHash === factsHash) {
         if (cur.effects === null && effects !== null) {
           existing.results[i] = {
             factsHash: cur.factsHash,
@@ -573,7 +688,7 @@ export class Int32RangeTransferCache {
             writeRanges: cur.writeRanges,
             effects,
           };
-          this.dirty = true;
+          this.resident.dirty = true;
         }
         return;
       }
@@ -582,13 +697,13 @@ export class Int32RangeTransferCache {
       existing.results.shift();
     }
     existing.results.push({ factsHash, rangesNonEmpty, writeRanges, effects });
-    this.dirty = true;
+    this.resident.dirty = true;
   }
 
   flush(): void {
-    if (!this.dirty || this.live.size === 0) return;
-    writeRangeCache(this.path, this.dir, this.live);
-    this.dirty = false;
+    if (!this.resident.dirty || this.resident.entries.size === 0) return;
+    writeRangeCache(this.path, this.dir, this.resident.entries);
+    this.resident.dirty = false;
   }
 }
 
@@ -620,10 +735,12 @@ function readRangeCache(cachePath: string): Map<string, RangeTransferRecord> {
         const effects = readEffects(r);
         results[j] = { factsHash, rangesNonEmpty, writeRanges, effects };
       }
-      out.set(digest, {
-        keys: { fields, calls, virtuals, boxed, locals, elements },
-        results,
-      });
+      if (out.size < RESIDENT_RANGE_CACHE_MAX_ENTRIES) {
+        out.set(digest, {
+          keys: { fields, calls, virtuals, boxed, locals, elements },
+          results,
+        });
+      }
     }
     return r.done() ? out : new Map();
   } catch {

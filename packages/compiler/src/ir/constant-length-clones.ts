@@ -1,3 +1,4 @@
+import { functionDigestCached } from "./codec.js";
 import { extendContractsForClones } from "./clone-contracts.js";
 import type { IrExpr, IrFunction, IrModule, IrStmt } from "./ir.js";
 import { numLit } from "./build.js";
@@ -372,10 +373,29 @@ function buildClone(origin: IrFunction, paramIndex: number, length: number): IrF
  * and MIN_CLONED_NODES (or CLONED_NODE_FRACTION of the module) of cloned
  * nodes module-wide. `symbolName` spells names after mangling, and `index`,
  * an index of `mod`, gives node counts without walking bodies. */
+export interface ConstLenLocalFactsCache {
+  readonly verify: boolean;
+  getRewriteMask(digest: string): { readonly known: number; readonly changed: number } | null;
+  setRewriteMaskBit(digest: string, bit: number, changed: boolean): void;
+}
+
+const REWRITE_BIT_CONST_LEN_CAND = 16384;
+
+function callHasConstLenArgCandidate(call: Extract<IrExpr, { kind: "call" }>): boolean {
+  for (let i = 0; i < call.args.length; i++) {
+    const arg = call.args[i];
+    if (arg === undefined) continue;
+    if (arg.kind === "varRef") return true;
+    if (arg.kind === "arrayLit" && arg.spreads === undefined && arg.elems.length > 0) return true;
+  }
+  return false;
+}
+
 export function specializeConstantArrayLengths(
   mod: IrModule,
   symbolName: (name: string) => string = (name) => name,
   index?: IrNodeIndex,
+  localFactsCache?: ConstLenLocalFactsCache,
 ): IrModule {
   if (mod.lib) return mod;
   const hasArrayParamFns = new Set<string>();
@@ -590,6 +610,57 @@ export function specializeConstantArrayLengths(
   }
 
   function rewriteFunction(fn: IrFunction): IrFunction {
+    let digest: string | null = null;
+    if (localFactsCache !== undefined) {
+      digest = functionDigestCached(fn);
+      const mask = localFactsCache.getRewriteMask(digest);
+      if (
+        !localFactsCache.verify &&
+        mask !== null &&
+        (mask.known & REWRITE_BIT_CONST_LEN_CAND) !== 0 &&
+        (mask.changed & REWRITE_BIT_CONST_LEN_CAND) === 0
+      ) {
+        return fn;
+      }
+      if (lacksKinds(fn, loopScan)) {
+        localFactsCache.setRewriteMaskBit(digest, REWRITE_BIT_CONST_LEN_CAND, false);
+        return fn;
+      }
+      const looped = callsInLoops(fn);
+      let hasCandidate = false;
+      for (const node of looped) {
+        if (callHasConstLenArgCandidate(node)) {
+          hasCandidate = true;
+          break;
+        }
+      }
+      if (
+        localFactsCache.verify &&
+        mask !== null &&
+        (mask.known & REWRITE_BIT_CONST_LEN_CAND) !== 0 &&
+        (mask.changed & REWRITE_BIT_CONST_LEN_CAND) === 0 &&
+        hasCandidate
+      ) {
+        throw new Error(
+          `emit-local-facts rewriteEligibilityMask verify mismatch (bit=${REWRITE_BIT_CONST_LEN_CAND}) in ${fn.name}`,
+        );
+      }
+      localFactsCache.setRewriteMaskBit(digest, REWRITE_BIT_CONST_LEN_CAND, hasCandidate);
+      if (!hasCandidate) return fn;
+      const candidates: Extract<IrExpr, { kind: "call" }>[] = [];
+      for (const node of looped) {
+        if (hasArrayParamFns.has(node.callee) && specializeCall(node, fn) !== node)
+          candidates.push(node);
+      }
+      if (!candidates.length) return fn;
+      const byNode = new Map<IrExpr, IrExpr>();
+      for (const call of candidates) byNode.set(call, specializeCall(call, fn));
+      const body = transformStmtList(fn.body, {
+        expr: (node) => byNode.get(node) ?? node,
+        stmt: (statement) => statement,
+      });
+      return { ...fn, body };
+    }
     if (
       lacksKinds(fn, loopScan) ||
       lacksExprMatch(fn, callScan, (e) => e.kind === "call" && hasArrayParamFns.has(e.callee))

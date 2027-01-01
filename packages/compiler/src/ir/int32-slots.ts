@@ -40,6 +40,7 @@ import {
 import { functionDigestCached } from "./codec.js";
 import {
   elementFactCacheKey,
+  provenBytesFactsDigest,
   type CachedBoxGlobalEffect,
   type CachedCallArgEffect,
   type CachedFieldSetEffect,
@@ -4790,14 +4791,30 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
   };
   const hasElemSlot = (key: string): boolean => slots.hasInt32ElementSlot(key);
   const familyOf = (cls: string, fld: string): string | null => slots.family(cls, fld);
-  const fnHasProvenBytes = (fn: IrFunction): boolean => {
-    if (inputs.provenBytesGets === undefined) return false;
-    const p = inputs.provenBytesGets(fn);
-    return (
-      (p.provenBytesGets !== undefined && p.provenBytesGets.size > 0) ||
-      p.provenBytesGetsCheckFree === true ||
-      (p.exprRanges !== undefined && p.exprRanges.size > 0)
-    );
+  type ProvenBytesResult = Pick<
+    IntegerSlotFacts,
+    "provenBytesGets" | "provenBytesGetsCheckFree" | "exprRanges"
+  >;
+  const EMPTY_PROVEN_ENTRY: { readonly proven: ProvenBytesResult; readonly digest: string } = {
+    proven: {},
+    digest: "",
+  };
+  const provenByFn = new Map<
+    IrFunction,
+    { readonly proven: ProvenBytesResult; readonly digest: string }
+  >();
+  const getProvenForFn = (
+    fn: IrFunction,
+  ): { readonly proven: ProvenBytesResult; readonly digest: string } => {
+    if (inputs.provenBytesGets === undefined) return EMPTY_PROVEN_ENTRY;
+    let entry = provenByFn.get(fn);
+    if (entry === undefined) {
+      const proven = inputs.provenBytesGets(fn);
+      const digest = provenBytesFactsDigest(fn, proven);
+      entry = digest === "" ? EMPTY_PROVEN_ENTRY : { proven, digest };
+      provenByFn.set(fn, entry);
+    }
+    return entry;
   };
   const computeWorklistEffects = (
     fn: IrFunction,
@@ -4929,12 +4946,7 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
     readonly nonEmpty: boolean;
     readonly effects: RangeWorklistEffects | null;
   } => {
-    if (
-      !allowCache ||
-      rangeCache === undefined ||
-      (bindings.get(fn.name)?.length ?? 0) > 0 ||
-      fnHasProvenBytes(fn)
-    ) {
+    if (!allowCache || rangeCache === undefined || (bindings.get(fn.name)?.length ?? 0) > 0) {
       const numericFn = numeric(fn);
       const r = analyzeIntegerRanges(numericFn, {
         ...facts,
@@ -4942,8 +4954,9 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
       });
       return { ranges: r, nonEmpty: r.size > 0, effects: null };
     }
+    const { proven, digest: provenDigest } = getProvenForFn(fn);
     const digest = functionDigestCached(fn);
-    const hit = rangeCache.lookup(digest, fn, facts, hasElemSlot, familyOf);
+    const hit = rangeCache.lookup(digest, fn, facts, hasElemSlot, familyOf, provenDigest);
     if (hit !== null) {
       // Fast worklist hit: when `wantEffects` is true and cached `effects` exist
       // (and not verifying), return immediately with ZERO AST walks and ZERO
@@ -4954,7 +4967,10 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
       const writeSites = getWriteSites(fn);
       if (hit.writeRanges.length === writeSites.length) {
         if (rangeCache.verify) {
-          const fresh = analyzeIntegerRanges(fn, facts);
+          const fresh = analyzeIntegerRanges(
+            fn,
+            provenDigest === "" ? facts : { ...facts, ...proven },
+          );
           if ((fresh.size > 0) !== hit.rangesNonEmpty) {
             throw new Error(
               `int32-ranges cache verify mismatch (nonEmpty) in ${fn.name}: cached=${hit.rangesNonEmpty} fresh=${fresh.size > 0}`,
@@ -5048,7 +5064,10 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
           }
         : {}),
     };
-    const ranges = analyzeIntegerRanges(fn, wrapped);
+    const ranges = analyzeIntegerRanges(
+      fn,
+      provenDigest === "" ? wrapped : { ...wrapped, ...proven },
+    );
     const toSorted = (set: Set<string>): readonly string[] => {
       if (set.size === 0) return EMPTY_STR_ARRAY_SLOTS;
       const arr: string[] = [];
@@ -5079,6 +5098,7 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
       ranges.size > 0,
       writeRanges,
       effects,
+      provenDigest,
     );
     return { ranges, nonEmpty: ranges.size > 0, effects };
   };

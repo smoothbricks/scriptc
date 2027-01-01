@@ -388,21 +388,33 @@ export function computeMayThrow(
     (mod.bytesHeadersMutable === true ? 2 : 0) |
     (mod.bytesViewsRegistry === true ? 4 : 0) |
     (strictProofs ? 8 : 0);
-  const localCachePath = useLocalCache ? join(options.emitCacheDir!, "may-throw-v3.bin") : "";
+  const emitCacheDir = options.emitCacheDir ?? "";
+  const localCachePath = useLocalCache ? join(emitCacheDir, "may-throw-v4.bin") : "";
   const localCache = useLocalCache ? readMayThrowCacheShared(localCachePath) : null;
-  const liveLocalCache = useLocalCache ? new Map<string, CachedLocalMayThrow>() : null;
   let localCacheDirty = false;
   for (const fn of mod.functions) {
     const fnIsCheckFree = isCheckFree(fn.name);
     const fnFacts = options.facts?.functionFor(fn) ?? null;
-    const canUseCacheForFn = localCache !== null && !fnIsCheckFree && fnFacts === null;
+    const fnContextFlags =
+      contextFlags |
+      (fnFacts !== null
+        ? 16 |
+          (fnFacts.checkFree ? 32 : 0) |
+          (fnFacts.requirements?.established === true ? 64 : 0)
+        : 0);
+    // Functions with `fnFacts !== null` are safe to cache because every AST
+    // site that consults `attestedAccesses`, `attestedDivs`, or `provenBytesGets`
+    // (`bytesIntrinsic`, `bytesNew`, `bigint.*`, `%bigint.scalar.*`,
+    // `getFnRanges()`, `isFnHeadersMutable()`) sets `fnLocalCacheable = false`,
+    // and `fnContextFlags` separates fact-bearing vs fact-free entries.
+    const canUseCacheForFn = localCache !== null && !fnIsCheckFree;
     let cachedVerifyHit: CachedLocalMayThrow | null = null;
     let cachedVerifyPubThrows = false;
     let fnDigest: string | null = null;
     if (canUseCacheForFn) {
       fnDigest = functionDigestCached(fn);
       const hit = localCache.get(fnDigest);
-      if (hit !== undefined && hit.contextFlags === contextFlags) {
+      if (hit !== undefined && hit.contextFlags === fnContextFlags) {
         let pubStatus = 0; // 0 = no throw, 1 = throws, -1 = must re-scan (guarded fieldSet may be privateStore)
         if (published !== null && hit.writeKeys.length > 0) {
           pubStatus = evaluatePublishedWriteKeys(published, hit.writeKeys);
@@ -436,7 +448,6 @@ export function computeMayThrow(
             if (terminations?.polls.has(fn.name)) f.throws = true;
             if (stackChecks?.has(fn.name)) f.throws = true;
             facts.set(fn.name, f);
-            if (liveLocalCache !== null) liveLocalCache.set(fnDigest, hit);
             continue;
           }
         }
@@ -469,21 +480,33 @@ export function computeMayThrow(
         mod.bytesHeadersMutable === true || getBytesHeaderMutators().has(fn.name));
     };
     const fnCheckFree = !mod.workers && fnIsCheckFree && (strictProofs || !isFnHeadersMutable());
-    const attestedAccesses =
-      fnFacts !== null && options.facts !== undefined
-        ? options.facts.attestedAccesses(fn, fnFacts)
-        : undefined;
-    const attestedDivs =
-      fnFacts !== null && options.facts !== undefined
-        ? options.facts.attestedNonZeroDivisors(fn, fnFacts)
-        : null;
+    let attestedAccessesCache: ReadonlySet<IrExpr | IrStmt> | null | undefined;
+    const getAttestedAccesses = (): ReadonlySet<IrExpr | IrStmt> | undefined => {
+      if (attestedAccessesCache === undefined) {
+        attestedAccessesCache =
+          fnFacts !== null && options.facts !== undefined
+            ? options.facts.attestedAccesses(fn, fnFacts)
+            : null;
+      }
+      return attestedAccessesCache === null ? undefined : attestedAccessesCache;
+    };
+    let attestedDivsCache: ReadonlySet<IrExpr> | null | undefined;
+    const getAttestedDivs = (): ReadonlySet<IrExpr> | null => {
+      if (attestedDivsCache === undefined) {
+        attestedDivsCache =
+          fnFacts !== null && options.facts !== undefined
+            ? options.facts.attestedNonZeroDivisors(fn, fnFacts)
+            : null;
+      }
+      return attestedDivsCache;
+    };
     let strictBounds: ReadonlySet<IrExpr | IrStmt> | undefined;
     const getStrictBounds = (): ReadonlySet<IrExpr | IrStmt> =>
       (strictBounds ??= verifiedBytesBounds(
         fn,
         getFnRanges(),
         isFnHeadersMutable(),
-        attestedAccesses,
+        getAttestedAccesses(),
         options.pointerBits ?? 64,
       ));
     const localBoundsProven = (node: IrExpr | IrStmt): boolean =>
@@ -555,7 +578,7 @@ export function computeMayThrow(
       const slotField = slotFacts?.field;
       const provenGets =
         options.facts !== undefined
-          ? options.facts.provenBytesGetsFor(fn, fnCheckFree, attestedAccesses, fnFacts)
+          ? options.facts.provenBytesGetsFor(fn, fnCheckFree, getAttestedAccesses(), fnFacts)
           : {};
       fnRanges = analyzeIntegerRanges(fn, {
         ...slotFacts,
@@ -955,7 +978,7 @@ export function computeMayThrow(
               fn.body,
               (id) => fn.locals.find((l) => l.id === id)?.boxed === true,
             ) ||
-              attestedDivs?.has(rec) === true)
+              getAttestedDivs()?.has(rec) === true)
           )
             break;
           // UInt64 shifts (`lshr`/`shl i64`) never throw; arbitrary-precision
@@ -1269,17 +1292,14 @@ export function computeMayThrow(
         !calleesMatch
       ) {
         throw new Error(
-          `may-throw-v3 cache verify mismatch in ${fn.name}: ` +
+          `may-throw-v4 cache verify mismatch in ${fn.name}: ` +
             `cached(throws=${cachedThrows}, callsValue=${cachedVerifyHit.callsValue}, callees=${cachedCallees.size}) != ` +
             `fresh(throws=${f.throws}, callsValue=${f.callsValue}, callees=${freshCallees.size})`,
         );
       }
-      if (liveLocalCache !== null && fnDigest !== null) {
-        liveLocalCache.set(fnDigest, cachedVerifyHit);
-      }
     } else if (
       fnLocalCacheable &&
-      liveLocalCache !== null &&
+      localCache !== null &&
       rawCalleesForCache !== null &&
       closuresForCache !== null &&
       globalRefsForCache !== null &&
@@ -1294,8 +1314,12 @@ export function computeMayThrow(
         globalRefsForCache.length > 1 ? [...new Set(globalRefsForCache)] : globalRefsForCache;
       const dedupWriteKeys =
         writeKeysForCache.length > 1 ? [...new Set(writeKeysForCache)] : writeKeysForCache;
-      liveLocalCache.set(digest, {
-        contextFlags,
+      if (!localCache.has(digest) && localCache.size >= MAX_MAY_THROW_ENTRIES) {
+        const oldest = localCache.keys().next();
+        if (!oldest.done) localCache.delete(oldest.value);
+      }
+      localCache.set(digest, {
+        contextFlags: fnContextFlags,
         throws: pureLocalThrows,
         callsValue: f.callsValue,
         rawCallees: dedupCallees,
@@ -1400,9 +1424,8 @@ export function computeMayThrow(
       cls = def.base;
     }
   }
-  if (useLocalCache && localCacheDirty && liveLocalCache !== null) {
-    writeMayThrowCache(localCachePath, options.emitCacheDir!, liveLocalCache);
-    sharedMayThrowCache.set(localCachePath, liveLocalCache);
+  if (useLocalCache && localCacheDirty && localCache !== null) {
+    writeMayThrowCache(localCachePath, emitCacheDir, localCache);
   }
   return {
     fns: may,
@@ -1519,12 +1542,14 @@ function breaksTo(
  * complete normally in the same statement list. */
 const EMPTY_MT_SET: ReadonlySet<string> = new Set();
 const EMPTY_STMT_SET: Set<IrStmt> = new Set();
-const MAY_THROW_CACHE_MAGIC = [0x53, 0x43, 0x4d, 0x54, 3] as const; // "SCMT" v3
+const MAY_THROW_CACHE_MAGIC = [0x53, 0x43, 0x4d, 0x54, 4] as const; // "SCMT" v4
+const MAX_MAY_THROW_ENTRIES = 65536;
 const EMPTY_MT_STR_LIST: readonly string[] = [];
 
-/** In-memory cache of loaded `may-throw-v3.bin` maps keyed by `cachePath` so
- * `ContractChecker.checkNoThrow()` and `LlEmitter` share one decode per build.
- * Holds only plain string/boolean records (zero `Ir*` objects). */
+/** Bounded resident in-memory cache of loaded `may-throw-v4.bin` maps keyed by
+ * `cachePath` so `ContractChecker.checkNoThrow()`, `LlEmitter`, and consecutive
+ * builds share one resident map. Holds only plain string/boolean records (zero
+ * `Ir*` objects) and is NOT cleared by `clearBackendWeakMaps()`. */
 const sharedMayThrowCache = new Map<string, Map<string, CachedLocalMayThrow>>();
 
 export function clearMayThrowMemoryCache(): void {
@@ -1535,7 +1560,10 @@ function readMayThrowCacheShared(cachePath: string): Map<string, CachedLocalMayT
   const existing = sharedMayThrowCache.get(cachePath);
   if (existing !== undefined) return existing;
   const loaded = readMayThrowCache(cachePath);
-  if (sharedMayThrowCache.size >= 8) sharedMayThrowCache.clear();
+  if (sharedMayThrowCache.size >= 8) {
+    const oldest = sharedMayThrowCache.keys().next();
+    if (!oldest.done) sharedMayThrowCache.delete(oldest.value);
+  }
   sharedMayThrowCache.set(cachePath, loaded);
   return loaded;
 }
@@ -1639,15 +1667,17 @@ function readMayThrowCache(cachePath: string): Map<string, CachedLocalMayThrow> 
       const wLen = r.length();
       const writeKeys: string[] = wLen === 0 ? (EMPTY_MT_STR_LIST as string[]) : new Array<string>(wLen);
       for (let j = 0; j < wLen; j++) writeKeys[j] = r.str();
-      out.set(digest, {
-        contextFlags,
-        throws: (flags & 1) !== 0,
-        callsValue: (flags & 2) !== 0,
-        rawCallees,
-        closures,
-        globalRefs,
-        writeKeys,
-      });
+      if (out.size < MAX_MAY_THROW_ENTRIES) {
+        out.set(digest, {
+          contextFlags,
+          throws: (flags & 1) !== 0,
+          callsValue: (flags & 2) !== 0,
+          rawCallees,
+          closures,
+          globalRefs,
+          writeKeys,
+        });
+      }
     }
     return r.done() ? out : new Map();
   } catch {

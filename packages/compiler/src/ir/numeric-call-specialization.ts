@@ -1,3 +1,4 @@
+import { functionDigestCached } from "./codec.js";
 import { extendContractsForClones } from "./clone-contracts.js";
 import {
   BOOL,
@@ -298,10 +299,34 @@ function countBodyNodes(body: IrStmt[]): number {
  * dropped. The variants share a node budget. The backend supplies its
  * symbol spelling to avoid collisions after name mangling. `nodes`, an
  * index of `mod`, gives node counts and calls without walking the bodies. */
+export interface NumericCallLocalFactsCache {
+  readonly verify: boolean;
+  getRewriteMask(digest: string): { readonly known: number; readonly changed: number } | null;
+  setRewriteMaskBit(digest: string, bit: number, changed: boolean): void;
+}
+
+const REWRITE_BIT_NUMERIC_CALL_CAND = 32768;
+
+function isUnionWrapArg(arg: IrExpr | undefined): boolean {
+  if (arg === undefined) return false;
+  if (arg.kind === "unionWrap") return true;
+  if (arg.kind === "ternary") return isUnionWrapArg(arg.then) && isUnionWrapArg(arg.else_);
+  return false;
+}
+
+function callHasUnionWrapArg(expr: IrExpr): boolean {
+  if (expr.kind !== "call") return false;
+  for (let i = 0; i < expr.args.length; i++) {
+    if (isUnionWrapArg(expr.args[i])) return true;
+  }
+  return false;
+}
+
 export function specializeNumericCalls(
   mod: IrModule,
   symbolName: (name: string) => string = (name) => name,
   nodes?: IrNodeIndex,
+  localFactsCache?: NumericCallLocalFactsCache,
 ): IrModule {
   const unions = new Map(mod.unions?.map((union) => [union.id, union]));
   const candidates = new Map<string, { fn: IrFunction; slots: NumericParameter[] }>();
@@ -374,8 +399,46 @@ export function specializeNumericCalls(
   const unionWraps = nodes?.scan(UNION_WRAP_KINDS);
   function rewriteFunction(fn: IrFunction): IrFunction {
     // Most bodies never call an eligible entry. Every qualifying call passes
-    // at least one `unionWrap`, so functions lacking `unionWrap` cannot match.
-    if (unionWraps !== undefined && nodes !== undefined && nodes.nodeCount(fn) !== undefined) {
+    // at least one `unionWrap` (or ternary of `unionWrap`), so functions
+    // lacking any such call cannot match.
+    if (localFactsCache !== undefined) {
+      const digest = functionDigestCached(fn);
+      const mask = localFactsCache.getRewriteMask(digest);
+      if (
+        !localFactsCache.verify &&
+        mask !== null &&
+        (mask.known & REWRITE_BIT_NUMERIC_CALL_CAND) !== 0 &&
+        (mask.changed & REWRITE_BIT_NUMERIC_CALL_CAND) === 0
+      ) {
+        return fn;
+      }
+      const noWrap =
+        unionWraps !== undefined &&
+        nodes !== undefined &&
+        nodes.nodeCount(fn) !== undefined &&
+        lacksKinds(fn, unionWraps);
+      const hasCand = noWrap
+        ? false
+        : calls !== undefined && nodes !== undefined && nodes.nodeCount(fn) !== undefined
+          ? !lacksExprMatch(fn, calls, callHasUnionWrapArg)
+          : !everyStmtList(fn.body, {
+              stmt: () => true,
+              expr: (expr) => !callHasUnionWrapArg(expr),
+            });
+      if (
+        localFactsCache.verify &&
+        mask !== null &&
+        (mask.known & REWRITE_BIT_NUMERIC_CALL_CAND) !== 0 &&
+        (mask.changed & REWRITE_BIT_NUMERIC_CALL_CAND) === 0 &&
+        hasCand
+      ) {
+        throw new Error(
+          `emit-local-facts rewriteEligibilityMask verify mismatch (bit=${REWRITE_BIT_NUMERIC_CALL_CAND}) in ${fn.name}`,
+        );
+      }
+      localFactsCache.setRewriteMaskBit(digest, REWRITE_BIT_NUMERIC_CALL_CAND, hasCand);
+      if (!hasCand) return fn;
+    } else if (unionWraps !== undefined && nodes !== undefined && nodes.nodeCount(fn) !== undefined) {
       if (lacksKinds(fn, unionWraps)) return fn;
     }
     const unchanged =
