@@ -304,7 +304,7 @@ function makeMultiFileModule(opts?: {
 }
 
 function emitPlain(mod: IrModule): string {
-  return emitLlvmModuleParts(mod, { noBodyFold: true }).join("\n");
+  return emitLlvmModuleParts(mod, { noBodyFold: true }).join("");
 }
 
 function emitCached(mod: IrModule, emitCacheDir: string): string {
@@ -312,7 +312,7 @@ function emitCached(mod: IrModule, emitCacheDir: string): string {
     noBodyFold: true,
     emitCacheDir,
     emitCacheCompilerDigest: "test-compiler-v1",
-  }).join("\n");
+  }).join("");
 }
 
 test("cold write -> warm 100% hit produces byte-for-byte identical LLVM IR to uncached emission", () => {
@@ -502,14 +502,14 @@ test("SCRIPTC_EMIT_VERIFY=1 passes on multi-file async/generic/class/record prog
     };
 
     const mod1 = await compileToModule();
-    const uncached1 = emitLlvmModuleParts(mod1, { sourceOrigins: true }).map(textOfPart).join("\n");
+    const uncached1 = emitLlvmModuleParts(mod1, { sourceOrigins: true }).map(textOfPart).join("");
     const cold1 = emitLlvmModuleParts(mod1, {
       sourceOrigins: true,
       emitCacheDir: cacheDir,
       emitCacheCompilerDigest: "e2e-v1",
     })
       .map(textOfPart)
-      .join("\n");
+      .join("");
     expect(cold1).toBe(uncached1);
 
     // Warm 100% hit with SCRIPTC_EMIT_VERIFY=1
@@ -519,14 +519,15 @@ test("SCRIPTC_EMIT_VERIFY=1 passes on multi-file async/generic/class/record prog
       emitCacheCompilerDigest: "e2e-v1",
     })
       .map(textOfPart)
-      .join("\n");
+      .join("");
     expect(warm1).toBe(uncached1);
 
     // Persistent analysis caches and stackless coroutine cache were populated.
     expect(readdirSync(cacheDir)).toContain("call-lifetimes-v1.bin");
     expect(readdirSync(cacheDir)).toContain("string-lending-v1.bin");
     expect(readdirSync(cacheDir)).toContain("may-throw-v2.bin");
-    expect(readdirSync(cacheDir)).toContain("emit-local-facts-v2.bin");
+    expect(readdirSync(cacheDir)).toContain("emit-local-facts-v3.bin");
+    expect(readdirSync(cacheDir)).toContain("int32-ranges-v1.bin");
     expect(readdirSync(join(cacheDir, "stackless")).length).toBeGreaterThan(0);
 
     // Edit one function in async-work.ts and verify partial hit + byte-identical output
@@ -547,14 +548,14 @@ test("SCRIPTC_EMIT_VERIFY=1 passes on multi-file async/generic/class/record prog
       ].join("\n"),
     );
     const mod2 = await compileToModule();
-    const uncached2 = emitLlvmModuleParts(mod2, { sourceOrigins: true }).map(textOfPart).join("\n");
+    const uncached2 = emitLlvmModuleParts(mod2, { sourceOrigins: true }).map(textOfPart).join("");
     const warm2 = emitLlvmModuleParts(mod2, {
       sourceOrigins: true,
       emitCacheDir: cacheDir,
       emitCacheCompilerDigest: "e2e-v1",
     })
       .map(textOfPart)
-      .join("\n");
+      .join("");
     expect(warm2).toBe(uncached2);
     expect(warm2).not.toBe(uncached1);
   } finally {
@@ -848,35 +849,158 @@ test("emit-local-facts-v2 persists staticRefs/stackCheck/loopShape/ctorUse/rewri
       logged.push(args.map(String).join(" "));
     };
 
-    const uncached = emitLlvmModuleParts(mod, { noBodyFold: true }).join("\n");
+    const uncached = emitLlvmModuleParts(mod, { noBodyFold: true }).join("");
     const cold = emitLlvmModuleParts(mod, {
       noBodyFold: true,
       emitCacheDir: dir,
       emitCacheCompilerDigest: "v2-test",
-    }).join("\n");
+    }).join("");
     expect(cold).toBe(uncached);
 
-    // Reload emit-local-facts-v2.bin from disk and verify v2 sections were persisted.
+    // Reload emit-local-facts-v3.bin from disk and verify v3 sections were persisted.
     const reloaded = new EmitLocalFactsCache(dir);
     const fnDigest = functionDigestCached(mod.functions[0]!);
     expect(reloaded.getStaticRefs(fnDigest)).not.toBeNull();
     expect(reloaded.getLoopShape(fnDigest)).not.toBeNull();
     expect(reloaded.getRewriteMask(fnDigest)).not.toBeNull();
+    expect(reloaded.getInt32Census(fnDigest)).not.toBeNull();
 
-    // Warm run with SCRIPTC_EMIT_VERIFY=1 cross-checks all cached v2 local facts + v5 mega-runs.
+    // Warm run with SCRIPTC_EMIT_VERIFY=1 cross-checks all cached v3 local facts + v6 mega-runs.
     const warm = emitLlvmModuleParts(mod, {
       noBodyFold: true,
       emitCacheDir: dir,
       emitCacheCompilerDigest: "v2-test",
-    }).join("\n");
+    }).join("");
     expect(warm).toBe(uncached);
 
+    expect(logged.some((line) => line.startsWith("scriptc emit-rewrites-detail "))).toBe(true);
     expect(logged.some((line) => line.startsWith("scriptc emit-analyses-detail "))).toBe(true);
     expect(logged.some((line) => line.startsWith("scriptc emit-int32-detail "))).toBe(true);
   } finally {
     console.error = origError;
     if (prevTiming === undefined) delete process.env["SCRIPTC_TIMING"];
     else process.env["SCRIPTC_TIMING"] = prevTiming;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("large single-file runs sub-chunk at 64 functions, use zero-split mega-runs, and honor sourceDigests", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-subchunk-64-"));
+  const cacheDir = join(dir, "cache");
+  try {
+    process.env["SCRIPTC_EMIT_VERIFY"] = "1";
+    process.env["SCRIPTC_INT32_VERIFY"] = "1";
+    const bigFile = "/virtual/giant.ts";
+    const makeBigMod = (editIdx: number): IrModule => {
+      const fns: IrFunction[] = [];
+      for (let i = 0; i < 130; i++) {
+        const l = { file: bigFile, start: i * 10, end: i * 10 + 5 };
+        fns.push({
+          name: `%g.f${i}`,
+          params: [{ localId: "x", name: "x", type: F64 }],
+          returnType: F64,
+          locals: [{ id: "x", name: "x", type: F64, mutable: false }],
+          body: [
+            {
+              kind: "return",
+              value: {
+                kind: "bin",
+                op: "+",
+                left: { kind: "varRef", localId: "x", type: F64, loc: l },
+                right: { kind: "numLit", value: i === editIdx ? 999 : i, type: F64, loc: l },
+                type: F64,
+                loc: l,
+              },
+              loc: l,
+            },
+          ],
+          loc: l,
+        });
+      }
+      const mainLoc = { file: "/virtual/main.ts", start: 0, end: 5 };
+      fns.push({
+        name: "%main",
+        params: [],
+        returnType: VOID,
+        locals: [],
+        body: [
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "call",
+              callee: "%g.f0",
+              args: [{ kind: "numLit", value: 1, type: F64, loc: mainLoc }],
+              type: F64,
+              loc: mainLoc,
+            },
+            loc: mainLoc,
+          },
+        ],
+        loc: mainLoc,
+      });
+      return {
+        irVersion: 17,
+        sourceFile: "/virtual/main.ts",
+        entry: "%main",
+        functions: fns,
+      };
+    };
+
+    const base = makeBigMod(-1);
+    const sourceDigests = new Map<string, string>([
+      [bigFile, "precomputed-giant-digest"],
+      ["/virtual/main.ts", "precomputed-main-digest"],
+    ]);
+    const uncachedBase = emitPlain(base);
+    const coldBase = emitLlvmModuleParts(base, {
+      noBodyFold: true,
+      emitCacheDir: cacheDir,
+      emitCacheCompilerDigest: "subchunk-v1",
+      sourceDigests,
+    }).join("");
+    expect(coldBase).toBe(uncachedBase);
+
+    // Warm build hits 100% via zero-split mega-run.
+    const warmEmitter = new LlEmitter(base, {
+      noBodyFold: true,
+      emitCacheDir: cacheDir,
+      emitCacheCompilerDigest: "subchunk-v1",
+      sourceDigests,
+    });
+    let warmStats: EmitCacheStats | undefined;
+    emitFunctionsWithCache(warmEmitter, 2000, (s) => {
+      warmStats = s;
+    });
+    expect(warmStats!.misses).toBe(0);
+    expect(warmStats!.runHits).toBe(base.functions.length);
+    expect(warmEmitter.joinedSpanEnd).not.toBeNull();
+    expect(warmEmitter.joinedSpanOwner).not.toBeNull();
+
+    // Edit 1 function in the first 64-fn chunk: the other two chunks (64 + 2 = 66 fns)
+    // still hit as combined runs instead of busting all 129 untouched functions to fnHits!
+    const edited = makeBigMod(5);
+    const editEmitter = new LlEmitter(edited, {
+      noBodyFold: true,
+      emitCacheDir: cacheDir,
+      emitCacheCompilerDigest: "subchunk-v1",
+      sourceDigests,
+    });
+    let editStats: EmitCacheStats | undefined;
+    emitFunctionsWithCache(editEmitter, 2000, (s) => {
+      editStats = s;
+    });
+    expect(editStats!.misses).toBe(1);
+    expect(editStats!.fnHits).toBe(64); // 63 siblings in chunk 0 + %main (len-1 run)
+    expect(editStats!.runHits).toBe(66); // chunk 1 (64) + chunk 2 (2) hit as combined runs!
+
+    const warmEdited = emitLlvmModuleParts(edited, {
+      noBodyFold: true,
+      emitCacheDir: cacheDir,
+      emitCacheCompilerDigest: "subchunk-v1",
+      sourceDigests,
+    }).join("");
+    expect(warmEdited).toBe(emitPlain(edited));
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

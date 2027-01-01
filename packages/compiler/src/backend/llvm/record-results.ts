@@ -10,7 +10,11 @@ import {
   type IrStmt,
   type IrType,
 } from "../../ir/ir.js";
-import { dynamicFieldStores } from "../../ir/int32-slots.js";
+import {
+  dynamicFieldStores,
+  type DynamicFieldStores,
+  type DynamicFieldStoresLocalFactsCache,
+} from "../../ir/int32-slots.js";
 import {
   eachExprOfKinds,
   eachNodeOfKinds,
@@ -144,7 +148,12 @@ export function constructorInitializesFields(cls: IrClassDef, ctor: IrFunction):
  * result is proven to be consumed by projections, passing frame storage.
  * `nodes`, an index of `mod`, gives the record writes and dynamic stores
  * without walking the bodies. */
-export function addRecordResultEntries(mod: IrModule, nodes?: IrNodeIndex): IrModule {
+export function addRecordResultEntries(
+  mod: IrModule,
+  nodes?: IrNodeIndex,
+  precomputedStores?: DynamicFieldStores,
+  localFactsCache?: DynamicFieldStoresLocalFactsCache,
+): IrModule {
   const shapes = new Map((mod.records ?? []).map((shape) => [shape.id, shape]));
   // Scalar unions are always tagged boxes, so the full union table decides
   // inline fields exactly as the emitter's boxed table does.
@@ -180,17 +189,26 @@ export function addRecordResultEntries(mod: IrModule, nodes?: IrNodeIndex): IrMo
       )
         written.add(node.shapeId);
     });
-  const dynamicStores = dynamicFieldStores(mod, undefined, undefined, nodes);
+  let dynamicStoresCache: DynamicFieldStores | undefined = precomputedStores;
+  const getDynamicStores = (): DynamicFieldStores =>
+    (dynamicStoresCache ??= dynamicFieldStores(mod, undefined, undefined, nodes, localFactsCache));
   // Copies are limited to scalar shapes: a copy of a reference-owning
   // record would not carry the undeclared source keys a checked conversion
   // may keep beside the original (record-sources.ts).
-  const copyable = (type: IrType): boolean =>
-    type.kind === "record" &&
-    scalarRecordShape(shapes.get(type.shapeId), inline) &&
-    mod.lib === undefined &&
-    !written.has(type.shapeId) &&
-    !dynamicStores.all &&
-    !(shapes.get(type.shapeId)?.fields ?? []).some((field) => dynamicStores.names.has(field.name));
+  const copyable = (type: IrType): boolean => {
+    if (
+      type.kind !== "record" ||
+      mod.lib !== undefined ||
+      written.has(type.shapeId) ||
+      !scalarRecordShape(shapes.get(type.shapeId), inline)
+    )
+      return false;
+    const dynamicStores = getDynamicStores();
+    return (
+      !dynamicStores.all &&
+      !(shapes.get(type.shapeId)?.fields ?? []).some((field) => dynamicStores.names.has(field.name))
+    );
+  };
   const producers = new Set<string>();
   const fillable = (value: IrExpr, params: ReadonlySet<string>): boolean => {
     switch (value.kind) {

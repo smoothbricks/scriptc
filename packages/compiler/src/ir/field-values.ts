@@ -1,4 +1,10 @@
 import { analyzeFinalFields, constructorClass, type FinalFields } from "./final-fields.js";
+import {
+  dynamicFieldStores,
+  type DynamicallyExposedClasses,
+  type DynamicFieldStores,
+  type DynamicFieldStoresLocalFactsCache,
+} from "./int32-slots.js";
 import type { IrExpr, IrFunction, IrLocal, IrModule, IrStmt } from "./ir.js";
 import {
   eachNodeOfKinds,
@@ -34,7 +40,13 @@ const FIELD_READ_KINDS: readonly IrNodeKind[] = ["fieldGet"];
  * are excluded: a suspension lets a still-running constructor continue.
  * With `nodes`, an index of `mod`, the functions it records without a loop
  * or without a final field read through a receiver are kept unwalked. */
-export function hoistFinalFieldReads(mod: IrModule, nodes?: IrNodeIndex): IrModule {
+export function hoistFinalFieldReads(
+  mod: IrModule,
+  nodes?: IrNodeIndex,
+  precomputedStores?: DynamicFieldStores,
+  precomputedExposed?: DynamicallyExposedClasses,
+  localFactsCache?: DynamicFieldStoresLocalFactsCache,
+): IrModule {
   if (mod.lib || !mod.classes?.length) return mod;
   const loops = nodes?.scan(LOOP_KINDS);
   const rebindings = nodes?.scan(REBINDING_KINDS);
@@ -57,7 +69,13 @@ export function hoistFinalFieldReads(mod: IrModule, nodes?: IrNodeIndex): IrModu
         receivers.delete(node.localId);
     });
     if (receivers.size === 0) return fn;
-    finals ??= analyzeFinalFields(mod, true, undefined, nodes);
+    finals ??= analyzeFinalFields(
+      mod,
+      true,
+      precomputedStores ?? dynamicFieldStores(mod, undefined, undefined, nodes, localFactsCache),
+      nodes,
+      precomputedExposed,
+    );
     if (finals.size === 0) return fn;
     const known = finals;
     if (lacksNode(fn, fieldReads, (node) => isFinalRead(node, receivers, known))) return fn;

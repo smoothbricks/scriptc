@@ -222,6 +222,7 @@ export class Int32ElementContracts {
   /** Nodes that may hold an unconstrained or opaque array. */
   private readonly unconstrainedReach = new Set<string>();
   private readonly containedMemo = new Map<string, string[]>();
+  private readonly holdsMemo = new Map<IrType, boolean>();
   private readonly unions: ReadonlyMap<string, IrType[]>;
   private readonly records: ReadonlyMap<string, IrRecordShape>;
   private readonly subclasses = new Map<string, string[]>();
@@ -277,8 +278,38 @@ export class Int32ElementContracts {
       );
     this.valueEscaped = calls.valueEscaped;
     this.runtimeVirtual = calls.runtimeVirtual;
+    const nodes = this.c.nodes;
+    let anyHoldsGlobal = false;
+    for (const g of this.c.mod.globals ?? []) {
+      if (this.holds(g.type)) {
+        anyHoldsGlobal = true;
+        break;
+      }
+    }
+    const fnMayTouchArray = (fn: IrFunction): boolean => {
+      if (nodes === undefined) return true;
+      if (this.holds(fn.returnType)) return true;
+      for (let i = 0; i < fn.params.length; i++) if (this.holds(fn.params[i]!.type)) return true;
+      for (let i = 0; i < fn.locals.length; i++) if (this.holds(fn.locals[i]!.type)) return true;
+      if (fn.captures !== undefined) {
+        for (let i = 0; i < fn.captures.length; i++)
+          if (this.holds(fn.captures[i]!.type)) return true;
+      }
+      if (fn.classCaptures !== undefined) {
+        for (let i = 0; i < fn.classCaptures.length; i++)
+          if (this.holds(fn.classCaptures[i]!.type)) return true;
+      }
+      const exprHit = nodes.anyExpr(
+        fn,
+        (e) =>
+          this.holds(e.type) ||
+          (anyHoldsGlobal && (e.kind === "closure" || e.kind === "classRef")),
+      );
+      return exprHit !== false;
+    };
     for (const fn of this.c.mod.functions) {
       if (!isReachableDispatchHelper(fn, this.c.classes, exposed)) continue;
+      if (!fnMayTouchArray(fn)) continue;
       this.scanFunction(fn);
     }
     this.solve();
@@ -709,7 +740,11 @@ export class Int32ElementContracts {
   }
 
   private holds(t: IrType): boolean {
-    return this.direct(t) || this.contained(t).length > 0;
+    const cached = this.holdsMemo.get(t);
+    if (cached !== undefined) return cached;
+    const res = this.direct(t) || this.contained(t).length > 0;
+    this.holdsMemo.set(t, res);
+    return res;
   }
 
   /* ── graph ── */

@@ -175,6 +175,7 @@ import {
   type DynamicFieldStores,
   Int32Slots,
 } from "../../ir/int32-slots.js";
+import { Int32RangeTransferCache } from "../../ir/int32-range-cache.js";
 import { analyzeFinalFields, type FinalFields } from "../../ir/final-fields.js";
 import { foldConstantGlobals } from "../../ir/constant-globals.js";
 import { dropUnreadObjectKeys } from "../../ir/unread-object-keys.js";
@@ -322,8 +323,9 @@ import { LlvmDebugInfo, type DebugInfoWorkerSnapshot } from "./debug-info.js";
 import { StackCallbacks } from "./stack-callbacks.js";
 import {
   appendingLoopLength,
-  findAppendedArrayLiterals,
+  findAppendedArrayLiteralsWithFunctions,
   reservedArrayLength,
+  type AppendedArrayLiteralsResult,
   type ReservedLength,
 } from "./appended-array-literals.js";
 import { AmbientReceiverReaders, findConstantCallbacks } from "./constant-callbacks.js";
@@ -939,6 +941,9 @@ export interface LlvmTargetOptions {
    * column constants): the sources stay in the compiler, only the numbers
    * reach the executable. */
   positionSources?: ReadonlyMap<string, string>;
+  /** Optional precomputed BLAKE3 hex digests of source files so `emit-cache`
+   * avoids re-hashing unchanged source text on every incremental build. */
+  sourceDigests?: ReadonlyMap<string, string>;
   /** Expose source origins in explicitly requested textual LLVM. */
   sourceOrigins?: boolean;
   artifactOrigins?: boolean | "linked";
@@ -1130,10 +1135,12 @@ function analyzeModuleInt32Slots(
   provenBytesGets?: (
     fn: IrFunction,
   ) => Pick<IntegerSlotFacts, "provenBytesGets" | "provenBytesGetsCheckFree" | "exprRanges">,
+  localFactsCache?: EmitLocalFactsCache,
+  rangeCache?: Int32RangeTransferCache,
 ): Int32SlotAnalysis {
-  const nodeIndex = new IrNodeIndex(mod, previous);
+  const nodeIndex = previous !== undefined ? previous.updateFor(mod) : new IrNodeIndex(mod);
   const initializerBindings = findInitializerBindings(mod, nodeIndex);
-  const dynamicStores = dynamicFieldStores(mod, undefined, undefined, nodeIndex);
+  const dynamicStores = dynamicFieldStores(mod, undefined, undefined, nodeIndex, localFactsCache);
   const exposed = mod.lib
     ? undefined
     : dynamicallyExposedClasses(mod, undefined, undefined, nodeIndex);
@@ -1144,6 +1151,8 @@ function analyzeModuleInt32Slots(
     nodes: nodeIndex,
     ...(provenBytesGets === undefined ? {} : { provenBytesGets }),
     ...(revise === undefined ? {} : { revise }),
+    ...(localFactsCache === undefined ? {} : { localFactsCache }),
+    ...(rangeCache === undefined ? {} : { rangeCache }),
   });
   return { mod, nodeIndex, initializerBindings, dynamicStores, exposed, slots };
 }
@@ -1153,27 +1162,117 @@ function keptInt32Arrays(analysis: Int32SlotAnalysis): ReadonlySet<string> {
   return new Set([...analysis.slots.int32Arrays, ...analysis.slots.checkedInt32Arrays]);
 }
 
+const REVISED_LIB_CALL_KINDS: readonly IrNodeKind[] = ["libCall"];
+
 /** An analysis that revised functions (analyzeModuleInt32Slots' `revise`)
  * as the analysis of `mod`, the module of the functions it ended with: the
  * node index of `mod`, and its initializer bindings and dynamic stores,
  * which must be the ones the analysis read. Null when they differ. */
-function revisedAnalysis(analysis: Int32SlotAnalysis, mod: IrModule): Int32SlotAnalysis | null {
-  const nodeIndex = new IrNodeIndex(mod, analysis.nodeIndex);
-  const initializerBindings = findInitializerBindings(mod, nodeIndex);
-  const dynamicStores = dynamicFieldStores(mod, undefined, undefined, nodeIndex);
-  const read = analysis.initializerBindings;
-  if (initializerBindings.size !== read.size) return null;
-  for (const [name, globals] of initializerBindings) {
-    const other = read.get(name);
-    if (other?.length !== globals.length || globals.some((g, i) => other[i] !== g)) return null;
+function revisedAnalysis(
+  analysis: Int32SlotAnalysis,
+  mod: IrModule,
+  localFactsCache?: EmitLocalFactsCache,
+): Int32SlotAnalysis | null {
+  const prevFns = analysis.mod.functions;
+  const nextFns = mod.functions;
+  const sameShape = prevFns.length === nextFns.length;
+  const changedIndices: number[] = [];
+  if (sameShape) {
+    for (let i = 0; i < prevFns.length; i++) {
+      if (nextFns[i] !== prevFns[i]) changedIndices.push(i);
+    }
   }
-  const stores = analysis.dynamicStores;
-  if (
-    dynamicStores.all !== stores.all ||
-    dynamicStores.names.size !== stores.names.size ||
-    [...dynamicStores.names].some((name) => !stores.names.has(name))
-  )
-    return null;
+  const prevLibScan = sameShape ? analysis.nodeIndex.scan(REVISED_LIB_CALL_KINDS) : undefined;
+  let prevRevisedHasLibCall = false;
+  if (sameShape && prevLibScan !== undefined) {
+    for (let i = 0; i < changedIndices.length; i++) {
+      const oldFn = prevFns[changedIndices[i]!]!;
+      if (
+        oldFn.name.startsWith("%dyn.") ||
+        !analysis.nodeIndex.lacksKinds(oldFn, prevLibScan)
+      ) {
+        prevRevisedHasLibCall = true;
+        break;
+      }
+    }
+  }
+  const nodeIndex = analysis.nodeIndex.updateFor(mod);
+
+  let canReuseInitBindings = sameShape;
+  if (canReuseInitBindings) {
+    const boundGlobalIds = new Set<string>();
+    for (const globals of analysis.initializerBindings.values()) {
+      for (let i = 0; i < globals.length; i++) boundGlobalIds.add(globals[i]!.id);
+    }
+    for (let i = 0; i < changedIndices.length; i++) {
+      const idx = changedIndices[i]!;
+      const oldFn = prevFns[idx]!;
+      const newFn = nextFns[idx]!;
+      if (
+        analysis.initializerBindings.has(oldFn.name) ||
+        analysis.initializerBindings.has(newFn.name) ||
+        (oldFn.body[0]?.kind === "if" && oldFn.body[1]?.kind === "assign") ||
+        (newFn.body[0]?.kind === "if" && newFn.body[1]?.kind === "assign")
+      ) {
+        canReuseInitBindings = false;
+        break;
+      }
+      if (boundGlobalIds.size > 0) {
+        const touchesBound = nodeIndex.anyExpr(
+          newFn,
+          (e) =>
+            (e.kind === "varRef" || e.kind === "assignExpr" || e.kind === "incDec") &&
+            boundGlobalIds.has(e.localId),
+        );
+        if (touchesBound !== false) {
+          canReuseInitBindings = false;
+          break;
+        }
+      }
+    }
+  }
+
+  let initializerBindings: ReadonlyMap<string, IrGlobal[]>;
+  if (canReuseInitBindings) {
+    initializerBindings = analysis.initializerBindings;
+  } else {
+    initializerBindings = findInitializerBindings(mod, nodeIndex);
+    const read = analysis.initializerBindings;
+    if (initializerBindings.size !== read.size) return null;
+    for (const [name, globals] of initializerBindings) {
+      const other = read.get(name);
+      if (other?.length !== globals.length || globals.some((g, i) => other[i] !== g)) return null;
+    }
+  }
+
+  let canReuseDynStores =
+    sameShape &&
+    !prevRevisedHasLibCall &&
+    !analysis.dynamicStores.sites.some((s) => s.op === "dyn.arrayLengthSet");
+  if (canReuseDynStores) {
+    const nextLibScan = nodeIndex.scan(REVISED_LIB_CALL_KINDS);
+    for (let i = 0; i < changedIndices.length; i++) {
+      const newFn = nextFns[changedIndices[i]!]!;
+      if (newFn.name.startsWith("%dyn.") || !nodeIndex.lacksKinds(newFn, nextLibScan)) {
+        canReuseDynStores = false;
+        break;
+      }
+    }
+  }
+
+  let dynamicStores: DynamicFieldStores;
+  if (canReuseDynStores) {
+    dynamicStores = analysis.dynamicStores;
+  } else {
+    dynamicStores = dynamicFieldStores(mod, undefined, undefined, nodeIndex, localFactsCache);
+    const stores = analysis.dynamicStores;
+    if (
+      dynamicStores.all !== stores.all ||
+      dynamicStores.names.size !== stores.names.size ||
+      [...dynamicStores.names].some((name) => !stores.names.has(name))
+    )
+      return null;
+  }
   return {
     mod,
     nodeIndex,
@@ -1227,83 +1326,122 @@ interface PreparedModule {
 }
 
 /** Function-local rewrite eligibility mask bits (ONLY strictly function-local
- * passes that depend on `fn` alone and zero whole-module state). */
+ * passes or strictly function-local negative eligibility checks that depend on
+ * `fn` alone and zero whole-module state). */
 const REWRITE_BIT_PAIRED_WHILE = 1;
 const REWRITE_BIT_CHAR_UNITS = 2;
 const REWRITE_BIT_JAM_SAT = 4;
 const REWRITE_BIT_JAM_RT = 8;
 const REWRITE_BIT_PAIR_ROWS = 16;
+const REWRITE_BIT_ROLL_TABLES = 32;
 
 /** `input` after the module passes every emission runs. */
 function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedModule {
+  const wantDetailTiming = process.env["SCRIPTC_TIMING"] === "1";
+  let tRw0 = wantDetailTiming ? performance.now() : 0;
+  const markRw = (): number => {
+    if (!wantDetailTiming) return 0;
+    const now = performance.now();
+    const dt = Math.round((now - tRw0) * 10) / 10;
+    tRw0 = now;
+    return dt;
+  };
   // Facts are keyed by node identity: emit the same module whether it was
   // lowered in memory or read back from its serialized form.
   // Prune unread pure module globals before rolling literal tables so large
   // dead tables (for example, tables only referenced from eliminated branches)
   // neither build init loops nor emit static data.
+  const localFactsCache =
+    options.debugSources === undefined &&
+    options.emitCacheDir !== undefined &&
+    options.emitCacheDir !== ""
+      ? new EmitLocalFactsCache(options.emitCacheDir)
+      : undefined;
+  const msLocalFactsOpen = markRw();
   const unshared = unshareNodes(input);
-  const unsharedNodes = options.debugSources !== undefined ? undefined : nodeIndexFor(unshared);
+  const msUnshare = markRw();
+  const unsharedNodes =
+    options.debugSources !== undefined ? undefined : nodeIndexFor(unshared).cloneUnshared();
+  const msNodeIndex = markRw();
   const pruned =
     options.debugSources !== undefined ? unshared : pruneUnreadPureGlobals(unshared, unsharedNodes);
   const prunedInputNodes =
     unsharedNodes === undefined ? undefined : unsharedNodes.updateFor(pruned);
+  const msPruneGlobals = markRw();
   // Large literals build their rows in loops first: every later pass and
   // the emitter then see the loop, not thousands of row expressions.
-  const rolled = rollLiteralTables(pruned, prunedInputNodes);
-  // Each proof selectInt32Arrays asks for analyzes a marked module; the
-  // emitter of the module it returns reuses the last one. A proof that
-  // revised functions analyzed the module of the functions it ended with.
-  // Each round's node index takes the recorded nodes of the functions it
-  // shares with the latest index (`nodes`).
-  const rounds: {
-    last: Int32SlotAnalysis | null;
-    functions: readonly IrFunction[] | null;
-    revising: boolean;
-    nodes: IrNodeIndex | undefined;
-    proofCalls: number;
-    revisedFns: number;
-  } = { last: null, functions: null, revising: true, nodes: undefined, proofCalls: 0, revisedFns: 0 };
-  const facts = moduleFacts(rolled, options, writtenPositionsOf(rolled, options));
-  const provenBytesGets = provenBytesGetsResolver(rolled, facts);
-  const proven = (marked: IrModule, revise: Int32ArrayRevision | null): Int32ArrayProof | null => {
-    rounds.proofCalls++;
-    rounds.functions = null;
-    if (revise === null || !rounds.revising) {
-      rounds.last = analyzeModuleInt32Slots(marked, rounds.nodes, undefined, provenBytesGets);
-      rounds.nodes = rounds.last.nodeIndex;
-      return { kept: keptInt32Arrays(rounds.last), functions: null };
+  let rolled: IrModule;
+  if (localFactsCache !== undefined && prunedInputNodes !== undefined) {
+    const fns = pruned.functions;
+    const eligible: IrFunction[] = [];
+    const eligibleIdx: number[] = [];
+    const digests: string[] = [];
+    for (let i = 0; i < fns.length; i++) {
+      const fn = fns[i]!;
+      const digest = functionDigestCached(fn);
+      const mask = localFactsCache.getRewriteMask(digest);
+      if (
+        !localFactsCache.verify &&
+        mask !== null &&
+        (mask.known & REWRITE_BIT_ROLL_TABLES) !== 0 &&
+        (mask.changed & REWRITE_BIT_ROLL_TABLES) === 0
+      ) {
+        continue;
+      }
+      eligible.push(fn);
+      eligibleIdx.push(i);
+      digests.push(digest);
     }
-    const latest = new Map<string, IrFunction>();
-    try {
-      rounds.last = analyzeModuleInt32Slots(
-        marked,
-        rounds.nodes,
-        (fnName, dropped) => {
-          const fn = revise(fnName, dropped);
-          latest.set(fnName, fn);
-          return fn;
-        },
-        provenBytesGets,
-      );
-    } catch (error) {
-      if (!(error instanceof Int32RevisionConflict)) throw error;
-      rounds.last = null;
-      return null;
+    if (eligible.length === 0) {
+      rolled = pruned;
+    } else if (eligible.length === fns.length) {
+      rolled = rollLiteralTables(pruned, prunedInputNodes);
+      for (let i = 0; i < fns.length; i++) {
+        const didChange = rolled.functions[i] !== fns[i];
+        if (localFactsCache.verify) {
+          const prev = localFactsCache.getRewriteMask(digests[i]!);
+          if (
+            prev !== null &&
+            (prev.known & REWRITE_BIT_ROLL_TABLES) !== 0 &&
+            (prev.changed & REWRITE_BIT_ROLL_TABLES) === 0 &&
+            didChange
+          ) {
+            throw new InternalCompilerError(
+              `emit-local-facts rewriteEligibilityMask verify mismatch (bit=${REWRITE_BIT_ROLL_TABLES}) in ${fns[i]!.name}`,
+            );
+          }
+        }
+        localFactsCache.setRewriteMaskBit(digests[i]!, REWRITE_BIT_ROLL_TABLES, didChange);
+      }
+    } else {
+      const subMod: IrModule = { ...pruned, functions: eligible };
+      const nextSub = rollLiteralTables(subMod, prunedInputNodes);
+      let anyChanged = false;
+      let outFns: IrFunction[] | null = null;
+      for (let j = 0; j < eligible.length; j++) {
+        const before = eligible[j]!;
+        const after = nextSub.functions[j]!;
+        const didChange = after !== before;
+        localFactsCache.setRewriteMaskBit(digests[j]!, REWRITE_BIT_ROLL_TABLES, didChange);
+        if (didChange) {
+          if (outFns === null) outFns = fns.slice();
+          outFns[eligibleIdx[j]!] = after;
+          anyChanged = true;
+        }
+      }
+      rolled = anyChanged && outFns !== null ? { ...pruned, functions: outFns } : pruned;
     }
-    rounds.nodes = rounds.last.nodeIndex;
-    rounds.revisedFns += latest.size;
-    if (latest.size === 0) return { kept: keptInt32Arrays(rounds.last), functions: null };
-    rounds.functions = marked.functions.map((fn) => latest.get(fn.name) ?? fn);
-    return { kept: keptInt32Arrays(rounds.last), functions: rounds.functions };
-  };
+  } else {
+    rolled = rollLiteralTables(pruned, prunedInputNodes);
+  }
+  const msRollTables = markRw();
   // Keep source storage intact for debugger inspection in dev builds.
   if (options.debugSources !== undefined)
     return { mod: rolled, analysis: null, nodes: undefined, inlineArrays: NO_INLINE_ARRAYS };
   const timing = options.timing ?? (() => {});
-  const localFactsCache =
-    options.emitCacheDir !== undefined && options.emitCacheDir !== ""
-      ? new EmitLocalFactsCache(options.emitCacheDir)
-      : undefined;
+  const facts = moduleFacts(rolled, options, writtenPositionsOf(rolled, options));
+  const provenBytesGets = provenBytesGetsResolver(rolled, facts);
+  const msFacts = markRw();
   // A read of a module constant is its literal before the initializers are
   // deferred: a function that reads only such constants of a deferred
   // module names none of its globals, so it gets no guard.
@@ -1311,6 +1449,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
     prunedInputNodes !== undefined ? prunedInputNodes.updateFor(rolled) : new IrNodeIndex(rolled);
   const folded = foldConstantGlobals(rolled, rolledNodes);
   const foldedNodes = rolledNodes.updateFor(folded);
+  const msFoldConst = markRw();
   // Module initializers that only compute run at the first use of what
   // they make; every pass after this one sees their guards as ordinary
   // statements. A module whose exports nothing reads and whose top-level code
@@ -1320,6 +1459,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   // `exportInit` so steady exports never pay lazy-init guards.
   const prunedMod = dropUnusedModuleInitializers(folded, foldedNodes);
   const prunedNodes = foldedNodes.updateFor(prunedMod);
+  const msDropUnusedInit = markRw();
   const mod =
     options.keepExports === true ||
     options.exportInit !== undefined ||
@@ -1332,6 +1472,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   // 22K `Map<IrFunction, number>` on every pass.
   let cur = mod;
   let curNodes = prunedNodes.updateFor(mod);
+  const msDeferInit = markRw();
   const run = (next: IrModule): void => {
     if (next !== cur) {
       cur = next;
@@ -1405,71 +1546,205 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   };
   let inlineArraysPlan: InlineArrayPlan | undefined;
   run(shareDataViewWindows(cur, curNodes));
+  const msDataView = markRw();
   if (provenBytesGets === undefined) {
     runLocalMasked(REWRITE_BIT_PAIRED_WHILE, (m, nodes) => runPairedWhileLoopsAsFor(m, nodes));
   } else {
     run(runPairedWhileLoopsAsFor(cur, curNodes, provenBytesGets));
   }
-  run(encodeHexAppendLoops(cur, curNodes));
+  const msPairedWhile = markRw();
+  run(encodeHexAppendLoops(cur, curNodes, localFactsCache));
+  const msHexAppend = markRw();
   run(lowerByteSearches(cur, facts, curNodes));
+  const msByteSearch = markRw();
   run(dropUnreadObjectKeys(cur, curNodes));
-  run(dropUnwrittenPropertyBags(cur, curNodes));
+  const msUnreadKeys = markRw();
+  // Share `dynamicFieldStores` across `dropUnwrittenPropertyBags`,
+  // `hoistFinalFieldReads`, and `addRecordResultEntries` whenever intervening
+  // passes did not change functions or dynamic stores.
+  let sharedDynStores: DynamicFieldStores | undefined =
+    cur.lib === undefined
+      ? dynamicFieldStores(cur, undefined, undefined, curNodes, localFactsCache)
+      : undefined;
+  const beforeBagsLen = cur.functions.length;
+  run(dropUnwrittenPropertyBags(cur, curNodes, sharedDynStores, localFactsCache));
+  if (cur.functions.length !== beforeBagsLen) sharedDynStores = undefined;
+  const msPropBags = markRw();
   runLocalMasked(REWRITE_BIT_CHAR_UNITS, holdCharLocalsAsUnits);
+  const msCharUnits = markRw();
   const beforeFreeze = cur;
   run(freezeInitOnlyGlobals(cur, curNodes));
   const freezeChanged = cur !== beforeFreeze;
-  run(hoistFinalFieldReads(cur, curNodes));
-  run(resolveSelfCaptures(cur, curNodes));
+  const msFreezeGlobals = markRw();
+  run(hoistFinalFieldReads(cur, curNodes, sharedDynStores, undefined, localFactsCache));
+  const msHoistFinal = markRw();
+  const beforeMidRewrites = cur;
+  run(resolveSelfCaptures(cur, curNodes, localFactsCache));
+  const msSelfCaptures = markRw();
   run(copyStableCaptures(cur, curNodes));
+  const msStableCaptures = markRw();
   if (freezeChanged) run(foldConstantGlobals(cur, curNodes));
   run(dropUnusedConstantGlobals(cur, curNodes));
   run(dropUnusedClassFields(cur, curNodes));
+  const msDropUnused = markRw();
   run(inlineExpressionFunctions(cur, curNodes));
+  const msInlineExpr = markRw();
   run(
     inlineArraysPass(options, cur, curNodes, (plan) => {
       inlineArraysPlan = plan;
     }),
   );
+  const msInlineArrays = markRw();
   runLocalMasked(REWRITE_BIT_JAM_SAT, jamSaturatingLoops);
   runLocalMasked(REWRITE_BIT_JAM_RT, jamRuntimeCountLoops);
   runLocalMasked(REWRITE_BIT_PAIR_ROWS, pairRowSums);
+  const msLoopJams = markRw();
   run(specializeTypedArguments(cur, mangleFunction, curNodes));
   run(specializeConstantArrayLengths(cur, mangleFunction, curNodes));
   run(specializeNumericCalls(cur, mangleFunction, curNodes));
   run(specializeDirectCallbacks(cur, mangleFunction, curNodes));
   run(specializeCallbackCalls(cur, mangleFunction, curNodes));
+  const msSpecialize = markRw();
   run(scalarizeNumericRecords(cur, curNodes));
   run(scalarizeLiteralResults(cur, curNodes));
-  run(addRecordResultEntries(cur, curNodes));
+  const msScalarize = markRw();
+  if (cur !== beforeMidRewrites) sharedDynStores = undefined;
+  run(addRecordResultEntries(cur, curNodes, sharedDynStores, localFactsCache));
+  const msRecordResults = markRw();
   run(versionParameters(cur, curNodes));
-  run(versionUnionArmLoops(cur, curNodes));
-  const passed = cur;
-  rounds.nodes = curNodes;
-  timing("llvm-emit-rewrites");
-  const wantInt32Timing = process.env["SCRIPTC_TIMING"] === "1";
-  const tInt32Start = wantInt32Timing ? performance.now() : 0;
-  let fallbackRound = false;
-  let emitted = selectInt32Arrays(passed, proven, resultEntryTargets, rounds.nodes);
-  let prepared = rounds.last;
-  // A proof that revised functions analyzed the module of the functions it
-  // ended with, which is the selected module unless selection fell back to
-  // rounds: then the selected module was proved by its own round.
-  if (prepared !== null && rounds.functions !== null && prepared.mod !== emitted) {
-    const functions = rounds.functions;
-    prepared =
-      emitted !== passed &&
-      emitted.functions.length === functions.length &&
-      emitted.functions.every((fn, i) => fn === functions[i])
-        ? revisedAnalysis(prepared, emitted)
-        : null;
-    if (prepared === null && emitted !== passed) {
-      fallbackRound = true;
-      rounds.revising = false;
-      emitted = selectInt32Arrays(passed, proven, resultEntryTargets, rounds.nodes);
-      prepared = rounds.last;
-    }
+  const msVersionParams = markRw();
+  run(versionUnionArmLoops(cur, curNodes, localFactsCache));
+  const msUnionArmLoops = markRw();
+  if (wantDetailTiming) {
+    console.error(
+      `scriptc emit-rewrites-detail ${JSON.stringify({
+        localFactsOpen: msLocalFactsOpen,
+        unshare: msUnshare,
+        nodeIndex: msNodeIndex,
+        pruneGlobals: msPruneGlobals,
+        rollTables: msRollTables,
+        facts: msFacts,
+        foldConst: msFoldConst,
+        dropUnusedInit: msDropUnusedInit,
+        deferInit: msDeferInit,
+        dataView: msDataView,
+        pairedWhile: msPairedWhile,
+        hexAppend: msHexAppend,
+        byteSearch: msByteSearch,
+        unreadKeys: msUnreadKeys,
+        propBags: msPropBags,
+        charUnits: msCharUnits,
+        freezeGlobals: msFreezeGlobals,
+        hoistFinal: msHoistFinal,
+        selfCaptures: msSelfCaptures,
+        stableCaptures: msStableCaptures,
+        dropUnused: msDropUnused,
+        inlineExpr: msInlineExpr,
+        inlineArrays: msInlineArrays,
+        loopJams: msLoopJams,
+        specialize: msSpecialize,
+        scalarize: msScalarize,
+        recordResults: msRecordResults,
+        versionParams: msVersionParams,
+        unionArmLoops: msUnionArmLoops,
+      })}`,
+    );
   }
-  if (wantInt32Timing) {
+  const passed = cur;
+  // Each proof selectInt32Arrays asks for analyzes a marked module; the
+  // emitter of the module it returns reuses the last one. A proof that
+  // revised functions analyzed the module of the functions it ended with.
+  // Each round's node index takes the recorded nodes of the functions it
+  // shares with the latest index (`nodes`).
+  const rounds: {
+    last: Int32SlotAnalysis | null;
+    functions: readonly IrFunction[] | null;
+    revising: boolean;
+    nodes: IrNodeIndex | undefined;
+    proofCalls: number;
+    revisedFns: number;
+  } = {
+    last: null,
+    functions: null,
+    revising: true,
+    nodes: curNodes,
+    proofCalls: 0,
+    revisedFns: 0,
+  };
+  const rangeCache =
+    options.emitCacheDir !== undefined && options.emitCacheDir !== ""
+      ? new Int32RangeTransferCache(options.emitCacheDir)
+      : undefined;
+  const proven = (marked: IrModule, revise: Int32ArrayRevision | null): Int32ArrayProof | null => {
+    rounds.proofCalls++;
+    rounds.functions = null;
+    if (revise === null || !rounds.revising) {
+      rounds.last = analyzeModuleInt32Slots(
+        marked,
+        rounds.nodes,
+        undefined,
+        provenBytesGets,
+        localFactsCache,
+        rangeCache,
+      );
+      rounds.nodes = rounds.last.nodeIndex;
+      return { kept: keptInt32Arrays(rounds.last), functions: null };
+    }
+    const latest = new Map<string, IrFunction>();
+    try {
+      rounds.last = analyzeModuleInt32Slots(
+        marked,
+        rounds.nodes,
+        (fnName, dropped) => {
+          const fn = revise(fnName, dropped);
+          latest.set(fnName, fn);
+          return fn;
+        },
+        provenBytesGets,
+        localFactsCache,
+        rangeCache,
+      );
+    } catch (error) {
+      if (!(error instanceof Int32RevisionConflict)) throw error;
+      rounds.last = null;
+      return null;
+    }
+    rounds.nodes = rounds.last.nodeIndex;
+    rounds.revisedFns += latest.size;
+    if (latest.size === 0) return { kept: keptInt32Arrays(rounds.last), functions: null };
+    rounds.functions = marked.functions.map((fn) => latest.get(fn.name) ?? fn);
+    return { kept: keptInt32Arrays(rounds.last), functions: rounds.functions };
+  };
+  timing("llvm-emit-rewrites");
+  const tInt32Start = wantDetailTiming ? performance.now() : 0;
+  let fallbackRound = false;
+  let emitted: IrModule;
+  let prepared: Int32SlotAnalysis | null;
+  try {
+    emitted = selectInt32Arrays(passed, proven, resultEntryTargets, rounds.nodes);
+    prepared = rounds.last;
+    // A proof that revised functions analyzed the module of the functions it
+    // ended with, which is the selected module unless selection fell back to
+    // rounds: then the selected module was proved by its own round.
+    if (prepared !== null && rounds.functions !== null && prepared.mod !== emitted) {
+      const functions = rounds.functions;
+      prepared =
+        emitted !== passed &&
+        emitted.functions.length === functions.length &&
+        emitted.functions.every((fn, i) => fn === functions[i])
+          ? revisedAnalysis(prepared, emitted, localFactsCache)
+          : null;
+      if (prepared === null && emitted !== passed) {
+        fallbackRound = true;
+        rounds.revising = false;
+        emitted = selectInt32Arrays(passed, proven, resultEntryTargets, rounds.nodes);
+        prepared = rounds.last;
+      }
+    }
+  } finally {
+    rangeCache?.flush();
+  }
+  if (wantDetailTiming) {
     console.error(
       `scriptc emit-int32-detail ${JSON.stringify({
         proofCalls: rounds.proofCalls,
@@ -2525,12 +2800,18 @@ export class LlEmitter {
    * jsval entry when it has one. */
   jsEntries = false;
   /** Empty literals that construct with inline slots (appended-array-literals.ts). */
-  private appendedArrayLiteralsValue: ReadonlySet<IrExpr> | undefined;
-  get appendedArrayLiterals(): ReadonlySet<IrExpr> {
-    return (this.appendedArrayLiteralsValue ??= findAppendedArrayLiterals(
+  private appendedArrayLiteralsResult: AppendedArrayLiteralsResult | undefined;
+  private ensureAppendedArrayLiterals(): AppendedArrayLiteralsResult {
+    return (this.appendedArrayLiteralsResult ??= findAppendedArrayLiteralsWithFunctions(
       this.mod,
       this.nodeIndex,
     ));
+  }
+  get appendedArrayLiterals(): ReadonlySet<IrExpr> {
+    return this.ensureAppendedArrayLiterals().literals;
+  }
+  get appendedArrayLiteralFunctions(): ReadonlySet<string> {
+    return this.ensureAppendedArrayLiterals().functions;
   }
   /** Emitted LLVM text of every IR function body, by function name: the
    * fiberless-async analysis scans it for suspension entry points. A build of
@@ -2668,6 +2949,9 @@ export class LlEmitter {
    * by their initializing array literal (ir/constant-tables.ts). */
   get staticArrayTables(): ReadonlySet<IrExpr> {
     return this.ensureNumericTables().staticArrayTables;
+  }
+  get staticArrayTableFunctions(): ReadonlySet<string> {
+    return this.ensureNumericTables().staticArrayTableFunctions;
   }
   /** Constant-key reads on checked-dynamic objects, each with its own
    * zero-initialized ScrDynReadIc (scr_runtime.h). */
@@ -2875,6 +3159,12 @@ export class LlEmitter {
   /** Per-function emit-cache keys populated by `emitFunctionsWithCache` for
    * downstream stackless coroutine caching. */
   emitCacheFnKeys: readonly (string | null)[] | null = null;
+  /** Zero-split mega-run span metadata populated by `emitFunctionsWithCache`:
+   * `joinedSpanEnd` maps a span's starting `mod.functions` index to its
+   * exclusive end index; `joinedSpanOwner` maps every function index covered
+   * by a joined span to its starting index (or `-1` if unjoined). */
+  joinedSpanEnd: Map<number, number> | null = null;
+  joinedSpanOwner: Int32Array | null = null;
   /** Raw module parts produced by `emitModuleParts` plus indices of pre-aligned
    * and clean-RC `fnDef` parts so post-emit passes skip untouched parts in O(1). */
   rawModuleParts: readonly TextPart[] | null = null;
@@ -3506,6 +3796,7 @@ export class LlEmitter {
       this.numericTablesValue = {
         constantNumericTables: shared.constantNumericTables,
         staticArrayTables: shared.staticArrayTables,
+        staticArrayTableFunctions: new Set(),
       };
       this.untypedIntegrity = shared.untypedIntegrity;
       this.sloppyDynWrites = shared.sloppyDynWrites;
@@ -3567,7 +3858,10 @@ export class LlEmitter {
       this.ffiHasForeignCallback = shared.ffiHasForeignCallback;
       this.fnByName = shared.fnByName as Map<string, IrFunction>;
       this.jsEntries = shared.jsEntries;
-      this.appendedArrayLiteralsValue = shared.appendedArrayLiterals;
+      this.appendedArrayLiteralsResult = {
+        literals: shared.appendedArrayLiterals,
+        functions: new Set(),
+      };
       this.ffiByName = shared.ffiByName as Map<string, IrFfiImport>;
       this.abortFrames = shared.abortFrames;
       this.freshFieldStores = shared.freshFieldStores;
@@ -3710,6 +4004,22 @@ export class LlEmitter {
       this.initialWeakTracesLen = 0;
       return;
     }
+    const collectDetailTiming =
+      options.timing !== undefined || process.env["SCRIPTC_TIMING"] === "1";
+    let tPhase0 = collectDetailTiming ? performance.now() : 0;
+    const markPhase = (): number => {
+      if (!collectDetailTiming) return 0;
+      const now = performance.now();
+      const dt = Math.round((now - tPhase0) * 10) / 10;
+      tPhase0 = now;
+      return dt;
+    };
+    const localFactsCache =
+      preparedLocalFactsCache ??
+      (options.emitCacheDir !== undefined && options.emitCacheDir !== ""
+        ? new EmitLocalFactsCache(options.emitCacheDir)
+        : undefined);
+    this.localFactsCache = localFactsCache;
     // One walk of every body, which the analyses below read instead of
     // walking the bodies themselves. The functions `previousIndex` (an index
     // of an earlier module) recorded are not walked again.
@@ -3718,7 +4028,8 @@ export class LlEmitter {
       int32Analysis?.initializerBindings ?? findInitializerBindings(mod, this.nodeIndex);
     // One walk finds the dynamic field stores every analysis below consults.
     const dynamicStores =
-      int32Analysis?.dynamicStores ?? dynamicFieldStores(mod, undefined, undefined, this.nodeIndex);
+      int32Analysis?.dynamicStores ??
+      dynamicFieldStores(mod, undefined, undefined, this.nodeIndex, localFactsCache);
     this.writtenPositions = writtenPositionsOf(mod, options);
     this.factsIndex = moduleFacts(mod, options, this.writtenPositions);
     // Started before the other analyses, which may run while a forked
@@ -3952,22 +4263,7 @@ export class LlEmitter {
       !this.wasi &&
       !windows &&
       this.sizeType === "i64";
-    const collectDetailTiming =
-      options.timing !== undefined || process.env["SCRIPTC_TIMING"] === "1";
-    const localFactsCache =
-      preparedLocalFactsCache ??
-      (options.emitCacheDir !== undefined && options.emitCacheDir !== ""
-        ? new EmitLocalFactsCache(options.emitCacheDir)
-        : undefined);
-    this.localFactsCache = localFactsCache;
-    let tPhase0 = collectDetailTiming ? performance.now() : 0;
-    const markPhase = (): number => {
-      if (!collectDetailTiming) return 0;
-      const now = performance.now();
-      const dt = Math.round((now - tPhase0) * 10) / 10;
-      tPhase0 = now;
-      return dt;
-    };
+    const msPrelude = markPhase();
     const construction = computeConstructionFacts(mod, this.nodeIndex, localFactsCache);
     this.freshFieldStores = construction.freshStores;
     this.freshFieldStoreFunctions = construction.freshStoreFunctions;
@@ -4026,7 +4322,7 @@ export class LlEmitter {
         : new Set();
     this.workerEntryPolls = mt.workerEntryPolls ?? null;
     this.stackChecks = mt.stackChecks ?? null;
-    if (collectDetailTiming) tPhase0 = performance.now();
+    const msUnwindAbi = markPhase();
     this.loopInlining = findLoopCallees(mod, this.nodeIndex, localFactsCache);
     const msLoopInlining = markPhase();
     // A stackless call's eager prefix borrows its caller's stack; the
@@ -4091,7 +4387,7 @@ export class LlEmitter {
       scalarCall: (e) => this.scalarResultCall(e) || matchSafeBytesRead(e) !== null,
     };
     this.checkedNarrows = new CheckedNarrows(this.fnByName);
-    if (collectDetailTiming) tPhase0 = performance.now();
+    const msNullableAndOptional = markPhase();
     this.referenceEffects = new ReferenceEffects(
       this.fnByName,
       (call) => this.optionalArrayReads.get(call) !== null,
@@ -4129,19 +4425,20 @@ export class LlEmitter {
     // far; the final plan below can only drop pairs from this one (more
     // traced shapes exclude more targets), so these marks cover it.
     const recordViewSites = scanRecordViewSites(mod, this.nodeIndex);
-    if (this.immutableFields !== null)
-      this.immutableFields.markViewAliases(
-        recordViewAliases(
-          planRecordViews(mod, {
+    const initialTracedShapesSize = traced.shapes.size;
+    const initialRecordViews =
+      this.immutableFields !== null
+        ? planRecordViews(mod, {
             traced: (id) => traced.shapes.has(`record:${id}`),
             excluded: (id) =>
               this.nullableUnions.shapeNumber(id) !== 0 ||
               this.publishedTypes?.recordGuarded(id) === true,
             workers: mod.workers === true,
             sites: recordViewSites,
-          }),
-        ),
-      );
+          })
+        : null;
+    if (this.immutableFields !== null && initialRecordViews !== null)
+      this.immutableFields.markViewAliases(recordViewAliases(initialRecordViews));
     const msRecordViews = markPhase();
     const walkParameters = new Map<string, Set<number>>();
     if (this.debug === null) {
@@ -4277,8 +4574,7 @@ export class LlEmitter {
       }
     }
     const msReboundParams = markPhase();
-    if (localFactsCache !== undefined) localFactsCache.flush();
-    if (collectDetailTiming) tPhase0 = performance.now();
+    const msLocalFactsFlush = markPhase();
     this.lazyCaptures = new LazyCaptures(this.fnByName, this.nodeIndex);
     const msLazyCaptures = markPhase();
     this.callLifetimes = analyzeCallLifetimes(
@@ -4322,6 +4618,7 @@ export class LlEmitter {
       this.nodeIndex,
     );
     this.valueCaptures = new ValueCaptures(this.fnByName, this.debug === null, this.nodeIndex);
+    const msCallbacksAndCaptures = markPhase();
     // The prototype-bearing shapes the analysis seeds before it starts: a
     // receiver of Object.setPrototypeOf holds the prototype in a hidden slot
     // the field walk does not see, so the analysis treats the shape as able
@@ -4408,19 +4705,24 @@ export class LlEmitter {
         }
       }
     }
+    const msCyclicAndShapes = markPhase();
     // Planned before any host copies the shape host (record-views.ts).
     {
-      const views = planRecordViews(mod, {
-        traced: (id) => this.tracedShapes.has(`record:${id}`),
-        // A tagged shape's values share field reads with the other arms of
-        // its shape union, and a published value is read by threads that
-        // have no entry for it (record-views.ts).
-        excluded: (id) =>
-          this.nullableUnions.shapeNumber(id) !== 0 ||
-          this.publishedTypes?.recordGuarded(id) === true,
-        workers: mod.workers === true,
-        sites: recordViewSites,
-      });
+      const reusedViews =
+        initialRecordViews !== null && this.tracedShapes.size === initialTracedShapesSize;
+      const views = reusedViews
+        ? initialRecordViews
+        : planRecordViews(mod, {
+            traced: (id) => this.tracedShapes.has(`record:${id}`),
+            // A tagged shape's values share field reads with the other arms of
+            // its shape union, and a published value is read by threads that
+            // have no entry for it (record-views.ts).
+            excluded: (id) =>
+              this.nullableUnions.shapeNumber(id) !== 0 ||
+              this.publishedTypes?.recordGuarded(id) === true,
+            workers: mod.workers === true,
+            sites: recordViewSites,
+          });
       this.shapeHost.recordViews = views;
       this.recordViewTargets = views.targets as Set<string>;
       // A view aliases its source: a write through either name replaces a
@@ -4428,7 +4730,7 @@ export class LlEmitter {
       // while the object lives. Without this a read of the wider name is
       // lent to a call whose other argument (or the callee) writes the field
       // through the narrower name and frees the string while it is borrowed.
-      if (this.immutableFields !== null)
+      if (!reusedViews && this.immutableFields !== null)
         this.immutableFields.markViewAliases(recordViewAliases(views));
       // A partial record assertion without a view would compile into a
       // checked conversion that throws every time it runs: name it instead.
@@ -4455,6 +4757,7 @@ export class LlEmitter {
         );
       }
     }
+    const msRecordViews2 = markPhase();
     // Integer clones signal a stack overflow through their result. Worker
     // programs have them only as ELF executables, where the stack guard
     // and the pending word clones poll for termination are plain
@@ -4606,8 +4909,8 @@ export class LlEmitter {
       this.fnByName,
       this.callLifetimes.borrowed,
     );
+    const msClonesAndLayouts = markPhase();
     // After the vtable slots: borrowing slots exclude their implementations.
-    if (collectDetailTiming) tPhase0 = performance.now();
     if (this.debug === null) this.analyzeBorrowedReturns();
     const msReceivers = markPhase();
     // Which classes drop their count word: a node of a graph the program
@@ -4669,31 +4972,6 @@ export class LlEmitter {
       }
     }
     const msRecordUnionAbis = markPhase();
-    if (collectDetailTiming && process.env["SCRIPTC_TIMING"] === "1") {
-      console.error(
-        `scriptc emit-analyses-detail ${JSON.stringify({
-          construction: msConstruction,
-          published: msPublished,
-          bytesHeaderMutators: msBytesHeaderMutators,
-          mayThrow: msMayThrow,
-          loopInlining: msLoopInlining,
-          captureFree: msCaptureFree,
-          cycleMutability: msCycleMutability,
-          referenceEffects: msReferenceEffects,
-          inlineArrays: msInlineArrays,
-          traced: msTraced,
-          recordViews: msRecordViews,
-          walkBorrows: msWalkBorrows,
-          reboundParams: msReboundParams,
-          lazyCaptures: msLazyCaptures,
-          callLifetimes: msCallLifetimes,
-          stringLending: msStringLending,
-          receivers: msReceivers,
-          treeClasses: msTreeClasses,
-          recordUnionAbis: msRecordUnionAbis,
-        })}`,
-      );
-    }
     // Group arenas: off with lifetime regions, which own their classes'
     // allocation, and in libraries, whose exports any host code calls.
     // Planned after the tree classes, which keep the general allocator:
@@ -4744,6 +5022,41 @@ export class LlEmitter {
     if (arenaShapes !== undefined && viewTargets !== null)
       for (const id of arenaShapes) viewTargets.delete(id);
     this.initialWeakTracesLen = this.weakTraces.length;
+    const msPostDetail = markPhase();
+    if (collectDetailTiming && process.env["SCRIPTC_TIMING"] === "1") {
+      console.error(
+        `scriptc emit-analyses-detail ${JSON.stringify({
+          prelude: msPrelude,
+          construction: msConstruction,
+          published: msPublished,
+          bytesHeaderMutators: msBytesHeaderMutators,
+          mayThrow: msMayThrow,
+          unwindAbi: msUnwindAbi,
+          loopInlining: msLoopInlining,
+          captureFree: msCaptureFree,
+          cycleMutability: msCycleMutability,
+          nullableAndOptional: msNullableAndOptional,
+          referenceEffects: msReferenceEffects,
+          inlineArrays: msInlineArrays,
+          traced: msTraced,
+          recordViews: msRecordViews,
+          walkBorrows: msWalkBorrows,
+          reboundParams: msReboundParams,
+          localFactsFlush: msLocalFactsFlush,
+          lazyCaptures: msLazyCaptures,
+          callLifetimes: msCallLifetimes,
+          stringLending: msStringLending,
+          callbacksAndCaptures: msCallbacksAndCaptures,
+          cyclicAndShapes: msCyclicAndShapes,
+          recordViews2: msRecordViews2,
+          clonesAndLayouts: msClonesAndLayouts,
+          receivers: msReceivers,
+          treeClasses: msTreeClasses,
+          recordUnionAbis: msRecordUnionAbis,
+          postDetail: msPostDetail,
+        })}`,
+      );
+    }
   }
 
   private buildShapeHost(
@@ -5160,12 +5473,21 @@ export class LlEmitter {
       this.targetOptions.debugSources === undefined
         ? provenBytesGetsResolver(mod, this.factsIndex)
         : undefined;
-    this.int32SlotsValue = analyzeInt32Slots(mod, {
-      dynamicStores,
-      initializerBindings: this.initializerBindings,
-      nodes,
-      ...(provenBytesGets === undefined ? {} : { provenBytesGets }),
-    });
+    const cacheDir = this.targetOptions.emitCacheDir;
+    const rangeCache =
+      cacheDir !== undefined && cacheDir !== "" ? new Int32RangeTransferCache(cacheDir) : undefined;
+    try {
+      this.int32SlotsValue = analyzeInt32Slots(mod, {
+        dynamicStores,
+        initializerBindings: this.initializerBindings,
+        nodes,
+        ...(provenBytesGets === undefined ? {} : { provenBytesGets }),
+        ...(this.localFactsCache === undefined ? {} : { localFactsCache: this.localFactsCache }),
+        ...(rangeCache === undefined ? {} : { rangeCache }),
+      });
+    } finally {
+      rangeCache?.flush();
+    }
   }
 
   private joinInt32Slots(): Int32Slots {
@@ -10593,6 +10915,8 @@ export class LlEmitter {
     this.publishWalkersCache = null;
     this.localFactsCache = undefined;
     this.rawModuleParts = null;
+    this.joinedSpanEnd = null;
+    this.joinedSpanOwner = null;
     this.referenceWritesValue = null;
     this.fnDefText.clear();
     this.fnByName.clear();

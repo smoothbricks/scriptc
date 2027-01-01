@@ -42,12 +42,19 @@ import { resultEntryName } from "./record-results.js";
 
 const EMIT_CACHE_VERSION = "emit-units-v2";
 const EMIT_CACHE_MAGIC = [0x53, 0x43, 0x45, 0x43, 3] as const; // "SCEC" v3
-const SUPER_RUN_MAGIC = [0x53, 0x43, 0x53, 0x52, 5] as const; // "SCSR" v5 (joined-blob mega-runs)
+const SUPER_RUN_MAGIC = [0x53, 0x43, 0x53, 0x52, 6] as const; // "SCSR" v6 (zero-split span-joined mega-runs)
 const STACKLESS_CACHE_MAGIC = [0x53, 0x43, 0x53, 0x41, 2] as const; // "SCSA" v2
+/** Maximum functions per per-file combined run so a 1-fn edit in a huge file
+ * only busts at most 64 functions instead of hundreds/thousands. */
+const FILE_RUN_MAX = 64;
 const MEGA_RUN_MAX = 256;
-/** Separator between function definitions inside a v5 joined mega-run blob.
- * Starts and ends with `\n` so line-anchored metadata/quote scanners reset on
- * every function boundary, and contains `\0` which never appears in LLVM IR. */
+/** Must match `MAX_FOLD_CHARS` in `function-dedupe.ts` so zero-split mega-runs
+ * never skip body folding on smaller modules where `noBodyFold` is false. */
+const MAX_FOLD_CHARS = 256 * 1024 * 1024;
+/** Separator between function definitions (or spans in mode 2) inside a joined
+ * mega-run blob. Starts and ends with `\n` so line-anchored metadata/quote
+ * scanners reset on every boundary, and contains `\0` which never appears in
+ * LLVM IR. */
 const MEGA_RUN_SEP = "\n\x00\n";
 
 interface CachedFnEntry {
@@ -59,10 +66,15 @@ interface CachedFnEntry {
 interface CachedRunEntry {
   readonly combinedKeyHex: string;
   readonly defs: readonly string[];
-  /** When set (v5 mega-runs), all `defCount` definitions joined with
-   * `MEGA_RUN_SEP` for single-decode and single-`rename()` replay. */
+  /** When set (v6 mega-runs), all `defCount` definitions joined for
+   * single-decode and single-`rename()` replay. */
   readonly joinedDefs?: string;
   readonly defCount?: number;
+  /** When set (mode 2 non-async mega-runs), `joinedDefs` holds
+   * `spanCounts.length` spans separated by `MEGA_RUN_SEP`, and within each
+   * span consecutive same-file non-entry non-site definitions are separated by
+   * `"\n\n"` so zero-split replay avoids `split()` across all functions. */
+  readonly spanCounts?: readonly number[];
   readonly chunkBytes: Uint8Array;
 }
 
@@ -636,6 +648,24 @@ function readSuperRun(
     }
     const r = new IrReader(buf.subarray(SUPER_RUN_MAGIC.length));
     const mode = r.byte();
+    if (mode === 2) {
+      const defCount = r.length();
+      if (defCount !== expectedDefCount) return null;
+      const spanLen = r.length();
+      const spanCounts: number[] = new Array<number>(spanLen);
+      let sum = 0;
+      for (let i = 0; i < spanLen; i++) {
+        const c = r.length();
+        spanCounts[i] = c;
+        sum += c;
+      }
+      if (sum !== expectedDefCount) return null;
+      const joinedDefs = r.str();
+      const chunkBytes = r.blob();
+      return r.done()
+        ? { combinedKeyHex, defs: EMPTY_STR_ARRAY, joinedDefs, defCount, spanCounts, chunkBytes }
+        : null;
+    }
     if (mode === 1) {
       const defCount = r.length();
       if (defCount !== expectedDefCount) return null;
@@ -665,7 +695,18 @@ function writeSuperRun(cacheDir: string, entry: CachedRunEntry): void {
     mkdirSync(join(cacheDir, "super-runs"), { recursive: true, mode: 0o700 });
     const w = new IrWriter();
     for (let i = 0; i < SUPER_RUN_MAGIC.length; i++) w.byte(SUPER_RUN_MAGIC[i]!);
-    if (entry.joinedDefs !== undefined && entry.defCount !== undefined) {
+    if (
+      entry.spanCounts !== undefined &&
+      entry.joinedDefs !== undefined &&
+      entry.defCount !== undefined
+    ) {
+      w.byte(2);
+      w.length(entry.defCount);
+      w.length(entry.spanCounts.length);
+      for (let i = 0; i < entry.spanCounts.length; i++) w.length(entry.spanCounts[i]!);
+      w.str(entry.joinedDefs);
+      w.blob(entry.chunkBytes);
+    } else if (entry.joinedDefs !== undefined && entry.defCount !== undefined) {
       w.byte(1);
       w.length(entry.defCount);
       w.str(entry.joinedDefs);
@@ -1095,6 +1136,12 @@ class EmitKeyBuilder {
     if (this.hasProvenWrites) {
       for (const name of emitter.int32Slots.provenWriteFunctions) dynamicOrdinalFns.add(name);
     }
+    if (this.hasAppendedArrayLits) {
+      for (const name of emitter.appendedArrayLiteralFunctions) dynamicOrdinalFns.add(name);
+    }
+    if (this.hasStaticArrayTables) {
+      for (const name of emitter.staticArrayTableFunctions) dynamicOrdinalFns.add(name);
+    }
     this.dynamicOrdinalFns = dynamicOrdinalFns;
     this.hasAnyNodeOrdinalFlags =
       this.hasFreshStores ||
@@ -1444,6 +1491,11 @@ class EmitKeyBuilder {
     if (file === "") return "";
     const cached = this.sourceDigestMemo.get(file);
     if (cached !== undefined) return cached;
+    const precomputed = this.emitter.targetOptions.sourceDigests?.get(file);
+    if (precomputed !== undefined) {
+      this.sourceDigestMemo.set(file, precomputed);
+      return precomputed;
+    }
     const text = this.emitter.sourceTextFor(file);
     const d = text === undefined ? "" : blake3Hex(text);
     this.sourceDigestMemo.set(file, d);
@@ -1491,7 +1543,7 @@ class EmitKeyBuilder {
   } {
     const cached = staticRefsCache.get(fn);
     if (cached !== undefined) {
-      return { refs: cached, nodeOrdinals: this.computeNodeOrdinals(fn, cached) };
+      return { refs: cached, nodeOrdinals: this.computeNodeOrdinals(fn) };
     }
     const localFacts = this.emitter.localFactsCache;
     if (localFacts !== undefined) {
@@ -1506,7 +1558,7 @@ class EmitKeyBuilder {
           }
         }
         staticRefsCache.set(fn, diskHit);
-        return { refs: diskHit, nodeOrdinals: this.computeNodeOrdinals(fn, diskHit) };
+        return { refs: diskHit, nodeOrdinals: this.computeNodeOrdinals(fn) };
       }
     }
     scratchCallees.clear();
@@ -1574,12 +1626,8 @@ class EmitKeyBuilder {
     return { refs, nodeOrdinals: this.formatNodeOrdinals() };
   }
 
-  private computeNodeOrdinals(fn: IrFunction, refs: StaticFunctionRefs): string {
-    const needsOrdinalWalk =
-      this.dynamicOrdinalFns.has(fn.name) ||
-      (refs.hasEmptyArrayLit && this.hasAppendedArrayLits) ||
-      (refs.hasLargeArrayLit && this.hasStaticArrayTables);
-    if (!needsOrdinalWalk) return "";
+  private computeNodeOrdinals(fn: IrFunction): string {
+    if (!this.dynamicOrdinalFns.has(fn.name)) return "";
     this.stmtOrdinalParts.length = 0;
     this.exprOrdinalParts.length = 0;
     if (!this.emitter.nodeIndex.forEachTypedNode(fn, this.onOrdinalStmt, this.onOrdinalExpr)) {
@@ -1814,9 +1862,7 @@ class EmitKeyBuilder {
     const typeH = this.typeHash(g.type);
     const u64 = e.uint64Globals.get(globalId);
     const constTable = e.constantNumericTables.get(globalId);
-    const int32Global =
-      e.int32Slots.facts("").locals?.(globalId) !== null &&
-      e.int32Slots.facts("").locals?.(globalId) !== undefined;
+    const int32Global = e.int32Slots.isInt32Global(globalId);
     const kw = acquireKeyWriter();
     try {
       kw.str(globalId);
@@ -1865,7 +1911,7 @@ class EmitKeyBuilder {
         captureHashes[i] = this.typeHash(fn.captures[i]!.type);
       }
     }
-    const calleeInt32Ret = e.int32Slots.facts(calleeName).call?.(calleeName);
+    const calleeInt32Ret = e.int32Slots.returnRange(calleeName);
     const kw = acquireKeyWriter();
     try {
       kw.str(calleeName);
@@ -2064,26 +2110,26 @@ class EmitKeyBuilder {
       kw.u8(ownBits2);
 
       writeInt32Abi(kw, e.int32Abis.get(fn.name));
-      const int32Facts = e.int32Slots.facts(fn.name);
-      const ownInt32Ret = int32Facts.call?.(fn.name);
-      if (ownInt32Ret !== undefined && ownInt32Ret !== null) {
+      const ownInt32Ret = e.int32Slots.returnRange(fn.name);
+      if (ownInt32Ret !== null) {
         kw.u8(1);
         kw.i32(ownInt32Ret.min);
         kw.i32(ownInt32Ret.max);
       } else {
         kw.u8(0);
       }
-      if (int32Facts.params !== undefined && int32Facts.params.size > 0) {
+      const paramEntries = e.int32Slots.paramEntries(fn.name);
+      if (paramEntries !== undefined && paramEntries.size > 0) {
         const pKeys: string[] = [];
-        for (const k of int32Facts.params.keys()) pKeys.push(k);
+        for (const k of paramEntries.keys()) pKeys.push(k);
         if (pKeys.length > 1) pKeys.sort();
         kw.u32(pKeys.length);
         for (let i = 0; i < pKeys.length; i++) {
           const k = pKeys[i]!;
-          const r = int32Facts.params.get(k)!;
+          const r = e.int32Slots.paramRange(fn.name, k);
           kw.str(k);
-          kw.i32(r.min);
-          kw.i32(r.max);
+          kw.i32(r !== null ? r.min : 0);
+          kw.i32(r !== null ? r.max : 0);
         }
       } else {
         kw.u32(0);
@@ -2276,6 +2322,8 @@ function composeMegaRunEntry(
   emitter: LlEmitter,
   combinedKeyHex: string,
   pieces: readonly MegaRunPiece[],
+  functions: readonly IrFunction[],
+  startFn: number,
   totalDefs: number,
   baseLocations: LlEmitter["locations"],
 ): CachedRunEntry {
@@ -2283,16 +2331,71 @@ function composeMegaRunEntry(
   const defs: string[] = new Array<string>(totalDefs);
   let cursor = 0;
   let hasNul = false;
+  let hasDoubleNl = false;
+  let hasAsyncOrGen = false;
+  for (let i = 0; i < totalDefs; i++) {
+    const fn = functions[startFn + i]!;
+    if (fn.async === true || fn.generator !== undefined) {
+      hasAsyncOrGen = true;
+      break;
+    }
+  }
   for (let p = 0; p < pieces.length; p++) {
     const piece = pieces[p]!;
     const rename = emitter.mergeChunk(decodeChunkResult(piece.chunkBytes));
     for (let j = 0; j < piece.defs.length; j++) {
       const def = rename(piece.defs[j]!);
       if (!hasNul && def.includes("\x00")) hasNul = true;
+      if (!hasDoubleNl && def.includes("\n\n")) hasDoubleNl = true;
       defs[cursor++] = def;
     }
   }
-  const chunkBytes = encodeChunkResult(emitter.chunkResult());
+  const chunkRes = emitter.chunkResult();
+  const chunkBytes = encodeChunkResult(chunkRes);
+  if (!hasNul && !hasDoubleNl && !hasAsyncOrGen) {
+    const siteFns =
+      chunkRes.fnHasSite !== undefined && chunkRes.fnHasSite.length > 0
+        ? new Set<string>(chunkRes.fnHasSite)
+        : null;
+    const sourceFile = emitter.mod.sourceFile;
+    const isIsolated = (idx: number): boolean => {
+      const fn = functions[idx]!;
+      if (fn.name.startsWith("%init.") && fn.loc.file === sourceFile) return true;
+      if (siteFns !== null && siteFns.has(fn.name)) return true;
+      return false;
+    };
+    const spanCounts: number[] = [];
+    const spanStrings: string[] = [];
+    let i = 0;
+    while (i < totalDefs) {
+      const fnIdx = startFn + i;
+      if (isIsolated(fnIdx)) {
+        spanCounts.push(1);
+        spanStrings.push(defs[i]!);
+        i++;
+        continue;
+      }
+      const file = functions[fnIdx]!.loc.file;
+      let j = i + 1;
+      while (j < totalDefs && !isIsolated(startFn + j) && functions[startFn + j]!.loc.file === file) {
+        j++;
+      }
+      const count = j - i;
+      spanCounts.push(count);
+      spanStrings.push(count === 1 ? defs[i]! : defs.slice(i, j).join("\n\n"));
+      i = j;
+    }
+    if (spanCounts.length < totalDefs) {
+      return {
+        combinedKeyHex,
+        defs: EMPTY_STR_ARRAY,
+        joinedDefs: spanStrings.length === 1 ? spanStrings[0]! : spanStrings.join(MEGA_RUN_SEP),
+        defCount: totalDefs,
+        spanCounts,
+        chunkBytes,
+      };
+    }
+  }
   if (!hasNul) {
     return {
       combinedKeyHex,
@@ -2485,7 +2588,12 @@ export function emitFunctionsWithCache(
       continue;
     }
     let end = i + 1;
-    while (end < functions.length && fnKeys[end] !== null && functions[end]!.loc.file === fileKey) {
+    while (
+      end < functions.length &&
+      end - i < FILE_RUN_MAX &&
+      fnKeys[end] !== null &&
+      functions[end]!.loc.file === fileKey
+    ) {
       end++;
     }
     let combinedKeyHex = "";
@@ -2706,6 +2814,8 @@ export function emitFunctionsWithCache(
       emitter,
       group.combinedKeyHex,
       pieces,
+      functions,
+      group.startFn,
       group.endFn - group.startFn,
       baseLocations,
     );
@@ -2730,8 +2840,26 @@ export function emitFunctionsWithCache(
         freshDefs.push(def);
       }
       const freshChunk = encodeChunkResult(emitter.chunkResult());
-      const hitDefs =
-        hitRun.joinedDefs !== undefined ? hitRun.joinedDefs.split(MEGA_RUN_SEP) : hitRun.defs;
+      let hitDefs: readonly string[];
+      if (hitRun.spanCounts !== undefined && hitRun.joinedDefs !== undefined) {
+        const spans =
+          hitRun.spanCounts.length === 1
+            ? [hitRun.joinedDefs]
+            : hitRun.joinedDefs.split(MEGA_RUN_SEP);
+        const expanded: string[] = [];
+        for (let si = 0; si < spans.length; si++) {
+          const cnt = hitRun.spanCounts[si]!;
+          if (cnt === 1) expanded.push(spans[si]!);
+          else {
+            const parts = spans[si]!.split("\n\n");
+            for (let pi = 0; pi < parts.length; pi++) expanded.push(parts[pi]!);
+          }
+        }
+        hitDefs = expanded;
+      } else {
+        hitDefs =
+          hitRun.joinedDefs !== undefined ? hitRun.joinedDefs.split(MEGA_RUN_SEP) : hitRun.defs;
+      }
       for (let j = 0; j < freshDefs.length; j++) {
         const fn = functions[group.startFn + j]!;
         assertVerifyParity(
@@ -2789,13 +2917,107 @@ export function emitFunctionsWithCache(
   // Replay all runs and functions into `emitter` in exact `mod.functions` order.
   const tMerge0 = performance.now();
   const fnDefs: string[] = new Array<string>(functions.length);
+  // Estimate total function-definition chars so zero-split mode matches
+  // `foldIdenticalBodies`'s `MAX_FOLD_CHARS` gate when `noBodyFold` is false.
+  let estimatedFnChars = 0;
+  for (const hit of superRunHits.values()) {
+    if (hit.joinedDefs !== undefined) estimatedFnChars += hit.joinedDefs.length;
+    else for (let j = 0; j < hit.defs.length; j++) estimatedFnChars += hit.defs[j]!.length;
+  }
+  for (const hit of runHits.values()) {
+    for (let j = 0; j < hit.defs.length; j++) estimatedFnChars += hit.defs[j]!.length;
+  }
+  for (const hit of fnHits.values()) estimatedFnChars += hit.defText.length;
+  for (const fresh of freshCaptured.values()) estimatedFnChars += fresh.defText.length;
+  let hasTestSubDecl = false;
+  for (const decl of emitter.decls) {
+    if (decl.includes("@scr_test_sub")) {
+      hasTestSubDecl = true;
+      break;
+    }
+  }
+  const canZeroSplit =
+    (emitter.targetOptions.functionLayout === undefined ||
+      emitter.targetOptions.functionLayout.size === 0) &&
+    !hasTestSubDecl &&
+    (emitter.targetOptions.noBodyFold === true || estimatedFnChars > MAX_FOLD_CHARS);
+  let joinedSpanEnd: Map<number, number> | null = null;
+  let joinedSpanOwner: Int32Array | null = null;
+  const recordJoinedSpan = (startIdx: number, count: number): void => {
+    if (joinedSpanEnd === null || joinedSpanOwner === null) {
+      joinedSpanEnd = new Map<number, number>();
+      joinedSpanOwner = new Int32Array(functions.length);
+      joinedSpanOwner.fill(-1);
+    }
+    joinedSpanEnd.set(startIdx, startIdx + count);
+    for (let k = 0; k < count; k++) joinedSpanOwner[startIdx + k] = startIdx;
+  };
   for (let r = 0; r < runs.length;) {
     const superGroup = superRunByStartRun.get(r);
     if (superGroup !== undefined) {
       const hitSuper = superRunHits.get(r);
       if (hitSuper !== undefined) {
-        const rename = emitter.mergeChunk(decodeChunkResult(hitSuper.chunkBytes));
-        if (hitSuper.joinedDefs !== undefined) {
+        const decodedChunk = decodeChunkResult(hitSuper.chunkBytes);
+        const rename = emitter.mergeChunk(decodedChunk);
+        if (hitSuper.spanCounts !== undefined && hitSuper.joinedDefs !== undefined) {
+          const renamed = rename(hitSuper.joinedDefs);
+          const spanCounts = hitSuper.spanCounts;
+          if (canZeroSplit) {
+            if (spanCounts.length === 1) {
+              const count = spanCounts[0]!;
+              const startIdx = superGroup.startFn;
+              fnDefs[startIdx] = renamed;
+              for (let k = 1; k < count; k++) fnDefs[startIdx + k] = "";
+              recordJoinedSpan(startIdx, count);
+              if (trackParking) {
+                for (let k = 0; k < count; k++) {
+                  emitter.fnDefText.set(functions[startIdx + k]!.name, "");
+                }
+              }
+            } else {
+              const spans = renamed.split(MEGA_RUN_SEP);
+              let cursor = superGroup.startFn;
+              for (let si = 0; si < spanCounts.length; si++) {
+                const count = spanCounts[si]!;
+                const spanText = spans[si]!;
+                if (count === 1) {
+                  fnDefs[cursor] = spanText;
+                  emitter.fnDefText.set(functions[cursor]!.name, spanText);
+                } else {
+                  fnDefs[cursor] = spanText;
+                  for (let k = 1; k < count; k++) fnDefs[cursor + k] = "";
+                  recordJoinedSpan(cursor, count);
+                  if (trackParking) {
+                    for (let k = 0; k < count; k++) {
+                      emitter.fnDefText.set(functions[cursor + k]!.name, "");
+                    }
+                  }
+                }
+                cursor += count;
+              }
+            }
+          } else {
+            const spans = spanCounts.length === 1 ? [renamed] : renamed.split(MEGA_RUN_SEP);
+            let cursor = superGroup.startFn;
+            for (let si = 0; si < spanCounts.length; si++) {
+              const count = spanCounts[si]!;
+              if (count === 1) {
+                const def = spans[si]!;
+                emitter.fnDefText.set(functions[cursor]!.name, def);
+                fnDefs[cursor] = def;
+                cursor++;
+              } else {
+                const splitDefs = spans[si]!.split("\n\n");
+                for (let k = 0; k < splitDefs.length; k++) {
+                  const def = splitDefs[k]!;
+                  emitter.fnDefText.set(functions[cursor]!.name, def);
+                  fnDefs[cursor] = def;
+                  cursor++;
+                }
+              }
+            }
+          }
+        } else if (hitSuper.joinedDefs !== undefined) {
           const renamed = rename(hitSuper.joinedDefs);
           const splitDefs = renamed.split(MEGA_RUN_SEP);
           for (let offset = 0; offset < splitDefs.length; offset++) {
@@ -2848,6 +3070,8 @@ export function emitFunctionsWithCache(
     }
     r++;
   }
+  emitter.joinedSpanEnd = joinedSpanEnd;
+  emitter.joinedSpanOwner = joinedSpanOwner;
   const mergeMs = performance.now() - tMerge0;
 
   // Persist dirty per-file cache entries and newly composed super-runs atomically.

@@ -67,6 +67,7 @@ import {
   classCaseSwitchClasses,
   dynamicallyExposedClasses,
   dynamicallyStoredFamilies,
+  dynamicFieldStores,
   dynamicStoreWrites,
   functionCallFacts,
   Int32Slots,
@@ -78,8 +79,11 @@ import {
   matchUnexposedCallbackSeq,
   typedRefBranchClass,
   type DynamicallyExposedClasses,
+  type DynamicFieldStores,
   type DynamicStoreWrite,
 } from "../ir/int32-slots.js";
+import { functionDigestCached } from "../ir/codec.js";
+import { elementFactCacheKey } from "../ir/int32-range-cache.js";
 import { provenCharCodeReads } from "../ir/string-index-bounds.js";
 import {
   computeMayThrow,
@@ -97,6 +101,10 @@ import {
   type CycleExplanation,
   type CycleStep,
 } from "../backend/cycle-analysis.js";
+import { computeCycleMutability, hierarchyUnitOfClass } from "../backend/cycle-mutability.js";
+import { EmitLocalFactsCache } from "../backend/llvm/emit-local-facts.js";
+import { InternalCompilerError } from "../errors.js";
+import { Int32ContractCache, type Int32ContractRefs } from "./int32-cache.js";
 import { SourceLocations } from "../backend/source-locations.js";
 import { Int32ElementContracts } from "./int32-elements.js";
 import {
@@ -365,11 +373,37 @@ class ContractChecker {
   private readonly emitCacheDir: string | undefined;
   private _nodes: IrNodeIndex | null = null;
   private _exposed: DynamicallyExposedClasses | null = null;
+  private _dynamicStores: DynamicFieldStores | null = null;
   private _callFacts: ReturnType<typeof functionCallFacts> | null = null;
   private _immutableCrossSlotReaders: Map<string, Set<IrFunction>> | null = null;
+  private _localFactsCache: EmitLocalFactsCache | null | undefined = undefined;
 
   get nodes(): IrNodeIndex {
     return (this._nodes ??= nodeIndexFor(this.mod));
+  }
+
+  get cacheDir(): string | undefined {
+    return this.emitCacheDir;
+  }
+
+  getLocalFactsCache(): EmitLocalFactsCache | undefined {
+    if (this._localFactsCache === undefined) {
+      this._localFactsCache =
+        this.emitCacheDir !== undefined && this.emitCacheDir !== ""
+          ? new EmitLocalFactsCache(this.emitCacheDir)
+          : null;
+    }
+    return this._localFactsCache ?? undefined;
+  }
+
+  getDynamicStores(): DynamicFieldStores {
+    return (this._dynamicStores ??= dynamicFieldStores(
+      this.mod,
+      undefined,
+      undefined,
+      this.nodes,
+      this.getLocalFactsCache(),
+    ));
   }
 
   getExposed(): DynamicallyExposedClasses {
@@ -706,63 +740,70 @@ class ContractChecker {
   }
 
   run(prof = false, tUnshareStart = 0, tUnshareEnd = 0): ContractCheckResult {
-    const tRun0 = prof ? performance.now() : 0;
-    this.checkProgramLifetime();
-    this.checkInlineArrays();
-    this.checkSingleOwner();
-    this.checkCheckFree();
-    this.checkStepLocal();
-    this.checkAcyclic();
-    const tBasic = prof ? performance.now() : 0;
-    const getExposed = (): DynamicallyExposedClasses => this.getExposed();
-    const elements = new Int32ElementContracts(this, getExposed);
-    elements.analyze();
-    const tElem = prof ? performance.now() : 0;
-    const int32 = new Int32Contracts(this, elements, getExposed);
-    int32.run();
-    const tInt32 = prof ? performance.now() : 0;
-    const uint64 = new UInt64Contracts(this);
-    uint64.run();
-    const tU64 = prof ? performance.now() : 0;
-    this.checkNoThrow();
-    const tNoThrow = prof ? performance.now() : 0;
-    const immutable = new ImmutableContracts(this);
-    immutable.run();
-    const tImmut = prof ? performance.now() : 0;
-    this.checkImmutableParams();
-    if (prof) {
-      const tEnd = performance.now();
-      console.error(
-        `scriptc contracts ${JSON.stringify({
-          unshare_ms: Math.round(tUnshareEnd - tUnshareStart),
-          ctor_ms: Math.round(tRun0 - tUnshareEnd),
-          basic_ms: Math.round(tBasic - tRun0),
-          elements_ms: Math.round(tElem - tBasic),
-          int32_ms: Math.round(tInt32 - tElem),
-          uint64_ms: Math.round(tU64 - tInt32),
-          noThrow_ms: Math.round(tNoThrow - tU64),
-          immutable_ms: Math.round(tImmut - tNoThrow),
-          immutParams_ms: Math.round(tEnd - tImmut),
-          total_ms: Math.round(tEnd - tUnshareStart),
-        })}`,
-      );
-    }
-    if (this.diagnostics.length > 0)
+    try {
+      const tRun0 = prof ? performance.now() : 0;
+      this.checkProgramLifetime();
+      this.checkInlineArrays();
+      this.checkSingleOwner();
+      this.checkCheckFree();
+      this.checkStepLocal();
+      this.checkAcyclic();
+      const tBasic = prof ? performance.now() : 0;
+      const getExposed = (): DynamicallyExposedClasses => this.getExposed();
+      const elements = new Int32ElementContracts(this, getExposed);
+      elements.analyze();
+      const tElem = prof ? performance.now() : 0;
+      const int32 = new Int32Contracts(this, elements, getExposed);
+      int32.run();
+      const tInt32 = prof ? performance.now() : 0;
+      const uint64 = new UInt64Contracts(this);
+      uint64.run();
+      const tU64 = prof ? performance.now() : 0;
+      this.checkNoThrow();
+      const tNoThrow = prof ? performance.now() : 0;
+      const immutable = new ImmutableContracts(this);
+      immutable.run();
+      const tImmut = prof ? performance.now() : 0;
+      this.checkImmutableParams();
+      if (prof) {
+        const tEnd = performance.now();
+        console.error(
+          `scriptc contracts ${JSON.stringify({
+            unshare_ms: Math.round(tUnshareEnd - tUnshareStart),
+            ctor_ms: Math.round(tRun0 - tUnshareEnd),
+            basic_ms: Math.round(tBasic - tRun0),
+            elements_ms: Math.round(tElem - tBasic),
+            int32_ms: Math.round(tInt32 - tElem),
+            uint64_ms: Math.round(tU64 - tInt32),
+            noThrow_ms: Math.round(tNoThrow - tU64),
+            immutable_ms: Math.round(tImmut - tNoThrow),
+            immutParams_ms: Math.round(tEnd - tImmut),
+            total_ms: Math.round(tEnd - tUnshareStart),
+          })}`,
+        );
+      }
+      if (this.diagnostics.length > 0)
+        return {
+          diagnostics: this.diagnostics,
+          warnings: this.warnings,
+          contracts: null,
+          module: this.mod,
+          ...(this._nodes !== null ? { nodes: this._nodes } : {}),
+        };
+      const c = this.contracts;
       return {
-        diagnostics: this.diagnostics,
+        diagnostics: [],
         warnings: this.warnings,
-        contracts: null,
+        contracts: this.recorded ? c : null,
         module: this.mod,
         ...(this._nodes !== null ? { nodes: this._nodes } : {}),
       };
-    const c = this.contracts;
-    return {
-      diagnostics: [],
-      warnings: this.warnings,
-      contracts: this.recorded ? c : null,
-      module: this.mod,
-      ...(this._nodes !== null ? { nodes: this._nodes } : {}),
-    };
+    } finally {
+      if (this._localFactsCache !== null && this._localFactsCache !== undefined) {
+        this._localFactsCache.flush();
+        this._localFactsCache = null;
+      }
+    }
   }
 
   record(field: keyof IrContracts, values: readonly string[]): void {
@@ -956,7 +997,12 @@ class ContractChecker {
 
   private checkAcyclic(): void {
     if (this.notes.acyclic.length === 0) return;
-    const traced = computeTraced(this.mod);
+    const stores = this.getDynamicStores();
+    const traced = computeTraced(
+      this.mod,
+      stores,
+      computeCycleMutability(this.mod, hierarchyUnitOfClass(this.mod), stores, this.nodes),
+    );
     const proven: string[] = [];
     // Object types are structural in the IR: name a record by the
     // interface or alias that declared it Acyclic.
@@ -1296,6 +1342,7 @@ class ContractChecker {
       }
       published = needsPublished ? computePublishedTypes(baseModForMayThrow, this.nodes) : null;
     }
+    const localFactsCache = this.getLocalFactsCache();
     const mayThrowBaseOpts = {
       stackChecks: "everyCycleMember" as const,
       nodes: mayThrowNodes,
@@ -1303,11 +1350,13 @@ class ContractChecker {
         ? {
             published: published ?? null,
             constantGlobals: () => constantGlobalRanges(this.mod, this.nodes),
-            bytesHeaderMutators: () => findBytesHeaderMutators(this.mod, this.nodes),
+            bytesHeaderMutators: () =>
+              findBytesHeaderMutators(this.mod, this.nodes, localFactsCache),
           }
         : {}),
       ...(this.factsIndex !== null ? { facts: this.factsIndex } : {}),
       ...(this.requireProofs ? { requireProofs: true } : {}),
+      ...(localFactsCache !== undefined ? { localFactsCache } : {}),
     };
     let mt = computeMayThrow(modForMayThrow, {
       ...mayThrowBaseOpts,
@@ -1420,7 +1469,11 @@ class ContractChecker {
     let bytesHeaderMutators: ReadonlySet<string> | null = null;
     const isBytesHeaderMutator = (fnName: string): boolean => {
       if (bytesHeaderMutators === null)
-        bytesHeaderMutators = findBytesHeaderMutators(this.mod, this.nodes);
+        bytesHeaderMutators = findBytesHeaderMutators(
+          this.mod,
+          this.nodes,
+          this.getLocalFactsCache(),
+        );
       return bytesHeaderMutators.has(fnName);
     };
     const names = new Set<string>();
@@ -1743,7 +1796,13 @@ class Int32Contracts {
     };
     const calls = c.getCallFacts();
     const exported = new Set(mod.exportedFunctions ?? []);
-    const dynamicFields = dynamicallyStoredFamilies(mod, this.slots);
+    const dynamicFields = dynamicallyStoredFamilies(
+      mod,
+      this.slots,
+      c.getDynamicStores(),
+      c.nodes,
+      this.exposed,
+    );
     const constructed = new Set<string>();
     const callSites = new Map<string, { caller: IrFunction; args: IrExpr[]; offset: number }[]>();
     const fieldWrites = new Map<string, { fn: IrFunction; value: IrExpr }[]>();
@@ -2402,7 +2461,14 @@ class Int32Contracts {
     // hold, so the contract cannot be checked.
     const dynamicWrites = new Map<string, DynamicStoreWrite[]>();
     if (this.fields.size > 0)
-      for (const write of dynamicStoreWrites(c.mod, this.slots, undefined, c.nodes, this.exposed))
+      for (const write of dynamicStoreWrites(
+        c.mod,
+        this.slots,
+        c.getDynamicStores(),
+        c.nodes,
+        this.exposed,
+        c.getCallFacts(),
+      ))
         push(dynamicWrites, write.family, write);
     const dynamicWritesByFn = new Map<
       string,
@@ -2528,258 +2594,509 @@ class Int32Contracts {
       write: DynamicStoreWrite;
       hint: string;
     }[] = [];
-    for (const fn of c.mod.functions) {
-      if (!fnTouchesInt32Write(fn)) continue;
-      if (isClassDispatchHelper(fn.name) && !isReachableDispatchHelper(fn, c.classes, this.exposed))
-        continue;
-      const numeric = withInitializerBindings(fn, bindingsFor(fn));
-      // A `charCodeAt` whose index is proven inside the string reads a code unit, not NaN (string-index-bounds.ts).
-      const reads = c.nodes.lacksKinds(fn, strIntrinsicScan)
-        ? emptyCharCodeReads
-        : provenCharCodeReads(fn);
-      const facts = this.int32Facts(fn.name);
-      const fnFacts = c.factsIndex?.functionFor(fn) ?? null;
-      const provenGets =
-        c.factsIndex !== null
-          ? c.factsIndex.provenBytesGetsFor(
-              numeric,
-              (c.mod.workerThreads ?? c.mod.workers === true) !== true &&
-                fnFacts?.checkFree === true,
-              undefined,
-              fnFacts,
-            )
-          : {};
-      const mergedExprRanges =
-        reads.size === 0
-          ? provenGets.exprRanges
-          : provenGets.exprRanges === undefined
-            ? reads
-            : new Map([...provenGets.exprRanges, ...reads]);
-      const ranges = analyzeIntegerRanges(numeric, {
-        ...facts,
-        ...provenGets,
-        ...(mergedExprRanges !== undefined ? { exprRanges: mergedExprRanges } : {}),
-      });
-      if (elementFunctions.has(fn.name)) elementRanges.set(fn.name, ranges);
-      const fnDynWrites = dynamicWritesByFn.get(fn.name);
-      if (fnDynWrites !== undefined)
-        for (const { note, write, values } of fnDynWrites) {
-          let hint: string;
-          if (values === null) {
-            hint = "keep instances of this class out of any-typed values, or remove Int32";
-          } else {
-            if (
-              values.every(
-                (v) =>
-                  withinInt32(ranges.get(v.value)) ||
-                  (v.value.kind === "numLit" && int32Literal(v.value.value)),
-              )
-            )
-              continue;
-            const shown = c.text(write.loc);
-            hint = `make the int32 conversion explicit, for example '${int32Rewrite(shown)}', so Node computes the same value`;
-          }
-          pendingDynamicRefusals.push({ note, write, hint });
-        }
-      // Scalar Int32 slots accept exactly what the backend's int32 storage
-      // proves (int32-slots.ts stores pinned slots from proven writes).
-      const int32 = (e: IrExpr): boolean => e.type.kind === "f64" && withinInt32(ranges.get(e));
-      const localNote = (id: string): ContractNote | undefined =>
-        this.locals.get(`${fn.name}\0${id}`) ?? this.locals.get(`\0${id}`);
-      const checkArgs = (callee: string, args: IrExpr[], offset: number, at: SrcLoc): void => {
-        const target = c.functions.get(callee);
-        if (!target) return;
-        const syntheticDyn = isClassDispatchHelper(fn.name);
-        target.params.forEach((param, i) => {
-          const key = `${callee}\0${param.localId}`;
-          const slotNote = this.defaulted.get(key);
-          const note = this.params.get(key) ?? slotNote;
-          if (!note) return;
-          const arg = args[i - offset];
-          if (i < offset) return;
-          if (syntheticDyn) {
-            const invalid = slotNote
-              ? arg !== undefined && !defaultedArgument(arg)
-              : arg === undefined || !int32(arg);
-            if (!invalid) return;
-            c.report(
-              "SC7002",
-              note.loc,
-              arg === undefined
-                ? `dynamic dispatch (via '${c.displayName(fn.name)}') can omit the argument for '${note.name}' (Int32)`
-                : `dynamic dispatch (via '${c.displayName(fn.name)}') passes an unchecked argument for '${note.name}' (Int32)`,
-              "keep this class out of dynamic/any dispatch, or remove Int32 from the parameter",
-            );
-            return;
-          }
-          if (slotNote) {
-            // A missing argument and an undefined one both select the default, which is checked where it is stored.
-            if (arg !== undefined && !defaultedArgument(arg))
-              fail(note, arg, arg.loc, "the argument for");
-          } else if (arg === undefined) fail(note, null, at, "a call passes no argument for");
-          else if (!int32(arg)) fail(note, arg, arg.loc, "the argument for");
-        });
-      };
-      // `x: Int32 = e`: the prologue stores `slot is undefined ? e : narrow(slot)`; the narrowed arm is the
-      // caller's argument, checked at the call, so only the default `e` is proven here.
-      const defaultOf = (id: string, value: IrExpr): IrExpr | null => {
-        const slot = defaultedSlot(fn, id);
-        return slot !== null &&
-          this.defaulted.has(`${fn.name}\0${slot}`) &&
-          value.kind === "ternary"
-          ? value.then
-          : null;
-      };
-      // An argument for a defaulted slot: the undefined arm, or an int32 in the number arm.
-      const defaultedArgument = (arg: IrExpr): boolean => {
-        if (arg.kind !== "unionWrap") return false;
-        const arm = c.mod.unions?.find((u) => u.id === arg.unionId)?.arms[arg.tag];
-        return arm?.kind === "undefinedT" || (arm?.kind === "f64" && int32(arg.value));
-      };
-      const incDecStored = (e: IrExpr, prefix: boolean, op: "+" | "-"): boolean => {
-        const result = ranges.get(e);
-        if (!result) return false;
-        if (prefix) return withinInt32(result);
-        return withinInt32(integerArithmeticRange(op, result, { min: 1, max: 1 }));
-      };
-      const plainReceiver = this.exposed.plainReceiverHelpers?.has(fn.name) === true;
-      const filterBranches = (!this.exposed.all || plainReceiver) && isClassDispatchHelper(fn.name);
-      const intactUnexposed = this.exposed.intactUnexposedRoots;
-      const filterGuards =
-        !filterBranches && intactUnexposed !== undefined && intactUnexposed.size > 0;
-      const onStmt = (s: IrStmt): void => {
-        if (s.kind === "varDecl" || s.kind === "assign") {
-          const note = localNote(s.localId);
-          const value = s.kind === "varDecl" ? s.init : s.value;
-          const dflt = s.kind === "varDecl" && value ? defaultOf(s.localId, value) : null;
-          if (note && dflt) {
-            if (!int32(dflt)) fail(note, dflt, dflt.loc, "the default stored into");
-          } else if (note && value && !int32(value))
-            fail(note, value, value.loc, "the value stored into");
-        } else if (s.kind === "forOf" || (s.kind === "tryCatch" && s.catchLocalId !== null)) {
-          const id = s.kind === "forOf" ? s.localId : s.catchLocalId!;
-          const note = localNote(id);
-          if (note)
-            fail(
-              note,
-              null,
-              s.loc,
-              s.kind === "forOf"
-                ? "a for-of loop element stored into"
-                : "a caught value stored into",
-            );
-        } else if (s.kind === "fieldSet") {
-          const family = this.slots.family(s.className, s.field);
-          const note = family !== null ? this.fields.get(family) : undefined;
-          // A checked-dynamic value is judged by the store check below,
-          // which every value the store can receive must pass.
-          if (note && !int32(s.value) && s.value.kind !== "dynCheck")
-            fail(note, s.value, s.value.loc, "the value stored into");
-        } else if (s.kind === "return") {
-          const note = this.returns.get(fn.name);
-          if (
-            note &&
-            !this.verifiedProtocolDispatches.has(fn.name) &&
-            (!s.value || !int32(s.value))
-          )
-            fail(note, s.value, s.value?.loc ?? s.loc, "the value returned from");
-        }
-      };
-      const onExpr = (e: IrExpr): void => {
-        if (e.kind === "assignExpr") {
-          const note = localNote(e.localId);
-          if (note && !int32(e.value)) fail(note, e.value, e.value.loc, "the value stored into");
-        } else if (e.kind === "incDec") {
-          const note = localNote(e.localId);
-          if (note && !incDecStored(e, e.prefix, e.op))
-            c.report(
-              "SC7002",
-              e.loc,
-              `'${c.text(e.loc)}' can step '${note.name}' (Int32) outside the int32 range`,
-              `bound the value by an Int32 comparison in the loop condition, or write '${note.name} = (${note.name} ${e.op} 1) | 0'`,
-            );
-        } else if (e.kind === "fieldIncDec") {
-          const family = this.slots.family(e.className, e.field);
-          const note = family !== null ? this.fields.get(family) : undefined;
-          if (note) {
-            const target = c.text(e.obj.loc);
-            const field = `${target}.${e.field}`;
-            c.report(
-              "SC7002",
-              e.loc,
-              `'${c.text(e.loc)}' can step the Int32 field '${note.name}' outside the int32 range`,
-              `write '${field} = (${field} ${e.op} 1) | 0'`,
-            );
-          }
-        } else if (e.kind === "call") checkArgs(e.callee, e.args, 0, e.loc);
-        else if (e.kind === "new") checkArgs(`%${e.className}.constructor`, e.args, 1, e.loc);
-        else if (e.kind === "virtualCall")
-          for (const impl of c.dispatchTargets(e.className, e.method))
-            checkArgs(impl, e.args, 0, e.loc);
-      };
-      if (!filterBranches && !filterGuards) {
-        walk(fn.body, { stmt: onStmt, expr: onExpr });
+    const contractCache =
+      c.cacheDir !== undefined && c.cacheDir !== "" && c.factsIndex === null
+        ? new Int32ContractCache(c.cacheDir)
+        : null;
+    let unionsById: Map<string, readonly IrType[]> | null = null;
+    const getUnionArms = (unionId: string): readonly IrType[] | undefined => {
+      if (unionsById === null) {
+        unionsById = new Map();
+        for (const u of c.mod.unions ?? []) unionsById.set(u.id, u.arms);
+      }
+      return unionsById.get(unionId);
+    };
+    const writeCalleeSignature = (
+      w: Int32ContractCache["hashWriter"],
+      callee: string,
+    ): void => {
+      w.bool(this.returns.has(callee));
+      const target = c.functions.get(callee);
+      if (target === undefined) {
+        w.u8(0);
       } else {
-        const visitExpr = (e: IrExpr): boolean => {
-          if (filterGuards) {
-            const guarded = matchUnexposedCallbackSeq(e, this.exposed);
-            if (guarded !== null) {
-              for (const st of guarded.fastStmts) visitStmt(st);
-              for (const ex of guarded.fastExprs) visitExpr(ex);
-              return true;
+        w.u8(1);
+        w.u32(target.params.length);
+        for (let pi = 0; pi < target.params.length; pi++) {
+          const pKey = `${callee}\0${target.params[pi]!.localId}`;
+          w.u8((this.params.has(pKey) ? 1 : 0) | (this.defaulted.has(pKey) ? 2 : 0));
+        }
+      }
+    };
+    const computeContextDigest = (fn: IrFunction, refs: Int32ContractRefs): string => {
+      const w = contractCache!.hashWriter;
+      w.reset();
+      const initBindings = bindingsFor(fn);
+      w.u32(initBindings.length);
+      for (let i = 0; i < initBindings.length; i++) {
+        const g = initBindings[i]!;
+        w.str(g.id);
+        w.str(typeKey(g.type));
+        w.bool(g.mutable);
+        w.bool(g.tdz === true);
+        w.str(g.initFlag ?? "");
+      }
+      w.u32(fn.locals.length);
+      for (let i = 0; i < fn.locals.length; i++) {
+        w.bool(this.locals.has(`${fn.name}\0${fn.locals[i]!.id}`));
+      }
+      w.u32(fn.params.length);
+      for (let i = 0; i < fn.params.length; i++) {
+        const pKey = `${fn.name}\0${fn.params[i]!.localId}`;
+        w.u8((this.params.has(pKey) ? 1 : 0) | (this.defaulted.has(pKey) ? 2 : 0));
+      }
+      w.bool(this.returns.has(fn.name));
+      w.bool(this.verifiedProtocolDispatches.has(fn.name));
+      w.bool(this.elements.int32Slots.size > 0);
+      // External globals
+      w.u32(refs.globals.length);
+      for (let i = 0; i < refs.globals.length; i++) {
+        w.bool(this.locals.has(`\0${refs.globals[i]!}`));
+      }
+      // External fields
+      w.u32(refs.fields.length);
+      for (let i = 0; i < refs.fields.length; i++) {
+        const k = refs.fields[i]!;
+        const cut = k.indexOf("\0");
+        const fam = this.slots.family(k.slice(0, cut), k.slice(cut + 1));
+        w.bool(fam !== null && this.fields.has(fam));
+      }
+      // External callees
+      w.u32(refs.callees.length);
+      for (let i = 0; i < refs.callees.length; i++) {
+        writeCalleeSignature(w, refs.callees[i]!);
+      }
+      // External virtuals
+      w.u32(refs.virtuals.length);
+      for (let i = 0; i < refs.virtuals.length; i++) {
+        const k = refs.virtuals[i]!;
+        const cut = k.indexOf("\0");
+        const cls = k.slice(0, cut);
+        const method = k.slice(cut + 1);
+        const dTargets = c.dispatchTargets(cls, method);
+        const sortedD = dTargets.length > 1 ? [...dTargets].sort() : dTargets;
+        w.u32(sortedD.length);
+        for (let j = 0; j < sortedD.length; j++) {
+          const impl = sortedD[j]!;
+          w.str(impl);
+          writeCalleeSignature(w, impl);
+        }
+        const vTargets = c.virtualTargetsOf(cls, method);
+        if (vTargets === null) {
+          w.u8(0);
+        } else {
+          w.u8(1);
+          const sortedV = vTargets.length > 1 ? [...vTargets].sort() : vTargets;
+          w.u32(sortedV.length);
+          for (let j = 0; j < sortedV.length; j++) {
+            const impl = sortedV[j]!;
+            w.str(impl);
+            w.bool(this.returns.has(impl));
+          }
+        }
+      }
+      // External unions (for defaultedArgument)
+      w.u32(refs.unions.length);
+      for (let i = 0; i < refs.unions.length; i++) {
+        const arms = getUnionArms(refs.unions[i]!);
+        if (arms === undefined) {
+          w.u8(0);
+        } else {
+          w.u8(1);
+          w.u32(arms.length);
+          for (let j = 0; j < arms.length; j++) w.str(arms[j]!.kind);
+        }
+      }
+      // External element slots
+      w.u32(refs.elements.length);
+      for (let i = 0; i < refs.elements.length; i++) {
+        const ek = refs.elements[i]!;
+        if (ek.startsWith("fg:")) {
+          const cut = ek.indexOf("\0");
+          const fam = this.slots.family(ek.slice(3, cut), ek.slice(cut + 1));
+          w.bool(fam !== null && this.elements.int32Slots.has(`f:${fam}`));
+        } else {
+          w.bool(this.elements.int32Slots.has(ek));
+        }
+      }
+      return w.digestHex();
+    };
+    const setToSorted = (set: Set<string>): readonly string[] => {
+      if (set.size === 0) return [];
+      const arr: string[] = [];
+      for (const s of set) arr.push(s);
+      if (arr.length > 1) arr.sort();
+      return arr;
+    };
+    try {
+      for (const fn of c.mod.functions) {
+        if (!fnTouchesInt32Write(fn)) continue;
+        if (
+          isClassDispatchHelper(fn.name) &&
+          !isReachableDispatchHelper(fn, c.classes, this.exposed)
+        )
+          continue;
+        const plainReceiver = this.exposed.plainReceiverHelpers?.has(fn.name) === true;
+        const filterBranches = (!this.exposed.all || plainReceiver) && isClassDispatchHelper(fn.name);
+        const intactUnexposed = this.exposed.intactUnexposedRoots;
+        const filterGuards =
+          !filterBranches && intactUnexposed !== undefined && intactUnexposed.size > 0;
+        const cacheEligible =
+          contractCache !== null &&
+          !elementFunctions.has(fn.name) &&
+          !dynamicWritesByFn.has(fn.name) &&
+          !filterBranches &&
+          !filterGuards &&
+          c.factsIndex === null;
+        let ownDigest: string | null = null;
+        let verifyHit = false;
+        if (cacheEligible) {
+          ownDigest = functionDigestCached(fn);
+          const cached = contractCache.get(ownDigest);
+          if (cached !== null) {
+            const ctxDigest = computeContextDigest(fn, cached.refs);
+            if (ctxDigest === cached.contextDigest) {
+              if (!contractCache.verify) continue;
+              verifyHit = true;
             }
           }
-          onExpr(e);
-          everyExprChild(e, visitExpr, visitStmt);
-          return true;
+        }
+        const trackRefs = cacheEligible && !verifyHit;
+        const refGlobals = trackRefs ? new Set<string>() : null;
+        const refFields = trackRefs ? new Set<string>() : null;
+        const refCallees = trackRefs ? new Set<string>() : null;
+        const refVirtuals = trackRefs ? new Set<string>() : null;
+        const refUnions = trackRefs ? new Set<string>() : null;
+        const refElements = trackRefs ? new Set<string>() : null;
+        let fnLocalIds: Set<string> | null = null;
+        const isOwnLocal = (id: string): boolean => {
+          if (fnLocalIds === null) {
+            fnLocalIds = new Set<string>();
+            for (let li = 0; li < fn.locals.length; li++) fnLocalIds.add(fn.locals[li]!.id);
+          }
+          return fnLocalIds.has(id);
         };
-        const visitStmt = (s: IrStmt): boolean => {
-          if (filterBranches && s.kind === "if") {
-            const deadPlain = plainReceiver && isPlainObjectImpossibleGuard(s.cond, "p.0");
-            const branchCls =
-              !deadPlain && !this.exposed.all ? typedRefBranchClass(s.cond, c.classes) : null;
-            if (deadPlain || (branchCls !== null && !this.exposed.classes.has(branchCls))) {
-              visitExpr(s.cond);
-              if (s.else_) for (const st of s.else_) visitStmt(st);
-              return true;
+        const numeric = withInitializerBindings(fn, bindingsFor(fn));
+        // A `charCodeAt` whose index is proven inside the string reads a code unit, not NaN (string-index-bounds.ts).
+        const reads = c.nodes.lacksKinds(fn, strIntrinsicScan)
+          ? emptyCharCodeReads
+          : provenCharCodeReads(fn);
+        const baseFacts = this.int32Facts(fn.name);
+        const facts: IntegerSlotFacts = trackRefs
+          ? {
+              ...(baseFacts.params !== undefined ? { params: baseFacts.params } : {}),
+              field: (cls, fld) => {
+                refFields!.add(`${cls}\0${fld}`);
+                return baseFacts.field!(cls, fld);
+              },
+              call: (callee) => {
+                refCallees!.add(callee);
+                return baseFacts.call!(callee);
+              },
+              dispatchTargets: (cls, method) => {
+                refVirtuals!.add(`${cls}\0${method}`);
+                return baseFacts.dispatchTargets!(cls, method);
+              },
+              boxed: baseFacts.boxed!,
+              locals: (localId) => {
+                if (!isOwnLocal(localId)) refGlobals!.add(localId);
+                return baseFacts.locals!(localId);
+              },
+              elements: (arr) => {
+                const ek = elementFactCacheKey(fn.name, arr);
+                if (ek !== null) refElements!.add(ek);
+                return baseFacts.elements!(arr);
+              },
             }
-          }
-          if (filterBranches && s.kind === "switch") {
-            const deadPlainSwitch = plainReceiver && isPlainObjectImpossibleClassCase(s, "p.0");
-            const caseMap =
-              !deadPlainSwitch && !this.exposed.all ? classCaseSwitchClasses(s, c.classes) : null;
-            if (deadPlainSwitch || caseMap !== null) {
-              onStmt(s);
-              visitExpr(s.disc);
-              for (const cs of s.cases) {
-                if (cs.test !== null) visitExpr(cs.test);
-                if (
-                  deadPlainSwitch &&
-                  cs.test !== null &&
-                  cs.test.kind === "numLit" &&
-                  cs.test.value !== 0
+          : baseFacts;
+        const fnFacts = c.factsIndex?.functionFor(fn) ?? null;
+        const provenGets =
+          c.factsIndex !== null
+            ? c.factsIndex.provenBytesGetsFor(
+                numeric,
+                (c.mod.workerThreads ?? c.mod.workers === true) !== true &&
+                  fnFacts?.checkFree === true,
+                undefined,
+                fnFacts,
+              )
+            : {};
+        const mergedExprRanges =
+          reads.size === 0
+            ? provenGets.exprRanges
+            : provenGets.exprRanges === undefined
+              ? reads
+              : new Map([...provenGets.exprRanges, ...reads]);
+        const ranges = analyzeIntegerRanges(numeric, {
+          ...facts,
+          ...provenGets,
+          ...(mergedExprRanges !== undefined ? { exprRanges: mergedExprRanges } : {}),
+        });
+        if (elementFunctions.has(fn.name)) elementRanges.set(fn.name, ranges);
+        const fnDynWrites = dynamicWritesByFn.get(fn.name);
+        if (fnDynWrites !== undefined)
+          for (const { note, write, values } of fnDynWrites) {
+            let hint: string;
+            if (values === null) {
+              hint = "keep instances of this class out of any-typed values, or remove Int32";
+            } else {
+              if (
+                values.every(
+                  (v) =>
+                    withinInt32(ranges.get(v.value)) ||
+                    (v.value.kind === "numLit" && int32Literal(v.value.value)),
                 )
-                  continue;
-                if (caseMap !== null && cs.test?.kind === "numLit") {
-                  const caseClasses = caseMap.get(cs.test.value);
+              )
+                continue;
+              const shown = c.text(write.loc);
+              hint = `make the int32 conversion explicit, for example '${int32Rewrite(shown)}', so Node computes the same value`;
+            }
+            pendingDynamicRefusals.push({ note, write, hint });
+          }
+        // Scalar Int32 slots accept exactly what the backend's int32 storage
+        // proves (int32-slots.ts stores pinned slots from proven writes).
+        const int32 = (e: IrExpr): boolean => e.type.kind === "f64" && withinInt32(ranges.get(e));
+        let hadViolation = false;
+        const reportFnFail = (
+          note: ContractNote,
+          value: IrExpr | null,
+          at: SrcLoc,
+          what: string,
+        ): void => {
+          hadViolation = true;
+          fail(note, value, at, what);
+        };
+        const reportFnDiag = (
+          code: DiagnosticCode,
+          loc: SrcLoc,
+          message: string,
+          hint: string,
+        ): void => {
+          hadViolation = true;
+          c.report(code, loc, message, hint);
+        };
+        const localNote = (id: string): ContractNote | undefined => {
+          if (refGlobals !== null && !isOwnLocal(id)) refGlobals.add(id);
+          return this.locals.get(`${fn.name}\0${id}`) ?? this.locals.get(`\0${id}`);
+        };
+        const checkArgs = (callee: string, args: IrExpr[], offset: number, at: SrcLoc): void => {
+          if (refCallees !== null) refCallees.add(callee);
+          const target = c.functions.get(callee);
+          if (!target) return;
+          const syntheticDyn = isClassDispatchHelper(fn.name);
+          target.params.forEach((param, i) => {
+            const key = `${callee}\0${param.localId}`;
+            const slotNote = this.defaulted.get(key);
+            const note = this.params.get(key) ?? slotNote;
+            if (!note) return;
+            const arg = args[i - offset];
+            if (i < offset) return;
+            if (syntheticDyn) {
+              const invalid = slotNote
+                ? arg !== undefined && !defaultedArgument(arg)
+                : arg === undefined || !int32(arg);
+              if (!invalid) return;
+              reportFnDiag(
+                "SC7002",
+                note.loc,
+                arg === undefined
+                  ? `dynamic dispatch (via '${c.displayName(fn.name)}') can omit the argument for '${note.name}' (Int32)`
+                  : `dynamic dispatch (via '${c.displayName(fn.name)}') passes an unchecked argument for '${note.name}' (Int32)`,
+                "keep this class out of dynamic/any dispatch, or remove Int32 from the parameter",
+              );
+              return;
+            }
+            if (slotNote) {
+              // A missing argument and an undefined one both select the default, which is checked where it is stored.
+              if (arg !== undefined && !defaultedArgument(arg))
+                reportFnFail(note, arg, arg.loc, "the argument for");
+            } else if (arg === undefined)
+              reportFnFail(note, null, at, "a call passes no argument for");
+            else if (!int32(arg)) reportFnFail(note, arg, arg.loc, "the argument for");
+          });
+        };
+        // `x: Int32 = e`: the prologue stores `slot is undefined ? e : narrow(slot)`; the narrowed arm is the
+        // caller's argument, checked at the call, so only the default `e` is proven here.
+        const defaultOf = (id: string, value: IrExpr): IrExpr | null => {
+          const slot = defaultedSlot(fn, id);
+          return slot !== null &&
+            this.defaulted.has(`${fn.name}\0${slot}`) &&
+            value.kind === "ternary"
+            ? value.then
+            : null;
+        };
+        // An argument for a defaulted slot: the undefined arm, or an int32 in the number arm.
+        const defaultedArgument = (arg: IrExpr): boolean => {
+          if (arg.kind !== "unionWrap") return false;
+          if (refUnions !== null) refUnions.add(arg.unionId);
+          const arm = getUnionArms(arg.unionId)?.[arg.tag];
+          return arm?.kind === "undefinedT" || (arm?.kind === "f64" && int32(arg.value));
+        };
+        const incDecStored = (e: IrExpr, prefix: boolean, op: "+" | "-"): boolean => {
+          const result = ranges.get(e);
+          if (!result) return false;
+          if (prefix) return withinInt32(result);
+          return withinInt32(integerArithmeticRange(op, result, { min: 1, max: 1 }));
+        };
+        const onStmt = (s: IrStmt): void => {
+          if (s.kind === "varDecl" || s.kind === "assign") {
+            const note = localNote(s.localId);
+            const value = s.kind === "varDecl" ? s.init : s.value;
+            const dflt = s.kind === "varDecl" && value ? defaultOf(s.localId, value) : null;
+            if (note && dflt) {
+              if (!int32(dflt)) reportFnFail(note, dflt, dflt.loc, "the default stored into");
+            } else if (note && value && !int32(value))
+              reportFnFail(note, value, value.loc, "the value stored into");
+          } else if (s.kind === "forOf" || (s.kind === "tryCatch" && s.catchLocalId !== null)) {
+            const id = s.kind === "forOf" ? s.localId : s.catchLocalId!;
+            const note = localNote(id);
+            if (note)
+              reportFnFail(
+                note,
+                null,
+                s.loc,
+                s.kind === "forOf"
+                  ? "a for-of loop element stored into"
+                  : "a caught value stored into",
+              );
+          } else if (s.kind === "fieldSet") {
+            if (refFields !== null) refFields.add(`${s.className}\0${s.field}`);
+            const family = this.slots.family(s.className, s.field);
+            const note = family !== null ? this.fields.get(family) : undefined;
+            // A checked-dynamic value is judged by the store check below,
+            // which every value the store can receive must pass.
+            if (note && !int32(s.value) && s.value.kind !== "dynCheck")
+              reportFnFail(note, s.value, s.value.loc, "the value stored into");
+          } else if (s.kind === "return") {
+            const note = this.returns.get(fn.name);
+            if (
+              note &&
+              !this.verifiedProtocolDispatches.has(fn.name) &&
+              (!s.value || !int32(s.value))
+            )
+              reportFnFail(note, s.value, s.value?.loc ?? s.loc, "the value returned from");
+          }
+        };
+        const onExpr = (e: IrExpr): void => {
+          if (e.kind === "assignExpr") {
+            const note = localNote(e.localId);
+            if (note && !int32(e.value))
+              reportFnFail(note, e.value, e.value.loc, "the value stored into");
+          } else if (e.kind === "incDec") {
+            const note = localNote(e.localId);
+            if (note && !incDecStored(e, e.prefix, e.op))
+              reportFnDiag(
+                "SC7002",
+                e.loc,
+                `'${c.text(e.loc)}' can step '${note.name}' (Int32) outside the int32 range`,
+                `bound the value by an Int32 comparison in the loop condition, or write '${note.name} = (${note.name} ${e.op} 1) | 0'`,
+              );
+          } else if (e.kind === "fieldIncDec") {
+            if (refFields !== null) refFields.add(`${e.className}\0${e.field}`);
+            const family = this.slots.family(e.className, e.field);
+            const note = family !== null ? this.fields.get(family) : undefined;
+            if (note) {
+              const target = c.text(e.obj.loc);
+              const field = `${target}.${e.field}`;
+              reportFnDiag(
+                "SC7002",
+                e.loc,
+                `'${c.text(e.loc)}' can step the Int32 field '${note.name}' outside the int32 range`,
+                `write '${field} = (${field} ${e.op} 1) | 0'`,
+              );
+            }
+          } else if (e.kind === "call") checkArgs(e.callee, e.args, 0, e.loc);
+          else if (e.kind === "new") checkArgs(`%${e.className}.constructor`, e.args, 1, e.loc);
+          else if (e.kind === "virtualCall") {
+            if (refVirtuals !== null) refVirtuals.add(`${e.className}\0${e.method}`);
+            for (const impl of c.dispatchTargets(e.className, e.method))
+              checkArgs(impl, e.args, 0, e.loc);
+          }
+        };
+        if (!filterBranches && !filterGuards) {
+          walk(fn.body, { stmt: onStmt, expr: onExpr });
+        } else {
+          const visitExpr = (e: IrExpr): boolean => {
+            if (filterGuards) {
+              const guarded = matchUnexposedCallbackSeq(e, this.exposed);
+              if (guarded !== null) {
+                for (const st of guarded.fastStmts) visitStmt(st);
+                for (const ex of guarded.fastExprs) visitExpr(ex);
+                return true;
+              }
+            }
+            onExpr(e);
+            everyExprChild(e, visitExpr, visitStmt);
+            return true;
+          };
+          const visitStmt = (s: IrStmt): boolean => {
+            if (filterBranches && s.kind === "if") {
+              const deadPlain = plainReceiver && isPlainObjectImpossibleGuard(s.cond, "p.0");
+              const branchCls =
+                !deadPlain && !this.exposed.all ? typedRefBranchClass(s.cond, c.classes) : null;
+              if (deadPlain || (branchCls !== null && !this.exposed.classes.has(branchCls))) {
+                visitExpr(s.cond);
+                if (s.else_) for (const st of s.else_) visitStmt(st);
+                return true;
+              }
+            }
+            if (filterBranches && s.kind === "switch") {
+              const deadPlainSwitch = plainReceiver && isPlainObjectImpossibleClassCase(s, "p.0");
+              const caseMap =
+                !deadPlainSwitch && !this.exposed.all ? classCaseSwitchClasses(s, c.classes) : null;
+              if (deadPlainSwitch || caseMap !== null) {
+                onStmt(s);
+                visitExpr(s.disc);
+                for (const cs of s.cases) {
+                  if (cs.test !== null) visitExpr(cs.test);
                   if (
-                    caseClasses !== undefined &&
-                    caseClasses !== null &&
-                    caseClasses.every((cls) => !this.exposed.classes.has(cls))
+                    deadPlainSwitch &&
+                    cs.test !== null &&
+                    cs.test.kind === "numLit" &&
+                    cs.test.value !== 0
                   )
                     continue;
+                  if (caseMap !== null && cs.test?.kind === "numLit") {
+                    const caseClasses = caseMap.get(cs.test.value);
+                    if (
+                      caseClasses !== undefined &&
+                      caseClasses !== null &&
+                      caseClasses.every((cls) => !this.exposed.classes.has(cls))
+                    )
+                      continue;
+                  }
+                  for (const st of cs.body) visitStmt(st);
                 }
-                for (const st of cs.body) visitStmt(st);
+                return true;
               }
-              return true;
             }
-          }
-          onStmt(s);
-          everyStmtChild(s, visitExpr, visitStmt);
-          return true;
-        };
-        for (const st of fn.body) visitStmt(st);
+            onStmt(s);
+            everyStmtChild(s, visitExpr, visitStmt);
+            return true;
+          };
+          for (const st of fn.body) visitStmt(st);
+        }
+        if (verifyHit && hadViolation) {
+          throw new InternalCompilerError(
+            `contract-int32 cache verify mismatch: cached pass failed in ${fn.name}`,
+          );
+        }
+        if (trackRefs && !hadViolation && ownDigest !== null) {
+          const refs: Int32ContractRefs = {
+            globals: setToSorted(refGlobals!),
+            fields: setToSorted(refFields!),
+            callees: setToSorted(refCallees!),
+            virtuals: setToSorted(refVirtuals!),
+            unions: setToSorted(refUnions!),
+            elements: setToSorted(refElements!),
+          };
+          contractCache!.set(ownDigest, {
+            refs,
+            contextDigest: computeContextDigest(fn, refs),
+          });
+        }
       }
+    } finally {
+      contractCache?.flush();
     }
     if (pendingDynamicRefusals.length > 0) {
       type DynCascadeGroup = {

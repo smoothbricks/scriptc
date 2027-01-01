@@ -1,4 +1,5 @@
 import { CaptureFlow } from "./capture-values.js";
+import { functionDigestCached } from "./codec.js";
 import {
   typeEquals,
   type IrExpr,
@@ -54,7 +55,19 @@ const CAPTURING_KINDS: readonly IrNodeKind[] = ["closure", "classRef"];
  * captures it, except for temporal-dead-zone bindings, whose box still
  * carries the empty state its own reads test. `nodes`, an index of `mod`,
  * gives the scans of unchanged bodies without walking them. */
-export function resolveSelfCaptures(mod: IrModule, nodes?: IrNodeIndex): IrModule {
+export interface SelfCapturesLocalFactsCache {
+  readonly verify: boolean;
+  getRewriteMask(digest: string): { readonly known: number; readonly changed: number } | null;
+  setRewriteMaskBit(digest: string, bit: number, changed: boolean): void;
+}
+
+const REWRITE_BIT_SELF_CAPTURES = 256;
+
+export function resolveSelfCaptures(
+  mod: IrModule,
+  nodes?: IrNodeIndex,
+  localFactsCache?: SelfCapturesLocalFactsCache,
+): IrModule {
   const definitionScan = nodes?.scan(DEFINITION_KINDS);
   const closureScan = nodes?.scan(CLOSURE_KINDS);
   const capturingScan = nodes?.scan(CAPTURING_KINDS);
@@ -65,6 +78,40 @@ export function resolveSelfCaptures(mod: IrModule, nodes?: IrNodeIndex): IrModul
   const definitions = new Map<IrExpr, { local: string; writes: number }>();
   const declarations = new Map<string, Map<string, number>>();
   for (const fn of mod.functions) {
+    let digest: string | null = null;
+    if (localFactsCache !== undefined) {
+      digest = functionDigestCached(fn);
+      const mask = localFactsCache.getRewriteMask(digest);
+      if (
+        !localFactsCache.verify &&
+        mask !== null &&
+        (mask.known & REWRITE_BIT_SELF_CAPTURES) !== 0 &&
+        (mask.changed & REWRITE_BIT_SELF_CAPTURES) === 0
+      ) {
+        continue;
+      }
+    }
+    const lacksClosure = lacksKinds(fn, closureScan);
+    if (localFactsCache !== undefined && digest !== null) {
+      const hasCaptures = fn.captures !== undefined && fn.captures.length > 0;
+      const mayParticipate = !lacksClosure || hasCaptures;
+      if (localFactsCache.verify && mayParticipate) {
+        const prev = localFactsCache.getRewriteMask(digest);
+        if (
+          prev !== null &&
+          (prev.known & REWRITE_BIT_SELF_CAPTURES) !== 0 &&
+          (prev.changed & REWRITE_BIT_SELF_CAPTURES) === 0
+        ) {
+          throw new Error(
+            `emit-local-facts rewriteEligibilityMask verify mismatch (bit=${REWRITE_BIT_SELF_CAPTURES}) in ${fn.name}`,
+          );
+        }
+      }
+      localFactsCache.setRewriteMaskBit(digest, REWRITE_BIT_SELF_CAPTURES, mayParticipate);
+    }
+    // A definition stores a closure: a body without one can never be a creator
+    // in `sites`, so its `varDecl` counts are never consulted.
+    if (lacksClosure) continue;
     const counts = new Map<string, number>();
     declarations.set(fn.name, counts);
     eachNodeOfKinds(fn, definitionScan, (node) => {
@@ -75,8 +122,6 @@ export function resolveSelfCaptures(mod: IrModule, nodes?: IrNodeIndex): IrModul
       } else if (node.kind === "varDecl")
         counts.set(node.localId, (counts.get(node.localId) ?? 0) + 1);
     });
-    // A definition stores a closure: a body without one holds none.
-    if (lacksKinds(fn, closureScan)) continue;
     for (const list of statementLists(fn.body)) {
       list.forEach((s, i) => {
         if (s.kind !== "varDecl") return;
@@ -95,6 +140,7 @@ export function resolveSelfCaptures(mod: IrModule, nodes?: IrNodeIndex): IrModul
       });
     }
   }
+  if (sites.size === 0) return mod;
 
   let flow: CaptureFlow | null = null;
   /** Per closure body, the capture index that names its own closure. */

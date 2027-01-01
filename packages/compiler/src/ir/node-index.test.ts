@@ -336,3 +336,47 @@ test("IrNodeIndex.updateFor patches exclusively-owned index in place for changed
   }
   expect(patched.nodeCount(fn3)).toBeUndefined();
 });
+
+test("IrNodeIndex.cloneUnshared and updateFor support shrinking/deletion in place without mutating shared index", () => {
+  const fn1 = largeFunction("f1", 4);
+  const fn2 = largeFunction("f2", 5);
+  const fn3 = largeFunction("f3", 6);
+  const fn4 = largeFunction("f4", 3);
+  const mod1: IrModule = {
+    irVersion: 17,
+    sourceFile: "node-index.test.ts",
+    functions: [fn1, fn2, fn3, fn4],
+    entry: "f1",
+  };
+  const shared = nodeIndexFor(mod1);
+  const owned = shared.cloneUnshared();
+  expect(owned).not.toBe(shared);
+
+  // Drop fn2 (middle) and rewrite fn3 in one step -> shrinks from 4 to 3 in place.
+  const fn3Edited = largeFunction("f3", 8);
+  const mod2: IrModule = { ...mod1, functions: [fn1, fn3Edited, fn4] };
+  const shrunk = owned.updateFor(mod2);
+  expect(shrunk).toBe(owned);
+  // Shared index stays completely untouched.
+  expect(shared.nodeCount(fn2)).toBe(new IrNodeIndex(mod1).nodeCount(fn2));
+  expect(shrunk.nodeCount(fn2)).toBeUndefined();
+  expect(shrunk.nodeCount(fn3)).toBeUndefined();
+
+  const fresh2 = new IrNodeIndex(mod2);
+  const scanShrunk = shrunk.scan(["call", "fieldSet", "return"]);
+  const scanFresh = fresh2.scan(["call", "fieldSet", "return"]);
+  for (const fn of mod2.functions) {
+    expect(shrunk.nodeCount(fn)).toBe(fresh2.nodeCount(fn));
+    const a: (IrExpr | IrStmt)[] = [];
+    const b: (IrExpr | IrStmt)[] = [];
+    eachNodeOfKinds(fn, scanShrunk, (n) => {
+      a.push(n);
+    });
+    eachNodeOfKinds(fn, scanFresh, (n) => {
+      b.push(n);
+    });
+    expect(a).toEqual(b);
+  }
+  expect(shrunk.anyExpr(fn1, (e) => e.kind === "call")).toBe(true);
+  expect(shrunk.anyExpr(fn1, (e) => e.kind === "regexLit")).toBe(false);
+});

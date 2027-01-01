@@ -33,6 +33,7 @@ function literalNumber(expr: IrExpr): number | null {
 export interface NumericTablesResult {
   readonly constantNumericTables: ReadonlyMap<string, ConstantNumericTable>;
   readonly staticArrayTables: ReadonlySet<IrExpr>;
+  readonly staticArrayTableFunctions: ReadonlySet<string>;
 }
 
 /** Single-pass computation of both `constantNumericTables` and
@@ -43,6 +44,7 @@ export function findNumericTables(mod: IrModule, nodes?: IrNodeIndex): NumericTa
     {
       values: number[] | null;
       node: IrExpr | null;
+      ownerFn: string | null;
       writes: number;
       readsBase: number;
       readsExtra: number;
@@ -55,6 +57,7 @@ export function findNumericTables(mod: IrModule, nodes?: IrNodeIndex): NumericTa
       candidates.set(global.id, {
         values: null,
         node: null,
+        ownerFn: null,
         writes: 0,
         readsBase: 0,
         readsExtra: 0,
@@ -64,7 +67,11 @@ export function findNumericTables(mod: IrModule, nodes?: IrNodeIndex): NumericTa
     }
   }
   if (candidates.size === 0) {
-    return { constantNumericTables: new Map(), staticArrayTables: new Set() };
+    return {
+      constantNumericTables: new Map(),
+      staticArrayTables: new Set(),
+      staticArrayTableFunctions: new Set(),
+    };
   }
   /* The lifted `a[i]` helpers, by their reserved name (`%` cannot begin a
    * source name); their bodies only read the array. */
@@ -142,6 +149,7 @@ export function findNumericTables(mod: IrModule, nodes?: IrNodeIndex): NumericTa
     return everyExprChild(node, expr, stmt);
   }
 
+  let currentFnName = "";
   function stmt(node: IrStmt): boolean {
     switch (node.kind) {
       case "assign": {
@@ -159,6 +167,7 @@ export function findNumericTables(mod: IrModule, nodes?: IrNodeIndex): NumericTa
               if (values.length === init.elems.length) {
                 candidate.values = values;
                 candidate.node = init;
+                candidate.ownerFn = currentFnName;
                 if (init.elems.length > MAX_TABLE_ELEMENTS) candidate.rejectedBase = true;
               }
             }
@@ -192,11 +201,13 @@ export function findNumericTables(mod: IrModule, nodes?: IrNodeIndex): NumericTa
   };
   for (const fn of mod.functions) {
     if (lacksNode(fn, scan, touchesCandidate)) continue;
+    currentFnName = fn.name;
     for (let i = 0; i < fn.body.length; i++) if (!stmt(fn.body[i]!)) break;
   }
 
   const constantNumericTables = new Map<string, ConstantNumericTable>();
   const staticArrayTables = new Set<IrExpr>();
+  const staticArrayTableFunctions = new Set<string>();
   for (const [id, candidate] of candidates) {
     if (candidate.writes !== 1 || candidate.values === null || candidate.node === null) continue;
     if (!candidate.rejectedBase && candidate.readsBase > 0) {
@@ -211,9 +222,10 @@ export function findNumericTables(mod: IrModule, nodes?: IrNodeIndex): NumericTa
       candidate.values.length >= MIN_STATIC_ELEMENTS
     ) {
       staticArrayTables.add(candidate.node);
+      if (candidate.ownerFn !== null) staticArrayTableFunctions.add(candidate.ownerFn);
     }
   }
-  return { constantNumericTables, staticArrayTables };
+  return { constantNumericTables, staticArrayTables, staticArrayTableFunctions };
 }
 
 /** Find module globals whose only observable uses are primitive indexed
