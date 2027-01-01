@@ -309,6 +309,11 @@ export class ReferenceWrites {
   private readonly exprCache = new Map<IrExpr, Writes>();
   private readonly stmtCache = new Map<IrStmt, Writes>();
   private words = 0;
+  /** Per-function `l:<id>` bit indices allocated in `enter(fn)`, starting at
+   * `this.words * 32` so function-local keys never bloat module-wide `keys`
+   * and stay 100% populated even when `solve()` replays cached `emit-local-facts`. */
+  private readonly localKeyIds = new Map<string, number>();
+  private activeWords = 0;
   /** The unknown heap write alone. */
   heapAll: Uint32Array = new Uint32Array(1).fill(1);
   /** Constructors only ever run on fresh objects. */
@@ -354,6 +359,7 @@ export class ReferenceWrites {
       this.virtualTargets = snapshot.virtualTargets.cloneForWorker();
       this.summaries = new Map(snapshot.summaries);
       this.words = snapshot.words;
+      this.activeWords = snapshot.words;
       this.heapAll = snapshot.heapAll;
       this.freshConstructors = snapshot.freshConstructors;
       this.unions = snapshot.unions;
@@ -543,9 +549,11 @@ export class ReferenceWrites {
 
     const sink: WriteSink = {
       add: (k) => {
-        // Interned for queries; a callee's locals are private to it.
-        const id = this.key(k);
-        if (!k.startsWith("l:")) curNode.local.add(id);
+        // A callee's locals are private to it; per-function `l:` keys are
+        // assigned deterministically in `enter(fn)` so warm `replayFact` hits
+        // never lose track of local writes.
+        if (k.startsWith("l:")) return;
+        curNode.local.add(this.key(k));
       },
       all: () => {
         curNode.local.add(0);
@@ -1080,6 +1088,7 @@ export class ReferenceWrites {
       edges: new Set([...this.functionValues].filter((name) => this.functions.has(name))),
     });
     this.words = (this.keys.size + 31) >>> 5;
+    this.activeWords = this.words;
     this.heapAll = new Uint32Array(this.words);
     this.heapAll[0] = 1;
     // Tarjan's SCCs, iteratively; components come out callees first.
@@ -1497,11 +1506,31 @@ export class ReferenceWrites {
     this.current = fn;
     this.currentBoxed = boxedLocals(fn);
     this.currentPrivateArrays = privateArrays(fn, this.currentBoxed, this.nodes);
-    this.currentLocals = new Set(fn.locals.map((local) => local.id));
+    this.currentLocals = new Set<string>();
+    this.localKeyIds.clear();
+    let nextLocalId = this.words * 32;
+    for (let i = 0; i < fn.locals.length; i++) {
+      const local = fn.locals[i];
+      if (local === undefined) continue;
+      this.currentLocals.add(local.id);
+      const lk = `l:${local.id}`;
+      if (!this.localKeyIds.has(lk)) this.localKeyIds.set(lk, nextLocalId++);
+    }
+    for (let i = 0; i < fn.params.length; i++) {
+      const param = fn.params[i];
+      if (param === undefined) continue;
+      this.currentLocals.add(param.localId);
+      const lk = `l:${param.localId}`;
+      if (!this.localKeyIds.has(lk)) this.localKeyIds.set(lk, nextLocalId++);
+    }
+    this.activeWords = (nextLocalId + 31) >>> 5;
     this.inConstructor = this.constructors.has(fn.name);
-    for (const p of fn.params) this.currentLocals.add(p.localId);
     this.exprCache.clear();
     this.stmtCache.clear();
+  }
+
+  private lookupKeyId(k: string): number | undefined {
+    return k.startsWith("l:") ? this.localKeyIds.get(k) : this.keys.get(k);
   }
 
   private readonly bodyWrites = new Map<string, Writes>();
@@ -1628,30 +1657,38 @@ export class ReferenceWrites {
 
   union(parts: readonly Writes[]): Writes {
     let single: Uint32Array | null = null;
-    let out: Uint32Array | null = null;
+    let maxLen = 0;
+    let distinctCount = 0;
     for (let i = 0; i < parts.length; i++) {
       const p = parts[i];
       if (p === undefined || p === null) continue;
+      if (p.length > maxLen) maxLen = p.length;
       if (single === null) {
         single = p;
+        distinctCount = 1;
       } else if (p !== single) {
-        if (out === null) {
-          out = new Uint32Array(this.words);
-          out.set(single);
-        }
-        orInto(out, p);
+        distinctCount = 2;
       }
     }
-    return out ?? single;
+    if (distinctCount <= 1) return single;
+    const out = new Uint32Array(maxLen);
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (p !== undefined && p !== null) orInto(out, p);
+    }
+    return out;
   }
 
-  /** A bitset over known keys; keys nothing writes are dropped. */
+  /** A bitset over known keys (module-wide heap keys plus active function's
+   * `l:` keys); keys nothing writes are dropped. */
   bitsOf(keys: readonly string[]): Writes {
     let out: Uint32Array | null = null;
+    const totalWords = this.activeWords > this.words ? this.activeWords : this.words;
+    const limit = totalWords * 32;
     for (const k of keys) {
-      const id = this.keys.get(k);
-      if (id === undefined || id >= this.words * 32) continue;
-      if (out === null) out = new Uint32Array(this.words);
+      const id = this.lookupKeyId(k);
+      if (id === undefined || id >= limit) continue;
+      if (out === null) out = new Uint32Array(totalWords);
       setBit(out, id);
     }
     return out;
@@ -1660,12 +1697,13 @@ export class ReferenceWrites {
   /** Whether writes may touch any of the read keys. */
   conflicts(reads: readonly string[], writes: Writes): boolean {
     if (writes === null) return false;
-    const heap = (writes[0]! & 1) !== 0;
+    const heap = ((writes[0] ?? 0) & 1) !== 0;
+    const writeBitLimit = writes.length * 32;
     for (const k of reads) {
       if (heap && !k.startsWith("l:")) return true;
-      const id = this.keys.get(k);
-      if (id === undefined || id >= this.words * 32) continue;
-      if ((writes[id >>> 5]! & (1 << (id & 31))) !== 0) return true;
+      const id = this.lookupKeyId(k);
+      if (id === undefined || id >= writeBitLimit) continue;
+      if (((writes[id >>> 5] ?? 0) & (1 << (id & 31))) !== 0) return true;
     }
     return false;
   }
@@ -2193,7 +2231,8 @@ function setBit(bits: Uint32Array, id: number): void {
 }
 
 function orInto(bits: Uint32Array, other: Uint32Array): void {
-  for (let w = 0; w < bits.length; w++) bits[w] = bits[w]! | other[w]!;
+  const n = other.length < bits.length ? other.length : bits.length;
+  for (let w = 0; w < n; w++) bits[w] = (bits[w] ?? 0) | (other[w] ?? 0);
 }
 
 function anyBit(bits: Uint32Array): boolean {

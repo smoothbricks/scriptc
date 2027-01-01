@@ -1,10 +1,11 @@
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
 import { F64, STRING, VOID, type IrClassDef, type IrFunction, type IrModule } from "../../ir/ir.js";
 import {
   clearBackendWeakMaps,
+  emitLlvmModule,
   emitLlvmModuleParts,
   emitLlvmModuleTextParts,
   LlEmitter,
@@ -14,6 +15,7 @@ import { clearResidentEmitLocalFacts, EmitLocalFactsCache } from "./emit-local-f
 import { Int32RangeTransferCache } from "../../ir/int32-range-cache.js";
 import { analyzeInt32Slots } from "../../ir/int32-slots.js";
 import { functionDigestCached, seedFunctionDigest } from "../../ir/codec.js";
+import { deserializeModule } from "../../ir/serialize.js";
 import { renameChunk } from "./emit-journal.js";
 import { textOfPart } from "../../text-parts.js";
 import { compile } from "../../index.js";
@@ -1205,6 +1207,91 @@ test("Int32RangeTransferCache v3 caches proven-facts functions and invalidates w
   } finally {
     if (prevVerify === undefined) delete process.env["SCRIPTC_INT32_VERIFY"];
     else process.env["SCRIPTC_INT32_VERIFY"] = prevVerify;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ReferenceWrites emit-local-facts replay preserves per-function l: local write conflict (no UAF on const cur = pending; pending = [])", async () => {
+  // Exercise production non-verify replayFact path even when suite runs with SCRIPTC_EMIT_VERIFY=1.
+  delete process.env["SCRIPTC_EMIT_VERIFY"];
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-rw-local-uaf-"));
+  const cacheDir = join(dir, "emit-units-v1");
+  try {
+    const entry = join(dir, "repro.ts");
+    const irPath = join(dir, "repro.ir.json");
+    writeFileSync(
+      entry,
+      `
+function useArr(a: readonly string[]): number {
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += a[i]!.length;
+  return s;
+}
+function run(tokens: string[]): number {
+  let idx = 0;
+  let total = 0;
+  let pending: string[] = [];
+  while (idx < tokens.length) {
+    const t = tokens[idx]!;
+    if (t === "doc") {
+      pending.push(t);
+      idx += 1;
+      continue;
+    }
+    if (t === ";") {
+      pending = [];
+      idx += 1;
+      continue;
+    }
+    const cur = pending;
+    pending = [];
+    if (t === "skip") {
+      idx += 1;
+      continue;
+    }
+    total += useArr(cur);
+    idx += 1;
+  }
+  return total;
+}
+console.log(run(["doc", "x", "doc", ";", "x"]));
+`,
+    );
+    const res = await compile(entry, { outputKind: "ir", outDir: dir, outPath: irPath });
+    if (!res.ok) throw new Error(JSON.stringify(res.diagnostics));
+    const mod = deserializeModule(readFileSync(irPath, "utf8"));
+
+    // 0. Uncached baseline (no emit-local-facts)
+    const uncachedLl = emitLlvmModule(mod);
+    // 1. Cold cached emission (populates emit-local-facts cache + replays fact)
+    const coldLl = emitLlvmModule(mod, {
+      emitCacheDir: cacheDir,
+      emitCacheCompilerDigest: "rw-local-test-v1",
+    });
+    // 2. Warm cached emission with a DIFFERENT emitCacheCompilerDigest so the function
+    //    body re-emits from scratch while emit-local-facts hits its cached ReferenceWrites
+    //    local facts.
+    const warmLl = emitLlvmModule(mod, {
+      emitCacheDir: cacheDir,
+      emitCacheCompilerDigest: "rw-local-test-v2",
+    });
+
+    const extractRun = (ll: string): string => {
+      const start = ll.indexOf("define internal double @sc_bf_run(");
+      const end = ll.indexOf("\n}\n", start);
+      return start >= 0 && end >= 0 ? ll.slice(start, end + 3) : "";
+    };
+    const uncachedRun = extractRun(uncachedLl);
+    const coldRun = extractRun(coldLl);
+    const warmRun = extractRun(warmLl);
+    expect(uncachedRun.length).toBeGreaterThan(0);
+    expect(coldRun).toBe(uncachedRun);
+    expect(warmRun).toBe(uncachedRun);
+    // `const cur = pending` MUST retain `pending` before `pending = []` releases it!
+    expect(warmRun).toContain("call ptr @scr_arr_retain_v(");
+    const retainBeforeRelease = /@scr_arr_retain_v\(ptr %t\d+\)\n\s+store ptr %t\d+, ptr %sc_l_cur_0\n\s+%t\d+ = call ptr @scr_arr_new_small\(i32 2\)\n\s+%t\d+ = load ptr, ptr %sc_l_pending_0\n\s+call void @scr_arr_release\(ptr %t\d+\)/;
+    expect(warmRun).toMatch(retainBeforeRelease);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
