@@ -4112,7 +4112,7 @@ export class LlEmitter {
     mainThreadParent?: LlEmitter,
   ) {
     this.targetOptions = options;
-    this.isWorkerFork = shared !== undefined;
+    this.isWorkerFork = shared !== undefined || mainThreadParent !== undefined;
     this.journal = journal;
     this.journaled =
       journal !== null ||
