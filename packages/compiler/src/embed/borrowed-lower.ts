@@ -1298,7 +1298,7 @@ type BorrowedFrontendPhaseResult =
       readonly tFe0: number;
       readonly tLower0: number;
     }
-  | { readonly ok: false; readonly failureCode: Int32 };
+  | { readonly ok: false; readonly failureCode: number };
 
 /** Runs the TS7 frontend, lowering, and IR validation inside its own stack
  * frame so `fe`, `program`, and `services` are disposed AND their local
