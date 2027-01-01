@@ -52,7 +52,7 @@ import { clearScriptcConditionCache } from "../frontend/scriptc-condition.js";
 import { markFrontendInputsUnstable } from "../frontend/input-tracker.js";
 import { frontendDisposed, setFrontendDisposedHook } from "../frontend/dispose-hook.js";
 import { FrontendServices } from "../frontend/services.js";
-import { lowRegionTarget } from "../backend/llvm/emitter.js";
+import { clearBackendWeakMaps, lowRegionTarget } from "../backend/llvm/emitter.js";
 import { lowerToIr, type LoweredUnits, type LoweringUnits } from "../phases/lower.js";
 import { emitLoweredIr, readLoweredIr } from "../phases/emit.js";
 import {
@@ -78,6 +78,8 @@ import { clearBindingSourceCaches } from "../frontend/lowering/binding-sources.j
 import { clearBuiltinMemberReaderCaches } from "../frontend/lowering/builtin-member-readers.js";
 import { clearValueExportBindingCaches } from "../frontend/lowering/lower-stmts.js";
 import { clearWidthCopyCaches } from "../frontend/lowering/width-copies.js";
+import { clearUnitJournalWeakMaps } from "../frontend/lowering/unit-journal.js";
+import { clearLowerModulesWeakMaps } from "../frontend/lowering/lower-modules.js";
 import { loadFfiProfile, type FfiFunction } from "../ffi/ffi-manifest.js";
 import { NATIVE_TARGETS, selectNativeTarget, type NativeTargetSpec } from "../backend/targets.js";
 import { LIB_RUNTIME_SOURCES } from "../backend/native/runtime-sources.js";
@@ -1765,6 +1767,8 @@ export function resetEmbedFrontendCaches(): void {
   clearBuiltinMemberReaderCaches();
   clearValueExportBindingCaches();
   clearWidthCopyCaches();
+  clearUnitJournalWeakMaps();
+  clearLowerModulesWeakMaps();
   resetDeclOriginVersions();
   resetDeclBoundaryOrigins();
 }
@@ -1776,6 +1780,7 @@ export function resetEmbedFrontendCaches(): void {
 export function resetEmbedSessionCaches(): void {
   resetEmbedFrontendCaches();
   clearNodeIndexCaches();
+  clearBackendWeakMaps();
 }
 
 export function scriptcEmbedResetResult(): void {
