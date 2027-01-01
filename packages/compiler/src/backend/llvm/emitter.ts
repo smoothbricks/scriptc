@@ -1873,8 +1873,10 @@ function emitModuleText(input: IrModule, options: LlvmTargetOptions): TextPart[]
   for (let excluded = given, retry = 1; ; retry++) {
     const emitter = moduleEmitter(prepared, { ...options, unwindExcluded: excluded });
     let moved: string[];
+    let unwindingCount = 0;
     try {
       const parts = emitter.emitParts();
+      unwindingCount = emitter.unwindAbi.size;
       moved = retry === 1 ? requestedUnwindFailures(emitter) : [];
       if (moved.length === 0) {
         if (excluded !== given && process.env["SCRIPTC_EMIT_UNWIND_VERIFY"] === "1")
@@ -1892,6 +1894,7 @@ function emitModuleText(input: IrModule, options: LlvmTargetOptions): TextPart[]
       }
     } catch (error) {
       if (!(error instanceof UnwindAbiViolation)) throw error;
+      unwindingCount = emitter.unwindAbi.size;
       moved = [];
       for (const name of emitter.unwindAbi)
         for (const symbol of [mangleFunction(name), mangleBorrowedFunction(name)])
@@ -1910,8 +1913,8 @@ function emitModuleText(input: IrModule, options: LlvmTargetOptions): TextPart[]
       retry,
       functions: moved.length,
       names: moved.slice(0, UNWIND_RETRY_NAMES),
-      unwinding: emitter.unwindAbi.size,
-      module_functions: emitter.mod.functions.length,
+      unwinding: unwindingCount,
+      module_functions: prepared.mod.functions.length,
     });
     excluded = new Set([...excluded, ...moved]);
   }
@@ -1966,7 +1969,13 @@ function verifyRetriedEmission(
 ): void {
   const { timing: _timing, ...quiet } = options;
   const once = { ...quiet, unwindExcluded: excluded };
-  const expected = moduleEmitter(prepareModule(input, once), once).emitParts().map(textOfPart);
+  const verifyEmitter = moduleEmitter(prepareModule(input, once), once);
+  let expected: string[];
+  try {
+    expected = verifyEmitter.emitParts().map(textOfPart);
+  } finally {
+    verifyEmitter.dispose();
+  }
   const actual = parts.map(textOfPart);
   let part = 0;
   while (part < expected.length && part < actual.length && expected[part] === actual[part]) part++;
@@ -2216,11 +2225,75 @@ function countLocalMentions(body: readonly IrStmt[], id: string): number {
 const WALK_DEF_KINDS: readonly IrNodeKind[] = ["varDecl", "assign"];
 const REBOUND_ASSIGN_KINDS: readonly IrNodeKind[] = ["assign"];
 const EMPTY_STR_SET_EMITTER: ReadonlySet<string> = new Set();
+const EMPTY_STR_LIST_EMITTER: string[] = [];
 const EMPTY_LENDING_FACTS: LendingFacts = {
   strings: new Map(),
   records: new Map(),
   producers: new Map(),
 };
+const DISPOSED_STR_SET = new Set<string>();
+const DISPOSED_RECORDS_MAP = new Map<string, IrRecordShape>();
+const DISPOSED_UNIONS_MAP = new Map<string, IrUnionDef>();
+const DISPOSED_FUNCTIONS_MAP = new Map<string, IrFunction>();
+const DISPOSED_NULLABLE_UNIONS = new NullableUnions(null);
+const DISPOSED_INLINE_UNIONS = new InlineUnionFields(DISPOSED_UNIONS_MAP, []);
+const DISPOSED_STREAM_ADAPTER: LlStreamTypedRefAdapter = {
+  snapshot: "",
+  commit: "",
+  numbered: "",
+};
+const DISPOSED_SHAPE_HOST: DynHost = {
+  cycleBufOffset: 0,
+  declare: (_decl) => {},
+  traceStubs: DISPOSED_STR_SET,
+  cstr: (_text) => "",
+  inlineUnions: DISPOSED_INLINE_UNIONS,
+  mapOps: (_operands) => "null",
+  needOom: () => {},
+  nullableUnions: DISPOSED_NULLABLE_UNIONS,
+  rcHelpers: null,
+  recordCloneShapes: DISPOSED_STR_SET,
+  recordsById: DISPOSED_RECORDS_MAP,
+  sizeType: "i64",
+  tracedShapes: DISPOSED_STR_SET,
+  tracedUnions: DISPOSED_STR_SET,
+  unionNoneRef: () => "",
+  contentSymbol: (_prefix, _text) => "",
+  unionsById: DISPOSED_UNIONS_MAP,
+  mayHoldForeign: (_elem) => false,
+  internLiteral: (_text) => "",
+  needBadTag: () => {},
+  fieldAbsentTestIn: (_B, _value, _unionId) => "",
+  normalizeAbsentFieldIn: (_B, _value, _t) => "",
+  dynAbsentRef: () => "",
+  unitInstanceRef: (_unionId, _tag) => "",
+  retypeGuardRef: (_unionId) => "",
+  absentInstanceRef: (_unionId) => "",
+  keepLoopLive: () => {},
+  liveDynRefAdapter: (_t) => DISPOSED_STREAM_ADAPTER,
+  liveDynUnionRefAdapter: (_t) => "",
+  dynPromiseAdapter: (_t) => "",
+  isErrorClass: (_className) => false,
+  classSubtypes: (_className) => EMPTY_STR_LIST_EMITTER,
+  classHolders: (_className) => EMPTY_STR_LIST_EMITTER,
+  classMembership: (_B, _object, _staticClassName, _className) => "",
+  classValueSubtypes: (_className) => EMPTY_STR_LIST_EMITTER,
+  pendingTestLines: (_dest) => EMPTY_STR_LIST_EMITTER,
+  pendingBailReleaseLines: (_type, _value) => EMPTY_STR_LIST_EMITTER,
+};
+const DISPOSED_UNION_SOURCES: UnionSources = {
+  unions: DISPOSED_UNIONS_MAP,
+  receiverUnions: DISPOSED_UNIONS_MAP,
+  nullableField: () => false,
+  inlineField: () => false,
+  arrayRead: () => false,
+  scalarCall: () => false,
+};
+const DISPOSED_OPTIONAL_ARRAY_READS = new OptionalArrayReads(
+  DISPOSED_FUNCTIONS_MAP,
+  DISPOSED_UNIONS_MAP,
+);
+const DISPOSED_REFERENCE_EFFECTS = new ReferenceEffects(null, () => false);
 
 export class LlEmitter {
   /** Per-feature state (emitter-state.ts), indexed by each key's slot. */
@@ -2776,7 +2849,10 @@ export class LlEmitter {
    * walkers.ts's dyn slice. */
   dyn: LlDyn;
   /** Explicit callback boundary for standalone layout and walker stages. */
-  readonly shapeHost: DynHost;
+  shapeHost: DynHost;
+  /** Whether this emitter was forked via `LlEmitter.forkForWorker` and shares
+   * read-only maps with `SharedEmitContext`. */
+  private readonly isWorkerFork: boolean;
   /** The record view plan's target set (record-views.ts), shared by reference. */
   private recordViewTargets: Set<string> | null = null;
   /** External declarations, in first-use order. */
@@ -2817,7 +2893,7 @@ export class LlEmitter {
    * fiberless-async analysis scans it for suspension entry points. A build of
    * a large program keeps it as UTF-8 bytes, off the V8 heap. */
   readonly fnDefText = new Map<string, TextPart>();
-  readonly referenceEffects: ReferenceEffects;
+  referenceEffects: ReferenceEffects;
   /** Field-sensitive reference writes (null in debug builds), lazily solved on
    * first actual query so builds with no unwritten-walk queries or misses skip it. */
   private referenceWritesValue: ReferenceWrites | null | undefined = undefined;
@@ -2840,9 +2916,9 @@ export class LlEmitter {
   /** The statement list being emitted and the current index, for blocks
    * whose bindings end with the list (emitBlock and function bodies). */
   private stmtCursor: { stmts: IrStmt[]; index: number } | null = null;
-  readonly optionalArrayReads: OptionalArrayReads;
+  optionalArrayReads: OptionalArrayReads;
   /** Union sources a binding or projection can hold in a stack box. */
-  readonly unionSources: UnionSources;
+  unionSources: UnionSources;
   readonly checkedNarrows: CheckedNarrows;
   callArrayReads = new Map<IrExpr, LocalArrayRead>();
   mapReadLifetimes: MapReadLifetimes = { locals: new Map(), arguments: new Map() };
@@ -3738,6 +3814,7 @@ export class LlEmitter {
     preparedLocalFactsCache?: EmitLocalFactsCache,
   ) {
     this.targetOptions = options;
+    this.isWorkerFork = shared !== undefined;
     this.journal = journal;
     this.journaled =
       journal !== null ||
@@ -4648,29 +4725,32 @@ export class LlEmitter {
     // every arm must (nullable-unions.ts). Unions that share an arm pass a
     // header on to each other's arms, so repeat until no union adds one.
     const shapeUnions = this.nullableUnions.allShapeUnions();
-    for (let changed = true; changed;) {
-      changed = false;
-      for (const union of shapeUnions) {
-        if (
-          !this.tracedUnions.has(union.unionId) &&
-          !union.arms.some((arm) => this.tracedShapes.has(`record:${arm.shapeId}`))
-        )
-          continue;
-        for (const arm of union.arms) {
-          const key = `record:${arm.shapeId}`;
-          if (this.tracedShapes.has(key)) continue;
-          this.tracedShapes.add(key);
-          changed = true;
+    const propagateUnionHeaders = (): void => {
+      for (let changed = true; changed;) {
+        changed = false;
+        for (const union of shapeUnions) {
+          if (
+            !this.tracedUnions.has(union.unionId) &&
+            !union.arms.some((arm) => this.tracedShapes.has(`record:${arm.shapeId}`))
+          )
+            continue;
+          for (const arm of union.arms) {
+            const key = `record:${arm.shapeId}`;
+            if (this.tracedShapes.has(key)) continue;
+            this.tracedShapes.add(key);
+            changed = true;
+          }
         }
       }
-    }
-    // The same holds for a class union's arms (class-unions.ts).
-    classUnionHeaders(
-      mod,
-      this.nullableUnions.allClassUnions(),
-      this.tracedShapes,
-      this.tracedUnions,
-    );
+      // The same holds for a class union's arms (class-unions.ts).
+      classUnionHeaders(
+        mod,
+        this.nullableUnions.allClassUnions(),
+        this.tracedShapes,
+        this.tracedUnions,
+      );
+    };
+    propagateUnionHeaders();
     this.shapeHost = this.buildShapeHost(mod, options, cyclic);
     // An instance of a class that extends Array is an array: a slot of its
     // element array type can hold it, and the collector visits it there as
@@ -4680,7 +4760,8 @@ export class LlEmitter {
     // of another such class follows that class, so repeat until no class
     // adds one.
     const arrayClasses = (mod.classes ?? []).filter((c) => c.arrayElem !== undefined);
-    if (arrayClasses.length > 0) {
+    const propagateArrayClassHeaders = (): void => {
+      if (arrayClasses.length === 0) return;
       const baseOf = new Map((mod.classes ?? []).map((c) => [c.name, c.base] as const));
       const rootOf = (name: string): string => {
         let root = name;
@@ -4704,7 +4785,8 @@ export class LlEmitter {
           changed = true;
         }
       }
-    }
+    };
+    propagateArrayClassHeaders();
     const msCyclicAndShapes = markPhase();
     // Planned before any host copies the shape host (record-views.ts).
     {
@@ -4723,6 +4805,38 @@ export class LlEmitter {
             workers: mod.workers === true,
             sites: recordViewSites,
           });
+      // Every planned record view target holds a checked-dynamic capsule in
+      // `scr_record_sources`. Now that `views.targets` is final (and
+      // `planRecordViews` has finished filtering against base `traced`), feed
+      // `views.targets` into `computeTraced` and `computeCyclic` so view
+      // targets and everything holding them are cycle-headered, traced, and
+      // never weak-only.
+      if (views.targets.size > 0) {
+        const tracedWithViews = computeTraced(
+          mod,
+          dynamicStores,
+          cycleMutability,
+          this.prototypeOverrideShapes,
+          this.forcedCyclicArrayKinds,
+          views.targets,
+        );
+        this.tracedShapes = tracedWithViews.shapes;
+        this.tracedUnions = tracedWithViews.unions;
+        this.weakCyclic =
+          mod.lib === undefined
+            ? computeCyclic(
+                mod,
+                dynamicStores,
+                cycleMutability,
+                this.prototypeOverrideShapes,
+                this.forcedCyclicArrayKinds,
+                views.targets,
+              )
+            : null;
+        propagateUnionHeaders();
+        this.shapeHost = this.buildShapeHost(mod, options, this.weakCyclic);
+        propagateArrayClassHeaders();
+      }
       this.shapeHost.recordViews = views;
       this.recordViewTargets = views.targets as Set<string>;
       // A view aliases its source: a write through either name replaces a
@@ -6210,32 +6324,36 @@ export class LlEmitter {
     const qualifiesCoro = (fn: IrFunction, text: string): boolean =>
       qualifies(fn, text, COROUTINE_SUSPENDS);
 
-    this.mod.functions.forEach((fn, index) => {
-      if (fn.async !== true) return;
-      // Worker executables keep their generators' fibers; their async
-      // bodies take the coroutine form.
-      if (fn.generator !== undefined && !this.stacklessGenerators) return;
-      if (!parks.has(fn.name)) return;
-      // An async generator's body also suspends at its own yields.
-      let fiberText = textOfPart(fnDefs[index]!).replace(AWAIT_SUSPENSIONS, "");
-      if (fn.generator !== undefined) fiberText = fiberText.replace(YIELD_SUSPENSIONS, "");
-      if (!qualifies(fn, fiberText, SUSPENDS)) return;
-      this.stacklessAsync.add(fn.name);
-      let coroText: string | undefined = cacheSession?.emitOrLoad(fn, index, qualifiesCoro);
-      if (coroText === undefined) {
-        coroText = this.emitFunction(fn);
-        if (!qualifies(fn, coroText, COROUTINE_SUSPENDS)) {
-          this.stacklessAsync.delete(fn.name);
-          return;
+    try {
+      this.mod.functions.forEach((fn, index) => {
+        if (fn.async !== true) return;
+        // Worker executables keep their generators' fibers; their async
+        // bodies take the coroutine form.
+        if (fn.generator !== undefined && !this.stacklessGenerators) return;
+        if (!parks.has(fn.name)) return;
+        // An async generator's body also suspends at its own yields.
+        let fiberText = textOfPart(fnDefs[index]!).replace(AWAIT_SUSPENSIONS, "");
+        if (fn.generator !== undefined) fiberText = fiberText.replace(YIELD_SUSPENSIONS, "");
+        if (!qualifies(fn, fiberText, SUSPENDS)) return;
+        this.stacklessAsync.add(fn.name);
+        let coroText: string | undefined = cacheSession?.emitOrLoad(fn, index, qualifiesCoro);
+        if (coroText === undefined) {
+          coroText = this.emitFunction(fn);
+          if (!qualifies(fn, coroText, COROUTINE_SUSPENDS)) {
+            this.stacklessAsync.delete(fn.name);
+            return;
+          }
+          this.recordFunctionReleaseBurst(fn.name, coroText);
         }
-        this.recordFunctionReleaseBurst(fn.name, coroText);
-      }
-      // A spilled module keeps the coroutine body on disk with the rest.
-      onReplace?.(coroText);
-      const part = keepText === undefined ? bytesOfText(coroText) : keepText(coroText);
-      fnDefs[index] = part;
-      this.fnDefText.set(fn.name, part);
-    });
+        // A spilled module keeps the coroutine body on disk with the rest.
+        onReplace?.(coroText);
+        const part = keepText === undefined ? bytesOfText(coroText) : keepText(coroText);
+        fnDefs[index] = part;
+        this.fnDefText.set(fn.name, part);
+      });
+    } finally {
+      cacheSession?.dispose();
+    }
   }
 
   /** The functions `Error.captureStackTrace(target, fn)` names. The runtime
@@ -10908,8 +11026,10 @@ export class LlEmitter {
     };
   }
 
-  /** Releases transient per-emission caches and back-references so GC can
-   * reclaim the emitter and module IR immediately after emission finishes. */
+  /** Releases transient per-emission caches and breaks all emitter-owned
+   * closure cycles (`shapeHost`, `walkers`, `dyn`, `regions`, `unionSources`,
+   * `optionalArrayReads`, `referenceEffects`, `journal`) so RC reclaims the
+   * emitter and module IR deterministically after emission finishes. */
   dispose(): void {
     this.journal = null;
     this.publishWalkersCache = null;
@@ -10918,14 +11038,21 @@ export class LlEmitter {
     this.joinedSpanEnd = null;
     this.joinedSpanOwner = null;
     this.referenceWritesValue = null;
+    this.shapeHost.regions = null;
+    this.regions = null;
+    this.walkers.dispose(DISPOSED_SHAPE_HOST);
+    this.dyn.dispose(DISPOSED_SHAPE_HOST);
+    this.shapeHost = DISPOSED_SHAPE_HOST;
+    this.unionSources = DISPOSED_UNION_SOURCES;
+    this.optionalArrayReads = DISPOSED_OPTIONAL_ARRAY_READS;
+    this.referenceEffects = DISPOSED_REFERENCE_EFFECTS;
+    this.recordViewTargets = null;
     this.fnDefText.clear();
-    this.fnByName.clear();
+    if (!this.isWorkerFork) this.fnByName.clear();
     this.scannedFnMentions.clear();
     this.scannedOwnedRefs.clear();
     this.fnHasSite.clear();
     this.fnHasReleaseBurst.clear();
-    this.walkers.clear();
-    this.dyn.clear();
   }
 
   private computeGlobalWritersMap(): Map<string, Set<string>> {

@@ -125,27 +125,31 @@ import {
 function emitFunctionsInChunks(emitter: LlEmitter, chunks: number): string[] {
   const functions = emitter.mod.functions;
   const size = Math.ceil(functions.length / chunks);
-  const ranges: { chunk: LlEmitter; texts: string[] }[] = [];
+  const ranges: { resultBytes: Uint8Array; texts: string[] }[] = [];
   for (let start = 0; start < functions.length; start += size) {
     const chunk = emitter.chunkEmitter();
-    const texts = functions.slice(start, start + size).map((fn) => {
-      const text = chunk.emitFunction(fn);
-      if (chunk.journal!.overclosed)
-        throw new Error(`llvm emitter bug: journal definition closed twice in ${fn.name}`);
-      if (chunk.journal!.unclosed.length > 0)
-        throw new Error(
-          `llvm emitter bug: unclosed journal definitions after ${fn.name}: ${chunk.journal!.unclosed.join(", ")}`,
-        );
-      chunk.recordFunctionOwnedRefs(text);
-      chunk.recordFunctionReleaseBurst(fn.name, text);
-      return text;
-    });
-    ranges.push({ chunk, texts });
+    try {
+      const texts = functions.slice(start, start + size).map((fn) => {
+        const text = chunk.emitFunction(fn);
+        if (chunk.journal!.overclosed)
+          throw new Error(`llvm emitter bug: journal definition closed twice in ${fn.name}`);
+        if (chunk.journal!.unclosed.length > 0)
+          throw new Error(
+            `llvm emitter bug: unclosed journal definitions after ${fn.name}: ${chunk.journal!.unclosed.join(", ")}`,
+          );
+        chunk.recordFunctionOwnedRefs(text);
+        chunk.recordFunctionReleaseBurst(fn.name, text);
+        return text;
+      });
+      ranges.push({ resultBytes: encodeChunkResult(chunk.chunkResult()), texts });
+    } finally {
+      chunk.dispose();
+    }
   }
   const fnDefs: string[] = [];
-  for (const { chunk, texts } of ranges) {
+  for (const { resultBytes, texts } of ranges) {
     // The binary result a worker process writes, round-tripped.
-    const result = decodeChunkResult(encodeChunkResult(chunk.chunkResult()));
+    const result = decodeChunkResult(resultBytes);
     const rename = emitter.mergeChunk(result);
     for (const text of texts) {
       const def = rename(text);
@@ -272,20 +276,24 @@ function decodeEmitRangePacket(bytes: Uint8Array): { result: ChunkResult; texts:
 function emitRangeWorkerTask(range: number, ctx: EmitRangeWorkerCtx): Uint8Array {
   if (workerFailureRequested(range)) throw new Error("requested worker failure");
   const worker = LlEmitter.forkForWorker(ctx.shared);
-  const functions = ctx.shared.mod.functions;
-  const start = ctx.starts[range]!;
-  const end = ctx.starts[range + 1]!;
-  const texts: string[] = new Array(end - start);
-  for (let i = start; i < end; i++) {
-    const fn = functions[i]!;
-    const def = worker.emitFunction(fn);
-    if (ctx.trackParking) worker.recordFunctionParkingScan(fn.name, def);
-    worker.recordFunctionOwnedRefs(def);
-    worker.recordFunctionReleaseBurst(fn.name, def);
-    texts[i - start] = def;
-    relieveHeapPressure();
+  try {
+    const functions = ctx.shared.mod.functions;
+    const start = ctx.starts[range]!;
+    const end = ctx.starts[range + 1]!;
+    const texts: string[] = new Array(end - start);
+    for (let i = start; i < end; i++) {
+      const fn = functions[i]!;
+      const def = worker.emitFunction(fn);
+      if (ctx.trackParking) worker.recordFunctionParkingScan(fn.name, def);
+      worker.recordFunctionOwnedRefs(def);
+      worker.recordFunctionReleaseBurst(fn.name, def);
+      texts[i - start] = def;
+      relieveHeapPressure();
+    }
+    return encodeEmitRangePacket(encodeChunkResult(worker.chunkResult()), texts);
+  } finally {
+    worker.dispose();
   }
-  return encodeEmitRangePacket(encodeChunkResult(worker.chunkResult()), texts);
 }
 
 /** The function bodies emitted on persistent worker threads, `workers` at a

@@ -265,6 +265,17 @@ export class Ts7ResidentAstCache {
     for (const [key, entry] of toEvict) this.deleteEntry(key, entry);
   }
 
+  /** Compacts all unpinned resident AstFiles so idle sessions keep only the
+   * compact wire Uint8Array and root SourceFile shell, releasing materialized
+   * AstNode trees until the next build walks them again. */
+  compactAll(): void {
+    for (const entry of this.entries.values()) {
+      if (!this.pinCounts.has(entry.sourceFile)) {
+        entry.sourceFile.file.compact();
+      }
+    }
+  }
+
   clear(): void {
     for (const entry of this.entries.values()) {
       this.liveFiles.delete(entry.sourceFile);

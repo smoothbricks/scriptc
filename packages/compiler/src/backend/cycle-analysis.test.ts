@@ -1287,3 +1287,84 @@ test("LLVM emission wires scr_record_link_traced / trace / gc_unlink and scr_rec
   expect(ir).toContain("call void @scr_record_source_trace(ptr %o, ptr %visit, ptr %ctx)");
   expect(ir).toContain("call void @scr_record_source_gc_unlink(ptr %o)");
 });
+
+test("LLVM emission feeds planned recordViewTargets into computeTraced and computeCyclic", () => {
+  const mod = module();
+  mod.records = [
+    shape("full", [F64, STRING]),
+    shape("view", [F64]),
+    shape("weakOnly", [F64]),
+  ];
+  // Presence of weakKeys exercises computeCyclic while leaving `view` untraced
+  // in the base pass so planRecordViews plans `view` as a record-view target.
+  mod.weakKeys = ["record:weakOnly"];
+  mod.functions = [
+    {
+      name: "main",
+      params: [],
+      returnType: VOID,
+      locals: [
+        { id: "src", name: "src", type: ref("full"), mutable: false },
+        { id: "v", name: "v", type: ref("view"), mutable: false },
+        { id: "w", name: "w", type: ref("weakOnly"), mutable: false },
+      ],
+      body: [
+        {
+          kind: "varDecl",
+          localId: "src",
+          init: {
+            kind: "recordLit",
+            fields: [
+              { name: "field0", value: { kind: "numLit", value: 1, type: F64, loc } },
+              { name: "field1", value: { kind: "strLit", value: "a", type: STRING, loc } },
+            ],
+            type: ref("full"),
+            loc,
+          },
+          loc,
+        },
+        {
+          kind: "varDecl",
+          localId: "v",
+          init: {
+            kind: "dynCheck",
+            type: ref("view"),
+            value: {
+              kind: "dynFrom",
+              liveRef: true,
+              value: { kind: "varRef", localId: "src", type: ref("full"), loc },
+              type: DYN,
+              loc,
+            },
+            loc,
+          },
+          loc,
+        },
+        {
+          kind: "varDecl",
+          localId: "w",
+          init: {
+            kind: "recordLit",
+            fields: [{ name: "field0", value: { kind: "numLit", value: 2, type: F64, loc } }],
+            type: ref("weakOnly"),
+            loc,
+          },
+          loc,
+        },
+      ],
+      loc,
+    },
+  ];
+  const ir = emitLlvmModule(mod);
+  expect(ir).toContain("@scr_dyn_record_view(");
+  expect(ir).toContain("call void @scr_record_source_trace(ptr %o, ptr %visit, ptr %ctx)");
+  expect(ir).toContain("call void @scr_record_source_gc_unlink(ptr %o)");
+  // `view`'s cycle descriptor must trace its real trace function (cyclic, NOT
+  // weakOnly / @scr_cyc_no_children) so record-source capsule cycles are walked.
+  const viewDescLine = ir
+    .split("\n")
+    .find((line) => line.includes("rtrace_view") && line.includes(".cyctype ="));
+  expect(viewDescLine).toBeDefined();
+  expect(viewDescLine).not.toContain("@scr_cyc_no_children");
+  expect(viewDescLine).toContain("@sc_rtrace_view");
+});

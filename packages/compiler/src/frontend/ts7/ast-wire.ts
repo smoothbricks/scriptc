@@ -370,6 +370,17 @@ export class AstWireFile {
     }
   }
 
+  /** Releases lazily populated per-node memos and decoded string caches while
+   * retaining immutable wire bytes, word tables, and the preorder index for
+   * fast re-materialization on subsequent resident-cache hits. */
+  compact(): void {
+    if (this.semanticChildrenCache !== undefined) {
+      this.semanticChildrenCache.clear();
+      this.semanticChildrenCache = undefined;
+    }
+    for (let i = 0; i < this.stringCache.length; i++) this.stringCache[i] = undefined;
+  }
+
   /** The first word of node `index`. `index >>> 0 === index` accepts exactly
    * the integers in [0, 2^32), so with the bound it accepts the same indices
    * as an integer and range check. */

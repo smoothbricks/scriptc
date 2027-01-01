@@ -569,8 +569,8 @@ export class AstFile {
   private rootNode: AstNode | undefined;
   // Wire ids are bounded dense indices. Holes mark unresolved slots; present
   // entries hold concrete nodes/lists without an optional payload wrapper.
-  private readonly nodes: AstNode[];
-  private readonly lists: AstNode[][];
+  private nodes: AstNode[];
+  private lists: AstNode[][];
   private readonly references = new Map<number, AstFileReference[]>();
   private readonly structuredNodes = new Map<number, AstNode[]>();
   private readonly strings = new Map<number, string[]>();
@@ -616,16 +616,42 @@ export class AstFile {
       this.rootNode.disposeLinks();
       this.rootNode = undefined;
     }
-    this.nodes.length = 0;
-    this.lists.length = 0;
+    this.nodes = [];
+    this.lists = [];
     this.structuredNodes.clear();
     this.references.clear();
     this.strings.clear();
     this.lines = undefined;
     this.childIndices = NO_CHILD_INDICES;
     this.rootFileName = undefined;
+    this.hasAtType = undefined;
+    this.hasAtReturn = undefined;
     this.materialized = undefined;
     this.wire.dispose();
+  }
+
+  /** Releases all materialized child AstNode/AstNodeList caches while keeping
+   * `this.wire` and `this.rootNode` intact so resident cached files drop to ~0
+   * live cycle-traced AST objects on idle and transparently re-materialize on
+   * the next build. */
+  compact(): void {
+    if (this.rootNode === undefined) return;
+    for (let i = 0; i < this.nodes.length; i++) {
+      const node: AstNode | undefined = this.nodes[i];
+      if (node !== undefined) node.disposeLinks();
+    }
+    this.rootNode.disposeLinks();
+    this.nodes = [];
+    this.lists = [];
+    this.structuredNodes.clear();
+    this.references.clear();
+    this.strings.clear();
+    this.lines = undefined;
+    this.childIndices = NO_CHILD_INDICES;
+    this.rootFileName = undefined;
+    this.hasAtType = undefined;
+    this.hasAtReturn = undefined;
+    this.wire.compact();
   }
 
   /** Checker factories also return AST fragments. Only source-file
@@ -638,6 +664,12 @@ export class AstFile {
   }
 
   node(index: number): AstNode {
+    if (index === 1 && this.rootNode !== undefined) return this.rootNode;
+    if (this.nodes.length === 0) {
+      if (this.rootNode === undefined) throw new AstDecodeError("AstFile has been disposed");
+      this.nodes = new Array<AstNode>(this.wire.nodeCount);
+      this.nodes[1] = this.rootNode;
+    }
     const existing: AstNode | undefined = this.nodes[index];
     if (existing !== undefined) return existing;
     if (index === 0 || this.wire.kind(index) === KIND_NODE_LIST)
@@ -655,6 +687,10 @@ export class AstFile {
     return new AstModifierList(this.wire, index, this.listNodes(index));
   }
   private listNodes(index: number): AstNode[] {
+    if (this.lists.length === 0) {
+      if (this.rootNode === undefined) throw new AstDecodeError("AstFile has been disposed");
+      this.lists = new Array<AstNode[]>(this.wire.nodeCount);
+    }
     let nodes = this.lists[index];
     if (nodes === undefined) {
       nodes = [];

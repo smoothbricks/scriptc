@@ -2,6 +2,7 @@ import { emitPerKeyOrder } from "./key-orders.js";
 import { recordViewFieldPtr } from "./record-views.js";
 import { llvmCommentText, f64Lit } from "./common.js";
 import { InternalCompilerError } from "../../errors.js";
+import type { DynHost } from "./dyn.js";
 /* Structure-walking helper EMITTERS for the LLVM backend — the .ll mirror
  * of walkers.ts's phase-3 slice: type-directed JSON serializers over
  * the external scr_jb_* string builder (one emitted function per typeKey,
@@ -79,13 +80,20 @@ export class LlWalkers {
   /** Emitted function definitions, in interning order. */
   readonly defs: string[] = [];
 
-  constructor(private readonly host: WalkerHost) {}
+  constructor(private host: DynHost) {}
 
   clear(): void {
     this.jsonWriters.clear();
     this.recordFieldWriters.clear();
     this.unionJoinFns.clear();
     this.defs.length = 0;
+  }
+
+  /** Clears interned walker tables and detaches the emitter host so RC
+   * breaks the `LlEmitter <-> DynHost <-> LlWalkers` cycle deterministically. */
+  dispose(emptyHost: DynHost): void {
+    this.clear();
+    this.host = emptyHost;
   }
 
   /** Journal replay (emit-journal.ts): builds or finds the helper a chunk

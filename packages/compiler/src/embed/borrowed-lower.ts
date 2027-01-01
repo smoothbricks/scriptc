@@ -1810,6 +1810,7 @@ export function resetEmbedFrontendCaches(): void {
  * before `scriptcEmbedCollectCycles()` so cycle collection and
  * `scr_heap_trim()` can return all freed pages immediately. */
 export function resetEmbedSessionCaches(): void {
+  residentAstCache.compactAll();
   resetEmbedFrontendCaches();
   clearNodeIndexCaches();
   clearBackendWeakMaps();

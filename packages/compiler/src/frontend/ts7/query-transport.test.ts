@@ -618,3 +618,49 @@ test("Ts7ResidentAstCache reuses unchanged AstFiles, probes Protocol-10 sourceFi
   expect(boundedCache.size).toBe(0);
   expect(boundedCache.bytes).toBe(0);
 });
+
+test("Ts7ResidentAstCache.compactAll compacts unpinned files and preserves pinned ones", () => {
+  const fileA = "/virtual/compact-a.ts";
+  const cache = new Ts7ResidentAstCache();
+  const projectMeta = {
+    id: "/virtual/tsconfig.json",
+    configFileName: "/virtual/tsconfig.json",
+    compilerOptions: { target: 99 },
+    rootFiles: [fileA],
+  };
+  const makeTransport = () => (method: string): Uint8Array => {
+    if (method === "initialize") {
+      return Buffer.from(JSON.stringify({ currentDirectory: "/virtual", caseSensitivity: 1 }));
+    }
+    if (method === "getSourceFile") {
+      return makeProtocol10SourceFile(fileA, "alpha", 401, 11);
+    }
+    if (method === "getSourceFileNames") {
+      return Buffer.from(JSON.stringify([fileA]));
+    }
+    throw new Error(`unexpected method ${method}`);
+  };
+  const digests = new Map<string, string>([[fileA, "d-compact-1"]]);
+
+  const prog1 = borrowTs7Program(1, projectMeta, makeTransport(), {
+    fileDigests: digests,
+    residentAstCache: cache,
+  });
+  const sf1 = prog1.getSourceFile(fileA)!;
+  const childWhilePinned = sf1.file.node(3);
+  // While pinned by prog1, compactAll must NOT discard materialized child nodes.
+  cache.compactAll();
+  expect(sf1.file.node(3)).toBe(childWhilePinned);
+  prog1.dispose();
+
+  // After unpin, compactAll clears child nodes while keeping the root & wire intact.
+  cache.compactAll();
+  expect(cache.size).toBe(1);
+  expect(sf1.file.sourceFile).toBe(sf1);
+  const childAfterCompact = sf1.file.node(3);
+  expect(childAfterCompact).not.toBe(childWhilePinned);
+  expect(childAfterCompact.kind).toBe(childWhilePinned.kind);
+  expect(childAfterCompact.parent).toBe(sf1);
+  expect(sf1.text).toBe("alpha");
+  cache.clear();
+});

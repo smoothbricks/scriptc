@@ -1006,7 +1006,7 @@ async function build() {
       version: packageManifest.version,
       built_from: packProvenance(repoRoot),
       target: matrix.target,
-      runtime_abi: { version: 56, marker: "scr_runtime_abi_v56" },
+      runtime_abi: { version: 57, marker: "scr_runtime_abi_v57" },
       compiler: {
         command: compiler,
         identity: compilerVersion,

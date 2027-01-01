@@ -10,8 +10,8 @@ from typing import Any
 
 IR_VERSION = 17
 FORMAT_VERSION = 1
-RUNTIME_ABI_MIN = 56
-RUNTIME_ABI_MAX = 56
+RUNTIME_ABI_MIN = 57
+RUNTIME_ABI_MAX = 57
 
 Json = dict[str, Any]
 

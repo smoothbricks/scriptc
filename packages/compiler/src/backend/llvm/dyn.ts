@@ -448,7 +448,14 @@ export class LlDyn {
 
   private readonly recordViewTables = new Map<string, string>();
 
-  constructor(private readonly host: DynHost) {}
+  constructor(private host: DynHost) {}
+
+  /** Clears interned dyn tables and detaches the emitter host so RC breaks
+   * the `LlEmitter <-> DynHost <-> LlDyn` cycle deterministically. */
+  dispose(emptyHost: DynHost): void {
+    this.clear();
+    this.host = emptyHost;
+  }
 
   /** Journal replay (emit-journal.ts): builds or finds the helper a chunk
    * emitter recorded, and answers its name. */

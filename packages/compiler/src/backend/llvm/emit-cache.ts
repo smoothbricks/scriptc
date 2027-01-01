@@ -2465,27 +2465,31 @@ interface EmitCacheMissCtx {
 
 function emitCacheMissWorkerTask(range: number, ctx: EmitCacheMissCtx): Uint8Array {
   const worker = LlEmitter.forkForWorker(ctx.shared);
-  const baseLocations = worker.locations;
-  const functions = ctx.shared.mod.functions;
-  const start = ctx.starts[range]!;
-  const end = ctx.starts[range + 1]!;
-  const slice: number[] = new Array(end - start);
-  const defs: string[] = new Array(end - start);
-  const chunks: Uint8Array[] = new Array(end - start);
-  for (let i = start; i < end; i++) {
-    const fnIdx = ctx.missIndices[i]!;
-    slice[i - start] = fnIdx;
-    const captured = captureSingleFunction(
-      worker,
-      functions[fnIdx]!,
-      baseLocations,
-      ctx.trackParking,
-    );
-    defs[i - start] = captured.defText;
-    chunks[i - start] = captured.chunkBytes;
-    relieveHeapPressure();
+  try {
+    const baseLocations = worker.locations;
+    const functions = ctx.shared.mod.functions;
+    const start = ctx.starts[range]!;
+    const end = ctx.starts[range + 1]!;
+    const slice: number[] = new Array(end - start);
+    const defs: string[] = new Array(end - start);
+    const chunks: Uint8Array[] = new Array(end - start);
+    for (let i = start; i < end; i++) {
+      const fnIdx = ctx.missIndices[i]!;
+      slice[i - start] = fnIdx;
+      const captured = captureSingleFunction(
+        worker,
+        functions[fnIdx]!,
+        baseLocations,
+        ctx.trackParking,
+      );
+      defs[i - start] = captured.defText;
+      chunks[i - start] = captured.chunkBytes;
+      relieveHeapPressure();
+    }
+    return encodeWorkerMissPacket(slice, defs, chunks);
+  } finally {
+    worker.dispose();
   }
-  return encodeWorkerMissPacket(slice, defs, chunks);
 }
 
 /** Emits a large batch of missed function indices on persistent worker threads
@@ -3284,5 +3288,14 @@ export class StacklessEmitCacheSession {
     writeStacklessEntry(this.cacheDir, coroKeyHex, fresh);
     const rename = this.emitter.mergeChunk(decodeChunkResult(fresh.chunkBytes));
     return rename(fresh.defText);
+  }
+
+  /** Disposes the lazily forked helper emitter, breaking its host cycles. */
+  dispose(): void {
+    if (this.helper !== null) {
+      this.helper.dispose();
+      this.helper = null;
+    }
+    this.baseLocations = null;
   }
 }

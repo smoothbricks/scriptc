@@ -885,3 +885,77 @@ test("walkPreorderNodes matches walkPreorder order, skip, stop, kinds filter, an
   });
   expect(outerDepths).toEqual(plainDepths);
 });
+
+test("AstFile.compact() frees materialized child trees and re-materializes identical ASTs", () => {
+  const snapshotTree = (file: AstFile) => {
+    const rows: {
+      index: number;
+      kind: number;
+      pos: number;
+      end: number;
+      parent: number | undefined;
+      text: string | undefined;
+      rawText: string | undefined;
+    }[] = [];
+    walkPreorder(file.root, (node) => {
+      rows.push({
+        index: node.index,
+        kind: node.kind,
+        pos: node.pos,
+        end: node.end,
+        parent: node.parent?.index,
+        text: node.unobservedText(),
+        rawText: node.rawText,
+      });
+    });
+    return {
+      rows,
+      fileName: file.sourceFileName(1),
+      lines: [...file.lineStarts()],
+      hasAtType: file.hasAtTypeText(),
+      hasAtReturn: file.hasAtReturnText(),
+    };
+  };
+
+  for (const name of ["main.ts", "targets.ts", "docs.js", "empty.ts"]) {
+    const entry = decoded.get(name);
+    if (entry === undefined) throw new Error(`missing decoded case ${name}`);
+    let materializedCount = 0;
+    const file = new AstFile(
+      entry.bytes,
+      () => {
+        materializedCount++;
+      },
+      { writeTargets: name === "targets.ts" },
+    );
+    const rootBefore = file.sourceFile;
+    const before = snapshotTree(file);
+    const countAfterFirstWalk = materializedCount;
+    if (name !== "empty.ts") expect(countAfterFirstWalk).toBeGreaterThan(0);
+    const spanTarget = before.rows.find(
+      (r) => r.index > 1 && r.end > r.pos && nodeAtSpan(file.sourceFile, r.pos, r.end) !== undefined,
+    );
+    const expectedSpanIndex =
+      spanTarget !== undefined ? nodeAtSpan(file.sourceFile, spanTarget.pos, spanTarget.end)?.index : undefined;
+
+    // Compacting clears materialized child nodes/lists while keeping root & wire.
+    file.compact();
+    expect(file.sourceFile).toBe(rootBefore);
+    expect(file.root).toBe(rootBefore);
+
+    // Second walk re-materializes from `this.wire` and yields identical tree facts.
+    const afterFirstCompact = snapshotTree(file);
+    expect(afterFirstCompact).toEqual(before);
+    if (name !== "empty.ts") expect(materializedCount).toBeGreaterThan(countAfterFirstWalk);
+
+    // Repeated compact + walk cycles stay idempotent, and span lookup still works.
+    file.compact();
+    const afterSecondCompact = snapshotTree(file);
+    expect(afterSecondCompact).toEqual(before);
+    if (spanTarget !== undefined) {
+      const hit = nodeAtSpan(file.sourceFile, spanTarget.pos, spanTarget.end);
+      expect(hit?.index).toBe(expectedSpanIndex);
+    }
+    file.dispose();
+  }
+});
