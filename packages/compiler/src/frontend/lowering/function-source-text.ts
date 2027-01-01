@@ -20,6 +20,7 @@
  * `implements` clause whole, and a type-only modifier's keyword. The printed
  * text starts at the first surviving token: the erased prefix of a private
  * method is not part of it. */
+import { createHash } from "node:crypto";
 import * as ts from "../ts7/adapter.js";
 import { sourceTextRange, tokenStartOfNode } from "../ts7/node-functions.js";
 import { isThisParameter } from "./call-signatures.js";
@@ -95,6 +96,9 @@ export function noteFunctionSourceNode(lowerer: Lowerer, fn: IrFunction, node: t
   });
 }
 
+const RESIDENT_ERASED_TEXT_MAX = 8192;
+const residentErasedFunctionText = new Map<string, string>();
+
 /** Gives every function this module boxes into a checked value its source
  * text when the module converts dynamic values to text. */
 export function finalizeFunctionSourceText(
@@ -124,12 +128,41 @@ export function finalizeFunctionSourceText(
   // a function of its own over the same source node; the span finds it.
   const bySpan = new Map<string, SrcLoc>();
   for (const loc of lowerer.functionSourceLocs.values()) bySpan.set(spanKey(loc), loc);
+  const fileDigests = new Map<string, string>();
+  const fileDigestOf = (file: string): string | null => {
+    const cached = fileDigests.get(file);
+    if (cached !== undefined) return cached;
+    const sf = lowerer.program.getSourceFile(file);
+    if (sf === undefined) return null;
+    const d = createHash("sha256").update(sf.text).digest("hex");
+    fileDigests.set(file, d);
+    return d;
+  };
   for (const fn of functions) {
     if (!boxed.has(fn.name)) continue;
     const loc = lowerer.functionSourceLocs.get(fn.name) ?? bySpan.get(spanKey(fn.loc));
     if (loc === undefined) continue;
+    const digest = fileDigestOf(loc.file);
+    const cacheKey = digest !== null ? `${loc.file}\0${loc.start}\0${loc.end}\0${digest}` : null;
+    if (cacheKey !== null) {
+      const hit = residentErasedFunctionText.get(cacheKey);
+      if (hit !== undefined) {
+        fn.sourceText = hit;
+        continue;
+      }
+    }
     const node = lowerer.nodeAtLoc(loc);
-    if (node !== null) fn.sourceText = erasedFunctionText(node);
+    if (node !== null) {
+      const text = erasedFunctionText(node);
+      fn.sourceText = text;
+      if (cacheKey !== null) {
+        if (residentErasedFunctionText.size >= RESIDENT_ERASED_TEXT_MAX) {
+          const oldest = residentErasedFunctionText.keys().next();
+          if (!oldest.done) residentErasedFunctionText.delete(oldest.value);
+        }
+        residentErasedFunctionText.set(cacheKey, text);
+      }
+    }
   }
 }
 

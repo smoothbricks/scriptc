@@ -3074,8 +3074,13 @@ export function noteDynamicIdentityComparison(
   // a value reference's instance is interned when its binding settles,
   // which can be later than the comparison that reads it, so the notes
   // are resolved at the end of lowering, when every instance is known.
-  if (mightNameBinding(left) || mightNameBinding(right))
+  if (mightNameBinding(left) || mightNameBinding(right)) {
+    for (let i = 0; i < lowerer.dynIdentityComparisons.length; i++) {
+      const c = lowerer.dynIdentityComparisons[i]!;
+      if (c.node === node && c.left === left && c.right === right) return;
+    }
     lowerer.dynIdentityComparisons.push({ node, left, right });
+  }
 }
 
 /** An identity comparison of two function-typed values (`g === h`), where
@@ -5210,7 +5215,9 @@ function bindingPresenceOf(
   );
   if (!early) return undefined;
   const flagId = `%g.${info.qualifiedName}%initialized`;
-  lowerer.globalsList.push({ id: flagId, name: "%initialized", type: BOOL, mutable: true });
+  if (!lowerer.globalsList.some((g) => g.id === flagId)) {
+    lowerer.globalsList.push({ id: flagId, name: "%initialized", type: BOOL, mutable: true });
+  }
   return { flagId, lexical: !isVarDeclared(decl) };
 }
 

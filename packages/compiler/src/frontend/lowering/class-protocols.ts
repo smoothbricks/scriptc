@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as ts from "../ts7/adapter.js";
 import {
   activeNodeIslands,
@@ -8,6 +9,216 @@ import { extendsElementOf } from "../heritage-elements.js";
 import { isJsSourceFile } from "../program.js";
 import { isConsoleObjectType, isDynHostObjectType } from "../type-mapper.js";
 import { bindsIslandExport } from "./lower-node-island.js";
+
+/** Serializable AST-span reference to a program `ts.Symbol` for persisting
+ * `ClassProtocols` summaries across builds without retaining `ts.Symbol` /
+ * `ts.Type` / `AstNode` objects. */
+export interface ClassProtocolSymbolRef {
+  readonly file: string;
+  readonly start: number;
+  readonly end: number;
+  /** `"sym"` resolves via `checker.getSymbolAtLocation(node)`; `"typeSym"`
+   * resolves via `checker.getTypeAtLocation(node).getSymbol()`. */
+  readonly mode: "sym" | "typeSym";
+}
+
+export interface ClassProtocolNodeRef {
+  readonly file: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+export interface ClassProtocolsSnapshot {
+  readonly implemented: readonly ClassProtocolSymbolRef[];
+  readonly runtimeViews: readonly ClassProtocolSymbolRef[];
+  readonly indexedViewSymbols: readonly ClassProtocolSymbolRef[];
+  readonly errorInterfaces: readonly ClassProtocolSymbolRef[];
+  readonly closedProtocols: readonly {
+    readonly symbol: ClassProtocolSymbolRef;
+    readonly classes: readonly ClassProtocolNodeRef[] | null;
+  }[];
+  readonly methods: readonly {
+    readonly name: string;
+    readonly classes: readonly ClassProtocolNodeRef[];
+  }[];
+}
+
+/** Pure-AST per-file digest of every syntax construct `ClassProtocols` can
+ * observe in `sf`, normalizing standalone primitive literals in non-key /
+ * non-type positions so comment/whitespace/literal edits keep an identical
+ * digest with ZERO checker RPCs. */
+export function fileClassProtocolsDigest(sf: ts.SourceFile): string {
+  const hash = createHash("sha256");
+  const text = sf.text;
+  const isIgnorablePrimitiveLiteral = (node: ts.Node): boolean => {
+    if (
+      !ts.isStringLiteral(node) &&
+      !ts.isNumericLiteral(node) &&
+      !ts.isNoSubstitutionTemplateLiteral(node) &&
+      node.kind !== ts.SyntaxKind.TrueKeyword &&
+      node.kind !== ts.SyntaxKind.FalseKeyword
+    ) {
+      return false;
+    }
+    const parent = node.parent;
+    if (parent === undefined) return false;
+    if (ts.isTypeNode(parent) || ts.isLiteralTypeNode(parent)) return false;
+    if (
+      ts.isPropertyAssignment(parent) && parent.name === node ||
+      ts.isPropertyDeclaration(parent) && parent.name === node ||
+      ts.isMethodDeclaration(parent) && parent.name === node ||
+      ts.isGetAccessorDeclaration(parent) && parent.name === node ||
+      ts.isSetAccessorDeclaration(parent) && parent.name === node ||
+      ts.isElementAccessExpression(parent) && parent.argumentExpression === node ||
+      ts.isImportDeclaration(parent) ||
+      ts.isExportDeclaration(parent)
+    ) {
+      return false;
+    }
+    return true;
+  };
+  const visit = (node: ts.Node): void => {
+    if (isIgnorablePrimitiveLiteral(node)) {
+      hash.update(`L${node.kind};`);
+      return;
+    }
+    hash.update(`${node.kind}:`);
+    if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) {
+      hash.update(node.text);
+      hash.update(";");
+      return;
+    }
+    if (
+      ts.isStringLiteral(node) ||
+      ts.isNumericLiteral(node) ||
+      ts.isNoSubstitutionTemplateLiteral(node)
+    ) {
+      hash.update(node.text);
+      hash.update(";");
+      return;
+    }
+    if (ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) {
+      hash.update("T;");
+      return;
+    }
+    if (ts.isBinaryExpression(node)) {
+      hash.update(`op${node.operatorToken.kind}:`);
+    }
+    ts.forEachChild(node, visit);
+    hash.update(")");
+  };
+  visit(sf);
+  return hash.digest("hex");
+}
+
+/** Checks whether a dirty file's changed statements can affect `ClassProtocols`
+ * when its pure-AST `fileClassProtocolsDigest` changed: returns `true` (safe to
+ * reuse the cached `ClassProtocolsSnapshot`) if the dirty file contains zero
+ * class/interface/accessor/object-literal/new/assertion/equality/member-write
+ * constructs AND every expression whose type might flow into a protocol is
+ * strictly primitive (`string | number | boolean | bigint | null | undefined |
+ * void`). Runs ONLY on the dirty file(s), taking <1ms for a leaf file like
+ * `cli.ts`. Fail-closed on any ambiguity. */
+export function dirtyFileSafeForClassProtocolsSnapshot(
+  sf: ts.SourceFile,
+  checker: ts.TypeChecker,
+): boolean {
+  if (sf.isDeclarationFile) return false;
+  let unsafe = false;
+  const isStrictlyPrimitive = (t: ts.Type | undefined): boolean => {
+    if (t === undefined) return false;
+    if (t.isUnionType()) {
+      const parts = ts.constituentTypes(t);
+      if (parts.length === 0) return false;
+      for (let i = 0; i < parts.length; i++) {
+        if (!isStrictlyPrimitive(parts[i])) return false;
+      }
+      return true;
+    }
+    return (
+      (t.flags &
+        (ts.TypeFlags.StringLike |
+          ts.TypeFlags.NumberLike |
+          ts.TypeFlags.BooleanLike |
+          ts.TypeFlags.BigIntLike |
+          ts.TypeFlags.ESSymbolLike |
+          ts.TypeFlags.Null |
+          ts.TypeFlags.Undefined |
+          ts.TypeFlags.Void |
+          ts.TypeFlags.Never)) !==
+      0
+    );
+  };
+  const exprsToCheck: ts.Expression[] = [];
+  ts.walkPreorder(sf, (node) => {
+    if (unsafe) return "stop";
+    if (ts.isImportDeclaration(node) || ts.isTypeNode(node)) return "skip";
+    if (
+      ts.isClassDeclaration(node) ||
+      ts.isClassExpression(node) ||
+      ts.isInterfaceDeclaration(node) ||
+      ts.isTypeAliasDeclaration(node) ||
+      ts.isGetAccessorDeclaration(node) ||
+      ts.isSetAccessorDeclaration(node) ||
+      ts.isObjectLiteralExpression(node) ||
+      ts.isArrayLiteralExpression(node) ||
+      ts.isNewExpression(node) ||
+      ts.isAssertionExpression(node) ||
+      ts.isSatisfiesExpression(node) ||
+      ts.isDeleteExpression(node)
+    ) {
+      unsafe = true;
+      return "stop";
+    }
+    if (ts.isBinaryExpression(node)) {
+      const op = node.operatorToken.kind;
+      if (
+        (op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment) ||
+        op === ts.SyntaxKind.EqualsEqualsToken ||
+        op === ts.SyntaxKind.ExclamationEqualsToken ||
+        op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+        op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+        op === ts.SyntaxKind.InKeyword ||
+        op === ts.SyntaxKind.InstanceOfKeyword
+      ) {
+        if (ts.isPropertyAccessExpression(node.left) || ts.isElementAccessExpression(node.left)) {
+          unsafe = true;
+          return "stop";
+        }
+        exprsToCheck.push(node.left, node.right);
+      }
+    } else if (ts.isCallExpression(node)) {
+      for (let i = 0; i < node.arguments.nodes.length; i++) {
+        const arg = node.arguments.nodes[i];
+        if (arg !== undefined) exprsToCheck.push(arg);
+      }
+      if (ts.isPropertyAccessExpression(node.expression)) {
+        exprsToCheck.push(node.expression.expression);
+      }
+    } else if (ts.isReturnStatement(node) && node.expression !== undefined) {
+      exprsToCheck.push(node.expression);
+    } else if (ts.isVariableDeclaration(node) && node.initializer !== undefined) {
+      exprsToCheck.push(node.initializer);
+    }
+    return undefined;
+  });
+  if (unsafe) return false;
+  if (exprsToCheck.length > 0) {
+    checker.prefetchTypeQueries(exprsToCheck);
+    for (let i = 0; i < exprsToCheck.length; i++) {
+      const expr = exprsToCheck[i];
+      if (expr === undefined) continue;
+      let t: ts.Type | undefined;
+      try {
+        t = checker.getTypeAtLocation(expr);
+      } catch {
+        return false;
+      }
+      if (!isStrictlyPrimitive(t)) return false;
+    }
+  }
+  return true;
+}
 
 /** Whether a literal method implements a protocol the ENGINE reaches by
  * the object's own property rather than by a member call: the conversion
@@ -120,6 +331,285 @@ export class ClassProtocols {
     private readonly isStdlibFile: (file: ts.SourceFile) => boolean,
   ) {
     this.hostTypeCtx = { checker: this.checker, isStdlibFile: this.isStdlibFile };
+  }
+
+  /** Whether `index()` has already completed (or been seeded from a snapshot). */
+  isIndexed(): boolean {
+    return this.implemented !== null;
+  }
+
+  /** Exports a compact, AST-span-keyed summary of this `ClassProtocols` index
+   * for `front-facts-v5` persistence. Returns `null` (fail-closed) if islands
+   * are active, if any non-symbol `ts.Type` set is non-empty, or if any symbol
+   * cannot be round-tripped cleanly via an AST span. */
+  exportSnapshot(): ClassProtocolsSnapshot | null {
+    if (this.implemented === null) return null;
+    if (activeNodeIslands() !== null) return null;
+    if (
+      this.dictionaryViews.size > 0 ||
+      this.indexedViews.size > 0 ||
+      this.literalViews.size > 0 ||
+      this.islandViews.size > 0 ||
+      this.islandEscapes.length > 0
+    ) {
+      return null;
+    }
+    const sourceByPath = new Map<string, ts.SourceFile>();
+    for (let i = 0; i < this.sources.length; i++) {
+      const sf = this.sources[i];
+      if (sf !== undefined) sourceByPath.set(sf.fileName, sf);
+    }
+    const encodeSymbol = (sym: ts.Symbol): ClassProtocolSymbolRef | null => {
+      const decl = sym.valueDeclaration ?? sym.declarations[0];
+      if (decl === undefined) return null;
+      const sf = ts.getSourceFileOfNode(decl);
+      if (sf.isDeclarationFile || !sourceByPath.has(sf.fileName)) return null;
+      const nameNode =
+        ts.isInterfaceDeclaration(decl) ||
+        ts.isClassDeclaration(decl) ||
+        ts.isClassExpression(decl) ||
+        ts.isTypeAliasDeclaration(decl) ||
+        ts.isVariableDeclaration(decl) ||
+        ts.isPropertyDeclaration(decl) ||
+        ts.isPropertySignature(decl) ||
+        ts.isMethodDeclaration(decl) ||
+        ts.isEnumDeclaration(decl) ||
+        ts.isFunctionDeclaration(decl)
+          ? decl.name
+          : undefined;
+      if (nameNode !== undefined) {
+        const start = nameNode.getStart(sf);
+        const end = nameNode.getEnd();
+        const roundTrip = ts.nodeAtSpan(sf, start, end);
+        if (roundTrip === nameNode) {
+          const checkSym = attempt(() => this.checker.getSymbolAtLocation(nameNode));
+          if (checkSym === sym) {
+            return { file: sf.fileName, start, end, mode: "sym" };
+          }
+        }
+      }
+      if (ts.isTypeLiteralNode(decl) || ts.isObjectLiteralExpression(decl)) {
+        const start = decl.getStart(sf);
+        const end = decl.getEnd();
+        const roundTrip = ts.nodeAtSpan(sf, start, end);
+        if (roundTrip === decl) {
+          const t = attempt(() => this.checker.getTypeAtLocation(decl));
+          if (t !== undefined && t.getSymbol() === sym) {
+            return { file: sf.fileName, start, end, mode: "typeSym" };
+          }
+        }
+      }
+      return null;
+    };
+    const encodeNode = (node: ts.Node): ClassProtocolNodeRef | null => {
+      const sf = ts.getSourceFileOfNode(node);
+      if (sf.isDeclarationFile || !sourceByPath.has(sf.fileName)) return null;
+      const start = node.getStart(sf);
+      const end = node.getEnd();
+      if (ts.nodeAtSpan(sf, start, end) !== node) return null;
+      return { file: sf.fileName, start, end };
+    };
+    const encodeSet = (set: ReadonlySet<ts.Symbol>): ClassProtocolSymbolRef[] | null => {
+      const out: ClassProtocolSymbolRef[] = [];
+      for (const sym of set) {
+        const ref = encodeSymbol(sym);
+        if (ref === null) return null;
+        out.push(ref);
+      }
+      return out;
+    };
+    const implemented = encodeSet(this.implemented);
+    if (implemented === null) return null;
+    const runtimeViews = encodeSet(this.runtimeViews);
+    if (runtimeViews === null) return null;
+    const indexedViewSymbols = encodeSet(this.indexedViewSymbols);
+    if (indexedViewSymbols === null) return null;
+    const errorInterfaces = encodeSet(this.errorInterfaces);
+    if (errorInterfaces === null) return null;
+
+    const closedProtocols: {
+      readonly symbol: ClassProtocolSymbolRef;
+      readonly classes: readonly ClassProtocolNodeRef[] | null;
+    }[] = [];
+    for (const [sym, decls] of this.closedProtocols) {
+      const ref = encodeSymbol(sym);
+      if (ref === null) return null;
+      if (decls === null) {
+        closedProtocols.push({ symbol: ref, classes: null });
+      } else {
+        const clsRefs: ClassProtocolNodeRef[] = [];
+        for (let i = 0; i < decls.length; i++) {
+          const c = decls[i];
+          if (c === undefined) return null;
+          const cr = encodeNode(c);
+          if (cr === null) return null;
+          clsRefs.push(cr);
+        }
+        closedProtocols.push({ symbol: ref, classes: clsRefs });
+      }
+    }
+
+    const methods: { readonly name: string; readonly classes: readonly ClassProtocolNodeRef[] }[] = [];
+    for (const [name, decls] of this.methods) {
+      const clsRefs: ClassProtocolNodeRef[] = [];
+      for (let i = 0; i < decls.length; i++) {
+        const c = decls[i];
+        if (c === undefined) return null;
+        const cr = encodeNode(c);
+        if (cr === null) return null;
+        clsRefs.push(cr);
+      }
+      methods.push({ name, classes: clsRefs });
+    }
+
+    return {
+      implemented,
+      runtimeViews,
+      indexedViewSymbols,
+      errorInterfaces,
+      closedProtocols,
+      methods,
+    };
+  }
+
+  /** Seeds this `ClassProtocols` instance from a persisted snapshot in O(|snapshot|)
+   * with ONE batched symbol prefetch and ONE batched type prefetch. Returns `false`
+   * (leaving `this.implemented === null`) if any AST span or symbol fails to resolve. */
+  seedSnapshot(snap: ClassProtocolsSnapshot): boolean {
+    if (this.implemented !== null) return false;
+    if (activeNodeIslands() !== null) return false;
+    const sourceByPath = new Map<string, ts.SourceFile>();
+    for (let i = 0; i < this.sources.length; i++) {
+      const sf = this.sources[i];
+      if (sf !== undefined) sourceByPath.set(sf.fileName, sf);
+    }
+    const symNodesToPrefetch: ts.Node[] = [];
+    const typeNodesToPrefetch: ts.Node[] = [];
+    const resolvedNodes = new Map<ClassProtocolSymbolRef, ts.Node>();
+    const collectSymRef = (ref: ClassProtocolSymbolRef): boolean => {
+      const sf = sourceByPath.get(ref.file);
+      if (sf === undefined) return false;
+      const node = ts.nodeAtSpan(sf, ref.start, ref.end);
+      if (node === undefined) return false;
+      resolvedNodes.set(ref, node);
+      if (ref.mode === "sym") symNodesToPrefetch.push(node);
+      else typeNodesToPrefetch.push(node);
+      return true;
+    };
+    const collectAllRefs = (refs: readonly ClassProtocolSymbolRef[]): boolean => {
+      for (let i = 0; i < refs.length; i++) {
+        const ref = refs[i];
+        if (ref === undefined || !collectSymRef(ref)) return false;
+      }
+      return true;
+    };
+    if (
+      !collectAllRefs(snap.implemented) ||
+      !collectAllRefs(snap.runtimeViews) ||
+      !collectAllRefs(snap.indexedViewSymbols) ||
+      !collectAllRefs(snap.errorInterfaces)
+    ) {
+      return false;
+    }
+    for (let i = 0; i < snap.closedProtocols.length; i++) {
+      const entry = snap.closedProtocols[i];
+      if (entry === undefined || !collectSymRef(entry.symbol)) return false;
+    }
+    if (symNodesToPrefetch.length > 0) {
+      this.checker.prefetchSymbolsAtExact(symNodesToPrefetch);
+    }
+    if (typeNodesToPrefetch.length > 0) {
+      this.checker.prefetchTypeQueries(typeNodesToPrefetch);
+    }
+    const resolveSym = (ref: ClassProtocolSymbolRef): ts.Symbol | null => {
+      const node = resolvedNodes.get(ref);
+      if (node === undefined) return null;
+      if (ref.mode === "sym") {
+        const sym = attempt(() => this.checker.getSymbolAtLocation(node));
+        return sym ?? null;
+      }
+      const t = attempt(() => this.checker.getTypeAtLocation(node));
+      const sym = t?.getSymbol();
+      return sym ?? null;
+    };
+    const implemented = new Set<ts.Symbol>();
+    for (let i = 0; i < snap.implemented.length; i++) {
+      const sym = resolveSym(snap.implemented[i]!);
+      if (sym === null) return false;
+      implemented.add(sym);
+    }
+    const runtimeViews: ts.Symbol[] = [];
+    for (let i = 0; i < snap.runtimeViews.length; i++) {
+      const sym = resolveSym(snap.runtimeViews[i]!);
+      if (sym === null) return false;
+      runtimeViews.push(sym);
+    }
+    const indexedViewSymbols: ts.Symbol[] = [];
+    for (let i = 0; i < snap.indexedViewSymbols.length; i++) {
+      const sym = resolveSym(snap.indexedViewSymbols[i]!);
+      if (sym === null) return false;
+      indexedViewSymbols.push(sym);
+    }
+    const errorInterfaces: ts.Symbol[] = [];
+    for (let i = 0; i < snap.errorInterfaces.length; i++) {
+      const sym = resolveSym(snap.errorInterfaces[i]!);
+      if (sym === null) return false;
+      errorInterfaces.push(sym);
+    }
+    const closedList: { sym: ts.Symbol; decls: ts.ClassDeclaration[] | null }[] = [];
+    for (let i = 0; i < snap.closedProtocols.length; i++) {
+      const entry = snap.closedProtocols[i]!;
+      const sym = resolveSym(entry.symbol);
+      if (sym === null) return false;
+      if (entry.classes === null) {
+        closedList.push({ sym, decls: null });
+      } else {
+        const decls: ts.ClassDeclaration[] = [];
+        for (let j = 0; j < entry.classes.length; j++) {
+          const cr = entry.classes[j]!;
+          const sf = sourceByPath.get(cr.file);
+          if (sf === undefined) return false;
+          const node = ts.nodeAtSpan(sf, cr.start, cr.end);
+          if (node === undefined || !ts.isClassDeclaration(node)) return false;
+          decls.push(node);
+        }
+        closedList.push({ sym, decls });
+      }
+    }
+    const methodList: { name: string; decls: ts.ClassLikeDeclaration[] }[] = [];
+    for (let i = 0; i < snap.methods.length; i++) {
+      const entry = snap.methods[i]!;
+      const decls: ts.ClassLikeDeclaration[] = [];
+      for (let j = 0; j < entry.classes.length; j++) {
+        const cr = entry.classes[j]!;
+        const sf = sourceByPath.get(cr.file);
+        if (sf === undefined) return false;
+        const node = ts.nodeAtSpan(sf, cr.start, cr.end);
+        if (
+          node === undefined ||
+          (!ts.isClassDeclaration(node) && !ts.isClassExpression(node))
+        ) {
+          return false;
+        }
+        decls.push(node);
+      }
+      methodList.push({ name: entry.name, decls });
+    }
+    // Commit all resolved tables atomically.
+    this.implemented = implemented;
+    for (let i = 0; i < runtimeViews.length; i++) this.runtimeViews.add(runtimeViews[i]!);
+    for (let i = 0; i < indexedViewSymbols.length; i++)
+      this.indexedViewSymbols.add(indexedViewSymbols[i]!);
+    for (let i = 0; i < errorInterfaces.length; i++) this.errorInterfaces.add(errorInterfaces[i]!);
+    for (let i = 0; i < closedList.length; i++) {
+      const item = closedList[i]!;
+      this.closedProtocols.set(item.sym, item.decls);
+    }
+    for (let i = 0; i < methodList.length; i++) {
+      const item = methodList[i]!;
+      this.methods.set(item.name, item.decls);
+    }
+    return true;
   }
 
   private index(): Set<ts.Symbol> {

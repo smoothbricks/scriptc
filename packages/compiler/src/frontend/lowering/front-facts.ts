@@ -61,30 +61,59 @@ import { IrReader, IrWriter } from "../../ir/codec.js";
 import { IR_CODEC_LAYOUT, decodeIrType, encodeIrType } from "../../ir/codec.generated.js";
 import { IR_VERSION } from "../../ir/serialize.js";
 import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
-import { resolveImport, type CycleEdge } from "../program.js";
+import {
+  cycleEarlyBindings,
+  moduleEarlyBindings,
+  moduleEarlyBindingsOfFile,
+  resolveImport,
+  seedCycleEarlyBindings,
+  seedModuleEarlyBindings,
+  type CycleEarlyBinding,
+  type CycleEdge,
+} from "../program.js";
+import type { EnumObjectEntry } from "../enum-object-layout.js";
 import { fileBuiltinWrittenMemberKeys } from "./builtin-member-writes.js";
 import { filePatchesStdio, fileReadsExitCode } from "./builtins/process.js";
 import {
-  decodeFileCollect,
-  encodeFileCollect,
+  fileUsesCompressionStreams,
+  fileUsesTypedWebStreams,
+} from "./builtins/web-streams-dyn.js";
+import {
+  dirtyFileSafeForClassProtocolsSnapshot,
+  fileClassProtocolsDigest,
+  type ClassProtocolNodeRef,
+  type ClassProtocolSymbolRef,
+  type ClassProtocolsSnapshot,
+} from "./class-protocols.js";
+import {
+  decodeFileCollectBytes,
+  encodeFileCollectBytes,
   type FrontFactsFileCollect,
 } from "./collect-cache.js";
 import type { FnSig } from "./call-signatures.js";
+import type { EnumObject } from "./enum-objects.js";
 import { globalObjectType } from "./global-object-names.js";
 import { scanFileGlobalObjectWrites } from "./global-object-writes.js";
+import { fileHoldsConstructorValue } from "./held-constructors.js";
+import { fileDeletedPropertyNames } from "./js-class-fields.js";
 import type { ClassInfo, ClassMethodSignature } from "./lower-classes.js";
 import { fileConstructsOptionConsole } from "./lower-console.js";
 import type { FileParts } from "./lower-modules.js";
+import {
+  fileMemberCallReceiverSignal,
+  seedMemberCallReceivers,
+  type MemberCallReceiversSnapshot,
+} from "./member-call-receivers.js";
 import type { ElementStatesGlobalSnapshot } from "./runtime-optional-elements.js";
 import { fileMayDefineThenables } from "./thenables.js";
 import type { Lowerer } from "./lowerer.js";
 
-/** Binary header prefix ("SCFF") for front-facts-v1 records. */
+/** Binary header prefix ("SCFF") for front-facts-v5 records. */
 const FRONT_FACTS_PREFIX_0 = 0x53;
 const FRONT_FACTS_PREFIX_1 = 0x43;
 const FRONT_FACTS_PREFIX_2 = 0x46;
 const FRONT_FACTS_PREFIX_3 = 0x46;
-const FRONT_FACTS_MAGIC = "scriptc-front-facts-v4";
+const FRONT_FACTS_MAGIC = "scriptc-front-facts-v5";
 
 /** Maximum number of dirty files eligible for scoped-dirty prefetch + scans. */
 export const FRONT_FACTS_MAX_DIRTY_FILES = 16;
@@ -170,9 +199,9 @@ export interface FrontFactsWitnesses {
   readonly reassignedModuleKeys: readonly FrontFactsKeyWitness[];
 }
 
-/** Per-file union-additive whole-program facts cached in `front-facts-v4` so
+/** Per-file union-additive whole-program facts cached in `front-facts-v5` so
  * warm incremental builds scan only `dirtyParts` instead of walking all files
- * on the first `root-wave` query. */
+ * on `pre-collect`, `collect`, or `root-wave` queries. */
 export interface FrontFactsWholeProgramFile {
   readonly builtinWrittenMemberKeys: readonly string[];
   readonly globalWriteNames: readonly string[];
@@ -182,23 +211,83 @@ export interface FrontFactsWholeProgramFile {
   readonly patchesStdio: boolean;
   readonly consoleOptionsFact: boolean;
   readonly thenablesMayBeDefined: boolean;
+  readonly holdsConstructorValue: boolean;
+  readonly usesCompressionStreams: boolean;
+  readonly usesTypedWebStreams: boolean;
+  readonly deletedPropAny: boolean;
+  readonly deletedPropNames: readonly string[];
+  readonly hasMockTrackerCall: boolean;
+  readonly hasReceiverReaderFn: boolean;
+  readonly hasNpmOrIslandImport: boolean;
+}
+
+export interface FrontFactsEarlyBinding {
+  readonly kind: "lexical" | "var" | "class";
+  readonly nameStart: number;
+  readonly nameEnd: number;
+  readonly refStart: number;
+  readonly refEnd: number;
+  readonly foldedStart: number;
+  readonly foldedEnd: number;
+}
+
+export interface FrontFactsEnumObjectEntry {
+  readonly file: string;
+  readonly firstStart: number;
+  readonly firstEnd: number;
+  readonly lastStart: number;
+  readonly lastEnd: number;
+  readonly name: string;
+  readonly entries: readonly EnumObjectEntry[];
+}
+
+export interface FrontFactsEnumObjectsSnapshot {
+  readonly allNonConstEnumNames: readonly string[];
+  readonly used: readonly FrontFactsEnumObjectEntry[];
+}
+
+export interface FrontFactsCycleEarlyEntry {
+  readonly moduleFile: string;
+  readonly kind: "lexical" | "var" | "class";
+  readonly nameStart: number;
+  readonly nameEnd: number;
+  readonly refFile: string;
+  readonly refStart: number;
+  readonly refEnd: number;
+  readonly foldedFile: string;
+  readonly foldedStart: number;
+  readonly foldedEnd: number;
+  readonly settledFiles: readonly string[];
+  readonly localNames: readonly (readonly [string, string])[];
+}
+
+export interface FrontFactsCycleEarlySnapshot {
+  readonly exactCycleFiles: readonly string[];
+  readonly singleRoot: boolean;
+  readonly bindings: readonly FrontFactsCycleEarlyEntry[];
 }
 
 export interface FrontFactsFileEntry {
   readonly path: string;
   readonly textDigest: string;
   readonly surfaceDigest: string;
+  readonly classProtocolsDigest: string;
   readonly ownershipExposureDigest: string;
   readonly regexCaptureExportDigest: string;
   readonly outboundCrossFileDigest: string;
   readonly ownPostScanDigest: string;
   readonly wholeProgramFacts: FrontFactsWholeProgramFile | null;
+  readonly moduleEarlyBindings: readonly FrontFactsEarlyBinding[] | null;
   readonly collect: FrontFactsFileCollect | null;
+  /** Raw encoded bytes of `collect` so unchanged files are copied verbatim on
+   * write without re-encoding all 749 files on a 1-file edit. */
+  readonly collectRaw?: Uint8Array | null;
 }
 
 export interface FrontFactsSnapshot {
   readonly preHeaderDigest: string;
   readonly postHeaderDigest: string;
+  readonly nodeIslandsKey: string;
   readonly hasUnitRecords: boolean;
   readonly internedUnions: readonly IrUnionDef[];
   readonly internedShapes: readonly IrRecordShape[];
@@ -220,6 +309,10 @@ export interface FrontFactsSnapshot {
    * `recordFlows`, `ownedPrivateField`, `unindexedParamCross`) so lazy scans
    * expand only to peer components instead of scanning all program files. */
   readonly crossRiskPeers: readonly (readonly [string, readonly string[]])[];
+  readonly enumObjects: FrontFactsEnumObjectsSnapshot | null;
+  readonly cycleEarlyBindings: FrontFactsCycleEarlySnapshot | null;
+  readonly memberCallReceivers: MemberCallReceiversSnapshot | null;
+  readonly classProtocols: ClassProtocolsSnapshot | null;
   readonly files: readonly FrontFactsFileEntry[];
 }
 
@@ -237,20 +330,35 @@ export interface FrontFactsStats {
 }
 
 /** Stable structural index of module-level and class-member declarations,
- * keyed without unstable numeric IDs or shifted byte offsets. */
+ * keyed without unstable numeric IDs or shifted byte offsets.
+ *
+ * Construction performs ZERO checker RPCs: already-known symbols (`fnSigsBySymbol`,
+ * `genericFnsBySymbol`, `globalsBySymbol`) and AST declaration/parameter nodes
+ * are indexed directly in memory, while symbol resolution for method/field/param
+ * keys happens lazily on demand (`keyOfSymbol` via AST declaration lookup;
+ * `symbolOfKey` via batched `prefetchKeys`). */
 export class FrontDeclIndex {
+  private readonly checker: ts.TypeChecker;
   readonly symToKey = new Map<ts.Symbol, string>();
   readonly keyToSym = new Map<string, ts.Symbol>();
   readonly nodeToKey = new Map<ts.Node, string>();
   readonly keyToNode = new Map<string, ts.Node>();
   readonly keyToFile = new Map<string, string>();
+  private readonly declNodeToKey = new Map<ts.Node, string>();
+  private readonly keyToNameNode = new Map<string, ts.Node>();
   readonly fnSigByName = new Map<string, { sig: FnSig; symbol: ts.Symbol; file: string }>();
   readonly globalById = new Map<string, { global: IrGlobal; file: string }>();
 
   constructor(lowerer: Lowerer, parts: readonly FileParts[]) {
+    this.checker = lowerer.checker;
     const registerSym = (key: string, sym: ts.Symbol, file: string): void => {
       if (!this.symToKey.has(sym)) this.symToKey.set(sym, key);
       if (!this.keyToSym.has(key)) this.keyToSym.set(key, sym);
+      this.keyToFile.set(key, file);
+    };
+    const registerLazySym = (key: string, declNode: ts.Node, nameNode: ts.Node, file: string): void => {
+      if (!this.declNodeToKey.has(declNode)) this.declNodeToKey.set(declNode, key);
+      if (!this.keyToNameNode.has(key)) this.keyToNameNode.set(key, nameNode);
       this.keyToFile.set(key, file);
     };
     const registerNode = (key: string, node: ts.Node, file: string): void => {
@@ -270,10 +378,9 @@ export class FrontDeclIndex {
       if (decl !== undefined && ts.isFunctionLikeDeclaration(decl)) {
         const params = decl.parameters.nodes;
         for (let i = 0; i < params.length; i++) {
-          const p = params[i]!;
-          if (ts.isIdentifier(p.name)) {
-            const pSym = lowerer.checker.getSymbolAtLocation(p.name);
-            if (pSym !== undefined) registerSym(`${key}#p${i}`, pSym, file);
+          const p = params[i];
+          if (p !== undefined && ts.isIdentifier(p.name)) {
+            registerLazySym(`${key}#p${i}`, p, p.name, file);
           }
         }
       }
@@ -287,10 +394,9 @@ export class FrontDeclIndex {
       registerNode(key, info.decl, file);
       const params = info.decl.parameters.nodes;
       for (let i = 0; i < params.length; i++) {
-        const p = params[i]!;
-        if (ts.isIdentifier(p.name)) {
-          const pSym = lowerer.checker.getSymbolAtLocation(p.name);
-          if (pSym !== undefined) registerSym(`${key}#p${i}`, pSym, file);
+        const p = params[i];
+        if (p !== undefined && ts.isIdentifier(p.name)) {
+          registerLazySym(`${key}#p${i}`, p, p.name, file);
         }
       }
     }
@@ -305,10 +411,9 @@ export class FrontDeclIndex {
           if (ts.isConstructorDeclaration(member) && member.body !== undefined) {
             const params = member.parameters.nodes;
             for (let i = 0; i < params.length; i++) {
-              const p = params[i]!;
-              if (ts.isIdentifier(p.name)) {
-                const pSym = lowerer.checker.getSymbolAtLocation(p.name);
-                if (pSym !== undefined) registerSym(`cls:${cName}#ctor#p${i}`, pSym, cFile);
+              const p = params[i];
+              if (p !== undefined && ts.isIdentifier(p.name)) {
+                registerLazySym(`cls:${cName}#ctor#p${i}`, p, p.name, cFile);
               }
             }
           }
@@ -322,15 +427,13 @@ export class FrontDeclIndex {
           member.name !== undefined &&
           (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name))
         ) {
-          const sym = lowerer.checker.getSymbolAtLocation(member.name);
-          if (sym !== undefined) registerSym(key, sym, mFile);
+          registerLazySym(key, member, member.name, mFile);
         }
         const params = member.parameters.nodes;
         for (let i = 0; i < params.length; i++) {
-          const p = params[i]!;
-          if (ts.isIdentifier(p.name)) {
-            const pSym = lowerer.checker.getSymbolAtLocation(p.name);
-            if (pSym !== undefined) registerSym(`${key}#p${i}`, pSym, mFile);
+          const p = params[i];
+          if (p !== undefined && ts.isIdentifier(p.name)) {
+            registerLazySym(`${key}#p${i}`, p, p.name, mFile);
           }
         }
       }
@@ -343,15 +446,13 @@ export class FrontDeclIndex {
             entry.member.name !== undefined &&
             (ts.isIdentifier(entry.member.name) || ts.isStringLiteral(entry.member.name))
           ) {
-            const sym = lowerer.checker.getSymbolAtLocation(entry.member.name);
-            if (sym !== undefined) registerSym(key, sym, mFile);
+            registerLazySym(key, entry.member, entry.member.name, mFile);
           }
           const params = entry.member.parameters.nodes;
           for (let i = 0; i < params.length; i++) {
-            const p = params[i]!;
-            if (ts.isIdentifier(p.name)) {
-              const pSym = lowerer.checker.getSymbolAtLocation(p.name);
-              if (pSym !== undefined) registerSym(`${key}#p${i}`, pSym, mFile);
+            const p = params[i];
+            if (p !== undefined && ts.isIdentifier(p.name)) {
+              registerLazySym(`${key}#p${i}`, p, p.name, mFile);
             }
           }
         }
@@ -362,8 +463,7 @@ export class FrontDeclIndex {
         const key = `csf:${cName}:${field.name}`;
         if (ts.isPropertyDeclaration(decl)) {
           registerNode(key, decl, fFile);
-          const sym = lowerer.checker.getSymbolAtLocation(decl.name);
-          if (sym !== undefined) registerSym(key, sym, fFile);
+          registerLazySym(key, decl, decl.name, fFile);
         }
       }
     }
@@ -378,10 +478,9 @@ export class FrontDeclIndex {
           if (clsGeneric && ts.isConstructorDeclaration(member) && member.body !== undefined) {
             const params = member.parameters.nodes;
             for (let i = 0; i < params.length; i++) {
-              const p = params[i]!;
-              if (ts.isIdentifier(p.name)) {
-                const pSym = lowerer.checker.getSymbolAtLocation(p.name);
-                if (pSym !== undefined) registerSym(`cgc:${cName}#ctor#p${i}`, pSym, file);
+              const p = params[i];
+              if (p !== undefined && ts.isIdentifier(p.name)) {
+                registerLazySym(`cgc:${cName}#ctor#p${i}`, p, p.name, file);
               }
             }
             continue;
@@ -394,14 +493,12 @@ export class FrontDeclIndex {
             (ts.getCombinedModifierFlags(member) & ts.ModifierFlags.Static) !== 0;
           const key = `cgm:${cName}:${isStatic ? "S" : "I"}:${member.name.text}`;
           registerNode(key, member, file);
-          const sym = lowerer.checker.getSymbolAtLocation(member.name);
-          if (sym !== undefined) registerSym(key, sym, file);
+          registerLazySym(key, member, member.name, file);
           const params = member.parameters.nodes;
           for (let i = 0; i < params.length; i++) {
-            const p = params[i]!;
-            if (ts.isIdentifier(p.name)) {
-              const pSym = lowerer.checker.getSymbolAtLocation(p.name);
-              if (pSym !== undefined) registerSym(`${key}#p${i}`, pSym, file);
+            const p = params[i];
+            if (p !== undefined && ts.isIdentifier(p.name)) {
+              registerLazySym(`${key}#p${i}`, p, p.name, file);
             }
           }
         }
@@ -416,8 +513,7 @@ export class FrontDeclIndex {
       const key = `g:${global.id}`;
       registerNode(key, declNode, file);
       if (ts.isVariableDeclaration(declNode) && ts.isIdentifier(declNode.name)) {
-        const sym = lowerer.checker.getSymbolAtLocation(declNode.name);
-        if (sym !== undefined) registerSym(key, sym, file);
+        registerLazySym(key, declNode, declNode.name, file);
         if (
           declNode.initializer !== undefined &&
           (ts.isArrowFunction(declNode.initializer) ||
@@ -427,10 +523,9 @@ export class FrontDeclIndex {
           registerNode(vKey, declNode.initializer, file);
           const params = declNode.initializer.parameters.nodes;
           for (let i = 0; i < params.length; i++) {
-            const p = params[i]!;
-            if (ts.isIdentifier(p.name)) {
-              const pSym = lowerer.checker.getSymbolAtLocation(p.name);
-              if (pSym !== undefined) registerSym(`${vKey}#p${i}`, pSym, file);
+            const p = params[i];
+            if (p !== undefined && ts.isIdentifier(p.name)) {
+              registerLazySym(`${vKey}#p${i}`, p, p.name, file);
             }
           }
         }
@@ -452,6 +547,62 @@ export class FrontDeclIndex {
         file: globalFileById.get(global.id) ?? "",
       });
     }
+  }
+
+  /** Resolves a symbol's structural declKey with ZERO checker RPCs by matching
+   * already-known symbols first, then its AST valueDeclaration/declarations. */
+  keyOfSymbol(sym: ts.Symbol): string | undefined {
+    const direct = this.symToKey.get(sym);
+    if (direct !== undefined) return direct;
+    const vd = sym.valueDeclaration;
+    if (vd !== undefined) {
+      const key = this.declNodeToKey.get(vd);
+      if (key !== undefined) {
+        this.symToKey.set(sym, key);
+        if (!this.keyToSym.has(key)) this.keyToSym.set(key, sym);
+        return key;
+      }
+    }
+    const decls = sym.declarations;
+    for (let i = 0; i < decls.length; i++) {
+      const d = decls[i];
+      if (d === undefined) continue;
+      const key = this.declNodeToKey.get(d);
+      if (key !== undefined) {
+        this.symToKey.set(sym, key);
+        if (!this.keyToSym.has(key)) this.keyToSym.set(key, sym);
+        return key;
+      }
+    }
+    return undefined;
+  }
+
+  hasSymbol(sym: ts.Symbol): boolean {
+    return this.keyOfSymbol(sym) !== undefined;
+  }
+
+  /** Batch-prefetches checker symbols for all unresolved `keys` in ONE RPC wave. */
+  prefetchKeys(keys: Iterable<string>): void {
+    const nodes: ts.Node[] = [];
+    for (const key of keys) {
+      if (this.keyToSym.has(key)) continue;
+      const nameNode = this.keyToNameNode.get(key);
+      if (nameNode !== undefined) nodes.push(nameNode);
+    }
+    if (nodes.length > 0) this.checker.prefetchSymbolsAtExact(nodes);
+  }
+
+  /** Resolves a structural declKey to its `ts.Symbol` (lazily if not already cached). */
+  symbolOfKey(key: string): ts.Symbol | undefined {
+    const direct = this.keyToSym.get(key);
+    if (direct !== undefined) return direct;
+    const nameNode = this.keyToNameNode.get(key);
+    if (nameNode === undefined) return undefined;
+    const sym = this.checker.getSymbolAtLocation(nameNode);
+    if (sym === undefined) return undefined;
+    this.keyToSym.set(key, sym);
+    if (!this.symToKey.has(sym)) this.symToKey.set(sym, key);
+    return sym;
   }
 }
 
@@ -1237,7 +1388,7 @@ export function extractPostScansDeltas(
 
   const runtimeOptionalGlobalBindings: FrontFactsTypedWitness[] = [];
   for (const [sym, ty] of lowerer.runtimeOptionalBindingTypes) {
-    const key = declIndex.symToKey.get(sym);
+    const key = declIndex.keyOfSymbol(sym);
     if (key === undefined) continue;
     const file = declIndex.keyToFile.get(key) ?? "";
     if (!keepFile(file)) continue;
@@ -1247,7 +1398,7 @@ export function extractPostScansDeltas(
   const collectSymKeys = (set: ReadonlySet<ts.Symbol>): FrontFactsKeyWitness[] => {
     const out: FrontFactsKeyWitness[] = [];
     for (const sym of set) {
-      const key = declIndex.symToKey.get(sym);
+      const key = declIndex.keyOfSymbol(sym);
       if (key === undefined) continue;
       const file = declIndex.keyToFile.get(key) ?? "";
       if (!keepFile(file)) continue;
@@ -1276,7 +1427,7 @@ export function extractPostScansDeltas(
 
   const arithmeticReturnFnKeys: FrontFactsTypedWitness[] = [];
   for (const [sym, ty] of capture.arithmeticReturns) {
-    const key = declIndex.symToKey.get(sym);
+    const key = declIndex.keyOfSymbol(sym);
     if (key === undefined) continue;
     const file = declIndex.keyToFile.get(key) ?? "";
     if (!keepFile(file)) continue;
@@ -1285,7 +1436,7 @@ export function extractPostScansDeltas(
 
   const returnFieldFnKeys: FrontFactsFieldsWitness[] = [];
   for (const [sym, fields] of capture.returnFields) {
-    const key = declIndex.symToKey.get(sym);
+    const key = declIndex.keyOfSymbol(sym);
     if (key === undefined || fields.size === 0) continue;
     const file = declIndex.keyToFile.get(key) ?? "";
     if (!keepFile(file)) continue;
@@ -1294,7 +1445,7 @@ export function extractPostScansDeltas(
 
   const optionalParamFnKeys: FrontFactsIndicesWitness[] = [];
   for (const [sym, indices] of capture.optionalParams) {
-    const key = declIndex.symToKey.get(sym);
+    const key = declIndex.keyOfSymbol(sym);
     if (key === undefined || indices.size === 0) continue;
     const file = declIndex.keyToFile.get(key) ?? "";
     if (!keepFile(file)) continue;
@@ -1303,7 +1454,7 @@ export function extractPostScansDeltas(
 
   const optionalFieldGlobalKeys: FrontFactsFieldsWitness[] = [];
   for (const [sym, fields] of capture.optionalFields) {
-    const key = declIndex.symToKey.get(sym);
+    const key = declIndex.keyOfSymbol(sym);
     if (key === undefined || fields.size === 0) continue;
     const file = declIndex.keyToFile.get(key) ?? "";
     if (!keepFile(file)) continue;
@@ -1403,6 +1554,11 @@ export function buildFrontFactsSnapshot(
   capture: RuntimeOptionalScanCapture,
   fileTextDigests: ReadonlyMap<string, string>,
   collectByPath?: ReadonlyMap<string, FrontFactsFileCollect>,
+  collectRawByPath?: ReadonlyMap<string, Uint8Array>,
+  npmImportedFiles?: ReadonlySet<string>,
+  moduleEarlyByPath?: ReadonlyMap<string, readonly FrontFactsEarlyBinding[]>,
+  cycleEarlySnapshot?: FrontFactsCycleEarlySnapshot | null,
+  enumObjectsSnapshot?: FrontFactsEnumObjectsSnapshot | null,
 ): FrontFactsSnapshot | null {
   // Refuse to cache if recursive unions changed during scans.
   const nowUnionSizes = lowerer.unions.journalSizes();
@@ -1462,15 +1618,20 @@ export function buildFrontFactsSnapshot(
     parts,
     null,
     null,
+    npmImportedFiles ?? null,
+    null,
   );
   const shapeExtByFile = indexShapeExtensionsByFile(shapeExtensions);
   const files: FrontFactsFileEntry[] = [];
   for (const fp of parts) {
     const path = fp.sf.fileName;
+    const rawCollect = collectRawByPath?.get(path) ?? null;
+    const parsedCollect = collectByPath?.get(path) ?? null;
     files.push({
       path,
       textDigest: fileTextDigests.get(path) ?? sha256Hex(fp.sf.text),
       surfaceDigest: fileSurfaceDigest(fp.sf),
+      classProtocolsDigest: fileClassProtocolsDigest(fp.sf),
       ownershipExposureDigest: fileOwnershipExposureDigest(fp.sf),
       regexCaptureExportDigest: fileRegexCaptureDigest(fp.sf),
       outboundCrossFileDigest: computeOutboundDigestForFile(
@@ -1480,7 +1641,9 @@ export function buildFrontFactsSnapshot(
       ),
       ownPostScanDigest: extracted.ownPostScanDigests.get(path) ?? "",
       wholeProgramFacts: wholeProgramByFile.get(path) ?? null,
-      collect: collectByPath?.get(path) ?? null,
+      moduleEarlyBindings: moduleEarlyByPath?.get(path) ?? null,
+      collect: parsedCollect,
+      ...(rawCollect !== null ? { collectRaw: rawCollect } : {}),
     });
   }
 
@@ -1506,6 +1669,7 @@ export function buildFrontFactsSnapshot(
   return {
     preHeaderDigest,
     postHeaderDigest,
+    nodeIslandsKey: lowerer.nodeIslandsReuseKey(),
     hasUnitRecords,
     internedUnions,
     internedShapes,
@@ -1524,6 +1688,10 @@ export function buildFrontFactsSnapshot(
     ownedPrivateFieldFiles: [...capture.ownedPrivateFieldFiles].sort(),
     hasAnyOwnedPrivateField: capture.ownedPrivateFieldFiles.size > 0,
     crossRiskPeers,
+    enumObjects: enumObjectsSnapshot ?? captureEnumObjectsSnapshot(lowerer, parts),
+    cycleEarlyBindings: cycleEarlySnapshot ?? null,
+    memberCallReceivers: null,
+    classProtocols: null,
     files,
   };
 }
@@ -1607,17 +1775,47 @@ export function replayFrontFactsGlobalState(
     if (d.isRuntimeOptional) lowerer.runtimeOptionalGlobals.add(entry.global);
     if (d.tdzCleared) delete entry.global.tdz;
   }
-  // 7. Replay module-level Lowerer witness maps/sets (for unchanged files)
+  // 7. Replay module-level Lowerer witness maps/sets (for unchanged files).
+  // Batch-prefetch all referenced lazy keys in ONE RPC wave before resolving.
   const w = snapshot.witnesses;
+  const neededKeys = new Set<string>();
+  const addNeeded = (list: readonly { readonly declKey: string; readonly file: string }[], skipDirty: boolean): void => {
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (item === undefined) continue;
+      if (skipDirty && dirtyFileSet.has(item.file)) continue;
+      neededKeys.add(item.declKey);
+    }
+  };
+  addNeeded(w.runtimeOptionalGlobalBindings, true);
+  addNeeded(w.runtimeOptionalAssignedGlobals, true);
+  addNeeded(w.runtimeOptionalRecordsKeptKeys, true);
+  addNeeded(w.dateJsonGlobalKeys, true);
+  addNeeded(w.earlyReadGlobalKeys, true);
+  addNeeded(w.storedBeforeReadGlobalKeys, true);
+  addNeeded(w.forwardStoredGlobalKeys, true);
+  addNeeded(w.optionalReturnFnKeys, true);
+  addNeeded(w.arithmeticReturnFnKeys, true);
+  addNeeded(w.returnFieldFnKeys, true);
+  addNeeded(w.optionalParamFnKeys, false);
+  addNeeded(w.optionalFieldGlobalKeys, true);
+  addNeeded(w.dynamicObjectEntryGlobalKeys, true);
+  addNeeded(w.reassignedModuleKeys, true);
+  for (let i = 0; i < snapshot.elementStates.crossFileParamCaptureKeys.length; i++) {
+    const key = snapshot.elementStates.crossFileParamCaptureKeys[i];
+    if (key !== undefined) neededKeys.add(key);
+  }
+  declIndex.prefetchKeys(neededKeys);
+
   for (const item of w.runtimeOptionalGlobalBindings) {
     if (dirtyFileSet.has(item.file)) continue;
-    const sym = declIndex.keyToSym.get(item.declKey);
+    const sym = declIndex.symbolOfKey(item.declKey);
     if (sym === undefined) return null;
     lowerer.runtimeOptionalBindingTypes.set(sym, item.type);
   }
   for (const item of w.runtimeOptionalAssignedGlobals) {
     if (dirtyFileSet.has(item.file)) continue;
-    const sym = declIndex.keyToSym.get(item.declKey);
+    const sym = declIndex.symbolOfKey(item.declKey);
     if (sym === undefined) return null;
     lowerer.runtimeOptionalAssignedSymbols.add(sym);
   }
@@ -1629,13 +1827,13 @@ export function replayFrontFactsGlobalState(
   }
   for (const item of w.runtimeOptionalRecordsKeptKeys) {
     if (dirtyFileSet.has(item.file)) continue;
-    const sym = declIndex.keyToSym.get(item.declKey);
+    const sym = declIndex.symbolOfKey(item.declKey);
     if (sym === undefined) return null;
     lowerer.runtimeOptionalRecordsKeptDeclared.add(sym);
   }
   for (const item of w.dateJsonGlobalKeys) {
     if (dirtyFileSet.has(item.file)) continue;
-    const sym = declIndex.keyToSym.get(item.declKey);
+    const sym = declIndex.symbolOfKey(item.declKey);
     if (sym === undefined) return null;
     lowerer.dateJsonBindings.add(sym);
   }
@@ -1647,19 +1845,19 @@ export function replayFrontFactsGlobalState(
   }
   for (const item of w.earlyReadGlobalKeys) {
     if (dirtyFileSet.has(item.file)) continue;
-    const sym = declIndex.keyToSym.get(item.declKey);
+    const sym = declIndex.symbolOfKey(item.declKey);
     if (sym === undefined) return null;
     lowerer.earlyReadVars.add(sym);
   }
   for (const item of w.storedBeforeReadGlobalKeys) {
     if (dirtyFileSet.has(item.file)) continue;
-    const sym = declIndex.keyToSym.get(item.declKey);
+    const sym = declIndex.symbolOfKey(item.declKey);
     if (sym === undefined) return null;
     lowerer.storedBeforeReadVars.add(sym);
   }
   for (const item of w.forwardStoredGlobalKeys) {
     if (dirtyFileSet.has(item.file)) continue;
-    const sym = declIndex.keyToSym.get(item.declKey);
+    const sym = declIndex.symbolOfKey(item.declKey);
     if (sym === undefined) return null;
     lowerer.forwardStoredVars.add(sym);
   }
@@ -1668,28 +1866,28 @@ export function replayFrontFactsGlobalState(
   const assignedGlobals = new Set<ts.Symbol>();
   for (const item of w.runtimeOptionalAssignedGlobals) {
     if (dirtyFileSet.has(item.file)) continue;
-    const sym = declIndex.keyToSym.get(item.declKey);
+    const sym = declIndex.symbolOfKey(item.declKey);
     if (sym === undefined) return null;
     assignedGlobals.add(sym);
   }
   const optionalReturns = new Set<ts.Symbol>();
   for (const item of w.optionalReturnFnKeys) {
     if (dirtyFileSet.has(item.file)) continue;
-    const sym = declIndex.keyToSym.get(item.declKey);
+    const sym = declIndex.symbolOfKey(item.declKey);
     if (sym === undefined) return null;
     optionalReturns.add(sym);
   }
   const arithmeticReturns = new Map<ts.Symbol, IrType>();
   for (const item of w.arithmeticReturnFnKeys) {
     if (dirtyFileSet.has(item.file)) continue;
-    const sym = declIndex.keyToSym.get(item.declKey);
+    const sym = declIndex.symbolOfKey(item.declKey);
     if (sym === undefined) return null;
     arithmeticReturns.set(sym, item.type);
   }
   const returnFields = new Map<ts.Symbol, Set<string>>();
   for (const item of w.returnFieldFnKeys) {
     if (dirtyFileSet.has(item.file)) continue;
-    const sym = declIndex.keyToSym.get(item.declKey);
+    const sym = declIndex.symbolOfKey(item.declKey);
     if (sym === undefined) return null;
     returnFields.set(sym, new Set(item.fields));
   }
@@ -1699,28 +1897,28 @@ export function replayFrontFactsGlobalState(
     // since an unchanged caller in U may have passed an optional arg into D!),
     // except for zero-importer leaf files which no unchanged file can call.
     if (dirtyLeafFiles?.has(item.file) === true) continue;
-    const sym = declIndex.keyToSym.get(item.declKey);
+    const sym = declIndex.symbolOfKey(item.declKey);
     if (sym === undefined) return null;
     optionalParams.set(sym, new Set(item.indices));
   }
   const optionalFields = new Map<ts.Symbol, Set<string>>();
   for (const item of w.optionalFieldGlobalKeys) {
     if (dirtyFileSet.has(item.file)) continue;
-    const sym = declIndex.keyToSym.get(item.declKey);
+    const sym = declIndex.symbolOfKey(item.declKey);
     if (sym === undefined) return null;
     optionalFields.set(sym, new Set(item.fields));
   }
   const dynamicObjectEntryRows = new Set<ts.Symbol>();
   for (const item of w.dynamicObjectEntryGlobalKeys) {
     if (dirtyFileSet.has(item.file)) continue;
-    const sym = declIndex.keyToSym.get(item.declKey);
+    const sym = declIndex.symbolOfKey(item.declKey);
     if (sym === undefined) return null;
     dynamicObjectEntryRows.add(sym);
   }
   const reassigned = new Set<ts.Symbol>();
   for (const item of w.reassignedModuleKeys) {
     if (dirtyFileSet.has(item.file)) continue;
-    const sym = declIndex.keyToSym.get(item.declKey);
+    const sym = declIndex.symbolOfKey(item.declKey);
     if (sym === undefined) return null;
     reassigned.add(sym);
   }
@@ -1733,7 +1931,7 @@ export function replayFrontFactsGlobalState(
   for (const key of snapshot.elementStates.crossFileParamCaptureKeys) {
     const file = declIndex.keyToFile.get(key);
     if (file !== undefined && dirtyLeafFiles?.has(file) === true) continue;
-    const sym = declIndex.keyToSym.get(key);
+    const sym = declIndex.symbolOfKey(key);
     if (sym === undefined) return fail(`paramCapture:${key}`);
     parameterCaptureSymbols.add(sym);
   }
@@ -2332,6 +2530,7 @@ export function encodeFrontFacts(snap: FrontFactsSnapshot): Buffer {
   const body = new IrWriter();
   body.str(snap.preHeaderDigest);
   body.str(snap.postHeaderDigest);
+  body.str(snap.nodeIslandsKey);
   body.bool(snap.hasUnitRecords);
 
   // internedUnions
@@ -2519,6 +2718,121 @@ export function encodeFrontFacts(snap: FrontFactsSnapshot): Buffer {
     writeStrArray(body, pair[1]);
   }
 
+  // enumObjects
+  if (snap.enumObjects === null) {
+    body.byte(0);
+  } else {
+    body.byte(1);
+    writeStrArray(body, snap.enumObjects.allNonConstEnumNames);
+    body.length(snap.enumObjects.used.length);
+    for (let i = 0; i < snap.enumObjects.used.length; i++) {
+      const eu = snap.enumObjects.used[i]!;
+      body.str(eu.file);
+      body.length(eu.firstStart);
+      body.length(eu.firstEnd);
+      body.length(eu.lastStart);
+      body.length(eu.lastEnd);
+      body.str(eu.name);
+      body.length(eu.entries.length);
+      for (let j = 0; j < eu.entries.length; j++) {
+        const ent = eu.entries[j]!;
+        body.str(ent.key);
+        if (typeof ent.value === "string") {
+          body.byte(0);
+          body.str(ent.value);
+        } else {
+          body.byte(1);
+          body.num(ent.value);
+        }
+      }
+    }
+  }
+
+  // cycleEarlyBindings
+  if (snap.cycleEarlyBindings === null) {
+    body.byte(0);
+  } else {
+    body.byte(1);
+    writeStrArray(body, snap.cycleEarlyBindings.exactCycleFiles);
+    body.bool(snap.cycleEarlyBindings.singleRoot);
+    body.length(snap.cycleEarlyBindings.bindings.length);
+    for (let i = 0; i < snap.cycleEarlyBindings.bindings.length; i++) {
+      const b = snap.cycleEarlyBindings.bindings[i]!;
+      body.str(b.moduleFile);
+      body.byte(b.kind === "lexical" ? 0 : b.kind === "var" ? 1 : 2);
+      body.length(b.nameStart);
+      body.length(b.nameEnd);
+      body.str(b.refFile);
+      body.length(b.refStart);
+      body.length(b.refEnd);
+      body.str(b.foldedFile);
+      body.length(b.foldedStart);
+      body.length(b.foldedEnd);
+      writeStrArray(body, b.settledFiles);
+      body.length(b.localNames.length);
+      for (let j = 0; j < b.localNames.length; j++) {
+        const ln = b.localNames[j]!;
+        body.str(ln[0]);
+        body.str(ln[1]);
+      }
+    }
+  }
+
+  // memberCallReceivers
+  if (snap.memberCallReceivers === null) {
+    body.byte(0);
+  } else {
+    const mcr = snap.memberCallReceivers;
+    body.byte(1 | (mcr.any ? 2 : 0) | (mcr.all ? 4 : 0) | (mcr.keyed ? 8 : 0));
+    writeStrArray(body, mcr.names);
+  }
+
+  // classProtocols
+  if (snap.classProtocols === null) {
+    body.byte(0);
+  } else {
+    body.byte(1);
+    const cp = snap.classProtocols;
+    const writeSymRef = (ref: ClassProtocolSymbolRef): void => {
+      body.str(ref.file);
+      body.length(ref.start);
+      body.length(ref.end);
+      body.byte(ref.mode === "sym" ? 0 : 1);
+    };
+    const writeSymRefs = (refs: readonly ClassProtocolSymbolRef[]): void => {
+      body.length(refs.length);
+      for (let i = 0; i < refs.length; i++) writeSymRef(refs[i]!);
+    };
+    const writeNodeRef = (ref: ClassProtocolNodeRef): void => {
+      body.str(ref.file);
+      body.length(ref.start);
+      body.length(ref.end);
+    };
+    writeSymRefs(cp.implemented);
+    writeSymRefs(cp.runtimeViews);
+    writeSymRefs(cp.indexedViewSymbols);
+    writeSymRefs(cp.errorInterfaces);
+    body.length(cp.closedProtocols.length);
+    for (let i = 0; i < cp.closedProtocols.length; i++) {
+      const entry = cp.closedProtocols[i]!;
+      writeSymRef(entry.symbol);
+      if (entry.classes === null) {
+        body.byte(0);
+      } else {
+        body.byte(1);
+        body.length(entry.classes.length);
+        for (let j = 0; j < entry.classes.length; j++) writeNodeRef(entry.classes[j]!);
+      }
+    }
+    body.length(cp.methods.length);
+    for (let i = 0; i < cp.methods.length; i++) {
+      const m = cp.methods[i]!;
+      body.str(m.name);
+      body.length(m.classes.length);
+      for (let j = 0; j < m.classes.length; j++) writeNodeRef(m.classes[j]!);
+    }
+  }
+
   // files (pruned to current parts)
   body.length(snap.files.length);
   for (let i = 0; i < snap.files.length; i++) {
@@ -2526,6 +2840,7 @@ export function encodeFrontFacts(snap: FrontFactsSnapshot): Buffer {
     body.str(f.path);
     body.str(f.textDigest);
     body.str(f.surfaceDigest);
+    body.str(f.classProtocolsDigest);
     body.str(f.ownershipExposureDigest);
     body.str(f.regexCaptureExportDigest);
     body.str(f.outboundCrossFileDigest);
@@ -2541,12 +2856,48 @@ export function encodeFrontFacts(snap: FrontFactsSnapshot): Buffer {
         (wp.readsExitCode ? 8 : 0) |
         (wp.patchesStdio ? 16 : 0) |
         (wp.consoleOptionsFact ? 32 : 0) |
-        (wp.thenablesMayBeDefined ? 64 : 0);
+        (wp.thenablesMayBeDefined ? 64 : 0) |
+        (wp.holdsConstructorValue ? 128 : 0);
+      const flags2 =
+        (wp.usesCompressionStreams ? 1 : 0) |
+        (wp.usesTypedWebStreams ? 2 : 0) |
+        (wp.deletedPropAny ? 4 : 0) |
+        (wp.hasMockTrackerCall ? 8 : 0) |
+        (wp.hasReceiverReaderFn ? 16 : 0) |
+        (wp.hasNpmOrIslandImport ? 32 : 0);
       body.byte(flags);
+      body.byte(flags2);
       writeStrArray(body, wp.builtinWrittenMemberKeys);
       writeStrArray(body, wp.globalWriteNames);
+      writeStrArray(body, wp.deletedPropNames);
     }
-    encodeFileCollect(body, f.collect);
+    const meb = f.moduleEarlyBindings;
+    if (meb === null) {
+      body.byte(0);
+    } else {
+      body.byte(1);
+      body.length(meb.length);
+      for (let j = 0; j < meb.length; j++) {
+        const b = meb[j]!;
+        body.byte(b.kind === "lexical" ? 0 : b.kind === "var" ? 1 : 2);
+        body.length(b.nameStart);
+        body.length(b.nameEnd);
+        body.length(b.refStart);
+        body.length(b.refEnd);
+        body.length(b.foldedStart);
+        body.length(b.foldedEnd);
+      }
+    }
+    // Raw-slice per-file collect payload: copy unchanged files verbatim!
+    if (f.collectRaw !== undefined && f.collectRaw !== null) {
+      body.byte(1);
+      body.blob(f.collectRaw);
+    } else if (f.collect !== null) {
+      body.byte(1);
+      body.blob(encodeFileCollectBytes(f.collect));
+    } else {
+      body.byte(0);
+    }
   }
 
   const payload = body.finish();
@@ -2585,6 +2936,7 @@ export function decodeFrontFacts(bytes: Uint8Array | null): FrontFactsSnapshot |
 
     const preHeaderDigest = r.str();
     const postHeaderDigest = r.str();
+    const nodeIslandsKey = r.str();
     const hasUnitRecords = r.bool();
 
     const uCount = r.length();
@@ -2769,12 +3121,153 @@ export function decodeFrontFacts(bytes: Uint8Array | null): FrontFactsSnapshot |
       crossRiskPeers.push([f, peers]);
     }
 
+    let enumObjects: FrontFactsEnumObjectsSnapshot | null = null;
+    if (r.byte() !== 0) {
+      const allNonConstEnumNames = readStrArray(r);
+      const uCountEnum = r.length();
+      const used: FrontFactsEnumObjectEntry[] = [];
+      for (let i = 0; i < uCountEnum; i++) {
+        const file = r.str();
+        const firstStart = r.length();
+        const firstEnd = r.length();
+        const lastStart = r.length();
+        const lastEnd = r.length();
+        const name = r.str();
+        const eCount = r.length();
+        const entries: EnumObjectEntry[] = [];
+        for (let j = 0; j < eCount; j++) {
+          const key = r.str();
+          const valKind = r.byte();
+          const value = valKind === 0 ? r.str() : r.num();
+          entries.push({ key, value });
+        }
+        used.push({ file, firstStart, firstEnd, lastStart, lastEnd, name, entries });
+      }
+      enumObjects = { allNonConstEnumNames, used };
+    }
+
+    let cycleEarlyBindingsSnap: FrontFactsCycleEarlySnapshot | null = null;
+    if (r.byte() !== 0) {
+      const exactCycleFiles = readStrArray(r);
+      const singleRoot = r.bool();
+      const bCount = r.length();
+      const bindings: FrontFactsCycleEarlyEntry[] = [];
+      for (let i = 0; i < bCount; i++) {
+        const moduleFile = r.str();
+        const kTag = r.byte();
+        const kind: "lexical" | "var" | "class" =
+          kTag === 0 ? "lexical" : kTag === 1 ? "var" : "class";
+        const nameStart = r.length();
+        const nameEnd = r.length();
+        const refFile = r.str();
+        const refStart = r.length();
+        const refEnd = r.length();
+        const foldedFile = r.str();
+        const foldedStart = r.length();
+        const foldedEnd = r.length();
+        const settledFiles = readStrArray(r);
+        const lnCount = r.length();
+        const localNames: [string, string][] = [];
+        for (let j = 0; j < lnCount; j++) localNames.push([r.str(), r.str()]);
+        bindings.push({
+          moduleFile,
+          kind,
+          nameStart,
+          nameEnd,
+          refFile,
+          refStart,
+          refEnd,
+          foldedFile,
+          foldedStart,
+          foldedEnd,
+          settledFiles,
+          localNames,
+        });
+      }
+      cycleEarlyBindingsSnap = { exactCycleFiles, singleRoot, bindings };
+    }
+
+    let memberCallReceiversSnap: MemberCallReceiversSnapshot | null = null;
+    const mcrFlags = r.byte();
+    if ((mcrFlags & 1) !== 0) {
+      const names = readStrArray(r);
+      memberCallReceiversSnap = {
+        any: (mcrFlags & 2) !== 0,
+        all: (mcrFlags & 4) !== 0,
+        keyed: (mcrFlags & 8) !== 0,
+        names,
+      };
+    }
+
+    let classProtocolsSnap: ClassProtocolsSnapshot | null = null;
+    if (r.byte() !== 0) {
+      const readSymRef = (): ClassProtocolSymbolRef => {
+        const file = r.str();
+        const start = r.length();
+        const end = r.length();
+        const mode: "sym" | "typeSym" = r.byte() === 0 ? "sym" : "typeSym";
+        return { file, start, end, mode };
+      };
+      const readSymRefs = (): ClassProtocolSymbolRef[] => {
+        const n = r.length();
+        const out: ClassProtocolSymbolRef[] = [];
+        for (let i = 0; i < n; i++) out.push(readSymRef());
+        return out;
+      };
+      const readNodeRef = (): ClassProtocolNodeRef => ({
+        file: r.str(),
+        start: r.length(),
+        end: r.length(),
+      });
+      const implemented = readSymRefs();
+      const runtimeViews = readSymRefs();
+      const indexedViewSymbols = readSymRefs();
+      const errorInterfaces = readSymRefs();
+      const cpCount = r.length();
+      const closedProtocols: {
+        readonly symbol: ClassProtocolSymbolRef;
+        readonly classes: readonly ClassProtocolNodeRef[] | null;
+      }[] = [];
+      for (let i = 0; i < cpCount; i++) {
+        const symbol = readSymRef();
+        if (r.byte() === 0) {
+          closedProtocols.push({ symbol, classes: null });
+        } else {
+          const cn = r.length();
+          const classes: ClassProtocolNodeRef[] = [];
+          for (let j = 0; j < cn; j++) classes.push(readNodeRef());
+          closedProtocols.push({ symbol, classes });
+        }
+      }
+      const pmCount = r.length();
+      const methods: {
+        readonly name: string;
+        readonly classes: readonly ClassProtocolNodeRef[];
+      }[] = [];
+      for (let i = 0; i < pmCount; i++) {
+        const name = r.str();
+        const cn = r.length();
+        const classes: ClassProtocolNodeRef[] = [];
+        for (let j = 0; j < cn; j++) classes.push(readNodeRef());
+        methods.push({ name, classes });
+      }
+      classProtocolsSnap = {
+        implemented,
+        runtimeViews,
+        indexedViewSymbols,
+        errorInterfaces,
+        closedProtocols,
+        methods,
+      };
+    }
+
     const fileCount = r.length();
     const files: FrontFactsFileEntry[] = [];
     for (let i = 0; i < fileCount; i++) {
       const path = r.str();
       const textDigest = r.str();
       const surfaceDigest = r.str();
+      const classProtocolsDigest = r.str();
       const ownershipExposureDigest = r.str();
       const regexCaptureExportDigest = r.str();
       const outboundCrossFileDigest = r.str();
@@ -2782,8 +3275,10 @@ export function decodeFrontFacts(bytes: Uint8Array | null): FrontFactsSnapshot |
       const wpFlags = r.byte();
       let wholeProgramFacts: FrontFactsWholeProgramFile | null = null;
       if ((wpFlags & 1) !== 0) {
+        const wpFlags2 = r.byte();
         const builtinWrittenMemberKeys = readStrArray(r);
         const globalWriteNames = readStrArray(r);
+        const deletedPropNames = readStrArray(r);
         wholeProgramFacts = {
           builtinWrittenMemberKeys,
           globalWriteNames,
@@ -2793,25 +3288,56 @@ export function decodeFrontFacts(bytes: Uint8Array | null): FrontFactsSnapshot |
           patchesStdio: (wpFlags & 16) !== 0,
           consoleOptionsFact: (wpFlags & 32) !== 0,
           thenablesMayBeDefined: (wpFlags & 64) !== 0,
+          holdsConstructorValue: (wpFlags & 128) !== 0,
+          usesCompressionStreams: (wpFlags2 & 1) !== 0,
+          usesTypedWebStreams: (wpFlags2 & 2) !== 0,
+          deletedPropAny: (wpFlags2 & 4) !== 0,
+          deletedPropNames,
+          hasMockTrackerCall: (wpFlags2 & 8) !== 0,
+          hasReceiverReaderFn: (wpFlags2 & 16) !== 0,
+          hasNpmOrIslandImport: (wpFlags2 & 32) !== 0,
         };
       }
-      const collect = decodeFileCollect(r);
+      let moduleEarlyBindingsEntry: FrontFactsEarlyBinding[] | null = null;
+      if (r.byte() !== 0) {
+        const bCount = r.length();
+        moduleEarlyBindingsEntry = [];
+        for (let j = 0; j < bCount; j++) {
+          const kTag = r.byte();
+          const kind: "lexical" | "var" | "class" =
+            kTag === 0 ? "lexical" : kTag === 1 ? "var" : "class";
+          moduleEarlyBindingsEntry.push({
+            kind,
+            nameStart: r.length(),
+            nameEnd: r.length(),
+            refStart: r.length(),
+            refEnd: r.length(),
+            foldedStart: r.length(),
+            foldedEnd: r.length(),
+          });
+        }
+      }
+      const collectRaw = r.byte() === 0 ? null : r.blob();
       files.push({
         path,
         textDigest,
         surfaceDigest,
+        classProtocolsDigest,
         ownershipExposureDigest,
         regexCaptureExportDigest,
         outboundCrossFileDigest,
         ownPostScanDigest,
         wholeProgramFacts,
-        collect,
+        moduleEarlyBindings: moduleEarlyBindingsEntry,
+        collect: null,
+        ...(collectRaw !== null ? { collectRaw } : {}),
       });
     }
 
     return {
       preHeaderDigest,
       postHeaderDigest,
+      nodeIslandsKey,
       hasUnitRecords,
       internedUnions,
       internedShapes,
@@ -2830,6 +3356,10 @@ export function decodeFrontFacts(bytes: Uint8Array | null): FrontFactsSnapshot |
       ownedPrivateFieldFiles,
       hasAnyOwnedPrivateField,
       crossRiskPeers,
+      enumObjects,
+      cycleEarlyBindings: cycleEarlyBindingsSnap,
+      memberCallReceivers: memberCallReceiversSnap,
+      classProtocols: classProtocolsSnap,
       files,
     };
   } catch {
@@ -2837,17 +3367,551 @@ export function decodeFrontFacts(bytes: Uint8Array | null): FrontFactsSnapshot |
   }
 }
 
+/** Lazily decodes `entry.collect` from `entry.collectRaw` if not already decoded. */
+export function decodeEntryCollect(entry: FrontFactsFileEntry): FrontFactsFileCollect | null {
+  if (entry.collect !== null) return entry.collect;
+  if (entry.collectRaw !== undefined && entry.collectRaw !== null) {
+    return decodeFileCollectBytes(entry.collectRaw);
+  }
+  return null;
+}
+
+/** Bounded resident cache of `ClassProtocolsSnapshot` keyed by `postHeaderDigest`
+ * (plain scalar/string summaries only — zero AST/IR/Symbol/Type objects). */
+const RESIDENT_CLASS_PROTOCOLS_MAX = 4;
+const residentClassProtocols = new Map<string, ClassProtocolsSnapshot>();
+
+export function getResidentClassProtocolsSnapshot(
+  postHeaderDigest: string,
+): ClassProtocolsSnapshot | null {
+  return residentClassProtocols.get(postHeaderDigest) ?? null;
+}
+
+export function putResidentClassProtocolsSnapshot(
+  postHeaderDigest: string,
+  snap: ClassProtocolsSnapshot,
+): void {
+  if (postHeaderDigest === "") return;
+  if (
+    residentClassProtocols.size >= RESIDENT_CLASS_PROTOCOLS_MAX &&
+    !residentClassProtocols.has(postHeaderDigest)
+  ) {
+    const oldest = residentClassProtocols.keys().next();
+    if (!oldest.done) residentClassProtocols.delete(oldest.value);
+  }
+  residentClassProtocols.set(postHeaderDigest, snap);
+}
+
+/** Attempts to seed `lowerer.facts.classProtocols()` from `prevSnapshot` (or
+ * resident cache) when `dirtyParts` cannot affect `ClassProtocols`. Fail-closed:
+ * returns false if any dirty file changed non-primitive class-protocol sites or
+ * if any span/symbol fails to resolve. */
+export function trySeedCachedClassProtocols(
+  lowerer: Lowerer,
+  postHeaderDigest: string,
+  prevSnapshot: FrontFactsSnapshot | null,
+  prevByPath: ReadonlyMap<string, FrontFactsFileEntry>,
+  dirtyParts: readonly FileParts[],
+): boolean {
+  const snap =
+    getResidentClassProtocolsSnapshot(postHeaderDigest) ?? prevSnapshot?.classProtocols ?? null;
+  if (snap === null) return false;
+  for (let i = 0; i < dirtyParts.length; i++) {
+    const fp = dirtyParts[i]!;
+    const prevEntry = prevByPath.get(fp.sf.fileName);
+    if (prevEntry === undefined) return false;
+    const nowDigest = fileClassProtocolsDigest(fp.sf);
+    if (
+      nowDigest !== prevEntry.classProtocolsDigest &&
+      !dirtyFileSafeForClassProtocolsSnapshot(fp.sf, lowerer.checker)
+    ) {
+      return false;
+    }
+  }
+  return lowerer.facts.seedClassProtocols(snap);
+}
+
+/** Captures the program's non-const enum declarations and used enum objects
+ * for `front-facts-v5` persistence. */
+export function captureEnumObjectsSnapshot(
+  lowerer: Lowerer,
+  parts: readonly FileParts[],
+): FrontFactsEnumObjectsSnapshot {
+  const names = new Set<string>();
+  for (let i = 0; i < parts.length; i++) {
+    const fp = parts[i]!;
+    for (let j = 0; j < fp.topStmts.length; j++) {
+      const stmt = fp.topStmts[j]!;
+      if (!ts.isEnumDeclaration(stmt)) continue;
+      if (
+        stmt.modifiers?.nodes.some(
+          (m) => m.kind === ts.SyntaxKind.ConstKeyword || m.kind === ts.SyntaxKind.DeclareKeyword,
+        )
+      ) {
+        continue;
+      }
+      names.add(stmt.name.text);
+    }
+  }
+  const used: FrontFactsEnumObjectEntry[] = [];
+  for (const info of lowerer.enumObjects.values()) {
+    const sf = ts.getSourceFileOfNode(info.first);
+    used.push({
+      file: sf.fileName,
+      firstStart: info.first.getStart(sf),
+      firstEnd: info.first.getEnd(),
+      lastStart: info.last.getStart(sf),
+      lastEnd: info.last.getEnd(),
+      name: info.name,
+      entries: info.entries.map((e) => ({ key: e.key, value: e.value })),
+    });
+  }
+  return { allNonConstEnumNames: [...names].sort(), used };
+}
+
+/** Replays `lowerer.enumObjects` / `lowerer.enumObjectDecls` from `front-facts-v5`
+ * when dirty files neither declare a non-const enum nor mention any declared
+ * non-const enum name. Returns true if replayed (caller skips `collectEnumObjects`). */
+export function replayCachedEnumObjects(
+  lowerer: Lowerer,
+  parts: readonly FileParts[],
+  prev: FrontFactsEnumObjectsSnapshot | null,
+  dirtyParts: readonly FileParts[],
+): boolean {
+  if (prev === null) return false;
+  for (let i = 0; i < dirtyParts.length; i++) {
+    const fp = dirtyParts[i]!;
+    for (let j = 0; j < fp.topStmts.length; j++) {
+      const stmt = fp.topStmts[j]!;
+      if (
+        ts.isEnumDeclaration(stmt) &&
+        !stmt.modifiers?.nodes.some(
+          (m) => m.kind === ts.SyntaxKind.ConstKeyword || m.kind === ts.SyntaxKind.DeclareKeyword,
+        )
+      ) {
+        return false;
+      }
+    }
+    for (let ni = 0; ni < prev.allNonConstEnumNames.length; ni++) {
+      if (ts.sourceTextIncludes(fp.sf, prev.allNonConstEnumNames[ni]!)) return false;
+    }
+  }
+  if (prev.used.length === 0) return true;
+  const sfByPath = new Map<string, ts.SourceFile>();
+  for (let i = 0; i < parts.length; i++) sfByPath.set(parts[i]!.sf.fileName, parts[i]!.sf);
+  const declNodes: {
+    readonly entry: FrontFactsEnumObjectEntry;
+    readonly first: ts.EnumDeclaration;
+    readonly last: ts.EnumDeclaration;
+  }[] = [];
+  const nameNodes: ts.Node[] = [];
+  for (let i = 0; i < prev.used.length; i++) {
+    const entry = prev.used[i]!;
+    const sf = sfByPath.get(entry.file);
+    if (sf === undefined) return false;
+    const first = ts.nodeAtSpan(sf, entry.firstStart, entry.firstEnd);
+    const last = ts.nodeAtSpan(sf, entry.lastStart, entry.lastEnd);
+    if (
+      first === undefined ||
+      last === undefined ||
+      !ts.isEnumDeclaration(first) ||
+      !ts.isEnumDeclaration(last)
+    ) {
+      return false;
+    }
+    declNodes.push({ entry, first, last });
+    nameNodes.push(first.name);
+  }
+  if (nameNodes.length > 0) lowerer.checker.prefetchSymbolNodesExact(nameNodes);
+  for (let i = 0; i < declNodes.length; i++) {
+    const item = declNodes[i]!;
+    const sym = lowerer.checker.getSymbolAtLocation(item.first.name);
+    if (sym === undefined) return false;
+    const info: EnumObject = {
+      name: item.entry.name,
+      entries: item.entry.entries.map((e) => ({ key: e.key, value: e.value })),
+      first: item.first,
+      last: item.last,
+    };
+    lowerer.enumObjects.set(sym, info);
+    lowerer.enumObjectDecls.set(info.first, info);
+    lowerer.enumObjectDecls.set(info.last, info);
+  }
+  return true;
+}
+
+function serializeModuleEarlyBinding(b: CycleEarlyBinding): FrontFactsEarlyBinding {
+  const sf = b.module;
+  return {
+    kind: b.kind,
+    nameStart: b.name.getStart(sf),
+    nameEnd: b.name.getEnd(),
+    refStart: b.reference.getStart(sf),
+    refEnd: b.reference.getEnd(),
+    foldedStart: b.folded !== undefined ? b.folded.getStart(sf) : 0,
+    foldedEnd: b.folded !== undefined ? b.folded.getEnd() : 0,
+  };
+}
+
+/** Replays `moduleEarlyBindings` for unchanged files and `cycleEarlyBindings`
+ * when no exact cycle member is dirty, seeding `program.analysis` memos BEFORE
+ * `markCycleEarlyBindings` runs. Returns the updated per-file and cycle
+ * snapshots for persistence. */
+export function replayAndSeedEarlyBindings(
+  lowerer: Lowerer,
+  parts: readonly FileParts[],
+  prevByPath: ReadonlyMap<string, FrontFactsFileEntry> | null,
+  prevCycle: FrontFactsCycleEarlySnapshot | null,
+  dirtyFileSet: ReadonlySet<string> | null,
+): {
+  readonly moduleEarlyByPath: Map<string, readonly FrontFactsEarlyBinding[]>;
+  readonly cycleSnapshot: FrontFactsCycleEarlySnapshot | null;
+} {
+  const program = lowerer.program;
+  const order = lowerer.moduleOrder;
+  const exact = program.analysis.exactCycleMembers;
+  const sfByPath = new Map<string, ts.SourceFile>();
+  for (let i = 0; i < order.length; i++) sfByPath.set(order[i]!.fileName, order[i]!);
+
+  // 1. Reconstruct/compute moduleEarlyBindings per file (100% per-file pure!)
+  const moduleEarlyByPath = new Map<string, readonly FrontFactsEarlyBinding[]>();
+  const allModuleBindings: CycleEarlyBinding[] = [];
+  const pendingDecode: {
+    readonly sf: ts.SourceFile;
+    readonly items: readonly FrontFactsEarlyBinding[];
+    readonly nodes: {
+      readonly b: FrontFactsEarlyBinding;
+      readonly nameNode: ts.Identifier;
+      readonly refNode: ts.Identifier;
+      readonly foldedNode: ts.Identifier | undefined;
+    }[];
+  }[] = [];
+  const symNodesToPrefetch: ts.Node[] = [];
+
+  for (let i = 0; i < order.length; i++) {
+    const sf = order[i]!;
+    if (sf.isDeclarationFile || exact.has(sf)) continue;
+    const prevEntry =
+      prevByPath !== null && (dirtyFileSet === null || !dirtyFileSet.has(sf.fileName))
+        ? prevByPath.get(sf.fileName)
+        : undefined;
+    const cachedList = prevEntry?.moduleEarlyBindings ?? null;
+    if (cachedList !== null) {
+      let ok = true;
+      const nodes: {
+        readonly b: FrontFactsEarlyBinding;
+        readonly nameNode: ts.Identifier;
+        readonly refNode: ts.Identifier;
+        readonly foldedNode: ts.Identifier | undefined;
+      }[] = [];
+      for (let j = 0; j < cachedList.length; j++) {
+        const item = cachedList[j]!;
+        const nameNode = ts.nodeAtSpan(sf, item.nameStart, item.nameEnd);
+        const refNode = ts.nodeAtSpan(sf, item.refStart, item.refEnd);
+        const foldedNode =
+          item.foldedEnd > item.foldedStart
+            ? ts.nodeAtSpan(sf, item.foldedStart, item.foldedEnd)
+            : undefined;
+        if (
+          nameNode === undefined ||
+          !ts.isIdentifier(nameNode) ||
+          refNode === undefined ||
+          !ts.isIdentifier(refNode) ||
+          (item.foldedEnd > item.foldedStart &&
+            (foldedNode === undefined || !ts.isIdentifier(foldedNode)))
+        ) {
+          ok = false;
+          break;
+        }
+        nodes.push({
+          b: item,
+          nameNode,
+          refNode,
+          foldedNode:
+            foldedNode !== undefined && ts.isIdentifier(foldedNode) ? foldedNode : undefined,
+        });
+        symNodesToPrefetch.push(nameNode);
+      }
+      if (ok) {
+        moduleEarlyByPath.set(sf.fileName, cachedList);
+        if (nodes.length > 0) pendingDecode.push({ sf, items: cachedList, nodes });
+        continue;
+      }
+    }
+    const fresh = moduleEarlyBindingsOfFile(program, sf, order);
+    const serialized: FrontFactsEarlyBinding[] = [];
+    for (let j = 0; j < fresh.length; j++) {
+      const fb = fresh[j]!;
+      allModuleBindings.push(fb);
+      serialized.push(serializeModuleEarlyBinding(fb));
+    }
+    moduleEarlyByPath.set(sf.fileName, serialized);
+  }
+
+  if (symNodesToPrefetch.length > 0) {
+    lowerer.checker.prefetchSymbolNodesExact(symNodesToPrefetch);
+  }
+  const settledCache = new Map<ts.SourceFile, ReadonlySet<ts.SourceFile>>();
+  const settledFor = (sf: ts.SourceFile): ReadonlySet<ts.SourceFile> => {
+    let s = settledCache.get(sf);
+    if (s === undefined) {
+      s = new Set(order.filter((m) => m !== sf));
+      settledCache.set(sf, s);
+    }
+    return s;
+  };
+  for (let i = 0; i < pendingDecode.length; i++) {
+    const p = pendingDecode[i]!;
+    let ok = true;
+    const decoded: CycleEarlyBinding[] = [];
+    for (let j = 0; j < p.nodes.length; j++) {
+      const n = p.nodes[j]!;
+      const sym = lowerer.checker.getSymbolAtLocation(n.nameNode);
+      if (sym === undefined) {
+        ok = false;
+        break;
+      }
+      decoded.push({
+        symbol: sym,
+        name: n.nameNode,
+        kind: n.b.kind,
+        module: p.sf,
+        reference: n.refNode,
+        ...(n.foldedNode !== undefined ? { folded: n.foldedNode } : {}),
+        settled: settledFor(p.sf),
+      });
+    }
+    if (ok) {
+      for (let j = 0; j < decoded.length; j++) allModuleBindings.push(decoded[j]!);
+    } else {
+      const fresh = moduleEarlyBindingsOfFile(program, p.sf, order);
+      const serialized: FrontFactsEarlyBinding[] = [];
+      for (let j = 0; j < fresh.length; j++) {
+        const fb = fresh[j]!;
+        allModuleBindings.push(fb);
+        serialized.push(serializeModuleEarlyBinding(fb));
+      }
+      moduleEarlyByPath.set(p.sf.fileName, serialized);
+    }
+  }
+  seedModuleEarlyBindings(program, order, allModuleBindings);
+
+  // 2. Replay/capture cycleEarlyBindings when no exactCycleMember is dirty
+  const singleRoot = lowerer.forkTargets.length === 0 && lowerer.workerTargets.length === 0;
+  const exactPaths = [...exact].map((sf) => sf.fileName).sort();
+  let cycleSnapshot: FrontFactsCycleEarlySnapshot | null = null;
+  if (exactPaths.length === 0) {
+    cycleSnapshot = { exactCycleFiles: [], singleRoot, bindings: [] };
+  } else {
+    let canReplayCycle =
+      prevCycle !== null &&
+      prevCycle.singleRoot === singleRoot &&
+      prevCycle.exactCycleFiles.length === exactPaths.length;
+    if (canReplayCycle && prevCycle !== null) {
+      for (let i = 0; i < exactPaths.length; i++) {
+        if (prevCycle.exactCycleFiles[i] !== exactPaths[i]) {
+          canReplayCycle = false;
+          break;
+        }
+        if (dirtyFileSet !== null && dirtyFileSet.has(exactPaths[i]!)) {
+          canReplayCycle = false;
+          break;
+        }
+      }
+    }
+    let replayedCycle = false;
+    if (canReplayCycle && prevCycle !== null) {
+      const cNameNodes: ts.Node[] = [];
+      const resolvedEntries: {
+        readonly b: FrontFactsCycleEarlyEntry;
+        readonly modSf: ts.SourceFile;
+        readonly nameNode: ts.Identifier;
+        readonly refNode: ts.Identifier;
+        readonly foldedNode: ts.Identifier | undefined;
+        readonly settled: Set<ts.SourceFile>;
+      }[] = [];
+      let ok = true;
+      for (let i = 0; i < prevCycle.bindings.length; i++) {
+        const b = prevCycle.bindings[i]!;
+        const modSf = sfByPath.get(b.moduleFile);
+        const refSf = sfByPath.get(b.refFile);
+        if (modSf === undefined || refSf === undefined) {
+          ok = false;
+          break;
+        }
+        const nameNode = ts.nodeAtSpan(modSf, b.nameStart, b.nameEnd);
+        const refNode = ts.nodeAtSpan(refSf, b.refStart, b.refEnd);
+        let foldedNode: ts.Identifier | undefined;
+        if (b.foldedFile !== "") {
+          const fSf = sfByPath.get(b.foldedFile);
+          const fn = fSf !== undefined ? ts.nodeAtSpan(fSf, b.foldedStart, b.foldedEnd) : undefined;
+          if (fn === undefined || !ts.isIdentifier(fn)) {
+            ok = false;
+            break;
+          }
+          foldedNode = fn;
+        }
+        if (
+          nameNode === undefined ||
+          !ts.isIdentifier(nameNode) ||
+          refNode === undefined ||
+          !ts.isIdentifier(refNode)
+        ) {
+          ok = false;
+          break;
+        }
+        const settled = new Set<ts.SourceFile>();
+        for (let si = 0; si < b.settledFiles.length; si++) {
+          const sSf = sfByPath.get(b.settledFiles[si]!);
+          if (sSf === undefined) {
+            ok = false;
+            break;
+          }
+          settled.add(sSf);
+        }
+        if (!ok) break;
+        resolvedEntries.push({ b, modSf, nameNode, refNode, foldedNode, settled });
+        cNameNodes.push(nameNode);
+      }
+      if (ok) {
+        if (cNameNodes.length > 0) lowerer.checker.prefetchSymbolNodesExact(cNameNodes);
+        const decoded: CycleEarlyBinding[] = [];
+        for (let i = 0; i < resolvedEntries.length; i++) {
+          const r = resolvedEntries[i]!;
+          const sym = lowerer.checker.getSymbolAtLocation(r.nameNode);
+          if (sym === undefined) {
+            ok = false;
+            break;
+          }
+          const localNames =
+            r.b.localNames.length > 0 ? new Map<string, string>(r.b.localNames) : undefined;
+          decoded.push({
+            symbol: sym,
+            name: r.nameNode,
+            kind: r.b.kind,
+            module: r.modSf,
+            reference: r.refNode,
+            ...(r.foldedNode !== undefined ? { folded: r.foldedNode } : {}),
+            settled: r.settled,
+            ...(localNames !== undefined ? { localNames } : {}),
+          });
+        }
+        if (ok) {
+          seedCycleEarlyBindings(program, lowerer.entry, order, singleRoot, decoded);
+          cycleSnapshot = prevCycle;
+          replayedCycle = true;
+        }
+      }
+    }
+    if (!replayedCycle) {
+      const fresh = cycleEarlyBindings(program, lowerer.entry, order, singleRoot);
+      const serialized: FrontFactsCycleEarlyEntry[] = [];
+      for (let i = 0; i < fresh.length; i++) {
+        const b = fresh[i]!;
+        const refSf = ts.getSourceFileOfNode(b.reference);
+        const foldedSf = b.folded !== undefined ? ts.getSourceFileOfNode(b.folded) : null;
+        const localNames: [string, string][] = [];
+        if (b.localNames !== undefined) {
+          for (const [k, v] of b.localNames) localNames.push([k, v]);
+        }
+        serialized.push({
+          moduleFile: b.module.fileName,
+          kind: b.kind,
+          nameStart: b.name.getStart(b.module),
+          nameEnd: b.name.getEnd(),
+          refFile: refSf.fileName,
+          refStart: b.reference.getStart(refSf),
+          refEnd: b.reference.getEnd(),
+          foldedFile: foldedSf !== null ? foldedSf.fileName : "",
+          foldedStart:
+            foldedSf !== null && b.folded !== undefined ? b.folded.getStart(foldedSf) : 0,
+          foldedEnd: foldedSf !== null && b.folded !== undefined ? b.folded.getEnd() : 0,
+          settledFiles: [...b.settled].map((s) => s.fileName),
+          localNames,
+        });
+      }
+      cycleSnapshot = { exactCycleFiles: exactPaths, singleRoot, bindings: serialized };
+    }
+  }
+
+  return { moduleEarlyByPath, cycleSnapshot };
+}
+
+/** Captures per-file `moduleEarlyBindings` and `cycleEarlyBindings` after a
+ * full cold/fallback `collectProgram` pass (zero extra work: reads the already-
+ * computed `program.analysis` memos!). */
+export function captureEarlyBindingsFromMemo(
+  lowerer: Lowerer,
+  parts: readonly FileParts[],
+): {
+  readonly moduleEarlyByPath: Map<string, readonly FrontFactsEarlyBinding[]>;
+  readonly cycleSnapshot: FrontFactsCycleEarlySnapshot;
+} {
+  const program = lowerer.program;
+  const order = lowerer.moduleOrder;
+  const exact = program.analysis.exactCycleMembers;
+  const moduleEarlyByPath = new Map<string, FrontFactsEarlyBinding[]>();
+  for (let i = 0; i < parts.length; i++) {
+    const sf = parts[i]!.sf;
+    if (!sf.isDeclarationFile && !exact.has(sf)) moduleEarlyByPath.set(sf.fileName, []);
+  }
+  const modBindings = moduleEarlyBindings(program, order);
+  for (let i = 0; i < modBindings.length; i++) {
+    const b = modBindings[i]!;
+    let list = moduleEarlyByPath.get(b.module.fileName);
+    if (list === undefined) {
+      list = [];
+      moduleEarlyByPath.set(b.module.fileName, list);
+    }
+    list.push(serializeModuleEarlyBinding(b));
+  }
+  const singleRoot = lowerer.forkTargets.length === 0 && lowerer.workerTargets.length === 0;
+  const exactPaths = [...exact].map((sf) => sf.fileName).sort();
+  const cycBindings = cycleEarlyBindings(program, lowerer.entry, order, singleRoot);
+  const serializedCycle: FrontFactsCycleEarlyEntry[] = [];
+  for (let i = 0; i < cycBindings.length; i++) {
+    const b = cycBindings[i]!;
+    const refSf = ts.getSourceFileOfNode(b.reference);
+    const foldedSf = b.folded !== undefined ? ts.getSourceFileOfNode(b.folded) : null;
+    const localNames: [string, string][] = [];
+    if (b.localNames !== undefined) {
+      for (const [k, v] of b.localNames) localNames.push([k, v]);
+    }
+    serializedCycle.push({
+      moduleFile: b.module.fileName,
+      kind: b.kind,
+      nameStart: b.name.getStart(b.module),
+      nameEnd: b.name.getEnd(),
+      refFile: refSf.fileName,
+      refStart: b.reference.getStart(refSf),
+      refEnd: b.reference.getEnd(),
+      foldedFile: foldedSf !== null ? foldedSf.fileName : "",
+      foldedStart: foldedSf !== null && b.folded !== undefined ? b.folded.getStart(foldedSf) : 0,
+      foldedEnd: foldedSf !== null && b.folded !== undefined ? b.folded.getEnd() : 0,
+      settledFiles: [...b.settled].map((s) => s.fileName),
+      localNames,
+    });
+  }
+  return {
+    moduleEarlyByPath,
+    cycleSnapshot: { exactCycleFiles: exactPaths, singleRoot, bindings: serializedCycle },
+  };
+}
+
 /** Scans union-additive whole-program facts for a single source file. */
 export function scanFileWholeProgramFacts(
   lowerer: Lowerer,
   sf: ts.SourceFile,
   globalType: ts.Type | undefined,
+  hasNpmOrIslandImport = false,
 ): FrontFactsWholeProgramFile {
   const builtinWrittenMemberKeys = fileBuiltinWrittenMemberKeys(lowerer, sf);
   const gw =
     globalType !== undefined
       ? scanFileGlobalObjectWrites(lowerer, sf, globalType)
       : { names: [], computed: false, unknownNames: false };
+  const deleted = fileDeletedPropertyNames(sf);
+  const mcr = fileMemberCallReceiverSignal(lowerer, sf);
   return {
     builtinWrittenMemberKeys,
     globalWriteNames: gw.names,
@@ -2857,18 +3921,28 @@ export function scanFileWholeProgramFacts(
     patchesStdio: filePatchesStdio(lowerer, sf),
     consoleOptionsFact: fileConstructsOptionConsole(lowerer, sf),
     thenablesMayBeDefined: fileMayDefineThenables(sf),
+    holdsConstructorValue: fileHoldsConstructorValue(lowerer, sf),
+    usesCompressionStreams: fileUsesCompressionStreams(lowerer, sf),
+    usesTypedWebStreams: fileUsesTypedWebStreams(lowerer, sf),
+    deletedPropAny: deleted.any,
+    deletedPropNames: deleted.names,
+    hasMockTrackerCall: mcr.mockCreated,
+    hasReceiverReaderFn: mcr.hasReader,
+    hasNpmOrIslandImport,
   };
 }
 
 /** Merges cached per-file whole-program facts for unchanged files with fresh
  * per-file scans for `dirtyFileSet` (or all files when `prevFiles` is null),
- * and populates the 6 whole-program memo fields on `lowerer` so `root-wave`
+ * and populates the whole-program memo fields on `lowerer` so `root-wave`
  * performs zero redundant whole-program AST walks. */
 export function applyCachedWholeProgramFacts(
   lowerer: Lowerer,
   parts: readonly FileParts[],
   prevFiles: readonly FrontFactsFileEntry[] | null,
   dirtyFileSet: ReadonlySet<string> | null,
+  npmImportedFiles: ReadonlySet<string> | null = null,
+  prevMemberCallReceivers: MemberCallReceiversSnapshot | null = null,
 ): Map<string, FrontFactsWholeProgramFile> {
   const prevByPath = new Map<string, FrontFactsWholeProgramFile>();
   if (prevFiles !== null) {
@@ -2887,13 +3961,29 @@ export function applyCachedWholeProgramFacts(
   let patchesStdio = false;
   let consoleOptionsFact = false;
   let thenablesMayBeDefined = false;
+  let usesCompressionStreams = false;
+  let usesTypedWebStreams = false;
+  let deletedPropAny = false;
+  const deletedPropNames = new Set<string>();
+  let anyMockTrackerCall = false;
+  let anyReceiverReaderFn = false;
+  let dirtyHasReceiverSignal = false;
 
   const partFiles = new Set<ts.SourceFile>();
-  const merge = (wp: FrontFactsWholeProgramFile, includeModuleOnly: boolean): void => {
+  const merge = (
+    wp: FrontFactsWholeProgramFile,
+    includeModuleOnly: boolean,
+    isDirty: boolean,
+  ): void => {
     if (includeModuleOnly) {
       for (let j = 0; j < wp.builtinWrittenMemberKeys.length; j++)
         builtinWritten.add(wp.builtinWrittenMemberKeys[j]!);
       if (wp.consoleOptionsFact) consoleOptionsFact = true;
+      if (wp.deletedPropAny) deletedPropAny = true;
+      else {
+        for (let j = 0; j < wp.deletedPropNames.length; j++)
+          deletedPropNames.add(wp.deletedPropNames[j]!);
+      }
     }
     for (let j = 0; j < wp.globalWriteNames.length; j++)
       globalWriteNames.add(wp.globalWriteNames[j]!);
@@ -2902,25 +3992,37 @@ export function applyCachedWholeProgramFacts(
     if (wp.readsExitCode) readsExitCode = true;
     if (wp.patchesStdio) patchesStdio = true;
     if (wp.thenablesMayBeDefined) thenablesMayBeDefined = true;
+    if (wp.usesCompressionStreams) usesCompressionStreams = true;
+    if (wp.usesTypedWebStreams) usesTypedWebStreams = true;
+    if (wp.hasMockTrackerCall) {
+      anyMockTrackerCall = true;
+      if (isDirty) dirtyHasReceiverSignal = true;
+    }
+    if (wp.hasReceiverReaderFn) {
+      anyReceiverReaderFn = true;
+      if (isDirty) dirtyHasReceiverSignal = true;
+    }
   };
 
   for (let i = 0; i < parts.length; i++) {
     const sf = parts[i]!.sf;
     partFiles.add(sf);
-    const cached =
-      dirtyFileSet !== null && !dirtyFileSet.has(sf.fileName)
-        ? prevByPath.get(sf.fileName)
-        : undefined;
-    const wp = cached ?? scanFileWholeProgramFacts(lowerer, sf, globalType);
+    const isDirty = dirtyFileSet !== null && dirtyFileSet.has(sf.fileName);
+    const cached = !isDirty && dirtyFileSet !== null ? prevByPath.get(sf.fileName) : undefined;
+    const hasNpm =
+      npmImportedFiles !== null
+        ? npmImportedFiles.has(sf.fileName)
+        : (cached?.hasNpmOrIslandImport ?? false);
+    const wp = cached ?? scanFileWholeProgramFacts(lowerer, sf, globalType, hasNpm);
     byPath.set(sf.fileName, wp);
-    merge(wp, true);
+    merge(wp, true, isDirty);
   }
   // Include any implementation source files outside `parts` (e.g. unimported
-  // program files) for the 4 scans that walk `getImplementationSourceFiles()`.
+  // program files) for the scans that walk `getImplementationSourceFiles()`.
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
     if (sf.isDeclarationFile || partFiles.has(sf)) continue;
-    const wp = scanFileWholeProgramFacts(lowerer, sf, globalType);
-    merge(wp, false);
+    const wp = scanFileWholeProgramFacts(lowerer, sf, globalType, false);
+    merge(wp, false, true);
   }
 
   lowerer.builtinWrittenMemberKeys = builtinWritten;
@@ -2928,6 +4030,20 @@ export function applyCachedWholeProgramFacts(
   lowerer.patchesStdio = patchesStdio;
   lowerer.consoleOptionsFact = consoleOptionsFact;
   lowerer.thenablesMayBeDefined = thenablesMayBeDefined;
+  lowerer.compressionStreams = usesCompressionStreams;
+  lowerer.typedWebStreams = usesTypedWebStreams;
+  lowerer.setDeletedPropertyNames(deletedPropAny ? null : deletedPropNames);
+  if (anyMockTrackerCall) {
+    seedMemberCallReceivers(lowerer, { any: true, all: true, names: [], keyed: true });
+  } else if (!anyReceiverReaderFn) {
+    seedMemberCallReceivers(lowerer, { any: false, all: false, names: [], keyed: false });
+  } else if (
+    prevMemberCallReceivers !== null &&
+    ((dirtyFileSet !== null && dirtyFileSet.size === 0) ||
+      (!dirtyHasReceiverSignal && prevMemberCallReceivers.all))
+  ) {
+    seedMemberCallReceivers(lowerer, prevMemberCallReceivers);
+  }
   if (globalType !== undefined) {
     lowerer.globalObjectWrites = {
       names: globalWriteNames,

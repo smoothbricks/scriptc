@@ -452,6 +452,15 @@ export class CheckerFacade {
     this.prefetchSymbolNodes(collectNodes([sf]), false, false);
   }
 
+  /** Marks `files` as managed by incremental/explicit prefetching so isolated
+   * queries do not trigger accidental whole-file prefetches, without issuing
+   * any `getTypeAtLocations` or `getSymbolsAtLocations` RPCs. */
+  markFilesManaged(files: readonly SourceFile[]): void {
+    this.ensureActive();
+    if (files.length === 0) return;
+    this.markManaged(files);
+  }
+
   /** Batches the declaration headers of many files as ONE logical wave.
    * Declaration names, parameter lists, heritage clauses, and signatures
    * are included; function/method/constructor bodies, variable/property

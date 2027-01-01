@@ -143,49 +143,59 @@ function sourceIsByteStream(lowerer: Lowerer, arg: ts.Expression | undefined): b
  * ReadableStream, WritableStream and TransformStream values with the web
  * stream classes, as JavaScript does; a program that uses only getReader(),
  * cancel() and the identity transform keeps the native streams. */
+/** Per-file check for `programUsesTypedWebStreams` (used by both the full
+ * scan and `front-facts-v5` incremental whole-program caching). */
+export function fileUsesTypedWebStreams(lowerer: Lowerer, file: ts.SourceFile): boolean {
+  if (isJsSourceFile(file)) return false;
+  let found = false;
+  ts.walkPreorder(file, (node) => {
+    const member = staticMemberName(node);
+    if (member !== null && WEB_VIEW_CALLS.has(member) && isReadableStreamMember(lowerer, node))
+      found = true;
+    else if (
+      member === "getReader" &&
+      ts.isCallExpression(node) &&
+      node.arguments.nodes.length > 0 &&
+      isReadableStreamMember(lowerer, node.expression)
+    )
+      found = true;
+    else if (ts.isNewExpression(node)) {
+      const name = stdlibGlobalNameOf(lowerer, withoutParentheses(node.expression));
+      if (
+        name === "WritableStream" ||
+        name === "WritableStreamDefaultWriter" ||
+        name === "WritableStreamDefaultController" ||
+        name === "TransformStreamDefaultController" ||
+        name === "CountQueuingStrategy" ||
+        name === "ByteLengthQueuingStrategy" ||
+        name === "TextEncoderStream" ||
+        name === "TextDecoderStream" ||
+        name === "CompressionStream" ||
+        name === "DecompressionStream" ||
+        name === "ReadableStreamDefaultReader" ||
+        name === "ReadableStreamBYOBReader" ||
+        name === "ReadableByteStreamController" ||
+        name === "ReadableStreamBYOBRequest" ||
+        (name === "TransformStream" && (node.arguments?.nodes.length ?? 0) > 0) ||
+        (name === "ReadableStream" &&
+          ((node.arguments?.nodes.length ?? 0) > 1 ||
+            sourceIsByteStream(lowerer, node.arguments?.nodes[0])))
+      )
+        found = true;
+    }
+    return found ? "stop" : undefined;
+  });
+  return found;
+}
+
 export function programUsesTypedWebStreams(lowerer: Lowerer): boolean {
   if (lowerer.typedWebStreams !== undefined) return lowerer.typedWebStreams;
   let found = false;
   for (const file of lowerer.program.getImplementationSourceFiles()) {
-    if (isJsSourceFile(file)) continue;
-    ts.walkPreorder(file, (node) => {
-      const member = staticMemberName(node);
-      if (member !== null && WEB_VIEW_CALLS.has(member) && isReadableStreamMember(lowerer, node))
-        found = true;
-      else if (
-        member === "getReader" &&
-        ts.isCallExpression(node) &&
-        node.arguments.nodes.length > 0 &&
-        isReadableStreamMember(lowerer, node.expression)
-      )
-        found = true;
-      else if (ts.isNewExpression(node)) {
-        const name = stdlibGlobalNameOf(lowerer, withoutParentheses(node.expression));
-        if (
-          name === "WritableStream" ||
-          name === "WritableStreamDefaultWriter" ||
-          name === "WritableStreamDefaultController" ||
-          name === "TransformStreamDefaultController" ||
-          name === "CountQueuingStrategy" ||
-          name === "ByteLengthQueuingStrategy" ||
-          name === "TextEncoderStream" ||
-          name === "TextDecoderStream" ||
-          name === "CompressionStream" ||
-          name === "DecompressionStream" ||
-          name === "ReadableStreamDefaultReader" ||
-          name === "ReadableStreamBYOBReader" ||
-          name === "ReadableByteStreamController" ||
-          name === "ReadableStreamBYOBRequest" ||
-          (name === "TransformStream" && (node.arguments?.nodes.length ?? 0) > 0) ||
-          (name === "ReadableStream" &&
-            ((node.arguments?.nodes.length ?? 0) > 1 ||
-              sourceIsByteStream(lowerer, node.arguments?.nodes[0])))
-        )
-          found = true;
-      }
-      return found ? "stop" : undefined;
-    });
-    if (found) break;
+    if (fileUsesTypedWebStreams(lowerer, file)) {
+      found = true;
+      break;
+    }
   }
   lowerer.typedWebStreams = found;
   return found;
@@ -537,6 +547,30 @@ function programUsesWebStreamOnlyMembers(lowerer: Lowerer, functions: IrFunction
  * constructor and brand test run in the unit that owns the zlib engine, and
  * a program that uses them links it (zlib.compressionStream turns the zlib
  * feature on, which links scr_zlib.c and its archive). */
+/** Per-file check for `programUsesCompressionStreams` (used by `front-facts-v5`). */
+export function fileUsesCompressionStreams(lowerer: Lowerer, file: ts.SourceFile): boolean {
+  if (
+    !ts.sourceTextIncludes(file, "CompressionStream") &&
+    !ts.sourceTextIncludes(file, "DecompressionStream")
+  ) {
+    return false;
+  }
+  const identifiers: ts.Node[] = [];
+  ts.walkPreorder(file, (node) => {
+    if (ts.isIdentifier(node)) identifiers.push(node);
+    return undefined;
+  });
+  lowerer.checker.prefetchSymbolsAtExact(identifiers);
+  let found = false;
+  ts.walkPreorder(file, (node) => {
+    if (!ts.isIdentifier(node)) return undefined;
+    const name = stdlibGlobalNameOf(lowerer, node);
+    if (name === "CompressionStream" || name === "DecompressionStream") found = true;
+    return found ? "stop" : undefined;
+  });
+  return found;
+}
+
 export function programUsesCompressionStreams(lowerer: Lowerer): boolean {
   const cached = lowerer.compressionStreams;
   if (cached !== undefined) return cached;

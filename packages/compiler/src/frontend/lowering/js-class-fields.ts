@@ -26,36 +26,55 @@ function freshLiteralArgument(callee: ts.PropertyAccessExpression): boolean {
   );
 }
 
+/** Per-file `delete` property-name scan (pure AST, zero checker RPCs),
+ * shared by `deletedPropertyNames` and `front-facts-v5`. */
+export function fileDeletedPropertyNames(
+  file: ts.SourceFile,
+): { readonly any: boolean; readonly names: readonly string[] } {
+  if (
+    !ts.sourceTextIncludes(file, "delete") &&
+    !ts.sourceTextIncludes(file, "deleteProperty")
+  ) {
+    return { any: false, names: [] };
+  }
+  const names = new Set<string>();
+  let any = false;
+  ts.walkPreorder(file, (node) => {
+    if (any) return "stop";
+    if (
+      ts.isPropertyAccessExpression(node) &&
+      PROPERTY_REFLECTION.has(node.name.text) &&
+      !freshLiteralArgument(node)
+    ) {
+      any = true;
+      return "stop";
+    }
+    if (!ts.isDeleteExpression(node)) return undefined;
+    let target = node.expression;
+    while (ts.isParenthesizedExpression(target)) target = target.expression;
+    if (ts.isPropertyAccessExpression(target)) names.add(target.name.text);
+    else if (
+      ts.isElementAccessExpression(target) &&
+      (ts.isStringLiteralLike(target.argumentExpression) ||
+        ts.isNumericLiteral(target.argumentExpression))
+    )
+      names.add(target.argumentExpression.text);
+    else any = true;
+    return undefined;
+  });
+  return { any, names: any ? [] : [...names].sort() };
+}
+
 /** Property names that a `delete` in `files` can remove, or null when a
  * delete with a computed key or a reflective removal can remove any name. */
 export function deletedPropertyNames(files: readonly ts.SourceFile[]): Set<string> | null {
   const names = new Set<string>();
-  let any = false;
-  for (const file of files)
-    ts.walkPreorder(file, (node) => {
-      if (any) return "stop";
-      if (
-        ts.isPropertyAccessExpression(node) &&
-        PROPERTY_REFLECTION.has(node.name.text) &&
-        !freshLiteralArgument(node)
-      ) {
-        any = true;
-        return "stop";
-      }
-      if (!ts.isDeleteExpression(node)) return undefined;
-      let target = node.expression;
-      while (ts.isParenthesizedExpression(target)) target = target.expression;
-      if (ts.isPropertyAccessExpression(target)) names.add(target.name.text);
-      else if (
-        ts.isElementAccessExpression(target) &&
-        (ts.isStringLiteralLike(target.argumentExpression) ||
-          ts.isNumericLiteral(target.argumentExpression))
-      )
-        names.add(target.argumentExpression.text);
-      else any = true;
-      return undefined;
-    });
-  return any ? null : names;
+  for (const file of files) {
+    const res = fileDeletedPropertyNames(file);
+    if (res.any) return null;
+    for (let i = 0; i < res.names.length; i++) names.add(res.names[i]!);
+  }
+  return names;
 }
 
 /** Whether `node` reads or passes `this` or `super`. */

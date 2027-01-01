@@ -572,6 +572,11 @@ export function seedFunctionDigest(fn: IrFunction, digest: string): void {
   cachedFunctionDigests.set(fn, digest);
 }
 
+/** Returns the pre-seeded or previously cached digest of `fn` without hashing. */
+export function peekFunctionDigest(fn: IrFunction): string | undefined {
+  return cachedFunctionDigests.get(fn);
+}
+
 /** Releases all entries in `codec.ts` WeakMaps and resets reusable writer
  * scratch tables so GC can reclaim dead IR functions/strings across embed sessions. */
 export function clearCodecWeakMaps(): void {

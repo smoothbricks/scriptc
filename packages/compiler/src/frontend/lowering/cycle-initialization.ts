@@ -30,6 +30,7 @@ import {
 } from "../../ir/ir.js";
 import { everyStmt, mapExprChildren, mapStmtChildren } from "../../ir/traverse.js";
 import { jsTypeTagIn } from "../tsc-codes.js";
+import type { FunctionCensus } from "./function-census.js";
 import type { UsingMarker } from "./lower-stmts.js";
 
 /** One flagged binding: its storage, its flag, and the module bodies whose
@@ -753,7 +754,11 @@ export function withCycleInitFlags(
  * the arguments of `new K(...)` and `K.m(...)` and the value stored by
  * `K.x = v`, but after the left operand of `x instanceof K`. The
  * declaration's own store is never checked. */
-export function checkCycleBindingAccesses(lowerer: Lowerer, mod: IrModule): void {
+export function checkCycleBindingAccesses(
+  lowerer: Lowerer,
+  mod: IrModule,
+  census?: FunctionCensus,
+): void {
   if (
     lowerer.cycleInitFlags.size === 0 &&
     lowerer.classInitFlags.size === 0 &&
@@ -766,11 +771,66 @@ export function checkCycleBindingAccesses(lowerer: Lowerer, mod: IrModule): void
   // are the same for all of them: build that state once instead of copying
   // every flagged binding per function.
   const shared = sharedCycleChecks(lowerer);
+  const canGate = census !== undefined && shared.called.length === 0;
+  let allActivePercentG = canGate;
+  if (allActivePercentG) {
+    for (const id of shared.active.keys()) {
+      if (!id.startsWith("%g.")) {
+        allActivePercentG = false;
+        break;
+      }
+    }
+  }
+  let allStaticsPercentG = allActivePercentG;
+  if (allStaticsPercentG) {
+    for (const id of shared.statics.keys()) {
+      if (!id.startsWith("%g.")) {
+        allStaticsPercentG = false;
+        break;
+      }
+    }
+  }
+  let staticOwnerSet: Set<string> | null = null;
+  let instanceofCallees: Set<string> | null = null;
+  if (allStaticsPercentG && shared.classes.size > 0) {
+    staticOwnerSet = new Set<string>();
+    instanceofCallees = new Set<string>();
+    for (const [className, flag] of shared.classes) {
+      instanceofCallees.add(`%dyn.class.instanceof:${className}`);
+      for (const owner of flag.staticOwners ?? []) staticOwnerSet.add(owner);
+    }
+  }
+  const mayReferenceFlagged = (fn: IrFunction): boolean => {
+    if (!allStaticsPercentG || census === undefined) return true;
+    if (shared.active.size > 0 && census.hasAnyGlobalVarIdKey(fn, shared.active)) return true;
+    if (shared.statics.size > 0 && census.hasAnyGlobalVarIdKey(fn, shared.statics)) return true;
+    if (shared.classes.size > 0) {
+      const facts = census.of(fn);
+      if (facts.artifactClasses.size > 0) {
+        for (const cls of facts.artifactClasses) {
+          if (shared.classes.has(cls)) return true;
+          const pct = cls.indexOf("%");
+          if (pct > 0 && shared.classes.has(cls.slice(0, pct))) return true;
+        }
+      }
+      if (facts.callees.size > 0) {
+        for (const callee of facts.callees) {
+          if (instanceofCallees !== null && instanceofCallees.has(callee)) return true;
+          if (staticOwnerSet !== null && staticOwnerSet.size > 0 && callee.startsWith("%")) {
+            const marker = callee.indexOf(".static:");
+            if (marker > 1 && staticOwnerSet.has(callee.slice(1, marker))) return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
   for (const fn of mod.functions) {
     if (fn.name.startsWith(GENERATED_CLASS_HELPER)) continue;
+    if (!mayReferenceFlagged(fn)) continue;
     rewriteFunction(lowerer, fn, fileOfInit.get(fn.name), shared);
   }
-  markUninitializedWrites(lowerer, mod);
+  markUninitializedWrites(lowerer, mod, census);
 }
 
 /** The check state of a function that can run before any declaration: every
@@ -877,9 +937,19 @@ const GENERATED_CLASS_HELPER = "%dyn.class.";
  * earlier carry the flag check rewriteFunction inserted. An assignment in
  * expression position (`(f = v)`) becomes an initializing `assign` whose
  * value a temp holds and yields. */
-function markUninitializedWrites(lowerer: Lowerer, mod: IrModule): void {
+function markUninitializedWrites(
+  lowerer: Lowerer,
+  mod: IrModule,
+  census?: FunctionCensus,
+): void {
   const ids = new Set<string>();
-  for (const [id, flag] of lowerer.cycleInitFlags) if (flag.uninitialized) ids.add(id);
+  let allPercentG = census !== undefined;
+  for (const [id, flag] of lowerer.cycleInitFlags) {
+    if (flag.uninitialized) {
+      ids.add(id);
+      if (allPercentG && !id.startsWith("%g.")) allPercentG = false;
+    }
+  }
   if (ids.size === 0) return;
   const mark = (s: IrStmt): IrStmt =>
     s.kind === "assign" && !s.initializes && ids.has(s.localId) ? { ...s, initializes: true } : s;
@@ -904,6 +974,7 @@ function markUninitializedWrites(lowerer: Lowerer, mod: IrModule): void {
     return false;
   };
   for (const fn of mod.functions) {
+    if (allPercentG && census !== undefined && !census.hasAnyGlobalVarId(fn, ids)) continue;
     if (!marks(fn.body)) continue;
     let temps = 0;
     const markExpr = (e: IrExpr): IrExpr => {

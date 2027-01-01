@@ -129,9 +129,25 @@ export function jsvalEligible(fn: IrFunction): boolean {
   return fn.tier === "dynamic";
 }
 
+/** Subset of `FunctionCensus` used by `promoteJsvals` to skip walking static
+ * functions that cannot reference any dynamic callee or selfRef. */
+export interface JsvalCensus {
+  calleesOf(fn: IrFunction): ReadonlySet<string>;
+  hasExpr(fn: IrFunction, kind: IrExpr["kind"]): boolean;
+  hasAnyExpr(fn: IrFunction, kinds: readonly IrExpr["kind"][]): boolean;
+}
+
+const DIRECT_CALLEE_REF_KINDS: readonly IrExpr["kind"][] = [
+  "closure",
+  "orDefault",
+  "viewOf",
+  "viewSource",
+  "dynFrom",
+];
+
 /** Rewrite every eligible dynamic-tier function of a module in place.
  * Returns the number of functions that now use jsval. */
-export function promoteJsvals(mod: IrModule): number {
+export function promoteJsvals(mod: IrModule, census?: JsvalCensus): number {
   let hasDynamic = false;
   for (let i = 0; i < mod.functions.length; i++) {
     if (mod.functions[i]!.tier === "dynamic") {
@@ -140,14 +156,14 @@ export function promoteJsvals(mod: IrModule): number {
     }
   }
   if (!hasDynamic) return 0;
-  const direct = directCallees(mod);
+  const direct = directCallees(mod, census);
   const results = new Set<string>();
   for (const fn of mod.functions)
     if (direct.has(fn.name) && fn.returnType.kind === "dyn") results.add(fn.name);
   const sites = new JsIcSites(mod);
   const storesJs = (e: IrExpr): boolean =>
     e.kind === "call" && sites.site(e.callee)?.kind === "set";
-  const candidates = entryCandidates(mod, direct, sites);
+  const candidates = entryCandidates(mod, direct, sites, census);
   const params = jsvalParams(mod, direct, candidates, results, sites, storesJs);
   splitEntries(mod, candidates, params, results);
   const jsDynArguments = closureEntries(mod, params, results, storesJs);
@@ -170,7 +186,7 @@ export function promoteJsvals(mod: IrModule): number {
  * exact code, I1). Function values, library exports, the entry and class
  * members (`%<class>.<member>`, which vtables and the runtime reach by
  * name) keep the dyn ABI. */
-function directCallees(mod: IrModule): Set<string> {
+function directCallees(mod: IrModule, census?: JsvalCensus): Set<string> {
   const classPrefixes = (mod.classes ?? []).map((cls) => `%${cls.name}.`);
   const results = new Set<string>();
   for (const fn of mod.functions) {
@@ -183,17 +199,26 @@ function directCallees(mod: IrModule): Set<string> {
   }
   if (results.size === 0) return results;
   for (const name of moduleFunctionReferences(mod)) results.delete(name);
+  if (results.size === 0) return results;
   for (const fn of mod.functions) {
+    if (results.size === 0) break;
     const dynamic = fn.tier === "dynamic";
+    if (census !== undefined) {
+      if (!dynamic) {
+        for (const callee of census.calleesOf(fn)) results.delete(callee);
+        if (results.size === 0) break;
+      }
+      if (!census.hasAnyExpr(fn, DIRECT_CALLEE_REF_KINDS)) continue;
+    }
     everyStmtList(fn.body, {
       expr: (e) => {
         if (e.kind === "call" && !dynamic) results.delete(e.callee);
         const referenced = exprFunctionReference(e);
         if (referenced !== undefined) results.delete(referenced);
         if (e.kind === "dynFrom" && e.fnName !== undefined) results.delete(e.fnName);
-        return true;
+        return results.size > 0;
       },
-      stmt: () => true,
+      stmt: () => results.size > 0,
     });
   }
   return results;
@@ -208,10 +233,12 @@ function entryCandidates(
   mod: IrModule,
   direct: ReadonlySet<string>,
   sites: JsIcSites,
+  census?: JsvalCensus,
 ): Set<string> {
   const called = new Set<string>();
   for (const fn of mod.functions) {
     if (fn.tier !== "dynamic") continue;
+    if (census !== undefined && !census.hasExpr(fn, "call")) continue;
     everyStmtList(fn.body, {
       expr: (e) => {
         if (e.kind === "call") called.add(e.callee);
@@ -228,7 +255,10 @@ function entryCandidates(
     if (fn.speculativeDispatch !== undefined || fn.fastRead !== undefined) continue;
     if (fn.name.startsWith("%dyn.") || sites.site(fn.name) !== null) continue;
     if (!fn.params.some((p) => p.type.kind === "dyn")) continue;
-    const plain = everyStmtList(fn.body, { expr: (e) => e.kind !== "selfRef", stmt: () => true });
+    const plain =
+      census !== undefined
+        ? !census.hasExpr(fn, "selfRef")
+        : everyStmtList(fn.body, { expr: (e) => e.kind !== "selfRef", stmt: () => true });
     if (plain) candidates.add(fn.name);
   }
   return candidates;

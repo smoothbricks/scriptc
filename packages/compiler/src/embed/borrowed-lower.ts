@@ -679,12 +679,36 @@ function decodeBorrowedModuleFacts(r: FactsReader): ModuleFacts {
   };
 }
 
-function buildBorrowedProvenFacts(identity: Uint8Array): ProvenFacts {
+function hexNibble(ch: number): number {
+  if (ch >= 48 && ch <= 57) return ch - 48;
+  if (ch >= 97 && ch <= 102) return ch - 87;
+  if (ch >= 65 && ch <= 70) return ch - 55;
+  return -1;
+}
+
+function parseHex32(hex: string): Uint8Array | null {
+  if (hex.length !== 64) return null;
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
+    const hi = hexNibble(hex.charCodeAt(i * 2));
+    const lo = hexNibble(hex.charCodeAt(i * 2 + 1));
+    if (hi < 0 || lo < 0) return null;
+    out[i] = (hi << 4) | lo;
+  }
+  return out;
+}
+
+function buildBorrowedProvenFacts(
+  identity: Uint8Array,
+  fileDigests?: Readonly<Record<string, string>>,
+): ProvenFacts {
   const rawByFile = new Map<string, { readonly text: string; readonly bytes: Uint8Array | null }>();
   const lookupRaw = (file: string, text: string): Uint8Array | null => {
     const cached = rawByFile.get(file);
     if (cached !== undefined && cached.text === text) return cached.bytes;
-    const digest = blake3(text);
+    const preHex = fileDigests !== undefined ? fileDigests[file] : undefined;
+    const preBytes = preHex !== undefined ? parseHex32(preHex) : null;
+    const digest = preBytes ?? blake3(text);
     const n = scriptcEmbedFactsModuleLen(file, digest, digest.length);
     if (n <= 0) {
       if (n < 0) throw new Error("borrowed proven facts lookup failed for: " + file);
@@ -1156,7 +1180,7 @@ function embedBuild(
   if (factsIdentityLen > 0) {
     const identity = new Uint8Array(factsIdentityLen);
     for (let i = 0; i < factsIdentityLen; i += 1) identity[i] = factsIdentity[i]!;
-    provenFacts = buildBorrowedProvenFacts(identity);
+    provenFacts = buildBorrowedProvenFacts(identity, req.fileDigests);
   }
   return { req, target, ffiFuncs, provenFacts };
 }

@@ -2240,7 +2240,21 @@ interface DispatchIndex {
 }
 
 export class ClassDynamicDispatch {
-  constructor(private readonly asyncFree = false) {}
+  /** What each function's body holds for this pass and its sub-passes. */
+  readonly sites: DispatchSites;
+  /** The bodies this pass has still to discover and rewrite. Re-scanning a
+   * body's sites and rebuilding a rewritten body for every function on every
+   * fixpoint iteration made the pass superlinear in the module size. */
+  private readonly worklist: FixpointWorklist;
+
+  constructor(
+    private readonly asyncFree = false,
+    fnDigestOf?: (fn: IrFunction) => string | null,
+    onForget?: (fn: IrFunction) => void,
+  ) {
+    this.sites = new DispatchSites(fnDigestOf, onForget);
+    this.worklist = new FixpointWorklist(this.sites);
+  }
 
   /** The static-field branches this pass put in its helpers' bodies, which
    * finalize regroups (groupStaticFieldBranches) and then forgets. A branch
@@ -2254,12 +2268,6 @@ export class ClassDynamicDispatch {
   private readonly generatorDispatch = new GeneratorDynamicDispatch();
   private readonly caughtDispatch = new CaughtValueDispatch();
   private readonly constructionDispatch = new ClassConstructionDispatch();
-  /** What each function's body holds for this pass and its sub-passes. */
-  readonly sites = new DispatchSites();
-  /** The bodies this pass has still to discover and rewrite. Re-scanning a
-   * body's sites and rebuilding a rewritten body for every function on every
-   * fixpoint iteration made the pass superlinear in the module size. */
-  private readonly worklist = new FixpointWorklist(this.sites);
   /** Property names a delete can remove (null: any name), for the field
    * creation tracking decision. */
   private deletedNames: Set<string> | null | undefined;
@@ -4116,7 +4124,7 @@ export class ClassDynamicDispatch {
         // deleted keeps a fixed layout, as TypeScript classes do.
         // null is a result too; undefined means not computed yet.
         if (this.deletedNames === undefined)
-          this.deletedNames = deletedPropertyNames(lowerer.moduleOrder);
+          this.deletedNames = lowerer.getDeletedPropertyNames();
         if (!root.base?.def.runtime && !fixedFieldFamily(root, this.deletedNames)) track(root);
         // An Error family's bag records where `name` and `message` were
         // created, which the error slots do not.

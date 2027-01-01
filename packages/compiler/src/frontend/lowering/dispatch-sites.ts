@@ -148,10 +148,46 @@ const PROTOTYPE_DATA_PREFIX = "%prototype.data.";
 /** SCRIPTC_CHECK_DISPATCH_SCANS=1 checks each reused summary against a fresh walk. */
 const CHECK_SCANS = process.env["SCRIPTC_CHECK_DISPATCH_SCANS"] === "1";
 
+interface ResidentFunctionSites {
+  readonly values: IrType[];
+  readonly boxing: { type: IrType; fieldClass?: string }[];
+  readonly serializes: boolean;
+  readonly conversions: boolean;
+  readonly dispatches: boolean;
+  readonly keyTests: boolean;
+  readonly caughtClassTests: boolean;
+  readonly generatorSteps: boolean;
+  readonly runtimeSteps: boolean;
+  readonly basePrototypes: boolean;
+  readonly thrown: string[];
+  readonly caughtValues: boolean;
+  readonly viewReadArgs: IrType[];
+  readonly viewReadOpen: boolean;
+  readonly reflectArgs: IrType[];
+  readonly reflectOpen: boolean;
+  readonly toJsonArgs: IrType[];
+  readonly toJsonOpen: boolean;
+  readonly jsonReplacer: boolean;
+}
+
+const RESIDENT_DISPATCH_SITES_MAX = 16384;
+const residentDispatchSites = new Map<string, ResidentFunctionSites>();
+
 /** The function summaries (FunctionSites) of one class dispatch pass, kept
  * across its runs. */
 export class DispatchSites {
   private readonly sites = new Map<IrFunction, FunctionSites>();
+  private readonly forgotten = new Set<IrFunction>();
+  private readonly fnDigestOf: ((fn: IrFunction) => string | null) | undefined;
+  private readonly onForget: ((fn: IrFunction) => void) | undefined;
+
+  constructor(
+    fnDigestOf?: (fn: IrFunction) => string | null,
+    onForget?: (fn: IrFunction) => void,
+  ) {
+    this.fnDigestOf = fnDigestOf;
+    this.onForget = onForget;
+  }
 
   /** The sites of `fn`. A summary is reused while the function's statement
    * list is the same array with the same length and the same first and last
@@ -160,10 +196,11 @@ export class DispatchSites {
    * unchanged list are reported with `forget`, except in prototype data
    * helpers, which are scanned on every use. */
   of(fn: IrFunction): FunctionSites {
+    const isProtoData = fn.name.startsWith(PROTOTYPE_DATA_PREFIX);
     const cached = this.sites.get(fn);
     if (
       cached !== undefined &&
-      !fn.name.startsWith(PROTOTYPE_DATA_PREFIX) &&
+      !isProtoData &&
       cached.statements === fn.body &&
       cached.length === fn.body.length &&
       cached.first === fn.body[0] &&
@@ -175,8 +212,78 @@ export class DispatchSites {
         );
       return cached;
     }
+    const digest =
+      !isProtoData && !this.forgotten.has(fn) && this.fnDigestOf !== undefined
+        ? this.fnDigestOf(fn)
+        : null;
+    if (digest !== null) {
+      const res = residentDispatchSites.get(digest);
+      if (res !== undefined) {
+        const reused: FunctionSites = {
+          statements: fn.body,
+          length: fn.body.length,
+          first: fn.body[0],
+          last: fn.body[fn.body.length - 1],
+          values: res.values,
+          boxing: res.boxing,
+          serializes: res.serializes,
+          conversions: res.conversions,
+          dispatches: res.dispatches,
+          keyTests: res.keyTests,
+          caughtClassTests: res.caughtClassTests,
+          generatorSteps: res.generatorSteps,
+          runtimeSteps: res.runtimeSteps,
+          basePrototypes: res.basePrototypes,
+          thrown: res.thrown,
+          caughtValues: res.caughtValues,
+          viewReadArgs: res.viewReadArgs,
+          viewReadOpen: res.viewReadOpen,
+          reflectArgs: res.reflectArgs,
+          reflectOpen: res.reflectOpen,
+          toJsonArgs: res.toJsonArgs,
+          toJsonOpen: res.toJsonOpen,
+          jsonReplacer: res.jsonReplacer,
+        };
+        if (CHECK_SCANS && !sameSites(reused, scanSites(fn.body)))
+          throw new InternalCompilerError(
+            `resident dispatch sites of ${fn.name} disagree with a fresh scan`,
+          );
+        this.sites.set(fn, reused);
+        return reused;
+      }
+    }
     const sites = scanSites(fn.body);
     this.sites.set(fn, sites);
+    if (digest !== null) {
+      if (
+        !residentDispatchSites.has(digest) &&
+        residentDispatchSites.size >= RESIDENT_DISPATCH_SITES_MAX
+      ) {
+        const oldest = residentDispatchSites.keys().next();
+        if (!oldest.done) residentDispatchSites.delete(oldest.value);
+      }
+      residentDispatchSites.set(digest, {
+        values: sites.values,
+        boxing: sites.boxing,
+        serializes: sites.serializes,
+        conversions: sites.conversions,
+        dispatches: sites.dispatches,
+        keyTests: sites.keyTests,
+        caughtClassTests: sites.caughtClassTests,
+        generatorSteps: sites.generatorSteps,
+        runtimeSteps: sites.runtimeSteps,
+        basePrototypes: sites.basePrototypes,
+        thrown: sites.thrown,
+        caughtValues: sites.caughtValues,
+        viewReadArgs: sites.viewReadArgs,
+        viewReadOpen: sites.viewReadOpen,
+        reflectArgs: sites.reflectArgs,
+        reflectOpen: sites.reflectOpen,
+        toJsonArgs: sites.toJsonArgs,
+        toJsonOpen: sites.toJsonOpen,
+        jsonReplacer: sites.jsonReplacer,
+      });
+    }
     return sites;
   }
 
@@ -184,6 +291,8 @@ export class DispatchSites {
    * statement list. */
   forget(fn: IrFunction): void {
     this.sites.delete(fn);
+    this.forgotten.add(fn);
+    this.onForget?.(fn);
   }
 }
 
@@ -424,12 +533,13 @@ function scanSites(statements: IrStmt[]): FunctionSites {
 function sameSites(left: FunctionSites, right: FunctionSites): boolean {
   const sameList = <T>(a: readonly T[], b: readonly T[], same: (x: T, y: T) => boolean): boolean =>
     a.length === b.length && a.every((item, index) => same(item, b[index]!));
+  const sameType = (a: IrType, b: IrType): boolean => a === b || typeKey(a) === typeKey(b);
   return (
-    sameList(left.values, right.values, (a, b) => a === b) &&
+    sameList(left.values, right.values, sameType) &&
     sameList(
       left.boxing,
       right.boxing,
-      (a, b) => a.type === b.type && a.fieldClass === b.fieldClass,
+      (a, b) => sameType(a.type, b.type) && a.fieldClass === b.fieldClass,
     ) &&
     sameList(left.thrown, right.thrown, (a, b) => a === b) &&
     left.serializes === right.serializes &&
@@ -442,11 +552,11 @@ function sameSites(left: FunctionSites, right: FunctionSites): boolean {
     left.basePrototypes === right.basePrototypes &&
     left.caughtValues === right.caughtValues &&
     left.viewReadOpen === right.viewReadOpen &&
-    sameList(left.viewReadArgs, right.viewReadArgs, (a, b) => a === b) &&
+    sameList(left.viewReadArgs, right.viewReadArgs, sameType) &&
     left.reflectOpen === right.reflectOpen &&
-    sameList(left.reflectArgs, right.reflectArgs, (a, b) => a === b) &&
+    sameList(left.reflectArgs, right.reflectArgs, sameType) &&
     left.toJsonOpen === right.toJsonOpen &&
     left.jsonReplacer === right.jsonReplacer &&
-    sameList(left.toJsonArgs, right.toJsonArgs, (a, b) => a === b)
+    sameList(left.toJsonArgs, right.toJsonArgs, sameType)
   );
 }

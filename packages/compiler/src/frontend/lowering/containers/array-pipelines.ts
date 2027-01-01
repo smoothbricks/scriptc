@@ -187,32 +187,47 @@ interface Scope {
 
 class CallbackEffects {
   private readonly fns: Map<string, IrFunction>;
-  /** The unique function that creates each closure, or null when several do. */
-  private readonly creators = new Map<string, IrFunction | null>();
+  /** The unique function that creates each closure, or null when several do.
+   * Built lazily on first `resolve` of a captured binding so calls that never
+   * resolve indirect closure bindings skip walking all closure creators. */
+  private creators: Map<string, IrFunction | null> | null = null;
   private readonly memo = new Map<string, Effects | null>();
   private readonly active = new Set<string>();
   private readonly globals: Map<string, IrGlobal>;
+  private readonly allFunctions: readonly IrFunction[];
+  private readonly census: FunctionCensus | undefined;
 
   constructor(
     functions: readonly IrFunction[],
     globals: readonly IrGlobal[],
     census?: FunctionCensus,
   ) {
+    this.allFunctions = functions;
+    this.census = census;
     this.fns = new Map(functions.map((fn) => [fn.name, fn]));
     this.globals = new Map(globals.map((g) => [g.id, g]));
-    for (const fn of functions) {
-      if (census !== undefined && !census.hasExpr(fn, "closure")) continue;
-      everyStmtList(fn.body, {
-        expr: (e) => {
-          if (e.kind === "closure") {
-            const prior = this.creators.get(e.fnName);
-            this.creators.set(e.fnName, prior === undefined || prior === fn ? fn : null);
-          }
-          return true;
-        },
-        stmt: () => true,
-      });
+  }
+
+  private creatorOf(fnName: string): IrFunction | null | undefined {
+    if (this.creators === null) {
+      const map = new Map<string, IrFunction | null>();
+      const census = this.census;
+      for (const fn of this.allFunctions) {
+        if (census !== undefined && !census.hasExpr(fn, "closure")) continue;
+        everyStmtList(fn.body, {
+          expr: (e) => {
+            if (e.kind === "closure") {
+              const prior = map.get(e.fnName);
+              map.set(e.fnName, prior === undefined || prior === fn ? fn : null);
+            }
+            return true;
+          },
+          stmt: () => true,
+        });
+      }
+      this.creators = map;
     }
+    return this.creators.get(fnName);
   }
 
   fn(name: string): IrFunction | undefined {
@@ -404,7 +419,7 @@ class CallbackEffects {
     if (!fn.locals.some((l) => l.id === id)) return null;
     if (fn.params.some((p) => p.localId === id)) return null;
     if ((fn.captures ?? []).some((c) => c.localId === id)) {
-      const creator = this.creators.get(fn.name);
+      const creator = this.creatorOf(fn.name);
       return creator ? this.resolveBinding(id, creator, depth + 1) : null;
     }
     return this.resolveBinding(id, fn, depth + 1);
