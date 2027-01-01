@@ -1521,51 +1521,149 @@ export function moduleArtifacts(
   const pendingClasses: string[] = [];
   const pendingShapes: string[] = [];
   const pendingUnions: string[] = [];
-  const boxedChildCache = new Map<IrType, boolean>();
-  const boxedChildSeen = new Set<string>();
-  const boxedChildInner = (type: IrType): boolean => {
-    const cached = boxedChildCache.get(type);
-    if (cached !== undefined) return cached;
+  let childReachBuilt = false;
+  const hasChildShape = new Set<string>();
+  const hasChildUnion = new Set<string>();
+  const typeReachesChild = (type: IrType): boolean => {
     switch (type.kind) {
       case "child":
         return true;
       case "array":
       case "set":
-        return boxedChildInner(type.elem);
+        return typeReachesChild(type.elem);
       case "promise":
-        return boxedChildInner(type.inner);
+        return typeReachesChild(type.inner);
       case "map":
-        return boxedChildInner(type.key) || boxedChildInner(type.value);
+        return typeReachesChild(type.key) || typeReachesChild(type.value);
       case "func":
-        return boxedChildInner(type.ret);
-      case "record": {
-        if (boxedChildSeen.has(type.shapeId)) return false;
-        boxedChildSeen.add(type.shapeId);
-        const res =
-          lowerer.shapes.get(type.shapeId)?.fields.some((field) => boxedChildInner(field.type)) ??
-          false;
-        boxedChildSeen.delete(type.shapeId);
-        return res;
-      }
-      case "union": {
-        if (boxedChildSeen.has(type.unionId)) return false;
-        boxedChildSeen.add(type.unionId);
-        const res =
-          lowerer.unions.get(type.unionId)?.arms.some((arm) => boxedChildInner(arm)) ?? false;
-        boxedChildSeen.delete(type.unionId);
-        return res;
-      }
+        return typeReachesChild(type.ret);
+      case "record":
+        return hasChildShape.has(type.shapeId);
+      case "union":
+        return hasChildUnion.has(type.unionId);
       default:
         return false;
     }
   };
+  const buildChildReach = (): void => {
+    if (childReachBuilt) return;
+    childReachBuilt = true;
+    const revShapeToShapes = new Map<string, string[]>();
+    const revShapeToUnions = new Map<string, string[]>();
+    const revUnionToShapes = new Map<string, string[]>();
+    const revUnionToUnions = new Map<string, string[]>();
+    const shapeQueue: string[] = [];
+    const unionQueue: string[] = [];
+    const pushRev = (map: Map<string, string[]>, key: string, parent: string): void => {
+      let list = map.get(key);
+      if (list === undefined) {
+        list = [];
+        map.set(key, list);
+      }
+      list.push(parent);
+    };
+    const scanWrapper = (
+      type: IrType,
+      parentKind: "record" | "union",
+      parentId: string,
+    ): boolean => {
+      switch (type.kind) {
+        case "child":
+          return true;
+        case "array":
+        case "set":
+          return scanWrapper(type.elem, parentKind, parentId);
+        case "promise":
+          return scanWrapper(type.inner, parentKind, parentId);
+        case "map": {
+          const k = scanWrapper(type.key, parentKind, parentId);
+          const v = scanWrapper(type.value, parentKind, parentId);
+          return k || v;
+        }
+        case "func":
+          return scanWrapper(type.ret, parentKind, parentId);
+        case "record":
+          pushRev(parentKind === "record" ? revShapeToShapes : revShapeToUnions, type.shapeId, parentId);
+          return false;
+        case "union":
+          pushRev(parentKind === "record" ? revUnionToShapes : revUnionToUnions, type.unionId, parentId);
+          return false;
+        default:
+          return false;
+      }
+    };
+    for (const shape of lowerer.shapes.shapes) {
+      const shapeId = shape.id;
+      let direct = false;
+      for (const field of shape.fields) {
+        if (scanWrapper(field.type, "record", shapeId)) direct = true;
+      }
+      if (direct && !hasChildShape.has(shapeId)) {
+        hasChildShape.add(shapeId);
+        shapeQueue.push(shapeId);
+      }
+    }
+    for (const union of lowerer.unions.unions) {
+      const unionId = union.id;
+      let direct = false;
+      for (const arm of union.arms) {
+        if (scanWrapper(arm, "union", unionId)) direct = true;
+      }
+      if (direct && !hasChildUnion.has(unionId)) {
+        hasChildUnion.add(unionId);
+        unionQueue.push(unionId);
+      }
+    }
+    let si = 0;
+    let ui = 0;
+    while (si < shapeQueue.length || ui < unionQueue.length) {
+      while (si < shapeQueue.length) {
+        const sId = shapeQueue[si++]!;
+        const pShapes = revShapeToShapes.get(sId);
+        if (pShapes !== undefined) {
+          for (const p of pShapes) {
+            if (!hasChildShape.has(p)) {
+              hasChildShape.add(p);
+              shapeQueue.push(p);
+            }
+          }
+        }
+        const pUnions = revShapeToUnions.get(sId);
+        if (pUnions !== undefined) {
+          for (const p of pUnions) {
+            if (!hasChildUnion.has(p)) {
+              hasChildUnion.add(p);
+              unionQueue.push(p);
+            }
+          }
+        }
+      }
+      while (ui < unionQueue.length) {
+        const uId = unionQueue[ui++]!;
+        const pShapes = revUnionToShapes.get(uId);
+        if (pShapes !== undefined) {
+          for (const p of pShapes) {
+            if (!hasChildShape.has(p)) {
+              hasChildShape.add(p);
+              shapeQueue.push(p);
+            }
+          }
+        }
+        const pUnions = revUnionToUnions.get(uId);
+        if (pUnions !== undefined) {
+          for (const p of pUnions) {
+            if (!hasChildUnion.has(p)) {
+              hasChildUnion.add(p);
+              unionQueue.push(p);
+            }
+          }
+        }
+      }
+    }
+  };
   const boxedChild = (type: IrType): boolean => {
-    const cached = boxedChildCache.get(type);
-    if (cached !== undefined) return cached;
-    boxedChildSeen.clear();
-    const res = boxedChildInner(type);
-    boxedChildCache.set(type, res);
-    return res;
+    buildChildReach();
+    return typeReachesChild(type);
   };
   const visitClass = (name: string): void => {
     if (classNames.has(name)) return;
