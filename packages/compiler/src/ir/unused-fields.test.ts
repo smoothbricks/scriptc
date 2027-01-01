@@ -320,7 +320,7 @@ test("metadata retention extracts exact record and union ids from contracts and 
       int32Elements: ["s:r_i32\0b", "l:fn\0x"],
       acyclic: ["record:r_acyc", "union:u_acyc", "object:%C"],
     },
-    recordLinks: [{ pair: 1, from: "r_link_from", to: "r_link_to" }],
+    recordLinks: [{ pair: 1, from: "r_link_from", to: "r_link_to", compose: "r_link_to" }],
     foreignElementKeys: ["map<string,array<record:r_foreign>>", "func(union:u_foreign)=>void"],
     freezableArrays: ["array<record:r_freezable>"],
     weakKeys: ["record:r_weak"],
