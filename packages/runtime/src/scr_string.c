@@ -2476,6 +2476,58 @@ static __attribute__((noinline)) const char *scr_byte_find_long(const char *hay,
     }
     return NULL;
   }
+#if defined(__ARM_NEON) && defined(__aarch64__)
+  /* Two-byte SIMD filter (first and last needle bytes): tests 16 candidate
+   * starts per iteration with zero per-hit memchr call overhead. */
+  if ((size_t)(last - p) >= 15) {
+    const char *simd_end = last - 15;
+    const size_t tail_off = nee_len - 1;
+    const size_t mid_len = nee_len - 2;
+    const uint8x16_t vfirst = vdupq_n_u8(first);
+    const uint8x16_t vlast = vdupq_n_u8((uint8_t)nee[tail_off]);
+    static const uint8_t bit_weights[16] = {1, 2, 4, 8, 16, 32, 64, 128,
+                                            1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t weights = vld1q_u8(bit_weights);
+    while (p <= simd_end) {
+      uint8x16_t h0 = vld1q_u8((const uint8_t *)p);
+      uint8x16_t h1 = vld1q_u8((const uint8_t *)(p + tail_off));
+      uint8x16_t eq = vandq_u8(vceqq_u8(h0, vfirst), vceqq_u8(h1, vlast));
+      if (__builtin_expect(vmaxvq_u8(eq) != 0, 0)) {
+        uint8x16_t masked = vandq_u8(eq, weights);
+        uint32_t mask = (uint32_t)vaddv_u8(vget_low_u8(masked)) |
+                        ((uint32_t)vaddv_u8(vget_high_u8(masked)) << 8);
+        while (mask != 0) {
+          unsigned bit = (unsigned)__builtin_ctz(mask);
+          const char *c = p + bit;
+          if (mid_len == 0 || memcmp(c + 1, nee + 1, mid_len) == 0) return c;
+          mask &= mask - 1;
+        }
+      }
+      p += 16;
+    }
+  }
+#elif defined(__SSE2__)
+  if ((size_t)(last - p) >= 15) {
+    const char *simd_end = last - 15;
+    const size_t tail_off = nee_len - 1;
+    const size_t mid_len = nee_len - 2;
+    const __m128i vfirst = _mm_set1_epi8((char)first);
+    const __m128i vlast = _mm_set1_epi8(nee[tail_off]);
+    while (p <= simd_end) {
+      __m128i h0 = _mm_loadu_si128((const __m128i *)p);
+      __m128i h1 = _mm_loadu_si128((const __m128i *)(p + tail_off));
+      __m128i eq = _mm_and_si128(_mm_cmpeq_epi8(h0, vfirst), _mm_cmpeq_epi8(h1, vlast));
+      unsigned mask = (unsigned)_mm_movemask_epi8(eq);
+      while (__builtin_expect(mask != 0, 0)) {
+        unsigned bit = (unsigned)__builtin_ctz(mask);
+        const char *c = p + bit;
+        if (mid_len == 0 || memcmp(c + 1, nee + 1, mid_len) == 0) return c;
+        mask &= mask - 1;
+      }
+      p += 16;
+    }
+  }
+#endif
   while (p <= last) {
     const char *found = memchr(p, first, (size_t)(last - p) + 1);
     if (!found) return NULL;

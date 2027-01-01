@@ -65,12 +65,85 @@ typedef struct ScrExcThread {
 } ScrExcThread;
 static SCR_TL ScrExcThread scr_exc_thread;
 
+#ifdef SCR_STACK_GUARD_TSD
+/* Darwin worker executables: every thread-local access calls _tlv_get_addr,
+ * paid by every scr_stack_enter_named, scr_stack_leave and scr_exc_pending.
+ * Cache the thread's active ScrExcCell* in a validated pthread TSD slot read
+ * directly from the thread pointer (TPIDRRO_EL0 on arm64, %gs on x86-64),
+ * matching SCR_STACK_GUARD_TSD. When the slot is unvalidated (0) or unset
+ * (NULL on a thread's first call), the cold slow path initializes it once
+ * and falls back cleanly to scr_exc_thread. */
+#include <pthread.h>
+static uintptr_t scr_exc_active_tsd = 0;
+static pthread_key_t scr_exc_active_key;
+static bool scr_exc_active_keyed;
+static pthread_once_t scr_exc_active_once = PTHREAD_ONCE_INIT;
+
+static inline void *scr_exc_tsd_read_raw(uintptr_t offset) {
+  void *value;
+#if defined(__aarch64__)
+  uintptr_t base;
+  __asm__ volatile("mrs %0, TPIDRRO_EL0" : "=r"(base));
+  value = *(void *volatile *)((base & ~(uintptr_t)7) + offset);
+#else
+  __asm__ volatile("movq %%gs:(%1), %0" : "=r"(value) : "r"(offset));
+#endif
+  return value;
+}
+
+static void scr_exc_active_key_init(void) {
+  if (pthread_key_create(&scr_exc_active_key, NULL) != 0) return;
+  scr_exc_active_keyed = true;
+  static const char probe;
+  uintptr_t offset = (uintptr_t)scr_exc_active_key * sizeof(void *);
+  if (offset != 0 && pthread_setspecific(scr_exc_active_key, &probe) == 0 &&
+      scr_exc_tsd_read_raw(offset) == &probe) {
+    (void)pthread_setspecific(scr_exc_active_key, NULL);
+    __atomic_store_n(&scr_exc_active_tsd, offset, __ATOMIC_RELEASE);
+    return;
+  }
+  (void)pthread_setspecific(scr_exc_active_key, NULL);
+}
+
+static __attribute__((noinline, cold)) ScrExcCell *scr_exc_cur_slow(void) {
+  (void)pthread_once(&scr_exc_active_once, scr_exc_active_key_init);
+  ScrExcThread *thread = &scr_exc_thread;
+  ScrExcCell *cell = thread->active ? thread->active : &thread->main;
+  if (scr_exc_active_keyed) (void)pthread_setspecific(scr_exc_active_key, cell);
+  return cell;
+}
+
+static inline ScrExcCell *scr_exc_cur_fast(void) {
+  uintptr_t off = __atomic_load_n(&scr_exc_active_tsd, __ATOMIC_RELAXED);
+  if (__builtin_expect(off != 0, 1)) {
+    return (ScrExcCell *)scr_exc_tsd_read_raw(off);
+  }
+  return NULL;
+}
+
+static inline ScrExcCell *scr_exc_cur(void) {
+  ScrExcCell *cell = scr_exc_cur_fast();
+  if (__builtin_expect(cell != NULL, 1)) return cell;
+  return scr_exc_cur_slow();
+}
+
+static inline void scr_exc_set_active_impl(ScrExcCell *cell) {
+  (void)pthread_once(&scr_exc_active_once, scr_exc_active_key_init);
+  ScrExcThread *thread = &scr_exc_thread;
+  ScrExcCell *resolved = cell ? cell : &thread->main;
+  thread->active = resolved;
+  if (scr_exc_active_keyed) (void)pthread_setspecific(scr_exc_active_key, resolved);
+}
+#define SCR_EXC_CUR() (scr_exc_cur())
+#define SCR_EXC_SET_ACTIVE(cell) (scr_exc_set_active_impl(cell))
+#else
 static inline ScrExcCell *scr_exc_cur(void) {
   ScrExcThread *thread = &scr_exc_thread;
   return thread->active ? thread->active : &thread->main;
 }
 #define SCR_EXC_CUR() (scr_exc_cur())
 #define SCR_EXC_SET_ACTIVE(cell) (scr_exc_thread.active = (cell) ? (cell) : &scr_exc_thread.main)
+#endif
 #else
 static ScrExcCell scr_main_exc; /* fiber zero (the main stack) */
 /* The active cell is exported so executables can test its kind inline at
@@ -198,6 +271,77 @@ ScrExcCell *(scr_exc_swap_cell)(ScrExcCell *cell) {
 ScrExcCell *scr_exc_current_cell(void) { return SCR_EXC_CUR(); }
 
 /* Each entry resolves the active cell once and reuses it for the push. */
+#ifdef SCR_STACK_GUARD_TSD
+/* Keep the fast path a pure leaf function with zero prologue/epilogue spills:
+ * only the once-per-thread uninitialized TSD path tail-calls the cold helper. */
+static __attribute__((noinline, cold)) void scr_stack_enter_slow(ScrStackFrame *frame,
+                                                                 const char *text) {
+  ScrExcCell *cell = scr_exc_cur_slow();
+  frame->previous = cell->stack;
+  frame->text = text;
+  frame->fn = NULL;
+  frame->script = NULL;
+  frame->line = 0;
+  frame->column = 0;
+  cell->stack = frame;
+}
+
+static __attribute__((noinline, cold)) void scr_stack_enter_named_slow(ScrStackFrame *frame,
+                                                                       const char *name,
+                                                                       const char *file) {
+  ScrExcCell *cell = scr_exc_cur_slow();
+  frame->previous = cell->stack;
+  frame->text = NULL;
+  frame->fn = name;
+  frame->script = file;
+  frame->line = 0;
+  frame->column = 0;
+  cell->stack = frame;
+}
+
+static __attribute__((noinline, cold)) void scr_stack_leave_slow(ScrStackFrame *frame) {
+  scr_exc_cur_slow()->stack = frame->previous;
+}
+
+void scr_stack_enter(ScrStackFrame *frame, const char *text) {
+  ScrExcCell *cell = scr_exc_cur_fast();
+  if (__builtin_expect(cell == NULL, 0)) {
+    scr_stack_enter_slow(frame, text);
+    return;
+  }
+  frame->previous = cell->stack;
+  frame->text = text;
+  frame->fn = NULL;
+  frame->script = NULL;
+  frame->line = 0;
+  frame->column = 0;
+  cell->stack = frame;
+}
+
+void scr_stack_enter_named(ScrStackFrame *frame, const char *name, const char *file) {
+  ScrExcCell *cell = scr_exc_cur_fast();
+  if (__builtin_expect(cell == NULL, 0)) {
+    scr_stack_enter_named_slow(frame, name, file);
+    return;
+  }
+  frame->previous = cell->stack;
+  frame->text = NULL;
+  frame->fn = name;
+  frame->script = file;
+  frame->line = 0;
+  frame->column = 0;
+  cell->stack = frame;
+}
+
+void scr_stack_leave(ScrStackFrame *frame) {
+  ScrExcCell *cell = scr_exc_cur_fast();
+  if (__builtin_expect(cell == NULL, 0)) {
+    scr_stack_leave_slow(frame);
+    return;
+  }
+  cell->stack = frame->previous;
+}
+#else
 void scr_stack_enter(ScrStackFrame *frame, const char *text) {
   ScrExcCell *cell = SCR_EXC_CUR();
   frame->previous = cell->stack;
@@ -223,6 +367,7 @@ void scr_stack_enter_named(ScrStackFrame *frame, const char *name, const char *f
 void scr_stack_leave(ScrStackFrame *frame) {
   SCR_EXC_CUR()->stack = frame->previous;
 }
+#endif
 
 static SCR_TL double scr_stack_limit = 10;
 static SCR_TL bool scr_stack_limit_reset_registered;

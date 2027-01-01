@@ -14956,32 +14956,37 @@ typedef struct {
   bool once;
 } ScrDynThisEnt;
 
-static SCR_TL ScrDynThisEnt *scr_dyn_this_stack;
-static SCR_TL size_t scr_dyn_this_n, scr_dyn_this_cap;
+typedef struct {
+  ScrDynThisEnt *stack;
+  size_t n;
+  size_t cap;
+} ScrDynThisState;
+static SCR_TL ScrDynThisState scr_dyn_this;
 
 static void scr_dyn_this_cleanup(void) {
-  while (scr_dyn_this_n) scr_dyn_this_pop();
-  free(scr_dyn_this_stack);
-  scr_dyn_this_stack = NULL;
-  scr_dyn_this_cap = 0;
+  ScrDynThisState *st = &scr_dyn_this;
+  while (st->n) scr_dyn_this_pop();
+  free(st->stack);
+  st->stack = NULL;
+  st->cap = 0;
 }
 
-static ScrDynThisEnt *scr_dyn_this_grow(void) {
-  if (!scr_dyn_this_stack) scr_atexit(scr_dyn_this_cleanup);
-  if (scr_dyn_this_n == scr_dyn_this_cap) {
-    size_t cap = scr_dyn_this_cap ? scr_dyn_this_cap * 2 : 8;
-    ScrDynThisEnt *s = realloc(scr_dyn_this_stack, cap * sizeof *s);
+static inline ScrDynThisEnt *scr_dyn_this_grow_in(ScrDynThisState *st) {
+  if (!st->stack) scr_atexit(scr_dyn_this_cleanup);
+  if (st->n == st->cap) {
+    size_t cap = st->cap ? st->cap * 2 : 8;
+    ScrDynThisEnt *s = realloc(st->stack, cap * sizeof *s);
     if (!s) {
       scr_trap("scriptc: out of memory\n");
     }
-    scr_dyn_this_stack = s;
-    scr_dyn_this_cap = cap;
+    st->stack = s;
+    st->cap = cap;
   }
-  return &scr_dyn_this_stack[scr_dyn_this_n++];
+  return &st->stack[st->n++];
 }
 
 void scr_dyn_this_push(void *h, ScrDynHandleTag tag) {
-  ScrDynThisEnt *e = scr_dyn_this_grow();
+  ScrDynThisEnt *e = scr_dyn_this_grow_in(&scr_dyn_this);
   e->ptr = h;
   e->tag = tag;
   e->dv = NULL;
@@ -14990,7 +14995,7 @@ void scr_dyn_this_push(void *h, ScrDynHandleTag tag) {
 }
 
 void scr_dyn_this_push_dyn(const ScrDyn *v) {
-  ScrDynThisEnt *e = scr_dyn_this_grow();
+  ScrDynThisEnt *e = scr_dyn_this_grow_in(&scr_dyn_this);
   e->ptr = NULL;
   e->tag = 0;
   e->dv = v ? scr_dyn_retain((ScrDyn *)v) : NULL;
@@ -14999,8 +15004,12 @@ void scr_dyn_this_push_dyn(const ScrDyn *v) {
 }
 
 void scr_dyn_this_push_dyn_once(const ScrDyn *v) {
-  scr_dyn_this_push_dyn(v);
-  scr_dyn_this_stack[scr_dyn_this_n - 1].once = true;
+  ScrDynThisEnt *e = scr_dyn_this_grow_in(&scr_dyn_this);
+  e->ptr = NULL;
+  e->tag = 0;
+  e->dv = v ? scr_dyn_retain((ScrDyn *)v) : NULL;
+  e->recipe = NULL;
+  e->once = true;
 }
 
 ScrDyn *scr_dyn_typed_box(void *ptr, const ScrDynTypedRefRecipe *r) {
@@ -15024,7 +15033,7 @@ ScrDyn *scr_dyn_typed_box(void *ptr, const ScrDynTypedRefRecipe *r) {
 }
 
 void scr_dyn_this_push_typed(void *ptr, const ScrDynTypedRefRecipe *recipe) {
-  ScrDynThisEnt *e = scr_dyn_this_grow();
+  ScrDynThisEnt *e = scr_dyn_this_grow_in(&scr_dyn_this);
   e->ptr = ptr;
   e->tag = 0;
   e->dv = NULL;
@@ -15033,16 +15042,18 @@ void scr_dyn_this_push_typed(void *ptr, const ScrDynTypedRefRecipe *recipe) {
 }
 
 void scr_dyn_this_pop(void) {
-  if (scr_dyn_this_n == 0) {
+  ScrDynThisState *st = &scr_dyn_this;
+  if (st->n == 0) {
     scr_trap("scriptc: internal error: receiver stack underflow\n");
   }
-  ScrDynThisEnt *e = &scr_dyn_this_stack[--scr_dyn_this_n];
+  ScrDynThisEnt *e = &st->stack[--st->n];
   if (e->dv) scr_dyn_release(e->dv);
 }
 
 ScrDyn *scr_dyn_this_get(void) {
-  if (scr_dyn_this_n > 0) {
-    ScrDynThisEnt *e = &scr_dyn_this_stack[scr_dyn_this_n - 1];
+  ScrDynThisState *st = &scr_dyn_this;
+  if (st->n > 0) {
+    ScrDynThisEnt *e = &st->stack[st->n - 1];
     if (!e->dv && e->recipe) e->dv = scr_dyn_typed_box(e->ptr, e->recipe);
     if (e->once) {
       ScrDyn *taken = e->dv ? e->dv : scr_dyn_retain(scr_dyn_undefined());
