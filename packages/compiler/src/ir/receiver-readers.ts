@@ -1,7 +1,30 @@
 import { isBorrowSafeMath } from "./analysis.js";
+import { functionDigestCached } from "./codec.js";
 import type { IrExpr, IrFunction, IrLibFn, IrStmt } from "./ir.js";
-import { eachNodeOfKinds, type IrNodeIndex } from "./node-index.js";
+import { eachNodeOfKinds, type IrKindScan, type IrNodeIndex, type IrNodeKind } from "./node-index.js";
 import { everyExprChild, everyStmtChild } from "./traverse.js";
+
+export interface CachedReceiverReadFactLike {
+  readonly flags: number;
+  readonly callees: readonly string[];
+  readonly writtenLocalIds: readonly string[];
+}
+
+export interface ReceiverReadLocalFactsCache {
+  readonly verify: boolean;
+  getReceiverReadLocal(digest: string): CachedReceiverReadFactLike | null;
+  setReceiverReadLocal(digest: string, fact: CachedReceiverReadFactLike): void;
+}
+
+const EMPTY_RR_STR_LIST: readonly string[] = [];
+const WRITTEN_LOCAL_KINDS: readonly IrNodeKind[] = [
+  "assign",
+  "forOf",
+  "tryCatch",
+  "assignExpr",
+  "incDec",
+  "closure",
+];
 
 /** Expression kinds that run no user code of their own and never consult
  * the ambient receiver stack. Calls are admitted here and resolved through
@@ -213,6 +236,7 @@ export class AmbientReceiverReaders {
     private readonly functions: ReadonlyMap<string, IrFunction>,
     /** The module's node index, read instead of walking the bodies it holds. */
     private readonly nodes?: IrNodeIndex,
+    private readonly localFactsCache?: ReceiverReadLocalFactsCache,
   ) {}
 
   /** Precomputes receiver reader sets so concurrent workers read without
@@ -314,23 +338,138 @@ export class AmbientReceiverReaders {
     if (this.readers) return this.readers;
     const readers = new Set<string>();
     const callers = new Map<string, string[]>();
-    const scan = this.nodes?.scanExcept(TRIVIALLY_RECEIVER_FREE);
+    const cache = this.localFactsCache;
+    let scan: IrKindScan | undefined;
+    let writtenScan: IrKindScan | undefined;
+    const methods = cache !== undefined ? this.methods() : null;
     for (const fn of this.functions.values()) {
+      let fnDigest: string | null = null;
+      if (cache !== undefined && !cache.verify) {
+        fnDigest = functionDigestCached(fn);
+        const hit = cache.getReceiverReadLocal(fnDigest);
+        if (hit !== null) {
+          if ((hit.flags & 1) !== 0) {
+            readers.add(fn.name);
+          } else {
+            let reads = false;
+            const cList = hit.callees;
+            for (let i = 0; i < cList.length; i++) {
+              const entry = cList[i]!;
+              if (entry.startsWith("v:")) {
+                const targets = methods!.get(entry.slice(2));
+                if (targets === undefined || targets.length === 0) {
+                  reads = true;
+                  break;
+                }
+                for (let j = 0; j < targets.length; j++) {
+                  const t = targets[j]!;
+                  if (!this.functions.has(t)) {
+                    reads = true;
+                    break;
+                  }
+                  let list = callers.get(t);
+                  if (list === undefined) {
+                    list = [];
+                    callers.set(t, list);
+                  }
+                  list.push(fn.name);
+                }
+                if (reads) break;
+              } else {
+                if (!this.functions.has(entry)) {
+                  reads = true;
+                  break;
+                }
+                let list = callers.get(entry);
+                if (list === undefined) {
+                  list = [];
+                  callers.set(entry, list);
+                }
+                list.push(fn.name);
+              }
+            }
+            if (reads) readers.add(fn.name);
+          }
+          continue;
+        }
+      }
+      scan ??= this.nodes?.scanExcept(TRIVIALLY_RECEIVER_FREE);
       const callees = new Set<string>();
+      const rawEdgesForCache = cache !== undefined ? new Set<string>() : null;
       let reads = fn.async === true || fn.generator !== undefined;
       const edge = (name: string): boolean => {
         if (!this.functions.has(name)) return false;
         callees.add(name);
         return true;
       };
-      if (!reads)
+      if (!reads) {
         eachNodeOfKinds(fn, scan, (node, statement) => {
+          if (!statement) {
+            const expr = node as IrExpr;
+            if (rawEdgesForCache !== null) {
+              if (expr.kind === "call") rawEdgesForCache.add(expr.callee);
+              else if (expr.kind === "new") rawEdgesForCache.add(`%${expr.className}.constructor`);
+              else if (expr.kind === "virtualCall") rawEdgesForCache.add(`v:${expr.method}`);
+            }
+          }
           const free = statement
             ? RECEIVER_FREE_STMTS.has((node as IrStmt).kind)
             : this.admits(node as IrExpr, edge);
           if (!free) reads = true;
           return free;
         });
+      }
+      if (cache !== undefined) {
+        // Only cache `readsDirect = true` when reading does NOT depend on a
+        // missing module callee (so adding a callee later cannot stale it).
+        const digest = fnDigest ?? functionDigestCached(fn);
+        const existing = cache.getReceiverReadLocal(digest);
+        if (existing === null) {
+          writtenScan ??= this.nodes?.scan(WRITTEN_LOCAL_KINDS);
+          const writtenIds = new Set<string>();
+          let hasClosure = false;
+          eachNodeOfKinds(fn, writtenScan, (node, statement) => {
+            if (statement) {
+              const s = node as IrStmt;
+              if (s.kind === "assign" || s.kind === "forOf") writtenIds.add(s.localId);
+              else if (s.kind === "tryCatch" && s.catchLocalId !== null)
+                writtenIds.add(s.catchLocalId);
+            } else {
+              const e = node as IrExpr;
+              if (e.kind === "assignExpr" || e.kind === "incDec") writtenIds.add(e.localId);
+              else if (e.kind === "closure" && e.captures.length > 0) hasClosure = true;
+            }
+          });
+          // Recompute purely-local `readsDirect` (true if async/gen or hits a
+          // non-call non-admitted node; external calls go into `rawEdgesForCache`).
+          let pureDirect = fn.async === true || fn.generator !== undefined;
+          if (!pureDirect && reads) {
+            pureDirect = false;
+            eachNodeOfKinds(fn, scan, (node, statement) => {
+              const free = statement
+                ? RECEIVER_FREE_STMTS.has((node as IrStmt).kind)
+                : node.kind === "call" || node.kind === "new" || node.kind === "virtualCall"
+                  ? true
+                  : this.admits(node as IrExpr, () => true);
+              if (!free) pureDirect = true;
+              return free;
+            });
+          }
+          const toSorted = (set: Set<string> | null): readonly string[] => {
+            if (set === null || set.size === 0) return EMPTY_RR_STR_LIST;
+            const arr: string[] = [];
+            for (const s of set) arr.push(s);
+            if (arr.length > 1) arr.sort();
+            return arr;
+          };
+          const flags = (pureDirect ? 1 : 0) | (!hasClosure ? 2 : 0);
+          cache.setReceiverReadLocal(digest, {
+            flags,
+            callees: pureDirect ? EMPTY_RR_STR_LIST : toSorted(rawEdgesForCache),
+            writtenLocalIds: toSorted(writtenIds),
+          });
+        }
+      }
       if (reads) readers.add(fn.name);
       for (const callee of callees) {
         const list = callers.get(callee) ?? [];

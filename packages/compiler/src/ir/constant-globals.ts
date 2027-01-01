@@ -1,3 +1,4 @@
+import { functionDigestCached } from "./codec.js";
 import {
   F64,
   type IrExpr,
@@ -8,6 +9,7 @@ import {
 } from "./ir.js";
 import {
   eachNodeOfKinds,
+  type IrKindScan,
   type IrNodeIndex,
   type IrNodeKind,
   LOCAL_BINDING_KINDS,
@@ -16,6 +18,97 @@ import { mapExprChildren, mapStmtChildren } from "./traverse.js";
 
 /** The reads and writes of bindings. */
 const BINDING_KINDS: readonly IrNodeKind[] = [...LOCAL_BINDING_KINDS, "varRef"];
+
+/** Node kinds scanned when populating `CachedGlobalFieldRefsFact`. */
+export const GLOBAL_FIELD_REF_KINDS: readonly IrNodeKind[] = [
+  ...LOCAL_BINDING_KINDS,
+  "varRef",
+  "fieldGet",
+  "fieldSet",
+  "fieldIncDec",
+];
+
+export interface CachedGlobalFieldRefsSummary {
+  readonly writtenGlobals: readonly string[];
+  readonly readGlobals: readonly string[];
+  readonly classFields: readonly string[];
+}
+
+export interface GlobalFieldRefsLocalFactsWriter {
+  readonly verify: boolean;
+  getGlobalFieldRefs(digest: string): CachedGlobalFieldRefsSummary | null;
+  setGlobalFieldRefs(digest: string, fact: CachedGlobalFieldRefsSummary): void;
+}
+
+const EMPTY_GFR_LIST: readonly string[] = [];
+
+function setToSortedGfr(set: Set<string> | null): readonly string[] {
+  if (set === null || set.size === 0) return EMPTY_GFR_LIST;
+  const out = [...set];
+  if (out.length > 1) out.sort();
+  return out;
+}
+
+/** Purely function-local summary of non-local (global) binding writes/reads
+ * and class field references. */
+export function computeGlobalFieldRefsFact(
+  fn: IrFunction,
+  scan: IrKindScan | undefined,
+): CachedGlobalFieldRefsSummary {
+  const localIds = new Set<string>();
+  for (let i = 0; i < fn.locals.length; i++) localIds.add(fn.locals[i]!.id);
+  for (let i = 0; i < fn.params.length; i++) localIds.add(fn.params[i]!.localId);
+  const caps = fn.captures;
+  if (caps !== undefined) {
+    for (let i = 0; i < caps.length; i++) localIds.add(caps[i]!.localId);
+  }
+  const classCaps = fn.classCaptures;
+  if (classCaps !== undefined) {
+    for (let i = 0; i < classCaps.length; i++) localIds.add(classCaps[i]!.localId);
+  }
+  let written: Set<string> | null = null;
+  let read: Set<string> | null = null;
+  let fields: Set<string> | null = null;
+  eachNodeOfKinds(fn, scan, (node) => {
+    switch (node.kind) {
+      case "assign":
+      case "varDecl":
+      case "assignExpr":
+      case "incDec":
+      case "forOf":
+        if (!localIds.has(node.localId)) {
+          if (written === null) written = new Set();
+          written.add(node.localId);
+        }
+        break;
+      case "tryCatch":
+        if (node.catchLocalId !== null && !localIds.has(node.catchLocalId)) {
+          if (written === null) written = new Set();
+          written.add(node.catchLocalId);
+        }
+        break;
+      case "varRef":
+        if (!localIds.has(node.localId)) {
+          if (read === null) read = new Set();
+          read.add(node.localId);
+        }
+        break;
+      case "fieldGet":
+      case "fieldSet":
+      case "fieldIncDec":
+        if (fields === null) fields = new Set();
+        fields.add(`${node.className}\0${node.field}`);
+        break;
+      default:
+        break;
+    }
+  });
+  return {
+    writtenGlobals: setToSortedGfr(written),
+    readGlobals: setToSortedGfr(read),
+    classFields: setToSortedGfr(fields),
+  };
+}
 
 type Literal = (IrExpr & { kind: "numLit" }) | (IrExpr & { kind: "boolLit" });
 
@@ -112,7 +205,11 @@ function evalExactIntegerExpr(
  * debuggers still find the value in the global. Library builds keep their
  * globals: a host may observe them across the boundary. `nodes`, an index
  * of `mod`, gives the reads and writes without walking the bodies. */
-export function foldConstantGlobals(mod: IrModule, nodes?: IrNodeIndex): IrModule {
+export function foldConstantGlobals(
+  mod: IrModule,
+  nodes?: IrNodeIndex,
+  localFactsCache?: GlobalFieldRefsLocalFactsWriter,
+): IrModule {
   if (mod.lib || !mod.globals?.length) return mod;
   // Per function, the candidates it reads: the rewrite below visits only the
   // functions that read a constant.
@@ -127,6 +224,7 @@ export function foldConstantGlobals(mod: IrModule, nodes?: IrNodeIndex): IrModul
       if (read === undefined) readsByFunction.set(fn, (read = new Set()));
       read.add(id);
     },
+    localFactsCache,
   );
   if (singleWrites.size === 0) return mod;
 
@@ -192,6 +290,7 @@ export function singleLiteralGlobals<T>(
   literal: (value: IrExpr) => T | null,
   nodes?: IrNodeIndex,
   onRead?: (fn: IrFunction, id: string) => void,
+  localFactsCache?: GlobalFieldRefsLocalFactsWriter,
 ): Map<string, T> {
   const literals = new Map<string, T>();
   const candidates = new Set<string>();
@@ -209,7 +308,37 @@ export function singleLiteralGlobals<T>(
     else values.delete(id);
   };
   const scan = nodes?.scan(onRead === undefined ? LOCAL_BINDING_KINDS : BINDING_KINDS);
-  for (const fn of mod.functions)
+  let gfrScan: IrKindScan | undefined;
+  for (const fn of mod.functions) {
+    if (localFactsCache !== undefined) {
+      const digest = functionDigestCached(fn);
+      let cached = localFactsCache.getGlobalFieldRefs(digest);
+      if (cached === null) {
+        gfrScan ??= nodes?.scan(GLOBAL_FIELD_REF_KINDS);
+        cached = computeGlobalFieldRefsFact(fn, gfrScan);
+        localFactsCache.setGlobalFieldRefs(digest, cached);
+      }
+      if (!localFactsCache.verify) {
+        let writesCandidate = false;
+        const wg = cached.writtenGlobals;
+        for (let i = 0; i < wg.length; i++) {
+          if (candidates.has(wg[i]!)) {
+            writesCandidate = true;
+            break;
+          }
+        }
+        if (!writesCandidate) {
+          if (onRead !== undefined) {
+            const rg = cached.readGlobals;
+            for (let i = 0; i < rg.length; i++) {
+              const gid = rg[i]!;
+              if (candidates.has(gid)) onRead(fn, gid);
+            }
+          }
+          continue;
+        }
+      }
+    }
     // Every node other than a read that names the binding is a write
     // (assignments, loop and catch bindings, compound updates); only a
     // plain assignment or declaration contributes a value.
@@ -220,6 +349,7 @@ export function singleLiteralGlobals<T>(
         if (onRead !== undefined && candidates.has(node.localId)) onRead(fn, node.localId);
       } else if ("localId" in node && typeof node.localId === "string") write(node.localId, null);
     });
+  }
   for (const [id, value] of values) if (writes.get(id) === 1) literals.set(id, value);
   return literals;
 }

@@ -21,10 +21,12 @@ import {
   type IrNodeIndex,
   type IrNodeKind,
   lacksExprMatch,
+  lacksKinds,
 } from "./node-index.js";
 import { everyStmtList, mapExprChildren, mapStmtChildren, transformStmtList } from "./traverse.js";
 
 const CALL_KINDS: readonly IrNodeKind[] = ["call"];
+const UNION_WRAP_KINDS: readonly IrNodeKind[] = ["unionWrap"];
 const PARAM_USE_KINDS: readonly IrNodeKind[] = [
   "assign",
   "varDecl",
@@ -369,11 +371,15 @@ export function specializeNumericCalls(
     return mapStmtChildren(stmt, rewriteExpr, rewriteStmt);
   }
   const calls = nodes?.scan(CALL_KINDS);
+  const unionWraps = nodes?.scan(UNION_WRAP_KINDS);
   function rewriteFunction(fn: IrFunction): IrFunction {
-    // Most bodies never call an eligible entry. Inspect without allocating
-    // replacement nodes; preserve their original storage and identities.
+    // Most bodies never call an eligible entry. Every qualifying call passes
+    // at least one `unionWrap`, so functions lacking `unionWrap` cannot match.
+    if (unionWraps !== undefined && nodes !== undefined && nodes.nodeCount(fn) !== undefined) {
+      if (lacksKinds(fn, unionWraps)) return fn;
+    }
     const unchanged =
-      calls !== undefined && nodes!.nodeCount(fn) !== undefined
+      calls !== undefined && nodes !== undefined && nodes.nodeCount(fn) !== undefined
         ? lacksExprMatch(fn, calls, (expr) => candidateCall(expr) !== undefined)
         : everyStmtList(fn.body, {
             stmt: () => true,

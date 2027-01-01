@@ -1,10 +1,12 @@
 import { extendContractsForClones } from "./clone-contracts.js";
+import { functionDigestCached } from "./codec.js";
 import type { IrExpr, IrFunction, IrModule, IrStmt } from "./ir.js";
 import {
   exprFunctionReference,
   FUNCTION_REFERENCE_KINDS,
   moduleFunctionReferences,
 } from "./function-references.js";
+import type { ReceiverReadLocalFactsCache } from "./receiver-readers.js";
 import { reparseExpr, reparseStmt } from "./serialize.js";
 import { everyStmtList, mapExprChildren, mapStmtChildren } from "./traverse.js";
 import {
@@ -29,8 +31,9 @@ const COPIED_NODE_FRACTION = 0.25;
 export function writtenLocals(
   mod: { readonly functions: readonly IrFunction[] },
   nodes?: IrNodeIndex,
+  localFactsCache?: ReceiverReadLocalFactsCache,
 ): Map<string, Set<string>> {
-  return rebindings(mod, nodes).written;
+  return rebindings(mod, nodes, localFactsCache).written;
 }
 
 /** The nodes that rebind a local or capture bindings. */
@@ -79,6 +82,7 @@ const EMPTY_REBINDINGS: FunctionRebindings = { ids: EMPTY_STRING_SET, sites: EMP
 function rebindings(
   mod: { readonly functions: readonly IrFunction[] },
   nodes?: IrNodeIndex,
+  localFactsCache?: ReceiverReadLocalFactsCache,
 ): {
   written: Map<string, Set<string>>;
   /** Bindings of each function that a closure it creates writes. */
@@ -99,6 +103,19 @@ function rebindings(
     if (lacksKinds(fn, scan)) {
       each[i] = EMPTY_REBINDINGS;
       continue;
+    }
+    if (localFactsCache !== undefined && !localFactsCache.verify) {
+      const hit = localFactsCache.getReceiverReadLocal(functionDigestCached(fn));
+      if (hit !== null && (hit.flags & 2) !== 0) {
+        if (hit.writtenLocalIds.length === 0) {
+          each[i] = EMPTY_REBINDINGS;
+        } else {
+          const ids = new Set<string>();
+          for (let j = 0; j < hit.writtenLocalIds.length; j++) ids.add(hit.writtenLocalIds[j]!);
+          each[i] = { ids, sites: EMPTY_SITES };
+        }
+        continue;
+      }
     }
     curFnName = fn.name;
     curOwn = { ids: new Set<string>(), sites: [] };
@@ -236,12 +253,21 @@ export function specializeCallbackCalls(
   for (const cls of mod.classes ?? [])
     for (const method of ["constructor", ...(cls.methods ?? [])])
       referenced.add(`%${cls.name}.${method}`);
-  const globalIds = new Set(mod.globals?.map((global) => global.id));
+  const funcGlobalIds = new Set<string>();
+  for (const g of mod.globals ?? []) {
+    if (g.type.kind === "func" && !g.mutable) funcGlobalIds.add(g.id);
+  }
   const globalWrites = new Map<string, IrExpr[]>();
-  // One walk of every body records what the steps below read: its node
-  // count (countNodes), its rebindings, the values written into each of its
-  // bindings, and its direct calls of helpers, in walk order. A body the
-  // index records is read from it instead.
+  // Two-phase scan:
+  // Phase 1: cheaply find helper callers, function references, and writes to
+  // immutable function-typed globals across all functions without allocating
+  // per-function `values`/`counts`/`own` maps on the ~99% of functions that
+  // neither are helpers nor call helpers nor hold closure captures.
+  const phase1Kinds: readonly IrNodeKind[] =
+    funcGlobalIds.size > 0
+      ? ["call", ...FUNCTION_REFERENCE_KINDS, "assign", "assignExpr", "incDec"]
+      : ["call", ...FUNCTION_REFERENCE_KINDS];
+  const phase1Scan = index?.scan(phase1Kinds);
   const facts = index?.scan(BODY_FACT_KINDS);
   const emptyValues = new Map<string, IrExpr[]>();
   const emptyCounts = new Map<string, number>();
@@ -255,6 +281,73 @@ export function specializeCallbackCalls(
     calls: (IrExpr & { kind: "call" })[];
   };
   const each: FnEntry[] = new Array(mod.functions.length);
+  const needsDetailed = new Uint8Array(mod.functions.length);
+  const hasAnyCall = new Uint8Array(mod.functions.length);
+  for (let i = 0; i < mod.functions.length; i++) {
+    const fn = mod.functions[i]!;
+    const recNodes = index?.nodeCount(fn);
+    if (helpers.has(fn.name) || (fn.captures !== undefined && fn.captures.length > 0)) {
+      needsDetailed[i] = 1;
+      continue;
+    }
+    if (recNodes === undefined) {
+      needsDetailed[i] = 1;
+      continue;
+    }
+    if (lacksKinds(fn, phase1Scan)) {
+      each[i] = {
+        fn,
+        nodes: Math.min(recNodes, MAX_FUNCTION_NODES + 1),
+        own: EMPTY_REBINDINGS,
+        values: emptyValues,
+        counts: emptyCounts,
+        calls: emptyCalls,
+      };
+      continue;
+    }
+    let fnCallsHelper = false;
+    eachTypedNodeOfKinds(
+      fn,
+      phase1Scan,
+      (expr) => {
+        if (expr.kind === "call" && helpers.has(expr.callee)) fnCallsHelper = true;
+        if (
+          funcGlobalIds.size > 0 &&
+          (expr.kind === "assignExpr" || expr.kind === "incDec") &&
+          funcGlobalIds.has(expr.localId)
+        ) {
+          globalWrites.set(expr.localId, []);
+        }
+        const name = exprFunctionReference(expr);
+        if (name !== undefined) referenced.add(name);
+      },
+      (stmt) => {
+        if (
+          funcGlobalIds.size > 0 &&
+          stmt.kind === "assign" &&
+          funcGlobalIds.has(stmt.localId)
+        ) {
+          const list = globalWrites.get(stmt.localId);
+          if (list === undefined) globalWrites.set(stmt.localId, [stmt.value]);
+          else list.push(stmt.value);
+        }
+      },
+    );
+    if (fnCallsHelper) {
+      needsDetailed[i] = 1;
+      hasAnyCall[i] = 1;
+    } else {
+      each[i] = {
+        fn,
+        nodes: Math.min(recNodes, MAX_FUNCTION_NODES + 1),
+        own: EMPTY_REBINDINGS,
+        values: emptyValues,
+        counts: emptyCounts,
+        calls: emptyCalls,
+      };
+    }
+  }
+  // Phase 2: detailed body scan ONLY for helpers, helper callers, and closures.
   let curFnName = "";
   let curRecorded: number | undefined = undefined;
   let curNodes = 0;
@@ -275,7 +368,7 @@ export function specializeCallbackCalls(
     noteExprRebinding(curFnName, expr, curOwn);
     if (expr.kind === "assignExpr" || expr.kind === "incDec") {
       recordCur(expr.localId, null, 2);
-      if (globalIds.has(expr.localId)) globalWrites.set(expr.localId, []);
+      if (funcGlobalIds.has(expr.localId)) globalWrites.set(expr.localId, []);
     }
     if (expr.kind === "call" && helpers.has(expr.callee)) curCalls.push(expr);
     const name = exprFunctionReference(expr);
@@ -286,7 +379,7 @@ export function specializeCallbackCalls(
     noteStmtRebinding(stmt, curOwn);
     if (stmt.kind === "varDecl") recordCur(stmt.localId, stmt.init, stmt.init ? 1 : 0);
     else if (stmt.kind === "assign") {
-      if (globalIds.has(stmt.localId)) {
+      if (funcGlobalIds.has(stmt.localId)) {
         const list = globalWrites.get(stmt.localId);
         if (list === undefined) globalWrites.set(stmt.localId, [stmt.value]);
         else list.push(stmt.value);
@@ -297,6 +390,7 @@ export function specializeCallbackCalls(
       recordCur(stmt.catchLocalId, null, 2);
   };
   for (let i = 0; i < mod.functions.length; i++) {
+    if (needsDetailed[i] === 0) continue;
     const fn = mod.functions[i]!;
     curRecorded = index?.nodeCount(fn);
     if (curRecorded !== undefined && lacksKinds(fn, facts)) {
@@ -313,15 +407,58 @@ export function specializeCallbackCalls(
     curFnName = fn.name;
     curNodes = curRecorded ?? 0;
     curOwn = { ids: new Set<string>(), sites: [] };
-    curValues = new Map<string, IrExpr[]>();
-    curCounts = new Map<string, number>();
-    curCalls = [];
+    curValues = hasAnyCall[i] === 1 || helpers.has(fn.name) || curRecorded === undefined ? new Map<string, IrExpr[]>() : emptyValues;
+    curCounts = curValues === emptyValues ? emptyCounts : new Map<string, number>();
+    curCalls = curValues === emptyValues ? emptyCalls : [];
     eachTypedNodeOfKinds(
       fn,
       curRecorded === undefined ? undefined : facts,
-      visitBodyExpr,
-      visitBodyStmt,
+      curValues === emptyValues
+        ? (expr) => {
+            noteExprRebinding(curFnName, expr, curOwn);
+            if (
+              funcGlobalIds.size > 0 &&
+              (expr.kind === "assignExpr" || expr.kind === "incDec") &&
+              funcGlobalIds.has(expr.localId)
+            ) {
+              globalWrites.set(expr.localId, []);
+            }
+            if (expr.kind === "call" && helpers.has(expr.callee)) {
+              if (curCalls === emptyCalls) curCalls = [expr];
+              else curCalls.push(expr);
+            }
+            const name = exprFunctionReference(expr);
+            if (name !== undefined) referenced.add(name);
+          }
+        : visitBodyExpr,
+      curValues === emptyValues
+        ? (stmt) => {
+            noteStmtRebinding(stmt, curOwn);
+            if (
+              funcGlobalIds.size > 0 &&
+              stmt.kind === "assign" &&
+              funcGlobalIds.has(stmt.localId)
+            ) {
+              const list = globalWrites.get(stmt.localId);
+              if (list === undefined) globalWrites.set(stmt.localId, [stmt.value]);
+              else list.push(stmt.value);
+            }
+          }
+        : visitBodyStmt,
     );
+    // If a closure body unexpectedly called a helper directly, collect its values/counts too.
+    if (curValues === emptyValues && curCalls.length > 0) {
+      curValues = new Map<string, IrExpr[]>();
+      curCounts = new Map<string, number>();
+      curCalls = [];
+      curOwn = { ids: new Set<string>(), sites: [] };
+      eachTypedNodeOfKinds(
+        fn,
+        curRecorded === undefined ? undefined : facts,
+        visitBodyExpr,
+        visitBodyStmt,
+      );
+    }
     each[i] = {
       fn,
       nodes: Math.min(curNodes, MAX_FUNCTION_NODES + 1),

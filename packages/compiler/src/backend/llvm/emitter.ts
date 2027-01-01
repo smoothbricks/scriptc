@@ -179,7 +179,11 @@ import {
 } from "../../ir/int32-slots.js";
 import { Int32RangeTransferCache } from "../../ir/int32-range-cache.js";
 import { analyzeFinalFields, type FinalFields } from "../../ir/final-fields.js";
-import { foldConstantGlobals } from "../../ir/constant-globals.js";
+import {
+  computeGlobalFieldRefsFact,
+  foldConstantGlobals,
+  GLOBAL_FIELD_REF_KINDS,
+} from "../../ir/constant-globals.js";
 import { dropUnreadObjectKeys } from "../../ir/unread-object-keys.js";
 import { dropUnusedConstantGlobals } from "../../ir/unused-constants.js";
 import { dropUnusedClassFields } from "../../ir/unused-fields.js";
@@ -1091,8 +1095,12 @@ export function lowRegionTarget(platform: string, sanitize: boolean): boolean {
 /** Function versions on loop-bounding number parameters
  * (ir/parameter-versions.ts). Library builds have no int32 entries, and a
  * module that observes call stacks could see the version's frame. */
-function versionParameters(mod: IrModule, nodes: IrNodeIndex): IrModule {
-  if (mod.lib !== undefined || observesStacks(mod, nodes)) return mod;
+function versionParameters(
+  mod: IrModule,
+  nodes: IrNodeIndex,
+  localFactsCache?: EmitLocalFactsCache,
+): IrModule {
+  if (mod.lib !== undefined || observesStacks(mod, nodes, localFactsCache)) return mod;
   return versionLoopBoundParameters(mod, mangleFunction, nodes);
 }
 
@@ -1147,7 +1155,7 @@ function analyzeModuleInt32Slots(
   const dynamicStores = dynamicFieldStores(mod, undefined, undefined, nodeIndex, localFactsCache);
   const exposed = mod.lib
     ? undefined
-    : dynamicallyExposedClasses(mod, undefined, undefined, nodeIndex);
+    : dynamicallyExposedClasses(mod, undefined, undefined, nodeIndex, localFactsCache);
   const slots = analyzeInt32Slots(mod, {
     dynamicStores,
     ...(exposed === undefined ? {} : { exposed }),
@@ -1343,6 +1351,14 @@ const REWRITE_BIT_JAM_SAT = 4;
 const REWRITE_BIT_JAM_RT = 8;
 const REWRITE_BIT_PAIR_ROWS = 16;
 const REWRITE_BIT_ROLL_TABLES = 32;
+// Bit 64: hex-append-loops (`REWRITE_BIT_HEX_APPEND`).
+// Bit 128: union-arm-loops (`REWRITE_BIT_UNION_ARM_LOOPS`).
+// Bit 256: self-captures (`REWRITE_BIT_SELF_CAPTURES`).
+// Bit 512: data-view-windows (`REWRITE_BIT_DATA_VIEW_WINDOW`).
+const REWRITE_BIT_PAIRED_WHILE_HAS_LOOP = 1024;
+// Bit 2048: field-values (`REWRITE_BIT_HOIST_FINAL_CAND`).
+// Bit 8192: typed-argument-clones (`REWRITE_BIT_TYPED_ARG_CAND`).
+const WHILE_LOOP_KINDS: readonly IrNodeKind[] = ["while"];
 
 /** `input` after the module passes every emission runs. */
 function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedModule {
@@ -1456,7 +1472,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   // module names none of its globals, so it gets no guard.
   const rolledNodes =
     prunedInputNodes !== undefined ? prunedInputNodes.updateFor(rolled) : new IrNodeIndex(rolled);
-  const folded = foldConstantGlobals(rolled, rolledNodes);
+  const folded = foldConstantGlobals(rolled, rolledNodes, localFactsCache);
   const foldedNodes = rolledNodes.updateFor(folded);
   const msFoldConst = markRw();
   // Module initializers that only compute run at the first use of what
@@ -1553,11 +1569,170 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
       run({ ...cur, functions: outFns });
     }
   };
+  const runLocalMaskedBatch = (
+    passes: readonly { readonly bit: number; readonly pass: (m: IrModule, nodes: IrNodeIndex) => IrModule }[],
+  ): void => {
+    if (localFactsCache === undefined) {
+      for (let p = 0; p < passes.length; p++) run(passes[p]!.pass(cur, curNodes));
+      return;
+    }
+    const fns = cur.functions;
+    const nPasses = passes.length;
+    const eligibleByPass: IrFunction[][] = new Array(nPasses);
+    const eligibleIdxByPass: number[][] = new Array(nPasses);
+    const digestsByPass: string[][] = new Array(nPasses);
+    for (let p = 0; p < nPasses; p++) {
+      eligibleByPass[p] = [];
+      eligibleIdxByPass[p] = [];
+      digestsByPass[p] = [];
+    }
+    let allBits = 0;
+    for (let p = 0; p < nPasses; p++) allBits |= passes[p]!.bit;
+    for (let i = 0; i < fns.length; i++) {
+      const fn = fns[i]!;
+      const digest = functionDigestCached(fn);
+      const mask = localFactsCache.getRewriteMask(digest);
+      if (
+        !localFactsCache.verify &&
+        mask !== null &&
+        (mask.known & allBits) === allBits &&
+        (mask.changed & allBits) === 0
+      ) {
+        continue;
+      }
+      for (let p = 0; p < nPasses; p++) {
+        const bit = passes[p]!.bit;
+        if (
+          !localFactsCache.verify &&
+          mask !== null &&
+          (mask.known & bit) !== 0 &&
+          (mask.changed & bit) === 0
+        ) {
+          continue;
+        }
+        eligibleByPass[p]!.push(fn);
+        eligibleIdxByPass[p]!.push(i);
+        digestsByPass[p]!.push(digest);
+      }
+    }
+    // Apply passes sequentially; if an earlier pass modifies a function, later
+    // passes see the updated function (and re-check eligibility for it).
+    let mutatedIndices: Set<number> | null = null;
+    for (let p = 0; p < nPasses; p++) {
+      const { bit, pass } = passes[p]!;
+      const curFns = cur.functions;
+      let eligible = eligibleByPass[p]!;
+      let eligibleIdx = eligibleIdxByPass[p]!;
+      let digests = digestsByPass[p]!;
+      if (mutatedIndices !== null) {
+        const idxSet = new Set<number>(eligibleIdx);
+        for (const mi of mutatedIndices) {
+          if (!idxSet.has(mi)) {
+            eligible.push(curFns[mi]!);
+            eligibleIdx.push(mi);
+            digests.push(functionDigestCached(curFns[mi]!));
+          } else {
+            const pos = eligibleIdx.indexOf(mi);
+            if (pos >= 0) {
+              eligible[pos] = curFns[mi]!;
+              digests[pos] = functionDigestCached(curFns[mi]!);
+            }
+          }
+        }
+      }
+      if (eligible.length === 0) continue;
+      if (eligible.length === curFns.length) {
+        const next = pass(cur, curNodes);
+        for (let i = 0; i < curFns.length; i++) {
+          const didChange = next.functions[i] !== curFns[i];
+          if (localFactsCache.verify) {
+            const prev = localFactsCache.getRewriteMask(digests[i]!);
+            if (prev !== null && (prev.known & bit) !== 0 && (prev.changed & bit) === 0 && didChange) {
+              throw new InternalCompilerError(
+                `emit-local-facts rewriteEligibilityMask verify mismatch (bit=${bit}) in ${curFns[i]!.name}`,
+              );
+            }
+          }
+          localFactsCache.setRewriteMaskBit(digests[i]!, bit, didChange);
+          if (didChange) {
+            if (mutatedIndices === null) mutatedIndices = new Set();
+            mutatedIndices.add(i);
+          }
+        }
+        run(next);
+        continue;
+      }
+      const subMod: IrModule = { ...cur, functions: eligible };
+      const nextSub = pass(subMod, curNodes);
+      let anyChanged = false;
+      let outFns: IrFunction[] | null = null;
+      for (let j = 0; j < eligible.length; j++) {
+        const before = eligible[j]!;
+        const after = nextSub.functions[j]!;
+        const didChange = after !== before;
+        localFactsCache.setRewriteMaskBit(digests[j]!, bit, didChange);
+        if (didChange) {
+          if (outFns === null) outFns = curFns.slice();
+          const origIdx = eligibleIdx[j]!;
+          outFns[origIdx] = after;
+          anyChanged = true;
+          if (mutatedIndices === null) mutatedIndices = new Set();
+          mutatedIndices.add(origIdx);
+        }
+      }
+      if (anyChanged && outFns !== null) {
+        run({ ...cur, functions: outFns });
+      }
+    }
+  };
   let inlineArraysPlan: InlineArrayPlan | undefined;
-  run(shareDataViewWindows(cur, curNodes));
+  run(shareDataViewWindows(cur, curNodes, localFactsCache));
   const msDataView = markRw();
   if (provenBytesGets === undefined) {
     runLocalMasked(REWRITE_BIT_PAIRED_WHILE, (m, nodes) => runPairedWhileLoopsAsFor(m, nodes));
+  } else if (localFactsCache !== undefined) {
+    const fns = cur.functions;
+    const whileScan = curNodes.scan(WHILE_LOOP_KINDS);
+    const eligible: IrFunction[] = [];
+    const eligibleIdx: number[] = [];
+    for (let i = 0; i < fns.length; i++) {
+      const fn = fns[i]!;
+      const digest = functionDigestCached(fn);
+      const mask = localFactsCache.getRewriteMask(digest);
+      if (
+        !localFactsCache.verify &&
+        mask !== null &&
+        (mask.known & REWRITE_BIT_PAIRED_WHILE_HAS_LOOP) !== 0 &&
+        (mask.changed & REWRITE_BIT_PAIRED_WHILE_HAS_LOOP) === 0
+      ) {
+        continue;
+      }
+      const hasWhile = !curNodes.lacksKinds(fn, whileScan);
+      localFactsCache.setRewriteMaskBit(digest, REWRITE_BIT_PAIRED_WHILE_HAS_LOOP, hasWhile);
+      if (hasWhile) {
+        eligible.push(fn);
+        eligibleIdx.push(i);
+      }
+    }
+    if (eligible.length > 0) {
+      if (eligible.length === fns.length) {
+        run(runPairedWhileLoopsAsFor(cur, curNodes, provenBytesGets));
+      } else {
+        const subMod: IrModule = { ...cur, functions: eligible };
+        const nextSub = runPairedWhileLoopsAsFor(subMod, curNodes, provenBytesGets);
+        let anyChanged = false;
+        let outFns: IrFunction[] | null = null;
+        for (let j = 0; j < eligible.length; j++) {
+          const after = nextSub.functions[j]!;
+          if (after !== eligible[j]!) {
+            if (outFns === null) outFns = fns.slice();
+            outFns[eligibleIdx[j]!] = after;
+            anyChanged = true;
+          }
+        }
+        if (anyChanged && outFns !== null) run({ ...cur, functions: outFns });
+      }
+    }
   } else {
     run(runPairedWhileLoopsAsFor(cur, curNodes, provenBytesGets));
   }
@@ -1566,7 +1741,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   const msHexAppend = markRw();
   run(lowerByteSearches(cur, facts, curNodes));
   const msByteSearch = markRw();
-  run(dropUnreadObjectKeys(cur, curNodes));
+  run(dropUnreadObjectKeys(cur, curNodes, localFactsCache));
   const msUnreadKeys = markRw();
   // Share `dynamicFieldStores` across `dropUnwrittenPropertyBags`,
   // `hoistFinalFieldReads`, and `addRecordResultEntries` whenever intervening
@@ -1585,15 +1760,25 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   run(freezeInitOnlyGlobals(cur, curNodes));
   const freezeChanged = cur !== beforeFreeze;
   const msFreezeGlobals = markRw();
-  run(hoistFinalFieldReads(cur, curNodes, sharedDynStores, undefined, localFactsCache));
+  const sharedExposed =
+    cur.lib === undefined && sharedDynStores?.all === true
+      ? dynamicallyExposedClasses(cur, undefined, undefined, curNodes, localFactsCache)
+      : undefined;
+  run(hoistFinalFieldReads(cur, curNodes, sharedDynStores, sharedExposed, localFactsCache));
   const msHoistFinal = markRw();
   const beforeMidRewrites = cur;
   run(resolveSelfCaptures(cur, curNodes, localFactsCache));
   const msSelfCaptures = markRw();
-  run(copyStableCaptures(cur, curNodes));
+  const curBeforeStable = cur;
+  const sharedReceiverReaders = new AmbientReceiverReaders(
+    new Map(cur.functions.map((fn) => [fn.name, fn])),
+    curNodes,
+    localFactsCache,
+  );
+  run(copyStableCaptures(cur, curNodes, sharedReceiverReaders, localFactsCache));
   const msStableCaptures = markRw();
-  if (freezeChanged) run(foldConstantGlobals(cur, curNodes));
-  run(dropUnusedConstantGlobals(cur, curNodes));
+  if (freezeChanged) run(foldConstantGlobals(cur, curNodes, localFactsCache));
+  run(dropUnusedConstantGlobals(cur, curNodes, localFactsCache));
   run(dropUnusedClassFields(cur, curNodes));
   const msDropUnused = markRw();
   run(inlineExpressionFunctions(cur, curNodes));
@@ -1604,14 +1789,24 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
     }),
   );
   const msInlineArrays = markRw();
-  runLocalMasked(REWRITE_BIT_JAM_SAT, jamSaturatingLoops);
-  runLocalMasked(REWRITE_BIT_JAM_RT, jamRuntimeCountLoops);
-  runLocalMasked(REWRITE_BIT_PAIR_ROWS, pairRowSums);
+  runLocalMaskedBatch([
+    { bit: REWRITE_BIT_JAM_SAT, pass: jamSaturatingLoops },
+    { bit: REWRITE_BIT_JAM_RT, pass: jamRuntimeCountLoops },
+    { bit: REWRITE_BIT_PAIR_ROWS, pass: pairRowSums },
+  ]);
   const msLoopJams = markRw();
-  run(specializeTypedArguments(cur, mangleFunction, curNodes));
+  run(specializeTypedArguments(cur, mangleFunction, curNodes, localFactsCache));
   run(specializeConstantArrayLengths(cur, mangleFunction, curNodes));
   run(specializeNumericCalls(cur, mangleFunction, curNodes));
-  run(specializeDirectCallbacks(cur, mangleFunction, curNodes));
+  run(
+    specializeDirectCallbacks(
+      cur,
+      mangleFunction,
+      curNodes,
+      cur === curBeforeStable ? sharedReceiverReaders : undefined,
+      localFactsCache,
+    ),
+  );
   run(specializeCallbackCalls(cur, mangleFunction, curNodes));
   const msSpecialize = markRw();
   run(scalarizeNumericRecords(cur, curNodes));
@@ -1620,7 +1815,7 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   if (cur !== beforeMidRewrites) sharedDynStores = undefined;
   run(addRecordResultEntries(cur, curNodes, sharedDynStores, localFactsCache));
   const msRecordResults = markRw();
-  run(versionParameters(cur, curNodes));
+  run(versionParameters(cur, curNodes, localFactsCache));
   const msVersionParams = markRw();
   run(versionUnionArmLoops(cur, curNodes, localFactsCache));
   const msUnionArmLoops = markRw();
@@ -2043,69 +2238,6 @@ const NO_BORROWED: ReadonlySet<number> = new Set();
 /** The nodes that write a binding by its id (numberGlobalWriters). */
 const GLOBAL_WRITE_KINDS: readonly IrNodeKind[] = ["assign", "varDecl", "assignExpr", "incDec"];
 const GLOBAL_ASSIGN_STMT_KINDS: readonly IrNodeKind[] = ["assign"];
-const GLOBAL_FIELD_REF_KINDS: readonly IrNodeKind[] = [
-  "assign",
-  "varRef",
-  "assignExpr",
-  "incDec",
-  "fieldGet",
-  "fieldSet",
-  "fieldIncDec",
-];
-const EMPTY_GFR_LIST: readonly string[] = [];
-
-function setToSortedGfr(set: Set<string> | null): readonly string[] {
-  if (set === null || set.size === 0) return EMPTY_GFR_LIST;
-  const arr: string[] = [];
-  for (const s of set) arr.push(s);
-  if (arr.length > 1) arr.sort();
-  return arr;
-}
-
-function computeGlobalFieldRefsFact(
-  fn: IrFunction,
-  scan: IrKindScan | undefined,
-): {
-  readonly writtenGlobals: readonly string[];
-  readonly readGlobals: readonly string[];
-  readonly classFields: readonly string[];
-} {
-  let written: Set<string> | null = null;
-  let read: Set<string> | null = null;
-  let fields: Set<string> | null = null;
-  eachNodeOfKinds(fn, scan, (node) => {
-    switch (node.kind) {
-      case "assign":
-        if (node.localId.startsWith("%g.")) {
-          if (written === null) written = new Set();
-          written.add(node.localId);
-        }
-        break;
-      case "varRef":
-      case "assignExpr":
-      case "incDec":
-        if (node.localId.startsWith("%g.")) {
-          if (read === null) read = new Set();
-          read.add(node.localId);
-        }
-        break;
-      case "fieldGet":
-      case "fieldSet":
-      case "fieldIncDec": {
-        if (fields === null) fields = new Set();
-        fields.add(`${node.className}\0${node.field}`);
-        break;
-      }
-      default:
-        break;
-    }
-  });
-  return {
-    writtenGlobals: setToSortedGfr(written),
-    readGlobals: setToSortedGfr(read),
-    classFields: setToSortedGfr(fields),
-  };
-}
 
 /** Number of deterministic hash slots reserved for pre-assigned TBAA alias tags.
  * With `step = 4` (artifact-origin builds), maximum tag ID is `2 + 131071 * 4 = 524286`,
@@ -4998,7 +5130,11 @@ export class LlEmitter {
     this.constantCallbacks = findConstantCallbacks(mod, this.callLifetimes, this.nodeIndex);
     this.inlineHintClosures = findInlineHintClosures(mod, this.nodeIndex, this.constantCallbacks);
     this.stackCallbacks = new StackCallbacks(this.fnByName);
-    this.receiverReaders = new AmbientReceiverReaders(this.fnByName, this.nodeIndex);
+    this.receiverReaders = new AmbientReceiverReaders(
+      this.fnByName,
+      this.nodeIndex,
+      localFactsCache,
+    );
     this.stackCaptures = new StackCaptures(
       this.fnByName,
       this.callLifetimes,
