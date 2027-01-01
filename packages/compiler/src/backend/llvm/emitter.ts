@@ -236,7 +236,7 @@ import {
   findBytesHeaderMutators,
 } from "../../ir/bytes-header-mutators.js";
 import { VirtualTargets } from "../../ir/virtual-targets.js";
-import { computeMayThrow } from "../may-throw.js";
+import { clearMayThrowMemoryCache, computeMayThrow } from "../may-throw.js";
 import { deferClosedInitializers, initializerTrace } from "../lazy-initializers.js";
 import { dropUnusedModuleInitializers } from "../unused-module-inits.js";
 import {
@@ -1936,6 +1936,7 @@ export function clearBackendWeakMaps(): void {
   clearUnshareWeakSets();
   clearBytesHeaderMutatorWeakMaps();
   clearInt32SlotsWeakMaps();
+  clearMayThrowMemoryCache();
 }
 
 /** How many of the functions a retry moves to the pending flag its timing

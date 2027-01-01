@@ -69,10 +69,29 @@ export interface Int32CensusFact {
   readonly unstableIds: readonly string[];
 }
 
+export interface CachedExposedClassesFactLike {
+  readonly flags: number;
+  readonly exposedClasses: readonly string[];
+  readonly classRefNames: readonly string[];
+  readonly ctorCalls: readonly string[];
+}
+
+export interface CachedFunctionCallFactsLike {
+  readonly flags: number;
+  readonly callees: readonly string[];
+  readonly virtuals: readonly string[];
+  readonly closures: readonly string[];
+  readonly newClasses: readonly string[];
+}
+
 export interface Int32CensusLocalFactsCache {
   readonly verify: boolean;
   getInt32Census(digest: string): Int32CensusFact | null;
   setInt32Census(digest: string, fact: Int32CensusFact): void;
+  getExposedClasses?(digest: string): CachedExposedClassesFactLike | null;
+  setExposedClasses?(digest: string, fact: CachedExposedClassesFactLike): void;
+  getCallFacts?(digest: string): CachedFunctionCallFactsLike | null;
+  setCallFacts?(digest: string, fact: CachedFunctionCallFactsLike): void;
 }
 
 const EMPTY_STR_ARRAY_SLOTS: readonly string[] = [];
@@ -2549,8 +2568,12 @@ export function matchCallbackUnreplacedSeq(
   intactRoots: ReadonlySet<string>,
   familyRoot?: (className: string) => string,
   formAIntactRoots: ReadonlySet<string> = intactRoots,
+  onQueriedRoot?: (rawClassName: string) => void,
 ): CallbackUnreplacedSeq | null {
-  if ((intactRoots.size === 0 && formAIntactRoots.size === 0) || expr.kind !== "seqExpr")
+  if (
+    expr.kind !== "seqExpr" ||
+    (onQueriedRoot === undefined && intactRoots.size === 0 && formAIntactRoots.size === 0)
+  )
     return null;
   // Form A: 4-statement seqExpr with `%callbackUnreplaced` + `%class.methodsIntact:<root>`.
   if (expr.stmts.length === 4) {
@@ -2570,6 +2593,7 @@ export function matchCallbackUnreplacedSeq(
     )
       return null;
     const rawRoot = s0.init.right.callee.slice("%class.methodsIntact:".length);
+    if (onQueriedRoot !== undefined) onQueriedRoot(rawRoot);
     const rootClass = familyRoot ? familyRoot(rawRoot) : rawRoot;
     if (!formAIntactRoots.has(rootClass)) return null;
     if (
@@ -2631,6 +2655,7 @@ export function matchCallbackUnreplacedSeq(
       receiverExpr = s0.init.args[0].value;
     }
     if (clsName === null || receiverExpr === null) return null;
+    if (onQueriedRoot !== undefined) onQueriedRoot(clsName);
     const rootClass = familyRoot ? familyRoot(clsName) : clsName;
     if (!intactRoots.has(rootClass)) return null;
 
@@ -2773,6 +2798,7 @@ export function dynamicallyExposedClasses(
   records = new Map((mod.records ?? []).map((r) => [r.id, r])),
   unions = new Map((mod.unions ?? []).map((u) => [u.id, u])),
   nodes?: IrNodeIndex,
+  localFactsCache?: Int32CensusLocalFactsCache,
 ): DynamicallyExposedClasses {
   const classes = new Map((mod.classes ?? []).map((c) => [c.name, c]));
   const children = new Map<string, string[]>();
@@ -2967,6 +2993,7 @@ export function dynamicallyExposedClasses(
     | { readonly kind: "classHelper"; readonly className: string }
     | { readonly kind: "guardedRoot"; readonly rootClass: string };
 
+  let guardedSeedCount = 0;
   const emitSeed = (
     target: SeedTarget,
     type: IrType,
@@ -2987,11 +3014,13 @@ export function dynamicallyExposedClasses(
         pushMap(helperSeedsByClass, target.className, item);
         break;
       case "guardedRoot":
+        guardedSeedCount++;
         pushMap(guardedSlowPathSeedsByRoot, target.rootClass, item);
         break;
     }
   };
 
+  let pass1SawGuardOrHelper = false;
   const seededDynFrom = new Set<IrExpr>();
   const scanExpr = (
     fn: IrFunction,
@@ -3004,19 +3033,23 @@ export function dynamicallyExposedClasses(
     // is touched elsewhere. Walk its fast path under `target` and defer its
     // slow-path `else_` arms under `guardedRoot`.
     if (!inDispatchHelper && target.kind === "root") {
-      const guarded = matchGuard(e);
-      if (guarded !== null) {
-        const slowTarget: SeedTarget = { kind: "guardedRoot", rootClass: guarded.rootClass };
-        for (const st of guarded.fastStmts) scanStmt(fn, st, target, false);
-        for (const ex of guarded.fastExprs) scanExpr(fn, ex, target, false);
-        for (const ex of guarded.slowExprs) scanExpr(fn, ex, slowTarget, false);
-        return;
+      if (e.kind === "seqExpr") {
+        const guarded = matchGuard(e);
+        if (guarded !== null) {
+          pass1SawGuardOrHelper = true;
+          const slowTarget: SeedTarget = { kind: "guardedRoot", rootClass: guarded.rootClass };
+          for (const st of guarded.fastStmts) scanStmt(fn, st, target, false);
+          for (const ex of guarded.fastExprs) scanExpr(fn, ex, target, false);
+          for (const ex of guarded.slowExprs) scanExpr(fn, ex, slowTarget, false);
+          return;
+        }
       }
     }
 
     if (!inDispatchHelper && target.kind === "root") {
       const ref = exprFunctionReference(e);
       if (ref !== undefined && isClassDispatchHelper(ref)) {
+        pass1SawGuardOrHelper = true;
         const owner = helperOwnerByName.get(ref);
         if (owner !== undefined) {
           userReferencedHelpers.add(ref);
@@ -3029,6 +3062,7 @@ export function dynamicallyExposedClasses(
         isClassDispatchHelper(e.callee) &&
         !e.callee.startsWith("%class.methodsIntact:")
       ) {
+        pass1SawGuardOrHelper = true;
         const owner = helperOwnerByName.get(e.callee);
         if (owner !== undefined) {
           userReferencedHelpers.add(e.callee);
@@ -3208,9 +3242,46 @@ export function dynamicallyExposedClasses(
 
   // Pass 1: non-dispatch functions first so `userReferencedHelpers` is known
   // before scanning class dispatch helpers.
+  const canCacheExposed =
+    localFactsCache !== undefined &&
+    localFactsCache.getExposedClasses !== undefined &&
+    localFactsCache.setExposedClasses !== undefined;
+  const rootTarget: SeedTarget = { kind: "root" };
   for (const fn of mod.functions) {
     if (isClassDispatchHelper(fn.name)) continue;
-    for (const s of fn.body) scanStmt(fn, s, { kind: "root" }, false);
+    let fnDigest: string | null = null;
+    let cachedClean = false;
+    if (canCacheExposed) {
+      fnDigest = functionDigestCached(fn);
+      const hit = localFactsCache!.getExposedClasses!(fnDigest);
+      if (hit !== null && (hit.flags & 1) !== 0) {
+        if (!localFactsCache!.verify) continue;
+        cachedClean = true;
+      }
+    }
+    const qBefore = queue.length;
+    const gBefore = guardedSeedCount;
+    const hBefore = userReferencedHelpers.size;
+    const rBefore = directlyActivatedRoots.size;
+    pass1SawGuardOrHelper = false;
+    for (const s of fn.body) scanStmt(fn, s, rootTarget, false);
+    const producedAny =
+      queue.length !== qBefore ||
+      guardedSeedCount !== gBefore ||
+      userReferencedHelpers.size !== hBefore ||
+      directlyActivatedRoots.size !== rBefore;
+    if (cachedClean && producedAny) {
+      throw new Error(`emit-local-facts exposedClasses verify mismatch in ${fn.name}`);
+    }
+    if (canCacheExposed && fnDigest !== null && !cachedClean) {
+      const isClean = !producedAny && !pass1SawGuardOrHelper;
+      localFactsCache!.setExposedClasses!(fnDigest, {
+        flags: isClean ? 1 : 0,
+        exposedClasses: EMPTY_STR_ARRAY_SLOTS,
+        classRefNames: EMPTY_STR_ARRAY_SLOTS,
+        ctorCalls: EMPTY_STR_ARRAY_SLOTS,
+      });
+    }
   }
   // Pass 2: class dispatch helpers.
   for (const fn of mod.functions) {
@@ -3529,16 +3600,21 @@ export function dynamicallyExposedClasses(
 export function matchUnexposedCallbackSeq(
   expr: IrExpr,
   exposed: DynamicallyExposedClasses | null | undefined,
+  onQueriedRoot?: (rawClassName: string) => void,
 ): CallbackUnreplacedSeq | null {
   const intact = exposed?.intactUnexposedRoots;
-  if (intact === undefined || intact.size === 0) return null;
+  if (onQueriedRoot === undefined && (intact === undefined || intact.size === 0)) return null;
+  const emptySet: ReadonlySet<string> = EMPTY_STR_SET_SLOTS;
   return matchCallbackUnreplacedSeq(
     expr,
-    intact,
+    intact ?? emptySet,
     exposed?.familyRoot,
-    exposed?.intactUnexposedFormARoots ?? intact,
+    exposed?.intactUnexposedFormARoots ?? intact ?? emptySet,
+    onQueriedRoot,
   );
 }
+
+const EMPTY_STR_SET_SLOTS: ReadonlySet<string> = new Set();
 
 /** How functions can be reached besides direct calls: as values (closures,
  * the entry, constructors behind class values: `valueEscaped`), through
@@ -3550,6 +3626,7 @@ export function functionCallFacts(
   subtree: (className: string) => string[],
   nodes?: IrNodeIndex,
   exposed?: DynamicallyExposedClasses,
+  localFactsCache?: Int32CensusLocalFactsCache,
 ): {
   valueEscaped: Set<string>;
   virtualTargets: Set<string>;
@@ -3611,21 +3688,61 @@ export function functionCallFacts(
   const classRefs: (IrExpr & { kind: "classRef" })[] = [];
   const intactUnexposed = exposed?.intactUnexposedRoots;
   const callFactScan = nodes?.scan(CALL_FACT_KINDS);
+  const seqExprScan = nodes?.scan(["seqExpr"]);
+  const canCacheCallFacts =
+    localFactsCache !== undefined &&
+    localFactsCache.getCallFacts !== undefined &&
+    localFactsCache.setCallFacts !== undefined;
+  const filterGuardsGlobal = intactUnexposed !== undefined && intactUnexposed.size > 0;
   for (const fn of mod.functions) {
     if (exposed !== undefined && !isReachableDispatchHelper(fn, classes, exposed)) continue;
+    const plainReceiver = exposed?.plainReceiverHelpers?.has(fn.name) === true;
+    const filterBranches =
+      exposed !== undefined && (!exposed.all || plainReceiver) && isClassDispatchHelper(fn.name);
+    const fnHasSeqExpr =
+      nodes !== undefined && seqExprScan !== undefined ? !nodes.lacksKinds(fn, seqExprScan) : true;
+    const canUseFnCache = canCacheCallFacts && !filterBranches && !(filterGuardsGlobal && fnHasSeqExpr);
+    let fnDigest: string | null = null;
+    if (canUseFnCache && !localFactsCache!.verify) {
+      fnDigest = functionDigestCached(fn);
+      const cached = localFactsCache!.getCallFacts!(fnDigest);
+      if (cached !== null && (!filterGuardsGlobal || (cached.flags & 1) === 0)) {
+        for (let i = 0; i < cached.closures.length; i++) escaped.add(cached.closures[i]!);
+        for (let i = 0; i < cached.virtuals.length; i++) {
+          const vk = cached.virtuals[i]!;
+          const cut = vk.indexOf("\0");
+          const cls = vk.slice(0, cut);
+          const method = vk.slice(cut + 1);
+          for (const name of subtree(cls)) virtualTargets.add(`%${name}.${method}`);
+          for (let c = classes.get(cls); c; c = c.base ? classes.get(c.base) : undefined)
+            virtualTargets.add(`%${c.name}.${method}`);
+        }
+        for (let i = 0; i < cached.newClasses.length; i++) {
+          escaped.add(`%${cached.newClasses[i]!}.constructor`);
+        }
+        continue;
+      }
+    }
     // Direct operands, and unboxed locals bound once to a class reference
     // and read only as instanceof operands (the lowering's temporary).
     const bound = new Map<string, IrExpr>();
     const reads = new Map<string, number>();
     const tests = new Map<string, number>();
     const writes = new Map<string, number>();
+    const fnEscapedRefs = canUseFnCache ? new Set<string>() : null;
+    const fnVirtualPairs = canUseFnCache ? new Set<string>() : null;
+    const fnClassRefs: (IrExpr & { kind: "classRef" })[] = [];
     const count = (map: Map<string, number>, id: string): void => {
       map.set(id, (map.get(id) ?? 0) + 1);
     };
     const onExpr = (e: IrExpr): void => {
       const referenced = exprFunctionReference(e);
-      if (referenced !== undefined) escaped.add(referenced);
+      if (referenced !== undefined) {
+        escaped.add(referenced);
+        if (fnEscapedRefs !== null) fnEscapedRefs.add(referenced);
+      }
       if (e.kind === "virtualCall") {
+        if (fnVirtualPairs !== null) fnVirtualPairs.add(`${e.className}\0${e.method}`);
         for (const name of subtree(e.className)) virtualTargets.add(`%${name}.${e.method}`);
         for (let c = classes.get(e.className); c; c = c.base ? classes.get(c.base) : undefined)
           virtualTargets.add(`%${c.name}.${e.method}`);
@@ -3634,17 +3751,17 @@ export function functionCallFacts(
         else if (e.classValue.kind === "varRef") count(tests, e.classValue.localId);
       } else if (e.kind === "varRef") count(reads, e.localId);
       else if (e.kind === "assignExpr" || e.kind === "incDec") count(writes, e.localId);
-      else if (e.kind === "classRef") classRefs.push(e);
+      else if (e.kind === "classRef") {
+        classRefs.push(e);
+        if (canUseFnCache) fnClassRefs.push(e);
+      }
     };
     const onStmt = (s: IrStmt): void => {
       if (s.kind === "varDecl" && s.init?.kind === "classRef") bound.set(s.localId, s.init);
       if (s.kind === "assign" || s.kind === "forOf" || s.kind === "varDecl")
         count(writes, s.localId);
     };
-    const plainReceiver = exposed?.plainReceiverHelpers?.has(fn.name) === true;
-    const filterBranches =
-      exposed !== undefined && (!exposed.all || plainReceiver) && isClassDispatchHelper(fn.name);
-    const filterGuards = intactUnexposed !== undefined && intactUnexposed.size > 0;
+    const filterGuards = filterGuardsGlobal && fnHasSeqExpr;
     if (!filterBranches && !filterGuards) {
       walkFunction(fn, callFactScan, { expr: onExpr, stmt: onStmt });
     } else {
@@ -3730,6 +3847,40 @@ export function functionCallFacts(
     for (const [id, ref] of bound)
       if (!boxed.has(id) && writes.get(id) === 1 && reads.get(id) === tests.get(id))
         testedOnly.add(ref);
+    if (canUseFnCache) {
+      const digest = fnDigest ?? functionDigestCached(fn);
+      const escapingClasses = new Set<string>();
+      for (let ci = 0; ci < fnClassRefs.length; ci++) {
+        const cr = fnClassRefs[ci]!;
+        if (!testedOnly.has(cr)) escapingClasses.add(cr.className);
+      }
+      const setToArr = (s: Set<string> | null): readonly string[] => {
+        if (s === null || s.size === 0) return EMPTY_STR_ARRAY_SLOTS;
+        const arr: string[] = [];
+        for (const v of s) arr.push(v);
+        if (arr.length > 1) arr.sort();
+        return arr;
+      };
+      const freshFact: CachedFunctionCallFactsLike = {
+        flags: fnHasSeqExpr ? 1 : 0,
+        callees: EMPTY_STR_ARRAY_SLOTS,
+        virtuals: setToArr(fnVirtualPairs),
+        closures: setToArr(fnEscapedRefs),
+        newClasses: setToArr(escapingClasses),
+      };
+      if (localFactsCache!.verify) {
+        const prev = localFactsCache!.getCallFacts!(digest);
+        if (
+          prev !== null &&
+          (prev.closures.length !== freshFact.closures.length ||
+            prev.virtuals.length !== freshFact.virtuals.length ||
+            prev.newClasses.length !== freshFact.newClasses.length)
+        ) {
+          throw new Error(`emit-local-facts callFacts verify mismatch in ${fn.name}`);
+        }
+      }
+      localFactsCache!.setCallFacts!(digest, freshFact);
+    }
   }
   for (const e of classRefs) if (!testedOnly.has(e)) escaped.add(`%${e.className}.constructor`);
   const runtimeVirtual = (name: string): boolean =>
@@ -3952,7 +4103,14 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
 
   /* ── functions: escapes, parameter and return candidates ── */
   const functions = new Map(mod.functions.map((fn) => [fn.name, fn]));
-  const calls = functionCallFacts(mod, classes, subtree, nodes, inputs.exposed);
+  const calls = functionCallFacts(
+    mod,
+    classes,
+    subtree,
+    nodes,
+    inputs.exposed,
+    inputs.localFactsCache,
+  );
   const escaped = new Set([...calls.valueEscaped, ...calls.virtualTargets]);
   const virtual = calls.runtimeVirtual;
 

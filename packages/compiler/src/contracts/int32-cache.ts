@@ -14,12 +14,12 @@
  *
  * Under `SCRIPTC_EMIT_VERIFY=1`, every cache hit re-runs the full check and
  * throws if any diagnostic fires. Never retained in memory across builds. */
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { blake3Hex } from "../blake3.js";
 import { IrReader, IrWriter } from "../ir/codec.js";
 
-const CONTRACT_INT32_MAGIC = [0x53, 0x43, 0x43, 0x33, 1] as const; // "SCC3" v1
+const CONTRACT_INT32_MAGIC = [0x53, 0x43, 0x43, 0x33, 2] as const; // "SCC3" v2
 const EMPTY_STR_LIST: readonly string[] = [];
 
 export interface Int32ContractRefs {
@@ -33,6 +33,8 @@ export interface Int32ContractRefs {
   readonly unions: readonly string[];
   /** `int32ElementSlot` keys queried by `elements(arr)` (`fg:<cls>\0<fld>` for fieldGet). */
   readonly elements: readonly string[];
+  /** Class names queried against `intactUnexposedRoots` in `matchUnexposedCallbackSeq`. */
+  readonly unexposedRoots: readonly string[];
 }
 
 export interface Int32ContractCacheEntry {
@@ -122,7 +124,7 @@ export class ContractHashWriter {
   }
 
   digestHex(): string {
-    return blake3Hex(this.buf.subarray(0, this.pos));
+    return createHash("sha256").update(this.buf.subarray(0, this.pos)).digest("hex");
   }
 }
 
@@ -150,7 +152,7 @@ export class Int32ContractCache {
 
   constructor(emitCacheDir: string) {
     this.dir = emitCacheDir;
-    this.path = join(emitCacheDir, "contract-int32-v1.bin");
+    this.path = join(emitCacheDir, "contract-int32-v2.bin");
     this.prev = readContractCache(this.path);
     this.verify = process.env["SCRIPTC_EMIT_VERIFY"] === "1";
   }
@@ -196,9 +198,10 @@ function readContractCache(cachePath: string): Map<string, Int32ContractCacheEnt
       const virtuals = readStrList(r);
       const unions = readStrList(r);
       const elements = readStrList(r);
+      const unexposedRoots = readStrList(r);
       out.set(digest, {
         contextDigest,
-        refs: { globals, fields, callees, virtuals, unions, elements },
+        refs: { globals, fields, callees, virtuals, unions, elements, unexposedRoots },
       });
     }
     return r.done() ? out : new Map();
@@ -226,6 +229,7 @@ function writeContractCache(
       writeStrList(w, entry.refs.virtuals);
       writeStrList(w, entry.refs.unions);
       writeStrList(w, entry.refs.elements);
+      writeStrList(w, entry.refs.unexposedRoots);
     }
     const stage = `${cachePath}.${process.pid}.tmp`;
     writeFileSync(stage, w.finish());
