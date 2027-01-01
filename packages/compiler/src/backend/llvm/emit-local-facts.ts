@@ -23,7 +23,7 @@ import { join } from "node:path";
 import { IrReader, IrWriter } from "../../ir/codec.js";
 
 const EMIT_LOCAL_FACTS_MAGIC = [0x53, 0x43, 0x4c, 0x46, 6] as const; // "SCLF" v6
-const RESIDENT_LOCAL_FACTS_MAX_DIRS = 8;
+const RESIDENT_LOCAL_FACTS_MAX_DIRS = 3;
 const RESIDENT_LOCAL_FACTS_MAX_ENTRIES = 65536;
 
 export interface CachedCaptureFreeFact {

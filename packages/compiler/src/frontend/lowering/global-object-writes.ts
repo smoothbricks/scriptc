@@ -214,11 +214,41 @@ export function scanFileGlobalObjectWrites(
       else key(property.name);
     }
   };
+  const isFastGlobalIdent = (expr: ts.Expression): boolean => {
+    const value = withoutParenthesesTypeWrappers(expr);
+    return (
+      ts.isIdentifier(value) &&
+      (value.text === "globalThis" || value.text === "global") &&
+      stdlibGlobalNameOf(lowerer, value) === "globalThis"
+    );
+  };
+  // Collect candidate write/delete/definer sites in one AST walk and batch-
+  // prefetch their receiver/key expressions so managed files never pay
+  // individual per-assignment IPC round-trips into tsgo during cold scans.
+  const memberWrites: { target: ts.Expression; assignment: boolean }[] = [];
+  const definerCalls: { call: ts.CallExpression; method: string; target: ts.Expression }[] = [];
+  const prefetchExprs: ts.Node[] = [];
   ts.walkPreorder(sf, (node) => {
     if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
-      member(node.left, true);
+      const written = withoutParenthesesTypeWrappers(node.left);
+      if (ts.isPropertyAccessExpression(written) || ts.isElementAccessExpression(written)) {
+        memberWrites.push({ target: written, assignment: true });
+        if (!isFastGlobalIdent(written.expression)) {
+          prefetchExprs.push(withoutParenthesesTypeWrappers(written.expression));
+        }
+        if (ts.isElementAccessExpression(written)) {
+          const arg = withoutParenthesesTypeWrappers(written.argumentExpression);
+          if (!ts.isStringLiteralLike(arg)) prefetchExprs.push(arg);
+        }
+      }
     } else if (ts.isDeleteExpression(node)) {
-      member(node.expression, false);
+      const written = withoutParenthesesTypeWrappers(node.expression);
+      if (ts.isPropertyAccessExpression(written) || ts.isElementAccessExpression(written)) {
+        memberWrites.push({ target: written, assignment: false });
+        if (!isFastGlobalIdent(written.expression)) {
+          prefetchExprs.push(withoutParenthesesTypeWrappers(written.expression));
+        }
+      }
     } else if (
       ts.isCallExpression(node) &&
       ts.isPropertyAccessExpression(node.expression) &&
@@ -228,21 +258,33 @@ export function scanFileGlobalObjectWrites(
       const method = node.expression.name.text;
       const target = node.arguments.nodes[0];
       if (methods?.has(method) && target !== undefined && !ts.isSpreadElement(target)) {
-        if (isGlobalObject(target)) {
-          if (method === "defineProperties") literalMembers(node.arguments.nodes[1]);
-          else if (method === "assign")
-            for (const source of node.arguments.nodes.slice(1)) literalMembers(source);
-          else {
-            const name = node.arguments.nodes[1];
-            const literal = name === undefined ? undefined : withoutParenthesesTypeWrappers(name);
-            if (literal === undefined || ts.isSpreadElement(literal) || !isSymbol(literal))
-              key(literal !== undefined && ts.isStringLiteralLike(literal) ? literal : undefined);
-          }
+        definerCalls.push({ call: node, method, target });
+        if (!isFastGlobalIdent(target)) {
+          prefetchExprs.push(withoutParenthesesTypeWrappers(target));
         }
       }
     }
     return undefined;
   });
+  if (prefetchExprs.length > 0) lowerer.checker.prefetchCollectionTypes(prefetchExprs);
+  for (let i = 0; i < memberWrites.length; i++) {
+    const mw = memberWrites[i]!;
+    member(mw.target, mw.assignment);
+  }
+  for (let i = 0; i < definerCalls.length; i++) {
+    const { call, method, target } = definerCalls[i]!;
+    if (isGlobalObject(target)) {
+      if (method === "defineProperties") literalMembers(call.arguments.nodes[1]);
+      else if (method === "assign")
+        for (const source of call.arguments.nodes.slice(1)) literalMembers(source);
+      else {
+        const name = call.arguments.nodes[1];
+        const literal = name === undefined ? undefined : withoutParenthesesTypeWrappers(name);
+        if (literal === undefined || ts.isSpreadElement(literal) || !isSymbol(literal))
+          key(literal !== undefined && ts.isStringLiteralLike(literal) ? literal : undefined);
+      }
+    }
+  }
   return { names: [...names].sort(), computed, unknownNames };
 }
 

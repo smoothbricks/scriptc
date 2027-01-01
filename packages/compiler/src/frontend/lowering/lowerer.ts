@@ -2983,7 +2983,11 @@ function lowerToIrWithIslands(
   // stands, once.
   if (options.skipDivergenceScan !== true) {
     const traceCopies = process.env["SCRIPTC_TRACE_WIDTH_COPIES"] === "1";
-    const widthCopies = collectWidthCopies(resultLowerer, result.loweredFunctions ?? [], traceCopies);
+    const widthCopies = collectWidthCopies(
+      resultLowerer,
+      result.loweredFunctions ?? [],
+      traceCopies,
+    );
     timing("width-copies", { found: widthCopies.length });
     if (traceCopies)
       for (const line of traceWidthCopies(resultLowerer, widthCopies))
@@ -6158,10 +6162,7 @@ export class Lowerer {
     this.unitLocalRuntimeOptionalAssigned = [];
   }
 
-  private finishUnitLocalState(
-    produced: readonly IrFunction[],
-    exprClassesGrew: boolean,
-  ): void {
+  private finishUnitLocalState(produced: readonly IrFunction[], exprClassesGrew: boolean): void {
     this.matchAllDrainIndexes.clear();
     if (this.pendingUntypedLoops.size > 0) {
       for (let i = 0; i < produced.length; i++) {
@@ -8092,10 +8093,7 @@ export class Lowerer {
       mapOfSetsTable("interfaceMethodDispatches", this.interfaceMethodDispatches),
       (() => {
         const base = irDataTable("recordLinks", this.recordLinks);
-        let composeIndex = new Map<
-          string,
-          { index: number; link: IrRecordLink; digest: string }
-        >();
+        let composeIndex = new Map<string, { index: number; link: IrRecordLink; digest: string }>();
         let indexed = 0;
         const syncCompose = (): void => {
           if (indexed > this.recordLinks.size) {
@@ -8757,7 +8755,10 @@ export class Lowerer {
             const existing = info.instances.get(req.key);
             if (existing !== undefined && existing.name !== req.name) return false;
             visited.add(req.name);
-            if (storedGenericInstance !== undefined && this.implicitFnNamed(req.name) === undefined) {
+            if (
+              storedGenericInstance !== undefined &&
+              this.implicitFnNamed(req.name) === undefined
+            ) {
               const storedInst = storedGenericInstance(req.name, info);
               if (storedInst === null) return false;
               const childEntries = storedInst.record.tables["instantiationQueue"];
@@ -8975,7 +8976,11 @@ export class Lowerer {
             if (resolved === null) return false;
             for (let i = 0; i < this.dynIdentityComparisons.length; i++) {
               const c = this.dynIdentityComparisons[i]!;
-              if (c.node === resolved.node && c.left === resolved.left && c.right === resolved.right)
+              if (
+                c.node === resolved.node &&
+                c.left === resolved.left &&
+                c.right === resolved.right
+              )
                 return true;
             }
             return false;
@@ -9160,9 +9165,7 @@ export class Lowerer {
           }
           return undefined;
         };
-        const parseOpt = (
-          entry: string,
-        ): { readonly id: string; readonly type: IrType } | null => {
+        const parseOpt = (entry: string): { readonly id: string; readonly type: IrType } | null => {
           if (!entry.startsWith("{")) return null;
           return JSON.parse(entry) as { readonly id: string; readonly type: IrType };
         };
@@ -9186,7 +9189,9 @@ export class Lowerer {
             const rec = parseOpt(entry);
             if (rec === null) return false;
             const g = findGlobal(rec.id);
-            return g !== undefined && this.runtimeOptionalGlobals.has(g) && typeEquals(g.type, rec.type);
+            return (
+              g !== undefined && this.runtimeOptionalGlobals.has(g) && typeEquals(g.type, rec.type)
+            );
           },
           agrees: (entries) => {
             for (let i = 0; i < entries.length; i++) {
@@ -9497,7 +9502,11 @@ export class Lowerer {
             for (const sym of this.preservedLayoutTypes.keys()) {
               if (idx++ < from) continue;
               const decl = this.preservedLayoutDecls.get(sym);
-              if (decl === undefined || !ts.isIdentifier(decl.name) || decl.initializer === undefined)
+              if (
+                decl === undefined ||
+                !ts.isIdentifier(decl.name) ||
+                decl.initializer === undefined
+              )
                 return null;
               const sf = ts.getSourceFileOfNode(decl);
               const loc = { file: sf.fileName, start: decl.getStart(sf), end: decl.getEnd() };
@@ -15420,7 +15429,10 @@ export class Lowerer {
         const parameterType = this.checker.getTypeOfSymbol(symbol);
         if (this.checker.isTypeAssignableTo(argumentType, parameterType)) continue;
         if (
-          !this.recordLacksRequiredField(this.mapTypeOf(argumentType), this.mapTypeOf(parameterType))
+          !this.recordLacksRequiredField(
+            this.mapTypeOf(argumentType),
+            this.mapTypeOf(parameterType),
+          )
         )
           continue;
         this.runtimeOptionalBindingTypes.set(symbol, DYN);
@@ -18990,8 +19002,7 @@ export class Lowerer {
             const args = node.arguments?.nodes;
             if (args !== undefined && args.length > 0) {
               calls.push(node);
-              for (const arg of args)
-                values.push(ts.isSpreadElement(arg) ? arg.expression : arg);
+              for (const arg of args) values.push(ts.isSpreadElement(arg) ? arg.expression : arg);
             }
             if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression))
               values.push(node.expression.expression);
@@ -20057,7 +20068,9 @@ export class Lowerer {
               : sourcesHoldMissingThisScan(sources);
         },
         keyHoldsMissing: (key) =>
-          prevFacts !== null ? prevFacts.keyHoldsMissing(key) : elementStates.keyMayHoldMissing(key),
+          prevFacts !== null
+            ? prevFacts.keyHoldsMissing(key)
+            : elementStates.keyMayHoldMissing(key),
         attachFileSources: (files, handler) => {
           for (const sf of files) sourcesByFile.set(sf, handler);
         },
@@ -20200,9 +20213,7 @@ export class Lowerer {
       for (const [symbol, sig] of signatureBySymbol) {
         const decl = functionDeclBySymbol.get(symbol);
         const symInScope =
-          decl !== undefined
-            ? inScopeFiles.has(ts.getSourceFileOfNode(decl))
-            : seed === undefined;
+          decl !== undefined ? inScopeFiles.has(ts.getSourceFileOfNode(decl)) : seed === undefined;
         const params = optionalParams.get(symbol);
         if (params) {
           for (const i of params) {
@@ -20464,8 +20475,7 @@ export class Lowerer {
       recordFlowExternalInteraction,
       ownedPrivateFieldFiles:
         seed === undefined ? ownership.ownedPrivateFieldFiles() : new Set<string>(),
-      ownershipQueriedPrivateField:
-        seed !== undefined ? ownership.hasQueriedPrivateField() : false,
+      ownershipQueriedPrivateField: seed !== undefined ? ownership.hasQueriedPrivateField() : false,
       freshDynamicExternalQuery,
       crossRiskPeers,
       outboundByFile: outboundByFile ?? new Map<string, Set<string>>(),
@@ -21893,7 +21903,10 @@ export class Lowerer {
             .map((fp) => fp.sf)
         : parts.map((fp) => fp.sf);
     if (headerPrefetchFiles.length > 0) {
-      this.checker.prefetchSourceFileStructures(headerPrefetchFiles);
+      this.checker.prefetchSourceFileStructures(
+        headerPrefetchFiles,
+        prevFrontFacts === null ? "structure" : "headers",
+      );
     }
     // The own-property census decides whether a program's JavaScript may
     // add properties to a handle. It visits every body, reached or not, so
@@ -22116,6 +22129,13 @@ export class Lowerer {
         };
       };
       const runFullScans = (): void => {
+        // Ensure full non-body structure (+ resolved signatures) is prefetched
+        // in one batch wave before whole-program scans run (covers both cold
+        // builds and warm-build fallbacks that only prefetched `"headers"`).
+        this.checker.prefetchSourceFileStructures(
+          parts.map((fp) => fp.sf),
+          "structure",
+        );
         prefetchRemainingSymbols();
         const extensions: FrontFactsShapeExtension[] = [];
         let capture: RuntimeOptionalScanCapture | null = null;
@@ -22143,10 +22163,7 @@ export class Lowerer {
           // proves a string reaches both).
           for (const symbol of this.jsWidenedBindings)
             this.runtimeOptionalBindingTypes.set(symbol, DYN);
-          this.analyzeDateJsonResults(
-            parts,
-            recordExternalDateJson(capture, frontDeclIndex),
-          );
+          this.analyzeDateJsonResults(parts, recordExternalDateJson(capture, frontDeclIndex));
           this.analyzeJsonStringifyBindings(parts);
           this.analyzeGuardedRecordReadGlobals(parts);
           if (this.programHasJsFiles) {
@@ -23027,10 +23044,7 @@ export class Lowerer {
         }
         return out;
       };
-      const shapePriorityMatches = (
-        record: UnitRecord,
-        wantRank: readonly number[],
-      ): boolean => {
+      const shapePriorityMatches = (record: UnitRecord, wantRank: readonly number[]): boolean => {
         const shapeEntries = record.tables["shapes"];
         if (shapeEntries === undefined || shapeEntries.length === 0) return true;
         const wantPriority =
@@ -23089,12 +23103,7 @@ export class Lowerer {
             const extraDecls = genericClassExtraDecls(info);
             const className = info.def.name;
             if (
-              activeClassMemberLookup(
-                `%${className}.constructor`,
-                info,
-                decl,
-                extraDecls,
-              ) === null
+              activeClassMemberLookup(`%${className}.constructor`, info, decl, extraDecls) === null
             )
               return true;
             for (const { mName, member } of this.classMethodMembers(info)) {
@@ -23126,7 +23135,12 @@ export class Lowerer {
             };
             this.genericClassDemandPriority.set(info, ref);
             const clsDecl = info.decl;
-            if (host !== null && recorded !== null && clsDecl !== null && isClsInstCacheable(info)) {
+            if (
+              host !== null &&
+              recorded !== null &&
+              clsDecl !== null &&
+              isClsInstCacheable(info)
+            ) {
               if (instHeld === null) instHeld = new HeldTables(host.tables, recorded);
               const declSf = ts.getSourceFileOfNode(clsDecl);
               const declFile = declSf.fileName;
@@ -23219,15 +23233,14 @@ export class Lowerer {
                   activeClassMemberLookup !== undefined
                     ? activeClassMemberLookup(spec.unitName, info, spec.source, extraDecls)
                     : null;
-                if (
-                  storedMember !== null &&
-                  !shapePriorityMatches(storedMember.record, ref.rank)
-                ) {
+                if (storedMember !== null && !shapePriorityMatches(storedMember.record, ref.rank)) {
                   storedMember = null;
                 }
                 let pending: Readonly<Record<string, readonly string[]>> = {};
                 if (storedMember !== null && verifyingInst) {
-                  if (recordApplies(memberHost, storedMember.record, instDigestCache).length === 0) {
+                  if (
+                    recordApplies(memberHost, storedMember.record, instDigestCache).length === 0
+                  ) {
                     pending = pendingEntries(memberHost, storedMember.record);
                   } else {
                     storedMember = null;
@@ -23272,7 +23285,9 @@ export class Lowerer {
                 const rec = unit.record;
                 if (rec === null) {
                   if (dump !== null)
-                    recordLines.push(JSON.stringify({ name: spec.unitName, reasons: unit.reasons }));
+                    recordLines.push(
+                      JSON.stringify({ name: spec.unitName, reasons: unit.reasons }),
+                    );
                   recorded.unrecorded++;
                   for (const reason of unit.reasons)
                     recorded.reasons[reason] = (recorded.reasons[reason] ?? 0) + 1;
@@ -23351,7 +23366,12 @@ export class Lowerer {
             relieveHeapPressure();
           }
         }
-        if (instHeld === null && host !== null && recorded !== null && instLowered < this.instantiationQueue.length) {
+        if (
+          instHeld === null &&
+          host !== null &&
+          recorded !== null &&
+          instLowered < this.instantiationQueue.length
+        ) {
           instHeld = new HeldTables(host.tables, recorded);
         }
         while (instLowered < this.instantiationQueue.length) {
@@ -23378,9 +23398,7 @@ export class Lowerer {
               return true;
             });
           if (
-            ensureFilesScanned(
-              instWaveToLower.map(({ info }) => ts.getSourceFileOfNode(info.decl)),
-            )
+            ensureFilesScanned(instWaveToLower.map(({ info }) => ts.getSourceFileOfNode(info.decl)))
           ) {
             instHeld?.extendTaken();
           }
@@ -23750,9 +23768,7 @@ export class Lowerer {
               ...(this.program.fileDigests !== undefined
                 ? { otherFileDigests: this.program.fileDigests }
                 : {}),
-              ...(fileTextDigests.size > 0
-                ? { precomputedFileTextDigests: fileTextDigests }
-                : {}),
+              ...(fileTextDigests.size > 0 ? { precomputedFileTextDigests: fileTextDigests } : {}),
               ...(frontStats.mode === "scoped" || frontStats.mode === "noop"
                 ? {
                     fastReuseUnchanged: new Set(
@@ -23784,12 +23800,10 @@ export class Lowerer {
         },
       };
     };
-    const genericSourceOf = (
-      info: Pick<GenericFnInfo, "decl" | "bindingDecl">,
-    ): ts.Node => info.bindingDecl ?? info.decl;
-    const genericOwnersOf = (
-      info: Pick<GenericFnInfo, "member">,
-    ): readonly ts.Node[] => (info.member?.cls.decl != null ? [info.member.cls.decl] : []);
+    const genericSourceOf = (info: Pick<GenericFnInfo, "decl" | "bindingDecl">): ts.Node =>
+      info.bindingDecl ?? info.decl;
+    const genericOwnersOf = (info: Pick<GenericFnInfo, "member">): readonly ts.Node[] =>
+      info.member?.cls.decl != null ? [info.member.cls.decl] : [];
     const storedGenericInstance = (
       name: string,
       info: Pick<GenericFnInfo, "decl" | "bindingDecl" | "member">,
@@ -23949,9 +23963,7 @@ export class Lowerer {
     const unitReuseOpenMs = Math.round((performance.now() - tUnitReuseOpenStarted) * 10) / 10;
     const tInitCandStarted = performance.now();
     const initCandidates: (StoredRecord | null)[] = parts.map((fp) =>
-      host !== null && recorded !== null
-        ? storedInitFor(fp.sf, this.initNameOf.get(fp.sf)!)
-        : null,
+      host !== null && recorded !== null ? storedInitFor(fp.sf, this.initNameOf.get(fp.sf)!) : null,
     );
     const initCandidatesMs = Math.round((performance.now() - tInitCandStarted) * 10) / 10;
     const tEnsureScannedStarted = performance.now();
@@ -24032,7 +24044,8 @@ export class Lowerer {
     const rootWaveStarted = performance.now();
     const slowInits: { file: string; ms: number; stmts: number }[] = [];
     const rwTiming = this.timingEnabled;
-    const initHeld = host !== null && recorded !== null ? new HeldTables(host.tables, recorded) : null;
+    const initHeld =
+      host !== null && recorded !== null ? new HeldTables(host.tables, recorded) : null;
     for (let index = 0; index < parts.length; index++) {
       const fp = parts[index]!;
       this.settleStreamRequest();
@@ -24127,8 +24140,7 @@ export class Lowerer {
             continue;
           }
           for (const reason of reasons)
-            recorded.reasons[`stored:${reason}`] =
-              (recorded.reasons[`stored:${reason}`] ?? 0) + 1;
+            recorded.reasons[`stored:${reason}`] = (recorded.reasons[`stored:${reason}`] ?? 0) + 1;
           // The stored record failed to apply; prefetch this file's roots now.
           if (ensureFilesScanned([fp.sf])) initHeld!.extendTaken();
           this.checker.prefetchRoots([...fp.topStmts, ...initClassRoots(fp.sf)]);
@@ -24547,7 +24559,8 @@ export class Lowerer {
           }
           const isDirty = dirtyFileSet.has(fp.sf.fileName);
           const nowText = fileTextDigests.get(fp.sf.fileName) ?? prevEntry.textDigest;
-          const nowWp = scopedWholeProgramByPath?.get(fp.sf.fileName) ?? prevEntry.wholeProgramFacts;
+          const nowWp =
+            scopedWholeProgramByPath?.get(fp.sf.fileName) ?? prevEntry.wholeProgramFacts;
           const nowEarly =
             isDirty && scopedModuleEarlyByPath !== null
               ? (scopedModuleEarlyByPath.get(fp.sf.fileName) ?? prevEntry.moduleEarlyBindings)
@@ -24561,9 +24574,7 @@ export class Lowerer {
               : null;
           const collectChanged = isDirty && capturedCollect !== null;
           updatedFiles.push(
-            !isDirty &&
-              nowText === prevEntry.textDigest &&
-              nowWp === prevEntry.wholeProgramFacts
+            !isDirty && nowText === prevEntry.textDigest && nowWp === prevEntry.wholeProgramFacts
               ? prevEntry
               : {
                   ...prevEntry,
@@ -25201,8 +25212,7 @@ export class Lowerer {
           case "virtualEdge":
           case "classDemand":
             return (
-              classNamed(event.name) !== undefined ||
-              recordCreatesGenericClass(record, event.name)
+              classNamed(event.name) !== undefined || recordCreatesGenericClass(record, event.name)
             );
           case "functionDemand":
             return (

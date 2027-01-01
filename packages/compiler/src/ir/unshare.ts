@@ -1,6 +1,19 @@
 import type { IrExpr, IrFunction, IrModule, IrStmt } from "./ir.js";
 import { reparseExpr, reparseStmt } from "./serialize.js";
-import { everyExprChild, everyStmtChild, mapExprChildren, mapStmtChildren } from "./traverse.js";
+import { everyStmtList, mapExprChildren, mapStmtChildren } from "./traverse.js";
+
+function identityExpr(node: IrExpr): IrExpr {
+  return node;
+}
+
+function identityStmt(node: IrStmt): IrStmt {
+  return node;
+}
+
+/** High-water caps for non-embed processes (e.g. long-running test runners)
+ * that never invoke `clearUnshareWeakSets()`. */
+const UNSHARED_MODULES_MAX = 64;
+const UNSHARED_FUNCTIONS_MAX = 65536;
 
 /** Give every occurrence of an executable node its own object.
  *
@@ -14,20 +27,21 @@ import { everyExprChild, everyStmtChild, mapExprChildren, mapStmtChildren } from
  * a module lowered in memory and on one read back from its artifact.
  * Functions without a repeated node are kept as they are; the input is
  * never mutated. */
-let unsharedModules = new WeakSet<IrModule>();
-let unsharedFunctions = new WeakSet<IrFunction>();
+const unsharedModules = new Set<IrModule>();
+const unsharedFunctions = new Set<IrFunction>();
 
-/** Releases all entries in `unshare.ts` WeakSets so GC can reclaim dead IR
+/** Releases all entries in `unshare.ts` caches so RC/GC can reclaim dead IR
  * modules and functions across embed sessions. */
 export function clearUnshareWeakSets(): void {
-  unsharedModules = new WeakSet<IrModule>();
-  unsharedFunctions = new WeakSet<IrFunction>();
+  unsharedModules.clear();
+  unsharedFunctions.clear();
 }
 
 /** Marks `fn` as holding freshly-constructed, disjoint nodes (for example,
  * decoded from a binary or JSON unit record) so `unshareNodes` and
  * `unshareAcrossFunctions` skip walking it. */
 export function markFunctionUnshared(fn: IrFunction): void {
+  if (unsharedFunctions.size >= UNSHARED_FUNCTIONS_MAX) unsharedFunctions.clear();
   unsharedFunctions.add(fn);
 }
 
@@ -47,21 +61,23 @@ export function unshareNodes(mod: IrModule): IrModule {
   let current: IrFunction | null = null;
   // A repeated node marks the function holding the later occurrence. Its
   // subtree is walked again, so every node under it is repeated as well.
-  const findExpr = (node: IrExpr): boolean => {
-    if (!seenExpr.has(node)) seenExpr.add(node);
-    else {
-      repeatedExpr.add(node);
-      affected.add(current!);
-    }
-    return everyExprChild(node, findExpr, findStmt);
-  };
-  const findStmt = (node: IrStmt): boolean => {
-    if (!seenStmt.has(node)) seenStmt.add(node);
-    else {
-      repeatedStmt.add(node);
-      affected.add(current!);
-    }
-    return everyStmtChild(node, findExpr, findStmt);
+  const findVisitor = {
+    expr: (node: IrExpr): boolean => {
+      if (!seenExpr.has(node)) seenExpr.add(node);
+      else {
+        repeatedExpr.add(node);
+        if (current !== null) affected.add(current);
+      }
+      return true;
+    },
+    stmt: (node: IrStmt): boolean => {
+      if (!seenStmt.has(node)) seenStmt.add(node);
+      else {
+        repeatedStmt.add(node);
+        if (current !== null) affected.add(current);
+      }
+      return true;
+    },
   };
   const seenFn = new Set<IrFunction>();
   for (const fn of mod.functions) {
@@ -71,29 +87,41 @@ export function unshareNodes(mod: IrModule): IrModule {
     }
     seenFn.add(fn);
     current = fn;
-    for (const node of fn.body) findStmt(node);
+    everyStmtList(fn.body, findVisitor);
   }
+  current = null;
   if (affected.size === 0) {
+    if (unsharedModules.size >= UNSHARED_MODULES_MAX) unsharedModules.clear();
     unsharedModules.add(mod);
     return mod;
   }
   // Rebuilding a function copies every node that has children; a repeated
   // childless node gets its own shallow copy at each of its sites there.
   // Both kinds of copy keep sharing the type and location objects.
-  const expr = (node: IrExpr): IrExpr => {
-    const copy = mapExprChildren(node, expr, stmt);
+  let exprCb: (node: IrExpr) => IrExpr = identityExpr;
+  let stmtCb: (node: IrStmt) => IrStmt = identityStmt;
+  exprCb = (node: IrExpr): IrExpr => {
+    const copy = mapExprChildren(node, exprCb, stmtCb);
     return copy !== node || !repeatedExpr.has(node) ? copy : copyChildlessExpr(node);
   };
-  const stmt = (node: IrStmt): IrStmt => {
-    const copy = mapStmtChildren(node, expr, stmt);
+  stmtCb = (node: IrStmt): IrStmt => {
+    const copy = mapStmtChildren(node, exprCb, stmtCb);
     return copy !== node || !repeatedStmt.has(node) ? copy : copyChildlessStmt(node);
   };
+  let functions: IrFunction[];
+  try {
+    functions = mod.functions.map((fn) =>
+      affected.has(fn) ? { ...fn, body: fn.body.map(stmtCb) } : fn,
+    );
+  } finally {
+    exprCb = identityExpr;
+    stmtCb = identityStmt;
+  }
   const result: IrModule = {
     ...mod,
-    functions: mod.functions.map((fn) =>
-      affected.has(fn) ? { ...fn, body: fn.body.map(stmt) } : fn,
-    ),
+    functions,
   };
+  if (unsharedModules.size >= UNSHARED_MODULES_MAX) unsharedModules.clear();
   unsharedModules.add(result);
   return result;
 }
@@ -175,23 +203,25 @@ export function unshareAcrossFunctions(functions: readonly IrFunction[]): void {
   const repeatedStmt = new Set<IrStmt>();
   const affected = new Set<number>();
   let currentIndex = 0;
-  const findExpr = (node: IrExpr): boolean => {
-    const first = ownerExpr.get(node);
-    if (first === undefined) ownerExpr.set(node, currentIndex);
-    else if (first !== currentIndex) {
-      repeatedExpr.add(node);
-      affected.add(currentIndex);
-    }
-    return everyExprChild(node, findExpr, findStmt);
-  };
-  const findStmt = (node: IrStmt): boolean => {
-    const first = ownerStmt.get(node);
-    if (first === undefined) ownerStmt.set(node, currentIndex);
-    else if (first !== currentIndex) {
-      repeatedStmt.add(node);
-      affected.add(currentIndex);
-    }
-    return everyStmtChild(node, findExpr, findStmt);
+  const findVisitor = {
+    expr: (node: IrExpr): boolean => {
+      const first = ownerExpr.get(node);
+      if (first === undefined) ownerExpr.set(node, currentIndex);
+      else if (first !== currentIndex) {
+        repeatedExpr.add(node);
+        affected.add(currentIndex);
+      }
+      return true;
+    },
+    stmt: (node: IrStmt): boolean => {
+      const first = ownerStmt.get(node);
+      if (first === undefined) ownerStmt.set(node, currentIndex);
+      else if (first !== currentIndex) {
+        repeatedStmt.add(node);
+        affected.add(currentIndex);
+      }
+      return true;
+    },
   };
   const seenFn = new Set<IrFunction>();
   for (let index = 0; index < functions.length; index++) {
@@ -202,20 +232,26 @@ export function unshareAcrossFunctions(functions: readonly IrFunction[]): void {
     }
     seenFn.add(fn);
     currentIndex = index;
-    const body = fn.body;
-    for (let i = 0; i < body.length; i++) findStmt(body[i]!);
+    everyStmtList(fn.body, findVisitor);
   }
   if (affected.size === 0) return;
-  const expr = (node: IrExpr): IrExpr => {
-    const copy = mapExprChildren(node, expr, stmt);
+  let exprCb: (node: IrExpr) => IrExpr = identityExpr;
+  let stmtCb: (node: IrStmt) => IrStmt = identityStmt;
+  exprCb = (node: IrExpr): IrExpr => {
+    const copy = mapExprChildren(node, exprCb, stmtCb);
     return copy !== node || !repeatedExpr.has(node) ? copy : copyChildlessExpr(node);
   };
-  const stmt = (node: IrStmt): IrStmt => {
-    const copy = mapStmtChildren(node, expr, stmt);
+  stmtCb = (node: IrStmt): IrStmt => {
+    const copy = mapStmtChildren(node, exprCb, stmtCb);
     return copy !== node || !repeatedStmt.has(node) ? copy : copyChildlessStmt(node);
   };
-  for (const index of affected) {
-    const fn = functions[index]!;
-    fn.body = fn.body.map(stmt);
+  try {
+    for (const index of affected) {
+      const fn = functions[index]!;
+      fn.body = fn.body.map(stmtCb);
+    }
+  } finally {
+    exprCb = identityExpr;
+    stmtCb = identityStmt;
   }
 }

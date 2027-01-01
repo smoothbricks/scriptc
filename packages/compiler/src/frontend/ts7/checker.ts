@@ -322,8 +322,10 @@ function collectNodes(roots: readonly Node[], walk: PrefetchWalk = "all"): Node[
 
 export class CheckerFacade {
   private readonly cache = new CheckerCache();
-  /** Files whose declaration-header structure wave has already run. */
-  private readonly prefetchedStructures = new Set<SourceFile>();
+  /** Files whose declaration-header wave has already run. */
+  private readonly prefetchedHeaders = new Set<SourceFile>();
+  /** Files whose full non-body `"structure"` wave (+ resolved signatures) has already run. */
+  private readonly prefetchedFullStructures = new Set<SourceFile>();
   /** Batch methods the server answered as unknown. Lowering asks those
    * node by node from then on, without a failed request per prefetch. */
   private readonly unknownBatchMethods = new Set<string>();
@@ -338,10 +340,12 @@ export class CheckerFacade {
     private readonly options: { autoPrefetch?: boolean; project?: Project } = {},
   ) {
     const cache = this.cache;
-    const prefetchedStructures = this.prefetchedStructures;
+    const prefetchedHeaders = this.prefetchedHeaders;
+    const prefetchedFullStructures = this.prefetchedFullStructures;
     raw.project.onDispose(() => {
       cache.dispose();
-      prefetchedStructures.clear();
+      prefetchedHeaders.clear();
+      prefetchedFullStructures.clear();
     });
   }
 
@@ -365,7 +369,8 @@ export class CheckerFacade {
    * and snapshot disposal even when callers retain the facade. */
   dispose(): void {
     this.cache.dispose();
-    this.prefetchedStructures.clear();
+    this.prefetchedHeaders.clear();
+    this.prefetchedFullStructures.clear();
   }
 
   /** 5.9.3's type.getCallSignatures(). */
@@ -461,26 +466,49 @@ export class CheckerFacade {
     this.markManaged(files);
   }
 
-  /** Batches the declaration headers of many files as ONE logical wave.
-   * Declaration names, parameter lists, heritage clauses, and signatures
-   * are included; function/method/constructor bodies, variable/property
-   * initializers, static blocks, and top-level executable statements wait
-   * for reachability (`prefetchRoots`) so untouched `%init` units that hit
-   * `unit-reuse` pay zero batch queries. Already-prefetched files are
-   * skipped in O(1), and calling this opts the files out of accidental
-   * whole-file first-miss prefetch. */
-  prefetchSourceFileStructures(files: readonly SourceFile[]): void {
+  /** Batches the declaration headers (`mode = "headers"`, default) or full
+   * non-body structure (`mode = "structure"`, including top-level executable
+   * statements, variable/static initializers, static blocks, and resolved
+   * call signatures) of many files as ONE logical wave. Warm incremental
+   * builds use `"headers"` so untouched `%init` units that hit `unit-reuse`
+   * pay zero batch queries; cold / full-scan builds use `"structure"` so
+   * `runFullScans()` does not degenerate into per-node IPC round-trips.
+   * Already-prefetched files are skipped in O(1), and calling this opts the
+   * files out of accidental whole-file first-miss prefetch. */
+  prefetchSourceFileStructures(
+    files: readonly SourceFile[],
+    mode: "headers" | "structure" = "headers",
+  ): void {
     this.ensureActive();
     const pending: SourceFile[] = [];
-    for (const sf of files) {
-      if (this.prefetchedStructures.has(sf)) continue;
-      this.prefetchedStructures.add(sf);
-      pending.push(sf);
+    if (mode === "structure") {
+      for (const sf of files) {
+        if (this.prefetchedFullStructures.has(sf)) continue;
+        this.prefetchedFullStructures.add(sf);
+        this.prefetchedHeaders.add(sf);
+        pending.push(sf);
+      }
+    } else {
+      for (const sf of files) {
+        if (this.prefetchedHeaders.has(sf)) continue;
+        this.prefetchedHeaders.add(sf);
+        pending.push(sf);
+      }
     }
     if (pending.length === 0) return;
     this.markManaged(pending);
-    const nodes = collectNodes(pending, "headers");
+    const nodes = collectNodes(pending, mode);
     this.prefetchNodes(nodes);
+    if (mode === "structure" && NODE_BATCH_QUERIES) {
+      this.prefetchResolvedSignatures(
+        nodes.filter(
+          (node) =>
+            node.kind === SyntaxKind.CallExpression ||
+            node.kind === SyntaxKind.NewExpression ||
+            node.kind === SyntaxKind.TaggedTemplateExpression,
+        ),
+      );
+    }
   }
 
   /** Batches all checker-hot nodes under many reached roots. Lowering uses

@@ -57,14 +57,15 @@ import { markFrontendInputsUnstable } from "../frontend/input-tracker.js";
 import { frontendDisposed, setFrontendDisposedHook } from "../frontend/dispose-hook.js";
 import { FrontendServices } from "../frontend/services.js";
 import { clearBackendWeakMaps, lowRegionTarget } from "../backend/llvm/emitter.js";
-import { lowerToIr, type LoweredUnits, type LoweringUnits } from "../phases/lower.js";
-import { emitLoweredIrTextParts, readLoweredIr } from "../phases/emit.js";
 import {
-  isFileTextPart,
-  readPartBytes,
-  releaseTextParts,
-  type TextPart,
-} from "../text-parts.js";
+  finishLoweredContracts,
+  lowerToValidatedIr,
+  type LowerToValidatedIrResult,
+  type LoweredUnits,
+  type LoweringUnits,
+} from "../phases/lower.js";
+import { emitLoweredIrTextParts, readLoweredIr } from "../phases/emit.js";
+import { isFileTextPart, readPartBytes, releaseTextParts, type TextPart } from "../text-parts.js";
 import {
   contractsDigest,
   encodeLoweredIr,
@@ -1290,14 +1291,25 @@ function resolveEmbedEmitCacheDir(
   };
 }
 
-/** Borrows the caller's program, runs the lowering phase over it, and
- * answers `next` of its result while the frontend is alive. A refusal is
- * stored as the call's result instead. */
-function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) => number): Int32 {
-  ensureEmbedDisposedHook();
+type BorrowedFrontendPhaseResult =
+  | {
+      readonly ok: true;
+      readonly validated: Extract<LowerToValidatedIrResult, { readonly ok: true }>;
+      readonly tFe0: number;
+      readonly tLower0: number;
+    }
+  | { readonly ok: false; readonly failureCode: Int32 };
+
+/** Runs the TS7 frontend, lowering, and IR validation inside its own stack
+ * frame so `fe`, `program`, and `services` are disposed AND their local
+ * references released BEFORE `scriptcEmbedCollectCycles()` and
+ * `checkContracts()` run. */
+function runBorrowedFrontendPhase(
+  build: EmbedBuild,
+  units: LoweringUnits | undefined,
+  emitCacheDir: string | undefined,
+): BorrowedFrontendPhaseResult {
   const { req, provenFacts } = build;
-  const units = embedUnits(req);
-  if (typeof units === "string") return setEmbedError(units);
   const query = (method: string, payload: Uint8Array): Uint8Array => {
     const n = scriptcEmbedQueryLen(method, payload, payload.length);
     if (n < 0) {
@@ -1334,9 +1346,6 @@ function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) =
     throw new Error("borrowed lowering does not spawn a ts7 parser");
   });
   const pathBuf = new Uint8Array(65536);
-  let loweredResult: EmbedLowered | null = null;
-  let hasFailure = false;
-  let failureCode: Int32 = 0;
   try {
     const resolveBorrowedModule: BorrowedModuleResolver = (from, spec, kind) => {
       const n = scriptcEmbedResolveModule(from.fileName, spec, kind, pathBuf, pathBuf.length);
@@ -1401,43 +1410,27 @@ function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) =
           },
         }).create(req.entryPath);
     try {
-      const emitCache = resolveEmbedEmitCacheDir(build);
       const tLower0 = Date.now();
-      const lowered = lowerToIr(fe, {
+      const validated = lowerToValidatedIr(fe, {
         lowerOptions: (frontend) => embedLowerOptions(build, frontend),
         facts: provenFacts,
         units,
-        ...(emitCache !== undefined ? { emitCacheDir: emitCache.emitCacheDir } : {}),
+        ...(emitCacheDir !== undefined ? { emitCacheDir } : {}),
       });
-      if (!lowered.ok) {
-        hasFailure = true;
+      if (!validated.ok) {
         const load = (f: string): string | undefined => program.getSourceFile(f)?.text;
-        if (lowered.step === "preflight")
-          failureCode = setEmbedScrDiagnostics(lowered.diagnostics, undefined, load);
-        else if (lowered.step === "lowering")
-          failureCode = setEmbedScrDiagnostics(lowered.diagnostics, lowered.sourceTexts, load);
-        else if (lowered.step === "validation")
-          failureCode = setEmbedDiagnostics(
-            lowered.errors.map((v) => ({ code: "SC9001", message: v.message })),
-          );
+        let failureCode: Int32;
+        if (validated.step === "preflight")
+          failureCode = setEmbedScrDiagnostics(validated.diagnostics, undefined, load);
+        else if (validated.step === "lowering")
+          failureCode = setEmbedScrDiagnostics(validated.diagnostics, validated.sourceTexts, load);
         else
-          failureCode = setEmbedScrDiagnostics(
-            lowered.diagnostics,
-            lowered.sourceTexts,
-            load,
-            lowered.writtenSources,
+          failureCode = setEmbedDiagnostics(
+            validated.errors.map((v) => ({ code: "SC9001", message: v.message })),
           );
-      } else {
-        loweredResult = {
-          module: lowered.module,
-          sourceTexts: lowered.sourceTexts,
-          units: lowered.units,
-          frontendMs: tLower0 - tFe0,
-          lowerMs: lowered.times.lowered - tLower0,
-          validateMs: lowered.times.validated - lowered.times.lowered,
-          contractsMs: lowered.times.checked - lowered.times.validated,
-        };
+        return { ok: false, failureCode };
       }
+      return { ok: true, validated, tFe0, tLower0 };
     } finally {
       fe.dispose();
     }
@@ -1446,8 +1439,50 @@ function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) =
     services.close();
     frontendDisposed();
   }
-  if (hasFailure) return failureCode;
-  return next(loweredResult!) | 0;
+}
+
+/** Borrows the caller's program, runs the lowering phase over it, disposes the
+ * frontend and reclaims cycles BEFORE running `checkContracts()`, reclaims
+ * contract-checker cycles BEFORE running `next`, and answers `next` of its
+ * result. A refusal is stored as the call's result instead. */
+function withBorrowedLowering(build: EmbedBuild, next: (lowered: EmbedLowered) => number): Int32 {
+  ensureEmbedDisposedHook();
+  const { req, provenFacts } = build;
+  const units = embedUnits(req);
+  if (typeof units === "string") return setEmbedError(units);
+  const emitCache = resolveEmbedEmitCacheDir(build);
+  const emitCacheDir = emitCache?.emitCacheDir;
+  const phase = runBorrowedFrontendPhase(build, units, emitCacheDir);
+  if (!phase.ok) return phase.failureCode;
+  // Frontend, program, services, and all frontend caches have been disposed and
+  // popped off the stack frame; reclaim their RC cycles before contract checking
+  // allocates its own analysis graphs.
+  scriptcEmbedCollectCycles();
+  const checked = finishLoweredContracts(phase.validated, {
+    facts: provenFacts,
+    ...(emitCacheDir !== undefined ? { emitCacheDir } : {}),
+  });
+  if (!checked.ok) {
+    return setEmbedScrDiagnostics(
+      checked.diagnostics,
+      checked.sourceTexts,
+      undefined,
+      checked.writtenSources,
+    );
+  }
+  const loweredResult: EmbedLowered = {
+    module: checked.module,
+    sourceTexts: checked.sourceTexts,
+    units: checked.units,
+    frontendMs: phase.tLower0 - phase.tFe0,
+    lowerMs: checked.times.lowered - phase.tLower0,
+    validateMs: checked.times.validated - checked.times.lowered,
+    contractsMs: checked.times.checked - checked.times.validated,
+  };
+  if (checked.ranContracts) {
+    scriptcEmbedCollectCycles();
+  }
+  return next(loweredResult) | 0;
 }
 
 /** The options the lowering phase lowers a build's program with. */
@@ -1664,6 +1699,9 @@ export function scriptcEmbedLowerBorrowed(
     return withBorrowedLowering(build, (lowered) => emitEmbedLowered(build, lowered));
   } catch (err) {
     return setEmbedError(err instanceof Error ? err.message : String(err));
+  } finally {
+    clearNodeIndexCaches();
+    clearBackendWeakMaps();
   }
 }
 
@@ -1723,6 +1761,9 @@ export function scriptcEmbedLowerIrBorrowed(
     });
   } catch (err) {
     return setEmbedError(err instanceof Error ? err.message : String(err));
+  } finally {
+    clearNodeIndexCaches();
+    clearBackendWeakMaps();
   }
 }
 
@@ -1759,6 +1800,9 @@ export function scriptcEmbedEmitIr(
     });
   } catch (err) {
     return setEmbedError(err instanceof Error ? err.message : String(err));
+  } finally {
+    clearNodeIndexCaches();
+    clearBackendWeakMaps();
   }
 }
 

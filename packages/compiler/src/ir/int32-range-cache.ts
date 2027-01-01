@@ -28,7 +28,7 @@ import { everyStmtList } from "./traverse.js";
 
 const INT32_RANGE_CACHE_MAGIC = [0x53, 0x43, 0x49, 0x52, 3] as const; // "SCIR" v3
 const MAX_RESULTS_PER_FN = 4;
-const RESIDENT_RANGE_CACHE_MAX_DIRS = 8;
+const RESIDENT_RANGE_CACHE_MAX_DIRS = 3;
 const RESIDENT_RANGE_CACHE_MAX_ENTRIES = 65536;
 const EMPTY_STR_LIST: readonly string[] = [];
 const EMPTY_NUM_LIST: readonly number[] = [];
@@ -337,10 +337,7 @@ function writeOneRange(w: IrWriter, r: IntegerRange | null | undefined): void {
     w.byte(0);
   } else if (r.min === INT32_RANGE.min && r.max === INT32_RANGE.max) {
     w.byte(1);
-  } else if (
-    r.min === NON_NEGATIVE_INT32_RANGE.min &&
-    r.max === NON_NEGATIVE_INT32_RANGE.max
-  ) {
+  } else if (r.min === NON_NEGATIVE_INT32_RANGE.min && r.max === NON_NEGATIVE_INT32_RANGE.max) {
     w.byte(2);
   } else {
     w.byte(3);
@@ -527,7 +524,8 @@ export class Int32RangeTransferCache {
     for (let i = 0; i < keys.virtuals.length; i++) {
       const k = keys.virtuals[i]!;
       const cut = k.indexOf("\0");
-      const targets = dispatchFn !== undefined ? dispatchFn(k.slice(0, cut), k.slice(cut + 1)) : null;
+      const targets =
+        dispatchFn !== undefined ? dispatchFn(k.slice(0, cut), k.slice(cut + 1)) : null;
       if (targets === null) {
         w.u8(0);
       } else {

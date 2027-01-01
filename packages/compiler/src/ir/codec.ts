@@ -237,6 +237,7 @@ export class IrWriter {
     if (this.digestOnly) {
       const len = value.length;
       this.mixU32(len);
+      if (len === 0) return;
       let a = this.hA;
       let b = this.hB;
       for (let i = 0; i < len; i++) {
@@ -564,11 +565,13 @@ export function functionDigest(fn: IrFunction): string {
   return `json:${bytesDigest(Buffer.from(JSON.stringify(fn), "utf8"))}`;
 }
 
-let cachedFunctionDigests = new WeakMap<IrFunction, string>();
+const CACHED_FUNCTION_DIGESTS_MAX = 65536;
+const cachedFunctionDigests = new Map<IrFunction, string>();
 
 /** Pre-seeds `cachedFunctionDigests` for `fn` (e.g. when decoded from a
  * unit-reuse record whose digest is already known). */
 export function seedFunctionDigest(fn: IrFunction, digest: string): void {
+  if (cachedFunctionDigests.size >= CACHED_FUNCTION_DIGESTS_MAX) cachedFunctionDigests.clear();
   cachedFunctionDigests.set(fn, digest);
 }
 
@@ -577,10 +580,10 @@ export function peekFunctionDigest(fn: IrFunction): string | undefined {
   return cachedFunctionDigests.get(fn);
 }
 
-/** Releases all entries in `codec.ts` WeakMaps and resets reusable writer
- * scratch tables so GC can reclaim dead IR functions/strings across embed sessions. */
+/** Releases all entries in `codec.ts` caches and resets reusable writer
+ * scratch tables so RC/GC can reclaim dead IR functions/strings across embed sessions. */
 export function clearCodecWeakMaps(): void {
-  cachedFunctionDigests = new WeakMap<IrFunction, string>();
+  cachedFunctionDigests.clear();
   inOrderWriter.reset();
 }
 
@@ -591,6 +594,7 @@ export function functionDigestCached(fn: IrFunction): string {
   const cached = cachedFunctionDigests.get(fn);
   if (cached !== undefined) return cached;
   const digest = functionDigest(fn);
+  if (cachedFunctionDigests.size >= CACHED_FUNCTION_DIGESTS_MAX) cachedFunctionDigests.clear();
   cachedFunctionDigests.set(fn, digest);
   return digest;
 }

@@ -125,7 +125,7 @@ export interface ProofCheckOptions {
   emitCacheDir?: string;
 }
 
-const RESIDENT_CONTRACT_CACHE_MAX_DIRS = 8;
+const RESIDENT_CONTRACT_CACHE_MAX_DIRS = 3;
 const residentContractCacheByDir = new Map<string, Int32ContractCache>();
 
 function getResidentContractCache(cacheDir: string): Int32ContractCache {
@@ -218,20 +218,37 @@ const IMMUTABLE_CROSS_SLOT_KINDS: readonly IrNodeKind[] = [
   "closure",
 ];
 
+function alwaysTrueExpr(_e: IrExpr): boolean {
+  return true;
+}
+
+function alwaysTrueStmt(_s: IrStmt): boolean {
+  return true;
+}
+
 /** Walk every expression and statement of a function body, parents first. */
 function walk(
   body: readonly IrStmt[],
   visit: { expr?: (e: IrExpr) => void; stmt?: (s: IrStmt) => void },
 ): void {
-  const expr = (e: IrExpr): boolean => {
-    visit.expr?.(e);
-    return everyExprChild(e, expr, stmt);
-  };
-  const stmt = (s: IrStmt): boolean => {
-    visit.stmt?.(s);
-    return everyStmtChild(s, expr, stmt);
-  };
-  for (const s of body) stmt(s);
+  const onExpr = visit.expr;
+  const onStmt = visit.stmt;
+  everyStmtList(body as IrStmt[], {
+    expr:
+      onExpr !== undefined
+        ? (e: IrExpr): boolean => {
+            onExpr(e);
+            return true;
+          }
+        : alwaysTrueExpr,
+    stmt:
+      onStmt !== undefined
+        ? (s: IrStmt): boolean => {
+            onStmt(s);
+            return true;
+          }
+        : alwaysTrueStmt,
+  });
 }
 
 /** Whether two expressions name the same storage place (`xs`, `this.rows`,
@@ -1403,9 +1420,7 @@ class ContractChecker {
         scopedHasCallValue &&
         (() => {
           const callValScan = specializedNodes.scan(CALL_VALUE_KINDS);
-          return specialized.functions.some(
-            (fn) => !specializedNodes.lacksKinds(fn, callValScan),
-          );
+          return specialized.functions.some((fn) => !specializedNodes.lacksKinds(fn, callValScan));
         })();
       if (!hasIndirect) {
         modForMayThrow = specialized;
@@ -2707,11 +2722,10 @@ class Int32Contracts {
       hint: string;
     }[] = [];
     const contractCache =
-      c.cacheDir !== undefined && c.cacheDir !== ""
-        ? getResidentContractCache(c.cacheDir)
-        : null;
+      c.cacheDir !== undefined && c.cacheDir !== "" ? getResidentContractCache(c.cacheDir) : null;
     const verifyContractCache =
-      contractCache !== null && (contractCache.verify || process.env["SCRIPTC_EMIT_VERIFY"] === "1");
+      contractCache !== null &&
+      (contractCache.verify || process.env["SCRIPTC_EMIT_VERIFY"] === "1");
     let unionsById: Map<string, readonly IrType[]> | null = null;
     const getUnionArms = (unionId: string): readonly IrType[] | undefined => {
       if (unionsById === null) {
@@ -2720,10 +2734,7 @@ class Int32Contracts {
       }
       return unionsById.get(unionId);
     };
-    const writeCalleeSignature = (
-      w: Int32ContractCache["hashWriter"],
-      callee: string,
-    ): void => {
+    const writeCalleeSignature = (w: Int32ContractCache["hashWriter"], callee: string): void => {
       w.bool(this.returns.has(callee));
       const target = c.functions.get(callee);
       if (target === undefined) {
@@ -2865,7 +2876,8 @@ class Int32Contracts {
         )
           continue;
         const plainReceiver = this.exposed.plainReceiverHelpers?.has(fn.name) === true;
-        const filterBranches = (!this.exposed.all || plainReceiver) && isClassDispatchHelper(fn.name);
+        const filterBranches =
+          (!this.exposed.all || plainReceiver) && isClassDispatchHelper(fn.name);
         const intactUnexposed = this.exposed.intactUnexposedRoots;
         const filterGuards =
           !filterBranches && intactUnexposed !== undefined && intactUnexposed.size > 0;
@@ -3141,16 +3153,20 @@ class Int32Contracts {
           }
         };
         const onRootQuery =
-          refUnexposedRoots !== null ? (rawCls: string) => refUnexposedRoots.add(rawCls) : undefined;
+          refUnexposedRoots !== null
+            ? (rawCls: string) => refUnexposedRoots.add(rawCls)
+            : undefined;
         if (!filterBranches && !filterGuards && refUnexposedRoots === null) {
           walk(fn.body, { stmt: onStmt, expr: onExpr });
         } else {
-          const visitExpr = (e: IrExpr): boolean => {
+          let visitExpr: (e: IrExpr) => boolean = alwaysTrueExpr;
+          let visitStmt: (s: IrStmt) => boolean = alwaysTrueStmt;
+          visitExpr = (e: IrExpr): boolean => {
             if (filterGuards || onRootQuery !== undefined) {
               const guarded = matchUnexposedCallbackSeq(e, this.exposed, onRootQuery);
               if (filterGuards && guarded !== null) {
-                for (const st of guarded.fastStmts) visitStmt(st);
-                for (const ex of guarded.fastExprs) visitExpr(ex);
+                for (let i = 0; i < guarded.fastStmts.length; i++) visitStmt(guarded.fastStmts[i]!);
+                for (let i = 0; i < guarded.fastExprs.length; i++) visitExpr(guarded.fastExprs[i]!);
                 return true;
               }
             }
@@ -3158,14 +3174,14 @@ class Int32Contracts {
             everyExprChild(e, visitExpr, visitStmt);
             return true;
           };
-          const visitStmt = (s: IrStmt): boolean => {
+          visitStmt = (s: IrStmt): boolean => {
             if (filterBranches && s.kind === "if") {
               const deadPlain = plainReceiver && isPlainObjectImpossibleGuard(s.cond, "p.0");
               const branchCls =
                 !deadPlain && !this.exposed.all ? typedRefBranchClass(s.cond, c.classes) : null;
               if (deadPlain || (branchCls !== null && !this.exposed.classes.has(branchCls))) {
                 visitExpr(s.cond);
-                if (s.else_) for (const st of s.else_) visitStmt(st);
+                if (s.else_) for (let i = 0; i < s.else_.length; i++) visitStmt(s.else_[i]!);
                 return true;
               }
             }
@@ -3176,7 +3192,8 @@ class Int32Contracts {
               if (deadPlainSwitch || caseMap !== null) {
                 onStmt(s);
                 visitExpr(s.disc);
-                for (const cs of s.cases) {
+                for (let i = 0; i < s.cases.length; i++) {
+                  const cs = s.cases[i]!;
                   if (cs.test !== null) visitExpr(cs.test);
                   if (
                     deadPlainSwitch &&
@@ -3194,7 +3211,7 @@ class Int32Contracts {
                     )
                       continue;
                   }
-                  for (const st of cs.body) visitStmt(st);
+                  for (let j = 0; j < cs.body.length; j++) visitStmt(cs.body[j]!);
                 }
                 return true;
               }
@@ -3203,7 +3220,12 @@ class Int32Contracts {
             everyStmtChild(s, visitExpr, visitStmt);
             return true;
           };
-          for (const st of fn.body) visitStmt(st);
+          try {
+            for (let i = 0; i < fn.body.length; i++) visitStmt(fn.body[i]!);
+          } finally {
+            visitExpr = alwaysTrueExpr;
+            visitStmt = alwaysTrueStmt;
+          }
         }
         if (verifyHit && hadViolation) {
           throw new InternalCompilerError(
@@ -4413,10 +4435,11 @@ class ImmutableContracts {
       const memo = derivedMemo.get(e);
       if (memo !== undefined) return memo;
       derivedMemo.set(e, false);
-      const result = this.derivedExpr(fn, e, derived, hasSlot);
+      const result = this.derivedExpr(fn, e, derived, notDerived, hasSlot);
       derivedMemo.set(e, result);
       return result;
     };
+    const notDerived = (child: IrExpr): boolean => !derived(child);
     const hold = (
       slot: string | null,
       value: IrExpr,
@@ -4500,6 +4523,12 @@ class ImmutableContracts {
         }
         store(`l:${callee}\0${param.localId}`, arg, "param", callee, at);
       }
+    };
+    let escapeSinkParent: IrExpr | null = null;
+    const escapeDerivedChild = (child: IrExpr): boolean => {
+      if (escapeSinkParent !== null && derived(child))
+        escape(child, child.loc, describeSink(escapeSinkParent));
+      return true;
     };
     walk(fn.body, {
       stmt: (s) => {
@@ -4653,14 +4682,13 @@ class ImmutableContracts {
         if (e.kind === "fieldGet" || e.kind === "recordGet" || e.kind === "arrayGet") return;
         // Any other parent: a derived child goes somewhere this pass does
         // not follow (dynamic conversions, runtime helpers).
-        everyExprChild(
-          e,
-          (child) => {
-            if (derived(child)) escape(child, child.loc, describeSink(e));
-            return true;
-          },
-          () => true,
-        );
+        const prevSinkParent = escapeSinkParent;
+        escapeSinkParent = e;
+        try {
+          everyExprChild(e, escapeDerivedChild, alwaysTrueStmt);
+        } finally {
+          escapeSinkParent = prevSinkParent;
+        }
       },
     });
   }
@@ -4745,6 +4773,7 @@ class ImmutableContracts {
     fn: IrFunction,
     e: IrExpr,
     derived: (e: IrExpr) => boolean,
+    notDerived: (e: IrExpr) => boolean,
     hasSlot: (slot: string) => boolean,
   ): boolean {
     switch (e.kind) {
@@ -4808,16 +4837,7 @@ class ImmutableContracts {
         return derived(e.value);
       default: {
         if (!PASS_THROUGH.has(e.kind)) return false;
-        let any = false;
-        everyExprChild(
-          e,
-          (child) => {
-            any ||= derived(child);
-            return !any;
-          },
-          () => true,
-        );
-        return any;
+        return !everyExprChild(e, notDerived, alwaysTrueStmt);
       }
     }
   }

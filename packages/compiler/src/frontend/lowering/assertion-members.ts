@@ -162,18 +162,33 @@ export function extendAssertedRecordMembers(
       }
     }
   };
+  const candidates: { sf: ts.SourceFile; node: ts.AsExpression | ts.TypeAssertion }[] = [];
+  const prefetchExprs: ts.Node[] = [];
   for (const sf of files) {
     if (sf.isDeclarationFile) continue;
     // Cheap text gate: the form needs an intersection with a type literal.
-    if (!ts.sourceTextIncludes(sf, "&") || !ts.sourceTextMatches(sf, INTERSECTION_LITERAL)) continue;
+    if (!ts.sourceTextIncludes(sf, "&") || !ts.sourceTextMatches(sf, INTERSECTION_LITERAL))
+      continue;
     ts.walkPreorder(
       sf,
       (node) => {
-        if (ts.isAsExpression(node) || ts.isTypeAssertion(node)) consider(sf, node);
+        if (ts.isAsExpression(node) || ts.isTypeAssertion(node)) {
+          let typeNode: ts.TypeNode = node.type;
+          while (ts.isParenthesizedTypeNode(typeNode)) typeNode = typeNode.type;
+          if (ts.isIntersectionTypeNode(typeNode)) {
+            candidates.push({ sf, node });
+            prefetchExprs.push(node.expression);
+          }
+        }
         return undefined;
       },
       KINDS_AS_OR_ASSERT,
     );
+  }
+  if (prefetchExprs.length > 0) lowerer.checker.prefetchCollectionTypes(prefetchExprs);
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i]!;
+    consider(c.sf, c.node);
   }
   for (const [shapeId, added] of additions) {
     const extra = [...added]

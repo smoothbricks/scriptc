@@ -1704,61 +1704,452 @@ export function mapStmtChildren(
   throw new Error("unhandled IR node");
 }
 
-// Active visitor / transform slots for top-level non-cyclic traversal dispatch.
-// In native worker builds (`threadLocalCode = true`) module globals are
-// `thread_local`, and nested walks save/restore the previous slot in `finally`.
-// Passing top-level functions to `everyExprChild` / `everyStmtChild` /
-// `mapExprChildren` / `mapStmtChildren` avoids allocating mutually-capturing
-// closures that form RC reference cycles on every walk.
-let activeVisitor: IrVisitor | null = null;
+// Direct parameter-passing traversal dispatch: passes `visitor` explicitly
+// through non-capturing top-level helpers instead of storing it in a module
+// global (which emits `_tlv_get_addr` on every node in `threadLocalCode = true`
+// builds) and instead of allocating mutually-capturing closures (which form
+// RC reference cycles on every walk).
 
-function walkActiveExpr(node: IrExpr): boolean {
-  const v = activeVisitor;
-  if (v === null) return false;
-  return v.expr(node) && everyExprChild(node, walkActiveExpr, walkActiveStmt);
+function everyExprOfWith(children: readonly IrExpr[], visitor: IrVisitor): boolean {
+  const length = children.length;
+  for (let i = 0; i < length; i++) if (!walkExprWith(children[i]!, visitor)) return false;
+  return true;
 }
 
-function walkActiveStmt(node: IrStmt): boolean {
-  const v = activeVisitor;
-  if (v === null) return false;
-  return v.stmt(node) && everyStmtChild(node, walkActiveExpr, walkActiveStmt);
+function everyStmtOfWith(children: readonly IrStmt[], visitor: IrVisitor): boolean {
+  const length = children.length;
+  for (let i = 0; i < length; i++) if (!walkStmtWith(children[i]!, visitor)) return false;
+  return true;
+}
+
+function everyValueWith(children: readonly { value: IrExpr }[], visitor: IrVisitor): boolean {
+  const length = children.length;
+  for (let i = 0; i < length; i++) if (!walkExprWith(children[i]!.value, visitor)) return false;
+  return true;
+}
+
+function everyEntryWith(
+  children: readonly { key: IrExpr; value: IrExpr }[],
+  visitor: IrVisitor,
+): boolean {
+  const length = children.length;
+  for (let i = 0; i < length; i++) {
+    const child = children[i]!;
+    if (!walkExprWith(child.key, visitor) || !walkExprWith(child.value, visitor)) return false;
+  }
+  return true;
+}
+
+function everyExprChildWith(node: IrExpr, visitor: IrVisitor): boolean {
+  switch (node.kind.charCodeAt(0)) {
+    case 118 /* v */:
+      switch (node.kind) {
+        case "varRef":
+          return true;
+        case "viewOf":
+        case "viewSource":
+          return walkExprWith(node.value, visitor);
+        case "virtualCall":
+          return everyExprOfWith(node.args, visitor);
+      }
+      break;
+    case 99 /* c */:
+      switch (node.kind) {
+        case "call":
+          return everyExprOfWith(node.args, visitor);
+        case "closure":
+        case "chainRecv":
+        case "classRef":
+          return true;
+        case "callValue":
+          return (
+            walkExprWith(node.callee, visitor) &&
+            (node.receiver === undefined || walkExprWith(node.receiver, visitor)) &&
+            everyExprOfWith(node.args, visitor)
+          );
+        case "constCell":
+          return walkExprWith(node.index, visitor);
+        case "caughtTest":
+        case "caughtNarrow":
+        case "caughtCheck":
+        case "caughtToDyn":
+          return walkExprWith(node.value, visitor);
+      }
+      break;
+    case 100 /* d */:
+      switch (node.kind) {
+        case "dynFrom":
+        case "dynCheck":
+        case "dynTest":
+        case "downcast":
+        case "dynHasKey":
+        case "dynDestrCheck":
+        case "dynIterN":
+          return walkExprWith(node.value, visitor);
+        case "dynCall":
+          return (
+            walkExprWith(node.callee, visitor) &&
+            (node.receiver === undefined || walkExprWith(node.receiver, visitor)) &&
+            (node.calleeNameValue === undefined || walkExprWith(node.calleeNameValue, visitor)) &&
+            everyExprOfWith(node.args, visitor)
+          );
+        case "dynScalarEq":
+          return walkExprWith(node.left, visitor) && walkExprWith(node.right, visitor);
+        case "dynInvoke":
+          return (
+            walkExprWith(node.recv, visitor) &&
+            (node.calleeNameValue === undefined || walkExprWith(node.calleeNameValue, visitor)) &&
+            everyExprOfWith(node.args, visitor)
+          );
+        case "dynArrLit":
+          return everyExprOfWith(node.elems, visitor);
+        case "dynObjLit":
+          return node.fields === undefined || everyEntryWith(node.fields, visitor);
+        case "dynKeyGet":
+          return walkExprWith(node.key, visitor) && walkExprWith(node.value, visitor);
+      }
+      break;
+    case 115 /* s */:
+      switch (node.kind) {
+        case "strLit":
+        case "selfRef":
+          return true;
+        case "strEq":
+        case "strConcat":
+        case "strCmp":
+          return walkExprWith(node.left, visitor) && walkExprWith(node.right, visitor);
+        case "seqExpr":
+          return everyStmtOfWith(node.stmts, visitor) && walkExprWith(node.result, visitor);
+        case "strIntrinsic":
+        case "setIntrinsic":
+          return walkExprWith(node.receiver, visitor) && everyExprOfWith(node.args, visitor);
+        case "setNew":
+          return node.seed === undefined || walkExprWith(node.seed, visitor);
+      }
+      break;
+    case 108 /* l */:
+      switch (node.kind) {
+        case "libCall":
+          return everyExprOfWith(node.args, visitor);
+        case "logical":
+          return walkExprWith(node.left, visitor) && walkExprWith(node.right, visitor);
+      }
+      break;
+    case 102 /* f */:
+      switch (node.kind) {
+        case "fieldGet":
+        case "fieldIncDec":
+          return walkExprWith(node.obj, visitor);
+        case "ffiCall":
+          return everyExprOfWith(node.args, visitor);
+        case "fieldAbsent":
+          return true;
+      }
+      break;
+    case 114 /* r */:
+      switch (node.kind) {
+        case "recordGet":
+        case "recordOvfKeys":
+        case "recordNullProto":
+        case "recordHas":
+          return walkExprWith(node.obj, visitor);
+        case "recordLit":
+          return everyValueWith(node.fields, visitor);
+        case "recordClone":
+          return walkExprWith(node.source, visitor) && everyValueWith(node.overrides, visitor);
+        case "recordKeyGet":
+        case "recordOvfHas":
+          return walkExprWith(node.obj, visitor) && walkExprWith(node.key, visitor);
+        case "regexLit":
+          return true;
+        case "regexIntrinsic":
+          return walkExprWith(node.receiver, visitor) && everyExprOfWith(node.args, visitor);
+      }
+      break;
+    case 117 /* u */:
+      switch (node.kind) {
+        case "unitLit":
+          return true;
+        case "upcast":
+        case "unionWrap":
+        case "unionRetype":
+        case "unionNarrow":
+        case "unionDisc":
+        case "unionIsTag":
+          return walkExprWith(node.value, visitor);
+        case "unary":
+          return walkExprWith(node.operand, visitor);
+        case "unionFuncEq":
+          return walkExprWith(node.union, visitor) && walkExprWith(node.func, visitor);
+        case "unionKeyGet":
+          return walkExprWith(node.key, visitor) && walkExprWith(node.value, visitor);
+        case "unionEq":
+          return walkExprWith(node.left, visitor) && walkExprWith(node.right, visitor);
+      }
+      break;
+    case 97 /* a */:
+      switch (node.kind) {
+        case "arrayGet":
+        case "arrayHas":
+        case "arrayState":
+          return walkExprWith(node.arr, visitor) && walkExprWith(node.index, visitor);
+        case "arrIntrinsic":
+          return walkExprWith(node.receiver, visitor) && everyExprOfWith(node.args, visitor);
+        case "arrayLit":
+          return everyExprOfWith(node.elems, visitor);
+        case "assignExpr":
+        case "awaitExpr":
+        case "awaitUnionExpr":
+        case "arrayRetype":
+          return walkExprWith(node.value, visitor);
+        case "arrayNewLen":
+          return walkExprWith(node.length, visitor);
+      }
+      break;
+    case 98 /* b */:
+      switch (node.kind) {
+        case "boolLit":
+          return true;
+        case "bin":
+          return walkExprWith(node.left, visitor) && walkExprWith(node.right, visitor);
+        case "bytesIntrinsic":
+          return walkExprWith(node.receiver, visitor) && everyExprOfWith(node.args, visitor);
+        case "bytesNew":
+          return node.source === null || walkExprWith(node.source, visitor);
+      }
+      break;
+    case 116 /* t */:
+      switch (node.kind) {
+        case "ternary":
+          return (
+            walkExprWith(node.cond, visitor) &&
+            walkExprWith(node.then, visitor) &&
+            walkExprWith(node.else_, visitor)
+          );
+        case "toBool":
+        case "toString":
+          return walkExprWith(node.operand, visitor);
+        case "templateStrings":
+          return true;
+      }
+      break;
+    case 110 /* n */:
+      switch (node.kind) {
+        case "numLit":
+          return true;
+        case "nullish":
+          return walkExprWith(node.left, visitor) && walkExprWith(node.right, visitor);
+        case "new":
+          return everyExprOfWith(node.args, visitor);
+        case "newValue":
+          return walkExprWith(node.callee, visitor) && everyExprOfWith(node.args, visitor);
+        case "newPromise":
+          return walkExprWith(node.executor, visitor);
+      }
+      break;
+    case 105 /* i */:
+      switch (node.kind) {
+        case "intrinsic":
+          return everyExprOfWith(node.args, visitor);
+        case "incDec":
+          return true;
+        case "instanceOf":
+          return walkExprWith(node.value, visitor);
+        case "instanceOfValue":
+          return walkExprWith(node.value, visitor) && walkExprWith(node.classValue, visitor);
+      }
+      break;
+    case 109 /* m */:
+      switch (node.kind) {
+        case "moduleNsRef":
+          return true;
+        case "mapIntrinsic":
+          return walkExprWith(node.receiver, visitor) && everyExprOfWith(node.args, visitor);
+        case "mapNew":
+          return node.seed === undefined || everyEntryWith(node.seed, visitor);
+      }
+      break;
+    case 111 /* o */:
+      switch (node.kind) {
+        case "orDefault":
+          return walkExprWith(node.left, visitor) && walkExprWith(node.right, visitor);
+        case "optChain":
+          return walkExprWith(node.receiver, visitor) && walkExprWith(node.body, visitor);
+      }
+      break;
+    case 112 /* p */:
+      switch (node.kind) {
+        case "promiseWithResolvers":
+          return true;
+        case "promiseVoidWiden":
+          return walkExprWith(node.value, visitor);
+      }
+      break;
+    case 103 /* g */:
+      if (node.kind === "genResume")
+        return (
+          walkExprWith(node.gen, visitor) && (node.arg === null || walkExprWith(node.arg, visitor))
+        );
+      break;
+    case 106 /* j */:
+      if (node.kind === "jsonStringify") return walkExprWith(node.value, visitor);
+      break;
+    case 121 /* y */:
+      if (node.kind === "yieldExpr")
+        return node.value === null || walkExprWith(node.value, visitor);
+      break;
+  }
+  throw new Error("unhandled IR node");
+}
+
+function everyStmtChildWith(node: IrStmt, visitor: IrVisitor): boolean {
+  switch (node.kind.charCodeAt(0)) {
+    case 114 /* r */:
+      switch (node.kind) {
+        case "return":
+          return node.value === null || walkExprWith(node.value, visitor);
+        case "recordSet":
+          return walkExprWith(node.obj, visitor) && walkExprWith(node.value, visitor);
+        case "recordKeySet":
+          return (
+            walkExprWith(node.obj, visitor) &&
+            walkExprWith(node.key, visitor) &&
+            walkExprWith(node.value, visitor)
+          );
+        case "recordKeyDelete":
+          return walkExprWith(node.obj, visitor) && walkExprWith(node.key, visitor);
+        case "runtimeFence":
+        case "rethrow":
+          return true;
+      }
+      break;
+    case 105 /* i */:
+      if (node.kind === "if") {
+        return (
+          walkExprWith(node.cond, visitor) &&
+          everyStmtOfWith(node.then, visitor) &&
+          (node.else_ === null || everyStmtOfWith(node.else_, visitor))
+        );
+      }
+      break;
+    case 118 /* v */:
+      if (node.kind === "varDecl") return node.init === null || walkExprWith(node.init, visitor);
+      break;
+    case 101 /* e */:
+      if (node.kind === "exprStmt") return walkExprWith(node.expr, visitor);
+      break;
+    case 97 /* a */:
+      switch (node.kind) {
+        case "assign":
+          return walkExprWith(node.value, visitor);
+        case "arraySet":
+          return (
+            walkExprWith(node.arr, visitor) &&
+            walkExprWith(node.index, visitor) &&
+            walkExprWith(node.value, visitor)
+          );
+        case "arraySetLength":
+          return walkExprWith(node.arr, visitor) && walkExprWith(node.length, visitor);
+        case "arraySetUndefined":
+        case "arrayDelete":
+          return walkExprWith(node.arr, visitor) && walkExprWith(node.index, visitor);
+      }
+      break;
+    case 98 /* b */:
+      switch (node.kind) {
+        case "block":
+          return everyStmtOfWith(node.body, visitor);
+        case "break":
+          return true;
+        case "bytesSet":
+          return (
+            walkExprWith(node.arr, visitor) &&
+            walkExprWith(node.index, visitor) &&
+            walkExprWith(node.value, visitor)
+          );
+      }
+      break;
+    case 102 /* f */:
+      switch (node.kind) {
+        case "fieldSet":
+          return walkExprWith(node.obj, visitor) && walkExprWith(node.value, visitor);
+        case "for":
+          return (
+            (node.init === null || walkStmtWith(node.init, visitor)) &&
+            (node.cond === null || walkExprWith(node.cond, visitor)) &&
+            (node.update === null || walkStmtWith(node.update, visitor)) &&
+            everyStmtOfWith(node.body, visitor)
+          );
+        case "forOf":
+          return walkExprWith(node.iterable, visitor) && everyStmtOfWith(node.body, visitor);
+      }
+      break;
+    case 119 /* w */:
+      if (node.kind === "while")
+        return walkExprWith(node.cond, visitor) && everyStmtOfWith(node.body, visitor);
+      break;
+    case 100 /* d */:
+      if (node.kind === "doWhile")
+        return everyStmtOfWith(node.body, visitor) && walkExprWith(node.cond, visitor);
+      break;
+    case 115 /* s */:
+      if (node.kind === "switch") {
+        if (!walkExprWith(node.disc, visitor)) return false;
+        const length = node.cases.length;
+        for (let i = 0; i < length; i++) {
+          const child = node.cases[i]!;
+          if (child.test !== null && !walkExprWith(child.test, visitor)) return false;
+          if (!everyStmtOfWith(child.body, visitor)) return false;
+        }
+        return true;
+      }
+      break;
+    case 99 /* c */:
+      if (node.kind === "continue") return true;
+      break;
+    case 116 /* t */:
+      switch (node.kind) {
+        case "throw":
+          return walkExprWith(node.value, visitor);
+        case "tryCatch":
+          return (
+            everyStmtOfWith(node.tryBody, visitor) &&
+            (node.catchBody === null || everyStmtOfWith(node.catchBody, visitor)) &&
+            (node.finallyBody === null || everyStmtOfWith(node.finallyBody, visitor))
+          );
+      }
+      break;
+    case 103 /* g */:
+      if (node.kind === "genBindBarrier") return true;
+      break;
+  }
+  throw new Error("unhandled IR node");
+}
+
+function walkExprWith(node: IrExpr, visitor: IrVisitor): boolean {
+  return visitor.expr(node) && everyExprChildWith(node, visitor);
+}
+
+function walkStmtWith(node: IrStmt, visitor: IrVisitor): boolean {
+  return visitor.stmt(node) && everyStmtChildWith(node, visitor);
 }
 
 /** Preorder traversal. A false predicate stops the complete walk. */
 export function everyExpr(node: IrExpr, visitor: IrVisitor): boolean {
-  const prev = activeVisitor;
-  activeVisitor = visitor;
-  try {
-    return walkActiveExpr(node);
-  } finally {
-    activeVisitor = prev;
-  }
+  return walkExprWith(node, visitor);
 }
 
 export function everyStmt(node: IrStmt, visitor: IrVisitor): boolean {
-  const prev = activeVisitor;
-  activeVisitor = visitor;
-  try {
-    return walkActiveStmt(node);
-  } finally {
-    activeVisitor = prev;
-  }
+  return walkStmtWith(node, visitor);
 }
 
 export function everyStmtList(body: IrStmt[], visitor: IrVisitor): boolean {
   const len = body.length;
-  if (len === 0) return true;
-  const prev = activeVisitor;
-  activeVisitor = visitor;
-  try {
-    for (let i = 0; i < len; i++) {
-      const stmt = body[i];
-      if (stmt !== undefined && !walkActiveStmt(stmt)) return false;
-    }
-    return true;
-  } finally {
-    activeVisitor = prev;
+  for (let i = 0; i < len; i++) {
+    const stmt = body[i];
+    if (stmt !== undefined && !walkStmtWith(stmt, visitor)) return false;
   }
+  return true;
 }
 
 let activeTransform: IrTransform | null = null;

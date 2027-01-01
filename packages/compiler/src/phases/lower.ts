@@ -104,6 +104,35 @@ export type LowerToIrResult =
       readonly writtenSources: readonly IrWrittenSource[] | undefined;
     };
 
+/** Result of lowering + validating IR before contract checking runs. */
+export type LowerToValidatedIrResult =
+  | {
+      readonly ok: true;
+      readonly module: IrModule;
+      readonly contracts: ContractAnnotations | undefined;
+      readonly sourceTexts: Map<string, string>;
+      readonly loweredAt: number;
+      readonly validatedAt: number;
+      readonly units?: LoweredUnits;
+    }
+  | { readonly ok: false; readonly step: "preflight"; readonly diagnostics: ScrDiagnostic[] }
+  | {
+      readonly ok: false;
+      readonly step: "lowering";
+      readonly diagnostics: ScrDiagnostic[];
+      readonly sourceTexts: Map<string, string>;
+    }
+  | { readonly ok: false; readonly step: "validation"; readonly errors: IrValidationError[] };
+
+export interface FinishContractsOptions {
+  readonly facts?: ProvenFacts | undefined;
+  readonly emitCacheDir?: string | undefined;
+}
+
+export type FinishContractsResult =
+  | (Extract<LowerToIrResult, { readonly ok: true }> & { readonly ranContracts: boolean })
+  | Extract<LowerToIrResult, { readonly ok: false; readonly step: "contracts" }>;
+
 /** Verifies the contracts `module` was lowered with and records what holds
  * as `module.contracts`. Answers the check's diagnostics: when there are
  * any, the module keeps no contracts and must not be emitted. A module
@@ -115,20 +144,21 @@ function checkLoweredContractsWithModule(
   sourceTexts: ReadonlyMap<string, string>,
   facts: ProvenFacts | undefined,
   emitCacheDir?: string,
-): { diagnostics: ScrDiagnostic[]; module: IrModule } {
+): { diagnostics: ScrDiagnostic[]; module: IrModule; ranContracts: boolean } {
   if (!annotations && facts === undefined && !keepsColumnLists(module))
-    return { diagnostics: [], module };
+    return { diagnostics: [], module, ranContracts: false };
   const checked = checkContracts(module, annotations, sourceTexts, {
     ...(facts !== undefined ? { facts } : {}),
     requireProofs: facts !== undefined,
     ...(emitCacheDir !== undefined && emitCacheDir !== "" ? { emitCacheDir } : {}),
   });
-  if (checked.diagnostics.length > 0) return { diagnostics: checked.diagnostics, module };
+  if (checked.diagnostics.length > 0)
+    return { diagnostics: checked.diagnostics, module, ranContracts: true };
   if (checked.contracts) {
     module.contracts = checked.contracts;
     checked.module.contracts = checked.contracts;
   }
-  return { diagnostics: [], module: checked.module };
+  return { diagnostics: [], module: checked.module, ranContracts: true };
 }
 
 export function checkLoweredContracts(
@@ -140,9 +170,13 @@ export function checkLoweredContracts(
   return checkLoweredContractsWithModule(module, annotations, sourceTexts, facts).diagnostics;
 }
 
-/** Lowers the program `frontend` holds to a validated IR module. The
- * caller disposes the frontend. */
-export function lowerToIr(frontend: Frontend, options: LowerToIrOptions): LowerToIrResult {
+/** Runs preflight, lowering, and IR validation without running `checkContracts`
+ * yet so callers (such as `borrowed-lower.ts`) can dispose the TypeScript
+ * frontend and collect cycles before contract checking allocates. */
+export function lowerToValidatedIr(
+  frontend: Frontend,
+  options: LowerToIrOptions,
+): LowerToValidatedIrResult {
   if (frontend.preflight.length > 0)
     return { ok: false, step: "preflight", diagnostics: frontend.preflight };
   const units = options.units;
@@ -170,10 +204,30 @@ export function lowerToIr(frontend: Frontend, options: LowerToIrOptions): LowerT
   if (errors.length > 0) return { ok: false, step: "validation", errors };
   const validatedAt = Date.now();
   const sourceTexts = frontend.sourceTexts();
-  const checked = checkLoweredContractsWithModule(
+  return {
+    ok: true,
     module,
-    lowered.contracts,
+    contracts: lowered.contracts,
     sourceTexts,
+    loweredAt,
+    validatedAt,
+    ...(lowered.unitReuse !== undefined
+      ? { units: { ...lowered.unitReuse, changed: lowered.changedUnits ?? [] } }
+      : {}),
+  };
+}
+
+/** Runs contract checking on a validated IR module after the frontend has been
+ * disposed. Touches only `validated.module`, `validated.contracts`, and
+ * `validated.sourceTexts`. */
+export function finishLoweredContracts(
+  validated: Extract<LowerToValidatedIrResult, { readonly ok: true }>,
+  options: FinishContractsOptions,
+): FinishContractsResult {
+  const checked = checkLoweredContractsWithModule(
+    validated.module,
+    validated.contracts,
+    validated.sourceTexts,
     options.facts,
     options.emitCacheDir,
   );
@@ -182,16 +236,30 @@ export function lowerToIr(frontend: Frontend, options: LowerToIrOptions): LowerT
       ok: false,
       step: "contracts",
       diagnostics: checked.diagnostics,
-      sourceTexts,
-      writtenSources: module.writtenSources,
+      sourceTexts: validated.sourceTexts,
+      writtenSources: validated.module.writtenSources,
     };
   return {
     ok: true,
     module: checked.module,
-    sourceTexts,
-    times: { lowered: loweredAt, validated: validatedAt, checked: Date.now() },
-    ...(lowered.unitReuse !== undefined
-      ? { units: { ...lowered.unitReuse, changed: lowered.changedUnits ?? [] } }
-      : {}),
+    sourceTexts: validated.sourceTexts,
+    times: {
+      lowered: validated.loweredAt,
+      validated: validated.validatedAt,
+      checked: Date.now(),
+    },
+    ranContracts: checked.ranContracts,
+    ...(validated.units !== undefined ? { units: validated.units } : {}),
   };
+}
+
+/** Lowers the program `frontend` holds to a validated IR module. The
+ * caller disposes the frontend. */
+export function lowerToIr(frontend: Frontend, options: LowerToIrOptions): LowerToIrResult {
+  const validated = lowerToValidatedIr(frontend, options);
+  if (!validated.ok) return validated;
+  return finishLoweredContracts(validated, {
+    facts: options.facts,
+    emitCacheDir: options.emitCacheDir,
+  });
 }

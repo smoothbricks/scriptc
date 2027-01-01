@@ -93,7 +93,7 @@ interface CachedRunEntry {
 
 /** Bounded resident SIEVE cache for decoded super-runs (zero AST/IR refs; NOT
  * cleared by `clearEmitCacheWeakMaps()`). */
-const SUPER_RUN_RESIDENT_MAX_BYTES = 768 * 1024 * 1024;
+const SUPER_RUN_RESIDENT_MAX_BYTES = 192 * 1024 * 1024;
 interface ResidentSuperRunSlot {
   readonly entry: CachedRunEntry;
   readonly approxBytes: number;
@@ -951,12 +951,13 @@ interface StaticFunctionRefs {
   readonly hasLargeArrayLit: boolean;
 }
 
-let staticRefsCache = new WeakMap<IrFunction, StaticFunctionRefs>();
+const STATIC_REFS_CACHE_MAX = 65536;
+const staticRefsCache = new Map<IrFunction, StaticFunctionRefs>();
 
-/** Releases all entries in `emit-cache.ts` WeakMaps and scratch pools so GC
+/** Releases all entries in `emit-cache.ts` caches and scratch pools so RC/GC
  * can reclaim dead IR functions and buffers across embed sessions. */
 export function clearEmitCacheWeakMaps(): void {
-  staticRefsCache = new WeakMap<IrFunction, StaticFunctionRefs>();
+  staticRefsCache.clear();
   keyWriterPool.length = 0;
   scratchCallees.clear();
   scratchClasses.clear();
@@ -1239,6 +1240,7 @@ function getStaticFunctionRefs(emitter: LlEmitter, fn: IrFunction): StaticFuncti
     hasEmptyArrayLit: staticScanHasEmptyArrayLit,
     hasLargeArrayLit: staticScanHasLargeArrayLit,
   };
+  if (staticRefsCache.size >= STATIC_REFS_CACHE_MAX) staticRefsCache.clear();
   staticRefsCache.set(fn, refs);
   return refs;
 }
@@ -1747,6 +1749,7 @@ class EmitKeyBuilder {
             );
           }
         }
+        if (staticRefsCache.size >= STATIC_REFS_CACHE_MAX) staticRefsCache.clear();
         staticRefsCache.set(fn, diskHit);
         return { refs: diskHit, nodeOrdinals: this.computeNodeOrdinals(fn) };
       }
@@ -1811,6 +1814,7 @@ class EmitKeyBuilder {
       hasEmptyArrayLit: staticScanHasEmptyArrayLit,
       hasLargeArrayLit: staticScanHasLargeArrayLit,
     };
+    if (staticRefsCache.size >= STATIC_REFS_CACHE_MAX) staticRefsCache.clear();
     staticRefsCache.set(fn, refs);
     if (localFacts !== undefined) localFacts.setStaticRefs(ownDigest, refs);
     return { refs, nodeOrdinals: this.formatNodeOrdinals() };

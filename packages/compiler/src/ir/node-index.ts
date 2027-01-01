@@ -4,7 +4,7 @@
  * the same nodes in the same order without recursing through the tree. */
 import { InternalCompilerError } from "../errors.js";
 import type { IrExpr, IrFunction, IrModule, IrStmt, IrType } from "./ir.js";
-import { everyExprChild, everyStmtChild, everyStmtList, everyTypeChild } from "./traverse.js";
+import { everyStmtList, everyTypeChild } from "./traverse.js";
 
 /** An expression or statement kind. The two sets of kinds are disjoint. */
 export type IrNodeKind = IrExpr["kind"] | IrStmt["kind"];
@@ -600,7 +600,10 @@ interface CachedFnSlice {
   readonly p3: number;
 }
 
-let cachedFnSlices = new WeakMap<IrFunction, CachedFnSlice>();
+const CACHED_FN_SLICES_MAX = 65536;
+const CACHED_MODULE_INDEXES_MAX = 64;
+
+const cachedFnSlices = new Map<IrFunction, CachedFnSlice>();
 
 /** Bitmask index for the most common leaf primitive `IrType` kinds so
  * `collectTypes()` skips `seenTypes.has(type)` hash lookups on >95% of
@@ -773,21 +776,23 @@ export class IrNodeIndex {
 
     // One shared recursive (walkExpr, walkStmt) pair across every walked
     // function avoids allocating a visitor object per function.
-    const walkExpr = (node: IrExpr): boolean => {
-      const slot = exprNodes.length;
-      exprNodes.push(node);
-      const code = irExprKindCode(node.kind);
-      pushCodeSlot(code, slot);
-      present[currentPBase + (code >>> 5)]! |= 1 << (code & 31);
-      return everyExprChild(node, walkExpr, walkStmt);
-    };
-    const walkStmt = (node: IrStmt): boolean => {
-      const slot = stmtNodes.length;
-      stmtNodes.push(node);
-      const code = irStmtKindCode(node.kind);
-      pushCodeSlot(code, slot);
-      present[currentPBase + (code >>> 5)]! |= 1 << (code & 31);
-      return everyStmtChild(node, walkExpr, walkStmt);
+    const walkVisitor = {
+      expr: (node: IrExpr): boolean => {
+        const slot = exprNodes.length;
+        exprNodes.push(node);
+        const code = irExprKindCode(node.kind);
+        pushCodeSlot(code, slot);
+        present[currentPBase + (code >>> 5)]! |= 1 << (code & 31);
+        return true;
+      },
+      stmt: (node: IrStmt): boolean => {
+        const slot = stmtNodes.length;
+        stmtNodes.push(node);
+        const code = irStmtKindCode(node.kind);
+        pushCodeSlot(code, slot);
+        present[currentPBase + (code >>> 5)]! |= 1 << (code & 31);
+        return true;
+      },
     };
 
     const walkedFns: number[] = [];
@@ -847,7 +852,7 @@ export class IrNodeIndex {
       fnStart[f] = newLen;
       fnExprStart[f] = exprNodes.length;
       fnStmtStart[f] = stmtNodes.length;
-      for (let j = 0; j < bodyLen; j++) walkStmt(body[j]!);
+      everyStmtList(body, walkVisitor);
       fnEnd[f] = newLen;
       fnExprEnd[f] = exprNodes.length;
       fnStmtEnd[f] = stmtNodes.length;
@@ -892,6 +897,7 @@ export class IrNodeIndex {
         const body = fn.body;
         const bodyLen = body.length;
         const pBase = f * PRESENT_WORDS;
+        if (cachedFnSlices.size >= CACHED_FN_SLICES_MAX) cachedFnSlices.clear();
         cachedFnSlices.set(fn, {
           bodyRef: body,
           bodyLen,
@@ -1165,21 +1171,23 @@ export class IrNodeIndex {
       slotsBuf[newLen] = slot;
       newLen++;
     };
-    const walkExpr = (node: IrExpr): boolean => {
-      const slot = exprNodes.length;
-      exprNodes.push(node);
-      const code = irExprKindCode(node.kind);
-      pushCodeSlot(code, slot);
-      present[currentPBase + (code >>> 5)]! |= 1 << (code & 31);
-      return everyExprChild(node, walkExpr, walkStmt);
-    };
-    const walkStmt = (node: IrStmt): boolean => {
-      const slot = stmtNodes.length;
-      stmtNodes.push(node);
-      const code = irStmtKindCode(node.kind);
-      pushCodeSlot(code, slot);
-      present[currentPBase + (code >>> 5)]! |= 1 << (code & 31);
-      return everyStmtChild(node, walkExpr, walkStmt);
+    const walkVisitor = {
+      expr: (node: IrExpr): boolean => {
+        const slot = exprNodes.length;
+        exprNodes.push(node);
+        const code = irExprKindCode(node.kind);
+        pushCodeSlot(code, slot);
+        present[currentPBase + (code >>> 5)]! |= 1 << (code & 31);
+        return true;
+      },
+      stmt: (node: IrStmt): boolean => {
+        const slot = stmtNodes.length;
+        stmtNodes.push(node);
+        const code = irStmtKindCode(node.kind);
+        pushCodeSlot(code, slot);
+        present[currentPBase + (code >>> 5)]! |= 1 << (code & 31);
+        return true;
+      },
     };
 
     const walkedFns: number[] = [];
@@ -1219,7 +1227,7 @@ export class IrNodeIndex {
       this.fnStart[f] = newLen;
       this.fnExprStart[f] = exprNodes.length;
       this.fnStmtStart[f] = stmtNodes.length;
-      for (let j = 0; j < bodyLen; j++) walkStmt(body[j]!);
+      everyStmtList(body, walkVisitor);
       this.fnEnd[f] = newLen;
       this.fnExprEnd[f] = exprNodes.length;
       this.fnStmtEnd[f] = stmtNodes.length;
@@ -1264,6 +1272,7 @@ export class IrNodeIndex {
         const body = fn.body;
         const bodyLen = body.length;
         const pBase = f * PRESENT_WORDS;
+        if (cachedFnSlices.size >= CACHED_FN_SLICES_MAX) cachedFnSlices.clear();
         cachedFnSlices.set(fn, {
           bodyRef: body,
           bodyLen,
@@ -2127,15 +2136,15 @@ export function hasMatchingExpr(
   return scan !== undefined && scan.index.hasMatchingExpr(fn, scan, pred);
 }
 
-let cachedNodeIndexes = new WeakMap<IrModule, IrNodeIndex>();
-let cachedFnArrayIndexes = new WeakMap<readonly IrFunction[], IrNodeIndex>();
+const cachedNodeIndexes = new Map<IrModule, IrNodeIndex>();
+const cachedFnArrayIndexes = new Map<readonly IrFunction[], IrNodeIndex>();
 
-/** Releases all WeakMap-cached node indexes and function slices between embed
- * sessions so RC reclaims every IR module and index synchronously. */
+/** Releases all cached node indexes and function slices between embed
+ * sessions so RC/GC reclaims every IR module and index synchronously. */
 export function clearNodeIndexCaches(): void {
-  cachedNodeIndexes = new WeakMap<IrModule, IrNodeIndex>();
-  cachedFnArrayIndexes = new WeakMap<readonly IrFunction[], IrNodeIndex>();
-  cachedFnSlices = new WeakMap<IrFunction, CachedFnSlice>();
+  cachedNodeIndexes.clear();
+  cachedFnArrayIndexes.clear();
+  cachedFnSlices.clear();
 }
 
 /** Returns a cached `IrNodeIndex` for `mod`, building and caching it on first
@@ -2146,8 +2155,12 @@ export function nodeIndexFor(mod: IrModule, previous?: IrNodeIndex): IrNodeIndex
   const byFns = previous === undefined ? cachedFnArrayIndexes.get(mod.functions) : undefined;
   const built = new IrNodeIndex(mod, byFns ?? previous);
   built.markShared();
+  if (cachedNodeIndexes.size >= CACHED_MODULE_INDEXES_MAX) cachedNodeIndexes.clear();
   cachedNodeIndexes.set(mod, built);
-  if (byFns === undefined) cachedFnArrayIndexes.set(mod.functions, built);
+  if (byFns === undefined) {
+    if (cachedFnArrayIndexes.size >= CACHED_MODULE_INDEXES_MAX) cachedFnArrayIndexes.clear();
+    cachedFnArrayIndexes.set(mod.functions, built);
+  }
   return built;
 }
 

@@ -61,7 +61,7 @@ import {
 } from "../ir/node-index.js";
 
 const OPT_CHAIN_KINDS: readonly IrNodeKind[] = ["optChain"];
-import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
+import { everyExprChild, everyStmtChild, everyStmtList } from "../ir/traverse.js";
 import {
   classCaseSwitchClasses,
   dynamicallyExposedClasses,
@@ -99,11 +99,11 @@ export interface ElementContractHost {
 interface ElementWrite {
   fn: IrFunction;
   /** The nodes of the array written. */
-  target: string[];
+  target: readonly string[];
   /** The stored number. */
   value: IrExpr;
-  /** Source text of the written array, for messages. */
-  arrayText: string;
+  /** Source location of the written array, formatted lazily on failure. */
+  arrayLoc?: SrcLoc;
   /** An element of an array literal. */
   literal?: true;
   /** The written array expression (element stores and methods). */
@@ -112,10 +112,25 @@ interface ElementWrite {
 
 /** A value leaving the IR's sight, with the nodes it can hold. */
 interface Escape {
-  nodes: string[];
+  nodes: readonly string[];
   loc: SrcLoc;
-  shown: string;
+  /** Source location of the escaping expression, formatted lazily on failure. */
+  valueLoc: SrcLoc;
   what: string;
+}
+
+const EMPTY_SLOTS: readonly string[] = [];
+
+function alwaysTrueExpr(_e: IrExpr): boolean {
+  return true;
+}
+
+function alwaysTrueStmt(_s: IrStmt): boolean {
+  return true;
+}
+
+function isNumberArray(t: IrType): boolean {
+  return t.kind === "array" && t.elem.kind === "f64";
 }
 
 /** Array methods that store their numeric arguments as elements, by the
@@ -170,10 +185,12 @@ const PASS_THROUGH = new Set<IrExpr["kind"]>([
   "assignExpr",
 ]);
 
-/** Kinds that only inspect an array operand (identity, truthiness, text). */
+/** Kinds that only inspect an array operand (identity, truthiness, text)
+ * or are childless / primitive-only leaves that cannot leak an array. */
 const OBSERVE = new Set<IrExpr["kind"]>([
   "toBool",
   "strEq",
+  "strCmp",
   "unionEq",
   "unionFuncEq",
   "unionIsTag",
@@ -198,6 +215,20 @@ const OBSERVE = new Set<IrExpr["kind"]>([
   "fieldGet",
   "recordGet",
   "arrayGet",
+  "varRef",
+  "numLit",
+  "strLit",
+  "boolLit",
+  "unitLit",
+  "incDec",
+  "regexLit",
+  "templateStrings",
+  "moduleNsRef",
+  "selfRef",
+  "promiseWithResolvers",
+  "arrayNewLen",
+  "constCell",
+  "fieldIncDec",
 ]);
 
 export class Int32ElementContracts {
@@ -213,6 +244,9 @@ export class Int32ElementContracts {
   /** Allocation nodes (`a:<n>`) and opaque origins (`o:<n>`). */
   private readonly allocs = new Set<string>();
   private readonly opaque = new Map<string, { loc: SrcLoc; why: string }>();
+  /** Contained slots that already have an incoming opaque edge (dedups repeated
+   * opaque expressions of the same composite type). */
+  private readonly opaqueContainedSlots = new Set<string>();
   private readonly writes: ElementWrite[] = [];
   private readonly escapes: Escape[] = [];
   private readonly slots: Int32Slots;
@@ -221,8 +255,10 @@ export class Int32ElementContracts {
   private readonly constrainedReach = new Map<string, ContractNote>();
   /** Nodes that may hold an unconstrained or opaque array. */
   private readonly unconstrainedReach = new Set<string>();
-  private readonly containedMemo = new Map<string, string[]>();
-  private readonly holdsMemo = new Map<IrType, boolean>();
+  private readonly containedMemo = new Map<string, readonly string[]>();
+  private readonly holdsObject = new Map<string, boolean>();
+  private readonly holdsRecord = new Map<string, boolean>();
+  private readonly holdsUnion = new Map<string, boolean>();
   private readonly unions: ReadonlyMap<string, IrType[]>;
   private readonly records: ReadonlyMap<string, IrRecordShape>;
   private readonly subclasses = new Map<string, string[]>();
@@ -234,6 +270,28 @@ export class Int32ElementContracts {
   private exposed: DynamicallyExposedClasses | null = null;
   private readonly getExposed: (() => DynamicallyExposedClasses) | null = null;
   private readonly optChainScan: IrKindScan | undefined;
+  /** Hoisted module constants on `this` to avoid per-node `_tlv_get_addr` in
+   * native worker builds (`threadLocalCode = true`). */
+  private readonly passThroughKinds = PASS_THROUGH;
+  private readonly observeKinds = OBSERVE;
+  private readonly elementArgsMap = ELEMENT_ARGS;
+  private readonly copiesSet = COPIES;
+  private readonly copyInSet = COPY_IN;
+  private readonly readOnlyLibRe = READ_ONLY_LIB;
+  /** Reusable per-function scanner state (cleared in `finally`). */
+  private curFn: IrFunction | null = null;
+  private readonly curChains = new Map<string, IrExpr>();
+  private readonly curMemo = new Map<IrExpr, readonly string[]>();
+  private readonly curReadOnlyViews = new Set<IrExpr>();
+  private curPlainReceiver = false;
+  private curFilterBranches = false;
+  private curFilterGuards = false;
+  private curUnknownOut: string[] | null = null;
+  private curDefaultParent: IrExpr | null = null;
+  private curUnknownChildCb: (child: IrExpr) => boolean = alwaysTrueExpr;
+  private curDefaultEscapeChildCb: (child: IrExpr) => boolean = alwaysTrueExpr;
+  private curExprCb: (e: IrExpr) => boolean = alwaysTrueExpr;
+  private curStmtCb: (s: IrStmt) => boolean = alwaysTrueStmt;
 
   constructor(
     private readonly c: ElementContractHost,
@@ -286,6 +344,8 @@ export class Int32ElementContracts {
         break;
       }
     }
+    const mayTouchExpr = (e: IrExpr): boolean =>
+      this.holds(e.type) || (anyHoldsGlobal && (e.kind === "closure" || e.kind === "classRef"));
     const fnMayTouchArray = (fn: IrFunction): boolean => {
       if (nodes === undefined) return true;
       if (this.holds(fn.returnType)) return true;
@@ -299,18 +359,43 @@ export class Int32ElementContracts {
         for (let i = 0; i < fn.classCaptures.length; i++)
           if (this.holds(fn.classCaptures[i]!.type)) return true;
       }
-      const exprHit = nodes.anyExpr(
-        fn,
-        (e) =>
-          this.holds(e.type) ||
-          (anyHoldsGlobal && (e.kind === "closure" || e.kind === "classRef")),
-      );
+      const exprHit = nodes.anyExpr(fn, mayTouchExpr);
       return exprHit !== false;
     };
-    for (const fn of this.c.mod.functions) {
-      if (!isReachableDispatchHelper(fn, this.c.classes, exposed)) continue;
-      if (!fnMayTouchArray(fn)) continue;
-      this.scanFunction(fn);
+    this.curUnknownChildCb = (child: IrExpr): boolean => {
+      const out = this.curUnknownOut;
+      if (out !== null) {
+        const s = this.sources(child);
+        for (let i = 0; i < s.length; i++) out.push(s[i]!);
+        const cont = this.contained(child.type);
+        for (let i = 0; i < cont.length; i++) out.push(cont[i]!);
+      }
+      return true;
+    };
+    this.curDefaultEscapeChildCb = (child: IrExpr): boolean => {
+      const parent = this.curDefaultParent;
+      if (parent !== null) this.escape(child, child.loc, describe(parent));
+      return true;
+    };
+    this.curExprCb = (e: IrExpr): boolean => this.scanExpr(e);
+    this.curStmtCb = (s: IrStmt): boolean => this.scanStmt(s);
+    try {
+      for (const fn of this.c.mod.functions) {
+        if (!isReachableDispatchHelper(fn, this.c.classes, exposed)) continue;
+        if (!fnMayTouchArray(fn)) continue;
+        this.scanFunction(fn);
+      }
+    } finally {
+      this.curFn = null;
+      this.curChains.clear();
+      this.curMemo.clear();
+      this.curReadOnlyViews.clear();
+      this.curUnknownOut = null;
+      this.curDefaultParent = null;
+      this.curUnknownChildCb = alwaysTrueExpr;
+      this.curDefaultEscapeChildCb = alwaysTrueExpr;
+      this.curExprCb = alwaysTrueExpr;
+      this.curStmtCb = alwaysTrueStmt;
     }
     this.solve();
   }
@@ -413,33 +498,35 @@ export class Int32ElementContracts {
     const moved = (v: IrExpr): boolean =>
       v.kind === "arrayGet" && (isRef(v.arr, source) || isRef(v.arr, target));
     let ok = true;
-    const expr = (e: IrExpr): boolean => {
-      if (
-        (e.kind === "arrayGet" || e.kind === "arrayState" || e.kind === "arrayHas") &&
-        isRef(e.arr, source)
-      )
-        allowed.add(e.arr);
-      else if (
-        e.kind === "arrIntrinsic" &&
-        isRef(e.receiver, source) &&
-        ["length", "nextPresent", "sortValues", "sortDense", "reverse", "copyWithin"].includes(
-          e.method,
+    everyStmtList(fn.body, {
+      expr: (e: IrExpr): boolean => {
+        if (
+          (e.kind === "arrayGet" || e.kind === "arrayState" || e.kind === "arrayHas") &&
+          isRef(e.arr, source)
         )
-      )
-        allowed.add(e.receiver);
-      else if (e.kind === "varRef" && e.localId === source && !allowed.has(e)) ok = false;
-      return ok && everyExprChild(e, expr, stmt);
-    };
-    const stmt = (st: IrStmt): boolean => {
-      if (
-        (st.kind === "arraySet" && isRef(st.arr, source) && moved(st.value)) ||
-        ((st.kind === "arraySetUndefined" || st.kind === "arraySetLength") && isRef(st.arr, source))
-      )
-        allowed.add(st.arr);
-      else if (st.kind === "varDecl" && st.localId === source && st.init !== init) ok = false;
-      return ok && everyStmtChild(st, expr, stmt);
-    };
-    for (const st of fn.body) if (!stmt(st)) break;
+          allowed.add(e.arr);
+        else if (
+          e.kind === "arrIntrinsic" &&
+          isRef(e.receiver, source) &&
+          ["length", "nextPresent", "sortValues", "sortDense", "reverse", "copyWithin"].includes(
+            e.method,
+          )
+        )
+          allowed.add(e.receiver);
+        else if (e.kind === "varRef" && e.localId === source && !allowed.has(e)) ok = false;
+        return ok;
+      },
+      stmt: (st: IrStmt): boolean => {
+        if (
+          (st.kind === "arraySet" && isRef(st.arr, source) && moved(st.value)) ||
+          ((st.kind === "arraySetUndefined" || st.kind === "arraySetLength") &&
+            isRef(st.arr, source))
+        )
+          allowed.add(st.arr);
+        else if (st.kind === "varDecl" && st.localId === source && st.init !== init) ok = false;
+        return ok;
+      },
+    });
     return ok;
   }
 
@@ -472,14 +559,16 @@ export class Int32ElementContracts {
       };
       let returns = 0;
       let ok = true;
-      const visit = (st: IrStmt): boolean => {
-        if (st.kind === "return") {
-          returns++;
-          if (!st.value || !element(st.value)) ok = false;
-        }
-        return everyStmtChild(st, () => true, visit);
-      };
-      for (const st of fn.body) visit(st);
+      everyStmtList(fn.body, {
+        expr: alwaysTrueExpr,
+        stmt: (st: IrStmt): boolean => {
+          if (st.kind === "return") {
+            returns++;
+            if (!st.value || !element(st.value)) ok = false;
+          }
+          return true;
+        },
+      });
       if (ok && returns > 0) result = k;
     }
     this.readers.set(fnName, result);
@@ -502,19 +591,20 @@ export class Int32ElementContracts {
     for (const l of fn.locals) if (l.boxed) out.set(l.id, null);
     for (const cap of [...(fn.captures ?? []), ...(fn.classCaptures ?? [])])
       out.set(cap.localId, null);
-    const expr = (e: IrExpr): boolean => {
-      if (e.kind === "assignExpr") add(e.localId, e.value);
-      else if (e.kind === "incDec") add(e.localId, null);
-      return everyExprChild(e, expr, stmt);
-    };
-    const stmt = (st: IrStmt): boolean => {
-      if (st.kind === "varDecl" && st.init) add(st.localId, st.init);
-      else if (st.kind === "assign") add(st.localId, st.value);
-      else if (st.kind === "forOf") add(st.localId, null);
-      else if (st.kind === "tryCatch" && st.catchLocalId !== null) add(st.catchLocalId, null);
-      return everyStmtChild(st, expr, stmt);
-    };
-    for (const st of fn.body) stmt(st);
+    everyStmtList(fn.body, {
+      expr: (e: IrExpr): boolean => {
+        if (e.kind === "assignExpr") add(e.localId, e.value);
+        else if (e.kind === "incDec") add(e.localId, null);
+        return true;
+      },
+      stmt: (st: IrStmt): boolean => {
+        if (st.kind === "varDecl" && st.init) add(st.localId, st.init);
+        else if (st.kind === "assign") add(st.localId, st.value);
+        else if (st.kind === "forOf") add(st.localId, null);
+        else if (st.kind === "tryCatch" && st.catchLocalId !== null) add(st.catchLocalId, null);
+        return true;
+      },
+    });
     this.localWrites.set(fn.name, out);
     return out;
   }
@@ -528,14 +618,15 @@ export class Int32ElementContracts {
       if (w.arr !== undefined && this.movedWithin(w.fn, w.arr, w.value)) continue;
       const at = this.displayed(w.fn, w.value);
       const shown = this.c.text(at);
+      const arrayText = w.arrayLoc !== undefined ? this.c.text(w.arrayLoc) : "";
       // A store inside a lowered array method (`map`, `from`) carries the
       // method call's location for both the array and the value.
-      const builtIn = shown !== "" && shown === w.arrayText;
+      const builtIn = shown !== "" && shown === arrayText;
       const what = w.literal
         ? `the array literal element${shown ? ` '${shown}'` : ""} is not provably an int32`
         : builtIn
           ? `the elements '${shown}' stores are not provably int32s`
-          : `the element stored into ${w.arrayText ? `'${w.arrayText}'` : "an array"} is not provably an int32${shown ? `: '${shown}'` : ""}`;
+          : `the element stored into ${arrayText ? `'${arrayText}'` : "an array"} is not provably an int32${shown ? `: '${shown}'` : ""}`;
       this.c.report(
         "SC7002",
         at,
@@ -688,15 +779,79 @@ export class Int32ElementContracts {
 
   /** The container slots holding number arrays that a value of type `t`
    * can reach through fields and elements. */
-  private contained(t: IrType): string[] {
+  private contained(t: IrType): readonly string[] {
+    switch (t.kind) {
+      case "array":
+      case "set":
+      case "map":
+      case "promise":
+      case "union":
+      case "record":
+      case "object":
+        break;
+      case "f64":
+      case "i64":
+      case "u64":
+      case "bigint":
+      case "date":
+      case "string":
+      case "bool":
+      case "regex":
+      case "bytes":
+      case "url":
+      case "searchParams":
+      case "symbol":
+      case "stats":
+      case "bigintStats":
+      case "fileHandle":
+      case "dir":
+      case "mkdtempResult":
+      case "spawnRes":
+      case "child":
+      case "netServer":
+      case "netSocket":
+      case "http2Session":
+      case "http2Stream":
+      case "dgramSocket":
+      case "testCtx":
+      case "httpReq":
+      case "httpRes":
+      case "httpClientReq":
+      case "childStream":
+      case "childWriter":
+      case "procStream":
+      case "fsWatcher":
+      case "watchEvents":
+      case "statWatcher":
+      case "secureCtx":
+      case "cryptoHash":
+      case "cryptoHmac":
+      case "func":
+      case "classval":
+      case "moduleNs":
+      case "dyn":
+      case "jsval":
+      case "caught":
+      case "generator":
+      case "undefinedT":
+      case "nullT":
+      case "void":
+      case "collectionIterator":
+        return EMPTY_SLOTS;
+      default: {
+        const _exhaustive: never = t;
+        return _exhaustive;
+      }
+    }
     const key = typeKey(t);
     const memo = this.containedMemo.get(key);
-    if (memo) return memo;
+    if (memo !== undefined) return memo;
     const out = new Set<string>();
-    this.containedMemo.set(key, []);
+    this.containedMemo.set(key, EMPTY_SLOTS);
     const add = (slot: string, inner: IrType): void => {
       if (this.direct(inner)) out.add(slot);
-      for (const s of this.contained(inner)) out.add(s);
+      const innerSlots = this.contained(inner);
+      for (let i = 0; i < innerSlots.length; i++) out.add(innerSlots[i]!);
     };
     switch (t.kind) {
       case "array":
@@ -712,39 +867,132 @@ export class Int32ElementContracts {
       case "promise":
         add(`p:${key}`, t.inner);
         break;
-      case "union":
-        for (const arm of this.unions.get(t.unionId) ?? [])
-          for (const s of this.contained(arm)) out.add(s);
-        break;
-      case "record": {
-        const shape = this.records.get(t.shapeId);
-        for (const f of shape?.fields ?? []) add(`s:${t.shapeId}\0${f.name}`, f.type);
-        if (shape?.indexValue) add(`s:${t.shapeId}\0*`, shape.indexValue);
+      case "union": {
+        const arms = this.unions.get(t.unionId);
+        if (arms !== undefined) {
+          for (let i = 0; i < arms.length; i++) {
+            const armSlots = this.contained(arms[i]!);
+            for (let j = 0; j < armSlots.length; j++) out.add(armSlots[j]!);
+          }
+        }
         break;
       }
-      case "object":
-        for (const name of this.subtree(t.className)) {
+      case "record": {
+        const shape = this.records.get(t.shapeId);
+        if (shape !== undefined) {
+          for (let i = 0; i < shape.fields.length; i++) {
+            const f = shape.fields[i]!;
+            add(`s:${t.shapeId}\0${f.name}`, f.type);
+          }
+          if (shape.indexValue !== undefined) add(`s:${t.shapeId}\0*`, shape.indexValue);
+        }
+        break;
+      }
+      case "object": {
+        const sub = this.subtree(t.className);
+        for (let i = 0; i < sub.length; i++) {
+          const name = sub[i]!;
           const cls = this.c.classes.get(name);
-          for (const f of cls?.fields ?? []) {
+          if (cls === undefined) continue;
+          for (let j = 0; j < cls.fields.length; j++) {
+            const f = cls.fields[j]!;
             const family = this.slots.family(name, f.name);
             if (family !== null) add(`f:${family}`, f.type);
           }
         }
         break;
-      default:
-        break;
+      }
     }
-    const list = [...out];
+    const list = out.size === 0 ? EMPTY_SLOTS : [...out];
     this.containedMemo.set(key, list);
     return list;
   }
 
   private holds(t: IrType): boolean {
-    const cached = this.holdsMemo.get(t);
-    if (cached !== undefined) return cached;
-    const res = this.direct(t) || this.contained(t).length > 0;
-    this.holdsMemo.set(t, res);
-    return res;
+    switch (t.kind) {
+      case "f64":
+      case "i64":
+      case "u64":
+      case "bigint":
+      case "date":
+      case "string":
+      case "bool":
+      case "regex":
+      case "bytes":
+      case "url":
+      case "searchParams":
+      case "symbol":
+      case "stats":
+      case "bigintStats":
+      case "fileHandle":
+      case "dir":
+      case "mkdtempResult":
+      case "spawnRes":
+      case "child":
+      case "netServer":
+      case "netSocket":
+      case "http2Session":
+      case "http2Stream":
+      case "dgramSocket":
+      case "testCtx":
+      case "httpReq":
+      case "httpRes":
+      case "httpClientReq":
+      case "childStream":
+      case "childWriter":
+      case "procStream":
+      case "fsWatcher":
+      case "watchEvents":
+      case "statWatcher":
+      case "secureCtx":
+      case "cryptoHash":
+      case "cryptoHmac":
+      case "func":
+      case "classval":
+      case "moduleNs":
+      case "dyn":
+      case "jsval":
+      case "caught":
+      case "generator":
+      case "undefinedT":
+      case "nullT":
+      case "void":
+      case "collectionIterator":
+        return false;
+      case "array":
+        return t.elem.kind === "f64" || this.holds(t.elem);
+      case "set":
+        return this.holds(t.elem);
+      case "map":
+        return this.holds(t.key) || this.holds(t.value);
+      case "promise":
+        return this.holds(t.inner);
+      case "object": {
+        const cached = this.holdsObject.get(t.className);
+        if (cached !== undefined) return cached;
+        const res = this.contained(t).length > 0;
+        this.holdsObject.set(t.className, res);
+        return res;
+      }
+      case "record": {
+        const cached = this.holdsRecord.get(t.shapeId);
+        if (cached !== undefined) return cached;
+        const res = this.contained(t).length > 0;
+        this.holdsRecord.set(t.shapeId, res);
+        return res;
+      }
+      case "union": {
+        const cached = this.holdsUnion.get(t.unionId);
+        if (cached !== undefined) return cached;
+        const res = this.direct(t) || this.contained(t).length > 0;
+        this.holdsUnion.set(t.unionId, res);
+        return res;
+      }
+      default: {
+        const _exhaustive: never = t;
+        return _exhaustive;
+      }
+    }
   }
 
   /* ── graph ── */
@@ -770,334 +1018,424 @@ export class Int32ElementContracts {
   }
 
   /** An origin the IR does not show produces a value of type `t`. */
-  private opaqueValue(t: IrType, loc: SrcLoc, why: string): string[] {
+  private opaqueValue(t: IrType, loc: SrcLoc, why: string): readonly string[] {
+    const isDirect = this.direct(t);
+    const contained = this.contained(t);
+    if (!isDirect && contained.length === 0) return EMPTY_SLOTS;
+    if (!isDirect) {
+      let hasNewSlot = false;
+      for (let i = 0; i < contained.length; i++) {
+        if (!this.opaqueContainedSlots.has(contained[i]!)) {
+          hasNewSlot = true;
+          break;
+        }
+      }
+      if (!hasNewSlot) return EMPTY_SLOTS;
+    }
     const node = this.newOpaque(loc, why);
-    for (const slot of this.contained(t)) this.edge(node, slot);
-    return this.direct(t) ? [node] : [];
+    for (let i = 0; i < contained.length; i++) {
+      const slot = contained[i]!;
+      if (!this.opaqueContainedSlots.has(slot)) {
+        this.opaqueContainedSlots.add(slot);
+        this.edge(node, slot);
+      }
+    }
+    return isDirect ? [node] : EMPTY_SLOTS;
   }
 
   private store(sources: readonly string[], slot: string): void {
-    for (const s of sources) this.edge(s, slot);
+    for (let i = 0; i < sources.length; i++) this.edge(sources[i]!, slot);
   }
 
   private localSlot(fn: IrFunction, id: string): string {
     return id.startsWith("%g.") ? `g:${id}` : `l:${fn.name}\0${id}`;
   }
 
-  private scanFunction(fn: IrFunction): void {
+  private allocNode(): string {
+    const node = `a:${this.nextNode++}`;
+    this.allocs.add(node);
+    return node;
+  }
+
+  private elementSlot(container: IrExpr): readonly string[] {
+    const t = container.type;
+    if (t.kind === "array" && this.direct(t.elem)) return [`e:${typeKey(t)}`];
+    return EMPTY_SLOTS;
+  }
+
+  /** The nodes an expression's array value can come from. */
+  private sources(e: IrExpr): readonly string[] {
+    if (!this.direct(e.type)) return EMPTY_SLOTS;
+    const known = this.curMemo.get(e);
+    if (known !== undefined) return known;
+    this.curMemo.set(e, EMPTY_SLOTS);
+    const out = this.sourcesOf(e);
+    this.curMemo.set(e, out);
+    return out;
+  }
+
+  private sourcesOf(e: IrExpr): readonly string[] {
+    const fn = this.curFn;
+    if (fn === null) return EMPTY_SLOTS;
     const c = this.c;
-    const chains = new Map<string, IrExpr>();
-    const memo = new Map<IrExpr, string[]>();
-    // Optional-chain receivers, by chain id, before any read of one.
-    eachExprOfKinds(fn, this.optChainScan, (e) => {
-      if (e.kind === "optChain") chains.set(e.id, e.receiver);
-    });
-    // Parameters whose callers are not all visible hold opaque arrays.
-    const runtimeVirtual = this.runtimeVirtual;
-    if (this.valueEscaped.has(fn.name) || runtimeVirtual(fn.name))
-      for (const p of fn.params)
-        if (this.holds(p.type)) {
-          const why = this.valueEscaped.has(fn.name)
-            ? `the callers of '${c.displayName(fn.name)}', which is used as a value (its callers are not all visible)`
-            : `the runtime, which calls '${c.displayName(fn.name)}'`;
-          for (const node of this.opaqueValue(p.type, fn.loc, why))
-            this.edge(node, this.localSlot(fn, p.localId));
-        }
-
-    /** The nodes an expression's array value can come from. */
-    const sources = (e: IrExpr): string[] => {
-      if (!this.direct(e.type)) return [];
-      const known = memo.get(e);
-      if (known) return known;
-      memo.set(e, []);
-      const out = sourcesOf(e);
-      memo.set(e, out);
-      return out;
-    };
-    const elementSlot = (container: IrExpr): string[] => {
-      const t = container.type;
-      if (t.kind === "array" && this.direct(t.elem)) return [`e:${typeKey(t)}`];
-      return [];
-    };
-    const sourcesOf = (e: IrExpr): string[] => {
-      switch (e.kind) {
-        case "varRef":
-          return [this.localSlot(fn, e.localId)];
-        case "fieldGet": {
-          const family = this.slots.family(e.className, e.field);
-          return family === null
-            ? this.opaqueValue(e.type, e.loc, "a field scriptc cannot follow")
-            : [`f:${family}`];
-        }
-        case "recordGet":
-          return [`s:${e.shapeId}\0${e.field}`];
-        case "recordKeyGet": {
-          const t = e.obj.type;
-          if (t.kind !== "record") return this.opaqueValue(e.type, e.loc, "a dynamic property");
-          const shape = this.records.get(t.shapeId);
-          const out = [`s:${t.shapeId}\0*`];
-          for (const f of shape?.fields ?? [])
+    switch (e.kind) {
+      case "varRef":
+        return [this.localSlot(fn, e.localId)];
+      case "fieldGet": {
+        const family = this.slots.family(e.className, e.field);
+        return family === null
+          ? this.opaqueValue(e.type, e.loc, "a field scriptc cannot follow")
+          : [`f:${family}`];
+      }
+      case "recordGet":
+        return [`s:${e.shapeId}\0${e.field}`];
+      case "recordKeyGet": {
+        const t = e.obj.type;
+        if (t.kind !== "record") return this.opaqueValue(e.type, e.loc, "a dynamic property");
+        const shape = this.records.get(t.shapeId);
+        const out = [`s:${t.shapeId}\0*`];
+        if (shape !== undefined) {
+          for (let i = 0; i < shape.fields.length; i++) {
+            const f = shape.fields[i]!;
             if (this.direct(f.type)) out.push(`s:${t.shapeId}\0${f.name}`);
-          return out;
-        }
-        case "arrayGet":
-          return elementSlot(e.arr);
-        case "mapIntrinsic":
-          if (e.method === "get" || e.method === "iterValue")
-            return [`mv:${typeKey(e.receiver.type)}`];
-          if (e.method === "iterKey") return [`mk:${typeKey(e.receiver.type)}`];
-          // Any other result is a stored key or value, or a fresh array.
-          return [
-            `mv:${typeKey(e.receiver.type)}`,
-            `mk:${typeKey(e.receiver.type)}`,
-            ...this.opaqueValue(e.type, e.loc, `Map.${e.method}`),
-          ];
-        case "setIntrinsic":
-          if (e.method === "iterKey") return [`se:${typeKey(e.receiver.type)}`];
-          return [
-            `se:${typeKey(e.receiver.type)}`,
-            ...this.opaqueValue(e.type, e.loc, `Set.${e.method}`),
-          ];
-        case "call":
-          return c.functions.has(e.callee)
-            ? [`r:${e.callee}`]
-            : this.opaqueValue(e.type, e.loc, `a call to '${e.callee}'`);
-        case "virtualCall": {
-          const impls = this.c.dispatchTargets(e.className, e.method);
-          return impls.length > 0 ? impls.map((impl) => `r:${impl}`) : unknown(e);
-        }
-        case "arrayLit":
-        case "arrayNewLen":
-          return [alloc()];
-        case "arrIntrinsic": {
-          if (COPIES.has(e.method)) {
-            // A new array of copied elements.
-            const node = alloc();
-            for (const part of [e.receiver, ...e.args])
-              this.copy([...sources(part), ...elementSlot(part)], [node]);
-            return [node];
           }
-          if (e.method === "flatCopy" || e.method === "flatOne") {
-            // Copies (or flattens) the receiver into the supplied array,
-            // which it returns.
-            const into = e.args.flatMap((a) => sources(a));
-            this.copy([...sources(e.receiver), ...elementSlot(e.receiver)], into);
-            return into;
-          }
-          // The receiver itself (fill, reverse, sort) or one of its elements.
-          return [...sources(e.receiver), ...elementSlot(e.receiver)];
         }
-        case "upcast":
-        case "downcast":
-        case "unionWrap":
-        case "unionRetype":
-        case "unionNarrow":
-        case "assignExpr":
-          return sources(e.value);
-        case "ternary":
-          return [...sources(e.then), ...sources(e.else_)];
-        case "logical":
-        case "nullish":
-        case "orDefault":
-          return [...sources(e.left), ...sources(e.right)];
-        case "seqExpr": {
-          if (!isClassDispatchHelper(fn.name)) {
-            const guarded = matchUnexposedCallbackSeq(e, this.exposed);
-            if (guarded !== null) return sources(guarded.fastResult);
-          }
-          return sources(e.result);
-        }
-        case "optChain":
-          return sources(e.body);
-        case "chainRecv": {
-          const receiver = chains.get(e.id);
-          return receiver
-            ? sources(receiver)
-            : this.opaqueValue(e.type, e.loc, "an optional chain");
-        }
-        case "unitLit":
-          return [];
-        default:
-          return unknown(e);
+        return out;
       }
-    };
-    const alloc = (): string => {
-      const node = `a:${this.nextNode++}`;
-      this.allocs.add(node);
-      return node;
-    };
-    /** An operation scriptc does not follow: a fresh array of unknown
-     * contents, or any array its operands hold or reach. */
-    const unknown = (e: IrExpr): string[] => {
-      const out = this.opaqueValue(e.type, e.loc, describe(e));
-      everyExprChild(
-        e,
-        (child) => {
-          out.push(...sources(child), ...this.contained(child.type));
-          return true;
-        },
-        () => true,
-      );
-      return out;
-    };
-
-    const escape = (value: IrExpr, at: SrcLoc, what: string): void => {
-      if (!this.holds(value.type)) return;
-      const nodes = [...sources(value), ...this.contained(value.type)];
-      if (nodes.length > 0) this.escapes.push({ nodes, loc: at, shown: c.text(value.loc), what });
-    };
-    const write = (arr: IrExpr, value: IrExpr): void => {
-      this.writes.push({ fn, target: sources(arr), value, arrayText: c.text(arr.loc), arr });
-    };
-    const args = (callee: string, list: IrExpr[], offset: number, at: SrcLoc): void => {
-      const target = c.functions.get(callee);
-      list.forEach((arg, i) => {
-        if (!this.holds(arg.type)) return;
-        const param = target?.params[i + offset];
-        if (!target || !param) {
-          escape(arg, at, `a call to '${c.displayName(callee)}'`);
-          return;
-        }
-        this.store(sources(arg), this.localSlot(target, param.localId));
-      });
-    };
-    const isNumberArray = (t: IrType): boolean => t.kind === "array" && t.elem.kind === "f64";
-
-    // Live views handed straight to a read-only library call (util.inspect
-    // of an array with properties) are only read through.
-    const readOnlyViews = new Set<IrExpr>();
-    const exposed = this.exposed;
-    const plainReceiver = exposed?.plainReceiverHelpers?.has(fn.name) === true;
-    const filterBranches =
-      exposed !== null && (!exposed.all || plainReceiver) && isClassDispatchHelper(fn.name);
-    const intactUnexposed = exposed?.intactUnexposedRoots;
-    const filterGuards =
-      !filterBranches && intactUnexposed !== undefined && intactUnexposed.size > 0;
-    const expr = (e: IrExpr): void => {
-      if (filterGuards) {
-        const guarded = matchUnexposedCallbackSeq(e, exposed);
-        if (guarded !== null) {
-          for (const st of guarded.fastStmts) stmt(st);
-          for (const ex of guarded.fastExprs) expr(ex);
-          return;
-        }
+      case "arrayGet":
+        return this.elementSlot(e.arr);
+      case "mapIntrinsic": {
+        const tk = typeKey(e.receiver.type);
+        if (e.method === "get" || e.method === "iterValue") return [`mv:${tk}`];
+        if (e.method === "iterKey") return [`mk:${tk}`];
+        // Any other result is a stored key or value, or a fresh array.
+        return [`mv:${tk}`, `mk:${tk}`, ...this.opaqueValue(e.type, e.loc, `Map.${e.method}`)];
       }
-      switch (e.kind) {
-        case "assignExpr":
-          this.store(sources(e.value), this.localSlot(fn, e.localId));
-          break;
-        case "call":
-          args(e.callee, e.args, 0, e.loc);
-          break;
-        case "new":
-          args(`%${e.className}.constructor`, e.args, 1, e.loc);
-          break;
-        case "virtualCall": {
-          const impls = this.c.dispatchTargets(e.className, e.method);
-          for (const impl of impls) args(impl, e.args, 0, e.loc);
-          if (impls.length === 0)
-            for (const a of e.args) escape(a, e.loc, `the method '${e.method}'`);
-          break;
+      case "setIntrinsic": {
+        const tk = typeKey(e.receiver.type);
+        if (e.method === "iterKey") return [`se:${tk}`];
+        return [`se:${tk}`, ...this.opaqueValue(e.type, e.loc, `Set.${e.method}`)];
+      }
+      case "call":
+        return c.functions.has(e.callee)
+          ? [`r:${e.callee}`]
+          : this.opaqueValue(e.type, e.loc, `a call to '${e.callee}'`);
+      case "virtualCall": {
+        const impls = c.dispatchTargets(e.className, e.method);
+        if (impls.length === 0) return this.unknownSources(e);
+        const out: string[] = [];
+        for (let i = 0; i < impls.length; i++) out.push(`r:${impls[i]!}`);
+        return out;
+      }
+      case "arrayLit":
+      case "arrayNewLen":
+        return [this.allocNode()];
+      case "arrIntrinsic": {
+        if (this.copiesSet.has(e.method)) {
+          // A new array of copied elements.
+          const node = this.allocNode();
+          const to = [node];
+          this.copyPart(e.receiver, to);
+          for (let i = 0; i < e.args.length; i++) this.copyPart(e.args[i]!, to);
+          return to;
         }
-        case "arrayLit": {
-          const node = sources(e)[0];
-          const spreads = new Set(e.spreads ?? []);
-          e.elems.forEach((x, i) => {
-            if (spreads.has(i)) {
-              // Spread elements copy into the literal.
-              if (node !== undefined) this.copy(sources(x), [node]);
-              if (e.type.kind === "array" && this.direct(e.type.elem))
-                this.store(elementSlot(x), `e:${typeKey(e.type)}`);
-            } else if (isNumberArray(e.type) && node !== undefined)
-              this.writes.push({ fn, target: [node], value: x, arrayText: "", literal: true });
-            else if (e.type.kind === "array" && this.holds(x.type))
-              this.store(sources(x), `e:${typeKey(e.type)}`);
-          });
-          break;
-        }
-        case "arrIntrinsic": {
-          const r = e.receiver;
-          if (isNumberArray(r.type)) {
-            const positions = ELEMENT_ARGS.get(e.method);
-            if (positions !== undefined)
-              e.args.forEach((a, i) => {
-                if (a.type.kind === "f64" && (positions === "all" || positions === i))
-                  write(e.method === "with" ? e : r, a);
-              });
-            // Elements copied in from array arguments (push(...src),
-            // splice items).
-            if (COPY_IN.has(e.method))
-              for (const a of e.args) if (isNumberArray(a.type)) this.copy(sources(a), sources(r));
-          } else if (r.type.kind === "array" && this.holds(r.type.elem)) {
-            const slot = `e:${typeKey(r.type)}`;
-            for (const a of e.args) {
-              if (this.direct(a.type)) this.store(sources(a), slot);
-              else if (a.type.kind === "array" && typeKey(a.type) !== typeKey(r.type))
-                escape(a, e.loc, `Array.${e.method}`);
-            }
-          } else for (const a of e.args) escape(a, e.loc, `Array.${e.method}`);
-          break;
-        }
-        case "mapIntrinsic":
-          if (e.method === "set") {
-            const t = typeKey(e.receiver.type);
-            if (e.args[0]) this.store(sources(e.args[0]), `mk:${t}`);
-            if (e.args[1]) this.store(sources(e.args[1]), `mv:${t}`);
-          } else
-            for (const a of e.args)
-              if (e.method !== "get" && e.method !== "has" && e.method !== "delete")
-                escape(a, e.loc, `Map.${e.method}`);
-          break;
-        case "setIntrinsic":
-          if (e.method === "add" && e.args[0])
-            this.store(sources(e.args[0]), `se:${typeKey(e.receiver.type)}`);
-          break;
-        case "mapNew":
-          for (const p of e.seed ?? []) {
-            this.store(sources(p.key), `mk:${typeKey(e.type)}`);
-            this.store(sources(p.value), `mv:${typeKey(e.type)}`);
+        if (e.method === "flatCopy" || e.method === "flatOne") {
+          // Copies (or flattens) the receiver into the supplied array,
+          // which it returns.
+          const into: string[] = [];
+          for (let i = 0; i < e.args.length; i++) {
+            const s = this.sources(e.args[i]!);
+            for (let j = 0; j < s.length; j++) into.push(s[j]!);
           }
-          break;
-        case "setNew":
-          if (e.seed && e.seed.type.kind === "array")
-            this.store(elementSlot(e.seed), `se:${typeKey(e.type)}`);
-          break;
-        case "recordLit":
-          if (e.type.kind === "record") {
-            const shape = this.records.get(e.type.shapeId);
-            for (const f of e.fields) {
-              const declared = shape?.fields.some((d) => d.name === f.name) === true;
-              this.store(sources(f.value), `s:${e.type.shapeId}\0${declared ? f.name : "*"}`);
+          this.copyPart(e.receiver, into);
+          return into;
+        }
+        // The receiver itself (fill, reverse, sort) or one of its elements.
+        const recvSrc = this.sources(e.receiver);
+        const recvElem = this.elementSlot(e.receiver);
+        if (recvElem.length === 0) return recvSrc;
+        if (recvSrc.length === 0) return recvElem;
+        return [...recvSrc, ...recvElem];
+      }
+      case "upcast":
+      case "downcast":
+      case "unionWrap":
+      case "unionRetype":
+      case "unionNarrow":
+      case "assignExpr":
+        return this.sources(e.value);
+      case "ternary": {
+        const a = this.sources(e.then);
+        const b = this.sources(e.else_);
+        if (a.length === 0) return b;
+        if (b.length === 0) return a;
+        return [...a, ...b];
+      }
+      case "logical":
+      case "nullish":
+      case "orDefault": {
+        const a = this.sources(e.left);
+        const b = this.sources(e.right);
+        if (a.length === 0) return b;
+        if (b.length === 0) return a;
+        return [...a, ...b];
+      }
+      case "seqExpr": {
+        if (!isClassDispatchHelper(fn.name)) {
+          const guarded = matchUnexposedCallbackSeq(e, this.exposed);
+          if (guarded !== null) return this.sources(guarded.fastResult);
+        }
+        return this.sources(e.result);
+      }
+      case "optChain":
+        return this.sources(e.body);
+      case "chainRecv": {
+        const receiver = this.curChains.get(e.id);
+        return receiver
+          ? this.sources(receiver)
+          : this.opaqueValue(e.type, e.loc, "an optional chain");
+      }
+      case "unitLit":
+        return EMPTY_SLOTS;
+      default:
+        return this.unknownSources(e);
+    }
+  }
+
+  private copyPart(part: IrExpr, to: readonly string[]): void {
+    const s = this.sources(part);
+    const el = this.elementSlot(part);
+    if (s.length > 0 && el.length > 0) this.copy([...s, ...el], to);
+    else if (s.length > 0) this.copy(s, to);
+    else if (el.length > 0) this.copy(el, to);
+  }
+
+  /** An operation scriptc does not follow: a fresh array of unknown
+   * contents, or any array its operands hold or reach. */
+  private unknownSources(e: IrExpr): string[] {
+    const op = this.opaqueValue(e.type, e.loc, describe(e));
+    const out: string[] = op.length > 0 ? [...op] : [];
+    const prevOut = this.curUnknownOut;
+    this.curUnknownOut = out;
+    try {
+      everyExprChild(e, this.curUnknownChildCb, alwaysTrueStmt);
+    } finally {
+      this.curUnknownOut = prevOut;
+    }
+    return out;
+  }
+
+  private escape(value: IrExpr, at: SrcLoc, what: string): void {
+    if (!this.holds(value.type)) return;
+    const s = this.sources(value);
+    const cont = this.contained(value.type);
+    if (s.length === 0 && cont.length === 0) return;
+    const nodes = s.length === 0 ? cont : cont.length === 0 ? s : [...s, ...cont];
+    this.escapes.push({ nodes, loc: at, valueLoc: value.loc, what });
+  }
+
+  private recordWrite(arr: IrExpr, value: IrExpr): void {
+    const fn = this.curFn;
+    if (fn === null) return;
+    this.writes.push({
+      fn,
+      target: this.sources(arr),
+      value,
+      arrayLoc: arr.loc,
+      arr,
+    });
+  }
+
+  private passArgs(callee: string, list: readonly IrExpr[], offset: number, at: SrcLoc): void {
+    const target = this.c.functions.get(callee);
+    for (let i = 0; i < list.length; i++) {
+      const arg = list[i]!;
+      if (!this.holds(arg.type)) continue;
+      const param = target?.params[i + offset];
+      if (!target || !param) {
+        this.escape(arg, at, `a call to '${this.c.displayName(callee)}'`);
+        continue;
+      }
+      this.store(this.sources(arg), this.localSlot(target, param.localId));
+    }
+  }
+
+  private scanExpr(e: IrExpr): boolean {
+    const fn = this.curFn;
+    if (fn === null) return true;
+    const c = this.c;
+    if (this.curFilterGuards) {
+      const guarded = matchUnexposedCallbackSeq(e, this.exposed);
+      if (guarded !== null) {
+        for (let i = 0; i < guarded.fastStmts.length; i++) this.scanStmt(guarded.fastStmts[i]!);
+        for (let i = 0; i < guarded.fastExprs.length; i++) this.scanExpr(guarded.fastExprs[i]!);
+        return true;
+      }
+    }
+    switch (e.kind) {
+      case "assignExpr":
+        this.store(this.sources(e.value), this.localSlot(fn, e.localId));
+        break;
+      case "call":
+        this.passArgs(e.callee, e.args, 0, e.loc);
+        break;
+      case "new":
+        this.passArgs(`%${e.className}.constructor`, e.args, 1, e.loc);
+        break;
+      case "virtualCall": {
+        const impls = c.dispatchTargets(e.className, e.method);
+        for (let i = 0; i < impls.length; i++) this.passArgs(impls[i]!, e.args, 0, e.loc);
+        if (impls.length === 0)
+          for (let i = 0; i < e.args.length; i++)
+            this.escape(e.args[i]!, e.loc, `the method '${e.method}'`);
+        break;
+      }
+      case "arrayLit": {
+        const node = this.sources(e)[0];
+        const target = node !== undefined ? [node] : null;
+        const rawSpreads = e.spreads;
+        const spreads =
+          rawSpreads !== undefined && rawSpreads.length > 0 ? new Set(rawSpreads) : null;
+        const isNumArr = isNumberArray(e.type);
+        const elemIsDirect = e.type.kind === "array" && this.direct(e.type.elem);
+        let elemSlotKey: string | null = null;
+        for (let i = 0; i < e.elems.length; i++) {
+          const x = e.elems[i]!;
+          if (spreads !== null && spreads.has(i)) {
+            // Spread elements copy into the literal.
+            if (target !== null) this.copy(this.sources(x), target);
+            if (elemIsDirect) {
+              elemSlotKey ??= `e:${typeKey(e.type)}`;
+              this.store(this.elementSlot(x), elemSlotKey);
             }
-          } else for (const f of e.fields) escape(f.value, e.loc, "an object literal");
-          break;
-        case "recordClone":
-          if (e.type.kind === "record" && e.source.type.kind === "record") {
-            const from = e.source.type.shapeId;
-            const shape = this.records.get(e.type.shapeId);
-            for (const f of shape?.fields ?? [])
+          } else if (isNumArr && target !== null) {
+            this.writes.push({ fn, target, value: x, literal: true });
+          } else if (e.type.kind === "array" && this.holds(x.type)) {
+            elemSlotKey ??= `e:${typeKey(e.type)}`;
+            this.store(this.sources(x), elemSlotKey);
+          }
+        }
+        break;
+      }
+      case "arrIntrinsic": {
+        const r = e.receiver;
+        if (isNumberArray(r.type)) {
+          const positions = this.elementArgsMap.get(e.method);
+          if (positions !== undefined) {
+            for (let i = 0; i < e.args.length; i++) {
+              const a = e.args[i]!;
+              if (a.type.kind === "f64" && (positions === "all" || positions === i))
+                this.recordWrite(e.method === "with" ? e : r, a);
+            }
+          }
+          // Elements copied in from array arguments (push(...src),
+          // splice items).
+          if (this.copyInSet.has(e.method)) {
+            const recvSrc = this.sources(r);
+            for (let i = 0; i < e.args.length; i++) {
+              const a = e.args[i]!;
+              if (isNumberArray(a.type)) this.copy(this.sources(a), recvSrc);
+            }
+          }
+        } else if (r.type.kind === "array" && this.holds(r.type.elem)) {
+          const rKey = typeKey(r.type);
+          const slot = `e:${rKey}`;
+          for (let i = 0; i < e.args.length; i++) {
+            const a = e.args[i]!;
+            if (this.direct(a.type)) this.store(this.sources(a), slot);
+            else if (a.type.kind === "array" && typeKey(a.type) !== rKey)
+              this.escape(a, e.loc, `Array.${e.method}`);
+          }
+        } else {
+          for (let i = 0; i < e.args.length; i++)
+            this.escape(e.args[i]!, e.loc, `Array.${e.method}`);
+        }
+        break;
+      }
+      case "mapIntrinsic":
+        if (e.method === "set") {
+          const t = typeKey(e.receiver.type);
+          if (e.args[0]) this.store(this.sources(e.args[0]), `mk:${t}`);
+          if (e.args[1]) this.store(this.sources(e.args[1]), `mv:${t}`);
+        } else if (e.method !== "get" && e.method !== "has" && e.method !== "delete") {
+          for (let i = 0; i < e.args.length; i++) this.escape(e.args[i]!, e.loc, `Map.${e.method}`);
+        }
+        break;
+      case "setIntrinsic":
+        if (e.method === "add" && e.args[0])
+          this.store(this.sources(e.args[0]), `se:${typeKey(e.receiver.type)}`);
+        break;
+      case "mapNew":
+        if (e.seed !== undefined && e.seed.length > 0) {
+          const tk = typeKey(e.type);
+          const mk = `mk:${tk}`;
+          const mv = `mv:${tk}`;
+          for (let i = 0; i < e.seed.length; i++) {
+            const p = e.seed[i]!;
+            this.store(this.sources(p.key), mk);
+            this.store(this.sources(p.value), mv);
+          }
+        }
+        break;
+      case "setNew":
+        if (e.seed && e.seed.type.kind === "array")
+          this.store(this.elementSlot(e.seed), `se:${typeKey(e.type)}`);
+        break;
+      case "recordLit":
+        if (e.type.kind === "record") {
+          const shape = this.records.get(e.type.shapeId);
+          for (let i = 0; i < e.fields.length; i++) {
+            const f = e.fields[i]!;
+            if (!this.direct(f.value.type)) continue;
+            const declared = shape?.fields.some((d) => d.name === f.name) === true;
+            this.store(this.sources(f.value), `s:${e.type.shapeId}\0${declared ? f.name : "*"}`);
+          }
+        } else {
+          for (let i = 0; i < e.fields.length; i++)
+            this.escape(e.fields[i]!.value, e.loc, "an object literal");
+        }
+        break;
+      case "recordClone":
+        if (e.type.kind === "record" && e.source.type.kind === "record") {
+          const from = e.source.type.shapeId;
+          const shape = this.records.get(e.type.shapeId);
+          if (shape !== undefined) {
+            for (let i = 0; i < shape.fields.length; i++) {
+              const f = shape.fields[i]!;
               if (this.direct(f.type))
                 this.edge(`s:${from}\0${f.name}`, `s:${e.type.shapeId}\0${f.name}`);
-            for (const o of e.overrides)
-              this.store(sources(o.value), `s:${e.type.shapeId}\0${o.name}`);
+            }
           }
-          break;
-        case "closure": {
-          const lifted = c.functions.get(e.fnName);
-          e.captures.forEach((id, i) => {
-            const inner = lifted?.captures?.[i];
-            if (!inner || !lifted) return;
-            const outer = this.localSlot(fn, id);
+          for (let i = 0; i < e.overrides.length; i++) {
+            const o = e.overrides[i]!;
+            this.store(this.sources(o.value), `s:${e.type.shapeId}\0${o.name}`);
+          }
+        }
+        break;
+      case "closure": {
+        const lifted = c.functions.get(e.fnName);
+        if (lifted !== undefined && lifted.captures !== undefined) {
+          for (let i = 0; i < e.captures.length; i++) {
+            const inner = lifted.captures[i];
+            if (!inner) continue;
+            const outer = this.localSlot(fn, e.captures[i]!);
             const innerSlot = this.localSlot(lifted, inner.localId);
             this.edge(outer, innerSlot);
             this.edge(innerSlot, outer);
-          });
-          break;
+          }
         }
-        case "classRef":
-          if (e.captures)
-            for (const method of this.classCaptureMethods.get(e.className) ?? []) {
-              for (const cc of method.classCaptures ?? []) {
+        break;
+      }
+      case "classRef":
+        if (e.captures) {
+          const methods = this.classCaptureMethods.get(e.className);
+          if (methods !== undefined) {
+            for (let m = 0; m < methods.length; m++) {
+              const method = methods[m]!;
+              const ccs = method.classCaptures;
+              if (ccs === undefined) continue;
+              for (let i = 0; i < ccs.length; i++) {
+                const cc = ccs[i]!;
                 const id = e.captures[cc.slot];
                 if (id === undefined) continue;
                 const outer = this.localSlot(fn, id);
@@ -1106,172 +1444,224 @@ export class Int32ElementContracts {
                 this.edge(inner, outer);
               }
             }
-          break;
-        case "libCall":
-          if (!READ_ONLY_LIB.test(e.fn))
-            for (const a of e.args) escape(a, a.loc, `the library call ${e.fn}`);
-          else for (const a of e.args) if (a.kind === "dynFrom") readOnlyViews.add(a);
-          break;
-        case "callValue":
-          for (const a of e.args) escape(a, a.loc, "a call through a function value");
-          if (e.receiver) escape(e.receiver, e.receiver.loc, "a call through a function value");
-          break;
-        case "dynFrom":
-          // Plain arrays and records cross into dynamic code as deep copies;
-          // class instances and live references stay connected.
-          if (
-            !readOnlyViews.has(e) &&
-            (e.liveRef === true || this.containsObject(e.value.type, new Set()))
-          )
-            escape(e.value, e.loc, "dynamic (any or unknown) code");
-          break;
-        default:
-          if (PASS_THROUGH.has(e.kind) || OBSERVE.has(e.kind)) break;
-          everyExprChild(
-            e,
-            (child) => {
-              escape(child, child.loc, describe(e));
-              return true;
-            },
-            () => true,
-          );
-      }
-      everyExprChild(
-        e,
-        (child) => {
-          expr(child);
-          return true;
-        },
-        (child) => {
-          stmt(child);
-          return true;
-        },
-      );
-    };
-
-    const stmt = (s: IrStmt): void => {
-      if (filterBranches && s.kind === "if") {
-        const deadPlain = plainReceiver && isPlainObjectImpossibleGuard(s.cond, "p.0");
-        const branchCls =
-          !deadPlain && !exposed!.all ? typedRefBranchClass(s.cond, c.classes) : null;
-        if (deadPlain || (branchCls !== null && !exposed!.classes.has(branchCls))) {
-          expr(s.cond);
-          if (s.else_) for (const st of s.else_) stmt(st);
-          return;
+          }
         }
+        break;
+      case "libCall":
+        if (!this.readOnlyLibRe.test(e.fn)) {
+          for (let i = 0; i < e.args.length; i++) {
+            const a = e.args[i]!;
+            this.escape(a, a.loc, `the library call ${e.fn}`);
+          }
+        } else {
+          for (let i = 0; i < e.args.length; i++) {
+            const a = e.args[i]!;
+            if (a.kind === "dynFrom") this.curReadOnlyViews.add(a);
+          }
+        }
+        break;
+      case "callValue":
+        for (let i = 0; i < e.args.length; i++) {
+          const a = e.args[i]!;
+          this.escape(a, a.loc, "a call through a function value");
+        }
+        if (e.receiver) this.escape(e.receiver, e.receiver.loc, "a call through a function value");
+        break;
+      case "dynFrom":
+        // Plain arrays and records cross into dynamic code as deep copies;
+        // class instances and live references stay connected.
+        if (
+          !this.curReadOnlyViews.has(e) &&
+          (e.liveRef === true || this.containsObject(e.value.type, new Set()))
+        )
+          this.escape(e.value, e.loc, "dynamic (any or unknown) code");
+        break;
+      default:
+        if (this.passThroughKinds.has(e.kind) || this.observeKinds.has(e.kind)) break;
+        {
+          const prevParent = this.curDefaultParent;
+          this.curDefaultParent = e;
+          try {
+            everyExprChild(e, this.curDefaultEscapeChildCb, alwaysTrueStmt);
+          } finally {
+            this.curDefaultParent = prevParent;
+          }
+        }
+    }
+    everyExprChild(e, this.curExprCb, this.curStmtCb);
+    return true;
+  }
+
+  private scanStmt(s: IrStmt): boolean {
+    const fn = this.curFn;
+    if (fn === null) return true;
+    const c = this.c;
+    const exposed = this.exposed;
+    if (this.curFilterBranches && s.kind === "if") {
+      const deadPlain = this.curPlainReceiver && isPlainObjectImpossibleGuard(s.cond, "p.0");
+      const branchCls =
+        !deadPlain && exposed !== null && !exposed.all
+          ? typedRefBranchClass(s.cond, c.classes)
+          : null;
+      if (
+        deadPlain ||
+        (branchCls !== null && exposed !== null && !exposed.classes.has(branchCls))
+      ) {
+        this.scanExpr(s.cond);
+        if (s.else_) for (let i = 0; i < s.else_.length; i++) this.scanStmt(s.else_[i]!);
+        return true;
       }
-      if (filterBranches && s.kind === "switch") {
-        const deadPlainSwitch = plainReceiver && isPlainObjectImpossibleClassCase(s, "p.0");
-        const caseMap =
-          !deadPlainSwitch && !exposed!.all ? classCaseSwitchClasses(s, c.classes) : null;
-        if (deadPlainSwitch || caseMap !== null) {
-          expr(s.disc);
-          for (const cs of s.cases) {
-            if (cs.test !== null) expr(cs.test);
+    }
+    if (this.curFilterBranches && s.kind === "switch") {
+      const deadPlainSwitch = this.curPlainReceiver && isPlainObjectImpossibleClassCase(s, "p.0");
+      const caseMap =
+        !deadPlainSwitch && exposed !== null && !exposed.all
+          ? classCaseSwitchClasses(s, c.classes)
+          : null;
+      if (deadPlainSwitch || caseMap !== null) {
+        this.scanExpr(s.disc);
+        for (let i = 0; i < s.cases.length; i++) {
+          const cs = s.cases[i]!;
+          if (cs.test !== null) this.scanExpr(cs.test);
+          if (
+            deadPlainSwitch &&
+            cs.test !== null &&
+            cs.test.kind === "numLit" &&
+            cs.test.value !== 0
+          )
+            continue;
+          if (caseMap !== null && cs.test?.kind === "numLit" && exposed !== null) {
+            const caseClasses = caseMap.get(cs.test.value);
             if (
-              deadPlainSwitch &&
-              cs.test !== null &&
-              cs.test.kind === "numLit" &&
-              cs.test.value !== 0
+              caseClasses !== undefined &&
+              caseClasses !== null &&
+              caseClasses.every((cls) => !exposed.classes.has(cls))
             )
               continue;
-            if (caseMap !== null && cs.test?.kind === "numLit") {
-              const caseClasses = caseMap.get(cs.test.value);
-              if (
-                caseClasses !== undefined &&
-                caseClasses !== null &&
-                caseClasses.every((cls) => !exposed!.classes.has(cls))
-              )
-                continue;
-            }
-            for (const st of cs.body) stmt(st);
           }
-          return;
+          for (let j = 0; j < cs.body.length; j++) this.scanStmt(cs.body[j]!);
         }
+        return true;
       }
-      switch (s.kind) {
-        case "varDecl":
-          if (s.init) this.store(sources(s.init), this.localSlot(fn, s.localId));
-          break;
-        case "assign":
-          this.store(sources(s.value), this.localSlot(fn, s.localId));
-          break;
-        case "return":
-          if (s.value) {
-            if (fn.async === true || fn.generator !== undefined)
-              escape(s.value, s.loc, "the result of an async function or generator");
-            else this.store(sources(s.value), `r:${fn.name}`);
-          }
-          break;
-        case "fieldSet": {
-          const family = this.slots.family(s.className, s.field);
-          if (family !== null) this.store(sources(s.value), `f:${family}`);
-          else escape(s.value, s.loc, "a field scriptc cannot follow");
-          break;
+    }
+    switch (s.kind) {
+      case "varDecl":
+        if (s.init) this.store(this.sources(s.init), this.localSlot(fn, s.localId));
+        break;
+      case "assign":
+        this.store(this.sources(s.value), this.localSlot(fn, s.localId));
+        break;
+      case "return":
+        if (s.value) {
+          if (fn.async === true || fn.generator !== undefined)
+            this.escape(s.value, s.loc, "the result of an async function or generator");
+          else this.store(this.sources(s.value), `r:${fn.name}`);
         }
-        case "recordSet":
-          this.store(sources(s.value), `s:${s.shapeId}\0${s.field}`);
-          break;
-        case "recordKeySet": {
-          const t = s.obj.type;
-          if (t.kind === "record") {
-            const shape = this.records.get(t.shapeId);
-            const src = sources(s.value);
-            this.store(src, `s:${t.shapeId}\0*`);
-            for (const f of shape?.fields ?? [])
+        break;
+      case "fieldSet": {
+        const family = this.slots.family(s.className, s.field);
+        if (family !== null) this.store(this.sources(s.value), `f:${family}`);
+        else this.escape(s.value, s.loc, "a field scriptc cannot follow");
+        break;
+      }
+      case "recordSet":
+        this.store(this.sources(s.value), `s:${s.shapeId}\0${s.field}`);
+        break;
+      case "recordKeySet": {
+        const t = s.obj.type;
+        if (t.kind === "record") {
+          const shape = this.records.get(t.shapeId);
+          const src = this.sources(s.value);
+          this.store(src, `s:${t.shapeId}\0*`);
+          if (shape !== undefined) {
+            for (let i = 0; i < shape.fields.length; i++) {
+              const f = shape.fields[i]!;
               if (this.direct(f.type)) this.store(src, `s:${t.shapeId}\0${f.name}`);
-          } else escape(s.value, s.loc, "a dynamically keyed property");
-          break;
-        }
-        case "arraySet":
-          if (isNumberArray(s.arr.type)) write(s.arr, s.value);
-          else if (s.arr.type.kind === "array" && this.holds(s.arr.type.elem))
-            this.store(sources(s.value), `e:${typeKey(s.arr.type)}`);
-          break;
-        case "forOf":
-          if (this.holds(fn.locals.find((l) => l.id === s.localId)?.type ?? s.iterable.type)) {
-            const slot = this.localSlot(fn, s.localId);
-            const t = s.iterable.type;
-            if (t.kind === "array") this.store(elementSlot(s.iterable), slot);
-            else {
-              // Another iterable yields stored values or unknown ones.
-              this.store(this.contained(t), slot);
-              for (const node of this.opaqueValue(
-                fn.locals.find((l) => l.id === s.localId)?.type ?? t,
-                s.loc,
-                "an iterator",
-              ))
-                this.edge(node, slot);
             }
           }
-          break;
-        case "tryCatch":
-          if (s.catchLocalId !== null) {
-            const type = fn.locals.find((l) => l.id === s.catchLocalId)?.type;
-            if (type && this.holds(type))
-              for (const node of this.opaqueValue(type, s.loc, "a caught value"))
-                this.edge(node, this.localSlot(fn, s.catchLocalId));
-          }
-          break;
-        case "throw":
-          escape(s.value, s.loc, "a throw");
-          break;
-        default:
-          break;
+        } else this.escape(s.value, s.loc, "a dynamically keyed property");
+        break;
       }
-      everyStmtChild(
-        s,
-        (child) => {
-          expr(child);
-          return true;
-        },
-        (child) => {
-          stmt(child);
-          return true;
-        },
-      );
-    };
-    for (const s of fn.body) stmt(s);
+      case "arraySet":
+        if (isNumberArray(s.arr.type)) this.recordWrite(s.arr, s.value);
+        else if (s.arr.type.kind === "array" && this.holds(s.arr.type.elem))
+          this.store(this.sources(s.value), `e:${typeKey(s.arr.type)}`);
+        break;
+      case "forOf": {
+        const localType = fn.locals.find((l) => l.id === s.localId)?.type ?? s.iterable.type;
+        if (this.holds(localType)) {
+          const slot = this.localSlot(fn, s.localId);
+          const t = s.iterable.type;
+          if (t.kind === "array") this.store(this.elementSlot(s.iterable), slot);
+          else {
+            // Another iterable yields stored values or unknown ones.
+            this.store(this.contained(t), slot);
+            const op = this.opaqueValue(localType, s.loc, "an iterator");
+            for (let i = 0; i < op.length; i++) this.edge(op[i]!, slot);
+          }
+        }
+        break;
+      }
+      case "tryCatch":
+        if (s.catchLocalId !== null) {
+          const type = fn.locals.find((l) => l.id === s.catchLocalId)?.type;
+          if (type && this.holds(type)) {
+            const slot = this.localSlot(fn, s.catchLocalId);
+            const op = this.opaqueValue(type, s.loc, "a caught value");
+            for (let i = 0; i < op.length; i++) this.edge(op[i]!, slot);
+          }
+        }
+        break;
+      case "throw":
+        this.escape(s.value, s.loc, "a throw");
+        break;
+      default:
+        break;
+    }
+    everyStmtChild(s, this.curExprCb, this.curStmtCb);
+    return true;
+  }
+
+  private scanFunction(fn: IrFunction): void {
+    const c = this.c;
+    this.curFn = fn;
+    this.curChains.clear();
+    this.curMemo.clear();
+    this.curReadOnlyViews.clear();
+    const exposed = this.exposed;
+    this.curPlainReceiver = exposed?.plainReceiverHelpers?.has(fn.name) === true;
+    this.curFilterBranches =
+      exposed !== null && (!exposed.all || this.curPlainReceiver) && isClassDispatchHelper(fn.name);
+    const intactUnexposed = exposed?.intactUnexposedRoots;
+    this.curFilterGuards =
+      !this.curFilterBranches && intactUnexposed !== undefined && intactUnexposed.size > 0;
+    try {
+      // Optional-chain receivers, by chain id, before any read of one.
+      eachExprOfKinds(fn, this.optChainScan, (e) => {
+        if (e.kind === "optChain") this.curChains.set(e.id, e.receiver);
+      });
+      // Parameters whose callers are not all visible hold opaque arrays.
+      const runtimeVirtual = this.runtimeVirtual;
+      if (this.valueEscaped.has(fn.name) || runtimeVirtual(fn.name)) {
+        const why = this.valueEscaped.has(fn.name)
+          ? `the callers of '${c.displayName(fn.name)}', which is used as a value (its callers are not all visible)`
+          : `the runtime, which calls '${c.displayName(fn.name)}'`;
+        for (let i = 0; i < fn.params.length; i++) {
+          const p = fn.params[i]!;
+          if (this.holds(p.type)) {
+            const op = this.opaqueValue(p.type, fn.loc, why);
+            const slot = this.localSlot(fn, p.localId);
+            for (let j = 0; j < op.length; j++) this.edge(op[j]!, slot);
+          }
+        }
+      }
+      for (let i = 0; i < fn.body.length; i++) this.scanStmt(fn.body[i]!);
+    } finally {
+      this.curFn = null;
+      this.curChains.clear();
+      this.curMemo.clear();
+      this.curReadOnlyViews.clear();
+    }
   }
 
   /** Whether a value of type `t` can reach a class instance. */
@@ -1375,10 +1765,11 @@ export class Int32ElementContracts {
     for (const e of this.escapes) {
       const note = this.reachingNote(e.nodes);
       if (note === undefined) continue;
+      const shown = c.text(e.valueLoc);
       c.report(
         "SC7003",
         e.loc,
-        `an array that can reach '${note.name}' (Int32[]) escapes to ${e.what}, where its element stores are not checked${e.shown ? `: '${e.shown}'` : ""}`,
+        `an array that can reach '${note.name}' (Int32[]) escapes to ${e.what}, where its element stores are not checked${shown ? `: '${shown}'` : ""}`,
         "keep Int32[] arrays in typed code, or pass a copy (`[...xs]`) that no Int32[] slot holds",
       );
     }

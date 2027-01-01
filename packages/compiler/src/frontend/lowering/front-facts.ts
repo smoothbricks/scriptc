@@ -74,10 +74,7 @@ import {
 import type { EnumObjectEntry } from "../enum-object-layout.js";
 import { fileBuiltinWrittenMemberKeys } from "./builtin-member-writes.js";
 import { filePatchesStdio, fileReadsExitCode } from "./builtins/process.js";
-import {
-  fileUsesCompressionStreams,
-  fileUsesTypedWebStreams,
-} from "./builtins/web-streams-dyn.js";
+import { fileUsesCompressionStreams, fileUsesTypedWebStreams } from "./builtins/web-streams-dyn.js";
 import {
   dirtyFileClassProtocolsUnsafeReason,
   fileClassProtocolsDigest,
@@ -369,7 +366,12 @@ export class FrontDeclIndex {
       if (!this.keyToSym.has(key)) this.keyToSym.set(key, sym);
       this.keyToFile.set(key, file);
     };
-    const registerLazySym = (key: string, declNode: ts.Node, nameNode: ts.Node, file: string): void => {
+    const registerLazySym = (
+      key: string,
+      declNode: ts.Node,
+      nameNode: ts.Node,
+      file: string,
+    ): void => {
       if (!this.declNodeToKey.has(declNode)) this.declNodeToKey.set(declNode, key);
       if (!this.keyToNameNode.has(key)) this.keyToNameNode.set(key, nameNode);
       this.keyToFile.set(key, file);
@@ -502,8 +504,7 @@ export class FrontDeclIndex {
           const isGenericMethod = (member.typeParameters?.nodes.length ?? 0) > 0;
           if (!clsGeneric && !isGenericMethod) continue;
           if (!ts.isIdentifier(member.name) && !ts.isStringLiteral(member.name)) continue;
-          const isStatic =
-            (ts.getCombinedModifierFlags(member) & ts.ModifierFlags.Static) !== 0;
+          const isStatic = (ts.getCombinedModifierFlags(member) & ts.ModifierFlags.Static) !== 0;
           const key = `cgm:${cName}:${isStatic ? "S" : "I"}:${member.name.text}`;
           registerNode(key, member, file);
           registerLazySym(key, member, member.name, file);
@@ -1004,10 +1005,7 @@ export function isZeroImporterLeafModule(
       other,
       (node) => {
         if (mayImport) return "stop";
-        if (
-          ts.isCallExpression(node) &&
-          node.expression.kind === ts.SyntaxKind.ImportKeyword
-        ) {
+        if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
           const arg = node.arguments.nodes[0];
           if (arg === undefined || !ts.isStringLiteralLike(arg)) {
             mayImport = true;
@@ -1756,11 +1754,14 @@ export function replayFrontFactsGlobalState(
   for (const d of snapshot.methodSigDeltas) {
     if (dirtyFileSet.has(d.file)) continue;
     const info = lowerer.classes.get(d.className);
-    const sig = d.isStatic ? info?.staticMethods?.get(d.methodName) : info?.methods.get(d.methodName);
+    const sig = d.isStatic
+      ? info?.staticMethods?.get(d.methodName)
+      : info?.methods.get(d.methodName);
     if (sig === undefined) return fail(`methodSig:${d.className}.${d.methodName}`);
     for (const p of d.params) {
       const slot = sig.params[p.index];
-      if (slot === undefined) return fail(`methodSigParam:${d.className}.${d.methodName}:${p.index}`);
+      if (slot === undefined)
+        return fail(`methodSigParam:${d.className}.${d.methodName}:${p.index}`);
       slot.type = p.type;
     }
     if (d.ret !== null) sig.ret = d.ret;
@@ -1792,7 +1793,10 @@ export function replayFrontFactsGlobalState(
   // Batch-prefetch all referenced lazy keys in ONE RPC wave before resolving.
   const w = snapshot.witnesses;
   const neededKeys = new Set<string>();
-  const addNeeded = (list: readonly { readonly declKey: string; readonly file: string }[], skipDirty: boolean): void => {
+  const addNeeded = (
+    list: readonly { readonly declKey: string; readonly file: string }[],
+    skipDirty: boolean,
+  ): void => {
     for (let i = 0; i < list.length; i++) {
       const item = list[i];
       if (item === undefined) continue;
@@ -2265,7 +2269,10 @@ export function captureVerifyScansState(
     }
     for (const [call, set] of lowerer.runtimeOptionalGenericArguments) {
       if (ts.getSourceFileOfNode(call) === sf) {
-        const names = [...set].map((s) => ts.symbolName(s)).sort().join(",");
+        const names = [...set]
+          .map((s) => ts.symbolName(s))
+          .sort()
+          .join(",");
         lines.push(`roga:${call.pos}=${names}`);
       }
     }
@@ -2328,10 +2335,7 @@ export function captureVerifyScansState(
 
 /** Asserts exact parity between scoped-dirty `scans` state and full `scans` state.
  * Throws an `InternalCompilerError` naming the exact mismatch on any gap. */
-export function assertVerifyScansParity(
-  scoped: VerifyScansState,
-  full: VerifyScansState,
-): void {
+export function assertVerifyScansParity(scoped: VerifyScansState, full: VerifyScansState): void {
   const diffMap = (
     label: string,
     a: ReadonlyMap<string, string>,
@@ -3459,10 +3463,8 @@ export function trySeedCachedClassProtocols(
     if (prevEntry === undefined) return { hit: false, reason: "dirty-no-entry" };
     const nowDigest = fileClassProtocolsDigest(fp.sf);
     if (nowDigest !== prevEntry.classProtocolsDigest) {
-      const unsafeReason = dirtyFileClassProtocolsUnsafeReason(
-        fp.sf,
-        lowerer.checker,
-        (sf) => lowerer.isStdlibFile(sf),
+      const unsafeReason = dirtyFileClassProtocolsUnsafeReason(fp.sf, lowerer.checker, (sf) =>
+        lowerer.isStdlibFile(sf),
       );
       if (unsafeReason !== null) {
         return { hit: false, reason: `dirty-unsafe:${unsafeReason}:${fp.sf.fileName}` };
@@ -3958,19 +3960,25 @@ function fileHasNewProxy(sf: ts.SourceFile): boolean {
   return found;
 }
 
-/** Scans union-additive whole-program facts for a single source file. */
+/** Scans union-additive whole-program facts for a single source file.
+ * When `includeModuleOnly` is false (unimported program files outside
+ * `moduleOrder`), module-only scans whose results `merge()` discards are
+ * skipped completely. */
 export function scanFileWholeProgramFacts(
   lowerer: Lowerer,
   sf: ts.SourceFile,
   globalType: ts.Type | undefined,
   hasNpmOrIslandImport = false,
+  includeModuleOnly = true,
 ): FrontFactsWholeProgramFile {
-  const builtinWrittenMemberKeys = fileBuiltinWrittenMemberKeys(lowerer, sf);
+  const builtinWrittenMemberKeys = includeModuleOnly
+    ? fileBuiltinWrittenMemberKeys(lowerer, sf)
+    : [];
   const gw =
     globalType !== undefined
       ? scanFileGlobalObjectWrites(lowerer, sf, globalType)
       : { names: [], computed: false, unknownNames: false };
-  const deleted = fileDeletedPropertyNames(sf);
+  const deleted = includeModuleOnly ? fileDeletedPropertyNames(sf) : { any: false, names: [] };
   const mcr = fileMemberCallReceiverSignal(lowerer, sf);
   return {
     builtinWrittenMemberKeys,
@@ -3979,9 +3987,9 @@ export function scanFileWholeProgramFacts(
     globalWriteUnknownNames: gw.unknownNames,
     readsExitCode: fileReadsExitCode(lowerer, sf),
     patchesStdio: filePatchesStdio(lowerer, sf),
-    consoleOptionsFact: fileConstructsOptionConsole(lowerer, sf),
+    consoleOptionsFact: includeModuleOnly ? fileConstructsOptionConsole(lowerer, sf) : false,
     thenablesMayBeDefined: fileMayDefineThenables(sf),
-    holdsConstructorValue: fileHoldsConstructorValue(lowerer, sf),
+    holdsConstructorValue: includeModuleOnly ? fileHoldsConstructorValue(lowerer, sf) : false,
     usesCompressionStreams: fileUsesCompressionStreams(lowerer, sf),
     usesTypedWebStreams: fileUsesTypedWebStreams(lowerer, sf),
     deletedPropAny: deleted.any,
@@ -4084,10 +4092,11 @@ export function applyCachedWholeProgramFacts(
     merge(wp, true, isDirty);
   }
   // Include any implementation source files outside `parts` (e.g. unimported
-  // program files) for the scans that walk `getImplementationSourceFiles()`.
+  // program files) for the scans that walk `getImplementationSourceFiles()`,
+  // skipping module-only scans whose results `merge(..., false, ...)` discards.
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
     if (sf.isDeclarationFile || partFiles.has(sf)) continue;
-    const wp = scanFileWholeProgramFacts(lowerer, sf, globalType, false);
+    const wp = scanFileWholeProgramFacts(lowerer, sf, globalType, false, false);
     merge(wp, false, true);
   }
 
