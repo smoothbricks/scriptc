@@ -776,10 +776,19 @@ interface StaticFunctionRefs {
 
 let staticRefsCache = new WeakMap<IrFunction, StaticFunctionRefs>();
 
-/** Releases all entries in `emit-cache.ts` WeakMaps so GC can reclaim dead IR
- * functions across embed sessions. */
+/** Releases all entries in `emit-cache.ts` WeakMaps and scratch pools so GC
+ * can reclaim dead IR functions and buffers across embed sessions. */
 export function clearEmitCacheWeakMaps(): void {
   staticRefsCache = new WeakMap<IrFunction, StaticFunctionRefs>();
+  keyWriterPool.length = 0;
+  scratchCallees.clear();
+  scratchClasses.clear();
+  scratchRecords.clear();
+  scratchUnions.clear();
+  scratchVirtuals.clear();
+  scratchSourceFiles.clear();
+  scratchAssignIds.clear();
+  scratchVarRefIds.clear();
 }
 
 function staticRefsEqual(a: StaticFunctionRefs, b: StaticFunctionRefs): boolean {

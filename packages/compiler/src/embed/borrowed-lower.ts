@@ -1487,10 +1487,22 @@ function emitEmbedLowered(build: EmbedBuild, lowered: EmbedLowered): Int32 {
     : undefined;
   const stdlibLibSymbols = stdlibOverrideLibSymbols(req.stdlibOverrides);
   const emitCache = resolveEmbedEmitCacheDir(build);
+  let sourceDigests: Map<string, string> | undefined;
+  if (req.fileDigests !== undefined) {
+    const entries = Object.entries(req.fileDigests);
+    if (entries.length > 0) {
+      sourceDigests = new Map<string, string>();
+      for (let i = 0; i < entries.length; i += 1) {
+        const entry = entries[i]!;
+        sourceDigests.set(entry[0], entry[1]);
+      }
+    }
+  }
   try {
     const parts = emitLoweredIr(lowered, {
       ...(emitTiming !== undefined ? { timing: emitTiming } : {}),
       ...(stdlibLibSymbols !== undefined ? { stdlibLibSymbols } : {}),
+      ...(sourceDigests !== undefined ? { sourceDigests } : {}),
       ...(emitCache !== undefined
         ? {
             emitCacheDir: emitCache.emitCacheDir,

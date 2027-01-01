@@ -572,10 +572,11 @@ export function seedFunctionDigest(fn: IrFunction, digest: string): void {
   cachedFunctionDigests.set(fn, digest);
 }
 
-/** Releases all entries in `codec.ts` WeakMaps so GC can reclaim dead IR
- * functions across embed sessions. */
+/** Releases all entries in `codec.ts` WeakMaps and resets reusable writer
+ * scratch tables so GC can reclaim dead IR functions/strings across embed sessions. */
 export function clearCodecWeakMaps(): void {
   cachedFunctionDigests = new WeakMap<IrFunction, string>();
+  inOrderWriter.reset();
 }
 
 /** Memoized `functionDigest(fn)` for immutable post-prepare `IrFunction`s
