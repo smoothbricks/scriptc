@@ -776,10 +776,8 @@ function contractFiles(
       pendingResolution.push({ sf, statement, specifier, moduleSpecifier });
     }
   }
-  if (specNodesToPrefetch.length > 0 && "prefetchSymbolNodesExact" in checker) {
-    (checker as { prefetchSymbolNodesExact: (nodes: readonly ts.Node[]) => void }).prefetchSymbolNodesExact(
-      specNodesToPrefetch,
-    );
+  if (specNodesToPrefetch.length > 0) {
+    checker.prefetchSymbolNodesExact(specNodesToPrefetch);
   }
   for (let i = 0; i < pendingResolution.length; i++) {
     const item = pendingResolution[i]!;
