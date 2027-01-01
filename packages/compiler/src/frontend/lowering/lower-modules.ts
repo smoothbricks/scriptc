@@ -727,6 +727,16 @@ export function collectProgram(
     captureOut !== null && (captureFilter === undefined || captureFilter.has(path));
 
   const replayedFiles = new Set<string>();
+  let classesHits = 0;
+  let classesMisses = 0;
+  let fnsHits = 0;
+  let fnsMisses = 0;
+  let globalsHits = 0;
+  let globalsMisses = 0;
+  const bailReasons: Record<string, number> = {};
+  const recordBail = (reason: string): void => {
+    bailReasons[reason] = (bailReasons[reason] ?? 0) + 1;
+  };
   const capturedClasses = new Map<string, CachedFileClasses | null>();
   const capturedFns = new Map<string, CachedFileFns | null>();
   const capturedGlobals = new Map<string, CachedFileGlobals | null>();
@@ -750,20 +760,24 @@ export function collectProgram(
     }
     for (const fp of parts) {
       const path = fp.sf.fileName;
-      const cached =
-        replayByPath !== null && dirtyFileSet !== null && !dirtyFileSet.has(path)
-          ? replayByPath.get(path)?.classes ?? null
-          : null;
+      const isUnchanged = replayByPath !== null && dirtyFileSet !== null && !dirtyFileSet.has(path);
+      const cached = isUnchanged ? (replayByPath.get(path)?.classes ?? null) : null;
       if (cached !== null && replayFileClasses(lowerer, fp, cached)) {
         replayedFiles.add(path);
+        classesHits++;
         continue;
+      }
+      if (isUnchanged) {
+        classesMisses++;
+        if (cached === null) recordBail("miss:cls:null");
+        else recordBail("miss:cls:replayFalse");
       }
       if (cached !== null) lowerer.checker.prefetchSourceFileStructures([fp.sf]);
       const runClasses = (): void => {
         for (const decl of fp.classDecls) if (!computed.has(decl)) lowerer.collectClassShape(decl);
       };
       if (shouldCapture(path)) {
-        capturedClasses.set(path, captureFileClasses(lowerer, fp, runClasses));
+        capturedClasses.set(path, captureFileClasses(lowerer, fp, runClasses, recordBail));
       } else {
         runClasses();
       }
@@ -772,20 +786,24 @@ export function collectProgram(
     const tFnsStarted = performance.now();
     for (const fp of parts) {
       const path = fp.sf.fileName;
-      const cached =
-        replayByPath !== null && dirtyFileSet !== null && !dirtyFileSet.has(path)
-          ? replayByPath.get(path)?.fns ?? null
-          : null;
+      const isUnchanged = replayByPath !== null && dirtyFileSet !== null && !dirtyFileSet.has(path);
+      const cached = isUnchanged ? (replayByPath.get(path)?.fns ?? null) : null;
       if (cached !== null && replayFileFns(lowerer, fp, cached)) {
         replayedFiles.add(path);
+        fnsHits++;
         continue;
+      }
+      if (isUnchanged) {
+        fnsMisses++;
+        if (cached === null) recordBail("miss:fn:null");
+        else recordBail("miss:fn:replayFalse");
       }
       if (cached !== null) lowerer.checker.prefetchSourceFileStructures([fp.sf]);
       const runFns = (): void => {
         for (const decl of fp.fnDecls) lowerer.collectSignature(decl);
       };
       if (shouldCapture(path)) {
-        capturedFns.set(path, captureFileFns(lowerer, fp, runFns));
+        capturedFns.set(path, captureFileFns(lowerer, fp, runFns, recordBail));
       } else {
         runFns();
       }
@@ -815,18 +833,22 @@ export function collectProgram(
   } else {
     for (const fp of parts) {
       const path = fp.sf.fileName;
-      const cached =
-        replayByPath !== null && dirtyFileSet !== null && !dirtyFileSet.has(path)
-          ? replayByPath.get(path)?.globals ?? null
-          : null;
+      const isUnchanged = replayByPath !== null && dirtyFileSet !== null && !dirtyFileSet.has(path);
+      const cached = isUnchanged ? (replayByPath.get(path)?.globals ?? null) : null;
       if (cached !== null && replayFileGlobals(lowerer, fp, cached)) {
         replayedFiles.add(path);
+        globalsHits++;
         continue;
+      }
+      if (isUnchanged) {
+        globalsMisses++;
+        if (cached === null) recordBail("miss:glb:null");
+        else recordBail("miss:glb:replayFalse");
       }
       if (cached !== null) lowerer.checker.prefetchSourceFileStructures([fp.sf]);
       const runGlobals = (): void => lowerer.collectGlobals(fp.sf, fp.topStmts);
       if (shouldCapture(path)) {
-        capturedGlobals.set(path, captureFileGlobals(lowerer, fp, runGlobals));
+        capturedGlobals.set(path, captureFileGlobals(lowerer, fp, runGlobals, recordBail));
       } else {
         runGlobals();
       }
@@ -854,7 +876,16 @@ export function collectProgram(
       });
     }
   }
-  collectCache?.onStats?.(replayedFiles.size);
+  collectCache?.onStats?.({
+    replayedFiles: replayedFiles.size,
+    classesHits,
+    classesMisses,
+    fnsHits,
+    fnsMisses,
+    globalsHits,
+    globalsMisses,
+    bailReasons,
+  });
   // Every module's globals exist now, so a conditional whole export can name
   // the table globals its writes have to forward to, and namespace snapshots
   // can name the export member globals they copy.

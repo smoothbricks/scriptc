@@ -1813,8 +1813,11 @@ export function forOfVarTarget(
   if (!symbol) return null;
   const g = lowerer.globalsBySymbol.get(symbol);
   if (g) {
-    if (valueType?.kind === "dyn" && jsBindingKeepsCheckedObject(lowerer, decl.name, g.type))
+    if (valueType?.kind === "dyn" && jsBindingKeepsCheckedObject(lowerer, decl.name, g.type)) {
+      const prev = g.type;
       g.type = DYN;
+      lowerer.noteGlobalTypeChange(g, prev);
+    }
     return g;
   }
   return hoistVarBinding(lowerer, symbol, decl.name, valueType);
@@ -3570,7 +3573,11 @@ function lowerVarDeclarator(
     const global = lowerer.globalOf(decl.name) ?? null;
     const stmts = lenientCastBindingStatements(lowerer, decl, decl.name.text, isLet, global);
     if (stmts !== null) {
-      if (global !== null) global.type = DYN;
+      if (global !== null) {
+        const prev = global.type;
+        global.type = DYN;
+        lowerer.noteGlobalTypeChange(global, prev);
+      }
       return stmts;
     }
   }
@@ -8076,8 +8083,11 @@ export function bindPatternTarget(
       if (
         value.type.kind === "dyn" &&
         (keepDyn || jsBindingKeepsCheckedObject(lowerer, name, g.type))
-      )
+      ) {
+        const prev = g.type;
         g.type = DYN;
+        lowerer.noteGlobalTypeChange(g, prev);
+      }
       out.push({
         kind: "assign",
         localId: g.id,
@@ -9189,6 +9199,7 @@ export function lowerVarDecl(
       ? lowerer.globalsBySymbol.get(declSymbol)
       : undefined;
   if (g) {
+    const prevGlobalType = g.type;
     let promotedGlobal = lowerer.runtimeOptionalBindingType(decl.name, g.type);
     if (
       g.type.kind === "func" &&
@@ -9220,13 +9231,17 @@ export function lowerVarDecl(
       // arm was assigned at the file init's entry (lowerFileInit's var
       // hoisting), and re-running the statement — a declaration inside
       // a loop — must NOT reset the persisting binding.
-      if (isVarDeclared(decl)) return null;
+      if (isVarDeclared(decl)) {
+        lowerer.noteGlobalTypeChange(g, prevGlobalType);
+        return null;
+      }
       // Checked-value globals hold native undefined; typed slots use
       // unassignedSlotInit's union arms.
       const wrapped =
         g.type.kind === "dyn"
           ? dynUndefinedExpr(locOf(decl))
           : lowerer.unassignedSlotInit(g.type, locOf(decl));
+      lowerer.noteGlobalTypeChange(g, prevGlobalType);
       if (wrapped) return { kind: "assign", localId: g.id, value: wrapped, loc: locOf(decl) };
       return null;
     }
@@ -9243,7 +9258,10 @@ export function lowerVarDecl(
       // conversion like every other var.
       g.type = DYN;
       const stmts = lenientCastBindingStatements(lowerer, decl, decl.name.text, false, g);
-      if (stmts !== null) return { kind: "block", body: stmts, loc: locOf(decl) };
+      if (stmts !== null) {
+        lowerer.noteGlobalTypeChange(g, prevGlobalType);
+        return { kind: "block", body: stmts, loc: locOf(decl) };
+      }
     }
     // `const files = pkg.list()`: an undeclared island object stays a
     // handle (lower-node-island.ts), so the binding holds it as dyn, and a
@@ -9255,6 +9273,7 @@ export function lowerVarDecl(
         isPrototypeMadeBinding(lowerer, decl))
     ) {
       g.type = DYN;
+      lowerer.noteGlobalTypeChange(g, prevGlobalType);
       return {
         kind: "assign",
         localId: g.id,
@@ -9477,6 +9496,7 @@ export function lowerVarDecl(
         lowerer.receiverFreeGlobalRecordFields.set(g.id, JSON.stringify([...fields].sort()));
     }
     refuseAssertionViewWrite(lowerer, decl);
+    lowerer.noteGlobalTypeChange(g, prevGlobalType);
     return {
       kind: "assign",
       localId: g.id,

@@ -983,13 +983,25 @@ export class ShapeRegistry {
 
   private adoptDeclaredOrder(shape: IrRecordShape, declaredOrder: string[] | undefined): void {
     if (declaredOrder === undefined) return;
-    this.candidateCount++;
     const priority = this.currentDeclaredOrderPriority;
+    const previous = this.declaredOrderPriority.get(shape.id);
+    // Collection/scans priority (`[0, 0]`, immutable) strictly outranks every
+    // lowered unit (`rank[0] > 0`, even after generic demand priority settling).
+    // Skipping a dominated unit offer keeps `journalLog` invariant to whether
+    // `typeMemo` cached the pre-unit shape lookup (e.g. `collect-cache` replay).
+    if (
+      previous !== undefined &&
+      Array.isArray(previous) &&
+      (previous[0] ?? 0) === 0 &&
+      (priorityRank(priority)[0] ?? 0) > 0
+    ) {
+      return;
+    }
+    this.candidateCount++;
     const candidates = this.declaredOrderCandidates.get(shape.id);
     const candidate = { order: declaredOrder, priority };
     if (candidates) candidates.push(candidate);
     else this.declaredOrderCandidates.set(shape.id, [candidate]);
-    const previous = this.declaredOrderPriority.get(shape.id);
     const previousOrder = shape.declaredOrder;
     const adopted = previous === undefined || comparePriority(previous, priority) > 0;
     if (adopted) {

@@ -819,6 +819,7 @@ import {
   bindingGenericFnNodeOf,
   bindingContextualGenericFnNodeOf,
   bindingGenericFnInfoOf,
+  bindingGenericFnAliasInfoOf,
   type GenericFnInfo,
   type GenericInstance,
   type GenericAliasPresence,
@@ -4973,6 +4974,20 @@ export class Lowerer {
    * carry undefined at runtime. Identifier reads keep the union tag so
    * typeof and later boundaries observe the real value. */
   readonly runtimeOptionalGlobals = new Set<IrGlobal>();
+  /** In-place mutations to existing `IrGlobal.type` performed during unit
+   * lowering (e.g. `runtimeOptionalGlobals`, `preservedLayoutTypes`, or
+   * `keepsInitializerLayout` inside module `%init` units). Journaled so
+   * unit replay restores the exact post-init `g.type` on `globalsList`. */
+  readonly globalTypeUpdates: {
+    readonly id: string;
+    readonly prev: IrType;
+    readonly type: IrType;
+  }[] = [];
+
+  noteGlobalTypeChange(g: IrGlobal, prev: IrType): void {
+    if (typeEquals(g.type, prev)) return;
+    this.globalTypeUpdates.push({ id: g.id, prev, type: g.type });
+  }
   /** Per CommonJS file using top-level `this`: the global holding the
    * object that stands for its original exports (lowerCjsTopLevelThis). */
   readonly cjsExportsThis = new Map<ts.SourceFile, IrGlobal>();
@@ -7915,7 +7930,10 @@ export class Lowerer {
    * Lowerer.unjournaled lists the collections that are in neither. */
   journalTables(
     units?: ReadonlyMap<string, IrFunction>,
-    storedGenericInstance?: (name: string, info: GenericFnInfo) => StoredRecord | null,
+    storedGenericInstance?: (
+      name: string,
+      info: Pick<GenericFnInfo, "decl" | "bindingDecl" | "member">,
+    ) => StoredRecord | null,
     initUnits?: ReadonlyMap<string, IrFunction>,
   ): JournalTable[] {
     const sizes = (name: string, of: () => readonly number[]): JournalTable =>
@@ -8318,12 +8336,252 @@ export class Lowerer {
       })(),
       irDataTable("linkedHelperFinalizers", this.linkedHelperFinalizers),
       irDataTable("shapeOrderHelperFinalizers", this.shapeOrderHelperFinalizers),
+      this.shapes.journalTable(),
+      sizes("shapes.recIds", () => this.shapes.recursiveSizes()),
+      sizes("shapes.derivedDeclaredOrderFinalizers", () => this.shapes.finalizerCount()),
+      sizes("shapes.revision", () => [this.shapes.revision]),
+      this.unions.journalTable(),
+      sizes("unions.recIds", () => this.unions.journalSizes()),
+      (() => {
+        const resolveBindingDecl = (
+          entry: string,
+        ): {
+          readonly decl: ts.VariableDeclaration;
+          readonly fnNode: ts.FunctionExpression | ts.ArrowFunction;
+          readonly sym: ts.Symbol;
+        } | null => {
+          const loc = JSON.parse(entry) as {
+            readonly file: string;
+            readonly start: number;
+            readonly end: number;
+          };
+          const node = this.nodeAtLoc(loc);
+          if (node === null || !ts.isVariableDeclaration(node) || !ts.isIdentifier(node.name))
+            return null;
+          const fnNode =
+            bindingGenericFnNodeOf(node) ?? bindingContextualGenericFnNodeOf(this, node);
+          if (fnNode === null) return null;
+          const sym = this.checker.getSymbolAtLocation(node.name);
+          if (sym === undefined) return null;
+          return { decl: node, fnNode, sym };
+        };
+        const encodeBindingInfo = (info: GenericFnInfo): string | null => {
+          const decl = info.bindingDecl;
+          if (decl === undefined || !ts.isIdentifier(decl.name)) return null;
+          const sf = ts.getSourceFileOfNode(decl);
+          const loc = { file: sf.fileName, start: decl.getStart(sf), end: decl.getEnd() };
+          if (this.nodeAtLoc(loc) !== decl) return null;
+          return JSON.stringify(loc);
+        };
+        const bindingTable: JournalTable = {
+          name: "bindingGenericFns",
+          size: () => this.bindingGenericFns.size,
+          entries: (from) => {
+            const out: string[] = [];
+            let idx = 0;
+            for (const info of this.bindingGenericFns.values()) {
+              if (idx++ < from) continue;
+              const encoded = encodeBindingInfo(info);
+              if (encoded === null) return null;
+              out.push(encoded);
+            }
+            return out;
+          },
+          holds: (entry) => {
+            const resolved = resolveBindingDecl(entry);
+            return resolved !== null && this.bindingGenericFns.has(resolved.fnNode);
+          },
+          agrees: (entries) => {
+            for (let i = 0; i < entries.length; i++) {
+              const entry = entries[i];
+              if (entry === undefined || resolveBindingDecl(entry) === null) return false;
+            }
+            return true;
+          },
+          apply: (entries) => {
+            for (let i = 0; i < entries.length; i++) {
+              const entry = entries[i];
+              if (entry === undefined) continue;
+              const resolved = resolveBindingDecl(entry);
+              if (resolved === null) continue;
+              if (!this.bindingGenericFns.has(resolved.fnNode)) {
+                bindingGenericFnInfoOf(this, resolved.decl, resolved.fnNode);
+              }
+            }
+          },
+          truncate: (from) => {
+            let idx = 0;
+            const drop: ts.Node[] = [];
+            for (const fnNode of this.bindingGenericFns.keys()) {
+              if (idx++ >= from) drop.push(fnNode);
+            }
+            for (let i = 0; i < drop.length; i++) {
+              const fnNode = drop[i];
+              if (fnNode === undefined) continue;
+              const info = this.bindingGenericFns.get(fnNode);
+              this.bindingGenericFns.delete(fnNode);
+              if (info !== undefined) {
+                if (info.bindingDecl !== undefined && ts.isIdentifier(info.bindingDecl.name)) {
+                  const sym = this.checker.getSymbolAtLocation(info.bindingDecl.name);
+                  if (sym !== undefined && this.genericFnsBySymbol.get(sym) === info) {
+                    this.genericFnsBySymbol.delete(sym);
+                  }
+                }
+                if (ts.isFunctionExpression(fnNode) && fnNode.name !== undefined) {
+                  const inner = this.checker.getSymbolAtLocation(fnNode.name);
+                  if (inner !== undefined && this.genericFnsBySymbol.get(inner) === info) {
+                    this.genericFnsBySymbol.delete(inner);
+                  }
+                }
+              }
+            }
+          },
+        };
+        return bindingTable;
+      })(),
+      (() => {
+        interface GenericSymEntry {
+          readonly kind?: "binding" | "bindingInner" | "alias";
+          readonly file: string;
+          readonly start: number;
+          readonly end: number;
+        }
+        const resolveSymEntry = (
+          entry: string,
+        ):
+          | {
+              readonly kind: "binding" | "bindingInner";
+              readonly decl: ts.VariableDeclaration;
+              readonly fnNode: ts.FunctionExpression | ts.ArrowFunction;
+              readonly sym: ts.Symbol;
+            }
+          | {
+              readonly kind: "alias";
+              readonly decl: ts.VariableDeclaration;
+              readonly sym: ts.Symbol;
+            }
+          | null => {
+          const rec = JSON.parse(entry) as GenericSymEntry;
+          const kind = rec.kind ?? "binding";
+          const node = this.nodeAtLoc({ file: rec.file, start: rec.start, end: rec.end });
+          if (node === null || !ts.isVariableDeclaration(node) || !ts.isIdentifier(node.name))
+            return null;
+          if (kind === "alias") {
+            const sym = this.checker.getSymbolAtLocation(node.name);
+            if (sym === undefined) return null;
+            return { kind: "alias", decl: node, sym };
+          }
+          const fnNode =
+            bindingGenericFnNodeOf(node) ?? bindingContextualGenericFnNodeOf(this, node);
+          if (fnNode === null) return null;
+          if (kind === "bindingInner") {
+            if (!ts.isFunctionExpression(fnNode) || fnNode.name === undefined) return null;
+            const inner = this.checker.getSymbolAtLocation(fnNode.name);
+            if (inner === undefined) return null;
+            return { kind: "bindingInner", decl: node, fnNode, sym: inner };
+          }
+          const sym = this.checker.getSymbolAtLocation(node.name);
+          if (sym === undefined) return null;
+          return { kind: "binding", decl: node, fnNode, sym };
+        };
+        const table: JournalTable = {
+          name: "genericFnsBySymbol",
+          size: () => this.genericFnsBySymbol.size,
+          entries: (from) => {
+            const out: string[] = [];
+            let idx = 0;
+            for (const [sym, info] of this.genericFnsBySymbol) {
+              if (idx++ < from) continue;
+              const decl = info.bindingDecl;
+              if (decl !== undefined && ts.isIdentifier(decl.name)) {
+                const outerSym = this.checker.getSymbolAtLocation(decl.name);
+                const innerSym =
+                  ts.isFunctionExpression(info.decl) && info.decl.name !== undefined
+                    ? this.checker.getSymbolAtLocation(info.decl.name)
+                    : undefined;
+                if (sym === outerSym || sym === innerSym) {
+                  const sf = ts.getSourceFileOfNode(decl);
+                  const loc = { file: sf.fileName, start: decl.getStart(sf), end: decl.getEnd() };
+                  if (this.nodeAtLoc(loc) !== decl) return null;
+                  const rec: GenericSymEntry =
+                    sym === outerSym
+                      ? { kind: "binding", ...loc }
+                      : { kind: "bindingInner", ...loc };
+                  out.push(JSON.stringify(rec));
+                  continue;
+                }
+              }
+              const aliasDecl = sym.valueDeclaration ?? sym.declarations[0];
+              if (
+                aliasDecl !== undefined &&
+                ts.isVariableDeclaration(aliasDecl) &&
+                ts.isIdentifier(aliasDecl.name) &&
+                aliasDecl.initializer !== undefined
+              ) {
+                const sf = ts.getSourceFileOfNode(aliasDecl);
+                const loc = {
+                  file: sf.fileName,
+                  start: aliasDecl.getStart(sf),
+                  end: aliasDecl.getEnd(),
+                };
+                if (this.nodeAtLoc(loc) !== aliasDecl) return null;
+                out.push(JSON.stringify({ kind: "alias", ...loc } satisfies GenericSymEntry));
+                continue;
+              }
+              return null;
+            }
+            return out;
+          },
+          holds: (entry) => {
+            const resolved = resolveSymEntry(entry);
+            return resolved !== null && this.genericFnsBySymbol.has(resolved.sym);
+          },
+          agrees: (entries) => {
+            for (let i = 0; i < entries.length; i++) {
+              const entry = entries[i];
+              if (entry === undefined || resolveSymEntry(entry) === null) return false;
+            }
+            return true;
+          },
+          apply: (entries) => {
+            for (let i = 0; i < entries.length; i++) {
+              const entry = entries[i];
+              if (entry === undefined) continue;
+              const resolved = resolveSymEntry(entry);
+              if (resolved === null) continue;
+              if (this.genericFnsBySymbol.has(resolved.sym)) continue;
+              if (resolved.kind === "alias") {
+                bindingGenericFnAliasInfoOf(this, resolved.decl);
+              } else {
+                bindingGenericFnInfoOf(this, resolved.decl, resolved.fnNode);
+              }
+            }
+          },
+          truncate: (from) => {
+            let idx = 0;
+            const drop: ts.Symbol[] = [];
+            for (const sym of this.genericFnsBySymbol.keys()) {
+              if (idx++ >= from) drop.push(sym);
+            }
+            for (let i = 0; i < drop.length; i++) {
+              const sym = drop[i];
+              if (sym !== undefined) this.genericFnsBySymbol.delete(sym);
+            }
+          },
+        };
+        return table;
+      })(),
       (() => {
         interface GenericInstReq {
           readonly name: string;
           readonly generic: string;
           readonly key: string;
           readonly declFile: string;
+          readonly bindingDecl?: {
+            readonly file: string;
+            readonly start: number;
+            readonly end: number;
+          };
           readonly params: ParamShape[];
           readonly returnType: IrType;
           readonly bindings: readonly (IrType | null)[];
@@ -8344,6 +8602,22 @@ export class Lowerer {
           { info: GenericFnInfo; inst: GenericInstance; key: string }
         >();
         const hasQueued = (name: string): boolean => this.genericInstanceKeyByName.has(name);
+        const resolveBindingDeclLoc = (loc: {
+          readonly file: string;
+          readonly start: number;
+          readonly end: number;
+        }): {
+          readonly decl: ts.VariableDeclaration;
+          readonly fnNode: ts.FunctionExpression | ts.ArrowFunction;
+        } | null => {
+          const node = this.nodeAtLoc(loc);
+          if (node === null || !ts.isVariableDeclaration(node) || !ts.isIdentifier(node.name))
+            return null;
+          const fnNode =
+            bindingGenericFnNodeOf(node) ?? bindingContextualGenericFnNodeOf(this, node);
+          if (fnNode === null) return null;
+          return { decl: node, fnNode };
+        };
         const encodeEntry = (entry: {
           info: GenericFnInfo;
           inst: GenericInstance;
@@ -8352,14 +8626,28 @@ export class Lowerer {
           if (
             inst.staticFnNames !== undefined ||
             inst.resultClass !== undefined ||
-            inst.implicitArgTypes !== undefined ||
-            info.functionScoped === true ||
-            info.captures !== undefined
+            inst.implicitArgTypes !== undefined
           )
             return null;
           if (this.genericInfoByQualified(info.qualifiedName) !== info) return null;
           const key = this.genericInstanceKeyByName.get(inst.name);
           if (key === undefined) return null;
+          let bindingDecl:
+            | { readonly file: string; readonly start: number; readonly end: number }
+            | undefined;
+          if (info.bindingDecl !== undefined) {
+            if (!ts.isIdentifier(info.bindingDecl.name)) return null;
+            const bsf = ts.getSourceFileOfNode(info.bindingDecl);
+            const loc = {
+              file: bsf.fileName,
+              start: info.bindingDecl.getStart(bsf),
+              end: info.bindingDecl.getEnd(),
+            };
+            if (this.nodeAtLoc(loc) !== info.bindingDecl) return null;
+            bindingDecl = loc;
+          } else if (info.functionScoped === true || info.captures !== undefined) {
+            return null;
+          }
           const declFile = ts.getSourceFileOfNode(info.decl).fileName;
           const bindings: (IrType | null)[] = info.typeParams.map(
             (tp) => inst.bindings.get(tp) ?? null,
@@ -8371,6 +8659,7 @@ export class Lowerer {
             generic: info.qualifiedName,
             key,
             declFile,
+            ...(bindingDecl !== undefined ? { bindingDecl } : {}),
             params: inst.params,
             returnType: inst.returnType,
             bindings,
@@ -8420,7 +8709,30 @@ export class Lowerer {
             if (req.hydratable === true) continue;
             if (hasQueued(req.name) || visited.has(req.name)) continue;
             const info = this.genericInfoByQualified(req.generic);
-            if (info === undefined) return false;
+            if (info === undefined) {
+              if (req.bindingDecl === undefined) return false;
+              const resolved = resolveBindingDeclLoc(req.bindingDecl);
+              if (resolved === null) return false;
+              visited.add(req.name);
+              if (
+                storedGenericInstance !== undefined &&
+                this.implicitFnNamed(req.name) === undefined
+              ) {
+                const storedInst = storedGenericInstance(req.name, {
+                  decl: resolved.fnNode,
+                  bindingDecl: resolved.decl,
+                });
+                if (storedInst === null) return false;
+                const childEntries = storedInst.record.tables["instantiationQueue"];
+                if (
+                  childEntries !== undefined &&
+                  childEntries.length > 0 &&
+                  !checkTransitiveAvailability(childEntries, visited)
+                )
+                  return false;
+              }
+              continue;
+            }
             const existing = info.instances.get(req.key);
             if (existing !== undefined && existing.name !== req.name) return false;
             visited.add(req.name);
@@ -8565,186 +8877,8 @@ export class Lowerer {
         for (const marked of this.proxyTaintedAssignmentSymbols.values()) symbols += marked.size;
         return symbols;
       }),
-      (() => {
-        const resolveBindingDecl = (
-          entry: string,
-        ): {
-          readonly decl: ts.VariableDeclaration;
-          readonly fnNode: ts.FunctionExpression | ts.ArrowFunction;
-          readonly sym: ts.Symbol;
-        } | null => {
-          const loc = JSON.parse(entry) as {
-            readonly file: string;
-            readonly start: number;
-            readonly end: number;
-          };
-          const node = this.nodeAtLoc(loc);
-          if (node === null || !ts.isVariableDeclaration(node) || !ts.isIdentifier(node.name))
-            return null;
-          const fnNode = bindingGenericFnNodeOf(node) ?? bindingContextualGenericFnNodeOf(this, node);
-          if (fnNode === null) return null;
-          const sym = this.checker.getSymbolAtLocation(node.name);
-          if (sym === undefined) return null;
-          return { decl: node, fnNode, sym };
-        };
-        const encodeBindingInfo = (info: GenericFnInfo): string | null => {
-          const decl = info.bindingDecl;
-          if (
-            decl === undefined ||
-            info.captures !== undefined ||
-            info.functionScoped === true ||
-            !ts.isIdentifier(decl.name)
-          ) {
-            return null;
-          }
-          const sf = ts.getSourceFileOfNode(decl);
-          const loc = { file: sf.fileName, start: decl.getStart(sf), end: decl.getEnd() };
-          if (this.nodeAtLoc(loc) !== decl) return null;
-          return JSON.stringify(loc);
-        };
-        const bindingTable: JournalTable = {
-          name: "bindingGenericFns",
-          size: () => this.bindingGenericFns.size,
-          entries: (from) => {
-            const out: string[] = [];
-            let idx = 0;
-            for (const info of this.bindingGenericFns.values()) {
-              if (idx++ < from) continue;
-              const encoded = encodeBindingInfo(info);
-              if (encoded === null) return null;
-              out.push(encoded);
-            }
-            return out;
-          },
-          holds: (entry) => {
-            const resolved = resolveBindingDecl(entry);
-            return resolved !== null && this.bindingGenericFns.has(resolved.fnNode);
-          },
-          agrees: (entries) => {
-            for (let i = 0; i < entries.length; i++) {
-              if (resolveBindingDecl(entries[i]!) === null) return false;
-            }
-            return true;
-          },
-          apply: (entries) => {
-            for (let i = 0; i < entries.length; i++) {
-              const resolved = resolveBindingDecl(entries[i]!);
-              if (resolved === null) continue;
-              if (!this.bindingGenericFns.has(resolved.fnNode)) {
-                bindingGenericFnInfoOf(this, resolved.decl, resolved.fnNode);
-              }
-            }
-          },
-          truncate: (from) => {
-            let idx = 0;
-            const drop: ts.Node[] = [];
-            for (const fnNode of this.bindingGenericFns.keys()) {
-              if (idx++ >= from) drop.push(fnNode);
-            }
-            for (let i = 0; i < drop.length; i++) {
-              const fnNode = drop[i]!;
-              const info = this.bindingGenericFns.get(fnNode);
-              this.bindingGenericFns.delete(fnNode);
-              if (info !== undefined) {
-                if (info.bindingDecl !== undefined && ts.isIdentifier(info.bindingDecl.name)) {
-                  const sym = this.checker.getSymbolAtLocation(info.bindingDecl.name);
-                  if (sym !== undefined && this.genericFnsBySymbol.get(sym) === info) {
-                    this.genericFnsBySymbol.delete(sym);
-                  }
-                }
-                if (ts.isFunctionExpression(fnNode) && fnNode.name !== undefined) {
-                  const inner = this.checker.getSymbolAtLocation(fnNode.name);
-                  if (inner !== undefined && this.genericFnsBySymbol.get(inner) === info) {
-                    this.genericFnsBySymbol.delete(inner);
-                  }
-                }
-              }
-            }
-          },
-        };
-        return bindingTable;
-      })(),
-      (() => {
-        const resolveSymBinding = (
-          entry: string,
-        ): {
-          readonly decl: ts.VariableDeclaration;
-          readonly fnNode: ts.FunctionExpression | ts.ArrowFunction;
-          readonly sym: ts.Symbol;
-        } | null => {
-          const loc = JSON.parse(entry) as {
-            readonly file: string;
-            readonly start: number;
-            readonly end: number;
-          };
-          const node = this.nodeAtLoc(loc);
-          if (node === null || !ts.isVariableDeclaration(node) || !ts.isIdentifier(node.name))
-            return null;
-          const fnNode = bindingGenericFnNodeOf(node) ?? bindingContextualGenericFnNodeOf(this, node);
-          if (fnNode === null) return null;
-          const sym = this.checker.getSymbolAtLocation(node.name);
-          if (sym === undefined) return null;
-          return { decl: node, fnNode, sym };
-        };
-        const table: JournalTable = {
-          name: "genericFnsBySymbol",
-          size: () => this.genericFnsBySymbol.size,
-          entries: (from) => {
-            const out: string[] = [];
-            let idx = 0;
-            for (const info of this.genericFnsBySymbol.values()) {
-              if (idx++ < from) continue;
-              const decl = info.bindingDecl;
-              if (
-                decl === undefined ||
-                info.captures !== undefined ||
-                info.functionScoped === true ||
-                !ts.isIdentifier(decl.name)
-              ) {
-                return null;
-              }
-              const sf = ts.getSourceFileOfNode(decl);
-              const loc = { file: sf.fileName, start: decl.getStart(sf), end: decl.getEnd() };
-              if (this.nodeAtLoc(loc) !== decl) return null;
-              out.push(JSON.stringify(loc));
-            }
-            return out;
-          },
-          holds: (entry) => {
-            const resolved = resolveSymBinding(entry);
-            return resolved !== null && this.genericFnsBySymbol.has(resolved.sym);
-          },
-          agrees: (entries) => {
-            for (let i = 0; i < entries.length; i++) {
-              if (resolveSymBinding(entries[i]!) === null) return false;
-            }
-            return true;
-          },
-          apply: (entries) => {
-            for (let i = 0; i < entries.length; i++) {
-              const resolved = resolveSymBinding(entries[i]!);
-              if (resolved === null) continue;
-              if (!this.genericFnsBySymbol.has(resolved.sym)) {
-                bindingGenericFnInfoOf(this, resolved.decl, resolved.fnNode);
-              }
-            }
-          },
-          truncate: (from) => {
-            let idx = 0;
-            const drop: ts.Symbol[] = [];
-            for (const sym of this.genericFnsBySymbol.keys()) {
-              if (idx++ >= from) drop.push(sym);
-            }
-            for (let i = 0; i < drop.length; i++) {
-              this.genericFnsBySymbol.delete(drop[i]!);
-            }
-          },
-        };
-        return table;
-      })(),
       checkedTable("objLitGenericFns", () => this.objLitGenericFns.size),
       checkedTable("genericAliasPresence", () => this.genericAliasPresence.size),
-      checkedTable("bindingIdentifiers", () => this.bindingIdentifiers.size),
       checkedTable("ownToStringTargets", () => this.ownToStringTargets.size),
       checkedTable("jsBindingWritesByOwner", () => this.jsBindingWritesByOwner.size),
       checkedTable("jsForOfHeadSourcesByOwner", () => this.jsForOfHeadSourcesByOwner.size),
@@ -8941,11 +9075,77 @@ export class Lowerer {
       (() => {
         const findGlobal = (id: string): IrGlobal | undefined => {
           for (let i = this.globalsList.length - 1; i >= 0; i--) {
-            const g = this.globalsList[i]!;
-            if (g.id === id) return g;
+            const g = this.globalsList[i];
+            if (g !== undefined && g.id === id) return g;
           }
           return undefined;
         };
+        const table: JournalTable = {
+          name: "globalTypeUpdates",
+          size: () => this.globalTypeUpdates.length,
+          entries: (from) => {
+            const out: string[] = [];
+            for (let i = from; i < this.globalTypeUpdates.length; i++) {
+              const u = this.globalTypeUpdates[i];
+              if (u === undefined) continue;
+              const text = JSON.stringify({ id: u.id, type: u.type });
+              if (/[:,[]null\b/.test(text)) return null;
+              out.push(text);
+            }
+            return out;
+          },
+          holds: (entry) => {
+            const u = JSON.parse(entry) as { readonly id: string; readonly type: IrType };
+            const g = findGlobal(u.id);
+            return g !== undefined && typeEquals(g.type, u.type);
+          },
+          agrees: (entries) => {
+            for (let i = 0; i < entries.length; i++) {
+              const entry = entries[i];
+              if (entry === undefined) return false;
+              const u = JSON.parse(entry) as { readonly id: string; readonly type: IrType };
+              if (findGlobal(u.id) === undefined) return false;
+            }
+            return true;
+          },
+          apply: (entries) => {
+            for (let i = 0; i < entries.length; i++) {
+              const entry = entries[i];
+              if (entry === undefined) continue;
+              const u = JSON.parse(entry) as { readonly id: string; readonly type: IrType };
+              const g = findGlobal(u.id);
+              if (g === undefined) continue;
+              const prev = g.type;
+              g.type = u.type;
+              this.globalTypeUpdates.push({ id: u.id, prev, type: u.type });
+            }
+          },
+          truncate: (from) => {
+            while (this.globalTypeUpdates.length > from) {
+              const popped = this.globalTypeUpdates.pop();
+              if (popped === undefined) break;
+              const g = findGlobal(popped.id);
+              if (g !== undefined) g.type = popped.prev;
+            }
+          },
+        };
+        return table;
+      })(),
+      (() => {
+        const findGlobal = (id: string): IrGlobal | undefined => {
+          for (let i = this.globalsList.length - 1; i >= 0; i--) {
+            const g = this.globalsList[i];
+            if (g !== undefined && g.id === id) return g;
+          }
+          return undefined;
+        };
+        const parseOpt = (
+          entry: string,
+        ): { readonly id: string; readonly type: IrType } | null => {
+          if (!entry.startsWith("{")) return null;
+          return JSON.parse(entry) as { readonly id: string; readonly type: IrType };
+        };
+        const savedPrevTypes = new Map<IrGlobal, IrType>();
         const table: JournalTable = {
           name: "runtimeOptionalGlobals",
           size: () => this.runtimeOptionalGlobals.size,
@@ -8955,24 +9155,43 @@ export class Lowerer {
             for (const g of this.runtimeOptionalGlobals) {
               if (idx++ < from) continue;
               if (findGlobal(g.id) !== g) return null;
-              out.push(g.id);
+              const text = JSON.stringify({ id: g.id, type: g.type });
+              if (/[:,[]null\b/.test(text)) return null;
+              out.push(text);
             }
             return out;
           },
           holds: (entry) => {
-            const g = findGlobal(entry);
-            return g !== undefined && this.runtimeOptionalGlobals.has(g);
+            const rec = parseOpt(entry);
+            if (rec === null) return false;
+            const g = findGlobal(rec.id);
+            return g !== undefined && this.runtimeOptionalGlobals.has(g) && typeEquals(g.type, rec.type);
           },
           agrees: (entries) => {
             for (let i = 0; i < entries.length; i++) {
-              if (findGlobal(entries[i]!) === undefined) return false;
+              const entry = entries[i];
+              if (entry === undefined) return false;
+              const rec = parseOpt(entry);
+              if (rec === null) return false;
+              const g = findGlobal(rec.id);
+              if (g === undefined) return false;
+              if (this.runtimeOptionalGlobals.has(g) && !typeEquals(g.type, rec.type)) return false;
             }
             return true;
           },
           apply: (entries) => {
             for (let i = 0; i < entries.length; i++) {
-              const g = findGlobal(entries[i]!);
-              if (g !== undefined) this.runtimeOptionalGlobals.add(g);
+              const entry = entries[i];
+              if (entry === undefined) continue;
+              const rec = parseOpt(entry);
+              if (rec === null) continue;
+              const g = findGlobal(rec.id);
+              if (g === undefined) continue;
+              if (!typeEquals(g.type, rec.type)) {
+                if (!savedPrevTypes.has(g)) savedPrevTypes.set(g, g.type);
+                g.type = rec.type;
+              }
+              this.runtimeOptionalGlobals.add(g);
             }
           },
           truncate: (from) => {
@@ -8981,7 +9200,16 @@ export class Lowerer {
             for (const g of this.runtimeOptionalGlobals) {
               if (idx++ >= from) drop.push(g);
             }
-            for (let i = 0; i < drop.length; i++) this.runtimeOptionalGlobals.delete(drop[i]!);
+            for (let i = 0; i < drop.length; i++) {
+              const g = drop[i];
+              if (g === undefined) continue;
+              this.runtimeOptionalGlobals.delete(g);
+              const prev = savedPrevTypes.get(g);
+              if (prev !== undefined) {
+                g.type = prev;
+                savedPrevTypes.delete(g);
+              }
+            }
           },
         };
         return table;
@@ -9400,12 +9628,6 @@ export class Lowerer {
       // their undefined arm, and the mixed-family memo.
       checkedTable("ownFieldBagFamilies", () => this.ownFieldBagFamilies.size),
       checkedTable("bagCheckedFieldReads", () => this.bagCheckedFieldReads.size),
-      this.shapes.journalTable(),
-      sizes("shapes.recIds", () => this.shapes.recursiveSizes()),
-      sizes("shapes.derivedDeclaredOrderFinalizers", () => this.shapes.finalizerCount()),
-      sizes("shapes.revision", () => [this.shapes.revision]),
-      this.unions.journalTable(),
-      sizes("unions.recIds", () => this.unions.journalSizes()),
       (() => {
         interface GenericClsInstReq {
           readonly name: string;
@@ -9577,6 +9799,9 @@ export class Lowerer {
    * unwinds before the unit ends, and state that applying the unit's events
    * rebuilds. */
   static readonly unjournaled: readonly string[] = [
+    // Pure lazy per-file AST identifier lookup cache (`bindingReferences`),
+    // computed deterministically from each `ts.SourceFile`'s syntax tree.
+    "bindingIdentifiers",
     // Auxiliary indexes for journaling and replaying `instantiationQueue`
     // (derived from `instantiationQueue` and unit-reuse store lookups).
     "genericInstanceKeyByName",
@@ -21643,10 +21868,16 @@ export class Lowerer {
       : null;
     const prefetchedSymbolFiles = new Set<ts.SourceFile>();
     if (canScopePrefetch) {
-      const dirtyFiles = dirtyParts.map((fp) => fp.sf);
-      this.prefetchProgramSymbols(parts, dirtyFiles);
-      for (const sf of dirtyFiles) prefetchedSymbolFiles.add(sf);
-      frontStats.prefetchedSymbolFiles = dirtyFiles.length;
+      // Prefetch symbols for dirty files plus the small tail of unchanged files
+      // whose per-file collect cache has a missing/null section so real
+      // collection on those files never pays unbatched per-node TS7 RPCs.
+      const scopedSymbolFiles =
+        replayCollectByPath.size > 0 && headerPrefetchFiles.length < parts.length
+          ? headerPrefetchFiles
+          : dirtyParts.map((fp) => fp.sf);
+      this.prefetchProgramSymbols(parts, scopedSymbolFiles);
+      for (const sf of scopedSymbolFiles) prefetchedSymbolFiles.add(sf);
+      frontStats.prefetchedSymbolFiles = scopedSymbolFiles.length;
     } else {
       this.prefetchProgramSymbols(parts);
       for (const fp of parts) prefetchedSymbolFiles.add(fp.sf);
@@ -21721,8 +21952,17 @@ export class Lowerer {
                   }
                 : {}),
               captureOut: collectCaptureByPath,
-              onStats: (replayed) => {
-                frontStats.collectReplayedFiles = replayed;
+              onStats: (cStats) => {
+                frontStats.collectReplayedFiles = cStats.replayedFiles;
+                frontStats.classesHits = cStats.classesHits;
+                frontStats.classesMisses = cStats.classesMisses;
+                frontStats.fnsHits = cStats.fnsHits;
+                frontStats.fnsMisses = cStats.fnsMisses;
+                frontStats.globalsHits = cStats.globalsHits;
+                frontStats.globalsMisses = cStats.globalsMisses;
+                if (Object.keys(cStats.bailReasons).length > 0) {
+                  frontStats.bailReasons = cStats.bailReasons;
+                }
               },
               enumObjectsReplayed,
               ...(npmImportSkipFiles.size > 0 ? { npmImportSkipFiles } : {}),
@@ -22084,13 +22324,15 @@ export class Lowerer {
               } else {
                 this.shapes.commitScansCheckpoint();
                 this.unions.commitScansCheckpoint();
-                trySeedCachedClassProtocols(
+                const cpSeed = trySeedCachedClassProtocols(
                   this,
                   frontPostHeaderDigest,
                   prevFrontFacts,
                   prevFrontFactsByPath,
                   dirtyParts,
                 );
+                frontStats.classProtocolsHit = cpSeed.hit;
+                frontStats.classProtocolsReason = cpSeed.reason;
               }
             }
           }
@@ -23027,8 +23269,8 @@ export class Lowerer {
             inst.staticFnNames === undefined &&
             inst.resultClass === undefined &&
             inst.implicitArgTypes === undefined &&
-            info.functionScoped !== true &&
-            info.captures === undefined &&
+            (info.bindingDecl !== undefined ||
+              (info.functionScoped !== true && info.captures === undefined)) &&
             this.genericInfoByQualified(info.qualifiedName) === info;
           const instWaveToLower = this.instantiationQueue
             .slice(instLowered, waveEnd)
@@ -23451,10 +23693,16 @@ export class Lowerer {
         },
       };
     };
-    const genericSourceOf = (info: GenericFnInfo): ts.Node => info.bindingDecl ?? info.decl;
-    const genericOwnersOf = (info: GenericFnInfo): readonly ts.Node[] =>
-      info.member?.cls.decl != null ? [info.member.cls.decl] : [];
-    const storedGenericInstance = (name: string, info: GenericFnInfo): StoredRecord | null => {
+    const genericSourceOf = (
+      info: Pick<GenericFnInfo, "decl" | "bindingDecl">,
+    ): ts.Node => info.bindingDecl ?? info.decl;
+    const genericOwnersOf = (
+      info: Pick<GenericFnInfo, "member">,
+    ): readonly ts.Node[] => (info.member?.cls.decl != null ? [info.member.cls.decl] : []);
+    const storedGenericInstance = (
+      name: string,
+      info: Pick<GenericFnInfo, "decl" | "bindingDecl" | "member">,
+    ): StoredRecord | null => {
       if (this.reuseOwn?.has(name) === true) return null;
       if (this.recordSource !== null) {
         const record = this.recordSource.get(name);
@@ -24160,7 +24408,14 @@ export class Lowerer {
       stored.store.writeFrontFacts !== undefined
     ) {
       const willHaveUnitRecords = reuse !== null && reuse.records;
-      const exportedClassProtocols = this.facts.exportClassProtocolsSnapshot();
+      const cpExport = this.facts.exportClassProtocolsSnapshotWithReason();
+      const exportedClassProtocols = cpExport.snapshot;
+      if (frontStats.classProtocolsHit === undefined) {
+        frontStats.classProtocolsHit = false;
+        frontStats.classProtocolsReason = `export:${cpExport.reason}`;
+      } else if (!frontStats.classProtocolsHit && cpExport.reason !== "ok") {
+        frontStats.classProtocolsReason = `${frontStats.classProtocolsReason ?? ""}|export:${cpExport.reason}`;
+      }
       if (exportedClassProtocols !== null && frontPostHeaderDigest !== "") {
         putResidentClassProtocolsSnapshot(frontPostHeaderDigest, exportedClassProtocols);
       }
@@ -24679,7 +24934,10 @@ export class Lowerer {
     storeUnit: (name: string, fn: IrFunction) => void,
     lowerUnitBody: (name: string) => IrFunction | null,
     ownerOf: (name: string) => { owner: GenericDemandOwner; priority: readonly [number, number] },
-    storedGenericInstance?: (name: string, info: GenericFnInfo) => StoredRecord | null,
+    storedGenericInstance?: (
+      name: string,
+      info: Pick<GenericFnInfo, "decl" | "bindingDecl" | "member">,
+    ) => StoredRecord | null,
     initUnits?: ReadonlyMap<string, IrFunction>,
   ): WaveHost & {
     replayEvents(events: readonly JournalEvent[], suppressStats?: boolean): void;
@@ -24717,12 +24975,31 @@ export class Lowerer {
       if (entries === undefined) return false;
       const simpleName = !name.includes('"') && !name.includes("\\");
       for (let i = 0; i < entries.length; i++) {
-        const entry = entries[i]!;
+        const entry = entries[i];
+        if (entry === undefined) continue;
         if (simpleName && !entry.includes(name)) continue;
         let parsedName = instEntryNameCache.get(entry);
         if (parsedName === undefined) {
           parsedName = (JSON.parse(entry) as { name: string }).name;
           instEntryNameCache.set(entry, parsedName);
+        }
+        if (parsedName === name) return true;
+      }
+      return false;
+    };
+    const classInstEntryNameCache = new Map<string, string>();
+    const recordCreatesGenericClass = (record: UnitRecord | undefined, name: string): boolean => {
+      const entries = record?.tables["genericClassInstances"];
+      if (entries === undefined) return false;
+      const simpleName = !name.includes('"') && !name.includes("\\");
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (entry === undefined) continue;
+        if (simpleName && !entry.includes(name)) continue;
+        let parsedName = classInstEntryNameCache.get(entry);
+        if (parsedName === undefined) {
+          parsedName = (JSON.parse(entry) as { name: string }).name;
+          classInstEntryNameCache.set(entry, parsedName);
         }
         if (parsedName === name) return true;
       }
@@ -24832,7 +25109,10 @@ export class Lowerer {
         switch (event.kind) {
           case "virtualEdge":
           case "classDemand":
-            return classNamed(event.name) !== undefined;
+            return (
+              classNamed(event.name) !== undefined ||
+              recordCreatesGenericClass(record, event.name)
+            );
           case "functionDemand":
             return (
               instanceNamed(event.name) !== undefined || recordQueuesInstance(record, event.name)

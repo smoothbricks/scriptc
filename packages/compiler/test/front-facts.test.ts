@@ -304,6 +304,7 @@ test("front-facts-v1 binary codec round-trips every section faithfully", () => {
       runtimeViews: [],
       indexedViewSymbols: [],
       errorInterfaces: [],
+      dictionaryViews: [{ file: "/app/a.ts", start: 20, end: 30, unionIdx: -1 }],
       closedProtocols: [
         {
           symbol: { file: "/app/a.ts", start: 10, end: 15, mode: "sym" },
@@ -1069,6 +1070,213 @@ test("per-file collect cache replays unchanged classes, functions, and globals w
     expect(verified?.mode).toBe("scoped");
     expect(verified?.collectReplayedFiles).toBe(2);
     expect(verified?.verified).toBe(true);
+  } finally {
+    await ws.dispose();
+  }
+});
+
+test("replaying %init unit with runtime-optional fs.constants global preserves mutated IrGlobal.type without SC9001", async () => {
+  const ws = await FrontFactsWorkspace.create({
+    "wal.ts": [
+      'import { constants as fsConstants } from "node:fs";',
+      'const O_CLOEXEC_FLAG =',
+      '  "O_CLOEXEC" in fsConstants && typeof fsConstants.O_CLOEXEC === "number"',
+      "    ? fsConstants.O_CLOEXEC",
+      "    : 0;",
+      "export function fsyncParentDir(): number {",
+      "  return O_CLOEXEC_FLAG | 1;",
+      "}",
+      "export class PlacedFileWal {",
+      "  ensureReadFd(): number {",
+      "    return O_CLOEXEC_FLAG + 2;",
+      "  }",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { PlacedFileWal, fsyncParentDir } from "./wal.js";',
+      "const wal = new PlacedFileWal();",
+      'console.log("v1", fsyncParentDir(), wal.ensureReadFd());',
+      "",
+    ].join("\n"),
+  });
+  try {
+    // Build 1 (cold) + Build 2 (populates unit records including %init for wal.ts)
+    await ws.buildReuseOnly();
+    await ws.buildReuseOnly();
+
+    // Edit main.ts so wal.ts replays its cached %init and method units:
+    // globalTypeUpdates + runtimeOptionalGlobals must restore O_CLOEXEC_FLAG's union type!
+    await ws.edit("main.ts", '"v1"', '"v2"');
+    const scoped = await ws.buildInspectAndVerify();
+    expect(scoped.stats.mode).toBe("scoped");
+    expect(scoped.stats.dirtyFiles).toBe(1);
+    expect(scoped.stats.lazyScannedFiles).toBe(0);
+    expect(scoped.verifyStats.verified).toBe(true);
+  } finally {
+    await ws.dispose();
+  }
+});
+
+test("collect-cache replays non-generic fns, generic class methods, and static blocks with 100% hit rate", async () => {
+  const ws = await FrontFactsWorkspace.create({
+    "repo.ts": [
+      "export function addOne(n: number): number {",
+      "  return n + 1;",
+      "}",
+      "export function greet(name: string): string {",
+      '  return "hi:" + name;',
+      "}",
+      "export class Repo {",
+      "  static ready = false;",
+      "  static {",
+      "    Repo.ready = true;",
+      "  }",
+      "  wrap<T>(x: T): T {",
+      "    return x;",
+      "  }",
+      "  static pair<A, B>(a: A, b: B): [A, B] {",
+      "    return [a, b];",
+      "  }",
+      "}",
+      "",
+    ].join("\n"),
+    "util.ts": [
+      'import { addOne, greet } from "./repo.js";',
+      "export function formatItem(n: number): string {",
+      '  return greet(String(addOne(n)));',
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { Repo } from "./repo.js";',
+      'import { formatItem } from "./util.js";',
+      "const r = new Repo();",
+      "const p = Repo.pair(r.wrap(10), formatItem(4));",
+      'console.log("b1", Repo.ready, p[0], p[1]);',
+      "",
+    ].join("\n"),
+  });
+  try {
+    await ws.buildReuseOnly();
+    await ws.buildReuseOnly();
+
+    await ws.edit("main.ts", '"b1"', '"b2"');
+    const scoped = await ws.buildInspectAndVerify();
+    expect(scoped.stats.mode).toBe("scoped");
+    expect(scoped.stats.dirtyFiles).toBe(1);
+    expect(scoped.stats.classesHits).toBe(2);
+    expect(scoped.stats.fnsHits).toBe(2);
+    expect(scoped.stats.globalsHits).toBe(2);
+    expect(scoped.stats.bailReasons).toBeUndefined();
+    expect(scoped.stats.prefetchedSymbolFiles).toBe(1);
+    expect(scoped.verifyStats.verified).toBe(true);
+  } finally {
+    await ws.dispose();
+  }
+});
+
+test("ClassProtocols snapshot exports dictionaryViews and hits on leaf cli-style body edits", async () => {
+  const ws = await FrontFactsWorkspace.create({
+    "proto.ts": [
+      "export interface Runner {",
+      "  run(args: string[]): number;",
+      "}",
+      "export class BasicRunner implements Runner {",
+      "  constructor(private readonly bias: number) {}",
+      "  run(args: string[]): number {",
+      "    return args.length + this.bias;",
+      "  }",
+      "}",
+      "const registry: Record<string, Runner> = {};",
+      "export function registerRunner(name: string, r: Runner): void {",
+      "  registry[name] = r;",
+      "}",
+      'registerRunner("default", new BasicRunner(0));',
+      "export function runByName(name: string, args: string[]): Promise<number> {",
+      "  const found = registry[name];",
+      "  return Promise.resolve(found !== undefined ? found.run(args) : 1);",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { runByName } from "./proto.js";',
+      "const argv =",
+      '  typeof process !== "undefined" && Array.isArray(process.argv) ? process.argv.slice(2) : [];',
+      'runByName("default", argv).then(',
+      "  (code) => {",
+      "    if (code !== 0) process.exit(code);",
+      "  },",
+      "  (err: unknown) => {",
+      "    console.error(err instanceof Error ? err.message : String(err));",
+      "    process.exit(1);",
+      "  },",
+      ");",
+      "",
+    ].join("\n"),
+  });
+  try {
+    // Build 1 (cold) + Build 2 (exports ClassProtocolsSnapshot with dictionaryViews)
+    await ws.buildReuseOnly();
+    await ws.buildReuseOnly();
+
+    // Edit 1: add a new statement at top level of leaf main.ts (matches kilnx/src/cli.ts edit!)
+    await ws.edit(
+      "main.ts",
+      "  },\n);\n",
+      '  },\n);\nif (argv.length === 99999) console.error("bench-editA");\n',
+    );
+    const edit1 = await ws.buildInspectAndVerify();
+    expect(edit1.stats.mode).toBe("scoped");
+    expect(edit1.stats.classProtocolsHit).toBe(true);
+    expect(edit1.verifyStats.verified).toBe(true);
+
+    // Edit 2: change the string literal only -> still hits ClassProtocolsSnapshot!
+    await ws.edit("main.ts", '"bench-editA"', '"bench-editB"');
+    const edit2 = await ws.buildInspectAndVerify();
+    expect(edit2.stats.mode).toBe("scoped");
+    expect(edit2.stats.classProtocolsHit).toBe(true);
+    expect(edit2.verifyStats.verified).toBe(true);
+  } finally {
+    await ws.dispose();
+  }
+});
+
+test("function-scoped generic bindings and generic class classDemand units record and replay cleanly with zero lazy scans", async () => {
+  const ws = await FrontFactsWorkspace.create({
+    "engine.ts": [
+      "export class Box<T> {",
+      "  constructor(readonly value: T) {}",
+      "  get(): T {",
+      "    return this.value;",
+      "  }",
+      "}",
+      "export function computeWithLocals(seed: number): string {",
+      "  const id = <T>(x: T): T => x;",
+      '  const prefix = "k";',
+      "  const tag = <T>(x: T): [string, T] => [prefix, x];",
+      "  const boxed = new Box<number>(id(seed));",
+      "  const pair = tag(boxed.get());",
+      '  return pair[0] + ":" + String(pair[1]);',
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { computeWithLocals } from "./engine.js";',
+      'console.log("run1", computeWithLocals(7));',
+      "",
+    ].join("\n"),
+  });
+  try {
+    await ws.buildReuseOnly();
+    await ws.buildReuseOnly();
+
+    await ws.edit("main.ts", '"run1"', '"run2"');
+    const scoped = await ws.buildInspectAndVerify();
+    expect(scoped.stats.mode).toBe("scoped");
+    expect(scoped.stats.dirtyFiles).toBe(1);
+    expect(scoped.stats.lazyScannedFiles).toBe(0);
+    expect(scoped.verifyStats.verified).toBe(true);
   } finally {
     await ws.dispose();
   }

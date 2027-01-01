@@ -2315,5 +2315,15 @@ export function verifyStoredUnit(
     fail("event list");
   // A stored entry the tables hold already is one an earlier unit of this
   // build added: applying the record leaves it as it is.
-  if (JSON.stringify(lowered.tables) !== JSON.stringify(pending)) fail("table entries");
+  if (JSON.stringify(lowered.tables) !== JSON.stringify(pending)) {
+    const lKeys = Object.keys(lowered.tables);
+    const pKeys = Object.keys(pending);
+    const diffTable =
+      lKeys.find((k) => JSON.stringify(lowered.tables[k]) !== JSON.stringify(pending[k])) ??
+      pKeys.find((k) => JSON.stringify(lowered.tables[k]) !== JSON.stringify(pending[k])) ??
+      "key-order";
+    fail(
+      `table entries (${diffTable}: lowered=${JSON.stringify(lowered.tables[diffTable])} vs pending=${JSON.stringify(pending[diffTable])})`,
+    );
+  }
 }

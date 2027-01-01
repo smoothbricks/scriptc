@@ -497,6 +497,7 @@ export class LoweringFacts {
       this.program.getTypeChecker(),
       this.moduleOrder,
       this.isStdlibFile,
+      (fileName) => this.program.getSourceFile(fileName),
     );
     return this.protocols;
   }
@@ -514,6 +515,16 @@ export class LoweringFacts {
   exportClassProtocolsSnapshot(): ClassProtocolsSnapshot | null {
     if (this.protocols === null || !this.protocols.isIndexed()) return null;
     return this.protocols.exportSnapshot();
+  }
+
+  exportClassProtocolsSnapshotWithReason(): {
+    readonly snapshot: ClassProtocolsSnapshot | null;
+    readonly reason: string;
+  } {
+    if (this.protocols === null || !this.protocols.isIndexed()) {
+      return { snapshot: null, reason: "not-indexed" };
+    }
+    return this.protocols.exportSnapshotWithReason();
   }
 
   /** The async-iteration protocol types that hold a checked-dynamic value

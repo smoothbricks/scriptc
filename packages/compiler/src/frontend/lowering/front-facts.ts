@@ -79,8 +79,9 @@ import {
   fileUsesTypedWebStreams,
 } from "./builtins/web-streams-dyn.js";
 import {
-  dirtyFileSafeForClassProtocolsSnapshot,
+  dirtyFileClassProtocolsUnsafeReason,
   fileClassProtocolsDigest,
+  type ClassProtocolDictViewRef,
   type ClassProtocolNodeRef,
   type ClassProtocolSymbolRef,
   type ClassProtocolsSnapshot,
@@ -113,7 +114,7 @@ const FRONT_FACTS_PREFIX_0 = 0x53;
 const FRONT_FACTS_PREFIX_1 = 0x43;
 const FRONT_FACTS_PREFIX_2 = 0x46;
 const FRONT_FACTS_PREFIX_3 = 0x46;
-const FRONT_FACTS_MAGIC = "scriptc-front-facts-v5";
+const FRONT_FACTS_MAGIC = "scriptc-front-facts-v6";
 
 /** Maximum number of dirty files eligible for scoped-dirty prefetch + scans. */
 export const FRONT_FACTS_MAX_DIRTY_FILES = 16;
@@ -324,6 +325,15 @@ export interface FrontFactsStats {
   dirtyFiles: number;
   prefetchedSymbolFiles: number;
   collectReplayedFiles: number;
+  classesHits?: number;
+  classesMisses?: number;
+  fnsHits?: number;
+  fnsMisses?: number;
+  globalsHits?: number;
+  globalsMisses?: number;
+  bailReasons?: Readonly<Record<string, number>>;
+  classProtocolsHit?: boolean;
+  classProtocolsReason?: string;
   scannedFiles: number;
   lazyScannedFiles: number;
   verified: boolean;
@@ -2812,6 +2822,15 @@ export function encodeFrontFacts(snap: FrontFactsSnapshot): Buffer {
     writeSymRefs(cp.runtimeViews);
     writeSymRefs(cp.indexedViewSymbols);
     writeSymRefs(cp.errorInterfaces);
+    body.length(cp.dictionaryViews.length);
+    for (let i = 0; i < cp.dictionaryViews.length; i++) {
+      const dv = cp.dictionaryViews[i];
+      if (dv === undefined) continue;
+      body.str(dv.file);
+      body.length(dv.start);
+      body.length(dv.end);
+      body.length(dv.unionIdx + 1);
+    }
     body.length(cp.closedProtocols.length);
     for (let i = 0; i < cp.closedProtocols.length; i++) {
       const entry = cp.closedProtocols[i]!;
@@ -3223,6 +3242,16 @@ export function decodeFrontFacts(bytes: Uint8Array | null): FrontFactsSnapshot |
       const runtimeViews = readSymRefs();
       const indexedViewSymbols = readSymRefs();
       const errorInterfaces = readSymRefs();
+      const dvCount = r.length();
+      const dictionaryViews: ClassProtocolDictViewRef[] = [];
+      for (let i = 0; i < dvCount; i++) {
+        dictionaryViews.push({
+          file: r.str(),
+          start: r.length(),
+          end: r.length(),
+          unionIdx: r.length() - 1,
+        });
+      }
       const cpCount = r.length();
       const closedProtocols: {
         readonly symbol: ClassProtocolSymbolRef;
@@ -3256,6 +3285,7 @@ export function decodeFrontFacts(bytes: Uint8Array | null): FrontFactsSnapshot |
         runtimeViews,
         indexedViewSymbols,
         errorInterfaces,
+        dictionaryViews,
         closedProtocols,
         methods,
       };
@@ -3412,23 +3442,28 @@ export function trySeedCachedClassProtocols(
   prevSnapshot: FrontFactsSnapshot | null,
   prevByPath: ReadonlyMap<string, FrontFactsFileEntry>,
   dirtyParts: readonly FileParts[],
-): boolean {
+): { readonly hit: boolean; readonly reason: string } {
   const snap =
     getResidentClassProtocolsSnapshot(postHeaderDigest) ?? prevSnapshot?.classProtocols ?? null;
-  if (snap === null) return false;
+  if (snap === null) return { hit: false, reason: "no-snapshot" };
   for (let i = 0; i < dirtyParts.length; i++) {
     const fp = dirtyParts[i]!;
     const prevEntry = prevByPath.get(fp.sf.fileName);
-    if (prevEntry === undefined) return false;
+    if (prevEntry === undefined) return { hit: false, reason: "dirty-no-entry" };
     const nowDigest = fileClassProtocolsDigest(fp.sf);
-    if (
-      nowDigest !== prevEntry.classProtocolsDigest &&
-      !dirtyFileSafeForClassProtocolsSnapshot(fp.sf, lowerer.checker)
-    ) {
-      return false;
+    if (nowDigest !== prevEntry.classProtocolsDigest) {
+      const unsafeReason = dirtyFileClassProtocolsUnsafeReason(
+        fp.sf,
+        lowerer.checker,
+        (sf) => lowerer.isStdlibFile(sf),
+      );
+      if (unsafeReason !== null) {
+        return { hit: false, reason: `dirty-unsafe:${unsafeReason}:${fp.sf.fileName}` };
+      }
     }
   }
-  return lowerer.facts.seedClassProtocols(snap);
+  const ok = lowerer.facts.seedClassProtocols(snap);
+  return { hit: ok, reason: ok ? "hit" : "seed-failed" };
 }
 
 /** Captures the program's non-const enum declarations and used enum objects
