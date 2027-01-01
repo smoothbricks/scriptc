@@ -18,11 +18,30 @@ import {
   RUNTIME_EVENT_TARGET_CLASS,
   RUNTIME_STREAM_CLASSES,
 } from "./ir.js";
-import { everyModuleNode, everyStmtList } from "./traverse.js";
+import { everyModuleNode, everyStmtList, everyTypeChild } from "./traverse.js";
 import { isDeferredDiagnosticFence } from "./deferred-fence.js";
-import { eachNodeOfKinds, type IrNodeIndex } from "./node-index.js";
+import { functionDigestCached } from "./codec.js";
+import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "./node-index.js";
 import { JsIcSites, hasJsIcSite } from "./js-ic.js";
 import { TEXT_DECODER_STREAM_CLASS } from "./webstream-classes.js";
+
+/** Narrow interface satisfied by `EmitLocalFactsCache` so `ir/` does not
+ * import `backend/llvm/emit-local-facts.ts`. */
+export interface CachedRuntimeFeaturesFactLike {
+  readonly directWords: readonly number[];
+  readonly scanFlags: number;
+  readonly dynFromRefs: readonly string[];
+  readonly dynCheckRefs: readonly string[];
+  readonly partialViewRecords: readonly string[];
+  readonly withResolversRecords: readonly string[];
+  readonly collectionUnionIds: readonly string[];
+}
+
+export interface RuntimeFeaturesLocalFactsCache {
+  readonly verify: boolean;
+  getRuntimeFeatures(digest: string): CachedRuntimeFeaturesFactLike | null;
+  setRuntimeFeatures(digest: string, fact: CachedRuntimeFeaturesFactLike): void;
+}
 
 const DYN_BUFFER_NUM_METHODS: ReadonlySet<string> = new Set(
   ["read", "write"].flatMap((rw) => [
@@ -811,8 +830,26 @@ export function isDynUndefined(e: IrExpr): boolean {
  * through that read, and the path boxes the promise it answers through the
  * checked-dynamic promise unit, so the unit has to be linked for a program
  * whose only async use is the disposal call. */
-function readsWellKnownSymbol(mod: IrModule, name: string): boolean {
+const LIB_CALL_KINDS: readonly IrNodeKind[] = ["libCall"];
+
+function readsWellKnownSymbol(mod: IrModule, name: string, nodes?: IrNodeIndex): boolean {
   let found = false;
+  if (nodes !== undefined) {
+    const scan = nodes.scan(LIB_CALL_KINDS);
+    for (let i = 0; i < mod.functions.length && !found; i++) {
+      eachNodeOfKinds(mod.functions[i]!, scan, (expr) => {
+        if (expr.kind === "libCall" && expr.fn === "sym.wellKnown") {
+          const arg = expr.args[0];
+          if (arg !== undefined && arg.kind === "strLit" && arg.value === name) {
+            found = true;
+            return false;
+          }
+        }
+        return true;
+      });
+    }
+    return found;
+  }
   everyModuleNode(mod, {
     expr: (expr) => {
       if (expr.kind !== "libCall" || expr.fn !== "sym.wellKnown") return true;
@@ -826,7 +863,26 @@ function readsWellKnownSymbol(mod: IrModule, name: string): boolean {
   return found;
 }
 
-export function moduleRuntimeFeatures(mod: IrModule, nodes?: IrNodeIndex): RuntimeFeatures {
+export function moduleRuntimeFeatures(
+  mod: IrModule,
+  nodes?: IrNodeIndex,
+  localFactsCache?: RuntimeFeaturesLocalFactsCache,
+): RuntimeFeatures {
+  if (localFactsCache !== undefined) {
+    const fast = scanRuntimeFeaturesWithLocalFacts(mod, nodes, localFactsCache);
+    if (localFactsCache.verify) {
+      const fresh = scanRuntimeFeatures(mod, undefined, nodes);
+      for (let i = 0; i < RUNTIME_FEATURE_NAMES.length; i++) {
+        const name = RUNTIME_FEATURE_NAMES[i]!;
+        if (fast[name] !== fresh[name]) {
+          throw new Error(
+            `emit-local-facts runtimeFeatures verify mismatch for ${name}: cached=${fast[name]} fresh=${fresh[name]}`,
+          );
+        }
+      }
+    }
+    return fast;
+  }
   return scanRuntimeFeatures(mod, undefined, nodes);
 }
 
@@ -1305,9 +1361,31 @@ function adoptionCapsule(type: IrType, loc: IrExpr["loc"]): IrExpr {
  * diagnostic: the statement the backend throws through the reporter. A
  * library's fences keep the plain throw (emit-statements.ts), so a library
  * never asks for the reporter. */
-function moduleHasDeferredFence(mod: IrModule): boolean {
+const RUNTIME_FENCE_KINDS: readonly IrNodeKind[] = ["runtimeFence"];
+const VAR_ASSIGN_KINDS: readonly IrNodeKind[] = ["varDecl", "assign"];
+const SPARSE_WRITE_EXPR_KINDS: readonly IrNodeKind[] = ["libCall", "call"];
+const FN_SHADOW_EXPR_KINDS: readonly IrNodeKind[] = ["libCall", "call", "dynKeyGet"];
+const DYN_KEY_GET_KINDS: readonly IrNodeKind[] = ["dynKeyGet"];
+
+function moduleHasDeferredFence(mod: IrModule, nodes?: IrNodeIndex): boolean {
   if (mod.lib !== undefined) return false;
   let found = false;
+  if (nodes !== undefined) {
+    const scan = nodes.scan(RUNTIME_FENCE_KINDS);
+    for (let i = 0; i < mod.functions.length && !found; i++) {
+      eachNodeOfKinds(mod.functions[i]!, scan, (node) => {
+        if (
+          node.kind === "runtimeFence" &&
+          isDeferredDiagnosticFence(node.code, node.message, node.loc.file)
+        ) {
+          found = true;
+          return false;
+        }
+        return true;
+      });
+    }
+    return found;
+  }
   everyModuleNode(mod, {
     expr: () => !found,
     stmt: (node) => {
@@ -1521,7 +1599,10 @@ export function takeWasmJspiScanChecks(): number {
  * also answers once per local whether any of those literals names a JSPI
  * member, so a read of the local costs one lookup however many literals it
  * held, and no literal is retained. */
-function collectWasmJspiLocals(mod: IrModule): {
+function collectWasmJspiLocals(
+  mod: IrModule,
+  nodes?: IrNodeIndex,
+): {
   literalLocals: Map<string, boolean>;
   namespaces: Set<string>;
   runtimeKeys: Set<string>;
@@ -1544,6 +1625,16 @@ function collectWasmJspiLocals(mod: IrModule): {
     else if (isWasmNamespace(value, namespaces)) namespaces.add(localId);
     else runtimeKeys.add(localId);
   };
+  if (nodes !== undefined) {
+    const scan = nodes.scan(VAR_ASSIGN_KINDS);
+    for (let i = 0; i < mod.functions.length; i++) {
+      eachNodeOfKinds(mod.functions[i]!, scan, (node) => {
+        if (node.kind === "varDecl" && node.init !== null) remember(node.localId, node.init);
+        else if (node.kind === "assign") remember(node.localId, node.value);
+      });
+    }
+    return { literalLocals, namespaces, runtimeKeys };
+  }
   const visitor = {
     expr: () => true,
     stmt: (node: IrStmt): boolean => {
@@ -1556,8 +1647,8 @@ function collectWasmJspiLocals(mod: IrModule): {
   return { literalLocals, namespaces, runtimeKeys };
 }
 
-function wasmJspiComputedKeyScan(mod: IrModule): RuleScan {
-  const { literalLocals, namespaces, runtimeKeys } = collectWasmJspiLocals(mod);
+function wasmJspiComputedKeyScan(mod: IrModule, nodes?: IrNodeIndex): RuleScan {
+  const { literalLocals, namespaces, runtimeKeys } = collectWasmJspiLocals(mod, nodes);
   let found = false;
   return {
     expr: (node) => {
@@ -1807,30 +1898,38 @@ function writeArgs(node: IrExpr): [IrExpr | undefined, IrExpr | undefined, IrExp
  * rule). A keyed write evaluates its key into a hidden local first
  * (lower-exprs.ts lowerDynMemberAssignment), so the write reads the literal
  * the source spells back through that local's one definition. */
-function moduleWritesSparseIndex(mod: IrModule): boolean {
+function moduleWritesSparseIndex(mod: IrModule, nodes?: IrNodeIndex): boolean {
   const literals = new Map<string, LiteralNode>();
   const definitions = new Map<string, IrExpr>();
   /** The assigns a global takes. A module-level `const view = typed`
    * initializes its global with an assign rather than a varDecl; a local
    * assigned more than once could hold anything by the time of the write. */
   const assigns = new Map<string, IrExpr[]>();
-  everyModuleNode(mod, {
-    expr: () => true,
-    stmt: (node) => {
-      if (node.kind === "assign") {
-        const taken = assigns.get(node.localId);
-        if (taken === undefined) assigns.set(node.localId, [node.value]);
-        else taken.push(node.value);
-        return true;
-      }
-      if (node.kind !== "varDecl" || node.init === null) return true;
-      definitions.set(node.localId, node.init);
-      const literal = literalOf(node.init);
-      if (literal !== undefined) literals.set(node.localId, literal);
+  const onStmt = (node: IrStmt): boolean => {
+    if (node.kind === "assign") {
+      const taken = assigns.get(node.localId);
+      if (taken === undefined) assigns.set(node.localId, [node.value]);
+      else taken.push(node.value);
       return true;
-    },
-    type: () => true,
-  });
+    }
+    if (node.kind !== "varDecl" || node.init === null) return true;
+    definitions.set(node.localId, node.init);
+    const literal = literalOf(node.init);
+    if (literal !== undefined) literals.set(node.localId, literal);
+    return true;
+  };
+  if (nodes !== undefined) {
+    const varScan = nodes.scan(VAR_ASSIGN_KINDS);
+    for (let i = 0; i < mod.functions.length; i++) {
+      eachNodeOfKinds(mod.functions[i]!, varScan, (node) => onStmt(node as IrStmt));
+    }
+  } else {
+    everyModuleNode(mod, {
+      expr: () => true,
+      stmt: onStmt,
+      type: () => true,
+    });
+  }
   const reassigned = new Set<string>();
   for (const [localId, values] of assigns) {
     if (values.length === 1) definitions.set(localId, values[0]!);
@@ -1866,22 +1965,30 @@ function moduleWritesSparseIndex(mod: IrModule): boolean {
     return holdsNativeView(init ?? receiver);
   };
   let sparse = false;
+  const checkExpr = (node: IrExpr): boolean => {
+    if (sparse) return false;
+    const [receiver, rawKey, rawValue] = writeArgs(node);
+    if (receiver === undefined || rawKey === undefined || rawValue === undefined) return true;
+    if (writesNativeView(receiver)) return true;
+    const key = resolve(rawKey);
+    const index = key === undefined ? undefined : literalIndex(key);
+    if (index !== undefined && index > SPARSE_INDEX_LIMIT) sparse = true;
+    else if (key?.kind === "strLit" && key.value === "length") {
+      const value = resolve(rawValue);
+      const length = value === undefined ? undefined : literalIndex(value);
+      if (length !== undefined && length > SPARSE_INDEX_LIMIT) sparse = true;
+    }
+    return !sparse;
+  };
+  if (nodes !== undefined) {
+    const writeScan = nodes.scan(SPARSE_WRITE_EXPR_KINDS);
+    for (let i = 0; i < mod.functions.length && !sparse; i++) {
+      eachNodeOfKinds(mod.functions[i]!, writeScan, (node) => checkExpr(node as IrExpr));
+    }
+    return sparse;
+  }
   everyModuleNode(mod, {
-    expr: (node) => {
-      if (sparse) return false;
-      const [receiver, rawKey, rawValue] = writeArgs(node);
-      if (receiver === undefined || rawKey === undefined || rawValue === undefined) return true;
-      if (writesNativeView(receiver)) return true;
-      const key = resolve(rawKey);
-      const index = key === undefined ? undefined : literalIndex(key);
-      if (index !== undefined && index > SPARSE_INDEX_LIMIT) sparse = true;
-      else if (key?.kind === "strLit" && key.value === "length") {
-        const value = resolve(rawValue);
-        const length = value === undefined ? undefined : literalIndex(value);
-        if (length !== undefined && length > SPARSE_INDEX_LIMIT) sparse = true;
-      }
-      return !sparse;
-    },
+    expr: checkExpr,
     stmt: () => !sparse,
     type: () => true,
   });
@@ -2092,8 +2199,21 @@ function spelledReadKey(key: IrExpr): string | undefined {
  * on a value that may be a function): a keyed read whose key the source
  * spells. A key computed at run time cannot be proven one of the names, so
  * it keeps the build the rest of the program selects. */
-function functionReadsInheritedMember(fn: IrFunction): boolean {
+function functionReadsInheritedMember(fn: IrFunction, nodes?: IrNodeIndex): boolean {
   let found = false;
+  if (nodes !== undefined) {
+    eachNodeOfKinds(fn, nodes.scan(DYN_KEY_GET_KINDS), (node) => {
+      if (node.kind === "dynKeyGet") {
+        const name = spelledReadKey(node.key);
+        if (name !== undefined && FN_INHERITED_VALUE_NAMES.has(name)) {
+          found = true;
+          return false;
+        }
+      }
+      return true;
+    });
+    return found;
+  }
   everyStmtList(fn.body, {
     expr: (node) => {
       if (!found && node.kind === "dynKeyGet") {
@@ -2107,89 +2227,82 @@ function functionReadsInheritedMember(fn: IrFunction): boolean {
   return found;
 }
 
-/** Whether the module creates or removes an own property on a function:
- * `fn.call = f`, `Object.defineProperty(fn, "bind", …)`, `delete fn.apply`,
- * which JS answers with an own data property that shadows the inherited
- * member, or reads as a value an inherited member only that build
- * materializes (functionReadsInheritedMember), or deletes a `toString`
- * (FN_REVEALED_BY_DELETE). Such a program links the
- * SCR_FN_MEMBER_PROPS builds of scr_json.c (the member write/define/delete,
- * own-valueOf and inherited-value paths) and scr_dyn_invoke.c
- * (the own call/apply/bind dispatch), selected by the fnMemberProps rule;
- * every other program keeps those units' default objects, byte for byte. A
- * keyed write whose key spells one of the names counts even on a
- * checked-dynamic receiver, because the closure's table is the only object
- * kind those names shadow. A definition counts on a receiver that can be a
- * function: a typed callable, a class value, or a checked-dynamic value,
- * which may hold an any-typed function. Only a boxed non-callable (a record,
- * bytes, a handle) proves the definition never reaches the function path, so
- * a definition on one of those selects the default objects.
- *
- * The receiver proofs that read `f.call(this, …)` as the builtin rest on
- * the default objects, which refuse a function its own `call` and `apply`
- * (SC2020): a program this test selects keeps them only while its text
- * gives no function such a member
- * (frontend/lowering/module-member-this.ts refuseForwardsToOwnCall). */
-export function moduleShadowsFunctionMember(mod: IrModule): boolean {
-  return mod.functions.some((fn) => functionShadowsMember(fn) || functionReadsInheritedMember(fn));
+export function moduleShadowsFunctionMember(mod: IrModule, nodes?: IrNodeIndex): boolean {
+  return mod.functions.some(
+    (fn) => functionShadowsMember(fn, nodes) || functionReadsInheritedMember(fn, nodes),
+  );
 }
 
 /** One function's nodes: its hidden key locals are function-scope, and the
  * same `%setKey.0` id names a different value in every function, so the
  * definitions map must not cross a function boundary. */
-function functionShadowsMember(fn: IrFunction): boolean {
+function functionShadowsMember(fn: IrFunction, nodes?: IrNodeIndex): boolean {
+  const exprScan = nodes?.scan(FN_SHADOW_EXPR_KINDS);
+  if (nodes !== undefined && exprScan !== undefined && nodes.lacksKinds(fn, exprScan)) {
+    return false;
+  }
   const definitions = new Map<string, IrExpr>();
   const assigns = new Map<string, IrExpr[]>();
-  everyStmtList(fn.body, {
-    expr: () => true,
-    stmt: (node) => {
-      if (node.kind === "assign") {
-        const taken = assigns.get(node.localId);
-        if (taken === undefined) assigns.set(node.localId, [node.value]);
-        else taken.push(node.value);
-        return true;
-      }
-      if (node.kind === "varDecl" && node.init !== null) definitions.set(node.localId, node.init);
+  const onStmt = (node: IrStmt): boolean => {
+    if (node.kind === "assign") {
+      const taken = assigns.get(node.localId);
+      if (taken === undefined) assigns.set(node.localId, [node.value]);
+      else taken.push(node.value);
       return true;
-    },
-  });
+    }
+    if (node.kind === "varDecl" && node.init !== null) definitions.set(node.localId, node.init);
+    return true;
+  };
+  if (nodes !== undefined) {
+    eachNodeOfKinds(fn, nodes.scan(VAR_ASSIGN_KINDS), (node) => onStmt(node as IrStmt));
+  } else {
+    everyStmtList(fn.body, {
+      expr: () => true,
+      stmt: onStmt,
+    });
+  }
   for (const [localId, values] of assigns) {
     // A local assigned more than once could hold anything by the write.
     if (values.length === 1) definitions.set(localId, values[0]!);
     else definitions.delete(localId);
   }
   let found = false;
-  everyStmtList(fn.body, {
-    expr: (node) => {
-      if (found) return false;
-      // `Object.assign(fn, sources)` copies keys the IR cannot spell (a
-      // package's exports object). A reserved name among them is an own
-      // property Node stores on the function, so a target that can be a
-      // function selects the build that admits it.
-      if (node.kind === "libCall" && node.fn === "dyn.assignAll" && mayHoldCallable(node.args[0])) {
-        found = true;
-        return false;
-      }
-      const op = ownMemberOp(node);
-      if (op === undefined) return true;
-      const name = op.key === undefined ? undefined : spelledMemberName(op.key, definitions);
-      if (name !== undefined && FN_REVEALED_BY_DELETE.has(name)) {
-        found =
-          node.kind === "libCall" &&
-          (node.fn === "dyn.keyDelete" || node.fn === "dyn.keyDeleteComputed");
-        return !found;
-      }
-      if (name === undefined || !FN_OWN_MEMBER_NAMES.has(name)) return true;
-      // A definition also has to name a receiver that can be a function. A
-      // typed record, bytes value, handle or collection boxes to an object,
-      // but class and object lowering also define `constructor` on plain
-      // objects, so a boxed non-callable proves the function-property path
-      // never sees it. A checked-dynamic receiver proves nothing: an
-      // any-typed function is one of the values it holds. A keyed write is
-      // the shadow itself once it spells the name.
-      found = op.definition ? mayHoldCallable(op.target) : true;
+  const onExpr = (node: IrExpr): boolean => {
+    if (found) return false;
+    // `Object.assign(fn, sources)` copies keys the IR cannot spell (a
+    // package's exports object). A reserved name among them is an own
+    // property Node stores on the function, so a target that can be a
+    // function selects the build that admits it.
+    if (node.kind === "libCall" && node.fn === "dyn.assignAll" && mayHoldCallable(node.args[0])) {
+      found = true;
+      return false;
+    }
+    const op = ownMemberOp(node);
+    if (op === undefined) return true;
+    const name = op.key === undefined ? undefined : spelledMemberName(op.key, definitions);
+    if (name !== undefined && FN_REVEALED_BY_DELETE.has(name)) {
+      found =
+        node.kind === "libCall" &&
+        (node.fn === "dyn.keyDelete" || node.fn === "dyn.keyDeleteComputed");
       return !found;
-    },
+    }
+    if (name === undefined || !FN_OWN_MEMBER_NAMES.has(name)) return true;
+    // A definition also has to name a receiver that can be a function. A
+    // typed record, bytes value, handle or collection boxes to an object,
+    // but class and object lowering also define `constructor` on plain
+    // objects, so a boxed non-callable proves the function-property path
+    // never sees it. A checked-dynamic receiver proves nothing: an
+    // any-typed function is one of the values it holds. A keyed write is
+    // the shadow itself once it spells the name.
+    found = op.definition ? mayHoldCallable(op.target) : true;
+    return !found;
+  };
+  if (nodes !== undefined) {
+    eachNodeOfKinds(fn, exprScan, (node) => onExpr(node as IrExpr));
+    return found;
+  }
+  everyStmtList(fn.body, {
+    expr: onExpr,
     stmt: () => !found,
   });
   return found;
@@ -3862,6 +3975,891 @@ for (const name of RUNTIME_FEATURE_NAMES) {
   if (rule.expr) FEATURE_EXPR_TESTS.push(name);
 }
 
+const FEATURE_INDEX_BY_NAME = new Map<RuntimeFeatureName, number>();
+const FEATURE_WORD_COUNT = Math.ceil(RUNTIME_FEATURE_NAMES.length / 32);
+for (let i = 0; i < RUNTIME_FEATURE_NAMES.length; i++) {
+  FEATURE_INDEX_BY_NAME.set(RUNTIME_FEATURE_NAMES[i]!, i);
+}
+
+/** Expression kinds inspected by `FEATURE_EXPR_TESTS` and all `RuleScan`s.
+ * Note `terminalColorMethodScan` also checks `node.type.kind === "procStream"`
+ * which is detected via `nodes.types` / per-fn type collection so the scan
+ * never sweeps all expressions (`nodes.expressions()`). */
+const NEEDED_EXPR_KINDS: readonly IrNodeKind[] = [
+  "libCall",
+  "dynFrom",
+  "dynCheck",
+  "dynInvoke",
+  "dynKeyGet",
+  "dynCall",
+  "dynObjLit",
+  "dynHasKey",
+  "arrIntrinsic",
+  "bytesIntrinsic",
+  "strIntrinsic",
+  "regexLit",
+  "regexIntrinsic",
+  "awaitExpr",
+  "intrinsic",
+  "newPromise",
+  "promiseWithResolvers",
+  "strLit",
+];
+
+/** Partition `FEATURE_EXPR_TESTS` by `IrExpr["kind"]` so each visited
+ * expression runs only the 1-4 predicates that match its kind instead of all
+ * 20 predicates. */
+const FEATURE_EXPR_KINDS: Readonly<Partial<Record<RuntimeFeatureName, readonly IrExpr["kind"][]>>> =
+  {
+    childErrorEvent: ["dynFrom"],
+    copying: ["arrIntrinsic", "bytesIntrinsic"],
+    dgramDyn: ["dynFrom", "dynCheck"],
+    textCodecDyn: ["dynFrom", "dynCheck"],
+    dynAsync: ["awaitExpr", "intrinsic", "dynFrom", "newPromise", "promiseWithResolvers"],
+    dynInvoke: ["dynInvoke", "dynKeyGet"],
+    declAdopt: ["dynCheck"],
+    recordViewFrozen: ["dynCheck"],
+    dynBuffer: ["dynInvoke"],
+    webBodies: ["dynInvoke", "dynCall"],
+    abortSignal: ["libCall"],
+    dynSignalKey: ["dynKeyGet"],
+    legacyTextDecoder: ["dynFrom", "dynCheck"],
+    arrJoinStr: ["arrIntrinsic"],
+    regex: ["regexLit", "regexIntrinsic", "strIntrinsic"],
+    streamPipeEvents: ["dynInvoke", "strLit"],
+    promiseRejectDyn: ["newPromise", "intrinsic", "promiseWithResolvers"],
+    protoAccessor: ["dynKeyGet", "dynObjLit"],
+    wasmJspi: ["dynKeyGet", "dynInvoke"],
+    webcrypto: ["dynInvoke"],
+  };
+
+const FEATURE_EXPR_TESTS_BY_KIND = new Map<string, RuntimeFeatureName[]>();
+for (let i = 0; i < FEATURE_EXPR_TESTS.length; i++) {
+  const name = FEATURE_EXPR_TESTS[i]!;
+  const kinds = FEATURE_EXPR_KINDS[name];
+  if (kinds !== undefined) {
+    for (let k = 0; k < kinds.length; k++) {
+      const kind = kinds[k]!;
+      let list = FEATURE_EXPR_TESTS_BY_KIND.get(kind);
+      if (list === undefined) {
+        list = [];
+        FEATURE_EXPR_TESTS_BY_KIND.set(kind, list);
+      }
+      list.push(name);
+    }
+  } else {
+    // Safety fallback for any future rule without explicit kind partition.
+    for (let k = 0; k < NEEDED_EXPR_KINDS.length; k++) {
+      const kind = NEEDED_EXPR_KINDS[k]!;
+      if (kind === "libCall") continue;
+      let list = FEATURE_EXPR_TESTS_BY_KIND.get(kind);
+      if (list === undefined) {
+        list = [];
+        FEATURE_EXPR_TESTS_BY_KIND.set(kind, list);
+      }
+      list.push(name);
+    }
+  }
+}
+
+const RF_SCAN_ED25519 = 1 << 0;
+const RF_SCAN_MLKEM = 1 << 1;
+const RF_SCAN_TERM_STREAM = 1 << 2;
+const RF_SCAN_TERM_NAMED = 1 << 3;
+const RF_SCAN_WEBCRYPTO = 1 << 4;
+const RF_SCAN_WEBCRYPTO_NAMED = 1 << 5;
+const RF_SCAN_BUF_COMPUTED = 1 << 6;
+const RF_SCAN_BUF_MAKER = 1 << 7;
+const RF_SCAN_BUF_BOXED_DIRECT = 1 << 8;
+const RF_SCAN_REGEX_BOXED_DIRECT = 1 << 9;
+const RF_SCAN_REGEX_READ = 1 << 10;
+const RF_SCAN_BLOB_COMPUTED = 1 << 11;
+const RF_SCAN_BLOB_FETCH = 1 << 12;
+const RF_SCAN_DEFERRED_FENCE = 1 << 13;
+const RF_SCAN_SHADOWS_FN_MEMBER = 1 << 14;
+const RF_SCAN_ASYNC_ITERATOR = 1 << 15;
+const RF_SCAN_ASYNC_DISPOSE = 1 << 16;
+const RF_SCAN_WASM_JSPI_TRIGGER = 1 << 17;
+const RF_SCAN_SPARSE_SELF = 1 << 18;
+const RF_SCAN_SPARSE_NEEDS_GLOBAL = 1 << 19;
+const RF_SCAN_HAS_DYN_KEY_GET = 1 << 20;
+
+const EMPTY_RF_STR_LIST: readonly string[] = [];
+
+function setFeatureBit(words: number[], name: RuntimeFeatureName): void {
+  const idx = FEATURE_INDEX_BY_NAME.get(name);
+  if (idx === undefined) return;
+  const wi = idx >>> 5;
+  words[wi] = (words[wi]! | (1 << (idx & 31))) >>> 0;
+}
+
+function collectCompositeTypeRefs(
+  t: IrType,
+  out: Set<string>,
+  inFuncParam: boolean,
+  forDynFrom: boolean,
+  words: number[],
+  scanRef: { flags: number },
+): void {
+  switch (t.kind) {
+    case "child":
+      if (forDynFrom) setFeatureBit(words, "childErrorEvent");
+      return;
+    case "dgramSocket":
+      setFeatureBit(words, "dgramDyn");
+      return;
+    case "bytes":
+      if (forDynFrom && t.elem === "u8") scanRef.flags |= RF_SCAN_BUF_BOXED_DIRECT;
+      return;
+    case "regex":
+      if (forDynFrom) scanRef.flags |= RF_SCAN_REGEX_BOXED_DIRECT;
+      return;
+    case "promise":
+      if (forDynFrom && !inFuncParam) setFeatureBit(words, "dynAsync");
+      collectCompositeTypeRefs(t.inner, out, inFuncParam, forDynFrom, words, scanRef);
+      return;
+    case "func":
+      for (let i = 0; i < t.params.length; i++) {
+        collectCompositeTypeRefs(t.params[i]!, out, true, forDynFrom, words, scanRef);
+      }
+      collectCompositeTypeRefs(t.ret, out, inFuncParam, forDynFrom, words, scanRef);
+      return;
+    case "array":
+    case "set":
+      collectCompositeTypeRefs(t.elem, out, inFuncParam, forDynFrom, words, scanRef);
+      return;
+    case "map":
+      collectCompositeTypeRefs(t.key, out, inFuncParam, forDynFrom, words, scanRef);
+      collectCompositeTypeRefs(t.value, out, inFuncParam, forDynFrom, words, scanRef);
+      return;
+    case "record":
+      out.add(inFuncParam ? `a:r:${t.shapeId}` : `r:${t.shapeId}`);
+      return;
+    case "union":
+      out.add(inFuncParam ? `a:u:${t.unionId}` : `u:${t.unionId}`);
+      return;
+    case "object":
+      out.add(inFuncParam ? `a:o:${t.className}` : `o:${t.className}`);
+      return;
+    default:
+      return;
+  }
+}
+
+function setToSortedArrayRf(set: Set<string>): readonly string[] {
+  if (set.size === 0) return EMPTY_RF_STR_LIST;
+  const arr: string[] = [];
+  for (const s of set) arr.push(s);
+  if (arr.length > 1) arr.sort();
+  return arr;
+}
+
+/** Computes a purely function-local runtime-features and collection-union
+ * summary for `fn` in a single pass. Cached in `emit-local-facts-v4.bin` by
+ * `functionDigestCached(fn)`. */
+export function computeFunctionRuntimeFeaturesFact(
+  fn: IrFunction,
+  nodes?: IrNodeIndex,
+): CachedRuntimeFeaturesFactLike {
+  const words: number[] = new Array<number>(FEATURE_WORD_COUNT);
+  for (let i = 0; i < FEATURE_WORD_COUNT; i++) words[i] = 0;
+  const scanRef = { flags: 0 };
+  const dynFromRefs = new Set<string>();
+  const dynCheckRefs = new Set<string>();
+  const partialViewRecords = new Set<string>();
+  const withResolversRecords = new Set<string>();
+  const collectionUnionIds = new Set<string>();
+  const seenTypes = new Set<IrType>();
+
+  const visitType = (root: IrType): void => {
+    const walk = (t: IrType): boolean => {
+      if (seenTypes.has(t)) return true;
+      seenTypes.add(t);
+      const byType = FEATURES_BY_TYPE.get(t.kind);
+      if (byType !== undefined) {
+        for (let i = 0; i < byType.length; i++) setFeatureBit(words, byType[i]!);
+      }
+      if (t.kind === "procStream") scanRef.flags |= RF_SCAN_TERM_STREAM;
+      else if (t.kind === "map" && t.key.kind === "union") collectionUnionIds.add(t.key.unionId);
+      else if (t.kind === "set" && t.elem.kind === "union") collectionUnionIds.add(t.elem.unionId);
+      return everyTypeChild(t, walk);
+    };
+    walk(root);
+  };
+
+  for (let i = 0; i < fn.params.length; i++) visitType(fn.params[i]!.type);
+  visitType(fn.returnType);
+  for (let i = 0; i < fn.locals.length; i++) visitType(fn.locals[i]!.type);
+  if (fn.captures !== undefined) {
+    for (let i = 0; i < fn.captures.length; i++) visitType(fn.captures[i]!.type);
+  }
+  if (fn.classCaptures !== undefined) {
+    for (let i = 0; i < fn.classCaptures.length; i++) visitType(fn.classCaptures[i]!.type);
+  }
+  if (fn.generator !== undefined) {
+    visitType(fn.generator.yieldT);
+    visitType(fn.generator.nextT);
+    visitType(fn.generator.resultType);
+  }
+
+  // Local varDecl/assign tracking for local sparse write check and WASM JSPI trigger check.
+  const localLiterals = new Map<string, LiteralNode>();
+  const localDefs = new Map<string, IrExpr>();
+  const localAssignCounts = new Map<string, number>();
+  const sparseWriteNodes: IrExpr[] = [];
+  let hasShadowCandidate = false;
+
+  const visitOneExpr = (node: IrExpr, isSynthetic: boolean): void => {
+    if (!isSynthetic) {
+      visitType(node.type);
+    }
+    if (node.type.kind === "procStream") scanRef.flags |= RF_SCAN_TERM_STREAM;
+    switch (node.kind) {
+      case "libCall": {
+        const fnName = node.fn;
+        const byFn = FEATURES_BY_FN.get(fnName);
+        if (byFn !== undefined) {
+          for (let i = 0; i < byFn.length; i++) setFeatureBit(words, byFn[i]!);
+        }
+        for (let i = 0; i < FEATURE_PREFIXES.length; i++) {
+          const fp = FEATURE_PREFIXES[i]!;
+          if (fnName.startsWith(fp.prefix)) setFeatureBit(words, fp.name);
+        }
+        for (let i = 0; i < FEATURE_LIBCALL_TESTS.length; i++) {
+          const name = FEATURE_LIBCALL_TESTS[i]!;
+          if (ruleOf(name).libCall!(node)) setFeatureBit(words, name);
+        }
+        if (fnName === "process.stdio" || fnName === "process.stdioSlot") {
+          scanRef.flags |= RF_SCAN_TERM_STREAM;
+        } else if (fnName.startsWith("webcrypto.")) {
+          scanRef.flags |= RF_SCAN_WEBCRYPTO;
+        } else if (fnName.startsWith("buffer.") || FS_READ_BYTES_FNS.has(fnName)) {
+          scanRef.flags |= RF_SCAN_BUF_MAKER;
+        } else if (fnName.startsWith("fetch.")) {
+          scanRef.flags |= RF_SCAN_BLOB_FETCH;
+        } else if (fnName === "wasm.namespace" || fnName === "wasm.globalView") {
+          scanRef.flags |= RF_SCAN_WASM_JSPI_TRIGGER;
+        } else if (fnName === "sym.wellKnown") {
+          const arg = node.args[0];
+          if (arg !== undefined && arg.kind === "strLit") {
+            if (arg.value === "asyncIterator") scanRef.flags |= RF_SCAN_ASYNC_ITERATOR;
+            else if (arg.value === "asyncDispose") scanRef.flags |= RF_SCAN_ASYNC_DISPOSE;
+          }
+        }
+        if (readsGlobalConstructor(node, "RegExp") || ASSERT_REGEXP_EXPECTED_FNS.has(fnName)) {
+          scanRef.flags |= RF_SCAN_REGEX_BOXED_DIRECT;
+        }
+        if (fnName === "dyn.reflectGet") {
+          const key = node.args[1];
+          if (key !== undefined) {
+            const name = spelledReadKey(key);
+            if (name === undefined || REGEXP_METHOD_VALUE_NAMES.has(name)) {
+              scanRef.flags |= RF_SCAN_REGEX_READ;
+            }
+          }
+        }
+        if (writeArgs(node)[0] !== undefined) sparseWriteNodes.push(node);
+        if (fnName === "dyn.assignAll" || FN_MEMBER_KEY_LIB_FNS.has(fnName)) {
+          hasShadowCandidate = true;
+        }
+        break;
+      }
+      case "strLit": {
+        const lower = node.value.toLowerCase();
+        if (lower === "ed25519") scanRef.flags |= RF_SCAN_ED25519;
+        if (lower.startsWith("ml-kem")) scanRef.flags |= RF_SCAN_MLKEM;
+        if (TERMINAL_COLOR_METHODS.has(node.value)) scanRef.flags |= RF_SCAN_TERM_NAMED;
+        if (WEBCRYPTO_ASYMMETRIC_NAMES.has(lower)) scanRef.flags |= RF_SCAN_WEBCRYPTO_NAMED;
+        if (node.value === "pipe" || node.value === "unpipe") setFeatureBit(words, "streamPipeEvents");
+        break;
+      }
+      case "dynKeyGet": {
+        scanRef.flags |= RF_SCAN_HAS_DYN_KEY_GET;
+        const key = node.key;
+        if (key.kind !== "strLit") {
+          scanRef.flags |= RF_SCAN_BUF_COMPUTED | RF_SCAN_BLOB_COMPUTED;
+          setFeatureBit(words, "dynSignalKey");
+        } else {
+          const kv = key.value;
+          if (BUFFER_PROTOTYPE_METHOD_NAMES.has(kv)) scanRef.flags |= RF_SCAN_BUF_COMPUTED;
+          if (kv === "blob") scanRef.flags |= RF_SCAN_BLOB_COMPUTED;
+          if (kv === "signal") setFeatureBit(words, "dynSignalKey");
+          if (kv === "WebAssembly") scanRef.flags |= RF_SCAN_WASM_JSPI_TRIGGER;
+          if (INHERITED_MEMBER_NAMES.has(kv) || ARRAY_PROTOTYPE_MEMBER_NAMES.has(kv)) {
+            setFeatureBit(words, "dynInvoke");
+          }
+          if (WASM_JSPI_MEMBER_NAMES.has(kv)) setFeatureBit(words, "wasmJspi");
+        }
+        const rk = spelledReadKey(key);
+        if (rk === undefined || REGEXP_METHOD_VALUE_NAMES.has(rk)) {
+          scanRef.flags |= RF_SCAN_REGEX_READ;
+        }
+        if (rk !== undefined && FN_INHERITED_VALUE_NAMES.has(rk)) {
+          scanRef.flags |= RF_SCAN_SHADOWS_FN_MEMBER;
+        }
+        if (isProtoKeyLiteral(key)) setFeatureBit(words, "protoAccessor");
+        break;
+      }
+      case "dynInvoke": {
+        setFeatureBit(words, "dynInvoke");
+        const m = node.method;
+        if (TERMINAL_COLOR_METHODS.has(m)) scanRef.flags |= RF_SCAN_TERM_NAMED;
+        if (DYN_BUFFER_METHODS.has(m)) setFeatureBit(words, "dynBuffer");
+        if (m === "blob") setFeatureBit(words, "webBodies");
+        if (m === "pipe" || m === "unpipe" || node.calleeNameValue !== undefined) {
+          setFeatureBit(words, "streamPipeEvents");
+        }
+        if (WASM_JSPI_MEMBER_NAMES.has(m)) setFeatureBit(words, "wasmJspi");
+        if (m === "toCryptoKey") setFeatureBit(words, "webcrypto");
+        break;
+      }
+      case "dynHasKey":
+        if (TERMINAL_COLOR_METHODS.has(node.key)) scanRef.flags |= RF_SCAN_TERM_NAMED;
+        break;
+      case "dynCall":
+        if (
+          node.callee.kind === "dynKeyGet" &&
+          node.callee.key.kind === "strLit" &&
+          node.callee.key.value === "blob"
+        ) {
+          setFeatureBit(words, "webBodies");
+        }
+        break;
+      case "dynObjLit":
+        if ((node.fields ?? []).some((f) => isProtoKeyLiteral(f.key))) {
+          setFeatureBit(words, "protoAccessor");
+        }
+        break;
+      case "dynFrom":
+        collectCompositeTypeRefs(node.value.type, dynFromRefs, false, true, words, scanRef);
+        break;
+      case "dynCheck":
+        if (node.shared === true) {
+          setFeatureBit(words, "declAdopt");
+          collectCompositeTypeRefs(node.type, dynFromRefs, false, true, words, scanRef);
+        }
+        collectCompositeTypeRefs(node.type, dynCheckRefs, false, false, words, scanRef);
+        if (node.partialView === true && node.type.kind === "record") {
+          partialViewRecords.add(node.type.shapeId);
+        }
+        break;
+      case "arrIntrinsic":
+        if (COPYING_ARR_METHODS.has(node.method)) setFeatureBit(words, "copying");
+        if (
+          node.method === "join" &&
+          node.receiver.type.kind === "array" &&
+          node.receiver.type.elem.kind === "string"
+        ) {
+          setFeatureBit(words, "arrJoinStr");
+        }
+        break;
+      case "bytesIntrinsic":
+        if (COPYING_BYTES_METHODS.has(node.method)) setFeatureBit(words, "copying");
+        break;
+      case "strIntrinsic":
+        if (CASE_MAPPING_STR_METHODS.has(node.method)) setFeatureBit(words, "regex");
+        break;
+      case "regexLit":
+      case "regexIntrinsic":
+        setFeatureBit(words, "regex");
+        break;
+      case "awaitExpr":
+        if (node.type.kind === "dyn") setFeatureBit(words, "dynAsync");
+        break;
+      case "intrinsic":
+        if (node.name === "promise.allSettled" || node.name === "promise.any") {
+          setFeatureBit(words, "dynAsync");
+        } else if (
+          node.name === "promise.reject" &&
+          node.args[0] !== undefined &&
+          node.args[0].type.kind === "dyn"
+        ) {
+          setFeatureBit(words, "promiseRejectDyn");
+        }
+        break;
+      case "newPromise":
+        if (node.resolves === true) setFeatureBit(words, "dynAsync");
+        if (
+          node.type.kind === "promise" &&
+          node.type.inner.kind === "dyn" &&
+          node.executor.type.kind === "func" &&
+          node.executor.type.params.length === 2 &&
+          node.executor.type.params[1] !== undefined &&
+          node.executor.type.params[1].kind === "func" &&
+          node.executor.type.params[1].params[0] !== undefined &&
+          node.executor.type.params[1].params[0].kind === "dyn"
+        ) {
+          setFeatureBit(words, "promiseRejectDyn");
+        }
+        break;
+      case "promiseWithResolvers":
+        if (node.type.kind === "record") withResolversRecords.add(node.type.shapeId);
+        break;
+      case "call":
+        if (node.callee === FN_OWN_DEFINE_HELPER) hasShadowCandidate = true;
+        if (writeArgs(node)[0] !== undefined) sparseWriteNodes.push(node);
+        break;
+      default:
+        break;
+    }
+  };
+
+  const onStmt = (stmt: IrStmt): void => {
+    if (stmt.kind === "runtimeFence") {
+      if (isDeferredDiagnosticFence(stmt.code, stmt.message, stmt.loc.file)) {
+        scanRef.flags |= RF_SCAN_DEFERRED_FENCE;
+      }
+    } else if (stmt.kind === "varDecl" && stmt.init !== null) {
+      localDefs.set(stmt.localId, stmt.init);
+      const lit = literalOf(stmt.init);
+      if (lit !== undefined) localLiterals.set(stmt.localId, lit);
+      if (stmt.init.kind === "strLit" && WASM_JSPI_MEMBER_NAMES.has(stmt.init.value)) {
+        scanRef.flags |= RF_SCAN_WASM_JSPI_TRIGGER;
+      }
+    } else if (stmt.kind === "assign") {
+      const cnt = (localAssignCounts.get(stmt.localId) ?? 0) + 1;
+      localAssignCounts.set(stmt.localId, cnt);
+      if (cnt === 1) localDefs.set(stmt.localId, stmt.value);
+      else localDefs.delete(stmt.localId);
+      if (stmt.value.kind === "strLit" && WASM_JSPI_MEMBER_NAMES.has(stmt.value.value)) {
+        scanRef.flags |= RF_SCAN_WASM_JSPI_TRIGGER;
+      }
+    }
+  };
+
+  if (nodes === undefined || !nodes.forEachTypedNode(fn, onStmt, (e) => visitOneExpr(e, false))) {
+    everyStmtList(fn.body, {
+      stmt: (s) => {
+        onStmt(s);
+        return true;
+      },
+      expr: (e) => {
+        visitOneExpr(e, false);
+        return true;
+      },
+    });
+  }
+
+  if (hasShadowCandidate && (scanRef.flags & RF_SCAN_SHADOWS_FN_MEMBER) === 0) {
+    if (functionShadowsMember(fn, nodes)) scanRef.flags |= RF_SCAN_SHADOWS_FN_MEMBER;
+  }
+
+  if (sparseWriteNodes.length > 0) {
+    // Evaluate sparse index writes locally; flag `RF_SCAN_SPARSE_NEEDS_GLOBAL`
+    // only if a receiver/key/value depends on a non-local binding (e.g. module global).
+    const fnLocalIds = new Set<string>();
+    for (let i = 0; i < fn.locals.length; i++) fnLocalIds.add(fn.locals[i]!.id);
+    for (let i = 0; i < fn.params.length; i++) fnLocalIds.add(fn.params[i]!.localId);
+    const resolveLocal = (e: IrExpr): { lit: LiteralNode | undefined; external: boolean } => {
+      if (e.kind !== "varRef") return { lit: literalOf(e), external: false };
+      if (!fnLocalIds.has(e.localId)) return { lit: undefined, external: true };
+      return { lit: localLiterals.get(e.localId), external: false };
+    };
+    const isNativeViewLocal = (start: IrExpr): { isView: boolean; external: boolean } => {
+      let expr = start;
+      for (let hop = 0; hop < 4; hop++) {
+        if (expr.kind === "dynFrom") {
+          if (expr.value.type.kind === "array") return { isView: true, external: false };
+          expr = expr.value;
+          continue;
+        }
+        if (expr.kind !== "varRef") return { isView: false, external: false };
+        if (!fnLocalIds.has(expr.localId)) return { isView: false, external: true };
+        if ((localAssignCounts.get(expr.localId) ?? 0) > 1) return { isView: false, external: false };
+        const next = localDefs.get(expr.localId);
+        if (next === undefined) return { isView: false, external: false };
+        expr = next;
+      }
+      return { isView: false, external: false };
+    };
+    for (let i = 0; i < sparseWriteNodes.length; i++) {
+      const [receiver, rawKey, rawValue] = writeArgs(sparseWriteNodes[i]!);
+      if (receiver === undefined || rawKey === undefined || rawValue === undefined) continue;
+      const view = isNativeViewLocal(receiver);
+      if (view.isView) continue;
+      const kRes = resolveLocal(rawKey);
+      const index = kRes.lit === undefined ? undefined : literalIndex(kRes.lit);
+      if (index !== undefined && index > SPARSE_INDEX_LIMIT) {
+        if (view.external) scanRef.flags |= RF_SCAN_SPARSE_NEEDS_GLOBAL;
+        else scanRef.flags |= RF_SCAN_SPARSE_SELF;
+        continue;
+      }
+      if (kRes.lit?.kind === "strLit" && kRes.lit.value === "length") {
+        const vRes = resolveLocal(rawValue);
+        const len = vRes.lit === undefined ? undefined : literalIndex(vRes.lit);
+        if (len !== undefined && len > SPARSE_INDEX_LIMIT) {
+          if (view.external) scanRef.flags |= RF_SCAN_SPARSE_NEEDS_GLOBAL;
+          else scanRef.flags |= RF_SCAN_SPARSE_SELF;
+        } else if (vRes.external) {
+          scanRef.flags |= RF_SCAN_SPARSE_NEEDS_GLOBAL;
+        }
+      } else if (kRes.external) {
+        scanRef.flags |= RF_SCAN_SPARSE_NEEDS_GLOBAL;
+      }
+    }
+  }
+
+  return {
+    directWords: words,
+    scanFlags: scanRef.flags,
+    dynFromRefs: setToSortedArrayRf(dynFromRefs),
+    dynCheckRefs: setToSortedArrayRf(dynCheckRefs),
+    partialViewRecords: setToSortedArrayRf(partialViewRecords),
+    withResolversRecords: setToSortedArrayRf(withResolversRecords),
+    collectionUnionIds: setToSortedArrayRf(collectionUnionIds),
+  };
+}
+
+/** Looks up or computes `CachedRuntimeFeaturesFactLike` for `fn` via `cache`. */
+export function getFunctionRuntimeFeaturesFact(
+  fn: IrFunction,
+  nodes: IrNodeIndex | undefined,
+  cache: RuntimeFeaturesLocalFactsCache,
+): CachedRuntimeFeaturesFactLike {
+  const digest = functionDigestCached(fn);
+  const hit = cache.getRuntimeFeatures(digest);
+  if (hit !== null) return hit;
+  const fresh = computeFunctionRuntimeFeaturesFact(fn, nodes);
+  cache.setRuntimeFeatures(digest, fresh);
+  return fresh;
+}
+
+function refMatchesCarriers(ref: string, carriers: TypeCarriers): boolean {
+  const s = ref.startsWith("a:") ? ref.slice(2) : ref;
+  const tag = s.charCodeAt(0);
+  if (tag === 114 /* 'r' */) return carriers.records.has(s.slice(2));
+  if (tag === 117 /* 'u' */) return carriers.unions.has(s.slice(2));
+  return carriers.anyClass;
+}
+
+function scanRuntimeFeaturesWithLocalFacts(
+  mod: IrModule,
+  nodes: IrNodeIndex | undefined,
+  localFactsCache: RuntimeFeaturesLocalFactsCache,
+): RuntimeFeatures {
+  const features = noRuntimeFeatures();
+  const aggWords: number[] = new Array<number>(FEATURE_WORD_COUNT);
+  for (let i = 0; i < FEATURE_WORD_COUNT; i++) aggWords[i] = 0;
+  let aggScan = 0;
+  const allDynFromRefs = new Set<string>();
+  const allDynCheckRefs = new Set<string>();
+  const allPartialViewRecords = new Set<string>();
+  const allWithResolversRecords = new Set<string>();
+
+  const fns = mod.functions;
+  let anyAsyncDynRet = false;
+  let anyGenBind = false;
+  let anyDynamicTier = false;
+  let anyJsvalSig = false;
+
+  for (let i = 0; i < fns.length; i++) {
+    const fn = fns[i]!;
+    if (fn.async === true && fn.generator === undefined && fn.returnType.kind === "dyn") {
+      anyAsyncDynRet = true;
+    }
+    if (fn.generator?.bindAtCall === true) anyGenBind = true;
+    if (fn.tier === "dynamic") anyDynamicTier = true;
+    if (!anyJsvalSig) {
+      if (fn.returnType.kind === "jsval") {
+        anyJsvalSig = true;
+      } else {
+        for (let p = 0; p < fn.params.length; p++) {
+          if (fn.params[p]!.type.kind === "jsval") {
+            anyJsvalSig = true;
+            break;
+          }
+        }
+      }
+    }
+    const fact = getFunctionRuntimeFeaturesFact(fn, nodes, localFactsCache);
+    const dw = fact.directWords;
+    const nw = Math.min(dw.length, FEATURE_WORD_COUNT);
+    for (let w = 0; w < nw; w++) aggWords[w] = (aggWords[w]! | dw[w]!) >>> 0;
+    aggScan |= fact.scanFlags;
+    for (let j = 0; j < fact.dynFromRefs.length; j++) allDynFromRefs.add(fact.dynFromRefs[j]!);
+    for (let j = 0; j < fact.dynCheckRefs.length; j++) allDynCheckRefs.add(fact.dynCheckRefs[j]!);
+    for (let j = 0; j < fact.partialViewRecords.length; j++) {
+      allPartialViewRecords.add(fact.partialViewRecords[j]!);
+    }
+    for (let j = 0; j < fact.withResolversRecords.length; j++) {
+      allWithResolversRecords.add(fact.withResolversRecords[j]!);
+    }
+  }
+
+  // Visit module-level types (classes, globals, records, unions) directly — zero AST walk!
+  const seenModTypes = new Set<IrType>();
+  const visitModType = (root: IrType): void => {
+    const walk = (t: IrType): boolean => {
+      if (seenModTypes.has(t)) return true;
+      seenModTypes.add(t);
+      const byType = FEATURES_BY_TYPE.get(t.kind);
+      if (byType !== undefined) {
+        for (let i = 0; i < byType.length; i++) setFeatureBit(aggWords, byType[i]!);
+      }
+      return everyTypeChild(t, walk);
+    };
+    walk(root);
+  };
+  for (const cls of mod.classes ?? []) {
+    for (const cap of cls.localCaptures ?? []) visitModType(cap.type);
+    for (const f of cls.fields) visitModType(f.type);
+    if (cls.arrayElem !== undefined) visitModType(cls.arrayElem);
+  }
+  for (const g of mod.globals ?? []) visitModType(g.type);
+  for (const rec of mod.records ?? []) {
+    for (const f of rec.fields) visitModType(f.type);
+    if (rec.indexValue !== undefined) visitModType(rec.indexValue);
+  }
+  for (const u of mod.unions ?? []) {
+    for (const arm of u.arms) visitModType(arm);
+  }
+
+  // Unpack direct bits into `features`.
+  for (let w = 0; w < FEATURE_WORD_COUNT; w++) {
+    let word = aggWords[w]!;
+    if (word === 0) continue;
+    const base = w << 5;
+    for (let bit = 0; bit < 32 && base + bit < RUNTIME_FEATURE_NAMES.length; bit++) {
+      if ((word & (1 << bit)) !== 0) features[RUNTIME_FEATURE_NAMES[base + bit]!] = true;
+    }
+  }
+
+  // Module-level O(1) / O(classes + records) initial flags.
+  if (
+    mod.workers === true ||
+    anyAsyncDynRet ||
+    (aggScan & (RF_SCAN_ASYNC_ITERATOR | RF_SCAN_ASYNC_DISPOSE)) !== 0
+  ) {
+    features.dynAsync = true;
+  }
+  if (mod.lib === undefined && (aggScan & RF_SCAN_DEFERRED_FENCE) !== 0) {
+    features.deferredFence = true;
+  }
+  if (mod.workers === true) features.dynInvoke = true;
+  if (mod.declBoundary === true) features.declAdopt = true;
+  if ((mod.declOrigins?.length ?? 0) > 0) features.typeOrigins = true;
+  if (anyGenBind) features.genBind = true;
+  if (mod.workers === true || (mod.classes ?? []).some((c) => c.name === RUNTIME_EMITTER_CLASS)) {
+    features.emitter = true;
+  }
+  if (
+    (mod.classes ?? []).some(
+      (c) => c.name === RUNTIME_EVENT_TARGET_CLASS || c.name === RUNTIME_EVENT_CLASS,
+    )
+  ) {
+    features.eventTarget = true;
+  }
+  if ((mod.classes ?? []).some((c) => RUNTIME_STREAM_CLASSES.has(c.name))) {
+    features.stream = true;
+  }
+  if (
+    (mod.records ?? []).some(isDirentShape) ||
+    (mod.classes ?? []).some((c) => (c.symbolFields?.length ?? 0) > 0)
+  ) {
+    features.symbol = true;
+  }
+  if ((aggScan & RF_SCAN_SHADOWS_FN_MEMBER) !== 0) features.fnMemberProps = true;
+  if ((aggScan & RF_SCAN_SPARSE_SELF) !== 0) {
+    features.sparseArrays = true;
+  } else if ((aggScan & RF_SCAN_SPARSE_NEEDS_GLOBAL) !== 0) {
+    features.sparseArrays = moduleWritesSparseIndex(mod, nodes);
+  }
+
+  // Reduce RuleScans from aggregated per-fn scanFlags.
+  if ((aggScan & RF_SCAN_ED25519) !== 0) features.ed25519 = true;
+  if ((aggScan & RF_SCAN_MLKEM) !== 0) features.mlkem = true;
+  if ((aggScan & RF_SCAN_TERM_STREAM) !== 0 && (aggScan & RF_SCAN_TERM_NAMED) !== 0) {
+    features.ttyColors = true;
+  }
+  if ((aggScan & RF_SCAN_WEBCRYPTO) !== 0 && (aggScan & RF_SCAN_WEBCRYPTO_NAMED) !== 0) {
+    features.pki = true;
+  }
+  if ((aggScan & RF_SCAN_BLOB_COMPUTED) !== 0 && (aggScan & RF_SCAN_BLOB_FETCH) !== 0) {
+    features.webBodies = true;
+  }
+  if (
+    !features.wasmJspi &&
+    (aggScan & RF_SCAN_WASM_JSPI_TRIGGER) !== 0 &&
+    (aggScan & RF_SCAN_HAS_DYN_KEY_GET) !== 0
+  ) {
+    const jspiScan = wasmJspiComputedKeyScan(mod, nodes);
+    const dkScan = nodes?.scan(DYN_KEY_GET_KINDS);
+    for (let i = 0; i < fns.length && !jspiScan.result(); i++) {
+      eachNodeOfKinds(fns[i]!, dkScan, (node) => {
+        jspiScan.expr(node as IrExpr);
+        return !jspiScan.result();
+      });
+    }
+    if (jspiScan.result()) features.wasmJspi = true;
+  }
+
+  // Evaluate table-dependent predicates on the deduplicated composite refs.
+  let tables: TypeTables | undefined;
+  const typeTables = (): TypeTables =>
+    (tables ??= {
+      records: new Map((mod.records ?? []).map((r) => [r.id, r])),
+      unions: new Map((mod.unions ?? []).map((u) => [u.id, u])),
+      classes: new Map((mod.classes ?? []).map((c) => [c.name, c])),
+    });
+
+  if (allPartialViewRecords.size > 0 && !features.recordViewFrozen) {
+    const recs = typeTables().records;
+    for (const id of allPartialViewRecords) {
+      if (recs.get(id)?.freezable === true) {
+        features.recordViewFrozen = true;
+        break;
+      }
+    }
+  }
+  if (allWithResolversRecords.size > 0 && (!features.dynAsync || !features.promiseRejectDyn)) {
+    const recs = typeTables().records;
+    for (const id of allWithResolversRecords) {
+      const shape = recs.get(id);
+      const promT = shape?.fields.find((f) => f.name === "promise")?.type;
+      if (promT?.kind === "promise" && promT.inner.kind === "dyn") {
+        features.dynAsync = true;
+        const rejectT = shape?.fields.find((f) => f.name === "reject")?.type;
+        if (rejectT?.kind === "func" && rejectT.params[0]?.kind === "dyn") {
+          features.promiseRejectDyn = true;
+        }
+      }
+    }
+  }
+
+  let bufBoxed = (aggScan & RF_SCAN_BUF_BOXED_DIRECT) !== 0;
+  let regexBoxed = (aggScan & RF_SCAN_REGEX_BOXED_DIRECT) !== 0;
+  const needBufCheck =
+    !bufBoxed &&
+    (aggScan & RF_SCAN_BUF_COMPUTED) !== 0 &&
+    (aggScan & RF_SCAN_BUF_MAKER) !== 0 &&
+    (!features.dynInvoke || !features.dynBuffer || !features.dynBufferMembers);
+  const needRegexCheck =
+    !regexBoxed && !features.builtinMethodValue && (aggScan & RF_SCAN_REGEX_READ) !== 0;
+
+  if (allDynFromRefs.size > 0) {
+    const tt = typeTables();
+    if (!features.childErrorEvent) {
+      tt.childCarriers ??= leafCarriers(tt, childLeaf);
+      for (const ref of allDynFromRefs) {
+        if (refMatchesCarriers(ref, tt.childCarriers)) {
+          features.childErrorEvent = true;
+          break;
+        }
+      }
+    }
+    if (!features.dgramDyn) {
+      tt.dgramCarriers ??= leafCarriers(tt, dgramLeaf);
+      for (const ref of allDynFromRefs) {
+        if (refMatchesCarriers(ref, tt.dgramCarriers)) {
+          features.dgramDyn = true;
+          break;
+        }
+      }
+    }
+    if (!features.textCodecDyn) {
+      tt.textCodecCarriers ??= leafCarriers(tt, textCodecLeaf);
+      for (const ref of allDynFromRefs) {
+        if (refMatchesCarriers(ref, tt.textCodecCarriers)) {
+          features.textCodecDyn = true;
+          break;
+        }
+      }
+    }
+    if (!features.legacyTextDecoder) {
+      tt.textDecoderCarriers ??= leafCarriers(tt, textDecoderLeaf);
+      for (const ref of allDynFromRefs) {
+        if (refMatchesCarriers(ref, tt.textDecoderCarriers)) {
+          features.legacyTextDecoder = true;
+          break;
+        }
+      }
+    }
+    if (!features.dynAsync) {
+      for (const ref of allDynFromRefs) {
+        if (ref.startsWith("a:")) continue;
+        const tag = ref.charCodeAt(0);
+        const id = ref.slice(2);
+        const ty: IrType =
+          tag === 114
+            ? { kind: "record", shapeId: id }
+            : tag === 117
+              ? { kind: "union", unionId: id }
+              : { kind: "object", className: id };
+        if (boxesPromise(ty, tt, new Set())) {
+          features.dynAsync = true;
+          break;
+        }
+      }
+    }
+    if (needBufCheck) {
+      tt.u8BytesCarriers ??= leafCarriers(tt, u8BytesLeaf);
+      for (const ref of allDynFromRefs) {
+        if (refMatchesCarriers(ref, tt.u8BytesCarriers)) {
+          bufBoxed = true;
+          break;
+        }
+      }
+    }
+    if (needRegexCheck) {
+      tt.regexCarriers ??= leafCarriers(tt, regexLeaf);
+      for (const ref of allDynFromRefs) {
+        if (refMatchesCarriers(ref, tt.regexCarriers)) {
+          regexBoxed = true;
+          break;
+        }
+      }
+    }
+  }
+
+  if (allDynCheckRefs.size > 0) {
+    const tt = typeTables();
+    if (!features.dgramDyn) {
+      tt.dgramCarriers ??= leafCarriers(tt, dgramLeaf);
+      for (const ref of allDynCheckRefs) {
+        if (refMatchesCarriers(ref, tt.dgramCarriers)) {
+          features.dgramDyn = true;
+          break;
+        }
+      }
+    }
+    if (!features.textCodecDyn) {
+      tt.textCodecCarriers ??= leafCarriers(tt, textCodecLeaf);
+      for (const ref of allDynCheckRefs) {
+        if (refMatchesCarriers(ref, tt.textCodecCarriers)) {
+          features.textCodecDyn = true;
+          break;
+        }
+      }
+    }
+    if (!features.legacyTextDecoder) {
+      tt.textDecoderCarriers ??= leafCarriers(tt, textDecoderLeaf);
+      for (const ref of allDynCheckRefs) {
+        if (refMatchesCarriers(ref, tt.textDecoderCarriers)) {
+          features.legacyTextDecoder = true;
+          break;
+        }
+      }
+    }
+  }
+
+  if ((aggScan & RF_SCAN_BUF_COMPUTED) !== 0 && (aggScan & RF_SCAN_BUF_MAKER) !== 0 && bufBoxed) {
+    features.dynInvoke = true;
+    features.dynBuffer = true;
+    features.dynBufferMembers = true;
+  }
+  if ((aggScan & RF_SCAN_REGEX_READ) !== 0 && regexBoxed) {
+    features.builtinMethodValue = true;
+  }
+
+  if (features.builtinMethodValue) features.dynInvoke = true;
+  if (!features.dynTier && anyDynamicTier) {
+    const sites = new JsIcSites(mod);
+    features.dynTier = fns.some((fn) => fn.tier === "dynamic" && hasJsIcSite(fn, sites));
+  }
+  if (!features.dynTier && anyJsvalSig) features.dynTier = true;
+  return features;
+}
+
 function scanRuntimeFeatures(
   mod: IrModule,
   stopAt?: RuntimeFeatureName,
@@ -3871,8 +4869,31 @@ function scanRuntimeFeatures(
   const scans: { name: RuntimeFeatureName; scan: RuleScan }[] = [];
   for (const name of RUNTIME_FEATURE_NAMES) {
     const { initial, scan } = ruleOf(name);
-    if (initial && initial(mod)) features[name] = true;
-    if (scan) scans.push({ name, scan: scan(mod) });
+    if (name === "deferredFence") {
+      if (moduleHasDeferredFence(mod, nodes)) features[name] = true;
+    } else if (name === "sparseArrays") {
+      if (moduleWritesSparseIndex(mod, nodes)) features[name] = true;
+    } else if (name === "fnMemberProps") {
+      if (moduleShadowsFunctionMember(mod, nodes)) features[name] = true;
+    } else if (name === "dynAsync") {
+      if (
+        mod.workers === true ||
+        readsWellKnownSymbol(mod, "asyncIterator", nodes) ||
+        readsWellKnownSymbol(mod, "asyncDispose", nodes) ||
+        mod.functions.some(
+          (fn) => fn.async === true && fn.generator === undefined && fn.returnType.kind === "dyn",
+        )
+      )
+        features[name] = true;
+    } else if (initial && initial(mod)) {
+      features[name] = true;
+    }
+    if (scan) {
+      scans.push({
+        name,
+        scan: name === "wasmJspi" ? wasmJspiComputedKeyScan(mod, nodes) : scan(mod),
+      });
+    }
   }
   const keepGoing = (): boolean => stopAt === undefined || !features[stopAt];
   let tables: TypeTables | undefined;
@@ -3892,8 +4913,13 @@ function scanRuntimeFeatures(
       for (const name of FEATURE_LIBCALL_TESTS)
         if (!features[name] && ruleOf(name).libCall!(node)) features[name] = true;
     } else {
-      for (const name of FEATURE_EXPR_TESTS)
-        if (!features[name] && ruleOf(name).expr!(node, typeTables)) features[name] = true;
+      const kindTests = FEATURE_EXPR_TESTS_BY_KIND.get(node.kind);
+      if (kindTests !== undefined) {
+        for (let i = 0; i < kindTests.length; i++) {
+          const name = kindTests[i]!;
+          if (!features[name] && ruleOf(name).expr!(node, typeTables)) features[name] = true;
+        }
+      }
     }
     return keepGoing();
   };
@@ -3911,15 +4937,29 @@ function scanRuntimeFeatures(
   };
   // Each condition is a fact about one expression or one type (the rule
   // scans combine such facts in no particular order), so the index's
-  // expressions and distinct types answer as the walk does. An early stop
-  // (stopAt) keeps the walk.
+  // kind-indexed expressions and distinct types answer as the walk does. An
+  // early stop (stopAt) keeps the walk.
   if (nodes !== undefined && stopAt === undefined) {
-    const expressions = nodes.expressions();
+    const neededScan = nodes.scan(NEEDED_EXPR_KINDS);
     for (const fn of mod.functions)
-      eachNodeOfKinds(fn, expressions, (node) => {
+      eachNodeOfKinds(fn, neededScan, (node) => {
         expr(node as IrExpr);
       });
-    for (const t of nodes.types) type(t);
+    let sawProcStreamType = false;
+    for (const t of nodes.types) {
+      if (t.kind === "procStream") sawProcStreamType = true;
+      type(t);
+    }
+    if (sawProcStreamType) {
+      // `terminalColorMethodScan` checks `node.type.kind === "procStream"` on any expr.
+      const synthProc: IrExpr = {
+        kind: "unitLit",
+        unit: "undefined",
+        type: { kind: "procStream" },
+        loc: { file: mod.sourceFile, start: 0, end: 0 },
+      };
+      for (let i = 0; i < scans.length; i++) scans[i]!.scan.expr(synthProc);
+    }
   } else if (keepGoing()) everyModuleNode(mod, { expr, stmt: keepGoing, type });
   for (const { name, scan } of scans) if (scan.result()) features[name] = true;
   // The interned method values are dispatched through scr_dyn_invoke.c (the

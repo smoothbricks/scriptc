@@ -1729,7 +1729,6 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
     if (prepared !== null && rounds.functions !== null && prepared.mod !== emitted) {
       const functions = rounds.functions;
       prepared =
-        emitted !== passed &&
         emitted.functions.length === functions.length &&
         emitted.functions.every((fn, i) => fn === functions[i])
           ? revisedAnalysis(prepared, emitted, localFactsCache)
@@ -3054,7 +3053,11 @@ export class LlEmitter {
   /** The module's runtime features (moduleRuntimeFeatures), found with one
    * walk of the module the first time any of them is read. */
   get runtimeFeatures(): RuntimeFeatures {
-    return (this.runtimeFeaturesValue ??= moduleRuntimeFeatures(this.mod, this.nodeIndex));
+    return (this.runtimeFeaturesValue ??= moduleRuntimeFeatures(
+      this.mod,
+      this.nodeIndex,
+      this.localFactsCache,
+    ));
   }
   /** Whether timer and tick scheduling goes through the *_als entry
    * points (RuntimeFeatures asyncContext). */
@@ -4045,7 +4048,8 @@ export class LlEmitter {
     // limits with a store per statement.
     this.sanitizeAttributes = options.sanitizeAttributes === true;
     this.positionedFrames = options.debugSources !== undefined && !this.sanitizeAttributes;
-    this.stackTraces = this.positionedFrames || observesStacks(mod, this.nodeIndex);
+    this.stackTraces =
+      this.positionedFrames || observesStacks(mod, this.nodeIndex, localFactsCache);
     // A release build whose program observes stacks records the position of
     // each call and throw site in the frame, instead of the per-statement
     // text a dev build stores. A sanitized build keeps the release frames:
@@ -4081,6 +4085,7 @@ export class LlEmitter {
       this.nodeIndex,
       options.pointerBits !== 32,
       options.boxedUnions,
+      localFactsCache,
     );
     this.heapCensus = heapCensusOf(mod, this.nullableUnions);
     for (const decl of this.heapCensus?.declarations() ?? []) this.declare(decl);
@@ -4147,6 +4152,7 @@ export class LlEmitter {
       dynamicStores,
       this.nodeIndex,
       int32Analysis?.exposed,
+      localFactsCache,
     );
     this.sizeType = options.pointerBits === 32 ? "i32" : "i64";
     this.ffiExtendNarrowIntegers =

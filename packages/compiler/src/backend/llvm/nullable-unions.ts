@@ -6,8 +6,12 @@ import {
   type IrType,
   type IrUnionDef,
 } from "../../ir/ir.js";
-import { everyModuleNode } from "../../ir/traverse.js";
+import { everyModuleNode, everyTypeChild } from "../../ir/traverse.js";
 import type { IrNodeIndex } from "../../ir/node-index.js";
+import {
+  getFunctionRuntimeFeaturesFact,
+  type RuntimeFeaturesLocalFactsCache,
+} from "../../ir/runtime-features.js";
 
 /** A union of exactly one reference arm and one or two unit arms
  * (`C | undefined`, `C | null`, `C | null | undefined`) whose VALUES are
@@ -217,6 +221,7 @@ export class NullableUnions {
     nodes?: IrNodeIndex,
     classIds = true,
     kept: ReadonlySet<string> = new Set(),
+    localFactsCache?: RuntimeFeaturesLocalFactsCache,
   ) {
     if (mod === null) {
       this.usesUnitKeys = false;
@@ -226,7 +231,7 @@ export class NullableUnions {
     for (const cls of mod.classes ?? []) if (!cls.runtime) emitted.add(cls.name);
     const records = new Set<string>();
     for (const shape of mod.records ?? []) records.add(shape.id);
-    const { boxed, stringKeys } = boxedUnionIds(mod, nodes);
+    const { boxed, stringKeys } = boxedUnionIds(mod, nodes, localFactsCache);
     for (const id of kept) boxed.add(id);
     this.usesUnitKeys = [...stringKeys].some((id) => !boxed.has(id));
     // Shape unions stay out of library builds (their host ABI marshals
@@ -593,6 +598,7 @@ function classUnion(def: IrUnionDef, classes: ClassForest): ClassUnion | null {
 function boxedUnionIds(
   mod: IrModule,
   nodes?: IrNodeIndex,
+  localFactsCache?: RuntimeFeaturesLocalFactsCache,
 ): { boxed: Set<string>; stringKeys: Set<string> } {
   const boxed = new Set<string>();
   const stringKeys = new Set<string>();
@@ -604,11 +610,66 @@ function boxedUnionIds(
     if (mod.lib === undefined ? identityKeyUnion(def) : recordsOnly(def)) identityKeys.add(def.id);
     else if (mod.lib === undefined && stringKeyUnion(def)) stringKeyUnions.add(def.id);
   }
-  const mark = (t: IrType): void => {
-    if (t.kind !== "union" || identityKeys.has(t.unionId)) return;
-    if (stringKeyUnions.has(t.unionId)) stringKeys.add(t.unionId);
-    else boxed.add(t.unionId);
+  const markUnionId = (unionId: string): void => {
+    if (identityKeys.has(unionId)) return;
+    if (stringKeyUnions.has(unionId)) stringKeys.add(unionId);
+    else boxed.add(unionId);
   };
+  const mark = (t: IrType): void => {
+    if (t.kind !== "union") return;
+    markUnionId(t.unionId);
+  };
+  if (localFactsCache !== undefined) {
+    for (let i = 0; i < mod.functions.length; i++) {
+      const fact = getFunctionRuntimeFeaturesFact(mod.functions[i]!, nodes, localFactsCache);
+      for (let j = 0; j < fact.collectionUnionIds.length; j++) {
+        markUnionId(fact.collectionUnionIds[j]!);
+      }
+    }
+    const seenTypes = new Set<IrType>();
+    const visitModType = (root: IrType): void => {
+      const walk = (t: IrType): boolean => {
+        if (seenTypes.has(t)) return true;
+        seenTypes.add(t);
+        if (t.kind === "map") mark(t.key);
+        else if (t.kind === "set") mark(t.elem);
+        return everyTypeChild(t, walk);
+      };
+      walk(root);
+    };
+    for (const cls of mod.classes ?? []) {
+      for (const cap of cls.localCaptures ?? []) visitModType(cap.type);
+      for (const f of cls.fields) visitModType(f.type);
+      if (cls.arrayElem !== undefined) visitModType(cls.arrayElem);
+    }
+    for (const g of mod.globals ?? []) visitModType(g.type);
+    for (const rec of mod.records ?? []) {
+      for (const f of rec.fields) visitModType(f.type);
+      if (rec.indexValue !== undefined) visitModType(rec.indexValue);
+    }
+    for (const u of mod.unions ?? []) {
+      for (const arm of u.arms) visitModType(arm);
+    }
+    if (localFactsCache.verify) {
+      const fresh = boxedUnionIds(mod, nodes);
+      if (fresh.boxed.size !== boxed.size || fresh.stringKeys.size !== stringKeys.size) {
+        throw new Error(
+          `emit-local-facts boxedUnionIds verify mismatch: cached=(${boxed.size},${stringKeys.size}) fresh=(${fresh.boxed.size},${fresh.stringKeys.size})`,
+        );
+      }
+      for (const id of fresh.boxed) {
+        if (!boxed.has(id)) {
+          throw new Error(`emit-local-facts boxedUnionIds verify missing boxed union ${id}`);
+        }
+      }
+      for (const id of fresh.stringKeys) {
+        if (!stringKeys.has(id)) {
+          throw new Error(`emit-local-facts boxedUnionIds verify missing stringKey union ${id}`);
+        }
+      }
+    }
+    return { boxed, stringKeys };
+  }
   if (nodes !== undefined) {
     for (const t of nodes.types) {
       if (t.kind === "map") mark(t.key);

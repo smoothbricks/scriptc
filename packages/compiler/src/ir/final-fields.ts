@@ -1,12 +1,24 @@
-import { isRefCounted, type IrClassDef, type IrExpr, type IrModule, type IrStmt } from "./ir.js";
+import { isRefCounted, type IrClassDef, type IrExpr, type IrFunction, type IrModule, type IrStmt } from "./ir.js";
 import {
   dynamicallyExposedClasses,
   dynamicFieldStores,
   type DynamicallyExposedClasses,
   type DynamicFieldStores,
+  type DynamicFieldStoresLocalFactsCache,
 } from "./int32-slots.js";
+import { functionDigestCached } from "./codec.js";
 import { everyExprChild, everyStmtChild } from "./traverse.js";
-import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "./node-index.js";
+import { eachNodeOfKinds, type IrKindScan, type IrNodeIndex, type IrNodeKind } from "./node-index.js";
+
+export interface CachedFinalFieldWritesFactLike {
+  readonly nonSelfWrites: readonly string[];
+  readonly selfWrites: readonly string[];
+}
+
+export interface FinalFieldsLocalFactsCache extends DynamicFieldStoresLocalFactsCache {
+  getFinalFieldWrites(digest: string): CachedFinalFieldWritesFactLike | null;
+  setFinalFieldWrites(digest: string, fact: CachedFinalFieldWritesFactLike): void;
+}
 
 /** Whole-program final reference fields.
  *
@@ -93,6 +105,48 @@ export function constructorClass(fnName: string): string | null {
 /** The nodes that write a class field. */
 const FIELD_WRITE_KINDS: readonly IrNodeKind[] = ["fieldSet", "fieldIncDec"];
 
+const EMPTY_FF_STR_LIST: readonly string[] = [];
+const EMPTY_FF_WRITES: CachedFinalFieldWritesFactLike = {
+  nonSelfWrites: EMPTY_FF_STR_LIST,
+  selfWrites: EMPTY_FF_STR_LIST,
+};
+
+function computeFunctionFinalFieldWrites(
+  fn: IrFunction,
+  scan: IrKindScan | undefined,
+): CachedFinalFieldWritesFactLike {
+  const ctor = constructorClass(fn.name);
+  const self = ctor !== null ? fn.params[0]?.localId : undefined;
+  const selfLocal = self !== undefined ? fn.locals.find((l) => l.id === self) : undefined;
+  const constructing = selfLocal !== undefined && !selfLocal.boxed && !reassigns(fn.body, self!);
+  let nonSelf: Set<string> | null = null;
+  let selfSet: Set<string> | null = null;
+  eachNodeOfKinds(fn, scan, (node) => {
+    if (node.kind === "fieldSet") {
+      const key = `${node.className}\0${node.field}`;
+      if (constructing && isSelf(node.obj, self!)) {
+        if (selfSet === null) selfSet = new Set();
+        selfSet.add(key);
+      } else {
+        if (nonSelf === null) nonSelf = new Set();
+        nonSelf.add(key);
+      }
+    } else if (node.kind === "fieldIncDec") {
+      if (nonSelf === null) nonSelf = new Set();
+      nonSelf.add(`${node.className}\0${node.field}`);
+    }
+  });
+  if (nonSelf === null && selfSet === null) return EMPTY_FF_WRITES;
+  const toSorted = (set: Set<string> | null): readonly string[] => {
+    if (set === null || set.size === 0) return EMPTY_FF_STR_LIST;
+    const arr: string[] = [];
+    for (const s of set) arr.push(s);
+    if (arr.length > 1) arr.sort();
+    return arr;
+  };
+  return { nonSelfWrites: toSorted(nonSelf), selfWrites: toSorted(selfSet) };
+}
+
 /** `scalars` extends the analysis from reference-counted fields to fields of
  * every type, for consumers that read a final field's value once instead of
  * borrowing it (field-values.ts). */
@@ -102,11 +156,12 @@ export function analyzeFinalFields(
   stores?: DynamicFieldStores,
   nodes?: IrNodeIndex,
   precomputedExposed?: DynamicallyExposedClasses,
+  localFactsCache?: FinalFieldsLocalFactsCache,
 ): FinalFields {
   const classes = new Map((mod.classes ?? []).map((c) => [c.name, c]));
   const finals = new FinalFields(classes);
   if (mod.lib) return finals;
-  const dynamic = stores ?? dynamicFieldStores(mod, undefined, undefined, nodes);
+  const dynamic = stores ?? dynamicFieldStores(mod, undefined, undefined, nodes, localFactsCache);
   // A store whose key is not a literal can name every field, but only of an
   // instance that has a live dynamic view: one whose class reaches
   // checked-dynamic code. The fields of every other class stay final.
@@ -152,7 +207,56 @@ export function analyzeFinalFields(
     }
   if (finals.size === 0) return finals;
 
-  const scan = nodes?.scan(FIELD_WRITE_KINDS);
+  let scan: IrKindScan | undefined;
+  if (localFactsCache !== undefined) {
+    for (const fn of mod.functions) {
+      const digest = functionDigestCached(fn);
+      let fact = localFactsCache.getFinalFieldWrites(digest);
+      if (fact === null) {
+        scan ??= nodes?.scan(FIELD_WRITE_KINDS);
+        fact = computeFunctionFinalFieldWrites(fn, scan);
+        localFactsCache.setFinalFieldWrites(digest, fact);
+      }
+      const nonSelf = fact.nonSelfWrites;
+      for (let i = 0; i < nonSelf.length; i++) {
+        const k = nonSelf[i]!;
+        const cut = k.indexOf("\0");
+        const clsName = k.slice(0, cut);
+        const fldName = k.slice(cut + 1);
+        const family = finals.family(clsName, fldName);
+        if (family !== null && finals.isFinal(clsName, fldName)) {
+          finals.drop(family, `written in ${fn.name}`);
+        }
+      }
+      const selfWrites = fact.selfWrites;
+      if (selfWrites.length > 0) {
+        const ctor = constructorClass(fn.name);
+        for (let i = 0; i < selfWrites.length; i++) {
+          const k = selfWrites[i]!;
+          const cut = k.indexOf("\0");
+          const clsName = k.slice(0, cut);
+          const fldName = k.slice(cut + 1);
+          const family = finals.family(clsName, fldName);
+          if (family !== null && finals.isFinal(clsName, fldName)) {
+            if (ctor === null || !inFamily(ctor, family)) {
+              finals.drop(family, `written in ${fn.name}`);
+            }
+          }
+        }
+      }
+    }
+    if (localFactsCache.verify) {
+      const fresh = analyzeFinalFields(mod, scalars, dynamic, nodes, exposed ?? undefined);
+      if (fresh.size !== finals.size) {
+        throw new Error(
+          `emit-local-facts finalFieldWrites verify mismatch: cached=${finals.size} fresh=${fresh.size}`,
+        );
+      }
+    }
+    return finals;
+  }
+
+  scan = nodes?.scan(FIELD_WRITE_KINDS);
   for (const fn of mod.functions) {
     const ctor = constructorClass(fn.name);
     const self = ctor !== null ? fn.params[0]?.localId : undefined;
