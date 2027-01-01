@@ -21172,8 +21172,14 @@ export class Lowerer {
                   readonly consoleOptionsFact: boolean | undefined;
                   readonly thenablesMayBeDefined: boolean | null;
                 } => ({
-                  builtinWritten: [...(this.builtinWrittenMemberKeys ?? [])].sort(),
-                  globalWriteNames: [...(this.globalObjectWrites?.names ?? [])].sort(),
+                  builtinWritten:
+                    this.builtinWrittenMemberKeys !== null
+                      ? [...this.builtinWrittenMemberKeys].sort()
+                      : [],
+                  globalWriteNames:
+                    this.globalObjectWrites !== null
+                      ? [...this.globalObjectWrites.names].sort()
+                      : [],
                   globalWriteComputed: this.globalObjectWrites?.computed ?? false,
                   globalWriteUnknownNames: this.globalObjectWrites?.unknownNames ?? false,
                   readsExitCode: this.readsExitCode,
