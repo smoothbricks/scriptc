@@ -422,7 +422,13 @@ function buildsCryptoHandle(lowerer: Lowerer, files: readonly ts.SourceFile[]): 
     if (calls.length === 0) continue;
     lowerer.checker.prefetchCollectionTypes(calls);
     for (let i = 0; i < calls.length; i++) {
-      if (typeCarriesClass(lowerer, lowerer.typeOf(calls[i]!), CRYPTO_HANDLE_CLASSES, false)) {
+      let type: ts.Type | null;
+      try {
+        type = lowerer.checker.getTypeAtLocation(calls[i]!);
+      } catch {
+        type = null;
+      }
+      if (type !== null && typeCarriesClass(lowerer, type, CRYPTO_HANDLE_CLASSES, false)) {
         return true;
       }
     }

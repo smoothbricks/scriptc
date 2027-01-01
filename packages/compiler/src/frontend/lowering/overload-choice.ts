@@ -102,9 +102,16 @@ function symbolBodyReturnsDynamic(lowerer: Lowerer, symbol: ts.Symbol): boolean 
   }
   const cached = cache.get(symbol);
   if (cached !== undefined) return cached;
+  const decls = symbol.declarations;
+  // Function/method overloads in TypeScript always attach at least one overload
+  // signature declaration beside the body declaration on the same symbol.
+  if (decls === undefined || decls.length < 2) {
+    cache.set(symbol, false);
+    return false;
+  }
   const checker = lowerer.checker;
   let returnsDyn = false;
-  for (const decl of symbol.declarations ?? []) {
+  for (const decl of decls) {
     if (!ts.isFunctionDeclaration(decl) && !ts.isMethodDeclaration(decl)) continue;
     if (!decl.body) continue;
     const signature = checker.getSignatureFromDeclaration(decl);
