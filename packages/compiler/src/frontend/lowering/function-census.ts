@@ -40,6 +40,9 @@ export interface FunctionFacts {
   intrinsics: ReadonlySet<string>;
   /** Direct `call` callees and `closure` target function names in the body. */
   callees: ReadonlySet<string>;
+  /** Module global IDs (`%g.*`) referenced by `varRef`, `incDec`, `assignExpr`,
+   * or `assign` in the body. */
+  globalVarIds: ReadonlySet<string>;
   /** String literals in the body starting with `%` (for function-reference pruning). */
   percentStrLits: ReadonlySet<string>;
   /** Class names referenced by `fieldGet`, `fieldIncDec`, or `fieldSet`. */
@@ -159,14 +162,50 @@ function buildStmtMask(kinds: readonly IrStmt["kind"][]): KindMask {
  * with the same length and the same first and last statements: the finish
  * passes replace the lists they rewrite, and a pass that changes a node
  * inside an unchanged list reports it with `forget` (or `clear`). */
+interface ResidentFunctionFacts {
+  readonly w0: number;
+  readonly w1: number;
+  readonly w2: number;
+  readonly w3: number;
+  readonly extraExprKinds: ReadonlySet<string> | null;
+  readonly extraStmtKinds: ReadonlySet<string> | null;
+  readonly libFns: ReadonlySet<string>;
+  readonly intrinsics: ReadonlySet<string>;
+  readonly callees: ReadonlySet<string>;
+  readonly globalVarIds: ReadonlySet<string>;
+  readonly percentStrLits: ReadonlySet<string>;
+  readonly fieldClasses: ReadonlySet<string>;
+  readonly objectClasses: ReadonlySet<string>;
+  readonly artifactClasses: ReadonlySet<string>;
+  readonly artifactShapes: ReadonlySet<string>;
+  readonly artifactUnions: ReadonlySet<string>;
+  readonly instanceOfTargets: ReadonlySet<string>;
+  readonly valueInstanceOfClasses: ReadonlySet<string>;
+  readonly hasChildProcessType: boolean;
+  readonly hasDynLogical: boolean;
+  readonly hasDynHelperCall: boolean;
+  readonly hasUntypedType: boolean;
+  readonly hasVariadicFuncType: boolean;
+}
+
+const RESIDENT_FUNCTION_FACTS_MAX = 16384;
+const residentFunctionFacts = new Map<string, ResidentFunctionFacts>();
+
 export class FunctionCensus {
   private readonly facts = new Map<IrFunction, FunctionFacts>();
+  private readonly forgotten = new Set<IrFunction>();
+  private forgottenAll = false;
   private readonly exprMaskCache = new Map<readonly IrExpr["kind"][], KindMask>();
   private readonly stmtMaskCache = new Map<readonly IrStmt["kind"][], KindMask>();
   private readonly onForget: ((fn: IrFunction) => void) | undefined;
+  private readonly fnDigestOf: ((fn: IrFunction) => string | null) | undefined;
 
-  constructor(onForget?: (fn: IrFunction) => void) {
+  constructor(
+    onForget?: (fn: IrFunction) => void,
+    fnDigestOf?: (fn: IrFunction) => string | null,
+  ) {
     this.onForget = onForget;
+    this.fnDigestOf = fnDigestOf;
   }
 
   of(fn: IrFunction): FunctionFacts {
@@ -182,8 +221,87 @@ export class FunctionCensus {
         throw new InternalCompilerError(`reused census of ${fn.name} disagrees with a fresh scan`);
       return cached;
     }
+    const digest =
+      !this.forgottenAll && !this.forgotten.has(fn) && this.fnDigestOf !== undefined
+        ? this.fnDigestOf(fn)
+        : null;
+    if (digest !== null) {
+      const res = residentFunctionFacts.get(digest);
+      if (res !== undefined) {
+        const reused: FunctionFacts = {
+          statements: fn.body,
+          length: fn.body.length,
+          first: fn.body[0],
+          last: fn.body[fn.body.length - 1],
+          w0: res.w0,
+          w1: res.w1,
+          w2: res.w2,
+          w3: res.w3,
+          extraExprKinds: res.extraExprKinds,
+          extraStmtKinds: res.extraStmtKinds,
+          libFns: res.libFns,
+          intrinsics: res.intrinsics,
+          callees: res.callees,
+          globalVarIds: res.globalVarIds,
+          percentStrLits: res.percentStrLits,
+          fieldClasses: res.fieldClasses,
+          objectClasses: res.objectClasses,
+          artifactClasses: res.artifactClasses,
+          artifactShapes: res.artifactShapes,
+          artifactUnions: res.artifactUnions,
+          instanceOfTargets: res.instanceOfTargets,
+          valueInstanceOfClasses: res.valueInstanceOfClasses,
+          dynFromValueTypes: null,
+          hasChildProcessType: res.hasChildProcessType,
+          hasDynLogical: res.hasDynLogical,
+          hasDynHelperCall: res.hasDynHelperCall,
+          hasUntypedType: res.hasUntypedType,
+          hasVariadicFuncType: res.hasVariadicFuncType,
+        };
+        if (CHECK_CENSUS && !sameFacts(reused, scanFacts(fn)))
+          throw new InternalCompilerError(
+            `resident census of ${fn.name} disagrees with a fresh scan`,
+          );
+        this.facts.set(fn, reused);
+        return reused;
+      }
+    }
     const facts = scanFacts(fn);
     this.facts.set(fn, facts);
+    if (digest !== null && facts.dynFromValueTypes === null) {
+      if (
+        !residentFunctionFacts.has(digest) &&
+        residentFunctionFacts.size >= RESIDENT_FUNCTION_FACTS_MAX
+      ) {
+        const oldest = residentFunctionFacts.keys().next();
+        if (!oldest.done) residentFunctionFacts.delete(oldest.value);
+      }
+      residentFunctionFacts.set(digest, {
+        w0: facts.w0,
+        w1: facts.w1,
+        w2: facts.w2,
+        w3: facts.w3,
+        extraExprKinds: facts.extraExprKinds,
+        extraStmtKinds: facts.extraStmtKinds,
+        libFns: facts.libFns,
+        intrinsics: facts.intrinsics,
+        callees: facts.callees,
+        globalVarIds: facts.globalVarIds,
+        percentStrLits: facts.percentStrLits,
+        fieldClasses: facts.fieldClasses,
+        objectClasses: facts.objectClasses,
+        artifactClasses: facts.artifactClasses,
+        artifactShapes: facts.artifactShapes,
+        artifactUnions: facts.artifactUnions,
+        instanceOfTargets: facts.instanceOfTargets,
+        valueInstanceOfClasses: facts.valueInstanceOfClasses,
+        hasChildProcessType: facts.hasChildProcessType,
+        hasDynLogical: facts.hasDynLogical,
+        hasDynHelperCall: facts.hasDynHelperCall,
+        hasUntypedType: facts.hasUntypedType,
+        hasVariadicFuncType: facts.hasVariadicFuncType,
+      });
+    }
     return facts;
   }
 
@@ -262,6 +380,35 @@ export class FunctionCensus {
   /** Direct `call` callees and `closure` target function names in the body. */
   calleesOf(fn: IrFunction): ReadonlySet<string> {
     return this.of(fn).callees;
+  }
+
+  /** Module global IDs (`%g.*`) referenced in the body. */
+  globalVarIdsOf(fn: IrFunction): ReadonlySet<string> {
+    return this.of(fn).globalVarIds;
+  }
+
+  /** Whether the body references any `%g.*` global ID in `names`. */
+  hasAnyGlobalVarId(fn: IrFunction, names: ReadonlySet<string>): boolean {
+    const held = this.of(fn).globalVarIds;
+    if (held.size === 0) return false;
+    if (held.size <= names.size) {
+      for (const name of held) if (names.has(name)) return true;
+    } else {
+      for (const name of names) if (held.has(name)) return true;
+    }
+    return false;
+  }
+
+  /** Whether the body references any `%g.*` global ID key of `names`. */
+  hasAnyGlobalVarIdKey<V>(fn: IrFunction, names: ReadonlyMap<string, V>): boolean {
+    const held = this.of(fn).globalVarIds;
+    if (held.size === 0) return false;
+    if (held.size <= names.size) {
+      for (const name of held) if (names.has(name)) return true;
+    } else {
+      for (const name of names.keys()) if (held.has(name)) return true;
+    }
+    return false;
   }
 
   /** String literals in the body starting with `%`. */
@@ -382,12 +529,14 @@ export class FunctionCensus {
    * statement list. */
   forget(fn: IrFunction): void {
     this.facts.delete(fn);
+    this.forgotten.add(fn);
     this.onForget?.(fn);
   }
 
   /** Drops every census, for a pass that rewrites nodes in place. */
   clear(): void {
     this.facts.clear();
+    this.forgottenAll = true;
   }
 }
 
@@ -436,6 +585,7 @@ let sExtraStmtKinds: Set<string> | null = null;
 let sLibFns: Set<string> | null = null;
 let sIntrinsics: Set<string> | null = null;
 let sCallees: Set<string> | null = null;
+let sGlobalVarIds: Set<string> | null = null;
 let sPercentStrLits: Set<string> | null = null;
 let sFieldClasses: Set<string> | null = null;
 let sObjectClasses: Set<string> | null = null;
@@ -608,6 +758,19 @@ function scanExprShared(node: IrExpr): boolean {
       if (sCallees === null) sCallees = new Set();
       sCallees.add(node.fnName);
       break;
+    case "varRef":
+    case "incDec":
+    case "assignExpr":
+      if (
+        node.localId.length > 3 &&
+        node.localId.charCodeAt(0) === 37 /* % */ &&
+        node.localId.charCodeAt(1) === 103 /* g */ &&
+        node.localId.charCodeAt(2) === 46 /* . */
+      ) {
+        if (sGlobalVarIds === null) sGlobalVarIds = new Set();
+        sGlobalVarIds.add(node.localId);
+      }
+      break;
     case "strLit":
       if (node.value.length > 0 && node.value.charCodeAt(0) === 37 /* % */) {
         if (sPercentStrLits === null) sPercentStrLits = new Set();
@@ -728,7 +891,17 @@ function scanStmtShared(node: IrStmt): boolean {
     if (sExtraStmtKinds === null) sExtraStmtKinds = new Set();
     sExtraStmtKinds.add(node.kind);
   }
-  if (node.kind === "fieldSet") {
+  if (node.kind === "assign") {
+    if (
+      node.localId.length > 3 &&
+      node.localId.charCodeAt(0) === 37 /* % */ &&
+      node.localId.charCodeAt(1) === 103 /* g */ &&
+      node.localId.charCodeAt(2) === 46 /* . */
+    ) {
+      if (sGlobalVarIds === null) sGlobalVarIds = new Set();
+      sGlobalVarIds.add(node.localId);
+    }
+  } else if (node.kind === "fieldSet") {
     if (sFieldClasses === null) sFieldClasses = new Set();
     sFieldClasses.add(node.className);
     if (sArtifactClasses === null) sArtifactClasses = new Set();
@@ -766,6 +939,7 @@ function scanFactsReentrant(fn: IrFunction): FunctionFacts {
   let libFns: Set<string> | null = null;
   let intrinsics: Set<string> | null = null;
   let callees: Set<string> | null = null;
+  let globalVarIds: Set<string> | null = null;
   let percentStrLits: Set<string> | null = null;
   let fieldClasses: Set<string> | null = null;
   let objectClasses: Set<string> | null = null;
@@ -920,6 +1094,19 @@ function scanFactsReentrant(fn: IrFunction): FunctionFacts {
         if (callees === null) callees = new Set();
         callees.add(node.fnName);
         break;
+      case "varRef":
+      case "incDec":
+      case "assignExpr":
+        if (
+          node.localId.length > 3 &&
+          node.localId.charCodeAt(0) === 37 /* % */ &&
+          node.localId.charCodeAt(1) === 103 /* g */ &&
+          node.localId.charCodeAt(2) === 46 /* . */
+        ) {
+          if (globalVarIds === null) globalVarIds = new Set();
+          globalVarIds.add(node.localId);
+        }
+        break;
       case "strLit":
         if (node.value.length > 0 && node.value.charCodeAt(0) === 37 /* % */) {
           if (percentStrLits === null) percentStrLits = new Set();
@@ -1038,7 +1225,17 @@ function scanFactsReentrant(fn: IrFunction): FunctionFacts {
       if (extraStmtKinds === null) extraStmtKinds = new Set();
       extraStmtKinds.add(node.kind);
     }
-    if (node.kind === "fieldSet") {
+    if (node.kind === "assign") {
+      if (
+        node.localId.length > 3 &&
+        node.localId.charCodeAt(0) === 37 /* % */ &&
+        node.localId.charCodeAt(1) === 103 /* g */ &&
+        node.localId.charCodeAt(2) === 46 /* . */
+      ) {
+        if (globalVarIds === null) globalVarIds = new Set();
+        globalVarIds.add(node.localId);
+      }
+    } else if (node.kind === "fieldSet") {
       if (fieldClasses === null) fieldClasses = new Set();
       fieldClasses.add(node.className);
       if (artifactClasses === null) artifactClasses = new Set();
@@ -1068,6 +1265,7 @@ function scanFactsReentrant(fn: IrFunction): FunctionFacts {
     libFns: libFns ?? EMPTY,
     intrinsics: intrinsics ?? EMPTY,
     callees: callees ?? EMPTY,
+    globalVarIds: globalVarIds ?? EMPTY,
     percentStrLits: percentStrLits ?? EMPTY,
     fieldClasses: fieldClasses ?? EMPTY,
     objectClasses: objectClasses ?? EMPTY,
@@ -1097,6 +1295,7 @@ function scanFacts(fn: IrFunction): FunctionFacts {
   sLibFns = null;
   sIntrinsics = null;
   sCallees = null;
+  sGlobalVarIds = null;
   sPercentStrLits = null;
   sFieldClasses = null;
   sObjectClasses = null;
@@ -1128,6 +1327,7 @@ function scanFacts(fn: IrFunction): FunctionFacts {
       libFns: sLibFns ?? EMPTY,
       intrinsics: sIntrinsics ?? EMPTY,
       callees: sCallees ?? EMPTY,
+      globalVarIds: sGlobalVarIds ?? EMPTY,
       percentStrLits: sPercentStrLits ?? EMPTY,
       fieldClasses: sFieldClasses ?? EMPTY,
       objectClasses: sObjectClasses ?? EMPTY,
@@ -1149,6 +1349,7 @@ function scanFacts(fn: IrFunction): FunctionFacts {
     sLibFns = null;
     sIntrinsics = null;
     sCallees = null;
+    sGlobalVarIds = null;
     sPercentStrLits = null;
     sFieldClasses = null;
     sObjectClasses = null;
@@ -1190,6 +1391,7 @@ function sameFacts(left: FunctionFacts, right: FunctionFacts): boolean {
     sameSet(left.libFns, right.libFns) &&
     sameSet(left.intrinsics, right.intrinsics) &&
     sameSet(left.callees, right.callees) &&
+    sameSet(left.globalVarIds, right.globalVarIds) &&
     sameSet(left.percentStrLits, right.percentStrLits) &&
     sameSet(left.fieldClasses, right.fieldClasses) &&
     sameSet(left.objectClasses, right.objectClasses) &&

@@ -878,6 +878,7 @@ export function applyKeyOrderWitnesses(
 ): void {
   const notes = lowerer.keyOrder;
   const shapes = lowerer.shapes;
+  if (shapes.shapes.length === 0 && notes.observed.size === 0) return;
   const facts = new Map<string, ShapeFacts>();
   const factsOf = (shapeId: string): ShapeFacts => {
     let f = facts.get(shapeId);
@@ -1302,6 +1303,16 @@ export function applyKeyOrderWitnesses(
     return everyStmtChild(st, expr, stmt);
   };
   for (const fn of fns) {
+    if (census !== undefined) {
+      const fFacts = census.of(fn);
+      if (
+        fFacts.artifactShapes.size === 0 &&
+        fFacts.artifactUnions.size === 0 &&
+        fFacts.artifactClasses.size === 0
+      ) {
+        continue;
+      }
+    }
     fnName = fn.name;
     currentFn = fn;
     for (const st of fn.body) stmt(st);

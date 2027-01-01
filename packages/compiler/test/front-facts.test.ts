@@ -144,6 +144,7 @@ test("front-facts-v1 binary codec round-trips every section faithfully", () => {
   const sample: FrontFactsSnapshot = {
     preHeaderDigest: "a".repeat(64),
     postHeaderDigest: "b".repeat(64),
+    nodeIslandsKey: "islands:none",
     hasUnitRecords: true,
     internedUnions: [
       {
@@ -258,11 +259,65 @@ test("front-facts-v1 binary codec round-trips every section faithfully", () => {
     ownedPrivateFieldFiles: [],
     hasAnyOwnedPrivateField: false,
     crossRiskPeers: [["/app/a.ts", ["/app/b.ts"]]],
+    enumObjects: {
+      allNonConstEnumNames: ["Color"],
+      used: [
+        {
+          file: "/app/a.ts",
+          firstStart: 10,
+          firstEnd: 40,
+          lastStart: 10,
+          lastEnd: 40,
+          name: "Color",
+          entries: [{ key: "Red", value: 0 }, { key: "0", value: "Red" }],
+        },
+      ],
+    },
+    cycleEarlyBindings: {
+      exactCycleFiles: ["/app/a.ts", "/app/b.ts"],
+      singleRoot: true,
+      bindings: [
+        {
+          moduleFile: "/app/a.ts",
+          kind: "lexical",
+          nameStart: 6,
+          nameEnd: 7,
+          refFile: "/app/b.ts",
+          refStart: 20,
+          refEnd: 21,
+          foldedFile: "",
+          foldedStart: 0,
+          foldedEnd: 0,
+          settledFiles: ["/app/b.ts"],
+          localNames: [["/app/b.ts", "x"]],
+        },
+      ],
+    },
+    memberCallReceivers: {
+      any: true,
+      all: false,
+      names: ["run"],
+      keyed: false,
+    },
+    classProtocols: {
+      implemented: [{ file: "/app/a.ts", start: 10, end: 15, mode: "sym" }],
+      runtimeViews: [],
+      indexedViewSymbols: [],
+      errorInterfaces: [],
+      closedProtocols: [
+        {
+          symbol: { file: "/app/a.ts", start: 10, end: 15, mode: "sym" },
+          classes: [{ file: "/app/b.ts", start: 20, end: 50 }],
+        },
+      ],
+      methods: [{ name: "run", classes: [{ file: "/app/b.ts", start: 20, end: 50 }] }],
+    },
     files: [
       {
         path: "/app/a.ts",
         textDigest: "1".repeat(64),
         surfaceDigest: "2".repeat(64),
+        classProtocolsDigest: "4".repeat(64),
         ownershipExposureDigest: "",
         regexCaptureExportDigest: "",
         outboundCrossFileDigest: "",
@@ -276,7 +331,26 @@ test("front-facts-v1 binary codec round-trips every section faithfully", () => {
           patchesStdio: false,
           consoleOptionsFact: false,
           thenablesMayBeDefined: true,
+          holdsConstructorValue: false,
+          usesCompressionStreams: false,
+          usesTypedWebStreams: false,
+          deletedPropAny: false,
+          deletedPropNames: ["tmp"],
+          hasMockTrackerCall: false,
+          hasReceiverReaderFn: false,
+          hasNpmOrIslandImport: false,
         },
+        moduleEarlyBindings: [
+          {
+            kind: "lexical",
+            nameStart: 6,
+            nameEnd: 7,
+            refStart: 30,
+            refEnd: 31,
+            foldedStart: 0,
+            foldedEnd: 0,
+          },
+        ],
         collect: null,
       },
     ],

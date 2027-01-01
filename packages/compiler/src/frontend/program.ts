@@ -7360,6 +7360,18 @@ export function cycleEarlyBindings(
   return bindings;
 }
 
+/** Seeds the per-program `cycleEarlyBindings` memo from `front-facts-v5`. */
+export function seedCycleEarlyBindings(
+  program: ts.Program,
+  entry: ts.SourceFile,
+  order: readonly ts.SourceFile[],
+  singleRoot: boolean,
+  bindings: CycleEarlyBinding[],
+): void {
+  const key = `${entry.fileName}\0${order.map((sf) => sf.fileName).join("\0")}\0${singleRoot}`;
+  program.analysis.cycleEarlyBindings = { key, bindings };
+}
+
 function computeCycleEarlyBindings7(
   program: ts.Program,
   entry: ts.SourceFile,
@@ -7925,6 +7937,27 @@ export function moduleEarlyBindings(
   }
   program.analysis.moduleEarlyBindings = { key, bindings: out };
   return out;
+}
+
+/** Per-file entry point for `front-facts-v5` incremental caching of
+ * `moduleEarlyBindings` (100% per-file pure). */
+export function moduleEarlyBindingsOfFile(
+  program: ts.Program,
+  sf: ts.SourceFile,
+  order: readonly ts.SourceFile[],
+): CycleEarlyBinding[] {
+  if (sf.isDeclarationFile || program.analysis.exactCycleMembers.has(sf)) return [];
+  return moduleEarlyBindingsOf7(program, sf, order);
+}
+
+/** Seeds the per-program `moduleEarlyBindings` memo from `front-facts-v5`. */
+export function seedModuleEarlyBindings(
+  program: ts.Program,
+  order: readonly ts.SourceFile[],
+  bindings: CycleEarlyBinding[],
+): void {
+  const key = order.map((sf) => sf.fileName).join("\0");
+  program.analysis.moduleEarlyBindings = { key, bindings };
 }
 
 function moduleEarlyBindingsOf7(
@@ -8825,7 +8858,7 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
         resolveRuntimeEdge,
       )
     : runtimeFiles;
-  program.getTypeChecker().prefetchSourceFileStructures(userFiles);
+  program.getTypeChecker().markFilesManaged(userFiles);
 
   // Unselected node_modules JS is not native program source even when a
   // root put it in the checker's program (nodeModulesJsSuppressed).

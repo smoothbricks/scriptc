@@ -123,6 +123,8 @@ export interface CachedClassEntry {
   readonly declIdx: number;
   readonly def: IrClassDef;
   readonly baseName: string | null;
+  readonly isGeneric: boolean;
+  readonly extendsArrayElem: IrType | null;
   readonly fields: readonly (readonly [string, IrType])[];
   readonly erasedFields: readonly string[];
   readonly deferredInitFields: readonly string[];
@@ -161,6 +163,15 @@ export interface CollectCacheOptions {
   readonly captureFilter?: ReadonlySet<string> | undefined;
   /** Optional stats callback reporting how many files replayed at least one section. */
   readonly onStats?: ((replayedFiles: number) => void) | undefined;
+  /** When true, `lowerer.enumObjects` was already replayed from `front-facts-v5`. */
+  readonly enumObjectsReplayed?: boolean | undefined;
+  /** Unchanged files proven to have zero npm/island imports (skipped by `collectNpmImports`). */
+  readonly npmImportSkipFiles?: ReadonlySet<string> | undefined;
+  /** Output set receiving file paths for which `collectNpmImports` registered an action/diag. */
+  readonly npmImportedFilesOut?: Set<string> | undefined;
+  /** Hook invoked right before `markCycleEarlyBindings` to seed cached `moduleEarlyBindings`
+   * and `cycleEarlyBindings` memos from `front-facts-v5`. */
+  readonly seedEarlyBindings?: (() => void) | undefined;
 }
 
 /* ── cloning helpers (prevent in-place scans mutations from aliasing snapshots) ── */
@@ -218,6 +229,9 @@ function cloneClassDef(def: IrClassDef): IrClassDef {
     ...(def.tracksOwnFields !== undefined ? { tracksOwnFields: def.tracksOwnFields } : {}),
     ...(def.errorNameAfter !== undefined ? { errorNameAfter: def.errorNameAfter } : {}),
     ...(def.errorBagOrder !== undefined ? { errorBagOrder: def.errorBagOrder } : {}),
+    ...(def.arrayElem !== undefined ? { arrayElem: def.arrayElem } : {}),
+    ...(def.arrayFields !== undefined ? { arrayFields: def.arrayFields } : {}),
+    ...(def.arraySpecies !== undefined ? { arraySpecies: def.arraySpecies } : {}),
   };
 }
 
@@ -273,9 +287,6 @@ function classDefCacheable(def: IrClassDef): boolean {
     def.viewAccessors === undefined &&
     def.symbolFields === undefined &&
     def.runtime === undefined &&
-    def.arrayElem === undefined &&
-    def.arrayFields === undefined &&
-    def.arraySpecies === undefined &&
     def.genericOf === undefined
   );
 }
@@ -309,7 +320,6 @@ function classInfoCacheable(info: ClassInfo): boolean {
     info.builtinStream === undefined &&
     info.builtinEventTarget === undefined &&
     info.extendsDate === undefined &&
-    info.extendsArray === undefined &&
     info.lifetimeRegion === undefined &&
     info.internTable === undefined &&
     info.threadSlots === undefined &&
@@ -324,7 +334,6 @@ function classInfoCacheable(info: ClassInfo): boolean {
     info.staticBlocks === undefined &&
     info.symbolFields === undefined &&
     info.symbolMethods === undefined &&
-    info.generic === undefined &&
     info.genericInstance === undefined &&
     info.mixinInstance === undefined &&
     info.classDecorators === undefined &&
@@ -377,14 +386,14 @@ export function captureFileClasses(
     lowerer.runtimeFences.length !== fencesBefore ||
     lowerer.dynamicSlots.length !== slotsBefore ||
     lowerer.degradedTypes.size !== degradedBefore ||
-    lowerer.failedTypes.size !== failedBefore ||
-    lowerer.genericClassByDecl.size !== genericClassBefore
+    lowerer.failedTypes.size !== failedBefore
   ) {
     return null;
   }
   if (lowerer.classes.size - classesBefore !== fp.classDecls.length) return null;
 
   let expectedStaticGlobals = 0;
+  let expectedGenericClasses = 0;
   const entries: CachedClassEntry[] = [];
   for (let declIdx = 0; declIdx < fp.classDecls.length; declIdx++) {
     const decl = fp.classDecls[declIdx]!;
@@ -392,7 +401,13 @@ export function captureFileClasses(
     const info = lowerer.classes.get(className);
     if (info === undefined || info.decl !== decl || !classInfoCacheable(info)) return null;
     if (!paramShapesCacheable(info.ctorParams)) return null;
-    const expectedCtor = findCtorInDecl(decl);
+    const isGeneric = info.generic !== undefined;
+    if (isGeneric) {
+      if (decl.typeParameters === undefined || decl.typeParameters.nodes.length === 0) return null;
+      if (lowerer.genericClassByDecl.get(decl) !== info.generic) return null;
+      expectedGenericClasses++;
+    }
+    const expectedCtor = isGeneric ? null : findCtorInDecl(decl);
     if (info.ctor !== expectedCtor) return null;
 
     // Map members by identity for O(1) index recovery
@@ -511,6 +526,8 @@ export function captureFileClasses(
       declIdx,
       def: cloneClassDef(info.def),
       baseName: info.base !== null ? info.base.def.name : null,
+      isGeneric,
+      extendsArrayElem: info.extendsArray !== undefined ? info.extendsArray.elem : null,
       fields,
       erasedFields: info.erasedFields !== undefined ? [...info.erasedFields] : [],
       deferredInitFields: info.deferredInitFields !== undefined ? [...info.deferredInitFields] : [],
@@ -528,6 +545,7 @@ export function captureFileClasses(
   }
 
   if (lowerer.globalsList.length - globalsBefore !== expectedStaticGlobals) return null;
+  if (lowerer.genericClassByDecl.size - genericClassBefore !== expectedGenericClasses) return null;
 
   const unions: IrUnionDef[] = [];
   for (let i = unionsBefore; i < lowerer.unions.unions.length; i++) {
@@ -633,7 +651,10 @@ export function captureFileGlobals(
   // Files with enum objects register enum globals directly; fall back cleanly.
   for (let i = 0; i < fp.topStmts.length; i++) {
     const stmt = fp.topStmts[i]!;
-    if (ts.isEnumDeclaration(stmt) && lowerer.enumObjectDecls.has(stmt)) return null;
+    if (ts.isEnumDeclaration(stmt) && lowerer.enumObjectDecls.has(stmt)) {
+      run();
+      return null;
+    }
   }
 
   const shapesBefore = lowerer.shapes.shapes.length;
@@ -664,7 +685,6 @@ export function captureFileGlobals(
   if (
     lowerer.shapes.revision !== shapesRevBefore ||
     lowerer.unions.revision !== unionsRevBefore ||
-    lowerer.globalsByDeclNode.size !== globalsByDeclBefore ||
     lowerer.diags.length !== diagsBefore ||
     lowerer.deferredDiags.size !== deferredDiagsBefore ||
     lowerer.deferredCollectors.size !== deferredCollectorsBefore ||
@@ -682,6 +702,14 @@ export function captureFileGlobals(
 
   const addedGlobals = lowerer.globalsList.slice(globalsBefore);
   if (lowerer.globalsBySymbol.size - globalsBySymBefore !== addedGlobals.length) return null;
+
+  // Verify every new `globalsByDeclNode` entry belongs to one of `addedGlobals`
+  // via `sym.declarations` (or default export statement).
+  const addedGlobalSet = new Set<IrGlobal>(addedGlobals);
+  let declNodeIdx = 0;
+  for (const [, g] of lowerer.globalsByDeclNode) {
+    if (declNodeIdx++ >= globalsByDeclBefore && !addedGlobalSet.has(g)) return null;
+  }
 
   // Map newly added globals -> their symbol by iterating only the tail of globalsBySymbol
   const symByGlobal = new Map<IrGlobal, ts.Symbol>();
@@ -792,6 +820,31 @@ export function captureFileGlobals(
     });
   }
 
+  let matchedDeclNodes = 0;
+  const expectedDeclNodeSet = new Set<ts.Node>();
+  for (let i = 0; i < addedGlobals.length; i++) {
+    const g = addedGlobals[i]!;
+    const sym = symByGlobal.get(g);
+    if (sym === undefined) return null;
+    for (let di = 0; di < sym.declarations.length; di++) {
+      const d = sym.declarations[di];
+      if (d !== undefined && lowerer.globalsByDeclNode.get(d) === g) {
+        expectedDeclNodeSet.add(d);
+      }
+    }
+  }
+  if (defaultExportStmtIdx >= 0) {
+    const defStmt = fp.topStmts[defaultExportStmtIdx];
+    if (defStmt !== undefined) {
+      const dg = lowerer.globalsByDeclNode.get(defStmt);
+      if (dg !== undefined && addedGlobalSet.has(dg)) expectedDeclNodeSet.add(defStmt);
+    }
+  }
+  matchedDeclNodes = expectedDeclNodeSet.size;
+  if (lowerer.globalsByDeclNode.size - globalsByDeclBefore !== matchedDeclNodes) {
+    return null;
+  }
+
   // Ensure no extraneous side-table entries were added outside `addedGlobals`
   if (
     varInitSet.size !== matchedVarInits ||
@@ -833,10 +886,15 @@ export function prefetchReplayCollectSymbols(
     if (cached.classes !== null) {
       const clsEntries = cached.classes.classes;
       for (let i = 0; i < clsEntries.length; i++) {
-        const decl = fp.classDecls[clsEntries[i]!.declIdx];
+        const ce = clsEntries[i]!;
+        const decl = fp.classDecls[ce.declIdx];
         if (decl === undefined) continue;
         if (decl.name !== undefined) nodes.push(decl.name);
         else nodes.push(fp.sf);
+        if (ce.isGeneric && decl.typeParameters !== undefined) {
+          const tps = decl.typeParameters.nodes;
+          for (let ti = 0; ti < tps.length; ti++) nodes.push(tps[ti]!.name);
+        }
       }
     }
 
@@ -909,6 +967,13 @@ export function replayFileClasses(
     if (decl === undefined) return false;
     if (lowerer.classes.has(e.def.name)) return false;
     if (e.baseName !== null && !lowerer.classes.has(e.baseName)) return false;
+    if (e.isGeneric) {
+      const tps = decl.typeParameters?.nodes;
+      if (tps === undefined || tps.length === 0) return false;
+      for (let ti = 0; ti < tps.length; ti++) {
+        if (lowerer.checker.getSymbolAtLocation(tps[ti]!.name) === undefined) return false;
+      }
+    }
     if (e.paramProps.length > 0 && findCtorInDecl(decl) === null) return false;
     const declMembers = decl.members.nodes;
     for (let j = 0; j < e.fieldOrder.length; j++) {
@@ -941,7 +1006,7 @@ export function replayFileClasses(
     const e = entries[i]!;
     const decl = fp.classDecls[e.declIdx]!;
     const declMembers = decl.members.nodes;
-    const ctor = findCtorInDecl(decl);
+    const ctor = e.isGeneric ? null : findCtorInDecl(decl);
     const base = e.baseName !== null ? (lowerer.classes.get(e.baseName) ?? null) : null;
 
     const fields = new Map<string, IrType>();
@@ -1039,6 +1104,7 @@ export function replayFileClasses(
         ? { deferredInitFields: new Set(e.deferredInitFields) }
         : {}),
       ...(e.constructionEscapes ? { constructionEscapes: true as const } : {}),
+      ...(e.extendsArrayElem !== null ? { extendsArray: { elem: e.extendsArrayElem } } : {}),
       fieldOrder,
       methods,
       ...(returnAdapters !== undefined ? { returnAdapters } : {}),
@@ -1053,6 +1119,21 @@ export function replayFileClasses(
       ...(e.declaredStatics !== null ? { declaredStatics: new Set(e.declaredStatics) } : {}),
       ...(staticMethods !== undefined ? { staticMethods } : {}),
     };
+    if (e.isGeneric && decl.typeParameters !== undefined) {
+      const typeParams: ts.Symbol[] = [];
+      for (const tp of decl.typeParameters.nodes) {
+        const tpSym = lowerer.checker.getSymbolAtLocation(tp.name);
+        if (tpSym !== undefined) typeParams.push(tpSym);
+      }
+      info.generic = {
+        decl,
+        baseName: decl.name?.text ?? "%anon",
+        typeParams,
+        family: info,
+        instances: new Map(),
+      };
+      lowerer.genericClassByDecl.set(decl, info.generic);
+    }
 
     if (base !== null) {
       base.subclasses.push(info);
@@ -1150,6 +1231,14 @@ export function replayFileGlobals(
       g.source = bindingSource(nameNode);
     }
     lowerer.globalsBySymbol.set(sym, g);
+    for (let di = 0; di < sym.declarations.length; di++) {
+      const d = sym.declarations[di];
+      if (d !== undefined) lowerer.globalsByDeclNode.set(d, g);
+    }
+    if (entry.locKind === "defaultExport") {
+      const defStmt = fp.topStmts[entry.stmtIdx];
+      if (defStmt !== undefined) lowerer.globalsByDeclNode.set(defStmt, g);
+    }
     lowerer.globalsList.push(g);
     if (entry.uninitializedLexical && nameNode !== null) {
       lowerer.uninitializedLexicalGlobals.set(g.id, { name: nameNode, module: fp.sf, symbol: sym });
@@ -1391,7 +1480,10 @@ function writeClassDef(w: IrWriter, def: IrClassDef): void {
     (def.methods !== undefined ? 2 : 0) |
     (def.prototypeNames !== undefined ? 4 : 0) |
     (def.abstract === true ? 8 : 0) |
-    (def.abstractMethods !== undefined ? 16 : 0);
+    (def.abstractMethods !== undefined ? 16 : 0) |
+    (def.arrayElem !== undefined ? 32 : 0) |
+    (def.arrayFields !== undefined ? 64 : 0) |
+    (def.arraySpecies !== undefined ? 128 : 0);
   w.byte(flags2);
   if (def.base !== undefined) w.str(def.base);
   w.length(def.fields.length);
@@ -1403,6 +1495,9 @@ function writeClassDef(w: IrWriter, def: IrClassDef): void {
   if (def.methods !== undefined) writeStrList(w, def.methods);
   if (def.prototypeNames !== undefined) writeStrList(w, def.prototypeNames);
   if (def.abstractMethods !== undefined) writeStrList(w, def.abstractMethods);
+  if (def.arrayElem !== undefined) encodeIrType(w, def.arrayElem);
+  if (def.arrayFields !== undefined) w.str(def.arrayFields);
+  if (def.arraySpecies !== undefined) w.str(def.arraySpecies);
   writeSrcLoc(w, def.loc);
 }
 
@@ -1429,6 +1524,9 @@ function readClassDef(r: IrReader): IrClassDef {
   const prototypeNames = (flags2 & 4) !== 0 ? readStrList(r) : undefined;
   const isAbstract = (flags2 & 8) !== 0;
   const abstractMethods = (flags2 & 16) !== 0 ? readStrList(r) : undefined;
+  const arrayElem = (flags2 & 32) !== 0 ? decodeIrType(r) : undefined;
+  const arrayFields = (flags2 & 64) !== 0 ? r.str() : undefined;
+  const arraySpecies = (flags2 & 128) !== 0 ? r.str() : undefined;
   const loc = readSrcLoc(r);
   return {
     name,
@@ -1445,6 +1543,9 @@ function readClassDef(r: IrReader): IrClassDef {
     ...(tracksOwnFields !== undefined ? { tracksOwnFields } : {}),
     ...(errorNameAfter !== undefined ? { errorNameAfter } : {}),
     ...(errorBagOrder !== undefined ? { errorBagOrder } : {}),
+    ...(arrayElem !== undefined ? { arrayElem } : {}),
+    ...(arrayFields !== undefined ? { arrayFields } : {}),
+    ...(arraySpecies !== undefined ? { arraySpecies } : {}),
   };
 }
 
@@ -1480,7 +1581,12 @@ export function encodeFileCollect(w: IrWriter, collect: FrontFactsFileCollect | 
       }
       writeStrList(w, c.erasedFields);
       writeStrList(w, c.deferredInitFields);
-      w.bool(c.constructionEscapes);
+      w.byte(
+        (c.constructionEscapes ? 1 : 0) |
+          (c.isGeneric ? 2 : 0) |
+          (c.extendsArrayElem !== null ? 4 : 0),
+      );
+      if (c.extendsArrayElem !== null) encodeIrType(w, c.extendsArrayElem);
       w.length(c.fieldOrder.length);
       for (let j = 0; j < c.fieldOrder.length; j++) {
         const fo = c.fieldOrder[j]!;
@@ -1634,7 +1740,10 @@ export function decodeFileCollect(r: IrReader): FrontFactsFileCollect | null {
       for (let j = 0; j < fCount; j++) fields.push([r.str(), decodeIrType(r)]);
       const erasedFields = readStrList(r);
       const deferredInitFields = readStrList(r);
-      const constructionEscapes = r.bool();
+      const cf = r.byte();
+      const constructionEscapes = (cf & 1) !== 0;
+      const isGeneric = (cf & 2) !== 0;
+      const extendsArrayElem = (cf & 4) !== 0 ? decodeIrType(r) : null;
       const foCount = r.length();
       const fieldOrder: CachedClassFieldOrder[] = [];
       for (let j = 0; j < foCount; j++) {
@@ -1727,6 +1836,8 @@ export function decodeFileCollect(r: IrReader): FrontFactsFileCollect | null {
         declIdx,
         def,
         baseName,
+        isGeneric,
+        extendsArrayElem,
         fields,
         erasedFields,
         deferredInitFields,
@@ -1837,4 +1948,25 @@ export function decodeFileCollect(r: IrReader): FrontFactsFileCollect | null {
   }
 
   return { classes, fns, globals };
+}
+
+/** Encodes a `FrontFactsFileCollect` into a standalone byte slice so
+ * `front-facts-v5` can copy unchanged files' collect payloads verbatim on
+ * write without re-encoding all 749 files on a 1-file edit. */
+export function encodeFileCollectBytes(collect: FrontFactsFileCollect): Uint8Array {
+  const w = new IrWriter();
+  encodeFileCollect(w, collect);
+  return w.finish();
+}
+
+/** Decodes a raw byte slice produced by `encodeFileCollectBytes`. */
+export function decodeFileCollectBytes(bytes: Uint8Array): FrontFactsFileCollect | null {
+  try {
+    const buf = Buffer.isBuffer(bytes)
+      ? bytes
+      : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return decodeFileCollect(new IrReader(buf));
+  } catch {
+    return null;
+  }
 }

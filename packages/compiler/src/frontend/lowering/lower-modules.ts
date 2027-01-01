@@ -700,7 +700,11 @@ export function collectProgram(
   }
   // Enums some code uses as a value: their object's globals register with
   // the others below, and a static field holding one keeps its storage.
-  collectEnumObjects(lowerer, parts);
+  const tEnumStarted = performance.now();
+  if (collectCache?.enumObjectsReplayed !== true) {
+    collectEnumObjects(lowerer, parts);
+  }
+  lowerer.emitPhase("collect:enumObjects", tEnumStarted);
 
   const replayByPath =
     collectCache?.replayByPath !== undefined &&
@@ -732,6 +736,7 @@ export function collectProgram(
   }
 
   lowerer.collecting = true;
+  const tClassesStarted = performance.now();
   try {
     if (lowerer.programHasJsFiles) {
       collectVirtualJsMethods(
@@ -753,6 +758,7 @@ export function collectProgram(
         replayedFiles.add(path);
         continue;
       }
+      if (cached !== null) lowerer.checker.prefetchSourceFileStructures([fp.sf]);
       const runClasses = (): void => {
         for (const decl of fp.classDecls) if (!computed.has(decl)) lowerer.collectClassShape(decl);
       };
@@ -762,6 +768,8 @@ export function collectProgram(
         runClasses();
       }
     }
+    lowerer.emitPhase("collect:classes", tClassesStarted);
+    const tFnsStarted = performance.now();
     for (const fp of parts) {
       const path = fp.sf.fileName;
       const cached =
@@ -772,6 +780,7 @@ export function collectProgram(
         replayedFiles.add(path);
         continue;
       }
+      if (cached !== null) lowerer.checker.prefetchSourceFileStructures([fp.sf]);
       const runFns = (): void => {
         for (const decl of fp.fnDecls) lowerer.collectSignature(decl);
       };
@@ -781,6 +790,7 @@ export function collectProgram(
         runFns();
       }
     }
+    lowerer.emitPhase("collect:fns", tFnsStarted);
   } finally {
     lowerer.collecting = false;
   }
@@ -788,13 +798,17 @@ export function collectProgram(
   // eagerly — including deferred-class flushes their types trigger. The
   // coverage remainder still needs the registrations but the emit pass
   // already reported the diagnostics; discard the duplicates.
+  const tGlobalsStarted = performance.now();
   if (lowerer.remainder) {
     lowerer.diagSink = [];
     try {
       for (const fp of parts) lowerer.collectGlobals(fp.sf, fp.topStmts);
+      lowerer.emitPhase("collect:globals", tGlobalsStarted);
+      const tNpmStarted = performance.now();
       lowerer.collectNpmImports(parts);
       lowerer.collectJsonImports(parts);
       collectJsonRequires(lowerer, parts);
+      lowerer.emitPhase("collect:npmImports", tNpmStarted);
     } finally {
       lowerer.diagSink = null;
     }
@@ -809,6 +823,7 @@ export function collectProgram(
         replayedFiles.add(path);
         continue;
       }
+      if (cached !== null) lowerer.checker.prefetchSourceFileStructures([fp.sf]);
       const runGlobals = (): void => lowerer.collectGlobals(fp.sf, fp.topStmts);
       if (shouldCapture(path)) {
         capturedGlobals.set(path, captureFileGlobals(lowerer, fp, runGlobals));
@@ -816,9 +831,17 @@ export function collectProgram(
         runGlobals();
       }
     }
-    lowerer.collectNpmImports(parts);
+    lowerer.emitPhase("collect:globals", tGlobalsStarted);
+    const tNpmStarted = performance.now();
+    collectNpmImports(
+      lowerer,
+      parts,
+      collectCache?.npmImportSkipFiles,
+      collectCache?.npmImportedFilesOut,
+    );
     lowerer.collectJsonImports(parts);
     collectJsonRequires(lowerer, parts);
+    lowerer.emitPhase("collect:npmImports", tNpmStarted);
   }
   if (captureOut !== null) {
     for (const fp of parts) {
@@ -876,15 +899,28 @@ export function collectProgram(
     }
     lowerer.collecting = wasCollecting;
   }
+  const tCycleStarted = performance.now();
+  collectCache?.seedEarlyBindings?.();
   markCycleEarlyBindings(lowerer);
   markRequireEarlyBindings(lowerer);
   relaxPreCallModuleConstants(lowerer);
+  lowerer.emitPhase("collect:cycleEarlyBindings", tCycleStarted);
   lowerer.globalsCollected = true;
 }
 
-export function collectNpmImports(lowerer: Lowerer, parts: FileParts[]): void {
+export function collectNpmImports(
+  lowerer: Lowerer,
+  parts: FileParts[],
+  skipFiles?: ReadonlySet<string>,
+  importedFilesOut?: Set<string>,
+): void {
   const entryPackageFile = entryPackageFilePredicate(lowerer.entry.fileName);
   for (const fp of parts) {
+    if (skipFiles !== undefined && skipFiles.has(fp.sf.fileName)) continue;
+    const npmBefore = importedFilesOut !== undefined ? lowerer.npmInitActions.size : 0;
+    const islandBefore = importedFilesOut !== undefined ? lowerer.islandImportActions.size : 0;
+    const globalsBefore = importedFilesOut !== undefined ? lowerer.globalsList.length : 0;
+    const diagsBefore = importedFilesOut !== undefined ? lowerer.diags.length : 0;
     for (const stmt of fp.sf.statements.nodes) {
       // NAMED re-exports from npm packages (`export { isUrl } from
       // "url-or-path"`): use the same package bindings as direct imports.
@@ -1024,6 +1060,15 @@ export function collectNpmImports(lowerer: Lowerer, parts: FileParts[]): void {
         lowerer.pushDiag(unsupportedPackageImportDiag(npm?.packageName ?? relPkg!, locOf(stmt)));
         continue;
       }
+    }
+    if (
+      importedFilesOut !== undefined &&
+      (lowerer.npmInitActions.size !== npmBefore ||
+        lowerer.islandImportActions.size !== islandBefore ||
+        lowerer.globalsList.length !== globalsBefore ||
+        lowerer.diags.length !== diagsBefore)
+    ) {
+      importedFilesOut.add(fp.sf.fileName);
     }
   }
   for (const fp of parts) {

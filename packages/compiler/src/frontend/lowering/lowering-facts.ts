@@ -57,7 +57,7 @@ import {
   type SymbolProvenance,
 } from "../type-mapper.js";
 import { AsyncProtocolHolders } from "./async-protocol-holders.js";
-import { ClassProtocols } from "./class-protocols.js";
+import { ClassProtocols, type ClassProtocolsSnapshot } from "./class-protocols.js";
 import { inPackageFile } from "./decl-origin.js";
 import { jsDynamicDeclarations } from "./js-dynamic-objects.js";
 import { jsPublicParamShapes } from "./js-public-params.js";
@@ -499,6 +499,21 @@ export class LoweringFacts {
       this.isStdlibFile,
     );
     return this.protocols;
+  }
+
+  /** Seeds `this.protocols` from a persisted `ClassProtocolsSnapshot` when not
+   * already indexed. Returns true if seeding succeeded. */
+  seedClassProtocols(snap: ClassProtocolsSnapshot): boolean {
+    if (this.protocols !== null && this.protocols.isIndexed()) return false;
+    const protocols = this.classProtocols();
+    return protocols.seedSnapshot(snap);
+  }
+
+  /** Exports a serializable `ClassProtocolsSnapshot` if `classProtocols()` was
+   * indexed during this build (never forces indexing). */
+  exportClassProtocolsSnapshot(): ClassProtocolsSnapshot | null {
+    if (this.protocols === null || !this.protocols.isIndexed()) return null;
+    return this.protocols.exportSnapshot();
   }
 
   /** The async-iteration protocol types that hold a checked-dynamic value

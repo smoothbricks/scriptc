@@ -37,12 +37,9 @@ export class DeferredModuleInitializers {
   private readonly registryGlobals = new Set<string>();
   /** Every key ever deferred, pending or materialized. */
   private readonly deferredKeys = new Set<string>();
-  /** Module global IDs recorded in cached `FunctionScan`s so adding a new
-   * deferred key for an already-known global does not invalidate all scans. */
-  private readonly scannedGlobalIds = new Set<string>();
-  private scannedGlobalsCount = 0;
   /** The last scan of each function (scanOf). */
   private readonly scans = new Map<IrFunction, FunctionScan>();
+  private readonly forgotten = new Set<IrFunction>();
   /** Append-only log of deferred entries added during root-wave for unit journaling. */
   private readonly journalLog: DeferredJournalEntry[] = [];
 
@@ -63,6 +60,7 @@ export class DeferredModuleInitializers {
    * class-identity helpers settling). */
   forget(fn: IrFunction): void {
     this.scans.delete(fn);
+    this.forgotten.add(fn);
   }
 
   /** Appendable journal table so `%init.<n>` units that defer top-level
@@ -351,32 +349,13 @@ export class DeferredModuleInitializers {
     lowerer: Lowerer,
     functions: readonly IrFunction[],
     filled?: (fn: IrFunction) => void,
+    fnDigestOf?: (fn: IrFunction) => string | null,
   ): boolean {
     if (this.pending.size === 0) return false;
-    const globalsList = lowerer.globalsList;
-    const prevGlobalsCount = this.scannedGlobalsCount;
-    if (globalsList !== undefined) {
-      for (let i = prevGlobalsCount; i < globalsList.length; i++) {
-        this.scannedGlobalIds.add(globalsList[i]!.id);
-      }
-      this.scannedGlobalsCount = globalsList.length;
-    }
-    // Cached scans record every module-global read present in `scannedGlobalIds`
-    // at scan time; only invalidate if a newly deferred binding key was not
-    // among the globals already tracked when cached scans ran.
-    let mustClearScans = false;
-    for (const key of this.pending.keys()) {
-      if (this.deferredKeys.has(key)) continue;
-      this.deferredKeys.add(key);
-      if (!key.startsWith("class:") && !key.startsWith("prototype:")) {
-        const wasKnown = this.scannedGlobalIds.has(key);
-        if (!wasKnown) this.scannedGlobalIds.add(key);
-        if (this.scans.size > 0 && (!wasKnown || prevGlobalsCount !== this.scannedGlobalsCount)) {
-          mustClearScans = true;
-        }
-      }
-    }
-    if (mustClearScans) this.scans.clear();
+    // Cached scans record every non-local binding read unconditionally (all
+    // reads outside `fn.params` / `fn.locals` / `fn.captures`), so adding new
+    // globals or deferred keys never invalidates cached FunctionScans.
+    for (const key of this.pending.keys()) this.deferredKeys.add(key);
     // Reuse cached scans for unchanged functions even when `class:` or
     // `prototype:` keys are pending. Passes that mutate a body inside an
     // unchanged statement list (bag initializers gaining a prototype,
@@ -394,19 +373,12 @@ export class DeferredModuleInitializers {
     const shapesRevision = lowerer.shapes?.revision ?? 0;
     const unionsRevision = lowerer.unions?.revision ?? 0;
     const scans = functions.map((fn) =>
-      this.scanOf(lowerer, fn, bindingsOnly, shapesRevision, unionsRevision),
+      this.scanOf(lowerer, fn, bindingsOnly, shapesRevision, unionsRevision, fnDigestOf),
     );
     const demanded = this.demanded(lowerer, functions, scans);
     if (CHECK_SCANS) {
       const fresh = functions.map((fn) =>
-        scanFunction(
-          lowerer,
-          fn,
-          this.scannedGlobalIds,
-          bindingsOnly,
-          shapesRevision,
-          unionsRevision,
-        ),
+        scanFunction(lowerer, fn, bindingsOnly, shapesRevision, unionsRevision),
       );
       const expected = this.demanded(lowerer, functions, fresh);
       const blocks = (list: readonly FunctionScan[]): PlaceholderBlock[] =>
@@ -534,6 +506,7 @@ export class DeferredModuleInitializers {
     bindingsOnly: boolean,
     shapesRevision: number,
     unionsRevision: number,
+    fnDigestOf?: (fn: IrFunction) => string | null,
   ): FunctionScan {
     const cached = this.scans.get(fn);
     if (
@@ -550,18 +523,56 @@ export class DeferredModuleInitializers {
     ) {
       return cached;
     }
-    const scan = scanFunction(
-      lowerer,
-      fn,
-      this.scannedGlobalIds,
-      bindingsOnly,
-      shapesRevision,
-      unionsRevision,
-    );
+    const digest = !this.forgotten.has(fn) && fnDigestOf !== undefined ? fnDigestOf(fn) : null;
+    if (digest !== null) {
+      const res = residentDeferredScans.get(digest);
+      if (res !== undefined && (bindingsOnly || res.includesClasses)) {
+        const reused: FunctionScan = {
+          statements: fn.body,
+          length: fn.body.length,
+          first: fn.body[0],
+          last: fn.body[fn.body.length - 1],
+          includesClasses: res.includesClasses,
+          hasIndirectTypes: false,
+          shapesRevision,
+          unionsRevision,
+          signature: res.signature,
+          body: res.body,
+          placeholders: EMPTY_PLACEHOLDERS,
+        };
+        this.scans.set(fn, reused);
+        return reused;
+      }
+    }
+    const scan = scanFunction(lowerer, fn, bindingsOnly, shapesRevision, unionsRevision);
     this.scans.set(fn, scan);
+    if (digest !== null && scan.placeholders.length === 0 && !scan.hasIndirectTypes) {
+      const existing = residentDeferredScans.get(digest);
+      if (existing === undefined || (scan.includesClasses && !existing.includesClasses)) {
+        if (existing === undefined && residentDeferredScans.size >= RESIDENT_DEFERRED_SCANS_MAX) {
+          const oldest = residentDeferredScans.keys().next();
+          if (!oldest.done) residentDeferredScans.delete(oldest.value);
+        }
+        residentDeferredScans.set(digest, {
+          includesClasses: scan.includesClasses,
+          signature: scan.signature,
+          body: scan.body,
+        });
+      }
+    }
     return scan;
   }
 }
+
+interface ResidentDeferredScan {
+  readonly includesClasses: boolean;
+  readonly signature: readonly ScanEvent[];
+  readonly body: readonly ScanEvent[];
+}
+
+const RESIDENT_DEFERRED_SCANS_MAX = 16384;
+const residentDeferredScans = new Map<string, ResidentDeferredScan>();
+const EMPTY_PLACEHOLDERS: PlaceholderBlock[] = [];
 
 type PlaceholderBlock = Extract<IrStmt, { kind: "block" }>;
 
@@ -587,9 +598,9 @@ interface FunctionScan {
   shapesRevision: number;
   unionsRevision: number;
   /** References of the parameter and return types. */
-  signature: ScanEvent[];
+  signature: readonly ScanEvent[];
   /** References of the body's expressions. */
-  body: ScanEvent[];
+  body: readonly ScanEvent[];
   /** Empty blocks, in walk order: an initializer's position. */
   placeholders: PlaceholderBlock[];
 }
@@ -605,11 +616,10 @@ function locationKey(loc: IrStmt["loc"]): string {
 }
 
 /** The references of `fn` (FunctionScan). Each reference is kept at its
- * first occurrence, except calls, and only reads of `deferred` keys. */
+ * first occurrence, except calls, and every non-local binding read. */
 function scanFunction(
   lowerer: Lowerer,
   fn: IrFunction,
-  trackedGlobals: ReadonlySet<string>,
   bindingsOnly = false,
   shapesRevision = 0,
   unionsRevision = 0,
@@ -623,10 +633,16 @@ function scanFunction(
     typeEvents(fn.returnType);
     if (sigState.hasIndirectTypes) hasIndirectTypes = true;
   }
+  const ownLocals = new Set<string>();
+  for (let i = 0; i < fn.params.length; i++) ownLocals.add(fn.params[i]!.localId);
+  for (let i = 0; i < fn.locals.length; i++) ownLocals.add(fn.locals[i]!.id);
+  if (fn.captures !== undefined) {
+    for (let i = 0; i < fn.captures.length; i++) ownLocals.add(fn.captures[i]!.localId);
+  }
   const { body, placeholders, hasIndirectTypes: bodyIndirect } = scanStatements(
     fn.body,
     lowerer,
-    trackedGlobals,
+    ownLocals,
     bindingsOnly,
   );
   if (bodyIndirect) hasIndirectTypes = true;
@@ -684,17 +700,17 @@ function typeScanner(
 function scanStatements(
   statements: IrStmt[],
   lowerer?: Lowerer,
-  deferred?: ReadonlySet<string>,
+  ownLocals?: ReadonlySet<string>,
   bindingsOnly = false,
 ): { body: ScanEvent[]; placeholders: PlaceholderBlock[]; hasIndirectTypes: boolean } {
   const body: ScanEvent[] = [];
   const placeholders: PlaceholderBlock[] = [];
   const typeState = { hasIndirectTypes: false };
   const typeEvents = lowerer && !bindingsOnly ? typeScanner(lowerer, body, typeState) : null;
-  const trackReads = lowerer !== undefined && deferred !== undefined;
+  const trackReads = lowerer !== undefined && ownLocals !== undefined;
   const reads = new Set<string>();
   const observe = (id: string): void => {
-    if (deferred!.has(id) && !reads.has(id)) {
+    if (ownLocals !== undefined && !ownLocals.has(id) && !reads.has(id)) {
       reads.add(id);
       body.push({ kind: "read", id });
     }

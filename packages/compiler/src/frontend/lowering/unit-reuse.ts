@@ -156,6 +156,15 @@ export interface UnitReuseHooks {
   /** Optional precomputed `"<fileName>\n<digest>\n"` lines for files outside
    * `files`, or null to fall back to `program`. */
   otherSourceDigests?(): readonly string[] | null;
+  /** Optional precomputed text+facts digests per source file path (avoids
+   * re-hashing every file's text when `front-facts` already hashed them). */
+  precomputedFileTextDigests?: ReadonlyMap<string, string>;
+  /** Optional set of file paths proven unchanged by `front-facts` (`scoped`
+   * or `noop`): `UnitReuse.open` reuses their previous `FileTable`, `globalDigest`,
+   * and `edges` in O(1) without re-walking ASTs or recomputing declaration
+   * facts, extracting `DeclarationNode`s lazily only if a surface change reaches
+   * that file. */
+  fastReuseUnchanged?: ReadonlySet<string>;
 }
 
 /** Unit entries in `directory`, each a file at its name. A file entry that
@@ -230,11 +239,35 @@ export function unitReuseVerify(): boolean {
 }
 
 /** The version tags of a program entry and of a file entry. */
-const PROGRAM_MAGIC = "scriptc-units-program-5";
+const PROGRAM_MAGIC = "scriptc-units-program-6";
 const FILE_MAGIC = "scriptc-units-file-6";
 /** 4-byte binary header prefix ("SCUP") so legacy text program entries miss
  * immediately on byte 0 without throwing inside IrReader. */
 const PROGRAM_BIN_PREFIX = [0x53, 0x43, 0x55, 0x50] as const;
+
+/** Bounded content-addressed resident cache of decoded per-file `StoredUnit`
+ * maps keyed by `files/<sha256>` entry name. Stores ONLY plain scalar/string/
+ * Uint8Array/JournalEvent summaries (zero `AstNode`/`IrFunction`/`IrModule`
+ * references) and evicts FIFO past `RESIDENT_FILE_ENTRIES_MAX`. */
+const RESIDENT_FILE_ENTRIES_MAX = 1024;
+const residentFileEntries = new Map<string, Map<string, StoredUnit>>();
+
+function residentFileEntryGet(entryName: string): Map<string, StoredUnit> | undefined {
+  return residentFileEntries.get(entryName);
+}
+
+function residentFileEntrySet(entryName: string, units: Map<string, StoredUnit>): void {
+  if (residentFileEntries.has(entryName)) return;
+  if (residentFileEntries.size >= RESIDENT_FILE_ENTRIES_MAX) {
+    const oldest = residentFileEntries.keys().next();
+    if (!oldest.done) residentFileEntries.delete(oldest.value);
+  }
+  residentFileEntries.set(entryName, units);
+}
+
+export function clearUnitReuseResidentCache(): void {
+  residentFileEntries.clear();
+}
 
 /** A unit's record as an entry holds it, with the files other than the
  * unit's own whose source positions the record holds. The function is in
@@ -348,10 +381,13 @@ interface FileTable {
   readonly text: string;
   /** Digest of inter-module init header facts for `%init.<n>` reuse. */
   readonly initFacts: string;
+  /** Digest of statements with global effect in this module. */
+  readonly globalDigest: string;
   /** The file entry holding its units' records, or "" when it has none. */
   entry: string;
   readonly declarations: readonly Declaration[];
   readonly namespaces: readonly NamespaceSite[];
+  readonly edges: readonly ImportEdge[];
 }
 
 /** A declaration of this build's program, for the closure over surfaces:
@@ -876,6 +912,103 @@ function importEdgesOf(
   }
 }
 
+function computeFileTextDigest(sf: ts.SourceFile, hooks: UnitReuseHooks): string {
+  const pre = hooks.precomputedFileTextDigests?.get(sf.fileName);
+  if (pre !== undefined) return pre;
+  const fileFacts = hooks.fileFactsKey?.(sf) ?? null;
+  return fileFacts === null ? digestOf(sf.text) : digestOf(`${sf.text}\0facts:${fileFacts}`);
+}
+
+/** Extracts only the `DeclarationNode` list for `sf` (used lazily by
+ * `changedNames` if a surface change ever propagates into a fast-reused file). */
+function extractFileDeclarationNodes(sf: ts.SourceFile, hooks: UnitReuseHooks): DeclarationNode[] {
+  const js = isJsSourceFileName(sf.fileName);
+  const nodes: DeclarationNode[] = [];
+  const keys = new Set<string>();
+  const locallyExported = new Set<string>();
+  for (const statement of sf.statements.nodes) {
+    if (
+      ts.isExportDeclaration(statement) &&
+      statement.moduleSpecifier === undefined &&
+      statement.exportClause !== undefined &&
+      ts.isNamedExports(statement.exportClause)
+    ) {
+      for (const element of statement.exportClause.elements.nodes)
+        locallyExported.add((element.propertyName ?? element.name).text);
+    } else if (ts.isExportAssignment(statement)) {
+      spelledNames(statement.expression, false, locallyExported);
+    }
+  }
+  const nextOrdinal = new Map<string, number>();
+  const unique = (key: string): string => {
+    let ordinal = nextOrdinal.get(key) ?? 0;
+    let out = ordinal === 0 ? key : `${key}#${ordinal}`;
+    while (keys.has(out)) out = `${key}#${++ordinal}`;
+    nextOrdinal.set(key, ordinal + 1);
+    keys.add(out);
+    return out;
+  };
+  const module = ts.isExternalModule(sf) || js;
+  for (const statement of sf.statements.nodes) {
+    if (ts.isImportDeclaration(statement) || ts.isImportEqualsDeclaration(statement)) continue;
+    if (!module || hasGlobalEffect(statement)) continue;
+    const names = statementNames(statement, js, hooks);
+    const exported =
+      js ||
+      hasExportKeyword(statement) ||
+      isDefaultExport(statement) ||
+      ts.isExportDeclaration(statement) ||
+      ts.isExportAssignment(statement) ||
+      names.some((name) => locallyExported.has(name));
+    const kind = String(statement.kind);
+    if (ts.isClassDeclaration(statement) || ts.isInterfaceDeclaration(statement)) {
+      const owner = names[0] ?? "";
+      const seeds = ts.isInterfaceDeclaration(statement) ? owner : null;
+      for (const member of statement.members.nodes) {
+        const declared = memberNames(member);
+        const key = unique(`${kind}:${owner}.${declared.join(",")}`);
+        nodes.push({
+          path: sf.fileName,
+          key,
+          names: declared,
+          member: true,
+          owner: seeds,
+          exported,
+          node: member,
+          header: false,
+          js,
+        });
+      }
+      const headerKey = unique(`${kind}:${owner}`);
+      nodes.push({
+        path: sf.fileName,
+        key: headerKey,
+        names,
+        member: false,
+        owner: null,
+        exported,
+        node: statement,
+        header: true,
+        js,
+      });
+      continue;
+    }
+    const key = unique(`${kind}:${names.join(",")}`);
+    nodes.push({
+      path: sf.fileName,
+      key,
+      names,
+      member: false,
+      owner: null,
+      exported,
+      node: statement,
+      header: false,
+      js,
+    });
+  }
+  return nodes;
+}
+
 /** A module's declaration table, its declarations' nodes, and the text of
  * its statements with global effect. A file that is not a module has global
  * effect as a whole. */
@@ -883,7 +1016,7 @@ function fileTable(
   sf: ts.SourceFile,
   hooks: UnitReuseHooks,
   previous: FileTable | undefined,
-): { table: FileTable; nodes: DeclarationNode[]; edges: ImportEdge[]; global: string } {
+): { table: FileTable; nodes: DeclarationNode[]; edges: ImportEdge[] } {
   // A declaration with the text it had in the previous build writes what it
   // wrote then.
   const before = new Map((previous?.declarations ?? []).map((d) => [d.key, d]));
@@ -1038,22 +1171,22 @@ function fileTable(
       js,
     });
   }
-  const fileFacts = hooks.fileFactsKey?.(sf) ?? null;
-  const textDigest =
-    fileFacts === null ? digestOf(sf.text) : digestOf(`${sf.text}\0facts:${fileFacts}`);
+  const textDigest = computeFileTextDigest(sf, hooks);
   const initFacts = hooks.initFactsKey !== undefined ? digestOf(hooks.initFactsKey(sf)) : "";
+  const globalDigest = digestOf(global);
   return {
     table: {
       path: sf.fileName,
       text: textDigest,
       initFacts,
+      globalDigest,
       entry: "",
       declarations,
       namespaces,
+      edges,
     },
     nodes,
     edges,
-    global,
   };
 }
 
@@ -1130,6 +1263,7 @@ export class UnitReuse {
     previous: { program: string; tables: Map<string, FileTable> } | null,
     nodes: readonly DeclarationNode[],
     edges: readonly ImportEdge[],
+    lazyNodesOf?: (file: string) => readonly DeclarationNode[],
   ) {
     this.previous = previous !== null && previous.program === program ? previous.tables : null;
     // A build that finds the program entry records its units, so the next
@@ -1140,7 +1274,7 @@ export class UnitReuse {
     const computed =
       this.previous === null
         ? { byFile: new Map<string, Set<string>>(), global: new Set<string>() }
-        : changedNames(this.previous, tables, nodes, edges);
+        : changedNames(this.previous, tables, nodes, edges, lazyNodesOf);
     this.changedByFile = computed.byFile;
     this.changedGlobal = computed.global;
     let totalChanged = this.changedGlobal.size;
@@ -1172,13 +1306,55 @@ export class UnitReuse {
       digest.update(`nodeIslands=${hooks.nodeIslandsKey()}\n`);
     }
     digest.update(`lowering=${hooks.loweringKey()}\n`);
+    const fastReuse = hooks.fastReuseUnchanged;
+    const fastReusedSf = new Map<string, ts.SourceFile>();
     for (const sf of files) {
-      const file = fileTable(sf, hooks, previous?.tables.get(sf.fileName));
+      const prevTable = previous?.tables.get(sf.fileName);
+      if (
+        prevTable !== undefined &&
+        fastReuse !== undefined &&
+        fastReuse.has(sf.fileName)
+      ) {
+        const nowText = computeFileTextDigest(sf, hooks);
+        if (nowText === prevTable.text) {
+          const initFacts =
+            hooks.initFactsKey !== undefined ? digestOf(hooks.initFactsKey(sf)) : "";
+          const reusedTable: FileTable = {
+            path: sf.fileName,
+            text: nowText,
+            initFacts,
+            globalDigest: prevTable.globalDigest,
+            entry: "",
+            declarations: prevTable.declarations,
+            namespaces: prevTable.namespaces,
+            edges: prevTable.edges,
+          };
+          tables.set(sf.fileName, reusedTable);
+          for (let ei = 0; ei < prevTable.edges.length; ei++) edges.push(prevTable.edges[ei]!);
+          digest.update(`${sf.fileName}\n${prevTable.globalDigest}\n`);
+          fastReusedSf.set(sf.fileName, sf);
+          continue;
+        }
+      }
+      const file = fileTable(sf, hooks, prevTable);
       tables.set(sf.fileName, file.table);
       for (const node of file.nodes) nodes.push(node);
       for (const edge of file.edges) edges.push(edge);
-      digest.update(`${sf.fileName}\n${digestOf(file.global)}\n`);
+      digest.update(`${sf.fileName}\n${file.table.globalDigest}\n`);
     }
+    const lazyNodesCache = new Map<string, readonly DeclarationNode[]>();
+    const lazyNodesOf =
+      fastReusedSf.size === 0
+        ? undefined
+        : (filePath: string): readonly DeclarationNode[] => {
+            const cached = lazyNodesCache.get(filePath);
+            if (cached !== undefined) return cached;
+            const sf = fastReusedSf.get(filePath);
+            if (sf === undefined) return [];
+            const extracted = extractFileDeclarationNodes(sf, hooks);
+            lazyNodesCache.set(filePath, extracted);
+            return extracted;
+          };
     let others: string[];
     const precomputedOthers = hooks.otherSourceDigests?.() ?? null;
     if (precomputedOthers !== null) {
@@ -1214,7 +1390,15 @@ export class UnitReuse {
       }
     }
     for (const other of others) digest.update(other);
-    const reuse = new UnitReuse(store, digest.digest("hex"), tables, previous, nodes, edges);
+    const reuse = new UnitReuse(
+      store,
+      digest.digest("hex"),
+      tables,
+      previous,
+      nodes,
+      edges,
+      lazyNodesOf,
+    );
     reuse.stats.openMs = performance.now() - started;
     return reuse;
   }
@@ -1241,10 +1425,16 @@ export class UnitReuse {
       return null;
     let units = this.decoded.get(file);
     if (units === undefined) {
-      const started = performance.now();
-      units = readFileEntry(this.store, before.entry);
+      const resident = residentFileEntryGet(before.entry);
+      if (resident !== undefined) {
+        units = resident;
+      } else {
+        const started = performance.now();
+        units = readFileEntry(this.store, before.entry);
+        this.stats.readMs += performance.now() - started;
+        if (units !== null) residentFileEntrySet(before.entry, units);
+      }
       this.decoded.set(file, units);
-      this.stats.readMs += performance.now() - started;
     }
     const stored = units?.get(name);
     if (stored === undefined) return null;
@@ -1401,7 +1591,13 @@ export class UnitReuse {
         before.entry !== "" &&
         !this.rewritten.has(path) &&
         this.decoded.get(path)?.size === units.size;
-      table.entry = unchanged ? before.entry : this.store.writeFile(encodeFileEntry(units));
+      if (unchanged) {
+        table.entry = before.entry;
+      } else {
+        const entryName = this.store.writeFile(encodeFileEntry(units));
+        table.entry = entryName;
+        residentFileEntrySet(entryName, units);
+      }
     }
     this.store.writeProgram(encodeProgramEntry(this.program, this.tables));
     this.stats.finishMs = performance.now() - started;
@@ -1429,6 +1625,7 @@ function changedNames(
   now: Map<string, FileTable>,
   nodes: readonly DeclarationNode[],
   edges: readonly ImportEdge[],
+  lazyNodesOf?: (file: string) => readonly DeclarationNode[],
 ): { byFile: Map<string, Set<string>>; global: Set<string> } {
   const surfacesByFile = new Map<string, Set<string>>();
   const directByFile = new Map<string, Set<string>>();
@@ -1493,12 +1690,36 @@ function changedNames(
     pending.push({ declaration: decl, spells: null });
   }
 
+  const lazyLoadedFiles = new Set<string>();
+  const ensurePendingFor = (file: string): void => {
+    if (lazyNodesOf === undefined || lazyLoadedFiles.has(file)) return;
+    lazyLoadedFiles.add(file);
+    const extracted = lazyNodesOf(file);
+    if (extracted.length === 0) return;
+    let fileNodes = nodesByFile.get(file);
+    if (fileNodes === undefined) {
+      fileNodes = [];
+      nodesByFile.set(file, fileNodes);
+    }
+    let pending = pendingByFile.get(file);
+    if (pending === undefined) {
+      pending = [];
+      pendingByFile.set(file, pending);
+    }
+    for (let i = 0; i < extracted.length; i++) {
+      const decl = extracted[i]!;
+      fileNodes.push(decl);
+      pending.push({ declaration: decl, spells: null });
+    }
+  };
+
   // Lazy per-file reachability from exported declarations (full bodies, not
   // just surfaces) to decide whether a non-exported class/interface escapes
   // its module.
   const escapingByFile = new Map<string, Set<string>>();
   const memberEscapes = (file: string, ownerName: string): boolean => {
     if (ownerName === "") return true;
+    ensurePendingFor(file);
     let reached = escapingByFile.get(file);
     if (reached === undefined) {
       reached = new Set<string>();
@@ -1698,8 +1919,9 @@ function changedNames(
   for (let grew = true; grew; ) {
     grew = follow();
     const filesToVisit: Iterable<string> =
-      globalSurfaces.size > 0 ? pendingByFile.keys() : surfacesByFile.keys();
+      globalSurfaces.size > 0 ? now.keys() : surfacesByFile.keys();
     for (const file of filesToVisit) {
+      ensurePendingFor(file);
       const pending = pendingByFile.get(file);
       if (pending === undefined || pending.length === 0) continue;
       const fileSurfaces = surfacesByFile.get(file);
@@ -1810,6 +2032,7 @@ function encodeProgramEntry(program: string, tables: Map<string, FileTable>): Ui
     w.str(table.path);
     w.str(table.text);
     w.str(table.initFacts);
+    w.str(table.globalDigest);
     w.str(table.entry);
     w.length(table.declarations.length);
     for (let i = 0; i < table.declarations.length; i++) {
@@ -1835,6 +2058,19 @@ function encodeProgramEntry(program: string, tables: Map<string, FileTable>): Ui
       writeStrList(w, ns.names);
       w.str(ns.exports);
     }
+    w.length(table.edges.length);
+    for (let i = 0; i < table.edges.length; i++) {
+      const edge = table.edges[i]!;
+      if (edge.fromFile === null) w.byte(0);
+      else {
+        w.byte(1);
+        w.str(edge.fromFile);
+      }
+      w.str(edge.fromName);
+      w.str(edge.toFile);
+      w.str(edge.toName);
+      w.bool(edge.reexport);
+    }
   }
   return w.finish();
 }
@@ -1859,6 +2095,7 @@ function readProgram(store: UnitStore): { program: string; tables: Map<string, F
       const path = r.str();
       const text = r.str();
       const initFacts = r.str();
+      const globalDigest = r.str();
       const entry = r.str();
       const declCount = r.length();
       const declarations = new Array<Declaration>(declCount);
@@ -1892,7 +2129,26 @@ function readProgram(store: UnitStore): { program: string; tables: Map<string, F
         const exports = r.str();
         namespaces[i] = { key, names, exports };
       }
-      tables.set(path, { path, text, initFacts, entry, declarations, namespaces });
+      const edgeCount = r.length();
+      const edges = new Array<ImportEdge>(edgeCount);
+      for (let i = 0; i < edgeCount; i++) {
+        const fromFile = r.byte() === 0 ? null : r.str();
+        const fromName = r.str();
+        const toFile = r.str();
+        const toName = r.str();
+        const reexport = r.bool();
+        edges[i] = { fromFile, fromName, toFile, toName, reexport };
+      }
+      tables.set(path, {
+        path,
+        text,
+        initFacts,
+        globalDigest,
+        entry,
+        declarations,
+        namespaces,
+        edges,
+      });
     }
     return r.done() ? { program, tables } : null;
   } catch {

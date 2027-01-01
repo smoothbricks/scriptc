@@ -405,9 +405,14 @@ export function viewObservedRecordCopies(
   // entry for the value. The IR names the publish call its arguments reach.
   if (census !== undefined) {
     const publishIntrinsics = ["threads.publish"];
+    let anyHelperCall = false;
     for (const fn of functions) {
       if (census.hasAnyIntrinsic(fn, publishIntrinsics)) return 0;
+      if (!anyHelperCall && !helpers.has(fn.name) && census.hasAnyCalleeKey(fn, helpers)) {
+        anyHelperCall = true;
+      }
     }
+    if (!anyHelperCall) return 0;
   } else {
     let publishes = false;
     const publishesVisitor = {

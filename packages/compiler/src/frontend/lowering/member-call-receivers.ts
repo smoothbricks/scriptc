@@ -124,6 +124,71 @@ function readsOwnReceiver(fn: ts.FunctionLikeDeclaration): boolean {
   return ts.forEachChild(fn, (child) => (reads(child) ? true : undefined)) === true;
 }
 
+export interface MemberCallReceiversSnapshot {
+  readonly any: boolean;
+  readonly all: boolean;
+  readonly names: readonly string[];
+  readonly keyed: boolean;
+}
+
+/** Per-file additive signal for `memberCallReceivers`: whether `sf` calls a
+ * mock tracker or declares any non-class function/method that reads `this` or
+ * `super`. When zero files in the program set either flag, `memberCallReceivers`
+ * is proven `NO_READERS` without walking any unchanged file. */
+export function fileMemberCallReceiverSignal(
+  lowerer: Lowerer,
+  sf: ts.SourceFile,
+): { readonly mockCreated: boolean; readonly hasReader: boolean } {
+  let mockCreated = false;
+  let hasReader = false;
+  const mayHaveThis = ts.sourceTextIncludes(sf, "this") || ts.sourceTextIncludes(sf, "super");
+  const mayHaveMock = ts.sourceTextIncludes(sf, "mock");
+  if (!mayHaveThis && !mayHaveMock) return { mockCreated: false, hasReader: false };
+  ts.walkPreorder(sf, (node) => {
+    if (mayHaveMock && !mockCreated && ts.isCallExpression(node) && isMockTrackerCall(lowerer, node)) {
+      mockCreated = true;
+    }
+    if (
+      mayHaveThis &&
+      !hasReader &&
+      (ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        (ts.isMethodDeclaration(node) && ts.isObjectLiteralExpression(node.parent))) &&
+      node.body !== undefined &&
+      readsOwnReceiver(node)
+    ) {
+      hasReader = true;
+    }
+    if (mockCreated && hasReader) return "stop";
+    return undefined;
+  });
+  return { mockCreated, hasReader };
+}
+
+/** Seeds the program's cached `memberCallReceivers` census from `front-facts-v5`. */
+export function seedMemberCallReceivers(
+  lowerer: Lowerer,
+  snap: MemberCallReceiversSnapshot,
+): void {
+  lowerer.program.analysis.memberCallReceivers = snap.any
+    ? { any: true, all: snap.all, names: new Set(snap.names), keyed: snap.keyed }
+    : NO_READERS;
+}
+
+/** Exports the program's computed `memberCallReceivers` census if already run. */
+export function exportMemberCallReceivers(
+  lowerer: Lowerer,
+): MemberCallReceiversSnapshot | null {
+  const facts = lowerer.program.analysis.memberCallReceivers;
+  if (facts === null || facts === undefined) return null;
+  return {
+    any: facts.any,
+    all: facts.all,
+    names: [...facts.names].sort(),
+    keyed: facts.keyed,
+  };
+}
+
 /** The census of one program. It walks every compiled source once to find
  * the functions that read their receiver; a program with none ends there,
  * and its member calls are the calls they are without this fact. */

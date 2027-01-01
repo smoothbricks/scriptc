@@ -30,24 +30,65 @@ import { deserializeFunction, encodeFunction } from "../../ir/serialize.js";
 import { markFunctionUnshared } from "../../ir/unshare.js";
 import { invalidateTrackedPath } from "../input-tracker.js";
 
+const BINARY_UNIT_FN_PREFIX = "B\0";
+
+/** Encodes `fn` as a table entry (binary `IrWriter` base64 when canonical,
+ * falling back to JSON when key order differs), together with its extracted
+ * string table and referenced file paths when binary-encoded. */
+function encodeUnitFunctionFull(fn: IrFunction): {
+  readonly text: string;
+  readonly strings: readonly string[] | null;
+  readonly files: readonly string[] | null;
+} | null {
+  try {
+    const binary = encodeFunctionStrings(fn);
+    if (binary !== null) {
+      return {
+        text: `${BINARY_UNIT_FN_PREFIX}${fn.name}\0${binary.bytes.toString("base64")}`,
+        strings: binary.strings,
+        files: binary.files,
+      };
+    }
+  } catch {
+    // Non-canonical or synthetic IR falls back to JSON below.
+  }
+  const text = encodeFunction(fn) ?? null;
+  return text === null ? null : { text, strings: null, files: null };
+}
+
 /** A function as table entries hold it, or null when it does not encode.
  * Every function an entry holds goes through this pair. */
 export function encodeUnitFunction(fn: IrFunction): string | null {
-  return encodeFunction(fn) ?? null;
+  const encoded = encodeUnitFunctionFull(fn);
+  return encoded === null ? null : encoded.text;
 }
 
 /** A function from its entry encoding (encodeUnitFunction). */
 export function decodeUnitFunction(text: string): IrFunction {
+  if (text.startsWith(BINARY_UNIT_FN_PREFIX)) {
+    const sep = text.indexOf("\0", BINARY_UNIT_FN_PREFIX.length);
+    if (sep >= BINARY_UNIT_FN_PREFIX.length) {
+      const fn = decodeFunctionBinary(Buffer.from(text.slice(sep + 1), "base64"));
+      markFunctionUnshared(fn);
+      return fn;
+    }
+  }
   const fn = deserializeFunction(text);
   markFunctionUnshared(fn);
   return fn;
 }
 
-/** Fast prefix extraction of `fn.name` from an `encodeUnitFunction` JSON string
- * (`{"name":"...",...}`) without deserializing the full IR body. Returns null
- * if the prefix is not a plain unescaped name field (caller falls back to
- * `decodeUnitFunction`). */
+/** Fast prefix extraction of `fn.name` from an `encodeUnitFunction` entry
+ * (either binary `"B\0<name>\0<base64>"` or JSON `{"name":"...",...}`)
+ * without deserializing the full IR body. Returns null if the prefix is not
+ * a plain name field (caller falls back to `decodeUnitFunction`). */
 function extractUnitFunctionName(text: string): string | null {
+  if (text.startsWith(BINARY_UNIT_FN_PREFIX)) {
+    const sep = text.indexOf("\0", BINARY_UNIT_FN_PREFIX.length);
+    return sep >= BINARY_UNIT_FN_PREFIX.length
+      ? text.slice(BINARY_UNIT_FN_PREFIX.length, sep)
+      : null;
+  }
   if (!text.startsWith('{"name":"')) return null;
   const start = 9;
   for (let i = start; i < text.length; i++) {
@@ -149,6 +190,14 @@ export interface JournalTable {
   /** The encoded entries from position `from` on, or null when one of
    * them does not encode. */
   readonly entries?: (from: number) => string[] | null;
+  /** Optional direct string-table and file-path extraction for binary-encoded
+   * entries (avoids JSON `quotedStrings` scanning and preserves cross-file
+   * source-location dependencies for binary `functionTable` entries). */
+  readonly entryRefs?: (from: number) => {
+    readonly strings: readonly string[];
+    readonly files: readonly string[];
+    readonly fallbackTexts: readonly string[];
+  } | null;
   /** Adds the encoded entries whose keys this process's table lacks. */
   readonly apply?: (entries: readonly string[]) => void;
   /** Whether every encoded entry whose key this process's table holds
@@ -672,10 +721,24 @@ export function recordUnit(
   // A unit uses the entries its IR and new entries name: it reads them, and
   // a unit that changes one in place changes one it names.
   const texts: string[] = [];
+  const binaryStrings: string[] = [];
+  let extraFiles: string[] | null = null;
   if (typeof encoded?.fn === "string") texts.push(encoded.fn);
   for (let g = 0; g < grown.length; g++) {
     const index = grown[g]!;
     const table = tables[index]!;
+    if (table.entryRefs !== undefined) {
+      const refs = table.entryRefs(before[index]!);
+      if (refs !== null) {
+        for (let i = 0; i < refs.strings.length; i++) binaryStrings.push(refs.strings[i]!);
+        for (let i = 0; i < refs.fallbackTexts.length; i++) texts.push(refs.fallbackTexts[i]!);
+        if (refs.files.length > 0) {
+          if (extraFiles === null) extraFiles = [];
+          for (let i = 0; i < refs.files.length; i++) extraFiles.push(refs.files[i]!);
+        }
+        continue;
+      }
+    }
     const entries = added[table.name] ?? table.entries!(before[index]!);
     if (entries !== null) for (const entry of entries) texts.push(entry);
   }
@@ -683,6 +746,7 @@ export function recordUnit(
   // ones it changed in place (UnitEvents.touch), which a function cannot.
   const names = quotedStrings(texts);
   if (encoded?.strings != null) namedStrings(encoded.strings, names);
+  if (binaryStrings.length > 0) namedStrings(binaryStrings, names);
   for (const touched of recorder.touched) names.add(touched);
   if (own !== null) {
     if (reasons.length === 0)
@@ -722,13 +786,19 @@ export function recordUnit(
   if (reasons.length > 0)
     return { record: null, reasons, fn, before, lowerMs, files: null, fnDigest: null };
   const fnDigest = fn === null || encoded === null ? null : functionDigest(fn);
+  const recordedFiles =
+    extraFiles === null
+      ? (encoded?.files ?? null)
+      : encoded?.files != null
+        ? [...encoded.files, ...extraFiles]
+        : extraFiles;
   return {
     record: { name, fn: encoded?.fn ?? null, poisoned, events, tables: added, reads },
     reasons,
     fn,
     before,
     lowerMs,
-    files: encoded?.files ?? null,
+    files: recordedFiles,
     fnDigest,
   };
 }
@@ -1434,14 +1504,23 @@ export function functionTable(
   };
   let lastEntries: readonly string[] | null = null;
   let lastDecoded: (IrFunction | null)[] | null = null;
-  const encodedMemo = new Map<IrFunction, string | null>();
+  type CachedEncodedFn = {
+    readonly text: string;
+    readonly strings: readonly string[] | null;
+    readonly files: readonly string[] | null;
+  };
+  const encodedMemo = new Map<IrFunction, CachedEncodedFn | null>();
   const digestMemo = new Map<IrFunction, string | null>();
-  const encodeCached = (fn: IrFunction): string | null => {
+  const encodeFullCached = (fn: IrFunction): CachedEncodedFn | null => {
     const cached = encodedMemo.get(fn);
     if (cached !== undefined) return cached;
-    const text = encodeUnitFunction(fn);
-    encodedMemo.set(fn, text);
-    return text;
+    const enc = encodeUnitFunctionFull(fn);
+    encodedMemo.set(fn, enc);
+    return enc;
+  };
+  const encodeCached = (fn: IrFunction): string | null => {
+    const enc = encodeFullCached(fn);
+    return enc === null ? null : enc.text;
   };
   const digestCached = (fn: IrFunction): string | null => {
     const cached = digestMemo.get(fn);
@@ -1462,12 +1541,30 @@ export function functionTable(
     },
     entries: (from) => {
       const out: string[] = [];
-      for (const fn of functions.slice(from)) {
-        const text = encodeCached(fn);
+      for (let i = from; i < functions.length; i++) {
+        const text = encodeCached(functions[i]!);
         if (text === null) return null;
         out.push(text);
       }
       return out;
+    },
+    entryRefs: (from) => {
+      const strings: string[] = [];
+      const files: string[] = [];
+      const fallbackTexts: string[] = [];
+      for (let i = from; i < functions.length; i++) {
+        const enc = encodeFullCached(functions[i]!);
+        if (enc === null) return null;
+        if (enc.strings !== null) {
+          for (let j = 0; j < enc.strings.length; j++) strings.push(enc.strings[j]!);
+          if (enc.files !== null) {
+            for (let j = 0; j < enc.files.length; j++) files.push(enc.files[j]!);
+          }
+        } else {
+          fallbackTexts.push(enc.text);
+        }
+      }
+      return { strings, files, fallbackTexts };
     },
     agrees: (entries) => {
       const decoded = new Array<IrFunction | null>(entries.length);
@@ -1521,7 +1618,7 @@ export function functionTable(
         const fn = pre !== undefined && pre !== null ? pre : decodeUnitFunction(entry);
         if (indexOf(fn.name) === undefined && !has(fn.name)) {
           markFunctionUnshared(fn);
-          encodedMemo.set(fn, entry);
+          encodedMemo.set(fn, { text: entry, strings: null, files: null });
           const pos = functions.length;
           functions.push(fn);
           if (indexed === pos) {
