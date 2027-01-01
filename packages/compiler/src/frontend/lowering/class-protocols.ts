@@ -275,7 +275,7 @@ export function dirtyFileClassProtocolsUnsafeReason(
   const unknownAllowedExprs = new Set<ts.Expression>();
   const arrayLiteralsToCheck: ts.ArrayLiteralExpression[] = [];
   const fnBodiesAllowedAsArg = new Set<ts.Expression>();
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (unsafeReason !== null) return "stop";
     if (ts.isImportDeclaration(node) || ts.isTypeNode(node)) return "skip";
     if (
@@ -507,6 +507,8 @@ export class ClassProtocols {
    * the interface is not one of those class instances. Filled once by
    * markIdentityFlows. */
   private readonly closedProtocols = new Map<ts.Symbol, readonly ts.ClassDeclaration[] | null>();
+  /** Memoized `isStructuralTarget` results per checker type. */
+  private readonly structuralTargetCache = new Map<ts.Type, boolean>();
 
   private readonly hostTypeCtx: {
     checker: ts.TypeChecker;
@@ -1070,7 +1072,34 @@ export class ClassProtocols {
       ts.forEachChild(node, visit);
     };
     for (const source of this.sources) if (!source.isDeclarationFile) visit(source);
-    for (const literal of literals) this.markMemberKindViews(literal, accessorNames, add);
+    if (literals.length > 0) {
+      const memberKindCandidates: ts.ObjectLiteralExpression[] = [];
+      for (let i = 0; i < literals.length; i++) {
+        const literal = literals[i]!;
+        let candidate = false;
+        for (const property of literal.properties.nodes) {
+          if (ts.isSpreadAssignment(property) || property.name === undefined) continue;
+          const name = propertyNameText(property.name);
+          if (name === null) continue;
+          if (
+            ts.isGetAccessorDeclaration(property) ||
+            ts.isSetAccessorDeclaration(property) ||
+            ((ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)) &&
+              accessorNames.has(name))
+          ) {
+            candidate = true;
+            break;
+          }
+        }
+        if (candidate) memberKindCandidates.push(literal);
+      }
+      if (memberKindCandidates.length > 0) {
+        attempt(() => this.checker.prefetchContextualTypes(memberKindCandidates));
+      }
+      for (const literal of memberKindCandidates) {
+        this.markMemberKindViews(literal, accessorNames, add);
+      }
+    }
     this.markErrorInterfaces(extended, protocols);
     if (islands !== null) this.markIslandSites(sites, islands, add);
     this.markIdentityFlows(protocols);
@@ -2719,10 +2748,27 @@ export class ClassProtocols {
     // The fixpoint asks the target of each site whose source carries
     // identity: one batch asks those of the sites that carry it now, and a
     // site that starts to as marks grow asks its own.
+    // Monotone memoization of `tryCarriesIdentity(sourceType, marked)`:
+    // `marked` only grows during the fixpoint loop, so a `true` answer stays
+    // `true` forever and a `false` answer stays valid until `marked.size`
+    // advances.
+    const knownCarries = new Set<ts.Type>();
+    const notCarriesAtSize = new Map<ts.Type, number>();
+    const carries = (type: ts.Type): boolean => {
+      if (knownCarries.has(type)) return true;
+      const size = marked.size;
+      if (notCarriesAtSize.get(type) === size) return false;
+      if (this.tryCarriesIdentity(type, marked)) {
+        knownCarries.add(type);
+        return true;
+      }
+      notCarriesAtSize.set(type, size);
+      return false;
+    };
     const initialContextualBatch: ts.Expression[] = [];
     for (let i = 0; i < pending.length; i++) {
       const entry = pending[i]!;
-      if (entry.contextual !== undefined && this.tryCarriesIdentity(entry.sourceType, marked)) {
+      if (entry.contextual !== undefined && carries(entry.sourceType)) {
         initialContextualBatch.push(entry.contextual);
       }
     }
@@ -2730,11 +2776,26 @@ export class ClassProtocols {
       attempt(() => this.checker.prefetchContextualTypes(initialContextualBatch));
     }
     let changed = true;
+    let pass = 0;
     while (changed) {
       changed = false;
+      if (pass > 0) {
+        const nextContextualBatch: ts.Expression[] = [];
+        for (let i = 0; i < pending.length; i++) {
+          if (targets.has(i)) continue;
+          const entry = pending[i]!;
+          if (entry.contextual !== undefined && carries(entry.sourceType)) {
+            nextContextualBatch.push(entry.contextual);
+          }
+        }
+        if (nextContextualBatch.length > 0) {
+          attempt(() => this.checker.prefetchContextualTypes(nextContextualBatch));
+        }
+      }
+      pass++;
       for (let i = pending.length - 1; i >= 0; i--) {
         const entry = pending[i]!;
-        if (!this.tryCarriesIdentity(entry.sourceType, marked)) continue;
+        if (!carries(entry.sourceType)) continue;
         let target: ts.Type | undefined;
         if (targets.has(i)) {
           target = targets.get(i);
@@ -2799,6 +2860,16 @@ export class ClassProtocols {
   private reachesUntypedParameter(symbol: ts.Symbol, facts: FlowFacts): boolean {
     const entries = facts.looseBySymbol.get(symbol);
     if (entries === undefined) return false;
+    if (entries.length > 1) {
+      const contextNodes: ts.Expression[] = [];
+      const calls: ts.Node[] = [];
+      for (let i = 0; i < entries.length; i++) {
+        contextNodes.push(entries[i]!.node);
+        if (facts.genericObservers.size > 0) calls.push(entries[i]!.call);
+      }
+      attempt(() => this.checker.prefetchContextualTypes(contextNodes));
+      if (calls.length > 0) attempt(() => this.checker.prefetchResolvedSignatures(calls));
+    }
     for (let i = 0; i < entries.length; i++) {
       const loose = entries[i]!;
       const context = this.tryContextualType(loose.node);
@@ -3405,13 +3476,13 @@ export class ClassProtocols {
     const locals = new Set<string>();
     for (const parameter of declaration.parameters.nodes)
       if (ts.isIdentifier(parameter.name)) locals.add(parameter.name.text);
-    ts.walkPreorder(body, (node) => {
+    ts.walkPreorderNodes(body, (node) => {
       if (ts.isFunctionLike(node)) return "skip";
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) locals.add(node.name.text);
       return undefined;
     });
     let ok = true;
-    ts.walkPreorder(body, (node) => {
+    ts.walkPreorderNodes(body, (node) => {
       if (!ok) return "stop";
       if (ts.isTypeNode(node)) return "skip";
       if (ts.isFunctionLike(node)) {
@@ -4208,16 +4279,28 @@ export class ClassProtocols {
    * type. */
   private isStructuralTarget(type: ts.Type): boolean {
     if ((type.flags & ts.TypeFlags.Object) === 0) return false;
-    if (this.checker.isArrayType(type) || this.checker.isTupleType(type)) return false;
-    if (this.checker.getCallSignatures(type).length > 0) return false;
-    if (this.checker.getConstructSignatures(type).length > 0) return false;
+    const cached = this.structuralTargetCache.get(type);
+    if (cached !== undefined) return cached;
     const symbol = type.getSymbol();
-    if (symbol === undefined || (symbol.flags & ts.SymbolFlags.Class) !== 0) return false;
+    if (symbol === undefined || (symbol.flags & ts.SymbolFlags.Class) !== 0) {
+      this.structuralTargetCache.set(type, false);
+      return false;
+    }
     const declarations = symbol.declarations;
-    return (
-      declarations.length > 0 &&
-      declarations.every((declaration) => !ts.getSourceFileOfNode(declaration).isDeclarationFile)
-    );
+    if (
+      declarations.length === 0 ||
+      !declarations.every((declaration) => !ts.getSourceFileOfNode(declaration).isDeclarationFile)
+    ) {
+      this.structuralTargetCache.set(type, false);
+      return false;
+    }
+    const result =
+      !this.checker.isArrayType(type) &&
+      !this.checker.isTupleType(type) &&
+      this.checker.getCallSignatures(type).length === 0 &&
+      this.checker.getConstructSignatures(type).length === 0;
+    this.structuralTargetCache.set(type, result);
+    return result;
   }
 
   /** Marks the structural parts of `target` that the identity-carrying
@@ -4993,7 +5076,7 @@ function primitiveNode(node: ts.Expression, checker: ts.TypeChecker): boolean {
 /** Whether `root` contains an expression that runs program code. */
 function containsProgramCode(root: ts.Node, checker: ts.TypeChecker): boolean {
   let runs = false;
-  ts.walkPreorder(root, (node) => {
+  ts.walkPreorderNodes(root, (node) => {
     if (runs) return "stop";
     if (ts.isTypeNode(node)) return "skip";
     if (ts.isFunctionLike(node)) return "skip";
@@ -5015,7 +5098,7 @@ function containsProgramCode(root: ts.Node, checker: ts.TypeChecker): boolean {
 /** Whether `node` mentions the binding `name`. */
 function mentionsBinding(node: ts.Node, name: string): boolean {
   let found = false;
-  ts.walkPreorder(node, (child) => {
+  ts.walkPreorderNodes(node, (child) => {
     if (found) return "stop";
     if (ts.isIdentifier(child) && child.text === name && !isMemberName(child)) {
       found = true;

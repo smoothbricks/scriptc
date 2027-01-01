@@ -376,6 +376,21 @@ function includesPredicate(
   span: SourceTextSpan,
 ): boolean {
   const file = treeOf(sf);
+  if (start < 0 && file !== undefined) {
+    const result = file.includesText(needle);
+    if (sourceTextObserver !== undefined) {
+      sourceTextObserver.fact(
+        file.root.fileName,
+        file.sourceText(),
+        { kind: "includes", needle },
+        result,
+        start,
+        end,
+        span,
+      );
+    }
+    return result;
+  }
   const text = file === undefined ? (sf.text ?? "") : file.sourceText();
   let result: boolean;
   if (start < 0) {
@@ -583,6 +598,9 @@ export class AstFile {
   /** Lazy whole-file substring gates for hot JSDoc range scans. */
   private hasAtType: boolean | undefined;
   private hasAtReturn: boolean | undefined;
+  /** Per-file cache of whole-file `sourceTextIncludes(sf, needle)` answers so
+   * repeated whole-program prefilter passes scan each needle at most once. */
+  private textIncludesCache: Map<string, boolean> | undefined;
 
   /** Whether nodes answer write targets without their wrappers (see
    * AstFileOptions.writeTargets). */
@@ -626,6 +644,7 @@ export class AstFile {
     this.rootFileName = undefined;
     this.hasAtType = undefined;
     this.hasAtReturn = undefined;
+    this.textIncludesCache = undefined;
     this.materialized = undefined;
     this.wire.dispose();
   }
@@ -651,6 +670,7 @@ export class AstFile {
     this.rootFileName = undefined;
     this.hasAtType = undefined;
     this.hasAtReturn = undefined;
+    this.textIncludesCache = undefined;
     this.wire.compact();
   }
 
@@ -788,8 +808,21 @@ export class AstFile {
   }
 
   hasAtTypeText(): boolean {
-    if (this.hasAtType === undefined) this.hasAtType = this.sourceText().includes("@type");
+    if (this.hasAtType === undefined) this.hasAtType = this.includesText("@type");
     return this.hasAtType;
+  }
+
+  includesText(needle: string): boolean {
+    let cache = this.textIncludesCache;
+    if (cache === undefined) {
+      cache = new Map<string, boolean>();
+      this.textIncludesCache = cache;
+    }
+    const cached = cache.get(needle);
+    if (cached !== undefined) return cached;
+    const result = this.sourceText().includes(needle);
+    cache.set(needle, result);
+    return result;
   }
 
   hasAtReturnText(): boolean {

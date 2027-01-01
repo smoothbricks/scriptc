@@ -730,6 +730,22 @@ function contractFiles(
     found.add(sf);
     queue.push(sf);
   };
+  const pendingResolution: {
+    readonly sf: ts.SourceFile;
+    readonly statement: ts.Node;
+    readonly specifier: string;
+    readonly moduleSpecifier: ts.Node | undefined;
+  }[] = [];
+  const specNodesToPrefetch: ts.Node[] = [];
+  const addImporter = (target: ts.SourceFile, importer: ts.SourceFile): void => {
+    let list = importers.get(target);
+    if (list === undefined) {
+      list = [importer];
+      importers.set(target, list);
+    } else {
+      list.push(importer);
+    }
+  };
   for (const sf of files) {
     if (sf.isDeclarationFile) continue;
     if (ts.sourceTextIncludes(sf, PROJECTED_CONTRACT_PREFIX)) {
@@ -742,10 +758,34 @@ function contractFiles(
         add(sf);
         continue;
       }
-      const target = resolvedModuleFile(checker, sf, statement, specifier, byPath);
-      if (target === undefined) add(sf);
-      else importers.set(target, [...(importers.get(target) ?? []), sf]);
+      // Fast path relative specifiers locally without triggering per-statement
+      // checker `getSymbolAtLocation` RPCs.
+      if (specifier.startsWith(".")) {
+        const answer = resolveProjectModule(sf.fileName, specifier);
+        const target = answer === null ? undefined : byPath.get(resolve(answer));
+        if (target !== undefined) {
+          addImporter(target, sf);
+          continue;
+        }
+      }
+      const moduleSpecifier =
+        ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)
+          ? statement.moduleSpecifier
+          : undefined;
+      if (moduleSpecifier !== undefined) specNodesToPrefetch.push(moduleSpecifier);
+      pendingResolution.push({ sf, statement, specifier, moduleSpecifier });
     }
+  }
+  if (specNodesToPrefetch.length > 0 && "prefetchSymbolNodesExact" in checker) {
+    (checker as { prefetchSymbolNodesExact: (nodes: readonly ts.Node[]) => void }).prefetchSymbolNodesExact(
+      specNodesToPrefetch,
+    );
+  }
+  for (let i = 0; i < pendingResolution.length; i++) {
+    const item = pendingResolution[i]!;
+    const target = resolvedModuleFile(checker, item.sf, item.statement, item.specifier, byPath);
+    if (target === undefined) add(item.sf);
+    else addImporter(target, item.sf);
   }
   while (queue.length > 0) {
     const target = queue.pop()!;
@@ -996,7 +1036,7 @@ export function collectContractAnnotations(
         ts.SyntaxKind.GetAccessor,
         ts.SyntaxKind.SetAccessor,
       ]);
-      ts.walkPreorder(
+      ts.walkPreorderNodes(
         sf,
         (node) => {
           if (!ts.isFunctionLikeDeclaration(node)) return;
@@ -1018,7 +1058,7 @@ export function collectContractAnnotations(
       );
     }
     if (!interesting.has(sf)) continue;
-    ts.walkPreorder(
+    ts.walkPreorderNodes(
       sf,
       (node) => {
         const heritage = isHeritageElement(node);

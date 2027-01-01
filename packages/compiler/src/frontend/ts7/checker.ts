@@ -48,14 +48,30 @@ import type {
 import { NODE_BATCH_QUERIES, type SemanticChecker as Checker } from "./semantic-checker.js";
 import { symbolNameOf, type SemanticProject as Project } from "./semantic-model.js";
 import {
+  getCombinedModifierFlags,
   isCallSignatureDeclaration,
+  isClassDeclaration,
+  isClassExpression,
   isConstructSignatureDeclaration,
+  isEnumDeclaration,
+  isEnumMember,
+  isInterfaceDeclaration,
+  isNoSubstitutionTemplateLiteral,
+  isNumericLiteral,
   isObjectLiteralExpression,
+  isStringLiteral,
   isTypeLiteralNode,
   isTypeNode,
   walkPreorder,
 } from "./ast.js";
-import { ObjectFlags, SignatureKind, SyntaxKind, TypeFlags, type SymbolFlags } from "./enums.js";
+import {
+  ModifierFlags,
+  ObjectFlags,
+  SignatureKind,
+  SyntaxKind,
+  TypeFlags,
+  type SymbolFlags,
+} from "./enums.js";
 import { getSourceFileOfNode } from "./node-functions.js";
 
 /** Array-overload chunk size: large enough that per-request overhead
@@ -126,27 +142,156 @@ function unknownMethod(error: unknown, method: string): boolean {
 
 /** Empty answers shared by the declaration fast path below. */
 const NO_SIGNATURES: readonly Signature[] = [];
+const NO_DECLARED_MEMBERS: readonly Node[] = [];
 
-/** The members a type's own declaration states: a type literal's, or an
- * object literal's. Null for every other type. Only the presence of call
- * and construct signature members is read: a signature is never derived
- * from a spread or a contextual type, so the declaration answers that
- * question even when the type was built from elsewhere. */
+/** Type flags that can never carry call or construct signatures. */
+const SIGNATURE_IMPOSSIBLE_FLAGS =
+  TypeFlags.StringLike |
+  TypeFlags.NumberLike |
+  TypeFlags.BooleanLike |
+  TypeFlags.BigIntLike |
+  TypeFlags.ESSymbolLike |
+  TypeFlags.Void |
+  TypeFlags.Undefined |
+  TypeFlags.Null |
+  TypeFlags.Never |
+  TypeFlags.Unknown |
+  TypeFlags.NonPrimitive |
+  TypeFlags.EnumLike;
+
+/** Type flags that are unconditionally non-nullable (never null/undefined and
+ * never simplify under NonNullable<T>). */
+const DEFINITELY_NON_NULLABLE_FLAGS =
+  TypeFlags.Any |
+  TypeFlags.Never |
+  TypeFlags.StringLike |
+  TypeFlags.NumberLike |
+  TypeFlags.BooleanLike |
+  TypeFlags.BigIntLike |
+  TypeFlags.ESSymbolLike |
+  TypeFlags.Object |
+  TypeFlags.NonPrimitive |
+  TypeFlags.EnumLike;
+
+/** Type flags that cannot be reduced to `never` on their own. */
+const MAY_REDUCE_TO_NEVER_FLAGS =
+  TypeFlags.Never |
+  TypeFlags.Union |
+  TypeFlags.Intersection |
+  TypeFlags.TypeParameter |
+  TypeFlags.Conditional |
+  TypeFlags.IndexedAccess |
+  TypeFlags.Substitution |
+  TypeFlags.TemplateLiteral |
+  TypeFlags.StringMapping;
+
+/** The members a type's own declaration states: a type literal's, an object
+ * literal's, an unextended interface's, or an unextended class instance's.
+ * Null for every other type. Only the presence of call and construct signature
+ * members is read: a signature is never derived from a spread or a contextual
+ * type, so the declaration answers that question even when the type was built
+ * from elsewhere. */
 function membersStatedByDeclaration(type: Type): readonly Node[] | null {
-  if (!(type.flags & TypeFlags.Object) || (type.objectFlags & ObjectFlags.Reference) !== 0)
-    return null;
+  if (!(type.flags & TypeFlags.Object)) return null;
+  let target: Type = type;
+  if ((type.objectFlags & ObjectFlags.Reference) !== 0) {
+    let resolvedTarget: Type | undefined;
+    try {
+      resolvedTarget = type.getTarget();
+    } catch {
+      return null;
+    }
+    if (resolvedTarget === undefined) return null;
+    if ((resolvedTarget.objectFlags & ObjectFlags.Tuple) !== 0) return NO_DECLARED_MEMBERS;
+    target = resolvedTarget;
+  }
   let declarations;
   try {
-    declarations = type.getSymbol()?.declarations;
+    declarations = target.getSymbol()?.declarations;
   } catch {
     // A symbol the server cannot produce leaves the question to the checker.
     return null;
   }
-  if (declarations === undefined || declarations.length !== 1) return null;
-  const declaration = declarations[0]!;
-  if (isTypeLiteralNode(declaration)) return declaration.members.nodes;
-  if (isObjectLiteralExpression(declaration)) return declaration.properties.nodes;
+  if (declarations === undefined || declarations.length === 0) return null;
+  if (declarations.length === 1) {
+    const declaration = declarations[0]!;
+    if (isTypeLiteralNode(declaration)) return declaration.members.nodes;
+    if (isObjectLiteralExpression(declaration)) return declaration.properties.nodes;
+    if (isInterfaceDeclaration(declaration)) {
+      return declaration.heritageClauses === undefined ? declaration.members.nodes : null;
+    }
+    if (
+      (target.objectFlags & ObjectFlags.Class) !== 0 &&
+      (isClassDeclaration(declaration) || isClassExpression(declaration))
+    ) {
+      return declaration.heritageClauses === undefined ? NO_DECLARED_MEMBERS : null;
+    }
+    return null;
+  }
+  // Merged interfaces with no heritage clauses: signatures come solely from
+  // their own CallSignature / ConstructSignature members.
+  let allPlainInterfaces = true;
+  for (let i = 0; i < declarations.length; i++) {
+    const d = declarations[i]!;
+    if (!isInterfaceDeclaration(d) || d.heritageClauses !== undefined) {
+      allPlainInterfaces = false;
+      break;
+    }
+  }
+  if (allPlainInterfaces) {
+    const combined: Node[] = [];
+    for (let i = 0; i < declarations.length; i++) {
+      const d = declarations[i]!;
+      if (isInterfaceDeclaration(d)) {
+        for (const m of d.members.nodes) combined.push(m);
+      }
+    }
+    return combined;
+  }
   return null;
+}
+
+/** Local fast path for plain non-ambient enum members with literal or
+ * sequential auto-incrementing numeric initializers. Returns `undefined` when
+ * the member requires checker evaluation (ambient `declare enum`, computed
+ * expression, unary/binary expression, etc.). */
+function localEnumMemberConstantValue(node: Node): string | number | undefined {
+  if (!isEnumMember(node)) return undefined;
+  const parent = node.parent;
+  if (parent === undefined || !isEnumDeclaration(parent)) return undefined;
+  if ((getCombinedModifierFlags(parent) & ModifierFlags.Ambient) !== 0) return undefined;
+  if (getSourceFileOfNode(parent).isDeclarationFile) return undefined;
+  const init = node.initializer;
+  if (init !== undefined) {
+    if (isStringLiteral(init) || isNoSubstitutionTemplateLiteral(init)) return init.text;
+    if (isNumericLiteral(init)) {
+      const v = Number(init.text);
+      return Number.isNaN(v) ? undefined : v;
+    }
+    return undefined;
+  }
+  const members = parent.members.nodes;
+  let idx = -1;
+  for (let i = 0; i < members.length; i++) {
+    if (members[i] === node) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx < 0) return undefined;
+  if (idx === 0) return 0;
+  // Walk back to the nearest initialized member (or index 0).
+  let offset = 0;
+  for (let i = idx - 1; i >= 0; i--) {
+    offset++;
+    const prevInit = members[i]!.initializer;
+    if (prevInit !== undefined) {
+      if (!isNumericLiteral(prevInit)) return undefined;
+      const base = Number(prevInit.text);
+      return Number.isNaN(base) ? undefined : base + offset;
+    }
+  }
+  return offset;
 }
 
 function chunked<T, R>(items: readonly T[], fetch: (chunk: readonly T[]) => readonly R[]): R[] {
@@ -376,6 +521,9 @@ export class CheckerFacade {
   /** 5.9.3's type.getCallSignatures(). */
   getCallSignatures(type: Type): readonly Signature[] {
     this.ensureActive();
+    if ((type.flags & SIGNATURE_IMPOSSIBLE_FLAGS) !== 0 && (type.flags & ~SIGNATURE_IMPOSSIBLE_FLAGS) === 0) {
+      return NO_SIGNATURES;
+    }
     let sigs = this.cache.callSigsOf.get(type);
     if (sigs === undefined) {
       const members = this.declaredMembersOf(type);
@@ -391,6 +539,9 @@ export class CheckerFacade {
   /** 5.9.3's type.getConstructSignatures(). */
   getConstructSignatures(type: Type): readonly Signature[] {
     this.ensureActive();
+    if ((type.flags & SIGNATURE_IMPOSSIBLE_FLAGS) !== 0 && (type.flags & ~SIGNATURE_IMPOSSIBLE_FLAGS) === 0) {
+      return NO_SIGNATURES;
+    }
     let sigs = this.cache.ctorSigsOf.get(type);
     if (sigs === undefined) {
       const members = this.declaredMembersOf(type);
@@ -1035,6 +1186,11 @@ export class CheckerFacade {
   getConstantValue(node: Node): string | number | undefined {
     this.ensureActive();
     if (this.cache.constantValueOf.has(node)) return this.cache.constantValueOf.get(node);
+    const local = localEnumMemberConstantValue(node);
+    if (local !== undefined) {
+      this.cache.constantValueOf.set(node, local);
+      return local;
+    }
     const value = this.raw.getConstantValue(node);
     this.cache.constantValueOf.set(node, value);
     return value;
@@ -1043,6 +1199,60 @@ export class CheckerFacade {
   getNonNullableType(type: Type): Type {
     this.ensureActive();
     if (this.cache.nonNullableType.has(type)) return this.cache.nonNullableType.get(type) ?? type;
+    const flags = type.flags;
+    if (
+      (flags & DEFINITELY_NON_NULLABLE_FLAGS) !== 0 &&
+      (flags & ~DEFINITELY_NON_NULLABLE_FLAGS) === 0
+    ) {
+      this.cache.nonNullableType.set(type, type);
+      return type;
+    }
+    if ((flags & (TypeFlags.Null | TypeFlags.Undefined)) !== 0 && (flags & ~(TypeFlags.Null | TypeFlags.Undefined)) === 0) {
+      const never = this.getNeverType();
+      this.cache.nonNullableType.set(type, never);
+      return never;
+    }
+    if ((flags & TypeFlags.Union) !== 0) {
+      try {
+        const arms = constituentTypes(type);
+        let nullishCount = 0;
+        let nonNullishCount = 0;
+        let singleNonNullish: Type | undefined;
+        let allKnown = arms.length > 0;
+        for (let i = 0; i < arms.length; i++) {
+          const af = arms[i]!.flags;
+          if ((af & (TypeFlags.Null | TypeFlags.Undefined)) !== 0 && (af & ~(TypeFlags.Null | TypeFlags.Undefined)) === 0) {
+            nullishCount++;
+          } else if (
+            (af & DEFINITELY_NON_NULLABLE_FLAGS) !== 0 &&
+            (af & ~DEFINITELY_NON_NULLABLE_FLAGS) === 0
+          ) {
+            nonNullishCount++;
+            singleNonNullish = arms[i]!;
+          } else {
+            allKnown = false;
+            break;
+          }
+        }
+        if (allKnown) {
+          if (nullishCount === 0) {
+            this.cache.nonNullableType.set(type, type);
+            return type;
+          }
+          if (nonNullishCount === 1 && singleNonNullish !== undefined) {
+            this.cache.nonNullableType.set(type, singleNonNullish);
+            return singleNonNullish;
+          }
+          if (nonNullishCount === 0) {
+            const never = this.getNeverType();
+            this.cache.nonNullableType.set(type, never);
+            return never;
+          }
+        }
+      } catch {
+        // Fall through to raw checker on unreadable constituents.
+      }
+    }
     const result = this.raw.getNonNullableType(type);
     this.cache.nonNullableType.set(type, result);
     return result ?? type;
@@ -1086,6 +1296,19 @@ export class CheckerFacade {
     if (!(type.flags & (TypeFlags.Intersection | TypeFlags.Union))) return false;
     let answer = this.cache.neverTypeAnswer.get(type);
     if (answer === undefined) {
+      if ((type.flags & TypeFlags.Union) !== 0) {
+        try {
+          const arms = constituentTypes(type);
+          for (let i = 0; i < arms.length; i++) {
+            if ((arms[i]!.flags & MAY_REDUCE_TO_NEVER_FLAGS) === 0) {
+              this.cache.neverTypeAnswer.set(type, false);
+              return false;
+            }
+          }
+        } catch {
+          // Fall through to checker on unreadable constituents.
+        }
+      }
       const never = this.intrinsic("never", () => this.raw.getNeverType());
       answer = this.raw.isTypeAssignableTo(type, never);
       this.cache.neverTypeAnswer.set(type, answer);
