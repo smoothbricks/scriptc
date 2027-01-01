@@ -3125,6 +3125,8 @@ export class LlEmitter {
       this.immutableFields,
       this.nodeIndex,
       this.keepExports ? this.exportedFunctions : undefined,
+      undefined,
+      this.localFactsCache,
     ));
   }
   readonly borrowedReturnKeyCache = new Map<string, string[]>();
