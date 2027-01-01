@@ -173,7 +173,7 @@ function mixinFnShapeInner(
   // its ONE reference (a parameter that is stored, compared, reassigned,
   // or read inside members is dynamic base flow).
   let extraRef = false;
-  ts.walkPreorder(fn.body, (n) => {
+  ts.walkPreorderNodes(fn.body, (n) => {
     if (n === t.expression) return undefined;
     if (
       ts.isIdentifier(n) &&

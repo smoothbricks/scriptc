@@ -242,7 +242,7 @@ export class StringIndexBounds {
     if (names) return names;
     names = new Map();
     const found = names;
-    ts.walkPreorder(container, (node) => {
+    ts.walkPreorderNodes(container, (node) => {
       if (!ts.isIdentifier(node)) return;
       const list = found.get(node.text);
       if (list) list.push(node);

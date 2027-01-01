@@ -309,7 +309,7 @@ export function layoutReturnType(
   if (decl.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) return declared;
   const returned: ts.Expression[] = [];
   let open = false;
-  ts.walkPreorder(decl.body, (node) => {
+  ts.walkPreorderNodes(decl.body, (node) => {
     if (node !== decl.body && ts.isFunctionLike(node)) return "skip";
     if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) return "skip";
     if (!ts.isReturnStatement(node)) return undefined;

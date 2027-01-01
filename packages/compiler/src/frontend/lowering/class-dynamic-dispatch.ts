@@ -9603,7 +9603,7 @@ export class ClassDynamicDispatch {
     for (const sf of lowerer.program.getImplementationSourceFiles()) {
       if (deletes) break;
       if (sf.isDeclarationFile || !ts.sourceTextIncludes(sf, "delete")) continue;
-      ts.walkPreorder(sf, (node) => {
+      ts.walkPreorderNodes(sf, (node) => {
         if (ts.isDeleteExpression(node)) {
           const target = withoutParenthesesTypeWrappers(node.expression);
           if (ts.isPropertyAccessExpression(target)) {

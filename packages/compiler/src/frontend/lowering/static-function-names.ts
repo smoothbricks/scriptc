@@ -40,7 +40,7 @@ export function nameReadParams(lowerer: Lowerer, info: GenericFnInfo): Map<numbe
   if (bySymbol.size > 0) {
     const written = new Set<ts.Symbol>();
     const read = new Set<ts.Symbol>();
-    ts.walkPreorder(info.decl, (node) => {
+    ts.walkPreorderNodes(info.decl, (node) => {
       if (ts.isTypeNode(node)) return "skip";
       if (
         ts.isPropertyAccessExpression(node) &&
@@ -167,7 +167,7 @@ function returnedFunctionName(
   if (!ts.isBlock(body)) return functionValueName(lowerer, body, seen);
   let name: string | null | undefined;
   let ok = true;
-  ts.walkPreorder(body, (node) => {
+  ts.walkPreorderNodes(body, (node) => {
     if (!ok) return "stop";
     if (ts.isFunctionLike(node)) return "skip";
     if (!ts.isReturnStatement(node)) return undefined;

@@ -436,7 +436,7 @@ function lowerExprAttemptsExceeded(lowerer: Lowerer): void {
   if (!lowerExprAttemptLimitSized) {
     lowerExprAttemptLimitSized = true;
     let nodes = 0;
-    ts.walkPreorder(loweringBudgetRoot!, () => {
+    ts.walkPreorderNodes(loweringBudgetRoot!, () => {
       nodes++;
     });
     lowerExprAttemptLimit = Math.max(lowerExprAttemptsFloor, nodes * LOWER_EXPR_ATTEMPTS_PER_NODE);

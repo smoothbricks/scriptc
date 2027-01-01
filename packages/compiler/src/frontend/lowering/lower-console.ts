@@ -72,7 +72,7 @@ export function fileConstructsOptionConsole(lowerer: Lowerer, sf: ts.SourceFile)
   if (!ts.sourceTextIncludes(sf, "inspectOptions") && !ts.sourceTextIncludes(sf, "colorMode"))
     return false;
   let found = false;
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (!ts.isNewExpression(node) || !isConsoleCtor(lowerer, node.expression)) return undefined;
     const first = node.arguments?.nodes[0];
     if (first === undefined || !ts.isObjectLiteralExpression(first)) return undefined;

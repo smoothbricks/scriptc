@@ -25,7 +25,7 @@ export function collectRebindableFunctions(
   // to the binding replaces the function wherever the declaration sits, and
   // the symbol's own declarations decide which one it names.
   const byName = new Map<string, ts.FunctionDeclaration[]>();
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (
       ts.isFunctionDeclaration(node) &&
       node.name &&
@@ -39,7 +39,7 @@ export function collectRebindableFunctions(
     return undefined;
   });
   if (byName.size === 0) return found;
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (
       !ts.isBinaryExpression(node) ||
       node.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||

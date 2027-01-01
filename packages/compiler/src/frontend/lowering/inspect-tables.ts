@@ -135,7 +135,7 @@ export function fileTouchesInspectTables(lowerer: Lowerer, file: ts.SourceFile):
   // The walk is iterative: an expression nested thousands of levels deep
   // must not overflow the JS stack before the expression lowering's own
   // named depth fence can fire.
-  ts.walkPreorder(file, (node) => {
+  ts.walkPreorderNodes(file, (node) => {
     if (ts.isIdentifier(node)) {
       if (candidates !== null) {
         if (!candidates.has(node.text)) return undefined;

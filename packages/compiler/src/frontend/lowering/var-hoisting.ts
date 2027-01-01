@@ -100,7 +100,7 @@ export function analyzeVarReads(
     const names = new Set<string>();
     const functionNames = new Set<string>();
     const js = isJsSourceFile(sf);
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (ts.isFunctionDeclaration(node) && node.name !== undefined)
         functionNames.add(node.name.text);
       if (!ts.isVariableDeclarationList(node)) return undefined;
@@ -305,7 +305,7 @@ function lexicalScopeOf(statement: ts.Node): ts.Node {
  * not cover. */
 function namedOutsideOwnCode(scope: ts.Node, name: ts.Identifier): boolean {
   let found = false;
-  ts.walkPreorder(
+  ts.walkPreorderNodes(
     scope,
     (node) => {
       if (!ts.isIdentifier(node)) return undefined;
@@ -507,7 +507,7 @@ class StoreAnalysis {
    * skipped and every nested function. */
   private evaluates(e: ts.Node): boolean {
     let found = false;
-    ts.walkPreorder(e, (node) => {
+    ts.walkPreorderNodes(e, (node) => {
       if (isDeferredCode(node)) return "skip";
       if (
         ts.isBinaryExpression(node) &&
@@ -629,7 +629,7 @@ function referencesByName(
   names: ReadonlySet<string>,
 ): Map<ts.Symbol, ts.Identifier[]> {
   const idents: ts.Identifier[] = [];
-  ts.walkPreorder(
+  ts.walkPreorderNodes(
     sf,
     (node) => {
       if (ts.isIdentifier(node) && names.has(node.text)) idents.push(node);
@@ -647,7 +647,7 @@ function identifiersByName(
   names: ReadonlySet<string>,
 ): Map<string, ts.Identifier[]> {
   const out = new Map<string, ts.Identifier[]>();
-  ts.walkPreorder(
+  ts.walkPreorderNodes(
     sf,
     (node) => {
       if (!ts.isIdentifier(node) || !names.has(node.text)) return undefined;

@@ -277,7 +277,7 @@ export function analyzeOpenEnumerations(
     if (!ts.sourceTextIncludes(sf, "...")) continue;
     if (!ts.sourceTextIncludes(sf, "Object.entries") && !ts.sourceTextIncludes(sf, "Object.values"))
       continue;
-    ts.walkPreorder(
+    ts.walkPreorderNodes(
       sf,
       (node) => {
         if (!ts.isCallExpression(node)) return undefined;

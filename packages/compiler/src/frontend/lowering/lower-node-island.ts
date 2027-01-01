@@ -623,7 +623,7 @@ export function collectIslandImport(
   // members the file reads (`ns.name`).
   if (!binding.esm && named !== undefined && ts.isNamespaceImport(named)) {
     const nsSymbol = lowerer.checker.getSymbolAtLocation(named.name);
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (
         ts.isPropertyAccessExpression(node) &&
         ts.isIdentifier(node.expression) &&

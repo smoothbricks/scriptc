@@ -73,7 +73,7 @@ function partialTargetOf(lowerer: Lowerer, shapeId: string): PartialTarget | nul
     lowerer.partialAssertions = found;
     for (const file of lowerer.program.getImplementationSourceFiles()) {
       if (isJsSourceFile(file)) continue;
-      ts.walkPreorder(file, (node) => {
+      ts.walkPreorderNodes(file, (node) => {
         if (!ts.isAsExpression(node) && !ts.isTypeAssertion(node)) return;
         const site = partialAssertionSite(lowerer, node);
         if (site === null) return;

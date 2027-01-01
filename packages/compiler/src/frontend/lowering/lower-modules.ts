@@ -1202,7 +1202,7 @@ function collectDynamicImports(lowerer: Lowerer, sf: ts.SourceFile): void {
   // checker mapped to a.ts keeps that answer, whatever a bounded value of
   // the same text resolves to at run time.
   const computed: { node: ts.CallExpression; arg: ts.Expression; spec: string | null }[] = [];
-  ts.walkPreorder(
+  ts.walkPreorderNodes(
     sf,
     (node) => {
       if (
@@ -2085,7 +2085,7 @@ function sharedJsBinding(lowerer: Lowerer, sf: ts.SourceFile, name: ts.Identifie
   )
     return true;
   let shared = false;
-  ts.walkPreorder(
+  ts.walkPreorderNodes(
     sf,
     (node) => {
       if (shared) return "stop";
@@ -2640,7 +2640,7 @@ function addCjsConditionalExportMirror(
  * export has any other write that would land on the shared binding. */
 function cjsExportMemberWriteCount(lowerer: Lowerer, sf: ts.SourceFile, name: string): number {
   let count = 0;
-  ts.walkPreorder(
+  ts.walkPreorderNodes(
     sf,
     (node) => {
       if (
@@ -3071,7 +3071,7 @@ function registerNestedCjsExportMembers(
   // second pass here would resurrect a member Node discards.
   const owned = new Set<ts.Node>(topStmts.filter((stmt) => cjsExportAssignmentOf(stmt) !== null));
   const writesByName = new Map<string, { name: ts.Identifier; writes: ts.BinaryExpression[] }>();
-  ts.walkPreorder(
+  ts.walkPreorderNodes(
     sf,
     (node) => {
       if (
@@ -3115,7 +3115,7 @@ function registerNestedCjsExportMembers(
 function cjsModuleKeepsOriginalExports(lowerer: Lowerer, sf: ts.SourceFile): boolean {
   if (!sf.text.includes("exports")) return true;
   let keeps = true;
-  ts.walkPreorder(
+  ts.walkPreorderNodes(
     sf,
     (node) => {
       if (!ts.isBinaryExpression(node) || node.operatorToken.kind !== ts.SyntaxKind.EqualsToken)
@@ -3159,7 +3159,7 @@ export function widenCjsExportsOfWidenedBindings(
     )
       continue;
     if (!sf.text.includes("exports")) continue;
-    ts.walkPreorder(
+    ts.walkPreorderNodes(
       sf,
       (node) => {
         if (
@@ -5192,7 +5192,7 @@ function registerRequireDeclBindings(
       const name = decl.name.text;
       const refs: ts.Identifier[] = [];
       const collect = (node: ts.Node): void => {
-        ts.walkPreorder(node, (child) => {
+        ts.walkPreorderNodes(node, (child) => {
           if (ts.isIdentifier(child) && child.text === name) {
             try {
               if (lowerer.checker.getSymbolAtLocation(child) === symbol) refs.push(child);
@@ -5346,7 +5346,7 @@ function collectNestedVarGlobals(
   // Iterative walk (walkPreorder): this sweep sees every non-var top-level
   // statement whole — the binderBinaryExpressionStress bare ~6500-term
   // chain sat within ~50 terms of overflowing the recursive form.
-  ts.walkPreorder(stmt, (node) => {
+  ts.walkPreorderNodes(stmt, (node) => {
     if (
       ts.isFunctionDeclaration(node) ||
       ts.isFunctionExpression(node) ||
@@ -5515,7 +5515,7 @@ function markModuleInitFences(lowerer: Lowerer, sf: ts.SourceFile, fencesBefore:
  * iteration callback) is module-init code. */
 function runsAfterModuleInit(lowerer: Lowerer, sf: ts.SourceFile, pos: number): boolean {
   let later = false;
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (node.pos > pos || node.end <= pos) return "skip";
     if (
       (ts.isFunctionLike(node) && !runsWhereWritten(lowerer, node)) ||

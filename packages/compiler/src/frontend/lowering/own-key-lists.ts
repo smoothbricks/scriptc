@@ -447,7 +447,7 @@ function lowersTwice(rest: readonly ts.Statement[]): boolean {
   let nodes = 0;
   let twice = true;
   for (const stmt of rest) {
-    ts.walkPreorder(stmt, (node) => {
+    ts.walkPreorderNodes(stmt, (node) => {
       if (
         ++nodes > MAX_VERSIONED_NODES ||
         ts.isFunctionLike(node) ||

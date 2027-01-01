@@ -63,7 +63,7 @@ export function programNamesWebStreamClass(lowerer: Lowerer): boolean {
   let found = false;
   for (const file of lowerer.program.getImplementationSourceFiles()) {
     if (!isJsSourceFile(file)) continue;
-    ts.walkPreorder(file, (node) => {
+    ts.walkPreorderNodes(file, (node) => {
       if (
         ts.isIdentifier(node) &&
         names.has(node.text) &&
@@ -148,7 +148,7 @@ function sourceIsByteStream(lowerer: Lowerer, arg: ts.Expression | undefined): b
 export function fileUsesTypedWebStreams(lowerer: Lowerer, file: ts.SourceFile): boolean {
   if (isJsSourceFile(file)) return false;
   let found = false;
-  ts.walkPreorder(file, (node) => {
+  ts.walkPreorderNodes(file, (node) => {
     const member = staticMemberName(node);
     if (member !== null && WEB_VIEW_CALLS.has(member) && isReadableStreamMember(lowerer, node))
       found = true;
@@ -517,7 +517,7 @@ function programUsesWebStreamOnlyMembers(lowerer: Lowerer, functions: IrFunction
   for (const file of lowerer.program.getImplementationSourceFiles()) {
     if (!isJsSourceFile(file)) continue;
     let found = false;
-    ts.walkPreorder(file, (node) => {
+    ts.walkPreorderNodes(file, (node) => {
       let receiver: ts.Type | null = null;
       const member = staticMemberName(node);
       if (member !== null && members.has(member)) {
@@ -556,13 +556,13 @@ export function fileUsesCompressionStreams(lowerer: Lowerer, file: ts.SourceFile
     return false;
   }
   const identifiers: ts.Node[] = [];
-  ts.walkPreorder(file, (node) => {
+  ts.walkPreorderNodes(file, (node) => {
     if (ts.isIdentifier(node)) identifiers.push(node);
     return undefined;
   });
   lowerer.checker.prefetchSymbolsAtExact(identifiers);
   let found = false;
-  ts.walkPreorder(file, (node) => {
+  ts.walkPreorderNodes(file, (node) => {
     if (!ts.isIdentifier(node)) return undefined;
     const name = stdlibGlobalNameOf(lowerer, node);
     if (name === "CompressionStream" || name === "DecompressionStream") found = true;
@@ -590,14 +590,14 @@ export function programUsesCompressionStreams(lowerer: Lowerer): boolean {
   // answers them before the walk.
   const identifiers: ts.Node[] = [];
   for (const file of files) {
-    ts.walkPreorder(file, (node) => {
+    ts.walkPreorderNodes(file, (node) => {
       if (ts.isIdentifier(node)) identifiers.push(node);
       return undefined;
     });
   }
   lowerer.checker.prefetchSymbolsAtExact(identifiers);
   for (const file of files) {
-    ts.walkPreorder(file, (node) => {
+    ts.walkPreorderNodes(file, (node) => {
       if (!ts.isIdentifier(node)) return undefined;
       const name = stdlibGlobalNameOf(lowerer, node);
       if (name === "CompressionStream" || name === "DecompressionStream") found = true;

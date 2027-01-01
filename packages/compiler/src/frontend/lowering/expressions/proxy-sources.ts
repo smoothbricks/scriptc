@@ -285,7 +285,7 @@ export function proxyTaintedAssignmentSymbols(lowerer: Lowerer, sf: ts.SourceFil
     // set; each pass only adds symbols.
     for (let pass = 0; pass < 4; pass++) {
       const before = tainted.size + revocable.size + identity.size;
-      ts.walkPreorder(sf, (node) => {
+      ts.walkPreorderNodes(sf, (node) => {
         if (ts.isVariableDeclaration(node) && node.initializer !== undefined) {
           if (ts.isIdentifier(node.name)) {
             const shape = shapeOf(node.initializer);

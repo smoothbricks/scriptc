@@ -70,7 +70,7 @@ export function fileHoldsConstructorValue(lowerer: Lowerer, sf: ts.SourceFile): 
     return false;
   }
   let found = false;
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (found || !ts.isIdentifier(node)) return;
     // A cheap prefilter: only these four spellings can name a primitive
     // constructor, so the symbol resolution (a checker round trip) runs for

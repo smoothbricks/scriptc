@@ -39,7 +39,7 @@ export function fileDeletedPropertyNames(
   }
   const names = new Set<string>();
   let any = false;
-  ts.walkPreorder(file, (node) => {
+  ts.walkPreorderNodes(file, (node) => {
     if (any) return "stop";
     if (
       ts.isPropertyAccessExpression(node) &&
@@ -80,7 +80,7 @@ export function deletedPropertyNames(files: readonly ts.SourceFile[]): Set<strin
 /** Whether `node` reads or passes `this` or `super`. */
 function usesReceiver(node: ts.Node): boolean {
   let found = false;
-  ts.walkPreorder(node, (part) => {
+  ts.walkPreorderNodes(node, (part) => {
     if (part.kind === ts.SyntaxKind.ThisKeyword || part.kind === ts.SyntaxKind.SuperKeyword) {
       found = true;
       return "stop";
@@ -97,7 +97,7 @@ function usesReceiver(node: ts.Node): boolean {
  * belongs to that nested function. */
 function containsReturn(statement: ts.Statement): boolean {
   let found = false;
-  ts.walkPreorder(statement, (part) => {
+  ts.walkPreorderNodes(statement, (part) => {
     if (found) return "stop";
     if (ts.isReturnStatement(part)) {
       found = true;

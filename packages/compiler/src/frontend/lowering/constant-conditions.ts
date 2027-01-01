@@ -365,7 +365,7 @@ export function changesEnvironmentByComputedName(lowerer: Lowerer): boolean {
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
     if (found) break;
     if (sf.isDeclarationFile) continue;
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (found) return "skip";
       if (
         ts.isElementAccessExpression(node) &&

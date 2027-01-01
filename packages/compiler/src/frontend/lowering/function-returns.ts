@@ -1233,7 +1233,7 @@ function returnsRebindableCall(lowerer: Lowerer, decl: ts.SignatureDeclaration):
   if (body === undefined) return false;
   if (!ts.isBlock(body)) return isRebindableForwardCall(lowerer, body as ts.Expression);
   let found = false;
-  ts.walkPreorder(body, (child) => {
+  ts.walkPreorderNodes(body, (child) => {
     if (found) return "skip";
     if (child !== body && ts.isFunctionLike(child)) return "skip";
     if (!ts.isReturnStatement(child) || child.expression === undefined) return undefined;

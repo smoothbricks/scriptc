@@ -169,7 +169,7 @@ export function scanDivergences(
     : islands
       ? KINDS_DIVERGENCE_WITH_ISLANDS
       : KINDS_DIVERGENCE;
-  for (const sf of own) ts.walkPreorder(sf, visit, walkKinds);
+  for (const sf of own) ts.walkPreorderNodes(sf, visit, walkKinds);
 
   // ── key order: a reordered literal that reaches an order observer ───
   // Local flow only: the observer's argument is the literal itself, or a
@@ -1086,7 +1086,7 @@ function identityUse(
       return write(node.expression);
     return undefined;
   };
-  ts.walkPreorder(root, visit);
+  ts.walkPreorderNodes(root, visit);
   // Both bindings are only assigned from the walk's callbacks, and the
   // self-hosting frontend types `found ?? shared` here as `null | undefined`
   // and refuses to lower it; two explicit returns say the same thing.
@@ -1118,7 +1118,7 @@ function castView(expr: ts.Expression): { source: ts.Expression; type: ts.TypeNo
 
 function testsInstanceof(root: ts.Node, name: string): boolean {
   let found = false;
-  ts.walkPreorder(
+  ts.walkPreorderNodes(
     root,
     (node) => {
       if (

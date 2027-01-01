@@ -1001,7 +1001,7 @@ export function isZeroImporterLeafModule(
     if (other.fileName === targetPath) continue;
     if (!other.text.includes("import(")) continue;
     let mayImport = false;
-    ts.walkPreorder(
+    ts.walkPreorderNodes(
       other,
       (node) => {
         if (mayImport) return "stop";
@@ -1038,7 +1038,7 @@ const OWNERSHIP_EXPOSURE_KINDS = new Set<ts.SyntaxKind>([
  * Checked only when the program has at least one owned private array field. */
 export function fileOwnershipExposureDigest(sf: ts.SourceFile): string {
   const tokens: string[] = [];
-  ts.walkPreorder(
+  ts.walkPreorderNodes(
     sf,
     (node) => {
       if (ts.isSpreadAssignment(node)) {
@@ -1094,7 +1094,7 @@ export function fileRegexCaptureDigest(sf: ts.SourceFile): string {
   const hasSplit = text.includes(".split(");
   if (!hasExec && !hasMatch && !hasSplit) return "";
   const tokens: string[] = [];
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (!ts.isCallExpression(node)) return undefined;
     const callee = withoutParenthesesTypeWrappers(node.expression);
     if (!ts.isPropertyAccessExpression(callee)) return undefined;
@@ -3946,7 +3946,7 @@ export function captureEarlyBindingsFromMemo(
 function fileHasNewProxy(sf: ts.SourceFile): boolean {
   if (sf.isDeclarationFile || !ts.sourceTextIncludes(sf, "Proxy")) return false;
   let found = false;
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (
       ts.isNewExpression(node) &&
       ts.isIdentifier(node.expression) &&

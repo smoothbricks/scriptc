@@ -6534,7 +6534,7 @@ function membersWithReceiverReadingValues(lowerer: Lowerer): ReadonlySet<string>
   };
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
     if (sf.isDeclarationFile) continue;
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (ts.isObjectLiteralExpression(node)) {
         // Only an object with a computed key the syntax cannot read needs
         // the checker's property names.

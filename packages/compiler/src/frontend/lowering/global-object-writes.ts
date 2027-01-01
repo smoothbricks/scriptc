@@ -228,7 +228,7 @@ export function scanFileGlobalObjectWrites(
   const memberWrites: { target: ts.Expression; assignment: boolean }[] = [];
   const definerCalls: { call: ts.CallExpression; method: string; target: ts.Expression }[] = [];
   const prefetchExprs: ts.Node[] = [];
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
       const written = withoutParenthesesTypeWrappers(node.left);
       if (ts.isPropertyAccessExpression(written) || ts.isElementAccessExpression(written)) {

@@ -139,7 +139,7 @@ export function markRequireEarlyBindings(lowerer: Lowerer): void {
     const names = new Set<string>();
     for (const { flag } of bySymbol.values()) for (const n of flag.names.values()) names.add(n);
     const idents: ts.Identifier[] = [];
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (ts.isIdentifier(node) && names.has(node.text)) idents.push(node);
       return undefined;
     });

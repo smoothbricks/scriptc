@@ -76,7 +76,7 @@ export function observesIdentity(
     }
     return undefined;
   };
-  ts.walkPreorder(root, visit);
+  ts.walkPreorderNodes(root, visit);
   return found;
 }
 

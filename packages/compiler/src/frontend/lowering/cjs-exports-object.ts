@@ -217,7 +217,7 @@ function exportsAssignments(
   if (cached !== undefined) return cached;
   const out = { exports: false, moduleExports: false };
   lowerer.cjsExportsAssignments.set(sf, out);
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     // A fresh `exports = module.exports = {}` reset leaves both bindings
     // naming one (new, empty) exports object for the rest of the module.
     if (ts.isExpressionStatement(node) && isFreshExportsReset(lowerer, node)) return "skip";
@@ -286,7 +286,7 @@ export function isCjsExportsObjectValue(lowerer: Lowerer, node: ts.Expression): 
 export function usesCjsExportsIdentity(lowerer: Lowerer, sf: ts.SourceFile): boolean {
   if (!isCjsJsFile(sf, lowerer.program)) return false;
   let found = false;
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (
       (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) &&
       isCjsExportsObjectValue(lowerer, node) &&
@@ -364,7 +364,7 @@ export function isFreshExportsReset(lowerer: Lowerer, stmt: ts.ExpressionStateme
     return false;
   }
   let others = 0;
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (
       !ts.isBinaryExpression(node) ||
       node.operatorToken.kind < ts.SyntaxKind.FirstAssignment ||
@@ -400,7 +400,7 @@ export function cjsExportMemberWriteGlobalOf(
 export function functionUsesThis(fn: ts.FunctionLikeDeclaration): boolean {
   if (fn.body === undefined) return false;
   let found = false;
-  ts.walkPreorder(fn.body, (node) => {
+  ts.walkPreorderNodes(fn.body, (node) => {
     if (node !== fn.body && ts.isFunctionLike(node) && !ts.isArrowFunction(node)) return "skip";
     if (node.kind === ts.SyntaxKind.ThisKeyword) {
       found = true;
@@ -509,7 +509,7 @@ function computeExportCallIgnoresThis(
   if (depth > 16) return false;
   if (!isJsSourceFile(sf)) return esModuleExportIgnoresThis(lowerer, sf, name, depth);
   const values: ts.Expression[] = [];
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (
       ts.isBinaryExpression(node) &&
       node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&

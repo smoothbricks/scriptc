@@ -818,7 +818,7 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
   if (isJsSourceFile(ts.getSourceFileOfNode(param)) && body && type.kind !== "dyn") {
     const symbol = lowerer.checker.getSymbolAtLocation(param.name);
     let acceptsUndefined = false;
-    ts.walkPreorder(body, (node) => {
+    ts.walkPreorderNodes(body, (node) => {
       if (acceptsUndefined || !ts.isBinaryExpression(node)) return;
       const op = node.operatorToken.kind;
       if (

@@ -786,7 +786,7 @@ function exportedFunctionNames(
         fromExpression(body as ts.Expression, depth);
         return;
       }
-      ts.walkPreorder(body, (node) => {
+      ts.walkPreorderNodes(body, (node) => {
         // A nested function's returns answer for that function's own value.
         if (node !== body && ts.isFunctionLike(node)) return "skip";
         if (ts.isReturnStatement(node)) fromExpression(node.expression, depth);

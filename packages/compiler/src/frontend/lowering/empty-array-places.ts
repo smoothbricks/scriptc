@@ -903,7 +903,7 @@ export function untypedArrayResultType(
   const returned: ts.Expression[] = [];
   if (!ts.isBlock(body)) returned.push(body as ts.Expression);
   else
-    ts.walkPreorder(body, (node) => {
+    ts.walkPreorderNodes(body, (node) => {
       if (node !== body && ts.isFunctionLike(node)) return "skip";
       if (ts.isReturnStatement(node) && node.expression !== undefined)
         returned.push(node.expression);

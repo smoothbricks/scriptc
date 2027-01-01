@@ -647,7 +647,7 @@ function collectSites(
   const conversion = (name: string, operand: ts.Expression): void => {
     if (interest.constructs.has(name)) construct(name, operand, operand);
   };
-  ts.walkPreorder(sf, (n) => {
+  ts.walkPreorderNodes(sf, (n) => {
     if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
       // A computed key is converted to a property key.
       if (ts.isElementAccessExpression(n)) conversion("string", n.argumentExpression);
@@ -987,7 +987,7 @@ function identifierUses(sf: ts.SourceFile): ReadonlyMap<string, IdentifierUses> 
   let uses = identifierUsesByFile.get(sf);
   if (uses !== undefined) return uses;
   const found = new Map<string, { lowest: IdentifierUse[]; exported: boolean }>();
-  ts.walkPreorder(
+  ts.walkPreorderNodes(
     sf,
     (n) => {
       const id = n as ts.Identifier;

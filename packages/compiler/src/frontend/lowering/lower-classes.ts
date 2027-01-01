@@ -1837,7 +1837,7 @@ function jsFieldInitializerType(lowerer: Lowerer, type: IrType, expression: ts.E
   if (ts.isCallExpression(node) && type.kind === "bytes") {
     let prototypeArgument = false;
     for (const argument of node.arguments.nodes)
-      ts.walkPreorder(argument, (part) => {
+      ts.walkPreorderNodes(argument, (part) => {
         if (
           !ts.isPropertyAccessExpression(part) ||
           part.expression.kind !== ts.SyntaxKind.ThisKeyword
@@ -2455,7 +2455,7 @@ function inferredEmptyCollectionFieldType(
       ts.isConstructorDeclaration(member) || ts.isMethodDeclaration(member) || ts.isAccessor(member)
         ? member.body
         : undefined;
-    if (body !== undefined) ts.walkPreorder(body, visit);
+    if (body !== undefined) ts.walkPreorderNodes(body, visit);
   }
   const unique = (types: readonly IrType[]): IrType | null => {
     const first = types[0];
@@ -9169,7 +9169,7 @@ function privateNamesOnlyOnThis(expr: ts.ClassLikeDeclaration): boolean {
   let ok = true;
   for (const member of expr.members.nodes) {
     if (ts.getModifiers(member)?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword)) return false;
-    ts.walkPreorder(member, (node) => {
+    ts.walkPreorderNodes(member, (node) => {
       if (!ok) return "stop";
       // A nested class or non-arrow function rebinds `this`: any private
       // name inside it disqualifies.
@@ -9180,7 +9180,7 @@ function privateNamesOnlyOnThis(expr: ts.ClassLikeDeclaration): boolean {
           ts.isFunctionExpression(node) ||
           ts.isFunctionDeclaration(node))
       ) {
-        ts.walkPreorder(node, (inner) => {
+        ts.walkPreorderNodes(node, (inner) => {
           if (ts.isPrivateIdentifier(inner)) ok = false;
           return ok ? undefined : "stop";
         });
@@ -9677,7 +9677,7 @@ function classExpressionNamesItself(lowerer: Lowerer, expr: ts.ClassExpression):
   if (!symbol) return false;
   let found = false;
   for (const member of expr.members.nodes) {
-    ts.walkPreorder(member, (n) => {
+    ts.walkPreorderNodes(member, (n) => {
       if (found || ts.isTypeNode(n)) return "skip";
       if (ts.isIdentifier(n) && n.text === name.text && identifierReadSymbol(lowerer, n) === symbol)
         found = true;
@@ -10642,16 +10642,25 @@ const KINDS_CLASS_LIKE = new Set<ts.SyntaxKind>([
 ]);
 const KINDS_CALL = new Set<ts.SyntaxKind>([ts.SyntaxKind.CallExpression]);
 
-function memberAssigned(lowerer: Lowerer, member: ts.MethodDeclaration, name: string): boolean {
-  let found = false;
+interface MemberAssignIndex {
+  readonly assignedProps: Set<string>;
+  /** Maps a string literal used inside a CallExpression or ElementAccessExpression
+   * to the single matching StringLiteral node, or `null` when more than one exists. */
+  readonly reflectedStrings: Map<string, ts.StringLiteral | null>;
+}
+
+const memberAssignIndexCache = new WeakMap<Lowerer, MemberAssignIndex>();
+
+function getMemberAssignIndex(lowerer: Lowerer): MemberAssignIndex {
+  let index = memberAssignIndexCache.get(lowerer);
+  if (index !== undefined) return index;
+  const assignedProps = new Set<string>();
+  const reflectedStrings = new Map<string, ts.StringLiteral | null>();
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
-    if (found) continue;
-    if (!ts.sourceTextIncludes(sf, name)) continue;
-    ts.walkPreorder(
+    ts.walkPreorderNodes(
       sf,
       (node) => {
-        if (found) return "skip";
-        if (ts.isPropertyAccessExpression(node) && node.name.text === name) {
+        if (ts.isPropertyAccessExpression(node)) {
           const parent = node.parent;
           if (
             parent &&
@@ -10660,20 +10669,33 @@ function memberAssigned(lowerer: Lowerer, member: ts.MethodDeclaration, name: st
               parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
               parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
               ts.isDeleteExpression(parent))
-          )
-            found = true;
-        }
-        if (ts.isStringLiteral(node) && node.text === name && node !== member.name) {
+          ) {
+            assignedProps.add(node.name.text);
+          }
+        } else if (ts.isStringLiteral(node)) {
           const parent = node.parent;
-          if (parent && (ts.isCallExpression(parent) || ts.isElementAccessExpression(parent)))
-            found = true;
+          if (parent && (ts.isCallExpression(parent) || ts.isElementAccessExpression(parent))) {
+            const text = node.text;
+            const prev = reflectedStrings.get(text);
+            if (prev === undefined) reflectedStrings.set(text, node);
+            else if (prev !== node) reflectedStrings.set(text, null);
+          }
         }
         return undefined;
       },
       KINDS_PROP_OR_STR,
     );
   }
-  return found;
+  index = { assignedProps, reflectedStrings };
+  memberAssignIndexCache.set(lowerer, index);
+  return index;
+}
+
+function memberAssigned(lowerer: Lowerer, member: ts.MethodDeclaration, name: string): boolean {
+  const index = getMemberAssignIndex(lowerer);
+  if (index.assignedProps.has(name)) return true;
+  const lit = index.reflectedStrings.get(name);
+  return lit !== undefined && (lit === null || lit !== member.name);
 }
 
 function staticMethodForReceiver(
@@ -11237,7 +11259,7 @@ function localSubclassesOf(lowerer: Lowerer, base: ts.Node): readonly ts.ClassLi
     const files = lowerer.moduleOrder.length > 0 ? lowerer.moduleOrder : [lowerer.entry];
     for (const sf of files) {
       if (!ts.sourceTextIncludes(sf, "extends")) continue;
-      ts.walkPreorder(
+      ts.walkPreorderNodes(
         sf,
         (node) => {
           if (
@@ -11354,7 +11376,7 @@ export function collectInheritedJsFieldWrites(
   for (const file of files) {
     if (!isJsSourceFile(file)) continue;
     if (!ts.sourceTextIncludes(file, "extends")) continue;
-    ts.walkPreorder(
+    ts.walkPreorderNodes(
       file,
       (node) => {
         if (
@@ -11599,7 +11621,7 @@ export function collectVirtualJsMethods(lowerer: Lowerer, files: readonly ts.Sou
   };
   for (const file of files) {
     if (!ts.sourceTextIncludes(file, "extends")) continue;
-    ts.walkPreorder(file, visit, KINDS_CLASS_LIKE);
+    ts.walkPreorderNodes(file, visit, KINDS_CLASS_LIKE);
   }
   for (const member of lowerer.checkedVirtualJsMethods) {
     const scan = (node: ts.Node): void => {
@@ -11874,7 +11896,7 @@ function mixinForwardingCtor(lowerer: Lowerer, ctor: ts.ConstructorDeclaration):
   const spreadIdent = a.expression;
   if (lowerer.checker.getSymbolAtLocation(spreadIdent) !== paramSym) return false;
   let extraRef = false;
-  ts.walkPreorder(ctor.body, (n) => {
+  ts.walkPreorderNodes(ctor.body, (n) => {
     if (n === spreadIdent) return undefined;
     if (
       ts.isIdentifier(n) &&
@@ -17121,7 +17143,7 @@ function definedThroughReflection(lowerer: Lowerer, decl: ts.ClassLikeDeclaratio
   const symbol = lowerer.checker.getSymbolAtLocation(name);
   if (symbol === undefined) return false;
   let found = false;
-  ts.walkPreorder(
+  ts.walkPreorderNodes(
     sf,
     (node) => {
       if (found) return "stop";

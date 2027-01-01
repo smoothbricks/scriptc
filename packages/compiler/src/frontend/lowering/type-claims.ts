@@ -175,7 +175,7 @@ export function declaredUntypedIn(
     if (sf === undefined || isJsSourceFile(sf)) index = null;
     else {
       const built: FileIndex = { names: new Map(), functions: new Map() };
-      ts.walkPreorder(sf, (node: ts.Node): void => {
+      ts.walkPreorderNodes(sf, (node: ts.Node): void => {
         if (ts.isIdentifier(node)) built.names.set(locOf(node).start, node);
         else if (ts.isFunctionLike(node)) built.functions.set(locOf(node).start, node);
       });

@@ -203,7 +203,7 @@ function computeSplitRequireBinding(
 
   // Any other write makes the value depend on runtime control flow.
   let writes = 0;
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (!ts.isIdentifier(node) || node.text !== decl.name.text) return;
     if (symbolOfIdentifierValue(lowerer, node) !== symbol) return;
     if (writeTargetOf(node) === null) return;
@@ -446,7 +446,7 @@ export function cjsExportEvaluations(lowerer: Lowerer, dep: ts.SourceFile): CjsE
       lowerer.facts.npmStaticModule(from, spec, kind)) === dep;
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
     let here = 0;
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (
         (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
         node.moduleSpecifier !== undefined &&
@@ -663,7 +663,7 @@ export function cjsRuntimeWholeExportValueWritesOf(
   if (!ts.sourceTextIncludes(sf, "module.exports")) return null;
   const writes: ts.BinaryExpression[] = [];
   let conforms = true;
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (!conforms) return "stop";
     if (!ts.isBinaryExpression(node)) return undefined;
     // A member export, an `exports` rebinding, or a member write through
@@ -883,7 +883,7 @@ export function cjsNestedExportReplacementOf(sf: ts.SourceFile): ts.BinaryExpres
   let found: ts.BinaryExpression | null = null;
   for (const stmt of sf.statements.nodes) {
     const top = cjsExportAssignmentOf(stmt)?.expr ?? freshExportsResetAssignmentOf(stmt);
-    ts.walkPreorder(stmt, (node) => {
+    ts.walkPreorderNodes(stmt, (node) => {
       if (
         node !== top &&
         ts.isBinaryExpression(node) &&
@@ -936,7 +936,7 @@ export function cjsConditionalWholeExportTargetsOf(
   // re-export resolves through the target module's own table).
   if (sf.statements.nodes.some((stmt) => cjsExportAssignmentOf(stmt) !== null)) return null;
   const found: { assign: ts.BinaryExpression; req: InlineRequire }[] = [];
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (
       ts.isBinaryExpression(node) &&
       node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
@@ -1046,7 +1046,7 @@ function computeConditionalAlias(lowerer: Lowerer, symbol: ts.Symbol): CjsCondit
   const writes: { assign: ts.BinaryExpression; req: InlineRequire }[] = [];
   const readNames = new Set<string>();
   let conforms = true;
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (!conforms) return "stop";
     if (!ts.isIdentifier(node) || node.text !== decl.name.text) return undefined;
     // The declaration itself is not a read of a value.
@@ -1851,7 +1851,7 @@ export function nestedCjsExportAssignmentsOf(
     e = e.right;
   }
   const out: { name: ts.Identifier; value: ts.Expression }[] = [];
-  ts.walkPreorder(stmt, (node) => {
+  ts.walkPreorderNodes(stmt, (node) => {
     if (
       node !== stmt &&
       (ts.isFunctionLike(node) || ts.isClassDeclaration(node) || ts.isClassExpression(node))

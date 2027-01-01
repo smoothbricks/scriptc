@@ -122,7 +122,7 @@ export function jsDynamicDeclarations(
       const symbol = checker.getSymbolAtLocation(target);
       if (symbol !== undefined) reshaped.add(symbol);
     };
-    ts.walkPreorder(
+    ts.walkPreorderNodes(
       file,
       (node) => {
         if (ts.isVariableDeclaration(node)) {

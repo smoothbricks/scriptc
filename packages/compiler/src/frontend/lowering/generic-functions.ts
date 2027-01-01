@@ -1511,7 +1511,7 @@ function hasUnmentionedTypeParam(info: GenericFnInfo): boolean {
   const mentioned = new Set<string>();
   const note = (annotation: ts.TypeNode | undefined): void => {
     if (annotation === undefined) return;
-    ts.walkPreorder(
+    ts.walkPreorderNodes(
       annotation,
       (node) => {
         if (ts.isIdentifier(node)) mentioned.add(node.text);
@@ -1542,7 +1542,7 @@ function memberPatternTypeParams(lowerer: Lowerer, info: GenericFnInfo): Set<ts.
   const body = info.decl.body;
   if (body !== undefined && info.typeParams.length > 0) {
     const names = new Set(info.typeParams.map((tp) => ts.symbolName(tp)));
-    ts.walkPreorder(
+    ts.walkPreorderNodes(
       body,
       (node) => {
         if (!ts.isTypeLiteralNode(node)) return;
@@ -3542,7 +3542,7 @@ function implicitDeclaredReturn(lowerer: Lowerer, info: GenericFnInfo): IrType |
     );
     let returnsBroadCallback = false;
     if (broadCallbackSymbols.size > 0 && info.decl.body !== undefined) {
-      ts.walkPreorder(info.decl.body, (node) => {
+      ts.walkPreorderNodes(info.decl.body, (node) => {
         if (node !== info.decl.body && ts.isFunctionLike(node)) return "skip";
         if (!ts.isReturnStatement(node) || node.expression === undefined) return undefined;
         let expression = node.expression;
@@ -3603,7 +3603,7 @@ function implicitDeclaredReturn(lowerer: Lowerer, info: GenericFnInfo): IrType |
     if (mapped?.kind === "date" && !hasExplicitJsDocReturn(info.decl)) return DYN;
     if (!hasExplicitJsDocReturn(info.decl) && info.decl.body) {
       let openReturn = false;
-      ts.walkPreorder(info.decl.body, (node) => {
+      ts.walkPreorderNodes(info.decl.body, (node) => {
         if (node !== info.decl.body && ts.isFunctionLike(node)) return "skip";
         if (!ts.isReturnStatement(node) || !node.expression || !ts.isIdentifier(node.expression))
           return undefined;
@@ -5169,7 +5169,7 @@ function bindingReferences(
   let idents = byName.get(name.text);
   if (idents === undefined) {
     const found: ts.Identifier[] = [];
-    ts.walkPreorder(file, (node) => {
+    ts.walkPreorderNodes(file, (node) => {
       if (ts.isIdentifier(node) && node.text === name.text) found.push(node);
       return undefined;
     });

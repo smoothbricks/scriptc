@@ -70,7 +70,7 @@ function graphSyntax(lowerer: Lowerer, sf: ts.SourceFile): boolean {
   if (sf.isDeclarationFile || isNodeEsmFile(sf, lowerer.program)) return false;
   if (!ts.sourceTextIncludes(sf, "module") && !ts.sourceTextIncludes(sf, "require")) return false;
   let found = false;
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (ts.isPropertyAccessExpression(node)) {
       if (
         cjsGlobal(lowerer, node.expression, "require") &&
@@ -355,7 +355,7 @@ function moduleExportsAlwaysTruthy(lowerer: Lowerer, expr: ts.PropertyAccessExpr
   const sf = ts.getSourceFileOfNode(expr);
   if (isNodeEsmFile(sf, lowerer.program)) return false;
   let truthy = true;
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (
       !ts.isBinaryExpression(node) ||
       node.operatorToken.kind < ts.SyntaxKind.FirstAssignment ||
@@ -428,7 +428,7 @@ export function isCjsTopLevelThis(lowerer: Lowerer, node: ts.Node): boolean {
 export function usesCjsTopLevelThis(lowerer: Lowerer, sf: ts.SourceFile): boolean {
   if (!isCjsJsFile(sf, lowerer.program)) return false;
   let found = false;
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (
       node !== sf &&
       !ts.isArrowFunction(node) &&

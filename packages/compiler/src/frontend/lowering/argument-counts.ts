@@ -388,7 +388,7 @@ export function usedAsValue(
   if (!symbol) return false;
   let found = false;
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
-    ts.walkPreorder(sf, (n) => {
+    ts.walkPreorderNodes(sf, (n) => {
       if (found) return "stop";
       if (ts.isTypeNode(n)) return "skip";
       if (n === name || !(ts.isIdentifier(n) || ts.isPrivateIdentifier(n))) return undefined;

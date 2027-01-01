@@ -144,7 +144,7 @@ export function fileMemberCallReceiverSignal(
   const mayHaveThis = ts.sourceTextIncludes(sf, "this") || ts.sourceTextIncludes(sf, "super");
   const mayHaveMock = ts.sourceTextIncludes(sf, "mock");
   if (!mayHaveThis && !mayHaveMock) return { mockCreated: false, hasReader: false };
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (mayHaveMock && !mockCreated && ts.isCallExpression(node) && isMockTrackerCall(lowerer, node)) {
       mockCreated = true;
     }
@@ -251,7 +251,7 @@ function takeCensus(lowerer: Lowerer): CensusFacts {
    * receiver-reading function: every member call carries its holder. */
   let mockCreated = false;
   for (const sf of sources)
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (ts.isCallExpression(node) && isMockTrackerCall(lowerer, node)) mockCreated = true;
       if (
         (ts.isFunctionDeclaration(node) ||
@@ -319,7 +319,7 @@ function takeCensus(lowerer: Lowerer): CensusFacts {
       patternReads(target.left);
   };
   for (const sf of sources)
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (ts.isIdentifier(node)) {
         if (declared.has(node.text ?? "")) push(uses, node.text ?? "", node);
       } else if (ts.isPropertyAccessExpression(node)) {
@@ -639,7 +639,7 @@ function takeCensus(lowerer: Lowerer): CensusFacts {
       store(null, null);
   };
   for (const sf of sources)
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (ts.isPropertyAssignment(node) && ts.isObjectLiteralExpression(node.parent))
         store(keyName(node.name), node.initializer);
       else if (ts.isShorthandPropertyAssignment(node) && ts.isIdentifier(node.name))

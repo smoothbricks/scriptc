@@ -41,7 +41,7 @@ export function lenientDynCastBinding(lowerer: Lowerer, decl: ts.VariableDeclara
   const scope = enclosingFunctionLike(decl);
   let uses = 0;
   let safe = true;
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (!safe) return "stop";
     if (!ts.isIdentifier(node) || node.text !== decl.name.text) return undefined;
     if (node === decl.name) return undefined;

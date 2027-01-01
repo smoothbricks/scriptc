@@ -376,7 +376,7 @@ function programDeclaresOrdinaryName(lowerer: Lowerer, name: string): boolean {
   )) {
     if (lowerer.libraryCallbacks && !libraryCallbackOwnsFile(lowerer, file)) continue;
     let found = false;
-    ts.walkPreorder(file, (node) => {
+    ts.walkPreorderNodes(file, (node) => {
       if (found) return "skip";
       if (ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) {
         if (node.body !== undefined && node.name !== undefined && node.name.text === name)
@@ -420,7 +420,7 @@ export function validateFfiImports(lowerer: Lowerer): FfiValidationResult {
     lowerer.program.getImplementationSourceFiles(),
   )) {
     if (lowerer.libraryCallbacks && !libraryCallbackOwnsFile(lowerer, file)) continue;
-    ts.walkPreorder(file, (node) => {
+    ts.walkPreorderNodes(file, (node) => {
       if (ts.isFunctionDeclaration(node)) {
         if (
           node.body === undefined &&

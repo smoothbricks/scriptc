@@ -262,7 +262,7 @@ function iterableArmWalk(
  * declaration, so its body cannot lower twice). */
 function declaresClass(body: ts.Statement): boolean {
   let found = false;
-  ts.walkPreorder(body, (node) => {
+  ts.walkPreorderNodes(body, (node) => {
     if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
       found = true;
       return "stop";

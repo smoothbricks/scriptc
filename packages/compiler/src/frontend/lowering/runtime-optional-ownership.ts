@@ -444,7 +444,7 @@ export class ArrayOwnership {
       else references.set(name, [node]);
     };
     for (const file of this.files) {
-      ts.walkPreorder(
+      ts.walkPreorderNodes(
         file,
         (node) => {
           if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) add(node.text, node);

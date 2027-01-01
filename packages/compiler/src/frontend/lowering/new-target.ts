@@ -64,7 +64,7 @@ function functionLocalSubclasses(lowerer: Lowerer): ts.ClassLikeDeclaration[] {
   if (found === undefined) {
     const classes: ts.ClassLikeDeclaration[] = [];
     for (const sf of lowerer.moduleOrder)
-      ts.walkPreorder(sf, (node) => {
+      ts.walkPreorderNodes(sf, (node) => {
         if (
           (ts.isClassDeclaration(node) || ts.isClassExpression(node)) &&
           baseExpressionOf(node) !== undefined &&

@@ -13,7 +13,7 @@ export function identifiersNamed(
   let names = lowerer.splitIdentifierUses.get(file);
   if (!names) {
     names = new Map();
-    ts.walkPreorder(file, (node) => {
+    ts.walkPreorderNodes(file, (node) => {
       if (!ts.isIdentifier(node)) return;
       const uses = names!.get(node.text);
       if (uses) uses.push(node);

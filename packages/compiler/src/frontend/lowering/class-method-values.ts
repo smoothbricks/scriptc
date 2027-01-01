@@ -687,7 +687,7 @@ function memberNeedsNativeReceiver(
       if (ts.isAccessor(other)) privateAccessors.add(other.name.text);
       else if (ts.isMethodDeclaration(other)) privateMethods.add(other.name.text);
     }
-  ts.walkPreorder(member, (node) => {
+  ts.walkPreorderNodes(member, (node) => {
     if (node.kind === ts.SyntaxKind.SuperKeyword && !(superCalls && isSuperMethodCallee(node)))
       needsNativeReceiver = true;
     if (!ts.isPrivateIdentifier(node)) return;

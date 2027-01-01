@@ -403,7 +403,7 @@ function hasOtherWrite(
   for (const { sf } of parts) {
     if (found) break;
     if (sf.isDeclarationFile) continue;
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (found) return "skip";
       if (ts.isCallExpression(node)) {
         if (node === install || !isObjectDefineProperty(lowerer, node)) return undefined;

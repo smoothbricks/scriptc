@@ -441,7 +441,7 @@ function aliasNames(lowerer: Lowerer, sf: ts.SourceFile): Set<string> {
   const known = lowerer.builtinAliasNames.get(sf);
   if (known !== undefined) return known;
   const found = new Set<string>();
-  ts.walkPreorder(
+  ts.walkPreorderNodes(
     sf,
     (n) => {
       if (
@@ -806,7 +806,7 @@ export function noteBuiltinMemberWrite(lowerer: Lowerer, node: ts.Node): void {
  * X` and `X.hasOwnProperty("m")` in it. */
 export function builtinMembersTested(lowerer: Lowerer, test: ts.Expression): BuiltinMember[] {
   const found: BuiltinMember[] = [];
-  ts.walkPreorder(test, (n) => {
+  ts.walkPreorderNodes(test, (n) => {
     if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
       const member = builtinMemberOf(lowerer, n);
       if (member !== null) found.push(member);
@@ -837,7 +837,7 @@ export function builtinMembersTested(lowerer: Lowerer, test: ts.Expression): Bui
 /** Whether `node` contains a write to a built-in member, at any depth. */
 export function containsBuiltinMemberWrite(lowerer: Lowerer, node: ts.Node): boolean {
   let found = false;
-  ts.walkPreorder(
+  ts.walkPreorderNodes(
     node,
     (n) => {
       if (builtinMemberWriteOf(lowerer, n) === null) return undefined;
@@ -1155,7 +1155,7 @@ export function fileBuiltinWrittenMemberKeys(lowerer: Lowerer, file: ts.SourceFi
   if (!builtinOwnerTokenPattern().test(text)) return [];
   const found = new Set<string>();
   lowerer.speculativeTypeQueries(() => {
-    ts.walkPreorder(
+    ts.walkPreorderNodes(
       file,
       (node) => {
         const write = builtinMemberWriteOf(lowerer, node);
@@ -1313,7 +1313,7 @@ export function builtinUnknownKeyPrototypeWrites(
           !ts.sourceTextIncludes(file, "__proto__")
         )
           continue;
-        ts.walkPreorder(
+        ts.walkPreorderNodes(
           file,
           (node) => {
             const hit = unknownKeyWriteOwnerOf(lowerer, node);

@@ -181,7 +181,7 @@ export function isDeadTscHelperDecl(lowerer: Lowerer, stmt: ts.Statement): boole
     for (const [helper, decl] of helperSpans) {
       if (dead.has(helper)) continue;
       let live = false;
-      ts.walkPreorder(sf, (node) => {
+      ts.walkPreorderNodes(sf, (node) => {
         if (!ts.isIdentifier(node) || node.text !== helper) return undefined;
         const parent = node.parent;
         if (parent !== undefined && ts.isVariableDeclaration(parent) && parent.name === node)

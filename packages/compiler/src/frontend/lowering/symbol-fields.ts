@@ -552,7 +552,7 @@ function tablePropertyWritten(
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
     if (written) break;
     if (!ts.sourceTextIncludes(sf, name)) continue;
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (written) return "stop";
       let target: ts.Node | undefined;
       if (
@@ -581,7 +581,7 @@ function tablePropertyWritten(
 function bindingWritten(lowerer: Lowerer, sym: ts.Symbol, sf: ts.SourceFile): boolean {
   let written = false;
   const scanTarget = (target: ts.Node): void => {
-    ts.walkPreorder(target, (node) => {
+    ts.walkPreorderNodes(target, (node) => {
       // Assignment to obj[key] changes the property, never the key's
       // binding. The same applies to these leaves in destructuring.
       if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) return "skip";
@@ -595,7 +595,7 @@ function bindingWritten(lowerer: Lowerer, sym: ts.Symbol, sf: ts.SourceFile): bo
       }
     });
   };
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (written) return "stop";
     if (
       ts.isBinaryExpression(node) &&

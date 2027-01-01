@@ -36,7 +36,7 @@ export function collectRebindableRequireDecls(
   // declaration in a block at the module's top level keep the assignment's
   // existing named refusal.
   const bySymbol = new Map<ts.Symbol, ts.VariableDeclaration>();
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (!ts.isVariableStatement(node)) return undefined;
     const flags = node.declarationList.flags;
     if ((flags & ts.NodeFlags.Const) !== 0) return undefined;
@@ -54,7 +54,7 @@ export function collectRebindableRequireDecls(
     return undefined;
   });
   if (bySymbol.size === 0) return found;
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (
       !ts.isBinaryExpression(node) ||
       node.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||

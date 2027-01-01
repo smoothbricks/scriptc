@@ -84,7 +84,7 @@ export function computedGlobalReadOf(lowerer: Lowerer, sf: ts.SourceFile): ts.Ex
   if (cached !== undefined) return cached;
   let found: ts.Expression | null = null;
   // An iterative walk: sources can nest expressions thousands deep.
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (
       (ts.isElementAccessExpression(node) || ts.isForInStatement(node)) &&
       isGlobalObjectRead(lowerer, node.expression) &&
@@ -282,7 +282,7 @@ export function sloppyThisGlobalReadsOf(lowerer: Lowerer, sf: ts.SourceFile): Re
     // element reads of `this` and of those variables.
     const elementReads: ts.ElementAccessExpression[] = [];
     const thisAliases = new Set<string>();
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (
         ts.isPropertyAccessExpression(node) &&
         ts.isIdentifier(node.name) &&
@@ -389,13 +389,13 @@ export function storesGlobalObject(lowerer: Lowerer, sf: ts.SourceFile): boolean
       }
       return stored ? "stop" : undefined;
     };
-  ts.walkPreorder(
+  ts.walkPreorderNodes(
     sf,
     visit((text) => GLOBAL_SELF_MEMBERS.has(text), true),
   );
   // An alias can be read above its declaration (a hoisted function).
   if (!stored && aliases.size > 0)
-    ts.walkPreorder(
+    ts.walkPreorderNodes(
       sf,
       visit((text) => aliases.has(text), false),
     );
@@ -539,7 +539,7 @@ function storedGlobalReadNames(lowerer: Lowerer): ReadonlySet<string> {
   for (const name of NODE_GLOBALS_WITHOUT_NATIVE) declared.add(name);
   for (const sf of modules) {
     if (!isJsSourceFile(sf)) continue;
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (ts.isPropertyAccessExpression(node)) {
         if (
           ts.isIdentifier(node.name) &&
@@ -675,7 +675,7 @@ function programNamesUrlPattern(lowerer: Lowerer): boolean {
   let found = false;
   for (const file of lowerer.program.getImplementationSourceFiles()) {
     if (file.isDeclarationFile || !isJsSourceFile(file)) continue;
-    ts.walkPreorder(file, (node) => {
+    ts.walkPreorderNodes(file, (node) => {
       if (
         (ts.isIdentifier(node) &&
           node.text === "URLPattern" &&

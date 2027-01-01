@@ -227,7 +227,7 @@ function mutableArraySlotUseOf(lowerer: Lowerer, symbol: ts.Symbol, name: string
   let found: ts.Node | null = null;
   const declaration = symbol.declarations[0];
   if (declaration !== undefined) {
-    ts.walkPreorder(ts.getSourceFileOfNode(declaration), (node) => {
+    ts.walkPreorderNodes(ts.getSourceFileOfNode(declaration), (node) => {
       if (
         !ts.isIdentifier(node) ||
         node.text !== name ||

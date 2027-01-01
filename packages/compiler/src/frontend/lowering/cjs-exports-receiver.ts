@@ -255,7 +255,7 @@ function computeExportsShape(lowerer: Lowerer, sf: ts.SourceFile): CjsExportsSha
   const writes = new Map<string, ts.Expression[]>();
   const writeStatements = new Set<ts.Node>();
   let shown = true;
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (!shown) return "stop";
     let object: ts.Expression | null = null;
     if (ts.isIdentifier(node) && node.text === "exports") {

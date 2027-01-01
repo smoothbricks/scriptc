@@ -37,7 +37,7 @@ export function reassignedBindings(
   for (const file of files) {
     currentFile = file.fileName;
     const js = isJavaScript(file);
-    ts.walkPreorder(file, (node) => {
+    ts.walkPreorderNodes(file, (node) => {
       if (ts.isBinaryExpression(node)) {
         const op = node.operatorToken.kind;
         if (op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment)

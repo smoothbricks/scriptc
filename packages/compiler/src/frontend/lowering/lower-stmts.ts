@@ -566,7 +566,7 @@ function npmStaticReturnedEmptyArrayType(
   if (owner && ts.isFunctionLike(owner) && !owner.type && !hasExplicitJsDocReturn(owner))
     return null;
   let returned = false;
-  ts.walkPreorder(ownerBody, (node) => {
+  ts.walkPreorderNodes(ownerBody, (node) => {
     if (node !== ownerBody && ts.isFunctionLike(node)) return "skip";
     if (!ts.isReturnStatement(node) || node.expression === undefined) return undefined;
     let expression = node.expression;
@@ -605,7 +605,7 @@ function npmStaticOptionalSelfWriteType(
   if (ownerBody === undefined || !ts.isBlock(ownerBody)) return null;
   let candidate: (IrType & { kind: "union" }) | null = null;
   let invalid = false;
-  ts.walkPreorder(ownerBody, (node) => {
+  ts.walkPreorderNodes(ownerBody, (node) => {
     if (node !== ownerBody && ts.isFunctionLike(node)) return "skip";
     if (ts.isBinaryExpression(node)) {
       let left = node.left;
@@ -2214,7 +2214,7 @@ function jsVarWriteType(lowerer: Lowerer, nameNode: ts.Identifier): IrType | nul
     while (ts.isParenthesizedExpression(n.parent) && n.parent.expression === n) n = n.parent;
     return n;
   };
-  ts.walkPreorder(scope, (node) => {
+  ts.walkPreorderNodes(scope, (node) => {
     if (!valid) return "stop";
     if (!ts.isIdentifier(node) || node.text !== nameNode.text) return undefined;
     if (ts.isVariableDeclaration(node.parent) && node.parent.name === node) return undefined;
@@ -8511,7 +8511,7 @@ function evolvingArrayHolderType(lowerer: Lowerer, decl: ts.VariableDeclaration)
  * bodies are skipped: their element reads do not run as part of this value. */
 function expressionMayReadAbsentElement(lowerer: Lowerer, expr: ts.Expression): boolean {
   let found = false;
-  ts.walkPreorder(expr, (node) => {
+  ts.walkPreorderNodes(expr, (node) => {
     if (found) return "stop";
     if (ts.isFunctionLike(node) || ts.isClassLikeDeclaration(node)) return "skip";
     if (ts.isElementAccessExpression(node)) {
@@ -8610,7 +8610,7 @@ export function inferredEvolvingLetType(
   };
   const captures = (fn: ts.Node): boolean => {
     let captured = false;
-    ts.walkPreorder(fn, (node) => {
+    ts.walkPreorderNodes(fn, (node) => {
       if (node !== fn && ts.isIdentifier(node) && refersToBinding(node)) {
         captured = true;
         return "stop";
@@ -8633,7 +8633,7 @@ export function inferredEvolvingLetType(
         captured = true;
         const outer = closure;
         closure = node;
-        ts.walkPreorder(node, visit);
+        ts.walkPreorderNodes(node, visit);
         closure = outer;
       }
       return "skip";
@@ -8687,7 +8687,7 @@ export function inferredEvolvingLetType(
     }
     return undefined;
   };
-  ts.walkPreorder(scope, visit);
+  ts.walkPreorderNodes(scope, visit);
   // A write of an already-unioned value contributes its arms, so a call
   // declared `Stats | null` reads the same as separate value and unit
   // writes.
@@ -11326,7 +11326,7 @@ function jsBindingWrites(
   if (!writes) {
     const indexed = new Map<string, ts.BinaryExpression[]>();
     const loopHeads = new Map<string, { target: ts.Identifier; source: ts.Expression }[]>();
-    ts.walkPreorder(owner, (node) => {
+    ts.walkPreorderNodes(owner, (node) => {
       if (ts.isForOfStatement(node) && !ts.isVariableDeclarationList(node.initializer)) {
         let target: ts.Node = node.initializer;
         while (ts.isParenthesizedExpression(target)) target = target.expression;
@@ -20198,7 +20198,7 @@ function ownPrototypeResetStatement(lowerer: Lowerer, stmt: ts.Statement): boole
     if (!symbol) return false;
     // Every other use of the binding must be one of the reset statements.
     let onlyResets = true;
-    ts.walkPreorder(ctor, (n) => {
+    ts.walkPreorderNodes(ctor, (n) => {
       if (!onlyResets) return "stop";
       if (!ts.isIdentifier(n) || n === decl.name) return undefined;
       if (lowerer.checker.getSymbolAtLocation(n) !== symbol) return undefined;

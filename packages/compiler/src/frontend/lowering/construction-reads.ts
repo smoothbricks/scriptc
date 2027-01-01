@@ -57,7 +57,7 @@ export function classHierarchyOf(
   const open: ts.ClassLikeDeclaration[] = [];
   for (const sf of sourceFiles) {
     if (sf.isDeclarationFile || !ts.sourceTextIncludes(sf, "extends")) continue;
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (!ts.isClassDeclaration(node) && !ts.isClassExpression(node)) return undefined;
       const heritage = extendsExpressionOf(node);
       if (heritage === undefined) return undefined;
@@ -243,7 +243,7 @@ export function constructionReads(
   // it: it runs when something calls it by name.
   const scan = (root: ts.Node, called: boolean): void => {
     if (!called && (ts.isArrowFunction(root) || bindsReceiver(root))) return;
-    ts.walkPreorder(root, (node) => {
+    ts.walkPreorderNodes(root, (node) => {
       if (node !== root && bindsReceiver(node)) return "skip";
       if (
         (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) ||

@@ -772,7 +772,7 @@ export class NarrowingStability {
     const facts = this.functionFacts(boundary);
     const useStart = ts.tokenStartOfNode(node);
     let start = -1;
-    ts.walkPreorder(boundary, (candidate) => {
+    ts.walkPreorderNodes(boundary, (candidate) => {
       if (candidate !== boundary && isFlowBoundary(candidate)) return "skip";
       if (candidate === node || !ts.isElementAccessExpression(candidate)) return undefined;
       if (ts.tokenStartOfNode(candidate) >= useStart) return undefined;
@@ -960,7 +960,7 @@ export class NarrowingStability {
         list.push(t);
       });
     };
-    ts.walkPreorder(file, (node) => {
+    ts.walkPreorderNodes(file, (node) => {
       const target = writeTargetOf(node);
       if (target) add(target);
     });
@@ -983,7 +983,7 @@ export class NarrowingStability {
     this.programFacts = facts;
     for (const file of this.files) {
       if (file.isDeclarationFile) continue;
-      ts.walkPreorder(file, (node) => {
+      ts.walkPreorderNodes(file, (node) => {
         if (ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node)) {
           const name = memberName(node.name);
           if (name !== null) facts.accessors.add(name);
@@ -1054,7 +1054,7 @@ export class NarrowingStability {
     const effect = (node: ts.Node, at = node.end): void => {
       found.effects.push({ node, at });
     };
-    ts.walkPreorder(boundary, (node) => {
+    ts.walkPreorderNodes(boundary, (node) => {
       if (node !== boundary && isFlowBoundary(node)) return "skip";
       if (ts.isClassLikeDeclaration(node) && node !== boundary) {
         effect(node);
@@ -1762,7 +1762,7 @@ function forEachWriteTarget(target: ts.Node, visit: (target: ts.Expression) => v
  * `this["x"]`, `this.f()`) keep the instance inside the constructor. */
 function constructorLeaksThis(ctor: ts.Node): boolean {
   let leaks = false;
-  ts.walkPreorder(ctor, (node) => {
+  ts.walkPreorderNodes(ctor, (node) => {
     if (leaks) return "skip";
     if (node.kind !== ts.SyntaxKind.ThisKeyword) return undefined;
     // A nested function that captures `this` can observe the instance

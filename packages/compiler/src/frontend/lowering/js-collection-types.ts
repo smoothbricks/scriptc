@@ -162,7 +162,7 @@ function inferFile(lowerer: Lowerer, file: ts.SourceFile): Candidate[] {
         });
     }
   };
-  ts.walkPreorder(file, declarations);
+  ts.walkPreorderNodes(file, declarations);
   if (directEval || candidates.size === 0) return [];
 
   const names = new Set(
@@ -179,7 +179,7 @@ function inferFile(lowerer: Lowerer, file: ts.SourceFile): Candidate[] {
       }
     }
   };
-  ts.walkPreorder(file, references);
+  ts.walkPreorderNodes(file, references);
   for (const symbol of refused) candidates.delete(symbol);
   const proven = [...candidates.values()].filter(
     (c) => c.valueWrites.length > 0 || c.keyWrites.length > 0,

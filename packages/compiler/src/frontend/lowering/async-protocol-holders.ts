@@ -309,7 +309,7 @@ export class AsyncProtocolHolders {
   private markWebStreamValueIterators(): void {
     for (const file of this.sources) {
       if (file.isDeclarationFile) continue;
-      ts.walkPreorder(file, (node) => {
+      ts.walkPreorderNodes(file, (node) => {
         if (!ts.isCallExpression(node)) return undefined;
         if (!iteratorCallOfStdlibStream(this.checker, this.isStdlibFile, node)) return undefined;
         const type = attempt(() => this.checker.getTypeAtLocation(node));
@@ -327,7 +327,7 @@ export class AsyncProtocolHolders {
    * declares with it holds what the island makes, never a compiled
    * generator the program did not pass in. */
   private markIslandDeclared(file: ts.SourceFile): void {
-    ts.walkPreorder(file, (node) => {
+    ts.walkPreorderNodes(file, (node) => {
       if (
         !ts.isTypeReferenceNode(node) ||
         !ts.isIdentifier(node.typeName) ||

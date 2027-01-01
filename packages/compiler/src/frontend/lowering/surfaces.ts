@@ -5811,7 +5811,7 @@ function containsAwait(node: ts.Node): boolean {
   let found = false;
   // Iterative walking keeps absurd nesting (the binderBinaryExpressionStress
   // program) from overflowing the stack before the lowering's nesting fence.
-  ts.walkPreorder(node, (child) => {
+  ts.walkPreorderNodes(node, (child) => {
     if (ts.isAwaitExpression(child)) {
       found = true;
       return "stop";

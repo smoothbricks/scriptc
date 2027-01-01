@@ -59,7 +59,7 @@ export function runtimeOptionalNarrowings(
   }
   const reads = new Map<ts.Symbol, { narrowed: Map<string, IrType>; locs: Map<string, SrcLoc> }>();
   for (const sf of files) {
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (!ts.isIdentifier(node) || !isBindingRead(node)) return undefined;
       const symbol = symbolOf(lowerer, node);
       if (!symbol) return undefined;

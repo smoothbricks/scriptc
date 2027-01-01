@@ -58,7 +58,7 @@ export function collectJsonRequires(lowerer: Lowerer, parts: FileParts[]): void 
     if (sf.isDeclarationFile || !isCjsJsFile(sf, lowerer.program)) continue;
     if (!ts.sourceTextIncludes(sf, ".json")) continue;
     const calls: ts.CallExpression[] = [];
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (ts.isCallExpression(node) && requireSpecOf(node) !== null) calls.push(node);
       return undefined;
     });

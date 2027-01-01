@@ -109,7 +109,7 @@ export function typedArgumentsTarget(
       let target: (IrType & { kind: "func" }) | null = null;
       let ok = true;
       let uses = 0;
-      ts.walkPreorder(scope, (n) => {
+      ts.walkPreorderNodes(scope, (n) => {
         if (!ok) return "stop";
         if (n === decl.name || !ts.isIdentifier(n) || n.text !== decl.name.text) return undefined;
         if (lowerer.checker.getSymbolAtLocation(n) !== symbol) return undefined;
@@ -234,7 +234,7 @@ export function onlyForwarded(
   const roots: ((id: ts.Identifier) => boolean)[] = [isRoot];
   let ok = true;
   const visit = (scope: ts.Node, test: (id: ts.Identifier) => boolean): void => {
-    ts.walkPreorder(scope, (n) => {
+    ts.walkPreorderNodes(scope, (n) => {
       if (!ok) return "stop";
       if (ts.isTypeNode(n)) return "skip";
       if (!ts.isIdentifier(n) || !test(n)) return undefined;

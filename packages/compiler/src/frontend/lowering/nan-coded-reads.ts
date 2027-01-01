@@ -607,7 +607,7 @@ export class NanCodedReads {
       const js = isJsSourceFile(sf);
       const fileNames = new Map<string, ts.Identifier[]>();
       this.namesByFile.set(sf, fileNames);
-      ts.walkPreorder(
+      ts.walkPreorderNodes(
         sf,
         (node) => {
           if (ts.isIdentifier(node)) {
@@ -996,7 +996,7 @@ export class NanCodedReads {
       const fn = decl.parent;
       let usesArguments = false;
       if (fn && ts.isFunctionLike(fn))
-        ts.walkPreorder(fn, (node) => {
+        ts.walkPreorderNodes(fn, (node) => {
           if (ts.isIdentifier(node) && node.text === "arguments") usesArguments = true;
         });
       if (usesArguments) return false;
@@ -1279,7 +1279,7 @@ export class NanCodedReads {
     }
     // Sloppy-mode `arguments` aliases parameters.
     let usesArguments = false;
-    ts.walkPreorder(decl.body, (node) => {
+    ts.walkPreorderNodes(decl.body, (node) => {
       if (ts.isIdentifier(node) && node.text === "arguments") usesArguments = true;
     });
     if (usesArguments) return null;
@@ -1512,7 +1512,7 @@ export class NanCodedReads {
       arithmeticWrites: false,
     };
     const body = decl.body;
-    ts.walkPreorder(body, (node) => {
+    ts.walkPreorderNodes(body, (node) => {
       if (!ts.isReturnStatement(node) || this.containingFunction(node) !== decl) return;
       slot.sources.push(node.expression ?? null);
     });
@@ -2027,7 +2027,7 @@ export class NanCodedReads {
     const decl = this.eligibleFunction(fn);
     if (!decl?.body || !this.host.returnIsNumber(fn)) return null;
     let result: ValueInfo | null = { nce: false, nan: false };
-    ts.walkPreorder(decl.body, (node) => {
+    ts.walkPreorderNodes(decl.body, (node) => {
       if (!result || !ts.isReturnStatement(node) || this.containingFunction(node) !== decl) return;
       const info = node.expression ? this.plainNumber(node.expression, depth + 1) : null;
       result = info ? { nce: false, nan: result.nan || info.nan } : null;

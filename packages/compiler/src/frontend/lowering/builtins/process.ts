@@ -2347,7 +2347,7 @@ export function stdinEncodingReachable(lowerer: Lowerer): boolean {
   let reachable = false;
   for (const file of lowerer.program.getImplementationSourceFiles()) {
     if (!ts.sourceTextIncludes(file, "setEncoding")) continue;
-    ts.walkPreorder(file, (node) => {
+    ts.walkPreorderNodes(file, (node) => {
       if (reachable) return "skip";
       if (!ts.isCallExpression(node)) return undefined;
       const callee = node.expression;

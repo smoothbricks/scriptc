@@ -1431,7 +1431,7 @@ export function countBodyStatements(root: ts.Node): number {
     }
   };
   // Iterative: absurdly deep nesting must not overflow the stack here.
-  ts.walkPreorder(root, visit);
+  ts.walkPreorderNodes(root, visit);
   return n;
 }
 
@@ -4919,7 +4919,7 @@ export class Lowerer {
       return this.dynamicPrototypeReflectionCache;
     let found = false;
     for (const file of this.programSourceFiles) {
-      ts.walkPreorder(file, (node) => {
+      ts.walkPreorderNodes(file, (node) => {
         if (found) return "skip";
         if (!ts.isPropertyAccessExpression(node) || node.name.text !== "prototype") return;
         const type = this.checker.getTypeAtLocation(node.expression);
@@ -11848,7 +11848,7 @@ export class Lowerer {
     const written = new Set<ts.Symbol>();
     for (const sf of this.program.getImplementationSourceFiles()) {
       if (sf.isDeclarationFile) continue;
-      ts.walkPreorder(sf, (node) => {
+      ts.walkPreorderNodes(sf, (node) => {
         if (!ts.isIdentifier(node) || !isWriteTarget(node)) return undefined;
         let at: ts.Symbol | undefined;
         try {
@@ -14382,7 +14382,7 @@ export class Lowerer {
     for (const fp of parts) {
       if (!ts.sourceTextIncludes(fp.sf, "await")) continue;
       let found = false;
-      ts.walkPreorder(fp.sf, (node) => {
+      ts.walkPreorderNodes(fp.sf, (node) => {
         if (node !== fp.sf && ts.isFunctionLike(node)) return "skip";
         if (
           ts.isAwaitExpression(node) ||
@@ -14734,7 +14734,7 @@ export class Lowerer {
   analyzeJsonStringifyBindings(parts: FileParts[]): void {
     for (const { sf } of parts) {
       if (!ts.sourceTextIncludes(sf, "stringify")) continue;
-      ts.walkPreorder(
+      ts.walkPreorderNodes(
         sf,
         (node) => {
           if (!ts.isVariableDeclaration(node) || node.type || !node.initializer) return undefined;
@@ -14779,7 +14779,7 @@ export class Lowerer {
     const nullable = dateJsonType(this);
     for (const { sf } of parts) {
       if (!ts.sourceTextIncludes(sf, "toJSON")) continue;
-      ts.walkPreorder(
+      ts.walkPreorderNodes(
         sf,
         (node) => {
           // `x = d.toJSON()`: the checker narrows x to string after the
@@ -14875,7 +14875,7 @@ export class Lowerer {
     for (const { sf } of parts) {
       if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
       if (this.checkedJsFile(sf)) continue;
-      ts.walkPreorder(
+      ts.walkPreorderNodes(
         sf,
         (node) => {
           // An element appended to a JSDoc-typed array field that preflight
@@ -14998,7 +14998,7 @@ export class Lowerer {
         if (parameter === undefined || !ts.isIdentifier(parameter.name) || isStatic(member))
           continue;
         const parameterName = parameter.name.text;
-        ts.walkPreorder(member.body ?? member, (node) => {
+        ts.walkPreorderNodes(member.body ?? member, (node) => {
           if (ts.isFunctionLike(node) && !ts.isArrowFunction(node)) return "skip";
           if (
             ts.isBinaryExpression(node) &&
@@ -15069,7 +15069,7 @@ export class Lowerer {
     for (const { sf } of parts) {
       if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
       if (this.checkedJsFile(sf)) continue;
-      ts.walkPreorder(
+      ts.walkPreorderNodes(
         sf,
         (node) => {
           if (!ts.isForInStatement(node) || ts.isVariableDeclarationList(node.initializer))
@@ -15122,7 +15122,7 @@ export class Lowerer {
     for (const { sf } of parts) {
       if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
       if (this.checkedJsFile(sf)) continue;
-      ts.walkPreorder(sf, (node) => {
+      ts.walkPreorderNodes(sf, (node) => {
         if (
           ts.isVariableDeclaration(node) &&
           ts.isIdentifier(node.name) &&
@@ -15262,7 +15262,7 @@ export class Lowerer {
       for (const { sf } of parts) {
         if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
         if (this.checkedJsFile(sf)) continue;
-        ts.walkPreorder(sf, (node) => {
+        ts.walkPreorderNodes(sf, (node) => {
           if (ts.isCallExpression(node)) {
             const callee = widenedReturnCallee(node.expression);
             if (callee === undefined || !this.jsWidenedReturnDecls.has(callee)) return undefined;
@@ -15327,7 +15327,7 @@ export class Lowerer {
     for (const { sf } of parts) {
       if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
       if (this.checkedJsFile(sf)) continue;
-      ts.walkPreorder(
+      ts.walkPreorderNodes(
         sf,
         (node) => {
           if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return undefined;
@@ -15388,7 +15388,7 @@ export class Lowerer {
     const calls: (ts.CallExpression | ts.NewExpression)[] = [];
     for (const { sf } of parts) {
       if (sf.isDeclarationFile) continue;
-      ts.walkPreorder(
+      ts.walkPreorderNodes(
         sf,
         (node) => {
           if (
@@ -15631,7 +15631,7 @@ export class Lowerer {
       // before the test (or in a function the test reaches) is covered.
       const truthinessBindings = new Set<ts.Symbol>();
       if (this.admittedOpinions.length > 0)
-        ts.walkPreorder(
+        ts.walkPreorderNodes(
           sf,
           (node) => {
             if (ts.isIdentifier(node) && this.opinionAt(node, 1345)) {
@@ -15644,7 +15644,7 @@ export class Lowerer {
           },
           KINDS_IDENTIFIER,
         );
-      ts.walkPreorder(sf, (node) => {
+      ts.walkPreorderNodes(sf, (node) => {
         if (
           ts.isParameter(node) &&
           ts.isSetAccessorDeclaration(node.parent) &&
@@ -16023,7 +16023,7 @@ export class Lowerer {
     for (const { sf } of parts) {
       if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
       if (this.checkedJsFile(sf)) continue;
-      ts.walkPreorder(
+      ts.walkPreorderNodes(
         sf,
         (node) => {
           if (ts.isIdentifier(node) && this.opinionAtNode(node, 2454)) {
@@ -16185,7 +16185,7 @@ export class Lowerer {
       if (symbol) functionDeclBySymbol.set(symbol, decl);
     }
     for (const sf of sourceFiles) {
-      ts.walkPreorder(
+      ts.walkPreorderNodes(
         sf,
         (node) => {
           if (
@@ -16502,7 +16502,7 @@ export class Lowerer {
         };
         const mentions = (root: ts.Node | undefined): void => {
           if (!root) return;
-          ts.walkPreorder(root, (node) => {
+          ts.walkPreorderNodes(root, (node) => {
             const symbol = named(node);
             if (symbol) elsewhere.add(symbol);
           });
@@ -16675,7 +16675,7 @@ export class Lowerer {
     const genericClassMethods: ts.MethodDeclaration[] = [];
     for (const sf of sourceFiles) {
       if (isJsSourceFile(sf) || sf.isDeclarationFile) continue;
-      ts.walkPreorder(
+      ts.walkPreorderNodes(
         sf,
         (node) => {
           if (!ts.isClassDeclaration(node)) return undefined;
@@ -17444,7 +17444,7 @@ export class Lowerer {
       if (!ts.isBlock(fn.body)) {
         expressions.push(fn.body as ts.Expression);
       }
-      ts.walkPreorder(fn.body, (node) => {
+      ts.walkPreorderNodes(fn.body, (node) => {
         if (
           node !== fn.body &&
           (ts.isFunctionDeclaration(node) ||
@@ -17483,7 +17483,7 @@ export class Lowerer {
     for (const sf of sourceFiles) {
       const js = isJsSourceFile(sf);
       if (!js && sf.isDeclarationFile) continue;
-      ts.walkPreorder(
+      ts.walkPreorderNodes(
         sf,
         (node) => {
           if (ts.isArrowFunction(node) || ts.isFunctionExpression(node))
@@ -17936,7 +17936,7 @@ export class Lowerer {
         if (declared.size === 0) continue;
         const mentions = (type: ts.Node): boolean => {
           let found = false;
-          ts.walkPreorder(type, (node) => {
+          ts.walkPreorderNodes(type, (node) => {
             if (ts.isIdentifier(node) && declared.has(node.text)) found = true;
             return undefined;
           });
@@ -18132,7 +18132,7 @@ export class Lowerer {
       const typed: ts.Node[] = [];
       const convNodes: ts.Node[] = [];
       for (const sf of sourceFiles)
-        ts.walkPreorder(
+        ts.walkPreorderNodes(
           sf,
           (node) => {
             let matched = false;
@@ -18277,7 +18277,7 @@ export class Lowerer {
       const typed: ts.Node[] = [];
       const contextual: ts.Node[] = [];
       for (const sf of sourceFiles)
-        ts.walkPreorder(
+        ts.walkPreorderNodes(
           sf,
           (node) => {
             if (ts.isAsExpression(node) || ts.isTypeAssertion(node)) {
@@ -18464,7 +18464,7 @@ export class Lowerer {
           else found.set(written, [value]);
         };
         for (const sf of sourceFiles)
-          ts.walkPreorder(
+          ts.walkPreorderNodes(
             sf,
             (node) => {
               if (ts.isBinaryExpression(node)) {
@@ -18983,7 +18983,7 @@ export class Lowerer {
       calls: ts.Node[],
     ): ts.Node[] => {
       const nodes: ts.Node[] = [];
-      ts.walkPreorder(
+      ts.walkPreorderNodes(
         sf,
         (node) => {
           if (
@@ -20264,7 +20264,7 @@ export class Lowerer {
       }
     }
     for (const sf of sourceFiles) {
-      ts.walkPreorder(
+      ts.walkPreorderNodes(
         sf,
         (node) => {
           if (!ts.isVariableDeclaration(node) || !ts.isIdentifier(node.name)) return;
@@ -36212,7 +36212,7 @@ export class Lowerer {
  * its `.length`. */
 function readsLength(fn: ts.Node, isRead: (id: ts.Identifier) => boolean): boolean {
   let found = false;
-  ts.walkPreorder(fn, (n) => {
+  ts.walkPreorderNodes(fn, (n) => {
     if (found) return "stop";
     if (!ts.isIdentifier(n) || !isRead(n)) return undefined;
     let top: ts.Node = n;

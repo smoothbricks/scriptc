@@ -204,7 +204,7 @@ function programReadsGlobalValue(lowerer: Lowerer, name: string): boolean {
   for (const sf of modules) {
     if (found) break;
     if (!isJsSourceFile(sf)) continue;
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (!ts.isIdentifier(node) || node.text !== name) return undefined;
       const parent = node.parent;
       // `globalThis.name`: the access is the read.

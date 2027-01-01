@@ -8674,7 +8674,7 @@ function referencesOwnName(lowerer: Lowerer, fn: ts.Node): boolean {
   if (self === undefined) return false;
   const name = fn.name.text;
   let found = false;
-  ts.walkPreorder(fn.body, (node) => {
+  ts.walkPreorderNodes(fn.body, (node) => {
     if (found) return "stop";
     if (
       ts.isIdentifier(node) &&
@@ -8738,7 +8738,7 @@ function globalThisWrittenNames(lowerer: Lowerer, globalType: ts.Type): Set<stri
   lowerer.globalThisWrittenNames = names;
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
     if (sf.isDeclarationFile || !ts.sourceTextIncludes(sf, "globalThis")) continue;
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (
         ts.isBinaryExpression(node) &&
         (node.operatorToken.kind === ts.SyntaxKind.EqualsToken ||

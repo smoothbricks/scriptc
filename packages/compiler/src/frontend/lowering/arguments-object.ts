@@ -113,7 +113,7 @@ function isBuiltinMember(
 function assignsArguments(fn: ts.Node): boolean {
   if (fn.body === undefined) return false;
   let assigned = false;
-  ts.walkPreorder(fn.body, (node) => {
+  ts.walkPreorderNodes(fn.body, (node) => {
     if (ts.isTypeNode(node)) return "skip";
     if (ts.isFunctionLike(node) && !ts.isArrowFunction(node)) return "skip";
     if (
@@ -325,7 +325,7 @@ function argumentsObjectUntouched(lowerer: Lowerer, use: ts.Node): boolean {
   const names = new Set(["arguments"]);
   for (let grew = true; grew;) {
     grew = false;
-    ts.walkPreorder(owner.body, (node) => {
+    ts.walkPreorderNodes(owner.body, (node) => {
       if (ts.isTypeNode(node)) return "skip";
       const name = constantHolding(node, names);
       if (name !== null && !names.has(name)) {
@@ -336,7 +336,7 @@ function argumentsObjectUntouched(lowerer: Lowerer, use: ts.Node): boolean {
     });
   }
   let untouched = true;
-  ts.walkPreorder(owner.body, (node) => {
+  ts.walkPreorderNodes(owner.body, (node) => {
     if (ts.isTypeNode(node)) return "skip";
     if (!ts.isIdentifier(node) || !names.has(node.text) || !isArgumentsRead(node)) return undefined;
     // A nested function has its own `arguments`; a constant that holds this
@@ -356,7 +356,7 @@ function refuseConcat(lowerer: Lowerer, item: ts.Expression): void {
   const owner = argumentsFunction(item);
   let spreadable = false;
   if (owner?.body !== undefined) {
-    ts.walkPreorder(owner.body, (node) => {
+    ts.walkPreorderNodes(owner.body, (node) => {
       if (ts.isIdentifier(node) && node.text === "isConcatSpreadable") {
         spreadable = true;
         return "stop";

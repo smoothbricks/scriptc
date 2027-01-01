@@ -799,7 +799,7 @@ function bodyNeedsTypedReceiver(
 ): boolean {
   if (member.body === undefined) return false;
   let refused = false;
-  ts.walkPreorder(member.body, (node) => {
+  ts.walkPreorderNodes(member.body, (node) => {
     if (refused) return "skip";
     // `this` inside a nested function, method, accessor or class body is
     // that construct's own receiver, never the class instance's, so the scan

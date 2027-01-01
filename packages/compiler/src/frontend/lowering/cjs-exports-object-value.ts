@@ -172,7 +172,7 @@ export function cjsExportsObjectModules(lowerer: Lowerer): Set<ts.SourceFile> {
       bindings.add(symbol);
       bindingNames.add(name.text);
     };
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (
         ts.isVariableDeclaration(node) &&
         ts.isIdentifier(node.name) &&
@@ -188,7 +188,7 @@ export function cjsExportsObjectModules(lowerer: Lowerer): Set<ts.SourceFile> {
       }
       return undefined;
     });
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (ts.isCallExpression(node)) {
         const req = inlineNamespaceRequireOf(lowerer, node);
         if (req === null) return undefined;
@@ -262,7 +262,7 @@ export function cjsExportsObjectModules(lowerer: Lowerer): Set<ts.SourceFile> {
     if (sf.isDeclarationFile) continue;
     if (needed.has(sf)) continue;
     let reflective = false;
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (reflective || !ts.isCallExpression(node) || node.arguments.nodes.length === 0)
         return undefined;
       // tsc's `Object.defineProperty(exports, "__esModule", { value: true })`
@@ -296,7 +296,7 @@ function mirrorable(lowerer: Lowerer, sf: ts.SourceFile): boolean {
   if (sf.isDeclarationFile || !isCjsJsFile(sf, lowerer.program)) return false;
   if (usesCjsTopLevelThis(lowerer, sf)) return false;
   let ok = true;
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     if (!ok) return "stop";
     if (!ts.isExpression(node)) return undefined;
     if (!isCjsExportsIdentifier(lowerer, node) && !isCjsModuleExports(lowerer, node))

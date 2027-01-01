@@ -330,7 +330,7 @@ function earlyHeritageReferences(
     if (sf.isDeclarationFile || binding.settled.has(sf)) continue;
     const names = classLocalNames(lowerer, sf, binding.symbol, binding.name.text, true);
     if (names.size === 0) continue;
-    ts.walkPreorder(sf, (node) => {
+    ts.walkPreorderNodes(sf, (node) => {
       if (node === declaration) return "skip";
       // Only an `extends` clause is EVALUATED: an `implements` clause and a
       // heritage TYPE (`extends Base<C>`) name types, which Node erases, so
@@ -420,7 +420,7 @@ function fileIdentifiers(
   if (known !== undefined) return known;
   const byText = new Map<string, { order: number; node: ts.Identifier }[]>();
   let order = 0;
-  ts.walkPreorder(sf, (node) => {
+  ts.walkPreorderNodes(sf, (node) => {
     order++;
     if (!ts.isIdentifier(node)) return undefined;
     const list = byText.get(node.text);

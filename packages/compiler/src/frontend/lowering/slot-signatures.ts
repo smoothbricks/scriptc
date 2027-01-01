@@ -42,7 +42,7 @@ export interface SlotAdoption {
 function spellsAny(decl: ts.ParameterDeclaration): boolean {
   if (decl.type === undefined) return false;
   let found = false;
-  ts.walkPreorder(decl.type, (node) => {
+  ts.walkPreorderNodes(decl.type, (node) => {
     if (node.kind !== ts.SyntaxKind.AnyKeyword) return undefined;
     found = true;
     return "stop";

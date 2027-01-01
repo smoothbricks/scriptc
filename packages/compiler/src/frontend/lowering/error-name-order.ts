@@ -70,7 +70,7 @@ export function errorNameAfterField(
     const body = link.ctor?.body;
     if (!body) continue;
     let found = false;
-    ts.walkPreorder(body, (node) => {
+    ts.walkPreorderNodes(body, (node) => {
       if (ts.isTypeNode(node)) return "skip";
       if (ts.isFunctionLike(node) && !ts.isArrowFunction(node)) return "skip";
       const name = thisAssignmentName(node);
@@ -144,7 +144,7 @@ export function errorConstructionOrder(
     }
     const body = link.ctor?.body;
     if (!body) continue;
-    ts.walkPreorder(body, (node) => {
+    ts.walkPreorderNodes(body, (node) => {
       if (ts.isTypeNode(node)) return "skip";
       if (ts.isFunctionLike(node) && !ts.isArrowFunction(node)) return "skip";
       const name = thisAssignmentName(node);

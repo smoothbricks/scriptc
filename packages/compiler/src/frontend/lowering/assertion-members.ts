@@ -169,7 +169,7 @@ export function extendAssertedRecordMembers(
     // Cheap text gate: the form needs an intersection with a type literal.
     if (!ts.sourceTextIncludes(sf, "&") || !ts.sourceTextMatches(sf, INTERSECTION_LITERAL))
       continue;
-    ts.walkPreorder(
+    ts.walkPreorderNodes(
       sf,
       (node) => {
         if (ts.isAsExpression(node) || ts.isTypeAssertion(node)) {

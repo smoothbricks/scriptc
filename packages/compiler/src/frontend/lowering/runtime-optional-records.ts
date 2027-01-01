@@ -378,7 +378,7 @@ export class RecordFlowClasses {
 
   private index(): void {
     for (const file of this.files) {
-      ts.walkPreorder(
+      ts.walkPreorderNodes(
         file,
         (node) => {
           if (ts.isElementAccessExpression(node)) {
@@ -421,7 +421,7 @@ export class RecordFlowClasses {
   private collectFunctions(): void {
     for (const file of this.files) {
       if (file.isDeclarationFile || isJsFile(file)) continue;
-      ts.walkPreorder(
+      ts.walkPreorderNodes(
         file,
         (node) => {
           if (!ts.isFunctionDeclaration(node) || !node.name || !node.body) return undefined;
@@ -485,7 +485,7 @@ export class RecordFlowClasses {
     const candidates = new Map<ts.Symbol, ts.MethodDeclaration>();
     for (const file of this.files) {
       if (file.isDeclarationFile || isJsFile(file)) continue;
-      ts.walkPreorder(
+      ts.walkPreorderNodes(
         file,
         (node) => {
           if (!ts.isMethodDeclaration(node) || !ts.isIdentifier(node.name) || !node.body)
@@ -558,7 +558,7 @@ export class RecordFlowClasses {
     const names: ts.Identifier[] = [];
     for (const file of this.files) {
       if (file.isDeclarationFile || isJsFile(file)) continue;
-      ts.walkPreorder(
+      ts.walkPreorderNodes(
         file,
         (node) => {
           if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) names.push(node.name);

@@ -297,7 +297,7 @@ function nestedSelfNameRead(
   const name = node.name;
   if (name === undefined) return false;
   let found = false;
-  ts.walkPreorder(node, (n) => {
+  ts.walkPreorderNodes(node, (n) => {
     if (found || !ts.isIdentifier(n) || n.text !== name.text || n === name) return;
     // A read in the function's own body scope reaches the running
     // closure; only one behind a nested function needs the binding.

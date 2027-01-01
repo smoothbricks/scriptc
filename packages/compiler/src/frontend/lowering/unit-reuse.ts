@@ -482,7 +482,7 @@ const ASSIGNMENTS: ReadonlySet<ts.SyntaxKind> = new Set([
  * outside the bodies opaqueBody names. */
 function spelledNames(node: ts.Node, surfaceOnly: boolean, out: Set<string>): void {
   if (!surfaceOnly) {
-    ts.walkPreorder(
+    ts.walkPreorderNodes(
       node,
       (child) => {
         out.add((child as ts.Identifier).text);
@@ -491,7 +491,7 @@ function spelledNames(node: ts.Node, surfaceOnly: boolean, out: Set<string>): vo
     );
     return;
   }
-  ts.walkPreorder(node, (child) => {
+  ts.walkPreorderNodes(node, (child) => {
     if (ts.isIdentifier(child) || ts.isPrivateIdentifier(child)) {
       out.add(child.text);
       return undefined;
@@ -517,7 +517,7 @@ const ANY_MEMBER = "*";
 function assignedNames(node: ts.Node, hooks: UnitReuseHooks): string[] {
   const out = new Set<string>();
   const spellsOutside = (expression: ts.Node): void => {
-    ts.walkPreorder(
+    ts.walkPreorderNodes(
       expression,
       (child) => {
         if (ts.isIdentifier(child)) {
@@ -598,7 +598,7 @@ function assignedNames(node: ts.Node, hooks: UnitReuseHooks): string[] {
     } else if (ts.isBinaryExpression(target)) written(target.left);
     else spellsOutside(target);
   };
-  ts.walkPreorder(
+  ts.walkPreorderNodes(
     node,
     (child) => {
       if (ts.isBinaryExpression(child)) {
@@ -623,7 +623,7 @@ function surfaceText(sf: ts.SourceFile, node: ts.Node, js: boolean): string {
   const start = node.getStart(sf);
   if (js) return text.slice(start, node.end);
   const cuts: [number, number][] = [];
-  ts.walkPreorder(node, (child) => {
+  ts.walkPreorderNodes(node, (child) => {
     const body = child === node ? undefined : opaqueBody(child);
     if (body === undefined) return undefined;
     cuts.push([body.getStart(sf), body.end]);
@@ -672,7 +672,7 @@ function declaredNames(statement: ts.Statement, js: boolean, hooks: UnitReuseHoo
       const name = declaration.name;
       if (ts.isIdentifier(name)) names.push(name.text);
       else
-        ts.walkPreorder(
+        ts.walkPreorderNodes(
           name,
           (child) => {
             names.push((child as ts.Identifier).text);
@@ -692,7 +692,7 @@ function declaredNames(statement: ts.Statement, js: boolean, hooks: UnitReuseHoo
   if (!js) return assignedNames(statement, hooks);
   const names = new Set<string>();
   spelledNames(statement, false, names);
-  ts.walkPreorder(statement, (child) => {
+  ts.walkPreorderNodes(statement, (child) => {
     if (ts.isStringLiteral(child)) names.add(child.text);
     return undefined;
   });
@@ -764,7 +764,7 @@ function namespaceSites(
   }
   const text = sf.text.slice(statement.pos, statement.end);
   if (!text.includes("import(") && !text.includes("require(")) return;
-  ts.walkPreorder(statement, (child) => {
+  ts.walkPreorderNodes(statement, (child) => {
     if (!ts.isCallExpression(child)) return undefined;
     const callee = child.expression;
     const first = child.arguments.nodes[0];
@@ -887,7 +887,7 @@ function importEdgesOf(
   // Dynamic `import(...)`, `require(...)`, or inline `import("...").T` types.
   const text = sf.text.slice(statement.pos, statement.end);
   if (text.includes("import(") || text.includes("require(")) {
-    ts.walkPreorder(statement, (child) => {
+    ts.walkPreorderNodes(statement, (child) => {
       if (ts.isCallExpression(child)) {
         const callee = child.expression;
         if (
@@ -1201,7 +1201,7 @@ function surfaceNames(declaration: DeclarationNode): Set<string> {
   const members = new Set<ts.Node>(
     (declaration.node as ts.ClassDeclaration | ts.InterfaceDeclaration).members.nodes,
   );
-  ts.walkPreorder(declaration.node, (child) => {
+  ts.walkPreorderNodes(declaration.node, (child) => {
     if (members.has(child)) return "skip";
     if (ts.isIdentifier(child) || ts.isPrivateIdentifier(child)) names.add(child.text);
     return undefined;
@@ -1448,7 +1448,7 @@ export class UnitReuse {
       const names = new Set<string>();
       spelledNames(source, false, names);
       // A string can name a member too (`value["name"]`, `keyof` types).
-      ts.walkPreorder(
+      ts.walkPreorderNodes(
         source,
         (child) => {
           names.add((child as ts.StringLiteral).text);
