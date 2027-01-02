@@ -283,8 +283,8 @@ function walkBodyWithParent(
  *   their existing `%ScrBox` (`byRef: "box"`) while still eliminating the
  *   callback closure allocation and indirect call. */
 export interface DirectCallbackLocalFactsCache extends ReceiverReadLocalFactsCache {
-  getRewriteMask?(digest: string): { readonly known: number; readonly changed: number } | null;
-  setRewriteMaskBit?(digest: string, bit: number, changed: boolean): void;
+  getRewriteMask(digest: string): { readonly known: number; readonly changed: number } | null;
+  setRewriteMaskBit(digest: string, bit: number, changed: boolean): void;
 }
 
 const REWRITE_BIT_DIRECT_CB_CAND = 65536;
@@ -1521,18 +1521,12 @@ export function specializeDirectCallbacks(
   const modifiedFns = new Set<string>();
   let anyChanged = false;
 
-  const getRewriteMask = localFactsCache?.getRewriteMask;
-  const setRewriteMaskBit = localFactsCache?.setRewriteMaskBit;
   const functionsOut: IrFunction[] = mod.functions.map((fn) => {
     if (!hasCalls.has(fn.name) && !hasCallValues.has(fn.name)) return fn;
     const fnHasCv = hasCallValues.has(fn.name);
-    if (
-      localFactsCache !== undefined &&
-      getRewriteMask !== undefined &&
-      setRewriteMaskBit !== undefined
-    ) {
+    if (localFactsCache !== undefined) {
       const digest = functionDigestCached(fn);
-      const mask = getRewriteMask.call(localFactsCache, digest);
+      const mask = localFactsCache.getRewriteMask(digest);
       if (
         !localFactsCache.verify &&
         mask !== null &&
@@ -1555,11 +1549,10 @@ export function specializeDirectCallbacks(
           `emit-local-facts rewriteEligibilityMask verify mismatch (bit=${REWRITE_BIT_DIRECT_CB_CAND}) in ${fn.name}`,
         );
       }
-      setRewriteMaskBit.call(localFactsCache, digest, REWRITE_BIT_DIRECT_CB_CAND, hasCand);
-      setRewriteMaskBit.call(localFactsCache, digest, REWRITE_BIT_HAS_CALL_VALUE, fnHasCv);
+      localFactsCache.setRewriteMaskBit(digest, REWRITE_BIT_DIRECT_CB_CAND, hasCand);
+      localFactsCache.setRewriteMaskBit(digest, REWRITE_BIT_HAS_CALL_VALUE, fnHasCv);
       if (index !== undefined && closureClassRefScan !== undefined) {
-        setRewriteMaskBit.call(
-          localFactsCache,
+        localFactsCache.setRewriteMaskBit(
           digest,
           REWRITE_BIT_HAS_CLOSURE,
           !index.lacksKinds(fn, closureClassRefScan),
