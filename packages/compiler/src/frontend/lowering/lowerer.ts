@@ -460,7 +460,7 @@ import {
 } from "./front-facts.js";
 import { fileHoldsConstructorValue } from "./held-constructors.js";
 import { exportMemberCallReceivers } from "./member-call-receivers.js";
-import { fileClassProtocolsDigest } from "./class-protocols.js";
+import { fileClassProtocolsDigest, type ClassProtocolsSnapshot } from "./class-protocols.js";
 import { type ClassSymbolKey, INSPECT_CUSTOM_MEMBER, tableKeyFieldType } from "./symbol-fields.js";
 import type { HttpClientFnBinding } from "./lower-server.js";
 export type { WidthLift } from "./width-lift.js";
@@ -1516,6 +1516,7 @@ export interface LowerResult {
 interface StoredUnits {
   readonly store: UnitStore;
   readonly key: string;
+  readonly validate?: ((module: IrModule) => boolean) | undefined;
 }
 
 export interface LowerOptions {
@@ -1527,6 +1528,9 @@ export interface LowerOptions {
   /** Where reachable emit stores its units' records and finds an earlier
    * build's (unit-reuse.ts). */
   unitStore?: UnitStore | null;
+  /** Optional IR validator checked before committing `unitStore` entries so
+   * an invalid lowering can never poison the persistent incremental cache. */
+  validateBeforePersist?: ((module: IrModule) => boolean) | undefined;
   /** `--strict`: a known-name write through a `[key: string]: any`
    * dictionary stays on the dynamic tier (SC6107); only an `unknown`-valued
    * dictionary with a concretely typed right-hand side takes the static
@@ -2551,6 +2555,7 @@ function lowerToIrWithIslands(
         : {
             store: unitStore,
             key: loweringKey(options, targetPlatform, targetArch, program.getCompilerOptions()),
+            validate: options.validateBeforePersist,
           },
     );
     reachable = emitted.reachable;
@@ -14746,7 +14751,7 @@ export class Lowerer {
    * `string`, but the absent root's result is stored as it runs, and a
    * `string` slot would trap at the declaration. A module-level binding
    * widens its global storage the same way. */
-  analyzeJsonStringifyBindings(parts: FileParts[]): void {
+  analyzeJsonStringifyBindings(parts: FileParts[], lazyUnchanged = false): void {
     for (const { sf } of parts) {
       if (!ts.sourceTextIncludes(sf, "stringify")) continue;
       ts.walkPreorderNodes(
@@ -14774,9 +14779,11 @@ export class Lowerer {
           const symbol = this.checker.getSymbolAtLocation(node.name);
           if (!symbol) return undefined;
           const widened = this.withUndefinedArm(STRING);
-          this.runtimeOptionalBindingTypes.set(symbol, widened);
           const global = this.globalOf(node.name);
-          if (global && !typeEquals(global.type, widened)) global.type = widened;
+          if (!lazyUnchanged || global === null) {
+            this.runtimeOptionalBindingTypes.set(symbol, widened);
+          }
+          if (global && !lazyUnchanged && !typeEquals(global.type, widened)) global.type = widened;
           return undefined;
         },
         KINDS_VAR_DECL,
@@ -14855,7 +14862,8 @@ export class Lowerer {
    * undefined (isGuardedRecordRead). Its pre-registered global takes the
    * undefined arm before any body reads it; the declaration lowers its
    * initializer as the matching absence probe. */
-  analyzeGuardedRecordReadGlobals(parts: FileParts[]): void {
+  analyzeGuardedRecordReadGlobals(parts: FileParts[], lazyUnchanged = false): void {
+    if (lazyUnchanged) return;
     for (const { sf } of parts) {
       for (const statement of sf.statements.nodes) {
         if (!ts.isVariableStatement(statement)) continue;
@@ -17321,9 +17329,11 @@ export class Lowerer {
                   ? this.withUndefinedArmOf(mapped)
                   : this.withUndefinedArm(mapped);
               if (widened) {
-                this.runtimeOptionalBindingTypes.set(symbol, widened);
                 const global = this.globalsBySymbol.get(symbol);
-                if (global) {
+                if (!lazyUnchanged || !global) {
+                  this.runtimeOptionalBindingTypes.set(symbol, widened);
+                }
+                if (global && !lazyUnchanged) {
                   global.type = widened;
                   this.runtimeOptionalGlobals.add(global);
                 }
@@ -17367,9 +17377,11 @@ export class Lowerer {
         if (!widened) continue;
         optionalSymbols.add(symbol);
         provenance?.note("pattern-binding", el.name, init);
-        this.runtimeOptionalBindingTypes.set(symbol, widened);
         const global = this.globalsBySymbol.get(symbol);
-        if (global) {
+        if (!lazyUnchanged || !global) {
+          this.runtimeOptionalBindingTypes.set(symbol, widened);
+        }
+        if (global && !lazyUnchanged) {
           global.type = widened;
           this.runtimeOptionalGlobals.add(global);
         }
@@ -17422,9 +17434,11 @@ export class Lowerer {
         if (!widened) continue;
         optionalSymbols.add(symbol);
         provenance?.note("pattern-binding", el.name, init);
-        this.runtimeOptionalBindingTypes.set(symbol, widened);
         const global = this.globalsBySymbol.get(symbol);
-        if (global) {
+        if (!lazyUnchanged || !global) {
+          this.runtimeOptionalBindingTypes.set(symbol, widened);
+        }
+        if (global && !lazyUnchanged) {
           global.type = widened;
           this.runtimeOptionalGlobals.add(global);
         }
@@ -17721,7 +17735,7 @@ export class Lowerer {
             ? owner.parameters.nodes.indexOf(declaration)
             : -1;
           const slot = ownerIndex >= 0 ? ownerSig?.params[ownerIndex] : undefined;
-          if (slot && !typeEquals(slot.type, promoted)) {
+          if (!lazyUnchanged && slot && !typeEquals(slot.type, promoted)) {
             slot.type = promoted;
             if (ownerSymbol) siteDependencies?.changed(ownerSymbol);
             changed = true;
@@ -19138,7 +19152,9 @@ export class Lowerer {
               const before = primitiveBindings.get(symbol);
               if (!before || !typeEquals(before, result)) {
                 primitiveBindings.set(symbol, result);
-                this.runtimeOptionalBindingTypes.set(symbol, result);
+                if (!lazyUnchanged || !this.globalsBySymbol.has(symbol)) {
+                  this.runtimeOptionalBindingTypes.set(symbol, result);
+                }
                 changed = true;
               }
             }
@@ -19621,6 +19637,7 @@ export class Lowerer {
           // agree on that value's representation.
           const callee = functionDeclBySymbol.get(symbol);
           if (
+            !lazyUnchanged &&
             callee &&
             isJsSourceFile(ts.getSourceFileOfNode(callee)) &&
             !node.arguments.nodes.some(ts.isSpreadElement)
@@ -19717,9 +19734,16 @@ export class Lowerer {
               // An omittable slot's ABI already holds undefined (an
               // optional or defaulted parameter applies its own default).
               if (shape.mode === "omittable") {
+                const paramDeclName = functionDeclBySymbol.get(symbol)?.parameters?.nodes[i]?.name;
+                const paramSym =
+                  paramDeclName && ts.isIdentifier(paramDeclName) ? symbolOf(paramDeclName) : null;
+                const paramWidens =
+                  optionalParams.get(symbol)?.has(i) === true &&
+                  !(paramSym !== null && nanCoded.nanCodedBinding(paramSym));
                 if (
-                  shape.type.kind === "union" &&
-                  this.armTag(shape.type.unionId, UNDEFINED_T) >= 0
+                  (shape.type.kind === "union" &&
+                    this.armTag(shape.type.unionId, UNDEFINED_T) >= 0) ||
+                  paramWidens
                 )
                   this.runtimeOptionalAssertions.add(assertion);
                 return;
@@ -19728,6 +19752,7 @@ export class Lowerer {
               this.runtimeOptionalAssertions.add(assertion);
             }
             if (i === restAt) {
+              if (lazyUnchanged) return;
               // A rest binding always receives an array. An unchecked
               // argument can make its elements undefined, not the pack.
               // Keep every virtual implementation on the same array ABI.
@@ -19738,6 +19763,7 @@ export class Lowerer {
                 const widened = arrayOf(addUndefined(rest.type.elem));
                 if (typeEquals(rest.type, widened)) continue;
                 rest.type = widened;
+                noteOutbound(currentScanFile, "restParam", target, String(i));
                 const parameter = functionDeclBySymbol.get(target)?.parameters?.nodes[i];
                 provenance?.note("rest-parameter", parameter, arg);
                 if (parameter && ts.isIdentifier(parameter.name)) {
@@ -19752,12 +19778,15 @@ export class Lowerer {
             // the unchecked read reaches only a base-typed call site.
             // Promote every implementation and its parameter bindings so
             // downstream calls and returns see the same optional value.
+            // Defer mutating `parameterShape.type` until after the fixed point
+            // and `nanCoded` filtering (and never mutate during `lazyUnchanged`,
+            // where global signatures were already settled by front-facts replay).
+            if (lazyUnchanged) return;
             const family = familyBySymbol.get(symbol);
             for (const target of family ?? [symbol]) {
               siteDependencies?.read(target);
               const parameterShape = signatureBySymbol.get(target)?.params[i];
               if (!parameterShape) continue;
-              parameterShape.type = addUndefined(parameterShape.type);
               const set = optionalParams.get(target) ?? new Set<number>();
               const before = set.size;
               set.add(i);
@@ -20434,7 +20463,11 @@ export class Lowerer {
       );
     }
 
-    for (const symbol of optionalSymbols) this.runtimeOptionalAssignedSymbols.add(symbol);
+    for (const symbol of optionalSymbols) {
+      if (!lazyUnchanged || !this.globalsBySymbol.has(symbol)) {
+        this.runtimeOptionalAssignedSymbols.add(symbol);
+      }
+    }
     // `decode(xs[i]!)` into a parameter whose final ABI already holds
     // undefined: the assertion has no runtime effect, so a missing element
     // reaches the callee as undefined instead of trapping at the read.
@@ -22979,8 +23012,8 @@ export class Lowerer {
             seed: { ...frontSeedForLazy!, lazyUnchanged: true },
           });
           this.analyzeDateJsonResults(extraParts);
-          this.analyzeJsonStringifyBindings(extraParts);
-          this.analyzeGuardedRecordReadGlobals(extraParts);
+          this.analyzeJsonStringifyBindings(extraParts, true);
+          this.analyzeGuardedRecordReadGlobals(extraParts, true);
           this.analyzeOpenEnumerations(extraParts);
         });
       } finally {
@@ -24563,19 +24596,10 @@ export class Lowerer {
     }
     this.emitPhase("fixpoint", fixpointStarted);
     const postFixpointStarted = performance.now();
-    const tUnitReuseFinishStarted = performance.now();
     if (dump !== null) writeRecords(dump, recordLines);
-    if (reuse !== null) {
-      // A shard's producer pass reads the plan's records and must not
-      // replace them with its own.
-      if (!this.reuseReadOnly) reuse.finish();
-      if (this.timingEnabled)
-        process.stderr.write(
-          `scriptc lowering ${JSON.stringify({ phase: "unit-reuse", ...timingProcessMetrics(), ...reuse.stats })}\n`,
-        );
-    }
-    const unitReuseFinishMs = Math.round((performance.now() - tUnitReuseFinishStarted) * 10) / 10;
-    const tFrontFactsWriteStarted = performance.now();
+    const tFrontFactsPrepStarted = performance.now();
+    let frontFactsSnapToWrite: FrontFactsSnapshot | null = null;
+    let frontFactsClassProtocols: ClassProtocolsSnapshot | null = null;
     if (
       frontFactsEligible &&
       !this.reuseReadOnly &&
@@ -24585,25 +24609,22 @@ export class Lowerer {
       const willHaveUnitRecords = reuse !== null && reuse.records;
       const cpExport = this.facts.exportClassProtocolsSnapshotWithReason();
       const exportedClassProtocols = cpExport.snapshot;
+      frontFactsClassProtocols = exportedClassProtocols;
       if (frontStats.classProtocolsHit === undefined) {
         frontStats.classProtocolsHit = false;
         frontStats.classProtocolsReason = `export:${cpExport.reason}`;
       } else if (!frontStats.classProtocolsHit && cpExport.reason !== "ok") {
         frontStats.classProtocolsReason = `${frontStats.classProtocolsReason ?? ""}|export:${cpExport.reason}`;
       }
-      if (exportedClassProtocols !== null && frontPostHeaderDigest !== "") {
-        putResidentClassProtocolsSnapshot(frontPostHeaderDigest, exportedClassProtocols);
-      }
       const exportedMcr = exportMemberCallReceivers(this);
       const pendingSnap = frontPending.snap;
       if (pendingSnap !== null) {
-        const snapToWrite: FrontFactsSnapshot = {
+        frontFactsSnapToWrite = {
           ...pendingSnap,
           hasUnitRecords: willHaveUnitRecords,
           memberCallReceivers: exportedMcr ?? pendingSnap.memberCallReceivers,
           classProtocols: exportedClassProtocols ?? pendingSnap.classProtocols,
         };
-        stored.store.writeFrontFacts(encodeFrontFacts(snapToWrite));
       } else if (
         (frontStats.mode === "scoped" || frontStats.mode === "noop") &&
         prevFrontFacts !== null &&
@@ -24663,18 +24684,17 @@ export class Lowerer {
                 },
           );
         }
-        const updatedSnap: FrontFactsSnapshot = {
+        frontFactsSnapToWrite = {
           ...prevFrontFacts,
           hasUnitRecords: willHaveUnitRecords,
           memberCallReceivers: exportedMcr ?? prevFrontFacts.memberCallReceivers,
           classProtocols: exportedClassProtocols ?? prevFrontFacts.classProtocols,
           files: updatedFiles,
         };
-        stored.store.writeFrontFacts(encodeFrontFacts(updatedSnap));
       }
     }
     if (frontFactsEligible) dumpFrontFactsStats(frontStats);
-    const frontFactsWriteMs = Math.round((performance.now() - tFrontFactsWriteStarted) * 10) / 10;
+    const frontFactsPrepMs = Math.round((performance.now() - tFrontFactsPrepStarted) * 10) / 10;
     if (recorded !== null && this.timingEnabled)
       process.stderr.write(
         `scriptc lowering ${JSON.stringify({ phase: "unit-records", ...timingProcessMetrics(), ...recorded })}\n`,
@@ -24758,8 +24778,7 @@ export class Lowerer {
     );
     const devirtualizeMs = Math.round((performance.now() - tDevirtStarted) * 10) / 10;
     this.emitPhase("post-fixpoint", postFixpointStarted, {
-      unitReuseFinishMs,
-      frontFactsWriteMs,
+      frontFactsPrepMs,
       keyOrderMs,
       devirtualizeMs,
     });
@@ -24780,6 +24799,30 @@ export class Lowerer {
     const finished = withStructureSharing(() =>
       this.finishModule(functions, extraRoots !== undefined, bodies, classDispatch, census),
     );
+    // Commit unit-reuse and front-facts entries ONLY after the finished IR
+    // module passes validation so an invalid lowering can never poison the
+    // persistent incremental cache on disk.
+    const wantsPersist =
+      !this.reuseReadOnly &&
+      finished.module !== null &&
+      (reuse !== null || frontFactsSnapToWrite !== null);
+    if (wantsPersist && (stored?.validate === undefined || stored.validate(finished.module!))) {
+      if (reuse !== null) reuse.finish();
+      if (
+        frontFactsSnapToWrite !== null &&
+        stored !== null &&
+        stored.store.writeFrontFacts !== undefined
+      ) {
+        if (frontFactsClassProtocols !== null && frontPostHeaderDigest !== "") {
+          putResidentClassProtocolsSnapshot(frontPostHeaderDigest, frontFactsClassProtocols);
+        }
+        stored.store.writeFrontFacts(encodeFrontFacts(frontFactsSnapToWrite));
+      }
+    }
+    if (reuse !== null && this.timingEnabled)
+      process.stderr.write(
+        `scriptc lowering ${JSON.stringify({ phase: "unit-reuse", ...timingProcessMetrics(), ...reuse.stats })}\n`,
+      );
     this.emitPhase("finish-module", finishStarted);
     if (reuse === null) return { reachable, result: finished };
     return {

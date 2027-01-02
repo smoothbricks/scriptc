@@ -3,6 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
 import { compile } from "../src/index.js";
+import { loadProgram } from "../src/frontend/program-node.js";
+import { checkPreflight } from "../src/frontend/program.js";
+import { Lowerer, lowerToIr } from "../src/frontend/lowering/lowerer.js";
+import type { UnitStore } from "../src/frontend/lowering/unit-reuse.js";
+import { splitFiles } from "../src/frontend/lowering/lower-modules.js";
 import {
   decodeFrontFacts,
   encodeFrontFacts,
@@ -1558,6 +1563,234 @@ test("wholeProgramFacts seeds touchesInspectTables and hasNewProxy cleanly acros
     expect(scopedBack.stats.dirtyFiles).toBe(1);
     expect(scopedBack.verifyStats.verified).toBe(true);
   } finally {
+    await ws.dispose();
+  }
+});
+
+test("NaN-coded method parameter is not prematurely widened to union before nanCoded filtering (and stays f64 across scoped edits)", async () => {
+  const ws = await FrontFactsWorkspace.create({
+    "maps.ts": [
+      "export class ArtMap {",
+      "  last = 0;",
+      "  insertString(key: string, valueIn: number): boolean {",
+      "    this.last = (valueIn | 0) + key.length;",
+      "    return true;",
+      "  }",
+      "}",
+      "",
+    ].join("\n"),
+    "dirty.ts": ["export function bump(): number {", "  return 1;", "}", ""].join("\n"),
+    "caller_a.ts": [
+      'import { ArtMap } from "./maps.js";',
+      'import { bump } from "./dirty.js";',
+      "export function putMixed(m: ArtMap, buf: Uint32Array, arr: number[], idx: number): boolean {",
+      "  const v = buf[idx];",
+      "  const a = arr[idx];",
+      '  return m.insertString("k", v) && m.insertString("k2", a) && bump() > 0;',
+      "}",
+      "",
+    ].join("\n"),
+    "caller_b.ts": [
+      'import { ArtMap } from "./maps.js";',
+      'import { bump } from "./dirty.js";',
+      "export function stampDirOnce(m: ArtMap): boolean {",
+      '  return m.insertString("dir", 1) && bump() > 0;',
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { ArtMap } from "./maps.js";',
+      'import { putMixed } from "./caller_a.js";',
+      'import { stampDirOnce } from "./caller_b.js";',
+      "const m = new ArtMap();",
+      "const b = new Uint32Array(4);",
+      "console.log(putMixed(m, b, [10, 20, 30], 0), stampDirOnce(m), m.last);",
+      "",
+    ].join("\n"),
+  });
+  try {
+    // Build 1 (cold) + Build 2 (populates unit records)
+    await ws.buildReuseOnly();
+    await ws.buildReuseOnly();
+
+    // Edit dirty.ts body so caller_a.ts and caller_b.ts both miss unit-reuse
+    // and trigger lazy scanning + relowering.
+    await ws.edit("dirty.ts", "return 1;", "return 2;");
+    const scoped = await ws.buildInspectAndVerify();
+    expect(scoped.stats.mode).toBe("scoped");
+    expect(scoped.stats.dirtyFiles).toBe(1);
+    expect(scoped.stats.lazyScannedFiles).toBeGreaterThan(0);
+    expect(scoped.verifyStats.verified).toBe(true);
+
+    // ArtMap.insertString's valueIn parameter is NaN-coded (valueIn | 0) and
+    // must keep `f64` instead of being prematurely widened to `union(f64|undef)`
+    // inside the fixed-point loop before nanCoded parameter filtering.
+    const irText = await readFile(join(ws.dir, "iv2.ir.json"), "utf8");
+    const ir = JSON.parse(irText) as {
+      functions: { name: string; params: { name: string; type: { kind: string } }[] }[];
+    };
+    const insertFn = ir.functions.find((fn) => fn.name.endsWith(".ArtMap.insertString"));
+    expect(insertFn).toBeDefined();
+    expect(insertFn!.params[2]!.type.kind).toBe("f64");
+  } finally {
+    await ws.dispose();
+  }
+});
+
+test("lazyUnchanged analyzeRuntimeOptionalArrayReads never mutates method, rest, function, or global types", async () => {
+  const ws = await FrontFactsWorkspace.create({
+    "maps.ts": [
+      "export class ArtMap {",
+      "  last = 0;",
+      "  insertString(key: string, valueIn: number): boolean {",
+      "    this.last = valueIn + key.length;",
+      "    return true;",
+      "  }",
+      "  insertMany(key: string, ...vals: number[]): number {",
+      "    return key.length + vals.length;",
+      "  }",
+      "}",
+      "export function recordValue(v: number): number {",
+      "  return v + 1;",
+      "}",
+      "",
+    ].join("\n"),
+    "caller.ts": [
+      'import { ArtMap, recordValue } from "./maps.js";',
+      "export const [headNum] = [1, 2];",
+      "export function feed(m: ArtMap, arr: number[], idx: number): number {",
+      '  m.insertString("k", arr[idx]);',
+      '  m.insertMany("k", arr[idx]);',
+      "  return recordValue(arr[idx]) + headNum;",
+      "}",
+      "",
+    ].join("\n"),
+    "main.ts": [
+      'import { ArtMap } from "./maps.js";',
+      'import { feed } from "./caller.js";',
+      "const m = new ArtMap();",
+      "console.log(feed(m, [1, 2, 3], 0), m.last);",
+      "",
+    ].join("\n"),
+  });
+  const loaded = loadProgram(join(ws.dir, "main.ts"));
+  try {
+    expect(checkPreflight(loaded)).toEqual([]);
+    const lowerer = new Lowerer(loaded.program, loaded.entry, loaded.moduleOrder);
+    const parts = splitFiles(lowerer);
+    lowerer.collectProgram(parts);
+
+    const artMapInfo = [...lowerer.classes.values()].find((c) => c.def.name.endsWith(".ArtMap"));
+    expect(artMapInfo).toBeDefined();
+    const insertSig = artMapInfo!.methods.get("insertString")!;
+    const insertManySig = artMapInfo!.methods.get("insertMany")!;
+    const recordSig = [...lowerer.fnSigsBySymbol.values()].find((s) =>
+      s.name.endsWith(".recordValue"),
+    )!;
+    const headGlobal = lowerer.globalsList.find((g) => g.id.endsWith(".headNum"))!;
+    expect(insertSig.params[1]!.type.kind).toBe("f64");
+    expect(insertManySig.params[1]!.type.kind).toBe("array");
+    expect((insertManySig.params[1]!.type as { elem: { kind: string } }).elem.kind).toBe("f64");
+    expect(recordSig.params[0]!.type.kind).toBe("f64");
+    expect(headGlobal.type.kind).toBe("f64");
+
+    const callerPart = parts.find((p) => p.sf.fileName.endsWith("caller.ts"))!;
+    lowerer.analyzeRuntimeOptionalArrayReads([callerPart], {
+      seed: {
+        lazyUnchanged: true,
+        assignedGlobals: new Set(),
+        optionalReturns: new Set(),
+        arithmeticReturns: new Map(),
+        returnFields: new Map(),
+        optionalParams: new Map(),
+        optionalFields: new Map(),
+        dynamicObjectEntryRows: new Set(),
+        reassigned: new Set(),
+        elementStates: {
+          undefinedKeys: [],
+          holeyKeys: [],
+          anyUndefined: false,
+          anyHoley: false,
+          viewHoles: false,
+          viewValues: false,
+          viewKeys: null,
+          factOwners: [],
+          crossFileParamTargetFiles: [],
+          crossFileParamCaptureKeys: [],
+          unindexedParamCrossFiles: [],
+          unindexedParamCrossPeers: [],
+        },
+        optionalElementKeys: [],
+        parameterCaptureSymbols: new Set(),
+        genericBuilderNodes: new Set(),
+        allParts: parts,
+      },
+    });
+
+    // Under `lazyUnchanged: true` (mid-lowering lazy scan), global signatures
+    // and module globals MUST stay untouched so callers lowered before vs after
+    // never disagree!
+    expect(insertSig.params[1]!.type.kind).toBe("f64");
+    expect(insertManySig.params[1]!.type.kind).toBe("array");
+    expect((insertManySig.params[1]!.type as { elem: { kind: string } }).elem.kind).toBe("f64");
+    expect(recordSig.params[0]!.type.kind).toBe("f64");
+    expect(headGlobal.type.kind).toBe("f64");
+  } finally {
+    loaded.dispose();
+    await ws.dispose();
+  }
+});
+
+test("unitStore is not poisoned when validateBeforePersist rejects an invalid module", async () => {
+  const ws = await FrontFactsWorkspace.create({
+    "main.ts": [
+      "export function add(a: number, b: number): number {",
+      "  return a + b;",
+      "}",
+      "console.log(add(1, 2));",
+      "",
+    ].join("\n"),
+  });
+  const loaded = loadProgram(join(ws.dir, "main.ts"));
+  try {
+    expect(checkPreflight(loaded)).toEqual([]);
+    let wroteProgram = 0;
+    let wroteFile = 0;
+    let wroteFrontFacts = 0;
+    const store: UnitStore = {
+      readProgram: () => null,
+      writeProgram: () => {
+        wroteProgram++;
+      },
+      readFile: () => null,
+      writeFile: () => {
+        wroteFile++;
+        return "0".repeat(64);
+      },
+      readFrontFacts: () => null,
+      writeFrontFacts: () => {
+        wroteFrontFacts++;
+      },
+      eager: true,
+    };
+    const rejected = lowerToIr(loaded.program, loaded.entry, loaded.moduleOrder, {
+      unitStore: store,
+      validateBeforePersist: () => false,
+    });
+    expect(rejected.module).not.toBeNull();
+    expect(wroteProgram).toBe(0);
+    expect(wroteFile).toBe(0);
+    expect(wroteFrontFacts).toBe(0);
+
+    const accepted = lowerToIr(loaded.program, loaded.entry, loaded.moduleOrder, {
+      unitStore: store,
+      validateBeforePersist: () => true,
+    });
+    expect(accepted.module).not.toBeNull();
+    expect(wroteProgram).toBe(1);
+    expect(wroteFrontFacts).toBe(1);
+  } finally {
+    loaded.dispose();
     await ws.dispose();
   }
 });

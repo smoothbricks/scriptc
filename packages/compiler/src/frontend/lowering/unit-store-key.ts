@@ -30,6 +30,7 @@ type UnkeyedOption =
   // Services, and the store itself.
   | "frontendServices"
   | "unitStore"
+  | "validateBeforePersist"
   // The program digest holds them through UnitReuseHooks.nodeIslandsKey,
   // with the island globals a round has allocated.
   | "nodeIslands"

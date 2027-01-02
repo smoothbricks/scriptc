@@ -1628,6 +1628,7 @@ function loadFrontend(
         decoratorMetadataFiles: l.typeWorld?.decoratorMetadataFiles,
         externalTypes: l.externalTypes,
         externalTypeSpecifiersByFile: l.externalTypeSpecifiersByFile,
+        ...(valid !== undefined ? { validateBeforePersist: valid } : {}),
         ...(l.writtenSources !== undefined ? { writtenSources: l.writtenSources } : {}),
       });
       const lowerLoad = (l: typeof finalLoad): LowerResult => {
