@@ -1223,8 +1223,10 @@ bool scr_map_delete_str(ScrMap *m, const ScrStr *key) {
 }
 
 /* REF keys: identity hashing over the pointer bits (see the header's
- * SCR_MAP_KEY_REF note). Probes never retain; storage does. */
-static size_t scr_map_find_ref(const ScrMap *m, const void *key) {
+ * SCR_MAP_KEY_REF note). Probes never retain; storage does. Keep the
+ * generic/wide-bucket fallback out of line so the common compact REF lookup
+ * runs without a stack frame and tail-calls val_retain. */
+static __attribute__((noinline)) size_t scr_map_find_ref_slow(const ScrMap *m, const void *key) {
   if (m->nlive == 0) return SCR_MAP_EMPTY;
   uint64_t k = scr_map_slot_from_ptr((void *)key);
   if (m->key_kind == SCR_MAP_KEY_REF) {
@@ -1233,8 +1235,57 @@ static size_t scr_map_find_ref(const ScrMap *m, const void *key) {
   return scr_map_find(m, scr_map_hash_key(m, k), k);
 }
 
+static inline __attribute__((always_inline)) const ScrMapEntry *scr_map_find_ref_entry_fast(
+    const ScrMap *m, const void *key) {
+  if (m->nlive == 0) return NULL;
+  uint64_t k = scr_map_slot_from_ptr((void *)key);
+  uint64_t hash = scr_key_word_hash(k);
+  hash = hash ? hash : 1;
+  uint64_t bits = scr_map_filter_bits(hash);
+  if ((m->filter & bits) != bits) return NULL;
+  const ScrMapEntry *entries = m->entries;
+  size_t nbuckets = m->nbuckets;
+  if (nbuckets == 0) {
+    size_t n = m->nentries;
+    for (size_t e = 0; e < n; e++) {
+      if (entries[e].hash == hash && entries[e].key == k) return &entries[e];
+    }
+    return NULL;
+  }
+  const uint32_t *buckets = m->buckets;
+  uint32_t tag = (uint32_t)(hash >> 32 & UINT32_C(0xff000000));
+  size_t mask = nbuckets - 1;
+  for (size_t i = hash & mask;; i = (i + 1) & mask) {
+#ifdef SCR_MAP_WORK_AUDIT
+    scr_map_audit_probe_steps++;
+#endif
+    uint32_t bucket = buckets[i];
+    if (!bucket) return NULL;
+    if ((bucket & ~SCR_MAP_INDEX_MASK) != tag) continue;
+    const ScrMapEntry *e = &entries[(bucket & SCR_MAP_INDEX_MASK) - 1];
+    if (e->hash == hash && e->key == k) return e;
+  }
+}
+
+static size_t scr_map_find_ref(const ScrMap *m, const void *key) {
+  if (__builtin_expect(
+          m->key_kind == SCR_MAP_KEY_REF && !scr_map_cref(m) && scr_map_compact_buckets(m->nbuckets), 1)) {
+    const ScrMapEntry *e = scr_map_find_ref_entry_fast(m, key);
+    return e ? (size_t)(e - m->entries) : SCR_MAP_EMPTY;
+  }
+  return scr_map_find_ref_slow(m, key);
+}
+
+static __attribute__((noinline)) bool scr_map_has_ref_slow(const ScrMap *m, const void *key) {
+  return scr_map_find_ref_slow(m, key) != SCR_MAP_EMPTY;
+}
+
 bool scr_map_has_ref(const ScrMap *m, const void *key) {
-  return scr_map_find_ref(m, key) != SCR_MAP_EMPTY;
+  if (__builtin_expect(
+          m->key_kind == SCR_MAP_KEY_REF && !scr_map_cref(m) && scr_map_compact_buckets(m->nbuckets), 1)) {
+    return scr_map_find_ref_entry_fast(m, key) != NULL;
+  }
+  return scr_map_has_ref_slow(m, key);
 }
 
 bool scr_map_delete_ref(ScrMap *m, const void *key) {
@@ -1692,24 +1743,55 @@ void *scr_map_get_str_ref(const ScrMap *m, const ScrStr *key) {
   return scr_map_val_retain(m, scr_map_val_at(m, e)); /* +1 */
 }
 
-bool scr_map_get_ref_f64(const ScrMap *m, const void *key, double *out) {
-  size_t e = scr_map_find_ref(m, key);
+static __attribute__((noinline)) bool scr_map_get_ref_f64_slow(const ScrMap *m, const void *key,
+                                                             double *out) {
+  size_t e = scr_map_find_ref_slow(m, key);
   if (e == SCR_MAP_EMPTY) return false;
   *out = scr_map_slot_to_f64(scr_map_at(m, e)->val);
   return true;
 }
 
-bool scr_map_get_ref_bool(const ScrMap *m, const void *key, bool *out) {
-  size_t e = scr_map_find_ref(m, key);
+bool scr_map_get_ref_f64(const ScrMap *m, const void *key, double *out) {
+  if (__builtin_expect(m->key_kind == SCR_MAP_KEY_REF && scr_map_compact_buckets(m->nbuckets), 1)) {
+    const ScrMapEntry *e = scr_map_find_ref_entry_fast(m, key);
+    if (!e) return false;
+    *out = scr_map_slot_to_f64(e->val);
+    return true;
+  }
+  return scr_map_get_ref_f64_slow(m, key, out);
+}
+
+static __attribute__((noinline)) bool scr_map_get_ref_bool_slow(const ScrMap *m, const void *key,
+                                                              bool *out) {
+  size_t e = scr_map_find_ref_slow(m, key);
   if (e == SCR_MAP_EMPTY) return false;
   *out = scr_map_at(m, e)->val != 0;
   return true;
 }
 
-void *scr_map_get_ref_ref(const ScrMap *m, const void *key) {
-  size_t e = scr_map_find_ref(m, key);
+bool scr_map_get_ref_bool(const ScrMap *m, const void *key, bool *out) {
+  if (__builtin_expect(m->key_kind == SCR_MAP_KEY_REF && scr_map_compact_buckets(m->nbuckets), 1)) {
+    const ScrMapEntry *e = scr_map_find_ref_entry_fast(m, key);
+    if (!e) return false;
+    *out = e->val != 0;
+    return true;
+  }
+  return scr_map_get_ref_bool_slow(m, key, out);
+}
+
+static __attribute__((noinline)) void *scr_map_get_ref_ref_slow(const ScrMap *m, const void *key) {
+  size_t e = scr_map_find_ref_slow(m, key);
   if (e == SCR_MAP_EMPTY) return NULL;
   return m->ops->val_retain(scr_map_slot_to_ptr(scr_map_at(m, e)->val));
+}
+
+void *scr_map_get_ref_ref(const ScrMap *m, const void *key) {
+  if (__builtin_expect(m->key_kind == SCR_MAP_KEY_REF && scr_map_compact_buckets(m->nbuckets), 1)) {
+    const ScrMapEntry *e = scr_map_find_ref_entry_fast(m, key);
+    if (!e) return NULL;
+    return m->ops->val_retain(scr_map_slot_to_ptr(e->val));
+  }
+  return scr_map_get_ref_ref_slow(m, key);
 }
 
 /* Boolean keys use unboxed 0/1 slots and the same probe path. */
