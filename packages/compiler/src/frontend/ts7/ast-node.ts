@@ -9,6 +9,7 @@ import {
 import { astLineOfPosition, astLineStarts, astSkipTrivia } from "./ast-text.js";
 import {
   AstWireFile,
+  PREORDER_ATTACHED_JSDOC,
   PREORDER_LIST,
   parseAstNodeHandle,
   type AstFileReference,
@@ -1086,7 +1087,10 @@ export class AstNode {
     visitList?: (nodes: AstNodeList) => T,
   ): T | undefined {
     const wire = this.file.wire;
-    const swapped = wire.swappedJsDocTagChildren(this.index);
+    const swapped =
+      this.kind === AstKind.JSDocParameterTag || this.kind === AstKind.JSDocPropertyTag
+        ? wire.swappedJsDocTagChildren(this.index)
+        : null;
     const tree = wire.preorder();
     if (tree === null || swapped !== null) return this.forEachLinkedChild(visitNode, visitList);
     // In the checked preorder tree, the first child follows its parent and
@@ -1099,7 +1103,7 @@ export class AstNode {
       if (kind === PREORDER_LIST) {
         const result = this.visitChildList(index, visitNode, visitList);
         if (result) return result;
-      } else if (kind !== AstKind.JSDoc) {
+      } else if (kind !== PREORDER_ATTACHED_JSDOC && kind !== AstKind.JSDoc) {
         const result = visitNode(this.file.node(index));
         if (result) return result;
       }

@@ -26,7 +26,7 @@ function walkArgumentsScope(roots: readonly ts.Node[], read: (node: ts.Node) => 
   // the list linear on wide literals, where shift() would be quadratic.
   for (let next = 0; next < pending.length; next++) {
     let stopped = false;
-    ts.walkPreorder(pending[next]!, (node) => {
+    ts.walkPreorderNodes(pending[next]!, (node) => {
       if (read(node)) {
         stopped = true;
         return "stop";

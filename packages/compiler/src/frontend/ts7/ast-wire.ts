@@ -42,8 +42,14 @@ export interface AstPreorder {
   readonly ends: Uint32Array;
   readonly presentKinds: Uint32Array;
   readonly hasSwappedJsDocTags: boolean;
+  /** Flat `[tagIndex, enclosingAttachedJsDocIndex]` pairs for swapped JSDoc
+   * parameter/property tags (`enclosingAttachedJsDocIndex === 0` when not
+   * inside an attached JSDoc tree), or null when none exist. */
+  readonly swappedJsDocTags: Uint32Array | null;
 }
 
+/** The kind AstPreorder records for an attached JSDoc subtree (non-list parent). */
+export const PREORDER_ATTACHED_JSDOC = 0xfffe;
 /** The kind AstPreorder records for a list (KIND_NODE_LIST on the wire). */
 export const PREORDER_LIST = 0xffff;
 
@@ -95,8 +101,7 @@ function u64ToDecimal(lo: number, hi: number): string {
 
 export function parseAstNodeHandle(handle: string): AstNodeHandle {
   const first = handle.indexOf(".");
-  if (first < 0 || first === handle.length - 1)
-    throw new AstDecodeError("invalid node handle");
+  if (first < 0 || first === handle.length - 1) throw new AstDecodeError("invalid node handle");
   const index = handleNumber(handle.slice(0, first));
   if (index === 0) throw new AstDecodeError("node handle refers to the nil sentinel");
   // TypeScript 7.1.2 (protocol 10) request handle: "index.#sourceFileId"
@@ -106,14 +111,12 @@ export function parseAstNodeHandle(handle: string): AstNodeHandle {
     return { index, kind: -1, path: "", sourceFileId: sfId };
   }
   const second = handle.indexOf(".", first + 1);
-  if (second < 0 || second === handle.length - 1)
-    throw new AstDecodeError("invalid node handle");
+  if (second < 0 || second === handle.length - 1) throw new AstDecodeError("invalid node handle");
   const kind = handleNumber(handle.slice(first + 1, second));
   // TypeScript 7.1.2 (protocol 10) response handle: "index.kind.#sourceFileId.path"
   if (handle.charCodeAt(second + 1) === 35 /* '#' */) {
     const third = handle.indexOf(".", second + 2);
-    if (third < 0 || third === handle.length - 1)
-      throw new AstDecodeError("invalid node handle");
+    if (third < 0 || third === handle.length - 1) throw new AstDecodeError("invalid node handle");
     return {
       index,
       kind,
@@ -307,7 +310,12 @@ export class AstWireFile {
     this.nodeCount = (bytes.length - this.nodes) / NODE_LEN;
     this.stringCount = (this.strings - stringOffsets) / 8;
     const words = astWords(bytes, this.nodes, this.nodeCount * NODE_WORDS);
-    this.words = protocol === PROTOCOL_VERSION_7_0 ? wordsAs712From70(words, this.nodeCount) : protocol === PROTOCOL_VERSION_7_1_BETA ? wordsAs712From71Beta(words, this.nodeCount) : words;
+    this.words =
+      protocol === PROTOCOL_VERSION_7_0
+        ? wordsAs712From70(words, this.nodeCount)
+        : protocol === PROTOCOL_VERSION_7_1_BETA
+          ? wordsAs712From71Beta(words, this.nodeCount)
+          : words;
     this.stringWords = astWords(bytes, stringOffsets, this.stringCount * 2);
     this.stringCache = new Array<string | undefined>(this.stringCount).fill(undefined);
     if (this.nodeCount < 2) throw new AstDecodeError("missing root");
@@ -321,7 +329,10 @@ export class AstWireFile {
     this.parseOptionsKey = String(astU32(bytes, HEADER_OFFSET_PARSE_OPTIONS));
     this.sourceFileId =
       protocol === PROTOCOL_VERSION
-        ? u64ToDecimal(astU32(bytes, HEADER_OFFSET_SOURCE_FILE_ID), astU32(bytes, HEADER_OFFSET_SOURCE_FILE_ID + 4))
+        ? u64ToDecimal(
+            astU32(bytes, HEADER_OFFSET_SOURCE_FILE_ID),
+            astU32(bytes, HEADER_OFFSET_SOURCE_FILE_ID + 4),
+          )
         : "";
     // Each string has a start/end pair; identifiers can reuse slices of
     // source text, so pairs overlap and are not globally monotone. Handles
@@ -542,14 +553,22 @@ export class AstWireFile {
     const open: number[] = [1];
     const children: number[] = [0];
     const rootKind = words[NODE_WORDS + WORD_KIND]!;
-    if (rootKind >= PREORDER_LIST) return null;
+    if (rootKind >= PREORDER_ATTACHED_JSDOC) return null;
     kinds[1] = rootKind;
     if (rootKind < PREORDER_KIND_WORDS * 32) {
       presentKinds[rootKind >>> 5]! |= 1 << (rootKind & 31);
     }
-    let hasSwappedJsDocTags =
+    let hasSwappedJsDocTags = false;
+    let swappedTags: number[] | null = null;
+    if (
       (rootKind === AstKind.JSDocParameterTag || rootKind === AstKind.JSDocPropertyTag) &&
-      this.swappedJsDocTagChildren(1) !== null;
+      this.swappedJsDocTagChildren(1) !== null
+    ) {
+      hasSwappedJsDocTags = true;
+      swappedTags = [1, 0];
+    }
+    // Index of the outermost open attached-JSDoc subtree, or 0 outside one.
+    let attachedJsDocRoot = 0;
     for (let index = 2; index <= count; index++) {
       const word = index * NODE_WORDS;
       const parent = index < count ? words[word + WORD_PARENT]! : 0;
@@ -558,6 +577,7 @@ export class AstWireFile {
         const closed = open.pop()!;
         const closedChildren = children.pop()!;
         ends[closed] = index;
+        if (closed === attachedJsDocRoot) attachedJsDocRoot = 0;
         const closedWord = closed * NODE_WORDS;
         if (kinds[closed] === PREORDER_LIST && closedChildren !== words[closedWord + WORD_DATA]!)
           return null;
@@ -575,24 +595,33 @@ export class AstWireFile {
         if (kinds[parent] === PREORDER_LIST) return null;
         kinds[index] = PREORDER_LIST;
       } else {
-        if (kind >= PREORDER_LIST) return null;
-        kinds[index] = kind;
+        if (kind >= PREORDER_ATTACHED_JSDOC) return null;
+        const isAttachedJsDoc = kind === AstKind.JSDoc && kinds[parent] !== PREORDER_LIST;
+        kinds[index] = isAttachedJsDoc ? PREORDER_ATTACHED_JSDOC : kind;
+        if (isAttachedJsDoc && attachedJsDocRoot === 0) attachedJsDocRoot = index;
         if (kind < PREORDER_KIND_WORDS * 32) {
           presentKinds[kind >>> 5]! |= 1 << (kind & 31);
         }
         if (
-          !hasSwappedJsDocTags &&
           (kind === AstKind.JSDocParameterTag || kind === AstKind.JSDocPropertyTag) &&
           this.swappedJsDocTagChildren(index) !== null
         ) {
           hasSwappedJsDocTags = true;
+          if (swappedTags === null) swappedTags = [index, attachedJsDocRoot];
+          else swappedTags.push(index, attachedJsDocRoot);
         }
       }
       children[children.length - 1] = children[children.length - 1]! + 1;
       open.push(index);
       children.push(0);
     }
-    return { kinds, ends, presentKinds, hasSwappedJsDocTags };
+    return {
+      kinds,
+      ends,
+      presentKinds,
+      hasSwappedJsDocTags,
+      swappedJsDocTags: swappedTags === null ? null : new Uint32Array(swappedTags),
+    };
   }
 
   /** The semantic walk flattens lists and omits attached JSDoc trees.

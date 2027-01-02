@@ -5804,6 +5804,8 @@ function webcryptoAliasNameOf(lowerer: Lowerer, expr: ts.Expression): string | n
   return null;
 }
 
+const KINDS_AWAIT: ReadonlySet<ts.SyntaxKind> = new Set([ts.SyntaxKind.AwaitExpression]);
+
 /** Whether an expression contains an await. An alias declaration emits no
  * code, so an awaited initializer (a literal import's microtask hop) would
  * be dropped; such declarations keep their ordinary lane. */
@@ -5811,13 +5813,14 @@ function containsAwait(node: ts.Node): boolean {
   let found = false;
   // Iterative walking keeps absurd nesting (the binderBinaryExpressionStress
   // program) from overflowing the stack before the lowering's nesting fence.
-  ts.walkPreorderNodes(node, (child) => {
-    if (ts.isAwaitExpression(child)) {
+  ts.walkPreorderNodes(
+    node,
+    () => {
       found = true;
       return "stop";
-    }
-    return undefined;
-  });
+    },
+    KINDS_AWAIT,
+  );
   return found;
 }
 

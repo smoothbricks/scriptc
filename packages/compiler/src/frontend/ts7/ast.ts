@@ -49,7 +49,12 @@ import {
 import type { Ts7DiagnosticData as Diagnostic } from "./session-schema.generated.js";
 import { ModifierFlags, SyntaxKind } from "./enums.js";
 import { AstKind, KIND_NODE_LIST } from "./ast-schema.generated.js";
-import { PREORDER_KIND_WORDS, PREORDER_LIST } from "./ast-wire.js";
+import {
+  PREORDER_ATTACHED_JSDOC,
+  PREORDER_KIND_WORDS,
+  PREORDER_LIST,
+  type AstPreorder,
+} from "./ast-wire.js";
 import { tokenStartOfNode } from "./node-functions.js";
 
 /* ---- everything 7 kept under the same name ---- */
@@ -125,34 +130,57 @@ let gOpenStack = new Int32Array(2048);
 let gOpenTop = 0;
 // Bounded Map + 1-slot MRU instead of WeakMap so walkPreorder never registers
 // WeakMap dispose observers on ReadonlySet<SyntaxKind> instances.
-const KIND_MASK_CACHE_MAX = 256;
-const kindMaskCache = new Map<ReadonlySet<SyntaxKind>, Uint32Array | null>();
-let lastKindSet: ReadonlySet<SyntaxKind> | undefined;
-let lastKindMask: Uint32Array | null = null;
+interface KindMaskEntry {
+  readonly mask: Uint32Array | null;
+  readonly singleKind: number;
+}
 
-function kindMaskOf(kinds: ReadonlySet<SyntaxKind>): Uint32Array | null {
-  if (kinds === lastKindSet) return lastKindMask;
+const KIND_MASK_CACHE_MAX = 256;
+const kindMaskCache = new Map<ReadonlySet<SyntaxKind>, KindMaskEntry>();
+let lastKindSet: ReadonlySet<SyntaxKind> | undefined;
+let lastKindEntry: KindMaskEntry | undefined;
+
+function kindMaskOf(kinds: ReadonlySet<SyntaxKind>): KindMaskEntry {
+  if (kinds === lastKindSet && lastKindEntry !== undefined) return lastKindEntry;
   const cached = kindMaskCache.get(kinds);
   if (cached !== undefined) {
     lastKindSet = kinds;
-    lastKindMask = cached;
+    lastKindEntry = cached;
     return cached;
   }
   const maxKind = PREORDER_KIND_WORDS * 32;
   const mask = new Uint32Array(PREORDER_KIND_WORDS);
-  let result: Uint32Array | null = mask;
+  let resultMask: Uint32Array | null = mask;
+  let singleKind = -1;
+  let count = 0;
   for (const k of kinds) {
     if (k < 0 || k >= maxKind) {
-      result = null;
+      resultMask = null;
+      singleKind = -1;
       break;
     }
     mask[k >>> 5]! |= 1 << (k & 31);
+    count++;
+    singleKind = count === 1 ? k : -1;
   }
+  const entry: KindMaskEntry = { mask: resultMask, singleKind };
   if (kindMaskCache.size >= KIND_MASK_CACHE_MAX) kindMaskCache.clear();
-  kindMaskCache.set(kinds, result);
+  kindMaskCache.set(kinds, entry);
   lastKindSet = kinds;
-  lastKindMask = result;
-  return result;
+  lastKindEntry = entry;
+  return entry;
+}
+
+function hasVisibleSwappedJsDocTag(tree: AstPreorder, start: number, stop: number): boolean {
+  const tags = tree.swappedJsDocTags;
+  if (tags === null) return false;
+  for (let i = 0; i < tags.length; i += 2) {
+    const tagIdx = tags[i]!;
+    if (tagIdx < start || tagIdx >= stop) continue;
+    const attachedRoot = tags[i + 1]!;
+    if (attachedRoot === 0 || start >= attachedRoot) return true;
+  }
+  return false;
 }
 
 export function walkPreorder(
@@ -170,20 +198,16 @@ export function walkPreorder(
   const ends = tree.ends;
   const start = root.index;
   const stop = ends[start]!;
-  if (tree.hasSwappedJsDocTags) {
-    for (let i = start; i < stop; i++) {
-      const k = nodeKinds[i]!;
-      if (
-        (k === AstKind.JSDocParameterTag || k === AstKind.JSDocPropertyTag) &&
-        file.wire.swappedJsDocTagChildren(i) !== null
-      ) {
-        walkLinkedPreorder(root, cb, kinds);
-        return;
-      }
-    }
+  if (tree.hasSwappedJsDocTags && hasVisibleSwappedJsDocTag(tree, start, stop)) {
+    walkLinkedPreorder(root, cb, kinds);
+    return;
   }
-  const mask = kinds === undefined ? null : kindMaskOf(kinds);
-  if (mask !== null && start === 1) {
+  const entry = kinds === undefined ? undefined : kindMaskOf(kinds);
+  const mask = entry === undefined ? null : entry.mask;
+  const singleKind = entry === undefined ? -1 : entry.singleKind;
+  if (singleKind >= 0) {
+    if ((tree.presentKinds[singleKind >>> 5]! & (1 << (singleKind & 31))) === 0) return;
+  } else if (mask !== null) {
     const present = tree.presentKinds;
     let any = 0;
     for (let w = 0; w < PREORDER_KIND_WORDS; w++) any |= present[w]! & mask[w]!;
@@ -199,36 +223,40 @@ export function walkPreorder(
   let index = start;
   try {
     while (index < stop) {
-      const kind = nodeKinds[index]!;
-      if (kind === PREORDER_LIST) {
+      const rawKind = nodeKinds[index]!;
+      if (rawKind === PREORDER_LIST) {
         index++;
         continue;
       }
-      if (
-        kind === AstKind.JSDoc &&
-        index !== start &&
-        nodeKinds[file.wire.parent(index)] !== PREORDER_LIST
-      ) {
+      if (rawKind === PREORDER_ATTACHED_JSDOC && index !== start) {
         index = ends[index]!;
         continue;
       }
+      const kind = rawKind === PREORDER_ATTACHED_JSDOC ? AstKind.JSDoc : rawKind;
       while (openTop > openBase && stack[openTop - 1]! <= index) openTop--;
       const matches =
         kinds === undefined
           ? true
-          : mask !== null
-            ? kind < PREORDER_KIND_WORDS * 32 && (mask[kind >>> 5]! & (1 << (kind & 31))) !== 0
-            : kinds.has(kind);
+          : singleKind >= 0
+            ? kind === singleKind
+            : mask !== null
+              ? kind < PREORDER_KIND_WORDS * 32 && (mask[kind >>> 5]! & (1 << (kind & 31))) !== 0
+              : kinds.has(kind);
       if (matches) {
         gOpenTop = openTop;
         const verdict = cb(file.node(index), openTop - openBase);
-        if (verdict === "stop") return;
-        // Reload in case cb re-entered walkPreorder and grew gOpenStack.
-        stack = gOpenStack;
-        stackLen = stack.length;
-        if (verdict === "skip") {
-          index = ends[index]!;
-          continue;
+        if (verdict !== undefined) {
+          if (verdict === "stop") return;
+          // Reload in case cb re-entered walkPreorder and grew gOpenStack.
+          stack = gOpenStack;
+          stackLen = stack.length;
+          if (verdict === "skip") {
+            index = ends[index]!;
+            continue;
+          }
+        } else {
+          stack = gOpenStack;
+          stackLen = stack.length;
         }
       }
       if (openTop >= stackLen) {
@@ -264,55 +292,139 @@ export function walkPreorderNodes(
   const ends = tree.ends;
   const start = root.index;
   const stop = ends[start]!;
-  if (tree.hasSwappedJsDocTags) {
-    for (let i = start; i < stop; i++) {
-      const k = nodeKinds[i]!;
-      if (
-        (k === AstKind.JSDocParameterTag || k === AstKind.JSDocPropertyTag) &&
-        file.wire.swappedJsDocTagChildren(i) !== null
-      ) {
-        walkLinkedPreorderNodes(root, cb, kinds);
-        return;
+  if (tree.hasSwappedJsDocTags && hasVisibleSwappedJsDocTag(tree, start, stop)) {
+    walkLinkedPreorderNodes(root, cb, kinds);
+    return;
+  }
+  if (kinds === undefined) {
+    // Visit root first (even if root itself is an attached JSDoc node).
+    const rootVerdict = cb(root);
+    if (rootVerdict !== undefined) {
+      if (rootVerdict === "stop" || rootVerdict === "skip") return;
+    }
+    let index = start + 1;
+    while (index < stop) {
+      const kind = nodeKinds[index]!;
+      if (kind < PREORDER_ATTACHED_JSDOC) {
+        const verdict = cb(file.node(index));
+        if (verdict !== undefined) {
+          if (verdict === "stop") return;
+          if (verdict === "skip") {
+            index = ends[index]!;
+            continue;
+          }
+        }
+        index++;
+      } else if (kind === PREORDER_ATTACHED_JSDOC) {
+        index = ends[index]!;
+      } else {
+        index++;
       }
     }
+    return;
   }
-  const mask = kinds === undefined ? null : kindMaskOf(kinds);
-  if (mask !== null && start === 1) {
+  const entry = kindMaskOf(kinds);
+  const singleKind = entry.singleKind;
+  if (singleKind >= 0) {
+    if ((tree.presentKinds[singleKind >>> 5]! & (1 << (singleKind & 31))) === 0) return;
+    const rawRootKind = nodeKinds[start]!;
+    const rootKind = rawRootKind === PREORDER_ATTACHED_JSDOC ? AstKind.JSDoc : rawRootKind;
+    if (rootKind === singleKind) {
+      const rootVerdict = cb(root);
+      if (rootVerdict !== undefined) {
+        if (rootVerdict === "stop" || rootVerdict === "skip") return;
+      }
+    }
+    let index = start + 1;
+    while (index < stop) {
+      const kind = nodeKinds[index]!;
+      if (kind === singleKind) {
+        const verdict = cb(file.node(index));
+        if (verdict !== undefined) {
+          if (verdict === "stop") return;
+          if (verdict === "skip") {
+            index = ends[index]!;
+            continue;
+          }
+        }
+        index++;
+      } else if (kind === PREORDER_ATTACHED_JSDOC) {
+        index = ends[index]!;
+      } else {
+        index++;
+      }
+    }
+    return;
+  }
+  const mask = entry.mask;
+  if (mask !== null) {
     const present = tree.presentKinds;
     let any = 0;
     for (let w = 0; w < PREORDER_KIND_WORDS; w++) any |= present[w]! & mask[w]!;
     if (any === 0) return;
-  }
-  let index = start;
-  while (index < stop) {
-    const kind = nodeKinds[index]!;
-    if (kind === PREORDER_LIST) {
-      index++;
-      continue;
-    }
+    const rawRootKind = nodeKinds[start]!;
+    const rootKind = rawRootKind === PREORDER_ATTACHED_JSDOC ? AstKind.JSDoc : rawRootKind;
     if (
-      kind === AstKind.JSDoc &&
-      index !== start &&
-      nodeKinds[file.wire.parent(index)] !== PREORDER_LIST
+      rootKind < PREORDER_KIND_WORDS * 32 &&
+      (mask[rootKind >>> 5]! & (1 << (rootKind & 31))) !== 0
     ) {
-      index = ends[index]!;
-      continue;
-    }
-    const matches =
-      kinds === undefined
-        ? true
-        : mask !== null
-          ? kind < PREORDER_KIND_WORDS * 32 && (mask[kind >>> 5]! & (1 << (kind & 31))) !== 0
-          : kinds.has(kind);
-    if (matches) {
-      const verdict = cb(file.node(index));
-      if (verdict === "stop") return;
-      if (verdict === "skip") {
-        index = ends[index]!;
-        continue;
+      const rootVerdict = cb(root);
+      if (rootVerdict !== undefined) {
+        if (rootVerdict === "stop" || rootVerdict === "skip") return;
       }
     }
-    index++;
+    let index = start + 1;
+    while (index < stop) {
+      const kind = nodeKinds[index]!;
+      if (kind < PREORDER_ATTACHED_JSDOC) {
+        if ((mask[kind >>> 5]! & (1 << (kind & 31))) !== 0) {
+          const verdict = cb(file.node(index));
+          if (verdict !== undefined) {
+            if (verdict === "stop") return;
+            if (verdict === "skip") {
+              index = ends[index]!;
+              continue;
+            }
+          }
+        }
+        index++;
+      } else if (kind === PREORDER_ATTACHED_JSDOC) {
+        index = ends[index]!;
+      } else {
+        index++;
+      }
+    }
+    return;
+  }
+  // Fallback for kinds outside [0, PREORDER_KIND_WORDS * 32).
+  const rawRootKind = nodeKinds[start]!;
+  const rootKind = rawRootKind === PREORDER_ATTACHED_JSDOC ? AstKind.JSDoc : rawRootKind;
+  if (kinds.has(rootKind)) {
+    const rootVerdict = cb(root);
+    if (rootVerdict !== undefined) {
+      if (rootVerdict === "stop" || rootVerdict === "skip") return;
+    }
+  }
+  let index = start + 1;
+  while (index < stop) {
+    const kind = nodeKinds[index]!;
+    if (kind < PREORDER_ATTACHED_JSDOC) {
+      if (kinds.has(kind)) {
+        const verdict = cb(file.node(index));
+        if (verdict !== undefined) {
+          if (verdict === "stop") return;
+          if (verdict === "skip") {
+            index = ends[index]!;
+            continue;
+          }
+        }
+      }
+      index++;
+    } else if (kind === PREORDER_ATTACHED_JSDOC) {
+      index = ends[index]!;
+    } else {
+      index++;
+    }
   }
 }
 
