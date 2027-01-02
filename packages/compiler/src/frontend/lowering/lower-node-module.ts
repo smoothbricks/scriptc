@@ -309,7 +309,32 @@ function nodeModuleType(lowerer: Lowerer, node: ts.Expression): boolean {
   return nodeModuleTypeOf(lowerer, type);
 }
 
+const NODE_MODULE_POSSIBLE_FLAGS =
+  ts.TypeFlags.Object |
+  ts.TypeFlags.Intersection |
+  ts.TypeFlags.TypeParameter |
+  ts.TypeFlags.IndexedAccess |
+  ts.TypeFlags.Conditional |
+  ts.TypeFlags.Substitution;
+
+const nodeModuleTypeCache = new WeakMap<Lowerer, Map<ts.Type, boolean>>();
+
 function nodeModuleTypeOf(lowerer: Lowerer, type: ts.Type): boolean {
+  if ((type.flags & NODE_MODULE_POSSIBLE_FLAGS) === 0) return false;
+  let cache = nodeModuleTypeCache.get(lowerer);
+  if (cache === undefined) {
+    cache = new Map<ts.Type, boolean>();
+    nodeModuleTypeCache.set(lowerer, cache);
+  }
+  const cached = cache.get(type);
+  if (cached !== undefined) return cached;
+  const result = computeNodeModuleTypeOf(lowerer, type);
+  cache.set(type, result);
+  return result;
+}
+
+function computeNodeModuleTypeOf(lowerer: Lowerer, type: ts.Type): boolean {
+  if (type.isTupleType()) return false;
   const symbol = type.getSymbol();
   if (
     symbol &&
@@ -317,6 +342,27 @@ function nodeModuleTypeOf(lowerer: Lowerer, type: ts.Type): boolean {
     symbol.declarations.some((decl) => lowerer.isStdlibFile(ts.getSourceFileOfNode(decl)))
   ) {
     return true;
+  }
+  // A plain non-stdlib class/interface/type-literal with no heritage clauses
+  // can never be Node's stdlib Module or inherit its `filename` property.
+  if (
+    (type.flags & ts.TypeFlags.Object) !== 0 &&
+    symbol !== undefined &&
+    symbol.declarations.length === 1
+  ) {
+    const decl = symbol.declarations[0]!;
+    if (!lowerer.isStdlibFile(ts.getSourceFileOfNode(decl))) {
+      if (
+        ts.isTypeLiteralNode(decl) ||
+        ts.isObjectLiteralExpression(decl) ||
+        ((ts.isInterfaceDeclaration(decl) ||
+          ts.isClassDeclaration(decl) ||
+          ts.isClassExpression(decl)) &&
+          decl.heritageClauses === undefined)
+      ) {
+        return false;
+      }
+    }
   }
   const property = lowerer.checker.getPropertyOfType(type, "filename");
   const declaredByModule =

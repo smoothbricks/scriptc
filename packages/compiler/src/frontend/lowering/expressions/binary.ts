@@ -4297,9 +4297,30 @@ function lowerLogicalPair(lowerer: Lowerer, expr: ts.BinaryExpression, left: IrE
   // used to have no representation at all (SC1042), and a pair whose result
   // union the left could not enter through any arm trapped on the left value
   // (`1 && (c ? "a" : { … })`).
-  const leftTsType = lowerer.typeOf(expr.left);
-  const leftTruthy = truthyValuesOnly(leftTsType);
-  const leftFalsy = falsyValuesOnly(leftTsType);
+  // Comparison/relational binary expressions always have non-literal `boolean`
+  // type in TypeScript (neither truthy-only nor falsy-only), so skip querying
+  // `lowerer.typeOf(expr.left)` for them.
+  let leftIsBooleanComparison = false;
+  if (ts.isBinaryExpression(expr.left)) {
+    const lop = expr.left.operatorToken.kind;
+    if (
+      lop === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+      lop === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+      lop === ts.SyntaxKind.EqualsEqualsToken ||
+      lop === ts.SyntaxKind.ExclamationEqualsToken ||
+      lop === ts.SyntaxKind.LessThanToken ||
+      lop === ts.SyntaxKind.LessThanEqualsToken ||
+      lop === ts.SyntaxKind.GreaterThanToken ||
+      lop === ts.SyntaxKind.GreaterThanEqualsToken ||
+      lop === ts.SyntaxKind.InKeyword ||
+      lop === ts.SyntaxKind.InstanceOfKeyword
+    ) {
+      leftIsBooleanComparison = true;
+    }
+  }
+  const leftTsType = leftIsBooleanComparison ? undefined : lowerer.typeOf(expr.left);
+  const leftTruthy = leftTsType !== undefined && truthyValuesOnly(leftTsType);
+  const leftFalsy = leftTsType !== undefined && falsyValuesOnly(leftTsType);
   if (
     leftTruthy !== leftFalsy &&
     // A literal-only type can be the checker's flow narrowing of a mutable

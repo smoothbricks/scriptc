@@ -4081,6 +4081,40 @@ function isProxyRevocableSource(lowerer: Lowerer, expr: ts.Expression): boolean 
     }
     break;
   }
+  switch (e.kind) {
+    case ts.SyntaxKind.NumericLiteral:
+    case ts.SyntaxKind.BigIntLiteral:
+    case ts.SyntaxKind.StringLiteral:
+    case ts.SyntaxKind.NoSubstitutionTemplateLiteral:
+    case ts.SyntaxKind.TemplateExpression:
+    case ts.SyntaxKind.RegularExpressionLiteral:
+    case ts.SyntaxKind.TrueKeyword:
+    case ts.SyntaxKind.FalseKeyword:
+    case ts.SyntaxKind.NullKeyword:
+    case ts.SyntaxKind.PrefixUnaryExpression:
+    case ts.SyntaxKind.PostfixUnaryExpression:
+    case ts.SyntaxKind.TypeOfExpression:
+    case ts.SyntaxKind.VoidExpression:
+    case ts.SyntaxKind.DeleteExpression:
+    case ts.SyntaxKind.ArrowFunction:
+    case ts.SyntaxKind.FunctionExpression:
+    case ts.SyntaxKind.ArrayLiteralExpression:
+    case ts.SyntaxKind.ClassExpression:
+      return false;
+    case ts.SyntaxKind.BinaryExpression: {
+      const op = (e as ts.BinaryExpression).operatorToken.kind;
+      if (
+        op !== ts.SyntaxKind.AmpersandAmpersandToken &&
+        op !== ts.SyntaxKind.BarBarToken &&
+        op !== ts.SyntaxKind.QuestionQuestionToken &&
+        op !== ts.SyntaxKind.CommaToken &&
+        op !== ts.SyntaxKind.EqualsToken
+      ) {
+        return false;
+      }
+      break;
+    }
+  }
   if (isRevocablePairType(lowerer, lowerer.typeOf(e))) return true;
   if (ts.isIdentifier(e)) {
     const symbol = lowerer.checker.getSymbolAtLocation(e);

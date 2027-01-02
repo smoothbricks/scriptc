@@ -1255,27 +1255,58 @@ function fetchAdditions(lowerer: Lowerer): FetchAdditions {
     }
   };
   const files = lowerer.moduleOrder.length > 0 ? lowerer.moduleOrder : [lowerer.entry];
-  lowerer.speculativeTypeQueries(() => {
-    for (const sf of files) {
-      if (sf.isDeclarationFile || everyName) continue;
-      walkFile(
-        sf,
-        (node) => {
-          if (everyName) return false;
-          const removed = ts.isDeleteExpression(node) ? deletedAccess(node) : null;
-          if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
-            if (ts.isPropertyAccessExpression(node.left) || ts.isElementAccessExpression(node.left))
-              target(node.left);
-            else destructuredTargets(node.left, target);
-          } else if (removed !== null) {
-            target(removed);
-          } else if (ts.isCallExpression(node)) {
-            calls(node);
+  // Collect candidate write/delete/Object.* sites first and batch-prefetch
+  // their receiver types in one `getTypeAtLocations` wave so fetchAdditions
+  // never degenerates into per-node RPCs inside deferred bodies.
+  const candidateTargets: (ts.PropertyAccessExpression | ts.ElementAccessExpression)[] = [];
+  const candidateCalls: ts.CallExpression[] = [];
+  const prefetchReceivers: ts.Node[] = [];
+  const collectTarget = (
+    access: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+  ): void => {
+    candidateTargets.push(access);
+    prefetchReceivers.push(access.expression);
+  };
+  for (const sf of files) {
+    if (sf.isDeclarationFile) continue;
+    walkFile(
+      sf,
+      (node) => {
+        const removed = ts.isDeleteExpression(node) ? deletedAccess(node) : null;
+        if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
+          if (ts.isPropertyAccessExpression(node.left) || ts.isElementAccessExpression(node.left))
+            collectTarget(node.left);
+          else destructuredTargets(node.left, collectTarget);
+        } else if (removed !== null) {
+          collectTarget(removed);
+        } else if (ts.isCallExpression(node)) {
+          const callee = node.expression;
+          if (
+            ts.isPropertyAccessExpression(callee) &&
+            memberNamed(callee.name.text) &&
+            staticObjectOf(lowerer, callee.expression) !== null
+          ) {
+            const first = node.arguments.nodes[0];
+            if (first !== undefined) {
+              candidateCalls.push(node);
+              prefetchReceivers.push(first);
+            }
           }
-          return !everyName;
-        },
-        KINDS_HANDLE_WRITE,
-      );
+        }
+        return true;
+      },
+      KINDS_HANDLE_WRITE,
+    );
+  }
+  if (prefetchReceivers.length > 0) {
+    lowerer.checker.prefetchCollectionTypes(prefetchReceivers);
+  }
+  lowerer.speculativeTypeQueries(() => {
+    for (let i = 0; i < candidateTargets.length && !everyName; i++) {
+      target(candidateTargets[i]!);
+    }
+    for (let i = 0; i < candidateCalls.length && !everyName; i++) {
+      calls(candidateCalls[i]!);
     }
   });
   const frozen = { written, everyName } as FetchAdditions;

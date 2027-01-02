@@ -107,6 +107,7 @@ export interface NanCodedHost {
   declarationOf(symbol: ts.Symbol): ts.Node | undefined;
   /** The element kind of a typed-array receiver, or null. */
   bytesElemOf(receiver: ts.Expression): IrBytesElem | null;
+  prefetchTypes?(nodes: readonly ts.Node[]): void;
   /** The receiver is a `number[]` of a JavaScript source. Its reads past
    * the end answer undefined like a typed array's, so they are candidates;
    * nothing else this analysis knows about typed arrays (a fixed length, a
@@ -602,6 +603,9 @@ export class NanCodedReads {
     if (this.analyzed) return;
     this.analyzed = true;
     const candidates = new Map<ts.ElementAccessExpression, IrBytesElem>();
+    const readCandidates: { readonly node: ts.ElementAccessExpression; readonly js: boolean }[] =
+      [];
+    const prefetchNodes: ts.Node[] = [];
     for (const sf of this.files) {
       if (sf.isDeclarationFile) continue;
       const js = isJsSourceFile(sf);
@@ -620,21 +624,30 @@ export class NanCodedReads {
             return;
           }
           if (ts.isElementAccessExpression(node) && this.isReadCandidate(node)) {
-            // A record's number values may hold a genuine NaN, like f64
-            // elements. A JavaScript source contributes only its `number[]`
-            // reads: its typed-array and record reads lower through the
-            // dynamic key path, never to the plain number a candidate needs.
-            const elem = js
-              ? this.host.isJsNumberArray(node.expression)
-                ? "f64"
-                : null
-              : (this.host.bytesElemOf(node.expression) ??
-                (this.host.isNumberRecordRead(node) ? "f64" : null));
-            if (elem) candidates.set(node, elem);
+            readCandidates.push({ node, js });
+            prefetchNodes.push(node.expression);
+            if (!js) prefetchNodes.push(node);
           }
         },
         KINDS_NAN_SCAN,
       );
+    }
+    if (prefetchNodes.length > 0 && this.host.prefetchTypes !== undefined) {
+      this.host.prefetchTypes(prefetchNodes);
+    }
+    for (let i = 0; i < readCandidates.length; i++) {
+      const { node, js } = readCandidates[i]!;
+      // A record's number values may hold a genuine NaN, like f64
+      // elements. A JavaScript source contributes only its `number[]`
+      // reads: its typed-array and record reads lower through the
+      // dynamic key path, never to the plain number a candidate needs.
+      const elem = js
+        ? this.host.isJsNumberArray(node.expression)
+          ? "f64"
+          : null
+        : (this.host.bytesElemOf(node.expression) ??
+          (this.host.isNumberRecordRead(node) ? "f64" : null));
+      if (elem) candidates.set(node, elem);
     }
     this.named = true;
     // A proven-present read is a plain number; only the rest may be

@@ -9581,6 +9581,46 @@ function reconcileOverloadReturn(
   // The checker's overload is a guess for a checked-dynamic argument
   // another overload accepts: the implementation's value stands.
   if (ts.isCallExpression(expr) && dynamicOverloadChoice(lowerer, expr)) return call;
+  // Fast path: a call to a single-declaration non-overloaded function with a
+  // body, or a non-object / non-union-override call to a single-declaration
+  // method with a body on a non-`any` receiver, can never narrow via
+  // reconcileOverloadReturn — skip `getResolvedSignature(expr)` (which is
+  // unbatched on servers without `getResolvedSignatures`).
+  if (ts.isCallExpression(expr)) {
+    const callee = expr.expression;
+    if (ts.isIdentifier(callee)) {
+      let sym = lowerer.checker.getSymbolAtLocation(callee);
+      if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) {
+        try {
+          sym = lowerer.checker.getAliasedSymbol(sym);
+        } catch {
+          sym = undefined;
+        }
+      }
+      if (
+        sym !== undefined &&
+        sym.declarations.length === 1 &&
+        ts.isFunctionDeclaration(sym.declarations[0]!) &&
+        sym.declarations[0]!.body !== undefined
+      ) {
+        return call;
+      }
+    } else if (ts.isPropertyAccessExpression(callee) && call.type.kind !== "object") {
+      const recvType = lowerer.checker.getTypeAtLocation(callee.expression);
+      if ((recvType.flags & ts.TypeFlags.Any) === 0) {
+        const sym = lowerer.checker.getSymbolAtLocation(callee.name);
+        if (
+          sym !== undefined &&
+          sym.declarations.length === 1 &&
+          ts.isMethodDeclaration(sym.declarations[0]!) &&
+          sym.declarations[0]!.body !== undefined &&
+          (call.type.kind !== "union" || !lowerer.unionReturnOverrides.has(sym.declarations[0]!))
+        ) {
+          return call;
+        }
+      }
+    }
+  }
   const rsig = lowerer.checker.getResolvedSignature(expr);
   const rdecl = rsig ? rsig.declaration : undefined;
   // Nominal covariant overrides share the base's return ABI, but retain

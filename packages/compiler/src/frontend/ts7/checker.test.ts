@@ -700,3 +700,64 @@ for (const server of servers)
       h.close();
     }
   });
+
+for (const server of servers)
+  test(`getPropertyOfType reuses cached getPropertiesOfType without extra RPCs (${server.name})`, () => {
+    const h = connect(server, {
+      "tsconfig.json": config,
+      "main.ts": "const obj = { alpha: 1, beta: 'x' };",
+    });
+    try {
+      const snapshot = h.session.updateSnapshot({ openProjects: [h.path("tsconfig.json")] });
+      const project = snapshot.getProjects()[0]!;
+      const root = project.program.getSourceFile(h.path("main.ts"))!;
+      const facade = new CheckerFacade(project.checker, { project: project.checker.project });
+      const type = facade.getTypeAtLocation(declaration(root, "obj").name!);
+      const props = facade.getPropertiesOfType(type);
+      expect(props.map(symbolNameOf).sort()).toEqual(["alpha", "beta"]);
+      const before = h.rpc.timing().requests;
+      expect(symbolNameOf(facade.getPropertyOfType(type, "alpha"))).toBe("alpha");
+      expect(symbolNameOf(facade.getPropertyOfType(type, "beta"))).toBe("beta");
+      expect(facade.getPropertyOfType(type, "missing")).toBeUndefined();
+      expect(h.rpc.timing().requests).toBe(before);
+    } finally {
+      h.close();
+    }
+  });
+
+for (const server of servers)
+  test(`getAliasedSymbol resolves direct and barrel imports locally via cached module exports (${server.name})`, () => {
+    const h = connect(server, {
+      "tsconfig.json": config,
+      "leaf.ts":
+        "export const alpha = 1;\nexport const beta = 2;\nexport default function def() { return 3; }",
+      "barrel.ts": 'export { alpha, beta } from "./leaf.js";',
+      "main.ts":
+        'import def from "./leaf.js";\nimport { alpha, beta } from "./barrel.js";\nexport const sum = alpha + beta + def();',
+    });
+    try {
+      const snapshot = h.session.updateSnapshot({ openProjects: [h.path("tsconfig.json")] });
+      const project = snapshot.getProjects()[0]!;
+      const root = project.program.getSourceFile(h.path("main.ts"))!;
+      const facade = new CheckerFacade(project.checker, { project: project.checker.project });
+      const impDefault = root.statements.nodes[0]!;
+      const impBarrel = root.statements.nodes[1]!;
+      const defName = impDefault.importClause!.name!;
+      const [alphaSpec, betaSpec] = impBarrel.importClause!.namedBindings!.elements!.nodes;
+      facade.prefetchSymbolsAtExact([
+        impDefault.moduleSpecifier!,
+        impBarrel.moduleSpecifier!,
+        defName,
+        alphaSpec!.name!,
+        betaSpec!.name!,
+      ]);
+      const defSym = facade.getSymbolAtLocation(defName)!;
+      const alphaSym = facade.getSymbolAtLocation(alphaSpec!.name!)!;
+      const betaSym = facade.getSymbolAtLocation(betaSpec!.name!)!;
+      expect(facade.getAliasedSymbol(defSym)).toBe(project.checker.getAliasedSymbol(defSym));
+      expect(facade.getAliasedSymbol(alphaSym)).toBe(project.checker.getAliasedSymbol(alphaSym));
+      expect(facade.getAliasedSymbol(betaSym)).toBe(project.checker.getAliasedSymbol(betaSym));
+    } finally {
+      h.close();
+    }
+  });

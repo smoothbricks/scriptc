@@ -104,6 +104,26 @@ function literalComputedKey(lowerer: Lowerer, name: ts.ComputedPropertyName): st
 export function foldedStringKeyOf(lowerer: Lowerer, expr: ts.Expression): string | null {
   if (ts.isParenthesizedExpression(expr)) return foldedStringKeyOf(lowerer, expr.expression);
   if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return expr.text;
+  if (ts.isNumericLiteral(expr)) {
+    const raw = expr.text;
+    if (!raw.includes("_")) {
+      const n = Number(raw);
+      if (Number.isFinite(n)) return String(n);
+    }
+  }
+  if (ts.isBinaryExpression(expr)) {
+    const op = expr.operatorToken.kind;
+    // Arithmetic, bitwise, comparison, and relational binary operators never
+    // produce a string-literal or number-literal type in TypeScript.
+    if (
+      op !== ts.SyntaxKind.AmpersandAmpersandToken &&
+      op !== ts.SyntaxKind.BarBarToken &&
+      op !== ts.SyntaxKind.QuestionQuestionToken &&
+      op !== ts.SyntaxKind.CommaToken
+    ) {
+      return null;
+    }
+  }
   if (ts.isTemplateExpression(expr)) {
     // Structural fold first — exact even where the checker widened the
     // template's own type; the general type-directed fold below is the

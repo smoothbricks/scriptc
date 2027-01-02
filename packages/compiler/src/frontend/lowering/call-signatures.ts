@@ -1050,6 +1050,14 @@ export function paramShapes(
     }
     return { type: mapped, mode: declParam.questionToken ? "omittable" : "required" };
   };
+  if (symbols.length > 1) {
+    const presentSymbols: ts.Symbol[] = [];
+    for (let i = 0; i < symbols.length; i++) {
+      const sym = symbols[i];
+      if (sym !== undefined) presentSymbols.push(sym);
+    }
+    if (presentSymbols.length > 1) lowerer.checker.prefetchMemberTypes(presentSymbols, 0);
+  }
   params.forEach((declParam, i) => {
     const symbol = symbols[i];
     const flattened = restTupleShapes(

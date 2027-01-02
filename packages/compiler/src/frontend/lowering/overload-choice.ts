@@ -60,7 +60,39 @@ export function guessedOverloadValue(lowerer: Lowerer, expr: ts.Expression): boo
   }
   if (ts.isCallExpression(expr) || ts.isNewExpression(expr)) {
     if (overloadImplementationReturnsDynamic(lowerer, expr)) return true;
-    const decl = lowerer.checker.getResolvedSignature(expr)?.declaration;
+    let decl: ts.Node | undefined;
+    let resolvedViaSymbol = false;
+    if (ts.isCallExpression(expr)) {
+      const callee = expr.expression;
+      const ident = ts.isIdentifier(callee)
+        ? callee
+        : ts.isPropertyAccessExpression(callee)
+          ? callee.name
+          : undefined;
+      if (ident !== undefined) {
+        let sym = lowerer.checker.getSymbolAtLocation(ident);
+        if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) {
+          try {
+            sym = lowerer.checker.getAliasedSymbol(sym);
+          } catch {
+            sym = undefined;
+          }
+        }
+        if (sym !== undefined && sym.declarations.length === 1) {
+          const only = sym.declarations[0]!;
+          if (
+            (ts.isFunctionDeclaration(only) || ts.isMethodDeclaration(only)) &&
+            only.body !== undefined
+          ) {
+            decl = only;
+            resolvedViaSymbol = true;
+          }
+        }
+      }
+    }
+    if (!resolvedViaSymbol) {
+      decl = lowerer.checker.getResolvedSignature(expr)?.declaration;
+    }
     if (
       decl !== undefined &&
       (ts.isFunctionDeclaration(decl) ||

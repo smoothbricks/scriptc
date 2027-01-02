@@ -448,6 +448,49 @@ function computedConstructorKeyedRead(
   return { kind: "call", callee: name, args: [receiver, key], type: DYN, loc };
 }
 
+/** Syntactic fast-reject for expressions that can never have a `symbol` type
+ * in TypeScript (literals, unary/postfix operators, arithmetic/bitwise/
+ * comparison binary operators). Avoids unbatched `getTypeAtLocation` RPCs on
+ * numeric/string/computed array indices like `arr[0]` or `arr[i + 1]`. */
+function mayBeSymbolExpression(expr: ts.Expression): boolean {
+  let e = expr;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  switch (e.kind) {
+    case ts.SyntaxKind.NumericLiteral:
+    case ts.SyntaxKind.BigIntLiteral:
+    case ts.SyntaxKind.StringLiteral:
+    case ts.SyntaxKind.NoSubstitutionTemplateLiteral:
+    case ts.SyntaxKind.TemplateExpression:
+    case ts.SyntaxKind.RegularExpressionLiteral:
+    case ts.SyntaxKind.TrueKeyword:
+    case ts.SyntaxKind.FalseKeyword:
+    case ts.SyntaxKind.NullKeyword:
+    case ts.SyntaxKind.PrefixUnaryExpression:
+    case ts.SyntaxKind.PostfixUnaryExpression:
+    case ts.SyntaxKind.TypeOfExpression:
+    case ts.SyntaxKind.VoidExpression:
+    case ts.SyntaxKind.DeleteExpression:
+    case ts.SyntaxKind.ObjectLiteralExpression:
+    case ts.SyntaxKind.ArrayLiteralExpression:
+    case ts.SyntaxKind.ArrowFunction:
+    case ts.SyntaxKind.FunctionExpression:
+    case ts.SyntaxKind.ClassExpression:
+      return false;
+    case ts.SyntaxKind.BinaryExpression: {
+      const op = (e as ts.BinaryExpression).operatorToken.kind;
+      return (
+        op === ts.SyntaxKind.AmpersandAmpersandToken ||
+        op === ts.SyntaxKind.BarBarToken ||
+        op === ts.SyntaxKind.QuestionQuestionToken ||
+        op === ts.SyntaxKind.CommaToken ||
+        op === ts.SyntaxKind.EqualsToken
+      );
+    }
+    default:
+      return true;
+  }
+}
+
 export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpression): IrExpr {
   // A member read through a binding a cast-erased dynamic value initialized
   // reads the typed record when the fit probe built it, and the dynamic
@@ -682,13 +725,18 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
   // unless it IS one of the derived globals: the fence above cannot see that
   // one, because the key is not a string literal (`const key: "FormData" =
   // "FormData"; globalThis[key]`). Every other static key keeps its read.
-  const foldedKey = expr.questionDotToken
-    ? null
-    : lowerer.foldedStringKeyOf(expr.argumentExpression);
-  const foldedHostGlobal = foldedKey !== null && NODE_GLOBALS_WITHOUT_NATIVE.has(foldedKey);
-  const dynamicKey =
-    foldedKey === null &&
-    lowerer.mapTypeOf(lowerer.typeOf(expr.argumentExpression))?.kind !== "symbol";
+  let foldedHostGlobal = false;
+  let dynamicKey = false;
+  if (plainGlobalRead || aliasGlobalRead) {
+    const foldedKey = expr.questionDotToken
+      ? null
+      : lowerer.foldedStringKeyOf(expr.argumentExpression);
+    foldedHostGlobal = foldedKey !== null && NODE_GLOBALS_WITHOUT_NATIVE.has(foldedKey);
+    dynamicKey =
+      foldedKey === null &&
+      (!mayBeSymbolExpression(expr.argumentExpression) ||
+        lowerer.mapTypeOf(lowerer.typeOf(expr.argumentExpression))?.kind !== "symbol");
+  }
   if (plainGlobalRead || (aliasGlobalRead && (dynamicKey || foldedHostGlobal))) {
     const symbol = globalSymbolKey(lowerer, expr.expression, expr.argumentExpression);
     if (symbol)
@@ -853,7 +901,10 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
   // symbol key stays fenced: record shapes, runtime-identity keys
   // (symbol parameters, reassigned bindings), and keys no class declares
   // — the layouts are compile-time field lists.
-  if (lowerer.mapTypeOf(lowerer.typeOf(expr.argumentExpression))?.kind === "symbol") {
+  if (
+    mayBeSymbolExpression(expr.argumentExpression) &&
+    lowerer.mapTypeOf(lowerer.typeOf(expr.argumentExpression))?.kind === "symbol"
+  ) {
     const target = symbolFieldTarget(lowerer, expr);
     if (target) return lowerer.maybeNarrow(lowerer.fieldGetExpr(target, locOf(expr), expr), expr);
     // Reading a symbol-keyed METHOD as a value (`const f = obj[Symbol.for(x)]`)
@@ -3674,7 +3725,10 @@ export function lowerElementWrite(lowerer: Lowerer, expr: ts.BinaryExpression): 
   // twin — a statically-resolvable unique-symbol key declared on the
   // receiver's class writes the hidden field slot; everything else keeps
   // the fence (static shapes have no symbol-keyed storage).
-  if (lowerer.mapTypeOf(lowerer.typeOf(target.argumentExpression))?.kind === "symbol") {
+  if (
+    mayBeSymbolExpression(target.argumentExpression) &&
+    lowerer.mapTypeOf(lowerer.typeOf(target.argumentExpression))?.kind === "symbol"
+  ) {
     const fieldT = symbolFieldTarget(lowerer, target);
     if (fieldT) {
       const value = lowerer.lowerExprExpecting(expr.right, fieldT.fieldType);

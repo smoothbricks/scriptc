@@ -3825,6 +3825,14 @@ export class ClassProtocols {
     const receivedPlain = new Set<ts.Type>();
     const proxied = new Set<ts.Type>();
     const proxiedIndexed: ts.Type[] = [];
+    const dictCtxBatch: ts.Expression[] = [];
+    for (let i = 0; i < candidates.length; i++) {
+      const entry = sites[candidates[i]!.index]!;
+      if (entry.contextual !== undefined) dictCtxBatch.push(entry.contextual);
+    }
+    if (dictCtxBatch.length > 0) {
+      attempt(() => this.checker.prefetchContextualTypes(dictCtxBatch));
+    }
     for (const { index, sourceType, proxy } of candidates) {
       const target = this.resolveFlowTarget(sites[index]!);
       const parts =
@@ -4543,7 +4551,16 @@ export class ClassProtocols {
     )
       return false;
     const properties = this.checker.getPropertiesOfType(type);
-    for (const property of properties) {
+    const matchingProps: ts.Symbol[] = [];
+    for (let i = 0; i < properties.length; i++) {
+      const property = properties[i]!;
+      const declarations = this.methods.get(ts.symbolName(property));
+      if (declarations !== undefined && declarations.length > 0) matchingProps.push(property);
+    }
+    if (matchingProps.length === 0) return false;
+    for (let i = 0; i < matchingProps.length; i++) {
+      if (i % 32 === 0) this.checker.prefetchMemberTypes(matchingProps, i);
+      const property = matchingProps[i]!;
       const memberType = this.checker.getTypeOfSymbol(property);
       if (this.checker.getCallSignatures(memberType).length === 0) continue;
       for (const declaration of this.methods.get(ts.symbolName(property)) ?? []) {

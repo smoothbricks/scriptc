@@ -56,6 +56,8 @@ const PRIMITIVE_CONSTRUCTOR_NAMES: ReadonlySet<string> = new Set([
   "BigInt",
 ]);
 
+const KINDS_IDENTIFIER: ReadonlySet<ts.SyntaxKind> = new Set([ts.SyntaxKind.Identifier]);
+
 /** Whether a single source file writes a primitive constructor (`String`,
  * `Number`, `Boolean`, `BigInt`) as a value. Pure per-file predicate used both
  * by `programHoldsConstructorValue` and by `front-facts-v5` incremental scans. */
@@ -70,75 +72,87 @@ export function fileHoldsConstructorValue(lowerer: Lowerer, sf: ts.SourceFile): 
     return false;
   }
   let found = false;
-  ts.walkPreorderNodes(sf, (node) => {
-    if (found || !ts.isIdentifier(node)) return;
-    // A cheap prefilter: only these four spellings can name a primitive
-    // constructor, so the symbol resolution (a checker round trip) runs for
-    // the few identifiers that do.
-    const text = node.text;
-    if (text !== "String" && text !== "Number" && text !== "Boolean" && text !== "BigInt") return;
-    const parent = node.parent;
-    if (parent !== undefined) {
-      if (
-        (ts.isCallExpression(parent) || ts.isNewExpression(parent)) &&
-        parent.expression === node
-      )
-        return;
-      if (ts.isPropertyAccessExpression(parent) && parent.name === node) {
-        const access = parent.parent;
-        // A callee is not a held value, exactly like a bare `Number(...)`.
+  ts.walkPreorderNodes(
+    sf,
+    (node) => {
+      if (found) return "stop";
+      if (!ts.isIdentifier(node)) return undefined;
+      // A cheap prefilter: only these four spellings can name a primitive
+      // constructor, so the symbol resolution (a checker round trip) runs for
+      // the few identifiers that do.
+      const text = node.text;
+      if (text !== "String" && text !== "Number" && text !== "Boolean" && text !== "BigInt")
+        return undefined;
+      const parent = node.parent;
+      if (parent !== undefined) {
         if (
-          access !== undefined &&
-          (ts.isCallExpression(access) || ts.isNewExpression(access)) &&
-          access.expression === parent
+          (ts.isCallExpression(parent) || ts.isNewExpression(parent)) &&
+          parent.expression === node
         )
-          return;
-        // A member name is not a value, but `globalThis.Number` (a cast of
-        // the global object, or a const alias of it — `const g =
-        // globalThis; g.Number`) names the constructor itself: resolve the
-        // access as a whole rather than its name.
+          return undefined;
+        if (ts.isPropertyAccessExpression(parent) && parent.name === node) {
+          const access = parent.parent;
+          // A callee is not a held value, exactly like a bare `Number(...)`.
+          if (
+            access !== undefined &&
+            (ts.isCallExpression(access) || ts.isNewExpression(access)) &&
+            access.expression === parent
+          )
+            return undefined;
+          // A member name is not a value, but `globalThis.Number` (a cast of
+          // the global object, or a const alias of it — `const g =
+          // globalThis; g.Number`) names the constructor itself: resolve the
+          // access as a whole rather than its name.
+          if (
+            PRIMITIVE_CONSTRUCTOR_NAMES.has(stdlibGlobalNameOf(lowerer, parent) ?? "") ||
+            isGlobalObjectRead(lowerer, parent.expression)
+          ) {
+            found = true;
+            return "stop";
+          }
+          return undefined;
+        }
         if (
-          PRIMITIVE_CONSTRUCTOR_NAMES.has(stdlibGlobalNameOf(lowerer, parent) ?? "") ||
-          isGlobalObjectRead(lowerer, parent.expression)
+          (ts.isPropertyAssignment(parent) ||
+            ts.isPropertyDeclaration(parent) ||
+            ts.isVariableDeclaration(parent) ||
+            ts.isParameter(parent) ||
+            ts.isFunctionDeclaration(parent) ||
+            ts.isFunctionExpression(parent) ||
+            ts.isClassDeclaration(parent) ||
+            ts.isClassExpression(parent) ||
+            ts.isMethodDeclaration(parent) ||
+            ts.isBindingElement(parent) ||
+            ts.isImportSpecifier(parent) ||
+            ts.isExportSpecifier(parent) ||
+            ts.isImportClause(parent) ||
+            ts.isNamespaceImport(parent) ||
+            ts.isInterfaceDeclaration(parent) ||
+            ts.isTypeAliasDeclaration(parent) ||
+            ts.isEnumDeclaration(parent) ||
+            ts.isEnumMember(parent) ||
+            ts.isTypeParameterDeclaration(parent) ||
+            ts.isModuleDeclaration(parent)) &&
+          parent.name === node
         )
-          found = true;
-        return;
+          return undefined;
+        if (ts.isQualifiedName(parent)) return undefined;
+        // `class X extends String` uses the constructor as a value; every
+        // other type node's identifier is a type name.
+        if (ts.isTypeNode(parent)) {
+          if (ts.isExpressionWithTypeArguments(parent) && parent.expression === node) {
+            // fall through: a heritage clause's expression is a value use
+          } else return undefined;
+        }
       }
-      if (
-        (ts.isPropertyAssignment(parent) ||
-          ts.isPropertyDeclaration(parent) ||
-          ts.isVariableDeclaration(parent) ||
-          ts.isParameter(parent) ||
-          ts.isFunctionDeclaration(parent) ||
-          ts.isFunctionExpression(parent) ||
-          ts.isClassDeclaration(parent) ||
-          ts.isClassExpression(parent) ||
-          ts.isMethodDeclaration(parent) ||
-          ts.isBindingElement(parent) ||
-          ts.isImportSpecifier(parent) ||
-          ts.isExportSpecifier(parent) ||
-          ts.isImportClause(parent) ||
-          ts.isNamespaceImport(parent) ||
-          ts.isInterfaceDeclaration(parent) ||
-          ts.isTypeAliasDeclaration(parent) ||
-          ts.isEnumDeclaration(parent) ||
-          ts.isEnumMember(parent) ||
-          ts.isTypeParameterDeclaration(parent) ||
-          ts.isModuleDeclaration(parent)) &&
-        parent.name === node
-      )
-        return;
-      if (ts.isQualifiedName(parent)) return;
-      // `class X extends String` uses the constructor as a value; every
-      // other type node's identifier is a type name.
-      if (ts.isTypeNode(parent)) {
-        if (ts.isExpressionWithTypeArguments(parent) && parent.expression === node) {
-          // fall through: a heritage clause's expression is a value use
-        } else return;
+      if (PRIMITIVE_CONSTRUCTOR_NAMES.has(stdlibGlobalNameOf(lowerer, node) ?? "")) {
+        found = true;
+        return "stop";
       }
-    }
-    if (PRIMITIVE_CONSTRUCTOR_NAMES.has(stdlibGlobalNameOf(lowerer, node) ?? "")) found = true;
-  });
+      return undefined;
+    },
+    KINDS_IDENTIFIER,
+  );
   return found;
 }
 
@@ -382,6 +396,28 @@ export function builtinConstructorText(
       "the text of a typed list of built-in constructors (Node joins each function's own text)",
     );
   if (!ts.isExpression(node)) return null;
+  // Builtin constructor values (`String`, `Number`, `Boolean`, `BigInt`,
+  // `Function`, or a `dyn` array of them) never lower to primitive/scalar/bytes
+  // IR types. Fast-reject before querying `lowerer.typeOf(node)` to avoid
+  // unbatched `getTypeAtLocation` RPCs on literals and arithmetic operands.
+  const vk = value.type.kind;
+  if (
+    vk === "f64" ||
+    vk === "i64" ||
+    vk === "u64" ||
+    vk === "string" ||
+    vk === "bool" ||
+    vk === "bigint" ||
+    vk === "date" ||
+    vk === "bytes" ||
+    vk === "void" ||
+    vk === "nullT" ||
+    vk === "undefinedT" ||
+    vk === "symbol" ||
+    vk === "regex"
+  ) {
+    return null;
+  }
   const type = lowerer.typeOf(node);
   const held = constructorNamesOfType(lowerer, type);
   const loc = value.loc;

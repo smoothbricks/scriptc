@@ -4162,6 +4162,15 @@ function factKeyName(value: unknown): string {
   return typeof value;
 }
 
+const KINDS_RETURN_OR_NESTED_FN: ReadonlySet<ts.SyntaxKind> = new Set([
+  ts.SyntaxKind.ReturnStatement,
+  ts.SyntaxKind.FunctionDeclaration,
+  ts.SyntaxKind.FunctionExpression,
+  ts.SyntaxKind.ArrowFunction,
+  ts.SyntaxKind.MethodDeclaration,
+]);
+const KINDS_IDENTIFIER_ONLY: ReadonlySet<ts.SyntaxKind> = new Set([ts.SyntaxKind.Identifier]);
+
 export class Lowerer {
   readonly frontendServices: FrontendServices | undefined;
   readonly checker: ts.TypeChecker;
@@ -16322,6 +16331,7 @@ export class Lowerer {
           const t = mappedOrNull(receiver);
           return t?.kind === "bytes" ? t.elem : null;
         },
+        prefetchTypes: (nodes) => this.checker.prefetchCollectionTypes(nodes),
         // TypeScript `number[]` reads keep the optional-read lowering they
         // already have (runtime-optional-locals.ts).
         isJsNumberArray: (receiver) => {
@@ -16862,6 +16872,7 @@ export class Lowerer {
       if (ts.isPropertyAccessExpression(e) && isSettledIteratorValueRead(this, e)) return true;
       if (
         ts.isPropertyAccessExpression(e) &&
+        (ts.isIdentifier(e.expression) || ts.isPropertyAccessExpression(e.expression)) &&
         isOsConstantsSymbol(symbolOf(e.expression), this.osConstantsCtx())
       )
         return true;
@@ -17449,19 +17460,19 @@ export class Lowerer {
       if (!fn.body) return expressions;
       if (!ts.isBlock(fn.body)) {
         expressions.push(fn.body as ts.Expression);
+        return expressions;
       }
-      ts.walkPreorderNodes(fn.body, (node) => {
-        if (
-          node !== fn.body &&
-          (ts.isFunctionDeclaration(node) ||
-            ts.isFunctionExpression(node) ||
-            ts.isArrowFunction(node) ||
-            ts.isMethodDeclaration(node))
-        )
-          return "skip";
-        if (ts.isReturnStatement(node) && node.expression) expressions.push(node.expression);
-        return undefined;
-      });
+      ts.walkPreorderNodes(
+        fn.body,
+        (node) => {
+          if (ts.isReturnStatement(node)) {
+            if (node.expression) expressions.push(node.expression);
+            return undefined;
+          }
+          return node !== fn.body ? "skip" : undefined;
+        },
+        KINDS_RETURN_OR_NESTED_FN,
+      );
       return expressions;
     };
     const bodyReturnsOptional = (fn: ts.FunctionLikeDeclaration): boolean => {
@@ -17942,10 +17953,17 @@ export class Lowerer {
         if (declared.size === 0) continue;
         const mentions = (type: ts.Node): boolean => {
           let found = false;
-          ts.walkPreorderNodes(type, (node) => {
-            if (ts.isIdentifier(node) && declared.has(node.text)) found = true;
-            return undefined;
-          });
+          ts.walkPreorderNodes(
+            type,
+            (node) => {
+              if (ts.isIdentifier(node) && declared.has(node.text)) {
+                found = true;
+                return "stop";
+              }
+              return undefined;
+            },
+            KINDS_IDENTIFIER_ONLY,
+          );
           return found;
         };
         const viewsFields = (type: ts.Node | undefined): boolean => {
@@ -18810,6 +18828,46 @@ export class Lowerer {
       },
       mayBeUndefined: (node) => {
         if (explicitlyNonNull(node)) return assertedReadMayBeUndefined(node);
+        // Syntactic fast-reject: literals, object/array/function/class
+        // expressions, unary/postfix operators, and non-short-circuiting
+        // binary operators can never evaluate to `undefined` or `void`.
+        let bare: ts.Expression = node;
+        while (ts.isParenthesizedExpression(bare)) bare = bare.expression;
+        switch (bare.kind) {
+          case ts.SyntaxKind.NumericLiteral:
+          case ts.SyntaxKind.BigIntLiteral:
+          case ts.SyntaxKind.StringLiteral:
+          case ts.SyntaxKind.NoSubstitutionTemplateLiteral:
+          case ts.SyntaxKind.TemplateExpression:
+          case ts.SyntaxKind.RegularExpressionLiteral:
+          case ts.SyntaxKind.TrueKeyword:
+          case ts.SyntaxKind.FalseKeyword:
+          case ts.SyntaxKind.NullKeyword:
+          case ts.SyntaxKind.ObjectLiteralExpression:
+          case ts.SyntaxKind.ArrayLiteralExpression:
+          case ts.SyntaxKind.ArrowFunction:
+          case ts.SyntaxKind.FunctionExpression:
+          case ts.SyntaxKind.ClassExpression:
+          case ts.SyntaxKind.NewExpression:
+          case ts.SyntaxKind.TypeOfExpression:
+          case ts.SyntaxKind.DeleteExpression:
+          case ts.SyntaxKind.PrefixUnaryExpression:
+          case ts.SyntaxKind.PostfixUnaryExpression:
+            return false;
+          case ts.SyntaxKind.BinaryExpression: {
+            const op = (bare as ts.BinaryExpression).operatorToken.kind;
+            if (
+              op !== ts.SyntaxKind.AmpersandAmpersandToken &&
+              op !== ts.SyntaxKind.BarBarToken &&
+              op !== ts.SyntaxKind.QuestionQuestionToken &&
+              op !== ts.SyntaxKind.CommaToken &&
+              op !== ts.SyntaxKind.EqualsToken
+            ) {
+              return false;
+            }
+            break;
+          }
+        }
         if (mayBeOptional(node)) return true;
         // A value the checker types as possibly undefined: `(T | undefined)[]`
         // stores T elements (the type mapper), so its undefined values are

@@ -79,10 +79,12 @@ export function spreadsProxyIdentity(
  * `Proxy.revocable` call. */
 export function isRevocablePairType(lowerer: Lowerer, type: ts.Type | undefined): boolean {
   if (type === undefined || (type.flags & ts.TypeFlags.Object) === 0) return false;
+  if (type.isTupleType()) return false;
   const checker = lowerer.checker;
   const proxy = checker.getPropertyOfType(type, "proxy");
+  if (proxy === undefined) return false;
   const revoke = checker.getPropertyOfType(type, "revoke");
-  if (proxy === undefined || revoke === undefined) return false;
+  if (revoke === undefined) return false;
   const revokeType = checker.getTypeOfSymbol(revoke);
   if ((revokeType.flags & ts.TypeFlags.Object) === 0) return false;
   return checker

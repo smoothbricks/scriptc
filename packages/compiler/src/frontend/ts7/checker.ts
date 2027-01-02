@@ -35,6 +35,7 @@ import { ABSENT, CheckerCache } from "./checker-cache.js";
  *    repeats an IPC request. All paths are verified against the raw checker
  *    and against 5.9.3 by the adapter's suites. */
 
+import { AstNode } from "./ast-node.js";
 import type { Identifier, Node, SourceFile } from "./ast-types.js";
 import type {
   IndexInfo,
@@ -46,15 +47,26 @@ import type {
   TypeReference,
 } from "./semantic-types.js";
 import { NODE_BATCH_QUERIES, type SemanticChecker as Checker } from "./semantic-checker.js";
-import { symbolNameOf, type SemanticProject as Project } from "./semantic-model.js";
+import {
+  escapedSymbolName,
+  symbolNameOf,
+  type SemanticProject as Project,
+} from "./semantic-model.js";
+import type { __String } from "./ast-types.js";
 import {
   getCombinedModifierFlags,
+  isCallExpression,
   isCallSignatureDeclaration,
   isClassDeclaration,
   isClassExpression,
   isConstructSignatureDeclaration,
   isEnumDeclaration,
   isEnumMember,
+  isExportDeclaration,
+  isExportSpecifier,
+  isImportClause,
+  isImportDeclaration,
+  isImportSpecifier,
   isInterfaceDeclaration,
   isNoSubstitutionTemplateLiteral,
   isNumericLiteral,
@@ -68,9 +80,9 @@ import {
   ModifierFlags,
   ObjectFlags,
   SignatureKind,
+  SymbolFlags,
   SyntaxKind,
   TypeFlags,
-  type SymbolFlags,
 } from "./enums.js";
 import { getSourceFileOfNode } from "./node-functions.js";
 
@@ -293,6 +305,41 @@ function localEnumMemberConstantValue(node: Node): string | number | undefined {
   }
   return offset;
 }
+
+/** Whether a CallExpression has any nested CallExpression, NewExpression, or
+ * TaggedTemplateExpression inside its arguments subtree. Only such outer calls
+ * can depend on source-order signature resolution before a `getTypeAtLocations`
+ * sweep on servers without `getResolvedSignatures` (tsgo); leaf calls need no
+ * pre-resolution. Synthetic test nodes that are not `AstNode` instances keep
+ * the conservative true answer. */
+function hasNestedCallInArguments(node: Node): boolean {
+  if (!isCallExpression(node) || !(node instanceof AstNode)) return true;
+  const args = node.arguments.nodes;
+  if (args.length === 0) return false;
+  const tree = node.file.wire.preorder();
+  if (tree === null) return true;
+  const kinds = tree.kinds;
+  const ends = tree.ends;
+  for (let a = 0; a < args.length; a++) {
+    const arg = args[a];
+    if (!(arg instanceof AstNode)) return true;
+    const stop = ends[arg.index]!;
+    for (let i = arg.index; i < stop; i++) {
+      const k = kinds[i];
+      if (
+        k === SyntaxKind.CallExpression ||
+        k === SyntaxKind.NewExpression ||
+        k === SyntaxKind.TaggedTemplateExpression
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+const EXPORT_EQUALS_KEY = "export=" as __String;
+const DEFAULT_EXPORT_KEY = "default" as __String;
 
 function chunked<T, R>(items: readonly T[], fetch: (chunk: readonly T[]) => readonly R[]): R[] {
   const out: R[] = [];
@@ -521,7 +568,10 @@ export class CheckerFacade {
   /** 5.9.3's type.getCallSignatures(). */
   getCallSignatures(type: Type): readonly Signature[] {
     this.ensureActive();
-    if ((type.flags & SIGNATURE_IMPOSSIBLE_FLAGS) !== 0 && (type.flags & ~SIGNATURE_IMPOSSIBLE_FLAGS) === 0) {
+    if (
+      (type.flags & SIGNATURE_IMPOSSIBLE_FLAGS) !== 0 &&
+      (type.flags & ~SIGNATURE_IMPOSSIBLE_FLAGS) === 0
+    ) {
       return NO_SIGNATURES;
     }
     let sigs = this.cache.callSigsOf.get(type);
@@ -539,7 +589,10 @@ export class CheckerFacade {
   /** 5.9.3's type.getConstructSignatures(). */
   getConstructSignatures(type: Type): readonly Signature[] {
     this.ensureActive();
-    if ((type.flags & SIGNATURE_IMPOSSIBLE_FLAGS) !== 0 && (type.flags & ~SIGNATURE_IMPOSSIBLE_FLAGS) === 0) {
+    if (
+      (type.flags & SIGNATURE_IMPOSSIBLE_FLAGS) !== 0 &&
+      (type.flags & ~SIGNATURE_IMPOSSIBLE_FLAGS) === 0
+    ) {
       return NO_SIGNATURES;
     }
     let sigs = this.cache.ctorSigsOf.get(type);
@@ -574,6 +627,20 @@ export class CheckerFacade {
     // another snapshot or project must ask its own checker.
     const cached = properties.get(name);
     if (cached !== undefined) return cached === ABSENT ? undefined : cached;
+    if ((type.flags & TypeFlags.Object) !== 0) {
+      const allProps = this.cache.propertiesOfType.get(type);
+      if (allProps !== undefined) {
+        for (let i = 0; i < allProps.length; i++) {
+          const prop = allProps[i]!;
+          if (symbolNameOf(prop) === name) {
+            properties.set(name, prop);
+            return prop;
+          }
+        }
+        properties.set(name, ABSENT);
+        return undefined;
+      }
+    }
     const symbol = this.raw.getPropertyOfType(type, name);
     properties.set(name, symbol ?? ABSENT);
     return symbol;
@@ -773,6 +840,7 @@ export class CheckerFacade {
     for (const node of nodes) {
       if (node.kind !== SyntaxKind.CallExpression || this.cache.resolvedSignature.has(node))
         continue;
+      if (!hasNestedCallInArguments(node)) continue;
       if (!asked) {
         if (this.resolvesSignatureBatches()) return;
         asked = true;
@@ -1037,11 +1105,82 @@ export class CheckerFacade {
     missing.forEach((symbol, i) => this.cache.typeOfSymbol.set(symbol, types[i] ?? ABSENT));
   }
 
+  /** Resolves a single-declaration direct import/re-export alias (and short
+   * barrel re-export chains) locally through each target module's cached
+   * `exports` table (1 `getExportsOfSymbol` per module instead of 1
+   * `getAliasedSymbol` per imported identifier). Falls back to
+   * `raw.getAliasedSymbol` for `export *`, `export =`, merged aliases,
+   * uncached single-binding imports, or unresolved specifiers. */
+  private localAliasedSymbol(symbol: Ts7Symbol): Ts7Symbol | undefined {
+    let current = symbol;
+    for (let hop = 0; hop < 8; hop++) {
+      if ((current.flags & SymbolFlags.Alias) === 0) return hop > 0 ? current : undefined;
+      let decls: readonly Node[];
+      try {
+        decls = current.declarations;
+      } catch {
+        return undefined;
+      }
+      if (decls === undefined || decls.length !== 1) return undefined;
+      const decl = decls[0]!;
+      let specifier: Node | undefined;
+      let exportKey: __String | undefined;
+      let multiSpecifier = false;
+      if (isImportSpecifier(decl)) {
+        const namedImports = decl.parent;
+        const importDecl = namedImports?.parent?.parent;
+        if (importDecl !== undefined && isImportDeclaration(importDecl)) {
+          specifier = importDecl.moduleSpecifier;
+          exportKey = escapedSymbolName((decl.propertyName ?? decl.name).text);
+          multiSpecifier =
+            ((namedImports as { elements?: { nodes: readonly Node[] } }).elements?.nodes.length ??
+              0) >= 2;
+        }
+      } else if (isImportClause(decl)) {
+        const importDecl = decl.parent;
+        if (importDecl !== undefined && isImportDeclaration(importDecl)) {
+          specifier = importDecl.moduleSpecifier;
+          exportKey = DEFAULT_EXPORT_KEY;
+        }
+      } else if (isExportSpecifier(decl)) {
+        const namedExports = decl.parent;
+        const exportDecl = namedExports?.parent;
+        if (
+          exportDecl !== undefined &&
+          isExportDeclaration(exportDecl) &&
+          exportDecl.moduleSpecifier !== undefined
+        ) {
+          specifier = exportDecl.moduleSpecifier;
+          exportKey = escapedSymbolName((decl.propertyName ?? decl.name).text);
+          multiSpecifier =
+            ((namedExports as { elements?: { nodes: readonly Node[] } }).elements?.nodes.length ??
+              0) >= 2;
+        }
+      }
+      if (specifier === undefined || exportKey === undefined) return undefined;
+      // Avoid spending 2 RPCs (getSymbolAtLocation + getExportsOfSymbol) on a
+      // lone unprefetched single-binding import when raw getAliasedSymbol is 1.
+      if (!this.cache.symbolAtLocation.has(specifier) && !multiSpecifier) return undefined;
+      try {
+        const modSym = this.symbolAtLocation(specifier);
+        if (modSym === undefined) return undefined;
+        const exports = modSym.getExports();
+        if (exports.has(EXPORT_EQUALS_KEY)) return undefined;
+        const target = exports.get(exportKey);
+        if (target === undefined || target === current) return undefined;
+        current = target;
+      } catch {
+        return undefined;
+      }
+    }
+    return (current.flags & SymbolFlags.Alias) === 0 ? current : undefined;
+  }
+
   getAliasedSymbol(symbol: Ts7Symbol): Ts7Symbol {
     this.ensureActive();
     let aliased = this.cache.aliasedSymbol.get(symbol);
     if (aliased === undefined) {
-      aliased = this.raw.getAliasedSymbol(symbol);
+      aliased = this.localAliasedSymbol(symbol) ?? this.raw.getAliasedSymbol(symbol);
       this.cache.aliasedSymbol.set(symbol, aliased);
     }
     return aliased;
@@ -1207,7 +1346,10 @@ export class CheckerFacade {
       this.cache.nonNullableType.set(type, type);
       return type;
     }
-    if ((flags & (TypeFlags.Null | TypeFlags.Undefined)) !== 0 && (flags & ~(TypeFlags.Null | TypeFlags.Undefined)) === 0) {
+    if (
+      (flags & (TypeFlags.Null | TypeFlags.Undefined)) !== 0 &&
+      (flags & ~(TypeFlags.Null | TypeFlags.Undefined)) === 0
+    ) {
       const never = this.getNeverType();
       this.cache.nonNullableType.set(type, never);
       return never;
@@ -1221,7 +1363,10 @@ export class CheckerFacade {
         let allKnown = arms.length > 0;
         for (let i = 0; i < arms.length; i++) {
           const af = arms[i]!.flags;
-          if ((af & (TypeFlags.Null | TypeFlags.Undefined)) !== 0 && (af & ~(TypeFlags.Null | TypeFlags.Undefined)) === 0) {
+          if (
+            (af & (TypeFlags.Null | TypeFlags.Undefined)) !== 0 &&
+            (af & ~(TypeFlags.Null | TypeFlags.Undefined)) === 0
+          ) {
             nullishCount++;
           } else if (
             (af & DEFINITELY_NON_NULLABLE_FLAGS) !== 0 &&

@@ -9927,6 +9927,7 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
   let typedRest = false;
   let dynRest = false;
   const signatureParams = sig.getParameters();
+  if (signatureParams.length > 1) checker.prefetchMemberTypes(signatureParams, 0);
   // A JavaScript module's companion declaration is the contract its callers
   // are typed by: for each parameter position, a record field the
   // implementation's JSDoc names and that declaration does not guarantee is
