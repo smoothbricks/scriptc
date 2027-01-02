@@ -588,7 +588,7 @@ export class KeyOrderNotes {
   }
 
   widthOf(node: IrExpr): WidthNote | undefined {
-    return this.widths.get(node);
+    return this.widths.size === 0 ? undefined : this.widths.get(node);
   }
 
   /** A statically-false `"k" in r` over a closed record, which a kept
@@ -599,8 +599,12 @@ export class KeyOrderNotes {
     return node;
   }
 
+  hasSourceProbes(): boolean {
+    return this.sourceProbes.size > 0;
+  }
+
   sourceProbeOf(node: IrExpr): { receiver: IrExpr; key: string } | undefined {
-    return this.sourceProbes.get(node);
+    return this.sourceProbes.size === 0 ? undefined : this.sourceProbes.get(node);
   }
 
   /** A same-shape `{ ...r, k: v }` clone, which copies the source's own
@@ -612,7 +616,7 @@ export class KeyOrderNotes {
   }
 
   isClone(node: IrExpr): boolean {
-    return this.clones.has(node);
+    return this.clones.size !== 0 && this.clones.has(node);
   }
 
   copy(node: IrExpr, sourceShapeId: string): IrExpr {
@@ -639,19 +643,31 @@ export class KeyOrderNotes {
         if (note.kind !== "observe" && note.node === from)
           pending[at] = { ...note, node: to } as PendingNote;
       }
-    const segments = this.literals.get(from);
-    if (segments !== undefined) this.literals.set(to, segments);
-    const source = this.copies.get(from);
-    if (source !== undefined) this.copies.set(to, source);
-    const method = this.methodResults.get(from);
-    if (method !== undefined) this.methodResults.set(to, method);
-    const merge = this.merges.get(from);
-    if (merge !== undefined) this.merges.set(to, merge);
-    const width = this.widths.get(from);
-    if (width !== undefined) this.widths.set(to, width);
-    const probe = this.sourceProbes.get(from);
-    if (probe !== undefined) this.sourceProbes.set(to, probe);
-    if (this.clones.has(from)) this.clones.add(to);
+    if (this.literals.size > 0) {
+      const segments = this.literals.get(from);
+      if (segments !== undefined) this.literals.set(to, segments);
+    }
+    if (this.copies.size > 0) {
+      const source = this.copies.get(from);
+      if (source !== undefined) this.copies.set(to, source);
+    }
+    if (this.methodResults.size > 0) {
+      const method = this.methodResults.get(from);
+      if (method !== undefined) this.methodResults.set(to, method);
+    }
+    if (this.merges.size > 0) {
+      const merge = this.merges.get(from);
+      if (merge !== undefined) this.merges.set(to, merge);
+    }
+    if (this.widths.size > 0) {
+      const width = this.widths.get(from);
+      if (width !== undefined) this.widths.set(to, width);
+    }
+    if (this.sourceProbes.size > 0) {
+      const probe = this.sourceProbes.get(from);
+      if (probe !== undefined) this.sourceProbes.set(to, probe);
+    }
+    if (this.clones.size > 0 && this.clones.has(from)) this.clones.add(to);
   }
 
   /** A declared spread merge's wrapper, with its result local and sources. */
@@ -662,7 +678,7 @@ export class KeyOrderNotes {
   }
 
   declaredMergeOf(node: IrExpr): DeclaredMergeNote | undefined {
-    return this.merges.get(node);
+    return this.merges.size === 0 ? undefined : this.merges.get(node);
   }
 
   observe(type: IrType): void {
@@ -672,16 +688,16 @@ export class KeyOrderNotes {
   }
 
   literalOf(node: IrExpr): KeyOrderSegment[] | undefined {
-    return this.literals.get(node);
+    return this.literals.size === 0 ? undefined : this.literals.get(node);
   }
 
   copyOf(node: IrExpr): string | undefined {
-    return this.copies.get(node);
+    return this.copies.size === 0 ? undefined : this.copies.get(node);
   }
 
   /** The method whose checked result `node` is, if it is one. */
   methodResultOf(node: IrExpr): string | undefined {
-    return this.methodResults.get(node);
+    return this.methodResults.size === 0 ? undefined : this.methodResults.get(node);
   }
 }
 
@@ -1081,11 +1097,14 @@ export function applyKeyOrderWitnesses(
       (init.kind === "seqExpr" && init.result.kind === "recordLit");
     inits.set(id, { count: 1, fn: fnName, loop: loopKey(), pos, fresh, value: init });
   };
+  const hasSourceProbes = notes.hasSourceProbes();
   const visitExpr = (e: IrExpr): void => {
-    const probe = notes.sourceProbeOf(e);
-    if (probe !== undefined && currentFn !== null) {
-      probeSites.push({ node: e, fn: currentFn });
-      presenceRoots.push(probe.receiver.type);
+    if (hasSourceProbes) {
+      const probe = notes.sourceProbeOf(e);
+      if (probe !== undefined && currentFn !== null) {
+        probeSites.push({ node: e, fn: currentFn });
+        presenceRoots.push(probe.receiver.type);
+      }
     }
     if (e.kind === "call" && e.callee.startsWith("%obj.hasOwn") && e.args[0] !== undefined)
       presenceRoots.push(e.args[0].type);
@@ -1552,51 +1571,154 @@ export function applyKeyOrderWitnesses(
       id = alias.target;
     }
   };
-  /** Whether a binding is only ever the receiver of member reads and
-   * writes: it cannot gain a key from another object or escape to code
-   * this pass cannot see. */
-  const containedBinding = (fn: IrFunction, id: string): boolean => {
-    const refs = new Set<IrExpr>();
+  /** Single-pass per-function containment index: computes every binding id
+   * in `fn` that escapes (captured, reassigned after its one init, or read
+   * outside allowed member/clone/json/inspect positions) in ONE walk of
+   * `fn.body`, instead of re-walking the body for every candidate binding. */
+  const uncontainedByFn = new Map<IrFunction, Set<string>>();
+  const uncontainedInFn = (fn: IrFunction): Set<string> => {
+    let uncontained = uncontainedByFn.get(fn);
+    if (uncontained !== undefined) return uncontained;
+    uncontained = new Set<string>();
     const allowed = new Set<IrExpr>();
-    let contained = true;
+    const varRefs: (IrExpr & { kind: "varRef" })[] = [];
     const expr = (e: IrExpr): boolean => {
-      if (!contained) return false;
-      if (e.kind === "varRef" && e.localId === id) refs.add(e);
-      if (e.kind === "closure" && (e.captures ?? []).includes(id)) {
-        contained = false;
-        return false;
+      if (e.kind === "varRef") {
+        if (!uncontained!.has(e.localId)) varRefs.push(e);
+        return true;
       }
-      const receiver = memberReceiver(e);
-      if (receiver !== undefined && receiver.kind === "varRef" && receiver.localId === id)
-        allowed.add(receiver);
-      // A clone reads its source's keys; it never writes the source.
-      if (e.kind === "recordClone" && e.source.kind === "varRef" && e.source.localId === id)
-        allowed.add(e.source);
-      // Reading the value for output or JSON does not change its keys.
-      if (e.kind === "jsonStringify" && e.value.kind === "varRef" && e.value.localId === id)
-        allowed.add(e.value);
-      if (e.kind === "libCall" && e.fn.startsWith("insp."))
-        for (const arg of e.args) if (arg.kind === "varRef" && arg.localId === id) allowed.add(arg);
+      if (e.kind === "closure") {
+        const caps = e.captures;
+        if (caps !== undefined) for (let i = 0; i < caps.length; i++) uncontained!.add(caps[i]!);
+      } else {
+        const receiver = memberReceiver(e);
+        if (receiver !== undefined && receiver.kind === "varRef") allowed.add(receiver);
+        // A clone reads its source's keys; it never writes the source.
+        else if (e.kind === "recordClone" && e.source.kind === "varRef") allowed.add(e.source);
+        // Reading the value for output or JSON does not change its keys.
+        else if (e.kind === "jsonStringify" && e.value.kind === "varRef") allowed.add(e.value);
+        else if (e.kind === "libCall" && e.fn.startsWith("insp.")) {
+          for (let i = 0; i < e.args.length; i++) {
+            const arg = e.args[i]!;
+            if (arg.kind === "varRef") allowed.add(arg);
+          }
+        }
+      }
       everyExprChild(e, expr, stmt);
-      return contained;
+      return true;
     };
     const stmt = (s: IrStmt): boolean => {
-      if (!contained) return false;
       // The binding's one initialization is not a second write to it.
-      if (s.kind === "assign" && s.localId === id && inits.get(id)?.value !== s.value) {
-        contained = false;
-        return false;
+      if (s.kind === "assign" && inits.get(s.localId)?.value !== s.value) {
+        uncontained!.add(s.localId);
+      } else {
+        const receiver = memberWriteReceiver(s);
+        if (receiver !== undefined && receiver.kind === "varRef") allowed.add(receiver);
       }
-      const receiver = memberWriteReceiver(s);
-      if (receiver !== undefined && receiver.kind === "varRef" && receiver.localId === id)
-        allowed.add(receiver);
       everyStmtChild(s, expr, stmt);
-      return contained;
+      return true;
     };
-    for (const s of fn.body) stmt(s);
-    if (!contained) return false;
-    for (const ref of refs) if (!allowed.has(ref)) return false;
-    return true;
+    for (let i = 0; i < fn.body.length; i++) stmt(fn.body[i]!);
+    for (let i = 0; i < varRefs.length; i++) {
+      const ref = varRefs[i]!;
+      if (!uncontained.has(ref.localId) && !allowed.has(ref)) uncontained.add(ref.localId);
+    }
+    uncontainedByFn.set(fn, uncontained);
+    return uncontained;
+  };
+  /** Program-wide uncontained `%g.*` globals, computed lazily in ONE single
+   * pass over all functions rather than O(|globals| * |fns|) full walks. */
+  let uncontainedGlobalsCache: Set<string> | null = null;
+  const uncontainedGlobals = (): Set<string> => {
+    if (uncontainedGlobalsCache !== null) return uncontainedGlobalsCache;
+    const uncontained = new Set<string>();
+    const isGlobal = (id: string): boolean =>
+      id.length > 3 &&
+      id.charCodeAt(0) === 37 /* % */ &&
+      id.charCodeAt(1) === 103 /* g */ &&
+      id.charCodeAt(2) === 46; /* . */
+    for (let fi = 0; fi < fns.length; fi++) {
+      const fn = fns[fi]!;
+      const existing = uncontainedByFn.get(fn);
+      if (existing !== undefined) {
+        for (const id of existing) if (isGlobal(id)) uncontained.add(id);
+        continue;
+      }
+      if (census !== undefined) {
+        const fFacts = census.of(fn);
+        if (fFacts.globalVarIds.size === 0 && !census.hasExpr(fn, "closure")) continue;
+      }
+      const allowed = new Set<IrExpr>();
+      const varRefs: (IrExpr & { kind: "varRef" })[] = [];
+      const expr = (e: IrExpr): boolean => {
+        if (e.kind === "varRef") {
+          if (isGlobal(e.localId) && !uncontained.has(e.localId)) varRefs.push(e);
+          return true;
+        }
+        if (e.kind === "closure") {
+          const caps = e.captures;
+          if (caps !== undefined) {
+            for (let i = 0; i < caps.length; i++) {
+              const cap = caps[i]!;
+              if (isGlobal(cap)) uncontained.add(cap);
+            }
+          }
+        } else {
+          const receiver = memberReceiver(e);
+          if (receiver !== undefined && receiver.kind === "varRef" && isGlobal(receiver.localId))
+            allowed.add(receiver);
+          else if (
+            e.kind === "recordClone" &&
+            e.source.kind === "varRef" &&
+            isGlobal(e.source.localId)
+          )
+            allowed.add(e.source);
+          else if (
+            e.kind === "jsonStringify" &&
+            e.value.kind === "varRef" &&
+            isGlobal(e.value.localId)
+          )
+            allowed.add(e.value);
+          else if (e.kind === "libCall" && e.fn.startsWith("insp.")) {
+            for (let i = 0; i < e.args.length; i++) {
+              const arg = e.args[i]!;
+              if (arg.kind === "varRef" && isGlobal(arg.localId)) allowed.add(arg);
+            }
+          }
+        }
+        everyExprChild(e, expr, stmt);
+        return true;
+      };
+      const stmt = (s: IrStmt): boolean => {
+        if (s.kind === "assign" && isGlobal(s.localId) && inits.get(s.localId)?.value !== s.value) {
+          uncontained.add(s.localId);
+        } else {
+          const receiver = memberWriteReceiver(s);
+          if (receiver !== undefined && receiver.kind === "varRef" && isGlobal(receiver.localId))
+            allowed.add(receiver);
+        }
+        everyStmtChild(s, expr, stmt);
+        return true;
+      };
+      for (let i = 0; i < fn.body.length; i++) stmt(fn.body[i]!);
+      for (let i = 0; i < varRefs.length; i++) {
+        const ref = varRefs[i]!;
+        if (!uncontained.has(ref.localId) && !allowed.has(ref)) uncontained.add(ref.localId);
+      }
+    }
+    uncontainedGlobalsCache = uncontained;
+    return uncontained;
+  };
+  /** Cheap O(1) syntactic pre-check for `literalKeysOf` so non-literal
+   * initializers skip containment walks entirely. */
+  const mayHaveLiteralKeys = (value: IrExpr): boolean => {
+    let cur = value;
+    for (;;) {
+      if (cur.kind === "seqExpr") cur = cur.result;
+      else if (cur.kind === "upcast" || cur.kind === "unionNarrow") cur = cur.value;
+      else break;
+    }
+    return cur.kind === "recordLit" || cur.kind === "recordClone";
   };
   /** The keys a value built from `value` can have, when the construction is
    * a literal (and spreads of literals) this pass can read whole. Null
@@ -1609,8 +1731,9 @@ export function applyKeyOrderWitnesses(
       if (value.source.kind !== "varRef") return null;
       const base = bindingKeys(value.source.localId, seen);
       if (base === null) return null;
-      for (const o of value.overrides) base.add(o.name);
-      return base;
+      const out = new Set(base);
+      for (const o of value.overrides) out.add(o.name);
+      return out;
     }
     if (value.kind !== "recordLit") return null;
     const segments = notes.literalOf(value);
@@ -1630,22 +1753,38 @@ export function applyKeyOrderWitnesses(
     }
     return out;
   };
+  const bindingKeysCache = new Map<string, Set<string> | null>();
   /** The keys a binding's value can have, when it is initialized once from
    * a literal and never escapes or aliases. Null otherwise. */
   const bindingKeys = (binding: string, seen: Set<string>): Set<string> | null => {
     const id = canonicalBinding(binding);
     if (id === null || seen.has(id)) return null;
-    seen.add(id);
+    const cached = bindingKeysCache.get(id);
+    if (cached !== undefined) return cached === null ? null : new Set(cached);
     const init = inits.get(id);
-    if (init === undefined || init.count !== 1 || init.value === null) return null;
+    if (init === undefined || init.count !== 1 || init.value === null) {
+      bindingKeysCache.set(id, null);
+      return null;
+    }
+    if (!mayHaveLiteralKeys(init.value)) {
+      bindingKeysCache.set(id, null);
+      return null;
+    }
+    const isTop = seen.size === 0;
+    seen.add(id);
     // A module global is visible to every function: it must be contained in
     // all of them. A local id is unique within its function.
     const fn = fnByName.get(init.fn);
     const contained = id.startsWith("%g.")
-      ? fns.every((each) => containedBinding(each, id))
-      : fn !== undefined && containedBinding(fn, id);
-    if (!contained) return null;
-    return literalKeysOf(init.value, seen);
+      ? !uncontainedGlobals().has(id)
+      : fn !== undefined && !uncontainedInFn(fn).has(id);
+    if (!contained) {
+      bindingKeysCache.set(id, null);
+      return null;
+    }
+    const result = literalKeysOf(init.value, seen);
+    if (isTop) bindingKeysCache.set(id, result === null ? null : new Set(result));
+    return result;
   };
   /** The keys a same-shape clone's source value has, or null when the
    * source is not a literal-constructed binding this pass can read. Any
@@ -2591,13 +2730,29 @@ export function applyKeyOrderWitnesses(
   const prologues = new Map<IrExpr, readonly IrStmt[]>();
   let siteFn: IrFunction | null = null;
   const litOwners = new Map<IrExpr, IrFunction>();
+  /** The function each literal with a prologue is built in. */
+  const owners = new Map<IrExpr, IrFunction>();
+  const hasKeptLiteralStmts = keptLiteralStmts.size > 0;
   const siteOf = (e: IrExpr): boolean => {
-    if (e.kind === "seqExpr" && e.result.kind === "recordLit") prologues.set(e.result, e.stmts);
+    if (
+      e.kind === "seqExpr" &&
+      e.result.kind === "recordLit" &&
+      e.result.type.kind === "record" &&
+      variants.has(e.result.type.shapeId)
+    ) {
+      prologues.set(e.result, e.stmts);
+      if (siteFn !== null) owners.set(e.result, siteFn);
+    }
     // A kept width spread's literal now initializes its own declaration, but
     // it still evaluates the spread's source binding in the wrapper's
     // prologue (keepWidthSpreads).
-    const host = keptLiteralStmts.get(e);
-    if (host !== undefined && e.kind === "recordLit") prologues.set(e, host);
+    if (hasKeptLiteralStmts && e.kind === "recordLit") {
+      const host = keptLiteralStmts.get(e);
+      if (host !== undefined) {
+        prologues.set(e, host);
+        if (siteFn !== null) owners.set(e, siteFn);
+      }
+    }
     if (e.kind === "recordLit" && e.type.kind === "record" && variants.has(e.type.shapeId)) {
       const list = sites.get(e.type.shapeId) ?? [];
       list.push(e);
@@ -2607,13 +2762,20 @@ export function applyKeyOrderWitnesses(
     return everyExprChild(e, siteOf, siteStmt);
   };
   const siteStmt = (st: IrStmt): boolean => everyStmtChild(st, siteOf, siteStmt);
-  /** The function each literal with a prologue is built in. */
-  const owners = new Map<IrExpr, IrFunction>();
   for (const fn of fns) {
+    if (census !== undefined) {
+      const fFacts = census.of(fn);
+      let relevant = false;
+      for (const id of variants.keys()) {
+        if (fFacts.artifactShapes.has(id)) {
+          relevant = true;
+          break;
+        }
+      }
+      if (!relevant) continue;
+    }
     siteFn = fn;
-    const before = new Set(prologues.keys());
     for (const st of fn.body) siteStmt(st);
-    for (const lit of prologues.keys()) if (!before.has(lit)) owners.set(lit, fn);
   }
   siteFn = null;
   /** Where a literal evaluated its spread of `source`: the declaration the
@@ -2828,9 +2990,22 @@ export function applyKeyOrderWitnesses(
       writeSites.push({ st, fn: writeFn! });
     return everyStmtChild(st, writeExpr, writeOf);
   };
-  for (const fn of fns) {
-    writeFn = fn;
-    for (const st of fn.body) writeOf(st);
+  if (moves.size > 0) {
+    for (const fn of fns) {
+      if (census !== undefined) {
+        const fFacts = census.of(fn);
+        let relevant = false;
+        for (const id of moves.keys()) {
+          if (fFacts.artifactShapes.has(id)) {
+            relevant = true;
+            break;
+          }
+        }
+        if (!relevant) continue;
+      }
+      writeFn = fn;
+      for (const st of fn.body) writeOf(st);
+    }
   }
   let temporaries = 0;
   for (const [lit, index] of plan) {
@@ -2971,7 +3146,12 @@ export function applyKeyOrderWitnesses(
   // keeps the compile-time refusal.
   const pairsBySource = new Map<
     string,
-    { literal: IrExpr & { kind: "recordLit" }; target: string; loc: SrcLoc; fn: IrFunction | null }[]
+    {
+      literal: IrExpr & { kind: "recordLit" };
+      target: string;
+      loc: SrcLoc;
+      fn: IrFunction | null;
+    }[]
   >();
   const sourceEligible = new Map<string, boolean>();
   for (const pair of viewPairs) {
