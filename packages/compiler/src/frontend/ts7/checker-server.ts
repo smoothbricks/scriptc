@@ -53,6 +53,7 @@ export function checkerServerName(
   env: NodeJS.ProcessEnv = process.env,
   librariesFromDisk = false,
   compiler: string = process.execPath,
+  callbacks: string = TS7_FILE_SYSTEM_CALLBACKS,
 ): string | null {
   if (!checkerServerEnabled(env)) return null;
   if (process.platform !== "linux" && process.platform !== "darwin") return null;
@@ -67,7 +68,7 @@ export function checkerServerName(
         checkerExecutableIdentity(executable),
         checkerExecutableIdentity(compiler),
         cwd,
-        TS7_FILE_SYSTEM_CALLBACKS,
+        callbacks,
         timing,
         librariesFromDisk,
         tscTsEnv,

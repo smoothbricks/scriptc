@@ -44,6 +44,7 @@ import {
   frontendInputsSemanticallyMatch,
   frontendInputsStillMatch,
   validFrontendInputSnapshot,
+  withBorrowedFsCache,
   type FrontendInputSnapshot,
   type FrontendInputExclusions,
   trackedReadFile,
@@ -713,13 +714,18 @@ export function prepareNativeExecutable(
   }
   // Why an edit that keeps the tokens still runs the frontend.
   timing("frontend-cache-miss", missReason === null ? undefined : { reason: missReason });
-  const tracker = new FrontendInputTracker(
-    previous,
-    typeof frontend === "function" ? undefined : frontend.readPackageJson,
-  );
+  const readPackageJson = typeof frontend === "function" ? undefined : frontend.readPackageJson;
+  const tracker =
+    (cache !== null && key !== null) || readPackageJson !== undefined
+      ? new FrontendInputTracker(previous, readPackageJson)
+      : null;
   // The island steps (executable/islands.ts) follow lowering inside the
   // tracker, so the project configuration they read is an input too.
-  const lowered = tracker.runSynchronous(() => {
+  // When no frontend cache entry will be published and no borrowed manifest
+  // callback is installed, skip probe hashing/recording and run with the
+  // lightweight per-compile FS memo so the checker server can drop
+  // `directoryExists`, `realpath`, and `getAccessibleEntries` callbacks.
+  const runFrontend = () => {
     const prepared =
       options.fromModule === undefined
         ? prepareLoweredProgram(
@@ -770,7 +776,9 @@ export function prepareNativeExecutable(
       return { prepared: failed, islandModuleData: undefined };
     }
     return { prepared, islandModuleData: islands.moduleData };
-  });
+  };
+  const lowered =
+    tracker !== null ? tracker.runSynchronous(runFrontend) : withBorrowedFsCache(runFrontend);
   const { prepared, islandModuleData } = lowered;
   if (!prepared.ok) return prepared;
   // SCRIPTC_UNITS=observe: the same report and store entry the Node host
@@ -928,19 +936,19 @@ export function prepareNativeExecutable(
       : {}),
   };
   timing("link-features");
-  const probes = tracker.snapshot();
+  const probes = tracker !== null && cache !== null && key !== null ? tracker.snapshot() : null;
   const unpublished =
     cache === null
       ? null
       : key === null
         ? keyless
-        : (unpublishable(probes, exclusions) ??
+        : (unpublishable(probes!, exclusions) ??
           (islandInputCurrent(input, entry, options, toolchain)
             ? null
             : options.libnode === "beside"
               ? "a --libnode=beside build places the pack and the island modules from the lowered module"
               : "the libnode pack changed during the build"));
-  if (cache !== null && key !== null && unpublished === null) {
+  if (cache !== null && key !== null && probes !== null && unpublished === null) {
     publishFrontendCache(cache, key, probes, input);
     onInputs?.(probes);
   }
@@ -1045,11 +1053,12 @@ export function prepareNativeLibrary(
     }
   }
   timing("frontend-cache-miss");
-  const tracker = new FrontendInputTracker(
-    undefined,
-    typeof frontend === "function" ? undefined : frontend.readPackageJson,
-  );
-  const prepared = tracker.runSynchronous(() => {
+  const readPackageJson = typeof frontend === "function" ? undefined : frontend.readPackageJson;
+  const tracker =
+    (cache !== null && key !== null) || readPackageJson !== undefined
+      ? new FrontendInputTracker(undefined, readPackageJson)
+      : null;
+  const runLibraryFrontend = () => {
     for (let directory = dirname(profile.entry); ; directory = dirname(directory)) {
       trackedReadFile(join(directory, "tsconfig.json"));
       trackedReadFile(join(directory, "package.json"));
@@ -1066,7 +1075,11 @@ export function prepareNativeLibrary(
       proofs,
       ffi.imports,
     );
-  });
+  };
+  const prepared =
+    tracker !== null
+      ? tracker.runSynchronous(runLibraryFrontend)
+      : withBorrowedFsCache(runLibraryFrontend);
   if (!prepared.ok) return prepared;
   const llvm = emitLlvmModuleParts(prepared.mod, {
     targetTriple: toolchain.target.llvmTriple,
@@ -1106,11 +1119,12 @@ export function prepareNativeLibrary(
     ...(prepared.warnings.length > 0 ? { warnings: prepared.warnings } : {}),
   };
   timing("link-features");
-  const probes = tracker.snapshot();
-  const unpublished = cache === null || key === null ? null : unpublishable(probes, exclusions);
+  const probes = tracker !== null && cache !== null && key !== null ? tracker.snapshot() : null;
+  const unpublished =
+    cache === null || key === null || probes === null ? null : unpublishable(probes, exclusions);
   const cacheKey = key;
   const publish =
-    cache !== null && cacheKey !== null && unpublished === null
+    cache !== null && cacheKey !== null && probes !== null && unpublished === null
       ? () => publishFrontendCache(cache, cacheKey, probes, input)
       : null;
   timing("frontend-cache-publish", unpublished === null ? undefined : { skipped: unpublished });

@@ -11,6 +11,13 @@ export interface Ts7FileSystem {
 export const TS7_FILE_SYSTEM_CALLBACKS =
   "readFile,fileExists,directoryExists,realpath,getAccessibleEntries";
 
+/** Narrow callback set when no input tracker, virtual directory entries, or
+ * source overlay requires intercepting `directoryExists`, `realpath`, or
+ * `getAccessibleEntries`: the checker server handles those natively on disk
+ * without Unix-socket round-trips while keeping virtual files, shadows, shims,
+ * and type patches routed through `readFile` and `fileExists`. */
+export const TS7_OVERLAY_CALLBACKS = "readFile,fileExists";
+
 function pathArgument(payload: string): string {
   const value: unknown = JSON.parse(payload);
   if (typeof value !== "string")

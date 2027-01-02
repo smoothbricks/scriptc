@@ -778,6 +778,11 @@ function activeFrontendTracker(): FrontendInputTracker | undefined {
   return synchronousTracker ?? nodeTracker?.();
 }
 
+/** Whether a `FrontendInputTracker` is active on this thread/continuation. */
+export function hasActiveFrontendTracker(): boolean {
+  return activeFrontendTracker() !== undefined;
+}
+
 /** Runs the synchronous `fn` under a tracker of its own, inside the running
  * one when there is one (which still receives every probe), and returns what
  * `fn` observed. */
@@ -803,6 +808,7 @@ interface BorrowedFsCache {
   readonly read: Map<string, string | null>;
   readonly bytes: Map<string, Uint8Array | null>;
   readonly listing: Map<string, CachedListing | null>;
+  readonly overlayMap: Map<string, string> | null;
 }
 
 let borrowedFsCache: BorrowedFsCache | null = null;
@@ -889,6 +895,7 @@ export function withBorrowedFsCache<T>(fn: () => T): T {
       read: new Map<string, string | null>(),
       bytes: new Map<string, Uint8Array | null>(),
       listing: new Map<string, CachedListing | null>(),
+      overlayMap: envSourceOverlayMap(),
     };
   }
   borrowedFsDepth++;
@@ -1002,6 +1009,10 @@ export function isVirtualSource(path: string): boolean {
   return virtualSources.has(resolve(path));
 }
 
+export function hasVirtualSources(): boolean {
+  return virtualSources.size > 0;
+}
+
 export function clearVirtualSources(): void {
   // Each registration already dropped the real answer for its path, so a
   // probe after this one asks the filesystem again; the compile's other
@@ -1055,7 +1066,12 @@ export function hasSourceOverlay(): boolean {
 
 function envSourceOverlayText(path: string): string | undefined {
   const tracker = activeFrontendTracker();
-  const map = tracker !== undefined ? tracker.overlayMap : envSourceOverlayMap();
+  const map =
+    tracker !== undefined
+      ? tracker.overlayMap
+      : borrowedFsCache !== null
+        ? borrowedFsCache.overlayMap
+        : envSourceOverlayMap();
   if (map === null || map.size === 0) return undefined;
   const direct = map.get(path);
   if (direct !== undefined) return direct;
@@ -1106,9 +1122,16 @@ export function trackedReadSource(path: string): string | null {
     if (borrowed !== null) {
       const cached = borrowed.read.get(path);
       if (cached !== undefined) return cached;
+      const knownKind =
+        borrowed.kind.get(path) ?? inferKindFromCaches(path, borrowed.kind, borrowed.listing);
+      if (knownKind === "missing" || knownKind === "directory") {
+        borrowed.read.set(path, null);
+        return null;
+      }
       try {
         const text = readFileSync(path, "utf8");
         borrowed.read.set(path, text);
+        borrowed.kind.set(path, "file");
         return text;
       } catch {
         borrowed.read.set(path, null);
@@ -1116,8 +1139,7 @@ export function trackedReadSource(path: string): string | null {
       }
     }
     try {
-      const { text } = readWithIdentity(path);
-      return text;
+      return readFileSync(path, "utf8");
     } catch {
       return null;
     }
@@ -1134,6 +1156,7 @@ export function trackedReadSource(path: string): string | null {
     const known = identity === null ? undefined : tracker.knownDigest(path, identity);
     const digest = known ?? frontendSourceDigest(text);
     tracker.rememberRead(path, { text, identity, digest });
+    tracker.rememberKind(path, "file");
     record(
       identity === null ? { op: "file", path, digest } : { op: "file", path, digest, identity },
     );
@@ -1316,6 +1339,7 @@ export function trackedAccessibleEntries(
         tracker.rememberListing(path, entryCache);
       } else if (borrowed !== null) {
         borrowed.listing.set(path, entryCache);
+        borrowed.kind.set(path, "directory");
       }
     } catch {
       // Enumeration can fail even while the path remains a directory. Preserve

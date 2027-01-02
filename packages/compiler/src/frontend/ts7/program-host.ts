@@ -18,13 +18,17 @@ import { InternalCompilerError } from "../../errors.js";
  * process transport; program and filesystem behavior is shared by the Node
  * and statically compiled clients. */
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { Ts7Api } from "./api.js";
 import { Ts7FrameLimitError } from "./rpc-wire.js";
 import { checkedFileDiagnosticDataBatched } from "./session.js";
 import type { Ts7TimingInfo } from "./session-timing.js";
-import type { Ts7FileSystem } from "./rpc-filesystem.js";
+import {
+  TS7_FILE_SYSTEM_CALLBACKS,
+  TS7_OVERLAY_CALLBACKS,
+  type Ts7FileSystem,
+} from "./rpc-filesystem.js";
 import type { Diagnostic, SourceFileMetadata } from "./semantic-types.js";
 import type { SourceFile } from "./ast-types.js";
 import {
@@ -48,6 +52,9 @@ import {
 } from "./enums.js";
 import { tsgoPath } from "./session-path.js";
 import {
+  hasActiveFrontendTracker,
+  hasSourceOverlay,
+  hasVirtualSources,
   trackedAccessibleEntries,
   trackedDirectoryExists,
   trackedFileExists,
@@ -140,6 +147,19 @@ function stripSourceBom(text: string): string {
 
 let nextConfigId = 0;
 
+/** Select the minimal filesystem callback set a `Ts7Host` needs from the
+ * checker server. When no `FrontendInputTracker` is recording cache probes and
+ * neither `virtualSources` nor `SCRIPTC_SOURCE_OVERLAY` is active, only
+ * `readFile` and `fileExists` are needed (for synthesized configs, virtual
+ * rewrites, shadows, shims, and type patches); `tsc-ts` executes
+ * `directoryExists`, `realpath`, and `getAccessibleEntries` natively in-process
+ * without Unix-socket round-trips. */
+export function ts7HostCallbacks(): string {
+  return hasActiveFrontendTracker() || hasVirtualSources() || hasSourceOverlay()
+    ? TS7_FILE_SYSTEM_CALLBACKS
+    : TS7_OVERLAY_CALLBACKS;
+}
+
 export interface Ts7ApiOptions {
   cwd: string;
   fs: Ts7FileSystem;
@@ -147,6 +167,9 @@ export interface Ts7ApiOptions {
   /** False for a connection that should not use the shared checker server
    * (`SCRIPTC_CHECKER_SERVER`), such as the syntax-only source parser's. */
   shared?: boolean;
+  /** Comma-separated filesystem callbacks the checker server should route back
+   * to the client; defaults to `TS7_FILE_SYSTEM_CALLBACKS`. */
+  callbacks?: string;
 }
 
 export type Ts7ApiFactory = (options: Ts7ApiOptions) => Ts7Api;
@@ -198,6 +221,8 @@ export class Ts7Host {
   private invalidateAll = false;
   /** The working directory of the server connection. */
   readonly cwd: string;
+  /** The filesystem callback set this server connection was opened with. */
+  readonly callbacks: string;
   /** The loads this host has served: 1, and one more for each rebind. */
   loads = 1;
   /** The declaration-file module member each alias resolves to, keyed by the
@@ -222,6 +247,7 @@ export class Ts7Host {
     const virtualFiles = this.virtualFiles;
     this.shadow = options?.fsShadow ?? null;
     this.cwd = options?.cwd ?? process.cwd();
+    this.callbacks = ts7HostCallbacks();
     this.release = release;
     // A virtual file, a shadow's replacement, a package shim's declaration
     // entry, a type-patched package file or the file on disk; null when shadowed out of existence or
@@ -249,6 +275,7 @@ export class Ts7Host {
     this.api = createApi({
       cwd: options?.cwd ?? process.cwd(),
       collectTiming: options?.collectTiming ?? false,
+      callbacks: this.callbacks,
       fs: {
         readFile: this.readSource,
         fileExists: (fileName) => {
@@ -282,14 +309,34 @@ export class Ts7Host {
   /** Registers an in-memory file served to tsgo by the virtual-FS hooks. */
   addVirtualFile(path: string, content: string): void {
     this.ensureOpen();
+    const recordVirtual = (key: string, existsOnDisk: boolean): void => {
+      if (this.virtualFiles.get(key) === content) return;
+      if (!this.virtualChanges.has(key))
+        this.virtualChanges.set(
+          key,
+          this.virtualFiles.has(key) || existsOnDisk ? "changed" : "created",
+        );
+      this.virtualFiles.set(key, content);
+    };
     const key = tsgoPath(path);
-    if (this.virtualFiles.get(key) === content) return;
-    if (!this.virtualChanges.has(key))
-      this.virtualChanges.set(
-        key,
-        this.virtualFiles.has(key) || trackedFileExists(path) ? "changed" : "created",
-      );
-    this.virtualFiles.set(key, content);
+    const existsOnDisk = trackedFileExists(path);
+    recordVirtual(key, existsOnDisk);
+    // When `realpath` is handled natively by the checker server (not routed
+    // through callbacks), a virtual override on an existing symlinked path will
+    // be read under its canonical realpath: register both keys so `readFile`
+    // and `fileExists` intercept the canonical path too.
+    if (this.callbacks !== TS7_FILE_SYSTEM_CALLBACKS && existsOnDisk) {
+      try {
+        const real =
+          process.platform === "win32" && path.length >= 260
+            ? realpathSync(path)
+            : realpathSync.native(path);
+        const realKey = tsgoPath(real);
+        if (realKey !== key) recordVirtual(realKey, true);
+      } catch {
+        // Non-existent or unreadable path: primary key suffices.
+      }
+    }
   }
 
   /** tsgo's own tsconfig parser (extends chains resolved server-side) — the
@@ -702,14 +749,7 @@ export class Ts7Program {
           ? "declarations"
           : "library";
     return kept === null
-      ? reusedLibDiagnostics(
-          program,
-          names,
-          supplied,
-          sourceFile,
-          kind,
-          this.skipGlobalDiagnostics,
-        )
+      ? reusedLibDiagnostics(program, names, supplied, sourceFile, kind, this.skipGlobalDiagnostics)
       : reusedKeptLibDiagnostics(
           program,
           names,

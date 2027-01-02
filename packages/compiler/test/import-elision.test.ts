@@ -17,6 +17,9 @@ import { Ts7RpcClient } from "../src/frontend/ts7/rpc-client.js";
 import { TS7_FILE_SYSTEM_CALLBACKS } from "../src/frontend/ts7/rpc-filesystem.js";
 import { spawnTs7Wire } from "../src/frontend/ts7/rpc-process.js";
 import { SemanticChecker } from "../src/frontend/ts7/semantic-checker.js";
+import { loadProgram as loadProgramWithServices } from "../src/frontend/program.js";
+import { FrontendServices } from "../src/frontend/services.js";
+import { Ts7Api as NodeTs7Api } from "../src/frontend/ts7/rpc-api.js";
 import { ts7TestServers, type Ts7TestServer } from "../src/frontend/ts7/test-servers.js";
 
 /* The oracle is tsc itself: each case below is a module of one program,
@@ -858,4 +861,51 @@ test("verbatimModuleSyntax selects Node's rule; the removed options are still re
     false,
   );
   expect(importElisionOptions({ preserveValueImports: true })?.preserveValueImports).toBe(true);
+});
+
+test("fileDialects7 resolves entry and sibling workspace tsconfig options without redundant parseConfigFile RPCs", () => {
+  const root = project({
+    "tsconfig.base.json": JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        target: "ES2022",
+      },
+    }),
+    "pkg-a/tsconfig.json": JSON.stringify({
+      extends: "../tsconfig.base.json",
+      include: ["src/**/*.ts"],
+    }),
+    "pkg-a/src/main.ts":
+      'import { helper } from "../../pkg-b/src/lib.js";\nconsole.log(helper());\n',
+    "pkg-b/tsconfig.json": JSON.stringify({
+      // Comments and trailing commas are valid JSONC in tsconfig.
+      extends: "../tsconfig.base.json",
+      compilerOptions: {
+        verbatimModuleSyntax: false,
+      },
+      include: ["src/**/*.ts"],
+    }),
+    "pkg-b/src/types.ts": "export interface Unused { a: number }\n",
+    "pkg-b/src/lib.ts":
+      'import { Unused } from "./types.js";\nexport function helper(): Unused { return { a: 1 }; }\n',
+  });
+  const parseSpy = vi.spyOn(Ts7Host.prototype, "parseConfigFile");
+  const services = new FrontendServices((opts) => new NodeTs7Api(opts), join(root, "pkg-a"));
+  try {
+    const loaded = loadProgramWithServices(join(root, "pkg-a/src/main.ts"), services);
+    try {
+      // Only adoptProjectConfig7 parses pkg-a/tsconfig.json; fileDialects7 reuses
+      // it for pkg-a and resolves pkg-b/tsconfig.json + ../tsconfig.base.json locally
+      // without issuing parseConfigFile (and its recursive getAccessibleEntries scan).
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+      expect(parseSpy).toHaveBeenCalledWith(join(root, "pkg-a/tsconfig.json"));
+      // pkg-b's non-verbatimModuleSyntax dialect still elides the type-only import.
+      expect(loaded.elidedSources?.has(join(root, "pkg-b/src/lib.ts"))).toBe(true);
+    } finally {
+      loaded.dispose();
+    }
+  } finally {
+    parseSpy.mockRestore();
+    services.close();
+  }
 });

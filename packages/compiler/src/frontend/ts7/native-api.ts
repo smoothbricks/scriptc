@@ -4,7 +4,7 @@ import { checkerReadsLibrariesFromDisk } from "./checker-features.js";
 import { checkerServerName } from "./checker-server.js";
 import { attachNativeTs7Process, spawnNativeTs7Wire } from "./native-process.js";
 import { Ts7RpcClient } from "./rpc-client.js";
-import type { Ts7FileSystem } from "./rpc-filesystem.js";
+import { TS7_FILE_SYSTEM_CALLBACKS, type Ts7FileSystem } from "./rpc-filesystem.js";
 import { Ts7Wire, type Ts7WireIo } from "./rpc-wire.js";
 
 let sharedServerLost = false;
@@ -49,8 +49,10 @@ export function createNativeTs7Api(options: {
   fs: Ts7FileSystem;
   collectTiming?: boolean;
   shared?: boolean;
+  callbacks?: string;
 }): Ts7Api {
   const timing = options.collectTiming ?? false;
+  const callbacks = options.callbacks ?? TS7_FILE_SYSTEM_CALLBACKS;
   // tsc-ts repeats objects it already sent as their ids when asked; tsgo
   // does not take the parameter.
   const objectReferences = checkerBackend() === "tsc-ts";
@@ -60,11 +62,26 @@ export function createNativeTs7Api(options: {
   const server =
     options.shared === false
       ? null
-      : checkerServerName(options.executable, options.cwd, timing, process.env, libraries);
+      : checkerServerName(
+          options.executable,
+          options.cwd,
+          timing,
+          process.env,
+          libraries,
+          process.execPath,
+          callbacks,
+        );
   const shared =
     server === null
       ? null
-      : attachNativeTs7Process(server, options.executable, options.cwd, timing, libraries);
+      : attachNativeTs7Process(
+          server,
+          options.executable,
+          options.cwd,
+          timing,
+          libraries,
+          callbacks,
+        );
   if (shared !== null) {
     const rpc = new Ts7RpcClient(new Ts7Wire(shared));
     try {
@@ -73,7 +90,9 @@ export function createNativeTs7Api(options: {
     } catch {
       rpc.close();
       return new Ts7Api(
-        new Ts7RpcClient(spawnNativeTs7Wire(options.executable, options.cwd, timing, libraries)),
+        new Ts7RpcClient(
+          spawnNativeTs7Wire(options.executable, options.cwd, timing, libraries, callbacks),
+        ),
         options.fs,
         timing,
         objectReferences,
@@ -87,7 +106,9 @@ export function createNativeTs7Api(options: {
     );
   }
   return new Ts7Api(
-    new Ts7RpcClient(spawnNativeTs7Wire(options.executable, options.cwd, timing, libraries)),
+    new Ts7RpcClient(
+      spawnNativeTs7Wire(options.executable, options.cwd, timing, libraries, callbacks),
+    ),
     options.fs,
     timing,
     objectReferences,

@@ -486,6 +486,9 @@ function adoptProjectConfig7(
 ): {
   configFile: string | null;
   options: ts.Ts7CompilerOptions;
+  /** Raw parsed tsconfig `compilerOptions` from `host.parseConfigFile`,
+   * reused by `fileDialects7` so the entry's config is never parsed twice. */
+  rawOptions?: Readonly<Record<string, unknown>>;
   diags: ScrDiagnostic[];
   projectLib?: readonly string[];
   forcedStrictNullChecks?: boolean;
@@ -635,6 +638,7 @@ function adoptProjectConfig7(
   return {
     configFile,
     options: { ...BASE_OPTIONS, ...adopted, ...FORCED_OPTIONS },
+    rawOptions: parsed.options,
     diags,
     ...(projectLib === undefined ? {} : { projectLib }),
     forcedStrictNullChecks,
@@ -696,23 +700,111 @@ function targetBelowEs2022(target: unknown): boolean {
   return year !== undefined && (year.length < 4 || Number(year) < 2022);
 }
 
+/** Resolve a `tsconfig.json`'s merged `compilerOptions` locally (following
+ * relative `extends` chains via `trackedReadFile`) without invoking
+ * `host.parseConfigFile`, which otherwise triggers a full recursive
+ * `getAccessibleEntries` + `realpath` directory walk over the package tree
+ * just to inspect dialect flags. Returns `null` for non-relative package
+ * `extends`, `${configDir}` templates, cycles, or parse errors so the caller
+ * falls back to `host.parseConfigFile`. */
+function readTsconfigCompilerOptionsLocally(
+  configFile: string,
+  host: ts.Ts7Host,
+  visited = new Set<string>(),
+): Record<string, unknown> | null {
+  const absPath = resolve(configFile);
+  if (visited.has(absPath)) return null;
+  visited.add(absPath);
+  const text = host.virtualFileText(absPath) ?? ts.sys.readFile(absPath);
+  if (text === undefined) return null;
+  const cleaned = jsoncAsJson(text);
+  let raw: unknown;
+  try {
+    raw = cleaned.trim() === "" ? {} : JSON.parse(cleaned);
+  } catch {
+    return null;
+  }
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const merged: Record<string, unknown> = {};
+  const ext = obj["extends"];
+  if (ext !== undefined) {
+    let specs: string[];
+    if (typeof ext === "string") specs = [ext];
+    else if (Array.isArray(ext) && ext.every((item): item is string => typeof item === "string"))
+      specs = ext;
+    else return null;
+    const baseDir = dirname(absPath);
+    for (const spec of specs) {
+      if (spec.includes("${")) return null;
+      if (
+        !spec.startsWith("./") &&
+        !spec.startsWith("../") &&
+        spec !== "." &&
+        spec !== ".." &&
+        !isAbsolute(spec)
+      ) {
+        return null;
+      }
+      const candidate = resolve(baseDir, spec);
+      let target: string | null = null;
+      if (host.virtualFileText(candidate) !== undefined || ts.sys.fileExists(candidate)) {
+        target = candidate;
+      } else if (
+        !candidate.endsWith(".json") &&
+        (host.virtualFileText(candidate + ".json") !== undefined ||
+          ts.sys.fileExists(candidate + ".json"))
+      ) {
+        target = candidate + ".json";
+      } else if (ts.sys.directoryExists(candidate)) {
+        const nested = resolve(candidate, "tsconfig.json");
+        if (host.virtualFileText(nested) !== undefined || ts.sys.fileExists(nested)) {
+          target = nested;
+        }
+      }
+      if (target === null) return null;
+      const parentOptions = readTsconfigCompilerOptionsLocally(target, host, visited);
+      if (parentOptions === null) return null;
+      Object.assign(merged, parentOptions);
+    }
+  }
+  const own = obj["compilerOptions"];
+  if (own !== undefined) {
+    if (own === null || typeof own !== "object" || Array.isArray(own)) return null;
+    Object.assign(merged, own as Record<string, unknown>);
+  }
+  return merged;
+}
+
 /** The dialect of the tsconfig that governs each file: the nearest
  * `tsconfig.json` above it, as for tsc's editors and for single-file
  * transpilers. A file with no tsconfig above it and a file under
  * `node_modules` are written for Node's type stripping and have none
  * (null). Each directory and each tsconfig is read once. */
-function fileDialects7(host: ts.Ts7Host): (fileName: string) => FileDialect | null {
+function fileDialects7(
+  host: ts.Ts7Host,
+  initialConfig?: { configFile: string; options: Readonly<Record<string, unknown>> } | null,
+): (fileName: string) => FileDialect | null {
   const byDirectory = new Map<string, FileDialect | null>();
   const byConfig = new Map<string, FileDialect | null>();
+  const initialPath =
+    initialConfig !== undefined && initialConfig !== null
+      ? resolve(initialConfig.configFile)
+      : null;
   const ofConfig = (configFile: string): FileDialect | null => {
-    let dialect = byConfig.get(configFile);
+    const resolvedConfig = resolve(configFile);
+    let dialect = byConfig.get(resolvedConfig);
     if (dialect === undefined) {
       dialect = null;
       // A config that does not parse selects nothing: the entry's own is
       // reported by adoptProjectConfig7, and a file keeps Node's rule.
-      const text = ts.sys.readFile(configFile) ?? "";
+      const text = host.virtualFileText(resolvedConfig) ?? ts.sys.readFile(resolvedConfig) ?? "";
       if (jsoncSyntaxError(text) === null) {
-        const options = host.parseConfigFile(configFile).options;
+        const options =
+          initialPath === resolvedConfig && initialConfig !== undefined && initialConfig !== null
+            ? initialConfig.options
+            : (readTsconfigCompilerOptionsLocally(resolvedConfig, host) ??
+              host.parseConfigFile(resolvedConfig).options);
         dialect = {
           elision: importElisionOptions({ ...options, ...removedImportOptions(text) }),
           parameterPropertiesFirst:
@@ -725,7 +817,7 @@ function fileDialects7(host: ts.Ts7Host): (fileName: string) => FileDialect | nu
                 : "members",
         };
       }
-      byConfig.set(configFile, dialect);
+      byConfig.set(resolvedConfig, dialect);
     }
     return dialect;
   };
@@ -2703,7 +2795,12 @@ function loadProgram7(
     // skips a file whose texts differ, and for the gate's project world,
     // which is built over the files as written. It holds no elided file,
     // so it asks the checker nothing about the program's imports.
-    const dialectOf = fileDialects7(host);
+    const dialectOf = fileDialects7(
+      host,
+      config.configFile !== null && config.rawOptions !== undefined
+        ? { configFile: config.configFile, options: config.rawOptions }
+        : null,
+    );
     const elision: ProgramImportElision =
       packageRoots?.declared === true
         ? { texts: new Map(), inlinedOnly: [] }

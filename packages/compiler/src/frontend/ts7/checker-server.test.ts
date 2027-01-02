@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, expect, test } from "vitest";
 import { checkerServerName } from "./checker-server.js";
+import { TS7_FILE_SYSTEM_CALLBACKS, TS7_OVERLAY_CALLBACKS } from "./rpc-filesystem.js";
 
 const dir = mkdtempSync(join(tmpdir(), "scriptc-checker-server-"));
 const executable = join(dir, "tsc-ts");
@@ -43,8 +44,28 @@ test.skipIf(!posix)(
       checkerServerName(executable, dir, true, enabled),
       checkerServerName(executable, dir, false, { ...enabled, TSC_TS_LIB_DIR: dir }),
       checkerServerName(executable, dir, false, { ...enabled, TSC_TS_LISTEN_MEMORY: "512" }),
+      checkerServerName(
+        executable,
+        dir,
+        false,
+        enabled,
+        false,
+        process.execPath,
+        TS7_OVERLAY_CALLBACKS,
+      ),
     ];
     for (const other of others) expect(other).not.toBe(name);
+    expect(
+      checkerServerName(
+        executable,
+        dir,
+        false,
+        enabled,
+        false,
+        process.execPath,
+        TS7_FILE_SYSTEM_CALLBACKS,
+      ),
+    ).toBe(name);
     // An updated tsc-ts executable gets its own server.
     utimesSync(executable, new Date(0), new Date(0));
     expect(checkerServerName(executable, dir, false, enabled)).not.toBe(name);

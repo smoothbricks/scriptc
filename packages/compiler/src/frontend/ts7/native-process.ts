@@ -81,17 +81,12 @@ export class NativeTs7Process implements Ts7WireIo {
     collectTiming = false,
     handle = 0,
     librariesFromDisk = false,
+    callbacks: string = TS7_FILE_SYSTEM_CALLBACKS,
   ) {
     this.handle =
       handle !== 0
         ? handle
-        : ts7NativeOpen(
-            executable,
-            cwd,
-            TS7_FILE_SYSTEM_CALLBACKS,
-            collectTiming,
-            librariesFromDisk,
-          );
+        : ts7NativeOpen(executable, cwd, callbacks, collectTiming, librariesFromDisk);
     if (this.handle === 0) throw nativeError("startup");
     this.pid = ts7NativePid(this.handle);
   }
@@ -149,6 +144,7 @@ export function attachNativeTs7Process(
   cwd: string,
   collectTiming = false,
   librariesFromDisk = false,
+  callbacks: string = TS7_FILE_SYSTEM_CALLBACKS,
 ): NativeTs7Process | null {
   // The native server is started with posix_spawn, outside the Node host's
   // spawn boundary that repairs a payload's mode; a package manager that
@@ -158,13 +154,15 @@ export function attachNativeTs7Process(
     name,
     executable,
     cwd,
-    TS7_FILE_SYSTEM_CALLBACKS,
+    callbacks,
     collectTiming,
     librariesFromDisk,
     CHECKER_SERVER_IDLE_EXIT,
     CHECKER_SERVER_MEMORY,
   );
-  return handle === 0 ? null : new NativeTs7Process(executable, cwd, collectTiming, handle);
+  return handle === 0
+    ? null
+    : new NativeTs7Process(executable, cwd, collectTiming, handle, librariesFromDisk, callbacks);
 }
 
 export function spawnNativeTs7Wire(
@@ -172,8 +170,11 @@ export function spawnNativeTs7Wire(
   cwd: string,
   collectTiming = false,
   librariesFromDisk = false,
+  callbacks: string = TS7_FILE_SYSTEM_CALLBACKS,
 ): Ts7Wire {
   // See attachNativeTs7Process: the native spawn path does not repair modes.
   ensureExecutable(executable);
-  return new Ts7Wire(new NativeTs7Process(executable, cwd, collectTiming, 0, librariesFromDisk));
+  return new Ts7Wire(
+    new NativeTs7Process(executable, cwd, collectTiming, 0, librariesFromDisk, callbacks),
+  );
 }

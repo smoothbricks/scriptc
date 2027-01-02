@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
@@ -8,11 +8,15 @@ import {
   clearResidentSyntacticDiagnosticsCache,
   getPreEmitDiagnostics,
   Ts7Host,
+  ts7HostCallbacks,
   type Ts7ApiOptions,
   type Ts7CompilerOptions,
   type Ts7Program,
   type Ts7ProjectLineage,
 } from "./program-host.js";
+import { TS7_FILE_SYSTEM_CALLBACKS, TS7_OVERLAY_CALLBACKS } from "./rpc-filesystem.js";
+import { clearVirtualSources, FrontendInputTracker, setVirtualSource } from "../input-tracker.js";
+import { FrontendServices } from "../services.js";
 import { ModuleDetectionKind, ModuleKind, ModuleResolutionKind, ScriptTarget } from "./enums.js";
 import { Ts7FrameLimitError } from "./rpc-wire.js";
 import { tsgoPath } from "./session-path.js";
@@ -625,5 +629,88 @@ test("skipSemanticDiagnostics caches clean syntactic diagnostics by file digest 
     syntaxSpy.mockRestore();
     p1.dispose();
     host.close();
+  }
+});
+
+test("ts7HostCallbacks drops directoryExists/realpath/getAccessibleEntries when untracked and without virtualSources or source overlay", () => {
+  const { directory, entry } = fixture();
+  expect(ts7HostCallbacks()).toBe(TS7_OVERLAY_CALLBACKS);
+
+  // Active FrontendInputTracker requires all five callbacks for cache probe soundness.
+  const tracker = new FrontendInputTracker();
+  expect(tracker.runSynchronous(() => ts7HostCallbacks())).toBe(TS7_FILE_SYSTEM_CALLBACKS);
+
+  // Virtual directory entries (npm-static chunks) require all five callbacks.
+  setVirtualSource(join(directory, "virtual.js"), "export const v = 1;\n");
+  try {
+    expect(ts7HostCallbacks()).toBe(TS7_FILE_SYSTEM_CALLBACKS);
+  } finally {
+    clearVirtualSources();
+  }
+
+  // SCRIPTC_SOURCE_OVERLAY requires all five callbacks.
+  const overlayFile = join(directory, "overlay.json");
+  writeFileSync(overlayFile, JSON.stringify({ [entry]: "export const answer = 99;\n" }));
+  const prevOverlay = process.env["SCRIPTC_SOURCE_OVERLAY"];
+  process.env["SCRIPTC_SOURCE_OVERLAY"] = overlayFile;
+  try {
+    expect(ts7HostCallbacks()).toBe(TS7_FILE_SYSTEM_CALLBACKS);
+  } finally {
+    if (prevOverlay === undefined) delete process.env["SCRIPTC_SOURCE_OVERLAY"];
+    else process.env["SCRIPTC_SOURCE_OVERLAY"] = prevOverlay;
+  }
+
+  expect(ts7HostCallbacks()).toBe(TS7_OVERLAY_CALLBACKS);
+});
+
+test("narrow-callback Ts7Host runs directoryExists/realpath/getAccessibleEntries natively and preserves symlinked virtual overrides", () => {
+  const { directory } = fixture();
+  const realTarget = join(directory, "real.ts");
+  const symlinkEntry = join(directory, "link.ts");
+  writeFileSync(realTarget, "export const n: number = 1;\n");
+  symlinkSync(realTarget, symlinkEntry);
+  const { host, connection } = makeHost(directory);
+  expect(connection.callbacks).toBe(TS7_OVERLAY_CALLBACKS);
+  // Virtual override on a symlinked path must still intercept the canonical
+  // realpath that the checker resolves natively on disk.
+  host.addVirtualFile(symlinkEntry, 'export const n: number = "broken";\n');
+  const program = host.createProgram([symlinkEntry], options);
+  try {
+    expect(program.getSemanticDiagnostics().map((d) => d.code)).toContain(2322);
+  } finally {
+    program.dispose();
+  }
+});
+
+test("FrontendServices does not reuse a narrow-callback host when full callbacks are required", () => {
+  const { directory } = fixture();
+  const opened: string[] = [];
+  const services = new FrontendServices((opts) => {
+    opened.push(opts.callbacks ?? TS7_FILE_SYSTEM_CALLBACKS);
+    return new Ts7Api(opts);
+  }, directory);
+  services.reuseProgramHosts(4);
+  try {
+    const first = services.createProgramHost({ cwd: directory });
+    expect(first.callbacks).toBe(TS7_OVERLAY_CALLBACKS);
+    first.close();
+
+    // Another untracked load reuses the pooled narrow-callback host.
+    const second = services.createProgramHost({ cwd: directory });
+    expect(second).toBe(first);
+    second.close();
+    expect(opened).toEqual([TS7_OVERLAY_CALLBACKS]);
+
+    // A tracked load must open a full-callback host instead of reusing the narrow one.
+    const tracker = new FrontendInputTracker();
+    tracker.runSynchronous(() => {
+      const third = services.createProgramHost({ cwd: directory });
+      expect(third).not.toBe(first);
+      expect(third.callbacks).toBe(TS7_FILE_SYSTEM_CALLBACKS);
+      third.close();
+    });
+    expect(opened).toEqual([TS7_OVERLAY_CALLBACKS, TS7_FILE_SYSTEM_CALLBACKS]);
+  } finally {
+    services.close();
   }
 });

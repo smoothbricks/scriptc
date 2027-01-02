@@ -1,5 +1,10 @@
 import { Ts7SourceParser, type Ts7SourceKind } from "./ts7/source-parser.js";
-import { Ts7Host, type Ts7ApiFactory, type Ts7HostOptions } from "./ts7/program-host.js";
+import {
+  Ts7Host,
+  ts7HostCallbacks,
+  type Ts7ApiFactory,
+  type Ts7HostOptions,
+} from "./ts7/program-host.js";
 import { lowerEsmInitsWithParser, rewriteBundlerCjsWithParser } from "./npm-static-rewrite-host.js";
 import { isBundlerCjsCandidate } from "./npm-static-rewrite-syntax.js";
 import { normalizeCjsFunctionExports } from "./npm-static-cjs-exports-alias.js";
@@ -160,7 +165,10 @@ export class FrontendServices {
     // A timed host reports its own load's timing, so it is never reused.
     if (this.hostLoads === 1 || options?.collectTiming === true)
       return new Ts7Host(this.createApi, { ...options, cwd });
-    const index = this.idleHosts.findIndex((host) => host.cwd === cwd);
+    const desiredCallbacks = ts7HostCallbacks();
+    const index = this.idleHosts.findIndex(
+      (host) => host.cwd === cwd && host.callbacks === desiredCallbacks,
+    );
     if (index >= 0) {
       const host = this.idleHosts.splice(index, 1)[0]!;
       host.rebind(options?.fsShadow);

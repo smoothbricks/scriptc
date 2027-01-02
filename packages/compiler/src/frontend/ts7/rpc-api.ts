@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { Ts7Api as ConnectedTs7Api } from "./api.js";
 import { checkerBackend, hostTscTsExecutable, installedPackage } from "./checker-backend.js";
+import { checkerReadsLibrariesFromDisk } from "./checker-features.js";
 import { Ts7RpcClient } from "./rpc-client.js";
 import { TS7_FILE_SYSTEM_CALLBACKS, type Ts7FileSystem } from "./rpc-filesystem.js";
 import { spawnTs7Wire } from "./rpc-process.js";
@@ -56,11 +57,19 @@ export function tsgoExecutable(): string {
 }
 
 export class Ts7Api extends ConnectedTs7Api {
-  constructor(options: { cwd: string; fs: Ts7FileSystem; collectTiming?: boolean }) {
+  constructor(options: {
+    cwd: string;
+    fs: Ts7FileSystem;
+    collectTiming?: boolean;
+    callbacks?: string;
+  }) {
     const timing = options.collectTiming ?? false;
-    const args = ["--api", "--cwd", options.cwd, `--callbacks=${TS7_FILE_SYSTEM_CALLBACKS}`];
+    const callbacks = options.callbacks ?? TS7_FILE_SYSTEM_CALLBACKS;
+    const exe = ts7Executable();
+    const args = ["--api", "--cwd", options.cwd, `--callbacks=${callbacks}`];
     if (timing) args.push("--timing");
-    const rpc = new Ts7RpcClient(spawnTs7Wire(ts7Executable(), args));
+    if (checkerReadsLibrariesFromDisk(exe)) args.push("--default-libraries-from-disk");
+    const rpc = new Ts7RpcClient(spawnTs7Wire(exe, args));
     // tsc-ts repeats objects it already sent as their ids when asked; tsgo
     // does not take the parameter.
     super(rpc, options.fs, timing, checkerBackend() === "tsc-ts");
